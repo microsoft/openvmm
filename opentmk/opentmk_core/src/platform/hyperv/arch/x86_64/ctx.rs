@@ -22,6 +22,7 @@ use minimal_rt::arch::msr::write_msr;
 use crate::context::InterruptPlatformTrait;
 use crate::context::MsrPlatformTrait;
 use crate::context::SecureInterceptPlatformTrait;
+use crate::context::StartVpFlags;
 use crate::context::VirtualProcessorPlatformTrait;
 use crate::context::VpExecToken;
 use crate::context::VtlPlatformTrait;
@@ -32,6 +33,7 @@ use crate::platform::hyperv::ctx::get_vp_set;
 use crate::platform::hyperv::ctx::vtl_transform;
 use crate::tmkdefs::TmkError;
 use crate::tmkdefs::TmkResult;
+use hvdef::hypercall::EnablePartitionVtlFlags;
 
 impl SecureInterceptPlatformTrait for HvTestCtx {
     /// Configure the Secure Interrupt Message Page (SIMP) and the first
@@ -191,7 +193,7 @@ impl VirtualProcessorPlatformTrait<HvTestCtx> for HvTestCtx {
     ///   executor loop can pick the command up.  
     /// in short every VP acts as an executor engine and
     /// spins in `exec_handler` waiting for work.
-    fn start_on_vp(&mut self, cmd: VpExecToken<HvTestCtx>) -> TmkResult<()> {
+    fn start_on_vp(&mut self, flags: StartVpFlags, cmd: VpExecToken<HvTestCtx>) -> TmkResult<()> {
         let (vp_index, vtl, cmd) = cmd.get();
         let cmd = cmd.ok_or(TmkError::InvalidParameter)?;
         if vtl >= Vtl::Vtl2 {
@@ -202,8 +204,10 @@ impl VirtualProcessorPlatformTrait<HvTestCtx> for HvTestCtx {
             log::debug!("both vtl0 and vtl1 are running for VP: {:?}", vp_index);
         } else {
             if vp_index == 0 {
-                let vp_context = self.get_default_context(Vtl::Vtl1)?;
-                self.hvcall.enable_vp_vtl(0, Vtl::Vtl1, Some(vp_context))?;
+                if !flags.skip_enable_vp_vtl() {
+                    let vp_context = self.get_default_context(Vtl::Vtl1)?;
+                    self.hvcall.enable_vp_vtl(0, Vtl::Vtl1, Some(vp_context))?;
+                }
 
                 cmdt().lock().get_mut(&vp_index).unwrap().push_back((
                     Box::new(move |ctx| {
@@ -219,13 +223,15 @@ impl VirtualProcessorPlatformTrait<HvTestCtx> for HvTestCtx {
                 cmdt().lock().get_mut(&self_vp_idx).unwrap().push_back((
                     Box::new(move |ctx| {
                         log::debug!("starting VP{} in VTL1 of vp{}", vp_index, self_vp_idx);
-                        let r = ctx.enable_vp_vtl_with_default_context(vp_index, Vtl::Vtl1);
-                        if r.is_err() {
-                            log::error!("failed to enable VTL1 for VP{}: {:?}", vp_index, r);
-                            let _ = tx.send(r);
-                            return;
+                        if !flags.skip_enable_vp_vtl() {
+                            let r = ctx.enable_vp_vtl_with_default_context(vp_index, Vtl::Vtl1);
+                            if r.is_err() {
+                                log::error!("failed to enable VTL1 for VP{}: {:?}", vp_index, r);
+                                let _ = tx.send(r);
+                                return;
+                            }
+                            log::debug!("successfully enabled VTL1 for VP{}", vp_index);
                         }
-                        log::debug!("successfully enabled VTL1 for VP{}", vp_index);
                         let r = ctx.start_running_vp_with_default_context(VpExecToken::new(
                             vp_index,
                             Vtl::Vtl0,
@@ -325,9 +331,19 @@ impl VtlPlatformTrait for HvTestCtx {
     }
 
     /// Enable VTL support for the entire partition.
-    fn setup_partition_vtl(&mut self, vtl: Vtl) -> TmkResult<()> {
+    fn setup_partition_vtl(
+        &mut self,
+        vtl: Vtl,
+        flags: Option<EnablePartitionVtlFlags>,
+    ) -> TmkResult<()> {
+        let flags = flags.unwrap_or_else(|| {
+            EnablePartitionVtlFlags::new()
+                .with_enable_mbec(false)
+                .with_enable_supervisor_shadow_stack(false)
+        });
+
         self.hvcall
-            .enable_partition_vtl(hvdef::HV_PARTITION_ID_SELF, vtl)?;
+            .enable_partition_vtl(hvdef::HV_PARTITION_ID_SELF, vtl, flags)?;
         log::info!("enabled vtl protections for the partition.");
         Ok(())
     }
