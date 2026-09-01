@@ -133,7 +133,7 @@ fn new_device(driver: &DefaultDriver) -> VirtioPciDevice {
 
 fn write_common(device: &mut VirtioPciDevice, offset: VirtioPciCommonCfg, value: u32) {
     device
-        .mmio_write(BAR0 + u64::from(offset.0), &value.to_le_bytes())
+        .mmio_write(0, BAR0 + u64::from(offset.0), &value.to_le_bytes())
         .unwrap();
 }
 
@@ -152,6 +152,7 @@ fn select_features(device: &mut VirtioPciDevice, shared_memory: bool) {
 
 async fn write_status(device: &mut VirtioPciDevice, status: u8) {
     match device.mmio_write(
+        0,
         BAR0 + u64::from(VirtioPciCommonCfg::DEVICE_STATUS.0),
         &[status],
     ) {

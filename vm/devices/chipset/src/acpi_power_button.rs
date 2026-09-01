@@ -80,7 +80,7 @@ impl MmioIntercept for AcpiPowerButton {
         IoResult::Ok
     }
 
-    fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, _vp_index: u32, address: u64, data: &[u8]) -> IoResult {
         if address != u64::from(ACPI_POWER_BUTTON_MMIO_BASE) {
             return IoResult::Err(IoError::InvalidRegister);
         }
@@ -235,10 +235,10 @@ mod tests {
                 let mut status = [0; 4];
                 button.mmio_read(base, &mut status).unwrap();
                 assert_eq!(u32::from_le_bytes(status), 1);
-                button.mmio_write(base, &0u32.to_le_bytes()).unwrap();
-                button.mmio_write(base, &2u32.to_le_bytes()).unwrap();
+                button.mmio_write(0, base, &0u32.to_le_bytes()).unwrap();
+                button.mmio_write(0, base, &2u32.to_le_bytes()).unwrap();
                 assert_eq!(*interrupts.0.lock(), [(10, true)]);
-                button.mmio_write(base, &1u32.to_le_bytes()).unwrap();
+                button.mmio_write(0, base, &1u32.to_le_bytes()).unwrap();
                 assert_eq!(*interrupts.0.lock(), [(10, true), (10, false)]);
                 button.mmio_read(base, &mut status).unwrap();
                 assert_eq!(u32::from_le_bytes(status), 0);
@@ -286,7 +286,11 @@ mod tests {
         button.set_pending(true);
         button.set_pending(true);
         button
-            .mmio_write(u64::from(ACPI_POWER_BUTTON_MMIO_BASE), &1u32.to_le_bytes())
+            .mmio_write(
+                0,
+                u64::from(ACPI_POWER_BUTTON_MMIO_BASE),
+                &1u32.to_le_bytes(),
+            )
             .unwrap();
         assert!(!button.pending);
         assert!(interrupts.0.lock().iter().all(|&(_, high)| high));
@@ -306,7 +310,7 @@ mod tests {
                 IoResult::Err(IoError::InvalidAccessSize)
             ));
             assert!(matches!(
-                button.mmio_write(base, &data),
+                button.mmio_write(0, base, &data),
                 IoResult::Err(IoError::InvalidAccessSize)
             ));
         }
@@ -316,7 +320,7 @@ mod tests {
                 IoResult::Err(IoError::InvalidRegister)
             ));
             assert!(matches!(
-                button.mmio_write(address, &1u32.to_le_bytes()),
+                button.mmio_write(0, address, &1u32.to_le_bytes()),
                 IoResult::Err(IoError::InvalidRegister)
             ));
         }

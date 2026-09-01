@@ -344,14 +344,18 @@ async fn enable_config_notifications(
     use chipset_device::io::IoResult;
     use std::future::{Future, poll_fn};
 
-    transport.mmio_write(status, &3u32.to_le_bytes()).unwrap();
+    transport
+        .mmio_write(0, status, &3u32.to_le_bytes())
+        .unwrap();
     for (bank, bits) in [(0u32, UNPLUGGED_INACCESSIBLE), (1, 3)] {
         transport
-            .mmio_write(feature_select, &bank.to_le_bytes())
+            .mmio_write(0, feature_select, &bank.to_le_bytes())
             .unwrap();
-        transport.mmio_write(features, &bits.to_le_bytes()).unwrap();
+        transport
+            .mmio_write(0, features, &bits.to_le_bytes())
+            .unwrap();
     }
-    let token = match transport.mmio_write(status, &0x0fu32.to_le_bytes()) {
+    let token = match transport.mmio_write(0, status, &0x0fu32.to_le_bytes()) {
         IoResult::Defer(token) => token,
         result => panic!("expected deferred DRIVER_OK, got {result:?}"),
     };
@@ -1000,7 +1004,7 @@ async fn inspect_control_notifies_the_transport_without_active_queues(driver: De
     enable_config_notifications(&mut transport, (112, 36, 32)).await;
     poll(&mut transport);
     assert_eq!(read(&mut transport, 96), 2);
-    transport.mmio_write(100, &2u32.to_le_bytes()).unwrap();
+    transport.mmio_write(0, 100, &2u32.to_le_bytes()).unwrap();
     inspect::update(
         "device/worker/requested_size",
         &BLOCK.to_string(),
