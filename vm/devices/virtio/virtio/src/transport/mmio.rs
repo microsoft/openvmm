@@ -485,7 +485,7 @@ impl MmioIntercept for VirtioMmioDevice {
         IoResult::Ok
     }
 
-    fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, _vp_index: u32, address: u64, data: &[u8]) -> IoResult {
         let offset = (address & 0xfff) as u16;
         if offset >= VirtioMmioRegister::CONFIG.0 {
             return defer_config_write(

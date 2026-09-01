@@ -197,8 +197,10 @@ mod save_restore {
         fn write_register(device: &mut UefiDevice, use_mmio: bool, reg: UefiCommand, value: u32) {
             if use_mmio {
                 let base = *MmioIntercept::get_static_regions(device)[0].1.start();
-                device.mmio_write(base, &reg.0.to_ne_bytes()).unwrap();
-                device.mmio_write(base + 4, &value.to_ne_bytes()).unwrap();
+                device.mmio_write(0, base, &reg.0.to_ne_bytes()).unwrap();
+                device
+                    .mmio_write(0, base + 4, &value.to_ne_bytes())
+                    .unwrap();
             } else {
                 let base = *PortIoIntercept::get_static_regions(device)[0].1.start();
                 device.io_write(base, &reg.0.to_ne_bytes()).unwrap();
@@ -210,7 +212,7 @@ mod save_restore {
             let mut data = [0; 4];
             if use_mmio {
                 let base = *MmioIntercept::get_static_regions(device)[0].1.start();
-                device.mmio_write(base, &reg.0.to_ne_bytes()).unwrap();
+                device.mmio_write(0, base, &reg.0.to_ne_bytes()).unwrap();
                 device.mmio_read(base + 4, &mut data).unwrap();
             } else {
                 let base = *PortIoIntercept::get_static_regions(device)[0].1.start();

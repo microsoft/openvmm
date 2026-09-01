@@ -475,7 +475,7 @@ mod tests {
             IoResult::Ok
         }
 
-        fn mmio_write(&mut self, _: u64, _: &[u8]) -> IoResult {
+        fn mmio_write(&mut self, _: u32, _: u64, _: &[u8]) -> IoResult {
             self.accesses.fetch_add(1, Ordering::SeqCst);
             IoResult::Ok
         }
@@ -491,7 +491,7 @@ mod tests {
         }
 
         fn io_write(&mut self, _: u16, data: &[u8]) -> IoResult {
-            self.mmio_write(0, data)
+            self.mmio_write(0, 0, data)
         }
     }
 

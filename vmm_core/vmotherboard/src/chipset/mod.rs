@@ -196,7 +196,7 @@ impl Chipset {
             |mut dev| {
                 dev.supports_mmio()
                     .expect("objects on the mmio bus support mmio")
-                    .mmio_write(address, data)
+                    .mmio_write(vp, address, data)
             },
         );
 
@@ -690,7 +690,7 @@ pub(crate) mod tests {
             self.read("mmio", addr, data)
         }
 
-        fn mmio_write(&mut self, addr: u64, data: &[u8]) -> IoResult {
+        fn mmio_write(&mut self, _vp_index: u32, addr: u64, data: &[u8]) -> IoResult {
             self.write("mmio", addr, data)
         }
     }

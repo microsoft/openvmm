@@ -1843,7 +1843,7 @@ impl MmioIntercept for Tpm {
         IoResult::Ok
     }
 
-    fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, _vp_index: u32, address: u64, data: &[u8]) -> IoResult {
         if self.register_layout == TpmRegisterLayout::Mmio
             && (address == TPM_DEVICE_MMIO_PORT_CONTROL || address == TPM_DEVICE_MMIO_PORT_DATA)
             && data.len() == 4
@@ -3371,6 +3371,7 @@ mod tests {
         )
         .unwrap();
         let result = tpm.mmio_write(
+            0,
             TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + ControlArea::OFFSET_OF_START as u64,
             &1u32.to_le_bytes(),
         );
@@ -3497,7 +3498,7 @@ mod tests {
         let cancel = TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + ControlArea::OFFSET_OF_CANCEL as u64;
 
         assert!(matches!(
-            tpm.mmio_write(cancel, &0u32.to_le_bytes()),
+            tpm.mmio_write(0, cancel, &0u32.to_le_bytes()),
             IoResult::Ok
         ));
 
