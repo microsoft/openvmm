@@ -28,7 +28,8 @@ use std::sync::Arc;
 use virt::irqfd::IrqFd;
 use virt::irqfd::IrqFdRoute;
 
-pub(crate) const NUM_GSIS: usize = 2048;
+/// Matches `MSHV_MAX_GUEST_IRQS` in the `mshv` kernel driver.
+pub(crate) const NUM_GSIS: usize = 4096;
 
 /// MSI routing state for a single GSI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,12 +42,16 @@ pub(crate) enum GsiState {
     Enabled(MsiRoute),
 }
 
-/// An MSI routing entry (address + data) for a GSI.
+/// An MSI routing entry for a GSI.
+///
+/// On x86_64, `address_lo` and `address_hi` hold the MSI address. On aarch64,
+/// `address_lo` carries `vp_index` for LPIs (`>= 8192`; ignored for SPIs
+/// `< 8192`) and `address_hi` is MBZ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MsiRoute {
-    address_lo: u32,
-    address_hi: u32,
-    data: u32,
+    pub(crate) address_lo: u32,
+    pub(crate) address_hi: u32,
+    pub(crate) data: u32,
 }
 
 #[cfg(guest_arch = "x86_64")]
@@ -59,7 +64,7 @@ fn kernel_supports_msi_address(address: u64) -> bool {
 
 impl MshvPartitionInner {
     /// Allocates an unused GSI.
-    fn alloc_gsi(&self) -> Option<u32> {
+    pub(crate) fn alloc_gsi(&self) -> Option<u32> {
         let mut states = self.gsi_states.lock();
         let gsi = states
             .iter()
@@ -68,14 +73,25 @@ impl MshvPartitionInner {
         Some(gsi as u32)
     }
 
-    /// Frees an allocated GSI.
-    fn free_gsi(&self, gsi: u32) {
-        self.gsi_states.lock()[gsi as usize] = GsiState::Unallocated;
+    /// Frees an allocated GSI, clearing its kernel route first if enabled.
+    pub(crate) fn free_gsi(&self, gsi: u32) {
+        let mut states = self.gsi_states.lock();
+        let was_enabled = matches!(states[gsi as usize], GsiState::Enabled(_));
+        states[gsi as usize] = GsiState::Unallocated;
+        if was_enabled {
+            if let Err(e) = Self::push_routing_table(&self.vmfd, &states) {
+                tracelimit::warn_ratelimited!(
+                    error = ?e,
+                    gsi,
+                    "failed to clear GSI route on free"
+                );
+            }
+        }
     }
 
     /// Sets the MSI routing for a GSI and pushes the full routing table to the
     /// kernel. Rolls back the in-memory state on ioctl failure.
-    fn set_gsi_route(&self, gsi: u32, route: Option<MsiRoute>) -> anyhow::Result<()> {
+    pub(crate) fn set_gsi_route(&self, gsi: u32, route: Option<MsiRoute>) -> anyhow::Result<()> {
         let mut states = self.gsi_states.lock();
         let state = &mut states[gsi as usize];
         anyhow::ensure!(
@@ -96,6 +112,22 @@ impl MshvPartitionInner {
             // Roll back to keep in-memory state consistent with the kernel.
             states[gsi as usize] = old_state;
             return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Clears and frees a batch of standalone GSIs in a single
+    /// `MSHV_SET_MSI_ROUTING` update.
+    #[cfg(guest_arch = "aarch64")]
+    pub(crate) fn free_gsis(&self, gsis: &[u32]) -> anyhow::Result<()> {
+        let mut states = self.gsi_states.lock();
+        let mut any_enabled = false;
+        for &gsi in gsis {
+            any_enabled |= matches!(states[gsi as usize], GsiState::Enabled(_));
+            states[gsi as usize] = GsiState::Unallocated;
+        }
+        if any_enabled {
+            Self::push_routing_table(&self.vmfd, &states)?;
         }
         Ok(())
     }

@@ -87,11 +87,25 @@ Commands are drained synchronously from the guest's `GITS_CWRITER` write, on
 the vCPU thread that trapped it. That is acceptable because command queue
 writes are configuration-time events rather than per-interrupt events.
 
-## Current status
+## Data plane
 
-**Control plane only.** The device emulates the register frame, the command
-queue and the translation tables, but no `ItsDataPlane` implementation exists
-yet, so nothing delivers the resulting interrupts.
+`ItsDataPlane` is implemented for the Microsoft hypervisor in `virt_mshv` by
+`MshvItsDataPlane`.
+
+For each mapped `(DeviceID, EventID)` pair, `MshvItsDataPlane` allocates a GSI
+and programs its translation into the partition's kernel MSI routing table
+(`MSHV_SET_MSI_ROUTING`) with `address_lo = vp_index` and `data = intid`. The
+`mshv` kernel driver manages the virtual-LPI lifecycle for each routed GSI
+(`HVCALL_RESERVE_VIRTUAL_INTERRUPT` on initial route,
+`HVCALL_SET_VIRTUAL_INTERRUPT_TARGET` on VP moves, and
+`HVCALL_RELEASE_VIRTUAL_INTERRUPT` when unmapped), and `MshvItsDataPlane`
+asserts mapped LPIs via `MSHV_ASSERT_INTERRUPT`.
+
+`INV` and `INVALL` are forwarded by writing the `ItsInv` VP register, whose
+value is the LPI to refresh or `!0` for all of them. That write is directed at
+the processor that trapped the command queue write, because the hypervisor
+re-reads the guest's LPI configuration table through that processor's
+redistributor.
 
 ## Diagnostics
 

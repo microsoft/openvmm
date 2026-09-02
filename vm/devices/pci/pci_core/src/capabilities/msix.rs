@@ -182,10 +182,17 @@ impl MsiInterrupt {
 
     pub fn enable(&self, address: u64, data: u32, set_pending: bool) {
         let mut state = self.0.lock();
+        if state.enabled && (state.address != address || state.data != data) {
+            state.target.disable_msi(state.address, state.data);
+        }
         state.pending |= set_pending;
         state.address = address;
         state.data = data;
         state.enabled = true;
+
+        // Tell the backend the interrupt is live. An ITS needs this to reserve
+        // the LPI before it can ever be asserted.
+        state.target.enable_msi(address, data);
 
         // Program the kernel route if present.
         if let Some(route) = &state.route {
@@ -201,6 +208,7 @@ impl MsiInterrupt {
     pub fn disable(&self) {
         let mut state = self.0.lock();
         state.enabled = false;
+        state.target.disable_msi(state.address, state.data);
         if let Some(route) = &state.route {
             route.disable();
         }
@@ -1041,5 +1049,70 @@ mod tests {
             address: 0xFEE00000,
             data: 0x99
         }));
+    }
+
+    #[test]
+    fn msi_disabled_before_enable_on_inplace_edit() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum EventLog {
+            MsiEnable(u64, u32),
+            MsiDisable(u64, u32),
+        }
+
+        struct OrderingBackend {
+            events: Arc<Mutex<Vec<EventLog>>>,
+        }
+
+        impl crate::msi::SignalMsi for OrderingBackend {
+            fn signal_msi(&self, _devid: Option<u32>, _address: u64, _data: u32) {}
+
+            fn enable_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
+                self.events.lock().push(EventLog::MsiEnable(address, data));
+            }
+
+            fn disable_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
+                self.events.lock().push(EventLog::MsiDisable(address, data));
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let msi_conn = MsiConnection::new();
+        msi_conn.connect(Arc::new(OrderingBackend {
+            events: events.clone(),
+        }));
+
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &msi_conn.target());
+
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        msix.write_u32(0, 0xEFFD0040);
+        msix.write_u32(8, 7);
+        msix.write_u32(12, 0);
+
+        assert_eq!(
+            events.lock().as_slice(),
+            &[EventLog::MsiEnable(0xEFFD0040, 7)]
+        );
+        events.lock().clear();
+
+        // Editing data or address while unmasked must unsubscribe the old pair
+        // before subscribing the new pair.
+        msix.write_u32(8, 9);
+        assert_eq!(
+            events.lock().as_slice(),
+            &[
+                EventLog::MsiDisable(0xEFFD0040, 7),
+                EventLog::MsiEnable(0xEFFD0040, 9),
+            ]
+        );
+        events.lock().clear();
+
+        msix.write_u32(0, 0xEFFD0080);
+        assert_eq!(
+            events.lock().as_slice(),
+            &[
+                EventLog::MsiDisable(0xEFFD0040, 9),
+                EventLog::MsiEnable(0xEFFD0080, 9),
+            ]
+        );
     }
 }

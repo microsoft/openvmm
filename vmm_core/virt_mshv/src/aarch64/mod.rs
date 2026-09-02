@@ -3,6 +3,8 @@
 
 //! aarch64-specific implementation of the mshv hypervisor backend.
 
+pub(crate) mod its;
+
 use crate::Error;
 use crate::ErrorInner;
 use crate::LinuxMshv;
@@ -34,6 +36,7 @@ use hvdef::Vtl;
 use hvdef::hypercall::HvRegisterAssoc;
 use pal::unix::pthread::Pthread;
 use pci_core::msi::SignalMsi;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use virt::Hv1;
 use virt::PartitionConfig;
@@ -59,7 +62,12 @@ impl virt::Hypervisor for LinuxMshv {
             platform_gsiv: None,
             // TODO: query from hypervisor
             supports_gic_v3: true,
-            supports_its: false,
+            // The ITS control plane is emulated in this VMM and the data plane
+            // is programmed through /dev/mshv, so support does not depend on
+            // anything the hypervisor advertises. It cannot be probed anyway:
+            // this runs before any partition exists, and the LPI configuration
+            // is a partition property.
+            supports_its: true,
             device_assignment_msi_iova: virt::DeviceAssignmentMsiIova::Configurable,
         }
     }
@@ -216,9 +224,17 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             )),
         });
 
+        let its_data_plane = match self.config.processor_topology.gic_msi() {
+            vm_topology::processor::aarch64::GicMsiController::Its(_) => {
+                Some(Arc::new(its::MshvItsDataPlane::new(inner.clone())))
+            }
+            _ => None,
+        };
+
         let partition = MshvPartition {
             synic_ports: Arc::new(virt::synic::SynicPorts::new(inner.clone())),
             inner,
+            its_data_plane,
         };
 
         let vps = self
@@ -304,29 +320,55 @@ impl virt::Aarch64Partition for MshvPartition {
     fn control_gic(&self, _vtl: Vtl) -> Arc<dyn virt::irqcon::ControlGic> {
         self.inner.clone()
     }
+
+    fn its_data_plane(&self) -> Option<Arc<dyn vmcore::its::ItsDataPlane>> {
+        self.its_data_plane
+            .clone()
+            .map(|p| p as Arc<dyn vmcore::its::ItsDataPlane>)
+    }
+}
+
+impl MshvPartitionInner {
+    /// Asserts or deasserts an interrupt by GIC interrupt ID via
+    /// `MSHV_ASSERT_INTERRUPT`.
+    ///
+    /// Covers SPIs, virtual LPIs (reserved by the kernel via
+    /// `MSHV_SET_MSI_ROUTING`), and passthrough LPIs (forwarded by the kernel
+    /// through `HVCALL_ASSERT_DEVICE_INTERRUPT`, e.g. for an ITS `INT`
+    /// command).
+    pub(crate) fn assert_interrupt(&self, irq_id: u32, high: bool) -> std::io::Result<()> {
+        let control = HvInterruptControl::new()
+            .with_interrupt_type(HvInterruptType::HvArm64InterruptTypeFixed)
+            .with_arm64_asserted(high);
+        let args = mshv_bindings::mshv_assert_interrupt {
+            control: mshv_bindings::hv_interrupt_control {
+                as_uint64: u64::from(control),
+            },
+            dest_addr: 0,
+            vector: irq_id,
+            rsvd: 0,
+        };
+
+        // SAFETY: `self.vmfd` is a valid partition fd owned by
+        // `MshvPartitionInner`, and `args` is a stack-initialized
+        // `mshv_assert_interrupt` matching `MSHV_ASSERT_INTERRUPT`.
+        let ret = unsafe {
+            libc::ioctl(
+                self.vmfd.as_raw_fd(),
+                mshv_ioctls::MSHV_ASSERT_INTERRUPT() as _,
+                std::ptr::from_ref(&args),
+            )
+        };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 impl virt::irqcon::ControlGic for MshvPartitionInner {
     fn set_spi_irq(&self, irq_id: u32, high: bool) {
-        let input = hvdef::hypercall::AssertVirtualInterrupt {
-            partition_id: 0,
-            interrupt_control: HvInterruptControl::new()
-                .with_interrupt_type(HvInterruptType::HvArm64InterruptTypeFixed)
-                .with_arm64_asserted(high),
-            destination_address: 0,
-            requested_vector: irq_id,
-            target_vtl: 0,
-            rsvd0: 0,
-            rsvd1: 0,
-        };
-
-        let mut args = mshv_bindings::mshv_root_hvcall {
-            code: hvdef::HypercallCode::HvCallAssertVirtualInterrupt.0,
-            in_sz: size_of_val(&input) as u16,
-            in_ptr: (&raw const input) as u64,
-            ..Default::default()
-        };
-        if let Err(e) = self.vmfd.hvcall(&mut args) {
+        if let Err(e) = self.assert_interrupt(irq_id, high) {
             tracelimit::warn_ratelimited!(
                 irq_id,
                 high,

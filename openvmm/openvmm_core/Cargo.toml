@@ -69,6 +69,7 @@ get_resources.workspace = true
 gdma_resources.workspace = true
 ide.workspace = true
 floppy.workspace = true
+gic_its.workspace = true
 input_core.workspace = true
 missing_dev.workspace = true
 nvme_resources.workspace = true
