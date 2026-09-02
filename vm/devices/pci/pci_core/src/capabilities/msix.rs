@@ -124,6 +124,7 @@ impl PciCapability for MsixCapability {
         state.enabled = false;
         for vector in &mut state.vectors {
             vector.update_interrupt(false);
+            vector.msi.disable();
             vector.drain_pending();
             vector.state = EntryState::new();
         }
@@ -137,6 +138,9 @@ pub(crate) struct MsiInterrupt(#[inspect(flatten)] Arc<Mutex<MsiInterruptInner>>
 struct MsiInterruptInner {
     #[inspect(skip)]
     target: MsiTarget,
+    /// RID used at registration, since the bus range can change while masked.
+    #[inspect(skip)]
+    rid: Option<u32>,
     /// Optional kernel-mediated route for direct interrupt delivery.
     /// When present, `enable()`/`disable()` automatically program the
     /// kernel's MSI routing alongside the userspace `MsiTarget` path.
@@ -171,6 +175,19 @@ impl MsiInterruptInner {
         }
     }
 
+    fn mask(&mut self) {
+        self.enabled = false;
+        if let Some(route) = &self.route {
+            route.disable();
+        }
+    }
+
+    fn unregister(&mut self) {
+        if let Some(rid) = self.rid.take() {
+            self.target.unregister_msi(rid, self.data);
+        }
+    }
+
     fn signal_msi(&self) {
         self.target.signal_msi(self.address, self.data);
     }
@@ -180,10 +197,17 @@ impl MsiInterruptInner {
     }
 }
 
+impl Drop for MsiInterruptInner {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
 impl MsiInterrupt {
     pub fn new(target: MsiTarget) -> Self {
         Self(Arc::new(Mutex::new(MsiInterruptInner {
             target,
+            rid: None,
             route: None,
             pending: false,
             enabled: false,
@@ -194,10 +218,22 @@ impl MsiInterrupt {
 
     pub fn enable(&self, address: u64, data: u32, set_pending: bool) {
         let mut state = self.0.lock();
+        let rid = state.target.requester_id();
+        let changed = state.rid != rid || state.data != data;
+        if changed {
+            state.unregister();
+        }
         state.pending |= set_pending;
         state.address = address;
         state.data = data;
         state.enabled = true;
+
+        if changed {
+            if let Some(rid) = rid {
+                state.target.register_msi(rid, data);
+            }
+            state.rid = rid;
+        }
 
         // Program the kernel route if present.
         if let Some(route) = &state.route {
@@ -210,12 +246,14 @@ impl MsiInterrupt {
         }
     }
 
+    pub(super) fn mask(&self) {
+        self.0.lock().mask();
+    }
+
     pub fn disable(&self) {
         let mut state = self.0.lock();
-        state.enabled = false;
-        if let Some(route) = &state.route {
-            route.disable();
-        }
+        state.unregister();
+        state.mask();
     }
 
     pub fn drain_pending(&self) -> bool {
@@ -550,7 +588,8 @@ impl MsixMessageTableEntry {
                 .enable(self.state.address, self.state.data, self.state.is_pending);
             self.state.is_pending = false;
         } else {
-            self.msi.disable();
+            // Masking keeps the MSI registration; see `MsiInterrupt::mask`.
+            self.msi.mask();
         }
         self.sources.retain(|source| {
             let Some(source) = source.upgrade() else {
@@ -891,6 +930,7 @@ mod save_restore {
             state.enabled = enabled;
             for (new_vec, vec) in vectors.into_iter().zip(state.vectors.iter_mut()) {
                 vec.update_interrupt(false);
+                vec.msi.disable();
                 vec.drain_pending();
                 vec.state = EntryState {
                     address: new_vec.address,
@@ -909,6 +949,7 @@ mod save_restore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bus_range::AssignedBusRange;
     use crate::msi::MsiConnection;
     use crate::test_helpers::TestPciInterruptController;
     use crate::test_helpers::read_cap_u32;
@@ -1531,6 +1572,117 @@ mod tests {
                 address: 0xfee00000,
                 data: 0x40,
             })
+        );
+    }
+
+    #[test]
+    fn msix_registration_tracks_requester_id_and_data() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum EventLog {
+            MsiRegister(u32, u32),
+            MsiUnregister(u32, u32),
+        }
+
+        struct OrderingBackend {
+            events: Arc<Mutex<Vec<EventLog>>>,
+        }
+
+        impl crate::msi::SignalMsi for OrderingBackend {
+            fn signal_msi(&self, _devid: Option<u32>, _address: u64, _data: u32) {}
+
+            fn register_msi(&self, devid: Option<u32>, data: u32) {
+                self.events
+                    .lock()
+                    .push(EventLog::MsiRegister(devid.unwrap(), data));
+            }
+
+            fn unregister_msi(&self, devid: Option<u32>, data: u32) {
+                self.events
+                    .lock()
+                    .push(EventLog::MsiUnregister(devid.unwrap(), data));
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let msi_conn = MsiConnection::new();
+        msi_conn.connect(Arc::new(OrderingBackend {
+            events: events.clone(),
+        }));
+
+        let bus_range = AssignedBusRange::new();
+        bus_range.set_bus_range(1, 1);
+        let target = msi_conn.msi_target(bus_range.clone(), 0);
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &target);
+
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        msix.write_u32(0, 0xEFFD0040);
+        msix.write_u32(8, 7);
+        msix.write_u32(12, 0);
+
+        assert_eq!(events.lock().as_slice(), &[EventLog::MsiRegister(0x100, 7)]);
+        events.lock().clear();
+
+        // Unregister the old pair before registering the new pair.
+        msix.write_u32(8, 9);
+        assert_eq!(
+            events.lock().as_slice(),
+            &[
+                EventLog::MsiUnregister(0x100, 7),
+                EventLog::MsiRegister(0x100, 9),
+            ]
+        );
+        events.lock().clear();
+
+        // An address change affects delivery, not the registration.
+        msix.write_u32(0, 0xEFFD0080);
+        assert!(events.lock().is_empty());
+
+        // Masking disarms delivery but must keep the old translation live
+        // until the vector is reprogrammed on unmask.
+        msix.write_u32(12, 1);
+        msix.write_u32(8, 10);
+        assert!(events.lock().is_empty());
+        msix.write_u32(12, 0);
+        assert_eq!(
+            events.lock().as_slice(),
+            &[
+                EventLog::MsiUnregister(0x100, 9),
+                EventLog::MsiRegister(0x100, 10),
+            ]
+        );
+        events.lock().clear();
+        msix.write_u32(12, 1);
+        bus_range.set_bus_range(2, 2);
+        msix.write_u32(12, 0);
+        assert_eq!(
+            events.lock().as_slice(),
+            &[
+                EventLog::MsiUnregister(0x100, 10),
+                EventLog::MsiRegister(0x200, 10),
+            ]
+        );
+        events.lock().clear();
+        write_cap_u32(&mut cap, 0, 0);
+        assert!(events.lock().is_empty());
+        let disabled = cap.save().unwrap();
+        events.lock().clear();
+        cap.restore(disabled).unwrap();
+        assert_eq!(
+            events.lock().as_slice(),
+            &[EventLog::MsiUnregister(0x200, 10)]
+        );
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        events.lock().clear();
+        msix.write_u32(12, 1);
+        msi_conn.connect(Arc::new(OrderingBackend {
+            events: events.clone(),
+        }));
+        msix.write_u32(12, 0);
+        drop(msix);
+        drop(cap);
+        assert_eq!(
+            events.lock().as_slice(),
+            &[EventLog::MsiUnregister(0x200, 10)]
         );
     }
 }

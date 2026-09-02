@@ -111,6 +111,9 @@ tracelimit.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+gic_its.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 pal.workspace = true
 vpci.workspace = true

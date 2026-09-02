@@ -19,6 +19,27 @@ pub trait SignalMsi: Send + Sync {
     /// single-function); at the ITS wrapper layer it is the fully composed ITS
     /// device ID; backends that don't need it ignore it.
     fn signal_msi(&self, devid: Option<u32>, address: u64, data: u32);
+
+    /// Registers an MSI by device ID and message data before it can fire.
+    /// Masking a vector or clearing MSI or MSI-X Enable stops delivery
+    /// without removing the registration.
+    ///
+    /// Almost every backend delivers MSIs statelessly and wants nothing here,
+    /// hence the no-op default. It exists for the GICv3 ITS, which must know
+    /// which interrupts are live *before* they fire: an LPI has to be reserved
+    /// with the hypervisor before it can be asserted, and reserving happens on
+    /// the configuration path, not the interrupt path.
+    ///
+    /// The guest may not have mapped the doorbell yet, so the address is
+    /// translated and checked on delivery or when programming an irqfd route.
+    fn register_msi(&self, devid: Option<u32>, data: u32) {
+        let _ = (devid, data);
+    }
+
+    /// Unregisters a previously registered MSI on identity change or teardown.
+    fn unregister_msi(&self, devid: Option<u32>, data: u32) {
+        let _ = (devid, data);
+    }
 }
 
 /// A kernel-mediated MSI interrupt route for a single vector.
@@ -350,6 +371,18 @@ impl MsiTarget {
         }
         let inner = self.inner.read();
         inner.signal_msi.signal_msi(Some(rid.into()), address, data);
+    }
+
+    pub(crate) fn requester_id(&self) -> Option<u32> {
+        resolve_default_rid(&self.default_rid)
+    }
+
+    pub(crate) fn register_msi(&self, rid: u32, data: u32) {
+        self.inner.read().signal_msi.register_msi(Some(rid), data);
+    }
+
+    pub(crate) fn unregister_msi(&self, rid: u32, data: u32) {
+        self.inner.read().signal_msi.unregister_msi(Some(rid), data);
     }
 
     /// Creates a new kernel-mediated MSI route for direct interrupt
