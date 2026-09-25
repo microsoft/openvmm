@@ -536,6 +536,7 @@ fn virtiofs_config(share_root: &Path, user_token_name: &str) -> vmservice::VmCon
                     shared_mem: false,
                 }),
                 num_queues: None,
+                ..Default::default()
             }],
             ..Default::default()
         }),
