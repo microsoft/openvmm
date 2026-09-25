@@ -20,9 +20,8 @@ fn encoded_manifest_limit_is_inclusive_and_checked_before_creating_directories()
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("parent");
     let ram = dir.path().join("ram");
-    std::fs::write(&ram, b"mem").unwrap();
-
     let mut manifest = test_manifest();
+    std::fs::write(&ram, vec![0; manifest.memory_size_bytes as usize]).unwrap();
     let max_len = 1024 * 1024;
     manifest.openvmm_version = "x".repeat(max_len);
     let overhead = mesh::payload::encode(manifest.clone()).len() - max_len;
