@@ -72,6 +72,13 @@ After saving, the VM remains **paused** and the REPL blocks resume.
 Use `shutdown` to exit OpenVMM after saving.
 ```
 
+The snapshot lifecycle RPCs must follow the capture's order. The worker
+rejects a snapshot quiesce outside a guest-requested boundary, without
+stopping the VM, and refuses to release the boundary of a VM that it has
+quiesced, which only the rollback of a failed capture runs again. It also
+rejects a rollback outside a boundary without starting the VM, so a paused VM
+runs again only through a resume.
+
 ## Restoring a snapshot
 
 To restore, pass the snapshot directory with `--restore-snapshot`:
