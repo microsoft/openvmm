@@ -71,6 +71,8 @@ pub struct VmWorkerParameters {
     /// How guest RAM is sourced. When `None`, fresh memory is allocated
     /// according to `cfg`.
     pub guest_ram: Option<GuestRamSource>,
+    /// Snapshot generation handles that must outlive the restored VM.
+    pub snapshot_restore_guards: Option<SnapshotRestoreGuards>,
     /// The VM RPC channel.
     pub rpc: mesh::Receiver<VmRpc>,
     /// The notification channel.
