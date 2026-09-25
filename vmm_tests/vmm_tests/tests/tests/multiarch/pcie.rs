@@ -513,6 +513,10 @@ exit 1
             ports: Vec::new(),
             internal_dns: true,
             recv: None,
+            static_ipv4: None,
+            allow_host_local_access: None,
+            map_gateway_to_host_loopback: None,
+            gateway_loopback_proxy_port: None,
         };
         vm.add_pcie_device(
             PORT.into(),
