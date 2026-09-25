@@ -102,7 +102,7 @@ fn add_input_unit(
 async fn input_quiesce_and_resume_reach_the_units(driver: DefaultDriver) {
     let mut units = StateUnits::new();
     let (_unit, quiesced) = add_input_unit(&units, &driver, "input", Duration::ZERO, false);
-    units.start().await;
+    units.start().await.unwrap();
 
     units.quiesce_input_for_save().await.unwrap();
     assert!(quiesced.load(Ordering::Relaxed));
@@ -119,7 +119,7 @@ async fn a_failed_input_quiesce_rolls_back(driver: DefaultDriver) {
     // once every unit has answered.
     let (_good, good) = add_input_unit(&units, &driver, "good", Duration::from_millis(100), false);
     let (_bad, bad) = add_input_unit(&units, &driver, "bad", Duration::ZERO, true);
-    units.start().await;
+    units.start().await.unwrap();
 
     let error = anyhow::Error::from(units.quiesce_input_for_save().await.unwrap_err());
     let error = format!("{error:#}");
@@ -155,7 +155,7 @@ async fn an_unreachable_unit_fails_the_input_gate(driver: DefaultDriver) {
             rpc.complete(());
         })
         .unwrap();
-    units.start().await;
+    units.start().await.unwrap();
 
     let error = anyhow::Error::from(units.quiesce_input_for_save().await.unwrap_err());
     let error = format!("{error:#}");
