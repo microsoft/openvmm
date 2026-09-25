@@ -19,6 +19,8 @@ use state_unit::StateRequest;
 use state_unit::StateUnit;
 use std::sync::Arc;
 use std::task::Context;
+use std::task::Waker;
+use vmcore::device_state::InputGateWait;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -97,6 +99,8 @@ impl InspectMut for ArcMutexChipsetDeviceUnit {
 trait DynDevice: InspectMut + Send {
     fn start(&mut self);
     async fn stop(&mut self);
+    fn quiesce_input(&mut self) -> InputGateWait;
+    fn resume_input(&mut self) -> InputGateWait;
     async fn reset(&mut self);
     fn poll_device(&mut self, cx: &mut Context<'_>);
     async fn save(&mut self) -> Result<SavedStateBlob, SaveError>;
@@ -111,6 +115,12 @@ impl<T: VmmChipsetDevice> DynDevice for T {
 
     async fn stop(&mut self) {
         self.stop().await
+    }
+    fn quiesce_input(&mut self) -> InputGateWait {
+        vmcore::device_state::ChangeDeviceState::quiesce_input(self)
+    }
+    fn resume_input(&mut self) -> InputGateWait {
+        vmcore::device_state::ChangeDeviceState::resume_input(self)
     }
 
     async fn reset(&mut self) {
@@ -172,17 +182,6 @@ impl ArcMutexChipsetDeviceUnit {
                 Poll(WakerRef<'a>),
             }
 
-            // Wait for poll requests.
-            let poll_fut = async {
-                if self.running {
-                    self.poll_event.0.wait().await;
-                    return waker_ref(&self.poll_event);
-                }
-                // The device is not running. Never
-                // complete this future.
-                std::future::pending().await
-            };
-
             let event = futures::select! {
                 req = state_change.next() => {
                     if let Some(req) = req {
@@ -191,7 +190,7 @@ impl ArcMutexChipsetDeviceUnit {
                         break;
                     }
                 }
-                waker = poll_fut.fuse() => {
+                waker = self.poll_requested().fuse() => {
                     Event::Poll(waker)
                 }
             };
@@ -200,13 +199,38 @@ impl ArcMutexChipsetDeviceUnit {
                 Event::StateChange(req) => {
                     req.apply(&mut self).await;
                 }
-                Event::Poll(waker) => {
-                    let mut device = self.device.lock();
-                    device.poll_device(&mut Context::from_waker(&waker));
-                }
+                Event::Poll(waker) => self.poll_device(&waker),
             }
         }
         self
+    }
+
+    /// Waits for the device to ask to be polled, and returns the waker to poll
+    /// it with. Never completes while the device is not running.
+    async fn poll_requested(&self) -> WakerRef<'_> {
+        if self.running {
+            self.poll_event.0.wait().await;
+            return waker_ref(&self.poll_event);
+        }
+        std::future::pending().await
+    }
+
+    fn poll_device(&self, waker: &Waker) {
+        let mut device = self.device.lock();
+        device.poll_device(&mut Context::from_waker(waker));
+    }
+
+    /// Awaits `wait`, what remains of a change of the device's input gate,
+    /// while it keeps polling the device as [`Self::run`] does, since `wait`
+    /// may depend on the device's progress.
+    async fn wait_for_input_gate(&self, wait: InputGateWait) -> anyhow::Result<()> {
+        let mut wait = wait.fuse();
+        loop {
+            futures::select! {
+                result = wait => break result,
+                waker = self.poll_requested().fuse() => self.poll_device(&waker),
+            }
+        }
     }
 }
 
@@ -232,6 +256,24 @@ impl StateUnit for ArcMutexChipsetDeviceUnit {
         //    (e.g., no calls are made to the device while the VM is stopped).
         //
         // These are currently not true.
+    }
+
+    // The input gate is the one state change that the vCPUs may run through:
+    // a snapshot boundary gates host input before it stops them, and resumes
+    // a gate that failed before any of them stops. So, unlike the other state
+    // changes, it does not close the device: the chipset answers no port or
+    // MMIO access to a closed device, drops its interrupts, and panics on an
+    // EOI or a PCI configuration access to it. The gate's synchronous part
+    // runs under the ordinary lock, as a vCPU's access does, and its wait runs
+    // without the device, which the unit keeps polling.
+    async fn quiesce_input(&mut self) -> anyhow::Result<()> {
+        let wait = self.device.lock().quiesce_input();
+        self.wait_for_input_gate(wait).await
+    }
+
+    async fn resume_input(&mut self) -> anyhow::Result<()> {
+        let wait = self.device.lock().resume_input();
+        self.wait_for_input_gate(wait).await
     }
 
     async fn reset(&mut self) -> anyhow::Result<()> {
@@ -260,10 +302,15 @@ mod tests {
     use crate::DebugEventHandler;
     use crate::chipset::Chipset;
     use crate::chipset::io_ranges::IoRanges;
+    use crate::chipset::tests::Fixture;
     use chipset_device::ChipsetDevice;
+    use chipset_device::interrupt::HandleEoi;
+    use chipset_device::interrupt::LineInterruptTarget;
     use chipset_device::io::IoResult;
     use chipset_device::mmio::MmioIntercept;
     use chipset_device::pio::PortIoIntercept;
+    use chipset_device::poll_device::PollDevice;
+    use chipset_device_resources::IRQ_LINE_SET;
     use chipset_device_resources::ResolvedChipsetDevice;
     use closeable_mutex::CloseableMutex;
     use futures::poll;
@@ -272,13 +319,18 @@ mod tests {
     use pal_async::async_test;
     use state_unit::StateUnit;
     use state_unit::StateUnits;
+    use std::panic::AssertUnwindSafe;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::task::Context;
     use std::task::Poll;
+    use std::task::Waker;
     use test_with_tracing::test;
     use vmcore::device_state::ChangeDeviceState;
+    use vmcore::device_state::InputGateWait;
+    use vmcore::line_interrupt::LineInterrupt;
     use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::save_restore::NoSavedState;
     use vmcore::save_restore::RestoreError;
@@ -755,5 +807,465 @@ mod tests {
                 assert_eq!(data, [0xff; 4]);
             }
         }
+    }
+
+    /// A started chipset with the state units that the VM worker gives it: VM
+    /// time, the chipset, and the devices that the test adds; and a line of
+    /// its IRQ line set.
+    struct StartedChipset {
+        fixture: Fixture,
+        chipset: Arc<Chipset>,
+        irq: Arc<LineInterrupt>,
+        _devices: crate::ChipsetDevices,
+    }
+
+    impl StartedChipset {
+        async fn new(driver: &DefaultDriver, add: impl FnOnce(&crate::ChipsetBuilder<'_>)) -> Self {
+            let mut fixture = Fixture::new(driver).await;
+            let builder = fixture.builder(None);
+            add(&builder);
+            let irq = {
+                let mut inner = builder.inner.lock();
+                let (line_set, _) =
+                    inner
+                        .line_sets
+                        .line_set(&fixture.source, &fixture.units, IRQ_LINE_SET);
+                line_set.new_line(0, "test").unwrap()
+            };
+            let (chipset, devices) = builder.build().unwrap();
+            fixture.units.start().await.unwrap();
+            Self {
+                fixture,
+                chipset,
+                irq: Arc::new(irq),
+                _devices: devices,
+            }
+        }
+
+        fn units(&mut self) -> &mut StateUnits {
+            &mut self.fixture.units
+        }
+    }
+
+    const GATED_PORT: u16 = 0x6f0;
+
+    /// One change of a [`GatedDevice`]'s input gate: the device reports the
+    /// change on `entered` when it makes it, and the change's wait completes
+    /// when `release` does, as the gate of a device that forwards it to a task
+    /// of its own would wait for the task's reply.
+    struct GateChange {
+        entered: mesh::OneshotSender<()>,
+        release: mesh::OneshotReceiver<()>,
+    }
+
+    /// The control of a [`GateChange`]: when the change began, and the
+    /// release of its wait.
+    struct GateChangeControl {
+        entered: mesh::OneshotReceiver<()>,
+        release: mesh::OneshotSender<()>,
+    }
+
+    fn gate_change() -> (GateChange, GateChangeControl) {
+        let (entered, entered_recv) = mesh::oneshot();
+        let (release_send, release) = mesh::oneshot();
+        (
+            GateChange { entered, release },
+            GateChangeControl {
+                entered: entered_recv,
+                release: release_send,
+            },
+        )
+    }
+
+    /// A device that the VPs reach in each way that the chipset dispatches to
+    /// it: port I/O, EOIs, and its interrupt line. Each change of its input
+    /// gate waits for the test, and it records each access that it serves,
+    /// with whether its gate was closed then.
+    #[derive(InspectMut)]
+    #[inspect(skip)]
+    struct GatedDevice {
+        gated: bool,
+        changes: std::collections::VecDeque<GateChange>,
+        accesses: Arc<parking_lot::Mutex<Vec<(&'static str, bool)>>>,
+    }
+
+    impl GatedDevice {
+        fn change_gate(
+            &mut self,
+            gated: bool,
+        ) -> impl 'static + Send + Future<Output = anyhow::Result<()>> {
+            self.gated = gated;
+            let GateChange { entered, release } =
+                self.changes.pop_front().expect("unexpected gate change");
+            entered.send(());
+            async move {
+                release.await?;
+                Ok(())
+            }
+        }
+
+        fn record(&mut self, access: &'static str) {
+            self.accesses.lock().push((access, self.gated));
+        }
+    }
+
+    impl ChangeDeviceState for GatedDevice {
+        fn start(&mut self) {}
+
+        fn quiesce_input(&mut self) -> InputGateWait {
+            InputGateWait::new(self.change_gate(true))
+        }
+
+        fn resume_input(&mut self) -> InputGateWait {
+            InputGateWait::new(self.change_gate(false))
+        }
+
+        async fn stop(&mut self) {}
+
+        async fn reset(&mut self) {}
+    }
+
+    impl ChipsetDevice for GatedDevice {
+        fn supports_pio(&mut self) -> Option<&mut dyn PortIoIntercept> {
+            Some(self)
+        }
+
+        fn supports_handle_eoi(&mut self) -> Option<&mut dyn HandleEoi> {
+            Some(self)
+        }
+
+        fn supports_line_interrupt_target(&mut self) -> Option<&mut dyn LineInterruptTarget> {
+            Some(self)
+        }
+    }
+
+    impl PortIoIntercept for GatedDevice {
+        fn get_static_regions(&mut self) -> &[(&str, std::ops::RangeInclusive<u16>)] {
+            &[("gated", GATED_PORT..=GATED_PORT)]
+        }
+
+        fn io_read(&mut self, _: u16, data: &mut [u8]) -> IoResult {
+            data.fill(0);
+            IoResult::Ok
+        }
+
+        fn io_write(&mut self, _: u16, _: &[u8]) -> IoResult {
+            self.record("port write");
+            IoResult::Ok
+        }
+    }
+
+    impl HandleEoi for GatedDevice {
+        fn handle_eoi(&mut self, _: u32) {
+            self.record("eoi");
+        }
+    }
+
+    impl LineInterruptTarget for GatedDevice {
+        fn set_irq(&mut self, _: u32, high: bool) {
+            self.record(if high { "irq high" } else { "irq low" });
+        }
+
+        fn valid_lines(&self) -> &[std::ops::RangeInclusive<u32>] {
+            &[0..=0]
+        }
+    }
+
+    impl SaveRestore for GatedDevice {
+        type SavedState = NoSavedState;
+
+        fn save(&mut self) -> Result<NoSavedState, SaveError> {
+            Ok(NoSavedState)
+        }
+
+        fn restore(&mut self, _: NoSavedState) -> Result<(), RestoreError> {
+            Ok(())
+        }
+    }
+
+    fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+        panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    }
+
+    /// Plays a VP on a thread of its own that, once a gate change began,
+    /// writes the gated port, signals an EOI, and sets the interrupt line to
+    /// `irq_level`, then releases the change's wait. Returns the panic
+    /// message of each access that panicked.
+    fn vp_during_gate_change(
+        started: &StartedChipset,
+        control: GateChangeControl,
+        irq_level: bool,
+    ) -> mesh::OneshotReceiver<Vec<String>> {
+        let chipset = started.chipset.clone();
+        let irq = started.irq.clone();
+        let (send, recv) = mesh::oneshot();
+        std::thread::spawn(move || {
+            futures::executor::block_on(control.entered).unwrap();
+            let mut panics = Vec::new();
+            let accesses: [&dyn Fn(); 3] = [
+                &|| futures::executor::block_on(chipset.io_write(1, GATED_PORT, &[1])),
+                &|| chipset.handle_eoi(0),
+                &|| irq.set_level(irq_level),
+            ];
+            for access in accesses {
+                if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(access)) {
+                    panics.push(panic_message(panic));
+                }
+            }
+            control.release.send(());
+            send.send(panics);
+        });
+        recv
+    }
+
+    /// A snapshot boundary gates host input while the VPs run, and resumes a
+    /// gate that failed before any VP stops: the port writes, EOIs, and
+    /// interrupts of a VP during a device's gate change, as it waits, reach
+    /// the device after the change.
+    #[pal_async::async_test]
+    async fn vp_accesses_during_an_input_gate_change_reach_the_device(driver: DefaultDriver) {
+        let (quiesce, quiesce_control) = gate_change();
+        let (resume, resume_control) = gate_change();
+        let accesses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut started = StartedChipset::new(&driver, |builder| {
+            builder
+                .arc_mutex_device("gated")
+                .add(|services| {
+                    services.add_line_target(IRQ_LINE_SET, 0..=0, 0);
+                    GatedDevice {
+                        gated: false,
+                        changes: [quiesce, resume].into(),
+                        accesses: accesses.clone(),
+                    }
+                })
+                .unwrap();
+        })
+        .await;
+
+        let vp = vp_during_gate_change(&started, quiesce_control, true);
+        started.units().quiesce_input_for_save().await.unwrap();
+        assert_eq!(
+            (vp.await.unwrap(), std::mem::take(&mut *accesses.lock())),
+            (
+                Vec::new(),
+                vec![("port write", true), ("eoi", true), ("irq high", true)]
+            )
+        );
+
+        let vp = vp_during_gate_change(&started, resume_control, false);
+        started.units().resume_input_after_save().await.unwrap();
+        assert_eq!(
+            (vp.await.unwrap(), std::mem::take(&mut *accesses.lock())),
+            (
+                Vec::new(),
+                vec![("port write", false), ("eoi", false), ("irq low", false)]
+            )
+        );
+    }
+
+    const COUNTING_PORT: u16 = 0x6f1;
+
+    /// A device whose input gate is the default, which completes at once, as
+    /// the gate of every existing device does. It counts the port writes and
+    /// EOIs that it serves.
+    #[derive(InspectMut)]
+    #[inspect(skip)]
+    struct CountingDevice {
+        served: Arc<AtomicUsize>,
+    }
+
+    impl ChangeDeviceState for CountingDevice {
+        fn start(&mut self) {}
+
+        async fn stop(&mut self) {}
+
+        async fn reset(&mut self) {}
+    }
+
+    impl ChipsetDevice for CountingDevice {
+        fn supports_pio(&mut self) -> Option<&mut dyn PortIoIntercept> {
+            Some(self)
+        }
+
+        fn supports_handle_eoi(&mut self) -> Option<&mut dyn HandleEoi> {
+            Some(self)
+        }
+    }
+
+    impl PortIoIntercept for CountingDevice {
+        fn get_static_regions(&mut self) -> &[(&str, std::ops::RangeInclusive<u16>)] {
+            &[("counting", COUNTING_PORT..=COUNTING_PORT)]
+        }
+
+        fn io_read(&mut self, _: u16, data: &mut [u8]) -> IoResult {
+            data.fill(0);
+            IoResult::Ok
+        }
+
+        fn io_write(&mut self, _: u16, _: &[u8]) -> IoResult {
+            self.served.fetch_add(1, Ordering::SeqCst);
+            IoResult::Ok
+        }
+    }
+
+    impl HandleEoi for CountingDevice {
+        fn handle_eoi(&mut self, _: u32) {
+            self.served.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl SaveRestore for CountingDevice {
+        type SavedState = NoSavedState;
+
+        fn save(&mut self) -> Result<NoSavedState, SaveError> {
+            Ok(NoSavedState)
+        }
+
+        fn restore(&mut self, _: NoSavedState) -> Result<(), RestoreError> {
+            Ok(())
+        }
+    }
+
+    /// A gate that completes at once, as the default does, changes under the
+    /// lock that the VPs take too: a VP that writes a port and signals EOIs in
+    /// a loop, while the gate is taken and resumed again and again, as
+    /// repeated snapshots would, finds every access served.
+    #[pal_async::async_test]
+    async fn immediate_input_gates_serve_concurrent_vp_accesses(driver: DefaultDriver) {
+        const ROUNDS: usize = 1000;
+        let served = Arc::new(AtomicUsize::new(0));
+        let mut started = StartedChipset::new(&driver, |builder| {
+            builder
+                .arc_mutex_device("counting")
+                .add(|_| CountingDevice {
+                    served: served.clone(),
+                })
+                .unwrap();
+        })
+        .await;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let (running, running_recv) = mesh::oneshot();
+        let (send, vp) = mesh::oneshot();
+        std::thread::spawn({
+            let chipset = started.chipset.clone();
+            let done = done.clone();
+            move || {
+                let mut running = Some(running);
+                let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let mut issued = 0;
+                    while !done.load(Ordering::SeqCst) {
+                        futures::executor::block_on(chipset.io_write(1, COUNTING_PORT, &[1]));
+                        chipset.handle_eoi(0);
+                        issued += 2;
+                        if let Some(running) = running.take() {
+                            running.send(());
+                        }
+                    }
+                    issued
+                }));
+                send.send(result.map_err(panic_message));
+            }
+        });
+        running_recv.await.unwrap();
+        for _ in 0..ROUNDS {
+            started.units().quiesce_input_for_save().await.unwrap();
+            started.units().resume_input_after_save().await.unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        let issued = vp.await.unwrap().unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), issued);
+    }
+
+    /// A device whose input gate's wait completes only once the device is
+    /// polled after the gate's synchronous part, as the wait of a device that
+    /// stops its host input in its poll would.
+    #[derive(InspectMut)]
+    #[inspect(skip)]
+    struct PolledGateDevice {
+        waker: Option<Waker>,
+        polled: Option<mesh::OneshotSender<()>>,
+    }
+
+    impl PolledGateDevice {
+        fn change_gate(&mut self) -> InputGateWait {
+            let (polled, polled_recv) = mesh::oneshot();
+            self.polled = Some(polled);
+            self.waker
+                .as_ref()
+                .expect("the device is polled when it starts")
+                .wake_by_ref();
+            InputGateWait::new(async move {
+                polled_recv.await?;
+                Ok(())
+            })
+        }
+    }
+
+    impl ChangeDeviceState for PolledGateDevice {
+        fn start(&mut self) {}
+
+        fn quiesce_input(&mut self) -> InputGateWait {
+            self.change_gate()
+        }
+
+        fn resume_input(&mut self) -> InputGateWait {
+            self.change_gate()
+        }
+
+        async fn stop(&mut self) {}
+
+        async fn reset(&mut self) {}
+    }
+
+    impl ChipsetDevice for PolledGateDevice {
+        fn supports_poll_device(&mut self) -> Option<&mut dyn PollDevice> {
+            Some(self)
+        }
+    }
+
+    impl PollDevice for PolledGateDevice {
+        fn poll_device(&mut self, cx: &mut Context<'_>) {
+            self.waker = Some(cx.waker().clone());
+            if let Some(polled) = self.polled.take() {
+                polled.send(());
+            }
+        }
+    }
+
+    impl SaveRestore for PolledGateDevice {
+        type SavedState = NoSavedState;
+
+        fn save(&mut self) -> Result<NoSavedState, SaveError> {
+            Ok(NoSavedState)
+        }
+
+        fn restore(&mut self, _: NoSavedState) -> Result<(), RestoreError> {
+            Ok(())
+        }
+    }
+
+    /// A gate change's wait may depend on the device's progress, as it may on
+    /// the VPs' accesses: the unit keeps polling the device while the change
+    /// waits.
+    #[pal_async::async_test]
+    async fn input_gate_changes_keep_polling_the_device(driver: DefaultDriver) {
+        let mut started = StartedChipset::new(&driver, |builder| {
+            builder
+                .arc_mutex_device("polled")
+                .add(|_| PolledGateDevice {
+                    waker: None,
+                    polled: None,
+                })
+                .unwrap();
+        })
+        .await;
+
+        started.units().quiesce_input_for_save().await.unwrap();
+        started.units().resume_input_after_save().await.unwrap();
     }
 }
