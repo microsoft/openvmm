@@ -31,6 +31,7 @@ use vmm_core_defs::HaltReason;
 mod microvm;
 
 pub(crate) use microvm::MicrovmController;
+pub(crate) use microvm::MicrovmTeardownStatus;
 
 /// Inspection target: host-side workers or the paravisor.
 #[derive(Clone, Copy, mesh::MeshPayload)]
@@ -138,6 +139,8 @@ pub enum VmControllerEvent {
     /// The controller requests that the process exit with this code, because the
     /// guest drove a power event the user opted into exiting on.
     ExitRequested { code: i32 },
+    /// A guest-requested process exit failed and must terminate the runner.
+    ExitFailed { error: String },
 }
 
 /// Owns exclusive VM resources and services RPCs from the REPL.
@@ -209,7 +212,7 @@ impl VmController {
         mut rpc_recv: mesh::Receiver<VmControllerRpc>,
         event_send: mesh::Sender<VmControllerEvent>,
         mut notify_recv: mesh::Receiver<HaltReason>,
-    ) {
+    ) -> MicrovmTeardownStatus {
         enum Event {
             Rpc(VmControllerRpc),
             RpcClosed,
@@ -269,7 +272,9 @@ impl VmController {
                         } else {
                             tracing::error!("vm worker unexpectedly stopped");
                         }
-                        event_send.send(VmControllerEvent::WorkerStopped { error: None });
+                        event_send.send(VmControllerEvent::WorkerStopped {
+                            error: (!quit).then(|| "VM worker unexpectedly stopped".to_owned()),
+                        });
                         break;
                     }
                     WorkerEvent::Failed(err) => {
@@ -315,6 +320,13 @@ impl VmController {
                 },
                 Event::Halt(reason) => {
                     tracing::info!(?reason, "guest halted");
+                    if let HaltReason::PowerOffWithStatus { code } = reason {
+                        self.request_exit(i32::from(code), &event_send).await;
+                        return MicrovmTeardownStatus {
+                            vm_worker_stopped: true,
+                            auxiliary_workers_stopped: true,
+                        };
+                    }
                     // On a guest crash, write a `.vmrs` dump (if configured)
                     // before applying the crash action, since a `Reset` action
                     // would wipe the guest state we want to capture.
@@ -341,10 +353,11 @@ impl VmController {
                             // are parked, so don't stop it here; signal the runner to
                             // exit instead.
                             tracing::info!(exit_code = code, "requesting exit on guest halt");
-                            event_send.send(VmControllerEvent::ExitRequested {
-                                code: i32::from(code),
-                            });
-                            return;
+                            self.request_exit(i32::from(code), &event_send).await;
+                            return MicrovmTeardownStatus {
+                                vm_worker_stopped: true,
+                                auxiliary_workers_stopped: true,
+                            };
                         }
                         GuestPowerAction::Reset => {
                             // Reboot the VM in place.
@@ -375,13 +388,18 @@ impl VmController {
 
         // Ensure all workers are cleaned up before shutting down the mesh.
         self.vm_worker.stop();
-        if let Err(err) = self.vm_worker.join().await {
-            tracing::error!(
-                error = err.as_ref() as &dyn std::error::Error,
-                "vm worker join failed"
-            );
-        }
+        let vm_worker_stopped = match self.vm_worker.join().await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!(
+                    error = err.as_ref() as &dyn std::error::Error,
+                    "vm worker join failed"
+                );
+                false
+            }
+        };
 
+        let mut auxiliary_workers_stopped = true;
         if let Some(mut vnc) = self.vnc_worker.take() {
             vnc.stop();
             if let Err(err) = vnc.join().await {
@@ -389,6 +407,7 @@ impl VmController {
                     error = err.as_ref() as &dyn std::error::Error,
                     "vnc worker join failed"
                 );
+                auxiliary_workers_stopped = false;
             }
         }
 
@@ -399,10 +418,15 @@ impl VmController {
                     error = err.as_ref() as &dyn std::error::Error,
                     "gdb worker join failed"
                 );
+                auxiliary_workers_stopped = false;
             }
         }
 
         self.mesh.shutdown().await;
+        MicrovmTeardownStatus {
+            vm_worker_stopped,
+            auxiliary_workers_stopped,
+        }
     }
 
     async fn handle_rpc(&mut self, rpc: VmControllerRpc, quit: &mut bool) {
