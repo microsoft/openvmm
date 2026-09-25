@@ -1812,6 +1812,7 @@ impl VmService {
                     restore: worker_restore,
                     guest_ram,
                     snapshot_restore_guards: None,
+                    restore_ready_sink: None,
                     rpc: recv,
                     notify: notify_send,
                 },

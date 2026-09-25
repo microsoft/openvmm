@@ -39,6 +39,7 @@ impl Worker {
             restore,
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             snapshot_restore_guards: None,
+            restore_ready_sink: None,
             rpc: rpc_recv,
             notify: notify_send,
         };
