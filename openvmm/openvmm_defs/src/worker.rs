@@ -7,9 +7,12 @@ use crate::config::Config;
 use crate::rpc::VmRpc;
 use hypervisor_resources::HypervisorKind;
 use mesh::MeshPayload;
+use mesh::payload::Protobuf;
 use mesh::payload::message::ProtobufMessage;
 use mesh_worker::WorkerId;
+use state_unit::SavedStateUnit;
 use vm_resource::Resource;
+use vmcore::save_restore::SavedStateRoot;
 use vmm_core_defs::HaltReason;
 
 cfg_select! {
@@ -38,6 +41,17 @@ pub enum GuestRamSource {
     /// Pages that the guest hasn't written are read from the file, so the
     /// file must not change while the VM runs.
     MapPrivate(SharedMemoryFd),
+}
+
+/// Complete saved state consumed by the VM worker.
+#[derive(Protobuf, SavedStateRoot)]
+#[mesh(package = "openvmm")]
+pub struct SavedState {
+    #[mesh(1)]
+    pub units: Vec<SavedStateUnit>,
+    /// Complete state-unit inventory, including units with no mutable state.
+    #[mesh(2)]
+    pub inventory: Vec<String>,
 }
 
 /// Launch parameters for the VM worker.
