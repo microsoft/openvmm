@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+mod harness;
+mod quiesce;
+mod saved_state;
+
 use async_trait::async_trait;
 use guestmem::AlignedHeapMemory;
 use guestmem::GuestMemory;
@@ -244,6 +248,7 @@ struct MockQueueHandle {
     ready_waker: Arc<Mutex<Option<Waker>>>,
     rx_avail_notify: mesh::Receiver<()>,
     tx_avail_notify: mesh::Receiver<()>,
+    ext: harness::QueueHandleExt,
 }
 
 impl MockQueueHandle {
@@ -387,6 +392,7 @@ fn new_mock_queue() -> (MockQueue, MockQueueHandle) {
         ready_waker,
         rx_avail_notify: rx_avail_rx,
         tx_avail_notify: tx_avail_rx,
+        ext: Default::default(),
     };
     (queue, handle)
 }
@@ -809,7 +815,13 @@ async fn nonlockable_software_tx_rx(driver: DefaultDriver) {
             ),
         );
         assert!(harness.mem.full_mapping().is_none());
-        assert!(harness.device.supports_save_restore());
+        // The chain saves only the NICs that have a static identity, which
+        // this harness's NIC lacks, so check that memory that cannot be locked
+        // leaves save and restore support as it is on lockable memory.
+        assert_eq!(
+            harness.device.supports_save_restore(),
+            TestHarness::new(&driver).device.supports_save_restore()
+        );
         let mut handle = harness.enable_and_get_handle().await;
         handle.tx_avail_behavior.lock().sync = sync;
 
