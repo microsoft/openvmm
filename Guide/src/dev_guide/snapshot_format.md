@@ -11,7 +11,7 @@ A snapshot is stored as a directory containing three files:
 snapshot-dir/
 ├── manifest.bin   # Protobuf-encoded SnapshotManifest
 ├── state.bin      # Protobuf-encoded device saved state
-└── memory.bin     # Independent copy of the guest memory backing file
+└── memory.bin     # Exact automatic RAM file or independent supplied-RAM clone
 ```
 
 ## Manifest format
@@ -25,7 +25,9 @@ New snapshots use manifest version 3, which records a format magic, the
 saved-state schema version and protobuf root type, and the exact length of
 `state.bin`. The legacy `state_sha256` and `memory_sha256` protobuf tags remain
 reserved so version 2 manifests can be decoded; version 3 requires both fields
-to be absent. Restore accepts versions 2 and 3.
+to be absent. Restore accepts versions 2 and 3. Field 18 holds the snapshot ID
+that SaveVM and the command line's `save-snapshot` generate, which RestoreVM
+can require; a microVM capture records the zero ID, which stands for none.
 
 Reading a snapshot bounds `manifest.bin` to 1 MiB and `state.bin` to 256 MiB,
 validates the manifest format before it reads `state.bin`, and requires
@@ -46,10 +48,21 @@ default values, forward/backward compatibility) apply.
 
 ## Memory (`memory.bin`)
 
-`memory.bin` is an independent copy of the file-backed guest RAM, so resuming
-or reusing the source VM cannot modify a published snapshot. Clone support is
-used when available, with allocated-range or zero-scan copying as a fallback on
-Linux; Windows uses a dense copy.
+For automatically allocated microVM RAM, `memory.bin` is a hard link to the
+exact OpenVMM-owned backing handle. State and manifest are written and flushed
+first; OpenVMM then flushes the stopped guest's shared RAM mappings and exact
+backing handle, creates the link last, and verifies the linked handle's file
+identity and EOF before the staging directory is renamed into place. Linux
+prefers `linkat(AT_EMPTY_PATH)` and can use a `/proc/self/fd` link with a
+device/inode proof. Windows uses handle-relative `FileLinkInformation` and
+verifies `FILE_ID_INFO`. Filesystems that cannot create the link fall back to
+an independent sparse-aware copy.
+
+Otherwise, `memory.bin` is an independent copy of the file-backed guest RAM, so
+resuming or reusing the source VM cannot modify a published snapshot.
+User-supplied RAM always uses the independent copy, never a hard link. Clone
+support is used when available, with allocated-range or zero-scan copying as a
+fallback on Linux; Windows uses a dense copy.
 
 `write_snapshot()` opens the backing file's path once and copies through that
 handle, so it copies whatever file the path names when the save starts.
@@ -81,6 +94,14 @@ the parent directory after the commit is reported as
 Windows has no directory flush: the files are flushed, but the file system
 decides when the rename becomes durable.
 
+Successful guest-requested capture is terminal for the source. If publication
+fails, OpenVMM removes the private staging directory, its manifest first, and
+allows rollback only once it has proved the removal of any staged manifest, so
+that restore cannot open what remains, and, once it has tried to create the
+automatic link, of the complete directory. On Linux, proving a removal
+includes flushing its directory. Uncertain cleanup makes the source terminate
+instead of resume.
+
 ## Restore
 
 Restore opens the snapshot directory once and resolves its artifacts relative
@@ -105,8 +126,8 @@ broker.
 ## Code references
 
 - Manifest type and I/O: `openvmm/openvmm_helpers/src/snapshot.rs`
-- Format validation, publication, restore-side access, and file-system helpers:
-  `openvmm/openvmm_helpers/src/snapshot/`
+- Format validation, publication, restore-side access, file-system helpers,
+  and the microVM machine contract: `openvmm/openvmm_helpers/src/snapshot/`
 - Restore entry point: `prepare_snapshot_restore()` in
   `openvmm/openvmm_entry/src/snapshot_restore/prepare.rs`
 - File-backed memory: `SharedMemoryFd` type alias in
