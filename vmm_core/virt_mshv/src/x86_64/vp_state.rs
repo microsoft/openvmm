@@ -183,7 +183,7 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     type Error = Error;
 
     fn caps(&self) -> &virt::PartitionCapabilities {
-        &self.partition.caps
+        self.partition.caps()
     }
 
     fn commit(&mut self) -> Result<(), Self::Error> {
@@ -222,11 +222,11 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
         self.partition.isolation.check_vp_state_supported()?;
         let xsave = self.get_state(
             mshv_bindings::MSHV_VP_STATE_XSAVE,
-            self.partition.caps.xsave.compact_len as usize,
+            self.partition.caps().xsave.compact_len as usize,
         )?;
         Ok(vp::Xsave::from_compact(
             xsave.as_bytes(),
-            &self.partition.caps,
+            self.partition.caps(),
         ))
     }
 
