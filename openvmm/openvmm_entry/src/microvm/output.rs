@@ -8,8 +8,10 @@
 use anyhow::Context;
 use chipset_resources::microvm::MicrovmPortbDrain;
 use futures::AsyncRead;
+use futures::AsyncReadExt;
 use futures::AsyncWriteExt;
 use futures::executor::block_on;
+use futures::future::Either;
 use futures::io::AllowStdIo;
 use mesh::CancelContext;
 use mesh::OneshotReceiver;
@@ -17,6 +19,7 @@ use mesh::oneshot;
 use mesh::rpc::FailableRpc;
 use mesh::rpc::RpcSend;
 use std::io;
+use std::pin::pin;
 use std::thread;
 use std::time::Duration;
 
@@ -47,6 +50,9 @@ pub(crate) struct MicrovmOutputDrain {
 }
 
 impl MicrovmOutputDrain {
+    /// Returns a drain of portb, whose relay is `output`, and of the boot
+    /// console's relay to the terminal, `console`, with the receiver of
+    /// portb's requests.
     pub(crate) fn new(
         output: Option<OutputCompletion>,
     ) -> (Self, mesh::Receiver<FailableRpc<MicrovmPortbDrain, ()>>) {

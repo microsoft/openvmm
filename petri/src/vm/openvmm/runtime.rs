@@ -421,10 +421,6 @@ impl PetriVmOpenVmm {
         pub async fn wait_for_microvm_portb_bytes(&mut self, marker: &[u8]) -> anyhow::Result<()>
     );
     petri_vm_fn!(
-        /// Write raw bytes to the microVM portb console input stream.
-        pub async fn write_microvm_portb_input(&mut self, input: &[u8]) -> anyhow::Result<()>
-    );
-    petri_vm_fn!(
         /// Perform one pulse save/restore operation.
         pub async fn pulse_save_restore(&mut self) -> anyhow::Result<()>
     );

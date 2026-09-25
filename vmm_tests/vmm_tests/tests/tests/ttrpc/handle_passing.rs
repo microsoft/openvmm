@@ -448,6 +448,7 @@ fn virtiofs_config(share_root: &Path, user_token_name: &str) -> vmservice::VmCon
                     user_token_name: user_token_name.to_string(),
                     shared_mem: false,
                 }),
+                ..Default::default()
             }],
             ..Default::default()
         }),

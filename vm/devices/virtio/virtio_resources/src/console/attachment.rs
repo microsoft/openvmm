@@ -24,7 +24,6 @@ pub enum VirtioConsoleDisconnectPolicy {
 pub enum VirtioConsoleBackendKind {
     UnixSocket,
     NamedPipe,
-    Tcp,
     Inherited,
     Disconnected,
 }
