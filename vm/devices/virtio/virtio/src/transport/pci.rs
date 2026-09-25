@@ -60,6 +60,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::device_state::InputGateWait;
 use vmcore::interrupt::Interrupt;
 use vmcore::line_interrupt::LineInterrupt;
 use vmcore::save_restore::RestoreError;
@@ -906,6 +907,14 @@ impl VirtioPciDevice {
 impl ChangeDeviceState for VirtioPciDevice {
     fn start(&mut self) {
         self.core.start(&mut self.pci);
+    }
+
+    fn quiesce_input(&mut self) -> InputGateWait {
+        self.core.quiesce_input()
+    }
+
+    fn resume_input(&mut self) -> InputGateWait {
+        self.core.resume_input()
     }
 
     async fn stop(&mut self) {
