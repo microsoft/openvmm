@@ -30,6 +30,7 @@
 
 #![forbid(unsafe_code)]
 
+mod inventory;
 mod quiesce;
 mod start;
 
@@ -1150,6 +1151,7 @@ impl Ready {
 
 #[cfg(test)]
 mod tests {
+    mod inventory;
     mod quiesce;
     mod start;
 
