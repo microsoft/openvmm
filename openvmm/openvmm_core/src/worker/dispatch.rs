@@ -391,8 +391,11 @@ impl Worker for VmWorker {
 
             LOADED_VM.store(&vm);
 
-            if running {
-                vm.resume().await;
+            if running && let Err(err) = vm.resume().await {
+                // Tear the VM down, as `run` does, instead of dropping it: the
+                // failed start can leave state units running.
+                vm.teardown().await;
+                return Err(err.context("failed to resume VM after restart"));
             }
             Ok(Self {
                 vm,
@@ -3413,17 +3416,27 @@ impl InitializedVm {
             },
         };
 
-        if let Some(saved_state) = saved_state {
-            this.restore(saved_state)
-                .await
-                .context("loadedvm restore failed")?;
-        } else {
-            // Assign PCI bus numbers/BARs before building firmware so that the
-            // ACPI tables (specifically the SRAT generic-initiator entries) can
-            // read the assigned secondary bus numbers from the root ports'
-            // bridge registers.
-            this.assign_pci_resources().await?;
-            this.inner.load_firmware(false).await?;
+        let result = async {
+            if let Some(saved_state) = saved_state {
+                this.restore(saved_state)
+                    .await
+                    .context("loadedvm restore failed")
+            } else {
+                // Assign PCI bus numbers/BARs before building firmware so that
+                // the ACPI tables (specifically the SRAT generic-initiator
+                // entries) can read the assigned secondary bus numbers from the
+                // root ports' bridge registers.
+                this.assign_pci_resources().await?;
+                this.inner.load_firmware(false).await
+            }
+        }
+        .await;
+        if let Err(err) = result {
+            // Tear the VM down, as `run` does, instead of dropping it: a failed
+            // start, as in the PCI resource assignment, can leave state units
+            // running.
+            this.teardown().await;
+            return Err(err);
         }
 
         Ok(this)
@@ -3878,13 +3891,13 @@ impl LoadedVmInner {
 
 impl LoadedVm {
     #[tracing::instrument(name = "resume_vm", target = "openvmm::perf", skip_all)]
-    async fn resume(&mut self) -> bool {
+    async fn resume(&mut self) -> anyhow::Result<bool> {
         if self.running {
-            return false;
+            return Ok(false);
         }
-        self.state_units.start().await;
+        self.state_units.start().await?;
         self.running = true;
-        true
+        Ok(true)
     }
 
     async fn pause(&mut self) -> bool {
@@ -3924,8 +3937,10 @@ impl LoadedVm {
 
         // Start state units so device config space is accessible. This also
         // freezes SMMU capabilities before firmware reads them.
-        self.state_units.start().await;
-
+        self.state_units
+            .start()
+            .await
+            .context("failed to start devices for PCI resource assignment")?;
         let result = ecam_config_access::assign_pci_resources_for_root_complexes(
             &self.inner.chipset,
             &self.inner.pcie_host_bridges,
@@ -4067,7 +4082,12 @@ impl LoadedVm {
                             }
                             Err(err) => {
                                 if stopped {
-                                    self.state_units.start().await;
+                                    if let Err(start_error) = self.state_units.start().await {
+                                        rpc.complete(Err(RemoteError::new(start_error.context(
+                                            "worker restart failed and the VM could not resume",
+                                        ))));
+                                        break;
+                                    }
                                 }
                                 rpc.complete(Err(RemoteError::new(err)));
                             }
@@ -4087,13 +4107,35 @@ impl LoadedVm {
                 Event::VmRpc(Err(_)) => break,
                 Event::VmRpc(Ok(message)) => match message {
                     VmRpc::Reset(rpc) => {
-                        rpc.handle_failable(async |()| self.reset(true).await).await
+                        let result = self.reset(true).await;
+                        // State units that run while the VM is paused were left
+                        // by a failed start, and can never start again. Tear
+                        // the VM down, as after a failed restart. A reset that
+                        // the partition does not support fails before it
+                        // pauses the VM, and leaves the VM running.
+                        let start_failed =
+                            result.is_err() && !self.running && self.state_units.is_running();
+                        rpc.complete(result.map_err(RemoteError::new));
+                        if start_failed {
+                            break;
+                        }
                     }
                     VmRpc::ClearHalt(rpc) => {
                         rpc.handle(async |()| self.inner.partition_unit.clear_halt().await)
                             .await
                     }
-                    VmRpc::Resume(rpc) => rpc.handle(async |()| self.resume().await).await,
+                    VmRpc::Resume(rpc) => match self.resume().await {
+                        Ok(resumed) => rpc.complete(Ok(resumed)),
+                        Err(error) => {
+                            rpc.complete(Err(RemoteError::new(
+                                error.context("failed to resume VM"),
+                            )));
+                            // The failed start left state units that can never
+                            // start again. Tear the VM down, as after a failed
+                            // restart.
+                            break;
+                        }
+                    },
                     VmRpc::Pause(rpc) => rpc.handle(async |()| self.pause().await).await,
                     VmRpc::Save(rpc) => {
                         rpc.handle_failable(async |()| self.save().await.map(ProtobufMessage::new))
@@ -4138,8 +4180,12 @@ impl LoadedVm {
                                 resource,
                             )
                             .await?;
+                            if let Err(error) = self.state_units.start_stopped_units().await {
+                                // Dropping the channel unit revokes the channel.
+                                drop(device.remove().await);
+                                return Err(error);
+                            }
                             self.inner.vmbus_devices.push(device);
-                            self.state_units.start_stopped_units().await;
                             anyhow::Ok(())
                         })
                         .await
@@ -4189,11 +4235,19 @@ impl LoadedVm {
                             self.save_reset_restore().await?;
 
                             if paused {
-                                self.resume().await;
+                                self.resume()
+                                    .await
+                                    .context("failed to resume VM after save and restore")?;
                             }
                             Ok(())
                         })
-                        .await
+                        .await;
+                        // State units that run while the VM is paused were left
+                        // by a failed resume, and can never start again. Tear
+                        // the VM down, as after a failed reset.
+                        if !self.running && self.state_units.is_running() {
+                            break;
+                        }
                     }
                     VmRpc::StartReloadIgvm(rpc) => {
                         rpc.handle_failable_sync(|file| self.start_reload_igvm(&file))
@@ -4318,7 +4372,15 @@ impl LoadedVm {
 
                             self.inner.pcie_hotplug_devices.push((port_name.clone(), unit, device));
 
-                            self.state_units.start_stopped_units().await;
+                            if let Err(error) = self.state_units.start_stopped_units().await {
+                                let (_, unit, _) = self
+                                    .inner
+                                    .pcie_hotplug_devices
+                                    .pop()
+                                    .expect("device was just pushed");
+                                unit.remove().await;
+                                return Err(error);
+                            }
 
                             let result = if let Some((slot, revoker)) = acpi_slot.zip(revoker) {
                                 slot.device.lock().attach(bus_device, revoker)
@@ -4495,7 +4557,13 @@ impl LoadedVm {
                     }
                     VmRpc::DumpState(rpc) => {
                         rpc.handle_failable(async |file| self.dump_state(file).await)
-                            .await
+                            .await;
+                        // State units that run while the VM is paused were left
+                        // by a failed resume, and can never start again. Tear
+                        // the VM down, as after a failed reset.
+                        if !self.running && self.state_units.is_running() {
+                            break;
+                        }
                     }
                 },
                 Event::Halt(Err(_)) => break,
@@ -4506,7 +4574,18 @@ impl LoadedVm {
         }
 
         device_removal.drain().await;
-        self.pause().await;
+        self.teardown().await;
+    }
+
+    /// Tears the VM down: stops the state units, then tears down the devices,
+    /// the partition, and VMBus.
+    async fn teardown(mut self) {
+        // Stop the state units whenever they run, not only when the VM does: a
+        // failed start, as in a reset, can leave units running while the VM is
+        // paused, and a unit whose start is uncertain may not answer its stop.
+        if self.state_units.is_running() {
+            self.state_units.stop_for_teardown().await;
+        }
         self.teardown_chipset_devices().await;
         self.inner.partition_unit.teardown().await;
         if let Some(vmbus) = self.inner.vmbus_server {
@@ -4741,7 +4820,9 @@ impl LoadedVm {
         }
 
         if resume {
-            self.resume().await;
+            self.resume()
+                .await
+                .context("failed to resume VM after reset")?;
         }
         Ok(())
     }
