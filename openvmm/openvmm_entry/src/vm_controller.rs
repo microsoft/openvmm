@@ -526,6 +526,7 @@ impl VmController {
             page_size: crate::system_page_size(),
             architecture: crate::GUEST_ARCH.to_string(),
             snapshot_id,
+            ..Default::default()
         };
 
         // Flush guest RAM and write the snapshot, which copies guest RAM, on a

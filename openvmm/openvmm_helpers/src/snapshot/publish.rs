@@ -8,6 +8,13 @@
 
 use super::MANIFEST_VERSION;
 use super::SnapshotManifest;
+use super::format::MANIFEST_FILE_NAME;
+use super::format::MAX_MANIFEST_SIZE_BYTES;
+use super::format::MAX_SAVED_STATE_SIZE_BYTES;
+use super::format::MEMORY_FILE_NAME;
+use super::format::STATE_FILE_NAME;
+use super::format::validate_manifest_header;
+use super::format::validate_manifest_version;
 use super::fs::RenamedDirectory;
 use super::fs::copy_exact;
 use super::fs::create_private_directory;
@@ -24,10 +31,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-
-const MANIFEST_FILE_NAME: &str = "manifest.bin";
-const STATE_FILE_NAME: &str = "state.bin";
-const MEMORY_FILE_NAME: &str = "memory.bin";
 
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -131,11 +134,19 @@ fn stage_snapshot(
     saved_state_bytes: &[u8],
     memory_file: &std::fs::File,
 ) -> Result<StagingDirectory, SnapshotWriteError> {
+    validate_manifest_header(manifest)?;
+    validate_manifest_version(manifest)?;
     if manifest.version != MANIFEST_VERSION {
         return Err(anyhow::anyhow!(
             "snapshot manifest version {} is not supported for writing (expected {})",
             manifest.version,
             MANIFEST_VERSION,
+        )
+        .into());
+    }
+    if u64::try_from(saved_state_bytes.len()).unwrap_or(u64::MAX) > MAX_SAVED_STATE_SIZE_BYTES {
+        return Err(anyhow::anyhow!(
+            "saved state exceeds the maximum size of {MAX_SAVED_STATE_SIZE_BYTES} bytes"
         )
         .into());
     }
@@ -158,7 +169,18 @@ fn stage_snapshot(
             "memory backing file",
             "snapshot memory",
         )?;
-        let manifest_bytes = mesh::payload::encode(manifest.clone());
+        let mut published_manifest = manifest.clone();
+        published_manifest.state_size_bytes = saved_state_bytes.len() as u64;
+        // Current local snapshots use strict structure and length checks
+        // without RAM-sized in-band hashing.
+        published_manifest.state_sha256.clear();
+        published_manifest.memory_sha256.clear();
+
+        let manifest_bytes = mesh::payload::encode(published_manifest);
+        anyhow::ensure!(
+            manifest_bytes.len() as u64 <= MAX_MANIFEST_SIZE_BYTES,
+            "snapshot manifest exceeds the maximum size of {MAX_MANIFEST_SIZE_BYTES} bytes",
+        );
         write_bytes(&manifest_path, &manifest_bytes, "snapshot manifest")?;
         sync_directory(staging.path())?;
         Ok(())
@@ -564,5 +586,19 @@ mod tests {
                 .to_string_lossy()
                 .contains("staging")
         }));
+    }
+
+    #[test]
+    fn write_snapshot_rejects_oversized_manifest_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let mem_path = dir.path().join("memory.bin");
+        std::fs::write(&mem_path, vec![0_u8; 1024]).unwrap();
+        let mut manifest = test_manifest();
+        manifest.openvmm_version = "x".repeat(MAX_MANIFEST_SIZE_BYTES as usize);
+
+        let err = write_snapshot(&snap_dir, &manifest, b"state", &mem_path).unwrap_err();
+        assert!(err.to_string().contains("manifest exceeds"));
+        assert!(!snap_dir.exists());
     }
 }
