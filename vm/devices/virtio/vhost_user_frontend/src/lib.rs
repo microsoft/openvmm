@@ -1519,7 +1519,7 @@ mod tests {
             if self.started_queues.contains(&idx) {
                 self.started_queues.retain(|&x| x != idx);
                 Some(QueueState {
-                    avail_index: 42,
+                    avail_index: 12,
                     used_index: 0,
                 })
             } else {
