@@ -390,6 +390,28 @@ async fn mmio_restore_rejects_missing_active_queue_progress(driver: DefaultDrive
 }
 
 #[async_test]
+async fn pci_restore_rejects_missing_active_queue_progress(driver: DefaultDriver) {
+    use vmcore::save_restore::AsyncSaveRestore;
+
+    let test_mem = VirtioTestMemoryAccess::new();
+    let mut saved = save_active_private_pci(&driver, &test_mem).await;
+    assert!(saved.queues[0].common.enable);
+    assert!(saved.queues[0].common.queue_state.take().is_some());
+    let (device, probe) = PrivateStateTestDevice::new(0, 1, false);
+    let mut destination =
+        VirtioPciTestDevice::new_with_device(&driver, &test_mem, Box::new(device));
+
+    let error = destination.pci_device.restore(saved).await.unwrap_err();
+    assert!(
+        error_chain(&error).contains("missing progress state"),
+        "{error:?}"
+    );
+    // Validation rejects the state before the device sees it.
+    assert_eq!(probe.restore_count.load(Ordering::Relaxed), 0);
+    assert_eq!(probe.start_count.load(Ordering::Relaxed), 0);
+}
+
+#[async_test]
 async fn mmio_private_state_round_trip(driver: DefaultDriver) {
     use crate::spec::mmio::VirtioMmioRegister;
     use vmcore::device_state::ChangeDeviceState;
@@ -584,6 +606,30 @@ async fn mmio_resave_before_first_start_keeps_restored_state(driver: DefaultDriv
     destination.restore(saved).await.unwrap();
     destination.stop().await;
     let resaved = destination.save().await.unwrap();
+    assert_eq!(probe.start_count.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        resaved.queues[0].common.queue_state,
+        Some(QueueState {
+            avail_index: 3,
+            used_index: 1,
+        })
+    );
+    assert_eq!(saved_value(resaved.device_state), 42);
+}
+
+#[async_test]
+async fn pci_resave_before_first_start_keeps_restored_state(driver: DefaultDriver) {
+    use vmcore::save_restore::AsyncSaveRestore;
+
+    let test_mem = VirtioTestMemoryAccess::new();
+    let saved = save_active_private_pci(&driver, &test_mem).await;
+    let (device, probe) = PrivateStateTestDevice::new(0, 1, false);
+    let mut destination =
+        VirtioPciTestDevice::new_with_device(&driver, &test_mem, Box::new(device));
+
+    destination.pci_device.restore(saved).await.unwrap();
+    destination.pci_device.stop().await;
+    let resaved = destination.pci_device.save().await.unwrap();
     assert_eq!(probe.start_count.load(Ordering::Relaxed), 0);
     assert_eq!(
         resaved.queues[0].common.queue_state,
@@ -816,6 +862,17 @@ async fn pci_reset_discards_restored_queue_progress(driver: DefaultDriver) {
     assert_eq!(probe.initial_used.load(Ordering::Relaxed), usize::MAX);
 }
 
+/// Waits for the device task of a dropped transport to drop its device.
+async fn assert_device_dropped(probe: &PrivateStateProbe) {
+    for _ in 0..10 {
+        if probe.dropped.load(Ordering::Relaxed) {
+            break;
+        }
+        yield_now().await;
+    }
+    assert!(probe.dropped.load(Ordering::Relaxed));
+}
+
 #[async_test]
 async fn mmio_removal_before_first_start_releases_device(driver: DefaultDriver) {
     use vmcore::save_restore::AsyncSaveRestore;
@@ -828,13 +885,24 @@ async fn mmio_removal_before_first_start_releases_device(driver: DefaultDriver) 
     assert!(!probe.dropped.load(Ordering::Relaxed));
 
     drop(destination);
-    for _ in 0..10 {
-        if probe.dropped.load(Ordering::Relaxed) {
-            break;
-        }
-        yield_now().await;
-    }
-    assert!(probe.dropped.load(Ordering::Relaxed));
+    assert_device_dropped(&probe).await;
+    assert_eq!(probe.start_count.load(Ordering::Relaxed), 0);
+}
+
+#[async_test]
+async fn pci_removal_before_first_start_releases_device(driver: DefaultDriver) {
+    use vmcore::save_restore::AsyncSaveRestore;
+
+    let test_mem = VirtioTestMemoryAccess::new();
+    let saved = save_active_private_pci(&driver, &test_mem).await;
+    let (device, probe) = PrivateStateTestDevice::new(0, 1, false);
+    let mut destination =
+        VirtioPciTestDevice::new_with_device(&driver, &test_mem, Box::new(device));
+    destination.pci_device.restore(saved).await.unwrap();
+    assert!(!probe.dropped.load(Ordering::Relaxed));
+
+    drop(destination);
+    assert_device_dropped(&probe).await;
     assert_eq!(probe.start_count.load(Ordering::Relaxed), 0);
 }
 
@@ -959,6 +1027,54 @@ async fn stop_applies_failed_start_pci(driver: DefaultDriver) {
     let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
     let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
     verify_stop_applies_failed_start(&mut transport, &probe).await;
+}
+
+/// Stops and starts an active device twice, as ordinary pauses and resumes
+/// do: each start resumes both queues from the progress of the stop before
+/// it, and nothing restores or resets the device.
+async fn verify_stop_start_keeps_queue_progress(
+    transport: &mut impl TestTransport,
+    probe: &PrivateStateProbe,
+) {
+    transport.write_driver_ok();
+    yield_and_poll(transport).await;
+    assert_eq!(probe.running_count.load(Ordering::Relaxed), 2);
+    probe.value.store(42, Ordering::Relaxed);
+    transport.stop().await;
+    assert_eq!(probe.running_count.load(Ordering::Relaxed), 0);
+
+    for starts in [4, 6] {
+        probe.initial_avail.store(usize::MAX, Ordering::Relaxed);
+        probe.initial_used.store(usize::MAX, Ordering::Relaxed);
+        transport.start();
+        // The stop waits for the start, then stops the queues again.
+        transport.stop().await;
+        assert_eq!(probe.start_count.load(Ordering::Relaxed), starts);
+        assert_eq!(probe.running_count.load(Ordering::Relaxed), 0);
+        assert_eq!(probe.initial_avail.load(Ordering::Relaxed), 3);
+        assert_eq!(probe.initial_used.load(Ordering::Relaxed), 1);
+    }
+
+    assert_eq!(probe.restore_count.load(Ordering::Relaxed), 0);
+    assert_eq!(probe.reset_count.load(Ordering::Relaxed), 0);
+    assert_eq!(probe.value.load(Ordering::Relaxed), 42);
+    let status = transport.read_status();
+    assert_ne!(status & VIRTIO_DRIVER_OK, 0);
+    assert_eq!(status & VIRTIO_DEVICE_NEEDS_RESET, 0);
+}
+
+#[async_test]
+async fn stop_start_keeps_queue_progress_mmio(driver: DefaultDriver) {
+    let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
+    let mut transport = MmioTestTransport::new(Box::new(device), &driver, 2).await;
+    verify_stop_start_keeps_queue_progress(&mut transport, &probe).await;
+}
+
+#[async_test]
+async fn stop_start_keeps_queue_progress_pci(driver: DefaultDriver) {
+    let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
+    let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
+    verify_stop_start_keeps_queue_progress(&mut transport, &probe).await;
 }
 
 #[async_test]
