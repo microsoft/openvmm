@@ -52,6 +52,19 @@ ioctl_readwrite_bad!(
     gen_if::ifreq
 );
 
+ioctl_write_int_bad!(
+    /// Issues `TUNSETPERSIST`, which keeps the TUN/TAP interface after its
+    /// last file descriptor closes when `data` is nonzero, and releases it
+    /// otherwise.
+    ///
+    /// # Safety
+    ///
+    /// `fd` must refer to a TUN/TAP device, so that the kernel interprets
+    /// `data` as a flag rather than as a pointer.
+    tun_set_persist,
+    gen_if_tun::TUNSETPERSIST
+);
+
 // Note: the kernel reads the offload flags directly from the ioctl arg,
 // not via copy_from_user, so we must pass the value, not a pointer.
 ioctl_write_int_bad!(
