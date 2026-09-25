@@ -228,6 +228,7 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
                                     windows_options: None,
                                 },
                                 num_request_queues: None,
+                                profile: virtio_resources::fs::microvm::VirtioFsProfile::Standard,
                             }
                             .into_resource(),
                         )

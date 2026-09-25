@@ -2027,6 +2027,7 @@ async fn vm_config_from_command_line(
                 windows_options: None,
             },
             num_request_queues: args.num_queues,
+            profile: virtio_resources::fs::microvm::VirtioFsProfile::Standard,
         }
         .into_resource();
         if let Some(pcie_port) = &args.pcie_port {
@@ -2046,6 +2047,7 @@ async fn vm_config_from_command_line(
                 root_path: args.path.clone(),
             },
             num_request_queues: None,
+            profile: virtio_resources::fs::microvm::VirtioFsProfile::Standard,
         }
         .into_resource();
         if let Some(pcie_port) = &args.pcie_port {

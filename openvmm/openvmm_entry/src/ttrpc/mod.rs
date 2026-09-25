@@ -3401,6 +3401,7 @@ fn build_virtio_fs(
             windows_options,
         },
         num_request_queues: num_queues,
+        profile: virtio_resources::fs::microvm::VirtioFsProfile::Standard,
     })
 }
 
