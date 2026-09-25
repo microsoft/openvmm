@@ -230,6 +230,13 @@ pub enum AcpiArchConfig {
         pm_base: u16,
         /// ACPI IRQ number.
         acpi_irq: u32,
+        /// Legacy IRQs that must be described as active-high, level-triggered.
+        ///
+        /// Each must be an ISA IRQ, 0 through 15, listed once, other than
+        /// `acpi_irq`, which has an override of its own, and, with a PIT,
+        /// other than 0 and 2, since the PIT's override routes IRQ 0 to GSI 2.
+        /// Building the MADT panics otherwise.
+        level_triggered_irqs: &'static [u32],
         /// x86 IOMMU ACPI table configuration. Generates an IVRS (AMD) or
         /// DMAR (Intel VT-d) table when set. At most one x86 IOMMU type
         /// is active per VM.
@@ -366,6 +373,15 @@ const MAX_LEGACY_APIC_ID: u32 = 0xfe;
 
 /// IOAPIC ID emitted in the x86 MADT and referenced by DMAR IOAPIC scopes.
 const X86_IOAPIC_ID: u8 = 0;
+
+/// Number of ISA IRQs, which bus 0 of an interrupt source override numbers.
+const ISA_IRQ_COUNT: u32 = 16;
+
+/// ISA IRQ of the PIT.
+const PIT_IRQ: u8 = 0;
+
+/// GSI that the PIT's IRQ is routed to.
+const PIT_GSI: u32 = 2;
 
 impl AcpiTopology for X86Topology {
     fn extend_srat(topology: &ProcessorTopology<Self>, srat: &mut Vec<u8>) {
@@ -570,9 +586,32 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             with_ioapic,
             acpi_irq,
             with_pit,
+            level_triggered_irqs,
             ..
         } = self.arch
         {
+            // Each level-triggered IRQ gets an override of its own, which must
+            // describe an ISA IRQ and must not contradict the overrides of the
+            // SCI and the PIT.
+            for (index, &irq) in level_triggered_irqs.iter().enumerate() {
+                assert!(
+                    irq < ISA_IRQ_COUNT,
+                    "level-triggered IRQ {irq} is outside the ISA range"
+                );
+                assert!(
+                    irq != acpi_irq,
+                    "level-triggered IRQ {irq} duplicates the SCI's override"
+                );
+                assert!(
+                    !with_pit || (irq != u32::from(PIT_IRQ) && irq != PIT_GSI),
+                    "level-triggered IRQ {irq} conflicts with the PIT's override"
+                );
+                assert!(
+                    !level_triggered_irqs[..index].contains(&irq),
+                    "level-triggered IRQ {irq} is listed more than once"
+                );
+            }
+
             if with_ioapic {
                 madt_extra.extend_from_slice(
                     acpi_spec::madt::MadtIoApic {
@@ -598,7 +637,21 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             if with_pit {
                 // IO-APIC IRQ0 is interrupt 2, which the PIT is attached to.
                 madt_extra.extend_from_slice(
-                    acpi_spec::madt::MadtInterruptSourceOverride::new(0, 2, None, None).as_bytes(),
+                    acpi_spec::madt::MadtInterruptSourceOverride::new(PIT_IRQ, PIT_GSI, None, None)
+                        .as_bytes(),
+                );
+            }
+
+            // Add overrides for legacy IRQs to be level triggered, active high.
+            for &irq in level_triggered_irqs {
+                madt_extra.extend_from_slice(
+                    acpi_spec::madt::MadtInterruptSourceOverride::new(
+                        irq.try_into().expect("legacy IRQ should be in range"),
+                        irq,
+                        Some(InterruptPolarity::ActiveHigh),
+                        Some(InterruptTriggerMode::Level),
+                    )
+                    .as_bytes(),
                 );
             }
         }
@@ -1526,6 +1579,7 @@ mod test {
     use virt::VpIndex;
     use virt::VpInfo;
     use vm_topology::processor::TopologyBuilder;
+    use vm_topology::processor::x86::X2ApicState;
     use vm_topology::processor::x86::X86VpInfo;
 
     const KB: u64 = 1024;
@@ -1561,9 +1615,33 @@ mod test {
                 with_psp: false,
                 pm_base: 1234,
                 acpi_irq: 2,
+                level_triggered_irqs: &[],
                 iommu: None,
             },
         }
+    }
+
+    /// Builds the MADT of a machine with the SCI on IRQ 9, a PIT if
+    /// `with_pit`, and `level_triggered_irqs`.
+    fn build_madt_with_level_triggered_irqs(
+        with_pit: bool,
+        level_triggered_irqs: &'static [u32],
+    ) -> Vec<u8> {
+        let mem = new_mem();
+        let topology = TopologyBuilder::new_x86().build(1).unwrap();
+        let pcie = vec![];
+        let mut builder = new_builder(&mem, &topology, &pcie);
+        builder.arch = AcpiArchConfig::X86 {
+            with_ioapic: true,
+            with_pic: true,
+            with_pit,
+            with_psp: false,
+            pm_base: chipset_resources::pm::DEFAULT_PM_PIO_BASE,
+            acpi_irq: chipset_resources::pm::DEFAULT_ACPI_IRQ,
+            level_triggered_irqs,
+            iommu: None,
+        };
+        builder.build_madt()
     }
 
     #[test]
@@ -1597,6 +1675,7 @@ mod test {
                 with_psp: false,
                 pm_base: chipset_resources::pm::DEFAULT_PM_PIO_BASE,
                 acpi_irq: chipset_resources::pm::DEFAULT_ACPI_IRQ,
+                level_triggered_irqs: &[],
                 iommu: None,
             };
             let cpus = topology
@@ -1676,6 +1755,97 @@ mod test {
             entries,
             apic_ids.iter().map(|e| Some(*e)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_smp_madt_matches_mp_table() {
+        for processor_count in [1, 2, 4, 8] {
+            let mut topology_builder = TopologyBuilder::new_x86();
+            topology_builder
+                .vps_per_socket(processor_count)
+                .smt_enabled(false)
+                .x2apic(X2ApicState::Unsupported);
+            let topology = topology_builder.build(processor_count).unwrap();
+            let apic_ids = topology.vps_arch().map(|vp| vp.apic_id).collect::<Vec<_>>();
+
+            let mem = new_mem();
+            let pcie = vec![];
+            let madt = new_builder(&mem, &topology, &pcie).build_madt();
+            let madt_ids = MadtParser::new(&madt)
+                .unwrap()
+                .parse_apic_ids()
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+
+            let mp_table = loader::mptable::build_config_table(&loader::mptable::MpTableConfig {
+                apic_ids: &apic_ids,
+                level_triggered_irqs: &[],
+            })
+            .unwrap();
+            // The 44-byte table header is followed by a 20-byte processor
+            // entry, of type 0, per processor, with its APIC ID in byte 1.
+            let mp_ids = mp_table[44..44 + apic_ids.len() * 20]
+                .chunks_exact(20)
+                .map(|entry| {
+                    assert_eq!(entry[0], 0);
+                    u32::from(entry[1])
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(mp_ids, apic_ids);
+            assert_eq!(madt_ids, apic_ids);
+        }
+    }
+
+    #[test]
+    fn test_madt_level_triggered_irq_override() {
+        // Without a PIT, IRQs 0 and 2 can have overrides of their own.
+        let madt = build_madt_with_level_triggered_irqs(false, &[0, 2, 15]);
+        for irq in [0, 2, 15] {
+            let expected = acpi_spec::madt::MadtInterruptSourceOverride::new(
+                irq,
+                irq.into(),
+                Some(InterruptPolarity::ActiveHigh),
+                Some(InterruptTriggerMode::Level),
+            );
+            assert!(
+                madt.windows(expected.as_bytes().len())
+                    .any(|bytes| bytes == expected.as_bytes()),
+                "IRQ {irq}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "level-triggered IRQ 16 is outside the ISA range")]
+    fn test_madt_rejects_non_isa_level_triggered_irq() {
+        build_madt_with_level_triggered_irqs(false, &[16]);
+    }
+
+    #[test]
+    #[should_panic(expected = "level-triggered IRQ 0 conflicts with the PIT's override")]
+    fn test_madt_rejects_level_triggered_pit_irq() {
+        build_madt_with_level_triggered_irqs(true, &[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "level-triggered IRQ 2 conflicts with the PIT's override")]
+    fn test_madt_rejects_level_triggered_pit_gsi() {
+        build_madt_with_level_triggered_irqs(true, &[2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "level-triggered IRQ 9 duplicates the SCI's override")]
+    fn test_madt_rejects_level_triggered_sci_irq() {
+        build_madt_with_level_triggered_irqs(false, &[9]);
+    }
+
+    #[test]
+    #[should_panic(expected = "level-triggered IRQ 5 is listed more than once")]
+    fn test_madt_rejects_repeated_level_triggered_irq() {
+        build_madt_with_level_triggered_irqs(false, &[5, 6, 5]);
     }
 
     #[test]
