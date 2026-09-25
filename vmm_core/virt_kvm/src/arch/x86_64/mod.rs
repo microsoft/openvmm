@@ -535,12 +535,15 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         )
         .map_err(KvmError::Capabilities)?;
         caps.clock_frequencies =
-            self.vm.vp(bsp_apic_id).tsc_frequency()?.map(|tsc_hz| virt::x86::ClockFrequencies {
-                tsc_hz,
-                // KVM initializes the LAPIC bus cycle to 1 ns. We do not
-                // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
-                apic_hz: 1_000_000_000,
-            });
+            self.vm
+                .vp(bsp_apic_id)
+                .tsc_frequency()?
+                .map(|tsc_hz| virt::x86::ClockFrequencies {
+                    tsc_hz,
+                    // KVM initializes the LAPIC bus cycle to 1 ns. We do not
+                    // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
+                    apic_hz: 1_000_000_000,
+                });
         if caps.clock_frequencies.is_none() {
             tracing::debug!("KVM cannot report guest clocks because the host TSC is unstable");
         }
@@ -786,6 +789,10 @@ impl ResetPartition for KvmPartition {
 impl Partition for KvmPartition {
     fn initial_vp_state_source(&self) -> virt::InitialVpStateSource {
         virt::InitialVpStateSource::Registers
+    }
+
+    fn cpu_compatibility_contract(&self) -> virt::x86::CpuCompatibilityContract {
+        virt::x86::CpuCompatibilityContract::new(&self.inner.caps, &self.inner.cpuid)
     }
 
     fn supports_reset(&self) -> Option<&dyn ResetPartition<Error = Self::Error>> {
