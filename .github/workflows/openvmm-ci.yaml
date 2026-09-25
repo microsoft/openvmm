@@ -267,7 +267,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -507,7 +507,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -726,7 +726,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -1019,7 +1019,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -1190,7 +1190,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -1449,7 +1449,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -1674,7 +1674,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -1887,7 +1887,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -2131,7 +2131,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -2393,7 +2393,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -2746,7 +2746,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -2982,7 +2982,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -3250,7 +3250,7 @@ jobs:
     - job3
     - job4
     - job8
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -3476,7 +3476,7 @@ jobs:
     - job3
     - job4
     - job8
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -3701,7 +3701,7 @@ jobs:
     - job3
     - job4
     - job8
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -3924,7 +3924,7 @@ jobs:
     - job3
     - job4
     - job8
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -4150,7 +4150,7 @@ jobs:
     - job3
     - job4
     - job8
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -4372,7 +4372,7 @@ jobs:
     - job12
     - job3
     - job4
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -4588,7 +4588,7 @@ jobs:
     - job12
     - job3
     - job4
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -4823,7 +4823,7 @@ jobs:
     - job12
     - job3
     - job4
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -5018,7 +5018,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -5155,7 +5155,7 @@ jobs:
     - job3
     - job4
     - job6
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -5384,7 +5384,7 @@ jobs:
     needs:
     - job11
     - job12
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -5490,7 +5490,7 @@ jobs:
     needs:
     - job11
     - job12
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -5625,7 +5625,7 @@ jobs:
     needs:
     - job7
     - job8
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -5727,7 +5727,7 @@ jobs:
     needs:
     - job7
     - job8
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -5829,7 +5829,7 @@ jobs:
     needs:
     - job5
     - job6
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -6264,7 +6264,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -6485,7 +6485,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -6647,7 +6647,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -6864,7 +6864,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -7028,7 +7028,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
@@ -7252,7 +7252,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: github.event.pull_request.draft == false
+    if: github.repository == 'microsoft/openvmm'
     defaults:
       run:
         shell: bash
