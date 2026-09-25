@@ -11,8 +11,6 @@
 //! the [`VirtioFs`] methods that operate on it; the core (direct-mode) file
 //! system lives in the crate root.
 
-use crate::ATTRIBUTE_TIMEOUT;
-use crate::ENTRY_TIMEOUT;
 use crate::VirtioFs;
 use crate::build_volume;
 use crate::inode::VirtioFsInode;
@@ -30,7 +28,8 @@ use zerocopy::FromZeros;
 /// Reserved file handle `open_dir` returns for the synthetic aggregate root;
 /// `read_dir`/`read_dir_plus`/`release_dir` recognize it and serve the root
 /// registry instead of the handle map. `u64::MAX` can't collide with a real
-/// handle, since `HandleMap` allocates from 1 upward.
+/// handle, since `HandleMap` allocates from 1 upward and never hands out
+/// `u64::MAX` (see [`HandleMap::can_insert`](crate::HandleMap::can_insert)).
 pub(crate) const SYNTHETIC_ROOT_FH: u64 = u64::MAX;
 
 /// A single host folder exposed as a named child of the synthetic aggregate root.
@@ -246,8 +245,8 @@ impl VirtioFs {
         let (_, node_id) = self.insert_inode(inode)?;
         Ok(fuse_entry_out::new(
             node_id,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            self.entry_timeout(),
+            self.attribute_timeout(),
             attr,
         ))
     }
