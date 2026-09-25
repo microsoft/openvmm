@@ -9,6 +9,7 @@ use mesh::payload::Timestamp;
 mod file;
 mod format;
 pub mod fs;
+pub mod microvm;
 pub mod publish;
 pub mod restore;
 
@@ -46,6 +47,9 @@ pub struct SnapshotManifest {
     /// Length of `state.bin` in bytes.
     #[mesh(8)]
     pub state_size_bytes: u64,
+    /// Authoritative machine composition for versioned machine profiles.
+    #[mesh(11)]
+    pub machine_contract: Option<microvm::SnapshotMachineContract>,
     /// Magic identifying the snapshot format.
     #[mesh(12)]
     pub format_magic: Vec<u8>,
