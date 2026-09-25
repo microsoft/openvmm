@@ -3,6 +3,7 @@
 
 mod acpi_pcie;
 mod amd_iommu_wiring;
+mod clock;
 mod device_removal;
 mod dump;
 mod ecam_config_access;
@@ -350,6 +351,7 @@ impl Worker for VmWorker {
             manifest,
             parameters.guest_ram,
         ))?;
+        restore::validate_restore_cpu_contract(vm.partition.as_ref(), restore_params.cpu_contract)?;
         let saved_state = parameters
             .saved_state
             .map(|m| m.parse())
@@ -3417,11 +3419,11 @@ impl InitializedVm {
 
         let result = async {
             if let Some(saved_state) = saved_state {
-                let saved_state_restore = this.begin_snapshot_restore();
+                let saved_state_restore = this.begin_snapshot_restore(&saved_state)?;
                 this.restore(saved_state)
                     .await
                     .context("loadedvm restore failed")?;
-                this.finish_snapshot_restore(saved_state_restore).await;
+                this.finish_snapshot_restore(saved_state_restore).await?;
                 anyhow::Ok(())
             } else {
                 // Assign PCI bus numbers/BARs before building firmware so that
