@@ -4,7 +4,9 @@
 //! Snapshot publication. Artifacts are written and flushed in a private
 //! staging directory next to the destination, which is then renamed into
 //! place in one operation; failures roll back and clean up the staging
-//! directory.
+//! directory. A failure is rollback-safe only once the staging directory is
+//! proven to hold neither a snapshot that restore can open nor an alias to
+//! live source RAM.
 
 use super::MANIFEST_VERSION;
 use super::SnapshotManifest;
@@ -16,6 +18,7 @@ use super::format::STATE_FILE_NAME;
 use super::format::validate_manifest_header;
 use super::format::validate_manifest_version;
 use super::fs::RenamedDirectory;
+use super::fs::allocated_file_bytes;
 use super::fs::copy_exact;
 use super::fs::create_private_directory;
 use super::fs::ensure_path_absent;
@@ -53,7 +56,9 @@ pub fn check_snapshot_destination(dir: &Path) -> anyhow::Result<()> {
 /// Error publishing a snapshot.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotWriteError {
-    /// Nothing was published at the final destination.
+    /// Nothing was published at the final destination, and nothing that
+    /// remains of the staging directory is a snapshot that restore can open or
+    /// an alias to live source RAM.
     #[error(transparent)]
     BeforeCommit(#[from] anyhow::Error),
     /// The directory rename committed, but its parent could not be flushed.
@@ -71,6 +76,11 @@ impl SnapshotWriteError {
     /// Returns whether the final snapshot directory has been published.
     pub fn is_committed(&self) -> bool {
         matches!(self, Self::Committed { .. })
+    }
+
+    /// Returns whether a quiesced source may safely roll back and resume.
+    pub fn is_rollback_safe(&self) -> bool {
+        matches!(self, Self::BeforeCommit(_))
     }
 }
 
@@ -113,18 +123,22 @@ fn write_snapshot_with_memory_publication(
     memory_file: &std::fs::File,
 ) -> Result<(), SnapshotWriteError> {
     let mut staging = stage_snapshot(dir, manifest, saved_state_bytes, memory_file)?;
+    let commit = openvmm_defs::profile::ProfileSpan::start();
     let renamed =
         match ensure_path_absent(dir, "snapshot destination").and_then(|()| staging.publish(dir)) {
             Ok(renamed) => renamed,
             Err(error) => return Err(staging.rollback(error)),
         };
+    commit.complete("capture", "publication_commit", Default::default());
 
+    let parent_sync = openvmm_defs::profile::ProfileSpan::start();
     renamed
         .sync()
         .map_err(|error| SnapshotWriteError::Committed {
             path: dir.to_owned(),
             error,
         })?;
+    parent_sync.complete("capture", "publication_parent_sync", Default::default());
     Ok(())
 }
 
@@ -161,7 +175,14 @@ fn stage_snapshot(
     let manifest_path = staging.path().join(MANIFEST_FILE_NAME);
 
     let result = (|| -> anyhow::Result<()> {
+        let state_write = openvmm_defs::profile::ProfileSpan::start();
         write_bytes(&state_path, saved_state_bytes, "saved state")?;
+        state_write.complete(
+            "capture",
+            "publication_state",
+            profile_path_counters(&state_path, saved_state_bytes.len() as u64),
+        );
+        let memory_publish = openvmm_defs::profile::ProfileSpan::start();
         copy_exact(
             memory_file,
             &memory_path,
@@ -169,6 +190,11 @@ fn stage_snapshot(
             "memory backing file",
             "snapshot memory",
         )?;
+        memory_publish.complete(
+            "capture",
+            "publication_memory",
+            profile_path_counters(&memory_path, manifest.memory_size_bytes),
+        );
         let mut published_manifest = manifest.clone();
         published_manifest.state_size_bytes = saved_state_bytes.len() as u64;
         // Current local snapshots use strict structure and length checks
@@ -181,8 +207,17 @@ fn stage_snapshot(
             manifest_bytes.len() as u64 <= MAX_MANIFEST_SIZE_BYTES,
             "snapshot manifest exceeds the maximum size of {MAX_MANIFEST_SIZE_BYTES} bytes",
         );
+        let manifest_write = openvmm_defs::profile::ProfileSpan::start();
         write_bytes(&manifest_path, &manifest_bytes, "snapshot manifest")?;
+        manifest_write.complete(
+            "capture",
+            "publication_manifest",
+            profile_path_counters(&manifest_path, manifest_bytes.len() as u64),
+        );
+
+        let staging_sync = openvmm_defs::profile::ProfileSpan::start();
         sync_directory(staging.path())?;
+        staging_sync.complete("capture", "publication_staging_sync", Default::default());
         Ok(())
     })();
     match result {
@@ -318,6 +353,23 @@ impl Drop for StagingDirectory {
                 );
             }
         }
+    }
+}
+
+fn profile_path_counters(
+    path: &Path,
+    logical_bytes: u64,
+) -> openvmm_defs::profile::ProfileCounters {
+    if !openvmm_defs::profile::enabled() {
+        return Default::default();
+    }
+    let allocated_bytes = std::fs::File::open(path)
+        .ok()
+        .and_then(|file| allocated_file_bytes(&file, logical_bytes).ok());
+    openvmm_defs::profile::ProfileCounters {
+        logical_bytes: Some(logical_bytes),
+        allocated_bytes,
+        ..Default::default()
     }
 }
 
