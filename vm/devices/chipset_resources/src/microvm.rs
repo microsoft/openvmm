@@ -36,6 +36,10 @@ pub struct MicrovmSnapshotBoundaryRequest {
 pub struct MicrovmPortbHandle {
     /// Host serial endpoint of the raw guest output, which portb never reads.
     pub io: Resource<SerialBackendHandle>,
+    /// Fresh generation ID for this microVM instance.
+    pub generation_id: [u8; 16],
+    /// Fresh entropy exposed only through the private restore-input selector.
+    pub restore_entropy: Vec<u8>,
 }
 
 impl ResourceId<ChipsetDeviceHandleKind> for MicrovmPortbHandle {
