@@ -396,6 +396,7 @@ mod saved_state {
         use crate::transport::saved_state::state::CommonQueueState;
         use crate::transport::saved_state::state::CommonSavedState;
         use mesh::payload::Protobuf;
+        use vmcore::save_restore::SavedStateBlob;
         use vmcore::save_restore::SavedStateRoot;
 
         #[derive(Protobuf)]
@@ -414,6 +415,8 @@ mod saved_state {
             pub queues: Vec<SavedQueueState>,
             #[mesh(3)]
             pub interrupt_status: u32,
+            #[mesh(4)]
+            pub device_state: Option<SavedStateBlob>,
         }
     }
 
@@ -431,6 +434,7 @@ mod saved_state {
                         common: self.core.save_queue_common(i),
                     })
                     .collect(),
+                device_state: self.core.saved_device_state()?,
                 interrupt_status: self.mmio.interrupt_state.lock().status,
             })
         }
@@ -444,6 +448,7 @@ mod saved_state {
                 .restore_common(
                     &mut self.mmio,
                     &state.common,
+                    &state.device_state,
                     state.queues.into_iter().map(|sq| (sq.common, 0)),
                     saved_queue_count,
                 )
@@ -456,7 +461,7 @@ mod saved_state {
                 is.interrupt.set_level(is.status != 0);
             }
 
-            Ok(())
+            self.core.restore_device_state(state.device_state).await
         }
     }
 }
