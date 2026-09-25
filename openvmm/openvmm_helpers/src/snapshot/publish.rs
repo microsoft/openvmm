@@ -27,6 +27,7 @@ use super::fs::sync_directory;
 use super::fs::validate_directory;
 use super::fs::verify_hard_link_identity;
 use super::fs::write_bytes;
+use super::microvm;
 use anyhow::Context;
 use mesh::payload::NoResources;
 use mesh::payload::protobuf::Encoder;
@@ -230,6 +231,13 @@ fn stage_snapshot(
     memory_publication: MemoryPublication,
 ) -> Result<StagingDirectory, SnapshotWriteError> {
     super::format::validate_header(manifest)?;
+    if let Some(contract) = &manifest.machine_contract {
+        microvm::validate_machine_contract_shape(
+            contract,
+            manifest.memory_size_bytes,
+            manifest.vp_count,
+        )?;
+    }
 
     let manifest_bytes = prepare_manifest(manifest, saved_state_bytes.len())?;
     let parent = snapshot_parent(dir);
