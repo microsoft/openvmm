@@ -49,20 +49,45 @@ describes the source definitions.
   anchored to UTC,
   the microVM portb console, lifecycle ports, and the optional fixed virtio
   devices described below. User arguments cannot override `earlycon=`,
-  `console=`, `virtio_mmio.device=`, `nr_cpus=`, `virtnet_*=`, or `virtfs_*=`.
+  `console=`, `virtio_mmio.device=`, `virtnet_*=`, or `virtfs_*=`. The
+  effective command line, including the tokens that the profile appends after
+  the user arguments, must fit in the x86 guest kernel's 2048-byte command-line
+  buffer with its terminating NUL, so it holds at most 2047 bytes. OpenVMM
+  rejects a longer command line, or one with an embedded NUL, rather than let
+  the guest truncate it.
 
   One virtio-fs slot is exposed at MMIO `0xd0001000`, IRQ 17 and remains
   dormant when `--mount` is omitted; an optional `--mount` binds HostFs to it;
   one optional `--virtio-console <BACKEND>` is exposed at MMIO `0xd0002000`,
-  IRQ 7 as the boot/log console (`hvc1`); and `--microvm-sandbox-block`
-  exposes fixed distro, runtime, custom, and scratch slots starting at MMIO
-  `0xd0003000`. Ordinary `--virtio-blk` is rejected. All use split rings.
-  Firmware, ACPI, SMBIOS, PCI, VMBus, UARTs, graphics, isolation, nested
-  virtualization, and other devices are rejected. Linux discovers contiguous
-  APIC IDs and the IOAPIC from Intel
-  MP 1.4 tables at `0x0` and `0x400`; `boot_params` is at `0x2000`, the command
-  line starts at `0x20000`, and no ACPI or SMBIOS data is exposed. Host-driven
-  save/restore, pulse-save/restore, and worker restart remain unavailable.
+  IRQ 18 as the boot/log console (`hvc1`); and `--microvm-sandbox-block`
+  exposes the fixed `distro` slot at MMIO `0xd0003000`, IRQ 19 and the fixed
+  `scratch` slot at MMIO `0xd0006000`, IRQ 22. The windows between them and
+  IRQs 20 and 21 stay unassigned. The profile also reserves MMIO `0xd0007000`,
+  IRQ 23 for the dedicated control console (`hvc2`), selected by the host-owned
+  `nvx_control_tty=hvc2` token. Each virtio-mmio window, `0xd0000000 + n *
+  0x1000`, interrupts on its own IOAPIC input, `16 + n`, with active-high edges
+  on every backend; the PIC sees none of these inputs, and the ISA IRQs carry
+  only the PIT (IRQ 0) and the RTC (IRQ 8). The reserved slot and resource
+  identity do not expose a live control endpoint. Both consoles
+  remain virtio-console devices from the guest's perspective. Ordinary
+  `--virtio-blk` is rejected. All use split rings, and each offers an exact
+  feature mask of virtio 1.0 features: the NIC its MAC address; the block
+  roles a segment limit, block size, flush, and topology, and `distro`
+  read-only; and every device but the NIC indirect descriptors and event-index
+  notification suppression. No device offers `VIRTIO_F_ACCESS_PLATFORM`, since
+  the microVM has no IOMMU, and no console offers its size. Firmware, ACPI,
+  SMBIOS, PCI, VMBus, UARTs, graphics, isolation, nested virtualization, and
+  other devices are rejected. Linux discovers contiguous APIC IDs and the
+  IOAPIC from Intel MP 1.4 tables at `0x0` and `0x400`; `boot_params` is at
+  `0x2000`, the command line starts at `0x20000`, and no ACPI or SMBIOS data is
+  exposed. Host-driven save/restore, pulse-save/restore, and worker restart
+  remain unavailable.
+
+  `microvm` may also expose a dedicated control virtio-console at MMIO
+  `0xd0007000`, IRQ 23. It requires the boot virtio-console, preserves
+  `console=hvc1`, and publishes `nvx_control_tty=hvc2`. The profile fixes
+  boot-before-control discovery order and rejects user overrides that could
+  change it.
 
   `microvm` uses one socket and one die,
   with one core per vCPU, no SMT, xAPIC mode, and contiguous APIC IDs from 0.
