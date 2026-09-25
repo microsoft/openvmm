@@ -6298,6 +6298,7 @@ dependencies = [
  "net_backend_resources",
  "net_tap",
  "netvsp_resources",
+ "nix 0.30.1",
  "nvme_resources",
  "openvmm_build_info",
  "openvmm_defs",
