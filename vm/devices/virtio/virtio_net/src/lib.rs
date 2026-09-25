@@ -12,7 +12,9 @@
 #![forbid(unsafe_code)]
 
 mod buffers;
+mod quiesce;
 pub mod resolver;
+mod saved_state;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,7 @@ use net_backend_resources::mac_address::MacAddress;
 use pal_async::wait::PolledWait;
 use std::future::pending;
 use std::mem::offset_of;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::task::Poll;
 use task_control::AsyncRun;
@@ -53,10 +56,14 @@ use virtio::QueueResources;
 use virtio::VirtioDevice;
 use virtio::VirtioQueue;
 use virtio::VirtioQueueCallbackWork;
+use virtio::device::saved_state::DeviceStateValidator;
 use virtio::in_order::InOrderCompletion;
 use virtio::queue::QueueCompletion;
 use virtio::queue::QueueState;
 use virtio::spec::VirtioDeviceFeatures;
+use vmcore::save_restore::RestoreError;
+use vmcore::save_restore::SaveError;
+use vmcore::save_restore::SavedStateBlob;
 use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromBytes;
@@ -231,6 +238,7 @@ struct Adapter {
     mac_address: MacAddress,
     tx_offload_support: TxOffloadSupport,
     enable_rx_gso: bool,
+    save_restore: Option<saved_state::SaveRestoreConfig>,
 }
 
 pub struct Device {
@@ -240,6 +248,7 @@ pub struct Device {
     driver_source: VmTaskDriverSource,
     /// Per-pair state tracking.
     pairs: Vec<QueuePairState>,
+    lifecycle: saved_state::Lifecycle,
 }
 
 /// Tracks the state of a queue pair through the start_queue lifecycle.
@@ -254,9 +263,15 @@ enum QueuePairState {
         queue_size: u16,
         /// true if this is the RX queue (even index), false if TX (odd).
         is_rx: bool,
+        feature_banks: [u32; 2],
     },
     /// Both queues started, worker running.
     Active,
+    /// Both queues stopped; each transport call takes its corresponding state.
+    Stopped {
+        rx: Option<QueueState>,
+        tx: Option<QueueState>,
+    },
 }
 
 impl VirtioDevice for Device {
@@ -324,8 +339,9 @@ impl VirtioDevice for Device {
         let pair_idx = (idx / 2) as usize;
         let is_rx = idx.is_multiple_of(2);
 
+        self.prepare_queue_start(pair_idx, is_rx, features)?;
         match &self.pairs[pair_idx] {
-            QueuePairState::Empty => {
+            QueuePairState::Empty | QueuePairState::Stopped { .. } => {
                 // First queue of the pair — buffer it.
 
                 // Build the driver for this queue pair
@@ -357,6 +373,7 @@ impl VirtioDevice for Device {
                     queue,
                     queue_size,
                     is_rx,
+                    feature_banks: [features.bank(0), features.bank(1)],
                 };
             }
             QueuePairState::HalfOpen {
@@ -397,6 +414,7 @@ impl VirtioDevice for Device {
                     queue: pending_queue,
                     queue_size: pending_queue_size,
                     is_rx: pending_is_rx,
+                    feature_banks: _,
                 } = prev
                 else {
                     unreachable!()
@@ -444,6 +462,9 @@ impl VirtioDevice for Device {
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
+        if let ControlFlow::Break(state) = self.stop_saved_queue(idx).await {
+            return state;
+        }
         let pair_idx = (idx / 2) as usize;
 
         if pair_idx < self.pairs.len() {
@@ -475,17 +496,44 @@ impl VirtioDevice for Device {
 
     async fn reset(&mut self) {
         self.pairs.fill_with(|| QueuePairState::Empty);
+        self.lifecycle.reset();
+    }
+
+    async fn quiesce_input(&mut self) -> anyhow::Result<()> {
+        self.quiesce_endpoint_input().await
+    }
+
+    async fn resume_input(&mut self) -> anyhow::Result<()> {
+        self.resume_endpoint_input().await
     }
 
     fn supports_save_restore(&self) -> bool {
-        true
+        self.adapter.save_restore.is_some()
+    }
+
+    fn save_device(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {
+        self.save_private_state()
+    }
+
+    fn restore_device(&mut self, state: Option<SavedStateBlob>) -> Result<(), RestoreError> {
+        self.restore_private_state(state)
+    }
+
+    fn device_state_validator(&self) -> DeviceStateValidator {
+        self.private_state_validator()
     }
 }
 
+/// A worker's endpoint queue.
 #[derive(InspectMut)]
-struct EndpointQueueState {
-    #[inspect(mut)]
-    queue: Box<dyn net_backend::Queue>,
+#[inspect(tag = "input")]
+enum EndpointQueueState {
+    /// The queue is in normal operation and gets the RX buffers that the guest
+    /// makes available.
+    Active(#[inspect(mut, rename = "queue")] Box<dyn net_backend::Queue>),
+    /// The input gate holds the queue's host input. See
+    /// [`quiesce::QuiescedEndpointQueue`].
+    Quiesced(#[inspect(mut, flatten)] quiesce::QuiescedEndpointQueue),
 }
 
 #[derive(InspectMut)]
@@ -561,6 +609,7 @@ struct PendingTxPacket {
 pub struct NicBuilder {
     max_queue_pairs: u16,
     enable_rx_gso: bool,
+    save_restore: Option<saved_state::SaveRestoreConfig>,
 }
 
 impl NicBuilder {
@@ -584,6 +633,9 @@ impl NicBuilder {
     /// real backend is ordered; this rejects the misconfiguration up front
     /// rather than letting the device come up and wedge when the guest
     /// activates it.
+    ///
+    /// A device built for save and restore also fails if the backend's queues
+    /// do not support quiesce, which saving the device needs to drain them.
     pub fn build(
         self,
         driver_source: &VmTaskDriverSource,
@@ -594,6 +646,13 @@ impl NicBuilder {
             anyhow::bail!(
                 "network backend '{}' does not complete packets in order; \
                  virtio-net requires an ordered backend",
+                endpoint.endpoint_type()
+            );
+        }
+        if self.save_restore.is_some() && !endpoint.supports_queue_quiesce() {
+            anyhow::bail!(
+                "network backend '{}' does not support queue quiesce; \
+                 virtio-net save and restore requires it",
                 endpoint.endpoint_type()
             );
         }
@@ -616,6 +675,7 @@ impl NicBuilder {
             mac_address,
             tx_offload_support,
             enable_rx_gso: self.enable_rx_gso,
+            save_restore: self.save_restore,
         });
 
         let coordinator = TaskControl::new(CoordinatorState {
@@ -643,6 +703,7 @@ impl NicBuilder {
             pairs: (0..max_queue_pairs)
                 .map(|_| QueuePairState::Empty)
                 .collect(),
+            lifecycle: Default::default(),
         })
     }
 }
@@ -663,6 +724,7 @@ impl Device {
         NicBuilder {
             max_queue_pairs: !0,
             enable_rx_gso: false,
+            save_restore: None,
         }
     }
 }
@@ -685,6 +747,7 @@ impl Device {
                 num_queues,
                 enabled_rx_offloads: negotiated_rx_offload_support(negotiated_features),
                 restart: true,
+                input_quiesced: self.lifecycle.input_quiesced,
             },
         );
     }
@@ -716,7 +779,6 @@ impl Device {
         let coordinator = self.coordinator.state_mut().unwrap();
         let worker_task = &mut coordinator.workers[idx];
         worker_task.insert(&driver, "virtio-net".to_string(), worker);
-        worker_task.start();
     }
 }
 
@@ -725,6 +787,7 @@ struct Coordinator {
     num_queues: u16,
     enabled_rx_offloads: RxOffloadSupport,
     restart: bool,
+    input_quiesced: bool,
 }
 
 struct CoordinatorState {
@@ -785,6 +848,7 @@ impl Coordinator {
                         "failed to restart queues"
                     );
                 }
+                self.establish_input_gate(stop).await?;
                 self.restart = false;
             }
             self.start_workers();
@@ -830,13 +894,23 @@ impl Coordinator {
 
         assert_eq!(queues.len(), self.workers.len());
 
-        for (worker, mut queue) in self.workers.iter_mut().zip(queues) {
+        for (worker, queue) in self.workers.iter_mut().zip(queues) {
             let state = &mut worker.state_mut().unwrap().active_state;
-            let n = state
-                .pending_rx_packets
-                .fill_ready(&mut state.data.rx_ready);
-            queue.rx_avail(&mut state.pending_rx_packets, &state.data.rx_ready[..n]);
-            worker.task_mut().state = Some(EndpointQueueState { queue });
+            // While input is quiesced, a queue that supports quiesce gets no RX
+            // buffers until input resumes.
+            let queue = if self.input_quiesced {
+                EndpointQueueState::gated(queue)
+            } else {
+                Err(queue)
+            };
+            let queue = queue.unwrap_or_else(|mut queue| {
+                let n = state
+                    .pending_rx_packets
+                    .fill_ready(&mut state.data.rx_ready);
+                queue.rx_avail(&mut state.pending_rx_packets, &state.data.rx_ready[..n]);
+                EndpointQueueState::Active(queue)
+            });
+            worker.task_mut().state = Some(queue);
         }
 
         Ok(())
@@ -945,10 +1019,10 @@ impl Worker {
         let epqueue_state = queue.state.as_mut().unwrap();
 
         loop {
-            let did_some_work = self.process_endpoint_rx(epqueue_state.queue.as_mut())?
-                | self.process_virtio_rx(epqueue_state.queue.as_mut(), &check)?
+            let did_some_work = self.process_endpoint_rx(epqueue_state)?
+                | self.process_virtio_rx(epqueue_state, &check)?
                 | self.process_virtio_tx(epqueue_state, &check)?
-                | self.process_endpoint_tx(epqueue_state.queue.as_mut())?;
+                | self.process_endpoint_tx(epqueue_state)?;
 
             if !did_some_work {
                 self.active_state.stats.spurious_wakes.increment();
@@ -964,7 +1038,7 @@ impl Worker {
             let tx_queue = &mut self.virtio_state.tx_queue;
             let rx_queue = &mut self.virtio_state.rx_queue;
             stop.until_stopped(std::future::poll_fn(|cx| {
-                if let Poll::Ready(()) = epqueue_state.queue.poll_ready(cx, pending_rx_packets) {
+                if let Poll::Ready(()) = epqueue_state.poll_ready(cx, pending_rx_packets) {
                     return Poll::Ready(());
                 }
 
@@ -1328,7 +1402,7 @@ impl Worker {
 
     fn process_virtio_rx(
         &mut self,
-        epqueue: &mut dyn net_backend::Queue,
+        epqueue: &mut EndpointQueueState,
         check: &task_control::StopCheck<'_>,
     ) -> Result<bool, WorkerError> {
         // Fill the receive queue with any available buffers.
@@ -1364,7 +1438,7 @@ impl Worker {
         };
         let did_work = !rx_ids.is_empty();
         if did_work {
-            epqueue.rx_avail(&mut self.active_state.pending_rx_packets, rx_ids.as_slice());
+            epqueue.post_rx(&mut self.active_state.pending_rx_packets, rx_ids.as_slice());
         }
         if let Some(cancelled) = cancelled {
             return Err(cancelled.into());
@@ -1374,7 +1448,7 @@ impl Worker {
 
     fn process_endpoint_rx(
         &mut self,
-        epqueue: &mut dyn net_backend::Queue,
+        epqueue: &mut EndpointQueueState,
     ) -> Result<bool, WorkerError> {
         let state = &mut self.active_state;
         let n = epqueue
@@ -1404,7 +1478,7 @@ impl Worker {
 
     fn process_endpoint_tx(
         &mut self,
-        epqueue: &mut dyn net_backend::Queue,
+        epqueue: &mut EndpointQueueState,
     ) -> Result<bool, WorkerError> {
         // Drain completed transmits.
         let n = epqueue
@@ -1437,7 +1511,6 @@ impl Worker {
             return Ok(false);
         }
         let (sync, segments_sent) = queue_state
-            .queue
             .tx_avail(
                 &mut self.active_state.pending_rx_packets,
                 &self.active_state.data.tx_segments,
