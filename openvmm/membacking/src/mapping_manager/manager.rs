@@ -48,6 +48,9 @@ pub struct MappingManagerConfig {
     pub supports_memory_fault_resolution: bool,
     /// Whether guest pages can be locked for direct access.
     pub supports_locking: bool,
+    /// Whether the primary mapper retains guest-memory fault counters for
+    /// diagnostics.
+    pub track_memory_faults: bool,
 }
 
 impl MappingManager {
@@ -87,6 +90,7 @@ impl MappingManager {
                 true,
                 MapperRole::Primary {
                     supports_memory_fault_resolution: config.supports_memory_fault_resolution,
+                    track_memory_faults: config.track_memory_faults,
                 },
             )
             .await?;
@@ -1674,6 +1678,7 @@ mod tests {
                 eager: true,
                 role: MapperRole::Primary {
                     supports_memory_fault_resolution: false,
+                    track_memory_faults: false,
                 },
                 supports_locking: true,
             },
@@ -1718,6 +1723,7 @@ mod tests {
                 eager: true,
                 role: MapperRole::Primary {
                     supports_memory_fault_resolution: false,
+                    track_memory_faults: false,
                 },
                 supports_locking: true,
             },
