@@ -501,6 +501,7 @@ pub fn build_qemu_command(
     let PetriVmConfig {
         name: _,
         arch,
+        machine_profile,
         host_log_levels,
         firmware,
         hibernation_enabled,
@@ -546,6 +547,10 @@ pub fn build_qemu_command(
         "QEMU KVM requires a native guest architecture on Linux"
     );
     // make sure we aren't silently ignoring any configurations
+    assert!(matches!(
+        machine_profile,
+        openvmm_defs::microvm::MachineProfile::Standard
+    ));
     assert!(matches!(
         host_log_levels,
         None | Some(crate::OpenvmmLogConfig::TestDefault)
@@ -738,10 +743,11 @@ mod tests {
         PetriVmConfig {
             name: "test".into(),
             arch,
+            machine_profile: openvmm_defs::microvm::MachineProfile::Standard,
             host_log_levels: None,
             firmware: Firmware::LinuxDirect {
                 kernel: ResolvedArtifact::from_local_path("kernel with spaces".into()),
-                initrd: ResolvedArtifact::from_local_path("base-initrd".into()),
+                initrd: Some(ResolvedArtifact::from_local_path("base-initrd".into())),
             },
             hibernation_enabled: false,
             ipmi_enabled: false,
