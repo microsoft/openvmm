@@ -136,6 +136,7 @@ async fn virtio_net_forced_bounce(
                                     gateway_loopback_proxy_port: None,
                                 }
                                 .into_resource(),
+                                egress_policy: None,
                                 save_restore: false,
                                 static_ipv4: None,
                                 effective_features: None,
