@@ -570,6 +570,18 @@ fn open_regular_file_impl(path: &Path, description: &str) -> anyhow::Result<std:
     Ok(file)
 }
 
+/// Clears `O_NONBLOCK` from the status flags of `file`.
+#[cfg(unix)]
+fn clear_nonblocking(file: &std::fs::File) -> nix::Result<()> {
+    use nix::fcntl::FcntlArg;
+    use nix::fcntl::OFlag;
+    use nix::fcntl::fcntl;
+
+    let flags = OFlag::from_bits_retain(fcntl(file, FcntlArg::F_GETFL)?);
+    fcntl(file, FcntlArg::F_SETFL(flags.difference(OFlag::O_NONBLOCK)))?;
+    Ok(())
+}
+
 fn validate_opened_regular_file(
     file: &std::fs::File,
     description: &str,
