@@ -48,6 +48,7 @@ impl ParsedVirtioFs {
             tag,
             fs,
             num_request_queues,
+            profile: _,
         } = resource;
         anyhow::ensure!(!tag.is_empty(), "virtio-fs tag must not be empty");
         anyhow::ensure!(
@@ -159,6 +160,9 @@ impl ResolveResource<VirtioDeviceHandle, VirtioFsHandle> for VirtioFsResolver {
         resource: VirtioFsHandle,
         input: VirtioResolveInput<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        if let Some(device) = crate::microvm::resolver::resolve(&resource, input.driver_source)? {
+            return Ok(device.into());
+        }
         let ParsedVirtioFs {
             tag,
             backend,
@@ -450,6 +454,7 @@ mod tests {
     use virtio_resources::fs::VirtioFsBackend;
     use virtio_resources::fs::VirtioFsHandle;
     use virtio_resources::fs::VirtioFsWindowsOptions;
+    use virtio_resources::fs::microvm::VirtioFsProfile;
     use vm_resource::ResolveResource;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
@@ -463,6 +468,7 @@ mod tests {
                 windows_options: None,
             },
             num_request_queues: None,
+            profile: VirtioFsProfile::Standard,
         }
     }
 
@@ -584,6 +590,7 @@ mod tests {
                 root_path: "root".to_owned(),
             },
             num_request_queues: None,
+            profile: VirtioFsProfile::Standard,
         };
         let error = ParsedVirtioFs::parse(resource).err().unwrap();
         assert_eq!(

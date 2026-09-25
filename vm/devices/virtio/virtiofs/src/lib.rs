@@ -11,6 +11,8 @@ mod file;
 mod inode;
 #[cfg(test)]
 mod integration_tests;
+mod microvm;
+pub use microvm::profile;
 pub mod resolver;
 #[cfg(windows)]
 mod section;
@@ -32,6 +34,7 @@ use inode::DedupKey;
 use inode::VirtioFsInode;
 use inode::VirtioFsVolume;
 pub use lxutil::LxVolumeOptions;
+use microvm::profile::MicroVmVirtioFsProfile;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -40,7 +43,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-// TODO: Make these configurable.
 // FUSE likes to spam getattr a lot, so having a small timeout on the attributes avoids excessive
 // calls. It also means that a lookup/stat sequence can use the attributes returned by lookup
 // rather than having to call getattr.
@@ -53,11 +55,15 @@ const ENTRY_TIMEOUT: Duration = Duration::from_secs(0);
 
 const MAX_GUEST_BUFFER_SIZE: usize = 1024 * 1024;
 
+/// Linux's `RENAME_EXCHANGE` flag for `renameat2`, which swaps two names.
+const RENAME_EXCHANGE: u32 = 2;
+
 /// Shared mutable state behind a [`VirtioFs`] handle.
 struct VirtioFsInner {
     inodes: RwLock<InodeMap>,
     files: RwLock<HandleMap<Arc<VirtioFsFile>>>,
     mode: VirtioFsMode,
+    microvm_profile: Option<MicroVmVirtioFsProfile>,
 }
 
 /// Distinguishes a single-share device from a multi-share aggregate.
@@ -114,6 +120,8 @@ pub struct VirtioFs {
 
 impl Fuse for VirtioFs {
     fn init(&self, info: &mut SessionInfo) {
+        microvm::fs::configure_session(self, info);
+
         // Indicate we support both readdir and readdirplus.
         if info.capable() & FUSE_DO_READDIRPLUS != 0 {
             info.want |= FUSE_DO_READDIRPLUS;
@@ -148,7 +156,7 @@ impl Fuse for VirtioFs {
             inode.get_attr()?
         };
 
-        Ok(fuse_attr_out::new(ATTRIBUTE_TIMEOUT, attr))
+        Ok(fuse_attr_out::new(self.attribute_timeout(), attr))
     }
 
     fn get_statx(
@@ -175,7 +183,7 @@ impl Fuse for VirtioFs {
             inode.get_statx()?
         };
 
-        Ok(fuse_statx_out::new(ATTRIBUTE_TIMEOUT, flags, statx))
+        Ok(fuse_statx_out::new(self.attribute_timeout(), flags, statx))
     }
 
     fn set_attr(&self, request: &Request, arg: &fuse_setattr_in) -> lx::Result<fuse_attr_out> {
@@ -204,7 +212,7 @@ impl Fuse for VirtioFs {
             inode.set_attr(arg, request.uid())?
         };
 
-        Ok(fuse_attr_out::new(ATTRIBUTE_TIMEOUT, attr))
+        Ok(fuse_attr_out::new(self.attribute_timeout(), attr))
     }
 
     fn lookup(&self, request: &Request, name: &lx::LxStr) -> lx::Result<fuse_entry_out> {
@@ -234,12 +242,13 @@ impl Fuse for VirtioFs {
         let options = util::open_flags(flags)?;
         let inode = self.get_inode(request.node_id())?;
         self.check_open_readonly(&inode, options)?;
+        self.preflight_file_insert()?;
         let reservation = self.reserve_file()?;
         let file = inode.open(options)?;
         let fh = reservation.insert(file)?;
 
         // TODO: Optionally allow caching.
-        Ok(fuse_open_out::new(fh, FOPEN_DIRECT_IO))
+        Ok(fuse_open_out::new(fh, self.open_flags()))
     }
 
     fn create(
@@ -254,6 +263,9 @@ impl Fuse for VirtioFs {
         }
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
+        let path = inode.child_path(name)?;
+        self.preflight_create_inode(&inode, name, &path)?;
+        self.preflight_file_insert()?;
         let inode_reservation = self.reserve_inode()?;
         let file_reservation = self.reserve_file()?;
         let (new_inode, attr, file) =
@@ -266,8 +278,13 @@ impl Fuse for VirtioFs {
         let file = VirtioFsFile::new(file, new_inode);
         let fh = file_reservation.insert(file)?;
         Ok(CreateOut {
-            entry: fuse_entry_out::new(node_id, ENTRY_TIMEOUT, ATTRIBUTE_TIMEOUT, attr),
-            open: fuse_open_out::new(fh, FOPEN_DIRECT_IO),
+            entry: fuse_entry_out::new(
+                node_id,
+                self.entry_timeout(),
+                self.attribute_timeout(),
+                attr,
+            ),
+            open: fuse_open_out::new(fh, self.open_flags()),
         })
     }
 
@@ -282,13 +299,15 @@ impl Fuse for VirtioFs {
         }
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
+        let path = inode.child_path(name)?;
+        self.preflight_new_inode_path(&path)?;
         let reservation = self.reserve_inode()?;
         let (new_inode, attr) = inode.mkdir(name, arg.mode, request.uid(), request.gid())?;
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
             node_id,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            self.entry_timeout(),
+            self.attribute_timeout(),
             attr,
         ))
     }
@@ -304,6 +323,9 @@ impl Fuse for VirtioFs {
         }
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
+        let path = inode.child_path(name)?;
+        microvm::fs::validate_mknod_type(self, arg.mode)?;
+        self.preflight_new_inode_path(&path)?;
         let reservation = self.reserve_inode()?;
         let (new_inode, attr) =
             inode.mknod(name, arg.mode, request.uid(), request.gid(), arg.rdev)?;
@@ -311,8 +333,8 @@ impl Fuse for VirtioFs {
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
             node_id,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            self.entry_timeout(),
+            self.attribute_timeout(),
             attr,
         ))
     }
@@ -326,6 +348,7 @@ impl Fuse for VirtioFs {
         if self.is_synthetic_root(request.node_id()) {
             return Err(lx::Error::EROFS);
         }
+        microvm::fs::check_symlink_allowed(self)?;
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let reservation = self.reserve_inode()?;
@@ -334,8 +357,8 @@ impl Fuse for VirtioFs {
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
             node_id,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            self.entry_timeout(),
+            self.attribute_timeout(),
             attr,
         ))
     }
@@ -348,6 +371,7 @@ impl Fuse for VirtioFs {
         let target_inode = self.get_inode(target)?;
         self.check_writable(&inode)?;
         let alias = inode.child_path(name)?;
+        self.preflight_alias_add(&target_inode, &alias)?;
         let attr = inode.link(name, &target_inode)?;
         target_inode.add_alias(alias);
 
@@ -358,8 +382,8 @@ impl Fuse for VirtioFs {
         // Use the target inode as the reply, with refreshed attributes.
         Ok(fuse_entry_out::new(
             target,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            self.entry_timeout(),
+            self.attribute_timeout(),
             attr,
         ))
     }
@@ -453,6 +477,7 @@ impl Fuse for VirtioFs {
         self.check_writable(&inode)?;
         let old_path = inode.child_path(name)?;
         let new_path = new_inode.child_path(new_name)?;
+        microvm::fs::validate_rename_flags(self, flags)?;
         // Renaming a name onto itself changes nothing on the host, which still
         // fails it as it fails any other rename, such as with ENOENT for a
         // missing name. Every node keeps its names: the bookkeeping of a move
@@ -461,6 +486,7 @@ impl Fuse for VirtioFs {
         if old_path == new_path {
             return inode.rename(name, &new_inode, new_name, flags);
         }
+        self.preflight_rename_aliases(inode.volume_id(), &old_path, &new_path)?;
         inode.rename(name, &new_inode, new_name, flags)?;
         // A POSIX host renames nothing between two hard links of one object,
         // so if the source still reaches the destination's object afterwards,
@@ -633,6 +659,7 @@ impl VirtioFs {
                 inodes: RwLock::new(inodes),
                 files: RwLock::new(HandleMap::new()),
                 mode: VirtioFsMode::Direct,
+                microvm_profile: None,
             }),
         })
     }
@@ -650,19 +677,33 @@ impl VirtioFs {
                 inodes: RwLock::new(InodeMap::new(true)),
                 files: RwLock::new(HandleMap::new()),
                 mode: VirtioFsMode::Aggregate(AggregateState::new()),
+                microvm_profile: None,
             }),
         }
     }
 
     fn lookup_helper(&self, inode: &VirtioFsInode, name: &lx::LxStr) -> lx::Result<fuse_entry_out> {
         let (new_inode, attr) = inode.lookup_child(name)?;
+        self.preflight_inode_insert(&new_inode)?;
         let (_, new_inode_nr) = self.insert_inode(new_inode)?;
         Ok(fuse_entry_out::new(
             new_inode_nr,
-            ENTRY_TIMEOUT,
-            ATTRIBUTE_TIMEOUT,
+            self.entry_timeout(),
+            self.attribute_timeout(),
             attr,
         ))
+    }
+
+    fn attribute_timeout(&self) -> Duration {
+        microvm::fs::attribute_timeout(self)
+    }
+
+    fn entry_timeout(&self) -> Duration {
+        microvm::fs::entry_timeout(self)
+    }
+
+    fn open_flags(&self) -> u32 {
+        microvm::fs::open_flags(self)
     }
 
     /// Removes a file or directory.
@@ -683,10 +724,12 @@ impl VirtioFs {
 
     /// Retrieve the inode with the specified node ID.
     fn get_inode(&self, node_id: u64) -> lx::Result<Arc<VirtioFsInode>> {
-        self.inner.inodes.read().get(node_id).ok_or_else(|| {
+        let inode = self.inner.inodes.read().get(node_id).ok_or_else(|| {
             tracelimit::warn_ratelimited!(node_id, "request for unknown inode");
             lx::Error::EINVAL
-        })
+        })?;
+        inode.validate_confined()?;
+        Ok(inode)
     }
 
     /// Insert a new inode, and returns the assigned node ID as well as a reference to the inode.
@@ -695,7 +738,7 @@ impl VirtioFs {
     /// number, the existing inode is returned, not the passed in one.
     fn insert_inode(&self, inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         let mut inodes = self.inner.inodes.write();
-        inodes.insert(inode)
+        microvm::fs::insert_inode(self, &mut inodes, inode)
     }
 
     /// Reserve an inode ID before performing an operation that creates a host object.
@@ -710,6 +753,7 @@ impl VirtioFs {
             inodes: &self.inner.inodes,
             reservation,
             committed: false,
+            microvm: self.is_microvm(),
         })
     }
 
@@ -736,6 +780,7 @@ impl VirtioFs {
             files: &self.inner.files,
             reservation,
             committed: false,
+            max_handles: microvm::fs::max_handles(self),
         })
     }
 
@@ -749,11 +794,16 @@ struct InodeReservation<'a> {
     inodes: &'a RwLock<InodeMap>,
     reservation: HandleReservation,
     committed: bool,
+    /// Whether the microVM profile's inode and alias limits apply.
+    microvm: bool,
 }
 
 impl InodeReservation<'_> {
     fn insert(mut self, inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         let mut inodes = self.inodes.write();
+        if self.microvm {
+            inodes.preflight_microvm_reserved_insert(&inode)?;
+        }
         let result = inodes.insert_reserved(&self.reservation, inode)?;
         self.committed = true;
         Ok(result)
@@ -772,11 +822,19 @@ struct FileReservation<'a> {
     files: &'a RwLock<HandleMap<Arc<VirtioFsFile>>>,
     reservation: HandleReservation,
     committed: bool,
+    /// The most file handles that the map may hold, if bounded.
+    max_handles: Option<usize>,
 }
 
 impl FileReservation<'_> {
     fn insert(mut self, file: VirtioFsFile) -> lx::Result<u64> {
         let mut files = self.files.write();
+        if self
+            .max_handles
+            .is_some_and(|max_handles| files.values.len() >= max_handles)
+        {
+            return Err(lx::Error::ENOSPC);
+        }
         files
             .insert_reserved(&self.reservation, Arc::new(file))
             .map_err(|_| lx::Error::ENOSPC)?;
@@ -895,8 +953,16 @@ impl<T> HandleMap<T> {
         Arc::ptr_eq(&self.generation, &reservation.generation)
     }
 
+    /// Whether the map can hand out its next handle.
+    ///
+    /// A map never hands out `u64::MAX`: it is the synthetic aggregate root's
+    /// directory handle ([`SYNTHETIC_ROOT_FH`]), and a map that handed it out
+    /// would wrap its next handle to 0, which a microVM restore rejects in a
+    /// saved state. A map whose next handle reaches `u64::MAX` is full instead.
     pub fn can_insert(&self) -> bool {
-        self.next_handle != 0 && !self.values.contains_key(&self.next_handle)
+        self.next_handle != 0
+            && self.next_handle != u64::MAX
+            && !self.values.contains_key(&self.next_handle)
     }
 
     /// Retrieves a value from the map.
@@ -1026,10 +1092,11 @@ impl InodeMap {
 
     /// Returns the dedup entry for `inode`, shared by every insertion path.
     ///
-    /// An existing entry with a different file type is evicted first, so a
-    /// type-replaced host file gets a fresh node id instead of aliasing the
-    /// stale inode. Only `inodes_by_key` is borrowed, so callers can still
-    /// allocate from `inodes_by_node_id` while holding the entry.
+    /// An existing entry that `inode` does not reuse, one with a different
+    /// file type (see [`Self::reuses`]), is evicted first, so a type-replaced
+    /// host file gets a fresh node id instead of aliasing the stale inode.
+    /// Only `inodes_by_key` is borrowed, so callers can still allocate from
+    /// `inodes_by_node_id` while holding the entry.
     fn dedup_entry<'a>(
         inodes_by_key: &'a mut HashMap<DedupKey, (Arc<VirtioFsInode>, u64)>,
         inode: &VirtioFsInode,
@@ -1037,11 +1104,29 @@ impl InodeMap {
         let key = inode.dedup_key();
         if inodes_by_key
             .get(&key)
-            .is_some_and(|(existing, _)| existing.file_type() != inode.file_type())
+            .is_some_and(|(existing, _)| !Self::reuses(existing, inode))
         {
             inodes_by_key.remove(&key);
         }
         inodes_by_key.entry(key)
+    }
+
+    /// Returns whether inserting `inode` reuses `existing`, the inode under
+    /// its dedup key, instead of giving `inode` a node of its own: only an
+    /// object of the same file type does, since one of another type has
+    /// replaced the host object of `existing`.
+    fn reuses(existing: &VirtioFsInode, inode: &VirtioFsInode) -> bool {
+        existing.file_type() == inode.file_type()
+    }
+
+    /// Returns the inode that inserting `inode` reuses, if any: the inode
+    /// under its dedup key, if `inode` reuses it (see [`Self::reuses`]), which
+    /// is the node that the guest holds for the host object of `inode`.
+    fn reused(&self, inode: &VirtioFsInode) -> Option<&Arc<VirtioFsInode>> {
+        self.inodes_by_key
+            .get(&inode.dedup_key())
+            .map(|(existing, _)| existing)
+            .filter(|existing| Self::reuses(existing, inode))
     }
 
     /// Remove an inode with the specified FUSE node ID from the map.
@@ -1562,8 +1647,8 @@ mod tests {
     fn unused_reservations_release_on_drop() {
         let root = tempfile::tempdir().unwrap();
         let fs = VirtioFs::new(root.path(), None).unwrap();
-        fs.inner.files.write().next_handle = u64::MAX;
-        fs.inner.inodes.write().inodes_by_node_id.next_handle = u64::MAX;
+        fs.inner.files.write().next_handle = u64::MAX - 1;
+        fs.inner.inodes.write().inodes_by_node_id.next_handle = u64::MAX - 1;
 
         let file = fs.reserve_file().unwrap();
         let inode = fs.reserve_inode().unwrap();
@@ -1572,8 +1657,8 @@ mod tests {
         drop(file);
         drop(inode);
 
-        assert_eq!(fs.reserve_file().unwrap().reservation.handle, u64::MAX);
-        assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX);
+        assert_eq!(fs.reserve_file().unwrap().reservation.handle, u64::MAX - 1);
+        assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX - 1);
     }
 
     #[test]
@@ -1633,7 +1718,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let fs = VirtioFs::new(root.path(), None).unwrap();
         fs.inner.files.write().next_handle = 0;
-        fs.inner.inodes.write().inodes_by_node_id.next_handle = u64::MAX;
+        fs.inner.inodes.write().inodes_by_node_id.next_handle = u64::MAX - 1;
 
         let result = fs.create(
             &request(FUSE_ROOT_ID),
@@ -1643,7 +1728,7 @@ mod tests {
 
         assert!(matches!(result, Err(lx::Error::ENOSPC)));
         assert!(!root.path().join("file").exists());
-        assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX);
+        assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX - 1);
     }
 
     #[test]
@@ -1651,8 +1736,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("file"), b"original").unwrap();
         let fs = VirtioFs::new(root.path(), None).unwrap();
-        fs.inner.files.write().next_handle = u64::MAX;
-        fs.inner.inodes.write().inodes_by_node_id.next_handle = u64::MAX;
+        fs.inner.files.write().next_handle = u64::MAX - 1;
+        fs.inner.inodes.write().inodes_by_node_id.next_handle = u64::MAX - 1;
 
         let result = fs.create(
             &request(FUSE_ROOT_ID),
@@ -1669,8 +1754,8 @@ mod tests {
             std::fs::read(root.path().join("file")).unwrap(),
             b"original"
         );
-        assert_eq!(fs.reserve_file().unwrap().reservation.handle, u64::MAX);
-        assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX);
+        assert_eq!(fs.reserve_file().unwrap().reservation.handle, u64::MAX - 1);
+        assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX - 1);
     }
 
     #[test]
@@ -1683,7 +1768,7 @@ mod tests {
             .lookup_child(lx::LxStr::from_bytes(b"file"))
             .unwrap();
         let (existing, node_id) = fs.insert_inode(inode).unwrap();
-        fs.inner.inodes.write().inodes_by_node_id.next_handle = u64::MAX;
+        fs.inner.inodes.write().inodes_by_node_id.next_handle = u64::MAX - 1;
 
         let reservation = fs.reserve_inode().unwrap();
         let (inode, _) = root_inode
@@ -1693,7 +1778,7 @@ mod tests {
 
         assert!(Arc::ptr_eq(&existing, &reused));
         assert_eq!(reused_node_id, node_id);
-        assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX);
+        assert_eq!(fs.reserve_inode().unwrap().reservation.handle, u64::MAX - 1);
     }
 
     #[test]
@@ -1807,13 +1892,29 @@ mod tests {
         assert_eq!(second_node_id, FUSE_ROOT_ID + 2);
     }
 
+    /// A map hands out handles up to `u64::MAX - 1` and never `u64::MAX`, the
+    /// synthetic aggregate root's directory handle: a map that reaches it,
+    /// or starts there as a restored map can, is full.
     #[test]
     fn handle_map_stops_after_max_handle() {
-        let mut handles = HandleMap::starting_at(u64::MAX);
+        let mut handles = HandleMap::starting_at(u64::MAX - 1);
 
-        assert_eq!(handles.insert("last"), Some(u64::MAX));
-        assert_eq!(handles.get(u64::MAX), Some(&"last"));
+        assert_eq!(handles.insert("last"), Some(u64::MAX - 1));
+        assert_eq!(handles.get(u64::MAX - 1), Some(&"last"));
         assert_eq!(handles.insert("overflow"), None);
+        assert_eq!(
+            handles.reserve().map(|reservation| reservation.handle),
+            None
+        );
+        assert_eq!(handles.get(u64::MAX), None);
+
+        let mut handles = HandleMap::starting_at(u64::MAX);
+        assert_eq!(
+            handles.reserve().map(|reservation| reservation.handle),
+            None
+        );
+        assert_eq!(handles.insert("reserved"), None);
+        assert_eq!(handles.get(u64::MAX), None);
     }
 
     #[test]
@@ -1852,11 +1953,11 @@ mod tests {
 
     #[test]
     fn handle_map_reuses_latest_released_reservation() {
-        let mut handles = HandleMap::starting_at(u64::MAX);
+        let mut handles = HandleMap::starting_at(u64::MAX - 1);
 
         let reservation = handles.reserve().unwrap();
-        assert_eq!(reservation.handle, u64::MAX);
+        assert_eq!(reservation.handle, u64::MAX - 1);
         handles.release_reservation(&reservation);
-        assert_eq!(handles.insert("last"), Some(u64::MAX));
+        assert_eq!(handles.insert("last"), Some(u64::MAX - 1));
     }
 }

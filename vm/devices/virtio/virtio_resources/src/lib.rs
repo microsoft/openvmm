@@ -41,6 +41,8 @@ pub mod p9 {
 }
 
 pub mod fs {
+    pub mod microvm;
+
     use mesh::MeshPayload;
     use vm_resource::ResourceId;
     use vm_resource::kind::VirtioDeviceHandle;
@@ -52,6 +54,7 @@ pub mod fs {
         /// Number of request queues, each served by its own worker thread.
         /// `None` uses the device default.
         pub num_request_queues: Option<u32>,
+        pub profile: microvm::VirtioFsProfile,
     }
 
     #[derive(MeshPayload, Default)]
