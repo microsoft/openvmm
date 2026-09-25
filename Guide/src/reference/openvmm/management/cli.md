@@ -93,6 +93,9 @@ describes the source definitions.
   with one core per vCPU, no SMT, xAPIC mode, and contiguous APIC IDs from 0.
   Guest-requested snapshot capture and new-process restore are available for
   blockless and fixed-block machines on Linux/KVM, Linux/MSHV, and Windows/WHP.
+
+  Snapshots record microVM ABI value 1 and boot layout value 1, and restore
+  refuses a snapshot of any other value.
 * `--net <IPv4/PREFIX>`: With `--machine microvm`, attach one virtio-net NIC
   at MMIO `0xd0000000`, IRQ 16, on every backend. Prefixes
   `/1` through `/30` are accepted. The first usable subnet address becomes
