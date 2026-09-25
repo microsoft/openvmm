@@ -833,7 +833,7 @@ mod tests {
                 line_set.new_line(0, "test").unwrap()
             };
             let (chipset, devices) = builder.build().unwrap();
-            fixture.units.start().await;
+            fixture.units.start().await.unwrap();
             Self {
                 fixture,
                 chipset,
