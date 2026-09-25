@@ -16,6 +16,22 @@ pub(crate) fn resolve(
 ) -> anyhow::Result<Option<VirtioFsDevice>> {
     let device = match &resource.profile {
         VirtioFsProfile::Standard => return Ok(None),
+        VirtioFsProfile::MicrovmDormant { stable_id } => {
+            anyhow::ensure!(
+                resource.tag == MICROVM_MOUNT_TAG,
+                "microVM virtio-fs tag must be '{}'",
+                MICROVM_MOUNT_TAG
+            );
+            anyhow::ensure!(
+                matches!(resource.fs, VirtioFsBackend::Dormant),
+                "dormant microVM virtio-fs cannot have an active backend"
+            );
+            anyhow::ensure!(
+                matches!(resource.num_request_queues, None | Some(1)),
+                "microVM virtio-fs has exactly one request queue"
+            );
+            VirtioFsDevice::new_microvm_dormant(driver_source, stable_id.clone(), None)?
+        }
         VirtioFsProfile::Microvm {
             stable_id,
             root_identity,
@@ -171,6 +187,30 @@ mod tests {
         };
         assert!(resolve_with_queues(driver.clone(), MICROVM_MOUNT_TAG, host_fs(), Some(1)).is_ok());
         assert!(resolve_with_queues(driver, MICROVM_MOUNT_TAG, host_fs(), Some(2)).is_err());
+    }
+
+    #[async_test]
+    async fn microvm_dormant_profile_rejects_multiple_request_queues(driver: DefaultDriver) {
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        let control = virtio::VirtioDeviceControl::new();
+        let resolve = |num_request_queues| {
+            VirtioFsResolver.resolve(
+                VirtioFsHandle {
+                    tag: MICROVM_MOUNT_TAG.to_owned(),
+                    fs: VirtioFsBackend::Dormant,
+                    num_request_queues,
+                    profile: VirtioFsProfile::MicrovmDormant {
+                        stable_id: MICROVM_ATTACHMENT_ID.to_owned(),
+                    },
+                },
+                VirtioResolveInput {
+                    driver_source: &driver_source,
+                    control: &control,
+                },
+            )
+        };
+        assert!(resolve(Some(1)).is_ok());
+        assert!(resolve(Some(2)).is_err());
     }
 
     #[async_test]
