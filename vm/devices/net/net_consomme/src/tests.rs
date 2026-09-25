@@ -20,6 +20,8 @@ use smoltcp::wire::EthernetRepr;
 use std::task::Waker;
 use test_with_tracing::test;
 
+mod egress;
+
 fn gateway_arp_request(params: &ConsommeParams) -> Vec<u8> {
     let ethernet = EthernetRepr {
         src_addr: params.client_mac,
