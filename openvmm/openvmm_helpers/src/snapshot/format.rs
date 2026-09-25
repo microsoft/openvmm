@@ -1,10 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Snapshot manifest format identifiers.
+//! Snapshot manifest format identifiers, capture tiers, restore policies,
+//! configuration sections, and artifact names.
 
 use super::MANIFEST_VERSION;
 use super::SnapshotManifest;
+use super::microvm;
 use mesh::payload::Timestamp;
 use sha2::Digest;
 
@@ -12,6 +14,26 @@ const FORMAT_MAGIC: &[u8] = b"OPENVMM_SNAPSHOT_V1\0";
 const SAVED_STATE_SCHEMA_VERSION: u32 = 1;
 const SAVED_STATE_ROOT_TYPE: &str = "openvmm.SavedState";
 pub(super) const SHA256_SIZE: usize = 32;
+/// Fleet-wide snapshot captured before image and sandbox configuration is consumed.
+pub const SNAPSHOT_TIER_PLATFORM: &str = "platform";
+/// Tenant-scoped snapshot captured at a warm workload handoff point.
+pub const SNAPSHOT_TIER_WORKLOAD_START: &str = "workload-start";
+/// Single-instance checkpoint captured during a live workload.
+pub const SNAPSHOT_TIER_INSTANCE_CHECKPOINT: &str = "instance-checkpoint";
+/// Reusable restore policy for snapshots that create independent instances.
+pub const SNAPSHOT_RESTORE_POLICY_CLONE: &str = "clone";
+/// Single-use restore policy for snapshots that continue one instance.
+pub const SNAPSHOT_RESTORE_POLICY_RESUME: &str = "resume";
+/// The invariant configuration section was consumed before capture.
+pub const SNAPSHOT_CONFIG_INVARIANTS: u32 = 1 << 0;
+/// The image-binding configuration section was consumed before capture.
+pub const SNAPSHOT_CONFIG_IMAGE_BINDING: u32 = 1 << 1;
+/// The per-sandbox configuration section was consumed before capture.
+pub const SNAPSHOT_CONFIG_SANDBOX: u32 = 1 << 2;
+pub(super) const SNAPSHOT_CONFIG_ALL: u32 =
+    SNAPSHOT_CONFIG_INVARIANTS | SNAPSHOT_CONFIG_IMAGE_BINDING | SNAPSHOT_CONFIG_SANDBOX;
+
+pub(super) const RESUME_CLAIM_FILE_NAME: &str = "resume.claim";
 /// Fixed snapshot-relative name of a paired scratch image.
 pub const SCRATCH_FILE_NAME: &str = "scratch.img";
 
@@ -35,6 +57,9 @@ impl Default for SnapshotManifest {
             format_magic: FORMAT_MAGIC.to_vec(),
             saved_state_schema_version: SAVED_STATE_SCHEMA_VERSION,
             saved_state_root_type: SAVED_STATE_ROOT_TYPE.to_owned(),
+            snapshot_tier: String::new(),
+            restore_policy: String::new(),
+            consumed_config_sections: 0,
             snapshot_id: guid::Guid::ZERO,
         }
     }
@@ -84,4 +109,10 @@ pub(super) fn validate_header(manifest: &SnapshotManifest) -> anyhow::Result<u64
         manifest.saved_state_root_type
     );
     Ok(manifest.state_size_bytes)
+}
+
+/// Validates the manifest's capture tier, restore policy, and consumed
+/// configuration sections against its machine contract.
+pub(super) fn validate_manifest_contents(manifest: &SnapshotManifest) -> anyhow::Result<()> {
+    microvm::validate_snapshot_tier(manifest)
 }
