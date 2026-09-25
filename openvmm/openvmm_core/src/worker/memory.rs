@@ -361,9 +361,29 @@ impl RamPlan<'_> {
 
     pub async fn build(
         self,
+        builder: GuestMemoryBuilder,
+        layout: &MemoryLayout,
+        driver: &impl Spawn,
+    ) -> anyhow::Result<BuiltMemory> {
+        self.build_with(builder, layout, driver, |builder, _, _, _| Ok(builder))
+            .await
+    }
+
+    /// Builds guest memory as [`Self::build`] does, after `add_backings` adds
+    /// backings of its own. It receives each node's RAM ranges, the number of
+    /// nodes with RAM, and the existing guest RAM mapping, and a node's ranges
+    /// that it removes get no backing of their own.
+    pub async fn build_with(
+        self,
         mut builder: GuestMemoryBuilder,
         layout: &MemoryLayout,
         driver: &impl Spawn,
+        add_backings: impl FnOnce(
+            GuestMemoryBuilder,
+            &mut [Vec<MemoryRange>],
+            usize,
+            &mut Option<(Mappable, FileMappingMode)>,
+        ) -> anyhow::Result<GuestMemoryBuilder>,
     ) -> anyhow::Result<BuiltMemory> {
         let Self {
             numa,
@@ -428,6 +448,12 @@ impl RamPlan<'_> {
                 Some((Mappable::from(fd), FileMappingMode::CopyOnWrite))
             }
         };
+        builder = add_backings(
+            builder,
+            &mut ranges_by_node,
+            nodes_with_ranges,
+            &mut existing_mappable,
+        )?;
         for (vnode, ranges) in ranges_by_node.into_iter().enumerate() {
             if ranges.is_empty() {
                 continue;

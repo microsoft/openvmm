@@ -1158,6 +1158,8 @@ impl InitializedVm {
     {
         let acpi_hotplug_port_count =
             pcie_topology::acpi_hotplug_port_count(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
+        let lazy_memory_registration =
+            microvm::uses_lazy_memory_registration(&cfg, guest_ram.as_ref());
         let ram_plan =
             super::memory::prepare(&cfg.numa, &cfg.hypervisor, &cfg.load_mode, guest_ram)?;
         let node_mem_sizes = ram_plan.boot_ram_sizes();
@@ -1289,6 +1291,7 @@ impl InitializedVm {
         #[cfg(guest_arch = "aarch64")]
         let device_assignment_msi_iova_range =
             resolve_device_assignment_msi_iova_range(platform_info.device_assignment_msi_iova);
+        let user_mode_memory_faults = !lazy_memory_registration;
 
         let partition_prototype = openvmm_defs::profile::ProfileSpan::start();
         let proto = hypervisor
@@ -1300,8 +1303,8 @@ impl InitializedVm {
                 nested_virt: cfg.hypervisor.nested_virt,
                 #[cfg(guest_arch = "aarch64")]
                 device_assignment_msi_iova_range,
-                user_mode_memory_faults: true,
-                lazy_memory_registration: false,
+                user_mode_memory_faults,
+                lazy_memory_registration,
                 versioned_cpu_contract: microvm::uses_versioned_cpu_contract(cfg.machine_profile),
             })
             .context("failed to create the prototype partition")?;
@@ -1371,6 +1374,7 @@ impl InitializedVm {
         };
         let resolved_layout = resolve_memory_layout(MemoryLayoutInput {
             node_mem_sizes: &node_mem_sizes,
+            memory_capacity: cfg.microvm.memory_capacity,
             layout: cfg.layout.clone(),
             pcie_root_complexes: &cfg.pcie_root_complexes,
             virtio_mmio_count,
@@ -1523,9 +1527,30 @@ impl InitializedVm {
             manager: mut memory_manager,
             ram_control,
             resize: ram_resize,
-        } = ram_plan
-            .build(memory_builder, &mem_layout, &driver_source.simple())
-            .await?;
+        } = if cfg.microvm.snapshot_memory_ranges.is_empty() {
+            ram_plan
+                .build(memory_builder, &mem_layout, &driver_source.simple())
+                .await?
+        } else {
+            ram_plan
+                .build_with(
+                    memory_builder,
+                    &mem_layout,
+                    &driver_source.simple(),
+                    |memory_builder, ranges_by_node, nodes_with_ranges, existing_mappable| {
+                        microvm::add_snapshot_restore_backing(
+                            memory_builder,
+                            cfg.machine_profile,
+                            &cfg.microvm,
+                            &cfg.numa,
+                            ranges_by_node,
+                            nodes_with_ranges,
+                            existing_mappable,
+                        )
+                    },
+                )
+                .await?
+        };
         cow_map_view.complete("startup", "cow_map_view", guest_memory_counters);
         let gm = memory_manager
             .client()
