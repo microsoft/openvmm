@@ -1017,8 +1017,9 @@ impl VmTimerPeriodic {
     /// Returns `Poll::Ready(now)` when the timer is past-due, returning
     /// `Poll::Pending` otherwise. A ready poll accounts at once for every
     /// deadline up to `now`, however many periods VM time skipped, as it does
-    /// across a downtime, and the timer then waits for the first deadline
-    /// after `now`, a whole number of periods after the timer started.
+    /// when a restore installs a later VM time, and the timer then waits for
+    /// the first deadline after `now`, a whole number of periods after the
+    /// timer started.
     pub fn poll_timeout(&mut self, cx: &mut Context<'_>) -> Poll<VmTime> {
         match self.inner {
             VmTimerPeriodicInner::Stopped => {
@@ -1156,8 +1157,8 @@ mod tests {
                 // time truncates to 1220 units of 100 ns.
                 timer.start(Duration::from_nanos(122_070));
                 let period = 1220;
-                // VM time moves 30 days ahead, as it does across a downtime,
-                // which leaves some 21 billion periods behind.
+                // A restore moves VM time 30 days ahead, which leaves some 21
+                // billion periods behind.
                 let now = VmTime::from_100ns(30 * 24 * 60 * 60 * 10_000_000);
                 keeper.restore(SavedState::from_vmtime(now)).await;
                 assert_eq!(
