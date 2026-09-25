@@ -5,6 +5,7 @@
 
 use anyhow::Context;
 use mesh::CancelContext;
+use openvmm_defs::rpc::SnapshotQuiesceError;
 use petri::PetriHaltReason;
 use petri::PetriVmBuilder;
 use petri::openvmm::OpenVmmPetriBackend;

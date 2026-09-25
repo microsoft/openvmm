@@ -1628,6 +1628,8 @@ impl VmService {
                     saved_state,
                     guest_ram: shared_memory.map(GuestRamSource::MapShared),
                     snapshot_restore_guards: None,
+                    snapshot_boundary_requests: None,
+                    snapshot_ready: None,
                     restore_ready_sink: None,
                     rpc: recv,
                     notify: notify_send,
