@@ -59,6 +59,15 @@ pub struct SnapshotManifest {
     /// Fully qualified protobuf root type stored in `state.bin`.
     #[mesh(14)]
     pub saved_state_root_type: String,
+    /// Sandbox capture tier. Empty for blockless microVM snapshots.
+    #[mesh(15)]
+    pub snapshot_tier: String,
+    /// `clone` for reusable artifacts or `resume` for single-use artifacts.
+    #[mesh(16)]
+    pub restore_policy: String,
+    /// Bitmask of configuration sections consumed before capture.
+    #[mesh(17)]
+    pub consumed_config_sections: u32,
     /// Unique snapshot identifier generated at save time. Zero if the manifest
     /// has no snapshot ID.
     #[mesh(18, encoding = "mesh::payload::encoding::ZeroCopyEncoding")]
@@ -80,6 +89,7 @@ pub fn validate_manifest(
     expected_page_size: u32,
 ) -> anyhow::Result<()> {
     format::validate_header(manifest)?;
+    format::validate_manifest_contents(manifest)?;
 
     if manifest.architecture != expected_arch {
         anyhow::bail!(
