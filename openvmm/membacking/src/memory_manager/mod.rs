@@ -67,6 +67,15 @@ pub struct GuestMemoryManager {
     dynamic_ram: Option<dynamic_ram::DynamicRamClient>,
 }
 
+/// Aggregate guest-physical fault counters for a memory manager.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MemoryFaultCounters {
+    /// Guest memory faults resolved through the VMM.
+    pub guest_faults: u64,
+    /// Bytes returned to the backend while resolving those faults.
+    pub populated_bytes: u64,
+}
+
 /// A single RAM backing allocation — one memfd or anonymous region.
 #[derive(Debug)]
 struct RamBacking {
@@ -385,6 +394,7 @@ pub struct GuestMemoryBuilder {
     pin_mappings: bool,
     x86_legacy_support: bool,
     supports_memory_fault_resolution: bool,
+    track_memory_faults: bool,
     backing_requests: Vec<RamBackingRequest>,
     supports_locking: bool,
     reclaim: Option<dynamic_ram::DynamicRam>,
@@ -398,6 +408,7 @@ impl GuestMemoryBuilder {
             pin_mappings: false,
             x86_legacy_support: false,
             supports_memory_fault_resolution: false,
+            track_memory_faults: false,
             backing_requests: Vec::new(),
             supports_locking: true,
             reclaim: None,
@@ -442,6 +453,12 @@ impl GuestMemoryBuilder {
     /// via [`GuestMemoryManager::memory_fault_resolver`].
     pub fn supports_memory_fault_resolution(mut self, enable: bool) -> Self {
         self.supports_memory_fault_resolution = enable;
+        self
+    }
+
+    /// Enables guest-memory fault accounting for diagnostics.
+    pub fn track_memory_faults(mut self, enable: bool) -> Self {
+        self.track_memory_faults = enable;
         self
     }
 
@@ -669,6 +686,7 @@ impl GuestMemoryBuilder {
                 supports_memory_fault_resolution: self.supports_memory_fault_resolution,
                 supports_locking: self.supports_locking,
                 supports_reclaim: reclaim.is_some(),
+                track_memory_faults: self.track_memory_faults,
             },
         )
         .await
@@ -858,6 +876,15 @@ impl GuestMemoryManager {
     pub fn client(&self) -> GuestMemoryClient {
         GuestMemoryClient {
             mapping_manager: self.mapping_manager.client().clone(),
+        }
+    }
+
+    /// Returns aggregate guest-physical fault and population counters.
+    pub fn fault_counters(&self) -> MemoryFaultCounters {
+        let counters = self.va_mapper.fault_counters();
+        MemoryFaultCounters {
+            guest_faults: counters.guest_faults,
+            populated_bytes: counters.populated_bytes,
         }
     }
 
