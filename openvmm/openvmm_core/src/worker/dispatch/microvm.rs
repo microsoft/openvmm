@@ -25,6 +25,7 @@ use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VmWorkerParameters;
 use std::sync::Arc;
 use virtio::VirtioMmioDevice;
+use virtio::VirtioMmioInterruptMode;
 use virtio::resolve::ResolvedVirtioDevice;
 #[cfg(guest_arch = "x86_64")]
 use vm_loader::InitialLoad;
@@ -141,7 +142,7 @@ impl LoadedVm {
 fn virtio_mmio_config(
     id: &str,
     chipset_mmio: ChipsetMmioRanges,
-) -> anyhow::Result<(u64, u64, u32, u64)> {
+) -> anyhow::Result<(u64, u64, u32, u64, VirtioMmioInterruptMode)> {
     let (start, irq) = match id {
         "virtio-console" => (
             openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_MMIO_BASE,
@@ -159,7 +160,11 @@ fn virtio_mmio_config(
     );
     // The fixed slots expose split rings only.
     let disabled_features = 1 << 34;
-    Ok((start, len, irq, disabled_features))
+    let interrupt_mode = VirtioMmioInterruptMode::SharedStatus {
+        status_gpa: openvmm_defs::microvm::microvm_virtio_status_gpa(start)
+            .context("microVM slot has no shared-status word")?,
+    };
+    Ok((start, len, irq, disabled_features, interrupt_mode))
 }
 
 /// Assigns the fixed virtio-mmio slots of the microVM profile to devices, in
@@ -184,12 +189,12 @@ impl VirtioMmioSlots {
         device: ResolvedVirtioDevice,
         control: virtio::VirtioDeviceControl,
     ) -> anyhow::Result<()> {
-        let (mmio_start, mmio_len, irq, disabled_features) =
+        let (mmio_start, mmio_len, irq, disabled_features, interrupt_mode) =
             virtio_mmio_config(id, self.chipset_mmio)?;
         let id = format!("{id}-{mmio_start}");
         let gm = gm.clone();
         chipset_builder.arc_mutex_device(id).try_add(|services| {
-            VirtioMmioDevice::new_with_disabled_features(
+            VirtioMmioDevice::new_with_disabled_features_and_interrupt_mode(
                 device.0,
                 control,
                 &driver_source.simple(),
@@ -199,6 +204,7 @@ impl VirtioMmioSlots {
                 mmio_start,
                 mmio_len,
                 disabled_features,
+                interrupt_mode,
             )
         })?;
         Ok(())
