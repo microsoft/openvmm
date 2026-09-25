@@ -807,6 +807,16 @@ pub fn microvm_machine_contract(
     Ok(contract)
 }
 
+/// Returns whether restore must hold external device input until guest repair completes.
+pub fn requires_post_restore_gate(manifest: &SnapshotManifest) -> bool {
+    manifest.machine_contract.as_ref().is_some_and(|contract| {
+        matches!(
+            contract.microvm_abi_version,
+            openvmm_defs::microvm::MICROVM_ABI_VERSION_2
+        )
+    }) && !manifest.snapshot_tier.is_empty()
+}
+
 pub(super) fn paired_scratch_block(
     manifest: &SnapshotManifest,
 ) -> Option<&SnapshotMicrovmSandboxBlock> {
