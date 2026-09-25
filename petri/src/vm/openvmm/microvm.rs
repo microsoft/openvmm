@@ -23,6 +23,7 @@ use pal_async::socket::WriteHalf;
 use pal_async::task::Spawn;
 use petri_artifacts_common::tags::MachineArch;
 use serial_core::resources::DisconnectedSerialBackendHandle;
+use std::time::Duration;
 use unix_socket::UnixStream;
 use vm_resource::IntoResource;
 use vm_resource::Resource;
