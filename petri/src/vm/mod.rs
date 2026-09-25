@@ -1223,6 +1223,12 @@ impl<T: PetriVmmBackend> PetriVmBuilder<T> {
                 .uefi_config_mut()
                 .expect("vpci boot requires uefi")
                 .enable_vpci_boot = true;
+        } else if self.boot_device_type.requires_uefi_vpci_boot() {
+            // UEFI also boots NVMe from emulated PCIe through its vPCI boot
+            // support, which a boot without UEFI, such as Linux direct, lacks.
+            if let Some(uefi) = self.config.firmware.uefi_config_mut() {
+                uefi.enable_vpci_boot = true;
+            }
         }
 
         let builder = if let Some(boot_drive) = self.config.firmware.boot_drive(
@@ -3460,6 +3466,13 @@ impl BootDeviceType {
         )
     }
 
+    /// Whether UEFI, when it boots the VM, must enable its vPCI boot support.
+    ///
+    /// The firmware also uses this flag to enable NVMe boot from emulated PCIe.
+    fn requires_uefi_vpci_boot(&self) -> bool {
+        self.requires_vpci_boot() || matches!(self, BootDeviceType::PcieNvme)
+    }
+
     fn requires_vmbus(&self) -> bool {
         match self {
             BootDeviceType::None
@@ -4692,6 +4705,7 @@ impl<T: PetriVmmBackend> PetriGuestPaths for PetriVmBuilder<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BootDeviceType;
     use crate::Drive;
     use crate::VmbusStorageController;
     use crate::VmbusStorageType;
@@ -4884,6 +4898,13 @@ mod tests {
             assert_eq!(error.to_string(), "original test failure");
             assert_eq!(inspect_attachment_count(&log_source), 1);
         }
+    }
+
+    #[test]
+    fn pcie_nvme_requires_uefi_vpci_boot_without_using_vpci() {
+        assert!(BootDeviceType::PcieNvme.requires_uefi_vpci_boot());
+        assert!(!BootDeviceType::PcieNvme.requires_vpci_boot());
+        assert!(!BootDeviceType::PcieVirtioBlk.requires_uefi_vpci_boot());
     }
 
     #[test]
