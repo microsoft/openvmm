@@ -131,11 +131,9 @@ impl FromStr for MicrovmSandboxBlockCli {
             .context("expected ROLE:DISK for --microvm-sandbox-block")?;
         let role = match role {
             "distro" => MicrovmSandboxBlockRole::Distro,
-            "runtime" => MicrovmSandboxBlockRole::Runtime,
-            "custom" => MicrovmSandboxBlockRole::Custom,
             "scratch" => MicrovmSandboxBlockRole::Scratch,
             _ => anyhow::bail!(
-                "unknown microVM sandbox block role '{role}'; expected distro, runtime, custom, or scratch"
+                "unknown microVM sandbox block role '{role}'; expected distro or scratch"
             ),
         };
         Ok(Self {
@@ -211,19 +209,11 @@ impl Options {
                 !self.memory.hugepages,
                 "microVM snapshot capture does not support explicit hugepage backing"
             );
-            anyhow::ensure!(
-                self.microvm.microvm_sandbox_block.is_empty(),
-                "microVM snapshot capture does not yet support sandbox blocks"
-            );
         }
         if self.restore_snapshot.is_some() {
             anyhow::ensure!(
                 self.net.is_empty(),
                 "microVM restore takes network addressing from saved state; do not pass --net"
-            );
-            anyhow::ensure!(
-                self.microvm.microvm_sandbox_block.is_empty(),
-                "microVM restore does not yet support sandbox blocks"
             );
         }
         anyhow::ensure!(
@@ -534,15 +524,7 @@ mod tests {
         .unwrap();
         capture.validate_microvm_options().unwrap();
 
-        for extra in [
-            vec!["--memory", "size=1G,shared=off"],
-            vec![
-                "--microvm-sandbox-block",
-                "distro:mem:1M,ro",
-                "--microvm-sandbox-block",
-                "scratch:mem:1M",
-            ],
-        ] {
+        for extra in [vec!["--memory", "size=1G,shared=off"]] {
             let options = Options::try_parse_from(
                 [
                     "openvmm",
@@ -581,17 +563,6 @@ mod tests {
         .unwrap();
         assert_eq!(restore.memory, Default::default());
         restore.validate_microvm_options().unwrap();
-        let restore_blocks = Options::try_parse_from([
-            "openvmm",
-            "--machine",
-            "microvm",
-            "--restore-snapshot",
-            "snapshot",
-            "--microvm-sandbox-block",
-            "distro:mem:1M,ro",
-        ])
-        .unwrap();
-        assert!(restore_blocks.validate_microvm_options().is_err());
     }
 
     #[cfg(guest_arch = "x86_64")]
@@ -720,14 +691,35 @@ mod tests {
             "--microvm-sandbox-block",
             "distro:mem:1M,ro",
             "--microvm-sandbox-block",
-            "runtime:mem:1M,ro",
-            "--microvm-sandbox-block",
-            "custom:mem:1M,ro",
-            "--microvm-sandbox-block",
             "scratch:mem:1M",
         ])
         .unwrap();
         valid.validate_microvm_options().unwrap();
+
+        // Unknown roles are rejected.
+        for role in ["runtime", "custom"] {
+            let block = format!("{role}:mem:1M,ro");
+            let error = Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--microvm-sandbox-block",
+                "distro:mem:1M,ro",
+                "--microvm-sandbox-block",
+                &block,
+                "--microvm-sandbox-block",
+                "scratch:mem:1M",
+            ])
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(
+                error.contains(&format!(
+                    "unknown microVM sandbox block role '{role}'; expected distro or scratch"
+                )),
+                "{error}"
+            );
+        }
 
         for args in [
             vec![
@@ -747,6 +739,17 @@ mod tests {
                 "distro:mem:1M,ro",
                 "--microvm-sandbox-block",
                 "distro:mem:1M,ro",
+                "--microvm-sandbox-block",
+                "scratch:mem:1M",
+            ],
+            vec![
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--microvm-sandbox-block",
+                "distro:mem:1M,ro",
+                "--microvm-sandbox-block",
+                "scratch:mem:1M",
                 "--microvm-sandbox-block",
                 "scratch:mem:1M",
             ],
