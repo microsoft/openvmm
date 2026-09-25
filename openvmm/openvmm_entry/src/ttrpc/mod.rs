@@ -1811,6 +1811,7 @@ impl VmService {
                     cfg: config,
                     restore: worker_restore,
                     guest_ram,
+                    snapshot_restore_guards: None,
                     rpc: recv,
                     notify: notify_send,
                 },
