@@ -60,7 +60,7 @@ impl AsyncResolveResource<ChipsetDeviceHandleKind, MicrovmPortbHandle> for Micro
             )
             .await
             .map_err(ResolveMicrovmPortbError::ResolveBackend)?;
-        Ok(MicrovmPortb::new(io.0).into())
+        Ok(MicrovmPortb::new(io.0, resource.generation_id, resource.restore_entropy).into())
     }
 }
 
