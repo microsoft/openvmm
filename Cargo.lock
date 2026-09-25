@@ -6414,6 +6414,7 @@ dependencies = [
  "openvmm_defs",
  "pal",
  "pal_async",
+ "sha2",
  "sparse_mmap",
  "tempfile",
  "test_with_tracing",
