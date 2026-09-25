@@ -195,28 +195,50 @@ impl LoadedVm {
             return true;
         };
 
-        // The gate waits for every unit. When a unit fails it, roll it back
-        // and let the guest continue without a snapshot; only a failed
-        // rollback ends the VM.
-        let input_gate = openvmm_defs::profile::ProfileSpan::start();
-        if let Err(error) = self.state_units.quiesce_input_for_save().await {
-            tracelimit::error_ratelimited!(
-                error = error.as_ref() as &dyn std::error::Error,
-                "failed to gate host input before snapshot boundary"
-            );
-            if let Err(resume_error) = self.state_units.resume_input_after_save().await {
-                tracelimit::error_ratelimited!(
-                    error = resume_error.as_ref() as &dyn std::error::Error,
-                    "failed to roll back the host-input gate; terminating VM worker"
-                );
+        if self.snapshot_restore.input_gated {
+            // A boundary under the armed post-restore input gate is the
+            // guest's acknowledgement of the restore. One that the run loop
+            // handles only after the gate's deadline is too late, and stops
+            // the VM as the deadline does. One in time stops the deadline,
+            // which the run loop does not watch while the boundary is
+            // established; the boundary then holds the acknowledged VM,
+            // still gated, until the controller releases it or rolls it
+            // back, and one that fails to establish tears the VM down.
+            if self
+                .snapshot_restore
+                .gate_deadline
+                .is_some_and(|deadline| deadline <= pal_async::timer::Instant::now())
+            {
                 request.transaction_complete.complete(());
+                self.handle_restore_gate_timeout().await;
                 return false;
             }
-            request.release_write.send(());
-            request.transaction_complete.complete(());
-            return true;
+            self.snapshot_restore.gate_deadline = None;
         }
-        input_gate.complete("capture", "input_gate", Default::default());
+        if !self.snapshot_restore.input_gated {
+            // The gate waits for every unit. When a unit fails it, roll it
+            // back and let the guest continue without a snapshot; only a
+            // failed rollback ends the VM.
+            let input_gate = openvmm_defs::profile::ProfileSpan::start();
+            if let Err(error) = self.state_units.quiesce_input_for_save().await {
+                tracelimit::error_ratelimited!(
+                    error = error.as_ref() as &dyn std::error::Error,
+                    "failed to gate host input before snapshot boundary"
+                );
+                if let Err(resume_error) = self.state_units.resume_input_after_save().await {
+                    tracelimit::error_ratelimited!(
+                        error = resume_error.as_ref() as &dyn std::error::Error,
+                        "failed to roll back the host-input gate; terminating VM worker"
+                    );
+                    request.transaction_complete.complete(());
+                    return false;
+                }
+                request.release_write.send(());
+                request.transaction_complete.complete(());
+                return true;
+            }
+            input_gate.complete("capture", "input_gate", Default::default());
+        }
 
         let vp_stop_at_io_boundary = openvmm_defs::profile::ProfileSpan::start();
         match self
@@ -266,9 +288,16 @@ impl LoadedVm {
             .stop_guard
             .take()
             .context("snapshot boundary is missing its vCPU stop guard")?;
+        let restore_gate_profile = self.snapshot_restore.gate_profile.take();
         self.snapshot_boundary.capture_wall_clock = None;
+        self.snapshot_restore.gate_timeout = None;
+        self.snapshot_restore.gate_deadline = None;
+        self.snapshot_restore.input_gated = false;
         transaction_complete.complete(());
         drop(stop_guard);
+        if let Some(profile) = restore_gate_profile {
+            profile.complete_milestone("restore", "guest_repair_gate", Default::default());
+        }
         Ok(())
     }
 
