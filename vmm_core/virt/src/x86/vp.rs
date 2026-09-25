@@ -2469,6 +2469,7 @@ mod tests {
             dr6_tsx_broken: false,
             nxe_forced_on: false,
             nested_virt: false,
+            ..crate::x86::tests::basic_caps()
         }
     }
 
