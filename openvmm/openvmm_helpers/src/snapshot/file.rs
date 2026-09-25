@@ -3,8 +3,11 @@
 
 //! Size limits for the snapshot files that restore reads into memory.
 
+use super::fs::opened_file_generation;
+use anyhow::Context;
 use std::io::Read;
-use std::path::Path;
+use std::io::Seek;
+use std::io::SeekFrom;
 
 #[derive(Clone, Copy)]
 pub(super) struct SnapshotFile {
@@ -32,10 +35,24 @@ impl SnapshotFile {
         Ok(())
     }
 
-    pub(super) fn read(self, dir: &Path) -> anyhow::Result<Vec<u8>> {
-        let file = fs_err::File::open(dir.join(self.name))?;
-        let len = file.metadata()?.len();
-        self.read_bounded(file, len)
+    /// Reads the file through a handle that restore opened relative to the
+    /// snapshot's directory. The file must not change while it is read.
+    pub(super) fn read_opened(self, file: &std::fs::File) -> anyhow::Result<Vec<u8>> {
+        let generation = opened_file_generation(file, self.name)?;
+        let mut reader = file
+            .try_clone()
+            .with_context(|| format!("failed to duplicate the {} handle", self.name))?;
+        reader
+            .seek(SeekFrom::Start(0))
+            .with_context(|| format!("failed to rewind {}", self.name))?;
+        let bytes = self.read_bounded(reader, generation.length())?;
+        anyhow::ensure!(
+            bytes.len() as u64 == generation.length()
+                && opened_file_generation(file, self.name)? == generation,
+            "{} changed while it was being read",
+            self.name,
+        );
+        Ok(bytes)
     }
 
     fn read_bounded(self, reader: impl Read, len: u64) -> anyhow::Result<Vec<u8>> {

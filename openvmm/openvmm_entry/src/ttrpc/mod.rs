@@ -761,9 +761,10 @@ enum VmLifecycle {
 
 struct RestoreParameters {
     source_dir: PathBuf,
-    /// The opened snapshot, whose manifest was already validated against the
-    /// caller's expectations.
-    snapshot: openvmm_helpers::snapshot::restore::OpenedSnapshot,
+    /// The snapshot manifest, already validated against the caller's
+    /// expectations and the host.
+    manifest: openvmm_helpers::snapshot::SnapshotManifest,
+    state_bytes: Vec<u8>,
     population: RestoreMemoryPopulation,
 }
 
@@ -780,16 +781,20 @@ struct PreparedRestore {
     snapshot_id: Guid,
 }
 
-/// Validates the snapshot against the VM configuration and prepares its memory.
-/// The snapshot was opened, and its manifest checked against the caller's
-/// expectations, by `restore_vm`.
+/// Validates the snapshot against the VM configuration and opens its memory.
+/// The manifest and saved state were read and checked up front by
+/// `restore_vm`.
 fn prepare_snapshot_restore(
     restore: &RestoreParameters,
     expected_memory_size: u64,
     expected_vp_count: u32,
 ) -> anyhow::Result<PreparedRestore> {
-    let snapshot = &restore.snapshot;
-    let manifest = snapshot.manifest();
+    let RestoreParameters {
+        source_dir,
+        manifest,
+        state_bytes,
+        population,
+    } = restore;
     openvmm_helpers::snapshot::validate_manifest(
         manifest,
         crate::GUEST_ARCH,
@@ -798,26 +803,45 @@ fn prepare_snapshot_restore(
         crate::system_page_size(),
     )?;
 
-    let memory_file = snapshot
-        .duplicate_memory_file()
-        .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
-    let (guest_ram, active_memory_backing_file) = match restore.population {
+    // A copy-on-write restore maps memory.bin privately, so it opens the file
+    // read-only, and the snapshot stays unchanged.
+    let memory_file = match population {
+        RestoreMemoryPopulation::SharedInPlace => fs_err::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(source_dir.join("memory.bin")),
+        RestoreMemoryPopulation::CopyOnWrite => fs_err::OpenOptions::new()
+            .read(true)
+            .open(source_dir.join("memory.bin")),
+    }
+    .context("failed to open snapshot memory.bin")?;
+    let file_size = memory_file.metadata()?.len();
+    if file_size != manifest.memory_size_bytes {
+        return Err(anyhow!(Code::FailedPrecondition).context(format!(
+            "memory.bin size ({file_size} bytes) doesn't match manifest ({} bytes)",
+            manifest.memory_size_bytes,
+        )));
+    }
+
+    let (guest_ram, active_memory_backing_file) = match population {
         RestoreMemoryPopulation::SharedInPlace => (
             GuestRamSource::MapShared(openvmm_helpers::shared_memory::file_to_shared_memory_fd(
-                memory_file,
+                memory_file.into(),
             )?),
-            Some(restore.source_dir.join("memory.bin")),
+            Some(source_dir.join("memory.bin")),
         ),
         RestoreMemoryPopulation::CopyOnWrite => (
             GuestRamSource::MapPrivate(
-                openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?,
+                openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(
+                    memory_file.into(),
+                )?,
             ),
             // memory.bin lacks the VM's private writes, so SaveVM can't use it.
             None,
         ),
     };
-    let saved_state = mesh::payload::decode(snapshot.state_bytes())
-        .context("failed to decode saved state from snapshot")?;
+    let saved_state =
+        mesh::payload::decode(state_bytes).context("failed to decode saved state from snapshot")?;
     Ok(PreparedRestore {
         guest_ram,
         active_memory_backing_file,
@@ -1144,17 +1168,10 @@ impl VmService {
         }
         let population = parse_restore_memory_population(&mut config)?;
 
-        // Open the snapshot and check its ID before doing any expensive VM
-        // construction, so a wrong snapshot fails fast. The rest of the
-        // manifest is validated against the VM configuration later.
-        let snapshot = match population {
-            RestoreMemoryPopulation::SharedInPlace => {
-                openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?
-            }
-            RestoreMemoryPopulation::CopyOnWrite => {
-                openvmm_helpers::snapshot::restore::OpenedSnapshot::open_read_only(&source_dir)?
-            }
-        };
+        // Read the manifest and check the snapshot ID before doing any
+        // expensive VM construction, so a wrong snapshot fails fast. The rest
+        // of the manifest is validated against the VM configuration later.
+        let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?;
         openvmm_helpers::snapshot::validate_expectations(
             snapshot.manifest(),
             &openvmm_helpers::snapshot::SnapshotExpectations {
@@ -1162,13 +1179,17 @@ impl VmService {
             },
         )
         .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
+        // Close the snapshot's artifacts, whose handles deny writes on Windows,
+        // before the restore opens memory.bin as the VM's guest memory.
+        let (manifest, state_bytes, _) = snapshot.into_parts();
 
         let snapshot_id = self
             .create_vm_inner(
                 config,
                 Some(RestoreParameters {
                     source_dir,
-                    snapshot,
+                    manifest,
+                    state_bytes,
                     population,
                 }),
             )
@@ -3812,9 +3833,11 @@ mod tests {
         openvmm_helpers::snapshot::write_snapshot(&source_dir, &manifest, &state, &memory_path)
             .unwrap();
 
+        let (manifest, state_bytes, _) = OpenedSnapshot::open(&source_dir).unwrap().into_parts();
         let restore = RestoreParameters {
-            snapshot: OpenedSnapshot::open_read_only(&source_dir).unwrap(),
             source_dir: source_dir.clone(),
+            manifest,
+            state_bytes,
             population: RestoreMemoryPopulation::CopyOnWrite,
         };
         let prepared = prepare_snapshot_restore(&restore, page_size as u64, 1).unwrap();
