@@ -14,7 +14,6 @@ pub mod restore;
 
 pub use publish::check_snapshot_destination;
 pub use publish::write_snapshot;
-pub use restore::read_snapshot;
 
 /// Current manifest format version. Bump when making incompatible changes.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -137,6 +136,7 @@ pub fn validate_expectations(
 
 #[cfg(test)]
 mod tests {
+    use super::restore::read_snapshot;
     use super::*;
     use test_with_tracing::test;
 
@@ -174,7 +174,7 @@ mod tests {
 
         write_snapshot(&snap_dir, &manifest, state, &mem_path).unwrap();
 
-        let (read_manifest, read_state) = read_snapshot(&snap_dir).unwrap();
+        let (read_manifest, read_state) = read_snapshot(&snap_dir, 1024).unwrap();
         assert_eq!(read_manifest.version, manifest.version);
         assert_eq!(read_manifest.memory_size_bytes, manifest.memory_size_bytes);
         assert_eq!(read_manifest.vp_count, manifest.vp_count);
@@ -270,7 +270,7 @@ mod tests {
         );
 
         // The existing snapshot is untouched.
-        let (manifest, state) = read_snapshot(&snap_dir).unwrap();
+        let (manifest, state) = read_snapshot(&snap_dir, first.memory_size_bytes).unwrap();
         assert_eq!(manifest.snapshot_id, OTHER_ID);
         assert_eq!(state, b"first");
         assert!(snap_dir.join("memory.bin").exists());
@@ -319,7 +319,7 @@ mod tests {
     fn read_snapshot_missing_file() {
         let dir = tempfile::tempdir().unwrap();
         // No files written — read should fail.
-        let result = read_snapshot(dir.path());
+        let result = read_snapshot(dir.path(), 1024);
         assert!(result.is_err());
     }
 

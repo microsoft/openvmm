@@ -90,9 +90,18 @@ cargo run -- \
 `kind` is required: `same-vm` if the restored VM is the VM that was saved, or
 `clone` if it is a new copy (e.g. from a template snapshot).
 
-`--restore` automatically opens `memory.bin` from the snapshot
-directory, so `file=...` should not be specified in `--memory` (the two
-options are mutually exclusive).
+`--restore` verifies and opens `memory.bin` from the snapshot
+directory, so `file=...` should not be specified in `--memory` (the two options
+are mutually exclusive).
+
+```admonish warning
+Snapshots do not contain or validate embedded checksums for `state.bin` or
+`memory.bin`. Restore still requires regular files, bounded manifest and state
+decoding, and exact artifact lengths, but same-length payload changes are not
+detected. Protect snapshot directories with host access controls. Integrity or
+authentication for export and transport must be supplied outside the default
+snapshot format.
+```
 
 Pass the same boot flags and files that were used at save time (for example
 `--uefi` and `--uefi-firmware`, or `--kernel` and `--initrd`). Restore does

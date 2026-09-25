@@ -31,8 +31,15 @@ followed by a NUL byte. It identifies the `state.bin` protobuf root as
 `openvmm.SavedState`, schema version 1, and records the file's exact byte
 length. Restore accepts only this format: it rejects any other manifest
 version or missing or different format identifiers before reading
-`state.bin`, and rejects both truncated state and trailing bytes. These checks
-don't authenticate the files or detect same-length corruption.
+`state.bin`, and rejects both truncated state and trailing bytes. It also
+requires `memory.bin` to have the length that the manifest records. These
+checks don't authenticate the files or detect same-length corruption.
+
+The default format is a local machine-state contract, not an authenticated
+container. Every snapshot receives the same regular-file, no-follow/no-reparse,
+bounded decoding, exact-length, and inventory validation, but the on-disk
+format does not authenticate same-length payload changes. Export or transport
+layers must provide broader integrity and authentication outside this format.
 
 ## Device state (`state.bin`)
 
@@ -80,18 +87,22 @@ decides when the rename becomes durable.
 
 ## Restore
 
-Restore reads `manifest.bin` and `state.bin` and opens `memory.bin`, once
-each, and maps that opened `memory.bin` as guest RAM after checking that it
-has the length that the manifest records. Restore doesn't detect other changes
-to the snapshot, so nothing else may modify or replace its files while a
-restore is in progress.
+Restore opens the snapshot directory once and resolves its artifacts relative
+to that handle. The directory must contain exactly `manifest.bin`, `state.bin`,
+and `memory.bin`, each a regular file. Windows uses read-only handles with
+`FILE_SHARE_READ` only, rejects reparse points, and records the memory file's
+`FILE_ID_INFO` and EOF. Linux uses `O_NOFOLLOW` directory and regular-file
+descriptors and records the memory file's device, inode, length, and
+modification time, so renaming or replacing the original path cannot
+substitute another generation. Linux file descriptors do not provide
+mandatory write exclusion; deployments that need authenticated or write-proof
+local artifacts must add a stronger mode such as a lease, fs-verity, or a
+verified artifact broker.
 
 ## Code references
 
 - Manifest type and I/O: `openvmm/openvmm_helpers/src/snapshot.rs`
-- Restore-side file access: `OpenedSnapshot` in
-  `openvmm/openvmm_helpers/src/snapshot/restore.rs`
-- Format validation, publication, and file-system helpers:
+- Format validation, publication, restore-side access, and file-system helpers:
   `openvmm/openvmm_helpers/src/snapshot/`
 - Restore entry point: `prepare_snapshot_restore()` in
   `openvmm/openvmm_entry/src/lib.rs`
