@@ -18,6 +18,7 @@ use crate::run_unit;
 use futures::StreamExt;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use std::time::Duration;
 use test_with_tracing::test;
 use vmcore::save_restore::NoSavedState;
 use vmcore::save_restore::SavedStateBlob;
@@ -52,8 +53,8 @@ fn assert_unanswered(error: StateTransitionError, op: &str, name: &str) {
     );
 }
 
-/// Checks that a start, reset, save, and restore of `units` each fail
-/// because the unit named `name` is in a terminal state.
+/// Checks that a start, reset, save, restore, and time advance of `units`
+/// each fail because the unit named `name` is in a terminal state.
 async fn assert_terminal(units: &mut StateUnits, name: &str) {
     let error = format!("{:#}", units.start().await.unwrap_err());
     assert!(
@@ -64,6 +65,10 @@ async fn assert_terminal(units: &mut StateUnits, name: &str) {
         units.reset().await.unwrap_err(),
         units.save().await.err().unwrap(),
         units.restore(Vec::new()).await.unwrap_err(),
+        units
+            .advance_time(Duration::from_secs(1))
+            .await
+            .unwrap_err(),
     ] {
         let error = format!("{:#}", anyhow::Error::from(error));
         assert!(
@@ -146,6 +151,31 @@ async fn a_lost_unit_fails_a_restore(driver: DefaultDriver) {
         "lost",
     );
     assert_eq!(unit_state(&units, "lost"), State::RestoreUncertain);
+    assert_eq!(unit_state(&units, "healthy"), State::Stopped);
+    assert_terminal(&mut units, "lost").await;
+}
+
+#[async_test]
+async fn a_lost_unit_fails_a_time_advance(driver: DefaultDriver) {
+    let mut units = StateUnits::new();
+    let _healthy = units
+        .add("healthy")
+        .advances_time()
+        .spawn(&driver, |recv| run_unit(TestUnit::default(), recv))
+        .unwrap();
+    let (send, recv) = mesh::channel();
+    drop(recv);
+    let _lost = units.add("lost").advances_time().build(send).unwrap();
+
+    assert_unanswered(
+        units
+            .advance_time(Duration::from_secs(1))
+            .await
+            .unwrap_err(),
+        "advance_time",
+        "lost",
+    );
+    assert_eq!(unit_state(&units, "lost"), State::AdvanceTimeUncertain);
     assert_eq!(unit_state(&units, "healthy"), State::Stopped);
     assert_terminal(&mut units, "lost").await;
 }
