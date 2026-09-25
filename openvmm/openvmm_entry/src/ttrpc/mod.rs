@@ -757,9 +757,10 @@ enum VmLifecycle {
 
 struct RestoreParameters {
     source_dir: PathBuf,
-    /// The opened snapshot, whose manifest was already validated against the
-    /// caller's expectations.
-    snapshot: openvmm_helpers::snapshot::restore::OpenedSnapshot,
+    /// The snapshot manifest, already validated against the caller's
+    /// expectations and the host.
+    manifest: openvmm_helpers::snapshot::SnapshotManifest,
+    state_bytes: Vec<u8>,
 }
 
 struct PreparedRestore {
@@ -768,16 +769,19 @@ struct PreparedRestore {
     snapshot_id: Guid,
 }
 
-/// Validates the snapshot against the VM configuration and prepares its memory.
-/// The snapshot was opened, and its manifest checked against the caller's
-/// expectations, by `restore_vm`.
+/// Validates the snapshot against the VM configuration and opens its memory.
+/// The manifest and saved state were read and checked up front by
+/// `restore_vm`.
 fn prepare_snapshot_restore(
     restore: &RestoreParameters,
     expected_memory_size: u64,
     expected_vp_count: u32,
 ) -> anyhow::Result<PreparedRestore> {
-    let snapshot = &restore.snapshot;
-    let manifest = snapshot.manifest();
+    let RestoreParameters {
+        source_dir,
+        manifest,
+        state_bytes,
+    } = restore;
     openvmm_helpers::snapshot::validate_manifest(
         manifest,
         crate::GUEST_ARCH,
@@ -786,12 +790,23 @@ fn prepare_snapshot_restore(
         crate::system_page_size(),
     )?;
 
-    let memory_file = snapshot
-        .duplicate_memory_file()
-        .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
-    let shared_memory = openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?;
-    let saved_state = mesh::payload::decode(snapshot.state_bytes())
-        .context("failed to decode saved state from snapshot")?;
+    let memory_file = fs_err::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(source_dir.join("memory.bin"))
+        .context("failed to open snapshot memory.bin")?;
+    let file_size = memory_file.metadata()?.len();
+    if file_size != manifest.memory_size_bytes {
+        return Err(anyhow!(Code::FailedPrecondition).context(format!(
+            "memory.bin size ({file_size} bytes) doesn't match manifest ({} bytes)",
+            manifest.memory_size_bytes,
+        )));
+    }
+
+    let shared_memory =
+        openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file.into())?;
+    let saved_state =
+        mesh::payload::decode(state_bytes).context("failed to decode saved state from snapshot")?;
     Ok(PreparedRestore {
         shared_memory,
         saved_state,
@@ -1061,9 +1076,9 @@ impl VmService {
             return Err(anyhow!(Code::FailedPrecondition).context("VM already created"));
         }
 
-        // Open the snapshot and check its ID before doing any expensive VM
-        // construction, so a wrong snapshot fails fast. The rest of the
-        // manifest is validated against the VM configuration later.
+        // Read the manifest and check the snapshot ID before doing any
+        // expensive VM construction, so a wrong snapshot fails fast. The rest
+        // of the manifest is validated against the VM configuration later.
         let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?;
         openvmm_helpers::snapshot::validate_expectations(
             snapshot.manifest(),
@@ -1072,13 +1087,17 @@ impl VmService {
             },
         )
         .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
+        // Close the snapshot's artifacts, whose handles deny writes on Windows,
+        // before the restore opens memory.bin as the VM's guest memory.
+        let (manifest, state_bytes, _) = snapshot.into_parts();
 
         let snapshot_id = self
             .create_vm_inner(
                 config,
                 Some(RestoreParameters {
                     source_dir,
-                    snapshot,
+                    manifest,
+                    state_bytes,
                 }),
             )
             .await?
