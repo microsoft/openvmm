@@ -47,9 +47,7 @@ impl MshvPartitionInner {
         // so it needs no signal of its own.
         if let Some(thread) = *vp.thread.read() {
             if thread != Pthread::current() {
-                thread
-                    .signal(libc::SIGRTMIN())
-                    .expect("thread cancel signal failed");
+                crate::run_vp::cancel(thread).expect("thread cancel signal failed");
             }
         }
     }
