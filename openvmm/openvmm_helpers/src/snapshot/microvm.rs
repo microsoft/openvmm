@@ -661,6 +661,7 @@ pub fn microvm_machine_contract(
         SnapshotAttachment,
     )>,
     console_attachment: Option<SnapshotAttachment>,
+    control_console_attachment: Option<SnapshotAttachment>,
     sandbox_blocks: Vec<SnapshotMicrovmSandboxBlock>,
     processor_count: u32,
     memory_size: u64,
@@ -930,13 +931,15 @@ pub fn microvm_machine_contract(
         None
     };
     if let Some(attachment) = console_attachment {
+        // A boot console never has a TCP endpoint, which a guest could reach
+        // through the host-loopback mapping of its gateway.
         let policy_is_valid = match attachment.reconnect_policy.as_str() {
             "recreate-listener" => {
                 !attachment.required
                     && attachment.reconnect_timeout_ms == 0
                     && matches!(
                         attachment.identity_kind.as_str(),
-                        "unix-socket" | "named-pipe" | "tcp"
+                        "unix-socket" | "named-pipe"
                     )
             }
             "reconnect-client" => {
@@ -945,7 +948,7 @@ pub fn microvm_machine_contract(
                         == openvmm_defs::microvm::MICROVM_CONSOLE_RECONNECT_TIMEOUT_MS
                     && matches!(
                         attachment.identity_kind.as_str(),
-                        "unix-socket" | "named-pipe" | "tcp"
+                        "unix-socket" | "named-pipe"
                     )
             }
             "require-inherited-attachment" => {
@@ -1027,6 +1030,67 @@ pub fn microvm_machine_contract(
             queue_count: 1,
             queue_max_sizes: vec![256],
         });
+    }
+    if let Some(attachment) = control_console_attachment {
+        let policy_is_valid = match attachment.reconnect_policy.as_str() {
+            "broker-authenticated-listener" => {
+                !attachment.required
+                    && attachment.reconnect_timeout_ms == 0
+                    && matches!(
+                        attachment.identity_kind.as_str(),
+                        "unix-socket" | "named-pipe"
+                    )
+            }
+            "broker-disconnected" => {
+                !attachment.required
+                    && attachment.reconnect_timeout_ms == 0
+                    && attachment.identity_kind == "disconnected"
+                    && attachment.identity == b"discard"
+            }
+            _ => false,
+        };
+        anyhow::ensure!(
+            attachment.stable_id == "console:microvm-control0"
+                && attachment.kind == "virtio-control-console"
+                && policy_is_valid
+                && !attachment.identity.is_empty()
+                && attachment.identity.len() <= MAX_ATTACHMENT_IDENTITY_BYTES
+                && attachment.length == 0,
+            "microVM control console attachment has an unsupported reconnect policy"
+        );
+        let discovery = format!(
+            "virtio_mmio.device={:#x}@{:#x}:{}",
+            openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
+            openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ,
+        );
+        let tokens = effective_command_line
+            .split_ascii_whitespace()
+            .collect::<HashSet<_>>();
+        anyhow::ensure!(
+            tokens.contains(discovery.as_str())
+                && tokens.contains(openvmm_defs::microvm::MICROVM_CONTROL_TTY_COMMAND_LINE),
+            "microVM control console command line does not match its saved identity"
+        );
+        devices.push(SnapshotDevice {
+            stable_id: "console:microvm-control0".to_owned(),
+            state_unit_name: format!(
+                "virtio-control-console-{}",
+                openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE
+            ),
+            kind: "virtio-control-console".to_owned(),
+            order: devices.len() as u32,
+            ranges: vec![mmio(
+                openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE,
+                openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
+            )],
+            irq: Some(openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ),
+            transport: "virtio-mmio".to_owned(),
+            feature_banks: vec![0x3000_0001, 0x0000_0003],
+            queue_count: 2,
+            queue_max_sizes: vec![256, 256],
+        });
+        attachments.push(attachment);
     }
 
     let mut contract = SnapshotMachineContract {
@@ -1483,16 +1547,13 @@ pub(super) fn validate_machine_contract_shape(
 
     if !contract.microvm_sandbox_blocks.is_empty() {
         anyhow::ensure!(
-            contract.microvm_sandbox_blocks.len() >= 2
-                && contract.microvm_sandbox_blocks.len() <= 4,
-            "microVM snapshot must contain one to three layers and scratch"
+            contract.microvm_sandbox_blocks.len() == 2,
+            "microVM snapshot must contain a distro layer and scratch"
         );
         let mut previous_role = None;
         for block in &contract.microvm_sandbox_blocks {
             let role = match block.role.as_str() {
                 "distro" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Distro,
-                "runtime" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Runtime,
-                "custom" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Custom,
                 "scratch" => openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch,
                 role => anyhow::bail!("snapshot sandbox block role '{role}' is unsupported"),
             };
@@ -1654,6 +1715,20 @@ pub(super) fn validate_machine_contract_shape(
                 "discard-while-disconnected" => {
                     !attachment.required && attachment.reconnect_timeout_ms == 0
                 }
+                "broker-authenticated-listener" => {
+                    !attachment.required
+                        && attachment.reconnect_timeout_ms == 0
+                        && matches!(
+                            attachment.identity_kind.as_str(),
+                            "unix-socket" | "named-pipe"
+                        )
+                }
+                "broker-disconnected" => {
+                    !attachment.required
+                        && attachment.reconnect_timeout_ms == 0
+                        && attachment.identity_kind == "disconnected"
+                        && attachment.identity == b"discard"
+                }
                 "recreate-endpoint" => {
                     !attachment.required && attachment.reconnect_timeout_ms == 0
                 }
@@ -1754,6 +1829,15 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
             tsc_frequency_tokens == [expected_tsc_frequency.as_str()],
             "platform snapshot command line TSC frequency does not match its machine contract"
         );
+        let control_tty_count = contract
+            .effective_command_line
+            .split_ascii_whitespace()
+            .filter(|token| *token == openvmm_defs::microvm::MICROVM_CONTROL_TTY_COMMAND_LINE)
+            .count();
+        anyhow::ensure!(
+            control_tty_count <= 1,
+            "platform snapshot command line contains duplicate control tty configuration"
+        );
         let apic_frequency_tokens = contract
             .effective_command_line
             .split_ascii_whitespace()
@@ -1837,6 +1921,7 @@ fn platform_command_line_token_is_invariant(token: &str) -> bool {
     ) || token.starts_with("tsc_early_khz=")
         || token.starts_with("nr_cpus=")
         || token.starts_with("maxcpus=")
+        || token == openvmm_defs::microvm::MICROVM_CONTROL_TTY_COMMAND_LINE
         || token.starts_with("lapic_timer_hz=")
         || [
             "virtio_mmio.device=",
@@ -1899,7 +1984,7 @@ pub(super) fn paired_scratch_manifest(scratch: &[u8]) -> SnapshotManifest {
 }
 
 #[cfg(test)]
-fn test_machine_contract() -> SnapshotMachineContract {
+pub(super) fn test_machine_contract() -> SnapshotMachineContract {
     let mut contract = SnapshotMachineContract {
         machine_profile: "microvm".to_owned(),
         microvm_abi_version: openvmm_defs::microvm::MICROVM_ABI_VERSION_2,
@@ -1986,6 +2071,13 @@ mod tests {
     use super::super::tests::test_manifest;
     use super::*;
 
+    const TEST_FREQUENCY_HZ: u64 = 1_000_000_000;
+    const TEST_SCRATCH_IDENTITY_BYTE: u8 = 0x22;
+
+    fn virtio_state_unit_name(kind: &str, mmio_base: u64) -> String {
+        format!("{kind}-{mmio_base}")
+    }
+
     #[test]
     fn restore_online_vp_count_is_bounded_by_template() {
         assert_eq!(
@@ -2035,6 +2127,32 @@ mod tests {
         }
     }
 
+    fn microvm_control_console_attachment() -> SnapshotAttachment {
+        SnapshotAttachment {
+            stable_id: "console:microvm-control0".to_owned(),
+            kind: "virtio-control-console".to_owned(),
+            required: false,
+            reconnect_policy: "broker-disconnected".to_owned(),
+            identity_kind: "disconnected".to_owned(),
+            identity: b"discard".to_vec(),
+            length: 0,
+            reconnect_timeout_ms: 0,
+        }
+    }
+
+    fn microvm_control_console_listener_attachment() -> SnapshotAttachment {
+        SnapshotAttachment {
+            stable_id: "console:microvm-control0".to_owned(),
+            kind: "virtio-control-console".to_owned(),
+            required: false,
+            reconnect_policy: "broker-authenticated-listener".to_owned(),
+            identity_kind: "unix-socket".to_owned(),
+            identity: b"/run/nvx/control.sock".to_vec(),
+            length: 0,
+            reconnect_timeout_ms: 0,
+        }
+    }
+
     fn microvm_network_attachment(source_hypervisor: &str) -> SnapshotAttachment {
         assert!(matches!(source_hypervisor, "kvm" | "mshv" | "whp"));
         SnapshotAttachment {
@@ -2044,6 +2162,24 @@ mod tests {
             reconnect_policy: "recreate-endpoint".to_owned(),
             identity_kind: "user-mode-nat".to_owned(),
             identity: b"consomme".to_vec(),
+            length: 0,
+            reconnect_timeout_ms: 0,
+        }
+    }
+
+    fn microvm_filesystem_attachment(source_hypervisor: &str) -> SnapshotAttachment {
+        SnapshotAttachment {
+            stable_id: "fs:microvm0".to_owned(),
+            kind: "virtio-fs".to_owned(),
+            required: true,
+            reconnect_policy: "live-revalidate".to_owned(),
+            identity_kind: match source_hypervisor {
+                "kvm" | "mshv" => "unix-device-inode-v1",
+                "whp" => "windows-volume-file-id-v1",
+                _ => unreachable!(),
+            }
+            .to_owned(),
+            identity: b"root-object-v1".to_vec(),
             length: 0,
             reconnect_timeout_ms: 0,
         }
@@ -2088,6 +2224,7 @@ mod tests {
             false,
             None,
             None,
+            None,
             Vec::new(),
             1,
             1024,
@@ -2114,22 +2251,139 @@ mod tests {
         .unwrap()
     }
 
-    fn microvm_filesystem_attachment(source_hypervisor: &str) -> SnapshotAttachment {
-        SnapshotAttachment {
-            stable_id: "fs:microvm0".to_owned(),
-            kind: "virtio-fs".to_owned(),
-            required: true,
-            reconnect_policy: "live-revalidate".to_owned(),
-            identity_kind: match source_hypervisor {
-                "kvm" | "mshv" => "unix-device-inode-v1",
-                "whp" => "windows-volume-file-id-v1",
-                _ => unreachable!(),
-            }
-            .to_owned(),
-            identity: b"root-object-v1".to_vec(),
-            length: 0,
-            reconnect_timeout_ms: 0,
-        }
+    fn generated_console_contract() -> SnapshotMachineContract {
+        microvm_machine_contract(
+            "whp",
+            MICROVM_BOOT_LAYOUT_VERSION,
+            "earlycon=xe9 console=hvc1 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0002000:7"
+                .to_owned(),
+            None,
+            false,
+            None,
+            Some(microvm_console_attachment()),
+            None,
+            Vec::new(),
+            1,
+            1024,
+            None,
+            [
+                "partition",
+                "vmtime",
+                "pic",
+                "ioapic",
+                "pit",
+                "rtc",
+                "microvm-portb",
+                "microvm-shutdown",
+                "microvm-snapshot-request",
+                "virtio-console-3489669120",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            std::time::SystemTime::now().into(),
+            1_000_000_000,
+            Some(1_000_000_000),
+            vec![1, 2, 3],
+        )
+        .unwrap()
+    }
+
+    fn generated_control_console_contract_with_attachment(
+        control_console_attachment: SnapshotAttachment,
+    ) -> SnapshotMachineContract {
+        let command_line = format!(
+            "{} \
+             virtio_mmio.device={:#x}@{:#x}:{} \
+             virtio_mmio.device={:#x}@{:#x}:{} \
+             virtio_mmio.device={:#x}@{:#x}:{} \
+             virtio_mmio.device={:#x}@{:#x}:{} \
+             {}",
+            openvmm_defs::microvm::MICROVM_CONSOLE_COMMAND_LINE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
+            openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_MMIO_BASE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_IRQ,
+            openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
+            openvmm_defs::microvm::MICROVM_VIRTIO_BLK_MMIO_BASE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_BLK_IRQ,
+            openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
+            openvmm_defs::microvm::MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_SCRATCH_BLK_IRQ,
+            openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
+            openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ,
+            openvmm_defs::microvm::MICROVM_CONTROL_TTY_COMMAND_LINE,
+        );
+        microvm_machine_contract(
+            "whp",
+            MICROVM_BOOT_LAYOUT_VERSION,
+            command_line,
+            None,
+            false,
+            None,
+            Some(microvm_console_attachment()),
+            Some(control_console_attachment),
+            vec![
+                SnapshotMicrovmSandboxBlock {
+                    role: "distro".to_owned(),
+                    read_only: true,
+                    length: 512,
+                    identity_kind: "sha256".to_owned(),
+                    identity: vec![0x11; SHA256_SIZE],
+                    artifact: String::new(),
+                    logical_block_size: 512,
+                    physical_block_size: 4096,
+                },
+                SnapshotMicrovmSandboxBlock {
+                    role: "scratch".to_owned(),
+                    read_only: false,
+                    length: 512,
+                    identity_kind: "sha256".to_owned(),
+                    identity: vec![TEST_SCRATCH_IDENTITY_BYTE; SHA256_SIZE],
+                    artifact: SCRATCH_FILE_NAME.to_owned(),
+                    logical_block_size: 512,
+                    physical_block_size: 4096,
+                },
+            ],
+            1,
+            1024,
+            None,
+            vec![
+                "partition".to_owned(),
+                "vmtime".to_owned(),
+                "pic".to_owned(),
+                "ioapic".to_owned(),
+                "pit".to_owned(),
+                "rtc".to_owned(),
+                "microvm-portb".to_owned(),
+                "microvm-shutdown".to_owned(),
+                "microvm-snapshot-request".to_owned(),
+                virtio_state_unit_name(
+                    "virtio-console",
+                    openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_MMIO_BASE,
+                ),
+                virtio_state_unit_name(
+                    "virtio-blk",
+                    openvmm_defs::microvm::MICROVM_VIRTIO_BLK_MMIO_BASE,
+                ),
+                virtio_state_unit_name(
+                    "virtio-blk",
+                    openvmm_defs::microvm::MICROVM_VIRTIO_SCRATCH_BLK_MMIO_BASE,
+                ),
+                virtio_state_unit_name(
+                    "virtio-control-console",
+                    openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE,
+                ),
+            ],
+            std::time::SystemTime::now().into(),
+            TEST_FREQUENCY_HZ,
+            Some(TEST_FREQUENCY_HZ),
+            vec![1, 2, 3],
+        )
+        .unwrap()
+    }
+
+    fn generated_control_console_contract() -> SnapshotMachineContract {
+        generated_control_console_contract_with_attachment(microvm_control_console_attachment())
     }
 
     fn generated_filesystem_contract(source_hypervisor: &str) -> SnapshotMachineContract {
@@ -2158,6 +2412,7 @@ mod tests {
                 }),
                 microvm_filesystem_attachment(source_hypervisor),
             )),
+            None,
             None,
             Vec::new(),
             1,
@@ -2195,6 +2450,7 @@ mod tests {
             true,
             None,
             None,
+            None,
             Vec::new(),
             1,
             1024,
@@ -2221,42 +2477,6 @@ mod tests {
         .unwrap()
     }
 
-    fn generated_console_contract() -> SnapshotMachineContract {
-        microvm_machine_contract(
-            "whp",
-            MICROVM_BOOT_LAYOUT_VERSION,
-            "earlycon=xe9 console=hvc1 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0002000:7"
-                .to_owned(),
-            None,
-            false,
-            None,
-            Some(microvm_console_attachment()),
-            Vec::new(),
-            1,
-            1024,
-            None,
-            [
-                "partition",
-                "vmtime",
-                "pic",
-                "ioapic",
-                "pit",
-                "rtc",
-                "microvm-portb",
-                "microvm-shutdown",
-                "microvm-snapshot-request",
-                "virtio-console-3489669120",
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-            std::time::SystemTime::now().into(),
-            1_000_000_000,
-            Some(1_000_000_000),
-            vec![1, 2, 3],
-        )
-        .unwrap()
-    }
-
     #[test]
     fn generated_microvm_console_contract_has_fixed_abi() {
         let contract = generated_console_contract();
@@ -2270,6 +2490,45 @@ mod tests {
         assert_eq!(console.feature_banks, [0x3000_0001, 0x0000_0003]);
         assert_eq!(console.queue_max_sizes, [256, 256]);
         assert_eq!(contract.attachments, [microvm_console_attachment()]);
+    }
+
+    #[test]
+    fn generated_microvm_control_console_contract_has_distinct_fixed_abi() {
+        let contract = generated_control_console_contract();
+        let boot = contract
+            .devices
+            .iter()
+            .find(|device| device.stable_id == "console:microvm-virtio0")
+            .unwrap();
+        let control = contract
+            .devices
+            .iter()
+            .find(|device| device.stable_id == "console:microvm-control0")
+            .unwrap();
+        assert_eq!(boot.stable_id, "console:microvm-virtio0");
+        assert_eq!(control.stable_id, "console:microvm-control0");
+        assert_eq!(control.state_unit_name, "virtio-control-console-3489689600");
+        assert_eq!(control.ranges[0].start, 0xd000_7000);
+        assert_eq!(control.ranges[0].length, 0x1000);
+        assert_eq!(control.irq, Some(3));
+        assert_eq!(control.transport, "virtio-mmio");
+        assert_eq!(control.feature_banks, boot.feature_banks);
+        assert_eq!(control.queue_max_sizes, [256, 256]);
+        assert_eq!(
+            contract.attachments,
+            [
+                microvm_console_attachment(),
+                microvm_control_console_attachment()
+            ]
+        );
+    }
+
+    #[test]
+    fn generated_microvm_control_console_contract_accepts_broker_listener() {
+        let attachment = microvm_control_console_listener_attachment();
+        let contract = generated_control_console_contract_with_attachment(attachment.clone());
+        assert_eq!(contract.attachments[1], attachment);
+        validate_machine_contract_shape(&contract, 1024, 1).unwrap();
     }
 
     #[test]
@@ -2506,6 +2765,24 @@ mod tests {
         manifest.machine_contract = Some(contract.clone());
         let mut expected = contract;
         expected.attachments[0].identity = b"127.0.0.1:6666".to_vec();
+        let error = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
+        assert!(error.to_string().contains("attachment inventory"));
+    }
+
+    #[test]
+    fn validate_microvm_control_console_contract_rejects_attachment_change() {
+        let contract = generated_control_console_contract();
+        let mut manifest = test_manifest();
+        manifest.memory_size_bytes = 1024;
+        manifest.vp_count = 1;
+        manifest.machine_contract = Some(contract.clone());
+        let mut expected = contract;
+        expected
+            .attachments
+            .iter_mut()
+            .find(|attachment| attachment.stable_id == "console:microvm-control0")
+            .unwrap()
+            .identity = b"unexpected".to_vec();
         let error = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
         assert!(error.to_string().contains("attachment inventory"));
     }
@@ -2915,6 +3192,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
                 Vec::new(),
                 1,
                 512 * MB,
@@ -2982,7 +3260,7 @@ mod tests {
         ];
         args.extend(user_args.iter().map(|arg| (*arg).to_owned()));
         let mut command_line =
-            openvmm_defs::microvm::build_microvm_command_line(&args, true).unwrap();
+            openvmm_defs::microvm::build_microvm_control_command_line(&args, true).unwrap();
         openvmm_defs::microvm::append_microvm_processor_limit(&mut command_line, processor_count)
             .unwrap();
         command_line.push_str(&format!(
@@ -2995,7 +3273,7 @@ mod tests {
             false,
             None,
             true,
-            false,
+            true,
             &[
                 openvmm_defs::microvm::MicrovmSandboxBlockConfig {
                     role: openvmm_defs::microvm::MicrovmSandboxBlockRole::Distro,
@@ -3150,7 +3428,7 @@ mod tests {
                 .split_ascii_whitespace()
                 .any(|token| token == "nr_cpus=4")
         );
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
         validate_machine_contract_shape(contract, manifest.memory_size_bytes, manifest.vp_count)
             .unwrap();
         assert_eq!(contract.boot_online_vp_count, 1);
@@ -3173,7 +3451,7 @@ mod tests {
         manifest.machine_contract.as_mut().unwrap().topology =
             microvm_snapshot_topology(4).unwrap();
         make_platform_snapshot(&mut manifest);
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
         let error = validate_restore_online_vp_count(&manifest, 4).unwrap_err();
         assert!(error.to_string().contains("does not declare"), "{error:#}");
     }
@@ -3212,7 +3490,7 @@ mod tests {
                 user_args,
             ));
             contract.boot_online_vp_count = boot_online;
-            let error = format!("{:#}", validate_manifest_version(&manifest).unwrap_err());
+            let error = format!("{:#}", validate_manifest_contents(&manifest).unwrap_err());
             assert!(error.contains(expected), "{user_args:?}: {error}");
         }
     }
@@ -3261,9 +3539,38 @@ mod tests {
                  tsc_early_khz=1000000 \
                  virtio_mmio.device=0x1000@0xd0002000:7 \
                  virtio_mmio.device=0x1000@0xd0003000:4 \
-                 virtio_mmio.device=0x1000@0xd0006000:11"
+                 virtio_mmio.device=0x1000@0xd0006000:11 \
+             virtio_mmio.device=0x1000@0xd0007000:3 \
+             nvx_control_tty=hvc2"
         );
         validate_manifest_contents(&manifest).unwrap();
+    }
+
+    #[test]
+    fn platform_snapshot_rejects_invalid_control_tokens() {
+        let scratch = vec![0x5a; 512];
+        let mut manifest = paired_scratch_manifest(&scratch);
+        make_platform_snapshot(&mut manifest);
+        let canonical = manifest
+            .machine_contract
+            .as_ref()
+            .unwrap()
+            .effective_command_line
+            .clone();
+
+        for invalid_control in [
+            "nvx_control_tty=hvc9",
+            "nvx_control_tty=hvc2 nvx_control_tty=hvc2",
+        ] {
+            manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .set_effective_command_line(
+                    canonical.replace("nvx_control_tty=hvc2", invalid_control),
+                );
+            assert!(validate_manifest_contents(&manifest).is_err());
+        }
     }
 
     #[test]
@@ -3282,7 +3589,51 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("one to three layers and scratch")
+                .contains("must contain a distro layer and scratch")
         );
+    }
+
+    #[test]
+    fn abi_v2_contract_rejects_the_retired_runtime_and_custom_layers() {
+        let scratch = vec![0x5a_u8; 1024];
+        for role in ["runtime", "custom"] {
+            // In place of the distro layer.
+            let mut manifest = paired_scratch_manifest(&scratch);
+            manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .microvm_sandbox_blocks[0]
+                .role = role.to_owned();
+            let contract = manifest.machine_contract.clone().unwrap();
+            let error = validate_microvm_machine_contract(&manifest, &contract)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!(
+                    "snapshot sandbox block role '{role}' is unsupported"
+                )),
+                "{error}"
+            );
+
+            // Above the distro layer.
+            let mut manifest = paired_scratch_manifest(&scratch);
+            let blocks = &mut manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .microvm_sandbox_blocks;
+            let mut layer = blocks[0].clone();
+            layer.role = role.to_owned();
+            blocks.insert(1, layer);
+            let contract = manifest.machine_contract.clone().unwrap();
+            let error = validate_microvm_machine_contract(&manifest, &contract)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("must contain a distro layer and scratch"),
+                "{error}"
+            );
+        }
     }
 }
