@@ -257,6 +257,7 @@ fn stage_snapshot(
     memory_publication: MemoryPublication,
 ) -> Result<StagingDirectory, SnapshotWriteError> {
     super::format::validate_header(manifest)?;
+    super::format::validate_manifest_contents(manifest)?;
     if let Some(contract) = &manifest.machine_contract {
         microvm::validate_machine_contract_shape(
             contract,

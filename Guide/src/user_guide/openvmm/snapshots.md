@@ -28,7 +28,11 @@ These are stored as three required files and one optional paired file:
 Host-driven snapshots require **file-backed guest memory**. Pass `file=<PATH>`
 in the `--memory` option when launching a standard VM. A microVM launched with
 `--snapshot-destination` automatically creates temporary file-backed RAM in
-the destination's parent directory when no backing file was supplied.
+the destination's parent directory when no backing file was supplied. Capture
+with sandbox blocks additionally requires
+`--snapshot-tier platform|workload-start|instance-checkpoint`. Platform and
+workload-start snapshots are reusable clones; instance checkpoints are
+single-use resumes.
 
 ```admonish note
 OpenVMM copies a user-supplied memory backing file into `memory.bin`, using
@@ -138,6 +142,13 @@ a later resume to start the guest without the event. The peer must accept and
 read while resume is in progress; on Windows, flush completion waits until the
 named-pipe peer consumes the complete frame.
 
+For a tiered microVM restore, platform manifests
+leave read-only layer identities unbound, while later tiers require exact image
+identities. An instance-checkpoint restore attempt atomically creates
+`resume.claim`; subsequent restores are rejected. The claim is committed after
+artifact and configuration validation but before worker construction, so the
+restore attempt remains consumed if later worker startup fails.
+
 ```admonish warning
 Snapshots do not contain or validate embedded checksums for `state.bin` or
 `memory.bin`. Restore still requires regular files, bounded manifest and state
@@ -185,7 +196,9 @@ reports its LAPIC clock frequency. The NVX kernel uses this authoritative rate
 instead of verifying a counting LAPIC against scheduling-sensitive emulated
 PIT interrupts. TSC-deadline timers are unchanged. The parameter is canonicalized
 before device discovery and `--`; conflicting, duplicate, malformed, or
-out-of-range values are rejected.
+out-of-range values are rejected. Platform snapshot validation checks a saved parameter
+against its APIC frequency contract, while snapshots without the parameter
+remain supported.
 
 Every snapshot records a complete state-unit inventory. Each emulated device
 saves state under a unique name (for example `"pit"`, `"vmbus"`, or `"ide"`),
@@ -315,10 +328,11 @@ immediately with a clear error if any active device does not support it.
 - Snapshots are **not portable** across architectures (e.g., you cannot
   restore an x86_64 snapshot on aarch64)
 - `--restore` maps `memory.bin` privately copy-on-write, so a
-  snapshot can be restored repeatedly without copying it or modifying
-  `memory.bin`. [`RestoreVM`](../../reference/openvmm/management/grpc.md#snapshots-savevm-and-restorevm)
+  clone-policy snapshot can be restored repeatedly without copying it or
+  modifying `memory.bin`. [`RestoreVM`](../../reference/openvmm/management/grpc.md#snapshots-savevm-and-restorevm)
   uses `memory.bin` as the live guest RAM backing file, which the VM modifies
   as it runs, unless its caller selects its copy-on-write mode.
+  Instance-checkpoint snapshots permit one restore attempt.
 - VMs using VPCI or PCIe devices do not currently support save/restore
 - OpenHCL-based VMs do not currently support this snapshot mechanism
 - VMs using PCAT firmware do not support save/restore
