@@ -7,7 +7,7 @@ use mesh::payload::Protobuf;
 use mesh::payload::Timestamp;
 
 mod file;
-mod format;
+pub mod format;
 pub mod fs;
 pub mod microvm;
 pub mod publish;

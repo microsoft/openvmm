@@ -11,7 +11,9 @@ use sha2::Digest;
 const FORMAT_MAGIC: &[u8] = b"OPENVMM_SNAPSHOT_V1\0";
 const SAVED_STATE_SCHEMA_VERSION: u32 = 1;
 const SAVED_STATE_ROOT_TYPE: &str = "openvmm.SavedState";
-const SHA256_SIZE: usize = 32;
+pub(super) const SHA256_SIZE: usize = 32;
+/// Fixed snapshot-relative name of a paired scratch image.
+pub const SCRATCH_FILE_NAME: &str = "scratch.img";
 
 /// An empty manifest with the current format identifiers. Capture supplies the
 /// VM configuration and identity; `write_snapshot` sets the state length.
