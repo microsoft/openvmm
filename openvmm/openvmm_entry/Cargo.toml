@@ -86,6 +86,7 @@ tracing_helpers.workspace = true
 vmm_cli.workspace = true
 
 anyhow.workspace = true
+blocking.workspace = true
 clap = { workspace = true, features = ["derive", "string"] }
 crossterm = { workspace = true, features = ["windows"] }
 dirs.workspace = true
