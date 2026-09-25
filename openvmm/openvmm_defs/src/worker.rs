@@ -43,6 +43,9 @@ pub enum GuestRamSource {
     MapPrivate(SharedMemoryFd),
 }
 
+/// Complete event written before a restored VM can execute.
+pub const RESTORE_READY_EVENT_V1: &[u8] = b"OPENVMM_RESTORE_READY_V1\n";
+
 /// Exact snapshot-generation handles retained for a restored VM's lifetime.
 #[derive(MeshPayload)]
 pub struct SnapshotRestoreGuards {
@@ -81,6 +84,8 @@ pub struct VmWorkerParameters {
     pub guest_ram: Option<GuestRamSource>,
     /// Snapshot generation handles that must outlive the restored VM.
     pub snapshot_restore_guards: Option<SnapshotRestoreGuards>,
+    /// Single-use process-local sink for the restore readiness event.
+    pub restore_ready_sink: Option<std::fs::File>,
     /// The VM RPC channel.
     pub rpc: mesh::Receiver<VmRpc>,
     /// The notification channel.
