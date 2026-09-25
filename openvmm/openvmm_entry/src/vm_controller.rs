@@ -19,6 +19,7 @@ use mesh::rpc::RpcSend;
 use mesh_worker::WorkerEvent;
 use mesh_worker::WorkerHandle;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_helpers::snapshot::publish::SnapshotWriteError;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -56,7 +57,7 @@ pub enum VmControllerRpc {
         Rpc<RemoveVtl0ScsiDiskByNvmeNsidParams, Result<Option<u32>, mesh::error::RemoteError>>,
     ),
     /// Save a VM snapshot to a directory. Returns the generated snapshot ID.
-    SaveSnapshot(Rpc<String, Result<Guid, mesh::error::RemoteError>>),
+    SaveSnapshot(Rpc<String, Result<Guid, SaveSnapshotError>>),
     /// Dump VM state (VP registers + memory) to a `.vmrs` file.
     DumpState(Rpc<String, Result<(), mesh::error::RemoteError>>),
     /// Service (update) the VTL2 firmware.
@@ -85,6 +86,31 @@ pub struct RemoveVtl0ScsiDiskByNvmeNsidParams {
     pub controller_guid: Guid,
     pub nvme_controller_guid: Guid,
     pub nsid: u32,
+}
+
+/// The failure of [`VmControllerRpc::SaveSnapshot`].
+#[derive(Debug, mesh::MeshPayload)]
+pub struct SaveSnapshotError {
+    /// Whether the snapshot was published before the save failed, which
+    /// happens when only flushing the destination's parent directory fails.
+    /// The VM then stays paused beside the snapshot, as after a successful
+    /// save.
+    pub published: bool,
+    /// Why the save failed.
+    pub error: mesh::error::RemoteError,
+}
+
+impl SaveSnapshotError {
+    /// Describes the failure of a save, which published its snapshot only if
+    /// it failed after the snapshot's publication committed.
+    fn new(error: anyhow::Error) -> Self {
+        Self {
+            published: error
+                .downcast_ref::<SnapshotWriteError>()
+                .is_some_and(|error| error.is_committed()),
+            error: mesh::error::RemoteError::new(error),
+        }
+    }
 }
 
 #[derive(mesh::MeshPayload)]
@@ -397,7 +423,7 @@ impl VmController {
             VmControllerRpc::SaveSnapshot(req) => {
                 let (dir, req) = req.split();
                 let result = self.handle_save_snapshot(Path::new(&dir)).await;
-                req.complete(result.map_err(mesh::error::RemoteError::new));
+                req.complete(result.map_err(SaveSnapshotError::new));
             }
             VmControllerRpc::DumpState(req) => {
                 let (path, req) = req.split();
@@ -465,12 +491,12 @@ impl VmController {
             .as_ref()
             .context("save-snapshot requires --memory-backing-file")?;
 
-        // Reject an existing destination before touching the VM, so a rejected
-        // save leaves the VM running. This check is best-effort: the
-        // destination could still be created before the snapshot is written.
-        // `write_snapshot` claims it atomically with `create_dir` and never
-        // overwrites existing data, so in that case the save just fails later,
-        // with the VM paused.
+        // Reject an existing destination, or a missing parent, before touching
+        // the VM, so a rejected save leaves the VM running. This check is
+        // best-effort: the destination could still be created before the
+        // snapshot is written. `write_snapshot` publishes the snapshot with a
+        // rename that never replaces an existing path, so in that case the
+        // save just fails later, with the VM paused.
         openvmm_helpers::snapshot::check_snapshot_destination(dir)?;
 
         // Pause the VM.
@@ -489,14 +515,6 @@ impl VmController {
         // Serialize the ProtobufMessage to bytes for writing to disk.
         let saved_state_bytes = mesh::payload::encode(saved_state_msg);
 
-        // Open for write: Windows FlushFileBuffers requires write access.
-        let memory_file = fs_err::OpenOptions::new()
-            .write(true)
-            .open(memory_file_path)?;
-        memory_file
-            .sync_all()
-            .context("failed to fsync memory backing file")?;
-
         // Build manifest.
         let snapshot_id = Guid::new_random();
         let manifest = openvmm_helpers::snapshot::SnapshotManifest {
@@ -510,13 +528,29 @@ impl VmController {
             ..Default::default()
         };
 
-        // Write snapshot directory.
-        openvmm_helpers::snapshot::write_snapshot(
-            dir,
-            &manifest,
-            &saved_state_bytes,
-            memory_file_path,
-        )?;
+        // Flush guest RAM and write the snapshot, which copies guest RAM, on a
+        // thread pool: that takes time proportional to the size of guest RAM,
+        // and would otherwise block this executor, which can also serve the
+        // management transport.
+        let dir = dir.to_owned();
+        let memory_file_path = memory_file_path.clone();
+        blocking::unblock(move || {
+            // Open for write: Windows FlushFileBuffers requires write access.
+            let memory_file = fs_err::OpenOptions::new()
+                .write(true)
+                .open(&memory_file_path)?;
+            memory_file
+                .sync_all()
+                .context("failed to fsync memory backing file")?;
+            openvmm_helpers::snapshot::write_snapshot(
+                &dir,
+                &manifest,
+                &saved_state_bytes,
+                &memory_file_path,
+            )?;
+            anyhow::Ok(())
+        })
+        .await?;
 
         // VM stays paused. Do NOT resume.
         Ok(snapshot_id)
@@ -708,5 +742,26 @@ impl VmController {
         })
         .await?;
         Ok(removed_lun)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    #[test]
+    fn save_snapshot_errors_report_published_snapshots() {
+        let committed = SnapshotWriteError::Committed {
+            path: PathBuf::from("snapshot"),
+            error: anyhow::anyhow!("failed to flush the parent directory"),
+        };
+        // Context that the save adds does not hide the publication error.
+        let error = anyhow::Error::from(committed).context("failed to save");
+        assert!(SaveSnapshotError::new(error).published);
+
+        let before_commit = SnapshotWriteError::BeforeCommit(anyhow::anyhow!("failed to copy"));
+        assert!(!SaveSnapshotError::new(before_commit.into()).published);
+        assert!(!SaveSnapshotError::new(anyhow::anyhow!("failed to pause VM")).published);
     }
 }
