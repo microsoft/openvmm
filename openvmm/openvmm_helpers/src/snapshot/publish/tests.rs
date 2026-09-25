@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::super::read_snapshot;
+use super::super::restore::read_snapshot;
 use super::super::tests::test_manifest;
 use super::*;
 use test_with_tracing::test;
@@ -32,7 +32,7 @@ fn encoded_manifest_limit_is_inclusive_and_checked_before_creating_directories()
         std::fs::metadata(snap.join("manifest.bin")).unwrap().len(),
         max_len as u64
     );
-    let (restored, _) = read_snapshot(&snap).unwrap();
+    let (restored, _) = read_snapshot(&snap, manifest.memory_size_bytes).unwrap();
     assert!(restored.openvmm_version == manifest.openvmm_version);
 
     // The size check includes the recorded state length.

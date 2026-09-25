@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::super::read_snapshot;
+use super::super::restore::read_snapshot;
 use super::super::tests::test_manifest;
 use super::*;
 use test_with_tracing::test;
@@ -31,9 +31,13 @@ fn restore_reports_which_file_exceeds_its_limit() {
             mesh::payload::encode(test_manifest()),
         )
         .unwrap();
-        let file = std::fs::File::create(dir.path().join(name)).unwrap();
-        file.set_len(max_len + 1).unwrap();
-        let err = read_snapshot(dir.path()).err().unwrap();
+        // Restore shares an artifact only with readers on Windows, so the
+        // writable handle is closed before the snapshot is read.
+        std::fs::File::create(dir.path().join(name))
+            .unwrap()
+            .set_len(max_len + 1)
+            .unwrap();
+        let err = read_snapshot(dir.path(), 1024).err().unwrap();
         assert!(
             format!("{err:#}").contains(&format!("{name} exceeds the limit of {max_len} bytes")),
             "{err:#}"
