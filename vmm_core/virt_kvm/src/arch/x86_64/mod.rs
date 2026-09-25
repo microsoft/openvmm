@@ -6,6 +6,7 @@
 mod extint;
 mod regs;
 pub(crate) mod snp;
+mod tsc;
 mod vm_state;
 mod vp_state;
 
@@ -529,21 +530,23 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             self.vm.add_vp(vp_info.apic_id)?;
         }
 
+        // KVM reports no TSC frequency when the host TSC is unstable.
+        let tsc_hz = self.vm.vp(bsp_apic_id).tsc_frequency()?;
+        let cpuid = match tsc_hz {
+            Some(tsc_hz) => tsc::add_frequency_leaves(cpuid, tsc_hz)?,
+            None => cpuid,
+        };
         let mut caps = virt::PartitionCapabilities::from_cpuid(
             self.config.processor_topology,
             &mut |function, index| cpuid.result(function, index, &[0; 4]),
         )
         .map_err(KvmError::Capabilities)?;
-        caps.clock_frequencies =
-            self.vm
-                .vp(bsp_apic_id)
-                .tsc_frequency()?
-                .map(|tsc_hz| virt::x86::ClockFrequencies {
-                    tsc_hz,
-                    // KVM initializes the LAPIC bus cycle to 1 ns. We do not
-                    // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
-                    apic_hz: 1_000_000_000,
-                });
+        caps.clock_frequencies = tsc_hz.map(|tsc_hz| virt::x86::ClockFrequencies {
+            tsc_hz,
+            // KVM initializes the LAPIC bus cycle to 1 ns. We do not
+            // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
+            apic_hz: 1_000_000_000,
+        });
         if caps.clock_frequencies.is_none() {
             tracing::debug!("KVM cannot report guest clocks because the host TSC is unstable");
         }
@@ -793,6 +796,22 @@ impl Partition for KvmPartition {
 
     fn cpu_compatibility_contract(&self) -> virt::x86::CpuCompatibilityContract {
         virt::x86::CpuCompatibilityContract::new(&self.inner.caps, &self.inner.cpuid)
+    }
+
+    fn tsc_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
+        self.inner.tsc_frequency_hz()
+    }
+
+    fn set_tsc_frequency_hz(&self, frequency_hz: u64) -> Result<(), Self::Error> {
+        self.inner.set_tsc_frequency_hz(frequency_hz)
+    }
+
+    fn apic_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
+        Ok(Some(tsc::APIC_FREQUENCY_HZ))
+    }
+
+    fn advance_snapshot_time(&self, duration: Duration) -> Result<(), Self::Error> {
+        self.inner.advance_snapshot_time(duration)
     }
 
     fn supports_reset(&self) -> Option<&dyn ResetPartition<Error = Self::Error>> {
@@ -1939,6 +1958,11 @@ impl<'p> Processor for KvmProcessor<'p> {
     fn access_state(&mut self, vtl: Vtl) -> Self::StateAccess<'_> {
         assert_eq!(vtl, Vtl::Vtl0);
         KvmVpStateAccess::new(self)
+    }
+
+    fn advance_tsc(&mut self, cycles: u64) -> anyhow::Result<()> {
+        tsc::advance_tsc(&self.partition.kvm.vp(self.inner.vp_info.apic_id), cycles)?;
+        Ok(())
     }
 }
 
