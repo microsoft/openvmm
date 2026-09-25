@@ -1,20 +1,27 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Test harness extensions for the quiesce and saved-state tests.
+//! Test harness extensions for the egress policy, quiesce and saved-state
+//! tests.
 //!
-//! [`ForkMockEndpoint`] wraps the mock endpoint, advertises queue quiesce, and
-//! wraps each mock queue in a [`ForkMockQueue`], which supports quiesce.
+//! [`ForkMockEndpoint`] wraps the mock endpoint. It accepts an egress policy,
+//! advertises queue quiesce, and wraps each mock queue in a [`ForkMockQueue`],
+//! which applies the policy to the frames it transmits, can replace the next
+//! transmitted frame (to model a guest that rewrites a descriptor after the
+//! device checked it), and supports quiesce.
 
 use super::MockEndpoint;
 use super::MockQueue;
 use super::MockQueueHandle;
+use super::NET_HEADER_SIZE;
 use super::QUEUE_SIZE;
 use super::RX_AVAIL_ADDR;
 use super::RX_DESC_ADDR;
 use super::RX_USED_ADDR;
+use super::TX_AVAIL_ADDR;
 use super::TestHarness;
 use super::new_mock_queue;
+use super::post_tx_packet;
 use crate::Device;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -30,11 +37,15 @@ use net_backend::TxError;
 use net_backend::TxId;
 use net_backend::TxOffloadSupport;
 use net_backend::TxSegment;
+use net_backend::linearize;
+use net_backend::next_packet;
 use net_backend::quiesce::QueueQuiesce;
 use net_backend::quiesce::QuiesceToken;
 use net_backend_resources::consomme::static_ipv4::StaticIpv4Config;
+use net_backend_resources::egress::EgressPolicy;
 use net_backend_resources::mac_address::MacAddress;
 use pal_async::DefaultDriver;
+use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -45,6 +56,7 @@ use virtio::QueueResources;
 use virtio::VirtioDevice;
 use virtio::queue::QueueParams;
 use virtio::spec::VirtioDeviceFeatures;
+use virtio::test_helpers::make_available;
 use vmcore::interrupt::Interrupt;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
@@ -53,11 +65,16 @@ use vmcore::vm_task::VmTaskDriverSource;
 /// [`ForkMockEndpoint`].
 #[derive(Default)]
 pub(super) struct QueueHandleExt {
+    replace_next_tx: Arc<Mutex<Option<Vec<u8>>>>,
     quiesce_notify: mesh::Receiver<()>,
     quiesce_unsupported: Arc<AtomicBool>,
 }
 
 impl MockQueueHandle {
+    pub(super) fn replace_next_tx(&self, frame: Vec<u8>) {
+        *self.ext.replace_next_tx.lock() = Some(frame);
+    }
+
     pub(super) async fn wait_for_quiesce(&mut self) {
         mesh::CancelContext::new()
             .with_timeout(Duration::from_secs(5))
@@ -103,9 +120,11 @@ pub(super) fn build_save_restore(
         )
 }
 
-/// A [`MockEndpoint`] that creates [`ForkMockQueue`]s.
+/// A [`MockEndpoint`] that accepts an egress policy and creates
+/// [`ForkMockQueue`]s.
 struct ForkMockEndpoint {
     endpoint: MockEndpoint,
+    egress_policy: Option<EgressPolicy>,
 }
 
 impl InspectMut for ForkMockEndpoint {
@@ -129,11 +148,18 @@ impl Endpoint for ForkMockEndpoint {
         let (queue, mut handle) = new_mock_queue();
         let queue = ForkMockQueue {
             queue,
+            egress_policy: self.egress_policy.clone(),
+            replace_next_tx: handle.ext.replace_next_tx.clone(),
             quiesce_notify: handle.ext.quiesce_notify.sender(),
             quiesce_unsupported: handle.ext.quiesce_unsupported.clone(),
         };
         self.endpoint.queue_tx.send(handle);
         queues.push(Box::new(queue));
+        Ok(())
+    }
+
+    fn set_egress_policy(&mut self, policy: EgressPolicy) -> anyhow::Result<()> {
+        self.egress_policy = Some(policy);
         Ok(())
     }
 
@@ -166,12 +192,15 @@ impl Endpoint for ForkMockEndpoint {
     }
 }
 
-/// A [`MockQueue`] that supports quiesce.
+/// A [`MockQueue`] that applies an egress policy to transmitted frames, can
+/// replace the next transmitted frame, and supports quiesce.
 ///
 /// Quiescing it releases the RX buffers that the test has not filled; the test
 /// queues the TX completions that a quiesce must make available.
 struct ForkMockQueue {
     queue: MockQueue,
+    egress_policy: Option<EgressPolicy>,
+    replace_next_tx: Arc<Mutex<Option<Vec<u8>>>>,
     quiesce_notify: mesh::Sender<()>,
     quiesce_unsupported: Arc<AtomicBool>,
 }
@@ -205,6 +234,28 @@ impl net_backend::Queue for ForkMockQueue {
         pool: &mut dyn BufferAccess,
         segments: &[TxSegment],
     ) -> anyhow::Result<(bool, usize)> {
+        if let Some(replacement) = self.replace_next_tx.lock().take() {
+            let (metadata, packet_segments, _) = next_packet(segments);
+            anyhow::ensure!(replacement.len() == metadata.len as usize);
+            let mut offset = 0usize;
+            for segment in packet_segments {
+                let end = offset + segment.len as usize;
+                pool.guest_memory()
+                    .write_at(segment.gpa, &replacement[offset..end])?;
+                offset = end;
+            }
+            anyhow::ensure!(offset == replacement.len());
+        }
+        if let Some(policy) = &self.egress_policy {
+            let mut remaining = segments;
+            while !remaining.is_empty() {
+                let frame = linearize(pool, &mut remaining)?;
+                if policy.authorize_frame(&frame, frame.len()).is_err() {
+                    return Ok((true, segments.len()));
+                }
+            }
+        }
+
         self.queue.tx_avail(pool, segments)
     }
 
@@ -242,6 +293,40 @@ impl QueueQuiesce for ForkMockQueue {
 }
 
 impl TestHarness {
+    /// Replaces the harness device with one built with `egress_policy` over a
+    /// [`ForkMockEndpoint`].
+    pub(super) fn new_with_egress_policy(
+        driver: &DefaultDriver,
+        egress_policy: Option<EgressPolicy>,
+    ) -> Self {
+        let mut harness = Self::new(driver);
+        let (queue_tx, queue_handle_rx) = mesh::channel();
+        let (queue_config_tx, queue_config_rx) = mesh::channel();
+        let (endpoint_action_tx, endpoint_action_rx) = mesh::channel();
+        let endpoint = ForkMockEndpoint {
+            endpoint: MockEndpoint {
+                queue_tx,
+                queue_config_tx,
+                endpoint_action_rx,
+                is_ordered: true,
+            },
+            egress_policy: None,
+        };
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+        let mac = MacAddress::new([0x00, 0x15, 0x5d, 0xaa, 0xbb, 0xcc]);
+        let mut builder = Device::builder();
+        if let Some(egress_policy) = egress_policy {
+            builder = builder.egress_policy(egress_policy);
+        }
+        harness.device = builder
+            .build(&driver_source, Box::new(endpoint), mac)
+            .unwrap();
+        harness.queue_handle_rx = queue_handle_rx;
+        harness.queue_config_rx = queue_config_rx;
+        harness.endpoint_action_tx = endpoint_action_tx;
+        harness
+    }
+
     /// Replaces the harness device with one built for save and restore over a
     /// [`ForkMockEndpoint`].
     pub(super) fn new_save_restore(driver: &DefaultDriver) -> Self {
@@ -256,6 +341,7 @@ impl TestHarness {
                 endpoint_action_rx,
                 is_ordered: true,
             },
+            egress_policy: None,
         };
         harness.device = build_save_restore(driver, Box::new(endpoint)).unwrap();
         harness.queue_handle_rx = queue_handle_rx;
@@ -288,5 +374,34 @@ impl TestHarness {
             )
             .await
             .unwrap();
+    }
+
+    pub(super) fn post_tx_frame_and_signal(&mut self, desc_index: u16, frame: &[u8]) {
+        let header_gpa = self.alloc_data(NET_HEADER_SIZE);
+        let data_len = u32::try_from(frame.len()).unwrap();
+        let data_gpa = self.alloc_data(data_len);
+
+        // Write a zero virtio-net header
+        let header_bytes = vec![0u8; NET_HEADER_SIZE as usize];
+        self.mem.write_at(header_gpa, &header_bytes).unwrap();
+
+        self.mem.write_at(data_gpa, frame).unwrap();
+
+        post_tx_packet(
+            &self.mem,
+            desc_index,
+            header_gpa,
+            NET_HEADER_SIZE,
+            &[(data_gpa, data_len)],
+        );
+
+        make_available(
+            &self.mem,
+            TX_AVAIL_ADDR,
+            QUEUE_SIZE,
+            desc_index,
+            &mut self.tx_avail_idx,
+        );
+        self.tx_event.signal();
     }
 }
