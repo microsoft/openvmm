@@ -364,7 +364,9 @@ omit the attachment or supply a new one; after `ResumeVM`, the guest explicitly
 mounts tag `microvm`. The fixed device uses MMIO `0xd0001000`, IRQ 17, one
 request queue, and no DAX window.
 
-Standard-machine attachments reject the microVM mount fields, and microVM
+`VirtioFs.mount_options` and `windows_options` keep upstream's protobuf fields 3
+and 4, and the microVM's `guest_mount_target` and `read_write` use fields 5 and
+6. Standard-machine attachments reject the microVM mount fields, and microVM
 attachments reject a non-empty `mount_options` or any `windows_options` before
 opening device resources. Use `read_write` to select a microVM attachment's
 access mode.
@@ -384,12 +386,19 @@ sets `DEVICE_NEEDS_RESET` on its device instead of failing either, as
 [Snapshots](../../../user_guide/openvmm/snapshots.md#restoring-a-snapshot)
 describes.
 
-`VMConfig.MICROVM` is numeric value 2, matching the microVM ABI version, and
-accepts exactly 1, 2, 4, or 8 processors. Numeric value 1 is not a valid profile
-and is rejected before host resources are opened. RPC construction is currently
-blockless; role-bearing sandbox blocks remain CLI-only. Snapshot ABI and boot
-layout remain value 2, which identifies the Linux-direct MP-table layout. Value
-1 snapshots are unsupported.
+`VMConfig.MICROVM` is numeric value 1 and accepts exactly 1, 2, 4, or 8
+processors. RPC construction is currently blockless; role-bearing sandbox
+blocks remain CLI-only. Snapshots record microVM ABI value 1 and boot layout
+value 1, which identifies the Linux-direct MP-table layout, and restore
+refuses a snapshot of any other value.
+
+`VMConfig.pvh_boot` and protobuf field 14 are reserved, upstream `iommufds`
+retains field 15, `crash_dump_path` uses field 16, and `machine_profile` uses
+field 17. Upstream's `disable_vmbus` and `disable_hv` use fields 20 and 21
+instead of upstream's fields 16 and 17, and upstream's `nested_virt` and `vmgs`
+use fields 23 and 24 instead of upstream's fields 20 and 21, while the `igvm`
+boot configuration and `isolation_config` keep upstream's fields 18 and 19.
+Generate bindings from this fork for the combined schema.
 
 The API has the same KVM/MSHV/WHP backend, no-block device, artifact integrity,
 and security restrictions documented under [`--snapshot-destination`].
