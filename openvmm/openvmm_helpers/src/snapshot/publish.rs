@@ -11,17 +11,21 @@
 use super::SnapshotManifest;
 use super::file::MANIFEST_FILE;
 use super::file::STATE_FILE;
+use super::fs::OpenedSnapshotDirectory;
 use super::fs::RenamedDirectory;
 use super::fs::allocated_file_bytes;
 use super::fs::copy_exact;
+use super::fs::create_hard_link_from_handle;
 use super::fs::create_private_directory;
 use super::fs::ensure_path_absent;
+use super::fs::hard_link_is_unsupported;
 use super::fs::open_regular_file;
 use super::fs::path_exists;
 use super::fs::rename_no_replace;
 use super::fs::snapshot_parent;
 use super::fs::sync_directory;
 use super::fs::validate_directory;
+use super::fs::verify_hard_link_identity;
 use super::fs::write_bytes;
 use anyhow::Context;
 use mesh::payload::NoResources;
@@ -59,6 +63,25 @@ pub enum SnapshotWriteError {
     /// an alias to live source RAM.
     #[error(transparent)]
     BeforeCommit(#[from] anyhow::Error),
+    /// Publication did not commit, but its staging directory may still hold a
+    /// snapshot that restore can open, or an alias to live source RAM.
+    ///
+    /// Callers must terminate rather than resume the source, so that the
+    /// staged snapshot cannot start a second copy of it. The reported private
+    /// staging path may require operator cleanup after termination.
+    #[error(
+        "snapshot failed before commit at {path:?}, and automatic RAM staging alias cleanup is uncertain: publication error: {error:#}; cleanup error: {cleanup_error:#}"
+    )]
+    CleanupUncertain {
+        /// Staging directory that may retain a snapshot that restore can open,
+        /// or an alias to live source RAM.
+        path: PathBuf,
+        /// Original publication failure.
+        error: anyhow::Error,
+        /// Failure removing or proving absence of the staged manifest or alias.
+        #[source]
+        cleanup_error: anyhow::Error,
+    },
     /// The directory rename committed, but its parent could not be flushed.
     #[error("snapshot committed to {path:?}, but flushing its parent directory failed: {error:#}")]
     Committed {
@@ -126,7 +149,44 @@ pub fn write_snapshot_from_memory_file(
     saved_state_bytes: &[u8],
     memory_file: &std::fs::File,
 ) -> Result<(), SnapshotWriteError> {
-    write_snapshot_with_memory_publication(dir, manifest, saved_state_bytes, memory_file)
+    write_snapshot_with_memory_publication(
+        dir,
+        manifest,
+        saved_state_bytes,
+        memory_file,
+        MemoryPublication::IndependentCopy,
+    )
+}
+
+/// Writes a snapshot by promoting OpenVMM-owned guest RAM as an exact file.
+///
+/// The caller must use this only for automatic backing whose lifetime it owns,
+/// and must stop all writers before calling. It must terminate the source after
+/// success or [`SnapshotWriteError::Committed`]. A
+/// [`SnapshotWriteError::BeforeCommit`] proves that staging holds neither an
+/// alias of the source's RAM nor a snapshot that restore can open, so the
+/// source may resume. [`SnapshotWriteError::CleanupUncertain`] requires source
+/// termination because either may remain. Unsupported hard links fall back to
+/// an independent sparse-aware copy.
+pub fn write_snapshot_from_owned_memory_file(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory_file: &std::fs::File,
+) -> Result<(), SnapshotWriteError> {
+    write_snapshot_with_memory_publication(
+        dir,
+        manifest,
+        saved_state_bytes,
+        memory_file,
+        MemoryPublication::OwnedExactFile,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MemoryPublication {
+    IndependentCopy,
+    OwnedExactFile,
 }
 
 fn write_snapshot_with_memory_publication(
@@ -134,8 +194,15 @@ fn write_snapshot_with_memory_publication(
     manifest: &SnapshotManifest,
     saved_state_bytes: &[u8],
     memory_file: &std::fs::File,
+    memory_publication: MemoryPublication,
 ) -> Result<(), SnapshotWriteError> {
-    let mut staging = stage_snapshot(dir, manifest, saved_state_bytes, memory_file)?;
+    let mut staging = stage_snapshot(
+        dir,
+        manifest,
+        saved_state_bytes,
+        memory_file,
+        memory_publication,
+    )?;
     let commit = openvmm_defs::profile::ProfileSpan::start();
     let renamed =
         match ensure_path_absent(dir, "snapshot destination").and_then(|()| staging.publish(dir)) {
@@ -160,6 +227,7 @@ fn stage_snapshot(
     manifest: &SnapshotManifest,
     saved_state_bytes: &[u8],
     memory_file: &std::fs::File,
+    memory_publication: MemoryPublication,
 ) -> Result<StagingDirectory, SnapshotWriteError> {
     super::format::validate_header(manifest)?;
 
@@ -168,7 +236,7 @@ fn stage_snapshot(
     validate_directory(parent, "snapshot parent directory")?;
     ensure_path_absent(dir, "snapshot destination")?;
 
-    let staging = StagingDirectory::create(parent, dir)?;
+    let mut staging = StagingDirectory::create(parent, dir)?;
     let state_path = staging.path().join(STATE_FILE.name);
     let memory_path = staging.path().join(MEMORY_FILE_NAME);
     let manifest_path = staging.path().join(MANIFEST_FILE.name);
@@ -181,19 +249,21 @@ fn stage_snapshot(
             "publication_state",
             profile_path_counters(&state_path, saved_state_bytes.len() as u64),
         );
-        let memory_publish = openvmm_defs::profile::ProfileSpan::start();
-        copy_exact(
-            memory_file,
-            &memory_path,
-            manifest.memory_size_bytes,
-            "memory backing file",
-            "snapshot memory",
-        )?;
-        memory_publish.complete(
-            "capture",
-            "publication_memory",
-            profile_path_counters(&memory_path, manifest.memory_size_bytes),
-        );
+        if memory_publication == MemoryPublication::IndependentCopy {
+            let memory_publish = openvmm_defs::profile::ProfileSpan::start();
+            copy_exact(
+                memory_file,
+                &memory_path,
+                manifest.memory_size_bytes,
+                "memory backing file",
+                "snapshot memory",
+            )?;
+            memory_publish.complete(
+                "capture",
+                "publication_memory",
+                profile_path_counters(&memory_path, manifest.memory_size_bytes),
+            );
+        }
         let manifest_write = openvmm_defs::profile::ProfileSpan::start();
         write_bytes(&manifest_path, &manifest_bytes, "snapshot manifest")?;
         manifest_write.complete(
@@ -201,6 +271,16 @@ fn stage_snapshot(
             "publication_manifest",
             profile_path_counters(&manifest_path, manifest_bytes.len() as u64),
         );
+
+        if memory_publication == MemoryPublication::OwnedExactFile {
+            let memory_publish = openvmm_defs::profile::ProfileSpan::start();
+            publish_owned_memory_file(&mut staging, memory_file, manifest.memory_size_bytes)?;
+            memory_publish.complete(
+                "capture",
+                "publication_memory",
+                profile_path_counters(&memory_path, manifest.memory_size_bytes),
+            );
+        }
 
         let staging_sync = openvmm_defs::profile::ProfileSpan::start();
         sync_directory(staging.path())?;
@@ -215,6 +295,14 @@ fn stage_snapshot(
 
 struct StagingDirectory {
     path: Option<PathBuf>,
+    source_memory_alias: bool,
+    /// Whether the staging directory may hold a manifest, which makes it a
+    /// snapshot that restore can open.
+    staged_manifest: bool,
+    #[cfg(test)]
+    inject_cleanup_failure: bool,
+    #[cfg(test)]
+    inject_directory_removal_failure: bool,
 }
 
 impl StagingDirectory {
@@ -265,7 +353,15 @@ impl StagingDirectory {
             // destination was absent, so if it now exists, either this
             // directory is the destination, or another process created it.
             if !path_exists(destination)? {
-                return Ok(Self { path: Some(path) });
+                return Ok(Self {
+                    path: Some(path),
+                    source_memory_alias: false,
+                    staged_manifest: false,
+                    #[cfg(test)]
+                    inject_cleanup_failure: false,
+                    #[cfg(test)]
+                    inject_directory_removal_failure: false,
+                });
             }
             fs_err::remove_dir(&path)?;
             ensure_path_absent(destination, "snapshot destination")?;
@@ -294,7 +390,28 @@ impl StagingDirectory {
         Ok(renamed)
     }
 
+    fn mark_source_memory_alias(&mut self) {
+        self.source_memory_alias = true;
+    }
+
+    fn mark_staged_manifest(&mut self) {
+        self.staged_manifest = true;
+    }
+
     fn rollback(mut self, error: anyhow::Error) -> SnapshotWriteError {
+        if self.source_memory_alias
+            && let Err(cleanup_error) = self.remove_staging_directory()
+        {
+            return SnapshotWriteError::CleanupUncertain {
+                path: self
+                    .path
+                    .clone()
+                    .expect("unpublished staging path is present"),
+                error,
+                cleanup_error,
+            };
+        }
+
         if let Err(cleanup_error) = self.remove_staging_directory() {
             tracing::warn!(
                 error = cleanup_error.as_ref() as &dyn std::error::Error,
@@ -305,6 +422,10 @@ impl StagingDirectory {
     }
 
     fn remove_staging_directory(&mut self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if self.inject_cleanup_failure {
+            anyhow::bail!("injected snapshot staging cleanup failure");
+        }
         let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
@@ -325,8 +446,34 @@ impl StagingDirectory {
         );
         sync_directory(&parent).context("failed to flush snapshot staging cleanup")?;
         self.path = None;
+        self.source_memory_alias = false;
         Ok(())
     }
+}
+
+/// Removes the manifest from the staging directory at `path`, proves it
+/// absent, and flushes the directory where directories can be flushed, so that
+/// the directory is no longer a snapshot that restore can open.
+fn remove_staged_manifest(path: &Path) -> anyhow::Result<()> {
+    let manifest_path = path.join(MANIFEST_FILE.name);
+    match fs_err::remove_file(&manifest_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to remove staged snapshot manifest {}",
+                    manifest_path.display()
+                )
+            });
+        }
+    }
+    anyhow::ensure!(
+        !path_exists(&manifest_path)?,
+        "staged snapshot manifest still exists after removal: {}",
+        manifest_path.display()
+    );
+    sync_directory(path).context("failed to flush staged snapshot manifest removal")
 }
 
 impl Drop for StagingDirectory {
@@ -335,6 +482,8 @@ impl Drop for StagingDirectory {
             if let Err(error) = fs_err::remove_dir_all(path) {
                 tracing::error!(
                     error = &error as &dyn std::error::Error,
+                    source_memory_alias = self.source_memory_alias,
+                    staged_manifest = self.staged_manifest,
                     path = %path.display(),
                     "failed to remove dropped snapshot staging directory"
                 );
@@ -360,13 +509,80 @@ fn profile_path_counters(
     }
 }
 
+fn publish_owned_memory_file(
+    staging: &mut StagingDirectory,
+    source: &std::fs::File,
+    expected_length: u64,
+) -> anyhow::Result<()> {
+    let source_metadata = source
+        .metadata()
+        .context("failed to inspect automatic snapshot RAM handle")?;
+    anyhow::ensure!(
+        source_metadata.file_type().is_file(),
+        "automatic snapshot RAM handle is not a regular file"
+    );
+    anyhow::ensure!(
+        source_metadata.len() == expected_length,
+        "automatic snapshot RAM size ({} bytes) doesn't match manifest ({expected_length} bytes)",
+        source_metadata.len()
+    );
+
+    // The VM worker has stopped all writers before this call. Flush through
+    // the exact handle immediately before linking the same file generation.
+    source
+        .sync_all()
+        .context("failed to flush automatic snapshot RAM handle")?;
+
+    let memory_path = staging.path().join(MEMORY_FILE_NAME);
+    let directory = OpenedSnapshotDirectory::open_for_publication(staging.path())?;
+    // From this point, any failure is treated as though the link may have been
+    // installed until the complete staging directory is proven absent.
+    staging.mark_source_memory_alias();
+    let method = match create_hard_link_from_handle(source, &directory.file, MEMORY_FILE_NAME) {
+        Ok(method) => method,
+        Err(error) if hard_link_is_unsupported(&error) => {
+            tracing::info!(
+                error = &error as &dyn std::error::Error,
+                "exact-file snapshot RAM publication is unavailable; using independent copy"
+            );
+            drop(directory);
+            return copy_exact(
+                source,
+                &memory_path,
+                expected_length,
+                "automatic snapshot RAM handle",
+                "snapshot memory",
+            );
+        }
+        Err(error) => {
+            return Err(error).context("failed to create automatic RAM staging hard link");
+        }
+    };
+    let linked =
+        directory.open_regular_file_for_identity(MEMORY_FILE_NAME, "linked snapshot memory")?;
+    verify_hard_link_identity(source, &linked, expected_length)?;
+    tracing::info!(
+        method,
+        logical_bytes = expected_length,
+        "published exact snapshot memory artifact"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod staging_tests {
+    use super::super::fs::initialize_snapshot_memory_backing_file;
     use super::super::tests::test_manifest;
     use super::*;
+    #[cfg(any(target_os = "linux", windows))]
+    use std::io::Seek;
+    #[cfg(any(target_os = "linux", windows))]
+    use std::io::SeekFrom;
+    #[cfg(any(target_os = "linux", windows))]
+    use std::io::Write;
     use test_with_tracing::test;
 
     #[test]
@@ -399,6 +615,208 @@ mod staging_tests {
             std::fs::read(snap_dir.join(MEMORY_FILE_NAME)).unwrap(),
             b"SAMEFILE"
         );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn owned_memory_snapshot_publishes_exact_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let memory_path = dir.path().join("automatic-memory.bin");
+        std::fs::write(&memory_path, vec![0x5a_u8; 1024]).unwrap();
+        let memory_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&memory_path)
+            .unwrap();
+
+        write_snapshot_from_owned_memory_file(&snap_dir, &test_manifest(), b"state", &memory_file)
+            .unwrap();
+
+        let published = std::fs::File::open(snap_dir.join(MEMORY_FILE_NAME)).unwrap();
+        verify_hard_link_identity(&memory_file, &published, 1024).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn owned_memory_link_uses_exact_handle_after_path_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let memory_path = dir.path().join("automatic-memory.bin");
+        let moved_path = dir.path().join("mapped-memory.bin");
+        std::fs::write(&memory_path, vec![0x5a_u8; 1024]).unwrap();
+        let memory_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&memory_path)
+            .unwrap();
+        std::fs::rename(&memory_path, &moved_path).unwrap();
+        std::fs::write(&memory_path, vec![0xa5_u8; 1024]).unwrap();
+
+        write_snapshot_from_owned_memory_file(&snap_dir, &test_manifest(), b"state", &memory_file)
+            .unwrap();
+
+        let published = std::fs::File::open(snap_dir.join(MEMORY_FILE_NAME)).unwrap();
+        verify_hard_link_identity(&memory_file, &published, 1024).unwrap();
+        assert_eq!(
+            std::fs::read(snap_dir.join(MEMORY_FILE_NAME)).unwrap(),
+            vec![0x5a_u8; 1024]
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn injected_failure_removes_live_memory_staging_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let memory_path = dir.path().join("automatic-memory.bin");
+        std::fs::write(&memory_path, vec![0x5a_u8; 1024]).unwrap();
+        let memory_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&memory_path)
+            .unwrap();
+        let staging = stage_snapshot(
+            &snap_dir,
+            &test_manifest(),
+            b"state",
+            &memory_file,
+            MemoryPublication::OwnedExactFile,
+        )
+        .unwrap();
+        assert!(staging.source_memory_alias);
+        let staging_path = staging.path().to_owned();
+
+        let error = staging.rollback(anyhow::anyhow!("injected failure after memory link"));
+
+        assert!(error.is_rollback_safe());
+        assert!(!staging_path.exists());
+        assert!(!snap_dir.exists());
+        std::fs::write(&memory_path, vec![0xa5_u8; 1024]).unwrap();
+    }
+
+    #[test]
+    fn uncertain_live_alias_cleanup_is_not_rollback_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let mut staging = StagingDirectory::create(dir.path(), &snap_dir).unwrap();
+        staging.mark_source_memory_alias();
+        staging.inject_cleanup_failure = true;
+
+        let error = staging.rollback(anyhow::anyhow!("injected publication failure"));
+
+        assert!(!error.is_committed());
+        assert!(!error.is_rollback_safe());
+        assert!(matches!(error, SnapshotWriteError::CleanupUncertain { .. }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_snapshot_preserves_sparse_memory_and_clone_independence() {
+        const MEMORY_SIZE: u64 = 16 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        for (case, sparse) in [("zero", true), ("mixed", true), ("dense", false)] {
+            let case_dir = dir.path().join(case);
+            std::fs::create_dir(&case_dir).unwrap();
+            let snap_dir = case_dir.join("snap");
+            let mem_path = case_dir.join("memory.bin");
+            let mut memory_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&mem_path)
+                .unwrap();
+            assert_eq!(
+                initialize_snapshot_memory_backing_file(&memory_file, MEMORY_SIZE).unwrap(),
+                0
+            );
+
+            let mut expected = vec![0_u8; MEMORY_SIZE as usize];
+            match case {
+                "zero" => {}
+                "mixed" => {
+                    let tail_offset = expected.len() - 4;
+                    expected[..4].copy_from_slice(b"head");
+                    expected[tail_offset..].copy_from_slice(b"tail");
+                    memory_file.write_all(b"head").unwrap();
+                    memory_file.seek(SeekFrom::End(-4)).unwrap();
+                    memory_file.write_all(b"tail").unwrap();
+                }
+                "dense" => {
+                    expected.fill(0x5a);
+                    memory_file.seek(SeekFrom::Start(0)).unwrap();
+                    memory_file.write_all(&expected).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            memory_file.sync_all().unwrap();
+
+            let mut manifest = test_manifest();
+            manifest.memory_size_bytes = MEMORY_SIZE;
+            write_snapshot_from_memory_file(&snap_dir, &manifest, b"state", &memory_file).unwrap();
+
+            memory_file.seek(SeekFrom::Start(0)).unwrap();
+            memory_file.write_all(b"xxxx").unwrap();
+            memory_file.sync_all().unwrap();
+
+            let published_path = snap_dir.join(MEMORY_FILE_NAME);
+            let published = std::fs::File::open(&published_path).unwrap();
+            assert_eq!(published.metadata().unwrap().len(), MEMORY_SIZE);
+            if sparse {
+                let allocated = allocated_file_bytes(&published, MEMORY_SIZE).unwrap();
+                assert!(
+                    allocated < MEMORY_SIZE / 4,
+                    "{case} snapshot allocated {allocated} bytes for a {MEMORY_SIZE}-byte file",
+                );
+            }
+            assert_eq!(std::fs::read(published_path).unwrap(), expected, "{case}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_snapshot_uses_dense_memory_files_on_windows() {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+        const MEMORY_SIZE: u64 = 4 * 1024 * 1024;
+
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let mem_path = dir.path().join("memory.bin");
+        let mut memory_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(mem_path)
+            .unwrap();
+        initialize_snapshot_memory_backing_file(&memory_file, MEMORY_SIZE).unwrap();
+        assert_eq!(
+            memory_file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE,
+            0
+        );
+
+        memory_file.write_all(b"head").unwrap();
+        memory_file.seek(SeekFrom::End(-4)).unwrap();
+        memory_file.write_all(b"tail").unwrap();
+        memory_file.sync_all().unwrap();
+
+        let mut manifest = test_manifest();
+        manifest.memory_size_bytes = MEMORY_SIZE;
+        write_snapshot_from_memory_file(&snap_dir, &manifest, b"state", &memory_file).unwrap();
+
+        let published_path = snap_dir.join(MEMORY_FILE_NAME);
+        let published = std::fs::File::open(&published_path).unwrap();
+        assert_eq!(
+            published.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE,
+            0
+        );
+
+        let mut expected = vec![0_u8; MEMORY_SIZE as usize];
+        expected[..4].copy_from_slice(b"head");
+        let tail_offset = expected.len() - 4;
+        expected[tail_offset..].copy_from_slice(b"tail");
+        assert_eq!(std::fs::read(published_path).unwrap(), expected);
     }
 
     #[test]
@@ -489,8 +907,14 @@ mod staging_tests {
         let memory_path = dir.path().join("memory.bin");
         std::fs::write(&memory_path, vec![0x5a_u8; 1024]).unwrap();
         let memory_file = std::fs::File::open(&memory_path).unwrap();
-        let mut staging =
-            stage_snapshot(&snap_dir, &test_manifest(), b"state", &memory_file).unwrap();
+        let mut staging = stage_snapshot(
+            &snap_dir,
+            &test_manifest(),
+            b"state",
+            &memory_file,
+            MemoryPublication::IndependentCopy,
+        )
+        .unwrap();
         let staging_path = staging.path().to_owned();
 
         // Another process creates the destination, empty, after the
@@ -515,8 +939,14 @@ mod staging_tests {
         let memory_path = dir.path().join("memory.bin");
         std::fs::write(&memory_path, vec![0x5a_u8; 1024]).unwrap();
         let memory_file = std::fs::File::open(&memory_path).unwrap();
-        let mut staging =
-            stage_snapshot(&snap_dir, &test_manifest(), b"state", &memory_file).unwrap();
+        let mut staging = stage_snapshot(
+            &snap_dir,
+            &test_manifest(),
+            b"state",
+            &memory_file,
+            MemoryPublication::IndependentCopy,
+        )
+        .unwrap();
         let renamed = staging.publish(&snap_dir).unwrap();
 
         // Another process moves the parent away between the rename and its
