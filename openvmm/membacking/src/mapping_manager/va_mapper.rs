@@ -49,6 +49,7 @@ mod soft_lp;
 
 use self::soft_lp::SoftLp;
 use super::manager::DmaRegionProvider;
+use super::manager::FileMappingMode;
 use super::manager::MapperId;
 use super::manager::MapperRequest;
 use super::manager::MappingBacking;
@@ -86,6 +87,8 @@ use virt::ResolveMemoryFault;
 use windows_sys::Win32::System::Memory::PAGE_READONLY;
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::PAGE_WRITECOPY;
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::SECTION_MAP_READ;
 #[cfg(windows)]
@@ -134,8 +137,9 @@ pub(crate) struct VaMapperConfig {
 /// static snapshot of the RAM layout.
 #[derive(Debug)]
 struct MappingProps {
-    /// Backed by private anonymous memory (committed up front) rather than a
-    /// shared file/section mapping. This is not SNP guest page visibility.
+    /// Backed by memory private to this mapper — anonymous memory (committed
+    /// up front) or a copy-on-write file view — rather than a shared
+    /// file/section mapping. This is not SNP guest page visibility.
     private: bool,
     /// General per-mapping fault counters, always present. See [`FaultStats`].
     stats: FaultStats,
@@ -362,8 +366,12 @@ impl MapperTask {
         // mapper (Windows); `SoftLp::new` returns `None` otherwise. See the
         // `soft_lp` module. They also depend on the partition delivering write
         // faults to raise deferred-protect windows, so don't even build one when
-        // the partition can't resolve faults.
-        let soft_lp = if self.inner.supports_memory_fault_resolution {
+        // the partition can't resolve faults. Copy-on-write views never use
+        // them: the scheme raises each window to `PAGE_READWRITE`, but a
+        // copy-on-write view must stay `PAGE_WRITECOPY` so that writes stay
+        // private.
+        let copy_on_write = matches!(params.backing, MappingBacking::CopyOnWriteFile { .. });
+        let soft_lp = if self.inner.supports_memory_fault_resolution && !copy_on_write {
             SoftLp::new(
                 params.range,
                 &params.policy,
@@ -384,8 +392,27 @@ impl MapperTask {
                 mappable,
                 file_offset,
             } => {
-                self.map_file(&params, mappable, *file_offset, deferred_protect)?;
+                self.map_file(
+                    &params,
+                    mappable,
+                    *file_offset,
+                    FileMappingMode::Shared,
+                    deferred_protect,
+                )?;
                 false
+            }
+            MappingBacking::CopyOnWriteFile {
+                mappable,
+                file_offset,
+            } => {
+                self.map_file(
+                    &params,
+                    mappable,
+                    *file_offset,
+                    FileMappingMode::CopyOnWrite,
+                    deferred_protect,
+                )?;
+                true
             }
             MappingBacking::Private => {
                 self.map_private(&params, deferred_protect)?;
@@ -403,13 +430,14 @@ impl MapperTask {
         Ok(())
     }
 
-    /// Maps a file-backed region into the VA space, applying NUMA policy where
-    /// supported.
+    /// Maps a file-backed region into the VA space, shared or copy-on-write
+    /// according to `mode`, applying NUMA policy where supported.
     fn map_file(
         &self,
         params: &MappingParams,
         mappable: &super::mappable::Mappable,
         file_offset: u64,
+        mode: FileMappingMode,
         deferred_protect: bool,
     ) -> Result<(), MappingError> {
         let &MappingParams {
@@ -430,20 +458,17 @@ impl MapperTask {
         // below. Mapping the view read-only up front instead would create a view
         // whose pages cannot be raised to read-write later (`VirtualProtect`
         // fails with ERROR_INVALID_PARAMETER). Deferred protect implies
-        // `writable`.
+        // `writable`. A writable copy-on-write view is mapped `PAGE_WRITECOPY`
+        // with read-only section access, so its writes go to private pages
+        // rather than to the section.
         #[cfg(windows)]
-        let (protect, access) = (
-            if writable {
-                PAGE_READWRITE
-            } else {
-                PAGE_READONLY
-            },
-            if writable {
-                SECTION_MAP_READ | SECTION_MAP_WRITE
-            } else {
-                SECTION_MAP_READ
-            },
-        );
+        let (protect, access) = match (mode, writable) {
+            (_, false) => (PAGE_READONLY, SECTION_MAP_READ),
+            (FileMappingMode::Shared, true) => {
+                (PAGE_READWRITE, SECTION_MAP_READ | SECTION_MAP_WRITE)
+            }
+            (FileMappingMode::CopyOnWrite, true) => (PAGE_WRITECOPY, SECTION_MAP_READ),
+        };
         // `deferred_protect` is only consulted on Windows below; keep it live on
         // other targets so the shared parameter doesn't warn.
         let _ = deferred_protect;
@@ -457,13 +482,22 @@ impl MapperTask {
                 access,
                 numa_node,
             ),
-            _ => self.inner.mapping.map_file(
-                range.start() as usize,
-                range.len() as usize,
-                mappable,
-                file_offset,
-                writable,
-            ),
+            _ => match mode {
+                FileMappingMode::Shared => self.inner.mapping.map_file(
+                    range.start() as usize,
+                    range.len() as usize,
+                    mappable,
+                    file_offset,
+                    writable,
+                ),
+                FileMappingMode::CopyOnWrite => self.inner.mapping.map_file_copy_on_write(
+                    range.start() as usize,
+                    range.len() as usize,
+                    mappable,
+                    file_offset,
+                    writable,
+                ),
+            },
         };
 
         if let Err(e) = map_result {
@@ -1003,10 +1037,12 @@ unsafe impl GuestMemoryAccess for VaMapper {
         if !self.inner.supports_locking {
             return None;
         }
-        // Private anonymous memory is committed on fault in the local process
-        // and cannot be shared to a remote DMA process, so disable DMA sharing
-        // whenever any recorded mapping is private. Derived from the mapping
-        // index rather than a static flag so it tracks the actual backings.
+        // Private memory cannot be shared to a remote DMA process: anonymous
+        // memory is committed on fault in the local process, and the private
+        // pages of a copy-on-write view exist only in this address space. So
+        // disable DMA sharing whenever any recorded mapping is private. Derived
+        // from the mapping index rather than a static flag so it tracks the
+        // actual backings.
         if self.inner.mappings.read().iter().any(|(_, p)| p.private) {
             return None;
         }
