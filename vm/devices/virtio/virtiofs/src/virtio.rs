@@ -249,6 +249,10 @@ impl VirtioDevice for VirtioFsDevice {
         }
     }
 
+    fn supports_accelerated_doorbells(&self) -> bool {
+        crate::microvm::device::supports_accelerated_doorbells(self)
+    }
+
     async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
         virtio::read_config_bytes(self.config.as_bytes(), offset, dst);
         virtio::ConfigRevision::FIXED
@@ -589,6 +593,7 @@ mod tests {
             device.traits().max_queues,
             1 + DEFAULT_NUM_REQUEST_QUEUES as u16
         );
+        assert!(device.supports_accelerated_doorbells());
     }
 
     #[async_test]
