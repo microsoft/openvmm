@@ -42,6 +42,17 @@ with sandbox blocks additionally requires
 workload-start snapshots are reusable clones; instance checkpoints are
 single-use resumes.
 
+A workload-start or instance-checkpoint capture binds its read-only layers and
+paired scratch to the storage generation that
+`--snapshot-generation-id <32-HEX-DIGITS>` supplies, and each restore of the
+snapshot states that generation again with `--restore-generation-id`. OpenVMM
+never reads a block to identify it, and the generation does not authenticate
+bytes by itself: the storage owner must keep it immutable and bound to the
+exact files. A platform capture binds no block and needs no generation.
+Paired scratch defaults to private copying; `--snapshot-scratch-restore-mode`
+records `private-copy`, reflink-only `copy-on-write` for workload-start clones,
+or `direct-claimed` for instance checkpoints.
+
 ```admonish note
 OpenVMM copies a user-supplied memory backing file into `memory.bin`, using
 file cloning when the filesystem supports it, so the backing file and the
@@ -316,14 +327,16 @@ target. This is not a runtime hotplug API and cannot add VPs absent from the
 saved topology.
 
 ```admonish warning
-Snapshots do not contain or validate embedded checksums for
-`state.bin` or `memory.bin`. Restore still requires regular files, bounded
-manifest and state decoding, exact artifact lengths, and a compatible machine
-contract, but same-length payload changes are not detected. Paired
-`scratch.img` does have an exact length and SHA-256 identity because it must
-match captured guest filesystem state. Protect snapshot directories with host
-access controls. Integrity or authentication for export and transport must be
-supplied outside the default snapshot format.
+Snapshots do not contain or validate checksums of `state.bin`, `memory.bin`,
+`scratch.img`, or the read-only layers. Restore still requires regular files,
+bounded manifest and state decoding, exact artifact and block lengths, and a
+compatible machine contract, but same-length payload changes are not detected.
+The layers and paired `scratch.img` that a snapshot binds share one
+caller-authenticated storage generation, which OpenVMM never reads a block to
+verify, so it relies on the storage owner to keep that generation immutable and
+correctly bound. Protect snapshot directories with host access controls.
+Integrity or authentication for export and transport must be supplied outside
+the snapshot format.
 ```
 
 Pass the same boot flags and files that were used at save time (for example

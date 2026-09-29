@@ -44,14 +44,20 @@ decodes the rest. The ID joined version 2 without a new version: it moves no
 field and changes no field's type, and a manifest without it keeps its
 meaning.
 
-The default format is a local machine-state contract, not an authenticated
-container. Every snapshot receives the same regular-file, no-follow/no-reparse,
-bounded decoding, exact-length, inventory, and machine-contract validation,
-but the on-disk format does not authenticate same-length payload changes.
-A paired capture records the SHA-256 and exact length of `scratch.img`, because guest
-RAM and a mounted writable filesystem must be restored as one exact pair.
-Export or transport layers must provide broader integrity and authentication
-outside this format.
+The format is a local machine-state contract, not an authenticated container.
+Every snapshot receives the same regular-file, no-follow/no-reparse, bounded
+decoding, exact-length, inventory, and machine-contract validation, but the
+on-disk format does not authenticate same-length payload changes. A
+`workload-start` or `instance-checkpoint` snapshot binds its sandbox blocks,
+the read-only layers and the paired `scratch.img`, which guest RAM and a
+mounted writable filesystem must restore as one exact pair, to one
+`generation` identity: a caller-authenticated immutable storage generation,
+not a byte digest. Neither capture nor restore reads a block to identify it:
+OpenVMM validates role, size, geometry, and the shared generation, and a
+restore requires the generation that the snapshot recorded. Restore rejects
+the `sha256` block identity of earlier releases, whose snapshots must be
+recaptured. Export or transport layers must provide broader integrity and
+authentication outside this format.
 
 The optional microVM network contract stores a versioned SHA-256 digest of its
 bound egress policy. Encoding version 2 includes the static prefix, guest MAC,
@@ -143,12 +149,22 @@ such as a lease, fs-verity, or a verified artifact broker.
 
 ## Scratch (`scratch.img`)
 
-The microVM block contract records every fixed role, access mode, geometry, and
-immutable read-only layer digest. A paired capture copies the exact opened
-writable scratch handle into the same staging directory after device queues
-drain, verifies its SHA-256, and publishes it atomically with VM state. Restore
-verifies the artifact before worker construction and makes a private copy for
-each process, so repeated restores cannot mutate the snapshot.
+The microVM block contract records every fixed role, access mode, geometry,
+identity kind, identity, and paired-scratch restore mode. A paired capture
+copies the exact opened writable scratch handle into the same staging
+directory after device queues drain and publishes it atomically with VM state.
+Every bound block carries the same nonzero caller-authenticated storage
+generation, and publication and restore check `scratch.img` structurally and
+by exact size, without reading it to verify its content. A platform capture
+binds no block, so its read-only layers are `unbound`.
+
+Paired scratch defaults to `private-copy`, which preserves existing behavior
+and may use a reflink or sparse copy. `copy-on-write` requires a filesystem
+reflink and is restricted to reusable clone snapshots. `direct-claimed`
+attaches the paired file only for a single-use resume snapshot after its
+durable claim; the claimed artifact is then continuation storage rather than
+an available snapshot. A missing restore-mode field retains `private-copy`
+behavior.
 
 A pre-mount capture instead records the `fresh` scratch policy and geometry,
 contains no `scratch.img`, and requires a new matching scratch file on restore.
