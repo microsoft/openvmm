@@ -33,6 +33,22 @@ pub const MICROVM_MEMORY_BLOCK_SIZE_BYTES: u64 =
     openvmm_defs::microvm::MICROVM_MEMORY_BLOCK_SIZE_BYTES;
 /// Snapshot contract name for shared-status edge interrupts.
 pub const MICROVM_SHARED_STATUS_INTERRUPT_MODE: &str = "edge-shared-status";
+/// Clock policy applied when a snapshot is restored.
+pub const ADVANCE_BY_HOST_DOWNTIME: &str = "advance_by_host_downtime";
+/// Whole-file SHA-256 sandbox-block identity.
+pub const SNAPSHOT_BLOCK_IDENTITY_SHA256: &str = "sha256";
+/// Caller-authenticated immutable storage generation.
+pub const SNAPSHOT_BLOCK_IDENTITY_GENERATION: &str = "generation";
+/// The retired identity of a bound sandbox block, the SHA-256 of its content.
+const RETIRED_BLOCK_IDENTITY_SHA256: &str = "sha256";
+/// Independent private scratch materialization.
+pub const SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY: &str = "private-copy";
+/// Filesystem copy-on-write scratch materialization.
+pub const SNAPSHOT_SCRATCH_RESTORE_COPY_ON_WRITE: &str = "copy-on-write";
+/// Direct scratch attachment after a single-use resume claim.
+pub const SNAPSHOT_SCRATCH_RESTORE_DIRECT_CLAIMED: &str = "direct-claimed";
+/// Byte length of a storage generation identity.
+pub const SNAPSHOT_GENERATION_ID_SIZE: usize = 16;
 const MAX_MEMORY_RANGES: usize = 128;
 const MAX_DEVICES: usize = 64;
 const MAX_DEVICE_RANGES: usize = 16;
@@ -288,6 +304,9 @@ pub struct SnapshotMicrovmSandboxBlock {
     /// Guest-visible physical block size in bytes.
     #[mesh(8)]
     pub physical_block_size: u32,
+    /// Restore-time materialization policy for paired scratch.
+    #[mesh(9)]
+    pub restore_mode: String,
 }
 
 impl SnapshotMicrovmFilesystem {
@@ -1668,34 +1687,83 @@ pub(super) fn validate_machine_contract_shape(
                         "snapshot fresh scratch policy is invalid"
                     );
                 } else {
+                    reject_retired_block_identity(block)?;
                     anyhow::ensure!(
-                        block.identity_kind == "sha256",
+                        block.identity_kind == SNAPSHOT_BLOCK_IDENTITY_GENERATION,
                         "snapshot paired scratch has an unsupported identity kind"
                     );
-                    validate_sha256(&block.identity, "scratch block")?;
+                    anyhow::ensure!(
+                        block.identity.len() == SNAPSHOT_GENERATION_ID_SIZE
+                            && block.identity.iter().any(|byte| *byte != 0),
+                        "snapshot scratch generation identity is invalid"
+                    );
                 }
             } else {
+                reject_retired_block_identity(block)?;
                 anyhow::ensure!(
                     block.artifact.is_empty()
-                        && matches!(block.identity_kind.as_str(), "sha256" | "unbound"),
+                        && matches!(
+                            block.identity_kind.as_str(),
+                            SNAPSHOT_BLOCK_IDENTITY_GENERATION | "unbound"
+                        ),
                     "snapshot read-only layer '{}' has an invalid identity policy",
                     block.role
                 );
-                if block.identity_kind == "sha256" {
-                    validate_sha256(&block.identity, &format!("{} block", block.role))?;
-                } else {
-                    anyhow::ensure!(
-                        block.identity.is_empty(),
-                        "snapshot unbound layer '{}' carries an identity",
-                        block.role
-                    );
+                match block.identity_kind.as_str() {
+                    SNAPSHOT_BLOCK_IDENTITY_GENERATION => {
+                        anyhow::ensure!(
+                            block.identity.len() == SNAPSHOT_GENERATION_ID_SIZE
+                                && block.identity.iter().any(|byte| *byte != 0),
+                            "snapshot layer '{}' generation identity is invalid",
+                            block.role
+                        );
+                    }
+                    "unbound" => {
+                        anyhow::ensure!(
+                            block.identity.is_empty(),
+                            "snapshot unbound layer '{}' carries an identity",
+                            block.role
+                        );
+                    }
+                    _ => unreachable!(),
                 }
+            }
+            if role == openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch
+                && !block.artifact.is_empty()
+            {
+                anyhow::ensure!(
+                    matches!(
+                        block.restore_mode.as_str(),
+                        "" | SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY
+                            | SNAPSHOT_SCRATCH_RESTORE_COPY_ON_WRITE
+                            | SNAPSHOT_SCRATCH_RESTORE_DIRECT_CLAIMED
+                    ),
+                    "snapshot scratch restore mode '{}' is unsupported",
+                    block.restore_mode
+                );
+            } else {
+                anyhow::ensure!(
+                    block.restore_mode.is_empty(),
+                    "snapshot block '{}' unexpectedly carries a restore mode",
+                    block.role
+                );
             }
         }
         anyhow::ensure!(
             previous_role == Some(openvmm_defs::microvm::MicrovmSandboxBlockRole::Scratch),
             "microVM snapshot is missing its scratch role"
         );
+        let mut generations = contract
+            .microvm_sandbox_blocks
+            .iter()
+            .filter(|block| block.identity_kind == SNAPSHOT_BLOCK_IDENTITY_GENERATION)
+            .map(|block| &block.identity);
+        if let Some(first) = generations.next() {
+            anyhow::ensure!(
+                generations.all(|generation| generation == first),
+                "snapshot sandbox blocks do not share one storage generation"
+            );
+        }
     }
 
     anyhow::ensure!(
@@ -1894,6 +1962,22 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
         "snapshot layer identity binding does not match tier '{}'",
         manifest.snapshot_tier,
     );
+    if let Some(scratch) = paired_scratch_block(manifest) {
+        match scratch.restore_mode.as_str() {
+            "" | SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY => {}
+            SNAPSHOT_SCRATCH_RESTORE_COPY_ON_WRITE => anyhow::ensure!(
+                manifest.restore_policy == SNAPSHOT_RESTORE_POLICY_CLONE,
+                "copy-on-write scratch materialization requires clone restore policy"
+            ),
+            SNAPSHOT_SCRATCH_RESTORE_DIRECT_CLAIMED => anyhow::ensure!(
+                manifest.restore_policy == SNAPSHOT_RESTORE_POLICY_RESUME,
+                "direct-claimed scratch materialization requires resume restore policy"
+            ),
+            // Restore runs this check before the machine-contract shape check,
+            // so refuse an unknown mode here, with that check's error.
+            mode => anyhow::bail!("snapshot scratch restore mode '{mode}' is unsupported"),
+        }
+    }
     if manifest.snapshot_tier == SNAPSHOT_TIER_PLATFORM {
         let control_tty_count = contract
             .effective_command_line
@@ -1946,6 +2030,20 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
             microvm_boot_online_vp_count(manifest.vp_count, &contract.effective_command_line)
                 .context("platform snapshot boot-online processor count is invalid")?;
         }
+        // The kernel applies the last of a parameter's values, so a tuning
+        // parameter may appear once.
+        let mut tuning_parameters = HashSet::new();
+        for token in contract
+            .effective_command_line
+            .split_ascii_whitespace()
+            .filter(|token| PLATFORM_TUNING_TOKENS.contains(token))
+        {
+            let parameter = token.split_once('=').map_or(token, |(name, _)| name);
+            anyhow::ensure!(
+                tuning_parameters.insert(parameter),
+                "platform snapshot command line contains duplicate kernel tuning parameter '{parameter}'"
+            );
+        }
         anyhow::ensure!(
             contract
                 .effective_command_line
@@ -1956,6 +2054,26 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
     }
     Ok(())
 }
+
+/// The guest kernel tuning parameters that a platform snapshot's command line
+/// may carry, each parameter at most once. Like the other tokens that the
+/// command line may carry, each is fixed when the guest kernel boots, is the
+/// same for every clone, and carries no tenant data.
+const PLATFORM_TUNING_TOKENS: [&str; 13] = [
+    "mitigations=off",
+    "mitigations=auto",
+    "mitigations=auto,nosmt",
+    "no_timer_check",
+    "quiet",
+    "loglevel=0",
+    "loglevel=1",
+    "loglevel=2",
+    "loglevel=3",
+    "loglevel=4",
+    "loglevel=5",
+    "loglevel=6",
+    "loglevel=7",
+];
 
 fn platform_command_line_token_is_invariant(token: &str) -> bool {
     matches!(
@@ -1971,6 +2089,7 @@ fn platform_command_line_token_is_invariant(token: &str) -> bool {
     ) || token.starts_with("nr_cpus=")
         || token.starts_with("maxcpus=")
         || token == openvmm_defs::microvm::MICROVM_CONTROL_TTY_COMMAND_LINE
+        || PLATFORM_TUNING_TOKENS.contains(&token)
         || [
             "virtio_mmio.device=",
             "virtnet_ip=",
@@ -1994,8 +2113,22 @@ where
     Ok(())
 }
 
+/// Rejects `block` when it has the identity that earlier releases recorded by
+/// default, the SHA-256 of the block's content, which no restore reads to
+/// verify: such a snapshot must be recaptured with a storage generation.
+fn reject_retired_block_identity(block: &SnapshotMicrovmSandboxBlock) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        block.identity_kind != RETIRED_BLOCK_IDENTITY_SHA256,
+        "snapshot sandbox block '{}' is identified by the SHA-256 of its content, which OpenVMM no longer verifies; recapture the snapshot with a storage generation",
+        block.role
+    );
+    Ok(())
+}
+
+/// The storage generation of the test snapshots that bind their blocks.
 #[cfg(test)]
-const TEST_DISTRO_IDENTITY_BYTE: u8 = 0x11;
+const TEST_STORAGE_GENERATION: [u8; SNAPSHOT_GENERATION_ID_SIZE] =
+    [0x11; SNAPSHOT_GENERATION_ID_SIZE];
 
 #[cfg(test)]
 pub(super) fn paired_scratch_manifest(scratch: &[u8]) -> SnapshotManifest {
@@ -2006,21 +2139,23 @@ pub(super) fn paired_scratch_manifest(scratch: &[u8]) -> SnapshotManifest {
             role: "distro".to_owned(),
             read_only: true,
             length: 512,
-            identity_kind: "sha256".to_owned(),
-            identity: vec![TEST_DISTRO_IDENTITY_BYTE; SHA256_SIZE],
+            identity_kind: SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned(),
+            identity: TEST_STORAGE_GENERATION.to_vec(),
             artifact: String::new(),
             logical_block_size: 512,
             physical_block_size: 4096,
+            restore_mode: String::new(),
         },
         SnapshotMicrovmSandboxBlock {
             role: "scratch".to_owned(),
             read_only: false,
             length: scratch.len() as u64,
-            identity_kind: "sha256".to_owned(),
-            identity: sha2::Sha256::digest(scratch).to_vec(),
+            identity_kind: SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned(),
+            identity: TEST_STORAGE_GENERATION.to_vec(),
             artifact: SCRATCH_FILE_NAME.to_owned(),
             logical_block_size: 512,
             physical_block_size: 4096,
+            restore_mode: SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY.to_owned(),
         },
     ];
     contract.set_effective_command_line("console=hvc0 nvx_snapshot_tier=workload-start".to_owned());
@@ -2113,8 +2248,6 @@ mod tests {
     use super::super::format::validate_manifest_contents;
     use super::super::tests::test_manifest;
     use super::*;
-
-    const TEST_SCRATCH_IDENTITY_BYTE: u8 = 0x22;
 
     fn virtio_state_unit_name(kind: &str, mmio_base: u64) -> String {
         format!("{kind}-{mmio_base}")
@@ -2371,21 +2504,23 @@ mod tests {
                     role: "distro".to_owned(),
                     read_only: true,
                     length: 512,
-                    identity_kind: "sha256".to_owned(),
-                    identity: vec![0x11; SHA256_SIZE],
+                    identity_kind: SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned(),
+                    identity: TEST_STORAGE_GENERATION.to_vec(),
                     artifact: String::new(),
                     logical_block_size: 512,
                     physical_block_size: 4096,
+                    restore_mode: String::new(),
                 },
                 SnapshotMicrovmSandboxBlock {
                     role: "scratch".to_owned(),
                     read_only: false,
                     length: 512,
-                    identity_kind: "sha256".to_owned(),
-                    identity: vec![TEST_SCRATCH_IDENTITY_BYTE; SHA256_SIZE],
+                    identity_kind: SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned(),
+                    identity: TEST_STORAGE_GENERATION.to_vec(),
                     artifact: SCRATCH_FILE_NAME.to_owned(),
                     logical_block_size: 512,
                     physical_block_size: 4096,
+                    restore_mode: SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY.to_owned(),
                 },
             ],
             1,
@@ -3731,6 +3866,93 @@ mod tests {
     }
 
     #[test]
+    fn generation_identity_and_scratch_restore_policy_are_canonical() {
+        let mut manifest = paired_scratch_manifest(&[0x5a; 512]);
+        let generation = vec![0x42; SNAPSHOT_GENERATION_ID_SIZE];
+        for block in &mut manifest
+            .machine_contract
+            .as_mut()
+            .unwrap()
+            .microvm_sandbox_blocks
+        {
+            block.identity_kind = SNAPSHOT_BLOCK_IDENTITY_GENERATION.to_owned();
+            block.identity.clone_from(&generation);
+        }
+        manifest
+            .machine_contract
+            .as_mut()
+            .unwrap()
+            .microvm_sandbox_blocks
+            .last_mut()
+            .unwrap()
+            .restore_mode = SNAPSHOT_SCRATCH_RESTORE_COPY_ON_WRITE.to_owned();
+        validate_manifest_contents(&manifest).unwrap();
+
+        manifest
+            .machine_contract
+            .as_mut()
+            .unwrap()
+            .microvm_sandbox_blocks
+            .last_mut()
+            .unwrap()
+            .restore_mode = SNAPSHOT_SCRATCH_RESTORE_DIRECT_CLAIMED.to_owned();
+        assert!(validate_manifest_contents(&manifest).is_err());
+
+        manifest.snapshot_tier = SNAPSHOT_TIER_INSTANCE_CHECKPOINT.to_owned();
+        manifest.restore_policy = SNAPSHOT_RESTORE_POLICY_RESUME.to_owned();
+        manifest
+            .machine_contract
+            .as_mut()
+            .unwrap()
+            .set_effective_command_line(
+                "console=hvc0 nvx_snapshot_tier=instance-checkpoint".to_owned(),
+            );
+        validate_manifest_contents(&manifest).unwrap();
+
+        manifest
+            .machine_contract
+            .as_mut()
+            .unwrap()
+            .microvm_sandbox_blocks[0]
+            .identity[0] ^= 1;
+        assert!(
+            validate_machine_contract_shape(
+                manifest.machine_contract.as_ref().unwrap(),
+                manifest.memory_size_bytes,
+                manifest.vp_count,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sha256_block_identities_ask_for_a_recapture() {
+        // An earlier OpenVMM identified the bound blocks of a snapshot by the
+        // SHA-256 of their content by default; one block is enough.
+        for (retired, role) in [(&[0, 1][..], "distro"), (&[1][..], "scratch")] {
+            let mut manifest = paired_scratch_manifest(&[0x5a; 512]);
+            let contract = manifest.machine_contract.as_mut().unwrap();
+            for &index in retired {
+                let block = &mut contract.microvm_sandbox_blocks[index];
+                block.identity_kind = "sha256".to_owned();
+                block.identity = vec![0x22; 32];
+            }
+            let error = validate_machine_contract_shape(
+                manifest.machine_contract.as_ref().unwrap(),
+                manifest.memory_size_bytes,
+                manifest.vp_count,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "snapshot sandbox block '{role}' is identified by the SHA-256 of its content, which OpenVMM no longer verifies; recapture the snapshot with a storage generation"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn platform_snapshot_rejects_tenant_command_line() {
         let scratch = vec![0x5a; 512];
         let mut manifest = paired_scratch_manifest(&scratch);
@@ -3794,6 +4016,13 @@ mod tests {
             microvm_snapshot_topology(capacity).unwrap();
         make_platform_snapshot(&mut manifest);
         let contract = manifest.machine_contract.as_mut().unwrap();
+        // A platform capture's fresh scratch carries no restore mode.
+        contract
+            .microvm_sandbox_blocks
+            .last_mut()
+            .unwrap()
+            .restore_mode
+            .clear();
         contract.set_effective_command_line(worker_platform_command_line(
             capacity,
             &[&format!("maxcpus={boot_online}")],
@@ -3951,6 +4180,206 @@ mod tests {
                     canonical.replace("nvx_control_tty=hvc2", invalid_control),
                 );
             assert!(validate_manifest_contents(&manifest).is_err());
+        }
+    }
+
+    /// Returns a platform snapshot whose capture booted with `user_args`
+    /// after the sandbox tokens, as the worker records its command line.
+    fn platform_snapshot_with(user_args: &[&str]) -> SnapshotManifest {
+        let mut manifest = paired_scratch_manifest(&[0x5a; 512]);
+        make_platform_snapshot(&mut manifest);
+        let contract = manifest.machine_contract.as_mut().unwrap();
+        // A platform capture's fresh scratch carries no restore mode.
+        contract
+            .microvm_sandbox_blocks
+            .last_mut()
+            .unwrap()
+            .restore_mode
+            .clear();
+        let processor_count = u32::try_from(contract.topology.apic_ids.len()).unwrap();
+        contract
+            .set_effective_command_line(worker_platform_command_line(processor_count, user_args));
+        manifest
+    }
+
+    /// Publishes `manifest`, with zeroed memory, as the snapshot `snap` in
+    /// `parent`, and returns its path.
+    fn publish_in(
+        parent: &Path,
+        manifest: &SnapshotManifest,
+    ) -> Result<std::path::PathBuf, super::super::publish::SnapshotWriteError> {
+        let memory = parent.join("memory.bin");
+        std::fs::write(&memory, vec![0_u8; manifest.memory_size_bytes as usize]).unwrap();
+        let snap_dir = parent.join("snap");
+        super::super::publish::write_snapshot(&snap_dir, manifest, b"state", &memory)?;
+        Ok(snap_dir)
+    }
+
+    /// The kernel tuning parameters that a platform snapshot's command line
+    /// may carry.
+    fn kernel_tuning_parameters() -> Vec<String> {
+        let mut parameters = [
+            "mitigations=off",
+            "mitigations=auto",
+            "mitigations=auto,nosmt",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        parameters.extend(["no_timer_check", "quiet"].map(str::to_owned));
+        parameters.extend((0..=7).map(|level| format!("loglevel={level}")));
+        parameters
+    }
+
+    #[test]
+    fn platform_snapshot_carries_kernel_tuning_parameters_through_publish_and_restore() {
+        let parameters = kernel_tuning_parameters();
+        for parameter in &parameters {
+            assert!(
+                platform_command_line_token_is_invariant(parameter),
+                "{parameter}"
+            );
+        }
+        // Each parameter alone, then one of each after the boot-online count,
+        // as a template that boots as its cold sandboxes do passes them.
+        let mut cases = parameters
+            .iter()
+            .map(|parameter| (vec![parameter.as_str()], 0))
+            .collect::<Vec<_>>();
+        cases.push((
+            vec![
+                "maxcpus=1",
+                "mitigations=auto,nosmt",
+                "no_timer_check",
+                "quiet",
+                "loglevel=0",
+            ],
+            1,
+        ));
+        for (user_args, boot_online) in cases {
+            let mut manifest = platform_snapshot_with(&user_args);
+            manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .boot_online_vp_count = boot_online;
+            let dir = tempfile::tempdir().unwrap();
+            let snap_dir = publish_in(dir.path(), &manifest)
+                .unwrap_or_else(|error| panic!("{user_args:?}: {error:#}"));
+            let opened = super::super::restore::OpenedSnapshot::open(&snap_dir)
+                .unwrap_or_else(|error| panic!("{user_args:?}: {error:#}"));
+            let command_line = &opened
+                .manifest()
+                .machine_contract
+                .as_ref()
+                .unwrap()
+                .effective_command_line;
+            assert_eq!(
+                command_line,
+                &manifest
+                    .machine_contract
+                    .as_ref()
+                    .unwrap()
+                    .effective_command_line
+            );
+            let tokens = command_line.split_ascii_whitespace().collect::<Vec<_>>();
+            for token in &user_args {
+                assert_eq!(
+                    tokens.iter().filter(|found| *found == token).count(),
+                    1,
+                    "{token} in {command_line}"
+                );
+            }
+            super::super::restore::claim_snapshot_for_restore(&snap_dir, opened.manifest())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn platform_snapshot_refuses_repeated_or_other_kernel_tuning_at_publish_and_restore() {
+        const DUPLICATE: &str = "platform snapshot command line contains duplicate kernel \
+                                 tuning parameter";
+        const UNSUPPORTED: &str =
+            "platform snapshot command line contains tenant or unsupported configuration";
+        let mut cases: Vec<(Vec<&str>, String)> = Vec::new();
+        for (user_args, parameter) in [
+            (&["quiet", "quiet"][..], "quiet"),
+            (&["no_timer_check", "no_timer_check"][..], "no_timer_check"),
+            (&["mitigations=off", "mitigations=off"][..], "mitigations"),
+            (&["mitigations=off", "mitigations=auto"][..], "mitigations"),
+            (
+                &["mitigations=auto,nosmt", "mitigations=off"][..],
+                "mitigations",
+            ),
+            (&["loglevel=0", "loglevel=7"][..], "loglevel"),
+            (&["loglevel=3", "quiet", "loglevel=3"][..], "loglevel"),
+        ] {
+            cases.push((user_args.to_vec(), format!("{DUPLICATE} '{parameter}'")));
+        }
+        for token in [
+            // `mitigations=` with another value.
+            "mitigations=on",
+            "mitigations=",
+            "mitigations",
+            "mitigations=Off",
+            "mitigations=auto,nosmt,off",
+            "mitigations=nosmt",
+            // Log levels outside 0 to 7.
+            "loglevel=8",
+            "loglevel=-1",
+            "loglevel=07",
+            "loglevel=",
+            "loglevel",
+            // The parameters that take no value, with one.
+            "quiet=1",
+            "no_timer_check=1",
+            // The kernel takes a dash in a name for an underscore, but the
+            // command line holds the canonical spelling alone.
+            "no-timer-check",
+            // Unknown tokens.
+            "nokaslr",
+            "debug",
+            "init=/bin/sh",
+        ] {
+            cases.push((vec![token], UNSUPPORTED.to_owned()));
+        }
+        // A token outside the set stays refused beside the admitted one.
+        cases.push((
+            vec!["mitigations=off", "mitigations=on"],
+            UNSUPPORTED.to_owned(),
+        ));
+        for (user_args, expected) in cases {
+            let manifest = platform_snapshot_with(&user_args);
+            let error = format!("{:#}", validate_manifest_contents(&manifest).unwrap_err());
+            assert_eq!(error, expected, "{user_args:?}");
+
+            // Publication refuses it, and publishes nothing.
+            let dir = tempfile::tempdir().unwrap();
+            let error = publish_in(dir.path(), &manifest).unwrap_err();
+            assert!(error.is_rollback_safe(), "{user_args:?}: {error:#}");
+            assert_eq!(format!("{error:#}"), expected, "{user_args:?}");
+            assert!(!dir.path().join("snap").exists(), "{user_args:?}");
+
+            // Restore refuses it in a snapshot whose manifest records it, and
+            // leaves the snapshot as it is.
+            let snap_dir = publish_in(dir.path(), &platform_snapshot_with(&[])).unwrap();
+            let mut recorded = super::super::restore::read_snapshot_manifest(&snap_dir).unwrap();
+            recorded.machine_contract = manifest.machine_contract.clone();
+            let encoded = mesh::payload::encode(recorded.clone());
+            let manifest_path = snap_dir.join(super::super::file::MANIFEST_FILE.name);
+            std::fs::write(&manifest_path, &encoded).unwrap();
+            for error in [
+                super::super::restore::OpenedSnapshot::open(&snap_dir)
+                    .err()
+                    .unwrap(),
+                super::super::restore::read_snapshot_manifest(&snap_dir)
+                    .err()
+                    .unwrap(),
+                super::super::restore::claim_snapshot_for_restore(&snap_dir, &recorded)
+                    .unwrap_err(),
+            ] {
+                assert_eq!(format!("{error:#}"), expected, "{user_args:?}");
+            }
+            assert_eq!(std::fs::read(&manifest_path).unwrap(), encoded);
         }
     }
 

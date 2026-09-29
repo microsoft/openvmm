@@ -469,14 +469,37 @@ describes the source definitions.
 * `--snapshot-tier <TIER>`: Required for snapshot capture with sandbox blocks. Choose
   `platform`, `workload-start`, or `instance-checkpoint`. The first two are
   reusable clone policies; instance checkpoints use single-use resume policy.
+  A `platform` capture's kernel command line may hold only the tokens that all
+  its clones share: those that OpenVMM writes, `nvx_sandbox=1`, a canonical
+  `maxcpus=`, and these guest kernel tuning parameters, each at most once:
+  `mitigations=off`, `mitigations=auto`, or `mitigations=auto,nosmt`,
+  `no_timer_check`, `quiet`, and `loglevel=0` to `loglevel=7`. Capture and
+  every restore refuse any other token.
+* `--snapshot-generation-id <32-HEX-DIGITS>`: Supply the immutable storage
+  generation of the capture's sandbox blocks. A `workload-start` or
+  `instance-checkpoint` capture requires it and records it as the identity of
+  every read-only layer and of the paired scratch, instead of reading them; a
+  restore must state it again with `--restore-generation-id`. A platform
+  capture binds no block and records none. The storage owner must keep the
+  generation bound to the exact immutable artifacts supplied at restore.
+* `--snapshot-scratch-restore-mode <MODE>`: Record `private-copy`,
+  `copy-on-write`, or `direct-claimed` for paired scratch. Private copy is the
+  default and may fall back to sparse copying. Copy-on-write is available only
+  on Linux, is valid only for workload-start clones, and fails if the
+  destination filesystem cannot reflink. Direct-claimed is valid only for
+  single-use instance checkpoints: the restore attaches the snapshot's own
+  `scratch.img` in place, without copying it or giving it another name, and
+  the guest writes it only after the restore's claim.
 
 A committed snapshot contains `manifest.bin`, `state.bin`, `memory.bin`, and
 optionally the manifest-declared `scratch.img`. Restore rejects unknown files,
-symlinks, malformed or oversized data, length or scratch-digest mismatches, and
-incompatible machine contracts before starting a vCPU. `memory.bin` uses a
-private writable copy-on-write mapping and paired scratch is privately copied,
-so clone-policy snapshots can be restored repeatedly without modifying
-artifacts. Instance-checkpoint snapshots permit one restore attempt.
+symlinks, malformed or oversized data, length mismatches, a missing or
+different storage generation, the `sha256` block identity of earlier releases,
+and incompatible machine contracts before starting a vCPU.
+`memory.bin` uses a private writable copy-on-write mapping. Paired scratch uses
+the materialization policy recorded at capture; clone-policy snapshots never
+attach the source artifact writable, while direct attachment requires an
+atomic single-use resume claim.
 
 The format embeds no checksums of `state.bin`, `memory.bin`, `scratch.img`, or
 the read-only layers, and OpenVMM never reads them to verify their contents.
