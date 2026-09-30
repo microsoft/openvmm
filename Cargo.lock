@@ -9621,6 +9621,7 @@ name = "underhill_core"
 version = "0.0.0"
 dependencies = [
  "aarch64defs",
+ "acpi",
  "acpi_spec",
  "anyhow",
  "async-trait",
