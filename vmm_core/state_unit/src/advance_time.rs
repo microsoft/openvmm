@@ -8,10 +8,13 @@ use super::StateRequest;
 use super::StateTransitionError;
 use super::StateUnits;
 use super::check;
+use pal_async::timer::Instant;
 use std::time::Duration;
 
 impl StateUnits {
-    /// Advances guest-visible time on all stopped units in dependency order.
+    /// Advances guest-visible time on all stopped units in dependency order,
+    /// by `duration`, the time that passed while they were stopped until the
+    /// host instant `resumed`, at which the guest's time resumed.
     /// Only units added with [`UnitBuilder::advances_time`](crate::UnitBuilder::advances_time)
     /// receive the request; the others pass through the operation without a
     /// round trip.

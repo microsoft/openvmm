@@ -313,8 +313,9 @@ restore flow over both transports:
   `memory.bin` payload and initial Linux direct e820 map.
 * `restore_path` selects manifest-authoritative restore. `config` may be
   absent, or may contain only the matching microVM profile, an optional exact
-  processor-count assertion, serial port 0 host
-  attachment, matching `DevicesConfig.virtio_console` and
+  processor-count assertion, a `cpu_profile` that the restore accepts (see
+  below), serial port 0 host
+  attachment, which receives portb's output and is never read, matching `DevicesConfig.virtio_consoles` and
   `DevicesConfig.virtiofs_config` attachments, and guest power actions.
   Guest-visible boot, memory, processor topology, other device, NUMA, and PCIe
   fields are rejected. A saved listener is reconstructed from the manifest; a saved
@@ -348,8 +349,9 @@ restore flow over both transports:
   peer must accept and read concurrently with `ResumeVM`; Windows flush
   completion waits until the complete frame has been consumed.
 
-On cold boot, `DevicesConfig.virtio_console` may configure one microVM Unix
-socket or named-pipe endpoint. Listener mode recreates the path on restore.
+On cold boot, `DevicesConfig.virtio_consoles` may hold one entry, which
+configures a microVM Unix socket or named-pipe endpoint. Listener mode
+recreates the path on restore.
 Client mode is required and uses a five-second connection timeout
 before vCPUs start. The device uses MMIO `0xd0002000`, IRQ 18, and selects
 `hvc1`; its canonical path and policy become the stable restore attachment.
@@ -392,13 +394,22 @@ blocks remain CLI-only. Snapshots record microVM ABI value 1 and boot layout
 value 1, which identifies the Linux-direct MP-table layout, and restore
 refuses a snapshot of any other value.
 
-`VMConfig.pvh_boot` and protobuf field 14 are reserved, upstream `iommufds`
-retains field 15, `crash_dump_path` uses field 16, and `machine_profile` uses
-field 17. Upstream's `disable_vmbus` and `disable_hv` use fields 20 and 21
-instead of upstream's fields 16 and 17, and upstream's `nested_virt` and `vmgs`
-use fields 23 and 24 instead of upstream's fields 20 and 21, while the `igvm`
-boot configuration and `isolation_config` keep upstream's fields 18 and 19.
-Generate bindings from this fork for the combined schema.
+`VMConfig.cpu_profile` selects the microVM's CPU profile as
+[`--cpu-profile`](cli.md) does, with the same values and checks: `auto`, the
+default, which an empty value also selects, for the built-in profile of the
+host CPU's generation; `host` for a development profile derived from this
+host; or a built-in profile ID. A cold boot fails as the command line's does
+for a profile that the host cannot boot, such as with
+`E_PROFILE_UNSUPPORTED` where the backend cannot present the profile that
+`auto` selected. A restore uses the snapshot's profile and accepts only
+`auto`, the snapshot's profile ID, or, for a snapshot of a host profile,
+`host`; any other value fails with `E_PROFILE_UNKNOWN`. A standard VM rejects
+a nonempty `cpu_profile`.
+
+Every upstream `VMConfig` field keeps upstream's protobuf field number. The
+fork's `machine_profile` and `cpu_profile` use fields 23 and 24, after
+upstream's, so bindings generated from this fork's `vmservice.proto` also
+encode upstream's requests.
 
 The API has the same KVM/MSHV/WHP backend, no-block device, artifact integrity,
 and security restrictions documented under [`--snapshot-destination`].

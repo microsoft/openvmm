@@ -16,6 +16,7 @@ use local_clock::MockLocalClock;
 use local_clock::MockLocalClockAccessor;
 use local_clock::SystemTimeClock;
 use pal_async::DefaultPool;
+use pal_async::timer::Instant;
 use std::task::Context;
 use std::task::Waker;
 use std::time::Duration;

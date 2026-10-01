@@ -15,11 +15,13 @@ use pal_async::DefaultDriver;
 #[cfg(windows)]
 use pal_async::pipe::PolledPipe;
 use pal_async::socket::PolledSocket;
+use pal_async::task::Task;
 #[cfg(windows)]
 use pal_async::windows::pipe::ListeningPipe;
 #[cfg(windows)]
 use pal_async::windows::pipe::NamedPipeServer;
 use petri::ResolvedArtifact;
+use petri::TestChild;
 use petri_artifacts_vmm_test::artifacts;
 use std::path::Path;
 use std::path::PathBuf;

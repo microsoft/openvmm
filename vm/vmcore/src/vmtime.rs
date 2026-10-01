@@ -379,6 +379,10 @@ pub struct VmTimeKeeper {
     builder: VmTimeSourceBuilder,
     #[inspect(skip)]
     time: TimeState,
+    /// The host instant from which VM time runs once it next starts, when an
+    /// advance set one.
+    #[inspect(skip)]
+    resumed: Option<Instant>,
 }
 
 // UNSAFETY: Needed to derive SavedStateRoot in the same crate it is declared
@@ -495,6 +499,7 @@ impl VmTimeKeeper {
         });
         Self {
             time,
+            resumed: None,
             req_send,
             builder: VmTimeSourceBuilder { new_send },
             _task: task,
@@ -538,10 +543,15 @@ impl VmTimeKeeper {
         self.reset_to(VmTime::from_100ns(0)).await
     }
 
-    /// Starts the timer, so that the current time will increase.
+    /// Starts the timer, so that the current time will increase: from the
+    /// instant that a preceding [`Self::advance`] named, and otherwise from
+    /// now.
     pub async fn start(&mut self) {
         let vmtime = self.time.stop_time().expect("should be stopped");
-        let timestamp = Timestamp::new(vmtime, Instant::now());
+        let now = Instant::now();
+        // An instant later than now would hold VM time still while it runs.
+        let start = self.resumed.take().map_or(now, |resumed| resumed.min(now));
+        let timestamp = Timestamp::new(vmtime, start);
         self.time = TimeState::Started(timestamp);
         self.req_send
             .call(KeeperRequest::Start, timestamp)
