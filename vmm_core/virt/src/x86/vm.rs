@@ -119,7 +119,7 @@ impl HvRegisterState<HvX64RegisterName, 1> for ReferenceTime {
 
 impl StateElement<X86PartitionCapabilities, X86VpInfo> for ReferenceTime {
     fn is_present(caps: &X86PartitionCapabilities) -> bool {
-        caps.hv1 || caps.kvm_clock
+        caps.hv1
     }
 
     fn at_reset(_caps: &X86PartitionCapabilities, _vp_info: &X86VpInfo) -> Self {
@@ -131,6 +131,58 @@ impl StateElement<X86PartitionCapabilities, X86VpInfo> for ReferenceTime {
     }
 }
 
+/// The sequence number of the reference TSC page, which the hypervisor keeps
+/// and increments when it updates the page.
+///
+/// A guest reads the page between two reads of the sequence number, and
+/// retries if they differ. A restore that sets reference time while the guest
+/// is between them must leave the page with another sequence number than the
+/// one that the guest read first, or the guest combines the page's old and
+/// new contents. A hypervisor that updates the page after a restore moves its
+/// sequence number past the one that it holds, so the restore writes the saved
+/// one back before it sets reference time.
+#[repr(C)]
+#[derive(Debug, Default, PartialEq, Eq, Protobuf, Inspect)]
+#[mesh(package = "virt.x86")]
+pub struct ReferenceTscSequence {
+    #[mesh(1)]
+    #[inspect(hex)]
+    pub value: u64,
+}
+
+impl HvRegisterState<HvX64RegisterName, 1> for ReferenceTscSequence {
+    fn names(&self) -> &'static [HvX64RegisterName; 1] {
+        &[HvX64RegisterName::ReferenceTscSequence]
+    }
+
+    fn get_values<'a>(&self, it: impl Iterator<Item = &'a mut HvRegisterValue>) {
+        for (dest, src) in it.zip([self.value]) {
+            *dest = src.into();
+        }
+    }
+
+    fn set_values(&mut self, it: impl Iterator<Item = HvRegisterValue>) {
+        for (src, dest) in it.zip([&mut self.value]) {
+            *dest = src.as_u64();
+        }
+    }
+}
+
+impl StateElement<X86PartitionCapabilities, X86VpInfo> for ReferenceTscSequence {
+    fn is_present(caps: &X86PartitionCapabilities) -> bool {
+        caps.hv1_reference_tsc_sequence
+    }
+
+    fn at_reset(_caps: &X86PartitionCapabilities, _vp_info: &X86VpInfo) -> Self {
+        Self::default()
+    }
+
+    /// The hypervisor moves the sequence number whenever it updates the page.
+    fn can_compare(_caps: &X86PartitionCapabilities) -> bool {
+        false
+    }
+}
+
 state_trait!(
     "Access to per-VM state.",
     AccessVmState,
@@ -139,6 +191,15 @@ state_trait!(
     VmSavedState,
     "virt.x86",
     (1, "hypercall", hypercall, set_hypercall, HypercallMsrs),
+    // Restored before reference time, whose restore a hypervisor can follow
+    // with an update of the page.
+    (
+        4,
+        "reference_tsc_sequence",
+        reference_tsc_sequence,
+        set_reference_tsc_sequence,
+        ReferenceTscSequence,
+    ),
     (2, "reftime", reftime, set_reftime, ReferenceTime),
     (
         3,
@@ -164,12 +225,15 @@ mod tests {
 
     /// A partition that stores its state in memory. `failing` names an
     /// operation ("get", "set", or "commit") that fails. When time isn't
-    /// frozen, the reference time advances on every read.
+    /// frozen, the reference time advances on every read. Setting reference
+    /// time updates the reference TSC page, which moves its sequence number,
+    /// as a hypervisor's update of the page does.
     struct FakeVm {
         caps: X86PartitionCapabilities,
         hypercall: (u64, u64),
         reftime: u64,
         tsc_page: u64,
+        sequence: u64,
         commits: usize,
         failing: Option<&'static str>,
     }
@@ -185,9 +249,18 @@ mod tests {
                 hypercall: (0x8100_0000_0000_0001, 0x1_0001),
                 reftime: 0x1234,
                 tsc_page: 0x2_0001,
+                sequence: 7,
                 commits: 0,
                 failing: None,
             }
+        }
+
+        /// A time ABI partition, whose saved state holds the page's sequence
+        /// number.
+        fn reference_time() -> Self {
+            let mut vm = Self::new(true, true, true);
+            vm.caps.hv1_reference_tsc_sequence = true;
+            vm
         }
 
         fn check(&self, op: &str) -> Result<(), FakeError> {
@@ -238,6 +311,7 @@ mod tests {
         fn set_reftime(&mut self, value: &ReferenceTime) -> Result<(), FakeError> {
             self.check("set")?;
             self.reftime = value.value;
+            self.sequence += 1;
             Ok(())
         }
 
@@ -251,6 +325,22 @@ mod tests {
         fn set_reference_tsc_page(&mut self, value: &ReferenceTscPage) -> Result<(), FakeError> {
             self.check("set")?;
             self.tsc_page = value.tsc_reference_page;
+            Ok(())
+        }
+
+        fn reference_tsc_sequence(&mut self) -> Result<ReferenceTscSequence, FakeError> {
+            self.check("get")?;
+            Ok(ReferenceTscSequence {
+                value: self.sequence,
+            })
+        }
+
+        fn set_reference_tsc_sequence(
+            &mut self,
+            value: &ReferenceTscSequence,
+        ) -> Result<(), FakeError> {
+            self.check("set")?;
+            self.sequence = value.value;
             Ok(())
         }
     }
@@ -281,6 +371,7 @@ mod tests {
                 }),
                 reftime: Some(ReferenceTime { value: 0x1234 }),
                 reference_tsc_page: None,
+                reference_tsc_sequence: None,
             }
         );
 
@@ -291,11 +382,33 @@ mod tests {
                 tsc_reference_page: 0x2_0001
             })
         );
+        assert_eq!(saved.reference_tsc_sequence, None);
 
         assert_eq!(
             FakeVm::new(false, false, true).save_all().unwrap(),
             VmSavedState::default()
         );
+    }
+
+    // Test: Save a time ABI partition, then restore its state into a new
+    //       one, whose setting of reference time
+    //       updates the reference TSC page, as a hypervisor's does.
+    // Expected: The saved state holds the page's sequence number, which the
+    //       restore writes back before it sets reference time, so the update
+    //       moves the page's sequence number past the saved one, and a guest
+    //       that read the saved one retries its read of the page.
+    #[test]
+    fn restore_moves_the_page_sequence_past_the_saved_one() {
+        let saved = FakeVm::reference_time().save_all().unwrap();
+        assert_eq!(
+            saved.reference_tsc_sequence,
+            Some(ReferenceTscSequence { value: 7 })
+        );
+
+        let mut vm = FakeVm::reference_time();
+        vm.sequence = 1;
+        vm.restore_all(&saved).unwrap();
+        assert_eq!(vm.sequence, 8);
     }
 
     // Test: Restore saved state into a partition whose reference time keeps
@@ -367,8 +480,8 @@ mod tests {
     }
 
     // Test: Write a distinct value to each register of the hypercall MSRs,
-    //       reference time, and reference TSC page through the register
-    //       interface, then read them back.
+    //       reference time, the reference TSC page, and its sequence number
+    //       through the register interface, then read them back.
     // Expected: Each register lands in the field its name refers to and reads
     //       back unchanged.
     #[test]
@@ -402,5 +515,11 @@ mod tests {
         assert_eq!(page.names(), &[HvX64RegisterName::ReferenceTsc]);
         page.get_values(value.iter_mut());
         assert_eq!(value[0].as_u64(), 0x44);
+
+        let mut sequence = ReferenceTscSequence::default();
+        sequence.set_values([0x55u64.into()].into_iter());
+        assert_eq!(sequence.names(), &[HvX64RegisterName::ReferenceTscSequence]);
+        sequence.get_values(value.iter_mut());
+        assert_eq!(value[0].as_u64(), 0x55);
     }
 }

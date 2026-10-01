@@ -192,10 +192,6 @@ impl From<MachineProfileCli> for MachineProfile {
 /// Options of the microVM machine profile.
 #[derive(clap::Args)]
 pub struct MicrovmCli {
-    /// Expose a fresh OPENVMM_ENTROPY_V1 packet through the private portb restore channel.
-    #[clap(long, requires = "restore")]
-    pub restore_entropy: bool,
-
     /// Have the guest's post-restore repair bring this contiguous prefix of
     /// capacity VPs online.
     #[clap(long, value_name = "COUNT", requires = "restore")]
@@ -344,7 +340,7 @@ pub struct MicrovmCli {
         long,
         hide = true,
         requires("microvm_control_console"),
-        conflicts_with_all = ["rpc", "ttrpc", "grpc", "relay_console_path", "write_saved_state_proto", "paused"]
+        conflicts_with_all = ["rpc", "ttrpc", "grpc", "relay_console_path", "write_saved_state_proto", "cpu_fingerprint", "paused"]
     )]
     pub microvm_control_auth_stdin: bool,
 
@@ -357,6 +353,28 @@ pub struct MicrovmCli {
         hide = true
     )]
     pub microvm_control_auth_timeout_ms: u64,
+
+    /// microVM CPU profile: a pinned profile ID, `auto` (the default) to
+    /// select the host's profile, falling back with a warning to a development
+    /// profile derived from this host where no pinned profile serves its CPU,
+    /// or `host` to derive that development profile; a restore must name the
+    /// snapshot's profile
+    #[clap(long = "cpu-profile", value_name = "ID", hide = true)]
+    pub cpu_profile: Option<String>,
+
+    /// time ABI test hook (repeatable; testing only)
+    #[clap(long = "x-time-abi-test-hook", value_name = "HOOK", hide = true)]
+    pub x_time_abi_test_hook: Vec<String>,
+
+    /// build the partition and run the time ABI preflight without running
+    /// the guest, print one `NVX-TIME-ABI-VERIFY:` line, and exit with status
+    /// 0 or 1 (host qualification)
+    #[clap(
+        long = "x-time-abi-verify",
+        hide = true,
+        conflicts_with_all = ["restore", "snapshot_destination"]
+    )]
+    pub x_time_abi_verify: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1104,6 +1122,29 @@ mod tests {
         ] {
             let options = Options::try_parse_from(args).unwrap();
             assert!(options.validate_microvm_options().is_err());
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_verification_builds_a_cold_boot_partition() {
+        let parse = |extra: &[&str]| {
+            Options::try_parse_from(["openvmm", "--machine", "microvm"].iter().chain(extra))
+        };
+        assert!(
+            parse(&["--x-time-abi-verify"])
+                .unwrap()
+                .microvm
+                .x_time_abi_verify
+        );
+        for extra in [
+            &["--restore", "path=snapshot,kind=clone"][..],
+            &["--snapshot-destination", "snapshot"],
+        ] {
+            assert!(
+                parse(&[&["--x-time-abi-verify"][..], extra].concat()).is_err(),
+                "{extra:?}"
+            );
         }
     }
 

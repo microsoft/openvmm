@@ -10,6 +10,7 @@ use anyhow::Context as _;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use pal_async::DefaultDriver;
+use std::sync::Arc;
 use virt::BindProcessor;
 use virt::Hypervisor;
 use virt::Partition;
@@ -33,11 +34,16 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn new(driver: DefaultDriver) -> anyhow::Result<Self> {
+        Self::with_ram(driver, 4096).await
+    }
+
+    /// A fixture whose RAM is `ram_size` bytes at guest address 0.
+    pub(crate) async fn with_ram(driver: DefaultDriver, ram_size: u64) -> anyhow::Result<Self> {
         let topology = TopologyBuilder::new_x86()
             .x2apic(X2ApicState::Supported)
             .build(1)?;
-        let memory_layout = MemoryLayout::new(4096, &[], &[], &[], None)?;
-        let memory = GuestMemory::allocate(4096);
+        let memory_layout = MemoryLayout::new(ram_size, &[], &[], &[], None)?;
+        let memory = GuestMemory::allocate(ram_size as usize);
         let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
         let time_source = keeper.builder().build(&driver).await?;
         Ok(Self {
@@ -49,6 +55,13 @@ impl Fixture {
         })
     }
 
+    /// The RAM that every partition that the fixture builds maps, which a
+    /// test that runs a guest writes the guest to.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn memory(&self) -> &GuestMemory {
+        &self.memory
+    }
+
     pub(crate) fn build<'a, H: Hypervisor>(
         &'a self,
         hv: &'a mut H,
@@ -57,6 +70,53 @@ impl Fixture {
     where
         H::Partition: Partition + PartitionMemoryMapper,
     {
+        self.build_with(hv, hv1, None)
+    }
+
+    /// Builds a partition of the fixture's one VP in the time ABI's
+    /// reference-time mode, with the Hyper-V guest interface and the CPU
+    /// profile `profile`, whose effective CPUID carries the mode's identity
+    /// leaves, and returns it with the VP's binder.
+    pub(crate) fn build_reference_time<'a, H: Hypervisor>(
+        &'a self,
+        hv: &'a mut H,
+        profile: cpu_profile::PartitionProfile,
+    ) -> anyhow::Result<(H::Partition, impl BindProcessor)>
+    where
+        H::Partition: Partition + PartitionMemoryMapper,
+    {
+        let effective = virt::cpu_profile::cpuid::effective_cpuid(
+            &profile,
+            &self.topology,
+            &virt::time_abi::reftime::hypervisor_cpuid_leaves(self.topology.vp_count()),
+        )?;
+        let cpu_profile = virt::cpu_profile::CpuProfileConfig {
+            cpuid: Arc::new(virt::cpu_profile::cpuid::backend_cpuid(&effective)),
+            profile,
+        };
+        self.build_with(
+            hv,
+            true,
+            Some((virt::time_abi::TimeAbiConfig::ReferenceTime, cpu_profile)),
+        )
+    }
+
+    /// Builds a partition of the fixture's one VP, with the Hyper-V guest
+    /// interface if `hv1`, and with the time ABI and the CPU profile of
+    /// `time_abi`, if any, and returns it with the VP's binder.
+    fn build_with<'a, H: Hypervisor>(
+        &'a self,
+        hv: &'a mut H,
+        hv1: bool,
+        time_abi: Option<(
+            virt::time_abi::TimeAbiConfig,
+            virt::cpu_profile::CpuProfileConfig,
+        )>,
+    ) -> anyhow::Result<(H::Partition, impl BindProcessor)>
+    where
+        H::Partition: Partition + PartitionMemoryMapper,
+    {
+        let (time_abi, cpu_profile) = time_abi.unzip();
         let proto = hv.new_partition(virt::ProtoPartitionConfig {
             processor_topology: &self.topology,
             hv_config: hv1.then_some(virt::HvConfig {
@@ -68,7 +128,10 @@ impl Fixture {
             nested_virt: false,
             user_mode_memory_faults: false,
             lazy_memory_registration: false,
-            versioned_cpu_contract: false,
+            #[cfg(guest_arch = "x86_64")]
+            time_abi,
+            #[cfg(guest_arch = "x86_64")]
+            cpu_profile,
         })?;
         let (partition, binders) = proto.build(virt::PartitionConfig {
             mem_layout: &self.memory_layout,

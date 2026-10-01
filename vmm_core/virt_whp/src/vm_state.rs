@@ -90,6 +90,17 @@ mod x86 {
             // implemented locally
             self.inner.bsp().set_register_state(self.vtl, value)
         }
+
+        fn reference_tsc_sequence(&mut self) -> Result<vm::ReferenceTscSequence, Self::Error> {
+            self.inner.bsp().get_register_state(self.vtl)
+        }
+
+        fn set_reference_tsc_sequence(
+            &mut self,
+            value: &vm::ReferenceTscSequence,
+        ) -> Result<(), Self::Error> {
+            self.inner.bsp().set_register_state(self.vtl, value)
+        }
     }
 }
 

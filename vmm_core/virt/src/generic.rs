@@ -373,8 +373,17 @@ pub struct ProtoPartitionConfig<'a> {
     /// Whether supported backends should register large guest-memory ranges
     /// incrementally as the guest accesses them.
     pub lazy_memory_registration: bool,
-    /// Build the reproducible CPU/clock contract used by a versioned machine profile.
-    pub versioned_cpu_contract: bool,
+    /// The NVX time ABI configuration. A backend that implements the time ABI
+    /// returns `Some` from [`Partition::reference_time`] for such a
+    /// partition; the worker rejects one that does not. A partition has it
+    /// exactly when it has [`Self::cpu_profile`].
+    #[cfg(guest_arch = "x86_64")]
+    pub time_abi: Option<crate::time_abi::TimeAbiConfig>,
+    /// The CPU profile configuration. A backend that implements CPU profiles
+    /// returns `Some` from [`Partition::cpu_profile`] for such a partition;
+    /// the worker rejects one that does not.
+    #[cfg(guest_arch = "x86_64")]
+    pub cpu_profile: Option<crate::cpu_profile::CpuProfileConfig>,
 }
 
 /// Partition creation configuration.
@@ -558,28 +567,18 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
         Ok(())
     }
 
-    /// Returns the effective x86 CPU compatibility contract.
+    /// Returns the reference-time primitives of the NVX time ABI, if the
+    /// partition was built with [`ProtoPartitionConfig::time_abi`].
     #[cfg(guest_arch = "x86_64")]
-    fn cpu_compatibility_contract(&self) -> crate::x86::CpuCompatibilityContract;
-
-    /// Returns the effective guest TSC frequency when applicable.
-    fn tsc_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
-        Ok(None)
+    fn reference_time(&self) -> Option<&dyn crate::time_abi::reftime::ReferenceTimeBackend> {
+        None
     }
 
-    /// Requests the effective guest TSC frequency when supported.
-    fn set_tsc_frequency_hz(&self, _frequency_hz: u64) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    /// Advances any backend-specific guest clock by snapshot downtime.
-    fn advance_snapshot_time(&self, _duration: std::time::Duration) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    /// Returns the effective LAPIC interrupt clock frequency when available.
-    fn apic_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
-        Ok(None)
+    /// Returns the CPU profile primitives, if the partition was built with
+    /// [`ProtoPartitionConfig::cpu_profile`].
+    #[cfg(guest_arch = "x86_64")]
+    fn cpu_profile(&self) -> Option<&dyn crate::cpu_profile::CpuProfileBackend> {
+        None
     }
 
     /// Returns a trait object for initial page imports during the initial start
@@ -843,14 +842,6 @@ pub trait Processor: InspectMut {
     }
 
     fn access_state(&mut self, vtl: Vtl) -> Self::StateAccess<'_>;
-
-    /// Advances the stopped VTL0 TSC by the specified number of guest cycles.
-    ///
-    /// Backends may override this to adjust a running counter's offset directly.
-    #[cfg(guest_arch = "x86_64")]
-    fn advance_tsc(&mut self, cycles: u64) -> anyhow::Result<()> {
-        crate::x86::tsc::advance_tsc(self, cycles)
-    }
 }
 
 /// A source for [`StopVp`].

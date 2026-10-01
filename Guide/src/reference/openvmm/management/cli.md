@@ -308,8 +308,8 @@ describes the source definitions.
 * `--restore path=<DIR>,kind=<same-vm|clone>`: Restore a microVM from a
   committed snapshot, the same way for either kind.
   The manifest supplies the authoritative RAM size, topology, ABI,
-  fixed device inventory, effective kernel command line, source backend, CPU
-  contract, and TSC frequency. Kernel, initrd, command-line, ordinary
+  fixed device inventory, effective kernel command line, source backend, time
+  contract, and CPU profile. Kernel, initrd, command-line, ordinary
   `--memory`, processor, device, and topology overrides are not accepted;
   expansion-capable snapshots use only `--restore-memory`. Repeat the
   snapshot's exact `--processors` count; a mismatch is rejected before any VP
@@ -355,9 +355,27 @@ describes the source definitions.
   copy-on-write mapping of `memory.bin`; selected expansion ranges use fresh
   zeroed private backing. Expansion implies the post-restore repair gate.
 
+  Every microVM restore makes the restore packet available on the private
+  portb restore channel. The packet carries the online-VP target, the
+  generation counter, the downtime, the memory-expansion ranges, and 64 bytes
+  of fresh entropy. If the restore replaces the network policy of a snapshot
+  without a tier, the packet also carries the new policy's network settings.
+  On a platform restore with `--restore-activation-record`, the packet ends
+  with the clone's activation record. The guest must consume the packet and
+  explicitly reseed its RNG.
+  [Snapshots](../../../user_guide/openvmm/snapshots.md) documents its format,
+  the portb status bits, and the time sample.
+  Every microVM portb device also reports generation-ID support in status bit
+  5. Writing `0xa6` to the status port and reading 16 bytes from the data port
+  returns an opaque ID that is stable for that VM process and may be selected
+  repeatedly. OpenVMM creates it before vCPU entry and does not serialize it.
+  On restore, it is the first 16 bytes of the restore packet's fresh entropy,
+  allowing the guest repair path to update clone identity without additional
+  port I/O.
+
   ```bash
   openvmm --machine microvm --hypervisor kvm \
-    --restore path=snapshot,kind=clone --restore-entropy
+    --restore path=snapshot,kind=clone
   ```
 * `--restore-ready-path <PATH>`: Connect to an existing Unix domain socket on
   Linux or a `//./pipe/...` named pipe on Windows and write exactly
@@ -371,40 +389,50 @@ describes the source definitions.
   and stops the VM. The peer must accept and read the event while startup is
   in progress; Windows flush completion waits for the named-pipe peer to
   consume the complete frame.
-* `--restore-entropy`: Make a fresh `OPENVMM_ENTROPY_V1` packet available on
-  the private portb restore channel. The guest must consume the packet and
-  explicitly reseed its RNG. Restoring cloned RNG state without this option is
-  unsafe for cryptographic workloads and emits a warning.
-  Processor activation uses `OPENVMM_ENTROPY_V2`. Memory expansion uses the
-  backward-compatible `OPENVMM_ENTROPY_V3` packet. Its exact format is the
-  19-byte `OPENVMM_ENTROPY_V3\0` header, a one-byte online-VP target (zero
-  means none), a one-byte expansion-range count, that many little-endian
-  `(u64 GPA start, u64 byte length)` pairs, and 64 bytes of fresh entropy.
-  Explicitly selecting the snapshot base size with `--restore-memory` still
-  emits V3 with an expansion-range count of zero; omitting the option preserves
-  V1/V2 behavior. Private portb status bit 3 reports a V3 memory target, while
-  bit 4 additionally reports that the packet contains one or more expansion
-  ranges, allowing a zero-range target to avoid post-restore repair.
-  Every microVM portb device also reports generation-ID support in status bit
-  5. Writing `0xa6` to the status port and reading 16 bytes from the data port
-  returns an opaque ID that is stable for that VM process and may be selected
-  repeatedly. OpenVMM creates it before vCPU entry and does not serialize it.
-  On restore, it is the first 16 bytes of the fresh entropy packet, allowing
-  the guest repair path to update clone identity without additional port I/O.
 * `--restore-processors <COUNT>`: For an opt-in microVM snapshot, have the
   guest's post-restore repair bring the contiguous VP prefix `0..COUNT-1`
   online. The snapshot's manifest VP count remains immutable capacity and must
   still match `--processors`. The target must be 1, 2, 4, or 8 and satisfy
-  `boot-online <= target <= capacity`. This option implies a version-2 private
-  restore packet and the post-restore gate. Snapshots without activation
-  metadata reject it; platform snapshots opt in as untiered snapshots do,
-  with a canonical `maxcpus=` at capture. An
+  `boot-online <= target <= capacity`. This option sets the restore packet's
+  online-VP target and implies the post-restore gate. Snapshots without
+  activation metadata reject it; platform snapshots opt in as untiered
+  snapshots do, with a canonical `maxcpus=` at capture. An
   explicit MSHV restore instantiates and binds only the requested prefix while
   validating the full saved VP inventory; that reduced-prefix process cannot
   be saved again. MSHV restores without this option, and KVM and WHP restores,
   instantiate the full VP capacity.
 * `--restore-gate-timeout-ms <MILLISECONDS>`: Bound microVM guest repair and
   gate acknowledgement after restore. The default is 60000 milliseconds.
+* `--cpu-profile <ID>`: Select the microVM's pinned CPU profile, `auto`
+  (the default) for the profile of the host's CPU generation, or `host` to
+  derive a development profile from this host's backend fingerprint. Where no
+  pinned profile serves an Intel or AMD host's CPU, `auto` falls back to that
+  host profile and logs a warning at the default log level at every such cold
+  boot. The warning starts with `NVX-CPU-PROFILE-FALLBACK:`, names the CPU and
+  the host profile with its digest, says what that cold boot's fingerprint
+  took, and asks for the CPU's fingerprint
+  (`--cpu-fingerprint`) so that a pinned profile can serve it. A CPU of
+  another vendor that no pinned profile serves (`E_PROFILE_HOST_UNKNOWN`), or
+  a profile of another generation (`E_CPU_GENERATION`), fails before the
+  partition is created. On an Intel or AMD host, `auto`'s error names
+  `--cpu-profile host` when the backend does not support the pinned profile
+  of the host's generation (`E_PROFILE_UNSUPPORTED`), and says that `auto`
+  fell back when the host cannot boot the host profile instead. A
+  restore uses the snapshot's profile and rejects any
+  other; `host` also names a host profile that the snapshot recorded. See
+  [Time and CPU compatibility](../../../user_guide/openvmm/snapshots.md#time-and-cpu-compatibility).
+* `--x-time-abi-verify`: Build the microVM partition and run the time ABI
+  checks (CPU profile support, effective CPUID, rates) without starting the
+  guest, print one `NVX-TIME-ABI-VERIFY:` line, and exit with status 0 or 1.
+  The line reports `mode=reference-time`, the CPU profile, and the TSC and
+  LAPIC timer rates. Host qualification uses it; it cannot be combined with
+  snapshot capture or restore. Every microVM keeps time with the
+  hypervisor's Hyper-V reference TSC page, which needs a kernel with
+  `CONFIG_HYPERV`, KVM's `KVM_CAP_HYPERV_ENFORCE_CPUID` and a TSC-stable
+  clock, and WHP's Hyper-V enlightenments and `IA32_TSC` write exits; a
+  backend without them fails before any vCPU runs (`E_REFTIME_UNSUPPORTED`,
+  `E_REFTIME_CLOCK_UNSTABLE`). See
+  [Time and CPU compatibility](../../../user_guide/openvmm/snapshots.md#time-and-cpu-compatibility).
 * `--snapshot-tier <TIER>`: Required for snapshot capture with sandbox blocks. Choose
   `platform`, `workload-start`, or `instance-checkpoint`. The first two are
   reusable clone policies; instance checkpoints use single-use resume policy.
@@ -417,7 +445,8 @@ private writable copy-on-write mapping and paired scratch is privately copied,
 so clone-policy snapshots can be restored repeatedly without modifying
 artifacts. Instance-checkpoint snapshots permit one restore attempt.
 
-Snapshots do not embed or validate checksums for `state.bin` or `memory.bin`.
+The format embeds no checksums of `state.bin`, `memory.bin`, `scratch.img`, or
+the read-only layers, and OpenVMM never reads them to verify their contents.
 This format does not detect same-length payload changes,
 authenticate, or encrypt a snapshot. Treat all three artifacts as sensitive
 guest state and protect the directory with host access controls.
@@ -506,6 +535,60 @@ guest state and protect the directory with host access controls.
   --hypervisor whp:user_mode_apic
   --hypervisor whp:user_mode_apic,no_enlightenments
   --hypervisor kvm
+  ```
+* `--cpu-fingerprint <PATH>`: Write a CPU fingerprint of the host for the
+  backend selected by `--hypervisor` (or the auto-detected one) to `PATH`, or
+  to standard output for `-`, and exit without starting a VM. Backend
+  parameters are rejected.
+
+  The fingerprint records the guest CPU surface that the backend supports on
+  this host: every CPUID leaf and subleaf, the XSAVE features and layout, the
+  feature MSRs, and the processor feature banks. It also records the time
+  capabilities (TSC and LAPIC timer rates, invariant TSC, TSC-deadline,
+  `TSC_ADJUST`, TSC offset control and scaling, time freezing, and MSR
+  interception) and the host CPU, OS, and hypervisor identity. KVM reports its
+  surface through `KVM_GET_SUPPORTED_CPUID` and its MSR-based features; MSHV
+  and WHP report the CPUID of a transient probe partition that is destroyed
+  before OpenVMM exits. No guest runs.
+
+  The output is deterministic, sorted JSON (schema
+  `openvmm-cpu-fingerprint/v1`). CPUID fields that depend on the executing
+  processor or on the virtual processor state, such as APIC IDs and the
+  enabled XSAVE size, are normalized. `surface_digest` is the SHA-256 of the
+  guest CPU surface, so hosts that offer guests the same CPU share it, and
+  `digest` covers the whole document.
+
+  OpenVMM then checks the fingerprint against the pinned CPU profile of the
+  host's generation (the pinned profile that `--cpu-profile auto` selects;
+  the check never falls back to a host profile) and prints one line to
+  standard error, for example:
+
+  ```text
+  NVX-CPU-PROFILE: status=pass backend=kvm generation=icelake-sp profile=intel.icelake-sp.v1 profile_digest=sha256:… surface_digest=sha256:… host_invariant_tsc=yes
+  ```
+
+  If no pinned profile serves the host, or the backend does not support every
+  feature, limit, XSAVE layout, and MSR value of the profile, the line has
+  `status=fail`, `code`, and `detail`, and OpenVMM exits with status 1 and the
+  same code (`E_PROFILE_HOST_UNKNOWN` or `E_PROFILE_UNSUPPORTED`). On MSHV and
+  WHP, which present the hypervisor's own guest view at every CPUID entry that
+  the profile does not list, a partition that reads non-zero at such an entry
+  fails with `E_CPU_UNLISTED`, so that no such entry carries host data; the
+  identity range `0x40000000` to `0x4fffffff` and the topology leaves `0xb`
+  and `0x1f` are exempt. Both read VP 0 of a second probe partition
+  configured from the profile, as a cold boot configures its partition, at
+  the host's CPUID entries outside the profile, rather than the
+  fingerprint's probe partition, which enables every feature the backend
+  offers, such as the XSAVE components of CET, which no profile enables. KVM
+  installs the profile as the guest's whole CPUID table and answers every
+  other entry from it (zero, or the architecture's out-of-range and topology
+  results), so the check does not apply. The fingerprint is still written, so
+  hosts of new generations can be fingerprinted to derive their profiles: the
+  warning of `--cpu-profile auto`'s fallback asks for it.
+
+  ```bash
+  openvmm --hypervisor kvm --cpu-fingerprint host.json
+  openvmm --hypervisor whp --cpu-fingerprint -
   ```
 * `--isolation <MODE>`: Enable a confidential or isolated VM mode.
   Supported modes include `vbs` and, for `x86_64` guests on KVM or MSHV,

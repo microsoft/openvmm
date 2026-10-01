@@ -106,4 +106,15 @@ impl AccessVmState for &'_ MshvPartition {
     fn set_reference_tsc_page(&mut self, value: &vm::ReferenceTscPage) -> Result<(), Self::Error> {
         self.set_vm_register_state(value)
     }
+
+    fn reference_tsc_sequence(&mut self) -> Result<vm::ReferenceTscSequence, Self::Error> {
+        self.get_vm_register_state()
+    }
+
+    fn set_reference_tsc_sequence(
+        &mut self,
+        value: &vm::ReferenceTscSequence,
+    ) -> Result<(), Self::Error> {
+        self.set_vm_register_state(value)
+    }
 }

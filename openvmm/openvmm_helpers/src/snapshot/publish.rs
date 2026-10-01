@@ -12,6 +12,8 @@ use super::SnapshotManifest;
 use super::file::MANIFEST_FILE;
 use super::file::STATE_FILE;
 use super::format::SCRATCH_FILE_NAME;
+use super::format::validate_header;
+use super::format::validate_manifest_contents;
 use super::fs::OpenedSnapshotDirectory;
 use super::fs::RenamedDirectory;
 use super::fs::allocated_file_bytes;
@@ -256,8 +258,8 @@ fn stage_snapshot(
     scratch_file: Option<&std::fs::File>,
     memory_publication: MemoryPublication,
 ) -> Result<StagingDirectory, SnapshotWriteError> {
-    super::format::validate_header(manifest)?;
-    super::format::validate_manifest_contents(manifest)?;
+    validate_header(manifest)?;
+    validate_manifest_contents(manifest)?;
     if let Some(contract) = &manifest.machine_contract {
         microvm::validate_machine_contract_shape(
             contract,

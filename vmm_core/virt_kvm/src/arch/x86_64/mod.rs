@@ -4,15 +4,19 @@
 //! This module implements support for KVM on x86_64.
 
 mod cpu_contract;
+mod cpu_profile;
 mod extint;
+mod fingerprint;
+mod reftime;
 mod regs;
 pub(crate) mod snp;
 #[cfg(test)]
 mod test_guest;
-mod tsc;
 mod vm_state;
 mod vp_state;
 
+pub(crate) use cpu_profile::KvmCpuProfile;
+pub(crate) use reftime::KvmReferenceTime;
 pub(crate) use vp_state::seg_reg;
 pub(crate) use vp_state::table_reg;
 
@@ -281,7 +285,35 @@ impl virt::Hypervisor for Kvm {
         }
 
         let nested_virt = config.nested_virt;
+        if config.time_abi.is_some() {
+            reftime::validate_partition(&self.kvm, config.hv_config.as_ref())?;
+            if !matches!(config.isolation.isolation_type(), virt::IsolationType::None) {
+                return Err(KvmError::TimeAbiUnsupported("isolation"));
+            }
+        }
         let supported_cpuid = self.kvm.supported_cpuid()?;
+        // The CPU surface for the profile's support check: this supported
+        // CPUID and KVM's IA32_ARCH_CAPABILITIES.
+        let cpu_surface = match &config.cpu_profile {
+            Some(_) => {
+                let arch_capabilities = self
+                    .kvm
+                    .feature_msr(cpu_profile::MSR_IA32_ARCH_CAPABILITIES)
+                    .map_err(|err| {
+                        virt::time_abi::TimeAbiError::new(
+                            virt::time_abi::TimeAbiCode::ProfileUnsupported,
+                            format!(
+                                "cannot read KVM's IA32_ARCH_CAPABILITIES feature MSR: {err:#}"
+                            ),
+                        )
+                    })?;
+                Some(cpu_profile::supported_surface(
+                    &supported_cpuid,
+                    arch_capabilities,
+                ))
+            }
+            None => None,
+        };
 
         // KVM's in-kernel LAPIC only exposes the CMCI LVT register (APIC
         // offset 0x2F0) when the guest's IA32_MCG_CAP advertises MCG_CMCI_P.
@@ -304,7 +336,7 @@ impl virt::Hypervisor for Kvm {
             .filter_map(|entry| {
                 // Filter out KVM CPUID entries.
                 if entry.function & 0xf0000000 == 0x40000000 {
-                    return cpu_contract::hypervisor_leaf(&entry, config.versioned_cpu_contract);
+                    return None;
                 }
                 let mut leaf =
                     CpuidLeaf::new(entry.function, [entry.eax, entry.ebx, entry.ecx, entry.edx]);
@@ -315,8 +347,6 @@ impl virt::Hypervisor for Kvm {
                 Some(leaf)
             })
             .collect::<Vec<_>>();
-
-        cpuid_entries.extend(cpu_contract::hypervisor_bit(config.versioned_cpu_contract));
 
         // When nested virt is disabled, strip the virtualization
         // CPUID bit for the host's vendor.
@@ -466,6 +496,17 @@ impl virt::Hypervisor for Kvm {
         vm.enable_split_irqchip(virt::irqcon::IRQ_LINES as u32)?;
         vm.enable_x2apic_api()?;
         vm.enable_unknown_msr_exits()?;
+        if config.time_abi.is_some() {
+            // One MSR filter routes the time ABI's MSRs and those that the CPU
+            // profile pins.
+            let profile = config
+                .cpu_profile
+                .as_ref()
+                .map_or_else(Vec::new, |profile_config| {
+                    cpu_profile::profile_msr_filter(profile_config.profile.cpu_vendor())
+                });
+            reftime::install_reference_time_msr_filter(&vm, &profile)?;
+        }
 
         if let Some(sev) = &sev {
             vm.sev_snp_init(
@@ -482,6 +523,7 @@ impl virt::Hypervisor for Kvm {
             cpuid: cpuid_entries,
             nested_virt,
             supported_mce_cap,
+            cpu_surface,
         })
     }
 }
@@ -497,6 +539,8 @@ pub struct KvmProtoPartition<'a> {
     /// MCE capability bits (`IA32_MCG_CAP`) the host allows setting, from
     /// `KVM_X86_GET_MCE_CAP_SUPPORTED`.
     supported_mce_cap: u64,
+    /// The CPU surface KVM supports, for the CPU profile.
+    cpu_surface: Option<virt::cpu_profile::surface::SupportedCpuSurface>,
 }
 
 impl ProtoPartition for KvmProtoPartition<'_> {
@@ -505,7 +549,15 @@ impl ProtoPartition for KvmProtoPartition<'_> {
     type ProcessorBinder = KvmProcessorBinder;
 
     fn max_physical_address_size(&self) -> u8 {
-        max_physical_address_size_from_cpuid(&|eax, ecx| self.cpuid.result(eax, ecx, &[0; 4]))
+        match &self.config.cpu_profile {
+            // The guest sees the CPU profile's width.
+            Some(cpu_profile) => max_physical_address_size_from_cpuid(&|eax, ecx| {
+                cpu_profile.cpuid.result(eax, ecx, &[0; 4])
+            }),
+            None => max_physical_address_size_from_cpuid(&|eax, ecx| {
+                self.cpuid.result(eax, ecx, &[0; 4])
+            }),
+        }
     }
 
     fn build(
@@ -518,26 +570,32 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             return Err(SnpError::InvalidVmsaGpa(config.bsp.gpa).into());
         }
 
-        // Build topology leaves using the base cpuid before consuming it.
-        let mut topology_leaves = Vec::new();
-        virt::x86::topology::topology_cpuid(
-            self.config.processor_topology,
-            &|eax, ecx| self.cpuid.result(eax, ecx, &[0; 4]),
-            &mut topology_leaves,
-        )
-        .map_err(KvmError::TopologyCpuid)?;
+        let cpuid = match &self.config.cpu_profile {
+            Some(config) => cpu_profile::partition_cpuid(&config.cpuid),
+            None => {
+                // Build topology leaves using the base cpuid before consuming
+                // it.
+                let mut topology_leaves = Vec::new();
+                virt::x86::topology::topology_cpuid(
+                    self.config.processor_topology,
+                    &|eax, ecx| self.cpuid.result(eax, ecx, &[0; 4]),
+                    &mut topology_leaves,
+                )
+                .map_err(KvmError::TopologyCpuid)?;
 
-        // Work around a KVM bug where PSFD is advertised in guest CPUID
-        // but the SPEC_CTRL MSR is not accessible. Check the KVM-reported
-        // CPUID (before user overrides) since that determines what KVM
-        // will allow.
-        let psfd_fixup = strip_psfd_leaf(&self.cpuid);
+                // Work around a KVM bug where PSFD is advertised in guest
+                // CPUID but the SPEC_CTRL MSR is not accessible. Check the
+                // KVM-reported CPUID (before user overrides) since that
+                // determines what KVM will allow.
+                let psfd_fixup = strip_psfd_leaf(&self.cpuid);
 
-        let mut cpuid = self.cpuid.into_leaves();
-        cpuid.extend(config.cpuid);
-        cpuid.extend(topology_leaves);
-        cpuid.extend(psfd_fixup);
-        let cpuid = CpuidLeafSet::new(cpuid);
+                let mut cpuid = self.cpuid.into_leaves();
+                cpuid.extend(config.cpuid);
+                cpuid.extend(topology_leaves);
+                cpuid.extend(psfd_fixup);
+                CpuidLeafSet::new(cpuid)
+            }
+        };
 
         let bsp_apic_id = self.config.processor_topology.vp_arch(VpIndex::BSP).apic_id;
         if bsp_apic_id != 0 {
@@ -556,26 +614,49 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             self.vm.add_vp(vp_info.apic_id)?;
         }
 
-        // KVM reports no TSC frequency when the host TSC is unstable.
-        let tsc_hz = self.vm.vp(bsp_apic_id).tsc_frequency()?;
-        let cpuid = match tsc_hz {
-            Some(tsc_hz) => tsc::add_frequency_leaves(cpuid, tsc_hz)?,
-            None => cpuid,
-        };
         let mut caps = virt::PartitionCapabilities::from_cpuid(
             self.config.processor_topology,
             &mut |function, index| cpuid.result(function, index, &[0; 4]),
         )
         .map_err(KvmError::Capabilities)?;
-        caps.clock_frequencies = tsc_hz.map(|tsc_hz| virt::x86::ClockFrequencies {
-            tsc_hz,
-            // KVM initializes the LAPIC bus cycle to 1 ns. We do not
-            // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
-            apic_hz: 1_000_000_000,
-        });
+        caps.clock_frequencies =
+            self.vm
+                .vp(bsp_apic_id)
+                .tsc_frequency()?
+                .map(|tsc_hz| virt::x86::ClockFrequencies {
+                    tsc_hz,
+                    // KVM initializes the LAPIC bus cycle to 1 ns. We do not
+                    // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
+                    apic_hz: 1_000_000_000,
+                });
         if caps.clock_frequencies.is_none() {
             tracing::debug!("KVM cannot report guest clocks because the host TSC is unstable");
         }
+        let vcpus: Vec<_> = self
+            .config
+            .processor_topology
+            .vps_arch()
+            .map(|vp_info| vp_info.apic_id)
+            .collect();
+        let reference_time = self
+            .config
+            .time_abi
+            .is_some()
+            .then(|| KvmReferenceTime::new(&self.vm, &vcpus))
+            .transpose()?;
+        let cpu_profile = self.config.cpu_profile.as_ref().map(|config| {
+            let surface = self.cpu_surface.take().unwrap_or_default();
+            let profile = &config.profile;
+            let supported = surface
+                .msrs
+                .iter()
+                .find(|msr| msr.index == cpu_profile::MSR_IA32_ARCH_CAPABILITIES)
+                .map_or(0, |msr| msr.supported);
+            let arch_capabilities =
+                cpu_profile::profile_arch_capabilities(profile, supported, &cpuid);
+            KvmCpuProfile::new(surface, arch_capabilities, profile.cpu_vendor())
+        });
+
         caps.can_freeze_time = false;
         caps.nested_virt = self.nested_virt;
 
@@ -618,6 +699,17 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             }
         };
 
+        // Have KVM enforce the Hyper-V CPUID of a time ABI partition, which
+        // must withhold every Hyper-V MSR and hypercall that its profile does
+        // not grant; `validate_partition`
+        // requires the capability for it. Other partitions keep KVM's whole
+        // Hyper-V interface: a guest hypervisor, for one, relies on
+        // enlightenments that their CPUID does not advertise.
+        let hyperv_enforce_cpuid = matches!(
+            self.config.time_abi,
+            Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
+        );
+
         let partition = Arc::new(KvmPartitionInner {
             kvm: self.vm,
             sev: self.sev,
@@ -627,6 +719,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             memory_backing_mode,
             ram_ranges,
             hv1_enabled: self.config.hv_config.is_some(),
+            hyperv_enforce_cpuid,
             gm: config.guest_memory.clone(),
             bsp_cpuid: kvm_cpuid_entries(
                 &cpuid,
@@ -652,6 +745,8 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             reserved_vps_per_socket: self.config.processor_topology.reserved_vps_per_socket(),
             mce_cmci_supported: x86defs::McgCap::from(self.supported_mce_cap).cmci_p(),
             synic_ports: Default::default(),
+            cpu_profile,
+            reference_time,
         });
 
         let partition = KvmPartition {
@@ -750,21 +845,20 @@ impl ProtoPartition for KvmProtoPartition<'_> {
 /// However, KVM also passes through AMD PSFD without including it in that
 /// check. PSFD is architecturally controlled via the SPEC_CTRL MSR, so a
 /// guest that sees PSFD and infers SPEC_CTRL MSR support (as Hyper-V
-/// does) will #GP when writing the MSR.
+/// does) will #GP when writing the MSR. AMD CPU profiles keep PSFD under
+/// the same condition (`::cpu_profile::derive::has_spec_ctrl_control`).
 ///
 /// Returns a leaf that strips PSFD when it should not be advertised.
 fn strip_psfd_leaf(cpuid: &CpuidLeafSet) -> Option<CpuidLeaf> {
     use x86defs::cpuid::ExtendedAddressSpaceSizesEbx;
-    use x86defs::cpuid::ExtendedFeatureSubleaf0Edx;
 
     let leaf7 = cpuid.result(CpuidFunction::ExtendedFeatures.0, 0, &[0; 4]);
     let leaf80000008 = cpuid.result(CpuidFunction::ExtendedAddressSpaceSizes.0, 0, &[0; 4]);
 
-    let edx = ExtendedFeatureSubleaf0Edx::from(leaf7[3]);
     let ebx = ExtendedAddressSpaceSizesEbx::from(leaf80000008[1]);
 
     // Mirror KVM's guest_has_spec_ctrl_msr() check.
-    let has_spec_ctrl_msr = edx.ibrs() || ebx.ibrs() || ebx.stibp() || ebx.ssbd();
+    let has_spec_ctrl_msr = ::cpu_profile::derive::has_spec_ctrl_control(leaf7[3], leaf80000008[1]);
     if !has_spec_ctrl_msr && ebx.psfd() {
         let psfd_mask = ExtendedAddressSpaceSizesEbx::new().with_psfd(true);
         Some(
@@ -780,6 +874,8 @@ fn strip_psfd_leaf(cpuid: &CpuidLeafSet) -> Option<CpuidLeaf> {
     }
 }
 
+/// Returns the capabilities of a partition with `cpuid`, or fails if they
+/// describe an XSAVE layout that this backend cannot hold.
 const VMBUS_BASE_GSI: u32 = virt::irqcon::IRQ_LINES as u32;
 
 #[derive(Debug, Inspect)]
@@ -820,24 +916,18 @@ impl Partition for KvmPartition {
         virt::InitialVpStateSource::Registers
     }
 
-    fn cpu_compatibility_contract(&self) -> virt::x86::CpuCompatibilityContract {
-        virt::x86::CpuCompatibilityContract::new(&self.inner.caps, &self.inner.cpuid)
+    fn reference_time(&self) -> Option<&dyn virt::time_abi::reftime::ReferenceTimeBackend> {
+        self.inner
+            .reference_time
+            .is_some()
+            .then_some(&*self.inner as &dyn virt::time_abi::reftime::ReferenceTimeBackend)
     }
 
-    fn tsc_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
-        self.inner.tsc_frequency_hz()
-    }
-
-    fn set_tsc_frequency_hz(&self, frequency_hz: u64) -> Result<(), Self::Error> {
-        self.inner.set_tsc_frequency_hz(frequency_hz)
-    }
-
-    fn apic_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
-        Ok(Some(tsc::APIC_FREQUENCY_HZ))
-    }
-
-    fn advance_snapshot_time(&self, duration: Duration) -> Result<(), Self::Error> {
-        self.inner.advance_snapshot_time(duration)
+    fn cpu_profile(&self) -> Option<&dyn virt::cpu_profile::CpuProfileBackend> {
+        self.inner
+            .cpu_profile
+            .is_some()
+            .then_some(&*self.inner as &dyn virt::cpu_profile::CpuProfileBackend)
     }
 
     fn supports_reset(&self) -> Option<&dyn ResetPartition<Error = Self::Error>> {
@@ -967,6 +1057,9 @@ impl virt::BindProcessor for KvmProcessorBinder {
         // Enable synic and set initial MSRs.
         if self.partition.hv1_enabled {
             kvm.enable_synic()?;
+            if self.partition.hyperv_enforce_cpuid {
+                kvm.enable_hyperv_enforce_cpuid()?;
+            }
 
             // Set the VP index. Also, KVM incorrectly initializes
             // SCONTROL to 0. Set it to 1 on each processor.
@@ -1081,6 +1174,9 @@ impl virt::BindProcessor for KvmProcessorBinder {
             .collect::<Vec<_>>();
 
         kvm.set_cpuid(&cpuid_entries)?;
+        if let Some(cpu_profile) = &self.partition.cpu_profile {
+            cpu_profile.set_arch_capabilities(&kvm)?;
+        }
 
         let mut vp = KvmProcessor {
             partition: &self.partition,
@@ -1786,7 +1882,22 @@ impl<'p> Processor for KvmProcessor<'p> {
                         dev.read_mmio(self.vpindex, address, data).await
                     }
                     kvm::Exit::MsrRead { index, data, error } => {
-                        if MYSTERY_MSRS.contains(&index) {
+                        if let Some(result) = self
+                            .partition
+                            .reference_time
+                            .as_ref()
+                            .and_then(|reference_time| reference_time.read_msr(self.vpindex, index))
+                            .or_else(|| {
+                                self.partition.cpu_profile.as_ref().and_then(|cpu_profile| {
+                                    cpu_profile.read_msr(self.vpindex, index)
+                                })
+                            })
+                        {
+                            match result {
+                                Ok(value) => *data = value,
+                                Err(_) => *error = 1,
+                            }
+                        } else if MYSTERY_MSRS.contains(&index) {
                             tracelimit::warn_ratelimited!(index, "stubbed out mystery MSR read");
                             *data = 0;
                         } else {
@@ -1795,7 +1906,24 @@ impl<'p> Processor for KvmProcessor<'p> {
                         }
                     }
                     kvm::Exit::MsrWrite { index, data, error } => {
-                        if MYSTERY_MSRS.contains(&index) {
+                        if let Some(result) =
+                            self.partition
+                                .reference_time
+                                .as_ref()
+                                .and_then(|reference_time| {
+                                    reference_time.write_msr(self.vpindex, index, data)
+                                })
+                        {
+                            if result.is_err() {
+                                *error = 1;
+                            }
+                        } else if let Some(cpu_profile) = &self.partition.cpu_profile
+                            && let Some(result) = cpu_profile.write_msr(self.vpindex, index, data)
+                        {
+                            if result.is_err() {
+                                *error = 1;
+                            }
+                        } else if MYSTERY_MSRS.contains(&index) {
                             tracelimit::warn_ratelimited!(index, "stubbed out mystery MSR write");
                         } else {
                             tracelimit::error_ratelimited!(index, data, "unrecognized msr write");
@@ -1984,11 +2112,6 @@ impl<'p> Processor for KvmProcessor<'p> {
     fn access_state(&mut self, vtl: Vtl) -> Self::StateAccess<'_> {
         assert_eq!(vtl, Vtl::Vtl0);
         KvmVpStateAccess::new(self)
-    }
-
-    fn advance_tsc(&mut self, cycles: u64) -> anyhow::Result<()> {
-        tsc::advance_tsc(&self.partition.kvm.vp(self.inner.vp_info.apic_id), cycles)?;
-        Ok(())
     }
 }
 
@@ -2284,5 +2407,140 @@ mod tests {
                 ..Default::default()
             },
         ]));
+    }
+}
+
+/// Tests of the Hyper-V CPUID that KVM enforces, against the host's KVM.
+#[cfg(test)]
+mod hyperv_kvm_tests {
+    use super::KVM_CPUID_FLAG_SIGNIFCANT_INDEX;
+    use super::hyperv_cpuid_leaves;
+    use crate::arch::x86_64::test_guest::GuestRam;
+    use kvm::Exit;
+    use test_with_tracing::test;
+    use virt::CpuidLeaf;
+    use virt::CpuidLeafSet;
+
+    const CODE_GPA: u64 = 0x1000;
+    const HANDLER_GPA: u64 = 0x2000;
+    /// The ports that the guest reports to: its #GP handler ran, and the
+    /// guest is done.
+    const FAULT_PORT: u8 = 0x82;
+    const DONE_PORT: u8 = 0x80;
+    const GP_VECTOR: u64 = 13;
+    /// The Hyper-V reset MSR, which the Hyper-V leaves do not grant.
+    const HV_X64_MSR_RESET: u32 = 0x4000_0003;
+
+    /// Returns whether a real-mode guest's read of `msr` raises #GP on a VP
+    /// whose CPUID holds KVM's supported leaves and the Hyper-V leaves of a
+    /// partition with the Hyper-V guest interface, with KVM enforcing them if
+    /// `enforce`.
+    fn read_faults(msr: u32, enforce: bool) -> bool {
+        let kvm = kvm::Kvm::new().unwrap();
+        let mut leaves: Vec<_> = kvm
+            .supported_cpuid()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.function & 0xf000_0000 != 0x4000_0000)
+            .map(|entry| {
+                let leaf =
+                    CpuidLeaf::new(entry.function, [entry.eax, entry.ebx, entry.ecx, entry.edx]);
+                if entry.flags & KVM_CPUID_FLAG_SIGNIFCANT_INDEX != 0 {
+                    leaf.indexed(entry.index)
+                } else {
+                    leaf
+                }
+            })
+            .collect();
+        leaves.extend(hyperv_cpuid_leaves(
+            &kvm.supported_hv_cpuid().unwrap(),
+            false,
+        ));
+        let entries: Vec<_> = CpuidLeafSet::new(leaves)
+            .leaves()
+            .iter()
+            .map(|leaf| kvm::kvm_cpuid_entry2 {
+                function: leaf.function,
+                index: leaf.index.unwrap_or(0),
+                flags: if leaf.index.is_some() {
+                    KVM_CPUID_FLAG_SIGNIFCANT_INDEX
+                } else {
+                    0
+                },
+                eax: leaf.result[0],
+                ebx: leaf.result[1],
+                ecx: leaf.result[2],
+                edx: leaf.result[3],
+                padding: [0; 3],
+            })
+            .collect();
+
+        let mut vm = kvm.new_vm(kvm::VmType::Default).unwrap();
+        vm.add_vp(0).unwrap();
+        let vp = vm.vp(0);
+        if enforce {
+            vp.enable_hyperv_enforce_cpuid().unwrap();
+        }
+        vp.set_cpuid(&entries).unwrap();
+
+        let ram = GuestRam::new(&vm, 0x10000);
+        ram.write(
+            GP_VECTOR * 4,
+            &[HANDLER_GPA as u8, (HANDLER_GPA >> 8) as u8, 0, 0],
+        );
+        let [m0, m1, m2, m3] = msr.to_le_bytes();
+        ram.write(
+            CODE_GPA,
+            &[
+                0x66, 0xb9, m0, m1, m2, m3, // mov ecx, msr
+                0x0f, 0x32, // rdmsr
+                0xe6, DONE_PORT, // out DONE_PORT, al
+                0xeb, 0xfe, // jmp $
+            ],
+        );
+        ram.write(
+            HANDLER_GPA,
+            &[
+                0xe6, FAULT_PORT, // out FAULT_PORT, al
+                0x89, 0xe5, // mov bp, sp
+                0x83, 0x46, 0x00, 0x02, // add word [bp], 2
+                0xcf, // iret
+            ],
+        );
+
+        let mut sregs = vp.get_sregs().unwrap();
+        sregs.cs.selector = 0;
+        sregs.cs.base = 0;
+        vp.set_sregs(&sregs).unwrap();
+        vp.set_regs(&kvm::kvm_regs {
+            rip: CODE_GPA,
+            rsp: 0x8000,
+            rflags: 2,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut reports = Vec::new();
+        let mut runner = vp.runner();
+        while reports.last() != Some(&DONE_PORT) {
+            assert!(reports.len() < 4, "the guest runs away: {reports:x?}");
+            match runner.run().unwrap() {
+                Exit::IoOut { port, .. } => reports.push(u8::try_from(port).unwrap()),
+                exit => panic!("unexpected exit: {exit:?}"),
+            }
+        }
+        reports.contains(&FAULT_PORT)
+    }
+
+    /// KVM serves the Hyper-V MSRs that the guest's CPUID withholds, such as
+    /// the reset MSR, unless it enforces the CPUID, as a time ABI partition
+    /// has it do. An MSR that the CPUID
+    /// grants, such as the VP index, keeps working.
+    #[test]
+    #[ignore = "requires /dev/kvm"]
+    fn kvm_enforces_the_hyperv_cpuid() {
+        assert!(!read_faults(HV_X64_MSR_RESET, false));
+        assert!(read_faults(HV_X64_MSR_RESET, true));
+        assert!(!read_faults(hvdef::HV_X64_MSR_VP_INDEX, true));
     }
 }

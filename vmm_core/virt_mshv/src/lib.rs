@@ -169,6 +169,8 @@ impl<'a> MshvProtoPartition<'a> {
                 extint_pending: AtomicBool::new(false),
                 #[cfg(guest_arch = "x86_64")]
                 created: AtomicBool::new(false),
+                #[cfg(guest_arch = "x86_64")]
+                lapic_written: AtomicBool::new(false),
                 waker: RwLock::new(None),
             })
             .collect();
@@ -232,6 +234,8 @@ impl<'a> MshvProtoPartition<'a> {
             config,
             #[cfg(guest_arch = "x86_64")]
             isolation: arch::MshvProtoPartitionIsolation::None,
+            #[cfg(guest_arch = "x86_64")]
+            cpu_profile_host: None,
             vmfd,
             vps,
             #[cfg(guest_arch = "aarch64")]
@@ -305,6 +309,10 @@ pub struct MshvProtoPartition<'a> {
     config: ProtoPartitionConfig<'a>,
     #[cfg(guest_arch = "x86_64")]
     isolation: arch::MshvProtoPartitionIsolation,
+    /// The processor features the host partition offered, read when the
+    /// partition has a CPU profile.
+    #[cfg(guest_arch = "x86_64")]
+    cpu_profile_host: Option<cpu_profile::hv_banks::HvFeatures>,
     vmfd: VmFd,
     vps: Vec<MshvVpInner>,
     #[cfg(guest_arch = "aarch64")]
@@ -419,6 +427,19 @@ struct MshvPartitionInner {
     /// Whether the current partition reset scrubbed hypervisor-managed state.
     /// Published before per-VP reset requests are dispatched.
     reset_with_scrub: AtomicBool,
+    /// The CPU profile state, for a partition built with one.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    cpu_profile: Option<arch::cpu_profile::MshvCpuProfile>,
+    /// Whether the partition was built with the NVX time ABI, which keeps
+    /// time on the reference TSC page.
+    #[cfg(guest_arch = "x86_64")]
+    reference_time: bool,
+    /// The partition unit's freeze of partition time that holds, dated,
+    /// which anchors a time ABI capture.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    freeze_date: virt::time_abi::reftime::FreezeDate,
     /// aarch64 GIC MSI controller config, used to decode PCIe MSIs into SPI
     /// assertions via a v2m frame.
     #[cfg(guest_arch = "aarch64")]
@@ -443,6 +464,11 @@ struct MshvVpInner {
     /// uncreated.
     #[cfg(guest_arch = "x86_64")]
     created: AtomicBool,
+    /// Set when the VMM writes this VP's LAPIC state. The next VP run
+    /// consumes it and re-asserts the highest pending edge-triggered vector
+    /// (see `MshvProcessor::assert_pending_interrupt`).
+    #[cfg(guest_arch = "x86_64")]
+    lapic_written: AtomicBool,
     /// Waker for the VP run loop task. Set by the VP thread, used by device
     /// threads to re-poll the run loop when new messages are enqueued.
     waker: RwLock<Option<Waker>>,
@@ -461,6 +487,9 @@ impl MshvVpInner {
             // The VP still exists in the hypervisor after a reset.
             #[cfg(guest_arch = "x86_64")]
                 created: _,
+            // Reset rewrites the LAPIC, and the next run consumes this flag.
+            #[cfg(guest_arch = "x86_64")]
+                lapic_written: _,
             waker: _,
         } = self;
 
@@ -499,12 +528,27 @@ impl GetReferenceTime for MshvPartitionInner {
 
 impl virt::PartitionTimeControl for MshvPartition {
     fn freeze_time(&self) {
+        // The freeze of a reference-time partition anchors a capture that
+        // follows it.
+        #[cfg(guest_arch = "x86_64")]
+        if self.inner.reference_time {
+            if let Some(bracket) = self
+                .inner
+                .freeze_time_dated()
+                .expect("failed to freeze partition time")
+            {
+                self.inner.freeze_date.froze(bracket);
+            }
+            return;
+        }
         self.inner
             .freeze_time()
             .expect("failed to freeze partition time");
     }
 
     fn thaw_time(&self) {
+        #[cfg(guest_arch = "x86_64")]
+        self.inner.freeze_date.thawed();
         self.inner
             .thaw_time()
             .expect("failed to thaw partition time");
@@ -542,11 +586,21 @@ impl virt::ResetPartition for MshvPartition {
             isolation: _,
             time_frozen,
             reset_with_scrub,
+            #[cfg(guest_arch = "x86_64")]
+                cpu_profile: _,
+            #[cfg(guest_arch = "x86_64")]
+                reference_time: _,
+            #[cfg(guest_arch = "x86_64")]
+            freeze_date,
             #[cfg(guest_arch = "aarch64")]
                 gic_msi: _,
         } = inner.as_ref();
 
         reset_with_scrub.store(false, Ordering::Release);
+        // A reset freezes time without the partition unit, so no capture can
+        // anchor on an earlier freeze.
+        #[cfg(guest_arch = "x86_64")]
+        freeze_date.thawed();
         let scrubbed = scrub_partition(vmfd).map_err(ErrorInner::ScrubPartition)?;
 
         #[cfg(guest_arch = "x86_64")]
@@ -606,6 +660,55 @@ impl MshvPartitionInner {
             *frozen = true;
         }
         Ok(())
+    }
+
+    /// Freezes partition time, as [`Self::freeze_time`] does, and returns the
+    /// host clock reads around the call that froze it, unless it was frozen
+    /// already.
+    #[cfg(guest_arch = "x86_64")]
+    fn freeze_time_dated(
+        &self,
+    ) -> Result<
+        Option<Result<virt::time_abi::reftime::HostBracket, virt::time_abi::TimeAbiError>>,
+        Error,
+    > {
+        let mut frozen = self.time_frozen.lock();
+        if *frozen {
+            return Ok(None);
+        }
+        let (result, bracket) = virt::time_abi::reftime::HostBracket::around(|| {
+            self.vmfd
+                .set_partition_property(HvPartitionPropertyCode::TimeFreeze.0, 1)
+        });
+        result.map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
+        *frozen = true;
+        Ok(Some(bracket))
+    }
+
+    /// Thaws frozen partition time, and returns the host clock reads around
+    /// the call that thawed it (`E_REFTIME_SET` if time runs, or the thaw
+    /// fails, which leaves it frozen).
+    #[cfg(guest_arch = "x86_64")]
+    fn thaw_time_dated(
+        &self,
+    ) -> Result<virt::time_abi::reftime::HostBracket, virt::time_abi::TimeAbiError> {
+        use virt::time_abi::reftime::set_error;
+        let mut frozen = self.time_frozen.lock();
+        if !*frozen {
+            return Err(set_error("partition time is not frozen"));
+        }
+        let (result, bracket) = virt::time_abi::reftime::HostBracket::around(|| {
+            self.vmfd
+                .set_partition_property(HvPartitionPropertyCode::TimeFreeze.0, 0)
+        });
+        result.map_err(|e| {
+            set_error(format!(
+                "cannot resume partition time: {}",
+                Error::from(ErrorInner::SetPartitionProperty(e.into()))
+            ))
+        })?;
+        *frozen = false;
+        bracket
     }
 
     /// Thaws partition time if it is frozen.
@@ -873,6 +976,20 @@ impl virt::Processor for MshvProcessor<'_> {
 
         assert!(vpinner.thread.write().replace(Pthread::current()).is_none());
 
+        // A LAPIC state written since the last run may hold a pending vector
+        // that the hypervisor hasn't delivered, and partition time may have
+        // been frozen and thawed since then. Assert it again now that the VP
+        // is about to run.
+        #[cfg(guest_arch = "x86_64")]
+        if vpinner.lapic_written.swap(false, Ordering::AcqRel) {
+            if let Err(err) = self.reassert_pending_interrupt() {
+                tracelimit::warn_ratelimited!(
+                    error = &err as &dyn std::error::Error,
+                    "failed to re-assert a pending LAPIC vector"
+                );
+            }
+        }
+
         // Ensure any messages present from a state restore are flushed on
         // the first loop iteration.
         if vpinner.message_queues.pending_sints() != 0 {
@@ -1063,13 +1180,6 @@ enum ErrorInner {
     #[error("register access error")]
     Register(#[source] KernelError),
     #[cfg(guest_arch = "x86_64")]
-    #[error("failed to synchronize restored VP {vp_index} TSC")]
-    SynchronizeTsc {
-        vp_index: u32,
-        #[source]
-        error: KernelError,
-    },
-    #[cfg(guest_arch = "x86_64")]
     #[error("failed to get VP state {ty}")]
     GetVpState {
         #[source]
@@ -1082,6 +1192,13 @@ enum ErrorInner {
         #[source]
         error: KernelError,
         ty: u8,
+    },
+    #[cfg(guest_arch = "x86_64")]
+    #[error("failed to re-assert pending LAPIC vector {vector:#x}")]
+    AssertPendingInterrupt {
+        #[source]
+        error: KernelError,
+        vector: u8,
     },
     #[error("failed to reset state")]
     ResetState(#[source] Box<virt::state::StateError<Error>>),
@@ -1110,16 +1227,17 @@ enum ErrorInner {
     #[error("unsupported processor vendor: {0:?}")]
     UnsupportedProcessorVendor(hvdef::HvProcessorVendor),
     #[cfg(guest_arch = "x86_64")]
-    #[error(
-        "TSC frequency mismatch between snapshot ({saved} Hz) and destination ({destination} Hz)"
-    )]
-    TscFrequencyMismatch { saved: u64, destination: u64 },
-    #[cfg(guest_arch = "x86_64")]
-    #[error(transparent)]
-    TscFrequencyCpuid(#[from] virt::x86::tsc::TscFrequencyCpuidError),
-    #[cfg(guest_arch = "x86_64")]
     #[error("failed to create virtual device")]
     NewDevice(#[source] virt::x86::apic_software_device::DeviceIdInUse),
+    #[cfg(guest_arch = "x86_64")]
+    #[error(transparent)]
+    TimeAbi(#[from] virt::time_abi::TimeAbiError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("failed to get host partition property {0:?}")]
+    GetHostPartitionProperty(HvPartitionPropertyCode, #[source] KernelError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("failed to query the CPUID values of the fingerprint probe partition")]
+    FingerprintCpuid(#[source] KernelError),
 }
 
 /// Equivalent to [`MshvError`] but has a much better error message.

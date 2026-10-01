@@ -13,7 +13,12 @@ use chipset_device::io::deferred::defer_write;
 use chipset_device::pio::PortIoIntercept;
 use chipset_device::poll_device::PollDevice;
 use chipset_resources::microvm::MicrovmPortbDrain;
-use futures::AsyncRead;
+use chipset_resources::microvm::MicrovmPortbTimeAbi;
+use chipset_resources::microvm_time::RestorePacketBase;
+use chipset_resources::microvm_time::RestorePacketV5;
+use chipset_resources::microvm_time::RestoreTimeRecord;
+use chipset_resources::microvm_time::TimeSample;
+use chipset_resources::microvm_time::TimeSampleSource;
 use futures::AsyncWrite;
 use inspect::InspectMut;
 use power_resources::PowerRequest;
@@ -21,10 +26,12 @@ use power_resources::PowerRequestClient;
 use serial_core::SerialIo;
 use serial_core::disconnected::Disconnected;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io;
 use std::io::ErrorKind;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -37,24 +44,77 @@ use vmcore::save_restore::SavedStateRoot;
 
 const DATA_PORT: u16 = 0xe9;
 const STATUS_PORT: u16 = 0xea;
+const TIME_WINDOW_PORT: u16 = chipset_resources::microvm_time::TIME_WINDOW_PORT;
 const SHUTDOWN_PORT: u16 = 0x604;
 const SNAPSHOT_PORT: u16 = 0x605;
-const RESTORE_ENTROPY_SELECT: u8 = 0xa5;
+const RESTORE_PACKET_SELECT: u8 = 0xa5;
 const GENERATION_ID_SELECT: u8 = 0xa6;
+const TIME_SAMPLE_SELECT: u8 = chipset_resources::microvm_time::TIME_SAMPLE_SELECT;
 const GENERATION_ID_SIZE: usize = 16;
-const RESTORE_PROCESSOR_TARGET_PACKET_HEADER: &[u8] = b"OPENVMM_ENTROPY_V2\0";
-const RESTORE_MEMORY_TARGET_PACKET_HEADER: &[u8] = b"OPENVMM_ENTROPY_V3\0";
-const STATUS_INPUT_AVAILABLE: u8 = 1 << 0;
 const STATUS_RESTORE_PACKET_AVAILABLE: u8 = 1 << 1;
 const STATUS_RESTORE_PROCESSOR_TARGET_AVAILABLE: u8 = 1 << 2;
 const STATUS_RESTORE_MEMORY_TARGET_AVAILABLE: u8 = 1 << 3;
 const STATUS_RESTORE_MEMORY_EXPANSION_AVAILABLE: u8 = 1 << 4;
 const STATUS_GENERATION_ID_AVAILABLE: u8 = 1 << 5;
+const STATUS_TIME_SAMPLE_AVAILABLE: u8 =
+    chipset_resources::microvm_time::STATUS_TIME_SAMPLE_AVAILABLE;
 const BUFFER_MAX: usize = 1024 * 1024;
+
+/// The restore packet of a restored VM process.
+enum RestorePacketState {
+    /// No packet, or the packet was consumed.
+    None,
+    /// Waiting for the worker to seal the time fields.
+    Pending(RestorePacketBase, mesh::OneshotReceiver<RestoreTimeRecord>),
+    /// Sealed and not yet selected.
+    Sealed(RestorePacketBase, RestoreTimeRecord),
+    /// Encoded into the restore-packet queue.
+    Encoded,
+}
+
+/// NVX time ABI state of the portb device.
+struct PortbTimeAbi {
+    generation: u32,
+    sample_delay: std::time::Duration,
+    test_hooks: bool,
+    /// The platform's source of the host fields of time samples.
+    source: Option<Arc<dyn TimeSampleSource>>,
+    restore: RestorePacketState,
+    /// Notified at the guest's first selection of the restore packet.
+    packet_selected: Option<mesh::OneshotSender<()>>,
+}
+
+impl PortbTimeAbi {
+    /// Returns whether a sealed packet waits for its first selection,
+    /// receiving the sealed time fields if they arrived.
+    fn poll_sealed(&mut self) -> bool {
+        self.restore = match std::mem::replace(&mut self.restore, RestorePacketState::None) {
+            RestorePacketState::Pending(base, mut time) => {
+                match Pin::new(&mut time).poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(Ok(record)) => RestorePacketState::Sealed(base, record),
+                    Poll::Ready(Err(_)) => {
+                        tracelimit::error_ratelimited!(
+                            "microVM restore packet time fields were never sealed"
+                        );
+                        RestorePacketState::None
+                    }
+                    Poll::Pending => RestorePacketState::Pending(base, time),
+                }
+            }
+            state => state,
+        };
+        matches!(self.restore, RestorePacketState::Sealed(..))
+    }
+}
 
 /// microVM portb byte channel: raw guest output, the restore packet, the
 /// generation ID, and time samples. It takes no host input: it never reads
 /// its host endpoint, and its input-pending status bit, bit 0, stays clear.
+///
+/// Guest output that the endpoint has not accepted, because no peer is
+/// connected or a write failed with any error, stays buffered, up to 1 MiB:
+/// a later write delivers it, to the next peer when the failure disconnected
+/// the backend, and a snapshot saves it for the restored VM.
 #[derive(InspectMut)]
 pub struct MicrovmPortb {
     #[inspect(skip)]
@@ -62,20 +122,20 @@ pub struct MicrovmPortb {
     #[inspect(mut)]
     io: Box<dyn SerialIo>,
     #[inspect(with = "VecDeque::len")]
-    rx_buffer: VecDeque<u8>,
-    #[inspect(with = "VecDeque::len")]
     tx_buffer: VecDeque<u8>,
     generation_id: [u8; GENERATION_ID_SIZE],
     generation_id_read_index: Option<usize>,
+    /// The encoded restore packet, from its first selection until it is read.
     #[inspect(with = "VecDeque::len")]
-    restore_entropy: VecDeque<u8>,
-    restore_entropy_selected: bool,
+    restore_packet: VecDeque<u8>,
+    restore_packet_selected: bool,
     restore_processor_target_available: bool,
     restore_memory_target_available: bool,
     restore_memory_expansion_available: bool,
-    input_gated: bool,
     #[inspect(skip)]
-    rx_waker: Option<Waker>,
+    time_abi: PortbTimeAbi,
+    #[inspect(with = "VecDeque::len")]
+    time_window: VecDeque<u8>,
     #[inspect(skip)]
     tx_waker: Option<Waker>,
     #[inspect(skip)]
@@ -85,41 +145,131 @@ pub struct MicrovmPortb {
 }
 
 impl MicrovmPortb {
-    /// Creates a portb console using `io` as its host endpoint.
+    /// Creates a portb console that writes its output to the host endpoint
+    /// `io`, which it never reads, with the NVX time ABI configuration
+    /// `time_abi`: the restore packet and the time-sample window at port
+    /// `0xeb`, which stays empty until [`Self::with_time_sample_source`]
+    /// provides the host fields of its samples.
     pub fn new(
         io: Box<dyn SerialIo>,
         generation_id: [u8; GENERATION_ID_SIZE],
-        restore_entropy: Vec<u8>,
+        time_abi: MicrovmPortbTimeAbi,
     ) -> Self {
-        let restore_processor_target_available = restore_entropy
-            .starts_with(RESTORE_PROCESSOR_TARGET_PACKET_HEADER)
-            || (restore_entropy.starts_with(RESTORE_MEMORY_TARGET_PACKET_HEADER)
-                && restore_entropy
-                    .get(RESTORE_MEMORY_TARGET_PACKET_HEADER.len())
-                    .is_some_and(|online_vp_count| *online_vp_count != 0));
-        let restore_memory_target_available =
-            restore_entropy.starts_with(RESTORE_MEMORY_TARGET_PACKET_HEADER);
-        let restore_memory_expansion_available = restore_entropy
-            .get(RESTORE_MEMORY_TARGET_PACKET_HEADER.len() + 1)
-            .is_some_and(|range_count| restore_memory_target_available && *range_count != 0);
+        let MicrovmPortbTimeAbi {
+            generation,
+            sample_delay_us,
+            test_hooks,
+            restore,
+        } = time_abi;
+        let (processor_target, memory_target, memory_expansion) =
+            restore.as_ref().map_or((false, false, false), |source| {
+                (
+                    source.base.online_vp_count != 0,
+                    source.base.memory_target,
+                    !source.base.ranges.is_empty(),
+                )
+            });
+        let (restore, packet_selected) = match restore {
+            Some(source) => (
+                RestorePacketState::Pending(source.base, source.time),
+                source.selected,
+            ),
+            None => (RestorePacketState::None, None),
+        };
         Self {
-            io_region: ("microvm-portb", DATA_PORT..=STATUS_PORT),
+            io_region: ("microvm-portb", DATA_PORT..=TIME_WINDOW_PORT),
             io,
-            rx_buffer: VecDeque::new(),
             tx_buffer: VecDeque::new(),
             generation_id,
             generation_id_read_index: None,
-            restore_entropy: restore_entropy.into(),
-            restore_entropy_selected: false,
-            restore_processor_target_available,
-            restore_memory_target_available,
-            restore_memory_expansion_available,
-            input_gated: false,
-            rx_waker: None,
+            restore_packet: VecDeque::new(),
+            restore_packet_selected: false,
+            restore_processor_target_available: processor_target,
+            restore_memory_target_available: memory_target,
+            restore_memory_expansion_available: memory_expansion,
+            time_abi: PortbTimeAbi {
+                generation,
+                sample_delay: std::time::Duration::from_micros(sample_delay_us.into()),
+                test_hooks,
+                source: None,
+                restore,
+                packet_selected,
+            },
+            time_window: VecDeque::new(),
             tx_waker: None,
             output_drain_requests: None,
             output_drain: None,
         }
+    }
+
+    /// Installs the platform's source of the host fields of time samples.
+    pub fn with_time_sample_source(mut self, source: Arc<dyn TimeSampleSource>) -> Self {
+        self.time_abi.source = Some(source);
+        self
+    }
+
+    /// Handles selector `0xa5`: encodes the sealed packet at its first
+    /// selection, then selects it.
+    fn select_restore_packet(&mut self) {
+        let time_abi = &mut self.time_abi;
+        if time_abi.poll_sealed() {
+            let RestorePacketState::Sealed(base, time) =
+                std::mem::replace(&mut time_abi.restore, RestorePacketState::Encoded)
+            else {
+                return;
+            };
+            if let Some(selected) = time_abi.packet_selected.take() {
+                selected.send(());
+            }
+            let packet = RestorePacketV5 { base, time };
+            match packet.encode() {
+                Ok(bytes) => self.restore_packet = bytes.into(),
+                Err(error) => {
+                    tracelimit::error_ratelimited!(
+                        error = &error as &dyn std::error::Error,
+                        "microVM restore packet is invalid"
+                    );
+                    self.clear_restore_packet();
+                    return;
+                }
+            }
+        }
+        if !self.restore_packet.is_empty() {
+            self.generation_id_read_index = None;
+            self.restore_packet_selected = true;
+        }
+    }
+
+    /// Handles selector `0xa7`: latches a fresh time sample into the window,
+    /// or empties the window if the platform cannot take one.
+    fn latch_time_sample(&mut self) {
+        let time_abi = &self.time_abi;
+        if !time_abi.sample_delay.is_zero() {
+            std::thread::sleep(time_abi.sample_delay);
+        }
+        let host = time_abi.source.as_ref().and_then(|source| source.sample());
+        self.time_window = match host {
+            Some(host) => TimeSample {
+                test_hooks: time_abi.test_hooks,
+                generation: time_abi.generation,
+                host,
+            }
+            .encode()
+            .into(),
+            None => {
+                tracelimit::error_ratelimited!("microVM time sample is unavailable");
+                VecDeque::new()
+            }
+        };
+    }
+
+    fn clear_restore_packet(&mut self) {
+        self.restore_packet.clear();
+        self.restore_packet_selected = false;
+        self.restore_processor_target_available = false;
+        self.restore_memory_target_available = false;
+        self.restore_memory_expansion_available = false;
+        self.time_abi.restore = RestorePacketState::None;
     }
 
     /// Installs the output drain request channel.
@@ -154,53 +304,37 @@ impl MicrovmPortb {
         }
     }
 
-    fn poll_rx(&mut self, cx: &mut Context<'_>) {
-        let mut buffer = [0; 256];
-        loop {
-            if self.rx_buffer.len() == BUFFER_MAX {
-                self.rx_waker = Some(cx.waker().clone());
-                return;
-            }
-
-            let available = BUFFER_MAX - self.rx_buffer.len();
-            let read_len = available.min(buffer.len());
-            match Pin::new(&mut self.io).poll_read(cx, &mut buffer[..read_len]) {
-                Poll::Ready(Ok(0)) | Poll::Pending => return,
-                Poll::Ready(Ok(count)) => self.rx_buffer.extend(&buffer[..count]),
-                Poll::Ready(Err(error)) => {
-                    tracelimit::error_ratelimited!(
-                        error = &error as &dyn std::error::Error,
-                        "microVM portb input failed"
-                    );
-                    return;
-                }
-            }
-        }
-    }
-
     fn poll_tx(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.tx_buffer.is_empty() {
             let (buffer, _) = self.tx_buffer.as_slices();
-            match Pin::new(&mut self.io).poll_write(cx, buffer) {
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
+            let error = match Pin::new(&mut self.io).poll_write(cx, buffer) {
+                Poll::Ready(Ok(0)) => ErrorKind::WriteZero.into(),
                 Poll::Ready(Ok(count)) => {
                     self.tx_buffer.drain(..count);
+                    continue;
                 }
-                Poll::Ready(Err(error)) if error.kind() == ErrorKind::BrokenPipe => {
-                    return Poll::Ready(Err(error));
-                }
-                Poll::Ready(Err(error)) => {
-                    tracelimit::error_ratelimited!(
-                        len = buffer.len(),
-                        error = &error as &dyn std::error::Error,
-                        "microVM portb output failed; dropping buffered bytes"
-                    );
-                    self.tx_buffer.clear();
-                    self.tx_waker = Some(cx.waker().clone());
-                    return Poll::Ready(Err(error));
-                }
+                Poll::Ready(Err(error)) => error,
                 Poll::Pending => return Poll::Pending,
+            };
+            // Keep the bytes that the endpoint did not accept, whatever the
+            // error, for the next write or a snapshot. A broken pipe only
+            // reports a peer that left.
+            if error.kind() != ErrorKind::BrokenPipe {
+                tracelimit::warn_ratelimited!(
+                    buffered_bytes = self.tx_buffer.len(),
+                    error = &error as &dyn std::error::Error,
+                    "microVM portb output failed; keeping buffered bytes"
+                );
             }
+            if self.io.is_connected() {
+                // Retry at the next guest write.
+                self.tx_waker = Some(cx.waker().clone());
+            } else {
+                // A write that disconnected the backend leaves the next
+                // peer to `poll_connect`, so poll again to wait for it.
+                cx.waker().wake_by_ref();
+            }
+            return Poll::Ready(Err(error));
         }
         self.tx_waker = Some(cx.waker().clone());
         Poll::Ready(Ok(()))
@@ -211,44 +345,28 @@ impl MicrovmPortb {
             waker.wake();
         }
     }
-
-    fn wake_rx(&mut self) {
-        if let Some(waker) = self.rx_waker.take() {
-            waker.wake();
-        }
-    }
 }
 
 impl ChangeDeviceState for MicrovmPortb {
     fn start(&mut self) {}
 
-    fn quiesce_input(&mut self) -> vmcore::device_state::InputGateWait {
-        self.input_gated = true;
-        vmcore::device_state::InputGateWait::done()
-    }
-
-    fn resume_input(&mut self) -> vmcore::device_state::InputGateWait {
-        self.input_gated = false;
-        self.wake_rx();
-        vmcore::device_state::InputGateWait::done()
-    }
-
     async fn stop(&mut self) {
-        // Drain every byte the endpoint accepts immediately. A guest-requested
-        // snapshot flushes the output before stopping the device. Any remaining
-        // VMM-owned bytes are serialized and retried against the reconstructed
-        // endpoint after restore.
-        let _ = self.poll_tx(&mut Context::from_waker(Waker::noop()));
+        // Write what a connected endpoint accepts at once; a guest-requested
+        // snapshot has already flushed the output. A backend without a peer
+        // can discard writes and report them as written, as the socket and
+        // named-pipe backends do, so it gets none. The bytes that the endpoint
+        // does not accept stay buffered: a snapshot saves them, and the
+        // restored VM writes them to its endpoint.
+        if self.io.is_connected() {
+            let _ = self.poll_tx(&mut Context::from_waker(Waker::noop()));
+        }
     }
 
     async fn reset(&mut self) {
         self.tx_buffer.clear();
-        self.restore_entropy.clear();
         self.generation_id_read_index = None;
-        self.restore_entropy_selected = false;
-        self.restore_processor_target_available = false;
-        self.restore_memory_target_available = false;
-        self.restore_memory_expansion_available = false;
+        self.time_window.clear();
+        self.clear_restore_packet();
     }
 }
 
@@ -281,6 +399,16 @@ impl PollDevice for MicrovmPortb {
                 Poll::Pending => {}
             }
         }
+        // portb never reads its endpoint, whose reads would report a departed
+        // peer, so ask the backend, to wait for the next peer meanwhile.
+        if self.io.is_connected()
+            && let Poll::Ready(Err(error)) = self.io.poll_disconnect(cx)
+        {
+            tracelimit::warn_ratelimited!(
+                error = &error as &dyn std::error::Error,
+                "microVM portb backend disconnection failed"
+            );
+        }
         if !self.io.is_connected() {
             match self.io.poll_connect(cx) {
                 Poll::Ready(Ok(())) => {}
@@ -297,9 +425,6 @@ impl PollDevice for MicrovmPortb {
                     return;
                 }
             }
-        }
-        if !self.input_gated {
-            self.poll_rx(cx);
         }
         let output = self.poll_tx(cx);
         if self.output_drain.is_some() {
@@ -336,35 +461,44 @@ impl PortIoIntercept for MicrovmPortb {
         }
         data.fill(0);
         match io_port {
+            // Selected records are read 1, 2, or 4 bytes at a time; without a
+            // selected record, a read returns zeros.
             DATA_PORT => {
-                if let Some(index) = self.generation_id_read_index {
-                    data[0] = self.generation_id[index];
-                    self.generation_id_read_index =
-                        (index + 1 < self.generation_id.len()).then_some(index + 1);
-                } else if self.restore_entropy_selected {
-                    data[0] = self.restore_entropy.pop_front().unwrap_or(0);
-                    if self.restore_entropy.is_empty() {
-                        self.restore_entropy_selected = false;
+                if self.generation_id_read_index.is_some() {
+                    for byte in data.iter_mut() {
+                        let Some(index) = self.generation_id_read_index else {
+                            break;
+                        };
+                        *byte = self.generation_id[index];
+                        self.generation_id_read_index =
+                            (index + 1 < self.generation_id.len()).then_some(index + 1);
+                    }
+                } else if self.restore_packet_selected {
+                    for byte in data.iter_mut() {
+                        let Some(value) = self.restore_packet.pop_front() else {
+                            break;
+                        };
+                        *byte = value;
+                    }
+                    if self.restore_packet.is_empty() {
+                        self.restore_packet_selected = false;
                         self.restore_processor_target_available = false;
                         self.restore_memory_target_available = false;
                         self.restore_memory_expansion_available = false;
                     }
-                } else if !self.input_gated {
-                    data[0] = self.rx_buffer.pop_front().unwrap_or(0);
-                    self.wake_rx();
                 }
             }
             STATUS_PORT => {
-                data[0] = if !self.input_gated
-                    && self.generation_id_read_index.is_none()
-                    && !self.restore_entropy_selected
-                    && !self.rx_buffer.is_empty()
+                let sealed_packet = self.time_abi.poll_sealed();
+                if matches!(self.time_abi.restore, RestorePacketState::None)
+                    && self.restore_packet.is_empty()
                 {
-                    STATUS_INPUT_AVAILABLE
-                } else {
-                    0
-                };
-                if !self.restore_entropy.is_empty() {
+                    // An unsealed packet was dropped: no targets.
+                    self.restore_processor_target_available = false;
+                    self.restore_memory_target_available = false;
+                    self.restore_memory_expansion_available = false;
+                }
+                if !self.restore_packet.is_empty() || sealed_packet {
                     data[0] |= STATUS_RESTORE_PACKET_AVAILABLE;
                 }
                 if self.restore_processor_target_available {
@@ -376,7 +510,15 @@ impl PortIoIntercept for MicrovmPortb {
                 if self.restore_memory_expansion_available {
                     data[0] |= STATUS_RESTORE_MEMORY_EXPANSION_AVAILABLE;
                 }
-                data[0] |= STATUS_GENERATION_ID_AVAILABLE;
+                data[0] |= STATUS_GENERATION_ID_AVAILABLE | STATUS_TIME_SAMPLE_AVAILABLE;
+            }
+            TIME_WINDOW_PORT => {
+                for byte in data.iter_mut() {
+                    let Some(value) = self.time_window.pop_front() else {
+                        break;
+                    };
+                    *byte = value;
+                }
             }
             _ => return IoResult::Err(IoError::InvalidRegister),
         }
@@ -397,16 +539,15 @@ impl PortIoIntercept for MicrovmPortb {
                 self.wake_tx();
             }
             STATUS_PORT => match data.first() {
-                Some(&RESTORE_ENTROPY_SELECT) if !self.restore_entropy.is_empty() => {
-                    self.generation_id_read_index = None;
-                    self.restore_entropy_selected = true;
-                }
+                Some(&RESTORE_PACKET_SELECT) => self.select_restore_packet(),
                 Some(&GENERATION_ID_SELECT) => {
-                    self.restore_entropy_selected = false;
+                    self.restore_packet_selected = false;
                     self.generation_id_read_index = Some(0);
                 }
+                Some(&TIME_SAMPLE_SELECT) => self.latch_time_sample(),
                 _ => {}
             },
+            TIME_WINDOW_PORT => {}
             _ => return IoResult::Err(IoError::InvalidRegister),
         }
         IoResult::Ok
@@ -428,7 +569,20 @@ impl SaveRestore for MicrovmPortb {
     }
 
     fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
-        if state.rx_buffer.len() > BUFFER_MAX || state.tx_buffer.len() > BUFFER_MAX {
+        if !state.rx_buffer.is_empty() {
+            return Err(RestoreError::InvalidSavedState(
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "microVM portb saved state holds {} bytes of host input, which portb \
+                         no longer accepts",
+                        state.rx_buffer.len()
+                    ),
+                )
+                .into(),
+            ));
+        }
+        if state.tx_buffer.len() > BUFFER_MAX {
             return Err(RestoreError::InvalidSavedState(
                 io::Error::new(
                     ErrorKind::InvalidData,
@@ -437,10 +591,10 @@ impl SaveRestore for MicrovmPortb {
                 .into(),
             ));
         }
-        self.rx_buffer = state.rx_buffer.into();
         self.tx_buffer = state.tx_buffer.into();
         self.generation_id_read_index = None;
-        self.restore_entropy_selected = false;
+        self.restore_packet_selected = false;
+        self.time_window.clear();
         Ok(())
     }
 }
@@ -705,6 +859,9 @@ impl SaveRestore for MicrovmSnapshotRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chipset_resources::microvm_time::HostClockStatus;
+    use chipset_resources::microvm_time::HostTimeFields;
+    use chipset_resources::microvm_time::TIME_SAMPLE_LEN;
     use futures::AsyncRead;
     use futures::AsyncWrite;
     use futures::FutureExt;
@@ -714,12 +871,22 @@ mod tests {
     use serial_core::serial_io::Connected;
     use std::io;
     use std::pin::Pin;
-    use std::sync::Arc;
     use std::task::Context;
     use std::task::Poll;
     use test_with_tracing::test;
 
     const TEST_GENERATION_ID: [u8; GENERATION_ID_SIZE] = [0x3c; GENERATION_ID_SIZE];
+
+    fn test_time_abi(
+        restore: Option<chipset_resources::microvm::MicrovmRestorePacketSource>,
+    ) -> MicrovmPortbTimeAbi {
+        MicrovmPortbTimeAbi {
+            generation: 7,
+            sample_delay_us: 0,
+            test_hooks: true,
+            restore,
+        }
+    }
 
     #[derive(Default)]
     struct OutputState {
@@ -786,7 +953,7 @@ mod tests {
         let mut portb = MicrovmPortb::new(
             Box::new(Connected::new(BufferedOutput(state.clone()))),
             TEST_GENERATION_ID,
-            Vec::new(),
+            test_time_abi(None),
         )
         .with_output_drain(Some(receiver));
         let payload = b"OPENVMM-SNAPSHOT-RESTORE-OK\n\0\xff";
@@ -822,7 +989,7 @@ mod tests {
         let mut portb = MicrovmPortb::new(
             Box::new(Connected::new(BufferedOutput(state.clone()))),
             TEST_GENERATION_ID,
-            Vec::new(),
+            test_time_abi(None),
         )
         .with_output_drain(Some(receiver));
         assert!(matches!(portb.io_write(DATA_PORT, b"marker"), IoResult::Ok));
@@ -853,7 +1020,7 @@ mod tests {
         let mut portb = MicrovmPortb::new(
             Box::new(Connected::new(BufferedOutput(state.clone()))),
             TEST_GENERATION_ID,
-            Vec::new(),
+            test_time_abi(None),
         )
         .with_output_drain(Some(receiver));
         // The guest writes a marker just before its snapshot request, while
@@ -896,8 +1063,12 @@ mod tests {
     #[test]
     fn portb_snapshot_flush_without_endpoint_keeps_output_for_restore() {
         let (requests, receiver) = mesh::channel();
-        let mut portb = MicrovmPortb::new(Box::new(Disconnected), TEST_GENERATION_ID, Vec::new())
-            .with_output_drain(Some(receiver));
+        let mut portb = MicrovmPortb::new(
+            Box::new(Disconnected),
+            TEST_GENERATION_ID,
+            test_time_abi(None),
+        )
+        .with_output_drain(Some(receiver));
         assert!(matches!(portb.io_write(DATA_PORT, b"marker"), IoResult::Ok));
         let flush = requests.call_failable(std::convert::identity, MicrovmPortbDrain::Flush);
         portb.poll_device(&mut Context::from_waker(Waker::noop()));
@@ -915,7 +1086,7 @@ mod tests {
         let mut portb = MicrovmPortb::new(
             Box::new(Connected::new(BufferedOutput(state.clone()))),
             TEST_GENERATION_ID,
-            Vec::new(),
+            test_time_abi(None),
         )
         .with_output_drain(Some(receiver));
         let mut cx = Context::from_waker(Waker::noop());
@@ -936,6 +1107,59 @@ mod tests {
         close.now_or_never().unwrap().unwrap();
         assert_eq!(state.lock().bytes, b"marker");
         assert!(state.lock().closed);
+    }
+
+    #[test]
+    fn portb_failed_write_keeps_output_for_the_restored_vm() {
+        // Whatever the error, the output that a write fails to deliver stays
+        // buffered, whether a snapshot's flush or the device's stop meets it.
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Other,
+        ] {
+            for flush in [true, false] {
+                let state = Arc::new(Mutex::new(OutputState {
+                    error: Some(kind),
+                    ..Default::default()
+                }));
+                let (requests, receiver) = mesh::channel();
+                let mut portb = MicrovmPortb::new(
+                    Box::new(Connected::new(BufferedOutput(state.clone()))),
+                    TEST_GENERATION_ID,
+                    test_time_abi(None),
+                )
+                .with_output_drain(Some(receiver));
+                assert!(matches!(portb.io_write(DATA_PORT, b"marker"), IoResult::Ok));
+                if flush {
+                    let result =
+                        requests.call_failable(std::convert::identity, MicrovmPortbDrain::Flush);
+                    portb.poll_device(&mut Context::from_waker(Waker::noop()));
+                    assert!(result.now_or_never().unwrap().is_err(), "{kind:?}");
+                }
+                futures::executor::block_on(portb.stop());
+                let saved = portb.save().unwrap();
+                assert_eq!(saved.tx_buffer, b"marker", "{kind:?}, flush: {flush}");
+
+                // The restored VM writes the output to its endpoint.
+                let restored_state = Arc::new(Mutex::new(OutputState {
+                    writable: true,
+                    ..Default::default()
+                }));
+                let mut restored = MicrovmPortb::new(
+                    Box::new(Connected::new(BufferedOutput(restored_state.clone()))),
+                    TEST_GENERATION_ID,
+                    test_time_abi(None),
+                );
+                restored.restore(saved).unwrap();
+                restored.poll_device(&mut Context::from_waker(Waker::noop()));
+                assert_eq!(
+                    restored_state.lock().bytes,
+                    b"marker",
+                    "{kind:?}, flush: {flush}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -961,9 +1185,9 @@ mod tests {
         let mut portb = MicrovmPortb::new(
             Box::new(Connected::new(BufferedOutput(state.clone()))),
             TEST_GENERATION_ID,
-            Vec::new(),
+            test_time_abi(None),
         );
-        assert!(matches!(portb.io_write(DATA_PORT, b"lost"), IoResult::Ok));
+        assert!(matches!(portb.io_write(DATA_PORT, b"kept "), IoResult::Ok));
         portb.poll_device(&mut cx);
         state.lock().error = None;
         state.lock().writable = true;
@@ -973,7 +1197,8 @@ mod tests {
         ));
         assert!(wake.0.load(Ordering::Relaxed));
         portb.poll_device(&mut cx);
-        assert_eq!(state.lock().bytes, b"next write");
+        // The failed write kept its bytes, which precede the next write's.
+        assert_eq!(state.lock().bytes, b"kept next write");
     }
 
     struct ConnectWithByte {
@@ -1036,14 +1261,13 @@ mod tests {
 
     #[test]
     fn portb_preserves_wide_binary_output_and_zero_fills_reads() {
-        let mut portb = MicrovmPortb::new(Box::new(Disconnected), TEST_GENERATION_ID, Vec::new());
+        let mut portb = time_abi_portb(None);
         assert!(matches!(
             portb.io_write(DATA_PORT, b"\0\xffA\x80"),
             IoResult::Ok
         ));
         assert_eq!(portb.tx_buffer, b"\0\xffA\x80");
 
-        portb.rx_buffer.extend([0x5a, 0x6b]);
         let mut status = [0xff; 4];
         assert!(matches!(
             portb.io_read(STATUS_PORT, &mut status),
@@ -1052,7 +1276,7 @@ mod tests {
         assert_eq!(
             status,
             [
-                STATUS_INPUT_AVAILABLE | STATUS_GENERATION_ID_AVAILABLE,
+                STATUS_GENERATION_ID_AVAILABLE | STATUS_TIME_SAMPLE_AVAILABLE,
                 0,
                 0,
                 0
@@ -1061,61 +1285,333 @@ mod tests {
 
         let mut data = [0xff; 4];
         assert!(matches!(portb.io_read(DATA_PORT, &mut data), IoResult::Ok));
-        assert_eq!(data, [0x5a, 0, 0, 0]);
+        assert_eq!(data, [0; 4]);
     }
 
     #[test]
-    fn pending_portb_bytes_survive_restore_and_fresh_entropy_is_private() {
-        let mut portb = MicrovmPortb::new(Box::new(Disconnected), [1; 16], Vec::new());
-        portb.rx_buffer.extend([1, 2, 3]);
+    fn host_input_never_reaches_the_guest() {
+        let mut portb = MicrovmPortb::new(
+            Box::new(ConnectWithByte {
+                connected: false,
+                byte: Some(0x5a),
+            }),
+            TEST_GENERATION_ID,
+            test_time_abi(None),
+        );
+        assert!(matches!(portb.io_write(DATA_PORT, b"output"), IoResult::Ok));
+        // An accepted connection receives the pending output at once, and
+        // its input stays unread.
+        portb.poll_device(&mut Context::from_waker(Waker::noop()));
+        assert!(portb.tx_buffer.is_empty());
+        assert_eq!(
+            read_status(&mut portb),
+            STATUS_GENERATION_ID_AVAILABLE | STATUS_TIME_SAMPLE_AVAILABLE
+        );
+        let mut data = [0xff; 4];
+        assert!(matches!(portb.io_read(DATA_PORT, &mut data), IoResult::Ok));
+        assert_eq!(data, [0; 4]);
+    }
+
+    /// A listening endpoint whose peers the test connects and disconnects.
+    #[derive(Default)]
+    struct ListenerState {
+        connected: bool,
+        /// The connected peer has left.
+        departed: bool,
+        /// The departed peer reset the connection, so a write fails with
+        /// `ConnectionReset`, as a TCP socket can report, not `BrokenPipe`.
+        reset: bool,
+        /// The backend reports a departed peer when polled for disconnection,
+        /// as a socket does once it sees the peer's hangup.
+        reports_departure: bool,
+        /// A peer waits to connect.
+        next_peer: bool,
+        bytes: Vec<u8>,
+    }
+
+    struct Listener(Arc<Mutex<ListenerState>>);
+
+    impl InspectMut for Listener {
+        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
+            req.respond();
+        }
+    }
+
+    impl SerialIo for Listener {
+        fn is_connected(&self) -> bool {
+            self.0.lock().connected
+        }
+
+        fn poll_connect(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut state = self.0.lock();
+            if !state.connected {
+                if !state.next_peer {
+                    return Poll::Pending;
+                }
+                state.next_peer = false;
+                state.departed = false;
+                state.connected = true;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_disconnect(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut state = self.0.lock();
+            if state.departed && state.reports_departure {
+                state.connected = false;
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncRead for Listener {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _data: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Listener {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = self.0.lock();
+            if !state.connected {
+                // As the socket and named-pipe backends do, a write without a
+                // peer is discarded and reported as written.
+                return Poll::Ready(Ok(data.len()));
+            }
+            if state.departed {
+                // As a socket backend does, a failed write disconnects.
+                state.connected = false;
+                let kind = if state.reset {
+                    ErrorKind::ConnectionReset
+                } else {
+                    ErrorKind::BrokenPipe
+                };
+                return Poll::Ready(Err(kind.into()));
+            }
+            state.bytes.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn listening_portb() -> (MicrovmPortb, Arc<Mutex<ListenerState>>) {
+        let state = Arc::new(Mutex::new(ListenerState {
+            connected: true,
+            ..Default::default()
+        }));
+        let portb = MicrovmPortb::new(
+            Box::new(Listener(state.clone())),
+            TEST_GENERATION_ID,
+            test_time_abi(None),
+        );
+        (portb, state)
+    }
+
+    #[test]
+    fn portb_waits_for_the_next_peer_once_an_idle_peer_leaves() {
+        let (mut portb, state) = listening_portb();
+        let mut cx = Context::from_waker(Waker::noop());
+        state.lock().departed = true;
+        state.lock().reports_departure = true;
+        // The backend's hangup wakes the idle device, which sees the peer go.
+        portb.poll_device(&mut cx);
+        assert!(!state.lock().connected);
+        assert!(matches!(portb.io_write(DATA_PORT, b"output"), IoResult::Ok));
+        portb.poll_device(&mut cx);
+        assert_eq!(portb.tx_buffer, b"output");
+
+        state.lock().next_peer = true;
+        portb.poll_device(&mut cx);
+        assert_eq!(state.lock().bytes, b"output");
+    }
+
+    #[test]
+    fn portb_waits_for_the_next_peer_once_a_write_finds_the_peer_gone() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use std::task::Wake;
+
+        struct PollWake(AtomicBool);
+        impl Wake for PollWake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let wake = Arc::new(PollWake(AtomicBool::new(false)));
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        let (mut portb, state) = listening_portb();
+        // The peer leaves before the backend reports it, so only the failed
+        // write finds out.
+        state.lock().departed = true;
+        assert!(matches!(portb.io_write(DATA_PORT, b"output"), IoResult::Ok));
+        portb.poll_device(&mut cx);
+        assert!(!state.lock().connected);
+        assert!(wake.0.load(Ordering::Relaxed));
+        assert_eq!(portb.tx_buffer, b"output");
+
+        state.lock().next_peer = true;
+        portb.poll_device(&mut cx);
+        assert_eq!(state.lock().bytes, b"output");
+    }
+
+    #[test]
+    fn portb_keeps_output_for_the_next_peer_once_a_write_finds_the_peer_reset() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use std::task::Wake;
+
+        struct PollWake(AtomicBool);
+        impl Wake for PollWake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let wake = Arc::new(PollWake(AtomicBool::new(false)));
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        let (mut portb, state) = listening_portb();
+        state.lock().departed = true;
+        state.lock().reset = true;
+        assert!(matches!(portb.io_write(DATA_PORT, b"output"), IoResult::Ok));
+        portb.poll_device(&mut cx);
+        assert!(!state.lock().connected);
+        assert!(wake.0.load(Ordering::Relaxed));
+        assert_eq!(portb.tx_buffer, b"output");
+
+        state.lock().next_peer = true;
+        portb.poll_device(&mut cx);
+        assert_eq!(state.lock().bytes, b"output");
+    }
+
+    #[test]
+    fn portb_stop_keeps_output_while_no_peer_is_connected() {
+        let state = Arc::new(Mutex::new(ListenerState::default()));
+        let mut portb = MicrovmPortb::new(
+            Box::new(Listener(state.clone())),
+            TEST_GENERATION_ID,
+            test_time_abi(None),
+        );
+        assert!(matches!(portb.io_write(DATA_PORT, b"output"), IoResult::Ok));
+        portb.poll_device(&mut Context::from_waker(Waker::noop()));
+        futures::executor::block_on(portb.stop());
+        assert_eq!(portb.save().unwrap().tx_buffer, b"output");
+    }
+
+    #[test]
+    fn portb_snapshot_keeps_output_once_a_failed_write_disconnects_the_endpoint() {
+        // The write that finds the peer gone, or its connection reset, fails
+        // and disconnects the backend, which then discards writes.
+        for reset in [false, true] {
+            let (portb, state) = listening_portb();
+            let (requests, receiver) = mesh::channel();
+            let mut portb = portb.with_output_drain(Some(receiver));
+            state.lock().departed = true;
+            state.lock().reset = reset;
+            assert!(matches!(portb.io_write(DATA_PORT, b"output"), IoResult::Ok));
+            let flush = requests.call_failable(std::convert::identity, MicrovmPortbDrain::Flush);
+            portb.poll_device(&mut Context::from_waker(Waker::noop()));
+            assert!(flush.now_or_never().unwrap().is_err(), "reset: {reset}");
+            assert!(!state.lock().connected);
+            futures::executor::block_on(portb.stop());
+            assert_eq!(portb.save().unwrap().tx_buffer, b"output", "reset: {reset}");
+        }
+    }
+
+    #[test]
+    fn restore_refuses_saved_host_input() {
+        let mut portb = time_abi_portb(None);
+        portb.tx_buffer.extend([4, 5, 6]);
+        let state = portb.save().unwrap();
+        assert!(state.rx_buffer.is_empty());
+
+        // An earlier VMM saved host input that the guest had not read.
+        let mut restored = time_abi_portb(None);
+        let error = restored
+            .restore(MicrovmPortbSavedState {
+                rx_buffer: vec![1, 2, 3],
+                tx_buffer: vec![4, 5, 6],
+            })
+            .unwrap_err();
+        let RestoreError::InvalidSavedState(error) = error else {
+            panic!("unexpected restore error: {error}");
+        };
+        assert!(
+            error.to_string().contains("3 bytes of host input"),
+            "unexpected restore error: {error}"
+        );
+        assert!(restored.tx_buffer.is_empty());
+
+        restored.restore(state).unwrap();
+        assert_eq!(restored.tx_buffer, [4, 5, 6]);
+    }
+
+    #[test]
+    fn pending_portb_bytes_survive_restore_and_the_restore_packet_is_private() {
+        let mut portb = time_abi_portb(None);
         portb.tx_buffer.extend([4, 5, 6]);
         let state = portb.save().unwrap();
 
-        let mut restored = MicrovmPortb::new(Box::new(Disconnected), [2; 16], vec![7, 8]);
+        let base = RestorePacketBase {
+            online_vp_count: 0,
+            memory_target: false,
+            ack_required: false,
+            generation: 8,
+            ranges: Vec::new(),
+            entropy: [0x7e; 64],
+        };
+        let (send, recv) = mesh::oneshot();
+        let mut restored = MicrovmPortb::new(
+            Box::new(Disconnected),
+            [2; 16],
+            test_time_abi(Some(
+                chipset_resources::microvm::MicrovmRestorePacketSource {
+                    base: base.clone(),
+                    time: recv,
+                    selected: None,
+                },
+            )),
+        );
         restored.restore(state).unwrap();
-        assert_eq!(restored.rx_buffer, [1, 2, 3]);
         assert_eq!(restored.tx_buffer, [4, 5, 6]);
         assert_eq!(restored.generation_id, [2; 16]);
 
-        let mut data = [0];
-        for expected in [1, 2, 3] {
-            assert!(matches!(
-                restored.io_read(DATA_PORT, &mut data),
-                IoResult::Ok
-            ));
-            assert_eq!(data, [expected]);
-        }
+        // The restored process serves its own packet, never saved state.
+        send.send(RestoreTimeRecord {
+            downtime_ns: 1_000,
+            downtime_utc: false,
+            test_hooks: true,
+        });
         assert!(matches!(
-            restored.io_read(DATA_PORT, &mut data),
+            restored.io_write(STATUS_PORT, &[RESTORE_PACKET_SELECT]),
             IoResult::Ok
         ));
-        assert_eq!(data, [0]);
-        assert_eq!(restored.restore_entropy, [7, 8]);
-
-        assert!(matches!(
-            restored.io_write(STATUS_PORT, &[RESTORE_ENTROPY_SELECT]),
-            IoResult::Ok
-        ));
-        assert!(matches!(
-            restored.io_read(STATUS_PORT, &mut data),
-            IoResult::Ok
-        ));
-        assert_eq!(
-            data,
-            [STATUS_RESTORE_PACKET_AVAILABLE | STATUS_GENERATION_ID_AVAILABLE]
-        );
-        for expected in [7, 8] {
-            assert!(matches!(
-                restored.io_read(DATA_PORT, &mut data),
-                IoResult::Ok
-            ));
-            assert_eq!(data, [expected]);
-        }
+        let bytes = read_record(&mut restored, DATA_PORT, base.encoded_len());
+        assert_eq!(RestorePacketV5::decode(&bytes).unwrap().base, base);
     }
 
     #[test]
     fn generation_id_is_repeatable_and_not_consumed() {
-        let mut portb = MicrovmPortb::new(Box::new(Disconnected), TEST_GENERATION_ID, Vec::new());
+        let mut portb = time_abi_portb(None);
         let mut data = [0];
 
         for _ in 0..2 {
@@ -1123,7 +1619,10 @@ mod tests {
                 portb.io_read(STATUS_PORT, &mut data),
                 IoResult::Ok
             ));
-            assert_eq!(data, [STATUS_GENERATION_ID_AVAILABLE]);
+            assert_eq!(
+                data,
+                [STATUS_GENERATION_ID_AVAILABLE | STATUS_TIME_SAMPLE_AVAILABLE]
+            );
             assert!(matches!(
                 portb.io_write(STATUS_PORT, &[GENERATION_ID_SELECT]),
                 IoResult::Ok
@@ -1136,202 +1635,321 @@ mod tests {
     }
 
     #[test]
-    fn processor_target_restore_packet_has_distinct_status() {
-        let packet = [RESTORE_PROCESSOR_TARGET_PACKET_HEADER, &[2]].concat();
-        let mut portb =
-            MicrovmPortb::new(Box::new(Disconnected), TEST_GENERATION_ID, packet.clone());
-        let mut data = [0];
-
-        assert!(matches!(
-            portb.io_read(STATUS_PORT, &mut data),
-            IoResult::Ok
-        ));
-        assert_eq!(
-            data,
-            [STATUS_RESTORE_PACKET_AVAILABLE
-                | STATUS_RESTORE_PROCESSOR_TARGET_AVAILABLE
-                | STATUS_GENERATION_ID_AVAILABLE]
-        );
-        assert!(matches!(
-            portb.io_write(STATUS_PORT, &[RESTORE_ENTROPY_SELECT]),
-            IoResult::Ok
-        ));
-        for expected in packet {
-            assert!(matches!(portb.io_read(DATA_PORT, &mut data), IoResult::Ok));
-            assert_eq!(data, [expected]);
+    fn restore_packet_advertises_its_targets() {
+        let range = chipset_resources::microvm_time::RestoreMemoryRange {
+            gpa_start: 0x2000_0000,
+            length: 0x2000_0000,
+        };
+        for (online_vp_count, memory_target, ranges, targets) in [
+            (
+                2,
+                false,
+                Vec::new(),
+                STATUS_RESTORE_PROCESSOR_TARGET_AVAILABLE,
+            ),
+            (0, true, Vec::new(), STATUS_RESTORE_MEMORY_TARGET_AVAILABLE),
+            (
+                0,
+                true,
+                vec![range],
+                STATUS_RESTORE_MEMORY_TARGET_AVAILABLE | STATUS_RESTORE_MEMORY_EXPANSION_AVAILABLE,
+            ),
+            (
+                2,
+                true,
+                vec![range],
+                STATUS_RESTORE_PROCESSOR_TARGET_AVAILABLE
+                    | STATUS_RESTORE_MEMORY_TARGET_AVAILABLE
+                    | STATUS_RESTORE_MEMORY_EXPANSION_AVAILABLE,
+            ),
+        ] {
+            let base = RestorePacketBase {
+                online_vp_count,
+                memory_target,
+                ack_required: true,
+                generation: 7,
+                ranges,
+                entropy: [0x5a; 64],
+            };
+            let (send, recv) = mesh::oneshot();
+            let mut portb = time_abi_portb(Some(
+                chipset_resources::microvm::MicrovmRestorePacketSource {
+                    base: base.clone(),
+                    time: recv,
+                    selected: None,
+                },
+            ));
+            send.send(RestoreTimeRecord {
+                downtime_ns: 0,
+                downtime_utc: false,
+                test_hooks: true,
+            });
+            assert_eq!(
+                read_status(&mut portb),
+                STATUS_RESTORE_PACKET_AVAILABLE
+                    | targets
+                    | STATUS_GENERATION_ID_AVAILABLE
+                    | STATUS_TIME_SAMPLE_AVAILABLE
+            );
+            assert!(matches!(
+                portb.io_write(STATUS_PORT, &[RESTORE_PACKET_SELECT]),
+                IoResult::Ok
+            ));
+            let bytes = read_record(&mut portb, DATA_PORT, base.encoded_len());
+            assert_eq!(RestorePacketV5::decode(&bytes).unwrap().base, base);
+            // Reading the whole packet clears every target.
+            assert_eq!(
+                read_status(&mut portb),
+                STATUS_GENERATION_ID_AVAILABLE | STATUS_TIME_SAMPLE_AVAILABLE
+            );
         }
-        assert!(matches!(
-            portb.io_read(STATUS_PORT, &mut data),
-            IoResult::Ok
-        ));
-        assert_eq!(data, [STATUS_GENERATION_ID_AVAILABLE]);
     }
 
-    #[test]
-    fn base_memory_target_restore_packet_has_memory_status() {
-        let packet = [RESTORE_MEMORY_TARGET_PACKET_HEADER, &[0, 0], &[0x5a; 64]].concat();
-        let mut portb = MicrovmPortb::new(Box::new(Disconnected), TEST_GENERATION_ID, packet);
-        let mut data = [0];
-
-        assert!(matches!(
-            portb.io_read(STATUS_PORT, &mut data),
-            IoResult::Ok
-        ));
-        assert_eq!(
-            data,
-            [STATUS_RESTORE_PACKET_AVAILABLE
-                | STATUS_RESTORE_MEMORY_TARGET_AVAILABLE
-                | STATUS_GENERATION_ID_AVAILABLE]
-        );
+    fn time_abi_portb(
+        restore: Option<chipset_resources::microvm::MicrovmRestorePacketSource>,
+    ) -> MicrovmPortb {
+        MicrovmPortb::new(
+            Box::new(Disconnected),
+            TEST_GENERATION_ID,
+            test_time_abi(restore),
+        )
     }
 
-    #[test]
-    fn memory_target_restore_packet_has_distinct_status() {
-        let packet = [
-            RESTORE_MEMORY_TARGET_PACKET_HEADER,
-            &[2, 1],
-            &0x2000_0000_u64.to_le_bytes(),
-            &0x2000_0000_u64.to_le_bytes(),
-            &[0x5a; 64],
-        ]
-        .concat();
-        let mut portb =
-            MicrovmPortb::new(Box::new(Disconnected), TEST_GENERATION_ID, packet.clone());
+    fn read_status(portb: &mut MicrovmPortb) -> u8 {
         let mut data = [0];
-
         assert!(matches!(
             portb.io_read(STATUS_PORT, &mut data),
             IoResult::Ok
         ));
-        assert_eq!(
-            data,
-            [STATUS_RESTORE_PACKET_AVAILABLE
-                | STATUS_RESTORE_PROCESSOR_TARGET_AVAILABLE
-                | STATUS_RESTORE_MEMORY_TARGET_AVAILABLE
-                | STATUS_RESTORE_MEMORY_EXPANSION_AVAILABLE
-                | STATUS_GENERATION_ID_AVAILABLE]
-        );
-        assert!(matches!(
-            portb.io_write(STATUS_PORT, &[RESTORE_ENTROPY_SELECT]),
-            IoResult::Ok
-        ));
-        for expected in packet {
-            assert!(matches!(portb.io_read(DATA_PORT, &mut data), IoResult::Ok));
-            assert_eq!(data, [expected]);
+        data[0]
+    }
+
+    fn read_record(portb: &mut MicrovmPortb, port: u16, len: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while bytes.len() < len {
+            let mut data = [0; 4];
+            assert!(matches!(portb.io_read(port, &mut data), IoResult::Ok));
+            bytes.extend(data);
         }
-        assert!(matches!(
-            portb.io_read(STATUS_PORT, &mut data),
-            IoResult::Ok
-        ));
-        assert_eq!(data, [STATUS_GENERATION_ID_AVAILABLE]);
+        bytes.truncate(len);
+        bytes
+    }
 
-        let memory_only_packet = [
-            RESTORE_MEMORY_TARGET_PACKET_HEADER,
-            &[0, 1],
-            &0x2000_0000_u64.to_le_bytes(),
-            &0x2000_0000_u64.to_le_bytes(),
-            &[0x5a; 64],
-        ]
-        .concat();
-        let mut portb = MicrovmPortb::new(
-            Box::new(Disconnected),
-            TEST_GENERATION_ID,
-            memory_only_packet,
-        );
-        assert!(matches!(
-            portb.io_read(STATUS_PORT, &mut data),
-            IoResult::Ok
-        ));
-        assert_eq!(
-            data,
-            [STATUS_RESTORE_PACKET_AVAILABLE
-                | STATUS_RESTORE_MEMORY_TARGET_AVAILABLE
-                | STATUS_RESTORE_MEMORY_EXPANSION_AVAILABLE
-                | STATUS_GENERATION_ID_AVAILABLE]
-        );
+    /// A time sample source that returns its host fields with a count of the
+    /// samples taken in the disruption counter.
+    struct FakeSource {
+        host: Option<HostTimeFields>,
+        samples: Mutex<u32>,
+    }
 
-        let processor_only_packet =
-            [RESTORE_MEMORY_TARGET_PACKET_HEADER, &[2, 0], &[0x5a; 64]].concat();
-        let mut portb = MicrovmPortb::new(
-            Box::new(Disconnected),
-            TEST_GENERATION_ID,
-            processor_only_packet,
+    impl TimeSampleSource for FakeSource {
+        fn sample(&self) -> Option<HostTimeFields> {
+            let mut samples = self.samples.lock();
+            *samples += 1;
+            self.host.map(|host| HostTimeFields {
+                disruption: *samples,
+                ..host
+            })
+        }
+    }
+
+    const HOST_FIELDS: HostTimeFields = HostTimeFields {
+        utc_ns: 1_700_000_000_123_456_789,
+        guest_clock: 0x1234_5678_9abc,
+        pairing_ns: 640,
+        status: HostClockStatus::Synchronized,
+        disruption: 0,
+        correction: -12 * 65_536,
+        correction_bound: Some(66),
+        max_error_us: Some(2_000),
+    };
+
+    #[test]
+    fn time_abi_portb_cold_boot_offers_time_samples() {
+        let source = Arc::new(FakeSource {
+            host: Some(HOST_FIELDS),
+            samples: Mutex::new(0),
+        });
+        let mut portb = time_abi_portb(None).with_time_sample_source(source.clone());
+        assert_eq!(portb.get_static_regions()[0].1, 0xe9..=0xeb);
+        assert_eq!(
+            read_status(&mut portb),
+            STATUS_GENERATION_ID_AVAILABLE | STATUS_TIME_SAMPLE_AVAILABLE
         );
+        // No packet on a cold boot: selecting it reads console input.
         assert!(matches!(
-            portb.io_read(STATUS_PORT, &mut data),
+            portb.io_write(STATUS_PORT, &[RESTORE_PACKET_SELECT]),
             IoResult::Ok
         ));
+        assert!(!portb.restore_packet_selected);
+
+        // The window is empty until a sample is latched.
+        assert_eq!(read_record(&mut portb, TIME_WINDOW_PORT, 4), [0; 4]);
+        assert_eq!(*source.samples.lock(), 0);
+        assert!(matches!(
+            portb.io_write(STATUS_PORT, &[TIME_SAMPLE_SELECT]),
+            IoResult::Ok
+        ));
+        let bytes = read_record(&mut portb, TIME_WINDOW_PORT, TIME_SAMPLE_LEN);
         assert_eq!(
-            data,
-            [STATUS_RESTORE_PACKET_AVAILABLE
+            TimeSample::decode(&bytes).unwrap(),
+            TimeSample {
+                test_hooks: true,
+                generation: 7,
+                host: HostTimeFields {
+                    disruption: 1,
+                    ..HOST_FIELDS
+                },
+            }
+        );
+        // Reads past the end are zero, and selecting a sample keeps the
+        // generation-ID selection.
+        assert_eq!(read_record(&mut portb, TIME_WINDOW_PORT, 4), [0; 4]);
+        assert!(matches!(
+            portb.io_write(STATUS_PORT, &[GENERATION_ID_SELECT]),
+            IoResult::Ok
+        ));
+        assert!(matches!(
+            portb.io_write(STATUS_PORT, &[TIME_SAMPLE_SELECT]),
+            IoResult::Ok
+        ));
+        assert_eq!(*source.samples.lock(), 2);
+        assert_eq!(read_record(&mut portb, DATA_PORT, 16), TEST_GENERATION_ID);
+    }
+
+    #[test]
+    fn time_abi_portb_window_stays_empty_without_a_sample() {
+        let mut portb = time_abi_portb(None);
+        assert!(matches!(
+            portb.io_write(STATUS_PORT, &[TIME_SAMPLE_SELECT]),
+            IoResult::Ok
+        ));
+        assert_eq!(read_record(&mut portb, TIME_WINDOW_PORT, 4), [0; 4]);
+
+        // A sample the platform cannot take empties a latched window.
+        let source = Arc::new(FakeSource {
+            host: None,
+            samples: Mutex::new(0),
+        });
+        let mut portb = time_abi_portb(None).with_time_sample_source(source.clone());
+        assert!(matches!(
+            portb.io_write(STATUS_PORT, &[TIME_SAMPLE_SELECT]),
+            IoResult::Ok
+        ));
+        assert_eq!(*source.samples.lock(), 1);
+        assert_eq!(read_record(&mut portb, TIME_WINDOW_PORT, 4), [0; 4]);
+    }
+
+    #[test]
+    fn time_abi_portb_serves_the_restore_packet() {
+        let base = RestorePacketBase {
+            online_vp_count: 2,
+            memory_target: false,
+            ack_required: true,
+            generation: 7,
+            ranges: Vec::new(),
+            entropy: [0x3c; 64],
+        };
+        let time = RestoreTimeRecord {
+            downtime_ns: 1_000_000,
+            downtime_utc: true,
+            test_hooks: true,
+        };
+        let (send, recv) = mesh::oneshot();
+        let (selected_send, mut selected) = mesh::oneshot();
+        let mut portb = time_abi_portb(Some(
+            chipset_resources::microvm::MicrovmRestorePacketSource {
+                base: base.clone(),
+                time: recv,
+                selected: Some(selected_send),
+            },
+        ));
+        // Unsealed: only the targets are advertised.
+        assert_eq!(
+            read_status(&mut portb),
+            STATUS_RESTORE_PROCESSOR_TARGET_AVAILABLE
+                | STATUS_GENERATION_ID_AVAILABLE
+                | STATUS_TIME_SAMPLE_AVAILABLE
+        );
+        send.send(time);
+        assert_eq!(
+            read_status(&mut portb),
+            STATUS_RESTORE_PACKET_AVAILABLE
                 | STATUS_RESTORE_PROCESSOR_TARGET_AVAILABLE
-                | STATUS_RESTORE_MEMORY_TARGET_AVAILABLE
-                | STATUS_GENERATION_ID_AVAILABLE]
+                | STATUS_GENERATION_ID_AVAILABLE
+                | STATUS_TIME_SAMPLE_AVAILABLE
+        );
+        assert!(
+            (&mut selected).now_or_never().is_none(),
+            "selection is notified only at the first selection"
         );
 
-        let explicit_base_packet =
-            [RESTORE_MEMORY_TARGET_PACKET_HEADER, &[0, 0], &[0x5a; 64]].concat();
-        let mut portb = MicrovmPortb::new(
-            Box::new(Disconnected),
-            TEST_GENERATION_ID,
-            explicit_base_packet,
-        );
         assert!(matches!(
-            portb.io_read(STATUS_PORT, &mut data),
+            portb.io_write(STATUS_PORT, &[RESTORE_PACKET_SELECT]),
             IoResult::Ok
         ));
+        assert!(matches!(selected.now_or_never(), Some(Ok(()))));
+        let bytes = read_record(&mut portb, DATA_PORT, base.encoded_len());
+        let packet = RestorePacketV5::decode(&bytes).unwrap();
+        assert_eq!((packet.base, packet.time), (base, time));
+
+        // The packet is consumed once read.
         assert_eq!(
-            data,
-            [STATUS_RESTORE_PACKET_AVAILABLE
-                | STATUS_RESTORE_MEMORY_TARGET_AVAILABLE
-                | STATUS_GENERATION_ID_AVAILABLE]
+            read_status(&mut portb),
+            STATUS_GENERATION_ID_AVAILABLE | STATUS_TIME_SAMPLE_AVAILABLE
         );
-    }
-
-    #[test]
-    fn accepted_connection_is_polled_immediately() {
-        let mut portb = MicrovmPortb::new(
-            Box::new(ConnectWithByte {
-                connected: false,
-                byte: Some(0x5a),
-            }),
-            TEST_GENERATION_ID,
-            Vec::new(),
-        );
-        portb.poll_device(&mut Context::from_waker(Waker::noop()));
-        assert_eq!(portb.rx_buffer, [0x5a]);
-    }
-
-    #[test]
-    fn portb_input_gate_blocks_rx_but_not_tx() {
-        let mut portb = MicrovmPortb::new(
-            Box::new(ConnectWithByte {
-                connected: true,
-                byte: Some(0x5a),
-            }),
-            TEST_GENERATION_ID,
-            Vec::new(),
-        );
-        portb.rx_buffer.push_back(0x44);
-        futures::executor::block_on(portb.quiesce_input()).unwrap();
-        assert!(matches!(portb.io_write(DATA_PORT, b"output"), IoResult::Ok));
-        portb.poll_device(&mut Context::from_waker(Waker::noop()));
-        let mut data = [0xff];
         assert!(matches!(
-            portb.io_read(STATUS_PORT, &mut data),
+            portb.io_write(STATUS_PORT, &[RESTORE_PACKET_SELECT]),
             IoResult::Ok
         ));
-        assert_eq!(data, [STATUS_GENERATION_ID_AVAILABLE]);
-        assert!(matches!(portb.io_read(DATA_PORT, &mut data), IoResult::Ok));
-        assert_eq!(data, [0]);
-        assert_eq!(portb.rx_buffer, [0x44]);
-        assert!(portb.tx_buffer.is_empty());
+        assert!(!portb.restore_packet_selected);
+    }
 
-        futures::executor::block_on(portb.resume_input()).unwrap();
-        portb.poll_device(&mut Context::from_waker(Waker::noop()));
-        assert_eq!(portb.rx_buffer, [0x44, 0x5a]);
-        assert!(matches!(portb.io_read(DATA_PORT, &mut data), IoResult::Ok));
-        assert_eq!(data, [0x44]);
+    #[test]
+    fn time_abi_portb_drops_an_unsealed_packet() {
+        let (send, recv) = mesh::oneshot::<RestoreTimeRecord>();
+        let mut portb = time_abi_portb(Some(
+            chipset_resources::microvm::MicrovmRestorePacketSource {
+                base: RestorePacketBase {
+                    online_vp_count: 2,
+                    memory_target: false,
+                    ack_required: false,
+                    generation: 1,
+                    ranges: Vec::new(),
+                    entropy: [0; 64],
+                },
+                time: recv,
+                selected: None,
+            },
+        ));
+        drop(send);
+        assert_eq!(
+            read_status(&mut portb),
+            STATUS_GENERATION_ID_AVAILABLE | STATUS_TIME_SAMPLE_AVAILABLE
+        );
+    }
+
+    #[test]
+    fn time_abi_portb_window_is_not_saved() {
+        let source = Arc::new(FakeSource {
+            host: Some(HOST_FIELDS),
+            samples: Mutex::new(0),
+        });
+        let mut portb = time_abi_portb(None).with_time_sample_source(source);
+        assert!(matches!(
+            portb.io_write(STATUS_PORT, &[TIME_SAMPLE_SELECT]),
+            IoResult::Ok
+        ));
+        let state = portb.save().unwrap();
+        portb.restore(state).unwrap();
+        assert_eq!(read_record(&mut portb, TIME_WINDOW_PORT, 4), [0; 4]);
+
+        assert!(matches!(
+            portb.io_write(STATUS_PORT, &[TIME_SAMPLE_SELECT]),
+            IoResult::Ok
+        ));
+        futures::executor::block_on(portb.reset());
+        assert_eq!(read_record(&mut portb, TIME_WINDOW_PORT, 4), [0; 4]);
     }
 
     #[test]

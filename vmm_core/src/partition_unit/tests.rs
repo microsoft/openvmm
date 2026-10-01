@@ -116,6 +116,10 @@ fn new_runner() -> (PartitionUnitRunner, Arc<Mutex<Clock>>, Arc<Halt>) {
         req_recv: mesh::channel().1,
         topology,
         initial_regs: None,
+        #[cfg(guest_arch = "x86_64")]
+        time_abi_restore: false,
+        #[cfg(guest_arch = "x86_64")]
+        restored_timers: Vec::new(),
         #[cfg(feature = "gdb")]
         debugger_state: debug::DebuggerState::new(GuestMemory::allocate(4096), None),
     };

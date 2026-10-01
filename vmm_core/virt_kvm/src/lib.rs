@@ -91,8 +91,6 @@ pub enum KvmError {
     State(#[from] Box<StateError<KvmError>>),
     #[error("invalid state while restoring: {0}")]
     InvalidState(&'static str),
-    #[error("snapshot clock downtime adjustment overflows")]
-    SnapshotClockOverflow,
     #[error("unsupported isolation configuration: {0}")]
     UnsupportedIsolationConfiguration(&'static str),
     #[error("misaligned gic base address")]
@@ -122,7 +120,10 @@ pub enum KvmError {
     TopologyCpuid(#[source] virt::x86::topology::UnknownVendor),
     #[cfg(guest_arch = "x86_64")]
     #[error(transparent)]
-    TscFrequencyCpuid(#[from] virt::x86::tsc::TscFrequencyCpuidError),
+    TimeAbi(#[from] virt::time_abi::TimeAbiError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("the time ABI does not support {0}")]
+    TimeAbiUnsupported(&'static str),
 }
 
 #[derive(Inspect)]
@@ -154,6 +155,11 @@ struct KvmPartitionInner {
     #[inspect(iter_by_index)]
     ram_ranges: Vec<MemoryRange>,
     hv1_enabled: bool,
+    /// Whether KVM enforces the partition's Hyper-V CPUID
+    /// (`KVM_CAP_HYPERV_ENFORCE_CPUID`), as for a time ABI partition, and so
+    /// serves only the Hyper-V MSRs and hypercalls that the CPUID grants.
+    #[cfg(guest_arch = "x86_64")]
+    hyperv_enforce_cpuid: bool,
     gm: GuestMemory,
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
@@ -193,6 +199,16 @@ struct KvmPartitionInner {
     gic_nr_irqs: u32,
     #[cfg(guest_arch = "x86_64")]
     synic_ports: virt::synic::SynicPortMap,
+    /// The CPU profile state, for a partition built with a CPU profile
+    /// configuration.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    cpu_profile: Option<arch::KvmCpuProfile>,
+    /// The NVX time ABI state, for a partition built with a time ABI
+    /// configuration.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    reference_time: Option<arch::KvmReferenceTime>,
 }
 
 // TODO: Chunk this up into smaller types.

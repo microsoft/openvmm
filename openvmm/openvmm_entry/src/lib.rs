@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod cli_args;
+mod cpu_fingerprint;
 mod crash_dump;
 mod kvp;
 mod meshworker;
@@ -175,7 +176,7 @@ pub fn openvmm_main() {
     let exit_code = match do_main(&mut pidfile_guard) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("fatal error: {:?}", err);
+            eprintln!("{}", microvm::fatal_error_message(&err));
             1
         }
     };
@@ -2901,6 +2902,11 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
         return Ok(0);
     }
 
+    if let Some(path) = &opt.cpu_fingerprint {
+        cpu_fingerprint::write(path, opt.hypervisor.as_deref())?;
+        return Ok(0);
+    }
+
     if let Some(ref path) = opt.pidfile {
         *pidfile_guard = Some(pidfile::Pidfile::new(path).context("failed to create pidfile")?);
     }
@@ -3141,7 +3147,7 @@ async fn run_control_inner(
         let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
 
         let (shared_memory, worker_restore) = if let Some(restore_cli) = &opt.restore {
-            let (fd, saved_state) = restore.prepare(&opt, &microvm, &source_hypervisor)?;
+            let (fd, saved_state) = restore.prepare(&opt, &mut microvm, &source_hypervisor)?;
             let kind = match restore_cli.kind {
                 RestoreKindCli::SameVm => openvmm_defs::worker::RestoreKind::SameVm,
                 RestoreKindCli::Clone => openvmm_defs::worker::RestoreKind::Clone,
@@ -3181,11 +3187,7 @@ async fn run_control_inner(
             snapshot_restore_guards: restore.guards,
             snapshot_boundary_requests,
             snapshot_ready,
-            snapshot_capture_enabled: microvm.snapshot_capture_enabled(),
-            restore_downtime: restore.downtime,
-            restore_tsc_frequency_hz: restore.tsc_frequency_hz,
-            restore_apic_frequency_hz: restore.apic_frequency_hz,
-            restore_cpu_contract: restore.cpu_contract,
+            restore_time: restore.time,
             restore_ready_sink,
             restore_gate_timeout: microvm.restore_gate_timeout(&opt),
             restore_vp_count: opt.microvm.restore_processors,
@@ -3193,11 +3195,14 @@ async fn run_control_inner(
             notify: notify_send,
         };
         let worker_launch = openvmm_defs::profile::ProfileSpan::start();
-        vm_host
+        let launched = vm_host
             .launch_worker(VM_WORKER, params)
             .await
-            .context("failed to launch vm worker")
-            .inspect(|_| snapshot_restore::worker_launched(worker_launch))?
+            .context("failed to launch vm worker");
+        if opt.microvm.x_time_abi_verify {
+            return microvm::report_time_abi_verification(launched, &source_hypervisor).await;
+        }
+        launched.inspect(|_| snapshot_restore::worker_launched(worker_launch))?
     };
 
     if opt.restore.is_some() {

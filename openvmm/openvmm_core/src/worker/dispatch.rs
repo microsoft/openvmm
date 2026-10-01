@@ -3,7 +3,7 @@
 
 mod acpi_pcie;
 mod amd_iommu_wiring;
-mod clock;
+mod cpu_profile;
 mod device_removal;
 mod dump;
 mod ecam_config_access;
@@ -15,6 +15,7 @@ mod pcie_wiring;
 mod restore;
 mod smmu_wiring;
 mod snapshot_rpc;
+mod time_abi;
 
 use self::device_removal::DeviceRemovalState;
 use self::device_removal::VPCI_EJECT_GRACE_PERIOD;
@@ -196,6 +197,9 @@ use watchdog_core::resources::StaticWatchdogPlatformResolver;
 const PM_BASE: u16 = 0x400;
 #[cfg(guest_arch = "x86_64")]
 const SYSTEM_IRQ_ACPI: u32 = 9;
+const VMTIME_UNIT_NAME: &str = "vmtime";
+/// The name of the partition unit, whose saved state holds the VPs'.
+const PARTITION_UNIT_NAME: &str = "partition";
 
 /// Creates a thread to run low-performance devices on.
 pub fn new_device_thread() -> (JoinHandle<()>, DefaultDriver) {
@@ -344,18 +348,51 @@ impl Worker for VmWorker {
         let microvm_params = microvm::MicrovmParameters::take(&mut parameters)?;
         let (device_thread, device_driver) = new_device_thread();
 
-        let manifest = Manifest::from_config(parameters.cfg);
+        let mut manifest = Manifest::from_config(parameters.cfg);
+        manifest.microvm.hypervisor_id = parameters.hypervisor.id().to_owned();
 
         let hypervisor = block_on(ResourceResolver::new().resolve(parameters.hypervisor, ()))
             .context("failed to resolve hypervisor backend")?;
 
-        let mut vm = block_on(InitializedVm::new(
+        // A snapshot of a host CPU profile carries the profile's only copy,
+        // from which the partition takes its profile.
+        #[cfg(guest_arch = "x86_64")]
+        if let Some(input) = &restore_params.state.time_abi {
+            manifest.microvm.restored_host_profile =
+                cpu_profile::restored_host_profile(&input.cpu_profile);
+        }
+
+        // A cold boot whose CPU profile this host cannot boot names the host
+        // profile where one could boot instead, or says that `auto` fell back
+        // to one.
+        #[cfg(guest_arch = "x86_64")]
+        let hint = {
+            let requested = manifest
+                .microvm
+                .time_abi
+                .as_ref()
+                .map(|time_abi| (time_abi.cpu_profile.clone(), time_abi.hooks.clone()));
+            let restoring = parameters.restore.is_some();
+            move |err| {
+                cpu_profile::hint_cold_boot(
+                    err,
+                    requested
+                        .as_ref()
+                        .map(|(cpu_profile, hooks)| (cpu_profile.as_str(), hooks)),
+                    restoring,
+                )
+            }
+        };
+        #[cfg(not(guest_arch = "x86_64"))]
+        let hint = |err: anyhow::Error| err;
+
+        let vm = block_on(InitializedVm::new(
             VmTaskDriverSource::new(ThreadDriverBackend::new(device_driver)),
             hypervisor.0,
             manifest,
             parameters.guest_ram,
-        ))?;
-        restore::validate_restore_cpu_contract(vm.partition.as_ref(), restore_params.cpu_contract)?;
+        ))
+        .map_err(&hint)?;
         let saved_state = parameters
             .restore
             .map(|restore| {
@@ -364,10 +401,11 @@ impl Worker for VmWorker {
             })
             .transpose()
             .context("failed to decode saved state")?;
-        microvm_params.prepare_cold_boot(&mut vm, saved_state.is_some())?;
+        microvm_params.check_cold_boot(&vm, saved_state.is_some())?;
 
         let mut vm =
-            block_with_io(|_| vm.load(saved_state, parameters.notify, restore_params.state))?;
+            block_with_io(|_| vm.load(saved_state, parameters.notify, restore_params.state))
+                .map_err(&hint)?;
         vm.snapshot_boundary = microvm_params.snapshot_boundary;
 
         LOADED_VM.store(&vm);
@@ -495,6 +533,9 @@ pub(crate) struct InitializedVm {
     processor_topology: ProcessorTopology,
     igvm_file: Option<IgvmFile>,
     driver_source: VmTaskDriverSource,
+    /// The time ABI of the partition, when it uses the time ABI.
+    #[cfg(guest_arch = "x86_64")]
+    time_abi_partition: Option<time_abi::PartitionTimeAbi>,
 }
 
 trait ExtractTopologyConfig {
@@ -929,6 +970,10 @@ struct LoadedVmInner {
     partition: Arc<dyn HvlitePartition>,
     chipset_devices: ChipsetDevices,
     _vmtime: SpawnedUnit<VmTimeKeeper>,
+    /// The time ABI state, when the partition is a microVM with the time
+    /// ABI, which keeps time on the Hyper-V reference TSC page.
+    #[cfg(guest_arch = "x86_64")]
+    reference_time: Option<time_abi::ReferenceTimeState>,
     memory_manager: GuestMemoryManager,
     ram_resize: Option<super::memory::RamResize>,
     gm: GuestMemory,
@@ -1223,6 +1268,13 @@ impl InitializedVm {
                     igvm_file.as_ref(),
                 )?,
             })
+        } else if microvm::uses_reference_time(&cfg) {
+            // The time ABI gives a microVM the Hyper-V guest interface, which
+            // its partition profile restricts.
+            Some(virt::HvConfig {
+                allow_device_assignment: false,
+                vtl2: None,
+            })
         } else {
             None
         };
@@ -1298,6 +1350,37 @@ impl InitializedVm {
             resolve_device_assignment_msi_iova_range(platform_info.device_assignment_msi_iova);
         let user_mode_memory_faults = !lazy_memory_registration;
 
+        #[cfg(guest_arch = "x86_64")]
+        let (time_abi_partition, time_abi_config, cpu_profile_config) = match &cfg.microvm.time_abi
+        {
+            Some(parameters) if cfg.machine_profile == MachineProfile::Microvm => {
+                let profile = cpu_profile::select_cpu_profile(
+                    &parameters.cpu_profile,
+                    &cfg.microvm.hypervisor_id,
+                    cfg.microvm.restored_host_profile.as_ref(),
+                    &parameters.hooks,
+                )?;
+                let (time_abi_config, hypervisor_leaves) =
+                    time_abi::partition_config(processor_topology.vp_count());
+                let effective_cpuid = Arc::new(virt::cpu_profile::cpuid::effective_cpuid(
+                    &profile,
+                    &processor_topology,
+                    &hypervisor_leaves,
+                )?);
+                let cpu_profile_config =
+                    cpu_profile::cpu_profile_config(&profile, &effective_cpuid);
+                (
+                    Some(time_abi::PartitionTimeAbi {
+                        profile,
+                        effective_cpuid,
+                    }),
+                    Some(time_abi_config),
+                    Some(cpu_profile_config),
+                )
+            }
+            _ => (None, None, None),
+        };
+
         let partition_prototype = openvmm_defs::profile::ProfileSpan::start();
         let proto = hypervisor
             .new_partition(virt::ProtoPartitionConfig {
@@ -1310,7 +1393,10 @@ impl InitializedVm {
                 device_assignment_msi_iova_range,
                 user_mode_memory_faults,
                 lazy_memory_registration,
-                versioned_cpu_contract: microvm::uses_versioned_cpu_contract(cfg.machine_profile),
+                #[cfg(guest_arch = "x86_64")]
+                time_abi: time_abi_config,
+                #[cfg(guest_arch = "x86_64")]
+                cpu_profile: cpu_profile_config,
             })
             .context("failed to create the prototype partition")?;
         partition_prototype.complete("startup", "partition_prototype", Default::default());
@@ -1663,6 +1749,8 @@ impl InitializedVm {
             processor_topology,
             igvm_file,
             driver_source,
+            #[cfg(guest_arch = "x86_64")]
+            time_abi_partition,
         })
     }
 
@@ -1700,6 +1788,8 @@ impl InitializedVm {
             processor_topology,
             igvm_file,
             driver_source,
+            #[cfg(guest_arch = "x86_64")]
+            time_abi_partition,
         } = self;
 
         let instantiated_vp_count = snapshot_restore.select_instantiated_vps(
@@ -1925,7 +2015,7 @@ impl InitializedVm {
         let state_units = StateUnits::new();
 
         let vmtime = state_units
-            .add("vmtime")
+            .add(VMTIME_UNIT_NAME)
             .spawn(driver_source.simple(), {
                 |recv| {
                     let mut vmtime = vmtime_keeper;
@@ -1936,6 +2026,71 @@ impl InitializedVm {
                 }
             })
             .unwrap();
+
+        #[cfg(guest_arch = "x86_64")]
+        let reference_time = match time_abi_partition {
+            Some(time_abi::PartitionTimeAbi {
+                profile,
+                effective_cpuid,
+            }) => {
+                let parameters = cfg
+                    .microvm
+                    .time_abi
+                    .as_ref()
+                    .context("time ABI parameters are missing")?;
+                let hypervisor = &cfg.microvm.hypervisor_id;
+                let restore = snapshot_restore.time_abi.as_ref();
+                anyhow::ensure!(
+                    saved_state.is_some() == restore.is_some(),
+                    "a time ABI restore requires both the saved state and the time ABI restore inputs"
+                );
+                if let Some(input) = restore {
+                    anyhow::ensure!(
+                        input.cpu_profile.id == profile.id(),
+                        "the partition's CPU profile '{}' is not the snapshot's '{}'",
+                        profile.id(),
+                        input.cpu_profile.id
+                    );
+                }
+                cpu_profile::check_cpu_profile(
+                    partition.as_ref(),
+                    hypervisor,
+                    &profile,
+                    &effective_cpuid,
+                    restore.map(|input| &input.cpu_profile),
+                )?;
+                let mut state = time_abi::ReferenceTimeState::new(
+                    &partition,
+                    hypervisor,
+                    profile,
+                    effective_cpuid,
+                    restore.map(|input| &input.contract),
+                    parameters,
+                )?;
+                // The portb device takes the host fields of its time samples
+                // from the clock, which pairs host UTC with reference time.
+                resolver.add_resolver(time_abi::TimeSampleSourceResolver(state.clock.clone()));
+                state.unit = Some(
+                    state_units
+                        .add(time_abi::TIME_ABI_UNIT)
+                        .spawn(driver_source.simple(), {
+                            let report = state.report.clone();
+                            move |recv| {
+                                state_unit::run_unit(time_abi::ReferenceTimeUnit { report }, recv)
+                            }
+                        })
+                        .unwrap(),
+                );
+                Some(state)
+            }
+            None => {
+                anyhow::ensure!(
+                    snapshot_restore.time_abi.is_none(),
+                    "time ABI restore inputs require a time ABI partition"
+                );
+                None
+            }
+        };
 
         let mut input_distributor = InputDistributor::new(cfg.input);
         resolver.add_async_resolver::<KeyboardInputHandleKind, _, MultiplexedInputHandle, _>(
@@ -3346,7 +3501,7 @@ impl InitializedVm {
         let (partition_unit, vp_runners) = PartitionUnit::new(
             driver_source.simple(),
             state_units
-                .add("partition")
+                .add(PARTITION_UNIT_NAME)
                 .depends_on(devices.chipset_unit())
                 .depends_on(vmtime.handle()),
             partition.clone().into_vm_partition(),
@@ -3423,6 +3578,8 @@ impl InitializedVm {
                 partition,
                 chipset_devices: devices,
                 _vmtime: vmtime,
+                #[cfg(guest_arch = "x86_64")]
+                reference_time,
                 memory_manager,
                 ram_resize,
                 gm,
@@ -3478,7 +3635,7 @@ impl InitializedVm {
 
         let result = async {
             if let Some(saved_state) = saved_state {
-                let saved_state_restore = this.begin_snapshot_restore(&saved_state)?;
+                let saved_state_restore = this.begin_snapshot_restore(&saved_state).await?;
                 this.restore(saved_state)
                     .await
                     .context("loadedvm restore failed")?;
@@ -3990,6 +4147,11 @@ impl LoadedVm {
         Ok(true)
     }
 
+    /// Starts the state units.
+    async fn start_units(&mut self) -> anyhow::Result<()> {
+        self.state_units.start().await
+    }
+
     /// Pauses the VM, returning true if it was running.
     ///
     /// Fails if a state unit does not stop. The VM no longer runs then, but
@@ -4038,8 +4200,7 @@ impl LoadedVm {
 
         // Start state units so device config space is accessible. This also
         // freezes SMMU capabilities before firmware reads them.
-        self.state_units
-            .start()
+        self.start_units()
             .await
             .context("failed to start devices for PCI resource assignment")?;
         let result = ecam_config_access::assign_pci_resources_for_root_complexes(
@@ -4075,7 +4236,7 @@ impl LoadedVm {
             DeviceRemoved,
             AcpiPcieEjected(acpi_pcie::EjectCompletion),
             SnapshotBoundary(microvm::SnapshotBoundaryEvent),
-            RestoreGateTimeout,
+            Restore(restore::RestoreEvent),
         }
 
         // Start a task to handle state unit inspections by filtering the worker
@@ -4131,10 +4292,7 @@ impl LoadedVm {
                     std::future::pending().await
                 };
                 let f = self.snapshot_boundary.recv().map(Event::SnapshotBoundary);
-                let g = self
-                    .snapshot_restore
-                    .gate_expired(driver)
-                    .map(|()| Event::RestoreGateTimeout);
+                let g = self.snapshot_restore.next_event(driver).map(Event::Restore);
                 (a, b, c, d, e, f, g).race().await
             };
 
@@ -4223,7 +4381,7 @@ impl LoadedVm {
                                     break;
                                 }
                                 if stopped {
-                                    if let Err(start_error) = self.state_units.start().await {
+                                    if let Err(start_error) = self.start_units().await {
                                         rpc.complete(Err(RemoteError::new(start_error.context(
                                             "worker restart failed and the VM could not resume",
                                         ))));
@@ -4760,9 +4918,12 @@ impl LoadedVm {
                         break;
                     }
                 }
-                Event::RestoreGateTimeout => {
+                Event::Restore(restore::RestoreEvent::GateExpired) => {
                     self.handle_restore_gate_timeout().await;
                     break;
+                }
+                Event::Restore(restore::RestoreEvent::PacketSelected) => {
+                    self.snapshot_restore.restore_packet_selected();
                 }
             }
         }

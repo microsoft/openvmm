@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-mod kvm_clock;
-
 use super::KvmProcessor;
 use super::regs::register_to_msr;
 use crate::KvmError;
@@ -487,7 +485,7 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
         self.kvm()
             .set_msrs(&[(x86defs::X86X_MSR_APIC_BASE, value.apic_base)])?;
 
-        self.kvm().set_lapic(&value.registers().as_page())?;
+        self.kvm().set_lapic(&kvm_lapic_page(value.registers()))?;
         Ok(())
     }
 
@@ -601,13 +599,11 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
     }
 
     fn synic_msrs(&mut self) -> Result<vp::SyntheticMsrs, Self::Error> {
-        self.synthetic_msrs()
+        self.get_register_state()
     }
 
     fn set_synic_msrs(&mut self, value: &vp::SyntheticMsrs) -> Result<(), Self::Error> {
-        if !self.set_synthetic_msrs(value)? {
-            return Ok(());
-        }
+        self.set_register_state(value)?;
 
         // Mirror the restored synic MSRs into the processor's tracked state and
         // overlay pages. Runs before set_synic_{message,event_flags}_page (per
@@ -743,8 +739,436 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
     }
 }
 
+/// Returns the page that `KVM_SET_LAPIC` takes for `registers`.
+///
+/// KVM starts a counting timer from the page's current count, so it fires an
+/// expired one-shot timer, whose current count is 0 and initial count is not,
+/// once more: at once from Linux 6.3, a full period later before. That
+/// interrupt is owed when KVM had not injected the expiry before it saved the
+/// page, which the page cannot show, but it duplicates an expiry whose vector
+/// is pending in IRR, as after a time ABI restore that expires the timer. Such
+/// a timer gets an initial count of 0, which KVM does not start, so the guest
+/// reads 0 from the initial count register.
+fn kvm_lapic_page(registers: &vp::ApicRegisters) -> [u8; 1024] {
+    let mut registers = *registers;
+    let lvt = x86defs::apic::Lvt::from(registers.lvt_timer);
+    let vector = lvt.vector();
+    if registers.timer_icr != 0
+        && registers.timer_ccr == 0
+        && !lvt.masked()
+        && lvt.timer_mode() == x86defs::apic::TimerMode::ONE_SHOT.0
+        && lvt.delivery_mode() == x86defs::apic::DeliveryMode::FIXED.0
+        && vector >= 16
+        && registers.irr[usize::from(vector / 32)] & (1 << (vector % 32)) != 0
+    {
+        registers.timer_icr = 0;
+    }
+    registers.as_page()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::kvm_lapic_page;
+    use virt::x86::vp::ApicRegisters;
+    use zerocopy::FromZeros;
+
+    const VECTOR: u32 = 0x40;
+    const MASKED: u32 = 1 << 16;
+
+    /// Returns the initial count of the page that KVM gets for a timer with
+    /// the LVT entry `lvt_timer` and the counts `(initial, current)`, whose
+    /// vector is pending in IRR if `pending`.
+    fn kvm_initial_count(lvt_timer: u32, (initial, current): (u32, u32), pending: bool) -> u32 {
+        let mut registers = ApicRegisters {
+            lvt_timer,
+            timer_icr: initial,
+            timer_ccr: current,
+            ..FromZeros::new_zeroed()
+        };
+        if pending {
+            let vector = lvt_timer & 0xff;
+            registers.irr[vector as usize / 32] |= 1 << (vector % 32);
+        }
+        let page = ApicRegisters::from_page(&kvm_lapic_page(&registers));
+        // Nothing else changes.
+        assert_eq!(
+            ApicRegisters {
+                timer_icr: initial,
+                ..page
+            }
+            .as_page(),
+            registers.as_page()
+        );
+        page.timer_icr
+    }
+
+    #[test]
+    fn an_expired_timer_whose_interrupt_is_pending_is_not_started_again() {
+        assert_eq!(kvm_initial_count(VECTOR, (1_000, 0), true), 0);
+        // Otherwise the saved counts reach KVM unchanged: a counting timer, an
+        // expired timer whose interrupt KVM may not have injected when it
+        // saved the page, and timers whose expiry delivers nothing to IRR.
+        for (lvt, counts, pending) in [
+            (VECTOR, (1_000, 1), true),
+            (VECTOR, (1_000, 0), false),
+            (VECTOR | MASKED, (1_000, 0), true),
+            (VECTOR | 1 << 17, (1_000, 0), true),
+            (VECTOR | 4 << 8, (1_000, 0), true),
+            (0x0f, (1_000, 0), true),
+        ] {
+            assert_eq!(
+                kvm_initial_count(lvt, counts, pending),
+                counts.0,
+                "LVT {lvt:#x}, counts {counts:?}, pending {pending}"
+            );
+        }
+        assert_eq!(kvm_initial_count(VECTOR, (0, 0), true), 0);
+    }
+}
+
+/// Restores of one-shot LAPIC timers through `KVM_SET_LAPIC`, with a real-mode
+/// guest that counts its timer interrupts.
+#[cfg(test)]
+mod kvm_tests {
+    use super::kvm_lapic_page;
+    use crate::arch::x86_64::test_guest::GuestRam;
+    use kvm::Exit;
+    use kvm::Kvm;
+    use kvm::Partition;
+    use kvm::Processor;
+    use kvm::VmType;
+    use kvm::VpRunner;
+    use kvm::kvm_cpuid_entry2;
+    use kvm::kvm_regs;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use test_with_tracing::test;
+    use virt::x86::vp::Apic;
+    use virt::x86::vp::ApicRegisters;
+    use virt::x86::vp::LapicAnchorClock;
+    use virt::x86::vp::LapicRestoreClock;
+
+    const TIMER_VECTOR: u8 = 0x40;
+    const CODE_GPA: u64 = 0x1000;
+    const HANDLER_GPA: u64 = 0x2000;
+    const COUNT_GPA: u64 = 0x3000;
+    const ARM_TSC_GPA: u64 = 0x3008;
+    const FIRE_TSC_GPA: u64 = 0x3010;
+    const ARMED_PORT: u8 = 0x80;
+    const TIMER_PORT: u8 = 0x81;
+    const RFLAGS_IF: u64 = 1 << 9;
+    /// KVM's LAPIC timer rate.
+    const APIC_HZ: u64 = 1_000_000_000;
+    const MS: u64 = 1_000_000;
+
+    fn partition() -> Partition {
+        kvm::init();
+        let kvm = Kvm::new().unwrap();
+        let mut partition = kvm.new_vm(VmType::Default).unwrap();
+        partition.enable_split_irqchip(24).unwrap();
+        partition.add_vp(0).unwrap();
+        partition
+    }
+
+    /// Loads a real-mode guest into `ram` that reads its TSC to `ARM_TSC_GPA`,
+    /// arms its one-shot x2APIC timer for `count` ticks, writes to
+    /// `ARMED_PORT`, and then spins with interrupts enabled. Its timer
+    /// interrupt handler reads its TSC to `FIRE_TSC_GPA`, writes to
+    /// `TIMER_PORT`, and ends the interrupt.
+    fn load_guest(partition: &Partition, ram: &GuestRam<'_>, count: u32) {
+        ram.write(
+            u64::from(TIMER_VECTOR) * 4,
+            &[HANDLER_GPA as u8, (HANDLER_GPA >> 8) as u8, 0, 0],
+        );
+        ram.write(
+            CODE_GPA,
+            &[
+                0x0f, 0x31, // rdtsc
+                0x66, 0xa3, 0x08, 0x30, // mov [ARM_TSC_GPA], eax
+                0x66, 0x89, 0x16, 0x0c, 0x30, // mov [ARM_TSC_GPA + 4], edx
+                0x66, 0xb9, 0x38, 0x08, 0x00, 0x00, // mov ecx, TMICT
+                0x66, 0xa1, 0x00, 0x30, // mov eax, [COUNT_GPA]
+                0x66, 0x31, 0xd2, // xor edx, edx
+                0x0f, 0x30, // wrmsr
+                0xe6, ARMED_PORT, // out ARMED_PORT, al
+                0xeb, 0xfe, // jmp $
+            ],
+        );
+        ram.write(
+            HANDLER_GPA,
+            &[
+                0x0f, 0x31, // rdtsc
+                0x66, 0xa3, 0x10, 0x30, // mov [FIRE_TSC_GPA], eax
+                0x66, 0x89, 0x16, 0x14, 0x30, // mov [FIRE_TSC_GPA + 4], edx
+                0xe6, TIMER_PORT, // out TIMER_PORT, al
+                0x66, 0xb9, 0x0b, 0x08, 0x00, 0x00, // mov ecx, EOI
+                0x66, 0x31, 0xc0, // xor eax, eax
+                0x66, 0x31, 0xd2, // xor edx, edx
+                0x0f, 0x30, // wrmsr
+                0xcf, // iret
+            ],
+        );
+        ram.write(COUNT_GPA, &count.to_le_bytes());
+
+        let vp = partition.vp(0);
+        vp.set_cpuid(&[kvm_cpuid_entry2 {
+            function: 1,
+            ecx: 1 << 21, // x2APIC
+            ..Default::default()
+        }])
+        .unwrap();
+        let mut sregs = vp.get_sregs().unwrap();
+        sregs.cs.selector = 0;
+        sregs.cs.base = 0;
+        vp.set_sregs(&sregs).unwrap();
+        vp.set_regs(&kvm_regs {
+            rip: CODE_GPA,
+            rsp: 0x8000,
+            rflags: RFLAGS_IF | 2,
+            ..Default::default()
+        })
+        .unwrap();
+        // Enabled, in x2APIC mode, of the BSP.
+        vp.set_msrs(&[(x86defs::X86X_MSR_APIC_BASE, 0xfee0_0d00)])
+            .unwrap();
+        let mut page = [0; 1024];
+        vp.get_lapic(&mut page).unwrap();
+        let mut registers = ApicRegisters::from_page(&page);
+        registers.svr = 0x1ff;
+        registers.lvt_timer = TIMER_VECTOR.into();
+        registers.timer_dcr = 0xb;
+        vp.set_lapic(&registers.as_page()).unwrap();
+    }
+
+    /// Runs the VP until it writes to `until`, or for `limit`, and returns the
+    /// timer interrupts that the guest took and whether it wrote to `until`.
+    /// Completes the last exit, so that the VP's state can be read.
+    fn run(
+        partition: &Partition,
+        runner: &mut VpRunner<'_>,
+        until: Option<u8>,
+        limit: Duration,
+    ) -> (u32, bool) {
+        std::thread::scope(|s| {
+            let (done, wait_done) = mpsc::channel::<()>();
+            s.spawn(move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) = wait_done.recv_timeout(limit) {
+                    partition.vp(0).force_exit();
+                }
+            });
+            let mut interrupts = 0;
+            let reached = loop {
+                match runner.run().unwrap() {
+                    Exit::IoOut { port, .. } => {
+                        if port == u16::from(TIMER_PORT) {
+                            interrupts += 1;
+                        }
+                        if until.is_some_and(|until| port == u16::from(until)) {
+                            assert!(matches!(runner.complete_exit().unwrap(), Exit::Interrupted));
+                            break true;
+                        }
+                    }
+                    Exit::Interrupted => break false,
+                    exit => panic!("unexpected exit: {exit:?}"),
+                }
+            };
+            drop(done);
+            (interrupts, reached)
+        })
+    }
+
+    fn guest_tsc(vp: &Processor<'_>) -> u64 {
+        let mut tsc = [0];
+        vp.get_msrs(&[x86defs::X86X_MSR_TSC], &mut tsc).unwrap();
+        tsc[0]
+    }
+
+    fn get_apic(vp: &Processor<'_>) -> Apic {
+        let mut apic_base = [0];
+        vp.get_msrs(&[x86defs::X86X_MSR_APIC_BASE], &mut apic_base)
+            .unwrap();
+        let mut page = [0; 1024];
+        vp.get_lapic(&mut page).unwrap();
+        Apic::new(apic_base[0].into(), ApicRegisters::from_page(&page), [0; 8])
+    }
+
+    fn timer_pending(apic: &Apic) -> bool {
+        let vector = usize::from(TIMER_VECTOR);
+        apic.registers().irr[vector / 32] & (1 << (vector % 32)) != 0
+    }
+
+    /// A reference-time capture: the VP's saved APIC state, counted down to
+    /// the capture anchor, and the guest TSC at that anchor.
+    struct Capture {
+        anchor_tsc: u64,
+        apic: Apic,
+    }
+
+    impl Capture {
+        /// Saves the VP's APIC state and then, as a save does, its TSC, and
+        /// takes the capture anchor `save_to_anchor` later, as KVM's capture
+        /// does once every processor's state is saved.
+        fn take(vp: &Processor<'_>, save_to_anchor: Duration) -> Self {
+            let tsc_hz = vp.tsc_frequency().unwrap().unwrap();
+            let mut apic = get_apic(vp);
+            let saved_tsc = guest_tsc(vp);
+            std::thread::sleep(save_to_anchor);
+            let anchor_tsc = guest_tsc(vp);
+            apic.count_down_to_anchor(
+                saved_tsc,
+                &LapicAnchorClock {
+                    anchor_tsc,
+                    tsc_hz,
+                    apic_hz: APIC_HZ,
+                },
+            )
+            .unwrap();
+            Self { anchor_tsc, apic }
+        }
+    }
+
+    /// Restores `capture` into the VP as a reference-time restore does, after
+    /// a downtime of `downtime`, with `before_anchor` between the processor
+    /// restore and the restore anchor, where the VP's TSC resumes from the
+    /// capture anchor's.
+    fn restore(vp: &Processor<'_>, capture: &Capture, downtime: Duration, before_anchor: Duration) {
+        let tsc_hz = vp.tsc_frequency().unwrap().unwrap();
+        std::thread::sleep(downtime);
+        // The processor restore, which takes the timer out of the saved state.
+        let mut restored = capture.apic.clone();
+        let timer = restored.take_one_shot_timer();
+        vp.set_lapic(&kvm_lapic_page(restored.registers())).unwrap();
+        std::thread::sleep(before_anchor);
+        // The restore anchor.
+        vp.set_tsc_offset(capture.anchor_tsc.wrapping_sub(safe_intrinsics::rdtsc()))
+            .unwrap();
+        let restore_tsc = guest_tsc(vp);
+        // The LAPIC timer's restore.
+        let mut apic = get_apic(vp);
+        let now = guest_tsc(vp);
+        apic.restore_one_shot_timer(
+            timer,
+            &LapicRestoreClock {
+                restore_tsc,
+                tsc_hz,
+                apic_hz: APIC_HZ,
+            },
+            now,
+        )
+        .unwrap();
+        vp.set_lapic(&kvm_lapic_page(apic.registers())).unwrap();
+    }
+
+    /// A guest, with its VP stopped just after it armed its timer.
+    struct ArmedGuest<'a> {
+        partition: &'a Partition,
+        runner: VpRunner<'a>,
+    }
+
+    impl<'a> ArmedGuest<'a> {
+        fn new(partition: &'a Partition, ram: &GuestRam<'_>, count: u32) -> Self {
+            load_guest(partition, ram, count);
+            let mut runner = partition.vp(0).runner();
+            assert_eq!(
+                run(
+                    partition,
+                    &mut runner,
+                    Some(ARMED_PORT),
+                    Duration::from_secs(5)
+                ),
+                (0, true)
+            );
+            Self { partition, runner }
+        }
+
+        fn run(&mut self, until: Option<u8>, limit: Duration) -> (u32, bool) {
+            run(self.partition, &mut self.runner, until, limit)
+        }
+    }
+
+    #[test]
+    #[ignore = "requires /dev/kvm"]
+    fn a_timer_that_expires_before_the_capture_anchor_fires_once() {
+        let partition = partition();
+        let ram = GuestRam::new(&partition, 0x10000);
+        let mut guest = ArmedGuest::new(&partition, &ram, 10 * MS as u32);
+        let vp = partition.vp(0);
+        // The count-down to a capture anchor 50 ms after the save expires the
+        // timer, which queues its interrupt, and KVM must not fire the timer
+        // again for a VP that runs with interrupts enabled.
+        let capture = Capture::take(&vp, Duration::from_millis(50));
+        assert_eq!(capture.apic.registers().timer_ccr, 0);
+        assert!(timer_pending(&capture.apic));
+        restore(&vp, &capture, Duration::ZERO, Duration::ZERO);
+        assert!(timer_pending(&get_apic(&vp)));
+        assert_eq!(guest.run(None, Duration::from_millis(100)), (1, false));
+    }
+
+    #[test]
+    #[ignore = "requires /dev/kvm"]
+    fn a_timer_whose_expiry_kvm_had_not_delivered_fires_once() {
+        let partition = partition();
+        let ram = GuestRam::new(&partition, 0x10000);
+        let mut guest = ArmedGuest::new(&partition, &ram, 2 * MS as u32);
+        let vp = partition.vp(0);
+        // The timer expires while the VP is stopped, so KVM saves it as one
+        // whose interrupt the guest took: expired, its vector neither pending
+        // nor in service. Its interrupt must not be lost.
+        std::thread::sleep(Duration::from_millis(20));
+        let capture = Capture::take(&vp, Duration::ZERO);
+        let saved = capture.apic.registers();
+        let vector = usize::from(TIMER_VECTOR);
+        assert_eq!((saved.timer_icr, saved.timer_ccr), (2 * MS as u32, 0));
+        assert!(!timer_pending(&capture.apic));
+        assert_eq!(saved.isr[vector / 32] & (1 << (vector % 32)), 0);
+        restore(&vp, &capture, Duration::ZERO, Duration::ZERO);
+        assert_eq!(guest.run(None, Duration::from_millis(100)), (1, false));
+    }
+
+    #[test]
+    #[ignore = "requires /dev/kvm"]
+    fn a_restored_timer_fires_on_the_guest_tsc() {
+        let partition = partition();
+        let ram = GuestRam::new(&partition, 0x10000);
+        let tsc_hz = partition.vp(0).tsc_frequency().unwrap().unwrap();
+        // Armed for 200 ms, saved 20 ms later with 50 ms from the save to the
+        // capture anchor, and restored after a downtime of 50 ms with 20 ms
+        // from the processor restore to the restore anchor: the timer must
+        // fire 200 ms after it was armed in guest TSC time, which does not run
+        // from the capture anchor to the restore anchor.
+        let mut guest = ArmedGuest::new(&partition, &ram, 200 * MS as u32);
+        let vp = partition.vp(0);
+        std::thread::sleep(Duration::from_millis(20));
+        let capture = Capture::take(&vp, Duration::from_millis(50));
+        restore(
+            &vp,
+            &capture,
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        );
+        assert_eq!(
+            guest.run(Some(TIMER_PORT), Duration::from_secs(5)),
+            (1, true)
+        );
+        let cycles = ram.read_u64(FIRE_TSC_GPA) - ram.read_u64(ARM_TSC_GPA);
+        let elapsed_ns = (u128::from(cycles) * 1_000_000_000 / u128::from(tsc_hz)) as i64;
+        let late_ns = elapsed_ns - (200 * MS) as i64;
+        tracing::info!(late_ns, "restored timer");
+        // KVM's timer runs on host monotonic time, which the host may slew
+        // against its TSC by up to 500 ppm, 75 us over the 150 ms that KVM
+        // times: the 20 ms before the save and the 130 ms that the restored
+        // timer runs. A timer that counted the downtime would fire 50 ms
+        // early, and one that the capture did not count down to its anchor,
+        // 50 ms late.
+        assert!(
+            (-100_000..20 * MS as i64).contains(&late_ns),
+            "{late_ns} ns late"
+        );
+    }
+}
+
+#[cfg(test)]
+mod xstate_tests {
     use super::*;
     use test_with_tracing::test;
     use x86defs::xsave::XSAVE_VARIABLE_OFFSET;

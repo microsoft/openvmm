@@ -4,7 +4,6 @@
 //! x86-specific state.
 
 pub mod apic_software_device;
-pub mod cpu_contract;
 pub mod snp;
 pub mod topology;
 pub mod tsc;
@@ -12,7 +11,6 @@ pub mod vm;
 pub mod vp;
 
 use crate::state::StateElement;
-pub use cpu_contract::CpuCompatibilityContract;
 use inspect::Inspect;
 use mesh_protobuf::Protobuf;
 use std::fmt::Debug;
@@ -70,6 +68,12 @@ pub struct X86PartitionCapabilities {
     pub hv1: bool,
     /// The reference TSC page is available.
     pub hv1_reference_tsc_page: bool,
+    /// The backend holds the reference TSC page's sequence number, which the
+    /// hypervisor keeps, in the partition's saved state
+    /// ([`vm::ReferenceTscSequence`]). `from_cpuid` leaves it clear: MSHV and
+    /// WHP set it for a time ABI partition, whose restore writes the sequence
+    /// number back.
+    pub hv1_reference_tsc_sequence: bool,
     /// Backend-supplied, immutable guest clock rates, when both are known.
     /// Required only for unenlightened X64 UEFI boot.
     pub clock_frequencies: Option<ClockFrequencies>,
@@ -93,8 +97,6 @@ pub struct X86PartitionCapabilities {
     /// Architectural TSC-deadline state is available. Backends without access
     /// to this MSR must clear this even if guest CPUID advertises the feature.
     pub tsc_deadline: bool,
-    /// KVM's paravirtual clock and its configuration MSRs are exposed.
-    pub kvm_clock: bool,
     /// The address of the virtual top of memory, for encrypted VMs.
     ///
     /// This is computed from the Hyper-V isolation leaf. It is guaranteed to be
@@ -140,6 +142,7 @@ impl X86PartitionCapabilities {
             vendor: Vendor([0; 12]),
             hv1: false,
             hv1_reference_tsc_page: false,
+            hv1_reference_tsc_sequence: false,
             clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: 0,
@@ -156,7 +159,6 @@ impl X86PartitionCapabilities {
             sgx: false,
             tsc_aux: false,
             tsc_deadline: false,
-            kvm_clock: false,
             vtom: None,
             physical_address_width: max_physical_address_size_from_cpuid(&mut *f),
             snp_c_bit: snp_c_bit_from_cpuid(&mut *f),
@@ -241,7 +243,6 @@ impl X86PartitionCapabilities {
 
         // Hypervisor info.
         if hypervisor {
-            this.kvm_clock = tsc::kvm_clock_from_cpuid(&mut *f);
             let hv_max = f(hvdef::HV_CPUID_FUNCTION_HV_VENDOR_AND_MAX_FUNCTION, 0)[0];
             if hv_max >= hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION
                 && f(hvdef::HV_CPUID_FUNCTION_HV_INTERFACE, 0)[0] == u32::from_le_bytes(*b"Hv#1")

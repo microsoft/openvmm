@@ -117,6 +117,49 @@ pub trait HypervisorProbe: Send + Sync + 'static {
     /// passed as `(key, "true")`. Backends should return an error for
     /// unrecognized keys.
     fn new_resource(&self, params: &[(&str, &str)]) -> anyhow::Result<Resource<HypervisorKind>>;
+
+    /// Returns the guest CPU surface that this backend supports on this host,
+    /// for a host CPU fingerprint.
+    ///
+    /// This needs no guest. A backend may create a transient probe partition
+    /// but must not leave any state behind. `params` are the backend
+    /// parameters, as for [`new_resource`](Self::new_resource); backends
+    /// reject the ones that do not apply to fingerprinting.
+    ///
+    /// The default implementation reports that the backend does not support
+    /// fingerprinting.
+    fn cpu_fingerprint(
+        &self,
+        params: &[(&str, &str)],
+    ) -> anyhow::Result<cpu_profile::fingerprint::BackendFingerprint> {
+        let _ = params;
+        anyhow::bail!(
+            "the {} hypervisor backend does not support CPU fingerprinting",
+            self.name()
+        )
+    }
+
+    /// Returns what VP 0 of a transient probe partition configured from
+    /// `profile`, as a time ABI cold boot configures its partition, reads at
+    /// every entry of the host's CPUID outside the profile's tables
+    /// (`cpu_profile::unlisted_cpuid_candidates`), for the
+    /// `--cpu-fingerprint` check that those entries read zero
+    /// (`E_CPU_UNLISTED`). `params` are as for
+    /// [`cpu_fingerprint`](Self::cpu_fingerprint), and like it, this needs no
+    /// guest and leaves no state behind.
+    ///
+    /// `None` means that the backend has no such probe, so the check reads
+    /// the fingerprint's own probe partition instead, which enables every
+    /// feature the backend offers. The default implementation returns
+    /// `None`.
+    fn profile_unlisted_cpuid(
+        &self,
+        params: &[(&str, &str)],
+        profile: &cpu_profile::CpuProfile,
+    ) -> anyhow::Result<Option<Vec<cpu_profile::cpuid::CpuidEntry>>> {
+        let _ = (params, profile);
+        Ok(None)
+    }
 }
 
 /// Private module for linkme infrastructure.
