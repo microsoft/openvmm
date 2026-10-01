@@ -19,6 +19,22 @@ pub(super) enum SnapshotRequest {
     StopVpsAtIoBoundary(FailableRpc<(mesh::OneshotSender<()>, mesh::OneshotReceiver<()>), ()>),
     #[cfg(guest_arch = "x86_64")]
     AdvanceTsc(FailableRpc<(std::time::Duration, u64, Option<u64>), ()>),
+    #[cfg(guest_arch = "x86_64")]
+    CheckTimers(FailableRpc<(), ()>),
+    #[cfg(guest_arch = "x86_64")]
+    AdvanceLapic(FailableRpc<(u64, u64), ()>),
+    #[cfg(guest_arch = "x86_64")]
+    OmitSavedTsc(mesh::rpc::Rpc<(), ()>),
+}
+
+/// The LAPIC timers that a time ABI restore took out of the VPs' saved state.
+#[cfg(guest_arch = "x86_64")]
+pub(super) fn without_saved_tsc(
+    data: vmcore::save_restore::SavedStateBlob,
+) -> Result<vmcore::save_restore::SavedStateBlob, vmcore::save_restore::RestoreError> {
+    let mut state: virt::vp::VpSavedState = data.parse()?;
+    state.clear_tsc();
+    Ok(vmcore::save_restore::SavedStateBlob::new(state))
 }
 
 /// Returns the number of VPs to instantiate, validated against the topology's
@@ -70,6 +86,54 @@ impl PartitionUnit {
             .await?;
         Ok(())
     }
+
+    /// Checks the LAPIC timer of every stopped vCPU for the NVX time ABI
+    /// (`E_LAPIC_PERIODIC`, `E_LAPIC_TSC_DEADLINE`).
+    #[cfg(guest_arch = "x86_64")]
+    pub async fn check_one_shot_timers(&mut self) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(
+                |rpc| PartitionRequest::Snapshot(SnapshotRequest::CheckTimers(rpc)),
+                (),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Advances the one-shot LAPIC timer of every stopped vCPU over the
+    /// restore's `clock` and sets every vCPU's LAPIC state again, for the NVX
+    /// time ABI. A timer that the restore took out of a vCPU's saved state is
+    /// set again from that state.
+    #[cfg(guest_arch = "x86_64")]
+    pub async fn advance_lapic_timers(
+        &mut self,
+        downtime_ns: u64,
+        apic_hz: u64,
+    ) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(
+                |rpc| PartitionRequest::Snapshot(SnapshotRequest::AdvanceLapic(rpc)),
+                (downtime_ns, apic_hz),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Prepares every later restore for the NVX time ABI: drops the VPs'
+    /// saved TSC values, which the synchronized TSC set supersedes, so no
+    /// backend applies a per-VP TSC write before it, and takes each VP's
+    /// LAPIC timer out of its restored APIC state, so no backend runs the
+    /// timer before [`Self::advance_lapic_timers`] sets it again.
+    #[cfg(guest_arch = "x86_64")]
+    pub async fn omit_saved_tsc(&mut self) {
+        self.req_send
+            .call(
+                |rpc| PartitionRequest::Snapshot(SnapshotRequest::OmitSavedTsc(rpc)),
+                (),
+            )
+            .await
+            .unwrap();
+    }
 }
 
 impl PartitionUnitRunner {
@@ -96,6 +160,22 @@ impl PartitionUnitRunner {
                 })
                 .await
             }
+            #[cfg(guest_arch = "x86_64")]
+            SnapshotRequest::CheckTimers(rpc) => {
+                rpc.handle_failable(async |()| self.vp_set.check_one_shot_timers().await)
+                    .await
+            }
+            #[cfg(guest_arch = "x86_64")]
+            SnapshotRequest::AdvanceLapic(rpc) => {
+                rpc.handle_failable(async |(downtime_ns, apic_hz)| {
+                    self.vp_set.advance_lapic_timers(downtime_ns, apic_hz).await
+                })
+                .await
+            }
+            #[cfg(guest_arch = "x86_64")]
+            SnapshotRequest::OmitSavedTsc(rpc) => rpc.handle_sync(|()| {
+                self.omit_saved_tsc = true;
+            }),
         }
     }
 }

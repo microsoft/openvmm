@@ -2020,6 +2020,8 @@ state_trait! {
     (8, "pat", pat, set_pat, Pat),
     (9, "msrs", virtual_msrs, set_virtual_msrs, VirtualMsrs),
     (10, "drs", debug_regs, set_debug_regs, DebugRegisters),
+    // Saved after the APIC state, whose LAPIC timer count a time ABI restore
+    // dates with the saved TSC.
     (11, "tsc", tsc, set_tsc, Tsc),
     (12, "cet", cet, set_cet, Cet),
     (13, "cet_ss", cet_ss, set_cet_ss, CetSs),
@@ -2057,6 +2059,14 @@ state_trait! {
     (104, "synic_timers", synic_timers, set_synic_timers, SynicTimers),
 
     (200, "nested_state", nested_state, set_nested_state, NestedState),
+}
+
+impl VpSavedState {
+    /// Removes the saved TSC, so restoring this state leaves the VP's TSC to
+    /// the NVX time ABI's synchronized TSC set.
+    pub fn clear_tsc(&mut self) {
+        self.tsc = None;
+    }
 }
 
 /// Resets register state for an x86 INIT via the APIC.
@@ -3223,5 +3233,22 @@ mod tests {
         let mut bsp = running_vp(&bsp_info);
         x86_init(&mut bsp, &bsp_info).unwrap();
         assert_eq!(bsp.mp_state, MpState::Halted);
+    }
+
+    #[test]
+    fn clear_tsc_keeps_the_other_elements() {
+        let mut state = VpSavedState {
+            tsc: Some(Tsc { value: 7 }),
+            tsc_aux: Some(TscAux { value: 3 }),
+            ..Default::default()
+        };
+        state.clear_tsc();
+        assert_eq!(
+            state,
+            VpSavedState {
+                tsc_aux: Some(TscAux { value: 3 }),
+                ..Default::default()
+            }
+        );
     }
 }
