@@ -4,12 +4,14 @@
 #![expect(missing_docs)]
 
 pub mod aarch64;
+pub mod cpu_profile;
 mod cpuid;
 mod generic;
 pub mod io;
 pub mod irqcon;
 pub mod state;
 pub mod synic;
+pub mod time_abi;
 pub mod x86;
 
 pub use arch::*;

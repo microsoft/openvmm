@@ -3,8 +3,12 @@
 
 //! x86_64-specific implementation of the mshv hypervisor backend.
 
+pub(crate) mod cpu_profile;
 mod extint;
 pub(crate) mod finalize;
+mod fingerprint;
+mod profile_features;
+mod reftime;
 mod tsc;
 mod vm_state;
 mod vp_state;
@@ -119,6 +123,17 @@ impl virt::Hypervisor for LinuxMshv {
         let isolation = config.isolation.isolation_type();
         validate_snp_cpuid_offload_config(isolation, self.snp_disable_cpuid_offload)?;
         validate_nested_virt_config(config.nested_virt, config.hv_config.as_ref())?;
+        let reference_time = match &config.time_abi {
+            Some(virt::time_abi::TimeAbiConfig::ReferenceTime) => {
+                reftime::validate_partition(
+                    isolation,
+                    config.hv_config.is_some(),
+                    config.nested_virt,
+                )?;
+                true
+            }
+            None => false,
+        };
         let snp = isolation == virt::IsolationType::Snp;
         let x2apic = matches!(
             config.processor_topology.apic_mode(),
@@ -133,16 +148,29 @@ impl virt::Hypervisor for LinuxMshv {
                 nested: config.nested_virt,
             },
         )?;
-        let create_args = tsc::with_features1(create_args, config.versioned_cpu_contract);
+        let (create_args, cpu_profile_host) = match &config.cpu_profile {
+            Some(profile_config) => {
+                let host = profile_features::host_features(&self.mshv)?;
+                let features = cpu_profile::partition_features(&profile_config.profile, host)?;
+                (
+                    cpu_profile::with_features(create_args, features),
+                    Some(host),
+                )
+            }
+            None => (tsc::with_features1(create_args), None),
+        };
 
         let vmfd = create_vm_with_retry(&self.mshv, &create_args)?;
 
         // Set synthetic processor features before initialization when the
         // guest interface is configured. SNP partitions require the smaller
-        // early-property feature set accepted by the hypervisor.
+        // early-property feature set accepted by the hypervisor. A time ABI
+        // partition has exactly those of its profile.
         if config.hv_config.is_some() || snp {
             let synthetic_features_mask = if snp {
                 u64::from(snp_synthetic_features())
+            } else if reference_time {
+                reftime::synthetic_features()?
             } else if config.nested_virt {
                 // Limit the mask to features L0 reports as assignable.
                 self.mshv.make_default_synthetic_features_mask()
@@ -174,6 +202,10 @@ impl virt::Hypervisor for LinuxMshv {
                     as u64,
             )
             .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
+        }
+
+        if let Some(profile_config) = &config.cpu_profile {
+            cpu_profile::route_profile_msrs(&vmfd, profile_config.profile.cpu_vendor())?;
         }
 
         if snp {
@@ -238,6 +270,7 @@ impl virt::Hypervisor for LinuxMshv {
         };
         let mut proto = MshvProtoPartition::new(config, vmfd)?;
         proto.isolation = isolation;
+        proto.cpu_profile_host = cpu_profile_host;
         Ok(proto)
     }
 
@@ -304,6 +337,68 @@ fn partition_create_args(
         pt_disabled_xsave: !u64::from(supported_xsave_features()),
         ..Default::default()
     })
+}
+
+/// Formats an error with its sources, for failure messages.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        text.push_str(": ");
+        text.push_str(&error.to_string());
+        source = error.source();
+    }
+    text
+}
+
+/// Registers `leaf` as the partition-wide result of CPUID intercepts for its
+/// leaf (and subleaf, if it has one), applied over the hypervisor's own result
+/// under the leaf's mask.
+fn register_cpuid_result(vmfd: &mshv_ioctls::VmFd, leaf: &virt::CpuidLeaf) -> Result<(), Error> {
+    register_cpuid_result_for(vmfd, hvdef::HV_ANY_VP, leaf)
+}
+
+/// Registers `leaf` as the result of CPUID intercepts for its leaf (and
+/// subleaf) on VP `vp_index` only, or on every VP for `HV_ANY_VP`.
+fn register_cpuid_result_for(
+    vmfd: &mshv_ioctls::VmFd,
+    vp_index: u32,
+    leaf: &virt::CpuidLeaf,
+) -> Result<(), Error> {
+    let input = hvdef::hypercall::RegisterInterceptResultCpuid {
+        partition_id: 0,
+        vp_index,
+        intercept_type: hvdef::hypercall::HvInterceptType::HvInterceptTypeX64Cpuid,
+        parameters: hvdef::hypercall::HvRegisterX64CpuidResultParameters {
+            input: hvdef::hypercall::HvRegisterX64CpuidResultParametersInput {
+                eax: leaf.function,
+                ecx: leaf.index.unwrap_or(0),
+                subleaf_specific: u8::from(leaf.index.is_some()),
+                always_override: 1,
+                padding: 0,
+            },
+            result: hvdef::hypercall::HvRegisterX64CpuidResultParametersOutput {
+                eax: leaf.result[0],
+                eax_mask: leaf.mask[0],
+                ebx: leaf.result[1],
+                ebx_mask: leaf.mask[1],
+                ecx: leaf.result[2],
+                ecx_mask: leaf.mask[2],
+                edx: leaf.result[3],
+                edx_mask: leaf.mask[3],
+            },
+        },
+        _reserved: 0,
+    };
+    let mut args = mshv_bindings::mshv_root_hvcall {
+        code: hvdef::HypercallCode::HvCallRegisterInterceptResult.0,
+        in_sz: size_of_val(&input) as u16,
+        in_ptr: (&raw const input) as u64,
+        ..Default::default()
+    };
+    vmfd.hvcall(&mut args)
+        .map_err(|e| ErrorInner::RegisterCpuid(e.into()))?;
+    Ok(())
 }
 
 fn snp_synthetic_features() -> hvdef::HvPartitionSyntheticProcessorFeatures {
@@ -442,6 +537,7 @@ impl MshvPartitionInner {
                 self.isolation_type(),
                 true,
             ),
+            hv1_reference_tsc_sequence: false,
             clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: xsave_states,
@@ -460,7 +556,6 @@ impl MshvPartitionInner {
             // MSHV does not reliably deliver TSC deadline events to direct-boot
             // guests. Fall back to the LAPIC count-mode clockevent.
             tsc_deadline: false,
-            kvm_clock: false,
             vtom: None,
             physical_address_width: self
                 .vmfd
@@ -531,46 +626,54 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                 cpuid.extend(snp_hv_cpuid_overrides(native_max_leaf));
             }
         }
-        let cpuid = tsc::add_cpuid_leaves(&self.vmfd, cpuid)?;
-        let cpuid = virt::CpuidLeafSet::new(cpuid);
+        let cpuid = match &self.config.cpu_profile {
+            Some(profile_config) => cpu_profile::partition_cpuid(&profile_config.cpuid),
+            None => virt::CpuidLeafSet::new(cpuid),
+        };
 
-        // Apply CPUID overrides partition-wide.
-        for leaf in cpuid.leaves().iter() {
-            let input = hvdef::hypercall::RegisterInterceptResultCpuid {
-                partition_id: 0,
-                vp_index: hvdef::HV_ANY_VP,
-                intercept_type: hvdef::hypercall::HvInterceptType::HvInterceptTypeX64Cpuid,
-                parameters: hvdef::hypercall::HvRegisterX64CpuidResultParameters {
-                    input: hvdef::hypercall::HvRegisterX64CpuidResultParametersInput {
-                        eax: leaf.function,
-                        ecx: leaf.index.unwrap_or(0),
-                        subleaf_specific: u8::from(leaf.index.is_some()),
-                        always_override: 1,
-                        padding: 0,
-                    },
-                    result: hvdef::hypercall::HvRegisterX64CpuidResultParametersOutput {
-                        eax: leaf.result[0],
-                        eax_mask: leaf.mask[0],
-                        ebx: leaf.result[1],
-                        ebx_mask: leaf.mask[1],
-                        ecx: leaf.result[2],
-                        ecx_mask: leaf.mask[2],
-                        edx: leaf.result[3],
-                        edx_mask: leaf.mask[3],
-                    },
-                },
-                _reserved: 0,
-            };
-            let mut args = mshv_bindings::mshv_root_hvcall {
-                code: hvdef::HypercallCode::HvCallRegisterInterceptResult.0,
-                in_sz: size_of_val(&input) as u16,
-                in_ptr: (&raw const input) as u64,
-                ..Default::default()
-            };
-            self.vmfd
-                .hvcall(&mut args)
-                .map_err(|e| ErrorInner::RegisterCpuid(e.into()))?;
+        // A partition with a CPU profile reads the host's CPUID once, on
+        // another thread, which also finds the CPU profile's unlisted
+        // candidates in it: its supported CPU surface derives from the table,
+        // and its effective CPUID report covers the candidates
+        // (`E_CPU_UNLISTED`), both after guest memory registration. Those
+        // entries need no results of their own: the hypervisor's guest view
+        // reads zero there, as the CPUID sweep hardware test checks.
+        let spawned = std::time::Instant::now();
+        let host_cpuid = self
+            .config
+            .cpu_profile
+            .as_ref()
+            .map(|config| cpu_profile::HostCpuidSource::spawn(&config.profile));
+        let host_cpuid_spawn_us = spawned.elapsed().as_micros() as u64;
+
+        // Apply CPUID overrides partition-wide. A partition with a CPU profile
+        // registers its results once VP 0 exists, only where VP 0's own view
+        // differs (see `MshvCpuProfile::register_cpuid`).
+        if self.config.cpu_profile.is_none() {
+            let started = std::time::Instant::now();
+            for leaf in cpuid.leaves() {
+                register_cpuid_result(&self.vmfd, leaf)?;
+            }
+            tracing::info!(
+                leaves = cpuid.leaves().len(),
+                elapsed_us = started.elapsed().as_micros() as u64,
+                "registered MSHV CPUID results"
+            );
         }
+        let cpu_profile = self.config.cpu_profile.as_ref().map(|config| {
+            cpu_profile::MshvCpuProfile::new(
+                config,
+                &cpuid,
+                self.cpu_profile_host
+                    .expect("a partition with a CPU profile reads the host's features"),
+                host_cpuid.expect("started for a partition with a CPU profile"),
+                host_cpuid_spawn_us,
+            )
+        });
+        let reference_time = matches!(
+            self.config.time_abi,
+            Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
+        );
 
         let apic_id_map = self
             .config
@@ -606,6 +709,9 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             isolation,
             time_frozen: Mutex::new(true),
             reset_with_scrub: false.into(),
+            cpu_profile,
+            reference_time,
+            freeze_date: Default::default(),
         });
         inner.add_snp_vmsa_mapping()?;
 
@@ -658,24 +764,12 @@ impl virt::Partition for MshvPartition {
         self.inner.finalize_memory()
     }
 
-    fn cpu_compatibility_contract(&self) -> virt::x86::CpuCompatibilityContract {
-        virt::x86::CpuCompatibilityContract::new(self.inner.caps(), &self.inner.config.cpuid)
+    fn reference_time(&self) -> Option<&dyn virt::time_abi::reftime::ReferenceTimeBackend> {
+        self.inner.reference_time.then_some(self as _)
     }
 
-    fn tsc_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
-        self.inner.tsc_frequency_hz()
-    }
-
-    fn set_tsc_frequency_hz(&self, frequency_hz: u64) -> Result<(), Self::Error> {
-        self.inner.set_tsc_frequency_hz(frequency_hz)
-    }
-
-    fn advance_snapshot_time(&self, _duration: std::time::Duration) -> Result<(), Self::Error> {
-        self.inner.advance_snapshot_time()
-    }
-
-    fn apic_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
-        self.inner.apic_frequency_hz()
+    fn cpu_profile(&self) -> Option<&dyn virt::cpu_profile::CpuProfileBackend> {
+        self.inner.cpu_profile.as_ref().map(|_| self as _)
     }
 
     fn supports_initial_page_acceptance(
@@ -830,9 +924,12 @@ impl virt::irqcon::IoApicRouting for MshvPartitionInner {
 // ---------------------------------------------------------------------------
 
 impl MshvPartitionInner {
-    /// Creates the hypervisor VP and records that it exists. Every VP is
-    /// created here, so restored-TSC synchronization sees exactly the created
-    /// VPs.
+    /// Creates the hypervisor VP and records that it exists.
+    ///
+    /// A time ABI partition's per-VP topology leaves (`0xB`, `0x1F`, and
+    /// AMD's `0x8000001E`) get this VP's own results here, with its APIC
+    /// identity: the hypervisor does not provide it for these partitions,
+    /// and accepts a per-VP result only once the VP exists.
     fn create_vp(&self, vp_index: VpIndex) -> Result<VcpuFd, Error> {
         let vcpufd = self
             .vmfd
@@ -840,9 +937,26 @@ impl MshvPartitionInner {
                 u8::try_from(vp_index.index()).expect("VP count validated at partition creation"),
             )
             .map_err(|e| ErrorInner::CreateVcpu(e.into()))?;
+        if self.cpu_profile.is_some() {
+            let apic_id = self.vp(vp_index).vp_info.apic_id;
+            let reserved_vps_per_socket = self.config.processor_topology.reserved_vps_per_socket();
+            for leaf in self
+                .config
+                .cpuid
+                .leaves()
+                .iter()
+                .filter(|leaf| cpu_profile::is_per_vp_leaf(leaf.function))
+            {
+                register_cpuid_result_for(
+                    &self.vmfd,
+                    vp_index.index(),
+                    &cpu_profile::with_vp_identity(leaf, apic_id, reserved_vps_per_socket),
+                )?;
+            }
+        }
         self.vp(vp_index)
             .created
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(vcpufd)
     }
 }
@@ -1009,6 +1123,19 @@ impl MshvProcessor<'_> {
             }
             HvMessageType::HvMessageTypeX64InterruptionDeliverable => {
                 self.handle_interrupt_deliverable(exit, dev);
+            }
+            // Only a time ABI partition installs MSR intercepts, for the MSRs
+            // that its CPU profile pins.
+            HvMessageType::HvMessageTypeMsrIntercept => {
+                let partition = self.partition;
+                if !partition.reference_time {
+                    panic!("Unhandled vcpu exit code {:?}", exit.header.typ);
+                }
+                let vendor = partition
+                    .cpu_profile
+                    .as_ref()
+                    .map(|cpu_profile| cpu_profile.vendor());
+                self.handle_profile_msr_intercept(vendor, exit);
             }
             exit_type => {
                 panic!("Unhandled vcpu exit code {exit_type:?}");
@@ -1705,6 +1832,17 @@ fn supported_xsave_features() -> hvdef::HvX64PartitionProcessorXsaveFeatures {
 mod tests {
     use super::*;
     use test_with_tracing::test;
+
+    #[test]
+    fn error_chain_includes_sources() {
+        let error = crate::KernelError::Hypercall {
+            code: hvdef::HypercallCode::HvCallInstallIntercept,
+            error: hvdef::HvError::AccessDenied,
+        };
+        let text = error_chain(&error);
+        assert!(text.starts_with("hypercall"), "{text}");
+        assert!(text.contains(": "), "{text}");
+    }
 
     #[test]
     fn device_memory_support_depends_on_isolation() {

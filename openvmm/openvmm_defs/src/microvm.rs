@@ -21,8 +21,11 @@ use net_backend_resources::mac_address::MacAddress;
 use std::fmt::Write as _;
 use vmotherboard::options::BaseChipsetManifest;
 
-/// The persisted microVM ABI version.
-pub const MICROVM_ABI_VERSION_2: u32 = 2;
+/// The persisted microVM ABI version: the version of the machine, its fixed
+/// devices, their exact feature masks, MMIO windows, and interrupts, which a
+/// microVM snapshot records. Restore refuses a snapshot of any other version
+/// before it compares the devices.
+pub const MICROVM_ABI_VERSION: u32 = 1;
 /// Linux memory-block granularity used for microVM restore-time expansion.
 pub const MICROVM_MEMORY_BLOCK_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -1125,6 +1128,9 @@ pub struct MicrovmConfig {
     pub snapshot_memory_ranges: Vec<MemoryRange>,
     /// Fresh private GPA ranges selected for this restore launch.
     pub restore_memory_ranges: Vec<MemoryRange>,
+    /// The NVX time ABI parameters. Every microVM uses the time ABI, so the
+    /// microVM profile requires them.
+    pub time_abi: Option<crate::time_abi::TimeAbiParameters>,
 }
 
 fn validate_machine_load_mode(
@@ -1243,6 +1249,10 @@ pub fn validate_machine_config(config: &Config, hypervisor_id: Option<&str>) -> 
                 && config.microvm.restore_memory_ranges.is_empty(),
             "microVM memory expansion configuration requires the microVM profile"
         );
+        anyhow::ensure!(
+            config.microvm.time_abi.is_none(),
+            "the NVX time ABI requires the microVM profile"
+        );
         return Ok(());
     };
 
@@ -1252,6 +1262,10 @@ pub fn validate_machine_config(config: &Config, hypervisor_id: Option<&str>) -> 
     }
     validate_microvm_command_line(config, hypervisor_id)?;
     validate_machine_load_mode(config.machine_profile, &config.load_mode)?;
+    anyhow::ensure!(
+        config.microvm.time_abi.is_some(),
+        "the microVM profile requires the NVX time ABI parameters"
+    );
     if let Some(hypervisor_id) = hypervisor_id {
         anyhow::ensure!(
             matches!(hypervisor_id, "kvm" | "mshv" | "whp"),
@@ -1887,8 +1901,8 @@ mod tests {
 
     /// Returns a microVM configuration that [`validate_machine_config`]
     /// accepts: [`microvm_config_with_network`]'s, with the fixed topology of
-    /// one vCPU, the fixed chipset and RAM split, and two RAM blocks in a
-    /// capacity of two blocks.
+    /// one vCPU, the time ABI, the fixed chipset and RAM split, and two RAM
+    /// blocks in a capacity of two blocks.
     fn valid_microvm_config() -> Config {
         let mut config = microvm_config_with_network(&"10.0.0.2/24".parse().unwrap());
         config.processor_topology = crate::config::ProcessorTopologyConfig {
@@ -1914,6 +1928,11 @@ mod tests {
             vps: crate::config::VpAssignment::FromTopology,
         }];
         config.microvm.memory_capacity = Some(2 * MICROVM_MEMORY_BLOCK_SIZE_BYTES);
+        config.microvm.time_abi = Some(crate::time_abi::TimeAbiParameters {
+            cpu_profile: "auto".to_owned(),
+            generation: 0,
+            hooks: Default::default(),
+        });
         config.chipset = BaseChipsetManifest {
             with_generic_cmos_rtc: true,
             ..BaseChipsetManifest::empty()

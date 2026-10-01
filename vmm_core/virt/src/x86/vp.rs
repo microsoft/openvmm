@@ -5,6 +5,10 @@
 
 mod snapshot;
 
+pub use snapshot::LapicAnchorClock;
+pub use snapshot::LapicRestoreClock;
+pub use snapshot::SavedOneShotTimer;
+
 use super::SegmentRegister;
 use super::TableRegister;
 use super::X86PartitionCapabilities;
@@ -1756,12 +1760,6 @@ pub struct SyntheticMsrs {
     #[mesh(5)]
     #[inspect(iter_by_index)]
     pub sint: [u64; 16],
-    /// KVM wall-clock GPA/configuration MSR.
-    #[mesh(6)]
-    pub kvm_wall_clock: u64,
-    /// KVM system-time GPA/configuration MSR.
-    #[mesh(7)]
-    pub kvm_system_time: u64,
 }
 
 impl HvRegisterState<HvX64RegisterName, 20> for SyntheticMsrs {
@@ -1817,21 +1815,16 @@ impl HvRegisterState<HvX64RegisterName, 20> for SyntheticMsrs {
 
 impl StateElement<X86PartitionCapabilities, X86VpInfo> for SyntheticMsrs {
     fn is_present(caps: &X86PartitionCapabilities) -> bool {
-        caps.hv1 || caps.kvm_clock
+        caps.hv1
     }
 
     fn at_reset(_caps: &X86PartitionCapabilities, _vp_info: &X86VpInfo) -> Self {
-        if !_caps.hv1 {
-            return Self::default();
-        }
         Self {
             vp_assist_page: 0,
             scontrol: 1,
             siefp: 0,
             simp: 0,
             sint: [0x10000; 16],
-            kvm_wall_clock: 0,
-            kvm_system_time: 0,
         }
     }
 }
@@ -2020,6 +2013,8 @@ state_trait! {
     (8, "pat", pat, set_pat, Pat),
     (9, "msrs", virtual_msrs, set_virtual_msrs, VirtualMsrs),
     (10, "drs", debug_regs, set_debug_regs, DebugRegisters),
+    // Saved after the APIC state, whose LAPIC timer count a time ABI capture
+    // counts down to its anchor from the saved TSC.
     (11, "tsc", tsc, set_tsc, Tsc),
     (12, "cet", cet, set_cet, Cet),
     (13, "cet_ss", cet_ss, set_cet_ss, CetSs),
@@ -2057,6 +2052,47 @@ state_trait! {
     (104, "synic_timers", synic_timers, set_synic_timers, SynicTimers),
 
     (200, "nested_state", nested_state, set_nested_state, NestedState),
+}
+
+impl VpSavedState {
+    /// Removes the saved TSC, so restoring this state leaves the VP's TSC to
+    /// the restart of the NVX time ABI's reference time.
+    pub fn clear_tsc(&mut self) {
+        self.tsc = None;
+    }
+
+    /// Takes the LAPIC timer out of the saved APIC state of a time ABI
+    /// snapshot, which holds the timer as of the capture anchor, so that
+    /// restoring this state runs no timer until
+    /// [`Apic::restore_one_shot_timer`] sets it, counting it down by nothing
+    /// more than the time that has run since the restore anchor. Returns
+    /// `None` if the state holds no APIC state.
+    pub fn take_anchored_timer(&mut self) -> Option<SavedOneShotTimer> {
+        self.apic.as_mut().map(Apic::take_one_shot_timer)
+    }
+
+    /// Counts the LAPIC timer of the saved APIC state down to the capture
+    /// anchor of `clock`, from the saved TSC, which dates its count, for a
+    /// time ABI capture whose time ran through the save, and returns the APIC state as of the anchor. Returns `None`
+    /// if the state holds no APIC state. Fails like
+    /// [`Apic::count_down_to_anchor`], or with `E_REFTIME_SET` if the state
+    /// holds no TSC to date the count.
+    pub fn count_down_to_anchor(
+        &mut self,
+        clock: &LapicAnchorClock,
+    ) -> Result<Option<Apic>, crate::time_abi::TimeAbiError> {
+        let Some(apic) = self.apic.as_mut() else {
+            return Ok(None);
+        };
+        let saved_tsc = self.tsc.as_ref().map(|tsc| tsc.value).ok_or_else(|| {
+            crate::time_abi::TimeAbiError::new(
+                crate::time_abi::TimeAbiCode::ReftimeSet,
+                "the saved state holds no TSC to date its LAPIC timer's count",
+            )
+        })?;
+        apic.count_down_to_anchor(saved_tsc, clock)?;
+        Ok(Some(apic.clone()))
+    }
 }
 
 /// Resets register state for an x86 INIT via the APIC.
@@ -2462,6 +2498,7 @@ mod tests {
             vendor: x86defs::cpuid::Vendor::INTEL,
             hv1: false,
             hv1_reference_tsc_page: false,
+            hv1_reference_tsc_sequence: false,
             clock_frequencies: None,
             xsave,
             x2apic: false,
@@ -3223,5 +3260,52 @@ mod tests {
         let mut bsp = running_vp(&bsp_info);
         x86_init(&mut bsp, &bsp_info).unwrap();
         assert_eq!(bsp.mp_state, MpState::Halted);
+    }
+
+    #[test]
+    fn clear_tsc_keeps_the_other_elements() {
+        let mut state = VpSavedState {
+            tsc: Some(Tsc { value: 7 }),
+            tsc_aux: Some(TscAux { value: 3 }),
+            ..Default::default()
+        };
+        state.clear_tsc();
+        assert_eq!(
+            state,
+            VpSavedState {
+                tsc_aux: Some(TscAux { value: 3 }),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn take_anchored_timer_takes_the_timer_out() {
+        let registers = ApicRegisters {
+            lvt_timer: 0x40,
+            timer_icr: 1_000,
+            timer_ccr: 400,
+            ..FromZeros::new_zeroed()
+        };
+        let mut state = VpSavedState {
+            apic: Some(Apic::new(ApicBase::new(), registers, [0; 8])),
+            tsc: Some(Tsc { value: 7 }),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.take_anchored_timer(),
+            Some(SavedOneShotTimer {
+                initial_count: 1_000,
+                current_count: 400,
+            })
+        );
+        let apic = state.apic.as_ref().unwrap().registers();
+        assert_eq!(
+            (apic.timer_icr, apic.timer_ccr, apic.lvt_timer),
+            (0, 0, 0x40)
+        );
+        // The TSC stays for the caller to clear.
+        assert_eq!(state.tsc, Some(Tsc { value: 7 }));
+        assert_eq!(VpSavedState::default().take_anchored_timer(), None);
     }
 }

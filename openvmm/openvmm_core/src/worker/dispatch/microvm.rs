@@ -51,6 +51,15 @@ pub(super) struct MicrovmManifest {
     pub(super) memory_capacity: Option<u64>,
     pub(super) snapshot_memory_ranges: Vec<MemoryRange>,
     pub(super) restore_memory_ranges: Vec<MemoryRange>,
+    /// The NVX time ABI parameters, when the time ABI is selected.
+    pub(super) time_abi: Option<openvmm_defs::time_abi::TimeAbiParameters>,
+    /// The CPU profile record of the snapshot that the worker restores, set
+    /// by the worker when the profile is a host profile: the snapshot carries
+    /// the profile's only copy, from which the partition takes its profile.
+    pub(super) restored_host_profile: Option<openvmm_defs::time_abi::SnapshotCpuProfile>,
+    /// The hypervisor backend ID (`kvm`, `mshv`, or `whp`), set by the
+    /// worker.
+    pub(super) hypervisor_id: String,
 }
 
 impl From<MicrovmConfig> for MicrovmManifest {
@@ -63,12 +72,16 @@ impl From<MicrovmConfig> for MicrovmManifest {
             memory_capacity,
             snapshot_memory_ranges,
             restore_memory_ranges,
+            time_abi,
         } = config;
         Self {
             sandbox_blocks,
             memory_capacity,
             snapshot_memory_ranges,
             restore_memory_ranges,
+            time_abi,
+            restored_host_profile: None,
+            hypervisor_id: String::new(),
         }
     }
 }
@@ -77,8 +90,6 @@ impl From<MicrovmConfig> for MicrovmManifest {
 pub(super) struct MicrovmParameters {
     /// Snapshot boundary channels handed to the loaded VM.
     pub(super) snapshot_boundary: SnapshotBoundary,
-    /// Whether this cold boot can publish a microVM snapshot.
-    snapshot_capture_enabled: bool,
 }
 
 impl MicrovmParameters {
@@ -90,30 +101,22 @@ impl MicrovmParameters {
             ready: parameters.snapshot_ready.take(),
             ..Default::default()
         };
-        let snapshot_capture_enabled = parameters.snapshot_capture_enabled;
         openvmm_defs::microvm::validate_machine_config(
             &parameters.cfg,
             Some(parameters.hypervisor.id()),
         )?;
-        Ok(Self {
-            snapshot_boundary,
-            snapshot_capture_enabled,
-        })
+        Ok(Self { snapshot_boundary })
     }
 
-    /// Prepares the kernel command line of a microVM cold boot, before the VM
-    /// is loaded.
-    pub(super) fn prepare_cold_boot(
+    /// Checks the kernel command line of a microVM cold boot, before the VM
+    /// is loaded: the time ABI declares both clock rates, so the command line
+    /// must not set them (`E_CMDLINE_CLOCK_TOKEN`).
+    pub(super) fn check_cold_boot(
         &self,
-        vm: &mut InitializedVm,
+        vm: &InitializedVm,
         restored_from_snapshot: bool,
     ) -> anyhow::Result<()> {
-        prepare_cold_boot_command_line(
-            &mut vm.cfg,
-            vm.partition.as_ref(),
-            restored_from_snapshot,
-            self.snapshot_capture_enabled,
-        )
+        check_cold_boot_command_line(&vm.cfg, restored_from_snapshot)
     }
 }
 
@@ -131,8 +134,6 @@ pub(super) struct SnapshotBoundary {
     stop_guard: Option<StopGuard>,
     /// Completes the guest's snapshot transaction when the boundary is released.
     transaction_complete: Option<Rpc<(), ()>>,
-    /// Host wall time at the stopped capture boundary.
-    capture_wall_clock: Option<mesh::payload::Timestamp>,
 }
 
 impl SnapshotBoundary {
@@ -220,16 +221,11 @@ impl LoadedVm {
             // established; the boundary then holds the acknowledged VM,
             // still gated, until the controller releases it or rolls it
             // back, and one that fails to establish tears the VM down.
-            if self
-                .snapshot_restore
-                .gate_deadline
-                .is_some_and(|deadline| deadline <= pal_async::timer::Instant::now())
-            {
+            if !self.snapshot_restore.restore_acknowledged() {
                 request.transaction_complete.complete(());
                 self.handle_restore_gate_timeout().await;
                 return false;
             }
-            self.snapshot_restore.gate_deadline = None;
         }
         if !self.snapshot_restore.input_gated {
             // The gate waits for every unit. When a unit fails it, roll it
@@ -271,8 +267,6 @@ impl LoadedVm {
                 );
                 self.snapshot_boundary.stop_guard = Some(stop_guard);
                 self.snapshot_boundary.transaction_complete = Some(request.transaction_complete);
-                self.snapshot_boundary.capture_wall_clock =
-                    Some(std::time::SystemTime::now().into());
                 snapshot_ready.send(request.scratch_policy);
                 true
             }
@@ -317,7 +311,6 @@ impl LoadedVm {
             .take()
             .context("snapshot boundary is missing its vCPU stop guard")?;
         let restore_gate_profile = self.snapshot_restore.gate_profile.take();
-        self.snapshot_boundary.capture_wall_clock = None;
         self.snapshot_restore.gate_timeout = None;
         self.snapshot_restore.gate_deadline = None;
         self.snapshot_restore.input_gated = false;
@@ -379,10 +372,23 @@ impl LoadedVm {
         })?;
         quiesce.complete("capture", "quiesce", Default::default());
 
-        let save_state = openvmm_defs::profile::ProfileSpan::start();
-        let saved_state = self.save().await.map_err(|error| {
+        // The time ABI checks the LAPIC timers before the save; the PIT checks
+        // itself when saved.
+        self.check_time_abi_timers().await.map_err(|error| {
             openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
         })?;
+
+        let save_state = openvmm_defs::profile::ProfileSpan::start();
+        let mut saved_state = self.save().await.map_err(|error| {
+            openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
+        })?;
+        // The time ABI's anchor and records follow the processors' save,
+        // before the memory's.
+        let time = self
+            .capture_reference_time(&mut saved_state)
+            .map_err(|error| {
+                openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
+            })?;
         save_state.complete("capture", "save_state", Default::default());
         let mapped_memory_flush = openvmm_defs::profile::ProfileSpan::start();
         self.inner
@@ -407,44 +413,37 @@ impl LoadedVm {
                 ));
             }
         };
-        let tsc_frequency_hz = self
-            .inner
-            .partition
-            .tsc_frequency_hz()
-            .map_err(|error| {
-                openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
-            })?
-            .ok_or_else(|| {
-                openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(
-                    anyhow::anyhow!("backend does not expose a guest TSC frequency"),
-                ))
-            })?;
-        let apic_frequency_hz = self
-            .inner
-            .partition
-            .apic_frequency_hz()
-            .map_err(|error| {
-                openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
-            })?
-            .ok_or_else(|| {
-                openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(
-                    anyhow::anyhow!("backend does not expose a local APIC frequency"),
-                ))
-            })?;
-        let capture_wall_clock = self.snapshot_boundary.capture_wall_clock.ok_or_else(|| {
-            openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(
-                anyhow::anyhow!("snapshot boundary has no wall-clock timestamp"),
-            ))
-        })?;
         Ok(openvmm_defs::rpc::SnapshotSaveResponse {
             state_unit_names: saved_state.inventory.clone(),
             saved_state: ProtobufMessage::new(saved_state),
             effective_command_line,
-            tsc_frequency_hz,
-            apic_frequency_hz,
-            capture_wall_clock,
-            cpu_contract: mesh::payload::encode(self.inner.partition.cpu_compatibility_contract()),
+            time,
         })
+    }
+
+    /// Checks the LAPIC timers of a capture before the save: the time ABI
+    /// takes its capture anchor and records once the processors' state is
+    /// saved ([`Self::capture_reference_time`]).
+    #[cfg(guest_arch = "x86_64")]
+    async fn check_time_abi_timers(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.inner.reference_time.is_some(),
+            "a microVM snapshot requires the time ABI"
+        );
+        self.inner.partition_unit.check_one_shot_timers().await
+    }
+
+    #[cfg(not(guest_arch = "x86_64"))]
+    async fn check_time_abi_timers(&mut self) -> anyhow::Result<()> {
+        anyhow::bail!("microVM snapshots require an x86-64 guest")
+    }
+
+    #[cfg(not(guest_arch = "x86_64"))]
+    fn capture_reference_time(
+        &mut self,
+        _saved_state: &mut openvmm_defs::worker::SavedState,
+    ) -> anyhow::Result<openvmm_defs::time_abi::TimeCapture> {
+        anyhow::bail!("microVM snapshots require an x86-64 guest")
     }
 
     /// Resumes the VM after a snapshot failure that followed a complete
@@ -453,8 +452,12 @@ impl LoadedVm {
     ///
     /// The VM must be at a snapshot boundary: outside one, the request is
     /// rejected before it starts anything, since it would start a paused VM
-    /// without what an ordinary resume does first, such as measuring the time
-    /// ABI's guest TSC offset or gating a restored VM's host input.
+    /// without what an ordinary resume does first, such as gating a restored
+    /// VM's host input.
+    ///
+    /// A rollback from after the time ABI's capture anchor restarts guest
+    /// time from the anchor first, so that the guest sees the capture as a
+    /// pause.
     ///
     /// A unit whose task does not answer leaves the units that did start
     /// stopped again, and fails the rollback. A unit that such a unit depends
@@ -465,6 +468,8 @@ impl LoadedVm {
             self.snapshot_boundary.transaction_complete.is_some(),
             "no active microVM snapshot boundary"
         );
+        #[cfg(guest_arch = "x86_64")]
+        self.roll_back_reference_time().await?;
         self.state_units.start().await?;
         self.running = true;
         self.release_snapshot_boundary().await?;
@@ -749,8 +754,13 @@ pub(super) fn uses_lazy_memory_registration(
         && matches!(guest_ram, Some(GuestRamSource::MapPrivate(_)))
 }
 
-pub(super) fn uses_versioned_cpu_contract(machine_profile: MachineProfile) -> bool {
-    machine_profile == MachineProfile::Microvm
+/// Returns whether `cfg` is a microVM with the time ABI, which keeps time on
+/// the Hyper-V reference TSC page, so that its partition gets the Hyper-V
+/// guest interface.
+pub(super) fn uses_reference_time(cfg: &Manifest) -> bool {
+    cfg!(guest_arch = "x86_64")
+        && cfg.machine_profile == MachineProfile::Microvm
+        && cfg.microvm.time_abi.is_some()
 }
 
 /// Returns the number of virtio-mmio slots that the memory layout allocates.
@@ -779,64 +789,30 @@ pub(super) fn trace_unknown_pio(machine_profile: MachineProfile) -> bool {
 }
 
 #[cfg(guest_arch = "x86_64")]
-fn prepare_cold_boot_command_line(
-    cfg: &mut Manifest,
-    partition: &dyn HvlitePartition,
+fn check_cold_boot_command_line(
+    cfg: &Manifest,
     restored_from_snapshot: bool,
-    snapshot_capture_enabled: bool,
 ) -> anyhow::Result<()> {
     if restored_from_snapshot || cfg.machine_profile != MachineProfile::Microvm {
         return Ok(());
     }
 
-    let cmdline = match &mut cfg.load_mode {
-        openvmm_defs::config::LoadMode::Linux {
-            cmdline,
-            boot_mode: openvmm_defs::config::LinuxDirectBootMode::MpTable,
-            ..
-        } => Some(cmdline),
-        _ => None,
-    };
-    let Some(cmdline) = cmdline else {
+    let openvmm_defs::config::LoadMode::Linux {
+        cmdline,
+        boot_mode: openvmm_defs::config::LinuxDirectBootMode::MpTable,
+        ..
+    } = &cfg.load_mode
+    else {
         anyhow::bail!("microVM has no supported cold-boot command line");
     };
-    match partition
-        .tsc_frequency_hz()
-        .context("failed to query the backend guest TSC frequency")?
-    {
-        Some(frequency_hz) => {
-            crate::worker::vm_loaders::microvm::propagate_snapshot_tsc_frequency(
-                cmdline,
-                frequency_hz,
-                snapshot_capture_enabled,
-            )
-            .context("failed to propagate the guest TSC frequency")?;
-        }
-        None => tracing::warn!(
-            "backend does not expose a guest TSC frequency; preserving the microVM command line"
-        ),
-    }
-    match partition
-        .apic_frequency_hz()
-        .context("failed to query the backend guest LAPIC frequency")?
-    {
-        Some(frequency_hz) => {
-            crate::worker::vm_loaders::microvm::propagate_apic_frequency(cmdline, frequency_hz)
-                .context("failed to propagate the guest LAPIC frequency")?;
-        }
-        None => tracing::warn!(
-            "backend does not expose a guest LAPIC frequency; retaining guest timer calibration"
-        ),
-    }
+    virt::time_abi::check_command_line_clock_tokens(cmdline)?;
     Ok(())
 }
 
 #[cfg(not(guest_arch = "x86_64"))]
-fn prepare_cold_boot_command_line(
-    _cfg: &mut Manifest,
-    _partition: &dyn HvlitePartition,
+fn check_cold_boot_command_line(
+    _cfg: &Manifest,
     _restored_from_snapshot: bool,
-    _snapshot_capture_enabled: bool,
 ) -> anyhow::Result<()> {
     Ok(())
 }

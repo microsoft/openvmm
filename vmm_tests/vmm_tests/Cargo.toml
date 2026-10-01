@@ -82,6 +82,7 @@ serde_json = { workspace = true, features = ["std"] }
 pipette_client.workspace = true
 
 [target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
+cpu_profile.workspace = true
 guestmem.workspace = true
 hvdef.workspace = true
 virt.workspace = true

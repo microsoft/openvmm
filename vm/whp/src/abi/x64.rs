@@ -200,6 +200,7 @@ pub const WHvRegisterVpRuntime: WHV_REGISTER_NAME = WHV_REGISTER_NAME(0x00005000
 pub const WHvRegisterGuestOsId: WHV_REGISTER_NAME = WHV_REGISTER_NAME(0x00005002);
 pub const WHvRegisterVpAssistPage: WHV_REGISTER_NAME = WHV_REGISTER_NAME(0x00005013);
 pub const WHvRegisterReferenceTsc: WHV_REGISTER_NAME = WHV_REGISTER_NAME(0x00005017);
+pub const WHvRegisterReferenceTscSequence: WHV_REGISTER_NAME = WHV_REGISTER_NAME(0x0000501A);
 pub const WHvRegisterPendingEvent: WHV_REGISTER_NAME = WHV_REGISTER_NAME(0x80000002);
 pub const WHvRegisterPendingEvent1: WHV_REGISTER_NAME = WHV_REGISTER_NAME(0x80000003);
 pub const WHvRegisterDeliverabilityNotifications: WHV_REGISTER_NAME = WHV_REGISTER_NAME(0x80000004);
@@ -342,7 +343,7 @@ impl WHV_PROCESSOR_FEATURES {
 
 impl WHV_PROCESSOR_FEATURES1 {
     pub const ACountMCountSupport: Self = Self(1 << 0);
-    pub const Reserved1: Self = Self(1 << 1);
+    pub const TscInvariantSupport: Self = Self(1 << 1);
     pub const ClZeroSupport: Self = Self(1 << 2);
     pub const RdpruSupport: Self = Self(1 << 3);
 
@@ -747,12 +748,12 @@ pub const WHvX64CpuidResult2FlagVpSpecific: WHV_X64_CPUID_RESULT2_FLAGS =
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct WHV_X64_CPUID_RESULT2 {
-    Function: u32,
-    Index: u32,
-    VpIndex: u32,
-    Flags: WHV_X64_CPUID_RESULT2_FLAGS,
-    Output: WHV_CPUID_OUTPUT,
-    Mask: WHV_CPUID_OUTPUT,
+    pub Function: u32,
+    pub Index: u32,
+    pub VpIndex: u32,
+    pub Flags: WHV_X64_CPUID_RESULT2_FLAGS,
+    pub Output: WHV_CPUID_OUTPUT,
+    pub Mask: WHV_CPUID_OUTPUT,
 }
 
 #[repr(C)]

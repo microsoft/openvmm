@@ -9,9 +9,15 @@
 #![expect(unsafe_code)]
 #![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
 
+#[cfg(guest_arch = "x86_64")]
+mod cpu_profile;
 pub mod device;
 mod hypercalls;
 mod memory;
+#[cfg(guest_arch = "x86_64")]
+mod profile_features;
+#[cfg(guest_arch = "x86_64")]
+mod reftime;
 mod regs;
 mod synic;
 #[cfg(guest_arch = "x86_64")]
@@ -26,6 +32,9 @@ cfg_select! {
         mod apic;
         mod cpu_contract;
         mod emu;
+        mod fingerprint;
+        pub use fingerprint::cpu_fingerprint;
+        pub use fingerprint::profile_unlisted_cpuid;
         use x86defs::cpuid::Vendor;
         type InitialVpContext = hvdef::hypercall::InitialVpContextX64;
     }
@@ -134,9 +143,18 @@ struct WhpPartitionInner {
     #[cfg(guest_arch = "x86_64")]
     #[inspect(flatten)]
     cpuid_topology: cpu_contract::CpuidTopology,
+    /// The CPU profile state, for a partition built with one.
     #[cfg(guest_arch = "x86_64")]
-    #[inspect(flatten)]
-    clock: tsc::PartitionClock,
+    cpu_profile: Option<cpu_profile::WhpCpuProfile>,
+    /// Whether the partition was built with the NVX time ABI, which keeps
+    /// time on the reference TSC page.
+    #[cfg(guest_arch = "x86_64")]
+    reference_time: bool,
+    /// The partition unit's freeze of VTL0's time that holds, dated, which
+    /// anchors a time ABI capture.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    freeze_date: virt::time_abi::reftime::FreezeDate,
     vtl0_alias_map_offset: Option<u64>,
     monitor_page: MonitorPage,
     hvstate: Hv1State,
@@ -170,6 +188,12 @@ struct VtlPartition {
     lapic: LocalApicKind,
 
     hypervisor_enlightened: bool,
+
+    /// The CPU profile state this partition was configured with, until the
+    /// partition build moves it to [`WhpPartitionInner`].
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    cpu_profile: Option<cpu_profile::WhpCpuProfile>,
 }
 
 impl VtlPartition {
@@ -226,6 +250,11 @@ struct WhpVp {
     vtl2_wake: AtomicBool,
     /// Enable VTL2 at the next opportunity.
     vtl2_enable: AtomicBool,
+    /// Set when the VMM writes this VP's offloaded VTL0 LAPIC state. The next
+    /// VP run consumes it and asserts the highest pending edge-triggered
+    /// vector again (see `WhpProcessor::assert_pending_interrupt`).
+    #[cfg(guest_arch = "x86_64")]
+    lapic_written: AtomicBool,
     vp_info: TargetVpInfo,
     waker: RwLock<Option<Waker>>,
 }
@@ -399,6 +428,8 @@ impl WhpVp {
             interrupt: NeedsYield::new(),
             vtl2_wake: false.into(),
             vtl2_enable: vtl2_enabled.into(),
+            #[cfg(guest_arch = "x86_64")]
+            lapic_written: false.into(),
             vp_info: vp,
             waker: Default::default(),
         }
@@ -539,8 +570,10 @@ impl virt::ResetPartition for WhpPartition {
     type Error = Error;
 
     fn reset(&self) -> Result<(), Error> {
+        // A reset freezes time without the partition unit, so no capture
+        // can anchor on an earlier freeze.
         #[cfg(guest_arch = "x86_64")]
-        self.inner.reset_restored_tsc()?;
+        self.inner.freeze_date.thawed();
         self.inner.vtl0.reset()?;
         self.validate_is_reset(Vtl::Vtl0);
 
@@ -562,12 +595,24 @@ impl virt::ResetPartition for WhpPartition {
 
 impl virt::PartitionTimeControl for WhpPartition {
     fn freeze_time(&self) {
-        for (_, vtlp) in self.inner.vtlps() {
+        for (vtl, vtlp) in self.inner.vtlps() {
+            // The freeze of a reference-time partition anchors a capture
+            // that follows it.
+            #[cfg(guest_arch = "x86_64")]
+            if self.inner.reference_time && vtl == Vtl::Vtl0 {
+                if let Some(bracket) = vtlp.freeze_time_dated() {
+                    self.inner.freeze_date.froze(bracket);
+                }
+                continue;
+            }
+            let _ = vtl;
             vtlp.set_time_frozen(true);
         }
     }
 
     fn thaw_time(&self) {
+        #[cfg(guest_arch = "x86_64")]
+        self.inner.freeze_date.thawed();
         for (_, vtlp) in self.inner.vtlps() {
             vtlp.set_time_frozen(false);
         }
@@ -635,28 +680,15 @@ impl virt::Partition for WhpPartition {
     }
 
     #[cfg(guest_arch = "x86_64")]
-    fn cpu_compatibility_contract(&self) -> virt::x86::CpuCompatibilityContract {
-        virt::x86::CpuCompatibilityContract::new(&self.inner.caps, &self.inner.cpuid)
+    fn reference_time(&self) -> Option<&dyn virt::time_abi::reftime::ReferenceTimeBackend> {
+        self.inner
+            .reference_time
+            .then_some(&*self.inner as &dyn virt::time_abi::reftime::ReferenceTimeBackend)
     }
 
     #[cfg(guest_arch = "x86_64")]
-    fn tsc_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
-        Ok(Some(self.inner.clock.tsc_frequency_hz))
-    }
-
-    #[cfg(guest_arch = "x86_64")]
-    fn set_tsc_frequency_hz(&self, frequency_hz: u64) -> Result<(), Self::Error> {
-        self.inner.clock.check_frequency(frequency_hz)
-    }
-
-    #[cfg(guest_arch = "x86_64")]
-    fn advance_snapshot_time(&self, _duration: std::time::Duration) -> Result<(), Self::Error> {
-        self.inner.advance_snapshot_time()
-    }
-
-    #[cfg(guest_arch = "x86_64")]
-    fn apic_frequency_hz(&self) -> Result<Option<u64>, Self::Error> {
-        self.inner.apic_frequency_hz()
+    fn cpu_profile(&self) -> Option<&dyn virt::cpu_profile::CpuProfileBackend> {
+        self.inner.cpu_profile.as_ref().map(|_| &*self.inner as _)
     }
 
     fn supports_reset(&self) -> Option<&dyn virt::ResetPartition<Error = Error>> {
@@ -893,11 +925,9 @@ pub enum Error {
     NestedVirtIncompatibleWithIsolation,
     #[error("WHP does not support {0:?} isolation")]
     IsolationNotSupported(IsolationType),
-    #[error("saved TSC frequency {saved} Hz does not match destination frequency {destination} Hz")]
-    TscFrequencyMismatch { saved: u64, destination: u64 },
     #[cfg(guest_arch = "x86_64")]
-    #[error("timestamp intercept arrived without a restored TSC clock")]
-    UnexpectedTimestampExit,
+    #[error(transparent)]
+    TimeAbi(#[from] virt::time_abi::TimeAbiError),
 }
 
 trait WhpResultExt<T> {
@@ -972,6 +1002,20 @@ impl virt::Hypervisor for Whp {
             if config.isolation.is_isolated() {
                 return Err(Error::NestedVirtIncompatibleWithIsolation);
             }
+        }
+
+        #[cfg(guest_arch = "x86_64")]
+        match &config.time_abi {
+            Some(virt::time_abi::TimeAbiConfig::ReferenceTime) => {
+                reftime::validate_partition(
+                    isolation,
+                    config.hv_config.as_ref(),
+                    nested_virt,
+                    user_mode_apic,
+                    offload_enlightenments,
+                )?;
+            }
+            None => {}
         }
 
         let vtl0 = VtlPartition::new(
@@ -1179,6 +1223,12 @@ impl WhpPartitionInner {
 
         #[cfg(guest_arch = "x86_64")]
         let tsc_frequency = vtl0.whp.tsc_frequency().for_op("get tsc frequency")?;
+        #[cfg(guest_arch = "x86_64")]
+        let (vtl0, cpu_profile) = {
+            let mut vtl0 = vtl0;
+            let cpu_profile = vtl0.cpu_profile.take();
+            (vtl0, cpu_profile)
+        };
 
         // FUTURE: register cpuid results with the hypervisor, and register
         // appropriate per-VP results where necessary (or tell the hypervisor
@@ -1260,8 +1310,16 @@ impl WhpPartitionInner {
             )
             .map_err(Error::TopologyCpuid)?;
 
-            let cpuid = tsc::add_frequency_leaves(cpuid, tsc_frequency, &vtl0)?;
-            virt::CpuidLeafSet::new(cpuid)
+            match &cpu_profile {
+                // The effective CPUID governs leaves 0x15 and 0x16: the time
+                // ABI's guest reads the TSC rate from the hypervisor's
+                // frequency MSR, so leaf 0x15 stays zero.
+                Some(cpu_profile) => cpu_profile.partition_cpuid(cpuid)?,
+                None => {
+                    let cpuid = tsc::add_frequency_leaves(cpuid, tsc_frequency, &vtl0)?;
+                    virt::CpuidLeafSet::new(cpuid)
+                }
+            }
         };
 
         let mut vtl0_alias_map_offset = None;
@@ -1339,11 +1397,11 @@ impl WhpPartitionInner {
 
         let caps = cfg_select! {
             guest_arch = "x86_64" => {{
+                let mut lookup =
+                    |function, index| cpuid.result(function, index, &vtl0.cpuid(function, index));
                 let mut caps = virt::x86::X86PartitionCapabilities::from_cpuid(
                     proto_config.processor_topology,
-                    &mut |function, index| {
-                        cpuid.result(function, index, &vtl0.cpuid(function, index))
-                    },
+                    &mut lookup,
                 )
                 .map_err(Error::Capabilities)?;
                 caps.clock_frequencies = Some(virt::x86::ClockFrequencies {
@@ -1355,6 +1413,12 @@ impl WhpPartitionInner {
                     },
                 });
                 caps.can_freeze_time = true;
+                // A reference-time restore writes the page's sequence number
+                // back.
+                caps.hv1_reference_tsc_sequence = matches!(
+                    proto_config.time_abi,
+                    Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
+                );
                 caps.tsc_deadline &= matches!(vtl0.lapic, LocalApicKind::Offloaded);
                 caps.xsaves_state_bv_broken = true;
                 caps.dr6_tsx_broken = true;
@@ -1411,9 +1475,19 @@ impl WhpPartitionInner {
             #[cfg(guest_arch = "x86_64")]
             cpuid,
             #[cfg(guest_arch = "x86_64")]
-            cpuid_topology: cpu_contract::CpuidTopology::new(proto_config.processor_topology),
+            cpuid_topology: match &cpu_profile {
+                Some(cpu_profile) => cpu_profile.cpuid_topology(proto_config.processor_topology),
+                None => cpu_contract::CpuidTopology::new(proto_config.processor_topology),
+            },
             #[cfg(guest_arch = "x86_64")]
-            clock: tsc::PartitionClock::new(tsc_frequency),
+            cpu_profile,
+            #[cfg(guest_arch = "x86_64")]
+            reference_time: matches!(
+                proto_config.time_abi,
+                Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
+            ),
+            #[cfg(guest_arch = "x86_64")]
+            freeze_date: Default::default(),
             vtl0_alias_map_offset,
             monitor_page: MonitorPage::new(),
             hvstate,
@@ -1575,8 +1649,26 @@ impl VtlPartition {
             .for_op("set processor count")?;
 
         #[cfg(guest_arch = "x86_64")]
-        if config.versioned_cpu_contract {
-            cpu_contract::configure_versioned_contract(&mut whp_config, &mut extended_exits)?;
+        let reference_time = matches!(
+            config.time_abi,
+            Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
+        );
+        #[cfg(guest_arch = "x86_64")]
+        let cpu_profile = config
+            .cpu_profile
+            .as_ref()
+            .map(|cpu_profile| {
+                cpu_profile::WhpCpuProfile::configure(
+                    cpu_profile,
+                    &mut whp_config,
+                    &mut extended_exits,
+                    reference_time,
+                )
+            })
+            .transpose()?;
+        #[cfg(guest_arch = "x86_64")]
+        if reference_time {
+            reftime::configure(&mut whp_config, &mut extended_exits)?;
         }
 
         #[cfg(guest_arch = "x86_64")]
@@ -1778,6 +1870,14 @@ impl VtlPartition {
 
                     features
                 };
+                // A reference-time partition has exactly the features of its
+                // profile's privileges.
+                #[cfg(guest_arch = "x86_64")]
+                let synth_features = if reference_time {
+                    reftime::synthetic_features(supported_synth_features)?
+                } else {
+                    synth_features
+                };
 
                 whp_config
                     .set_property(whp::PartitionProperty::SyntheticProcessorFeatures(
@@ -1785,6 +1885,15 @@ impl VtlPartition {
                     ))
                     .for_op("set synthetic processor features")?;
             } else {
+                // Without the hypervisor's enlightenments, OpenVMM would emulate
+                // the interface, the reference counter included.
+                #[cfg(guest_arch = "x86_64")]
+                if reference_time {
+                    return Err(reftime::unsupported(
+                        "WHP does not offer the hypervisor's Hyper-V enlightenments",
+                    )
+                    .into());
+                }
                 with_overlays = hv_config.vtl2.is_none();
             }
 
@@ -1878,6 +1987,8 @@ impl VtlPartition {
             mapper,
             lapic,
             hypervisor_enlightened,
+            #[cfg(guest_arch = "x86_64")]
+            cpu_profile,
         })
     }
 
@@ -1912,6 +2023,45 @@ impl VtlPartition {
             }
             *time_frozen = frozen;
         }
+    }
+
+    /// Freezes partition time, as [`Self::set_time_frozen`] does, and returns
+    /// the host clock reads around the call that froze it, unless it was
+    /// frozen already.
+    #[cfg(guest_arch = "x86_64")]
+    fn freeze_time_dated(
+        &self,
+    ) -> Option<Result<virt::time_abi::reftime::HostBracket, virt::time_abi::TimeAbiError>> {
+        let mut time_frozen = self.time_frozen.lock();
+        if *time_frozen {
+            return None;
+        }
+        let (result, bracket) =
+            virt::time_abi::reftime::HostBracket::around(|| self.whp.suspend_time());
+        result
+            .for_op("suspend partition time")
+            .expect("failed to freeze WHP partition time");
+        *time_frozen = true;
+        Some(bracket)
+    }
+
+    /// Thaws frozen partition time, and returns the host clock reads around
+    /// the call that thawed it (`E_REFTIME_SET` if time runs, or the thaw
+    /// fails, which leaves it frozen).
+    #[cfg(guest_arch = "x86_64")]
+    fn thaw_time_dated(
+        &self,
+    ) -> Result<virt::time_abi::reftime::HostBracket, virt::time_abi::TimeAbiError> {
+        use virt::time_abi::reftime::set_error;
+        let mut time_frozen = self.time_frozen.lock();
+        if !*time_frozen {
+            return Err(set_error("partition time is not frozen"));
+        }
+        let (result, bracket) =
+            virt::time_abi::reftime::HostBracket::around(|| self.whp.resume_time());
+        result.map_err(|err| set_error(format!("cannot resume partition time: {err}")))?;
+        *time_frozen = false;
+        bracket
     }
 }
 

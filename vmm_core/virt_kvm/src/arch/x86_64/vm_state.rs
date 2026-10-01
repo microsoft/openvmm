@@ -67,4 +67,18 @@ impl AccessVmState for &'_ KvmPartition {
     fn set_reference_tsc_page(&mut self, value: &vm::ReferenceTscPage) -> Result<(), Self::Error> {
         super::vp_state::set_msrs_state(&self.inner.vp_kvm(VpIndex::BSP), value)
     }
+
+    // KVM keeps the page's sequence number in the page, in guest RAM, which
+    // the memory of a snapshot holds, and increments it whenever it updates
+    // the page, so the partition has no such element.
+    fn reference_tsc_sequence(&mut self) -> Result<vm::ReferenceTscSequence, Self::Error> {
+        Err(KvmError::NotSupported)
+    }
+
+    fn set_reference_tsc_sequence(
+        &mut self,
+        _value: &vm::ReferenceTscSequence,
+    ) -> Result<(), Self::Error> {
+        Err(KvmError::NotSupported)
+    }
 }

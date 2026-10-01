@@ -10,7 +10,9 @@ cfg_select! {
         any(target_os = "linux", windows)
     ) => {
         mod fixture;
+        mod guest;
         mod native;
+        mod reference_time;
         mod time;
     }
     _ => {}
