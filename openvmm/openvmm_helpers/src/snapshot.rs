@@ -16,8 +16,11 @@ pub mod time;
 pub use publish::check_snapshot_destination;
 pub use publish::write_snapshot;
 
-/// Current manifest format version. Bump when making incompatible changes.
-pub const MANIFEST_VERSION: u32 = 5;
+/// The manifest format version, the only one this OpenVMM reads or writes:
+/// version 1 is upstream's manifest, which this format extends with its
+/// magic, saved-state schema, and machine contract. Bump when making
+/// incompatible changes.
+pub const MANIFEST_VERSION: u32 = 2;
 
 /// Manifest describing a VM snapshot.
 #[derive(Clone, Protobuf)]
@@ -47,39 +50,34 @@ pub struct SnapshotManifest {
     /// Length of `state.bin` in bytes.
     #[mesh(8)]
     pub state_size_bytes: u64,
-    /// Legacy v2 SHA-256 digest of `state.bin`; empty in v3 through v5.
-    #[mesh(9)]
-    pub state_sha256: Vec<u8>,
-    /// Legacy v2 SHA-256 digest of `memory.bin`; empty in v3 through v5.
-    #[mesh(10)]
-    pub memory_sha256: Vec<u8>,
     /// Authoritative machine composition for versioned machine profiles.
-    #[mesh(11)]
+    #[mesh(9)]
     pub machine_contract: Option<microvm::SnapshotMachineContract>,
     /// Snapshot format magic.
-    #[mesh(12)]
+    #[mesh(10)]
     pub format_magic: Vec<u8>,
     /// Version of the serialized VM saved-state schema.
-    #[mesh(13)]
+    #[mesh(11)]
     pub saved_state_schema_version: u32,
     /// Fully qualified protobuf root type stored in `state.bin`.
-    #[mesh(14)]
+    #[mesh(12)]
     pub saved_state_root_type: String,
     /// Sandbox capture tier. Empty for blockless microVM snapshots.
-    #[mesh(15)]
+    #[mesh(13)]
     pub snapshot_tier: String,
     /// `clone` for reusable artifacts or `resume` for single-use artifacts.
-    #[mesh(16)]
+    #[mesh(14)]
     pub restore_policy: String,
     /// Bitmask of configuration sections consumed before capture.
-    #[mesh(17)]
+    #[mesh(15)]
     pub consumed_config_sections: u32,
     /// Unique snapshot identifier generated at save time. Zero if the manifest
     /// has no snapshot ID.
     #[mesh(18, encoding = "mesh::payload::encoding::ZeroCopyEncoding")]
     pub snapshot_id: guid::Guid,
-    // Field 19 is reserved for `compatibility_bundle_digest` and field 20 for
-    // `memory_artifacts`.
+    // Upstream OpenVMM reserves field 19 for `compatibility_bundle_digest` and
+    // field 20 for `memory_artifacts`, so no other field of this manifest takes
+    // them.
 }
 
 /// Validate that a snapshot manifest is compatible with the running VM config.
@@ -95,7 +93,7 @@ pub fn validate_manifest(
     expected_page_size: u32,
 ) -> anyhow::Result<()> {
     format::validate_manifest_header(manifest)?;
-    format::validate_manifest_version(manifest)?;
+    format::validate_manifest_contents(manifest)?;
 
     if manifest.architecture != expected_arch {
         anyhow::bail!(
@@ -201,8 +199,6 @@ mod tests {
         assert_eq!(read_manifest.architecture, manifest.architecture);
         assert_eq!(read_manifest.snapshot_id, manifest.snapshot_id);
         assert_eq!(read_manifest.state_size_bytes, state.len() as u64);
-        assert!(read_manifest.state_sha256.is_empty());
-        assert!(read_manifest.memory_sha256.is_empty());
         assert_eq!(read_state, state);
 
         // memory.bin should exist in the snapshot directory.

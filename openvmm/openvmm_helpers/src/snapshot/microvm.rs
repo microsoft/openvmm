@@ -3,7 +3,6 @@
 
 //! microVM snapshot machine-contract types, construction, and validation.
 
-use super::MANIFEST_VERSION;
 use super::SnapshotManifest;
 use super::format::SCRATCH_FILE_NAME;
 #[cfg(test)]
@@ -19,7 +18,6 @@ use super::format::validate_sha256;
 use super::format::verify_digest;
 use anyhow::Context;
 use mesh::payload::Protobuf;
-use mesh::payload::Timestamp;
 use sha2::Digest;
 use std::collections::HashSet;
 use std::path::Path;
@@ -35,8 +33,6 @@ pub const MICROVM_MEMORY_BLOCK_SIZE_BYTES: u64 =
     openvmm_defs::microvm::MICROVM_MEMORY_BLOCK_SIZE_BYTES;
 /// Snapshot contract name for shared-status edge interrupts.
 pub const MICROVM_SHARED_STATUS_INTERRUPT_MODE: &str = "edge-shared-status";
-/// Clock policy applied when a snapshot is restored.
-pub const ADVANCE_BY_HOST_DOWNTIME: &str = "advance_by_host_downtime";
 const MAX_MEMORY_RANGES: usize = 128;
 const MAX_DEVICES: usize = 64;
 const MAX_DEVICE_RANGES: usize = 16;
@@ -44,7 +40,6 @@ const MAX_STATE_UNITS: usize = 512;
 const MAX_ATTACHMENTS: usize = 64;
 const MAX_ATTACHMENT_IDENTITY_BYTES: usize = 4096;
 const MAX_COMMAND_LINE_BYTES: usize = 64 * 1024;
-const MAX_CPU_CONTRACT_BYTES: usize = 1024 * 1024;
 
 /// A guest RAM range and its corresponding offset in `memory.bin`.
 #[derive(Clone, Debug, PartialEq, Eq, Protobuf)]
@@ -384,71 +379,51 @@ pub struct SnapshotMachineContract {
     /// Required host attachments.
     #[mesh(10)]
     pub attachments: Vec<SnapshotAttachment>,
-    /// Host wall time at the stopped capture boundary.
-    #[mesh(11)]
-    pub capture_wall_clock: Timestamp,
-    /// Effective guest TSC frequency.
-    #[mesh(12)]
-    pub tsc_frequency_hz: u64,
-    /// Accepted destination TSC frequency tolerance in parts per million.
-    #[mesh(13)]
-    pub tsc_tolerance_ppm: u32,
-    /// Canonical protobuf-encoded effective CPU contract.
-    #[mesh(14)]
-    pub cpu_contract: Vec<u8>,
-    /// SHA-256 of the canonical CPU contract.
-    #[mesh(15)]
-    pub cpu_contract_sha256: Vec<u8>,
+    // Fields 11 to 15, 17, and 20 held the clock fields of manifest versions
+    // 2 to 5. They are retired, and their numbers are never reused.
     /// Version of the fixed cold-boot and memory layout.
-    #[mesh(16)]
+    #[mesh(13)]
     pub boot_layout_version: u32,
-    /// Policy used to advance clocks and deadlines over host downtime.
-    #[mesh(17)]
-    pub clock_policy: String,
     /// Static identity of the optional microVM virtio-net device.
-    #[mesh(18)]
+    #[mesh(14)]
     pub microvm_network: Option<SnapshotMicrovmNetwork>,
     /// Guest-visible policy of the optional microVM virtio-fs device.
-    #[mesh(19)]
+    #[mesh(15)]
     pub microvm_filesystem: Option<SnapshotMicrovmFilesystem>,
-    /// Effective local APIC timer frequency.
-    #[mesh(20)]
-    pub apic_frequency_hz: Option<u64>,
     /// Fixed-role sandbox blocks in guest-visible order.
-    #[mesh(21)]
+    #[mesh(16)]
     pub microvm_sandbox_blocks: Vec<SnapshotMicrovmSandboxBlock>,
     /// Version of the reserved restore-attachable microVM virtio-fs slot.
-    #[mesh(22)]
+    #[mesh(17)]
     pub microvm_filesystem_slot_version: u32,
     /// Virtual processors online at boot, or zero when restore activation is disabled.
-    #[mesh(23)]
+    #[mesh(18)]
     pub boot_online_vp_count: u32,
     /// Virtio interrupt-delivery mode.
-    #[mesh(24)]
+    #[mesh(19)]
     pub virtio_interrupt_mode: String,
     /// Guest-physical base of the shared interrupt-status page, or zero when absent.
-    #[mesh(25)]
+    #[mesh(20)]
     pub virtio_shared_status_page_gpa: u64,
     /// Size of the shared interrupt-status page, or zero when absent.
-    #[mesh(26)]
+    #[mesh(21)]
     pub virtio_shared_status_page_size: u64,
     /// Restore-time memory expansion capability version, or zero when absent.
-    #[mesh(27)]
+    #[mesh(22)]
     pub memory_expansion_version: u32,
     /// Immutable maximum guest RAM size for restore-time expansion.
-    #[mesh(28)]
+    #[mesh(23)]
     pub memory_capacity_bytes: u64,
     /// Required alignment of every restore-time memory target and range.
-    #[mesh(29)]
+    #[mesh(24)]
     pub memory_block_size_bytes: u64,
     /// Canonical capacity ranges absent from the captured boot memory map.
-    #[mesh(30)]
+    #[mesh(25)]
     pub memory_expansion_ranges: Vec<SnapshotMemoryExpansionRange>,
-    /// The NVX time ABI time contract; required in manifest version 6, which
-    /// leaves fields 11 to 15, 17, and 20 empty.
+    /// The NVX time ABI time contract; required.
     #[mesh(31)]
     pub time: Option<openvmm_defs::time_abi::SnapshotTimeContract>,
-    /// The NVX time ABI CPU profile record; required in manifest version 6.
+    /// The NVX time ABI CPU profile record; required.
     #[mesh(32)]
     pub cpu_profile: Option<openvmm_defs::time_abi::SnapshotCpuProfile>,
 }
@@ -458,12 +433,6 @@ impl SnapshotMachineContract {
     pub fn set_effective_command_line(&mut self, command_line: String) {
         self.effective_command_line_sha256 = sha2::Sha256::digest(command_line.as_bytes()).to_vec();
         self.effective_command_line = command_line;
-    }
-
-    /// Sets the canonical CPU compatibility contract and its digest together.
-    pub fn set_cpu_compatibility_contract(&mut self, cpu_contract: Vec<u8>) {
-        self.cpu_contract_sha256 = sha2::Sha256::digest(&cpu_contract).to_vec();
-        self.cpu_contract = cpu_contract;
     }
 }
 
@@ -652,8 +621,8 @@ fn memory_expansion_prefix(
     Ok(prefix)
 }
 
-/// Builds the authoritative microVM machine contract with the clock fields of
-/// manifest versions 2 through 5.
+/// Builds the authoritative microVM machine contract, with the time ABI
+/// records `time` and `cpu_profile`.
 pub fn microvm_machine_contract(
     source_hypervisor: &str,
     boot_layout_version: u32,
@@ -676,83 +645,8 @@ pub fn microvm_machine_contract(
     memory_size: u64,
     memory_capacity: Option<u64>,
     state_unit_names: Vec<String>,
-    capture_wall_clock: Timestamp,
-    tsc_frequency_hz: u64,
-    apic_frequency_hz: Option<u64>,
-    cpu_contract: Vec<u8>,
-) -> anyhow::Result<SnapshotMachineContract> {
-    microvm_machine_contract_with_clock(
-        source_hypervisor,
-        boot_layout_version,
-        effective_command_line,
-        network,
-        filesystem_slot,
-        filesystem,
-        console_attachment,
-        control_console_attachment,
-        sandbox_blocks,
-        processor_count,
-        memory_size,
-        memory_capacity,
-        state_unit_names,
-        MicrovmClockContract::Legacy {
-            capture_wall_clock,
-            tsc_frequency_hz,
-            apic_frequency_hz,
-            cpu_contract,
-        },
-    )
-}
-
-/// The clock records of a microVM machine contract.
-#[derive(Clone, Debug)]
-pub enum MicrovmClockContract {
-    /// The clock fields of manifest versions 2 through 5.
-    Legacy {
-        /// Host UTC at capture.
-        capture_wall_clock: Timestamp,
-        /// The effective guest TSC frequency.
-        tsc_frequency_hz: u64,
-        /// The guest LAPIC timer frequency.
-        apic_frequency_hz: Option<u64>,
-        /// The canonical CPU compatibility contract.
-        cpu_contract: Vec<u8>,
-    },
-    /// The NVX time ABI records of manifest version 6, which leave the
-    /// retired clock fields empty.
-    TimeAbi {
-        /// The time contract.
-        time: openvmm_defs::time_abi::SnapshotTimeContract,
-        /// The CPU profile record.
-        cpu_profile: openvmm_defs::time_abi::SnapshotCpuProfile,
-    },
-}
-
-/// Builds the authoritative microVM machine contract with the given clock
-/// records.
-pub fn microvm_machine_contract_with_clock(
-    source_hypervisor: &str,
-    boot_layout_version: u32,
-    effective_command_line: String,
-    network: Option<(
-        &openvmm_defs::microvm::MicrovmNetworkConfig,
-        &net_backend_resources::egress::EgressPolicy,
-        SnapshotAttachment,
-    )>,
-    filesystem_slot: bool,
-    filesystem: Option<(
-        &openvmm_defs::microvm::MicrovmFilesystemConfig,
-        &Path,
-        SnapshotAttachment,
-    )>,
-    console_attachment: Option<SnapshotAttachment>,
-    control_console_attachment: Option<SnapshotAttachment>,
-    sandbox_blocks: Vec<SnapshotMicrovmSandboxBlock>,
-    processor_count: u32,
-    memory_size: u64,
-    memory_capacity: Option<u64>,
-    state_unit_names: Vec<String>,
-    clock: MicrovmClockContract,
+    time: openvmm_defs::time_abi::SnapshotTimeContract,
+    cpu_profile: openvmm_defs::time_abi::SnapshotCpuProfile,
 ) -> anyhow::Result<SnapshotMachineContract> {
     anyhow::ensure!(
         matches!(source_hypervisor, "kvm" | "mshv" | "whp"),
@@ -1175,42 +1069,9 @@ pub fn microvm_machine_contract_with_clock(
         attachments.push(attachment);
     }
 
-    let (
-        capture_wall_clock,
-        tsc_frequency_hz,
-        apic_frequency_hz,
-        clock_policy,
-        cpu_contract,
-        time,
-        cpu_profile,
-    ) = match clock {
-        MicrovmClockContract::Legacy {
-            capture_wall_clock,
-            tsc_frequency_hz,
-            apic_frequency_hz,
-            cpu_contract,
-        } => (
-            capture_wall_clock,
-            tsc_frequency_hz,
-            apic_frequency_hz,
-            ADVANCE_BY_HOST_DOWNTIME.to_owned(),
-            Some(cpu_contract),
-            None,
-            None,
-        ),
-        MicrovmClockContract::TimeAbi { time, cpu_profile } => (
-            super::time::NO_TIMESTAMP,
-            0,
-            None,
-            String::new(),
-            None,
-            Some(time),
-            Some(cpu_profile),
-        ),
-    };
     let mut contract = SnapshotMachineContract {
         machine_profile: "microvm".to_owned(),
-        microvm_abi_version: openvmm_defs::microvm::MICROVM_ABI_VERSION_2,
+        microvm_abi_version: openvmm_defs::microvm::MICROVM_ABI_VERSION,
         source_hypervisor: source_hypervisor.to_owned(),
         effective_command_line: String::new(),
         effective_command_line_sha256: Vec::new(),
@@ -1219,16 +1080,9 @@ pub fn microvm_machine_contract_with_clock(
         devices,
         state_unit_names,
         attachments,
-        capture_wall_clock,
-        tsc_frequency_hz,
-        tsc_tolerance_ppm: 0,
-        cpu_contract: Vec::new(),
-        cpu_contract_sha256: Vec::new(),
         boot_layout_version,
-        clock_policy,
         microvm_network,
         microvm_filesystem,
-        apic_frequency_hz,
         microvm_sandbox_blocks: sandbox_blocks,
         microvm_filesystem_slot_version: MICROVM_FILESYSTEM_SLOT_VERSION,
         boot_online_vp_count,
@@ -1239,35 +1093,24 @@ pub fn microvm_machine_contract_with_clock(
         memory_capacity_bytes,
         memory_block_size_bytes,
         memory_expansion_ranges,
-        time,
-        cpu_profile,
+        time: Some(time),
+        cpu_profile: Some(cpu_profile),
     };
     contract.set_effective_command_line(effective_command_line);
-    if let Some(cpu_contract) = cpu_contract {
-        contract.set_cpu_compatibility_contract(cpu_contract);
-    }
     validate_machine_contract_shape(&contract, memory_size, processor_count)?;
     Ok(contract)
 }
 
 /// Returns whether restore must hold external device input until guest repair completes.
 pub fn requires_post_restore_gate(manifest: &SnapshotManifest) -> bool {
-    manifest.version >= MANIFEST_VERSION
-        && manifest.machine_contract.as_ref().is_some_and(|contract| {
-            matches!(
-                contract.microvm_abi_version,
-                openvmm_defs::microvm::MICROVM_ABI_VERSION_2
-            )
-        })
-        && !manifest.snapshot_tier.is_empty()
+    manifest.machine_contract.as_ref().is_some_and(|contract| {
+        matches!(
+            contract.microvm_abi_version,
+            openvmm_defs::microvm::MICROVM_ABI_VERSION
+        )
+    }) && !manifest.snapshot_tier.is_empty()
 }
 
-pub(super) fn has_sandbox_blocks(manifest: &SnapshotManifest) -> bool {
-    manifest
-        .machine_contract
-        .as_ref()
-        .is_some_and(|contract| !contract.microvm_sandbox_blocks.is_empty())
-}
 pub(super) fn paired_scratch_block(
     manifest: &SnapshotManifest,
 ) -> Option<&SnapshotMicrovmSandboxBlock> {
@@ -1284,10 +1127,10 @@ pub fn validate_supported_microvm_contract(
     contract: &SnapshotMachineContract,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        contract.microvm_abi_version == openvmm_defs::microvm::MICROVM_ABI_VERSION_2,
+        contract.microvm_abi_version == openvmm_defs::microvm::MICROVM_ABI_VERSION,
         "snapshot microVM ABI version {} is unsupported; this OpenVMM supports version {}",
         contract.microvm_abi_version,
-        openvmm_defs::microvm::MICROVM_ABI_VERSION_2,
+        openvmm_defs::microvm::MICROVM_ABI_VERSION,
     );
     anyhow::ensure!(
         contract.boot_layout_version == MICROVM_BOOT_LAYOUT_VERSION,
@@ -1343,10 +1186,6 @@ pub fn validate_microvm_machine_contract(
             && contract.virtio_shared_status_page_gpa == expected.virtio_shared_status_page_gpa
             && contract.virtio_shared_status_page_size == expected.virtio_shared_status_page_size,
         "snapshot virtio interrupt contract doesn't match the requested machine"
-    );
-    anyhow::ensure!(
-        contract.clock_policy == expected.clock_policy || contract.time.is_some(),
-        "snapshot clock policy doesn't match the requested machine"
     );
     anyhow::ensure!(
         contract.effective_command_line == expected.effective_command_line,
@@ -1406,53 +1245,8 @@ pub fn validate_microvm_machine_contract(
         },
         "snapshot sandbox block topology or identity doesn't match the requested machine"
     );
-    if contract.time.is_some() {
-        // The time ABI replaces exact clock equality with the rate policy and
-        // the CPU profile checks of restore preflight.
-        return Ok(());
-    }
-    anyhow::ensure!(
-        contract.tsc_frequency_hz == expected.tsc_frequency_hz
-            && contract.tsc_tolerance_ppm == expected.tsc_tolerance_ppm,
-        "snapshot TSC frequency contract doesn't match the destination"
-    );
-    anyhow::ensure!(
-        contract.apic_frequency_hz == expected.apic_frequency_hz,
-        "snapshot APIC frequency contract doesn't match the destination"
-    );
-    anyhow::ensure!(
-        contract.cpu_contract == expected.cpu_contract,
-        "snapshot CPU compatibility contract doesn't match the destination"
-    );
-    Ok(())
-}
-
-/// Validates the clock fields of a machine contract before manifest version 6.
-fn validate_clock_contract(contract: &SnapshotMachineContract) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        contract.tsc_frequency_hz != 0,
-        "snapshot TSC frequency must be nonzero"
-    );
-    if let Some(apic_frequency_hz) = contract.apic_frequency_hz {
-        anyhow::ensure!(
-            apic_frequency_hz != 0,
-            "snapshot APIC frequency must be nonzero"
-        );
-    }
-    anyhow::ensure!(
-        !contract.cpu_contract.is_empty() && contract.cpu_contract.len() <= MAX_CPU_CONTRACT_BYTES,
-        "snapshot CPU contract size is invalid"
-    );
-    validate_sha256(&contract.cpu_contract_sha256, "CPU contract")?;
-    verify_digest(
-        &contract.cpu_contract,
-        &contract.cpu_contract_sha256,
-        "CPU contract",
-    )?;
-    let _: std::time::SystemTime = contract
-        .capture_wall_clock
-        .try_into()
-        .context("snapshot capture wall clock is invalid")?;
+    // The time ABI records are not compared: the restore preflight checks
+    // them against this host's rates and CPU profile.
     Ok(())
 }
 
@@ -1469,12 +1263,6 @@ pub(super) fn validate_machine_contract_shape(
             && contract.virtio_shared_status_page_size
                 == openvmm_defs::microvm::MICROVM_SHARED_STATUS_PAGE_SIZE,
         "snapshot microVM shared-status interrupt contract is invalid"
-    );
-    let time_abi = contract.time.is_some() || contract.cpu_profile.is_some();
-    anyhow::ensure!(
-        contract.clock_policy == ADVANCE_BY_HOST_DOWNTIME || time_abi,
-        "snapshot clock policy '{}' is unsupported",
-        contract.clock_policy
     );
     anyhow::ensure!(
         contract.effective_command_line.len() < MAX_COMMAND_LINE_BYTES,
@@ -1493,11 +1281,7 @@ pub(super) fn validate_machine_contract_shape(
         &contract.effective_command_line_sha256,
         "effective command line",
     )?;
-    if time_abi {
-        super::time::validate_time_abi_contract(contract)?;
-    } else {
-        validate_clock_contract(contract)?;
-    }
+    super::time::validate_time_abi_contract(contract)?;
 
     anyhow::ensure!(
         !contract.memory_ranges.is_empty() && contract.memory_ranges.len() <= MAX_MEMORY_RANGES,
@@ -1962,17 +1746,6 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
         manifest.snapshot_tier,
     );
     if manifest.snapshot_tier == SNAPSHOT_TIER_PLATFORM {
-        let expected_tsc_frequency = format!("tsc_early_khz={}", contract.tsc_frequency_hz / 1000);
-        let tsc_frequency_tokens = contract
-            .effective_command_line
-            .split_ascii_whitespace()
-            .filter(|token| token.starts_with("tsc_early_khz="))
-            .collect::<Vec<_>>();
-        // A time ABI contract forbids the token instead.
-        anyhow::ensure!(
-            contract.time.is_some() || tsc_frequency_tokens == [expected_tsc_frequency.as_str()],
-            "platform snapshot command line TSC frequency does not match its machine contract"
-        );
         let control_tty_count = contract
             .effective_command_line
             .split_ascii_whitespace()
@@ -1982,22 +1755,6 @@ pub(super) fn validate_snapshot_tier(manifest: &SnapshotManifest) -> anyhow::Res
             control_tty_count <= 1,
             "platform snapshot command line contains duplicate control tty configuration"
         );
-        let apic_frequency_tokens = contract
-            .effective_command_line
-            .split_ascii_whitespace()
-            .filter(|token| token.starts_with("lapic_timer_hz="))
-            .collect::<Vec<_>>();
-        if !apic_frequency_tokens.is_empty() {
-            let expected = contract
-                .apic_frequency_hz
-                .map(|frequency| format!("lapic_timer_hz={frequency}"));
-            anyhow::ensure!(
-                expected
-                    .as_deref()
-                    .is_some_and(|expected| apic_frequency_tokens == [expected]),
-                "platform snapshot command line LAPIC frequency does not match its machine contract"
-            );
-        }
         let processor_limit_tokens = contract
             .effective_command_line
             .split_ascii_whitespace()
@@ -2062,11 +1819,9 @@ fn platform_command_line_token_is_invariant(token: &str) -> bool {
             | "nvx_sandbox=1"
             | "nvx_config=0xd0010000,65536"
             | "nvx_snapshot_tier=platform"
-    ) || token.starts_with("tsc_early_khz=")
-        || token.starts_with("nr_cpus=")
+    ) || token.starts_with("nr_cpus=")
         || token.starts_with("maxcpus=")
         || token == openvmm_defs::microvm::MICROVM_CONTROL_TTY_COMMAND_LINE
-        || token.starts_with("lapic_timer_hz=")
         || [
             "virtio_mmio.device=",
             "virtnet_ip=",
@@ -2131,7 +1886,7 @@ pub(super) fn paired_scratch_manifest(scratch: &[u8]) -> SnapshotManifest {
 pub(super) fn test_machine_contract() -> SnapshotMachineContract {
     let mut contract = SnapshotMachineContract {
         machine_profile: "microvm".to_owned(),
-        microvm_abi_version: openvmm_defs::microvm::MICROVM_ABI_VERSION_2,
+        microvm_abi_version: openvmm_defs::microvm::MICROVM_ABI_VERSION,
         source_hypervisor: "whp".to_owned(),
         effective_command_line: String::new(),
         effective_command_line_sha256: Vec::new(),
@@ -2183,16 +1938,9 @@ pub(super) fn test_machine_contract() -> SnapshotMachineContract {
         ],
         state_unit_names: vec!["portb".to_owned(), "shutdown".to_owned()],
         attachments: Vec::new(),
-        capture_wall_clock: std::time::SystemTime::now().into(),
-        tsc_frequency_hz: 1_000_000_000,
-        tsc_tolerance_ppm: 0,
-        cpu_contract: Vec::new(),
-        cpu_contract_sha256: Vec::new(),
         boot_layout_version: MICROVM_BOOT_LAYOUT_VERSION,
-        clock_policy: ADVANCE_BY_HOST_DOWNTIME.to_owned(),
         microvm_network: None,
         microvm_filesystem: None,
-        apic_frequency_hz: Some(1_000_000_000),
         microvm_sandbox_blocks: Vec::new(),
         microvm_filesystem_slot_version: 0,
         boot_online_vp_count: 0,
@@ -2203,26 +1951,19 @@ pub(super) fn test_machine_contract() -> SnapshotMachineContract {
         memory_capacity_bytes: 0,
         memory_block_size_bytes: 0,
         memory_expansion_ranges: Vec::new(),
-        time: None,
-        cpu_profile: None,
+        time: Some(super::time::tests::test_time_contract()),
+        cpu_profile: Some(super::time::tests::test_cpu_profile()),
     };
     contract.set_effective_command_line("console=hvc0".to_owned());
-    contract.set_cpu_compatibility_contract(vec![1, 2, 3]);
     contract
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::format::LEGACY_MANIFEST_VERSION;
-    use super::super::format::LEGACY_SNAPSHOT_FORMAT_MAGIC;
-    use super::super::format::PREVIOUS_MANIFEST_VERSION;
-    use super::super::format::PREVIOUS_SNAPSHOT_FORMAT_MAGIC;
-    use super::super::format::validate_manifest_version;
+    use super::super::format::validate_manifest_contents;
     use super::super::tests::test_manifest;
-    use super::super::validate_manifest;
     use super::*;
 
-    const TEST_FREQUENCY_HZ: u64 = 1_000_000_000;
     const TEST_SCRATCH_IDENTITY_BYTE: u8 = 0x22;
 
     fn virtio_state_unit_name(kind: &str, mmio_base: u64) -> String {
@@ -2394,10 +2135,8 @@ mod tests {
             ]
             .map(str::to_owned)
             .to_vec(),
-            std::time::SystemTime::now().into(),
-            1_000_000_000,
-            Some(1_000_000_000),
-            vec![1, 2, 3],
+            crate::snapshot::time::tests::test_time_contract(),
+            crate::snapshot::time::tests::test_cpu_profile(),
         )
         .unwrap()
     }
@@ -2431,10 +2170,8 @@ mod tests {
             ]
             .map(str::to_owned)
             .to_vec(),
-            std::time::SystemTime::now().into(),
-            1_000_000_000,
-            Some(1_000_000_000),
-            vec![1, 2, 3],
+            crate::snapshot::time::tests::test_time_contract(),
+            crate::snapshot::time::tests::test_cpu_profile(),
         )
         .unwrap()
     }
@@ -2525,10 +2262,8 @@ mod tests {
                     openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE,
                 ),
             ],
-            std::time::SystemTime::now().into(),
-            TEST_FREQUENCY_HZ,
-            Some(TEST_FREQUENCY_HZ),
-            vec![1, 2, 3],
+            crate::snapshot::time::tests::test_time_contract(),
+            crate::snapshot::time::tests::test_cpu_profile(),
         )
         .unwrap()
     }
@@ -2583,10 +2318,8 @@ mod tests {
             ]
             .map(str::to_owned)
             .to_vec(),
-            std::time::SystemTime::now().into(),
-            1_000_000_000,
-            Some(1_000_000_000),
-            vec![1, 2, 3],
+            crate::snapshot::time::tests::test_time_contract(),
+            crate::snapshot::time::tests::test_cpu_profile(),
         )
         .unwrap()
     }
@@ -2620,10 +2353,8 @@ mod tests {
             ]
             .map(str::to_owned)
             .to_vec(),
-            std::time::SystemTime::now().into(),
-            1_000_000_000,
-            Some(1_000_000_000),
-            vec![1, 2, 3],
+            crate::snapshot::time::tests::test_time_contract(),
+            crate::snapshot::time::tests::test_cpu_profile(),
         )
         .unwrap()
     }
@@ -2638,7 +2369,9 @@ mod tests {
         assert_eq!(console.ranges[0].length, 0x1000);
         assert_eq!(console.irq, Some(7));
         assert_eq!(console.transport, "virtio-mmio");
-        assert_eq!(console.feature_banks, [0x3000_0001, 0x0000_0003]);
+        // Indirect descriptors, event index, and virtio version 1: no console
+        // size and no access-platform.
+        assert_eq!(console.feature_banks, [0x3000_0000, 0x0000_0001]);
         assert_eq!(console.queue_max_sizes, [256, 256]);
         assert_eq!(contract.attachments, [microvm_console_attachment()]);
     }
@@ -2665,6 +2398,22 @@ mod tests {
         assert_eq!(control.transport, "virtio-mmio");
         assert_eq!(control.feature_banks, boot.feature_banks);
         assert_eq!(control.queue_max_sizes, [256, 256]);
+        // The sandbox blocks between the consoles offer the segment limit,
+        // block size, flush, topology, the ring features, and virtio version
+        // 1, and the distro layer is read-only: no access-platform.
+        let blocks = contract
+            .devices
+            .iter()
+            .filter(|device| device.kind == "virtio-blk")
+            .map(|device| (device.stable_id.as_str(), device.feature_banks.as_slice()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            blocks,
+            [
+                ("blk:sandbox:distro", &[0x3000_0664, 0x0000_0001][..]),
+                ("blk:sandbox:scratch", &[0x3000_0644, 0x0000_0001][..]),
+            ]
+        );
         assert_eq!(
             contract.attachments,
             [
@@ -2773,7 +2522,7 @@ mod tests {
             assert_eq!(filesystem_device.ranges[0].length, 0x1000);
             assert_eq!(filesystem_device.irq, Some(6));
             assert_eq!(filesystem_device.transport, "virtio-mmio");
-            assert_eq!(filesystem_device.feature_banks, [0x3000_0000, 0x0000_0003]);
+            assert_eq!(filesystem_device.feature_banks, [0x3000_0000, 0x0000_0001]);
             assert_eq!(filesystem_device.queue_count, 2);
             assert_eq!(filesystem_device.queue_max_sizes, [256, 256]);
             assert_eq!(
@@ -2958,6 +2707,29 @@ mod tests {
     }
 
     #[test]
+    fn abi_v2_contracts_are_refused_by_their_version() {
+        // Version 2 offered access-platform on every device but the NIC, and
+        // the console size, so a console of version 2 records other feature
+        // banks than one of version 3. Restore refuses such a contract by its
+        // version, before it compares the devices.
+        const REFUSAL: &str =
+            "snapshot microVM ABI version 2 is unsupported; this OpenVMM supports version 3";
+        let mut contract = generated_console_contract();
+        contract.microvm_abi_version = 2;
+        contract.devices.last_mut().unwrap().feature_banks = vec![0x3000_0001, 0x0000_0003];
+        let err = validate_supported_microvm_contract(&contract).unwrap_err();
+        assert_eq!(err.to_string(), REFUSAL);
+
+        let mut manifest = test_manifest();
+        let expected = test_machine_contract();
+        let mut contract = expected.clone();
+        contract.microvm_abi_version = 2;
+        manifest.machine_contract = Some(contract);
+        let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
+        assert_eq!(err.to_string(), REFUSAL);
+    }
+
+    #[test]
     fn validate_microvm_machine_contract_rejects_backend() {
         let mut manifest = test_manifest();
         let contract = test_machine_contract();
@@ -2977,100 +2749,6 @@ mod tests {
         expected.set_effective_command_line("console=other".to_owned());
         let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
         assert!(err.to_string().contains("command line"));
-    }
-
-    #[test]
-    fn validate_microvm_machine_contract_rejects_cpu_contract() {
-        let mut manifest = test_manifest();
-        let contract = test_machine_contract();
-        manifest.machine_contract = Some(contract.clone());
-        let mut expected = contract;
-        expected.set_cpu_compatibility_contract(vec![9, 9, 9]);
-        let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
-        assert!(err.to_string().contains("CPU compatibility"));
-    }
-
-    #[test]
-    fn validate_microvm_machine_contract_rejects_tsc_frequency() {
-        let mut manifest = test_manifest();
-        let contract = test_machine_contract();
-        manifest.machine_contract = Some(contract.clone());
-        let mut expected = contract;
-        expected.tsc_frequency_hz += 1;
-        let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
-        assert!(err.to_string().contains("TSC frequency"));
-    }
-
-    #[test]
-    fn validate_microvm_machine_contract_rejects_apic_frequency() {
-        let mut manifest = test_manifest();
-        let contract = test_machine_contract();
-        manifest.machine_contract = Some(contract.clone());
-        let mut expected = contract;
-        expected.apic_frequency_hz = expected.apic_frequency_hz.map(|frequency| frequency + 1);
-        let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
-        assert!(err.to_string().contains("APIC frequency"));
-    }
-
-    #[test]
-    fn validate_microvm_machine_contract_accepts_legacy_apic_frequency() {
-        let mut manifest = test_manifest();
-        let mut contract = test_machine_contract();
-        contract.apic_frequency_hz = None;
-        manifest.machine_contract = Some(contract.clone());
-
-        validate_microvm_machine_contract(&manifest, &contract).unwrap();
-    }
-
-    #[test]
-    fn platform_snapshot_checks_apic_frequency_parameter() {
-        for (parameter, frequency, valid) in [
-            ("", Some(1_000_000_000), true),
-            ("lapic_timer_hz=1000000000", Some(1_000_000_000), true),
-            ("lapic_timer_hz=200000000", Some(1_000_000_000), false),
-            ("lapic_timer_hz=1000000000", None, false),
-            (
-                "lapic_timer_hz=1000000000 lapic_timer_hz=1000000000",
-                Some(1_000_000_000),
-                false,
-            ),
-        ] {
-            let mut manifest = paired_scratch_manifest(&[0x5a; 512]);
-            manifest.snapshot_tier = SNAPSHOT_TIER_PLATFORM.to_owned();
-            manifest.restore_policy = SNAPSHOT_RESTORE_POLICY_CLONE.to_owned();
-            manifest.consumed_config_sections = SNAPSHOT_CONFIG_INVARIANTS;
-            let contract = manifest.machine_contract.as_mut().unwrap();
-            for block in contract
-                .microvm_sandbox_blocks
-                .iter_mut()
-                .filter(|block| block.read_only)
-            {
-                block.identity_kind = "unbound".to_owned();
-                block.identity.clear();
-            }
-            let scratch = contract.microvm_sandbox_blocks.last_mut().unwrap();
-            scratch.identity_kind = "fresh".to_owned();
-            scratch.identity.clear();
-            scratch.artifact.clear();
-            contract.apic_frequency_hz = frequency;
-            contract.set_effective_command_line(format!(
-                "console=hvc0 nvx_snapshot_tier=platform tsc_early_khz=1000000 {parameter}"
-            ));
-            let result = validate_manifest_version(&manifest);
-            if valid {
-                result.unwrap();
-            } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("LAPIC frequency does not match")
-                );
-            }
-        }
-        assert!(platform_command_line_token_is_invariant(
-            "lapic_timer_hz=200000000"
-        ));
     }
 
     #[test]
@@ -3134,17 +2812,6 @@ mod tests {
 
         let error = validate_microvm_machine_contract(&manifest, &contract).unwrap_err();
         assert!(error.to_string().contains("not canonical"));
-    }
-
-    #[test]
-    fn validate_microvm_machine_contract_rejects_clock_policy() {
-        let mut manifest = test_manifest();
-        let contract = test_machine_contract();
-        manifest.machine_contract = Some(contract.clone());
-        let mut expected = contract;
-        expected.clock_policy = "freeze_during_downtime".to_owned();
-        let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
-        assert!(err.to_string().contains("clock policy"));
     }
 
     #[test]
@@ -3349,10 +3016,8 @@ mod tests {
                 512 * MB,
                 Some(512 * MB + 1),
                 Vec::new(),
-                std::time::SystemTime::now().into(),
-                1_000_000_000,
-                Some(1_000_000_000),
-                vec![1],
+                crate::snapshot::time::tests::test_time_contract(),
+                crate::snapshot::time::tests::test_cpu_profile(),
             )
             .is_err()
         );
@@ -3391,20 +3056,13 @@ mod tests {
         );
     }
 
-    fn canonical_worker_platform_command_line(
-        tsc_frequency_hz: u64,
-        processor_count: u32,
-    ) -> String {
-        worker_platform_command_line(tsc_frequency_hz, processor_count, &[])
+    fn canonical_worker_platform_command_line(processor_count: u32) -> String {
+        worker_platform_command_line(processor_count, &[])
     }
 
     /// Returns the worker's effective platform command line with the caller's
     /// `user_args`, such as `--cmdline maxcpus=1`, after the sandbox tokens.
-    fn worker_platform_command_line(
-        tsc_frequency_hz: u64,
-        processor_count: u32,
-        user_args: &[&str],
-    ) -> String {
+    fn worker_platform_command_line(processor_count: u32, user_args: &[&str]) -> String {
         let mut args = vec![
             "nvx_sandbox=1".to_owned(),
             "nvx_config=0xd0010000,65536".to_owned(),
@@ -3414,10 +3072,7 @@ mod tests {
             openvmm_defs::microvm::build_microvm_control_command_line(&args, true).unwrap();
         openvmm_defs::microvm::append_microvm_processor_limit(&mut command_line, processor_count)
             .unwrap();
-        command_line.push_str(&format!(
-            " nvx_snapshot_tier=platform tsc_early_khz={}",
-            tsc_frequency_hz / 1000
-        ));
+        command_line.push_str(" nvx_snapshot_tier=platform");
         openvmm_defs::microvm::append_microvm_virtio_discovery(
             &mut command_line,
             None,
@@ -3458,17 +3113,15 @@ mod tests {
         scratch.identity.clear();
         scratch.artifact.clear();
         let processor_count = u32::try_from(contract.topology.apic_ids.len()).unwrap();
-        contract.set_effective_command_line(canonical_worker_platform_command_line(
-            contract.tsc_frequency_hz,
-            processor_count,
-        ));
+        contract
+            .set_effective_command_line(canonical_worker_platform_command_line(processor_count));
     }
 
     #[test]
-    fn abi_v2_snapshot_tier_contract_is_canonical() {
+    fn abi_v3_snapshot_tier_contract_is_canonical() {
         let scratch = vec![0x5a; 512];
         let mut manifest = paired_scratch_manifest(&scratch);
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
 
         manifest.snapshot_tier = SNAPSHOT_TIER_INSTANCE_CHECKPOINT.to_owned();
         manifest.restore_policy = SNAPSHOT_RESTORE_POLICY_RESUME.to_owned();
@@ -3480,19 +3133,19 @@ mod tests {
             .set_effective_command_line(
                 "console=hvc0 nvx_snapshot_tier=instance-checkpoint".to_owned(),
             );
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
 
         manifest.snapshot_tier = SNAPSHOT_TIER_WORKLOAD_START.to_owned();
         manifest.restore_policy = SNAPSHOT_RESTORE_POLICY_CLONE.to_owned();
-        assert!(validate_manifest_version(&manifest).is_err());
+        assert!(validate_manifest_contents(&manifest).is_err());
 
         manifest.snapshot_tier = SNAPSHOT_TIER_PLATFORM.to_owned();
         manifest.restore_policy = SNAPSHOT_RESTORE_POLICY_CLONE.to_owned();
         manifest.consumed_config_sections = SNAPSHOT_CONFIG_INVARIANTS;
-        assert!(validate_manifest_version(&manifest).is_err());
+        assert!(validate_manifest_contents(&manifest).is_err());
 
         make_platform_snapshot(&mut manifest);
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
     }
 
     #[test]
@@ -3507,14 +3160,14 @@ mod tests {
         ));
 
         assert!(
-            validate_manifest_version(&manifest)
+            validate_manifest_contents(&manifest)
                 .unwrap_err()
                 .to_string()
                 .contains("contains tenant or unsupported configuration")
         );
 
         make_platform_snapshot(&mut manifest);
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
 
         let contract = manifest.machine_contract.as_mut().unwrap();
         contract.set_effective_command_line(
@@ -3523,7 +3176,7 @@ mod tests {
                 .replace("nvx_config=0xd0010000,65536", "nvx_config=tenant-data"),
         );
         assert!(
-            validate_manifest_version(&manifest)
+            validate_manifest_contents(&manifest)
                 .unwrap_err()
                 .to_string()
                 .contains("contains tenant or unsupported configuration")
@@ -3543,7 +3196,7 @@ mod tests {
         );
 
         assert!(
-            validate_manifest_version(&manifest)
+            validate_manifest_contents(&manifest)
                 .unwrap_err()
                 .to_string()
                 .contains("processor capacity")
@@ -3560,7 +3213,6 @@ mod tests {
         make_platform_snapshot(&mut manifest);
         let contract = manifest.machine_contract.as_mut().unwrap();
         contract.set_effective_command_line(worker_platform_command_line(
-            contract.tsc_frequency_hz,
             capacity,
             &[&format!("maxcpus={boot_online}")],
         ));
@@ -3579,7 +3231,7 @@ mod tests {
                 .split_ascii_whitespace()
                 .any(|token| token == "nr_cpus=4")
         );
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
         validate_machine_contract_shape(contract, manifest.memory_size_bytes, manifest.vp_count)
             .unwrap();
         assert_eq!(contract.boot_online_vp_count, 1);
@@ -3602,7 +3254,7 @@ mod tests {
         manifest.machine_contract.as_mut().unwrap().topology =
             microvm_snapshot_topology(4).unwrap();
         make_platform_snapshot(&mut manifest);
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
         let error = validate_restore_online_vp_count(&manifest, 4).unwrap_err();
         assert!(error.to_string().contains("does not declare"), "{error:#}");
     }
@@ -3635,40 +3287,10 @@ mod tests {
         for (user_args, boot_online, expected) in cases {
             let mut manifest = platform_snapshot_with_boot_online(4, 1);
             let contract = manifest.machine_contract.as_mut().unwrap();
-            contract.set_effective_command_line(worker_platform_command_line(
-                contract.tsc_frequency_hz,
-                4,
-                user_args,
-            ));
+            contract.set_effective_command_line(worker_platform_command_line(4, user_args));
             contract.boot_online_vp_count = boot_online;
-            let error = format!("{:#}", validate_manifest_version(&manifest).unwrap_err());
+            let error = format!("{:#}", validate_manifest_contents(&manifest).unwrap_err());
             assert!(error.contains(expected), "{user_args:?}: {error}");
-        }
-    }
-
-    #[test]
-    fn platform_snapshot_rejects_invalid_tsc_frequency_tokens() {
-        let scratch = vec![0x5a; 512];
-        for invalid in [
-            "",
-            "tsc_early_khz=999999",
-            "tsc_early_khz=1000000 tsc_early_khz=1000000",
-        ] {
-            let mut manifest = paired_scratch_manifest(&scratch);
-            make_platform_snapshot(&mut manifest);
-            let contract = manifest.machine_contract.as_mut().unwrap();
-            contract.set_effective_command_line(
-                contract
-                    .effective_command_line
-                    .replace("tsc_early_khz=1000000", invalid),
-            );
-
-            assert!(
-                validate_manifest_version(&manifest)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("TSC frequency does not match")
-            );
         }
     }
 
@@ -3687,44 +3309,40 @@ mod tests {
             "earlycon=xe9 console=hvc1 reboot=t panic=-1 \
                   nvx_sandbox=1 nvx_config=0xd0010000,65536 nr_cpus=2 \
                  nvx_snapshot_tier=platform \
-                 tsc_early_khz=1000000 \
                  virtio_mmio.device=0x1000@0xd0002000:7 \
                  virtio_mmio.device=0x1000@0xd0003000:4 \
                  virtio_mmio.device=0x1000@0xd0006000:11 \
              virtio_mmio.device=0x1000@0xd0007000:3 \
              nvx_control_tty=hvc2"
         );
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
     }
 
     #[test]
-    fn platform_time_abi_snapshot_carries_no_clock_token() {
+    fn platform_snapshot_carries_no_clock_token() {
         let scratch = vec![0x5a; 512];
         let mut manifest = paired_scratch_manifest(&scratch);
         make_platform_snapshot(&mut manifest);
-        crate::snapshot::time::set_time_abi_records(
-            &mut manifest,
-            crate::snapshot::time::tests::test_time_contract(),
-            crate::snapshot::time::tests::test_cpu_profile(),
-        )
-        .unwrap();
-        let contract = manifest.machine_contract.as_mut().unwrap();
-        contract.set_effective_command_line(
-            contract
-                .effective_command_line
-                .replace(" tsc_early_khz=1000000", ""),
-        );
-        validate_manifest_version(&manifest).unwrap();
+        validate_manifest_contents(&manifest).unwrap();
+        let canonical = manifest
+            .machine_contract
+            .as_ref()
+            .unwrap()
+            .effective_command_line
+            .clone();
 
-        let contract = manifest.machine_contract.as_mut().unwrap();
-        contract.set_effective_command_line(format!(
-            "{} tsc_early_khz=2100000",
-            contract.effective_command_line
-        ));
-        let err = validate_manifest_version(&manifest)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("[E_CMDLINE_CLOCK_TOKEN]"), "{err}");
+        for token in ["tsc_early_khz=2100000", "lapic_timer_hz=200000000"] {
+            manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .set_effective_command_line(format!("{canonical} {token}"));
+            let err = validate_manifest_contents(&manifest)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("[E_CMDLINE_CLOCK_TOKEN]"), "{err}");
+            assert!(!platform_command_line_token_is_invariant(token));
+        }
     }
 
     #[test]
@@ -3750,38 +3368,12 @@ mod tests {
                 .set_effective_command_line(
                     canonical.replace("nvx_control_tty=hvc2", invalid_control),
                 );
-            assert!(validate_manifest_version(&manifest).is_err());
+            assert!(validate_manifest_contents(&manifest).is_err());
         }
     }
 
     #[test]
-    fn legacy_formats_reject_abi_v2_blocks() {
-        let scratch = vec![0x5a_u8; 1024];
-        for (version, magic) in [
-            (LEGACY_MANIFEST_VERSION, LEGACY_SNAPSHOT_FORMAT_MAGIC),
-            (PREVIOUS_MANIFEST_VERSION, PREVIOUS_SNAPSHOT_FORMAT_MAGIC),
-        ] {
-            let mut manifest = paired_scratch_manifest(&scratch);
-            manifest.version = version;
-            manifest.format_magic = magic.to_vec();
-            manifest.snapshot_tier.clear();
-            manifest.restore_policy.clear();
-            manifest.consumed_config_sections = 0;
-            if version == LEGACY_MANIFEST_VERSION {
-                manifest.state_sha256 = vec![0; SHA256_SIZE];
-                manifest.memory_sha256 = vec![0; SHA256_SIZE];
-            }
-            let error = validate_manifest(&manifest, "x86_64", 1024, 2, 4096).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("cannot contain microVM sandbox blocks")
-            );
-        }
-    }
-
-    #[test]
-    fn abi_v2_contract_rejects_scratch_without_a_lower_layer() {
+    fn abi_v3_contract_rejects_scratch_without_a_lower_layer() {
         let scratch = vec![0x5a_u8; 1024];
         let mut manifest = paired_scratch_manifest(&scratch);
         manifest
@@ -3801,7 +3393,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v2_contract_rejects_the_retired_runtime_and_custom_layers() {
+    fn abi_v3_contract_rejects_the_retired_runtime_and_custom_layers() {
         let scratch = vec![0x5a_u8; 1024];
         for role in ["runtime", "custom"] {
             // In place of the distro layer.

@@ -23,20 +23,32 @@ The manifest is a protobuf message defined as
 in `openvmm/openvmm_helpers/src/snapshot.rs`, encoded using the `mesh`
 crate's protobuf encoding.
 
-New snapshots use manifest version 5. The legacy `state_sha256` and
-`memory_sha256` protobuf tags remain reserved so version 2 manifests can be
-decoded; versions 3 through 5 require both fields to be absent. Restore accepts
-versions 2 through 4 for compatibility. Tiered microVM snapshots require version
-5, which records capture tier, clone/resume policy, and consumed configuration
-sections. Field 18 holds the snapshot ID that SaveVM and the command line's
-`save-snapshot` generate, which RestoreVM can require; a microVM capture records
-the zero ID, which stands for none.
+Every snapshot uses manifest version 2 with format magic
+`OPENVMM_SNAPSHOT_V2\0`. Restore rejects any other version or magic with
+`E_SNAPSHOT_VERSION`, which asks for a recapture. It decodes the version,
+field 1, and then the magic, field 10, each alone before the rest of the
+manifest, since earlier formats give some fields other types: version 6, the
+manifest of earlier releases, keeps its machine contract in field 11, and the
+first version 2, which has no magic, keeps artifact digests in fields 9 and 10.
+A microVM snapshot's machine contract carries the NVX time ABI records (the
+time contract and the CPU profile record), and a host-driven standard-machine
+snapshot has no machine contract. Tiered microVM snapshots record capture
+tier, clone/resume policy, and consumed configuration sections. Field 18 holds
+the snapshot ID that SaveVM and the command line's `save-snapshot` generate,
+which RestoreVM can require; a microVM capture records the zero ID, which
+stands for none. A manifest without the field, such as one of version 2 that
+predates it, reads with the zero ID too, which RestoreVM refuses only when it
+expects an ID. Restore decodes the ID alone, after the magic, and refuses a
+manifest whose field 18 is not a GUID of 16 bytes as malformed before it
+decodes the rest. The ID joined version 2 without a new version: it moves no
+field and changes no field's type, and a manifest without it keeps its
+meaning.
 
 The default format is a local machine-state contract, not an authenticated
-container. All versions receive the same regular-file, no-follow/no-reparse,
+container. Every snapshot receives the same regular-file, no-follow/no-reparse,
 bounded decoding, exact-length, inventory, and machine-contract validation,
 but the on-disk format does not authenticate same-length payload changes.
-Versions 4 and 5 record the SHA-256 and exact length of `scratch.img`, because guest
+A paired capture records the SHA-256 and exact length of `scratch.img`, because guest
 RAM and a mounted writable filesystem must be restored as one exact pair.
 Export or transport layers must provide broader integrity and authentication
 outside this format.
@@ -222,8 +234,23 @@ Key unsupported categories:
 
 ## Extending the format
 
-When adding new fields to `SnapshotManifest`, use the next available mesh
-tag number. The protobuf encoding is forward-compatible: older readers will
+The manifest, `SnapshotManifest`, shares its field numbers with upstream
+OpenVMM's manifest, version 1, as this table shows. The messages of the device
+state in `state.bin`, such as the `virt.x86.VpSavedState` of
+[VP state elements](#vp-state-elements), number their fields on their own.
+
+| Fields | Holder |
+| --- | --- |
+| 1-7 | Upstream's manifest: `version`, `created_at`, `openvmm_version`, `memory_size_bytes`, `vp_count`, `page_size`, and `architecture` |
+| 8-15 | This format: `state_size_bytes`, `machine_contract`, `format_magic`, `saved_state_schema_version`, `saved_state_root_type`, `snapshot_tier`, `restore_policy`, and `consumed_config_sections` |
+| 16, 17 | Free |
+| 18 | Upstream's `snapshot_id`, which its SaveVM API records |
+| 19, 20 | Reserved by upstream for `compatibility_bundle_digest` and `memory_artifacts` |
+| 21 and later | Free |
+
+When adding new fields to `SnapshotManifest`, use the next free mesh tag
+number, never 19 or 20.
+The protobuf encoding is forward-compatible: older readers will
 ignore unknown fields. However, removing or reordering existing fields is a
 breaking change. See [Save State](contrib/save-state.md) for the full set of
 compatibility rules.

@@ -159,7 +159,6 @@ fn microvm_restore_request(
         log_id: String::new(),
         microvm_snapshot: Some(vmservice::MicrovmSnapshotConfig {
             restore_path: snapshot_path.to_string_lossy().into_owned(),
-            restore_entropy: true,
             restore_processor_count: 1,
             restore_memory_bytes,
             restore_ready_path: restore_ready_path.to_string_lossy().into_owned(),
@@ -374,14 +373,16 @@ if [ $((status & 8)) -eq 0 ]; then
     while :; do sleep 1; done
 fi
 write_port 234 165
-index=0
-while [ "$index" -lt 19 ]; do
-    read_port 233 >/dev/null
-    index=$((index + 1))
-done
+magic="$(read_port 233) $(read_port 233) $(read_port 233) $(read_port 233)"
+flags=$(read_port 233)
 target=$(read_port 233)
 range_count=$(read_port 233)
-remaining=$((range_count * 16 + 64))
+if [ "$magic" != "79 86 82 1" ] || [ $((flags & 4)) -eq 0 ]; then
+{}
+    write_port 1540 255
+    while :; do sleep 1; done
+fi
+remaining=$((17 + range_count * 16 + 64 + 16))
 index=0
 while [ "$index" -lt "$remaining" ]; do
     read_port 233 >/dev/null
@@ -419,6 +420,7 @@ while :; do sleep 1; done
         portb_output(READY_MARKER)?,
         portb_output(SNAPSHOT_CONTINUED_MARKER)?,
         portb_output(b"RESTORE-PACKET-MISSING")?,
+        portb_output(b"RESTORE-PACKET-INVALID")?,
         portb_output(b"RESTORE-TARGET-INVALID")?,
         portb_output(b"RESTORE-TARGET=1 MEMORY-RANGES=0")?,
         portb_output(b"RESTORE-TARGET=1 MEMORY-RANGES=1")?,

@@ -4,6 +4,8 @@
 //! Writes and checks the host CPU fingerprint for `--cpu-fingerprint`.
 
 use anyhow::Context;
+use cpu_profile::ProfileError;
+use cpu_profile::ProfileErrorCode;
 use cpu_profile::fingerprint::CpuFingerprint;
 use cpu_profile::fingerprint::ToolIdentity;
 use cpu_profile::host::HostIdentity;

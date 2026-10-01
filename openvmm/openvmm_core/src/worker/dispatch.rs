@@ -3,7 +3,6 @@
 
 mod acpi_pcie;
 mod amd_iommu_wiring;
-mod clock;
 mod device_removal;
 mod dump;
 mod ecam_config_access;
@@ -351,19 +350,18 @@ impl Worker for VmWorker {
         let hypervisor = block_on(ResourceResolver::new().resolve(parameters.hypervisor, ()))
             .context("failed to resolve hypervisor backend")?;
 
-        let mut vm = block_on(InitializedVm::new(
+        let vm = block_on(InitializedVm::new(
             VmTaskDriverSource::new(ThreadDriverBackend::new(device_driver)),
             hypervisor.0,
             manifest,
             parameters.guest_ram,
         ))?;
-        restore::validate_restore_cpu_contract(vm.partition.as_ref(), restore_params.cpu_contract)?;
         let saved_state = parameters
             .saved_state
             .map(|m| m.parse())
             .transpose()
             .context("failed to decode saved state")?;
-        microvm_params.prepare_cold_boot(&mut vm, saved_state.is_some())?;
+        microvm_params.check_cold_boot(&vm, saved_state.is_some())?;
 
         let mut vm =
             block_with_io(|_| vm.load(saved_state, parameters.notify, restore_params.state))?;
@@ -1172,6 +1170,20 @@ impl InitializedVm {
             .map(|n| n.mem.as_ref().map_or(0, |m| m.mem_size))
             .collect();
 
+        // A time ABI snapshot records how long before the capture anchor VM
+        // time stopped, measured on the anchor's host monotonic clock.
+        #[cfg(guest_arch = "x86_64")]
+        let vmtime_keeper =
+            if cfg.machine_profile == MachineProfile::Microvm && cfg.microvm.time_abi.is_some() {
+                VmTimeKeeper::with_stop_clock(
+                    &driver_source.simple(),
+                    VmTime::from_100ns(0),
+                    time_abi::host_monotonic_ns,
+                )
+            } else {
+                VmTimeKeeper::new(&driver_source.simple(), VmTime::from_100ns(0))
+            };
+        #[cfg(not(guest_arch = "x86_64"))]
         let vmtime_keeper = VmTimeKeeper::new(&driver_source.simple(), VmTime::from_100ns(0));
         let vmtime_source = vmtime_keeper
             .builder()
@@ -1320,11 +1332,6 @@ impl InitializedVm {
             }
             _ => (None, None),
         };
-        #[cfg(guest_arch = "x86_64")]
-        let versioned_cpu_contract =
-            microvm::uses_versioned_cpu_contract(cfg.machine_profile) && time_abi_config.is_none();
-        #[cfg(not(guest_arch = "x86_64"))]
-        let versioned_cpu_contract = microvm::uses_versioned_cpu_contract(cfg.machine_profile);
 
         let partition_prototype = openvmm_defs::profile::ProfileSpan::start();
         let proto = hypervisor
@@ -1338,7 +1345,6 @@ impl InitializedVm {
                 device_assignment_msi_iova_range,
                 user_mode_memory_faults,
                 lazy_memory_registration,
-                versioned_cpu_contract,
                 #[cfg(guest_arch = "x86_64")]
                 time_abi: time_abi_config,
             })
@@ -2009,7 +2015,7 @@ impl InitializedVm {
         let state_units = StateUnits::new();
 
         let vmtime = state_units
-            .add("vmtime")
+            .add(VMTIME_UNIT_NAME)
             .advances_time()
             .spawn(driver_source.simple(), {
                 |recv| {

@@ -1,10 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! NVX time ABI v1 in the VM worker, selected by the hidden `--x-time-abi-v1`
-//! development switch: the partition configuration, the backend preflight
-//! and rate policy, the `time-abi` state unit, the capture records, and the
-//! restore clock.
+//! The NVX time ABI in the VM worker, which every microVM uses: the partition
+//! configuration, the backend preflight and rate policy, the `time-abi` state
+//! unit, the guest TSC's offset from the host TSC, which the VM measures at
+//! every start, the source of the host fields of time samples, the capture
+//! records, and the restore clock.
 
 #![cfg(guest_arch = "x86_64")]
 
@@ -24,6 +25,8 @@ use openvmm_defs::time_abi::SnapshotTimeContract;
 use openvmm_defs::time_abi::TimeCapture;
 use openvmm_defs::time_abi::decode_effective_cpuid;
 use openvmm_defs::time_abi::encode_effective_cpuid;
+use openvmm_defs::worker::SavedState;
+use parking_lot::Mutex;
 use state_unit::SpawnedUnit;
 use state_unit::StateUnit;
 use state_unit::StateUnits;
@@ -531,6 +534,8 @@ pub(super) fn capture_records(
             host_id: identity.host_id.to_vec(),
             host_boot_id: identity.boot_id.to_vec(),
             capture_generation: state.generation,
+            // Recorded once the saved state holds the VM-time cut.
+            vm_time_cut_to_anchor_ns: 0,
         },
         cpu_profile: SnapshotCpuProfile {
             id: pinned.id.to_owned(),
@@ -540,6 +545,63 @@ pub(super) fn capture_records(
             capture_cpu_signature: virt::time_abi::surface::host_cpu_signature().unwrap_or(0),
         },
     })
+}
+
+/// Reads host monotonic time on the clock that the capture anchor samples,
+/// for the VM time keeper to record when VM time stops.
+pub(super) fn host_monotonic_ns() -> Option<u64> {
+    virt::time_abi::host::sample_host_time()
+        .ok()
+        .map(|sample| sample.monotonic_ns)
+}
+
+fn vm_time_cut_to_anchor_ns(
+    capture_monotonic_ns: u64,
+    stop_monotonic_ns: u64,
+) -> anyhow::Result<u64> {
+    capture_monotonic_ns
+        .checked_sub(stop_monotonic_ns)
+        .context("time ABI capture anchor precedes the saved VM-time cut")
+}
+
+fn read_vm_time_cut(
+    contract: &SnapshotTimeContract,
+    saved_state: &SavedState,
+) -> anyhow::Result<u64> {
+    let unit = saved_state
+        .units
+        .iter()
+        .find(|unit| unit.name == super::VMTIME_UNIT_NAME)
+        .context("snapshot saved state is missing vmtime")?;
+    let vmtime: vmcore::vmtime::SavedState = unit
+        .state
+        .parse()
+        .context("failed to decode vmtime saved state")?;
+    let stop_monotonic_ns = vmtime
+        .stop_host_time()
+        .context("snapshot vmtime state is missing its stop host-clock sample")?;
+    let cut_to_anchor_ns =
+        vm_time_cut_to_anchor_ns(contract.capture_monotonic_ns, stop_monotonic_ns)?;
+    let mut candidate = contract.clone();
+    candidate.vm_time_cut_to_anchor_ns = cut_to_anchor_ns;
+    candidate.vm_time_downtime_ns(0)?;
+    Ok(cut_to_anchor_ns)
+}
+
+/// Records how much earlier VM time stopped than the public capture anchor,
+/// on the host monotonic clock that the anchor samples, so that a host
+/// wall-clock step cannot enter the interval.
+///
+/// Fails, leaving `contract` unchanged, if the saved state does not recover
+/// the cut, so that the capture fails rather than publish a snapshot whose
+/// restore would misplace VM time.
+pub(super) fn record_vm_time_cut(
+    contract: &mut SnapshotTimeContract,
+    saved_state: &SavedState,
+) -> anyhow::Result<()> {
+    contract.vm_time_cut_to_anchor_ns = read_vm_time_cut(contract, saved_state)
+        .context("failed to record the snapshot's VM-time cut")?;
+    Ok(())
 }
 
 impl LoadedVm {
@@ -590,6 +652,7 @@ impl LoadedVm {
             })?;
         let downtime =
             downtime.context("the backend set the TSC without selecting the downtime")?;
+        let vm_time_downtime_ns = input.contract.vm_time_downtime_ns(downtime.nanos)?;
         let tsc_set = started.elapsed();
         if let Some(step_ns) = downtime.host_wall_clock_step_ns {
             tracing::warn!(
@@ -603,9 +666,10 @@ impl LoadedVm {
             target = set.target,
             method = ?set.method,
             vps = set.readback.len(),
+            vm_time_cut_to_anchor_ns = input.contract.vm_time_cut_to_anchor_ns,
+            vm_time_downtime_ns,
             "time ABI synchronized TSC set"
         );
-
         // The LAPIC advance and the VM-time and RTC advance touch disjoint
         // state, since no backend's LAPIC reads VM time under the time ABI, so
         // they run concurrently. Both run to completion, so a failure never
@@ -621,7 +685,7 @@ impl LoadedVm {
         };
         let vm_time_advance = async move {
             let result = state_units
-                .advance_time(Duration::from_nanos(downtime_ns))
+                .advance_time(Duration::from_nanos(vm_time_downtime_ns))
                 .await;
             (result, started.elapsed())
         };
@@ -1018,5 +1082,71 @@ mod tests {
                 assert_eq!(code(selected), "E_CPU_GENERATION");
             }
         }
+    }
+
+    fn test_time_contract() -> SnapshotTimeContract {
+        SnapshotTimeContract {
+            time_abi_version: TIME_ABI_VERSION,
+            tsc_frequency_hz: 2_000_000_000,
+            tsc_tolerance_ppm: 250,
+            apic_frequency_hz: 1_000_000_000,
+            capture_tsc: 1000,
+            capture_utc_ns: 2_000_000_000,
+            capture_monotonic_ns: 2_000_000_000,
+            host_clock: "linux-boottime".to_string(),
+            host_id: vec![0; 16],
+            host_boot_id: vec![0; 16],
+            capture_generation: 1,
+            vm_time_cut_to_anchor_ns: 0,
+        }
+    }
+
+    #[test]
+    fn vm_time_cut_is_the_interval_to_the_capture_anchor() {
+        assert_eq!(
+            vm_time_cut_to_anchor_ns(2_000_000_000, 1_500_000_000).unwrap(),
+            500_000_000
+        );
+        assert!(vm_time_cut_to_anchor_ns(2_000_000_000, 3_000_000_000).is_err());
+    }
+
+    #[test]
+    fn missing_vm_time_stop_sample_fails_the_capture() {
+        let mut contract = test_time_contract();
+        let vmtime = vmcore::vmtime::SavedState::from_vmtime(vmcore::vmtime::VmTime::from_100ns(0));
+        let saved_state = SavedState {
+            units: vec![state_unit::SavedStateUnit {
+                name: crate::worker::dispatch::VMTIME_UNIT_NAME.to_string(),
+                state: SavedStateBlob::new(vmtime),
+            }],
+            inventory: vec![crate::worker::dispatch::VMTIME_UNIT_NAME.to_string()],
+        };
+        contract.vm_time_cut_to_anchor_ns = 1;
+        record_vm_time_cut(&mut contract, &saved_state).unwrap_err();
+        assert_eq!(contract.vm_time_cut_to_anchor_ns, 1);
+    }
+
+    #[pal_async::async_test]
+    async fn vm_time_cut_ignores_a_host_wall_clock_step(driver: pal_async::DefaultDriver) {
+        let mut keeper = vmcore::vmtime::VmTimeKeeper::with_stop_clock(
+            &driver,
+            vmcore::vmtime::VmTime::from_100ns(0),
+            || Some(1_500_000_000),
+        );
+        keeper.start().await;
+        keeper.stop().await;
+        let saved_state = SavedState {
+            units: vec![state_unit::SavedStateUnit {
+                name: crate::worker::dispatch::VMTIME_UNIT_NAME.to_string(),
+                state: SavedStateBlob::new(keeper.save()),
+            }],
+            inventory: vec![crate::worker::dispatch::VMTIME_UNIT_NAME.to_string()],
+        };
+        let mut contract = test_time_contract();
+        // A host wall-clock step between the cut and the anchor moves UTC by
+        // an hour but leaves the monotonic clock alone.
+        contract.capture_utc_ns += 3_600_000_000_000;
+        record_vm_time_cut(&mut contract, &saved_state).unwrap();
+        assert_eq!(contract.vm_time_cut_to_anchor_ns, 500_000_000);
     }
 }

@@ -42,21 +42,22 @@ pub enum MicrovmPortbDrain {
     Close,
 }
 
-/// The microVM bidirectional portb console at ports `0xe9` and `0xea`.
+/// The microVM portb byte channel at ports `0xe9` and `0xea`, with the NVX
+/// time ABI time-sample window at `0xeb`. It takes no host input.
 #[derive(MeshPayload)]
 pub struct MicrovmPortbHandle {
     /// Host serial endpoint of the raw guest output, which portb never reads.
     pub io: Resource<SerialBackendHandle>,
     /// Fresh generation ID for this microVM instance.
     pub generation_id: [u8; 16],
-    /// Fresh entropy exposed only through the private restore-input selector.
-    pub restore_entropy: Vec<u8>,
     /// Requests to deliver accepted output before a snapshot capture or before
     /// terminating the VM process.
     pub output_drain: Option<mesh::Receiver<mesh::rpc::FailableRpc<MicrovmPortbDrain, ()>>>,
-    /// NVX time ABI v1 configuration: restore packet version 4 and the time
-    /// samples at port `0xeb`. `restore_entropy` must be empty when set.
-    pub time_abi: Option<MicrovmPortbTimeAbi>,
+    /// NVX time ABI configuration: the restore packet and the time samples
+    /// at port `0xeb`, whose host fields the platform's
+    /// [`TimeSampleSourceKind`](crate::microvm_time::TimeSampleSourceKind)
+    /// provides.
+    pub time_abi: MicrovmPortbTimeAbi,
 }
 
 /// NVX time ABI configuration of the portb device.
