@@ -158,7 +158,10 @@ pub trait StateUnit: InspectMut {
     /// requires a reset even if the previous restore failed.
     async fn restore(&mut self, buffer: SavedStateBlob) -> Result<(), RestoreError>;
 
-    /// Advance guest-visible time after restore. Most units derive their
+    /// Advance guest-visible time after restore, by `duration`, the time
+    /// that passed while the unit was stopped until the host instant
+    /// `resumed`, at which the guest's time resumed. A unit whose time stays
+    /// stopped until it starts runs it from `resumed`. Most units derive their
     /// deadlines from VM time and need no direct adjustment; only units added
     /// with [`UnitBuilder::advances_time`] receive this request.
     async fn advance_time(&mut self, _duration: std::time::Duration) -> anyhow::Result<()> {

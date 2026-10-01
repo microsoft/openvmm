@@ -13,6 +13,7 @@ use futures::StreamExt;
 use mesh::Receiver;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use pal_async::timer::Instant;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;

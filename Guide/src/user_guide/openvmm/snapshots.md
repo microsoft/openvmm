@@ -192,9 +192,11 @@ instead, with a configuration-change notification if the driver has set
 `DRIVER_OK`, and OpenVMM logs the failure. Once the guest resets the device,
 setting `DRIVER_OK` starts its queues again.
 
-For a tiered microVM restore, OpenVMM starts device workers with network,
-control, and filesystem input gated. The guest performs post-restore repair
-and writes the existing snapshot port (`0x605`) to acknowledge completion.
+For a tiered microVM restore, and for a restore that replaces the network
+policy of a snapshot without a tier, OpenVMM starts device workers with
+network, control, and filesystem input gated. The guest performs post-restore
+repair and writes the existing snapshot port (`0x605`) to acknowledge
+completion.
 OpenVMM stops at that exact post-write boundary, completes the deferred write
 while the vCPU is stopped, and then releases device input before resuming the
 vCPU. Until then, the guest's virtio-fs requests wait on their virtqueues, so

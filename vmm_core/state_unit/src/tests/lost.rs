@@ -18,6 +18,7 @@ use crate::run_unit;
 use futures::StreamExt;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use pal_async::timer::Instant;
 use std::time::Duration;
 use test_with_tracing::test;
 use vmcore::save_restore::NoSavedState;
