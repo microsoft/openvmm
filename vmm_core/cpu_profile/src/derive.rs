@@ -132,6 +132,38 @@ pub const ARCH_CAPABILITIES_ITS_NO: u64 = 1 << 62;
 pub const ARCH_CAPABILITIES_PINNED_MASK: u64 =
     hv_banks::ARCH_CAPABILITIES_BANK_MASK | ARCH_CAPABILITIES_ITS_NO;
 
+/// `CPUID.0x80000008:EBX[28]`, PSFD: predictive store forwarding can be
+/// disabled, through `SPEC_CTRL`.
+pub const AMD_PSFD: u32 = 1 << 28;
+
+/// `CPUID.0x80000008:EBX[29]`, `BTC_NO`: the CPU is not affected by branch
+/// type confusion.
+pub const AMD_BTC_NO: u32 = 1 << 29;
+
+/// The bits of `CPUID.(7,0):EDX` that enumerate Intel's speculation controls
+/// and `IA32_ARCH_CAPABILITIES`: IBRS and IBPB (26), STIBP (27),
+/// `IA32_ARCH_CAPABILITIES` (29), and SSBD (31). KVM sets them on AMD hosts
+/// too, and emulates the MSR, but AMD CPUs enumerate their speculation
+/// controls in `0x80000008` EBX and have no `IA32_ARCH_CAPABILITIES`, so AMD
+/// profiles clear them.
+pub const INTEL_SPECULATION_ENUMERATIONS: u32 = 1 << 26 | 1 << 27 | 1 << 29 | 1 << 31;
+
+/// `CPUID.(7,1):EDX[19]`, AVX10, whose version and vector lengths leaf `0x24`
+/// enumerates. Profiles clear it, because leaf `0x24` is not a data leaf:
+/// AVX10.1, its first version, has no instruction that the AVX-512 feature
+/// bits, which stay, do not enumerate.
+pub const AVX10: u32 = 1 << 19;
+
+/// Returns whether a CPUID whose `CPUID.(7,0):EDX` is `leaf7_edx` and whose
+/// `CPUID.0x80000008:EBX` is `ext8_ebx` enumerates a `SPEC_CTRL` control, as
+/// KVM's `guest_has_spec_ctrl_msr()` decides whether a guest may access
+/// `SPEC_CTRL`: Intel's IBRS (`EDX[26]`), or AMD's IBRS, STIBP, or SSBD
+/// (`EBX` bits 14, 15, and 24). AMD profiles keep [`AMD_PSFD`] only where it
+/// holds, and OpenVMM's KVM backend applies it to KVM's supported CPUID.
+pub fn has_spec_ctrl_control(leaf7_edx: u32, ext8_ebx: u32) -> bool {
+    leaf7_edx & 1 << 26 != 0 || ext8_ebx & (1 << 14 | 1 << 15 | 1 << 24) != 0
+}
+
 /// A CPU generation that profiles are derived for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KnownGeneration {
@@ -629,6 +661,8 @@ fn apply_policy(combined: &Table) -> Result<Table, DeriveError> {
         0,
         1 << 15 | 1 << 18 | 1 << 19 | 1 << 20,
     );
+    // CPUID.(7,1): no AVX10, whose leaf 0x24 keeps no data.
+    edit(&mut leaves, (0x7, Some(1)), 3, 0, AVX10);
     // CPUID.0x80000001: RDTSCP (time ABI).
     require(
         &leaves,
