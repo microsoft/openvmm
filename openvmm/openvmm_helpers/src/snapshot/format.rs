@@ -112,7 +112,16 @@ pub(super) fn validate_header(manifest: &SnapshotManifest) -> anyhow::Result<u64
 }
 
 /// Validates the manifest's capture tier, restore policy, and consumed
-/// configuration sections against its machine contract.
+/// configuration sections against its machine contract, and the NVX time ABI
+/// records of a machine contract that carries them.
 pub(super) fn validate_manifest_contents(manifest: &SnapshotManifest) -> anyhow::Result<()> {
-    microvm::validate_snapshot_tier(manifest)
+    microvm::validate_snapshot_tier(manifest)?;
+    if let Some(contract) = manifest
+        .machine_contract
+        .as_ref()
+        .filter(|contract| super::time::carries_time_abi_records(contract))
+    {
+        super::time::validate_time_abi_contract(contract)?;
+    }
+    Ok(())
 }
