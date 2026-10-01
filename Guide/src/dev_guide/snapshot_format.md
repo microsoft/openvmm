@@ -37,18 +37,28 @@ version or missing or different format identifiers before reading
 requires `memory.bin` to have the length that the manifest records. These
 checks don't authenticate the files or detect same-length corruption.
 
-Tiered microVM snapshots record capture tier, clone/resume policy, and
-consumed configuration sections. Field 18 holds the snapshot ID that SaveVM
-and the command line's `save-snapshot` generate, which RestoreVM can require;
-a microVM capture records the zero ID, which stands for none.
+Restore rejects any other version or magic with `E_SNAPSHOT_VERSION`, which
+asks for a recapture. It decodes the version, field 1, and then the magic,
+field 12, each alone before the rest of the manifest, since the manifests of
+earlier microVM releases, of versions 2 to 6, give some fields other types.
+A microVM snapshot's machine contract, field 9, carries the NVX time ABI
+records (the time contract and the CPU profile record), and a host-driven
+standard-machine snapshot has no machine contract. Tiered microVM snapshots
+record capture tier, clone/resume policy, and consumed configuration sections
+in fields 10, 11, and 15. Field 18 holds the snapshot ID that SaveVM and the
+command line's `save-snapshot` generate, which RestoreVM can require; a
+microVM capture records the zero ID, which stands for none. A manifest
+without the field reads with the zero ID too, which RestoreVM refuses only
+when it expects an ID. Restore decodes the ID alone, after the magic, and
+refuses a manifest whose field 18 is not a GUID of 16 bytes as malformed
+before it decodes the rest.
 
 The default format is a local machine-state contract, not an authenticated
 container. Every snapshot receives the same regular-file, no-follow/no-reparse,
 bounded decoding, exact-length, inventory, and machine-contract validation,
 but the on-disk format does not authenticate same-length payload changes.
-The manifest records the SHA-256 and exact length of a paired `scratch.img`,
-because guest RAM and a mounted writable filesystem must be restored as one
-exact pair.
+A paired capture records the SHA-256 and exact length of `scratch.img`, because guest
+RAM and a mounted writable filesystem must be restored as one exact pair.
 Export or transport layers must provide broader integrity and authentication
 outside this format.
 
@@ -233,8 +243,23 @@ Key unsupported categories:
 
 ## Extending the format
 
-When adding new fields to `SnapshotManifest`, use the next available mesh
-tag number. The protobuf encoding is forward-compatible: older readers will
+The manifest, `SnapshotManifest`, shares its field numbers with upstream
+OpenVMM's manifest, version 1, as this table shows. The messages of the device
+state in `state.bin`, such as the `virt.x86.VpSavedState` of
+[VP state elements](#vp-state-elements), number their fields on their own.
+
+| Fields | Holder |
+| --- | --- |
+| 1-7 | Upstream's manifest: `version`, `created_at`, `openvmm_version`, `memory_size_bytes`, `vp_count`, `page_size`, and `architecture` |
+| 8-15 | This format: `state_size_bytes`, `machine_contract`, `format_magic`, `saved_state_schema_version`, `saved_state_root_type`, `snapshot_tier`, `restore_policy`, and `consumed_config_sections` |
+| 16, 17 | Free |
+| 18 | Upstream's `snapshot_id`, which its SaveVM API records |
+| 19, 20 | Reserved by upstream for `compatibility_bundle_digest` and `memory_artifacts` |
+| 21 and later | Free |
+
+When adding new fields to `SnapshotManifest`, use the next free mesh tag
+number, never 19 or 20.
+The protobuf encoding is forward-compatible: older readers will
 ignore unknown fields. However, removing or reordering existing fields is a
 breaking change. See [Save State](contrib/save-state.md) for the full set of
 compatibility rules.

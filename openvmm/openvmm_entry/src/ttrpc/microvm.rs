@@ -24,7 +24,7 @@ use openvmm_defs::config::NumaNode;
 use openvmm_defs::config::NumaTopology;
 use openvmm_defs::config::VpAssignment;
 use openvmm_defs::config::X86TopologyConfig;
-use openvmm_defs::microvm::MICROVM_ABI_VERSION_2;
+use openvmm_defs::microvm::MICROVM_ABI_VERSION;
 use openvmm_defs::microvm::MachineProfile;
 use openvmm_defs::microvm::build_microvm_command_line;
 use openvmm_defs::worker::SharedMemoryFd;
@@ -45,7 +45,6 @@ use vm_resource::kind::SerialBackendHandle;
 use vm_resource::kind::VirtioDeviceHandle;
 use vmotherboard::ChipsetDeviceHandle;
 
-type RestoreTime = (Duration, u64, Option<u64>, Vec<u8>);
 type SerialPorts = [Option<Resource<SerialBackendHandle>>; 4];
 
 struct AuthoritativeRestore {
@@ -70,12 +69,14 @@ pub(super) struct CreateVm {
     active: bool,
     machine_profile: MachineProfile,
     processor_count: u32,
+    /// The requested CPU profile, `auto` unless `VMConfig.cpu_profile` names
+    /// another, as for `--cpu-profile`.
+    cpu_profile: String,
     authoritative_restore: Option<AuthoritativeRestore>,
     restore_console_config: Option<vmservice::VirtioConsoleConfig>,
     restore_filesystem_config: Option<vmservice::VirtioFs>,
     restored_filesystem: Option<RestoredFilesystem>,
     snapshot_destination: Option<PathBuf>,
-    restore_entropy: bool,
     restore_online_vp_count: Option<u32>,
     restore_gate_timeout: Duration,
     memory_capacity_bytes: u64,
@@ -84,7 +85,8 @@ pub(super) struct CreateVm {
     shared_memory: Option<SharedMemoryFd>,
     snapshot_restore_guards: Option<SnapshotRestoreGuards>,
     saved_state: Option<mesh::payload::message::ProtobufMessage>,
-    restore_time: Option<RestoreTime>,
+    /// The time ABI restore validated by the restore preflight.
+    restore_time: Option<crate::microvm::TimeAbiRestore>,
     snapshot_notify: Option<mesh::Sender<MicrovmSnapshotBoundaryRequest>>,
     snapshot_ready: Option<mesh::Sender<MicrovmSnapshotScratchPolicy>>,
     snapshot_requests: Option<mesh::Receiver<MicrovmSnapshotScratchPolicy>>,
@@ -114,7 +116,6 @@ impl CreateVm {
         let vmservice::MicrovmSnapshotConfig {
             destination_path,
             restore_path,
-            restore_entropy,
             restore_ready_path,
             restore_processor_count,
             restore_gate_timeout_ms,
@@ -150,10 +151,6 @@ impl CreateVm {
             "snapshot capture and restore paths are mutually exclusive"
         );
         anyhow::ensure!(
-            !restore_entropy || restore_path.is_some(),
-            "restore_entropy requires restore_path"
-        );
-        anyhow::ensure!(
             restore_online_vp_count.is_none() || restore_path.is_some(),
             "restore_processor_count requires restore_path"
         );
@@ -184,10 +181,8 @@ impl CreateVm {
                 manifest.vp_count,
                 crate::system_page_size(),
             )?;
-            let machine_contract = manifest
-                .machine_contract
-                .as_ref()
-                .context("microVM snapshot is missing its authoritative machine contract")?;
+            let machine_contract =
+                openvmm_helpers::snapshot::time::required_machine_contract(manifest)?;
             anyhow::ensure!(
                 machine_contract.machine_profile == "microvm",
                 "snapshot machine profile is not microvm"
@@ -239,6 +234,10 @@ impl CreateVm {
 
         let mut restore_console_config = None;
         let mut restore_filesystem_config = None;
+        let cpu_profile = requested_config
+            .as_ref()
+            .map(|config| config.cpu_profile.clone())
+            .unwrap_or_default();
         let req_config = if let Some(restore) = &authoritative_restore {
             let restore_profile =
                 ttrpc_machine_profile(restore.machine_contract.microvm_abi_version)?;
@@ -314,18 +313,22 @@ impl CreateVm {
             active || (snapshot_destination.is_none() && authoritative_restore.is_none()),
             "microVM snapshot options require the microVM machine profile"
         );
+        anyhow::ensure!(
+            active || cpu_profile.is_empty(),
+            "cpu_profile requires the microVM machine profile"
+        );
 
         Ok((
             Self {
                 active,
                 machine_profile,
                 processor_count,
+                cpu_profile: requested_cpu_profile(cpu_profile),
                 authoritative_restore,
                 restore_console_config,
                 restore_filesystem_config,
                 restored_filesystem: None,
                 snapshot_destination,
-                restore_entropy,
                 restore_online_vp_count,
                 restore_gate_timeout,
                 memory_capacity_bytes,
@@ -461,6 +464,11 @@ impl CreateVm {
                 restore.machine_contract.microvm_network.is_none(),
                 "ttrpc restore does not yet expose microVM network attachments"
             );
+            // The management endpoint restores with the snapshot's CPU
+            // profile and no time ABI test hooks. The preflight checks the
+            // requested profile against the snapshot's, as for
+            // `--cpu-profile`.
+            let hooks = virt::time_abi::TimeAbiTestHooks::default();
             let prepared = crate::snapshot_restore::prepare_snapshot_restore_for_config(
                 restore
                     .snapshot
@@ -470,43 +478,34 @@ impl CreateVm {
                 restore.selected_memory_size,
                 restore.vp_count,
                 Some((
-                    &self.source_hypervisor,
-                    &restore.machine_contract.effective_command_line,
-                    None,
-                    self.restored_filesystem.as_ref().map(|filesystem| {
-                        (
-                            &filesystem.config,
-                            Path::new(&filesystem.root_path),
-                            &filesystem.attachment,
-                        )
-                    }),
-                    restore
-                        .machine_contract
-                        .attachments
-                        .iter()
-                        .find(|attachment| attachment.stable_id == "console:microvm-virtio0"),
-                    None,
-                    restore.machine_contract.microvm_sandbox_blocks.clone(),
+                    (
+                        &self.source_hypervisor,
+                        &restore.machine_contract.effective_command_line,
+                        None,
+                        self.restored_filesystem.as_ref().map(|filesystem| {
+                            (
+                                &filesystem.config,
+                                Path::new(&filesystem.root_path),
+                                &filesystem.attachment,
+                            )
+                        }),
+                        restore
+                            .machine_contract
+                            .attachments
+                            .iter()
+                            .find(|attachment| attachment.stable_id == "console:microvm-virtio0"),
+                        None,
+                        restore.machine_contract.microvm_sandbox_blocks.clone(),
+                    ),
+                    crate::microvm::TimeAbiRestoreOptions {
+                        cpu_profile: &self.cpu_profile,
+                        hooks: &hooks,
+                    },
                 )),
-                None,
             )?;
-            let restore_time = match prepared
+            let restore_time = prepared
                 .restore_time
-                .context("microVM snapshot is missing its restore-time contract")?
-            {
-                crate::microvm::RestoreClock::Legacy(restore_time) => restore_time,
-                crate::microvm::RestoreClock::TimeAbi(_) => {
-                    anyhow::bail!("ttrpc restore does not support time ABI snapshots yet")
-                }
-            };
-            if !self.restore_entropy
-                && self.restore_online_vp_count.is_none()
-                && !restore.restore_memory_target_requested
-            {
-                tracing::warn!(
-                    "restoring cloned guest RNG state without fresh entropy injection; cryptographic workloads are unsafe"
-                );
-            }
+                .context("microVM snapshot is missing its time ABI records")?;
             self.shared_memory = Some(prepared.shared_memory);
             self.snapshot_restore_guards = Some(prepared.guards);
             self.saved_state = Some(prepared.saved_state);
@@ -725,36 +724,40 @@ impl CreateVm {
             self.resources.output_drain = Some(drain);
             requests
         });
-        let restore_memory_ranges = self
-            .authoritative_restore
-            .as_ref()
-            .map(|restore| restore.restore_memory_ranges.as_slice())
-            .unwrap_or_default();
-        let restore_memory_target_requested = self
-            .authoritative_restore
-            .as_ref()
-            .is_some_and(|restore| restore.restore_memory_target_requested);
-        let (generation_id, restore_entropy) = if self.restore_entropy
-            || self.restore_online_vp_count.is_some()
-            || restore_memory_target_requested
-        {
-            crate::microvm::fresh_microvm_restore_packet(
-                self.restore_online_vp_count,
-                restore_memory_target_requested,
-                restore_memory_ranges,
-            )?
-        } else {
-            (crate::microvm::fresh_microvm_generation_id()?, Vec::new())
+        let gate_required = self.restore_gate_required();
+        let (generation_id, restore) = match &self.restore_time {
+            Some(restore_time) => {
+                let restore = self
+                    .authoritative_restore
+                    .as_ref()
+                    .context("time ABI restore is missing its snapshot")?;
+                let (generation_id, base) = crate::microvm::restore_packet_base(
+                    restore_time.contract(),
+                    self.restore_online_vp_count,
+                    restore.restore_memory_target_requested,
+                    &restore.restore_memory_ranges,
+                    gate_required,
+                )?;
+                (
+                    generation_id,
+                    Some(self.resources.time_abi_restore_packet(base)),
+                )
+            }
+            None => (crate::microvm::fresh_microvm_generation_id()?, None),
         };
+        let time_abi = crate::microvm::time_abi_chipset(
+            devices,
+            &virt::time_abi::TimeAbiTestHooks::default(),
+            restore,
+        );
         devices.extend([
             ChipsetDeviceHandle {
                 name: MicrovmPortbHandle::ID.to_owned(),
                 resource: MicrovmPortbHandle {
                     io,
                     generation_id,
-                    restore_entropy,
                     output_drain,
-                    time_abi: None,
+                    time_abi,
                 }
                 .into_resource(),
             },
@@ -797,6 +800,24 @@ impl CreateVm {
         })
     }
 
+    /// Returns the time ABI parameters of the microVM: a restore uses the
+    /// snapshot's CPU profile and the next generation counter, and a cold
+    /// boot the requested profile.
+    fn time_abi_parameters(&self) -> openvmm_defs::time_abi::TimeAbiParameters {
+        let (cpu_profile, generation) = match &self.restore_time {
+            Some(restore_time) => (
+                restore_time.cpu_profile().id.clone(),
+                restore_time.contract().capture_generation.saturating_add(1),
+            ),
+            None => (self.cpu_profile.clone(), 0),
+        };
+        openvmm_defs::time_abi::TimeAbiParameters {
+            cpu_profile,
+            generation,
+            hooks: Default::default(),
+        }
+    }
+
     /// Applies machine-profile-specific values to an otherwise standard VM
     /// configuration.
     pub(super) fn apply_config(&self, config: &mut Config) {
@@ -810,6 +831,7 @@ impl CreateVm {
             }));
             config.hypervisor.with_hv = false;
             config.vmbus = None;
+            config.microvm.time_abi = Some(self.time_abi_parameters());
         }
         config.microvm.filesystem_bootstrap = self
             .authoritative_restore
@@ -1224,12 +1246,24 @@ impl CreateVm {
                 file,
             )?);
         }
-        let restore_gate_timeout = (self.restore_online_vp_count.is_some()
-            || self
-                .authoritative_restore
-                .as_ref()
-                .is_some_and(|restore| !restore.restore_memory_ranges.is_empty()))
-        .then_some(self.restore_gate_timeout);
+        let restore_gate_timeout = self
+            .restore_gate_required()
+            .then_some(self.restore_gate_timeout);
+        let restore_time = self
+            .restore_time
+            .take()
+            .map(|restore_time| -> anyhow::Result<_> {
+                let restore_record = self
+                    .resources
+                    .restore_time_record
+                    .take()
+                    .context("time ABI restore is missing its restore packet")?;
+                Ok(restore_time.into_input(
+                    restore_record,
+                    self.resources.restore_packet_selected.take(),
+                ))
+            })
+            .transpose()?;
         Ok(WorkerFields {
             saved_state: self.saved_state.take(),
             shared_memory: self.shared_memory.take(),
@@ -1237,11 +1271,21 @@ impl CreateVm {
             snapshot_restore_guards: self.snapshot_restore_guards.take(),
             snapshot_boundary_requests: self.resources.snapshot_requests.take(),
             snapshot_ready: self.snapshot_ready.take(),
-            snapshot_capture_enabled: self.snapshot_destination.is_some(),
-            restore_time: self.restore_time.take(),
+            restore_time,
             restore_gate_timeout,
             restore_vp_count: self.restore_online_vp_count,
         })
+    }
+
+    /// Returns whether a restore arms the post-restore input gate, which the
+    /// guest acknowledges through port `0x605`: with a restore-time VP or RAM
+    /// target.
+    fn restore_gate_required(&self) -> bool {
+        self.restore_online_vp_count.is_some()
+            || self
+                .authoritative_restore
+                .as_ref()
+                .is_some_and(|restore| !restore.restore_memory_ranges.is_empty())
     }
 
     /// Converts the remaining state into VM-controller launch fields.
@@ -1276,8 +1320,7 @@ pub(super) struct WorkerFields {
     pub(super) snapshot_restore_guards: Option<SnapshotRestoreGuards>,
     pub(super) snapshot_boundary_requests: Option<mesh::Receiver<MicrovmSnapshotBoundaryRequest>>,
     pub(super) snapshot_ready: Option<mesh::Sender<MicrovmSnapshotScratchPolicy>>,
-    pub(super) snapshot_capture_enabled: bool,
-    pub(super) restore_time: Option<RestoreTime>,
+    pub(super) restore_time: Option<openvmm_defs::time_abi::RestoreTimeInput>,
     pub(super) restore_gate_timeout: Option<Duration>,
     pub(super) restore_vp_count: Option<u32>,
 }
@@ -1336,10 +1379,22 @@ fn openvmm_machine_profile(profile: vmservice::vm_config::MachineProfile) -> Mac
 
 fn ttrpc_machine_profile(abi_version: u32) -> anyhow::Result<vmservice::vm_config::MachineProfile> {
     anyhow::ensure!(
-        abi_version == MICROVM_ABI_VERSION_2,
-        "unsupported microVM ABI version {abi_version}; this OpenVMM supports version {MICROVM_ABI_VERSION_2}"
+        abi_version == MICROVM_ABI_VERSION,
+        "unsupported microVM ABI version {abi_version}; this OpenVMM supports version {MICROVM_ABI_VERSION}"
     );
     Ok(vmservice::vm_config::MachineProfile::Microvm)
+}
+
+/// Returns the CPU profile that `VMConfig.cpu_profile` requests: `auto` for
+/// an empty value, as for an absent `--cpu-profile`, and the value
+/// otherwise, which the worker or the restore preflight validates as it
+/// validates `--cpu-profile`.
+fn requested_cpu_profile(requested: String) -> String {
+    if requested.is_empty() {
+        cpu_profile::AUTO.to_owned()
+    } else {
+        requested
+    }
 }
 
 fn validate_restore_console_attachments(
@@ -1426,78 +1481,113 @@ mod tests {
     }
 
     #[test]
-    fn ttrpc_virtio_fs_preserves_microvm_wire_fields() {
-        let encoded = b"\x1a\x06/share\x20\x01";
-        let filesystem: vmservice::VirtioFs = mesh::payload::decode(encoded).unwrap();
-        assert_eq!(filesystem.guest_mount_target, "/share");
-        assert!(filesystem.read_write);
-        assert!(filesystem.mount_options.is_empty());
-        assert_eq!(mesh::payload::encode(filesystem), encoded);
-    }
+    fn ttrpc_fork_fields_follow_upstream_wire_fields() {
+        // Upstream's fields keep upstream's numbers, and the fork's follow
+        // them: `machine_profile` is field 23 and `cpu_profile` field 24,
+        // after upstream's `guest_watchdog` field 22.
+        let cases: [(vmservice::VmConfig, &[u8]); 4] = [
+            (
+                vmservice::VmConfig {
+                    crash_dump_path: Some("dump".to_owned()),
+                    ..Default::default()
+                },
+                b"\x72\x04dump",
+            ),
+            (
+                vmservice::VmConfig {
+                    disable_vmbus: true,
+                    ..Default::default()
+                },
+                b"\x80\x01\x01",
+            ),
+            (
+                vmservice::VmConfig {
+                    machine_profile: vmservice::vm_config::MachineProfile::Microvm as i32,
+                    ..Default::default()
+                },
+                b"\xb8\x01\x01",
+            ),
+            (
+                vmservice::VmConfig {
+                    cpu_profile: "host".to_owned(),
+                    ..Default::default()
+                },
+                b"\xc2\x01\x04host",
+            ),
+        ];
+        for (config, encoded) in cases {
+            assert_eq!(mesh::payload::encode(config.clone()), encoded);
+            assert_eq!(
+                mesh::payload::decode::<vmservice::VmConfig>(encoded).unwrap(),
+                config
+            );
+        }
 
-    #[test]
-    fn ttrpc_virtio_fs_mount_options_use_a_distinct_wire_field() {
+        // `mount_options` and `windows_options` are upstream's fields 3 and
+        // 4, and the microVM's mount fields follow them: the mount target and
+        // access mode take fields 5 and 6.
         let filesystem = vmservice::VirtioFs {
             mount_options: "ro".to_owned(),
+            guest_mount_target: "/share".to_owned(),
+            read_write: true,
             ..Default::default()
         };
-        assert_eq!(mesh::payload::encode(filesystem), b"\x2a\x02ro");
-        let decoded: vmservice::VirtioFs = mesh::payload::decode(b"\x2a\x02ro").unwrap();
-        assert_eq!(decoded.mount_options, "ro");
-        assert!(!decoded.read_write);
-        assert!(decoded.guest_mount_target.is_empty());
-        assert!(mesh::payload::decode::<vmservice::VirtioFs>(&[0x18, 0x01]).is_err());
-    }
-
-    #[test]
-    fn ttrpc_vm_config_uses_non_conflicting_microvm_wire_fields() {
-        let encoded = b"\x88\x01\x02";
-        let config: vmservice::VmConfig = mesh::payload::decode(encoded).unwrap();
-        assert!(config.boot_config.is_none());
+        let encoded = b"\x1a\x02ro\x2a\x06/share\x30\x01";
+        assert_eq!(mesh::payload::encode(filesystem.clone()), encoded);
         assert_eq!(
-            config.machine_profile,
-            vmservice::vm_config::MachineProfile::Microvm as i32
+            mesh::payload::decode::<vmservice::VirtioFs>(encoded).unwrap(),
+            filesystem
         );
-        assert!(config.crash_dump_path.is_none());
-        assert_eq!(mesh::payload::encode(config), encoded);
-        assert!(mesh::payload::decode::<vmservice::VmConfig>(b"\x72\x00\x78\x02").is_err());
     }
 
     #[test]
-    fn ttrpc_crash_dump_uses_a_distinct_wire_field() {
-        let config = vmservice::VmConfig {
-            crash_dump_path: Some("dump".to_owned()),
-            ..Default::default()
-        };
-        let encoded = b"\x82\x01\x04dump";
-        assert_eq!(mesh::payload::encode(config), encoded);
-        let decoded: vmservice::VmConfig = mesh::payload::decode(encoded).unwrap();
-        assert_eq!(decoded.crash_dump_path.as_deref(), Some("dump"));
-        assert!(decoded.boot_config.is_none());
+    fn ttrpc_microvm_cold_boot_uses_the_requested_cpu_profile() {
+        for (requested, selected) in [
+            ("", "auto"),
+            ("auto", "auto"),
+            ("host", "host"),
+            ("intel.skylake-sp.v1", "intel.skylake-sp.v1"),
+        ] {
+            let Ok((create, _)) = CreateVm::new(vmservice::CreateVmRequest {
+                config: Some(vmservice::VmConfig {
+                    machine_profile: vmservice::vm_config::MachineProfile::Microvm as i32,
+                    cpu_profile: requested.to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }) else {
+                panic!("the microVM request with cpu_profile {requested:?} must parse");
+            };
+            let parameters = create.time_abi_parameters();
+            assert_eq!(parameters.cpu_profile, selected);
+            assert_eq!(parameters.generation, 0);
+            assert!(!parameters.hooks.active());
+        }
     }
 
     #[test]
-    fn ttrpc_platform_flags_avoid_fork_wire_fields() {
-        let config = vmservice::VmConfig {
-            disable_vmbus: true,
-            disable_hv: true,
-            nested_virt: true,
-            vmgs: Some(Default::default()),
+    fn ttrpc_cpu_profile_requires_the_microvm_profile() {
+        let Err(error) = CreateVm::new(vmservice::CreateVmRequest {
+            config: Some(vmservice::VmConfig {
+                cpu_profile: "host".to_owned(),
+                ..Default::default()
+            }),
             ..Default::default()
+        }) else {
+            panic!("a standard VM must reject cpu_profile");
         };
-        let encoded = b"\xa0\x01\x01\xa8\x01\x01\xb8\x01\x01\xc2\x01\x00";
-        assert_eq!(mesh::payload::encode(config), encoded);
-        let decoded: vmservice::VmConfig = mesh::payload::decode(encoded).unwrap();
-        assert!(decoded.disable_vmbus);
-        assert!(decoded.disable_hv);
-        assert!(decoded.nested_virt);
-        assert!(decoded.vmgs.is_some());
-        assert!(decoded.crash_dump_path.is_none());
-        assert_eq!(
-            decoded.machine_profile,
-            vmservice::vm_config::MachineProfile::Standard as i32
+        assert!(
+            error
+                .to_string()
+                .contains("cpu_profile requires the microVM machine profile")
         );
-        assert!(mesh::payload::decode::<vmservice::VmConfig>(b"\x80\x01\x01").is_err());
+        assert!(
+            CreateVm::new(vmservice::CreateVmRequest {
+                config: Some(vmservice::VmConfig::default()),
+                ..Default::default()
+            })
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1590,21 +1680,27 @@ mod tests {
     }
 
     #[test]
-    fn ttrpc_microvm_profile_preserves_wire_identity_and_processor_policy() {
-        assert_eq!(
-            vmservice::vm_config::MachineProfile::Microvm as i32,
-            MICROVM_ABI_VERSION_2 as i32
-        );
+    fn ttrpc_microvm_profile_has_a_fixed_wire_identity_and_processor_policy() {
+        // The profile's numeric value is 1, whatever microVM ABI version it
+        // selects; the ABI version is a snapshot's.
+        assert_eq!(vmservice::vm_config::MachineProfile::Microvm as i32, 1);
         assert_eq!(
             openvmm_machine_profile(vmservice::vm_config::MachineProfile::Microvm),
             OpenvmmMachineProfile::Microvm
         );
         assert_eq!(
-            ttrpc_machine_profile(MICROVM_ABI_VERSION_2).unwrap(),
+            ttrpc_machine_profile(MICROVM_ABI_VERSION).unwrap(),
             vmservice::vm_config::MachineProfile::Microvm
         );
-        assert!(vmservice::vm_config::MachineProfile::from_i32(1).is_none());
-        assert!(ttrpc_machine_profile(1).is_err());
+        assert!(vmservice::vm_config::MachineProfile::from_i32(2).is_none());
+        // Snapshots of any other microVM ABI version are unsupported.
+        assert!(ttrpc_machine_profile(0).is_err());
+        assert_eq!(
+            ttrpc_machine_profile(MICROVM_ABI_VERSION + 1)
+                .unwrap_err()
+                .to_string(),
+            "unsupported microVM ABI version 2; this OpenVMM supports version 1"
+        );
 
         for processor_count in [1, 2, 4, 8] {
             assert!(openvmm_defs::microvm::microvm_processor_count_supported(

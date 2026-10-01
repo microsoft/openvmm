@@ -6,7 +6,6 @@
 
 use super::SnapshotManifest;
 use super::microvm::SnapshotMachineContract;
-use mesh::payload::Timestamp;
 use openvmm_defs::time_abi::SnapshotCpuProfile;
 use openvmm_defs::time_abi::SnapshotTimeContract;
 use openvmm_defs::time_abi::decode_effective_cpuid;
@@ -21,12 +20,6 @@ use virt::time_abi::TimeAbiError;
 use virt::time_abi::TimeAbiTestHooks;
 use virt::time_abi::downtime::select_downtime;
 use virt::time_abi::rate;
-
-/// The value of the retired capture wall clock in a time ABI machine contract.
-pub(super) const NO_TIMESTAMP: Timestamp = Timestamp {
-    seconds: 0,
-    nanos: 0,
-};
 
 /// The largest canonical CPU profile encoding a manifest may carry.
 pub const MAX_CPU_PROFILE_BYTES: usize = 1024 * 1024;
@@ -55,6 +48,7 @@ pub fn validate_time_contract(contract: &SnapshotTimeContract) -> Result<(), Tim
         host_id,
         host_boot_id,
         capture_generation,
+        vm_time_cut_to_anchor_ns: _,
     } = contract;
     if *time_abi_version != TIME_ABI_VERSION {
         return Err(manifest_error(format!(
@@ -81,6 +75,7 @@ pub fn validate_time_contract(contract: &SnapshotTimeContract) -> Result<(), Tim
     }
     identity(host_id, "host identity")?;
     identity(host_boot_id, "host boot identity")?;
+    contract.vm_time_downtime_ns(0)?;
     if *capture_generation == u32::MAX {
         return Err(TimeAbiError::new(
             TimeAbiCode::GenerationExhausted,
@@ -137,15 +132,8 @@ pub fn capture_record(contract: &SnapshotTimeContract) -> Result<CaptureTimeReco
     contract.capture_record()
 }
 
-/// Returns whether `contract` carries either time ABI record, which makes its
-/// snapshot a time ABI snapshot.
-pub fn carries_time_abi_records(contract: &SnapshotMachineContract) -> bool {
-    contract.time.is_some() || contract.cpu_profile.is_some()
-}
-
-/// Validates the time ABI part of a time ABI machine contract: both
-/// records are present and valid, every retired clock field is empty, and
-/// the command line sets no clock parameter.
+/// Validates the time ABI records of a microVM machine contract: both are
+/// present and valid, and the command line sets no clock parameter.
 pub fn validate_time_abi_contract(contract: &SnapshotMachineContract) -> Result<(), TimeAbiError> {
     let time = contract
         .time
@@ -157,68 +145,18 @@ pub fn validate_time_abi_contract(contract: &SnapshotMachineContract) -> Result<
         .ok_or_else(|| manifest_error("the CPU profile record is missing"))?;
     validate_time_contract(time)?;
     validate_cpu_profile_record(cpu_profile)?;
-    let retired_fields_empty = contract.capture_wall_clock == NO_TIMESTAMP
-        && contract.tsc_frequency_hz == 0
-        && contract.tsc_tolerance_ppm == 0
-        && contract.cpu_contract.is_empty()
-        && contract.cpu_contract_sha256.is_empty()
-        && contract.clock_policy.is_empty()
-        && contract.apic_frequency_hz.is_none();
-    if !retired_fields_empty {
-        return Err(manifest_error(
-            "a time ABI machine contract carries a retired clock field",
-        ));
-    }
     virt::time_abi::check_command_line_clock_tokens(&contract.effective_command_line)
 }
 
-/// Makes the machine contract of `manifest` carry the time ABI records, and
-/// clears its retired clock fields.
-pub fn set_time_abi_records(
-    manifest: &mut SnapshotManifest,
-    time: SnapshotTimeContract,
-    cpu_profile: SnapshotCpuProfile,
-) -> anyhow::Result<()> {
-    let contract = manifest
-        .machine_contract
-        .as_mut()
-        .ok_or_else(|| manifest_error("the time ABI requires a microVM machine contract"))?;
-    contract.capture_wall_clock = NO_TIMESTAMP;
-    contract.tsc_frequency_hz = 0;
-    contract.tsc_tolerance_ppm = 0;
-    contract.cpu_contract.clear();
-    contract.cpu_contract_sha256.clear();
-    contract.clock_policy.clear();
-    contract.apic_frequency_hz = None;
-    contract.time = Some(time);
-    contract.cpu_profile = Some(cpu_profile);
-    Ok(())
-}
-
-/// Requires a manifest that matches the selected restore path: one whose
-/// machine contract carries the time ABI records with the time ABI, and one
-/// whose contract does not without it.
-pub fn check_time_abi_manifest_version(
+/// Returns the machine contract of a microVM snapshot's manifest, which
+/// carries the time ABI records (`E_MANIFEST_TIME` when it is missing).
+pub fn required_machine_contract(
     manifest: &SnapshotManifest,
-    time_abi: bool,
-) -> Result<(), TimeAbiError> {
-    let is_time_abi = manifest
-        .machine_contract
-        .as_ref()
-        .is_some_and(carries_time_abi_records);
-    match (time_abi, is_time_abi) {
-        (true, false) => Err(TimeAbiError::new(
-            TimeAbiCode::SnapshotVersion,
-            "snapshot predates the time ABI; recapture the snapshot",
-        )),
-        (false, true) => Err(TimeAbiError::new(
-            TimeAbiCode::SnapshotVersion,
-            "a time ABI snapshot requires --x-time-abi-v1",
-        )),
-        _ => Ok(()),
-    }
+) -> Result<&SnapshotMachineContract, TimeAbiError> {
+    manifest.machine_contract.as_ref().ok_or_else(|| {
+        manifest_error("the microVM snapshot has no machine contract, so no time ABI records")
+    })
 }
-
 /// The controller's view of a time ABI restore after its preflight,
 /// [`preflight_time_abi_restore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +242,7 @@ pub fn preflight_time_abi_restore(
     cpu_profile::check_generation(profile, &host).map_err(profile_error)?;
     let capture = capture_record(time)?;
     let downtime = select_downtime(&capture, destination, now, hooks)?;
+    time.vm_time_downtime_ns(downtime.nanos)?;
     Ok(TimeAbiRestorePreflight {
         capture,
         downtime,
@@ -352,6 +291,7 @@ pub(super) mod tests {
             host_id: vec![1; 16],
             host_boot_id: vec![2; 16],
             capture_generation: 3,
+            vm_time_cut_to_anchor_ns: 200,
         }
     }
 
@@ -453,6 +393,19 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn vm_time_downtime_starts_at_the_saved_cut() {
+        let contract = test_time_contract();
+        assert_eq!(contract.vm_time_downtime_ns(1_000).unwrap(), 1_200);
+
+        let mut excessive = contract;
+        excessive.vm_time_cut_to_anchor_ns = virt::time_abi::downtime::MAX_DOWNTIME_NS;
+        assert_eq!(
+            excessive.vm_time_downtime_ns(1).unwrap_err().code,
+            TimeAbiCode::DowntimeExcessive
+        );
+    }
+
+    #[test]
     fn cpu_profile_record_rules() {
         validate_cpu_profile_record(&test_cpu_profile()).unwrap();
         let mutations: [(fn(&mut SnapshotCpuProfile), TimeAbiCode); 11] = [
@@ -522,7 +475,6 @@ pub(super) mod tests {
     fn time_abi_manifest() -> SnapshotManifest {
         let mut manifest = crate::snapshot::tests::test_manifest();
         manifest.machine_contract = Some(crate::snapshot::microvm::test_machine_contract());
-        set_time_abi_records(&mut manifest, test_time_contract(), test_cpu_profile()).unwrap();
         manifest
     }
 
@@ -540,11 +492,7 @@ pub(super) mod tests {
         let manifest = time_abi_manifest();
         assert_eq!(manifest.version, crate::snapshot::MANIFEST_VERSION);
         assert_eq!(manifest.format_magic, b"OPENVMM_SNAPSHOT_V1\0");
-        // The destination's pre-time-ABI clock fields are not compared.
         validate(&manifest).unwrap();
-        let contract = manifest.machine_contract.as_ref().unwrap();
-        assert_eq!(contract.tsc_frequency_hz, 0);
-        assert!(contract.cpu_contract.is_empty() && contract.clock_policy.is_empty());
     }
 
     #[test]
@@ -559,28 +507,27 @@ pub(super) mod tests {
         let err = validate(&manifest).unwrap_err().to_string();
         assert!(err.contains("[E_MANIFEST_TIME]"), "{err}");
 
-        // A manifest without a machine contract is a regular VM's, which
-        // carries no time ABI records.
+        // A manifest without a machine contract is a regular VM's; a microVM
+        // restore requires the contract.
         let mut manifest = time_abi_manifest();
         manifest.machine_contract = None;
         crate::snapshot::format::validate_manifest_contents(&manifest).unwrap();
+        let err = required_machine_contract(&manifest).unwrap_err();
+        assert_eq!(err.code, TimeAbiCode::ManifestTime);
     }
 
     #[test]
-    fn time_abi_manifest_rejects_retired_fields_and_clock_tokens() {
-        let mut manifest = time_abi_manifest();
-        manifest.machine_contract.as_mut().unwrap().tsc_frequency_hz = 1;
-        let err = validate(&manifest).unwrap_err().to_string();
-        assert!(err.contains("retired clock field"), "{err}");
-
-        let mut manifest = time_abi_manifest();
-        manifest
-            .machine_contract
-            .as_mut()
-            .unwrap()
-            .set_effective_command_line("console=hvc0 tsc_early_khz=2100000".to_owned());
-        let err = validate(&manifest).unwrap_err().to_string();
-        assert!(err.contains("[E_CMDLINE_CLOCK_TOKEN]"), "{err}");
+    fn time_abi_manifest_rejects_clock_tokens_and_invalid_records() {
+        for token in ["tsc_early_khz=2100000", "lapic_timer_hz=200000000"] {
+            let mut manifest = time_abi_manifest();
+            manifest
+                .machine_contract
+                .as_mut()
+                .unwrap()
+                .set_effective_command_line(format!("console=hvc0 {token}"));
+            let err = validate(&manifest).unwrap_err().to_string();
+            assert!(err.contains("[E_CMDLINE_CLOCK_TOKEN]"), "{err}");
+        }
 
         let mut manifest = time_abi_manifest();
         manifest
@@ -595,37 +542,21 @@ pub(super) mod tests {
         assert!(err.contains("[E_MANIFEST_TIME]"), "{err}");
     }
 
-    #[test]
-    fn time_abi_records_must_match_the_restore_path() {
-        let time_abi = time_abi_manifest();
-        let legacy = crate::snapshot::tests::test_manifest();
-        check_time_abi_manifest_version(&time_abi, true).unwrap();
-        check_time_abi_manifest_version(&legacy, false).unwrap();
-        for (manifest, time_abi) in [(&legacy, true), (&time_abi, false)] {
-            assert_eq!(
-                check_time_abi_manifest_version(manifest, time_abi)
-                    .unwrap_err()
-                    .code,
-                TimeAbiCode::SnapshotVersion
-            );
-        }
-    }
-
-    /// A time ABI machine contract captured on WHP with the test profile,
+    /// A machine contract captured on WHP with the test profile,
     /// and a destination sample 5 s after its capture anchor on the same host
     /// boot.
     fn test_restore() -> (SnapshotMachineContract, HostIdentity, HostTimeSample) {
-        let mut manifest = crate::snapshot::tests::test_manifest();
-        manifest.machine_contract = Some(crate::snapshot::microvm::test_machine_contract());
-        set_time_abi_records(&mut manifest, test_time_contract(), test_cpu_profile()).unwrap();
         let capture = capture_record(&test_time_contract()).unwrap();
         let now = HostTimeSample {
             utc_ns: capture.sample.utc_ns + 5_000_000_000,
             monotonic_ns: capture.sample.monotonic_ns + 5_000_000_000,
         };
-        (manifest.machine_contract.unwrap(), capture.identity, now)
+        (
+            crate::snapshot::microvm::test_machine_contract(),
+            capture.identity,
+            now,
+        )
     }
-
     fn preflight(
         contract: &SnapshotMachineContract,
         hypervisor: &str,

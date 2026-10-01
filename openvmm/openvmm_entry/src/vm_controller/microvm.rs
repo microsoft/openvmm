@@ -286,35 +286,23 @@ impl VmController {
                     block.identity.clear();
                 }
             }
-            let clock = match response.time {
-                Some(time) => openvmm_helpers::snapshot::microvm::MicrovmClockContract::TimeAbi {
-                    time: time.time,
-                    cpu_profile: time.cpu_profile,
-                },
-                None => openvmm_helpers::snapshot::microvm::MicrovmClockContract::Legacy {
-                    capture_wall_clock: response.capture_wall_clock,
-                    tsc_frequency_hz: response.tsc_frequency_hz,
-                    apic_frequency_hz: Some(response.apic_frequency_hz),
-                    cpu_contract: response.cpu_contract,
-                },
-            };
-            let machine_contract =
-                openvmm_helpers::snapshot::microvm::microvm_machine_contract_with_clock(
-                    &self.microvm.source_hypervisor,
-                    openvmm_helpers::snapshot::microvm::MICROVM_BOOT_LAYOUT_VERSION,
-                    command_line,
-                    network,
-                    self.microvm.filesystem_slot,
-                    filesystem,
-                    self.microvm.resources.console_attachment.clone(),
-                    self.microvm.resources.control_console_attachment.clone(),
-                    blocks,
-                    self.processors,
-                    self.memory,
-                    self.microvm.memory_capacity,
-                    response.state_unit_names,
-                    clock,
-                )?;
+            let machine_contract = openvmm_helpers::snapshot::microvm::microvm_machine_contract(
+                &self.microvm.source_hypervisor,
+                openvmm_helpers::snapshot::microvm::MICROVM_BOOT_LAYOUT_VERSION,
+                command_line,
+                network,
+                self.microvm.filesystem_slot,
+                filesystem,
+                self.microvm.resources.console_attachment.clone(),
+                self.microvm.resources.control_console_attachment.clone(),
+                blocks,
+                self.processors,
+                self.memory,
+                self.microvm.memory_capacity,
+                response.state_unit_names,
+                response.time.time,
+                response.time.cpu_profile,
+            )?;
             let manifest = openvmm_helpers::snapshot::SnapshotManifest {
                 created_at: std::time::SystemTime::now().into(),
                 openvmm_version: env!("CARGO_PKG_VERSION").to_owned(),

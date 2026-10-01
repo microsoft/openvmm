@@ -11,6 +11,9 @@ use super::file::STATE_FILE;
 use super::format::RESUME_CLAIM_FILE_NAME;
 use super::format::SCRATCH_FILE_NAME;
 use super::format::SNAPSHOT_RESTORE_POLICY_RESUME;
+use super::format::decode_manifest;
+use super::format::validate_header;
+use super::format::validate_manifest_contents;
 use super::fs::OpenedFileGeneration;
 use super::fs::OpenedSnapshotDirectory;
 use super::fs::allocated_file_bytes;
@@ -191,10 +194,8 @@ fn decode_snapshot_manifest(manifest_file: &std::fs::File) -> anyhow::Result<Sna
     let manifest_bytes = MANIFEST_FILE
         .read_opened(manifest_file)
         .context("failed to read manifest.bin")?;
-    let manifest: SnapshotManifest =
-        mesh::payload::decode(&manifest_bytes).context("failed to decode snapshot manifest")?;
-    super::format::validate_header(&manifest)?;
-    super::format::validate_manifest_contents(&manifest)?;
+    let manifest = decode_manifest(&manifest_bytes)?;
+    validate_manifest_contents(&manifest)?;
     if let Some(contract) = &manifest.machine_contract {
         microvm::validate_machine_contract_shape(
             contract,
@@ -243,49 +244,6 @@ pub fn read_snapshot_with_memory(
     let (manifest, state_bytes, guards) = snapshot.into_parts();
     let openvmm_defs::worker::SnapshotRestoreGuards { memory, .. } = guards;
     Ok((manifest, state_bytes, memory))
-}
-
-/// Opens snapshot artifacts against an already validated manifest.
-///
-/// This compatibility helper reopens the directory. Production restore should
-/// keep an [`OpenedSnapshot`] alive through worker construction instead.
-pub fn read_snapshot_artifacts_with_memory(
-    dir: &Path,
-    manifest: &SnapshotManifest,
-    expected_memory_size: u64,
-) -> anyhow::Result<(Vec<u8>, std::fs::File)> {
-    let directory = OpenedSnapshotDirectory::open(dir)?;
-    let expected_state_size = super::format::validate_header(manifest)?;
-    super::format::validate_manifest_contents(manifest)?;
-    if let Some(contract) = &manifest.machine_contract {
-        microvm::validate_machine_contract_shape(
-            contract,
-            manifest.memory_size_bytes,
-            manifest.vp_count,
-        )?;
-    }
-    validate_snapshot_directory(&directory, manifest)?;
-
-    let state_file = directory.open_regular_file(STATE_FILE.name, "saved state")?;
-    let state_bytes = STATE_FILE
-        .read_opened(&state_file)
-        .context("failed to read state.bin")?;
-    anyhow::ensure!(
-        state_bytes.len() as u64 == expected_state_size,
-        "state.bin length does not match the manifest ({expected_state_size} bytes)"
-    );
-    anyhow::ensure!(
-        manifest.memory_size_bytes == expected_memory_size,
-        "memory.bin size in the manifest ({} bytes) doesn't match expected ({expected_memory_size} bytes)",
-        manifest.memory_size_bytes,
-    );
-    let memory_file = directory.open_file_with_length(
-        MEMORY_FILE_NAME,
-        expected_memory_size,
-        MEMORY_FILE_NAME,
-    )?;
-
-    Ok((state_bytes, memory_file))
 }
 
 /// Opens the scratch image paired to a snapshot, if present, which must have
@@ -351,8 +309,8 @@ fn claim_snapshot_for_restore_in_directory(
     directory: &OpenedSnapshotDirectory,
     manifest: &SnapshotManifest,
 ) -> anyhow::Result<()> {
-    super::format::validate_header(manifest)?;
-    super::format::validate_manifest_contents(manifest)?;
+    validate_header(manifest)?;
+    validate_manifest_contents(manifest)?;
     if manifest.restore_policy != SNAPSHOT_RESTORE_POLICY_RESUME {
         return Ok(());
     }
@@ -534,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn read_snapshot_accepts_same_length_state_change_without_legacy_checksum_validation() {
+    fn read_snapshot_accepts_same_length_state_change_without_checksums() {
         let dir = tempfile::tempdir().unwrap();
         let snap_dir = dir.path().join("snap");
         let mem_path = dir.path().join("memory.bin");
@@ -547,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn read_snapshot_accepts_same_length_memory_change_without_legacy_checksum_validation() {
+    fn read_snapshot_accepts_same_length_memory_change_without_checksums() {
         let dir = tempfile::tempdir().unwrap();
         let snap_dir = dir.path().join("snap");
         let mem_path = dir.path().join("memory.bin");
@@ -562,22 +520,24 @@ mod tests {
     }
 
     #[test]
-    fn supplied_manifest_remains_authoritative_during_artifact_open() {
+    fn read_snapshot_rejects_another_manifest_version() {
         let dir = tempfile::tempdir().unwrap();
         let snap_dir = dir.path().join("snap");
         let mem_path = dir.path().join("memory.bin");
         std::fs::write(&mem_path, vec![0_u8; 1024]).unwrap();
         write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap();
-        let manifest = read_snapshot_manifest(&snap_dir).unwrap();
+        let mut manifest = read_snapshot_manifest(&snap_dir).unwrap();
+        manifest.version = 2;
+        manifest.format_magic = b"OPENVMM_SNAPSHOT_V2\0".to_vec();
+        std::fs::write(
+            snap_dir.join(MANIFEST_FILE.name),
+            mesh::payload::encode(manifest),
+        )
+        .unwrap();
 
-        std::fs::write(snap_dir.join(MANIFEST_FILE.name), b"replacement").unwrap();
-        let (state, mut memory) =
-            read_snapshot_artifacts_with_memory(&snap_dir, &manifest, 1024).unwrap();
-        let mut bytes = Vec::new();
-        memory.read_to_end(&mut bytes).unwrap();
-
-        assert_eq!(state, b"state");
-        assert_eq!(bytes, vec![0_u8; 1024]);
+        let error = format!("{:#}", read_snapshot(&snap_dir, 1024).err().unwrap());
+        assert!(error.contains("[E_SNAPSHOT_VERSION]"), "{error}");
+        assert!(error.contains("recapture the snapshot"), "{error}");
     }
 
     #[test]

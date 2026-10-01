@@ -23,6 +23,14 @@ These are stored as three required files and one optional paired file:
 | `memory.bin`    | Memory backing file                         |
 | `scratch.img`   | Paired microVM scratch, when declared       |
 
+MicroVM manifests also record the NVX time ABI contract: the declared TSC and
+LAPIC rates, the capture anchor (VP 0's TSC paired with host UTC and host
+monotonic time), the interval from the saved VM-time cut to that anchor, the
+capture host's identity, and the CPU profile with the effective CPUID that the
+guest observes. Every snapshot, microVM or standard machine, is manifest
+version 1, and restore accepts only version 1 (`E_SNAPSHOT_VERSION`). See
+[Time and CPU compatibility](#time-and-cpu-compatibility).
+
 ## Prerequisites
 
 Host-driven snapshots require **file-backed guest memory**. Pass `file=<PATH>`
@@ -219,9 +227,55 @@ The no-ACPI microVM portb contract exposes a process-local 16-byte generation
 ID. Status bit 5 advertises the feature; writing `0xa6` to status port `0xea`
 and reading 16 bytes from data port `0xe9` returns the ID. It is repeatable
 within one process and is never restored from snapshot state. A restore derives
-the ID from the first 16 bytes of the fresh entropy packet, so the guest can
-reject an unchanged clone identity, reseed Linux, refresh runtime identifiers,
-and acknowledge the input gate without another PMIO transfer.
+the ID from the first 16 bytes of the restore packet's fresh entropy, so the
+guest can reject an unchanged clone identity, reseed Linux, refresh runtime
+identifiers, and acknowledge the input gate without another PMIO transfer.
+
+Every microVM restore exposes a restore packet, version 1. Status bit 1
+advertises it, and writing `0xa5` to the status port selects it for reading
+from the data port. Its 24-byte little-endian header holds:
+
+- the magic `OVR` and the version;
+- flags: bit 0, the downtime came from host UTC; bit 1, a memory target;
+  bit 2, the guest must acknowledge the restore through port `0x605`; bit 3,
+  a test hook is active; bit 4, the packet carries network settings; bit 5,
+  the packet ends with an activation record;
+- the online-VP target (0 for none), the memory-range count, and the network
+  byte;
+- the generation counter (`u32`), which is 0 at cold boot and one more than
+  the snapshot's at each restore;
+- the TSC rate deviation (`i32`, ppm scaled by 2^16); and
+- the downtime in nanoseconds (`u64`).
+
+The `(u64 GPA start, u64 length)` memory ranges and 64 bytes of fresh entropy
+follow the header. Status bits 2, 3, and 4 report an online-VP target, a
+memory target, and one or more memory ranges, so a zero-range target can skip
+post-restore repair. The packet carries no host UTC: the guest sets its clock
+from a time sample.
+
+Status bit 6 advertises the time sample. Writing `0xa7` to the status port
+latches a 48-byte little-endian sample, version 1:
+
+- the version, flags (bit 3: a test hook is active), the status of host UTC
+  (0 unknown, 1 synchronized, 2 free-running, 3 unreliable), and a reserved
+  zero byte;
+- the generation counter (`u32`);
+- host UTC in nanoseconds since the Unix epoch (`u64`), and the guest TSC at
+  the same instant (`u64`), which OpenVMM pairs on the host;
+- the most those two instants can differ, in nanoseconds (`u32`);
+- a disruption counter (`u32`), which changes when host UTC steps, the host
+  resumes from a suspension, or the guest TSC's offset from the host TSC
+  changes;
+- the host's clock correction (`i64`): how fast host UTC runs against the
+  guest TSC counted at the declared rate, minus one, in ppm scaled by 2^16;
+  and
+- a bound on the error of that correction (`u32`, ppm scaled by 2^16) and
+  the time service's bound on the error of host UTC (`u32`, microseconds),
+  each `0xffffffff` when unknown.
+
+The guest reads it from window port `0xeb`, so samples never interleave with
+console input on the data port. The selected packet and the window can be
+read one, two, or four bytes at a time.
 
 A microVM template may opt into restore-time vCPU activation by booting with an
 explicit canonical `maxcpus=1`, `2`, `4`, or `8` value below or equal to its
@@ -237,48 +291,39 @@ Platform snapshots support the same opt-in. Their command line may carry one
 `maxcpus=` token, which must be the canonical form of the recorded
 boot-online count, so each clone of one platform capture can bring its own
 prefix online, as each clone can expand its RAM with `--restore-memory`.
-Versioned MSHV CPU contracts do not expose `IA32_TSC_ADJUST` because snapshot
-state cannot preserve that register independently of `IA32_TSC`; this prevents
-host-side TSC correction from appearing as per-VP firmware adjustment skew.
-KVM advances snapshot downtime through each VP's TSC offset rather than an
-`IA32_TSC` write. KVM's synchronization heuristic can discard sub-second
-counter writes, leaving `kvm-clock` ahead of the TSC and triggering Linux's
-clocksource watchdog. Relative offset updates preserve per-VP synchronization
-without adding host read/write latency. KVM snapshot resume requires
-`KVM_VCPU_TSC_CTRL` / `KVM_VCPU_TSC_OFFSET` support; unavailable offset access
-fails restore explicitly instead of falling back to imprecise counter writes.
-All backends read back the adjusted TSC before resume and reject a discarded
-or incomplete downtime adjustment.
-When more than one VP is instantiated, MSHV and WHP freeze partition time
-after restoring counters and advancing snapshot time, and align every
-instantiated VP's TSC to the BSP's advanced counter before any VP runs. The
-first VP run thaws time. Setting counters while time is running would
-introduce inter-VP skew from host scheduling delays, which can make Linux
-reject the TSC clocksource during CPU activation.
-For restored WHP partitions with multiple VPs, RDTSC, RDTSCP, and
-`IA32_TSC` reads additionally use one partition-reference-time epoch anchored
-to the advanced BSP counter. This clock has 100-nanosecond resolution and
-keeps unmodified guest counters synchronized after time resumes; equal
-frozen WHP register values alone do not guarantee equal live counters.
-RDTSCP retains the guest's TSC_AUX value, and timestamp access restrictions
-remain enforced. Explicit guest writes to `IA32_TSC`, or changes to
-`IA32_TSC_ADJUST`, retain native WHP counter and deadline-timer semantics on
-the affected VP. Reset restores the original intercept configuration.
-Ordinary boots, single-VP partitions, and configurations exposing nested
-virtualization to the guest retain their native counter path.
-Snapshots without the explicit capture-time `maxcpus` opt-in, including legacy
-snapshots, reject a restore target. This is not a post-readiness hotplug API and
-cannot add VPs absent from the saved topology.
+A microVM restore sets the TSC of every instantiated VP in one synchronized
+operation before any VP runs: each TSC continues from the capture anchor,
+advanced by the host downtime at the declared rate. KVM sets one common TSC
+offset; MSHV and WHP freeze partition time, write the same TSC to every VP,
+and resume partition time. Every backend reads each VP's TSC back and rejects
+a restore whose values differ (`E_TSC_SYNC_READBACK`), and each one-shot LAPIC
+timer, which the restore holds until then, continues from its count at the
+capture anchor, advanced by the same downtime, and runs with the TSC. The guest
+TSC is never scaled, and RDTSC is never trapped or emulated.
+VM time and the RTC stop with the state units shortly before the public
+capture anchor. Every snapshot records that cut-to-anchor interval, measured
+on the host monotonic clock that the anchor samples, and a restore adds it to
+the VM-time and RTC advancement; a capture that cannot recover the interval
+fails. VM time then runs from the instant at which the TSCs run again, rather
+than from the later start of the VM: the restore anchor on KVM, and on MSHV and
+WHP, which write the TSCs with partition time frozen, the instant at which
+partition time resumes. The time that the restore takes to start the VM thus
+does not shift the emulated devices' timers relative to the TSC. The RTC
+keeps its time at the cut, and its alarm, periodic, and update interrupts
+keep their deadlines in VM time, so they keep their phase across a restore.
+Snapshots without the explicit capture-time `maxcpus` opt-in reject a restore
+target. This is not a runtime hotplug API and cannot add VPs absent from the
+saved topology.
 
 ```admonish warning
-Snapshots do not contain or validate embedded checksums for `state.bin` or
-`memory.bin`. Restore still requires regular files, bounded manifest and state
-decoding, exact artifact lengths, and a compatible machine contract, but
-same-length payload changes are not detected. Paired `scratch.img` does have
-an exact length and SHA-256 identity because it must match captured guest
-filesystem state. Protect snapshot directories with host access controls.
-Integrity or authentication for export and transport must be supplied outside
-the default snapshot format.
+Snapshots do not contain or validate embedded checksums for
+`state.bin` or `memory.bin`. Restore still requires regular files, bounded
+manifest and state decoding, exact artifact lengths, and a compatible machine
+contract, but same-length payload changes are not detected. Paired
+`scratch.img` does have an exact length and SHA-256 identity because it must
+match captured guest filesystem state. Protect snapshot directories with host
+access controls. Integrity or authentication for export and transport must be
+supplied outside the default snapshot format.
 ```
 
 Pass the same boot flags and files that were used at save time (for example
@@ -292,6 +337,141 @@ the snapshot manifest. If they do not match, OpenVMM will report a
 validation error and refuse to start.
 ```
 
+## Time and CPU compatibility
+
+Every microVM uses the NVX time ABI 1. The guest sees a minimal Hyper-V
+identity: CPUID leaves `0x40000000` through `0x40000005`, explicit zero leaves
+`0x40000006` through `0x4000000f` and `0x40000080` through `0x40000082`, and
+identity MSRs that return the declared TSC rate (`0x40000022`) and LAPIC rate
+(`0x40000023`). Linux takes both rates from these MSRs, so a cold-boot kernel
+command line must not set `tsc_early_khz=` or `lapic_timer_hz=`
+(`E_CMDLINE_CLOCK_TOKEN`). The TSC is invariant, and the LAPIC timer runs in
+one-shot mode at a fixed rate: 1 GHz on KVM and 200 MHz on MSHV and WHP.
+TSC-deadline mode, `IA32_TSC_ADJUST`, and kvmclock are not exposed. Under an
+AMD CPU profile, AMD's configuration MSRs read fixed values on every backend:
+HWCR (`0xc0010015`) only `TscFreqSel`, so Linux takes the TSC to count at the
+P0 frequency, and DE_CFG (`0xc0011029`) only `LFENCE` serialization. Writing
+the value read back changes nothing; any other write raises #GP. Under an
+Intel CPU profile, both MSRs raise #GP, as they do on an Intel CPU. On KVM, an
+AMD profile's legacy performance counters (`PerfEvtSel0` through `PerfEvtSel3`
+and `PerfCtr0` through `PerfCtr3`, `0xc0010000` through `0xc0010007`) raise
+#GP, as the guest has no PMU: a KVM whose virtual PMU is on would serve them
+whatever the CPUID says, and keep their state in the vCPU, which a snapshot
+does not hold.
+
+Each time sample pairs host UTC with the guest TSC on the host, so the guest
+needs no tight bracket of its own around the port write: the guest TSC is the
+host TSC plus an offset, which KVM reports, and which MSHV and WHP measure
+from VP 0's TSC at every start, before any VP runs. Every sample until the
+next start carries the measured offset's uncertainty, and a host stall can
+slow every read while it lasts: on a nested host, tearing down another VM's
+memory stalls every hypercall for milliseconds at a time, in bursts that can
+span a second or more. So once its first 8 reads leave the offset wider than
+50 µs, half the 100 µs within which the guest accepts a sample, the
+measurement reads on until a read is within that bound, and the start waits
+for it. If no read is within the bound after 10 seconds of the host TSC, the
+start fails with `E_TSC_ANCHOR`, as a capture fails without an anchor within
+its bound. Each sample also publishes the host's clock correction, which the
+guest applies instead of estimating it. OpenVMM reads it from the host's time
+service: on Linux, the frequency correction, tick, status, and maximum error
+that `adjtimex` reports, and on Windows, the time adjustment that
+`GetSystemTimeAdjustmentPrecise` reports, with an adjustment that Windows does
+not apply reported as a free-running clock. The correction refers to the
+declared rate, so on a restore it includes the deviation of the native rate. A
+paravirtual clock is still not exposed: the samples only discipline the
+guest's wall clock, and the TSC remains its clocksource.
+
+The guest CPU is a pinned CPU profile: one per CPU generation, the same on
+every backend. OpenVMM pins `intel.skylake-sp.v1` (Xeon Scalable, first
+generation: family 6, model 85, steppings 0 to 4), `intel.icelake-sp.v1`
+(Xeon Scalable, third generation: 6/106), `intel.emeraldrapids.v1` (Xeon
+Scalable, fifth generation: 6/207), `intel.graniterapids.v1` (Xeon 6 with
+P-cores: 6/173), `intel.alderlake.v1` and `intel.alderlake.v2` (Core,
+twelfth generation: 6/151 and 6/154), `amd.milan.v1` (AMD EPYC, third
+generation: 25/1), `amd.genoa.v1` and `amd.genoa.v2` (AMD EPYC, fourth
+generation: 25/17), and `amd.turin.v1` and `amd.turin.v2` (AMD EPYC, fifth
+generation: 26/2). `intel.alderlake.v2` gives the guest 39 physical address
+bits instead of `intel.alderlake.v1`'s 46, which not every Alder Lake host's
+hypervisor offers, and drops `TAA_NO` and `FB_CLEAR` from
+`IA32_ARCH_CAPABILITIES`, which KVM does not present there: Linux's KVM
+clears `TAA_NO` on every CPU without TSX.
+`amd.genoa.v2` drops what `amd.genoa.v1` presents in `0x80000021`, `LFENCE`
+serialization and the TSA immunities, which not every Genoa host's
+hypervisor presents, and `amd.turin.v2` drops the same from
+`amd.turin.v1`, with the StibpAlwaysOn and IBPB_RET enumerations of
+`0x80000008`, which qualify controls that no AMD profile presents. No
+profile presents AMX: its tile states need a
+dynamic XSAVE permission that OpenVMM does not request from KVM, and every
+backend presents the same profile. Nor does any present AVX10, whose leaf
+`0x24` no profile keeps; the AVX-512 features enumerate every instruction
+of AVX10.1. `--cpu-profile <ID>` selects one; the default,
+`auto`, selects the latest revision of the host's generation's profile. An
+earlier revision stays pinned, so its snapshots still restore. An Intel or
+AMD host that no pinned profile serves boots on a host profile
+instead: `auto` falls back to the profile that `--cpu-profile host`
+selects, for which OpenVMM fingerprints the backend on this host, as
+`--cpu-fingerprint` does, and applies the pinned profiles' derivation policy
+to it. Every cold boot that falls back logs a warning at the default log
+level that starts with `NVX-CPU-PROFILE-FALLBACK:`, names the CPU and the
+host profile with its digest, says what that cold boot's fingerprint took,
+and asks for the CPU's fingerprint so that a
+pinned profile can serve it. A host of another vendor without a profile
+fails (`E_PROFILE_HOST_UNKNOWN`). A host profile,
+`intel.host.v1` or `amd.host.v1`, serves only the host's CPU model and
+stepping, is not pinned, can change with the host's microcode, firmware,
+or hypervisor, and costs a fingerprint of the backend at every cold boot.
+Every profile, pinned or host, fixes the CPU time bits that the time ABI
+requires: the hypervisor, TSC, RDTSCP, ARAT, and invariant-TSC bits set, and
+no TSC-deadline timer, `IA32_TSC_ADJUST`, PDCM, performance monitoring leaf
+`0xa`, or rate leaves `0x15` and `0x16`; OpenVMM refuses a profile that
+violates them (`E_PROFILE_DIGEST`). Before a partition uses a pinned profile,
+OpenVMM verifies the profile's built-in data, once per process: a valid
+profile, CPU time bits included, whose built-in encoding, which snapshots
+embed, is its canonical encoding (`E_PROFILE_DIGEST`).
+Every boot checks that the backend
+supports the profile (`E_PROFILE_UNSUPPORTED`) and that VP 0 observes its
+effective CPUID (`E_CPU_SURFACE`); where `auto` fell back, such a failure
+says so. On an Intel or AMD host, `auto`'s error names `--cpu-profile host`
+where the backend does not support the pinned profile of the host's
+generation, because a host profile derives from what the backend supports.
+A snapshot records the profile and the
+effective CPUID. Restore requires the same profile, pinned in this OpenVMM with
+the same digest, or, for a host profile, the snapshot's own copy of it, which
+must be a valid profile, its CPU time bits included, with the recorded digest,
+and must follow the derivation policy of this OpenVMM (`E_PROFILE_DIGEST`);
+a host of the profile's generation; and an identical effective CPUID.
+
+Restore also requires:
+
+- a snapshot of the same time ABI version (`E_MANIFEST_TIME`);
+- the backend that captured the snapshot;
+- a native TSC rate within 250 ppm of the snapshot's
+  (`E_TSC_RATE_TOLERANCE`), and the identical LAPIC rate
+  (`E_LAPIC_RATE_MISMATCH`); and
+- a downtime between 0 and 365 days, both included, where 365 days is the
+  fixed duration of 31,536,000 seconds rather than a calendar year
+  (`E_DOWNTIME_NEGATIVE`, `E_DOWNTIME_EXCESSIVE`). The interval by which the
+  restore advances VM time and the RTC, the downtime plus the time by which
+  VM time stopped before the capture anchor, must not exceed 365 days either
+  (`E_DOWNTIME_EXCESSIVE`).
+
+The declared rates never change across a restore; the restore packet reports
+the rate deviation, and every time sample's correction includes it, so the
+guest can compensate. The downtime is host monotonic
+time when capture and restore run on the same host boot, and host UTC
+otherwise. Capture and restore reject an armed periodic or TSC-deadline LAPIC
+timer and a periodically counting PIT channel 0 (`E_LAPIC_PERIODIC`,
+`E_LAPIC_TSC_DEADLINE`, `E_PIT_ACTIVE`).
+
+A time ABI error leads its message with a stable code in brackets, for
+example `[E_TSC_RATE_TOLERANCE]`, and OpenVMM exits with status 1. OpenVMM's
+fatal error leads with the first such code of its error chain, which may also
+be `E_PORT_FORWARD_BIND`, the code of a port forward whose host socket OpenVMM
+cannot bind, as at a restore that installs a new network policy. For host
+qualification, `--x-time-abi-verify` builds the partition, runs these checks
+without starting the guest, prints one `NVX-TIME-ABI-VERIFY:` line, and exits
+with status 0 or 1.
+
 ## Device configuration on restore
 
 For standard-machine snapshots, device flags must still be supplied on restore
@@ -301,25 +481,6 @@ features, interrupts, and the effective Linux direct command line. Restore-time
 guest-visible overrides are rejected. Restore reuses the saved command line
 verbatim, and rejects one longer than the microVM limit of 2047 bytes plus the
 terminating NUL instead of rewriting it.
-
-The CPU contract records the effective CPUID/XSTATE surface and TSC frequency.
-Restore recreates and validates that rate before any vCPU runs. KVM snapshots
-likewise require the destination to reproduce their saved backend CPU and
-clock contract.
-
-For a microVM boot configured with `--snapshot-destination`, OpenVMM adds
-the backend TSC frequency to the effective kernel command line so the captured
-guest clock matches this contract. Ordinary boots that cannot publish a
-snapshot retain the guest's normal TSC discovery path.
-
-All cold microVM boots also receive `lapic_timer_hz=<Hz>` when the backend
-reports its LAPIC clock frequency. The NVX kernel uses this authoritative rate
-instead of verifying a counting LAPIC against scheduling-sensitive emulated
-PIT interrupts. TSC-deadline timers are unchanged. The parameter is canonicalized
-before device discovery and `--`; conflicting, duplicate, malformed, or
-out-of-range values are rejected. Platform snapshot validation checks a saved parameter
-against its APIC frequency contract, while snapshots without the parameter
-remain supported.
 
 Every snapshot records a complete state-unit inventory. Each emulated device
 saves state under a unique name (for example `"pit"`, `"vmbus"`, or `"ide"`),
@@ -458,3 +619,5 @@ immediately with a clear error if any active device does not support it.
   `--processors`. MicroVM restore reads them authoritatively from the manifest
   and rejects overrides. Restore supports persisted microVM ABI value 1 and
   boot-layout value 1.
+- MicroVM restore requires the backend, CPU generation, and CPU profile of
+  the capture. Snapshots from manifest versions before 6 must be recaptured.
