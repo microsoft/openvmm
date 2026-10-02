@@ -8,7 +8,9 @@ use super::HostTimeSample;
 use super::RateCheck;
 use super::TimeAbiError;
 use super::TimeAbiTestHooks;
+use super::publish::NativeRateBasis;
 use super::rate;
+use super::tsc::GuestTscOffset;
 use crate::CpuidLeaf;
 use vm_topology::processor::VpIndex;
 
@@ -96,6 +98,19 @@ pub trait TimeAbiBackend: Send + Sync {
         &self,
         target: &mut dyn FnMut(&HostTimeSample) -> Result<u64, TimeAbiError>,
     ) -> Result<TscSetReport, TimeAbiError>;
+
+    /// Returns the offset of VP 0's TSC from the host TSC that this process
+    /// reads, which pairs the guest TSC with host UTC in every time sample.
+    ///
+    /// Core calls it at every start of the VM, with all VPs stopped: after
+    /// every instantiated VP is bound, and after the TSC writes of a cold
+    /// boot, a restore's synchronized set, or a reset, and before any VP runs.
+    /// A backend that measures the offset reads VP 0's TSC between two host
+    /// TSC reads, as [`super::tsc::OffsetSearch`] says, keeps the tightest
+    /// read, and fails with `E_TSC_ANCHOR` unless a read pairs the offset
+    /// within [`super::tsc::OFFSET_BOUND_NS`], since every time sample carries
+    /// the offset's uncertainty.
+    fn guest_tsc_offset(&self) -> Result<GuestTscOffset, TimeAbiError>;
 }
 
 /// How a backend delivers the identity MSR range to [`super::TimeAbiMsrs`].
@@ -126,6 +141,8 @@ pub struct BackendPreflight {
     pub msr_route: IdentityMsrRoute,
     /// The synchronized TSC set method.
     pub sync: TscSyncMethod,
+    /// What the backend reports as the native TSC rate.
+    pub native_rate: NativeRateBasis,
 }
 
 /// The largest accepted anchor pairing, in nanoseconds. A backend samples the
@@ -146,6 +163,38 @@ pub struct TscAnchor {
     pub pairing_ns: u64,
 }
 
+/// Returns a host sample of the instant at which TSCs that a frozen write
+/// set to `target` run again: the hypervisor restarts them somewhere inside
+/// the call that resumes partition time, which the host samples `earliest`
+/// and `latest` bracket, and `read`, VP 0's TSC paired with host time after
+/// that call, at `tsc_hz`, places the restart within its pairing, which the
+/// call's bracket then bounds.
+pub fn tsc_restart(
+    target: u64,
+    tsc_hz: u64,
+    earliest: &HostTimeSample,
+    latest: &HostTimeSample,
+    read: &TscAnchor,
+) -> HostTimeSample {
+    // The TSC can wrap from a target near the top of its 64 bits.
+    let ran_ns =
+        u128::from(read.tsc.wrapping_sub(target)) * 1_000_000_000 / u128::from(tsc_hz.max(1));
+    let monotonic_ns = read
+        .sample
+        .monotonic_ns
+        .saturating_sub(u64::try_from(ran_ns).unwrap_or(u64::MAX))
+        .clamp(
+            earliest.monotonic_ns,
+            latest.monotonic_ns.max(earliest.monotonic_ns),
+        );
+    // UTC follows the monotonic clock across the call, as an anchor's does
+    // across its bracket.
+    HostTimeSample {
+        utc_ns: earliest.utc_ns + (monotonic_ns - earliest.monotonic_ns),
+        monotonic_ns,
+    }
+}
+
 /// The result of [`TimeAbiBackend::set_synchronized_tsc`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TscSetReport {
@@ -153,6 +202,13 @@ pub struct TscSetReport {
     pub target: u64,
     /// The host sample of the restore anchor.
     pub sample: HostTimeSample,
+    /// A host sample of the instant from which every VP's TSC runs from the
+    /// target: the anchor itself for [`TscSyncMethod::CommonOffset`], and,
+    /// for [`TscSyncMethod::FrozenWrite`], which holds the TSCs at the target
+    /// until partition time resumes, the instant inside the call that resumes
+    /// it at which the hypervisor restarted them ([`tsc_restart`]). The
+    /// clocks that the VMM keeps itself can then resume with the TSCs.
+    pub resumed: HostTimeSample,
     /// The read-back evidence, one entry per instantiated VP: the TSC value,
     /// or the offset for [`TscSyncMethod::CommonOffset`].
     pub readback: Vec<(VpIndex, u64)>,
@@ -254,6 +310,10 @@ mod tests {
         ) -> Result<TscSetReport, TimeAbiError> {
             unreachable!()
         }
+
+        fn guest_tsc_offset(&self) -> Result<GuestTscOffset, TimeAbiError> {
+            unreachable!()
+        }
     }
 
     fn backend(tsc_hz: u64, lapic_hz: u64) -> FakeBackend {
@@ -270,6 +330,8 @@ mod tests {
         downtime_add_s: 0,
         utc_offset_ms: 0,
         sample_delay_us: 0,
+        host_cpu_unknown: false,
+        host_rate_offset_ppm: 0,
     };
 
     #[test]
@@ -408,5 +470,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rates.declared.tsc_hz, 2_000_000_000);
+    }
+
+    #[test]
+    fn a_tsc_restart_is_where_the_read_places_it_inside_the_resume() {
+        let sample = |monotonic_ns| HostTimeSample {
+            utc_ns: monotonic_ns + 1_000_000,
+            monotonic_ns,
+        };
+        let read = |tsc, monotonic_ns| TscAnchor {
+            tsc,
+            sample: sample(monotonic_ns),
+            pairing_ns: 5,
+        };
+        let (earliest, latest) = (sample(10_000), sample(10_100));
+        // At 2 GHz, a TSC 120 cycles past the target ran for 60 ns.
+        assert_eq!(
+            tsc_restart(
+                1_000,
+                2_000_000_000,
+                &earliest,
+                &latest,
+                &read(1_120, 10_140)
+            ),
+            sample(10_080)
+        );
+        // It ran as long after wrapping from a target near the top.
+        assert_eq!(
+            tsc_restart(
+                u64::MAX - 59,
+                2_000_000_000,
+                &earliest,
+                &latest,
+                &read(60, 10_140)
+            ),
+            sample(10_080)
+        );
+        // The restart lies inside the call that resumes partition time.
+        assert_eq!(
+            tsc_restart(
+                1_000,
+                2_000_000_000,
+                &earliest,
+                &latest,
+                &read(1_400, 10_140)
+            ),
+            earliest
+        );
+        assert_eq!(
+            tsc_restart(
+                1_000,
+                2_000_000_000,
+                &earliest,
+                &latest,
+                &read(1_020, 10_140)
+            ),
+            latest
+        );
     }
 }

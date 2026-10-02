@@ -1020,8 +1020,6 @@ dependencies = [
  "sha2",
  "test_with_tracing",
  "thiserror 2.0.16",
- "virt",
- "vm_topology",
  "windows-sys 0.61.0",
 ]
 
@@ -6953,6 +6951,7 @@ dependencies = [
  "chipset_device_worker_defs",
  "chipset_resources",
  "clap",
+ "cpu_profile",
  "diag_client",
  "disk_backend",
  "disk_backend_resources",
@@ -10252,6 +10251,7 @@ dependencies = [
  "aarch64defs",
  "anyhow",
  "build_rs_guest_arch",
+ "cpu_profile",
  "guestmem",
  "hvdef",
  "inspect",

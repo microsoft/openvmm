@@ -11,7 +11,7 @@
 //! ([`pinned`]), immutable once released, and identified by ID and SHA-256
 //! digest. A VM's effective CPUID ([`CpuProfile::effective_cpuid`]) is a pure
 //! function of its profile, its topology, and the time ABI's identity
-//! leaves.
+//! leaves; OpenVMM builds it in `virt::time_abi::cpuid::effective_cpuid`.
 //!
 //! - **Selection:** [`select`] maps `--cpu-profile <id|auto>` and the host
 //!   CPU ([`HostCpuSignature`]) to a pinned profile. A host profile serves a
@@ -93,10 +93,15 @@ mod unlisted;
 mod vendor;
 
 pub use catalog::AUTO;
+pub use catalog::HOST;
+pub use catalog::PartitionProfile;
 pub use catalog::check_generation;
 pub use catalog::generation_of;
+pub use catalog::host_profile_for_restore;
+pub use catalog::is_host_profile_id;
 pub use catalog::pinned;
 pub use catalog::pinned_for_restore;
+pub use catalog::pinned_profile_serves;
 pub use catalog::pinned_profiles;
 pub use catalog::pinned_record;
 pub use catalog::select;
@@ -104,6 +109,9 @@ pub use catalog::select_auto;
 pub use check::FingerprintCheck;
 pub use check::SUMMARY_PREFIX;
 pub use check::check_fingerprint;
+pub use check::check_fingerprint_with;
+pub use derive::derive_host_profile;
+pub use derive::supports_host_profiles;
 pub use effective::CpuidResult;
 pub use effective::EFFECTIVE_CPUID_SCHEMA;
 pub use effective::EffectiveCpuid;
@@ -133,6 +141,7 @@ pub use surface::SupportedMsr;
 pub use surface::TIME_POLICY_BITS;
 pub use surface::support_violations;
 pub use surface::verify_support;
+pub use surface::verify_support_with_unlisted;
 pub use unlisted::check_unlisted_cpuid;
 pub use unlisted::unlisted_cpuid_candidates;
 pub use unlisted::unlisted_cpuid_violations;

@@ -566,14 +566,19 @@ impl VmTimeKeeper {
         self.reset_to(vmtime).await
     }
 
-    /// Advances stopped VM time by `duration`.
-    pub async fn advance(&mut self, duration: Duration) {
+    /// Advances stopped VM time by `duration`, the time that passed while it
+    /// was stopped until the host instant `resumed`, from which the guest's
+    /// other clocks run again. Unless a restore or reset comes first, VM time
+    /// then runs from `resumed` once it starts, rather than from the start,
+    /// so that it keeps in step with those clocks.
+    pub async fn advance(&mut self, duration: Duration, resumed: Instant) {
         let vmtime = self
             .time
             .stop_time()
             .expect("VM time must be stopped before advancing")
             .wrapping_add(duration);
         self.reset_to(vmtime).await;
+        self.resumed = Some(resumed);
     }
 
     async fn reset_to(&mut self, vmtime: VmTime) {

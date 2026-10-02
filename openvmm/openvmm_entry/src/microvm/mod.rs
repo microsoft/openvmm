@@ -140,7 +140,6 @@ pub(crate) fn time_abi_chipset(
         generation: restore
             .as_ref()
             .map_or(0, |restore| restore.base.generation),
-        utc_offset_ms: hooks.utc_offset_ms,
         sample_delay_us: hooks.sample_delay_us,
         test_hooks: hooks.active(),
         restore,
