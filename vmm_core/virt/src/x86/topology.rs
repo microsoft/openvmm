@@ -10,6 +10,7 @@ use std::cmp::min;
 use thiserror::Error;
 use vm_topology::processor::ProcessorTopology;
 use vm_topology::processor::VpIndex;
+use vm_topology::processor::x86::X86Topology;
 use x86defs::cpuid::CacheParametersEax;
 use x86defs::cpuid::CpuidFunction;
 use x86defs::cpuid::ExtendedAddressSpaceSizesEcx;
@@ -68,9 +69,10 @@ pub fn per_vp_cpuid_bits(function: u32) -> [u32; 4] {
 /// Adds appropriately masked leaves for reporting processor topology.
 ///
 /// This includes some bits of leaves 01h and 04h, plus all of leaves 0Bh and
-/// 1Fh
+/// 1Fh, and on AMD processors the core count of leaf 80000008h, the
+/// cache-sharing counts of leaf 8000001Dh, and leaf 8000001Eh.
 pub fn topology_cpuid<'a>(
-    topology: &'a ProcessorTopology,
+    topology: &'a ProcessorTopology<X86Topology>,
     cpuid: CpuidFn<'a>,
     leaves: &mut Vec<CpuidLeaf>,
 ) -> Result<(), UnknownVendor> {
@@ -125,6 +127,7 @@ pub fn topology_cpuid<'a>(
     if vendor.is_amd_compatible() {
         // Add AMD-specific topology leaves here.
         amd_extended_address_space_sizes_cpuid(topology, leaves);
+        amd_cache_topology_cpuid(topology, cpuid, leaves);
         amd_processor_topology_definition_cpuid(topology, leaves);
     }
 
@@ -141,7 +144,10 @@ pub fn topology_cpuid<'a>(
 /// keep their backend's own answer there. The time ABI's effective CPUID
 /// lists it; backend tests that mirror the effective CPUID call this function
 /// instead of copying it.
-pub fn terminate_extended_topology(topology: &ProcessorTopology, leaves: &mut Vec<CpuidLeaf>) {
+pub fn terminate_extended_topology(
+    topology: &ProcessorTopology<X86Topology>,
+    leaves: &mut Vec<CpuidLeaf>,
+) {
     let bsp_apic_id = topology.vp_arch(VpIndex::BSP).apic_id;
     for function in [
         CpuidFunction::ExtendedTopologyEnumeration,
@@ -167,7 +173,7 @@ pub fn terminate_extended_topology(topology: &ProcessorTopology, leaves: &mut Ve
 ///
 /// Only valid for Intel processors.
 fn cache_parameters_cpuid(
-    topology: &ProcessorTopology,
+    topology: &ProcessorTopology<X86Topology>,
     cpuid: CpuidFn<'_>,
     leaves: &mut Vec<CpuidLeaf>,
 ) {
@@ -223,7 +229,7 @@ fn cache_parameters_cpuid(
 /// The x2APIC values in edx will be zero. The caller will need to ensure
 /// these are set correctly for each VP.
 fn extended_topology_cpuid(
-    topology: &ProcessorTopology,
+    topology: &ProcessorTopology<X86Topology>,
     function: CpuidFunction,
     leaves: &mut Vec<CpuidLeaf>,
 ) {
@@ -265,7 +271,7 @@ fn extended_topology_cpuid(
 ///
 /// This leaf contains core count and APIC ID size information.
 fn amd_extended_address_space_sizes_cpuid(
-    topology: &ProcessorTopology,
+    topology: &ProcessorTopology<X86Topology>,
     leaves: &mut Vec<CpuidLeaf>,
 ) {
     let nc = (topology.reserved_vps_per_socket() - 1) as u8;
@@ -287,9 +293,55 @@ fn amd_extended_address_space_sizes_cpuid(
     );
 }
 
+/// Adds the cache-sharing counts of leaf 8000001Dh (Cache Topology
+/// Information) for AMD processors, as [`cache_parameters_cpuid`] sets them
+/// in leaf 04h for Intel processors: each VP has its own L1 and L2 caches,
+/// shared only with its SMT sibling, and the socket shares the level 3
+/// cache.
+///
+/// Each subleaf describes one cache, up to the first with a null cache type,
+/// and only its `EAX[25:14]`, the number of logical processors sharing the
+/// cache less one, changes. Linux derives each CPU's last-level cache from
+/// the last cache's count, so without it a guest would see the host's L3
+/// grouping, such as one L3 per core complex.
+fn amd_cache_topology_cpuid(
+    topology: &ProcessorTopology<X86Topology>,
+    cpuid: CpuidFn<'_>,
+    leaves: &mut Vec<CpuidLeaf>,
+) {
+    // AMD's EAX matches leaf 04h's below bit 26, where leaf 04h counts the
+    // cores per socket and AMD reserves the bits.
+    const MAX_SHARING_MINUS_ONE: u32 = 0xfff;
+    let threads_per_core = if topology.smt_enabled() { 2 } else { 1 };
+    for i in 0..=255 {
+        let descriptor =
+            CacheParametersEax::from(cpuid(CpuidFunction::CacheTopologyDefinition.0, i)[0]);
+        if descriptor.cache_type() == 0 {
+            break;
+        }
+        let sharing = if descriptor.cache_level() == 3 {
+            topology.reserved_vps_per_socket()
+        } else {
+            threads_per_core
+        };
+        let eax = CacheParametersEax::new()
+            .with_threads_sharing_cache_minus_one(min(MAX_SHARING_MINUS_ONE, sharing - 1));
+        let eax_mask =
+            CacheParametersEax::new().with_threads_sharing_cache_minus_one(MAX_SHARING_MINUS_ONE);
+        leaves.push(
+            CpuidLeaf::new(
+                CpuidFunction::CacheTopologyDefinition.0,
+                [eax.into(), 0, 0, 0],
+            )
+            .indexed(i)
+            .masked([eax_mask.into(), 0, 0, 0]),
+        );
+    }
+}
+
 /// Adds leaf 8000001Eh (Processor Topology Definition) for AMD processors.
 fn amd_processor_topology_definition_cpuid(
-    topology: &ProcessorTopology,
+    topology: &ProcessorTopology<X86Topology>,
     leaves: &mut Vec<CpuidLeaf>,
 ) {
     // threads_per_compute_unit is (threads per core - 1).
@@ -569,6 +621,7 @@ mod tests {
 mod effective_cpuid_tests {
     use super::*;
     use crate::CpuidLeafSet;
+    use test_with_tracing::test;
     use vm_topology::processor::TopologyBuilder;
     use vm_topology::processor::x86::X2ApicState;
 
@@ -622,6 +675,168 @@ mod effective_cpuid_tests {
         }
         // The null cache that ends the enumeration keeps its native value.
         assert_eq!(set.result(4, 4, &[0; 4]), [0; 4]);
+    }
+
+    /// The L1 and L2 caches belong to a core, and the L3 cache to the socket.
+    /// Leaf 4 counts addressable IDs, so the socket's VP count is rounded up
+    /// to a power of two.
+    #[test]
+    fn l3_cache_is_shared_by_the_socket() {
+        for vps in [1, 2, 6, 8] {
+            for smt in [false, true] {
+                let topology = TopologyBuilder::new_x86()
+                    .vps_per_socket(vps)
+                    .smt_enabled(smt)
+                    .x2apic(X2ApicState::Supported)
+                    .build(vps)
+                    .unwrap();
+                let threads_per_core = if topology.smt_enabled() { 2 } else { 1 };
+                let reserved = topology.reserved_vps_per_socket();
+                let mut leaves = Vec::new();
+                topology_cpuid(&topology, &intel_cpuid, &mut leaves).unwrap();
+                let set = CpuidLeafSet::new(leaves);
+                for subleaf in 0..4 {
+                    let eax = CacheParametersEax::from(
+                        set.result(4, subleaf, &intel_cpuid(4, subleaf))[0],
+                    );
+                    let sharing = if eax.cache_level() == 3 {
+                        reserved
+                    } else {
+                        threads_per_core
+                    };
+                    let context = format!("{vps} VPs, smt {smt}, subleaf {subleaf}");
+                    assert_eq!(
+                        eax.threads_sharing_cache_minus_one() + 1,
+                        sharing,
+                        "{context}"
+                    );
+                    assert_eq!(
+                        eax.cores_per_socket_minus_one() + 1,
+                        reserved / threads_per_core,
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An AMD CPU with maximum basic leaf 0xd and four caches in leaf
+    /// 0x8000001D, as an AMD EPYC 7763 reports them through WHP: L1 data, L1
+    /// instruction, L2, and L3, with no cache-sharing counts.
+    fn amd_cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+        match (leaf, subleaf) {
+            (0, _) => [
+                0xd,
+                u32::from_le_bytes(*b"Auth"),
+                u32::from_le_bytes(*b"cAMD"),
+                u32::from_le_bytes(*b"enti"),
+            ],
+            (0x8000_001d, 0) => [0x121, 0x01c0_003f, 0x3f, 0],
+            (0x8000_001d, 1) => [0x122, 0x01c0_003f, 0x3f, 0],
+            (0x8000_001d, 2) => [0x143, 0x01c0_003f, 0x3ff, 2],
+            (0x8000_001d, 3) => [0x163, 0x03c0_003f, 0x7fff, 1],
+            _ => [0; 4],
+        }
+    }
+
+    /// On AMD, the L1 and L2 caches belong to a core, and the L3 cache to
+    /// the socket, as leaf 4 reports on Intel: in leaf 0x8000001D, whose
+    /// subleaves each describe one cache.
+    #[test]
+    fn amd_l3_cache_is_shared_by_the_socket() {
+        for vps in [1, 2, 6, 8] {
+            for smt in [false, true] {
+                let topology = TopologyBuilder::new_x86()
+                    .vps_per_socket(vps)
+                    .smt_enabled(smt)
+                    .x2apic(X2ApicState::Supported)
+                    .build(vps)
+                    .unwrap();
+                let threads_per_core = if topology.smt_enabled() { 2 } else { 1 };
+                let reserved = topology.reserved_vps_per_socket();
+                let mut leaves = Vec::new();
+                topology_cpuid(&topology, &amd_cpuid, &mut leaves).unwrap();
+                let caches: Vec<_> = leaves
+                    .iter()
+                    .filter(|leaf| leaf.function == CpuidFunction::CacheTopologyDefinition.0)
+                    .map(|leaf| leaf.index)
+                    .collect();
+                assert_eq!(caches, [Some(0), Some(1), Some(2), Some(3)]);
+                assert!(
+                    !leaves
+                        .iter()
+                        .any(|leaf| leaf.function == CpuidFunction::CacheParameters.0)
+                );
+                let set = CpuidLeafSet::new(leaves);
+                for subleaf in 0..4 {
+                    let native = amd_cpuid(0x8000_001d, subleaf);
+                    let result = set.result(0x8000_001d, subleaf, &native);
+                    let context = format!("{vps} VPs, smt {smt}, subleaf {subleaf}");
+                    // Only the sharing count changes.
+                    assert_eq!(result[1..], native[1..], "{context}");
+                    assert_eq!(
+                        result[0] & !0x03ff_c000,
+                        native[0] & !0x03ff_c000,
+                        "{context}"
+                    );
+                    let eax = CacheParametersEax::from(result[0]);
+                    let sharing = if eax.cache_level() == 3 {
+                        reserved
+                    } else {
+                        threads_per_core
+                    };
+                    assert_eq!(
+                        eax.threads_sharing_cache_minus_one() + 1,
+                        sharing,
+                        "{context}"
+                    );
+                }
+                // The null cache that ends the enumeration keeps its native
+                // value.
+                assert_eq!(set.result(0x8000_001d, 4, &[0; 4]), [0; 4]);
+            }
+        }
+    }
+
+    /// Leaf 4 on Intel, and leaf 0x8000001D on AMD, count the logical
+    /// processors that share a cache in 12 bits, so at most 4096. The L3
+    /// cache of a larger socket reports that maximum, and the L1 and L2
+    /// caches keep their per-core counts, even in a VM with a single VP.
+    #[test]
+    fn l3_sharing_saturates_above_4096_vps_per_socket() {
+        let vendors: [(CpuidFn<'_>, u32); 2] = [(&intel_cpuid, 4), (&amd_cpuid, 0x8000_001d)];
+        for (cpuid, leaf) in vendors {
+            for (vps_per_socket, l3_sharing) in [(4096, 4096), (4097, 4096), (32768, 4096)] {
+                for smt in [false, true] {
+                    let topology = TopologyBuilder::new_x86()
+                        .vps_per_socket(vps_per_socket)
+                        .smt_enabled(smt)
+                        .x2apic(X2ApicState::Supported)
+                        .build(1)
+                        .unwrap();
+                    let threads_per_core = if smt { 2 } else { 1 };
+                    let mut leaves = Vec::new();
+                    topology_cpuid(&topology, cpuid, &mut leaves).unwrap();
+                    let set = CpuidLeafSet::new(leaves);
+                    for subleaf in 0..4 {
+                        let eax = CacheParametersEax::from(
+                            set.result(leaf, subleaf, &cpuid(leaf, subleaf))[0],
+                        );
+                        let sharing = if eax.cache_level() == 3 {
+                            l3_sharing
+                        } else {
+                            threads_per_core
+                        };
+                        assert_eq!(
+                            eax.threads_sharing_cache_minus_one() + 1,
+                            sharing,
+                            "leaf {leaf:#x}, {vps_per_socket} VPs per socket, smt {smt}, \
+                             subleaf {subleaf}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

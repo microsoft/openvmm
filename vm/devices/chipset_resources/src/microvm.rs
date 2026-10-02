@@ -65,9 +65,7 @@ pub struct MicrovmPortbHandle {
 pub struct MicrovmPortbTimeAbi {
     /// The generation counter of this VM process.
     pub generation: u32,
-    /// Test hook: milliseconds added to every host UTC reading.
-    pub utc_offset_ms: i64,
-    /// Test hook: microseconds of delay before latching a UTC reading.
+    /// Test hook: microseconds of delay before latching a time sample.
     pub sample_delay_us: u32,
     /// Whether a test hook is active.
     pub test_hooks: bool,

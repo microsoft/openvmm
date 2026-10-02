@@ -186,7 +186,7 @@ pub(crate) fn restore_packet_base(
         entropy,
     };
     base.validate()
-        .context("restore packet version 4 is invalid")?;
+        .context("restore packet version 5 is invalid")?;
     generation_id_create.complete("restore", "generation_id_create", Default::default());
     Ok((microvm_generation_id(&entropy), base))
 }
@@ -470,8 +470,8 @@ pub(crate) fn validate_restore_contract(
         (saved_contract.memory_expansion_version != 0)
             .then_some(saved_contract.memory_capacity_bytes),
         saved_contract.state_unit_names.clone(),
-        contract.clone(),
-        cpu_profile.clone(),
+        contract,
+        cpu_profile,
     )?;
     align_legacy_network_policy_contract(saved_contract, &mut expected_contract);
     align_restore_console_listener_contract(saved_contract, &mut expected_contract);
@@ -479,6 +479,14 @@ pub(crate) fn validate_restore_contract(
         manifest,
         &expected_contract,
     )?;
+    // The validation leaves the time ABI records to the preflight, so take
+    // them back rather than copying them.
+    let (Some(contract), Some(cpu_profile)) = (
+        expected_contract.time.take(),
+        expected_contract.cpu_profile.take(),
+    ) else {
+        unreachable!("the expected contract holds the records it was built with");
+    };
     Ok(TimeAbiRestore {
         contract,
         cpu_profile,
@@ -529,7 +537,7 @@ pub(crate) mod tests {
     /// Returns a valid time contract for test machine contracts.
     pub(crate) fn test_time_contract() -> SnapshotTimeContract {
         SnapshotTimeContract {
-            time_abi_version: 1,
+            time_abi_version: virt::time_abi::TIME_ABI_VERSION,
             tsc_frequency_hz: 2_100_000_000,
             tsc_tolerance_ppm: 250,
             apic_frequency_hz: virt::time_abi::rate::LAPIC_HZ_HYPERV,
@@ -593,7 +601,7 @@ pub(crate) mod tests {
     fn time_abi_restore(capture_generation: u32) -> MicrovmRestore {
         let mut contract: SnapshotMachineContract = mesh::payload::decode(&[]).unwrap();
         contract.time = Some(SnapshotTimeContract {
-            time_abi_version: 1,
+            time_abi_version: virt::time_abi::TIME_ABI_VERSION,
             tsc_frequency_hz: 2_100_000_000,
             tsc_tolerance_ppm: 250,
             apic_frequency_hz: 200_000_000,

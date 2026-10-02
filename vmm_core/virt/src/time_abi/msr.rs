@@ -297,6 +297,30 @@ mod tests {
     }
 
     #[test]
+    fn amd_config_msrs_read_fixed_values_and_accept_only_them() {
+        assert_eq!(amd_config_msr_read(MSR_AMD_HWCR), Some(1 << 24));
+        assert_eq!(amd_config_msr_read(MSR_AMD_DE_CFG), Some(1 << 1));
+        for msr in [0xc001_0010, 0xc001_0114, 0x4000_0022, 0x10] {
+            assert_eq!(amd_config_msr_read(msr), None, "{msr:#x}");
+            assert!(amd_config_msr_write(msr, 0).is_none(), "{msr:#x}");
+        }
+        // Linux's msr_set_bit writes nothing when the bit is set already.
+        assert!(matches!(
+            amd_config_msr_write(MSR_AMD_HWCR, 1 << 24),
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            amd_config_msr_write(MSR_AMD_DE_CFG, 1 << 1),
+            Some(Ok(()))
+        ));
+        // Setting IRPERF_EN or McStatusWrEn, or clearing a fixed bit.
+        assert!(gp(amd_config_msr_write(MSR_AMD_HWCR, 1 << 24 | 1 << 30)));
+        assert!(gp(amd_config_msr_write(MSR_AMD_HWCR, 1 << 24 | 1 << 18)));
+        assert!(gp(amd_config_msr_write(MSR_AMD_HWCR, 0)));
+        assert!(gp(amd_config_msr_write(MSR_AMD_DE_CFG, 0)));
+    }
+
+    #[test]
     fn declare_once() {
         let msrs = TimeAbiMsrs::new();
         assert_eq!(msrs.declared(), None);

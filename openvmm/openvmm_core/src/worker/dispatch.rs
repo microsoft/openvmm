@@ -350,12 +350,45 @@ impl Worker for VmWorker {
         let hypervisor = block_on(ResourceResolver::new().resolve(parameters.hypervisor, ()))
             .context("failed to resolve hypervisor backend")?;
 
+        // A snapshot of a host CPU profile carries the profile's only copy,
+        // from which the partition takes its profile.
+        #[cfg(guest_arch = "x86_64")]
+        if let Some(input) = &restore_params.state.time_abi {
+            manifest.microvm.restored_host_profile =
+                time_abi::restored_host_profile(&input.cpu_profile);
+        }
+
+        // A cold boot whose CPU profile this host cannot boot names the host
+        // profile where one could boot instead, or says that `auto` fell back
+        // to one.
+        #[cfg(guest_arch = "x86_64")]
+        let hint = {
+            let requested = manifest
+                .microvm
+                .time_abi
+                .as_ref()
+                .map(|time_abi| (time_abi.cpu_profile.clone(), time_abi.hooks.clone()));
+            let restoring = parameters.saved_state.is_some();
+            move |err| {
+                time_abi::hint_cold_boot(
+                    err,
+                    requested
+                        .as_ref()
+                        .map(|(cpu_profile, hooks)| (cpu_profile.as_str(), hooks)),
+                    restoring,
+                )
+            }
+        };
+        #[cfg(not(guest_arch = "x86_64"))]
+        let hint = |err: anyhow::Error| err;
+
         let vm = block_on(InitializedVm::new(
             VmTaskDriverSource::new(ThreadDriverBackend::new(device_driver)),
             hypervisor.0,
             manifest,
             parameters.guest_ram,
-        ))?;
+        ))
+        .map_err(&hint)?;
         let saved_state = parameters
             .saved_state
             .map(|m| m.parse())
@@ -364,7 +397,8 @@ impl Worker for VmWorker {
         microvm_params.check_cold_boot(&vm, saved_state.is_some())?;
 
         let mut vm =
-            block_with_io(|_| vm.load(saved_state, parameters.notify, restore_params.state))?;
+            block_with_io(|_| vm.load(saved_state, parameters.notify, restore_params.state))
+                .map_err(&hint)?;
         vm.snapshot_boundary = microvm_params.snapshot_boundary;
 
         LOADED_VM.store(&vm);
@@ -1317,10 +1351,17 @@ impl InitializedVm {
         #[cfg(guest_arch = "x86_64")]
         let (time_abi_partition, time_abi_config) = match &cfg.microvm.time_abi {
             Some(parameters) if cfg.machine_profile == MachineProfile::Microvm => {
-                let profile = time_abi::select_cpu_profile(&parameters.cpu_profile)?;
-                let effective_cpuid =
-                    Arc::new(time_abi::effective_cpuid(profile, &processor_topology)?);
-                let (msrs, config) = time_abi::partition_config(profile, &effective_cpuid);
+                let profile = time_abi::select_cpu_profile(
+                    &parameters.cpu_profile,
+                    &cfg.microvm.hypervisor_id,
+                    cfg.microvm.restored_host_profile.as_ref(),
+                    &parameters.hooks,
+                )?;
+                let effective_cpuid = Arc::new(virt::time_abi::cpuid::effective_cpuid(
+                    &profile,
+                    &processor_topology,
+                )?);
+                let (msrs, config) = time_abi::partition_config(&profile, &effective_cpuid);
                 (
                     Some(time_abi::PartitionTimeAbi {
                         msrs,
@@ -2046,7 +2087,6 @@ impl InitializedVm {
                     saved_state.is_some() == restore.is_some(),
                     "a time ABI restore requires both the saved state and the time ABI restore inputs"
                 );
-                let checks_started = std::time::Instant::now();
                 if let Some(input) = restore {
                     anyhow::ensure!(
                         input.cpu_profile.id == profile.id(),
@@ -2054,25 +2094,14 @@ impl InitializedVm {
                         profile.id(),
                         input.cpu_profile.id
                     );
-                    time_abi::check_recorded_cpuid(&effective_cpuid, &input.cpu_profile)?;
                 }
-                let recorded_done = std::time::Instant::now();
-                time_abi::check_presented_cpuid(
+                time_abi::check_cpu_profile(
                     partition.as_ref(),
                     hypervisor,
                     &profile,
                     &effective_cpuid,
+                    restore.map(|input| &input.cpu_profile),
                 )?;
-                let presented_done = std::time::Instant::now();
-                time_abi::check_profile_support(partition.as_ref(), hypervisor, &profile)?;
-                let support_done = std::time::Instant::now();
-                tracing::info!(
-                    cpu_profile = profile.id(),
-                    recorded_cpuid_us = (recorded_done - checks_started).as_micros() as u64,
-                    presented_cpuid_us = (presented_done - recorded_done).as_micros() as u64,
-                    profile_support_us = (support_done - presented_done).as_micros() as u64,
-                    "time ABI CPU checks passed"
-                );
                 let report = time_abi::declare_rates(
                     partition.as_ref(),
                     &msrs,
@@ -2084,6 +2113,20 @@ impl InitializedVm {
                     }),
                     &parameters.hooks,
                 )?;
+                // The portb device takes the host fields of its time samples
+                // from the clock, which pairs host UTC with the guest TSC
+                // through the offset that the VM measures at every start.
+                let clock = Arc::new(time_abi::TimeAbiClock::new(
+                    msrs.clone(),
+                    &report,
+                    &parameters.hooks,
+                ));
+                resolver.add_resolver(time_abi::TimeSampleSourceResolver(clock.clone()));
+                let guest_tsc_offset: time_abi::MeasureOffset = {
+                    let partition = partition.clone();
+                    let hypervisor = hypervisor.clone();
+                    Box::new(move || time_abi::guest_tsc_offset(partition.as_ref(), &hypervisor))
+                };
                 let unit = state_units
                     .add(time_abi::TIME_ABI_UNIT)
                     .spawn(driver_source.simple(), {
@@ -2100,6 +2143,8 @@ impl InitializedVm {
                     profile,
                     effective_cpuid,
                     report,
+                    clock,
+                    guest_tsc_offset,
                     generation: parameters.generation,
                     hooks: parameters.hooks.clone(),
                 })
@@ -4157,6 +4202,19 @@ impl LoadedVm {
         Ok(true)
     }
 
+    /// Starts the state units, first measuring the time ABI's guest TSC
+    /// offset, which must follow the TSC writes of a cold boot, a restore, or
+    /// a reset and precede any VP run.
+    async fn start_units(&mut self) -> anyhow::Result<()> {
+        #[cfg(guest_arch = "x86_64")]
+        if let Some(time_abi) = &self.inner.time_abi {
+            time_abi
+                .measure_offset()
+                .context("failed to measure the guest TSC offset")?;
+        }
+        self.state_units.start().await
+    }
+
     /// Pauses the VM, returning true if it was running.
     ///
     /// Fails if a state unit does not stop. The VM no longer runs then, but
@@ -4205,8 +4263,7 @@ impl LoadedVm {
 
         // Start state units so device config space is accessible. This also
         // freezes SMMU capabilities before firmware reads them.
-        self.state_units
-            .start()
+        self.start_units()
             .await
             .context("failed to start devices for PCI resource assignment")?;
         let result = ecam_config_access::assign_pci_resources_for_root_complexes(
@@ -4391,7 +4448,7 @@ impl LoadedVm {
                                     break;
                                 }
                                 if stopped {
-                                    if let Err(start_error) = self.state_units.start().await {
+                                    if let Err(start_error) = self.start_units().await {
                                         rpc.complete(Err(RemoteError::new(start_error.context(
                                             "worker restart failed and the VM could not resume",
                                         ))));

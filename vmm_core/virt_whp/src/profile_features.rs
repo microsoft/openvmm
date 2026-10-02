@@ -172,9 +172,9 @@ mod tests {
     use hvdef::HvX64PartitionProcessorFeatures as Bank0;
 
     /// Feature capabilities that WHP reported on the fleet's hosts (CPU
-    /// fingerprints): prometheus28 (Skylake-SP, bare metal) and the 8370C
+    /// fingerprints): the bare-metal Skylake-SP host and the 8370C
     /// runners (Ice Lake, nested).
-    const PROMETHEUS28: WhpFeatures = WhpFeatures {
+    const SKYLAKE_SP_WHP_HOST: WhpFeatures = WhpFeatures {
         banks: [0x1001_f9ff_e7f7_859f, 0x0000_000f_1086_0063],
         xsave: 0x3fff,
     };
@@ -186,9 +186,9 @@ mod tests {
     #[test]
     fn profiles_derive_and_shortfalls_are_unsupported() {
         let skylake = cpu_profile::pinned("intel.skylake-sp.v1").unwrap();
-        profile_features(skylake, PROMETHEUS28).unwrap();
+        profile_features(skylake, SKYLAKE_SP_WHP_HOST).unwrap();
         let emerald = cpu_profile::pinned("intel.emeraldrapids.v1").unwrap();
-        let error = profile_features(emerald, PROMETHEUS28).unwrap_err();
+        let error = profile_features(emerald, SKYLAKE_SP_WHP_HOST).unwrap_err();
         assert_eq!(error.code, TimeAbiCode::ProfileUnsupported);
         assert!(error.message.contains("avx512"), "{error}");
     }
@@ -253,6 +253,7 @@ mod whp_tests {
     //! `cargo test -p virt_whp -- --ignored`.
 
     use super::*;
+    use cpu_profile::CpuVendor;
     use cpu_profile::HostCpuSignature;
     use cpu_profile::hv_banks::CpuidBit;
     use cpu_profile::hv_banks::HV_FEATURES;
@@ -364,12 +365,20 @@ mod whp_tests {
         bits
     }
 
-    /// Whether another feature maps the same CPUID bit (as IBRS and IBPB
-    /// do): WHP may derive the bit from either.
-    fn shared(feature: &HvFeature) -> bool {
-        HV_FEATURES
-            .iter()
-            .any(|other| !std::ptr::eq(other, feature) && other.cpuid == feature.cpuid)
+    /// The vendor of this host's CPU, whose CPUID bits the features control.
+    fn host_vendor() -> CpuVendor {
+        CpuVendor::from_cpuid_vendor(&HostCpuSignature::current().vendor())
+            .unwrap_or(CpuVendor::Intel)
+    }
+
+    /// Whether another feature maps the same CPUID bit on `vendor`'s CPUs
+    /// (as IBRS and IBPB do on Intel's): WHP may derive the bit from either.
+    fn shared(feature: &HvFeature, vendor: CpuVendor) -> bool {
+        feature.cpuid_for(vendor).is_some_and(|bit| {
+            HV_FEATURES
+                .iter()
+                .any(|other| !std::ptr::eq(other, feature) && other.cpuid_for(vendor) == Some(bit))
+        })
     }
 
     fn list(bits: &[CpuidBit]) -> String {
@@ -383,15 +392,16 @@ mod whp_tests {
     }
 
     /// Clears each feature bit WHP offers, one at a time, and checks that the
-    /// CPUID bit the table maps to it disappears. Prints what every bit
-    /// controls on this host.
+    /// CPUID bit the table maps to it on this host's vendor disappears.
+    /// Prints what every bit controls on this host.
     #[test]
     #[ignore = "requires WHP"]
     fn features_control_the_mapped_cpuid_bits() {
+        let vendor = host_vendor();
         let available = available();
         let base = feature_cpuid(&probe_partition(available).unwrap());
         println!(
-            "available: bank0 {:#x} bank1 {:#x} xsave {:#x}",
+            "{vendor}: available: bank0 {:#x} bank1 {:#x} xsave {:#x}",
             available.banks[0], available.banks[1], available.xsave
         );
         let mut failures = Vec::new();
@@ -414,19 +424,20 @@ mod whp_tests {
                 };
                 let removed = removed(&base, &probe);
                 let mut verdict = "";
-                if let Some(feature) = feature {
+                if let Some((feature, cpuid)) =
+                    feature.and_then(|feature| Some((feature, feature.cpuid_for(vendor)?)))
+                {
                     let index = FEATURE_LEAVES
                         .iter()
-                        .position(|&key| key == (feature.cpuid.leaf, feature.cpuid.subleaf))
+                        .position(|&key| key == (cpuid.leaf, cpuid.subleaf))
                         .unwrap();
-                    let offered =
-                        base[index][feature.cpuid.register] & (1 << feature.cpuid.bit) != 0;
-                    if offered && !shared(feature) && !removed.contains(&feature.cpuid) {
+                    let offered = base[index][cpuid.register] & (1 << cpuid.bit) != 0;
+                    if offered && !shared(feature, vendor) && !removed.contains(&cpuid) {
                         verdict = " MISMATCH";
                         failures.push(format!(
                             "{} bit {bit} {name}: expected {} removed {}",
                             bank.name(),
-                            feature.cpuid,
+                            cpuid,
                             list(&removed)
                         ));
                     }
@@ -485,9 +496,10 @@ mod whp_tests {
                 let mapped: Vec<_> = bits
                     .iter()
                     .filter(|&&bit| {
-                        HV_FEATURES
-                            .iter()
-                            .any(|feature| feature.cpuid == bit && !feature.is_time_policy())
+                        HV_FEATURES.iter().any(|feature| {
+                            feature.cpuid_for(profile.cpu_vendor()) == Some(bit)
+                                && !feature.is_time_policy()
+                        })
                     })
                     .copied()
                     .collect();
@@ -734,6 +746,31 @@ mod whp_tests {
         }
     }
 
+    /// A zeroed 4 KiB page that a test maps into a partition, freed on drop.
+    /// Declare it before the partition, so that it outlives the partition's
+    /// mapping of it, also when the test panics.
+    struct TestPage {
+        ptr: *mut u8,
+        layout: std::alloc::Layout,
+    }
+
+    impl TestPage {
+        fn new() -> Self {
+            let layout = std::alloc::Layout::from_size_align(4096, 4096).unwrap();
+            // SAFETY: the layout has a nonzero size.
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!ptr.is_null());
+            Self { ptr, layout }
+        }
+    }
+
+    impl Drop for TestPage {
+        fn drop(&mut self) {
+            // SAFETY: `ptr` was allocated with `layout`.
+            unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+        }
+    }
+
     /// Runs `cpuid; hlt` in real mode at the reset vector and checks how
     /// `CpuidResultList2` reaches the guest: a leaf that also exits reports
     /// the programmed result as the exit's default result, which OpenVMM's
@@ -751,6 +788,12 @@ mod whp_tests {
             result2(EXIT_LEAF, None, None, exit_value, [!0; 4]),
             result2(PLAIN_LEAF, None, None, plain_value, [!0; 4]),
         ];
+        // At 0xffff0: cpuid; hlt; jmp back to the cpuid. Declared before the
+        // partition, so that it is freed after the partition is dropped.
+        let page = TestPage::new();
+        let code = [0x0f, 0xa2, 0xf4, 0xeb, 0xfb];
+        // SAFETY: the code fits in the page at offset 0xff0.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page.ptr.add(0xff0), code.len()) };
         let mut config = whp::PartitionConfig::new().unwrap();
         config
             .set_property(whp::PartitionProperty::ProcessorCount(1))
@@ -769,21 +812,14 @@ mod whp_tests {
         let partition = config.create().unwrap();
         partition.create_vp(0).create().unwrap();
 
-        // At 0xffff0: cpuid; hlt; jmp back to the cpuid.
-        let layout = std::alloc::Layout::from_size_align(4096, 4096).unwrap();
-        // SAFETY: the layout has a nonzero size.
-        let page = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!page.is_null());
-        let code = [0x0f, 0xa2, 0xf4, 0xeb, 0xfb];
-        // SAFETY: `page` is a fresh allocation of 4096 bytes.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page.add(0xff0), code.len()) };
         let rwx = whp::abi::WHV_MAP_GPA_RANGE_FLAGS(
             whp::abi::WHvMapGpaRangeFlagRead.0
                 | whp::abi::WHvMapGpaRangeFlagWrite.0
                 | whp::abi::WHvMapGpaRangeFlagExecute.0,
         );
-        // SAFETY: `page` stays allocated until after the partition is dropped.
-        unsafe { partition.map_range(None, page, 4096, 0xff000, rwx) }.unwrap();
+        // SAFETY: `page` is dropped after the partition, so its memory is not
+        // reused while the partition maps it.
+        unsafe { partition.map_range(None, page.ptr, 4096, 0xff000, rwx) }.unwrap();
 
         let vp = partition.vp(0);
         let registers = |vp: &whp::Processor<'_>| {
@@ -846,9 +882,6 @@ mod whp_tests {
         let plain = registers(&vp);
         println!("plain leaf {PLAIN_LEAF:#x}: guest result {plain:08x?}");
 
-        drop(partition);
-        // SAFETY: the partition that mapped the page is gone.
-        unsafe { std::alloc::dealloc(page, layout) };
         assert_eq!(default, exit_value, "the exit's default result");
         assert_eq!(plain, plain_value, "the guest's result");
     }

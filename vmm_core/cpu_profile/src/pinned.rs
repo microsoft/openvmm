@@ -90,7 +90,7 @@ impl PinnedProfile {
                     .collect(),
             },
             schema: SCHEMA.to_owned(),
-            vendor: self.generation.vendor.to_owned(),
+            vendor: self.generation.vendor.cpuid_vendor().to_owned(),
             xcr0: Hex64(self.xcr0),
             xsave_components: self.xsave_components.to_vec(),
             xss: Hex64(self.xss),
@@ -98,12 +98,40 @@ impl PinnedProfile {
     }
 
     /// Returns the profile's record.
-    pub(crate) fn record(&self) -> PinnedRecord {
+    pub(crate) fn record(&self) -> PinnedRecord<'static> {
         PinnedRecord {
             id: self.id,
             encoding: self.encoding.as_bytes(),
             digest: self.digest,
         }
+    }
+
+    /// Verifies `profile`, the profile that [`Self::to_profile`] copies from
+    /// these constants, as a cold boot or restore must verify its CPU profile
+    /// before a partition uses it: the profile is valid, with its density,
+    /// ownership masks, and CPU time bits, and `encoding`, which snapshots
+    /// embed, is its canonical encoding.
+    ///
+    /// A stale or malformed `pinned_data.rs` fails with `E_PROFILE_DIGEST`.
+    /// This encodes the profile but hashes nothing: `digest` is the profile's
+    /// identity, which the tests check against the golden digests, as they
+    /// check the static data against the reviewed JSON files.
+    pub(crate) fn verify(&self, profile: &CpuProfile) -> Result<(), ProfileError> {
+        let invalid = |message: String| {
+            ProfileError::new(
+                ProfileErrorCode::ProfileDigest,
+                format!("pinned CPU profile {} {message}", self.id),
+            )
+        };
+        profile
+            .validate()
+            .map_err(|message| invalid(format!("is invalid: {message}")))?;
+        if profile.encode() != self.encoding.as_bytes() {
+            return Err(invalid(
+                "differs from its constant canonical encoding".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -115,11 +143,11 @@ impl PinnedProfile {
 /// hashing. A host profile's is computed once, when the VM worker selects the
 /// profile ([`PartitionProfile::record`](crate::PartitionProfile::record)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PinnedRecord {
+pub struct PinnedRecord<'a> {
     /// The profile ID.
-    pub id: &'static str,
+    pub id: &'a str,
     /// The canonical encoding, [`CpuProfile::encode`] of the profile.
-    pub encoding: &'static [u8],
+    pub encoding: &'a [u8],
     /// The profile digest, the SHA-256 of `encoding`.
     pub digest: [u8; 32],
 }

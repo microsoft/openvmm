@@ -13,14 +13,19 @@
 
 #[cfg(guest_arch = "x86_64")]
 pub mod backend;
+#[cfg(guest_arch = "x86_64")]
+pub mod cpuid;
 pub mod downtime;
 pub mod host;
 #[cfg(guest_arch = "x86_64")]
 pub mod identity;
 #[cfg(guest_arch = "x86_64")]
 pub mod msr;
+#[cfg(guest_arch = "x86_64")]
+pub mod publish;
 pub mod rate;
 pub mod surface;
+pub mod tsc;
 
 #[cfg(guest_arch = "x86_64")]
 pub use backend::BackendPreflight;
@@ -40,6 +45,8 @@ pub use backend::TscSetReport;
 pub use backend::TscSyncMethod;
 #[cfg(guest_arch = "x86_64")]
 pub use backend::negotiate_rates;
+#[cfg(guest_arch = "x86_64")]
+pub use backend::tsc_restart;
 pub use downtime::CaptureTimeRecord;
 pub use downtime::Downtime;
 pub use downtime::DowntimeSource;
@@ -192,6 +199,15 @@ impl fmt::Display for TimeAbiError {
 
 impl std::error::Error for TimeAbiError {}
 
+impl From<cpu_profile::ProfileError> for TimeAbiError {
+    /// Keeps the code: every CPU profile code is a time ABI code.
+    fn from(error: cpu_profile::ProfileError) -> Self {
+        let code = TimeAbiCode::from_name(error.code.as_str())
+            .expect("every CPU profile code is a time ABI code");
+        Self::new(code, error.message)
+    }
+}
+
 /// The rates the guest reads from MSRs `0x40000022` and `0x40000023`.
 ///
 /// They are declared once per VM process: a cold boot declares the native TSC
@@ -248,6 +264,15 @@ pub struct TimeAbiTestHooks {
     /// microseconds.
     #[mesh(6)]
     pub sample_delay_us: u32,
+    /// On a cold boot with `--cpu-profile auto`, treat the host CPU as one
+    /// that no pinned CPU profile serves, so that `auto` falls back to a host
+    /// profile on a host that a pinned profile serves.
+    #[mesh(7)]
+    pub host_cpu_unknown: bool,
+    /// Publish host UTC as running this many ppm faster than it does, from
+    /// the VM process's first time sample on, with the correction to match.
+    #[mesh(8)]
+    pub host_rate_offset_ppm: i32,
 }
 
 /// The largest accepted `dest-rate-offset-ppm` magnitude.
@@ -301,17 +326,28 @@ impl TimeAbiTestHooks {
             }
             seen.push(name);
             match name {
-                "force-utc-downtime" | "boot-id-mismatch" if argument.is_some() => {
+                "force-utc-downtime" | "boot-id-mismatch" | "host-cpu-unknown"
+                    if argument.is_some() =>
+                {
                     return Err(invalid(value, "the hook takes no value"));
                 }
                 "force-utc-downtime" => hooks.force_utc_downtime = true,
                 "boot-id-mismatch" => hooks.boot_id_mismatch = true,
+                "host-cpu-unknown" => hooks.host_cpu_unknown = true,
                 "dest-rate-offset-ppm" => {
                     hooks.dest_rate_offset_ppm = number(
                         value,
                         argument,
                         -MAX_HOOK_RATE_OFFSET_PPM,
                         MAX_HOOK_RATE_OFFSET_PPM,
+                    )?;
+                }
+                "host-rate-offset-ppm" => {
+                    hooks.host_rate_offset_ppm = number(
+                        value,
+                        argument,
+                        -MAX_HOOK_HOST_RATE_OFFSET_PPM,
+                        MAX_HOOK_HOST_RATE_OFFSET_PPM,
                     )?;
                 }
                 "downtime-add-s" => {
@@ -437,10 +473,11 @@ pub struct TimeAbiConfig {
     /// The identity MSR handler, shared with the worker's `time-abi` state
     /// unit.
     pub msrs: std::sync::Arc<TimeAbiMsrs>,
-    /// The ID of the partition's CPU profile, selected or restored before the
-    /// partition is created: `cpu_profile::pinned` returns the profile, from
-    /// which a backend derives its processor features.
-    pub cpu_profile: String,
+    /// The partition's CPU profile, selected or restored before the partition
+    /// is created: a pinned profile or a host profile, from which a backend
+    /// derives its processor features. Only the partitions that use a host
+    /// profile hold it.
+    pub cpu_profile: cpu_profile::PartitionProfile,
 }
 
 /// Returns the microseconds from `start` to `end`, two readings of the
@@ -458,6 +495,15 @@ pub fn phase_us(start: Duration, end: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_errors_keep_their_codes() {
+        for code in cpu_profile::ProfileErrorCode::ALL {
+            let error = TimeAbiError::from(cpu_profile::ProfileError::new(code, "message"));
+            assert_eq!(error.code.as_str(), code.as_str());
+            assert_eq!(error.message, "message");
+        }
+    }
 
     #[test]
     fn codes_keep_their_names_and_order() {
@@ -827,6 +873,8 @@ mod tests {
             "downtime-add-s=31536001",
             "utc-offset-ms=-5000",
             "sample-delay-us=3000",
+            "host-cpu-unknown",
+            "host-rate-offset-ppm=-750",
         ])
         .unwrap();
         assert_eq!(
@@ -838,10 +886,20 @@ mod tests {
                 downtime_add_s: 31_536_001,
                 utc_offset_ms: -5000,
                 sample_delay_us: 3000,
+                host_cpu_unknown: true,
+                host_rate_offset_ppm: -750,
             }
         );
         assert!(hooks.active());
         assert!(!TimeAbiTestHooks::parse::<&str>(&[]).unwrap().active());
+        // The CPU profile hook alone is a test hook too.
+        let host_cpu_unknown = TimeAbiTestHooks::parse(&["host-cpu-unknown"]).unwrap();
+        assert!(host_cpu_unknown.host_cpu_unknown);
+        assert!(host_cpu_unknown.active());
+        // So is the host rate hook.
+        let host_rate = TimeAbiTestHooks::parse(&["host-rate-offset-ppm=10000"]).unwrap();
+        assert_eq!(host_rate.host_rate_offset_ppm, 10_000);
+        assert!(host_rate.active());
     }
 
     #[test]
@@ -849,10 +907,14 @@ mod tests {
         for value in [
             "unknown",
             "force-utc-downtime=1",
+            "host-cpu-unknown=1",
+            "host-cpu-unknown=",
             "dest-rate-offset-ppm",
             "dest-rate-offset-ppm=",
             "dest-rate-offset-ppm=x",
             "dest-rate-offset-ppm=10001",
+            "host-rate-offset-ppm",
+            "host-rate-offset-ppm=-10001",
             "downtime-add-s=-1",
             "downtime-add-s=315360001",
             "utc-offset-ms=315360000001",

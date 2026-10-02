@@ -67,6 +67,7 @@ use crate::profile_features::profile_features;
 use crate::profile_features::supported_surface;
 use cpu_profile::CpuProfile;
 use cpu_profile::CpuVendor;
+use cpu_profile::PartitionProfile;
 use inspect::Inspect;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -90,8 +91,14 @@ use virt::time_abi::host::sample_host_time;
 use virt::time_abi::identity::HYPERVISOR_CPUID_RANGE;
 use virt::time_abi::identity::IDENTITY_CPUID_RANGE;
 use virt::time_abi::identity::IDENTITY_MAX_LEAF;
+use virt::time_abi::msr::amd_config_msr_read;
+use virt::time_abi::msr::amd_config_msr_write;
 use virt::time_abi::phase_us;
+use virt::time_abi::publish::NativeRateBasis;
 use virt::time_abi::surface::SupportedCpuSurface;
+use virt::time_abi::tsc::GuestTscOffset;
+use virt::time_abi::tsc::OffsetSearch;
+use virt::time_abi::tsc_restart;
 use virt::x86::topology::per_vp_cpuid_bits;
 use whp::abi::WHV_CPUID_OUTPUT;
 use whp::abi::WHV_EXTENDED_VM_EXITS;
@@ -187,7 +194,8 @@ pub(crate) struct WhpTimeAbi {
     #[inspect(hex)]
     features_xsave: u64,
     /// The CPU profile the features derive from.
-    cpu_profile: String,
+    #[inspect(with = "|x| x.id()")]
+    cpu_profile: PartitionProfile,
     /// How many `CpuidResultList2` entries present the effective CPUID.
     cpuid_results: usize,
     /// The effective CPUID record, computed once: it depends only on the
@@ -210,7 +218,7 @@ impl WhpTimeAbi {
         whp_config: &mut whp::PartitionConfig,
         extended_exits: &mut WHV_EXTENDED_VM_EXITS,
     ) -> Result<Self, TimeAbiError> {
-        let profile = pinned_profile(&config.cpu_profile)?;
+        let profile = &config.cpu_profile;
 
         let available_exits = whp::capabilities::extended_vm_exits()
             .map_err(|err| routing_error(format!("cannot query the extended VM exits: {err}")))?;
@@ -322,7 +330,7 @@ impl WhpTimeAbi {
             features_bank0: features.bank0.0,
             features_bank1: features.bank1.0,
             features_xsave: xsave,
-            cpu_profile: profile.id().to_owned(),
+            cpu_profile: profile.clone(),
             cpuid_results: cpuid_results.len(),
             effective: OnceLock::new(),
         })
@@ -407,18 +415,6 @@ pub(crate) fn unlisted_cpuid<E>(
             })
         })
         .collect()
-}
-
-/// Returns the pinned CPU profile that `id` names. Core selects and verifies
-/// the profile before the partition exists, so an unknown ID is an internal
-/// error (`E_PROFILE_UNKNOWN`).
-fn pinned_profile(id: &str) -> Result<&'static CpuProfile, TimeAbiError> {
-    cpu_profile::pinned(id).ok_or_else(|| {
-        TimeAbiError::new(
-            TimeAbiCode::ProfileUnknown,
-            format!("CPU profile {id:?} is not pinned in this OpenVMM"),
-        )
-    })
 }
 
 /// Fails unless the partition can carry the time ABI: no isolation, no
@@ -726,6 +722,7 @@ pub(crate) enum MsrOutcome {
 /// other MSR, which the backend handles as before.
 pub(crate) fn serve_msr(
     msrs: &TimeAbiMsrs,
+    vendor: CpuVendor,
     vp: VpIndex,
     msr: u32,
     access: MsrAccess,
@@ -741,6 +738,16 @@ pub(crate) fn serve_msr(
     }
     if LEGACY_L2_CACHE_MSRS.contains(&msr) {
         return Some(MsrOutcome::Fault);
+    }
+    if vendor == CpuVendor::Amd {
+        let outcome = match access {
+            MsrAccess::Read => amd_config_msr_read(msr).map(MsrOutcome::Read),
+            MsrAccess::Write(value) => amd_config_msr_write(msr, value)
+                .map(|result| result.map_or(MsrOutcome::Fault, |()| MsrOutcome::Written)),
+        };
+        if outcome.is_some() {
+            return outcome;
+        }
     }
     let outcome = match access {
         MsrAccess::Read => msrs.read(vp, msr)?.map(MsrOutcome::Read),
@@ -930,8 +937,7 @@ impl WhpPartitionInner {
                 })
         };
         let mut record = effective_cpuid(&self.cpuid, &mut read)?;
-        let unlisted =
-            unlisted_cpuid(pinned_profile(&state.cpu_profile)?, host_cpuid(), &mut read)?;
+        let unlisted = unlisted_cpuid(&state.cpu_profile, host_cpuid(), &mut read)?;
         tracing::info!(
             results = record.len(),
             unlisted = unlisted.len(),
@@ -1052,6 +1058,7 @@ impl TimeAbiBackend for WhpPartitionInner {
         Ok(BackendPreflight {
             msr_route: IdentityMsrRoute::ExitToVmm,
             sync: TscSyncMethod::FrozenWrite,
+            native_rate: NativeRateBasis::Hypervisor,
         })
     }
 
@@ -1129,6 +1136,7 @@ impl TimeAbiBackend for WhpPartitionInner {
     ) -> Result<TscSetReport, TimeAbiError> {
         let started = std::time::Instant::now();
         self.time_abi_state()?;
+        let tsc_hz = self.native_tsc_hz()?;
         let partition = &self.vtl0.whp;
 
         // While partition time is suspended, every VP's TSC holds its last
@@ -1174,6 +1182,7 @@ impl TimeAbiBackend for WhpPartitionInner {
         // Resume before any VP runs, so the guest TSC runs from the restore
         // anchor rather than from the first VP run. A failed set leaves time
         // suspended: the restore is rejected and no VP runs.
+        let resuming = sample_host_time();
         if result.is_ok() {
             partition.resume_time().map_err(|err| {
                 TimeAbiError::new(
@@ -1182,6 +1191,7 @@ impl TimeAbiBackend for WhpPartitionInner {
                 )
             })?;
         }
+        let resumed = sample_host_time();
         tracing::info!(
             vps = readback.len(),
             target,
@@ -1193,12 +1203,52 @@ impl TimeAbiBackend for WhpPartitionInner {
             "time ABI: synchronized TSC set with partition time suspended"
         );
         result?;
+        // The hypervisor restarts every VP's TSC from the target somewhere
+        // inside the call that resumes partition time, which can take a
+        // hundred microseconds to return. VP 0's TSC, read with host time
+        // after the call, places the restart.
+        let before = sample_host_time()?;
+        let tsc = partition
+            .vp(VpIndex::BSP.index())
+            .get_register(whp::Register64::Tsc)
+            .map_err(|err| failed(VpIndex::BSP, "read", err))?;
+        let after = sample_host_time()?;
+        let pair = AnchorCandidate { tsc, before, after }.anchor();
         Ok(TscSetReport {
             target,
             sample,
+            resumed: tsc_restart(target, tsc_hz, &resuming?, &resumed?, &pair),
             readback,
             method: TscSyncMethod::FrozenWrite,
         })
+    }
+
+    fn guest_tsc_offset(&self) -> Result<GuestTscOffset, TimeAbiError> {
+        self.time_abi_state()?;
+        // Partition time stays suspended after creation, a reset, or a stop
+        // until the partition starts, which resumes it before any VP runs.
+        // Resume it now, so that the guest TSC keeps the measured offset.
+        for (_, vtlp) in self.vtlps() {
+            vtlp.set_time_frozen(false);
+        }
+        let tsc_hz = self.native_tsc_hz()?;
+        let search = OffsetSearch::at_rate(tsc_hz);
+        let bsp = self.vtl0.whp.vp(VpIndex::BSP.index());
+        let measured = GuestTscOffset::measure(search, || bsp.get_register(whp::Register64::Tsc))
+            .map_err(|err| {
+                TimeAbiError::new(
+                    TimeAbiCode::TscAnchor,
+                    format!("cannot read the TSC of VP 0: {err}"),
+                )
+            })?
+            .ok_or_else(|| {
+                TimeAbiError::new(
+                    TimeAbiCode::TscAnchor,
+                    "the host TSC went backwards around every read of VP 0's TSC",
+                )
+            })?;
+        measured.log(tsc_hz);
+        measured.within_bound(search, tsc_hz)
     }
 }
 
@@ -1219,7 +1269,13 @@ impl WhpProcessor<'_> {
         } else {
             MsrAccess::Read
         };
-        let Some(outcome) = serve_msr(&time_abi.msrs, self.vp.index, info.MsrNumber, access) else {
+        let Some(outcome) = serve_msr(
+            &time_abi.msrs,
+            time_abi.cpu_profile.cpu_vendor(),
+            self.vp.index,
+            info.MsrNumber,
+            access,
+        ) else {
             return Ok(false);
         };
         tracing::trace!(
@@ -1261,12 +1317,13 @@ impl WhpProcessor<'_> {
     }
 }
 
-/// Test support: the complete effective CPUID that core passes in
-/// [`TimeAbiConfig::cpuid`], built as core builds it, and core's check of the
-/// CPUID that VP 0 presents.
+/// Test support: topologies of the pinned CPU profiles, and core's check of
+/// the CPUID that VP 0 presents. `virt::time_abi::cpuid` builds the effective
+/// CPUID and the [`TimeAbiConfig::cpuid`] table.
 #[cfg(test)]
 pub(crate) mod test_cpuid {
     use cpu_profile::CpuProfile;
+    use cpu_profile::CpuVendor;
     use cpu_profile::EffectiveCpuid;
     use virt::CpuidLeaf;
     use virt::CpuidLeafSet;
@@ -1275,11 +1332,18 @@ pub(crate) mod test_cpuid {
     use vm_topology::processor::x86::ApicMode;
     use vm_topology::processor::x86::X2ApicState;
 
-    /// The pinned CPU profiles.
-    pub const PROFILES: [&str; 3] = [
+    /// Pinned CPU profiles of each vendor, and Granite Rapids', the first to
+    /// reach the V2 extended topology leaf `0x1F`.
+    pub const PROFILES: [&str; 9] = [
         "intel.skylake-sp.v1",
         "intel.icelake-sp.v1",
         "intel.emeraldrapids.v1",
+        "intel.graniterapids.v1",
+        "amd.milan.v1",
+        "amd.genoa.v1",
+        "amd.genoa.v2",
+        "amd.turin.v1",
+        "amd.turin.v2",
     ];
 
     /// Returns the topology of a VM with `vp_count` VPs in one socket.
@@ -1289,37 +1353,6 @@ pub(crate) mod test_cpuid {
             .x2apic(x2apic)
             .build(vp_count)
             .unwrap()
-    }
-
-    /// Returns the effective CPUID of a partition with `profile` and
-    /// `topology`, as core's `time_abi::effective_cpuid` builds it, including
-    /// the subleaf that ends each extended topology leaf.
-    pub fn effective_cpuid(profile: &CpuProfile, topology: &ProcessorTopology) -> EffectiveCpuid {
-        let result = |leaf: &CpuidLeaf| cpu_profile::CpuidResult {
-            function: leaf.function,
-            index: leaf.index,
-            result: leaf.result,
-            mask: leaf.mask,
-        };
-        let mut topology_leaves = Vec::new();
-        virt::x86::topology::topology_cpuid(
-            topology,
-            &|leaf, subleaf| profile.lookup(leaf, subleaf),
-            &mut topology_leaves,
-        )
-        .unwrap();
-        virt::x86::topology::terminate_extended_topology(topology, &mut topology_leaves);
-        let mut vm: Vec<_> = topology_leaves.iter().map(result).collect();
-        vm.push(cpu_profile::x2apic_cpuid(!matches!(
-            topology.apic_mode(),
-            ApicMode::XApic
-        )));
-        let identity: Vec<_> = virt::time_abi::identity::identity_cpuid_leaves(topology.vp_count())
-            .iter()
-            .map(result)
-            .chain(virt::time_abi::identity::identity_zero_cpuid_leaves().map(|leaf| result(&leaf)))
-            .collect();
-        profile.effective_cpuid(&vm, &identity).unwrap()
     }
 
     /// Returns whether `effective` lists `function`/`index` as an extended
@@ -1333,25 +1366,31 @@ pub(crate) mod test_cpuid {
                 .any(|result| result.function == function && result.index == Some(index))
     }
 
-    /// Returns [`TimeAbiConfig::cpuid`](virt::time_abi::TimeAbiConfig::cpuid)
-    /// for `effective`, as core's `backend_cpuid` builds it: the per-VP APIC
-    /// identity bits unmasked.
-    pub fn config_cpuid(effective: &EffectiveCpuid) -> CpuidLeafSet {
-        CpuidLeafSet::new(
-            effective
-                .results()
-                .map(|result| {
-                    let per_vp = virt::x86::topology::per_vp_cpuid_bits(result.function);
-                    CpuidLeaf {
-                        function: result.function,
-                        index: result.index,
-                        result: result.result,
-                        mask: [0, 1, 2, 3]
-                            .map(|register| result.mask[register] & !per_vp[register]),
-                    }
-                })
-                .collect(),
-        )
+    /// Returns the number of `profile`'s entries with a nonzero value, each
+    /// of which VP 0 of a partition of `profile` presents nonzero. The
+    /// profile's explicit zero entries, whose number grows with its maximum
+    /// leaves, present zero.
+    pub fn nonzero_entries(profile: &CpuProfile) -> usize {
+        profile
+            .cpuid()
+            .iter()
+            .filter(|entry| entry.values() != [0; 4])
+            .count()
+    }
+
+    /// Returns `value`, a result of `function` that VP 0 of a partition of
+    /// `profile` presents, without the bits in which core's table and the
+    /// profile programming of `de39f6aab` deliberately differ: that
+    /// programming predates AMD profiles, so it presents AMD's core count
+    /// (`0x80000008` ECX) and cache sharing (`0x8000001D` EAX) as zero.
+    pub fn without_amd_topology(profile: &CpuProfile, function: u32, value: [u32; 4]) -> [u32; 4] {
+        let ignored = match function {
+            0x8000_0008 | 0x8000_001d if profile.cpu_vendor() == CpuVendor::Amd => {
+                cpu_profile::vm_owned_bits(CpuVendor::Amd, function, value)
+            }
+            _ => [0; 4],
+        };
+        [0, 1, 2, 3].map(|register| value[register] & !ignored[register])
     }
 
     /// Lists every result of `effective` that `presented` does not match
@@ -1486,6 +1525,8 @@ mod tests {
     use super::test_cpuid;
     use super::*;
     use virt::time_abi::DeclaredRates;
+    use virt::time_abi::msr::MSR_AMD_DE_CFG;
+    use virt::time_abi::msr::MSR_AMD_HWCR;
     use virt::time_abi::msr::MSR_APIC_FREQUENCY;
     use virt::time_abi::msr::MSR_TSC_FREQUENCY;
     use virt::time_abi::msr::MSR_TSC_INVARIANT_CONTROL;
@@ -1493,19 +1534,6 @@ mod tests {
     use vm_topology::processor::x86::X2ApicState;
 
     const VP_COUNT: u32 = 8;
-
-    #[test]
-    fn cpu_profile_ids_resolve_to_pinned_profiles() {
-        let skylake = pinned_profile("intel.skylake-sp.v1").unwrap();
-        assert_eq!(skylake.id(), "intel.skylake-sp.v1");
-        for id in ["interim.host.whp.v1", "intel.skylake-sp.whp.v1", ""] {
-            assert_eq!(
-                pinned_profile(id).unwrap_err().code,
-                TimeAbiCode::ProfileUnknown,
-                "{id:?}"
-            );
-        }
-    }
 
     /// WHP's own results on an Intel host without synthetic features: no
     /// hypervisor leaves, and every time bit wrong.
@@ -1592,9 +1620,12 @@ mod tests {
     impl Partition {
         fn new(profile: &str, vp_count: u32, x2apic: X2ApicState) -> Self {
             let topology = test_cpuid::topology(vp_count, x2apic);
-            let effective =
-                test_cpuid::effective_cpuid(cpu_profile::pinned(profile).unwrap(), &topology);
-            let config = test_cpuid::config_cpuid(&effective);
+            let effective = virt::time_abi::cpuid::effective_cpuid(
+                cpu_profile::pinned(profile).unwrap(),
+                &topology,
+            )
+            .unwrap();
+            let config = virt::time_abi::cpuid::backend_cpuid(&effective);
             let exits = cpuid_exits(&config);
             let whp = FakeWhp::new(&config);
             let own =
@@ -1620,7 +1651,7 @@ mod tests {
         fn profile_programmed(profile: &str, vp_count: u32, noise: bool) -> Self {
             let topology = test_cpuid::topology(vp_count, X2ApicState::Supported);
             let pinned = cpu_profile::pinned(profile).unwrap();
-            let effective = test_cpuid::effective_cpuid(pinned, &topology);
+            let effective = virt::time_abi::cpuid::effective_cpuid(pinned, &topology).unwrap();
             let programming = test_cpuid::profile_programming(pinned, vp_count);
             let whp = FakeWhp {
                 results: programming.results,
@@ -1735,6 +1766,15 @@ mod tests {
                 expected.push(0x1f);
             }
             expected.extend(0x4000_0000..=0x4000_0005);
+            // AMD's processor topology leaf carries each VP's APIC identity.
+            if partition
+                .config
+                .leaves()
+                .iter()
+                .any(|leaf| leaf.function == 0x8000_001e)
+            {
+                expected.push(0x8000_001e);
+            }
             // WHP answers the explicit zero leaves natively, and every other
             // leaf through CpuidResultList2.
             assert_eq!(partition.exits, expected, "{profile}");
@@ -1797,6 +1837,10 @@ mod tests {
             assert_eq!(leaf(1, 0).Mask.Ecx & ECX1_OSXSAVE, 0, "{profile}");
             assert_eq!(leaf(0xb, 0).Mask.Edx, 0, "{profile}");
             // The brand string is the profile's generic one, not the host's.
+            let generation = &cpu_profile::pinned(profile).unwrap().generation().name;
+            let generic = cpu_profile::derive::known_generation(generation)
+                .unwrap()
+                .brand;
             let brand: String = [0x8000_0002, 0x8000_0003, 0x8000_0004]
                 .iter()
                 .flat_map(|&function| {
@@ -1812,10 +1856,7 @@ mod tests {
                 .take_while(|&byte| byte != 0)
                 .map(char::from)
                 .collect();
-            assert!(
-                brand.starts_with("Intel(R) Xeon(R) Processor ("),
-                "{profile}: {brand}"
-            );
+            assert_eq!(brand, generic, "{profile}");
         }
     }
 
@@ -1902,19 +1943,20 @@ mod tests {
     /// of the CPUID. VP 0 observes exactly the CPUID of the profile
     /// programming of `de39f6aab` on every leaf and subleaf that either
     /// lists, on their unlisted subleaves, and past the maximum leaves, on a
-    /// WHP whose unprogrammed bits read zero. The one deliberate change is the
+    /// WHP whose unprogrammed bits read zero. The deliberate changes are the
     /// subleaf that ends each extended topology leaf: core's table lists it,
     /// and VP 0 presents it as listed, where the profile programming read
-    /// zero.
+    /// zero; and AMD's topology fields, which that programming predates
+    /// ([`test_cpuid::without_amd_topology`]).
     #[test]
     fn core_table_presents_what_the_profile_programming_did() {
         for profile in test_cpuid::PROFILES {
+            let pinned = cpu_profile::pinned(profile).unwrap();
             for vp_count in [1, 8] {
                 let mut new = Partition::new(profile, vp_count, X2ApicState::Supported);
                 new.whp.noise = false;
                 let old = Partition::profile_programmed(profile, vp_count, false);
-                let probes =
-                    test_cpuid::probes(&new.effective, cpu_profile::pinned(profile).unwrap());
+                let probes = test_cpuid::probes(&new.effective, pinned);
                 let differences: Vec<String> = probes
                     .iter()
                     .filter_map(|&(function, index)| {
@@ -1925,7 +1967,12 @@ mod tests {
                                 format!("{function:#x}.{index}: terminator {ours:08x?}, not {expected:08x?}")
                             });
                         }
-                        let theirs = normalize_cpuid(function, index, old.observe(0, function, index));
+                        let ours = test_cpuid::without_amd_topology(pinned, function, ours);
+                        let theirs = test_cpuid::without_amd_topology(
+                            pinned,
+                            function,
+                            normalize_cpuid(function, index, old.observe(0, function, index)),
+                        );
                         (ours != theirs).then(|| {
                             format!("{function:#x}.{index}: core table {ours:08x?}, profile {theirs:08x?}")
                         })
@@ -1941,10 +1988,10 @@ mod tests {
                     .iter()
                     .filter(|&&(function, index)| new.observe(0, function, index) != [0; 4])
                     .count();
-                let entries = cpu_profile::pinned(profile).unwrap().cpuid().len();
+                let nonzero = test_cpuid::nonzero_entries(pinned);
                 assert!(
-                    populated >= entries / 2,
-                    "{profile}: {populated} populated results of {entries} profile entries"
+                    populated >= nonzero,
+                    "{profile}: {populated} populated results of {nonzero} nonzero profile entries"
                 );
             }
         }
@@ -2237,8 +2284,10 @@ mod tests {
     #[test]
     fn msr_exits_serve_the_identity_and_hide_the_timer_msrs() {
         let msrs = declared_msrs();
-        let read = |vp, msr| serve_msr(&msrs, VpIndex::new(vp), msr, MsrAccess::Read);
-        let write = |msr, value| serve_msr(&msrs, VpIndex::BSP, msr, MsrAccess::Write(value));
+        let intel = CpuVendor::Intel;
+        let read = |vp, msr| serve_msr(&msrs, intel, VpIndex::new(vp), msr, MsrAccess::Read);
+        let write =
+            |msr, value| serve_msr(&msrs, intel, VpIndex::BSP, msr, MsrAccess::Write(value));
         assert_eq!(read(5, MSR_VP_INDEX), Some(MsrOutcome::Read(5)));
         assert_eq!(
             read(0, MSR_TSC_FREQUENCY),
@@ -2288,10 +2337,44 @@ mod tests {
             assert_eq!(read(0, msr), Some(MsrOutcome::Fault), "{msr:#x}");
             assert_eq!(write(msr, 0), Some(MsrOutcome::Fault), "{msr:#x}");
         }
-        // Every other MSR keeps its existing handling.
-        for msr in [0x10, 0x1b, 0x3a, 0x6df, 0x6e1, 0x3fff_ffff, 0x4000_0200] {
+        // Every other MSR keeps its existing handling, AMD's configuration
+        // MSRs included under an Intel profile.
+        for msr in [
+            0x10,
+            0x1b,
+            0x3a,
+            0x6df,
+            0x6e1,
+            0x3fff_ffff,
+            0x4000_0200,
+            MSR_AMD_HWCR,
+            MSR_AMD_DE_CFG,
+        ] {
             assert_eq!(read(0, msr), None, "{msr:#x}");
             assert_eq!(write(msr, 0), None, "{msr:#x}");
+        }
+    }
+
+    /// Under an AMD profile, OpenVMM serves HWCR and DE_CFG with the time
+    /// ABI's fixed values, before the backend's legacy stubs, which read HWCR
+    /// as 0.
+    #[test]
+    fn msr_exits_serve_amd_config_msrs_under_an_amd_profile() {
+        let msrs = declared_msrs();
+        let amd = CpuVendor::Amd;
+        let read = |msr| serve_msr(&msrs, amd, VpIndex::new(3), msr, MsrAccess::Read);
+        let write = |msr, value| serve_msr(&msrs, amd, VpIndex::BSP, msr, MsrAccess::Write(value));
+        assert_eq!(read(MSR_AMD_HWCR), Some(MsrOutcome::Read(1 << 24)));
+        assert_eq!(read(MSR_AMD_DE_CFG), Some(MsrOutcome::Read(1 << 1)));
+        assert_eq!(write(MSR_AMD_HWCR, 1 << 24), Some(MsrOutcome::Written));
+        assert_eq!(write(MSR_AMD_HWCR, 1 << 30), Some(MsrOutcome::Fault));
+        assert_eq!(write(MSR_AMD_DE_CFG, 0), Some(MsrOutcome::Fault));
+        // The identity and the hidden MSRs are served as under any profile.
+        assert_eq!(read(MSR_VP_INDEX), Some(MsrOutcome::Read(3)));
+        assert_eq!(read(MSR_IA32_TSC_ADJUST), Some(MsrOutcome::Fault));
+        // Other AMD MSRs keep the backend's handling.
+        for msr in [0xc001_0010, 0xc001_0114, 0xc001_0140] {
+            assert_eq!(read(msr), None, "{msr:#x}");
         }
     }
 
@@ -2300,7 +2383,7 @@ mod tests {
         let msrs = TimeAbiMsrs::new();
         for msr in [MSR_TSC_FREQUENCY, MSR_APIC_FREQUENCY] {
             assert_eq!(
-                serve_msr(&msrs, VpIndex::BSP, msr, MsrAccess::Read),
+                serve_msr(&msrs, CpuVendor::Intel, VpIndex::BSP, msr, MsrAccess::Read),
                 Some(MsrOutcome::Fault)
             );
         }
@@ -2397,18 +2480,18 @@ mod whp_tests {
     /// on a host outside the pinned generations, where the tests skip.
     fn partition(vp_count: u32) -> Option<Partition> {
         let profile = match cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current()) {
-            Ok(profile) => profile,
+            Ok(profile) => PartitionProfile::pinned(profile.id()).unwrap(),
             Err(err) => {
                 println!("skipped: no profile for this host: {err}");
                 return None;
             }
         };
         let topology = test_cpuid::topology(vp_count, X2ApicState::Supported);
-        let effective = test_cpuid::effective_cpuid(profile, &topology);
+        let effective = virt::time_abi::cpuid::effective_cpuid(&profile, &topology).unwrap();
         let config = TimeAbiConfig {
-            cpuid: Arc::new(test_cpuid::config_cpuid(&effective)),
+            cpuid: Arc::new(virt::time_abi::cpuid::backend_cpuid(&effective)),
             msrs: Arc::new(TimeAbiMsrs::new()),
-            cpu_profile: profile.id().to_owned(),
+            cpu_profile: profile,
         };
         let mut whp_config = whp::PartitionConfig::new().unwrap();
         whp_config
@@ -2592,7 +2675,7 @@ mod whp_tests {
         }
         println!(
             "{}: exits {:#x?} results {} bank0 {:#x} bank1 {:#x} xsave {:#x}",
-            time_abi.cpu_profile,
+            time_abi.cpu_profile.id(),
             time_abi.cpuid_exits,
             time_abi.cpuid_results,
             time_abi.features_bank0,
@@ -2608,7 +2691,7 @@ mod whp_tests {
     /// checks too. The time ABI reserves the unlisted entries: a backend may
     /// return zeros or the hypervisor's own values there, and WHP serves its
     /// own value for anything not programmed. WHP reads zero there on
-    /// prometheus28, 8370C, and 8573C, which the fingerprint verification of
+    /// bare-metal, 8370C, and 8573C hosts, which the fingerprint verification of
     /// pass-through backends (`E_CPU_UNLISTED`) expects, so the backend
     /// programs no explicit zero results.
     #[test]
@@ -2674,7 +2757,7 @@ mod whp_tests {
         }
         println!(
             "{}: {count} probes of {} indexed leaves (max basic {max_basic:#x}, max extended {max_extended:#x}); {} unlisted results are not zero:",
-            time_abi.cpu_profile,
+            time_abi.cpu_profile.id(),
             indexed.len(),
             unlisted.len()
         );
@@ -2711,7 +2794,7 @@ mod whp_tests {
             topology: &cpuid_topology,
             apic_id: 0,
         };
-        let profile = cpu_profile::pinned(&time_abi.cpu_profile).unwrap();
+        let profile = &*time_abi.cpu_profile;
         let host = host_cpuid();
         let started = std::time::Instant::now();
         let report = unlisted_cpuid(profile, host, |function, index| {
@@ -2746,7 +2829,7 @@ mod whp_tests {
     /// one programmed from core's complete table and one with the profile
     /// programming of `de39f6aab`, present the same CPUID to VP 0, except the
     /// listed subleaf that ends leaf 0Bh, which the profile programming left
-    /// zero.
+    /// zero, and AMD's topology fields, which it predates.
     #[test]
     #[ignore = "requires WHP"]
     fn core_table_presents_what_the_profile_programming_did_on_whp() {
@@ -2754,7 +2837,7 @@ mod whp_tests {
         let Some(new) = partition(VP_COUNT) else {
             return;
         };
-        let profile = cpu_profile::pinned(&new.time_abi.cpu_profile).unwrap();
+        let profile = &*new.time_abi.cpu_profile;
         let programming = test_cpuid::profile_programming(profile, VP_COUNT);
         let mut whp_config = whp::PartitionConfig::new().unwrap();
         whp_config
@@ -2857,6 +2940,8 @@ mod whp_tests {
                 function,
                 index,
             );
+            let ours = test_cpuid::without_amd_topology(profile, function, ours);
+            let theirs = test_cpuid::without_amd_topology(profile, function, theirs);
             if ours != theirs {
                 differences.push(format!(
                     "{function:#x}.{index}: core table {ours:08x?}, profile {theirs:08x?}"
@@ -2874,7 +2959,7 @@ mod whp_tests {
             programming.results.len()
         );
         assert!(differences.is_empty(), "{differences:#?}");
-        assert!(populated >= profile.cpuid().len() / 2);
+        assert!(populated >= test_cpuid::nonzero_entries(profile));
     }
 
     #[test]
@@ -2963,5 +3048,27 @@ mod whp_tests {
         println!("bracket widths (ns): {widths:?}");
         let anchor = select_anchor(&candidates, MAX_ANCHOR_PAIRING_NS).unwrap();
         println!("pairing {} ns", anchor.pairing_ns);
+    }
+
+    #[test]
+    #[ignore = "requires WHP"]
+    fn guest_tsc_keeps_its_offset_from_the_host_tsc() {
+        let Some(Partition { partition, .. }) = partition(1) else {
+            return;
+        };
+        partition.resume_time().unwrap();
+        let bsp = partition.vp(0);
+        let search = OffsetSearch::at_rate(whp::capabilities::processor_clock_frequency().unwrap());
+        let measure = || {
+            GuestTscOffset::measure(search, || bsp.get_register(whp::Register64::Tsc))
+                .unwrap()
+                .unwrap()
+                .offset
+        };
+        let first = measure();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let second = measure();
+        println!("offsets: {first:x?}, {second:x?}");
+        assert!(first.agrees_with(&second), "{first:x?} {second:x?}");
     }
 }

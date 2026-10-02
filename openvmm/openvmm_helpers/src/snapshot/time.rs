@@ -207,7 +207,11 @@ pub fn preflight_time_abi_restore(
             ),
         ));
     }
-    if requested_cpu_profile != cpu_profile::AUTO && requested_cpu_profile != record.id {
+    let host_profile = cpu_profile::is_host_profile_id(&record.id);
+    if requested_cpu_profile != cpu_profile::AUTO
+        && requested_cpu_profile != record.id
+        && !(host_profile && requested_cpu_profile == cpu_profile::HOST)
+    {
         return Err(TimeAbiError::new(
             TimeAbiCode::ProfileUnknown,
             format!(
@@ -222,24 +226,29 @@ pub fn preflight_time_abi_restore(
             "the host CPU cannot be identified",
         )
     })?;
-    let profile =
-        cpu_profile::pinned_for_restore(&record.id, &record.sha256).map_err(profile_error)?;
-    let pinned = cpu_profile::pinned_record(&record.id).ok_or_else(|| {
-        TimeAbiError::new(
-            TimeAbiCode::ProfileUnknown,
-            format!("CPU profile {} is not pinned", record.id),
-        )
-    })?;
-    if record.profile != pinned.encoding {
-        return Err(TimeAbiError::new(
-            TimeAbiCode::ProfileDigest,
-            format!(
-                "the snapshot's embedded CPU profile is not the canonical encoding of the pinned profile {}",
-                record.id
-            ),
-        ));
+    if host_profile {
+        let profile =
+            cpu_profile::host_profile_for_restore(&record.id, &record.sha256, &record.profile)?;
+        cpu_profile::check_generation(&profile, &host)?;
+    } else {
+        let profile = cpu_profile::pinned_for_restore(&record.id, &record.sha256)?;
+        let pinned = cpu_profile::pinned_record(&record.id).ok_or_else(|| {
+            TimeAbiError::new(
+                TimeAbiCode::ProfileUnknown,
+                format!("CPU profile {} is not pinned", record.id),
+            )
+        })?;
+        if record.profile != pinned.encoding {
+            return Err(TimeAbiError::new(
+                TimeAbiCode::ProfileDigest,
+                format!(
+                    "the snapshot's embedded CPU profile is not the canonical encoding of the pinned profile {}",
+                    record.id
+                ),
+            ));
+        }
+        cpu_profile::check_generation(profile, &host)?;
     }
-    cpu_profile::check_generation(profile, &host).map_err(profile_error)?;
     let capture = capture_record(time)?;
     let downtime = select_downtime(&capture, destination, now, hooks)?;
     time.vm_time_downtime_ns(downtime.nanos)?;
@@ -249,13 +258,6 @@ pub fn preflight_time_abi_restore(
         generation: time.capture_generation + 1,
         cpu_profile: record.id.clone(),
     })
-}
-
-/// Converts a CPU profile failure to the time ABI failure with the same code.
-pub fn profile_error(error: cpu_profile::ProfileError) -> TimeAbiError {
-    let code = TimeAbiCode::from_name(error.code.as_str())
-        .expect("every CPU profile code is a time ABI code");
-    TimeAbiError::new(code, error.message)
 }
 
 /// Returns the vendor and signature of the host CPU, or `None` on a host that
@@ -301,18 +303,44 @@ pub(super) mod tests {
     const TEST_SIGNATURE: u32 = 0x0006_06a6;
 
     /// Returns the effective CPUID of a partition with `vp_count` VPs and
-    /// `profile`: the topology fields OpenVMM sets for one socket, an xAPIC,
-    /// and no identity leaves.
+    /// `profile`: the topology fields OpenVMM sets for one socket, of the
+    /// profile's vendor, an xAPIC, and no identity leaves.
     fn test_effective_cpuid(
         profile: &cpu_profile::CpuProfile,
         vp_count: u32,
     ) -> cpu_profile::EffectiveCpuid {
+        use cpu_profile::CpuVendor;
         use cpu_profile::CpuidResult;
         let mut vm = vec![
             CpuidResult::new(1, [0, vp_count << 16, 0, 0]).masked([0, 0xffff_0000, 0, 0]),
-            CpuidResult::new(4, [(vp_count - 1) << 26, 0, 0, 0]).masked([0xffff_c000, 0, 0, 0]),
             cpu_profile::x2apic_cpuid(false),
         ];
+        match profile.cpu_vendor() {
+            CpuVendor::Intel => vm.push(
+                CpuidResult::new(4, [(vp_count - 1) << 26, 0, 0, 0]).masked([0xffff_c000, 0, 0, 0]),
+            ),
+            CpuVendor::Amd => {
+                let apic_id_size = vp_count.next_power_of_two().trailing_zeros();
+                vm.push(
+                    CpuidResult::new(0x8000_0008, [0, 0, (vp_count - 1) | apic_id_size << 12, 0])
+                        .masked([0, 0, 0xf0ff, 0]),
+                );
+                // The L3 cache is the socket's; the others are each VP's.
+                for subleaf in 0.. {
+                    let eax = profile.lookup(0x8000_001d, subleaf)[0];
+                    if eax & 0x1f == 0 {
+                        break;
+                    }
+                    let sharing = if (eax >> 5) & 7 == 3 { vp_count - 1 } else { 0 };
+                    vm.push(
+                        CpuidResult::new(0x8000_001d, [sharing << 14, 0, 0, 0])
+                            .indexed(subleaf)
+                            .masked([0x03ff_c000, 0, 0, 0]),
+                    );
+                }
+                vm.push(CpuidResult::new(0x8000_001e, [0; 4]).masked([!0, 0xffff, 0x7ff, 0]));
+            }
+        }
         let max_basic = profile.lookup(0, 0)[0];
         for leaf in cpu_profile::VM_OWNED_LEAVES
             .into_iter()
@@ -394,13 +422,41 @@ pub(super) mod tests {
 
     #[test]
     fn vm_time_downtime_starts_at_the_saved_cut() {
+        use virt::time_abi::downtime::MAX_DOWNTIME_NS;
+
         let contract = test_time_contract();
         assert_eq!(contract.vm_time_downtime_ns(1_000).unwrap(), 1_200);
 
-        let mut excessive = contract;
-        excessive.vm_time_cut_to_anchor_ns = virt::time_abi::downtime::MAX_DOWNTIME_NS;
+        // D + Q is bounded inclusively, like D, and a sum beyond 64 bits is
+        // excessive too.
+        let cut = contract.vm_time_cut_to_anchor_ns;
         assert_eq!(
-            excessive.vm_time_downtime_ns(1).unwrap_err().code,
+            contract.vm_time_downtime_ns(MAX_DOWNTIME_NS - cut).unwrap(),
+            MAX_DOWNTIME_NS
+        );
+        for anchor_downtime_ns in [MAX_DOWNTIME_NS - cut + 1, MAX_DOWNTIME_NS, u64::MAX] {
+            assert_eq!(
+                contract
+                    .vm_time_downtime_ns(anchor_downtime_ns)
+                    .unwrap_err()
+                    .code,
+                TimeAbiCode::DowntimeExcessive,
+                "{anchor_downtime_ns}"
+            );
+        }
+
+        // Q alone may reach the bound, which leaves no room for D.
+        let mut longest = contract.clone();
+        longest.vm_time_cut_to_anchor_ns = MAX_DOWNTIME_NS;
+        validate_time_contract(&longest).unwrap();
+        assert_eq!(
+            longest.vm_time_downtime_ns(1).unwrap_err().code,
+            TimeAbiCode::DowntimeExcessive
+        );
+        let mut excessive = contract;
+        excessive.vm_time_cut_to_anchor_ns = MAX_DOWNTIME_NS + 1;
+        assert_eq!(
+            code(validate_time_contract(&excessive)),
             TimeAbiCode::DowntimeExcessive
         );
     }
@@ -731,12 +787,198 @@ pub(super) mod tests {
             TimeAbiCode::DowntimeNegative
         );
         let excessive = TimeAbiTestHooks {
-            downtime_add_s: 30 * 24 * 60 * 60,
+            downtime_add_s: virt::time_abi::downtime::MAX_DOWNTIME_NS / 1_000_000_000,
             ..Default::default()
         };
         assert_eq!(
             fail(&contract, "whp", "auto", host, &now, &excessive),
             TimeAbiCode::DowntimeExcessive
+        );
+        // `--cpu-profile host` names no pinned profile.
+        assert_eq!(
+            fail(&contract, "whp", cpu_profile::HOST, host, &now, &hooks),
+            TimeAbiCode::ProfileUnknown
+        );
+    }
+
+    #[test]
+    fn restore_preflight_bounds_the_anchor_and_vm_time_downtimes() {
+        use virt::time_abi::downtime::MAX_DOWNTIME_NS;
+
+        // The destination sample is 5 s after the anchor on the same host
+        // boot, so this hook makes D exactly 365 days.
+        let (contract, destination, now) = test_restore();
+        let boundary = TimeAbiTestHooks {
+            downtime_add_s: MAX_DOWNTIME_NS / 1_000_000_000 - 5,
+            ..Default::default()
+        };
+        let restore = |contract: &SnapshotMachineContract, hooks: &TimeAbiTestHooks| {
+            preflight(
+                contract,
+                "whp",
+                "auto",
+                Some(TEST_SIGNATURE),
+                &destination,
+                &now,
+                hooks,
+            )
+        };
+        let mut uncut = contract.clone();
+        uncut.time.as_mut().unwrap().vm_time_cut_to_anchor_ns = 0;
+        assert_eq!(
+            restore(&uncut, &boundary).unwrap().downtime.nanos,
+            MAX_DOWNTIME_NS
+        );
+        // The test snapshot's VM time stopped 200 ns before its anchor, so the
+        // same D would advance VM time beyond the bound.
+        assert_eq!(
+            restore(&contract, &boundary).unwrap_err().code,
+            TimeAbiCode::DowntimeExcessive
+        );
+        let beyond = TimeAbiTestHooks {
+            downtime_add_s: boundary.downtime_add_s + 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            restore(&uncut, &beyond).unwrap_err().code,
+            TimeAbiCode::DowntimeExcessive
+        );
+    }
+
+    /// Returns the host profile that `--cpu-profile host` derives on a WHP
+    /// host of the test profile's generation whose surface is the test
+    /// profile's.
+    fn test_host_profile() -> cpu_profile::CpuProfile {
+        let pinned = cpu_profile::pinned(TEST_PROFILE).unwrap();
+        let cpuid = pinned
+            .cpuid()
+            .iter()
+            .map(|entry| {
+                let (leaf, subleaf) = entry.key();
+                cpu_profile::cpuid::CpuidEntry::new(leaf, subleaf, entry.values())
+            })
+            .collect();
+        let host = cpu_profile::host::HostIdentity {
+            cpu: cpu_profile::host::HostCpu {
+                vendor: "GenuineIntel".to_owned(),
+                signature: cpu_profile::Hex32(TEST_SIGNATURE),
+                family: 6,
+                model: 106,
+                stepping: 6,
+                brand: String::new(),
+                microcode: Vec::new(),
+                invariant_tsc: true,
+                tsc_deadline: true,
+                tsc_adjust: true,
+            },
+            os: cpu_profile::host::HostOs {
+                kind: "windows".to_owned(),
+                release: None,
+                version: None,
+                cpu_flags: Vec::new(),
+                clocksource: None,
+                available_clocksources: Vec::new(),
+            },
+            hypervisor: None,
+        };
+        let fingerprint = cpu_profile::fingerprint::CpuFingerprint::new(
+            cpu_profile::fingerprint::ToolIdentity {
+                name: "test".to_owned(),
+                version: "0".to_owned(),
+            },
+            host,
+            cpu_profile::fingerprint::BackendFingerprint::new("whp", "test", cpuid),
+        );
+        cpu_profile::derive_host_profile(&fingerprint).unwrap()
+    }
+
+    #[test]
+    fn restore_preflight_checks_a_recorded_host_profile() {
+        let (mut contract, destination, now) = test_restore();
+        let hooks = TimeAbiTestHooks::default();
+        let profile = test_host_profile();
+        assert_eq!(profile.id(), "intel.host.v1");
+        *contract.cpu_profile.as_mut().unwrap() = SnapshotCpuProfile {
+            id: profile.id().to_owned(),
+            sha256: profile.digest().to_vec(),
+            profile: profile.encode(),
+            effective_cpuid: effective_cpuid_record(&test_effective_cpuid(&profile, 2)),
+            capture_cpu_signature: TEST_SIGNATURE,
+        };
+        let result = |contract: &SnapshotMachineContract, requested: &str, signature: u32| {
+            preflight(
+                contract,
+                "whp",
+                requested,
+                Some(signature),
+                &destination,
+                &now,
+                &hooks,
+            )
+        };
+        for requested in ["auto", cpu_profile::HOST, profile.id()] {
+            let restored = result(&contract, requested, TEST_SIGNATURE).unwrap();
+            assert_eq!(restored.cpu_profile, profile.id());
+            assert_eq!(restored.generation, 4);
+        }
+        let code = |result: Result<TimeAbiRestorePreflight, TimeAbiError>| result.unwrap_err().code;
+        // A pinned profile is not the snapshot's.
+        assert_eq!(
+            code(result(&contract, TEST_PROFILE, TEST_SIGNATURE)),
+            TimeAbiCode::ProfileUnknown
+        );
+        // A host profile serves only its own CPU model and stepping.
+        assert_eq!(
+            code(result(&contract, "auto", TEST_SIGNATURE + 1)),
+            TimeAbiCode::CpuGeneration
+        );
+        // The digest must match the embedded document.
+        let mut corrupted = contract.clone();
+        corrupted.cpu_profile.as_mut().unwrap().sha256[0] ^= 1;
+        assert_eq!(
+            code(result(&corrupted, "auto", TEST_SIGNATURE)),
+            TimeAbiCode::ProfileDigest
+        );
+        // A pinned profile's document under the host profile's ID.
+        let mut swapped = contract.clone();
+        let record = swapped.cpu_profile.as_mut().unwrap();
+        let pinned = cpu_profile::pinned_record(TEST_PROFILE).unwrap();
+        record.profile = pinned.encoding.to_vec();
+        record.sha256 = pinned.digest.to_vec();
+        assert_eq!(
+            code(result(&swapped, "auto", TEST_SIGNATURE)),
+            TimeAbiCode::ProfileDigest
+        );
+        // A host profile that gives the guest VMX, which the derivation
+        // always clears, recorded with its own digest and the effective CPUID
+        // that it gives, as whoever crafts the snapshot can record them.
+        let [eax, ebx, ecx, edx] = profile.lookup(1, 0);
+        let leaf1 = |ecx: u32| {
+            format!("\"value\":[\"{eax:#010x}\",\"{ebx:#010x}\",\"{ecx:#010x}\",\"{edx:#010x}\"]")
+        };
+        let document = String::from_utf8(profile.encode()).unwrap();
+        assert!(document.contains(&leaf1(ecx)));
+        let crafted = cpu_profile::CpuProfile::decode(
+            document
+                .replace(&leaf1(ecx), &leaf1(ecx | 1 << 5))
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut vmx = contract.clone();
+        *vmx.cpu_profile.as_mut().unwrap() = SnapshotCpuProfile {
+            id: crafted.id().to_owned(),
+            sha256: crafted.digest().to_vec(),
+            profile: crafted.encode(),
+            effective_cpuid: effective_cpuid_record(&test_effective_cpuid(&crafted, 2)),
+            capture_cpu_signature: TEST_SIGNATURE,
+        };
+        let error = result(&vmx, "auto", TEST_SIGNATURE).unwrap_err();
+        assert_eq!(error.code, TimeAbiCode::ProfileDigest, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("CPUID 0x1 ECX bit 5 is set, which the policy clears"),
+            "{error}"
         );
     }
 
@@ -752,15 +994,6 @@ pub(super) mod tests {
             );
             let pinned = cpu_profile::pinned_record(profile.id()).unwrap();
             assert!(pinned.encoding.len() < MAX_CPU_PROFILE_BYTES / 16);
-        }
-    }
-
-    #[test]
-    fn profile_errors_keep_their_codes() {
-        for code in cpu_profile::ProfileErrorCode::ALL {
-            let error = profile_error(cpu_profile::ProfileError::new(code, "message"));
-            assert_eq!(error.code.as_str(), code.as_str());
-            assert_eq!(error.message, "message");
         }
     }
 }
