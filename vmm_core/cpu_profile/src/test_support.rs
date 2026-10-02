@@ -14,6 +14,7 @@ use crate::fingerprint::ToolIdentity;
 use crate::host::HostCpu;
 use crate::host::HostIdentity;
 use crate::host::HostOs;
+use crate::hv_banks::HvFeatures;
 use crate::signature::decode_signature;
 
 /// Returns the pinned profile `id`.

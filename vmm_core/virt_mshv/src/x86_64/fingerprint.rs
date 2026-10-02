@@ -6,18 +6,23 @@
 //! CPUID entries outside a CPU profile that a partition configured from it
 //! presents.
 
+use super::profile_features;
+use super::time_abi;
 use crate::Error;
 use crate::ErrorInner;
 use crate::KernelError;
 use crate::LinuxMshv;
 use crate::VcpuFdExt;
 use crate::create_vm_with_retry;
+use cpu_profile::CpuProfile;
+use cpu_profile::cpuid::CpuidEntry;
 use cpu_profile::fingerprint::BackendFingerprint;
 use hvdef::HvPartitionPropertyCode;
 use hvdef::HvX64RegisterName;
 use hvdef::hypercall::HvRegisterAssoc;
 use mshv_ioctls::VcpuFd;
 use mshv_ioctls::VmFd;
+use virt::time_abi::TimeAbiCode;
 
 const METHOD: &str = "HvCallGetVpCpuidValues on a probe partition that enables every processor \
      and XSAVE feature of the host partition";

@@ -50,16 +50,18 @@ pub struct HostCpuSurface {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuidPresentation {
     /// A table backend, KVM: `KVM_SET_CPUID2` installs the effective CPUID as
-    /// the guest's whole CPUID table, and every entry it does not list reads
-    /// zero. The surface lists what the backend can support, not what a
-    /// guest reads, so there is nothing to check.
+    /// the guest's whole CPUID table, and KVM answers every entry it does not
+    /// list from the table itself: zero, or the architecture's out-of-range
+    /// and topology results, never host data. The surface lists what the
+    /// backend can support, not what a guest reads, so there is nothing to
+    /// check.
     Table,
     /// A pass-through backend, MSHV or WHP, which programs the effective
-    /// CPUID over the hypervisor's own: every entry the effective CPUID does
-    /// not list reads the hypervisor's value. The surface is what the
-    /// hypervisor presents to a guest, as a probe partition enumerates it for
-    /// `--cpu-fingerprint`, so every non-zero entry outside the profile's
-    /// tables fails the check.
+    /// CPUID over the hypervisor's own guest view: every entry the effective
+    /// CPUID does not list reads that view unless the backend registers a
+    /// result there. The surface is what the hypervisor presents to a guest,
+    /// as a probe partition enumerates it for `--cpu-fingerprint`, so every
+    /// non-zero entry outside the profile's tables fails the check.
     PassThroughGuestView,
     /// A pass-through backend whose surface comes from the host's own CPUID,
     /// as the cheap `supported_cpu_surface()` of MSHV and WHP builds it.
@@ -153,14 +155,18 @@ pub(crate) enum RegisterClass {
 pub(crate) fn register_class(leaf: u32, subleaf: u32, register: usize) -> RegisterClass {
     const ALL: &[(u32, u32)] = &[(0, 32)];
     const ADDRESS_WIDTHS: &[(u32, u32)] = &[(0, 8), (8, 8)];
+    // AMD's INVLPGB page count and RDPRU's largest register index; Intel
+    // reserves the register.
+    const AMD_INSTRUCTION_LIMITS: &[(u32, u32)] = &[(0, 16), (16, 10)];
     match (leaf, subleaf, register) {
         (0x0, _, 0) | (0x8000_0000, _, 0) | (0x7, 0, 0) => RegisterClass::Limits(ALL),
         (0x8000_0008, _, 0) => RegisterClass::Limits(ADDRESS_WIDTHS),
+        (0x8000_0008, _, 3) => RegisterClass::Limits(AMD_INSTRUCTION_LIMITS),
         (0x0 | 0x2 | 0x3 | 0x4 | 0xd | 0x18 | 0x8000_001d, _, _)
         | (0x1 | 0x8000_0001, _, 0)
         | (0x1, _, 1)
         | (0x8000_0002..=0x8000_0006, _, _)
-        | (0x8000_0008, _, 2 | 3) => RegisterClass::Informational,
+        | (0x8000_0008, _, 2) => RegisterClass::Informational,
         _ => RegisterClass::Features,
     }
 }

@@ -25,12 +25,41 @@
 //!   own host profile.
 //! - **Verification:** each backend reports the CPU surface it supports
 //!   ([`HostCpuSurface`]), and [`verify_support`] checks that it covers the
-//!   profile. A pass-through backend (MSHV, WHP) must also present zero at
-//!   every CPUID entry outside the profile's tables
-//!   ([`check_unlisted_cpuid`]), which KVM does by construction
-//!   ([`CpuidPresentation`]).
-//! - **Restore:** [`restore_profile`] checks a snapshot's profile record,
-//!   and [`EffectiveCpuid::check_matches`] its effective CPUID.
+//!   profile. No CPUID entry outside the profile's tables carries host data:
+//!   a pass-through backend (MSHV, WHP) must present zero there
+//!   ([`check_unlisted_cpuid`]), and KVM answers those entries from the
+//!   effective CPUID itself ([`CpuidPresentation`]).
+//! - **Restore:** [`pinned_for_restore`] verifies the snapshot's pinned
+//!   profile and checks its recorded digest against the pinned constant,
+//!   core compares the recorded document with [`pinned_record`]'s encoding,
+//!   and [`check_generation`] checks the destination host. Core compares the
+//!   effective CPUID record with the recomputed [`EffectiveCpuid`]. A
+//!   snapshot of a host profile carries the only copy of its document, which
+//!   [`host_profile_for_restore`] decodes and checks against the recorded
+//!   digest and the derivation's policy, and from which the restoring VM
+//!   worker's [`PartitionProfile`] takes it.
+//! - **Pinned profile verification:** the first use of a pinned profile in a
+//!   process, by [`select`], [`pinned_for_restore`], [`pinned`], or
+//!   [`PartitionProfile::pinned`], verifies its static data before handing it
+//!   out: the profile is valid, CPU time bits included, and its constant
+//!   encoding, which snapshots embed, is its canonical encoding
+//!   (`E_PROFILE_DIGEST`). A cold boot or restore therefore verifies the one
+//!   profile that it selects, once per process, for which it encodes the
+//!   profile; [`select_auto`] verifies only the revision that it selects. The
+//!   constant digest is the profile's identity, which the tests check against
+//!   the golden digests, so a pinned profile's start hashes nothing.
+//! - **Offline only:** the codecs and digests
+//!   ([`CpuProfile::digest`], [`CpuProfile::digest_string`],
+//!   [`CpuProfile::decode`], [`CpuProfile::from_pretty_json`],
+//!   [`CpuProfile::to_pretty_json`], [`EffectiveCpuid::encode`],
+//!   [`EffectiveCpuid::digest`], [`EffectiveCpuid::decode`], and
+//!   [`EffectiveCpuid::decode_verified`]) and [`pinned_profiles`] parse,
+//!   encode, or hash. They serve tools, tests, and `--cpu-fingerprint`, never
+//!   a cold boot or restore of a pinned profile, which parses no JSON, hashes
+//!   nothing, and compares its records with constants; only its verification
+//!   encodes it ([`CpuProfile::encode`]), once per process. A host profile,
+//!   which has no constants, encodes and hashes at cold boot and decodes at
+//!   restore.
 //!
 //! Failures carry the stable codes of the NVX time ABI ([`ProfileError`]).
 //!
@@ -53,12 +82,15 @@ mod check;
 mod effective;
 mod error;
 mod hex;
+mod pinned;
+mod pinned_data;
 mod profile;
 mod signature;
 mod surface;
 #[cfg(test)]
 mod test_support;
 mod unlisted;
+mod vendor;
 
 pub use catalog::AUTO;
 pub use catalog::check_generation;
@@ -66,10 +98,9 @@ pub use catalog::generation_of;
 pub use catalog::pinned;
 pub use catalog::pinned_for_restore;
 pub use catalog::pinned_profiles;
-pub use catalog::restore_profile;
+pub use catalog::pinned_record;
 pub use catalog::select;
 pub use catalog::select_auto;
-pub use catalog::verify_profile_record;
 pub use check::FingerprintCheck;
 pub use check::SUMMARY_PREFIX;
 pub use check::check_fingerprint;
@@ -82,6 +113,7 @@ pub use error::ProfileErrorCode;
 pub use hex::Hex32;
 pub use hex::Hex64;
 pub use hex::ParseHexError;
+pub use pinned::PinnedRecord;
 pub use profile::CpuProfile;
 pub use profile::CpuidLeafValue;
 pub use profile::Generation;
@@ -104,3 +136,4 @@ pub use surface::verify_support;
 pub use unlisted::check_unlisted_cpuid;
 pub use unlisted::unlisted_cpuid_candidates;
 pub use unlisted::unlisted_cpuid_violations;
+pub use vendor::CpuVendor;

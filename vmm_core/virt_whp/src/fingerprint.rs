@@ -6,6 +6,12 @@
 
 use crate::Error;
 use crate::WhpResultExt;
+use crate::profile_features::WhpFeatures;
+use crate::profile_features::profile_features;
+use crate::time_abi::host_cpuid;
+use crate::time_abi::processor_features;
+use crate::time_abi::unlisted_cpuid;
+use cpu_profile::CpuProfile;
 use cpu_profile::cpuid::CpuidEntry;
 use cpu_profile::fingerprint::BackendFingerprint;
 use whp::abi::WHV_PROCESSOR_FEATURES;
