@@ -47,6 +47,19 @@
 //!
 //! The AMD rules apply only to AMD profiles, so the policy derives every
 //! Intel profile as it did before AMD profiles existed.
+//!
+//! [`derive_host_profile`] applies the same policy to one fingerprint of the
+//! host that OpenVMM runs on, for `--cpu-profile host`: a development profile
+//! that serves only that host's CPU model and stepping, and that no catalog
+//! pins.
+//!
+//! The policy sets and clears bits and zeroes leaves, so a profile that it
+//! produced is a fixed point of it. A restore uses that to check the host
+//! profile that a snapshot carries, a document as trustworthy as the
+//! snapshot ([`host_profile_for_restore`](crate::host_profile_for_restore)):
+//! it applies the policy's own rules to the profile and refuses a profile that
+//! they would change, so the rules that it checks cannot drift apart from the
+//! derivation's.
 
 use crate::Hex32;
 use crate::Hex64;
@@ -67,7 +80,10 @@ use crate::profile::VM_OWNED_LEAVES;
 use crate::profile::describe_leaf;
 use crate::profile::pinned_mask;
 use crate::signature::HostCpuSignature;
+use crate::signature::decode_signature;
+use crate::surface::REGISTERS;
 use crate::surface::RegisterClass;
+use crate::surface::bits_phrase;
 use crate::surface::field_value;
 use crate::surface::register_class;
 use std::collections::BTreeMap;
@@ -184,7 +200,8 @@ pub struct KnownGeneration {
 }
 
 impl KnownGeneration {
-    fn generation(&self) -> Generation {
+    /// Returns the generation as profiles record it.
+    pub(crate) fn generation(&self) -> Generation {
         Generation {
             name: self.name.to_owned(),
             cpus: self
@@ -278,6 +295,14 @@ type Table = BTreeMap<(u32, Option<u32>), [u32; 4]>;
 
 /// Derives revision `revision` of the profile of `generation` from the
 /// `fingerprints` of its hosts, on any backends.
+///
+/// A tied vote on a descriptive register takes the value of the generation's
+/// latest pinned revision below `revision` when that is one of the tied
+/// values, so that a revision that adds a host of another model or SKU keeps
+/// what the earlier revision presents there; the profile's provenance names
+/// each vote that it settled. Any other tie fails with [`DeriveError::Tie`],
+/// as every tie of a generation's first revision does. Offline only: it reads
+/// the pinned profiles, as [`pinned_profiles`](crate::pinned_profiles) does.
 pub fn derive_profile(
     generation: &KnownGeneration,
     revision: u32,

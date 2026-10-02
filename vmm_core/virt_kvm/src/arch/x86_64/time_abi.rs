@@ -73,6 +73,7 @@
 use super::KvmPartitionInner;
 use crate::KvmError;
 use cpu_profile::CpuProfile;
+use cpu_profile::CpuVendor;
 use parking_lot::Mutex;
 use std::ops::RangeInclusive;
 use std::sync::Arc;

@@ -9,8 +9,12 @@
 //!
 //! Writes the profile, as pretty canonical JSON, to standard output, and its
 //! ID and digest to standard error. Pin it under
-//! `vmm_core/cpu_profile/profiles/<id>.json`, with its ID and digest in the
-//! catalog's `PINNED` table.
+//! `vmm_core/cpu_profile/profiles/<id>.json`, regenerate the static data in
+//! `src/pinned_data.rs` with the `generate_pinned` example, and add the file
+//! and its golden digest to the catalog test's `FILES` table. A tied vote
+//! takes the value of the generation's latest pinned revision below
+//! `<revision>` when that is one of the tied values, and the profile's
+//! provenance names it; any other tie fails.
 
 use cpu_profile::derive;
 use cpu_profile::fingerprint::CpuFingerprint;
