@@ -32,6 +32,7 @@ use fuse::SessionInfoState;
 use fuse::SessionState;
 use fuse::protocol::FUSE_ASYNC_READ;
 use fuse::protocol::FUSE_DIRECT_IO_ALLOW_MMAP_FLAG2;
+use fuse::protocol::FUSE_GETATTR_FH;
 use fuse::protocol::FUSE_INIT;
 use fuse::protocol::FUSE_INIT_EXT;
 use fuse::protocol::FUSE_ROOT_ID;
