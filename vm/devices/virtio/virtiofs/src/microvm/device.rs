@@ -99,15 +99,19 @@ impl VirtioFsDevice {
         root_identity: Vec<u8>,
         read_only: bool,
         denied_paths: Vec<String>,
+        allowed_paths: Vec<String>,
+        writable_paths: Vec<String>,
         owner_mode: MicroVmOwnerMode,
         root_path: impl AsRef<Path>,
         notify_corruption: Option<Arc<dyn Fn() + Sync + Send>>,
     ) -> anyhow::Result<Self> {
-        let profile = MicroVmVirtioFsProfile::from_attachment(
+        let profile = MicroVmVirtioFsProfile::from_attachment_with_policy(
             stable_id,
             root_identity,
             read_only,
             denied_paths,
+            allowed_paths,
+            writable_paths,
         )?
         .with_owner_mode(owner_mode)?;
         let fs = VirtioFs::new_microvm(root_path, profile.clone())?;
@@ -306,6 +310,8 @@ mod tests {
             root_identity,
             true,
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
             MicroVmOwnerMode::Vmm,
             temporary_directory.path(),
             None,
@@ -331,6 +337,8 @@ mod tests {
                 stable_id.to_owned(),
                 microvm_root_identity(temporary_directory.path()).unwrap(),
                 false,
+                Vec::new(),
+                Vec::new(),
                 Vec::new(),
                 MicroVmOwnerMode::Vmm,
                 temporary_directory.path(),
@@ -386,6 +394,8 @@ mod tests {
             microvm_root_identity(root.path()).unwrap(),
             false,
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
             MicroVmOwnerMode::Vmm,
             root.path(),
             None,
@@ -403,6 +413,8 @@ mod tests {
             MICROVM_ATTACHMENT_ID.to_owned(),
             microvm_root_identity(root.path()).unwrap(),
             false,
+            Vec::new(),
+            Vec::new(),
             Vec::new(),
             MicroVmOwnerMode::Vmm,
             root.path(),
@@ -476,6 +488,8 @@ mod tests {
             microvm_root_identity(root.path()).unwrap(),
             false,
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
             MicroVmOwnerMode::Vmm,
             root.path(),
             None,
@@ -540,6 +554,8 @@ mod tests {
             microvm_root_identity(root).unwrap(),
             false,
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
             MicroVmOwnerMode::Vmm,
             root,
             None,
@@ -592,5 +608,62 @@ mod tests {
         transport.start();
         transport.stop().await;
         transport.save().await.unwrap();
+    }
+
+    /// The restore of the transport reopens the host files of the handles
+    /// that the guest held open, so a file that is gone from the host fails
+    /// the restore itself, before any queue starts, rather than the start
+    /// that follows it.
+    #[async_test]
+    async fn transport_restore_fails_when_an_open_file_is_gone(driver: DefaultDriver) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("data"), b"data").unwrap();
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+        let device = VirtioFsDevice::new_microvm_hostfs(
+            &driver_source,
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            microvm_root_identity(root.path()).unwrap(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            MicroVmOwnerMode::Vmm,
+            root.path(),
+            None,
+        )
+        .unwrap();
+        {
+            let fs = device.stateful_fs.as_ref().unwrap();
+            let (data, _) = fs
+                .get_inode(fuse::protocol::FUSE_ROOT_ID)
+                .unwrap()
+                .lookup_child(lx::LxStr::from_bytes(b"data"))
+                .unwrap();
+            let (data, _) = fs.insert_inode(data).unwrap();
+            fs.insert_file(data.open(lx::O_RDONLY).unwrap()).unwrap();
+        }
+        let mut source = VirtioMmioDevice::new(
+            Box::new(device),
+            virtio::VirtioDeviceControl::new(),
+            &driver,
+            GuestMemory::empty(),
+            LineInterrupt::detached(),
+            None,
+            0,
+            0x1000,
+        )
+        .unwrap();
+        source.quiesce_input().await.unwrap();
+        source.stop().await;
+        let saved = source.save().await.unwrap();
+        source.teardown().await;
+
+        std::fs::remove_file(root.path().join("data")).unwrap();
+        let mut destination = microvm_transport(&driver, root.path());
+        let error = destination.restore(saved).await.unwrap_err();
+        assert!(
+            format!("{:#}", anyhow::Error::from(error)).contains("cannot be reopened"),
+            "the restore failed for another reason"
+        );
     }
 }

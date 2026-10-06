@@ -303,7 +303,8 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let path = inode.child_path(name)?;
-        self.preflight_create_inode(&inode, name, &path)?;
+        self.check_writable_entry(&inode, &path)?;
+        self.preflight_create_inode(&inode, name, &path, options)?;
         self.preflight_file_insert()?;
         let inode_reservation = self.reserve_inode()?;
         let file_reservation = self.reserve_file()?;
@@ -341,6 +342,7 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let path = inode.child_path(name)?;
+        self.check_writable_entry(&inode, &path)?;
         self.preflight_new_inode_path(&path)?;
         let reservation = self.reserve_inode()?;
         let (new_inode, attr) = inode.mkdir(name, arg.mode, request.uid(), request.gid())?;
@@ -365,6 +367,7 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let path = inode.child_path(name)?;
+        self.check_writable_entry(&inode, &path)?;
         microvm::fs::validate_mknod_type(self, arg.mode)?;
         self.preflight_new_inode_path(&path)?;
         let reservation = self.reserve_inode()?;
@@ -393,6 +396,7 @@ impl Fuse for VirtioFs {
         self.check_writable(&inode)?;
         microvm::fs::validate_symlink_target(self, target)?;
         let path = inode.child_path(name)?;
+        self.check_writable_entry(&inode, &path)?;
         self.preflight_new_inode_path(&path)?;
         let reservation = self.reserve_inode()?;
         let (new_inode, attr) = inode.symlink(name, target, request.uid(), request.gid())?;
@@ -414,6 +418,13 @@ impl Fuse for VirtioFs {
         let target_inode = self.get_inode(target)?;
         self.check_writable(&inode)?;
         let alias = inode.child_path(name)?;
+        self.check_writable_entry(&inode, &alias)?;
+        // A new link to an object that the guest may not modify would make it
+        // writable through the link, so refuse it as if the object were on
+        // another filesystem.
+        if target_inode.readonly() {
+            return Err(lx::Error::EXDEV);
+        }
         self.preflight_alias_add(&target_inode, &alias)?;
         let attr = inode.link(name, &target_inode)?;
         target_inode.add_alias(alias);
@@ -518,8 +529,16 @@ impl Fuse for VirtioFs {
             return Err(lx::Error::EXDEV);
         }
         self.check_writable(&inode)?;
+        self.check_writable(&new_inode)?;
         let old_path = inode.child_path(name)?;
         let new_path = new_inode.child_path(new_name)?;
+        // A rename moves everything below its source to its destination, or
+        // for an exchange swaps everything below both, so the guest must be
+        // able to modify the paths below them too. Otherwise a directory that
+        // holds a denied path would move the hidden entries where the guest
+        // can reach them, or the guest's entries into the denied path.
+        self.check_writable_subtree(&inode, &old_path)?;
+        self.check_writable_subtree(&new_inode, &new_path)?;
         microvm::fs::validate_rename_flags(self, flags)?;
         // Renaming a name onto itself changes nothing on the host, which still
         // fails it as it fails any other rename, such as with ENOENT for a
@@ -529,7 +548,8 @@ impl Fuse for VirtioFs {
         if old_path == new_path {
             return inode.rename(name, &new_inode, new_name, flags);
         }
-        self.preflight_rename_aliases(inode.volume_id(), &old_path, &new_path)?;
+        let exchange = flags & RENAME_EXCHANGE != 0;
+        self.preflight_rename_aliases(inode.volume_id(), &old_path, &new_path, exchange)?;
         inode.rename(name, &new_inode, new_name, flags)?;
         // A POSIX host renames nothing between two hard links of one object,
         // so if the source still reaches the destination's object afterwards,
@@ -540,8 +560,12 @@ impl Fuse for VirtioFs {
             return Ok(());
         }
         let mut inodes = self.inner.inodes.write();
-        inodes.remove_alias_prefix(inode.volume_id(), &new_path);
-        inodes.rename_alias_prefix(inode.volume_id(), &old_path, &new_path);
+        if exchange {
+            inodes.exchange_alias_prefixes(inode.volume_id(), &old_path, &new_path);
+        } else {
+            inodes.remove_alias_prefix(inode.volume_id(), &new_path);
+            inodes.rename_alias_prefix(inode.volume_id(), &old_path, &new_path);
+        }
         Ok(())
     }
 
@@ -652,6 +676,53 @@ impl VirtioFs {
         }
     }
 
+    /// Check that the guest may create, remove, or replace the entry at `path`
+    /// in the directory `parent`, which [`Self::check_writable`] accepted, and
+    /// return EROFS if not. A writable directory can hold an entry that the
+    /// volume's access policy protects, such as a traverse-only directory.
+    fn check_writable_entry(&self, parent: &VirtioFsInode, path: &Path) -> lx::Result<()> {
+        if parent.volume.path_writable(path) {
+            Ok(())
+        } else {
+            Err(lx::Error::EROFS)
+        }
+    }
+
+    /// Check that the guest may modify the entry at `path` in the directory
+    /// `parent`, which [`Self::check_writable`] accepted, and every path below
+    /// it, as a rename of the entry does, and return EROFS if not. A writable
+    /// directory can hold a path that the volume's access policy hides.
+    fn check_writable_subtree(&self, parent: &VirtioFsInode, path: &Path) -> lx::Result<()> {
+        if parent.volume.subtree_writable(path) {
+            Ok(())
+        } else {
+            Err(lx::Error::EROFS)
+        }
+    }
+
+    /// Check that a create with the open flags `options` may open `object`,
+    /// the existing object that the name it creates links to, and return
+    /// EROFS if not.
+    ///
+    /// Without `O_EXCL`, the create opens the object and hands the guest a
+    /// handle on the node that the guest holds for the object, if any (see
+    /// [`InodeMap::reused`]), so it follows the rule that
+    /// [`Self::check_open_readonly`] applies to an open of that node: it may
+    /// write or truncate the object only if that node is writable. Only the
+    /// access policy of a microVM share makes a node read-only while the
+    /// directory and the entry of a create are writable: when the guest knows
+    /// another name for the object that is not writable.
+    fn check_create_existing(&self, object: &VirtioFsInode, options: i32) -> lx::Result<()> {
+        if options & lx::O_EXCL != 0 || !opens_for_writing(options) {
+            return Ok(());
+        }
+        let node = self.inner.inodes.read().reused(object).cloned();
+        if node.is_some_and(|node| node.readonly()) {
+            return Err(lx::Error::EROFS);
+        }
+        Ok(())
+    }
+
     /// Check whether the open flags are permitted on a read-only filesystem.
     fn check_open_readonly(&self, inode: &VirtioFsInode, options: i32) -> lx::Result<()> {
         if !inode.readonly() {
@@ -677,9 +748,7 @@ impl VirtioFs {
             inode.get_attr()?;
         }
 
-        if matches!(options & lx::O_ACCESS_MASK, lx::O_WRONLY | lx::O_RDWR)
-            || options & lx::O_TRUNC != 0
-        {
+        if opens_for_writing(options) {
             return Err(lx::Error::EROFS);
         }
 
@@ -764,6 +833,7 @@ impl VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let path = inode.child_path(name)?;
+        self.check_writable_entry(&inode, &path)?;
         inode.unlink(name, flags)?;
         self.inner
             .inodes
@@ -1218,6 +1288,17 @@ impl InodeMap {
         for inode in self.inodes_by_node_id.values.values() {
             if inode.volume_id() == volume_id {
                 inode.rename_alias_prefix(old, new);
+            }
+        }
+        self.rebuild_dedup_keys();
+    }
+
+    /// Swaps the aliases at or below two exchanged paths and refreshes
+    /// path-keyed deduplication.
+    pub fn exchange_alias_prefixes(&mut self, volume_id: u32, first: &Path, second: &Path) {
+        for inode in self.inodes_by_node_id.values.values() {
+            if inode.volume_id() == volume_id {
+                inode.exchange_alias_prefixes(first, second);
             }
         }
         self.rebuild_dedup_keys();
