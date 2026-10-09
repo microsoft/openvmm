@@ -36,7 +36,7 @@ use test_with_tracing::test;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
-fn request(node_id: u64) -> Request {
+pub(super) fn request(node_id: u64) -> Request {
     let header = fuse_in_header {
         len: size_of::<fuse_in_header>() as u32,
         opcode: FUSE_LOOKUP,
@@ -50,22 +50,22 @@ fn request(node_id: u64) -> Request {
     Request::new(header.as_bytes()).unwrap()
 }
 
-fn name(value: &str) -> &lx::LxStr {
+pub(super) fn name(value: &str) -> &lx::LxStr {
     lx::LxStr::from_bytes(value.as_bytes())
 }
 
-fn error<T>(result: lx::Result<T>) -> lx::Error {
+pub(super) fn error<T>(result: lx::Result<T>) -> lx::Error {
     match result {
         Ok(_) => panic!("operation unexpectedly succeeded"),
         Err(error) => error,
     }
 }
 
-fn owned(paths: &[&str]) -> Vec<String> {
+pub(super) fn owned(paths: &[&str]) -> Vec<String> {
     paths.iter().map(|path| (*path).to_owned()).collect()
 }
 
-fn setattr(valid: u32, update: impl FnOnce(&mut fuse_setattr_in)) -> fuse_setattr_in {
+pub(super) fn setattr(valid: u32, update: impl FnOnce(&mut fuse_setattr_in)) -> fuse_setattr_in {
     let mut arg = fuse_setattr_in::new_zeroed();
     arg.valid = valid;
     update(&mut arg);
@@ -74,7 +74,7 @@ fn setattr(valid: u32, update: impl FnOnce(&mut fuse_setattr_in)) -> fuse_setatt
 
 /// Looks `path` up one component at a time, as the guest kernel does, and
 /// returns its node ID.
-fn lookup(fs: &VirtioFs, path: &str) -> lx::Result<u64> {
+pub(super) fn lookup(fs: &VirtioFs, path: &str) -> lx::Result<u64> {
     let mut node_id = FUSE_ROOT_ID;
     for component in path.split('/') {
         node_id = fs.lookup(&request(node_id), name(component))?.nodeid;
@@ -82,20 +82,31 @@ fn lookup(fs: &VirtioFs, path: &str) -> lx::Result<u64> {
     Ok(node_id)
 }
 
-fn open(fs: &VirtioFs, node_id: u64, flags: i32) -> lx::Result<u64> {
+pub(super) fn open(fs: &VirtioFs, node_id: u64, flags: i32) -> lx::Result<u64> {
     Ok(fs.open(&request(node_id), flags as u32)?.fh)
 }
 
-fn release(fs: &VirtioFs, node_id: u64, fh: u64) {
+pub(super) fn release(fs: &VirtioFs, node_id: u64, fh: u64) {
     let mut arg = fuse_release_in::new_zeroed();
     arg.fh = fh;
     fs.release(&request(node_id), &arg).unwrap();
 }
 
 /// Creates and opens a file, and returns its node ID and handle.
-fn create(fs: &VirtioFs, parent: u64, file_name: &str) -> lx::Result<(u64, u64)> {
+pub(super) fn create(fs: &VirtioFs, parent: u64, file_name: &str) -> lx::Result<(u64, u64)> {
+    create_with_flags(fs, parent, file_name, lx::O_RDWR)
+}
+
+/// Creates and opens a file with the open flags `flags`, and returns its node
+/// ID and handle.
+fn create_with_flags(
+    fs: &VirtioFs,
+    parent: u64,
+    file_name: &str,
+    flags: i32,
+) -> lx::Result<(u64, u64)> {
     let arg = fuse_create_in {
-        flags: lx::O_RDWR as u32,
+        flags: flags as u32,
         mode: lx::S_IFREG | 0o644,
         umask: 0,
         padding: 0,
@@ -104,7 +115,7 @@ fn create(fs: &VirtioFs, parent: u64, file_name: &str) -> lx::Result<(u64, u64)>
     Ok((created.entry.nodeid, created.open.fh))
 }
 
-fn mkdir(fs: &VirtioFs, parent: u64, directory_name: &str) -> lx::Result<u64> {
+pub(super) fn mkdir(fs: &VirtioFs, parent: u64, directory_name: &str) -> lx::Result<u64> {
     let arg = fuse_mkdir_in {
         mode: 0o755,
         umask: 0,
@@ -114,7 +125,7 @@ fn mkdir(fs: &VirtioFs, parent: u64, directory_name: &str) -> lx::Result<u64> {
         .nodeid)
 }
 
-fn write(fs: &VirtioFs, node_id: u64, fh: u64, data: &[u8]) -> lx::Result<usize> {
+pub(super) fn write(fs: &VirtioFs, node_id: u64, fh: u64, data: &[u8]) -> lx::Result<usize> {
     let mut arg = fuse_write_in::new_zeroed();
     arg.fh = fh;
     arg.size = data.len() as u32;
@@ -122,7 +133,7 @@ fn write(fs: &VirtioFs, node_id: u64, fh: u64, data: &[u8]) -> lx::Result<usize>
 }
 
 /// Returns up to 64 bytes from the start of a file.
-fn read_node(fs: &VirtioFs, node_id: u64) -> Vec<u8> {
+pub(super) fn read_node(fs: &VirtioFs, node_id: u64) -> Vec<u8> {
     let fh = open(fs, node_id, lx::O_RDONLY).unwrap();
     let mut arg = fuse_read_in::new_zeroed();
     arg.fh = fh;
@@ -134,7 +145,7 @@ fn read_node(fs: &VirtioFs, node_id: u64) -> Vec<u8> {
 
 /// Returns the names that the guest lists in a directory, other than `.` and
 /// `..`, sorted.
-fn list(fs: &VirtioFs, node_id: u64) -> Vec<String> {
+pub(super) fn list(fs: &VirtioFs, node_id: u64) -> Vec<String> {
     let fh = fs
         .open_dir(&request(node_id), lx::O_RDONLY as u32)
         .unwrap()
@@ -354,6 +365,75 @@ fn writes_succeed_only_under_writable_paths() {
     share.assert_protected_paths_unchanged();
 }
 
+/// Without `O_EXCL`, a create of a name that exists opens the object that the
+/// name links to, and hands the guest a handle on the object's node, so it may
+/// write or truncate the object only where an open of that node may: when
+/// every name that the guest knows for the object is writable.
+#[test]
+fn a_create_of_an_existing_name_opens_it_as_open_does() {
+    let share = Share::new();
+    std::fs::hard_link(share.path("marker"), share.path("out/twin")).unwrap();
+    // The guest knows the read-only file by its name `marker`, and in the
+    // first case by its writable second name `out/twin` too.
+    for twin_known in [true, false] {
+        let fs = share.fs(&[], &[], &["out"]);
+        let out = lookup(&fs, "out").unwrap();
+        let marker = lookup(&fs, "marker").unwrap();
+        if twin_known {
+            assert_eq!(lookup(&fs, "out/twin").unwrap(), marker);
+        }
+        for flags in [
+            lx::O_WRONLY | lx::O_TRUNC,
+            lx::O_RDONLY | lx::O_TRUNC,
+            lx::O_WRONLY,
+            lx::O_RDWR,
+        ] {
+            assert_eq!(
+                error(open(&fs, marker, flags)),
+                lx::Error::EROFS,
+                "{flags:#o}"
+            );
+            assert_eq!(
+                error(create_with_flags(&fs, out, "twin", lx::O_CREAT | flags)),
+                lx::Error::EROFS,
+                "twin_known={twin_known}, {flags:#o}"
+            );
+            assert_eq!(share.read("marker"), "host");
+        }
+        // The guest may still read the file, and an exclusive create fails
+        // because the name exists.
+        let (node, fh) = create_with_flags(&fs, out, "twin", lx::O_CREAT | lx::O_RDONLY).unwrap();
+        assert_eq!(node, marker);
+        release(&fs, node, fh);
+        assert_eq!(
+            error(create_with_flags(
+                &fs,
+                out,
+                "twin",
+                lx::O_CREAT | lx::O_EXCL | lx::O_RDWR
+            )),
+            lx::Error::EEXIST
+        );
+    }
+
+    // A create still truncates a writable file that exists, whose node the
+    // guest holds.
+    let fs = share.fs(&[], &[], &["out"]);
+    let out = lookup(&fs, "out").unwrap();
+    let existing = lookup(&fs, "out/existing").unwrap();
+    let (node, fh) = create_with_flags(
+        &fs,
+        out,
+        "existing",
+        lx::O_CREAT | lx::O_WRONLY | lx::O_TRUNC,
+    )
+    .unwrap();
+    assert_eq!(node, existing);
+    release(&fs, node, fh);
+    assert_eq!(share.read("out/existing"), "");
+    share.assert_protected_paths_unchanged();
+}
+
 #[test]
 fn allowed_paths_stay_readable_inside_a_hidden_subtree() {
     let share = Share::new();
@@ -442,6 +522,74 @@ fn allowed_paths_stay_readable_inside_a_hidden_subtree() {
     std::fs::remove_dir(share.path("other")).unwrap();
     std::fs::remove_file(share.path("logs/payloads/spilled")).unwrap();
     share.assert_protected_paths_unchanged();
+}
+
+#[test]
+fn a_hidden_share_root_exposes_only_its_allowed_paths() {
+    let share = Share::new();
+    let fs = share.fs(&[""], &["build.log", "logs/payloads"], &[]);
+    let root = FUSE_ROOT_ID;
+    assert_eq!(list(&fs, root), ["build.log", "logs"]);
+    assert_eq!(list(&fs, lookup(&fs, "logs").unwrap()), ["payloads"]);
+    for hidden in ["marker", "out", "logs/secret", "missing"] {
+        assert_eq!(error(lookup(&fs, hidden)), lx::Error::EACCES, "{hidden}");
+    }
+    assert_eq!(read_node(&fs, lookup(&fs, "build.log").unwrap()), b"log");
+    assert_eq!(error(create(&fs, root, "new")), lx::Error::EROFS);
+    assert_eq!(
+        error(fs.unlink(&request(root), name("build.log"))),
+        lx::Error::EROFS
+    );
+    // The share is read-write, so its allowed paths are writable.
+    let payloads = lookup(&fs, "logs/payloads").unwrap();
+    let (spilled, fh) = create(&fs, payloads, "spilled").unwrap();
+    release(&fs, spilled, fh);
+    std::fs::remove_file(share.path("logs/payloads/spilled")).unwrap();
+    share.assert_protected_paths_unchanged();
+
+    // A hidden root needs allowed paths.
+    assert!(
+        MicroVmVirtioFsProfile::from_attachment_with_policy(
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            microvm_root_identity(&share.root).unwrap(),
+            false,
+            owned(&[""]),
+            Vec::new(),
+            Vec::new(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn policy_names_may_contain_spaces() {
+    let share = Share::new();
+    for path in ["Program Files/My Tool/out dir", "Program Files/Other Tool"] {
+        std::fs::create_dir_all(share.path(path)).unwrap();
+    }
+    let fs = share.fs(
+        &["Program Files"],
+        &["Program Files/My Tool"],
+        &["Program Files/My Tool/out dir"],
+    );
+    assert_eq!(
+        list(&fs, lookup(&fs, "Program Files").unwrap()),
+        ["My Tool"]
+    );
+    assert_eq!(
+        error(lookup(&fs, "Program Files/Other Tool")),
+        lx::Error::EACCES
+    );
+    let tool = lookup(&fs, "Program Files/My Tool").unwrap();
+    assert_eq!(error(create(&fs, tool, "new")), lx::Error::EROFS);
+    let out = lookup(&fs, "Program Files/My Tool/out dir").unwrap();
+    let (file, fh) = create(&fs, out, "new file").unwrap();
+    release(&fs, file, fh);
+    assert!(
+        share
+            .path("Program Files/My Tool/out dir/new file")
+            .exists()
+    );
 }
 
 #[test]
@@ -575,6 +723,100 @@ fn readdirplus_skips_entries_that_reach_hidden_objects() {
     );
     // The skipped entry holds no lookup reference.
     assert_eq!(fs.inner.inodes.read().inodes_by_node_id.values.len(), 1);
+}
+
+/// A rename moves everything below the names that it moves, so renaming a
+/// directory that holds a denied path would move the hidden entries to a path
+/// that the guest can list, open, and remove. Whichever name holds the denied
+/// path, even one inside an allowed path, the rename fails with EROFS before
+/// the host changes anything.
+#[test]
+fn renames_never_move_a_denied_path() {
+    let share = Share::new();
+    let fs = share.fs(&["logs/secret"], &[], &[]);
+    let root = FUSE_ROOT_ID;
+    let logs = lookup(&fs, "logs").unwrap();
+    let out = lookup(&fs, "out").unwrap();
+    let rename = |parent, entry, new_parent, new_entry, flags| {
+        fs.rename(
+            &request(parent),
+            name(entry),
+            new_parent,
+            name(new_entry),
+            flags,
+        )
+    };
+    for (parent, entry, new_parent, new_entry, flags) in [
+        (root, "logs", root, "moved", 0),
+        (root, "logs", out, "logs", 0),
+        (root, "logs", root, "out", RENAME_EXCHANGE),
+        (root, "out", root, "logs", RENAME_EXCHANGE),
+    ] {
+        assert_eq!(
+            rename(parent, entry, new_parent, new_entry, flags),
+            Err(lx::Error::EROFS),
+            "{entry} to {new_entry} with flags {flags}"
+        );
+    }
+    assert_eq!(list(&fs, root), ["build.log", "logs", "marker", "out"]);
+    assert_eq!(list(&fs, logs), ["gateway", "payloads"]);
+    assert_eq!(share.entries("out"), ["existing"]);
+    share.assert_protected_paths_unchanged();
+
+    // Renames that move no denied path still succeed, even in the directory
+    // that holds one.
+    rename(logs, "gateway", logs, "renamed", 0).unwrap();
+    rename(logs, "renamed", logs, "gateway", 0).unwrap();
+    rename(root, "out", root, "renamed", 0).unwrap();
+    rename(root, "renamed", root, "out", 0).unwrap();
+    assert_eq!(share.read("out/existing"), "existing");
+    share.assert_protected_paths_unchanged();
+
+    let nested = share.fs(
+        &["logs", "logs/payloads/private/key"],
+        &["logs/payloads"],
+        &[],
+    );
+    let payloads = lookup(&nested, "logs/payloads").unwrap();
+    assert_eq!(
+        nested.rename(
+            &request(payloads),
+            name("private"),
+            payloads,
+            name("moved"),
+            0
+        ),
+        Err(lx::Error::EROFS)
+    );
+    share.assert_protected_paths_unchanged();
+}
+
+/// A rename moves the entries below its source to its destination, so renaming
+/// a directory onto a name that holds a denied path would put the guest's
+/// entries at the denied path, which the guest may not modify. The host may
+/// remove the directory that holds a denied path while the share is attached,
+/// and the rename still fails with EROFS before the host changes anything.
+#[test]
+fn renames_never_move_entries_into_a_denied_path() {
+    let share = Share::new();
+    let fs = share.fs(&["logs/secret"], &[], &[]);
+    let root = FUSE_ROOT_ID;
+    std::fs::rename(share.path("logs"), share.path("host-logs")).unwrap();
+    let staging = mkdir(&fs, root, "staging").unwrap();
+    let (secret, fh) = create(&fs, staging, "secret").unwrap();
+    write(&fs, secret, fh, b"guest").unwrap();
+    release(&fs, secret, fh);
+
+    assert_eq!(
+        fs.rename(&request(root), name("staging"), root, name("logs"), 0),
+        Err(lx::Error::EROFS)
+    );
+    assert!(!share.path("logs").exists());
+    assert_eq!(share.read("staging/secret"), "guest");
+
+    std::fs::remove_dir_all(share.path("staging")).unwrap();
+    std::fs::rename(share.path("host-logs"), share.path("logs")).unwrap();
+    share.assert_protected_paths_unchanged();
 }
 
 #[test]
