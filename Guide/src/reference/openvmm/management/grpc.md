@@ -428,9 +428,10 @@ the snapshot's denied, allowed, and writable paths apply again. A snapshot
 captured with the slot dormant may
 omit the attachment or supply a new one; after `ResumeVM`, the guest explicitly
 mounts tag `microvm`. The fixed device uses MMIO `0xd0001000`, IRQ 17, one
-request queue, and no DAX window. The management API binds only the first
-microVM virtio-fs slot: the command line's second `--mount` slot is not
-exposed, and restoring a snapshot that captured two shares fails.
+request queue, and no DAX window. The management API binds only a single
+directory: it cannot attach an aggregate of several host directories, as the
+command line's `--mount-aggregate` does, and it cannot restore a snapshot of
+one.
 
 `VirtioFs.mount_options`, `windows_options`, and `num_queues` keep upstream's
 protobuf fields 3, 4, and 5, and the microVM's `guest_mount_target` and
