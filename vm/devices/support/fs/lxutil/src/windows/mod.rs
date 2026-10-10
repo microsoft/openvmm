@@ -140,6 +140,7 @@ impl LxVolume {
         let mut options = options.clone();
         if !fs_context.compatibility_flags.supports_metadata() {
             options.metadata = false;
+            options.record_creation_owner = false;
         }
 
         if !fs_context.compatibility_flags.supports_case_sensitive_dir() {
@@ -1048,6 +1049,17 @@ impl LxVolume {
                 )?;
 
                 ea = Some(&ea_buffer[..len]);
+            } else if self.state.options.record_creation_owner {
+                // Supply only creator IDs to the atomic create. An open of
+                // an existing entry must not assign it to the opener.
+                let len = fs::create_metadata_ea_buffer(
+                    options.uid,
+                    options.gid,
+                    lx::MODE_INVALID,
+                    0,
+                    &mut ea_buffer,
+                )?;
+                ea = Some(&ea_buffer[..len]);
             }
 
             // Set the read-only attribute if no write bits are set.
@@ -1914,6 +1926,41 @@ mod tests {
         deny_access(&handle, W32Fs::FILE_ACCESS_RIGHTS(0));
         assert_eq!(open_error, Some(lx::Error::EACCES));
         assert_eq!(stat.unwrap().file_size, 4);
+    }
+
+    #[test]
+    fn creation_owner_does_not_change_on_reopen_or_set_posix_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let volume =
+            LxVolume::new(root.path(), LxVolumeOptions::new().record_creation_owner()).unwrap();
+        let file = Path::new("file");
+        let dir = Path::new("dir");
+        let host_file = Path::new("host-file");
+        std::fs::write(root.path().join(host_file), b"host").unwrap();
+
+        let create = |path, uid, gid| {
+            volume
+                .open(
+                    path,
+                    lx::O_CREAT | lx::O_RDWR,
+                    Some(LxCreateOptions::new(0o600, uid, gid)),
+                )
+                .unwrap();
+        };
+        create(file, 1000, 1001);
+        create(file, 1002, 1003);
+        create(host_file, 1002, 1003);
+        volume
+            .mkdir(dir, LxCreateOptions::new(0o700, 1004, 1005))
+            .unwrap();
+
+        let stat = volume.lstat(file).unwrap();
+        let host_stat = volume.lstat(host_file).unwrap();
+        let dir_stat = volume.lstat(dir).unwrap();
+        assert_eq!((stat.uid, stat.gid), (1000, 1001));
+        assert_eq!((dir_stat.uid, dir_stat.gid), (1004, 1005));
+        assert_eq!((host_stat.uid, host_stat.gid), (0, 0));
+        assert_eq!(stat.mode, host_stat.mode);
     }
 
     #[test]

@@ -780,6 +780,7 @@ pub struct LxVolumeOptions {
     fmask: u32,
     dmask: u32,
     metadata: bool,
+    record_creation_owner: bool,
     create_case_sensitive_dirs: bool,
     sandbox: bool,
     sandbox_disallowed_extensions: Vec<OsString>,
@@ -802,6 +803,7 @@ impl LxVolumeOptions {
             fmask: u32::MAX,
             dmask: u32::MAX,
             metadata: false,
+            record_creation_owner: false,
             create_case_sensitive_dirs: false,
             sandbox: false,
             sandbox_disallowed_extensions: Vec::new(),
@@ -1058,6 +1060,14 @@ impl LxVolumeOptions {
     /// to emulate Linux attributes on Windows.
     pub fn metadata(&mut self, metadata: bool) -> &mut Self {
         self.metadata = metadata;
+        self
+    }
+
+    /// Record the creator's Linux UID and GID on a new Windows entry when
+    /// the filesystem supports Linux metadata. Unlike `metadata(true)`,
+    /// this does not enable changes to Linux metadata or store mode bits.
+    pub fn record_creation_owner(&mut self) -> &mut Self {
+        self.record_creation_owner = true;
         self
     }
 
