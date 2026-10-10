@@ -21,7 +21,6 @@ use fuse::protocol::*;
 use lxutil::LxVolumeOptions;
 use parking_lot::RwLock;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use zerocopy::FromZeros;
 
@@ -255,12 +254,21 @@ impl VirtioFs {
         sx
     }
 
+    /// The link count of the synthetic aggregate root directory: two, for its
+    /// `.` and the entry that names it, plus one for the `..` of each child
+    /// directory, as for any directory. A file child, which the root lists as
+    /// a regular file, adds no link.
     fn synthetic_root_nlink(&self) -> u32 {
-        let child_count = self
-            .inner
-            .aggregate()
-            .map_or(0, |aggregate| aggregate.registry.read().entries.len());
-        u32::try_from(child_count)
+        let directories = self.inner.aggregate().map_or(0, |aggregate| {
+            aggregate
+                .registry
+                .read()
+                .entries
+                .iter()
+                .filter(|entry| entry.volume.exposed_file().is_none())
+                .count()
+        });
+        u32::try_from(directories)
             .unwrap_or(u32::MAX)
             .saturating_add(2)
     }
@@ -286,7 +294,8 @@ impl VirtioFs {
     }
 
     fn insert_child_root_entry(&self, volume: Arc<VirtioFsVolume>) -> lx::Result<fuse_entry_out> {
-        let (inode, stat) = VirtioFsInode::new(volume, PathBuf::new())?;
+        let root_entry = volume.root_entry().to_owned();
+        let (inode, stat) = VirtioFsInode::new(volume, root_entry)?;
         let attr = inode.attr_from_stat(&stat);
         let (_, node_id) = self.insert_inode(inode)?;
         Ok(fuse_entry_out::new(
@@ -319,10 +328,16 @@ impl VirtioFs {
         plus: bool,
         mut lookup: impl FnMut(Arc<VirtioFsVolume>) -> lx::Result<fuse_entry_out>,
     ) -> lx::Result<Vec<u8>> {
+        if size as usize > crate::MAX_GUEST_BUFFER_SIZE {
+            return Err(lx::Error::E2BIG);
+        }
         let Some(aggregate) = self.inner.aggregate() else {
             return Ok(Vec::new());
         };
-        let mut buffer = Vec::with_capacity(size as usize);
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(size as usize)
+            .map_err(|_| lx::Error::ENOMEM)?;
         // `offset` is the cookie of the next entry to emit (0 at start of stream).
         // Entry 0 => ".", 1 => "..", 2.. => children[index - 2].
         let mut index = offset;
@@ -405,15 +420,21 @@ impl VirtioFs {
             let entry = lookup(volume)?;
             Ok(buffer.dir_entry_plus(name, next_off, entry))
         } else {
-            // Plain readdir: report the directory using the volume root's
-            // guest-visible inode number. If the root cannot be queried, use
+            // Plain readdir: report the child's root using its guest-visible
+            // inode number, as a directory, or as the regular file that a
+            // microVM child may expose. If the root cannot be queried, use
             // the volume id as a stable surrogate.
             let raw = volume
-                .lstat(PathBuf::new())
+                .lstat(volume.root_entry())
                 .map(|s| s.inode_nr)
                 .unwrap_or(volume.id() as lx::ino_t);
             let ino = volume.map_inode(raw);
-            Ok(buffer.dir_entry(name, ino, next_off, lx::DT_DIR as u32))
+            let file_type = if volume.exposed_file().is_some() {
+                lx::DT_REG
+            } else {
+                lx::DT_DIR
+            };
+            Ok(buffer.dir_entry(name, ino, next_off, file_type as u32))
         }
     }
 }
