@@ -38,8 +38,12 @@ pub const fn microvm_processor_count_supported(processor_count: u32) -> bool {
 pub const MICROVM_BASE_COMMAND_LINE: &str = "earlycon=xe9 console=hvc0 reboot=t panic=-1";
 /// Command line when the microVM virtio console is present.
 pub const MICROVM_CONSOLE_COMMAND_LINE: &str = "earlycon=xe9 console=hvc1 reboot=t panic=-1";
-/// Maximum microVM command-line size, including its trailing NUL.
-pub const MICROVM_COMMAND_LINE_MAX_SIZE: usize = 64 * 1024;
+/// Maximum size of the effective microVM kernel command line, including its
+/// terminating NUL: the x86 guest kernel's `COMMAND_LINE_SIZE`.
+///
+/// The guest kernel silently truncates a longer command line, which would lose
+/// the profile's own tokens first, because the profile appends them last.
+pub const MICROVM_COMMAND_LINE_MAX_SIZE: usize = 2048;
 /// Fixed distro virtio-blk MMIO base.
 pub const MICROVM_VIRTIO_BLK_MMIO_BASE: u64 = 0xd000_3000;
 /// Fixed scratch virtio-blk MMIO base.
@@ -123,6 +127,14 @@ pub const MICROVM_CONSOLE_RECONNECT_TIMEOUT_MS: u64 = 5_000;
 pub const MICROVM_VIRTIO_CONTROL_CONSOLE_ID: &str = "virtio-control-console";
 /// Host-owned kernel command-line token identifying the control tty.
 pub const MICROVM_CONTROL_TTY_COMMAND_LINE: &str = "nvx_control_tty=hvc2";
+/// Host-owned kernel command-line token asking the guest to announce its TCP
+/// and UDP listeners for private-network ingress; see
+/// [`net_backend_resources::ingress`].
+pub const MICROVM_INGRESS_COMMAND_LINE_TOKEN: &str = "virtnet_ingress=allow";
+/// Host-owned kernel command-line token asking the guest to announce its TCP
+/// and UDP listeners for host-loopback ingress alone, which publishes them on
+/// host loopback; see [`net_backend_resources::ingress`].
+pub const MICROVM_HOST_LOOPBACK_INGRESS_COMMAND_LINE_TOKEN: &str = "virtnet_ingress=host-loopback";
 /// MicroVM virtio MMIO reservations in stable device order.
 ///
 /// Each slot keeps its place whether or not the slots before it are present.
@@ -267,6 +279,30 @@ pub struct MicrovmSandboxBlockConfig {
     pub role: MicrovmSandboxBlockRole,
     /// Whether writes are rejected by the VMM.
     pub read_only: bool,
+}
+
+/// The peers to which a microVM publishes the listeners that its guest
+/// announces, which selects the host-owned token that asks the guest to
+/// announce them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicrovmIngress {
+    /// Clients on the host's private networks and, with host-loopback access,
+    /// the host itself; see [`MICROVM_INGRESS_COMMAND_LINE_TOKEN`].
+    PrivateNetworks,
+    /// The host alone, on host loopback; see
+    /// [`MICROVM_HOST_LOOPBACK_INGRESS_COMMAND_LINE_TOKEN`].
+    HostLoopback,
+}
+
+impl MicrovmIngress {
+    /// Returns the host-owned token that asks the guest to announce its
+    /// listeners for this ingress.
+    pub const fn command_line_token(self) -> &'static str {
+        match self {
+            Self::PrivateNetworks => MICROVM_INGRESS_COMMAND_LINE_TOKEN,
+            Self::HostLoopback => MICROVM_HOST_LOOPBACK_INGRESS_COMMAND_LINE_TOKEN,
+        }
+    }
 }
 
 /// Static guest-visible network identity for the microVM NIC.
@@ -996,6 +1032,18 @@ impl MicrovmNetworkConfig {
     /// Returns the pinned bootstrap tokens, naming `gateway_dns`, one of this
     /// identity's gateway addresses, as the guest's DNS server.
     pub fn command_line_fragment_with_dns(&self, gateway_dns: Option<std::net::IpAddr>) -> String {
+        self.command_line_fragment_with(gateway_dns, None)
+    }
+
+    /// Returns the pinned bootstrap tokens, naming `gateway_dns`, one of this
+    /// identity's gateway addresses, as the guest's DNS server and, with
+    /// `ingress`, asking the guest to announce its listeners with
+    /// [`MicrovmIngress::command_line_token`].
+    pub fn command_line_fragment_with(
+        &self,
+        gateway_dns: Option<std::net::IpAddr>,
+        ingress: Option<MicrovmIngress>,
+    ) -> String {
         let dns = gateway_dns.map_or_else(String::new, |server| format!(" virtnet_dns={server}"));
         let ipv6 = self.ipv6.map_or_else(String::new, |ipv6| {
             format!(
@@ -1003,13 +1051,17 @@ impl MicrovmNetworkConfig {
                 ipv6.guest_ipv6, ipv6.prefix_length, ipv6.derived_gateway_ipv6
             )
         });
+        let ingress = ingress.map_or_else(String::new, |ingress| {
+            format!(" {}", ingress.command_line_token())
+        });
         format!(
-            "virtnet_ip={} virtnet_mask={} virtnet_gw={}{}{}",
+            "virtnet_ip={} virtnet_mask={} virtnet_gw={}{}{}{}",
             self.guest_ipv4,
             self.netmask(),
             self.derived_gateway_ipv4,
             dns,
             ipv6,
+            ingress,
         )
     }
 
@@ -1217,12 +1269,18 @@ pub fn microvm_filesystem_slot_count(first_slot: bool, attached: usize) -> anyho
 
 /// Appends sandbox virtio devices in fixed-address order.
 ///
-/// `filesystem_slot` reserves the virtio-fs slot, and `filesystems`, at most
-/// one, occupies it. `network` carries the NIC's identity, its interrupt, and
-/// the gateway address, if any, that the guest names as its DNS server.
+/// The virtio-fs slot is always present, and `filesystems`, at most one,
+/// occupies it. `network` carries the NIC's identity, the gateway
+/// address, if any, that the guest names as its DNS server, and the ingress,
+/// if any, for which the guest announces its listeners.
 pub fn append_microvm_virtio_discovery(
     cmdline: &mut String,
-    network: Option<(&MicrovmNetworkConfig, u32, Option<std::net::IpAddr>)>,
+    network: Option<(
+        &MicrovmNetworkConfig,
+        u32,
+        Option<std::net::IpAddr>,
+        Option<MicrovmIngress>,
+    )>,
     filesystem_slot: bool,
     filesystems: &[MicrovmFilesystemConfig],
     has_console: bool,
@@ -1244,7 +1302,7 @@ pub fn append_microvm_virtio_discovery(
     validate_microvm_filesystems(filesystems)?;
 
     use std::fmt::Write as _;
-    if let Some((_, irq, _)) = network {
+    if let Some((_, irq, _, _)) = network {
         anyhow::ensure!(
             matches!(irq, MICROVM_VIRTIO_NET_KVM_IRQ | MICROVM_VIRTIO_NET_WHP_IRQ),
             "microVM virtio-net IRQ {irq} is not part of the fixed machine contract"
@@ -1285,21 +1343,17 @@ pub fn append_microvm_virtio_discovery(
             " virtio_mmio.device={MICROVM_VIRTIO_MMIO_LEN:#x}@{MICROVM_VIRTIO_CONTROL_CONSOLE_MMIO_BASE:#x}:{MICROVM_VIRTIO_CONTROL_CONSOLE_IRQ} {MICROVM_CONTROL_TTY_COMMAND_LINE}"
         )?;
     }
-    if let Some((network, _, gateway_dns)) = network {
+    if let Some((network, _, gateway_dns, ingress)) = network {
         write!(
             cmdline,
             " {}",
-            network.command_line_fragment_with_dns(gateway_dns)
+            network.command_line_fragment_with(gateway_dns, ingress)
         )?;
     }
     for (filesystem, slot) in filesystems.iter().zip(&MICROVM_FILESYSTEM_SLOTS) {
         write!(cmdline, " {}", filesystem.command_line_fragment(slot))?;
     }
-    anyhow::ensure!(
-        cmdline.len() < MICROVM_COMMAND_LINE_MAX_SIZE,
-        "microVM kernel command line exceeds the 64-KiB ABI limit after device discovery"
-    );
-    Ok(())
+    check_microvm_command_line(cmdline)
 }
 
 /// Validates the virtio-fs device inventory against the attached filesystem
@@ -1358,6 +1412,39 @@ fn microvm_command_line_dns_server(
     Ok(server)
 }
 
+/// Returns the ingress for which the command line asks the guest to announce
+/// its listeners with [`MicrovmIngress::command_line_token`], which needs
+/// `network`.
+fn microvm_command_line_ingress(
+    network: Option<&MicrovmNetworkConfig>,
+    tokens: &[&str],
+) -> anyhow::Result<Option<MicrovmIngress>> {
+    let ingress_tokens = tokens
+        .iter()
+        .copied()
+        .filter(|token| token.starts_with("virtnet_ingress="))
+        .collect::<Vec<_>>();
+    match ingress_tokens.as_slice() {
+        [] => Ok(None),
+        [token] => {
+            let Some(ingress) = [
+                MicrovmIngress::PrivateNetworks,
+                MicrovmIngress::HostLoopback,
+            ]
+            .into_iter()
+            .find(|ingress| ingress.command_line_token() == *token) else {
+                anyhow::bail!("microVM command line has an invalid virtnet_ingress= token");
+            };
+            anyhow::ensure!(
+                network.is_some(),
+                "microVM ingress bootstrap requires virtio-net"
+            );
+            Ok(Some(ingress))
+        }
+        _ => anyhow::bail!("microVM command line has an invalid number of virtnet_ingress= tokens"),
+    }
+}
+
 /// Checks that a network identity's IPv4 prefix is one that the CLI parser
 /// accepts, /1 to /30. An identity decoded from a mesh message is not checked
 /// by [`MicrovmNetworkConfig`]'s `FromStr`, and the command-line check derives
@@ -1406,14 +1493,7 @@ fn validate_microvm_command_line(
         } => cmdline,
         _ => anyhow::bail!("microVM requires Linux MP-table load mode"),
     };
-    anyhow::ensure!(
-        !cmdline.contains('\0'),
-        "microVM command line contains an embedded NUL"
-    );
-    anyhow::ensure!(
-        cmdline.len() < MICROVM_COMMAND_LINE_MAX_SIZE,
-        "microVM command line exceeds the 64-KiB ABI limit"
-    );
+    check_microvm_command_line(cmdline)?;
 
     let tokens = cmdline.split_ascii_whitespace().collect::<Vec<_>>();
     let has_console = config
@@ -1515,6 +1595,7 @@ fn validate_microvm_command_line(
         );
     }
     let dns_server = microvm_command_line_dns_server(config.microvm.network.as_ref(), &tokens)?;
+    let ingress = microvm_command_line_ingress(config.microvm.network.as_ref(), &tokens)?;
     let mut expected_discovery = Vec::new();
     if has_network {
         let irq = microvm_virtio_net_irq(hypervisor_id)?;
@@ -1546,7 +1627,7 @@ fn validate_microvm_command_line(
     if let Some(network) = &config.microvm.network {
         expected_discovery.extend(
             network
-                .command_line_fragment_with_dns(dns_server)
+                .command_line_fragment_with(dns_server, ingress)
                 .split_ascii_whitespace()
                 .map(str::to_owned),
         );
@@ -1580,6 +1661,26 @@ fn validate_microvm_command_line(
     Ok(())
 }
 
+/// Checks that the guest kernel can receive `cmdline` whole: it contains no
+/// NUL, and with its terminating NUL it fits in
+/// [`MICROVM_COMMAND_LINE_MAX_SIZE`] bytes.
+///
+/// The profile applies this check after appending each of its tokens, and to
+/// the effective command line of every cold boot and restore.
+pub fn check_microvm_command_line(cmdline: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !cmdline.contains('\0'),
+        "microVM kernel command line contains an embedded NUL"
+    );
+    anyhow::ensure!(
+        cmdline.len() < MICROVM_COMMAND_LINE_MAX_SIZE,
+        "microVM kernel command line is {} bytes; the limit is {} bytes plus the terminating NUL",
+        cmdline.len(),
+        MICROVM_COMMAND_LINE_MAX_SIZE - 1
+    );
+    Ok(())
+}
+
 /// Builds the microVM command line and rejects profile-owned user tokens.
 pub fn build_microvm_command_line(
     user_args: &[String],
@@ -1606,11 +1707,7 @@ pub fn append_microvm_processor_limit(
         "microVM does not support {processor_count} vCPUs"
     );
     write!(cmdline, " nr_cpus={processor_count}")?;
-    anyhow::ensure!(
-        cmdline.len() < MICROVM_COMMAND_LINE_MAX_SIZE,
-        "microVM kernel command line exceeds the 64-KiB ABI limit"
-    );
-    Ok(())
+    check_microvm_command_line(cmdline)
 }
 
 /// Appends the host-owned fixed workload identity to a microVM command line.
@@ -1622,22 +1719,14 @@ pub fn append_microvm_workload_identity(
     anyhow::ensure!(uid != 0, "microVM workload UID must be nonzero");
     anyhow::ensure!(gid != 0, "microVM workload GID must be nonzero");
     write!(cmdline, " nvx_workload_uid={uid} nvx_workload_gid={gid}")?;
-    anyhow::ensure!(
-        cmdline.len() < MICROVM_COMMAND_LINE_MAX_SIZE,
-        "microVM kernel command line exceeds the 64-KiB ABI limit"
-    );
-    Ok(())
+    check_microvm_command_line(cmdline)
 }
 
 /// Appends the host-owned workload lifecycle to a microVM command line.
 pub fn append_microvm_lifecycle(cmdline: &mut String, managed: bool) -> anyhow::Result<()> {
     let lifecycle = if managed { "managed" } else { "one-shot" };
     write!(cmdline, " nvx_lifecycle={lifecycle}")?;
-    anyhow::ensure!(
-        cmdline.len() < MICROVM_COMMAND_LINE_MAX_SIZE,
-        "microVM kernel command line exceeds the 64-KiB ABI limit"
-    );
-    Ok(())
+    check_microvm_command_line(cmdline)
 }
 
 fn kernel_parameter_name_matches(token: &str, expected: &str) -> bool {
@@ -1706,6 +1795,7 @@ fn build_microvm_command_line_inner(
                 "virtnet_dns=",
                 "virtnet_ip6=",
                 "virtnet_gw6=",
+                "virtnet_ingress=",
                 "virtfs_dir=",
                 "virtfs_tag=",
                 "virtfs_mode=",
@@ -1739,9 +1829,7 @@ fn build_microvm_command_line_inner(
         cmdline.push(' ');
         cmdline.push_str(arg);
     }
-    if cmdline.len() >= MICROVM_COMMAND_LINE_MAX_SIZE {
-        anyhow::bail!("microVM kernel command line exceeds the 64-KiB ABI limit");
-    }
+    check_microvm_command_line(&cmdline)?;
     Ok(cmdline)
 }
 
@@ -2269,6 +2357,120 @@ mod tests {
         assert!(build_microvm_command_line(&["nr_cpus=1".to_owned()], false).is_err());
     }
 
+    // The exact text of the limit error for a command line one byte over the
+    // limit, which callers may match. The other crates' tests take it from
+    // check_microvm_command_line.
+    fn limit_error() -> String {
+        format!(
+            "microVM kernel command line is {} bytes; the limit is {} bytes plus the terminating NUL",
+            MICROVM_COMMAND_LINE_MAX_SIZE,
+            MICROVM_COMMAND_LINE_MAX_SIZE - 1
+        )
+    }
+
+    #[test]
+    fn microvm_command_line_fits_the_guest_kernel_limit() {
+        // The limit is the x86 guest kernel's COMMAND_LINE_SIZE: 2,047 bytes
+        // of text and the terminating NUL fill its 2,048-byte buffer.
+        assert_eq!(MICROVM_COMMAND_LINE_MAX_SIZE, 2048);
+        let max_text = MICROVM_COMMAND_LINE_MAX_SIZE - 1;
+        check_microvm_command_line(&"x".repeat(max_text)).unwrap();
+        assert_eq!(
+            check_microvm_command_line(&"x".repeat(max_text + 1))
+                .unwrap_err()
+                .to_string(),
+            limit_error()
+        );
+        assert_eq!(
+            check_microvm_command_line("console=hvc0 \0")
+                .unwrap_err()
+                .to_string(),
+            "microVM kernel command line contains an embedded NUL"
+        );
+
+        let fill = max_text
+            .checked_sub(MICROVM_CONSOLE_COMMAND_LINE.len() + 1)
+            .expect("the console command line leaves room for the caller's argument");
+        let longest = build_microvm_command_line(&["x".repeat(fill)], true).unwrap();
+        assert_eq!(longest.len(), max_text);
+        assert_eq!(
+            build_microvm_control_command_line(&["x".repeat(fill + 1)], true)
+                .unwrap_err()
+                .to_string(),
+            limit_error()
+        );
+    }
+
+    #[test]
+    fn microvm_command_line_limit_includes_the_profile_tokens() {
+        // Every token that the profile appends is checked with the line that
+        // precedes it.
+        type Append = fn(&mut String) -> anyhow::Result<()>;
+        let appends: [(Append, &str); 3] = [
+            (
+                |cmdline| append_microvm_processor_limit(cmdline, 8),
+                " nr_cpus=8",
+            ),
+            (
+                |cmdline| append_microvm_workload_identity(cmdline, u32::MAX, u32::MAX),
+                " nvx_workload_uid=4294967295 nvx_workload_gid=4294967295",
+            ),
+            (
+                |cmdline| append_microvm_lifecycle(cmdline, false),
+                " nvx_lifecycle=one-shot",
+            ),
+        ];
+        let max_text = MICROVM_COMMAND_LINE_MAX_SIZE - 1;
+        for (append, token) in appends {
+            let fill = max_text
+                .checked_sub(token.len())
+                .expect("the token fits within the limit");
+            let mut longest = "x".repeat(fill);
+            append(&mut longest).unwrap();
+            assert_eq!(longest.len(), max_text);
+            assert!(longest.ends_with(token));
+            let mut over = "x".repeat(fill + 1);
+            assert_eq!(append(&mut over).unwrap_err().to_string(), limit_error());
+        }
+
+        // Device discovery and the network bootstrap come last, so the line
+        // that they complete is the effective one. Padded to the limit, it
+        // must join the base command line, the caller's argument, and the
+        // tokens that discovery writes after an empty line, whose formats
+        // microvm_discovery_bootstraps_one_filesystem pins, so that no token
+        // is lost, and still end with the network bootstrap.
+        let network: MicrovmNetworkConfig = "10.0.0.2/24".parse().unwrap();
+        let discover = |cmdline: &mut String| {
+            append_microvm_virtio_discovery(
+                cmdline,
+                Some((&network, MICROVM_VIRTIO_NET_KVM_IRQ, None, None)),
+                false,
+                &[],
+                false,
+                false,
+                &[],
+            )
+        };
+        let mut discovery = String::new();
+        discover(&mut discovery).unwrap();
+        let fill = max_text
+            .checked_sub(MICROVM_BASE_COMMAND_LINE.len() + 1 + discovery.len())
+            .expect("the profile's tokens leave room for the caller's argument");
+        let mut longest = build_microvm_command_line(&["x".repeat(fill)], false).unwrap();
+        discover(&mut longest).unwrap();
+        assert_eq!(
+            longest,
+            format!(
+                "{MICROVM_BASE_COMMAND_LINE} {}{discovery}",
+                "x".repeat(fill)
+            )
+        );
+        assert_eq!(longest.len(), max_text);
+        assert!(longest.ends_with(" virtnet_gw6=fd00::a00:1"));
+        let mut over = build_microvm_command_line(&["x".repeat(fill + 1)], false).unwrap();
+        assert_eq!(discover(&mut over).unwrap_err().to_string(), limit_error());
+    }
+
     #[test]
     fn microvm_network_identity_has_portable_profile() {
         let network: MicrovmNetworkConfig = "10.0.0.2/24".parse().unwrap();
@@ -2298,7 +2500,7 @@ mod tests {
         };
         append_microvm_virtio_discovery(
             cmdline,
-            Some((network, microvm_virtio_net_irq(None).unwrap(), None)),
+            Some((network, microvm_virtio_net_irq(None).unwrap(), None, None)),
             false,
             &[],
             false,
@@ -2773,6 +2975,79 @@ mod tests {
         ] {
             assert!(
                 microvm_command_line_dns_server(network, tokens).is_err(),
+                "{tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn microvm_ingress_bootstrap_is_host_owned() {
+        let network: MicrovmNetworkConfig = "10.0.0.2/24".parse().unwrap();
+        let dns = Some("10.0.0.1".parse().unwrap());
+        for (ingress, token) in [
+            (
+                MicrovmIngress::PrivateNetworks,
+                MICROVM_INGRESS_COMMAND_LINE_TOKEN,
+            ),
+            (
+                MicrovmIngress::HostLoopback,
+                MICROVM_HOST_LOOPBACK_INGRESS_COMMAND_LINE_TOKEN,
+            ),
+        ] {
+            let fragment = network.command_line_fragment_with(dns, Some(ingress));
+            assert_eq!(
+                fragment,
+                format!("{} {token}", network.command_line_fragment_with_dns(dns))
+            );
+            let tokens = fragment.split_ascii_whitespace().collect::<Vec<_>>();
+            assert_eq!(
+                microvm_command_line_ingress(Some(&network), &tokens).unwrap(),
+                Some(ingress)
+            );
+
+            let mut cmdline = MICROVM_BASE_COMMAND_LINE.to_owned();
+            append_microvm_virtio_discovery(
+                &mut cmdline,
+                Some((&network, MICROVM_VIRTIO_NET_KVM_IRQ, dns, Some(ingress))),
+                false,
+                &[],
+                false,
+                false,
+                &[],
+            )
+            .unwrap();
+            assert!(cmdline.ends_with(&format!(
+                "virtnet_dns=10.0.0.1 virtnet_ip6=fd00::a00:2/120 virtnet_gw6=fd00::a00:1 \
+                 {token}"
+            )));
+            assert!(build_microvm_command_line(&[token.to_owned()], false).is_err());
+        }
+        assert_eq!(
+            microvm_command_line_ingress(Some(&network), &[]).unwrap(),
+            None
+        );
+
+        for (network, tokens) in [
+            (Some(&network), &["virtnet_ingress=deny"][..]),
+            (
+                Some(&network),
+                &[
+                    MICROVM_INGRESS_COMMAND_LINE_TOKEN,
+                    MICROVM_INGRESS_COMMAND_LINE_TOKEN,
+                ],
+            ),
+            (
+                Some(&network),
+                &[
+                    MICROVM_INGRESS_COMMAND_LINE_TOKEN,
+                    MICROVM_HOST_LOOPBACK_INGRESS_COMMAND_LINE_TOKEN,
+                ],
+            ),
+            (None, &[MICROVM_INGRESS_COMMAND_LINE_TOKEN]),
+            (None, &[MICROVM_HOST_LOOPBACK_INGRESS_COMMAND_LINE_TOKEN]),
+        ] {
+            assert!(
+                microvm_command_line_ingress(network, tokens).is_err(),
                 "{tokens:?}"
             );
         }
@@ -3377,7 +3652,7 @@ mod tests {
         let mut cmdline = MICROVM_CONSOLE_COMMAND_LINE.to_owned();
         append_microvm_virtio_discovery(
             &mut cmdline,
-            Some((&network, MICROVM_VIRTIO_NET_KVM_IRQ, None)),
+            Some((&network, MICROVM_VIRTIO_NET_KVM_IRQ, None, None)),
             true,
             std::slice::from_ref(&aggregate),
             true,
