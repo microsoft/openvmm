@@ -4,6 +4,8 @@
 #![cfg(windows)]
 use socket2::Socket;
 use std::mem::size_of;
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
@@ -13,7 +15,9 @@ use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::NetworkManagement::IpHelper::MIB_UNICASTIPADDRESS_ROW;
 use windows_sys::Win32::NetworkManagement::IpHelper::MIB_UNICASTIPADDRESS_TABLE;
 use windows_sys::Win32::Networking::WinSock;
+use windows_sys::Win32::Networking::WinSock::AF_INET;
 use windows_sys::Win32::Networking::WinSock::AF_INET6;
+use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::Networking::WinSock::UDP_SEND_MSG_SIZE;
 
 pub fn disable_connection_retries(sock: &Socket) -> Result<(), i32> {
@@ -64,16 +68,24 @@ pal::delayload! {"Iphlpapi.dll" {
 /// Checks whether the host has at least one non-link-local, non-loopback
 /// IPv6 unicast address assigned.
 pub fn host_has_ipv6_address() -> Result<bool, std::io::Error> {
+    Ok(host_unicast_addresses()?
+        .iter()
+        .any(|address| matches!(address, IpAddr::V6(address) if super::is_routable_ipv6(address))))
+}
+
+/// Lists the host's unicast addresses, loopback included.
+pub fn host_unicast_addresses() -> Result<Vec<IpAddr>, std::io::Error> {
     let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = null_mut();
 
     // SAFETY: Calling delay-loaded GetUnicastIpAddressTable with a valid
     // output pointer, then walking the returned MIB table entries.
     // The table is freed with FreeMibTable after inspection.
-    let result = unsafe { GetUnicastIpAddressTable(AF_INET6, &mut table) };
+    let result = unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) };
     if result as u32 != ERROR_SUCCESS {
         return Err(std::io::Error::from_raw_os_error(result));
     }
-    let has_ipv6 = if !table.is_null() {
+    let mut addresses = Vec::new();
+    if !table.is_null() {
         // SAFETY: On success, `table` points to a table header followed by
         // `NumEntries` initialized rows in the same allocation, which stays
         // alive until FreeMibTable below. The row pointer is derived with
@@ -86,24 +98,30 @@ pub fn host_has_ipv6_address() -> Result<bool, std::io::Error> {
             )
         };
 
-        let found = entries.iter().any(|row| {
-            // SAFETY: Accessing union fields of SOCKADDR_INET (Ipv6 variant)
-            // and IN6_ADDR (Byte variant). We know these are IPv6 entries
-            // because we queried with AF_INET6.
-            let bytes = unsafe { row.Address.Ipv6.sin6_addr.u.Byte };
-            let ipv6_addr = Ipv6Addr::from(bytes);
-            super::is_routable_ipv6(&ipv6_addr)
-        });
+        for row in entries {
+            // SAFETY: Accessing union fields of SOCKADDR_INET, whose
+            // si_family selects the IPv4 or IPv6 variant that the row holds,
+            // and of IN_ADDR and IN6_ADDR as bytes.
+            let address = unsafe {
+                match row.Address.si_family {
+                    AF_INET => Some(IpAddr::V4(Ipv4Addr::from(
+                        row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
+                    ))),
+                    AF_INET6 => Some(IpAddr::V6(Ipv6Addr::from(
+                        row.Address.Ipv6.sin6_addr.u.Byte,
+                    ))),
+                    _ => None,
+                }
+            };
+            addresses.extend(address);
+        }
 
         // SAFETY: FreeMibTable frees the table allocated by
         // GetUnicastIpAddressTable.
         unsafe { FreeMibTable(table.cast()) };
-        found
-    } else {
-        false
-    };
+    }
 
-    Ok(has_ipv6)
+    Ok(addresses)
 }
 
 /// Configure the `UDP_SEND_MSG_SIZE` socket option on `socket`.
