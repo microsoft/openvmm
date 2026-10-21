@@ -120,8 +120,14 @@ impl VirtioMmioDevice {
             status: 0,
         }));
 
-        let core =
-            VirtioTransportCore::new(device, control, driver, guest_memory, doorbell_registration)?;
+        let core = VirtioTransportCore::new(
+            device,
+            control,
+            driver,
+            guest_memory,
+            doorbell_registration,
+            Vec::new(),
+        )?;
 
         Ok(Self {
             core,
