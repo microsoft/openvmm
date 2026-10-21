@@ -113,6 +113,7 @@ fn new_device(driver: &DefaultDriver) -> VirtioPciDevice {
     pci_write(&mut device, 0x10, BAR0 as u32);
     set_pmem_address(&mut device, PMEM_ADDRESS);
     pci_write(&mut device, 4, 2);
+    device.start();
     device
 }
 
@@ -219,6 +220,7 @@ async fn config_fallback_tracks_pci_memory_range(driver: DefaultDriver) {
     let saved = device.save().await.unwrap();
     set_pmem_address(&mut device, PMEM_ADDRESS);
     device.restore(saved).await.unwrap();
+    device.start();
     assert_eq!(read_config(&mut device).await, [relocated, PMEM_SIZE]);
 }
 
