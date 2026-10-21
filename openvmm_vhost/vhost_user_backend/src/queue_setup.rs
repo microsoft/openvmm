@@ -9,7 +9,10 @@
 //! are present.
 
 use guestmem::GuestMemory;
+use pal_async::driver::Driver;
+use pal_async::wait::PolledWait;
 use pal_event::Event;
+use std::task::{Context, Poll};
 use virtio::QueueResources;
 use virtio::queue::QueueParams;
 use virtio::queue::QueueState;
@@ -23,6 +26,7 @@ pub struct QueueSetup {
     addrs: Option<QueueAddrs>,
     /// Kick eventfd from SET_VRING_KICK.
     kick: Option<Event>,
+    kick_wait: Option<PolledWait<Event>>,
     /// Call interrupt from SET_VRING_CALL.
     call: Option<Interrupt>,
     /// Raw value from SET_VRING_BASE.
@@ -35,6 +39,9 @@ pub struct QueueSetup {
     started: bool,
     /// Whether the device's queue worker is currently active.
     active: bool,
+    pub enabled: bool,
+    /// The data plane has seen its first kick since GET_VRING_BASE.
+    kicked: bool,
     /// Queue state saved when the queue was stopped via
     /// SET_VRING_ENABLE(0). GET_VRING_BASE returns this if the queue
     /// has already been stopped.
@@ -54,10 +61,13 @@ impl QueueSetup {
             size: None,
             addrs: None,
             kick: None,
+            kick_wait: None,
             call: None,
             base: 0,
             started: false,
             active: false,
+            enabled: false,
+            kicked: false,
             saved_state: None,
         }
     }
@@ -90,6 +100,46 @@ impl QueueSetup {
     /// Stop the protocol vring (from GET_VRING_BASE).
     pub fn set_stopped(&mut self) {
         self.started = false;
+        self.kicked = false;
+    }
+
+    pub fn watch_kick(&mut self, driver: &(impl Driver + ?Sized)) -> std::io::Result<()> {
+        self.kick_wait = self
+            .kick
+            .as_ref()
+            .map(|event| PolledWait::new(driver, event.clone()))
+            .transpose()?;
+        Ok(())
+    }
+
+    pub fn poll_start(
+        &mut self,
+        cx: &mut Context<'_>,
+        process_disabled: bool,
+    ) -> Poll<std::io::Result<()>> {
+        if self.active {
+            return Poll::Pending;
+        }
+        if !self.kicked {
+            let Some(wait) = &mut self.kick_wait else {
+                return Poll::Pending;
+            };
+            std::task::ready!(wait.poll_wait(cx))?;
+            self.kicked = true;
+        }
+        if (self.enabled || process_disabled) && self.ready_after_kick() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    pub fn ready_after_kick(&self) -> bool {
+        !self.active
+            && self.kicked
+            && self.size.is_some()
+            && self.addrs.is_some()
+            && self.kick.is_some()
     }
 
     /// Store the call interrupt (from SET_VRING_CALL).
@@ -103,6 +153,19 @@ impl QueueSetup {
     /// For packed ring, bits 0-15 = avail state, bits 16-31 = used state.
     pub fn set_base(&mut self, base: u32) {
         self.base = base;
+        self.saved_state = None;
+    }
+
+    pub fn base(&self) -> u32 {
+        self.base
+    }
+
+    pub fn stop(&mut self) {
+        self.set_stopped();
+        self.set_inactive();
+        self.kick_wait = None;
+        self.kick = None;
+        self.call = None;
     }
 
     /// Whether the device's queue worker is currently active.
@@ -125,11 +188,12 @@ impl QueueSetup {
     pub fn set_inactive_with_state(&mut self, state: QueueState) {
         self.active = false;
         self.saved_state = Some(state);
+        self.base = state.avail_index as u32 | ((state.used_index as u32) << 16);
     }
 
     /// Take the saved queue state (from a prior SET_VRING_ENABLE(0)).
-    pub fn take_saved_state(&mut self) -> Option<QueueState> {
-        self.saved_state.take()
+    pub fn saved_state(&self) -> Option<QueueState> {
+        self.saved_state
     }
 
     /// Try to build `QueueResources` for activation.
@@ -170,10 +234,13 @@ impl QueueSetup {
         self.size = None;
         self.addrs = None;
         self.kick = None;
+        self.kick_wait = None;
         self.call = None;
         self.base = 0;
         self.started = false;
         self.active = false;
+        self.enabled = false;
+        self.kicked = false;
         self.saved_state = None;
     }
 }

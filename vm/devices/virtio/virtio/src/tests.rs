@@ -566,6 +566,7 @@ impl VirtioTestGuest {
         dev: &mut VirtioMmioDevice,
         driver_features: VirtioDeviceFeatures,
     ) {
+        ChangeDeviceState::start(dev);
         dev.write_u32(112, VIRTIO_ACKNOWLEDGE);
         dev.write_u32(112, VIRTIO_DRIVER);
         dev.write_u32(36, 0);
@@ -603,6 +604,7 @@ impl VirtioTestGuest {
         dev: &mut VirtioPciTestDevice,
         driver_features: VirtioDeviceFeatures,
     ) {
+        ChangeDeviceState::start(&mut dev.pci_device);
         let bar_address1: u64 = 0x10000000000;
         dev.pci_device
             .pci_cfg_write(
@@ -1526,6 +1528,21 @@ impl VirtioDevice for TestDevice {
         }
     }
 
+    async fn pause(&mut self) -> Option<Vec<Option<QueueState>>> {
+        let mut states = vec![None; self.traits.max_queues as usize];
+        for (idx, worker) in self.workers.iter_mut().enumerate() {
+            worker.stop().await;
+            states[idx] = worker.state_mut().map(|state| state.queue.queue_state());
+        }
+        Some(states)
+    }
+
+    async fn resume(&mut self) {
+        for worker in &mut self.workers {
+            worker.start();
+        }
+    }
+
     fn supports_save_restore(&self) -> bool {
         true
     }
@@ -1676,7 +1693,7 @@ impl VirtioPciTestDevice {
             queue_work,
         );
         let config = backend.config.clone();
-        let dev = VirtioPciDevice::new(
+        let mut dev = VirtioPciDevice::new(
             Box::new(backend),
             control,
             driver,
@@ -1690,6 +1707,7 @@ impl VirtioPciTestDevice {
 
         let test_intc = Arc::new(TestPciInterruptController::new());
         msi_conn.connect(test_intc.signal_msi());
+        ChangeDeviceState::start(&mut dev);
 
         Self {
             pci_device: dev,
@@ -1746,7 +1764,7 @@ fn mmio_config_test_device(
         None,
     );
     configure(&mut backend);
-    let device = VirtioMmioDevice::new(
+    let mut device = VirtioMmioDevice::new(
         Box::new(backend),
         control.clone(),
         driver,
@@ -1757,6 +1775,7 @@ fn mmio_config_test_device(
         0x1000,
     )
     .unwrap();
+    device.start();
     (device, control)
 }
 
@@ -1816,7 +1835,9 @@ async fn config_read_spanning_restore_invalidates_versioned_config(driver: Defau
             d.config.snapshot.lock().0 = backing;
             d.fixed_config = fixed;
         });
+        destination.stop().await;
         destination.restore(saved).await.unwrap();
+        destination.start();
         assert_eq!(destination.read_u32(0xfc), generation);
         yield_and_poll_device(&mut destination).await;
         assert_eq!(destination.read_u32(0xfc), generation);
@@ -1908,7 +1929,7 @@ fn negotiating_device(
     reject: bool,
 ) -> (VirtioMmioDevice, Arc<AtomicUsize>) {
     let started = Arc::new(AtomicUsize::new(0));
-    let dev = VirtioMmioDevice::new(
+    let mut dev = VirtioMmioDevice::new(
         Box::new(NegotiatingDevice {
             max_queues,
             reject,
@@ -1924,6 +1945,7 @@ fn negotiating_device(
         0x1000,
     )
     .unwrap();
+    dev.start();
     (dev, started)
 }
 
@@ -1986,6 +2008,7 @@ async fn restore_replays_only_accepted_features_before_config_reads(driver: Defa
             let saved = source.save().await.unwrap();
             let generation = saved.common.config_generation;
             let (mut destination, _) = negotiating_device(&driver, 0, reject);
+            destination.stop().await;
             let result = destination.restore(saved).await;
             if accepted && reject {
                 assert!(
@@ -1994,9 +2017,11 @@ async fn restore_replays_only_accepted_features_before_config_reads(driver: Defa
                 );
             } else {
                 result.unwrap();
+                destination.start();
                 assert_eq!(read_config_u32(&mut destination, 0x100).await, config);
                 assert_eq!(destination.read_u32(0xfc), generation + 1);
                 destination.reset().await;
+                destination.start();
                 assert_eq!(read_config_u32(&mut destination, 0x100).await, 0);
             }
         }
@@ -2035,6 +2060,7 @@ async fn config_generation_tracks_updates_during_async_reads(driver: DefaultDriv
     )
     .unwrap();
     let before = device.read_u32(0xfc);
+    device.start();
     let (old, ()) = futures::future::join(read_config_bytes(&mut device, 0x100), async {
         let completion = must_recv_in_timeout(&mut paused, Duration::from_secs(5)).await;
         config.publish(0x0000_0002_0000_0000);
@@ -2090,6 +2116,7 @@ async fn mmio_device_config_revisions_and_notifications(driver: DefaultDriver) {
         1,
     )
     .unwrap();
+    device.start();
     assert_eq!(device.read_u32(0xfc), 0);
     yield_and_poll_device(&mut device).await;
     assert_eq!(device.read_u32(0xfc), 0);
@@ -2132,6 +2159,7 @@ async fn mmio_device_config_revisions_and_notifications(driver: DefaultDriver) {
     device.stop().await;
     config.publish(0x0000_0003_0000_0000);
     config.control.notify_config();
+    device.start();
     assert_eq!(read_config_u32(&mut device, 0x104).await, 3);
     assert_eq!(device.read_u32(0xfc), before + 1);
     yield_and_poll_device(&mut device).await;
@@ -2142,6 +2170,7 @@ async fn mmio_device_config_revisions_and_notifications(driver: DefaultDriver) {
 
     // A request made before DRIVER_OK is held until the driver is ready.
     config.control.notify_config();
+    device.start();
     yield_and_poll_device(&mut device).await;
     assert_eq!(device.read_u32(96), 0);
     write_status(
@@ -4353,6 +4382,7 @@ async fn verify_pci_queue_msix_lifecycle(driver: DefaultDriver, vector: u16) {
     drop(dev);
 
     let mut dev = VirtioPciTestDevice::new(&driver, 1, &test_mem, Some(work));
+    dev.pci_device.stop().await;
     dev.pci_device.restore(saved).await.unwrap();
     assert_eq!(dev.read_u32(COMMON + 24), (u32::from(vector) << 16) | 4);
     dev.write_u32(MSIX + 63 * 16, 63);
@@ -4492,10 +4522,12 @@ async fn pci_queue_msix_stable_event(driver: DefaultDriver) {
 
     dev.pci_device.stop().await;
     let saved = dev.pci_device.save().await.unwrap();
+    dev.pci_device.start();
     dev.pci_device
         .mmio_write(COMMON + 26, &1u16.to_le_bytes())
         .unwrap();
     assert_eq!(*backend.mapping.lock(), Some((1, 0)));
+    dev.pci_device.stop().await;
     dev.pci_device.restore(saved).await.unwrap();
     assert_eq!(*backend.mapping.lock(), Some((64, 64)));
     dev.pci_device.start();
@@ -4598,8 +4630,10 @@ async fn pci_queue_msix_software_event(driver: DefaultDriver) {
 
         dev.pci_device.stop().await;
         let saved = dev.pci_device.save().await.unwrap();
+        dev.pci_device.start();
         let result = dev.pci_device.mmio_write(COMMON + 26, &1u16.to_le_bytes());
         finish(&mut dev, result).await;
+        dev.pci_device.stop().await;
         dev.pci_device.restore(saved).await.unwrap();
         assert_eq!(dev.read_u32(COMMON + 24), (63 << 16) | 4);
         dev.pci_device.start();
@@ -4695,6 +4729,7 @@ async fn verify_enable_failure_mmio_does_not_set_driver_ok(_driver: DefaultDrive
     .unwrap();
 
     // Drive through ACKNOWLEDGE -> DRIVER -> FEATURES_OK -> DRIVER_OK
+    ChangeDeviceState::start(&mut dev);
     dev.write_u32(112, VIRTIO_ACKNOWLEDGE);
     dev.write_u32(112, VIRTIO_DRIVER);
     dev.write_u32(36, 0);
@@ -4784,6 +4819,7 @@ async fn verify_enable_failure_pci_does_not_set_driver_ok(_driver: DefaultDriver
     .unwrap();
 
     // Drive through ACKNOWLEDGE -> DRIVER -> FEATURES_OK
+    ChangeDeviceState::start(&mut dev);
     let mut buf = [0u8; 1];
     buf[0] = VIRTIO_ACKNOWLEDGE as u8;
     dev.mmio_write(bar_address1 + 20, &buf).unwrap();
@@ -5535,6 +5571,7 @@ impl MmioTestTransport {
         .unwrap();
 
         // Drive through ACKNOWLEDGE -> DRIVER -> features -> FEATURES_OK
+        ChangeDeviceState::start(&mut dev);
         dev.write_u32(112, VIRTIO_ACKNOWLEDGE);
         dev.write_u32(112, VIRTIO_DRIVER);
         dev.write_u32(36, 0);
@@ -5645,6 +5682,7 @@ impl PciTestTransport {
         .unwrap();
 
         // Status: ACKNOWLEDGE -> DRIVER
+        ChangeDeviceState::start(&mut dev);
         let mut buf = [0u8; 1];
         buf[0] = VIRTIO_ACKNOWLEDGE as u8;
         dev.mmio_write(bar_address + 20, &buf).unwrap();
@@ -5914,6 +5952,7 @@ async fn pci_intx_line_deasserted_on_reset(driver: DefaultDriver) {
     .unwrap();
 
     // ACKNOWLEDGE -> DRIVER
+    ChangeDeviceState::start(&mut dev);
     dev.mmio_write(bar_address + 20, &[VIRTIO_ACKNOWLEDGE as u8])
         .unwrap();
     dev.mmio_write(bar_address + 20, &[VIRTIO_DRIVER as u8])
@@ -6049,6 +6088,7 @@ async fn pci_save_restore_round_trip(driver: DefaultDriver) {
 
     // Create a new device and restore into it.
     let mut dev2 = VirtioPciTestDevice::new(&driver, 1, &test_mem, None);
+    dev2.pci_device.stop().await;
     // Same device bytes, in the destination backend's own revision space.
     dev2.config.snapshot.lock().0 = 0x0000_0002_0000_0000;
     dev2.pci_device
@@ -6057,6 +6097,7 @@ async fn pci_save_restore_round_trip(driver: DefaultDriver) {
         .expect("restore should succeed");
     assert_eq!((dev2.pci_device.read_u32(20) >> 8) & 0xff, generation);
     assert_eq!(dev2.pci_device.read_u32(60) & 2, 0);
+    dev2.pci_device.start();
     yield_and_poll_device(&mut dev2.pci_device).await;
     assert_eq!(dev2.pci_device.read_u32(60) & 2, 2);
     yield_and_poll_device(&mut dev2.pci_device).await;
@@ -6069,7 +6110,7 @@ async fn pci_save_restore_round_trip(driver: DefaultDriver) {
     assert_eq!(read_config_u32(&mut dev2.pci_device, CONFIG_BASE).await, 0);
     assert_eq!((dev2.pci_device.read_u32(20) >> 8) & 0xff, generation + 1);
 
-    // Verify stop is a no-op — restore must not start queues.
+    // Stop after exercising the resumed device.
     dev2.pci_device.stop().await;
 }
 
@@ -6143,6 +6184,7 @@ async fn mmio_save_restore_round_trip(driver: DefaultDriver) {
     let (mut dev2, config2) = make_device();
     config2.snapshot.lock().0 = 42;
     dev2.restore(saved).await.expect("restore should succeed");
+    dev2.start();
     assert_ne!(dev2.read_u32(112) & VIRTIO_DEVICE_NEEDS_RESET, 0);
     yield_and_poll_device(&mut dev2).await;
     assert_eq!(dev2.read_u32(96) & 2, 0);
@@ -6334,6 +6376,7 @@ async fn pci_restore_reinstalls_doorbells(driver: DefaultDriver) {
     // point, so the assertion held while every restored VM ran without a single
     // doorbell.
     let mut dev2 = VirtioPciTestDevice::new(&driver, QUEUE_COUNT, &test_mem, None);
+    dev2.pci_device.stop().await;
     dev2.pci_device
         .restore(saved)
         .await
@@ -7514,6 +7557,125 @@ fn make_split_bound_test_work(mem: &GuestMemory, count: u16, initial_avail: u16)
             &mut avail,
         );
     }
+}
+
+#[async_test]
+async fn recover_split_outstanding_across_cursor_wrap(driver: DefaultDriver) {
+    for complete in [false, true] {
+        let (mem, mut queue) = new_bound_test_queue(
+            &driver,
+            false,
+            Some(QueueState {
+                avail_index: 1,
+                used_index: u16::MAX,
+            }),
+        );
+        make_split_bound_test_work(&mem, 3, u16::MAX);
+        if complete {
+            queue.complete_uncompleted().unwrap();
+            assert_eq!(
+                queue.queue_state(),
+                QueueState {
+                    avail_index: 1,
+                    used_index: 1
+                }
+            );
+            assert_eq!(
+                mem.read_plain::<u16_le>(BOUND_TEST_USED_ADDR + USED_OFFSET_IDX)
+                    .unwrap()
+                    .get(),
+                1
+            );
+            assert_eq!(queue.try_next().unwrap().unwrap().descriptor_index(), 2);
+        } else {
+            queue.rewind_uncompleted();
+            for expected in 0..3 {
+                let work = queue.try_next().unwrap().unwrap();
+                assert_eq!(work.descriptor_index(), expected);
+                queue.complete(work, 0);
+            }
+        }
+        assert!(queue.try_next().unwrap().is_none());
+    }
+}
+
+#[async_test]
+async fn recover_packed_outstanding_chain_across_wrap(driver: DefaultDriver) {
+    let (mem, mut queue) = new_bound_test_queue(
+        &driver,
+        true,
+        Some(QueueState {
+            avail_index: 1,
+            used_index: 0x8003,
+        }),
+    );
+    write_packed_descriptor(
+        &mem,
+        3,
+        BOUND_TEST_DATA_ADDR,
+        3,
+        DescriptorFlags::new().with_available(true).with_next(true),
+    );
+    write_packed_descriptor(
+        &mem,
+        0,
+        BOUND_TEST_DATA_ADDR + 0x100,
+        3,
+        DescriptorFlags::new().with_used(true),
+    );
+    write_packed_descriptor(
+        &mem,
+        1,
+        BOUND_TEST_DATA_ADDR + 0x200,
+        1,
+        DescriptorFlags::new().with_used(true),
+    );
+    queue.complete_uncompleted().unwrap();
+    assert_eq!(
+        queue.queue_state(),
+        QueueState {
+            avail_index: 1,
+            used_index: 1
+        }
+    );
+    let work = queue.try_next().unwrap().unwrap();
+    assert_eq!(work.descriptor_index(), 1);
+    queue.complete(work, 0);
+    assert!(queue.try_next().unwrap().is_none());
+}
+
+#[async_test]
+async fn recovery_rejects_cursor_inside_packed_chain(driver: DefaultDriver) {
+    let (mem, mut queue) = new_bound_test_queue(
+        &driver,
+        true,
+        Some(QueueState {
+            avail_index: 0,
+            used_index: 0x8003,
+        }),
+    );
+    write_packed_descriptor(
+        &mem,
+        3,
+        BOUND_TEST_DATA_ADDR,
+        3,
+        DescriptorFlags::new().with_available(true).with_next(true),
+    );
+    write_packed_descriptor(
+        &mem,
+        0,
+        BOUND_TEST_DATA_ADDR + 0x100,
+        3,
+        DescriptorFlags::new().with_used(true),
+    );
+    assert!(
+        queue
+            .complete_uncompleted()
+            .unwrap_err()
+            .to_string()
+            .contains("inside a descriptor chain")
+    );
+    assert_eq!(queue.queue_state().used_index, 0x8003);
 }
 
 fn write_packed_descriptor(
