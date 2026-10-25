@@ -5,8 +5,6 @@
 
 use super::SnapshotManifest;
 use super::format::SCRATCH_FILE_NAME;
-#[cfg(test)]
-use super::format::SHA256_SIZE;
 use super::format::SNAPSHOT_CONFIG_ALL;
 use super::format::SNAPSHOT_CONFIG_INVARIANTS;
 use super::format::SNAPSHOT_RESTORE_POLICY_CLONE;
@@ -35,9 +33,8 @@ pub const MICROVM_MEMORY_BLOCK_SIZE_BYTES: u64 =
 pub const MICROVM_SHARED_STATUS_INTERRUPT_MODE: &str = "edge-shared-status";
 /// Clock policy applied when a snapshot is restored.
 pub const ADVANCE_BY_HOST_DOWNTIME: &str = "advance_by_host_downtime";
-/// Whole-file SHA-256 sandbox-block identity.
-pub const SNAPSHOT_BLOCK_IDENTITY_SHA256: &str = "sha256";
-/// Caller-authenticated immutable storage generation.
+/// Identity of a bound sandbox block: the caller-authenticated immutable
+/// storage generation that every bound block of a snapshot shares.
 pub const SNAPSHOT_BLOCK_IDENTITY_GENERATION: &str = "generation";
 /// The retired identity of a bound sandbox block, the SHA-256 of its content.
 const RETIRED_BLOCK_IDENTITY_SHA256: &str = "sha256";
