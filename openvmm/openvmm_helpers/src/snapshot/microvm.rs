@@ -5,8 +5,6 @@
 
 use super::SnapshotManifest;
 use super::format::SCRATCH_FILE_NAME;
-#[cfg(test)]
-use super::format::SHA256_SIZE;
 use super::format::SNAPSHOT_CONFIG_ALL;
 use super::format::SNAPSHOT_CONFIG_INVARIANTS;
 use super::format::SNAPSHOT_RESTORE_POLICY_CLONE;
@@ -33,9 +31,8 @@ pub const MICROVM_MEMORY_BLOCK_SIZE_BYTES: u64 =
     openvmm_defs::microvm::MICROVM_MEMORY_BLOCK_SIZE_BYTES;
 /// Snapshot contract name for shared-status edge interrupts.
 pub const MICROVM_SHARED_STATUS_INTERRUPT_MODE: &str = "edge-shared-status";
-/// Whole-file SHA-256 sandbox-block identity.
-pub const SNAPSHOT_BLOCK_IDENTITY_SHA256: &str = "sha256";
-/// Caller-authenticated immutable storage generation.
+/// Identity of a bound sandbox block: the caller-authenticated immutable
+/// storage generation that every bound block of a snapshot shares.
 pub const SNAPSHOT_BLOCK_IDENTITY_GENERATION: &str = "generation";
 /// Independent private scratch materialization.
 pub const SNAPSHOT_SCRATCH_RESTORE_PRIVATE_COPY: &str = "private-copy";
