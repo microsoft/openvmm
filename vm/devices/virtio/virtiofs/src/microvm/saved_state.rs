@@ -10,29 +10,9 @@
 use mesh::payload::Protobuf;
 use vmcore::save_restore::SavedStateRoot;
 
-pub(crate) const PREVIOUS_SCHEMA_VERSION: u32 = 4;
-pub(crate) const SCHEMA_VERSION: u32 = 5;
-/// The schema version of an attachment that performs requests as their guest
-/// callers. Readers that predate caller ownership ignore `caller_identity`
-/// and would restore the attachment as the VMM, so they must reject its state.
-pub(crate) const CALLER_IDENTITY_SCHEMA_VERSION: u32 = 6;
-/// The schema version of an attachment whose access policy has allowed or
-/// writable paths, which it records along with its denied paths. Readers that
-/// predate these paths would restore the attachment without them, and so
-/// could let the guest write everywhere in the share, so they must reject its
-/// state. The state records the ownership mode in `caller_identity`.
-pub(crate) const SUBTREE_POLICY_SCHEMA_VERSION: u32 = 7;
-/// The schema version of an aggregate attachment, which records its children
-/// in `aggregate_children` and their inodes by volume. Readers that predate
-/// aggregates require every inode to belong to volume 0, so they reject it.
-pub(crate) const AGGREGATE_SCHEMA_VERSION: u32 = 8;
-/// The schema version of an aggregate attachment with a child that exposes a
-/// regular file, which `aggregate_children` marks with its kind. Readers that
-/// predate file children would take the file's identity for a directory's, so
-/// they must reject its state.
-pub(crate) const FILE_CHILD_SCHEMA_VERSION: u32 = 9;
-/// The [`SavedAggregateChild::kind`] of a child that exposes a host directory,
-/// which states that predate file children imply.
+/// The version of the saved state's schema.
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+/// The [`SavedAggregateChild::kind`] of a child that exposes a host directory.
 pub(crate) const SAVED_DIRECTORY_CHILD: u32 = 0;
 /// The [`SavedAggregateChild::kind`] of a child that exposes a regular host
 /// file.
