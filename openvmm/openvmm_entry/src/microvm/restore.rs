@@ -192,7 +192,8 @@ pub(crate) fn restore_packet_base(
 /// that precedes the VM worker, leaves nothing beside the snapshot that names
 /// it. A platform snapshot's `distro` block keeps its captured capacity,
 /// whatever the length of the image that the restore attaches to it, and
-/// `--restore-absent-scratch` attaches its fresh scratch with no file.
+/// `--restore-absent-scratch` attaches its fresh scratch with no file. Only a
+/// platform snapshot admits `--restore-network-policy`.
 pub(crate) fn prepare_restore(
     opt: &mut Options,
     restore_snapshot: Option<&OpenedSnapshot>,
@@ -232,6 +233,10 @@ pub(crate) fn prepare_restore(
         if let Some(time) = &contract.time {
             openvmm_helpers::snapshot::time::validate_time_contract(time)?;
         }
+        validate_network_policy_restore(
+            &manifest.snapshot_tier,
+            opt.microvm.restore_network_policy,
+        )?;
         if let Some(restore_processors) = opt.microvm.restore_processors {
             openvmm_helpers::snapshot::microvm::validate_restore_online_vp_count(
                 manifest,
@@ -267,6 +272,12 @@ pub(crate) fn prepare_restore(
             "restore-time memory overrides are not allowed"
         );
         opt.memory.size = Some(vmm_cli::MemorySize(restore_memory_size));
+        validate_restore_generation(
+            &contract.microvm_sandbox_blocks,
+            opt.microvm
+                .restore_generation_id
+                .map(|generation| generation.0),
+        )?;
         let blocks = plan_sandbox_block_restore(
             &manifest.snapshot_tier,
             &contract.microvm_sandbox_blocks,
@@ -384,6 +395,65 @@ pub(crate) fn prepare_restore(
         distro_capacity,
         absent_scratch,
     })
+}
+
+/// Rejects `--restore-network-policy`, which `restore_network_policy`
+/// reports, for a snapshot of the `workload-start` or `instance-checkpoint`
+/// tier.
+///
+/// A platform snapshot is captured before any tenant input. Later tiers carry
+/// a workload that ran under the captured policy, so they keep it.
+fn validate_network_policy_restore(
+    snapshot_tier: &str,
+    restore_network_policy: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !restore_network_policy
+            || snapshot_tier == openvmm_helpers::snapshot::format::SNAPSHOT_TIER_PLATFORM,
+        "--restore-network-policy requires a platform snapshot"
+    );
+    Ok(())
+}
+
+/// Checks `generation`, the storage generation of a restore's sandbox blocks
+/// that `--restore-generation-id` states, against `blocks`, the sandbox
+/// blocks of the snapshot.
+///
+/// A snapshot that binds its blocks, of the `workload-start` or
+/// `instance-checkpoint` tier, requires the generation that it recorded, so
+/// that a restore of other storage fails before it materializes the paired
+/// scratch. A platform snapshot binds none and takes any generation, and a
+/// snapshot without sandbox blocks takes none.
+fn validate_restore_generation(
+    blocks: &[SnapshotMicrovmSandboxBlock],
+    generation: Option<[u8; 16]>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !blocks.is_empty() || generation.is_none(),
+        "--restore-generation-id requires a snapshot with sandbox blocks"
+    );
+    let Some(recorded) = blocks.iter().find(|block| {
+        block.identity_kind
+            == openvmm_helpers::snapshot::microvm::SNAPSHOT_BLOCK_IDENTITY_GENERATION
+    }) else {
+        return Ok(());
+    };
+    let generation = generation.context(
+        "the snapshot binds its sandbox blocks to a storage generation; pass it with --restore-generation-id",
+    )?;
+    let hex = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    anyhow::ensure!(
+        recorded.identity == generation,
+        "the snapshot binds its sandbox blocks to storage generation {}, not {}",
+        hex(&recorded.identity),
+        hex(&generation)
+    );
+    Ok(())
 }
 
 /// How a restore attaches the sandbox blocks of a snapshot.
@@ -721,6 +791,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_a_snapshot_that_binds_its_blocks_checks_the_restore_generation() {
+        const GENERATION: [u8; 16] = [0x42; 16];
+        let bound = |role: &str| SnapshotMicrovmSandboxBlock {
+            identity_kind: openvmm_helpers::snapshot::microvm::SNAPSHOT_BLOCK_IDENTITY_GENERATION
+                .to_owned(),
+            identity: GENERATION.to_vec(),
+            ..sandbox_block(role, 1 << 20)
+        };
+        let paired = [bound("distro"), bound("scratch")];
+        validate_restore_generation(&paired, Some(GENERATION)).unwrap();
+        assert_eq!(
+            validate_restore_generation(&paired, Some([0x24; 16]))
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "the snapshot binds its sandbox blocks to storage generation {}, not {}",
+                "42".repeat(16),
+                "24".repeat(16)
+            )
+        );
+        assert_eq!(
+            validate_restore_generation(&paired, None)
+                .unwrap_err()
+                .to_string(),
+            "the snapshot binds its sandbox blocks to a storage generation; pass it with --restore-generation-id"
+        );
+
+        // A platform snapshot binds no block, so it takes any generation.
+        let platform = [
+            sandbox_block("distro", 1 << 30),
+            sandbox_block("scratch", 1 << 20),
+        ];
+        for generation in [None, Some(GENERATION)] {
+            validate_restore_generation(&platform, generation).unwrap();
+        }
+
+        // A snapshot without sandbox blocks has no block to bind.
+        validate_restore_generation(&[], None).unwrap();
+        assert_eq!(
+            validate_restore_generation(&[], Some(GENERATION))
+                .unwrap_err()
+                .to_string(),
+            "--restore-generation-id requires a snapshot with sandbox blocks"
+        );
+    }
+
+    #[test]
     fn only_a_platform_restore_presents_the_distro_capacity() {
         use openvmm_helpers::snapshot::format::SCRATCH_FILE_NAME;
         use openvmm_helpers::snapshot::format::SNAPSHOT_TIER_PLATFORM;
@@ -848,6 +965,31 @@ pub(crate) mod tests {
             err.to_string(),
             "--restore-absent-scratch requires the fresh scratch of a platform snapshot"
         );
+    }
+
+    #[test]
+    fn only_a_platform_restore_replaces_the_network_policy() {
+        use openvmm_helpers::snapshot::format::SNAPSHOT_TIER_INSTANCE_CHECKPOINT;
+        use openvmm_helpers::snapshot::format::SNAPSHOT_TIER_PLATFORM;
+        use openvmm_helpers::snapshot::format::SNAPSHOT_TIER_WORKLOAD_START;
+
+        for tier in [
+            SNAPSHOT_TIER_PLATFORM,
+            SNAPSHOT_TIER_WORKLOAD_START,
+            SNAPSHOT_TIER_INSTANCE_CHECKPOINT,
+            "",
+        ] {
+            validate_network_policy_restore(tier, false).unwrap();
+            let replaced = validate_network_policy_restore(tier, true);
+            if tier == SNAPSHOT_TIER_PLATFORM {
+                replaced.unwrap();
+            } else {
+                assert_eq!(
+                    replaced.unwrap_err().to_string(),
+                    "--restore-network-policy requires a platform snapshot"
+                );
+            }
+        }
     }
 
     fn time_abi_restore(capture_generation: u32) -> MicrovmRestore {

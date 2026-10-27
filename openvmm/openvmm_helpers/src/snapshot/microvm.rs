@@ -514,7 +514,8 @@ impl SnapshotMicrovmNetwork {
             egress_policy_mode: egress_policy.mode_name().to_owned(),
             egress_policy_sha256: sha2::Sha256::digest(egress_policy.canonical_bytes()).to_vec(),
             egress_policy_required: egress_policy.is_active(),
-            egress_policy_encoding_version: egress_policy.encoding_version(),
+            egress_policy_encoding_version:
+                net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
             guest_ipv6,
             ipv6_prefix_length,
             gateway_ipv6,
@@ -527,15 +528,10 @@ impl SnapshotMicrovmNetwork {
 fn snapshot_ipv6_identity(
     config: &openvmm_defs::microvm::MicrovmNetworkConfig,
 ) -> (Vec<u8>, u32, Vec<u8>) {
-    config.ipv6.map_or_else(
-        || (Vec::new(), 0, Vec::new()),
-        |ipv6| {
-            (
-                ipv6.guest_ipv6.octets().to_vec(),
-                u32::from(ipv6.prefix_length),
-                ipv6.derived_gateway_ipv6.octets().to_vec(),
-            )
-        },
+    (
+        config.ipv6.guest_ipv6.octets().to_vec(),
+        u32::from(config.ipv6.prefix_length),
+        config.ipv6.derived_gateway_ipv6.octets().to_vec(),
     )
 }
 
@@ -573,22 +569,13 @@ pub fn validate_microvm_network_policy(
     saved: &SnapshotMicrovmNetwork,
     policy: &net_backend_resources::egress::EgressPolicy,
 ) -> anyhow::Result<()> {
-    let encoding_version = match saved.egress_policy_encoding_version {
-        0 => 1,
-        version => version,
-    };
-    let canonical = policy
-        .canonical_bytes_for_version(encoding_version)
-        .with_context(|| {
-            if encoding_version < net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION {
-                format!(
-                    "restore-time egress policy has IPv6, which snapshot egress policy encoding version {encoding_version} predates"
-                )
-            } else {
-                format!("snapshot egress policy encoding version {encoding_version} is unsupported")
-            }
-        })?;
-    let digest = sha2::Sha256::digest(canonical);
+    anyhow::ensure!(
+        saved.egress_policy_encoding_version
+            == net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
+        "snapshot egress policy encoding version {} is unsupported",
+        saved.egress_policy_encoding_version
+    );
+    let digest = sha2::Sha256::digest(policy.canonical_bytes());
     anyhow::ensure!(
         saved.egress_policy_mode == policy.mode_name()
             && saved.egress_policy_sha256 == digest.as_slice()
@@ -596,6 +583,45 @@ pub fn validate_microvm_network_policy(
         "restore-time egress policy does not match the snapshot contract"
     );
     Ok(())
+}
+
+/// Returns the complete deny-all policy of a NIC template bound to `config`:
+/// it denies every guest frame, host loopback, and inbound access, and keeps
+/// no proxy endpoint.
+///
+/// A capture with `--network-egress deny` and `--host-loopback deny`, without
+/// rules, a proxy, or ingress, records this policy. Its guest learned no DNS
+/// server and announces no listeners, and its endpoint held no flows,
+/// listeners, or forwards, so nothing in the snapshot depends on the policy
+/// beyond the NIC's identity.
+pub fn microvm_network_template_policy(
+    config: &openvmm_defs::microvm::MicrovmNetworkConfig,
+) -> anyhow::Result<net_backend_resources::egress::EgressPolicy> {
+    use net_backend_resources::egress::EgressAction;
+
+    Ok(config
+        .bind_egress_policy(net_backend_resources::egress::EgressPolicyMode::DenyAll)?
+        .with_host_loopback(EgressAction::Deny, None)?
+        .with_ingress(EgressAction::Deny)
+        .with_host_loopback_ingress(EgressAction::Deny))
+}
+
+/// Validates that `saved` is a NIC template, whose restore may install a
+/// policy, bound to the identity that `saved` records, in place of its own,
+/// and returns the template's policy, which the snapshot's contract keeps.
+///
+/// `saved` must record the [complete deny-all policy](microvm_network_template_policy)
+/// of its own identity.
+pub fn validate_microvm_network_replacement(
+    saved: &SnapshotMicrovmNetwork,
+) -> anyhow::Result<net_backend_resources::egress::EgressPolicy> {
+    let config = microvm_network_config_from_snapshot(saved)?;
+    let template = microvm_network_template_policy(&config)?;
+    anyhow::ensure!(
+        SnapshotMicrovmNetwork::new(&config, &template) == *saved,
+        "snapshot network policy is not a complete deny-all, so a restore cannot replace it; capture the template with --network-egress deny and --host-loopback deny, without egress rules, a proxy, or ingress"
+    );
+    Ok(template)
 }
 
 /// Machine composition that becomes authoritative after capture.
@@ -1779,7 +1805,7 @@ pub(super) fn validate_machine_contract_shape(
         );
         anyhow::ensure!(
             network.egress_policy_encoding_version
-                <= net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
+                == net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION,
             "snapshot egress policy encoding version {} is unsupported",
             network.egress_policy_encoding_version
         );
@@ -3499,32 +3525,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_network_predating_ipv6_restores_without_ipv6() {
-        let network = "10.0.0.2/24"
-            .parse::<openvmm_defs::microvm::MicrovmNetworkConfig>()
-            .unwrap()
-            .without_ipv6();
-        let contract = generated_network_contract_for(
-            "kvm",
-            &network,
-            net_backend_resources::egress::EgressPolicyMode::AllowList(vec![
-                "192.0.2.0/24".parse().unwrap(),
-            ]),
-        );
-        validate_machine_contract_shape(&contract, 1024, 1).unwrap();
-        let saved = contract.microvm_network.as_ref().unwrap();
-        assert!(saved.guest_ipv6.is_empty() && saved.gateway_ipv6.is_empty());
-        assert_eq!(saved.ipv6_prefix_length, 0);
-        // A policy without IPv6 keeps the digest encoding that predates IPv6.
-        assert_eq!(saved.egress_policy_encoding_version, 3);
-        assert!(!contract.effective_command_line.contains("virtnet_ip6="));
-        assert_eq!(
-            microvm_network_config_from_snapshot(saved).unwrap(),
-            network
-        );
-    }
-
-    #[test]
     fn snapshot_network_ipv6_identity_must_be_canonical() {
         let contract = generated_network_contract("whp");
         validate_machine_contract_shape(&contract, 1024, 1).unwrap();
@@ -3562,11 +3562,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_network_policy_digest_remains_valid() {
+    fn network_policy_digest_requires_its_encoding_version() {
         let network = "10.0.0.2/24"
             .parse::<openvmm_defs::microvm::MicrovmNetworkConfig>()
-            .unwrap()
-            .without_ipv6();
+            .unwrap();
         let policy = network
             .bind_egress_policy(
                 net_backend_resources::egress::EgressPolicyMode::TcpEndpoints(vec![
@@ -3576,25 +3575,88 @@ mod tests {
             )
             .unwrap();
         let mut saved = SnapshotMicrovmNetwork::new(&network, &policy);
-        saved.egress_policy_encoding_version = 0;
-        saved.egress_policy_sha256 =
-            sha2::Sha256::digest(policy.canonical_bytes_for_version(1).unwrap()).to_vec();
-
         validate_microvm_network_policy(&saved, &policy).unwrap();
-        saved.egress_policy_encoding_version = u32::MAX;
-        assert!(validate_microvm_network_policy(&saved, &policy).is_err());
+        for version in [0, 2, u32::MAX] {
+            saved.egress_policy_encoding_version = version;
+            let error = validate_microvm_network_policy(&saved, &policy).unwrap_err();
+            assert!(error.to_string().contains("is unsupported"), "{error:#}");
+        }
+    }
 
-        // A restore-time policy with IPv6 cannot match a digest that predates IPv6.
-        saved.egress_policy_encoding_version = 3;
-        let ipv6_rules = network
-            .bind_egress_policy(net_backend_resources::egress::EgressPolicyMode::Rules {
-                default_action: net_backend_resources::egress::EgressAction::Deny,
-                allow: vec!["2001:db8::/32:tcp:443".parse().unwrap()],
-                deny: Vec::new(),
-            })
+    #[test]
+    fn only_a_complete_deny_all_network_is_a_template() {
+        use net_backend_resources::egress::EgressAction;
+        use net_backend_resources::egress::EgressPolicyMode;
+
+        let dual_stack = "10.0.0.2/24"
+            .parse::<openvmm_defs::microvm::MicrovmNetworkConfig>()
             .unwrap();
-        let error = validate_microvm_network_policy(&saved, &ipv6_rules).unwrap_err();
-        assert!(error.to_string().contains("predates"), "{error:#}");
+        let network = dual_stack.clone();
+        let template = microvm_network_template_policy(&network).unwrap();
+        assert_eq!(template.mode_name(), "deny-all");
+        assert_eq!(template.host_loopback_action(), EgressAction::Deny);
+        assert_eq!(template.proxy_endpoint(), None);
+        assert_eq!(template.ingress_action(), EgressAction::Deny);
+        assert_eq!(template.host_loopback_ingress_action(), EgressAction::Deny);
+        let saved = SnapshotMicrovmNetwork::new(&network, &template);
+        assert_eq!(
+            saved.egress_policy_encoding_version,
+            net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION
+        );
+
+        // Whatever replaces the template's policy, its contract keeps it.
+        assert_eq!(
+            validate_microvm_network_replacement(&saved).unwrap(),
+            template
+        );
+
+        let gateway_proxy = format!("{}:3128", network.derived_gateway_ipv4)
+            .parse()
+            .unwrap();
+        for captured in [
+            // Plain deny-all egress leaves host loopback allowed.
+            network
+                .bind_egress_policy(EgressPolicyMode::DenyAll)
+                .unwrap(),
+            network
+                .bind_egress_policy(EgressPolicyMode::DenyAll)
+                .unwrap()
+                .with_host_loopback(EgressAction::Deny, Some(gateway_proxy))
+                .unwrap(),
+            template.clone().with_ingress(EgressAction::Allow),
+            template
+                .clone()
+                .with_host_loopback_ingress(EgressAction::Allow),
+            // Rules that deny every destination are not a deny-all.
+            network
+                .bind_egress_policy(EgressPolicyMode::Rules {
+                    default_action: EgressAction::Deny,
+                    allow: Vec::new(),
+                    deny: vec!["0.0.0.0/0".parse().unwrap()],
+                })
+                .unwrap()
+                .with_host_loopback(EgressAction::Deny, None)
+                .unwrap(),
+            network
+                .bind_egress_policy(EgressPolicyMode::AllowAll)
+                .unwrap()
+                .with_host_loopback(EgressAction::Deny, None)
+                .unwrap(),
+        ] {
+            let saved = SnapshotMicrovmNetwork::new(&network, &captured);
+            let error = validate_microvm_network_replacement(&saved).unwrap_err();
+            assert!(
+                error.to_string().contains("not a complete deny-all"),
+                "{error:#}"
+            );
+        }
+
+        // The template's identity must be canonical.
+        let template = microvm_network_template_policy(&dual_stack).unwrap();
+        let mut saved = SnapshotMicrovmNetwork::new(&dual_stack, &template);
+        saved.guest_mac[5] ^= 1;
+        let error = validate_microvm_network_replacement(&saved).unwrap_err();
+        assert!(error.to_string().contains("not canonical"), "{error:#}");
     }
 
     #[test]
