@@ -8,7 +8,6 @@ use super::profile::MICROVM_ATTACHMENT_ID;
 use super::profile::MicroVmVirtioFsProfile;
 use super::profile::microvm_root_identity;
 use super::saved_state::SCHEMA_VERSION;
-use super::saved_state::SUBTREE_POLICY_SCHEMA_VERSION;
 use super::state::save_dormant_microvm_state;
 use super::state::validate_dormant_microvm_state;
 use super::state::validate_microvm_state;
@@ -842,7 +841,7 @@ fn access_policy_survives_save_and_restore() {
     let state = source
         .save_microvm_state(&profile, SessionState::default())
         .unwrap();
-    assert_eq!(state.schema_version, SUBTREE_POLICY_SCHEMA_VERSION);
+    assert_eq!(state.schema_version, SCHEMA_VERSION);
     assert_eq!(state.denied_paths, ["logs"]);
     assert_eq!(state.allowed_paths, ["logs/payloads"]);
     assert_eq!(state.writable_paths, ["out"]);
