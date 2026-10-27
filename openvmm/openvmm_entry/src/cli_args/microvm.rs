@@ -288,6 +288,27 @@ pub struct MicrovmCli {
     #[clap(long, requires = "restore_snapshot")]
     pub restore_absent_scratch: bool,
 
+    /// Install this restore's network policy in place of the complete
+    /// deny-all policy that the NIC of a platform snapshot, or of a snapshot
+    /// without a tier, was captured with.
+    ///
+    /// The NIC keeps its captured identity. The network policy options of
+    /// this restore, which may include `--network-ingress allow`,
+    /// `--host-loopback allow`, and `--host-loopback-forward`, are validated
+    /// as at a cold boot, and the policy is installed before any vCPU runs.
+    /// The snapshot must have been captured with `--network-egress deny` and
+    /// `--host-loopback deny`, without egress rules, a proxy, or ingress.
+    #[clap(long, requires = "restore_snapshot")]
+    pub restore_network_policy: bool,
+
+    /// Immutable storage generation of the sandbox blocks of this restore.
+    ///
+    /// Required to restore a `workload-start` or `instance-checkpoint`
+    /// snapshot, whose recorded generation it must match. A `platform`
+    /// snapshot binds no block and checks none.
+    #[clap(long, value_name = "HEX", requires = "restore_snapshot")]
+    pub restore_generation_id: Option<SnapshotGenerationIdCli>,
+
     /// Maximum time allowed for a microVM guest to complete post-restore repair.
     #[clap(long, value_name = "MILLISECONDS", default_value_t = 60000)]
     pub restore_gate_timeout_ms: u64,
@@ -368,7 +389,8 @@ pub struct MicrovmCli {
     /// addresses are not globally reachable. Globally reachable clients are
     /// refused, and so is the host itself unless `--host-loopback allow`
     /// admits it. Replies to admitted traffic pass regardless of the egress
-    /// policy. Snapshots do not support it.
+    /// policy. Snapshot capture does not support it, and a restore supports it
+    /// only with `--restore-network-policy`.
     #[clap(long, value_enum, value_name = "ACTION")]
     pub network_ingress: Option<MicrovmNetworkActionCli>,
 
@@ -398,7 +420,10 @@ pub struct MicrovmCli {
     /// replies to the host pass regardless of the egress policy. With
     /// `--network-ingress allow`, the listeners published to the host's
     /// private networks admit the host instead. Explicit forwards may publish
-    /// further ports. Snapshots do not support explicit `allow`.
+    /// further ports. Explicit `allow` requires an IPv4 network of /29 or
+    /// larger, whose subnet leaves addresses at which host peers reach the
+    /// guest. Snapshot capture does not support explicit `allow`, and
+    /// a restore supports it only with `--restore-network-policy`.
     #[clap(long, value_enum, value_name = "ACTION")]
     pub host_loopback: Option<MicrovmNetworkActionCli>,
 
@@ -733,10 +758,20 @@ impl Options {
         anyhow::ensure!(
             self.machine != MachineProfileCli::Microvm
                 || self.microvm.host_loopback != Some(MicrovmNetworkActionCli::Allow)
-                || (self.microvm.snapshot_destination.is_none() && self.restore_snapshot.is_none()),
-            "microVM snapshots do not support --host-loopback allow, whose published guest listeners are live host attachments"
+                || self.microvm_admits_live_network_attachments(),
+            "microVM snapshots do not support --host-loopback allow, whose published guest listeners are live host attachments, except at a restore with --restore-network-policy"
         );
         Ok(())
+    }
+
+    /// Returns whether this launch may create live network attachments: the
+    /// guest listeners that ingress and explicit host-loopback access publish,
+    /// and host-loopback forwards. A snapshot cannot capture them, so a launch
+    /// may create them unless it captures one, and a restore only when it
+    /// installs a new policy with `--restore-network-policy`.
+    fn microvm_admits_live_network_attachments(&self) -> bool {
+        self.microvm.snapshot_destination.is_none()
+            && (self.restore_snapshot.is_none() || self.microvm.restore_network_policy)
     }
 
     pub(crate) fn validate_microvm_options(&self) -> anyhow::Result<()> {
@@ -769,12 +804,14 @@ impl Options {
                     && self.microvm.restore_processors.is_none()
                     && self.microvm.restore_memory.is_none()
                     && !self.microvm.restore_absent_scratch
+                    && !self.microvm.restore_network_policy
+                    && self.microvm.restore_generation_id.is_none()
                     && self.microvm.memory_capacity.is_none()
                     && self.microvm.snapshot_generation_id.is_none()
                     && self.microvm.snapshot_scratch_restore_mode.is_none()
                     && self.microvm.microvm_control_console.is_none()
                     && !self.microvm.microvm_control_auth_stdin,
-                "--network-profile, --net-tap, --mount, --mount-aggregate, --microvm-sandbox-block, --microvm-workload-identity, --microvm-lifecycle, --microvm-control-console, --microvm-control-auth-stdin, --restore-processors, --restore-memory, --restore-absent-scratch, --memory-capacity, snapshot block policy, and microVM network policy require a microVM machine"
+                "--network-profile, --net-tap, --mount, --mount-aggregate, --microvm-sandbox-block, --microvm-workload-identity, --microvm-lifecycle, --microvm-control-console, --microvm-control-auth-stdin, --restore-processors, --restore-memory, --restore-absent-scratch, --restore-network-policy, --restore-generation-id, --memory-capacity, snapshot block policy, and microVM network policy require a microVM machine"
             );
             return Ok(());
         }
@@ -889,10 +926,18 @@ impl Options {
         }
         // Clap's `requires` does not hold when an option that conflicts with
         // --restore-snapshot, such as --snapshot-destination, is present, so a
-        // cold boot would otherwise ignore the declaration.
+        // cold boot would otherwise ignore these declarations.
         anyhow::ensure!(
             self.restore_snapshot.is_some() || !self.microvm.restore_absent_scratch,
             "--restore-absent-scratch requires --restore-snapshot"
+        );
+        anyhow::ensure!(
+            self.restore_snapshot.is_some() || !self.microvm.restore_network_policy,
+            "--restore-network-policy requires --restore-snapshot"
+        );
+        anyhow::ensure!(
+            self.restore_snapshot.is_some() || self.microvm.restore_generation_id.is_none(),
+            "--restore-generation-id requires --restore-snapshot"
         );
         if self.restore_snapshot.is_some() {
             anyhow::ensure!(
@@ -1242,8 +1287,8 @@ impl Options {
         );
         anyhow::ensure!(
             self.microvm.network_ingress != Some(MicrovmNetworkActionCli::Allow)
-                || (self.microvm.snapshot_destination.is_none() && self.restore_snapshot.is_none()),
-            "microVM snapshots do not support --network-ingress allow, whose published guest listeners are live host attachments"
+                || self.microvm_admits_live_network_attachments(),
+            "microVM snapshots do not support --network-ingress allow, whose published guest listeners are live host attachments, except at a restore with --restore-network-policy"
         );
         anyhow::ensure!(
             self.microvm.network_egress_allow.len() <= 256
@@ -1260,8 +1305,8 @@ impl Options {
                 "--host-loopback-forward requires explicit --host-loopback allow"
             );
             anyhow::ensure!(
-                self.microvm.snapshot_destination.is_none() && self.restore_snapshot.is_none(),
-                "microVM snapshots do not support live host-loopback port forwards"
+                self.microvm_admits_live_network_attachments(),
+                "microVM snapshots do not support live host-loopback port forwards, except at a restore with --restore-network-policy"
             );
             let mut forwards = self.microvm.host_loopback_forward.clone();
             forwards.sort_unstable();
@@ -1358,13 +1403,16 @@ impl Options {
         Ok(())
     }
 
+    /// Binds the network policy of these options to `network`: the identity
+    /// that `--net` names, or at a restore the one that the snapshot recorded.
+    ///
+    /// Refuses explicit `--host-loopback allow` on a network whose prefix is
+    /// longer than [`MICROVM_HOST_LOOPBACK_MAX_PREFIX_LENGTH`], which leaves no
+    /// address at which Consomme can present host peers to the guest.
     pub(crate) fn microvm_egress_policy(
         &self,
         network: &openvmm_defs::microvm::MicrovmNetworkConfig,
-    ) -> Result<
-        net_backend_resources::egress::EgressPolicy,
-        net_backend_resources::egress::InvalidEgressPolicy,
-    > {
+    ) -> anyhow::Result<net_backend_resources::egress::EgressPolicy> {
         use net_backend_resources::egress::EgressPolicyMode;
 
         let mode = if !self.microvm.network_egress_allow.is_empty()
@@ -1390,7 +1438,7 @@ impl Options {
         } else {
             EgressPolicyMode::AllowAll
         };
-        network.bind_egress_policy(mode).and_then(|policy| {
+        let policy = network.bind_egress_policy(mode).and_then(|policy| {
             Ok(policy
                 .with_host_loopback(
                     self.microvm
@@ -1411,7 +1459,15 @@ impl Options {
                         .unwrap_or(MicrovmNetworkActionCli::Deny)
                         .into(),
                 ))
-        })
+        })?;
+        // Binding the policy has checked the prefix, so a longer one is a /30.
+        anyhow::ensure!(
+            self.microvm.host_loopback != Some(MicrovmNetworkActionCli::Allow)
+                || network.prefix_length <= MICROVM_HOST_LOOPBACK_MAX_PREFIX_LENGTH,
+            "--host-loopback allow requires an IPv4 network of /{MICROVM_HOST_LOOPBACK_MAX_PREFIX_LENGTH} or larger: a /{} holds only the gateway and the guest, and leaves no address at which to present host peers to the guest",
+            network.prefix_length
+        );
+        Ok(policy)
     }
 
     /// Returns the publication of the guest's listeners to the host's private
@@ -1708,6 +1764,67 @@ mod tests {
             "--restore-snapshot",
             "snapshot",
             "--restore-absent-scratch",
+        ])
+        .unwrap();
+        assert!(standard.validate_microvm_options().is_err());
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_restore_network_policy_requires_a_microvm_restore() {
+        let restore = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--restore-snapshot",
+            "snapshot",
+            "--network-profile",
+            "portable",
+            "--restore-network-policy",
+        ])
+        .unwrap();
+        restore.validate_microvm_options().unwrap();
+        assert!(restore.microvm.restore_network_policy);
+
+        // A cold boot has no captured policy to replace.
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--restore-network-policy",
+            ])
+            .is_err()
+        );
+        // Clap accepts it when --snapshot-destination, which conflicts with
+        // --restore-snapshot, lifts the requirement, so the validation refuses
+        // it.
+        let cold_boot = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--snapshot-destination",
+            "snapshot",
+            "--net",
+            "10.0.0.2/24",
+            "--network-profile",
+            "portable",
+            "--restore-network-policy",
+        ])
+        .unwrap();
+        assert_eq!(
+            cold_boot
+                .validate_microvm_options()
+                .unwrap_err()
+                .to_string(),
+            "--restore-network-policy requires --restore-snapshot"
+        );
+        // Nor does a standard machine.
+        let standard = Options::try_parse_from([
+            "openvmm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-network-policy",
         ])
         .unwrap();
         assert!(standard.validate_microvm_options().is_err());
@@ -2118,6 +2235,69 @@ mod tests {
         ))
         .unwrap();
         resume.validate_microvm_options().unwrap();
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_restore_generation_id_requires_a_microvm_restore() {
+        const GENERATION: &str = "00112233445566778899aabbccddeeff";
+        let restore = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-generation-id",
+            GENERATION,
+        ])
+        .unwrap();
+        restore.validate_microvm_options().unwrap();
+        assert_eq!(
+            restore.microvm.restore_generation_id,
+            GENERATION.parse::<SnapshotGenerationIdCli>().ok()
+        );
+
+        // A cold boot has no snapshot whose generation to check.
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--machine",
+                "microvm",
+                "--restore-generation-id",
+                GENERATION,
+            ])
+            .is_err()
+        );
+        // Clap accepts it when --snapshot-destination, which conflicts with
+        // --restore-snapshot, lifts the requirement, so the validation refuses
+        // it.
+        let cold_boot = Options::try_parse_from([
+            "openvmm",
+            "--machine",
+            "microvm",
+            "--snapshot-destination",
+            "snapshot",
+            "--restore-generation-id",
+            GENERATION,
+        ])
+        .unwrap();
+        assert_eq!(
+            cold_boot
+                .validate_microvm_options()
+                .unwrap_err()
+                .to_string(),
+            "--restore-generation-id requires --restore-snapshot"
+        );
+        // Nor does a standard machine.
+        let standard = Options::try_parse_from([
+            "openvmm",
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-generation-id",
+            GENERATION,
+        ])
+        .unwrap();
+        assert!(standard.validate_microvm_options().is_err());
     }
 
     #[test]
@@ -2623,18 +2803,42 @@ mod tests {
             assert_eq!(policy.host_loopback_ingress_action(), EgressAction::Allow);
             assert_eq!(options.microvm_private_network_ingress(), None);
         }
-        // Snapshots cannot carry published listeners.
+        // Snapshots cannot carry published listeners: neither a capture nor a
+        // restore that keeps the captured policy may publish them.
         for extra in [
             vec!["--net", "10.0.0.2/24", "--snapshot-destination", "snapshot"],
             vec!["--restore-snapshot", "snapshot"],
         ] {
             let options = Options::try_parse_from(common.into_iter().chain(extra)).unwrap();
-            let error = options.validate_microvm_options().unwrap_err();
-            assert!(
-                error.to_string().contains("--host-loopback allow"),
-                "{error}"
-            );
+            for error in [
+                options.validate_microvm_host_loopback().unwrap_err(),
+                options.validate_microvm_options().unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains("--host-loopback allow"),
+                    "{error}"
+                );
+            }
         }
+        // A restore that installs a new policy may, as a cold boot may, with
+        // forwards.
+        let replacement = Options::try_parse_from(common.into_iter().chain([
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-network-policy",
+            "--host-loopback-forward",
+            "tcp:3000:8080",
+        ]))
+        .unwrap();
+        replacement.validate_microvm_host_loopback().unwrap();
+        replacement.validate_microvm_options().unwrap();
+        let mut kept = replacement;
+        kept.microvm.restore_network_policy = false;
+        let error = kept.validate_microvm_options().unwrap_err();
+        assert!(
+            error.to_string().contains("--host-loopback allow"),
+            "{error}"
+        );
         // Omitted or denied host loopback publishes nothing.
         for host_loopback in [None, Some("deny")] {
             let options = Options::try_parse_from(
@@ -2676,6 +2880,73 @@ mod tests {
         ]))
         .unwrap();
         forwarded.validate_microvm_options().unwrap();
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_host_loopback_allow_needs_an_address_for_host_peers() {
+        let parse = |arguments: &[&str]| {
+            Options::try_parse_from(
+                [
+                    "openvmm",
+                    "--machine",
+                    "microvm",
+                    "--network-profile",
+                    "portable",
+                ]
+                .into_iter()
+                .chain(arguments.iter().copied()),
+            )
+            .unwrap()
+        };
+        // Consomme presents host peers at addresses of the guest's subnet,
+        // which a /30, holding only the gateway and the guest, cannot spare,
+        // whether the host reaches the guest's listeners on loopback, through
+        // private-network ingress, or through forwards.
+        let slash_30: openvmm_defs::microvm::MicrovmNetworkConfig = "10.0.0.2/30".parse().unwrap();
+        for extra in [
+            &[][..],
+            &["--network-egress", "deny"][..],
+            &["--network-ingress", "allow"][..],
+            &["--host-loopback-forward", "udp:3000:8080"][..],
+        ] {
+            let options = parse(
+                &[
+                    &["--net", "10.0.0.2/30", "--host-loopback", "allow"][..],
+                    extra,
+                ]
+                .concat(),
+            );
+            for error in [
+                options.validate_microvm_options().unwrap_err(),
+                options.microvm_egress_policy(&slash_30).unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains(
+                        "--host-loopback allow requires an IPv4 network of /29 or larger"
+                    ),
+                    "{extra:?}: {error:#}"
+                );
+            }
+        }
+        // A /29 leaves four addresses for host peers.
+        let options = parse(&["--net", "10.0.0.2/29", "--host-loopback", "allow"]);
+        options.validate_microvm_options().unwrap();
+        options
+            .microvm_egress_policy(&"10.0.0.2/29".parse().unwrap())
+            .unwrap();
+        // Without explicit host-loopback access, no host peer reaches the
+        // guest at a synthetic address, so a /30 serves every other policy.
+        for extra in [
+            &[][..],
+            &["--host-loopback", "deny"][..],
+            &["--network-ingress", "allow"][..],
+            &["--network-ingress", "allow", "--host-loopback", "deny"][..],
+        ] {
+            let options = parse(&[&["--net", "10.0.0.2/30"][..], extra].concat());
+            options.validate_microvm_options().unwrap();
+            options.microvm_egress_policy(&slash_30).unwrap();
+        }
     }
 
     #[cfg(guest_arch = "x86_64")]
@@ -3040,8 +3311,8 @@ mod tests {
             )
         );
         assert_eq!(
-            policy.encoding_version(),
-            net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION
+            policy.canonical_bytes()[0],
+            net_backend_resources::egress::EGRESS_POLICY_ENCODING_VERSION as u8
         );
 
         for rule in [
@@ -3386,7 +3657,8 @@ mod tests {
         );
         assert_eq!(denied.microvm_private_network_ingress(), None);
 
-        // Snapshots cannot carry published listeners.
+        // Snapshots cannot carry published listeners: neither a capture nor a
+        // restore that keeps the captured policy may publish them.
         for arguments in [
             [
                 "--net",
@@ -3411,6 +3683,18 @@ mod tests {
                 "{error}"
             );
         }
+        // A restore that installs a new policy may, as a cold boot may.
+        parse(&[
+            "--restore-snapshot",
+            "snapshot",
+            "--restore-network-policy",
+            "--network-ingress",
+            "allow",
+            "--host-loopback",
+            "allow",
+        ])
+        .validate_microvm_options()
+        .unwrap();
     }
 
     #[test]

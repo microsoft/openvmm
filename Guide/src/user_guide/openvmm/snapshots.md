@@ -243,7 +243,19 @@ then attaches the scratch device with no file, at the captured length and
 block sizes. The device stays writable, as the guest negotiated it, but reads
 return zeros and writes fail with an I/O error: OpenVMM never drops a write or
 keeps one in host memory. Only a platform snapshot's fresh scratch may be
-absent, and a scratch file, when given, keeps the exact captured length. An instance-checkpoint restore attempt atomically creates
+absent, and a scratch file, when given, keeps the exact captured length. A
+platform snapshot, or a snapshot without a tier, whose NIC was captured with a
+complete deny-all policy, `--network-egress deny` and `--host-loopback deny`
+without egress rules, a proxy, or ingress, is a NIC template: with
+`--restore-network-policy`, each restore installs the policy of its own
+restore options, which may publish its listeners and forward host ports,
+instead of the captured one. OpenVMM validates that policy as at a cold boot
+and installs it before any vCPU runs, and the NIC keeps its captured identity.
+A snapshot without a tier may hold a workload that has already run, but under
+the complete deny-all that workload had no connectivity, so nothing in the
+snapshot depends on the policy, and such a restore grants the workload
+connectivity that it never had. Every other networked restore requires the
+captured policy. An instance-checkpoint restore attempt atomically creates
 `resume.claim`; subsequent restores are rejected. The claim is committed after
 artifact and configuration validation but before worker construction, so the
 restore attempt remains consumed if later worker startup fails.
@@ -272,11 +284,36 @@ from the data port. Its 24-byte little-endian header holds:
 - the TSC rate deviation (`i32`, ppm scaled by 2^16); and
 - the downtime in nanoseconds (`u64`).
 
-The `(u64 GPA start, u64 length)` memory ranges and 64 bytes of fresh entropy
-follow the header. Status bits 2, 3, and 4 report an online-VP target, a
-memory target, and one or more memory ranges, so a zero-range target can skip
-post-restore repair. The packet carries no host UTC: the guest sets its clock
-from a time sample.
+The `(u64 GPA start, u64 length)` memory ranges, 64 bytes of fresh entropy, and
+a 16-byte DNS server follow the header, and then, with flag bit 5, the
+activation record: its length (`u32`), then its bytes. Status bits 2, 3, and 4
+report an online-VP target, a memory target, and one or more memory ranges, so
+a zero-range target can skip post-restore repair. The packet carries no host
+UTC: the guest sets its clock from a time sample.
+
+A restore whose `--restore-network-policy` replaces the network policy of a
+snapshot without a tier sets flag bit 4: the packet carries the network
+settings of the restore's policy, which a cold boot names on the command line
+that the restore keeps, and which a NIC template's guest never learned. The
+network byte's bits 0 and 1 give the family of the guest's DNS server, 0 for
+none, 1 for IPv4, or 2 for IPv6, and bit 2 asks the guest to announce its
+listeners, as `virtnet_dns=` and `virtnet_ingress=` do at a cold boot; the
+other bits are zero. The DNS server is an IPv6 address, or an IPv4 address and
+12 zero bytes, or zeros without a server. Such a restore requires the guest's
+acknowledgement, which the guest gives once it has applied the settings. Every
+other restore, a platform clone's included, leaves flag bit 4 clear and the
+network byte and DNS server zero.
+
+A platform restore with `--restore-activation-record <PATH>` sets flag bit 5:
+the packet ends with the bytes of that file, 1 to 1024 of them, the clone's
+activation record, which gives the clone the settings of its own launch.
+OpenVMM reads the file before any vCPU runs, and passes its bytes to the guest
+without interpreting them, so they must carry no secret. Such a restore
+requires the guest's acknowledgement, which the guest gives once it has read
+the packet. Every other restore leaves flag bit 5 clear, and its packet ends
+with the DNS server, as before the flag. A guest that predates the flag
+refuses a packet that sets it, whose bit 5 it reserves, rather than ignore its
+record.
 
 Status bit 6 advertises the time sample. Writing `0xa7` to the status port
 latches a 48-byte little-endian sample, version 1:

@@ -59,11 +59,14 @@ the `sha256` block identity of earlier releases, whose snapshots must be
 recaptured. Export or transport layers must provide broader integrity and
 authentication outside this format.
 
-The optional microVM network contract stores a versioned SHA-256 digest of its
-bound egress policy. Encoding version 2 includes the static prefix, guest MAC,
-and canonical ARP next-hop set in addition to the policy rules. An absent
-encoding-version field denotes version 1, allowing network snapshots produced
-before endpoint next-hop binding to retain their original digest semantics.
+The optional microVM network contract stores the SHA-256 digest of its bound
+egress policy in encoding version 1, which covers the static IPv4 and IPv6
+identities, guest MAC, policy rules, canonical ARP next-hop set, host-loopback
+action and proxy endpoint, and ingress action. A platform snapshot, or a
+snapshot without a tier, whose digest is that of the complete deny-all policy
+bound to its identity is a NIC template, whose restore may install another
+policy with `--restore-network-policy`, and the format records nothing else for
+it.
 
 ## Device state (`state.bin`)
 

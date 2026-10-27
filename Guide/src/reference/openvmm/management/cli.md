@@ -177,8 +177,9 @@ describes the source definitions.
   each announced port, relaying only peers whose addresses are not globally
   reachable. Globally reachable peers are refused, and so is the host itself
   unless `--host-loopback allow` admits it. Replies to admitted peers pass
-  regardless of the egress policy. Snapshot capture and restore reject ingress
-  `allow`, because its listeners are live host attachments.
+  regardless of the egress policy. Snapshot capture rejects ingress `allow`,
+  because its listeners are live host attachments, and so does a restore,
+  unless it installs a new policy with `--restore-network-policy`.
 
   Egress `allow` may accompany `--block-host`; egress `deny` may accompany
   `--allow-host` or `--allow-endpoint`. Contradictory default and rule
@@ -224,8 +225,15 @@ describes the source definitions.
   loopback at each announced port, never displacing a host listener that
   already holds the port. Replies to the host pass regardless of the egress
   policy. With `--network-ingress allow`, the listeners published to the
-  host's private networks admit the host instead. Snapshot capture and restore
-  reject explicit `allow`, because its listeners are live host attachments.
+  host's private networks admit the host instead. Explicit `allow` requires an
+  IPv4 network of `/29` or larger: Consomme presents host peers to the guest
+  at addresses of the guest's subnet, which a `/30`, holding only the gateway
+  and the guest, cannot spare. OpenVMM rejects explicit `allow` on a `/30`
+  before it opens host resources, and at a restore with
+  `--restore-network-policy` of a NIC captured on one, before any vCPU runs.
+  Snapshot capture rejects explicit `allow`, because its listeners are live
+  host attachments, and so does a restore, unless it installs a new policy
+  with `--restore-network-policy`.
   Omitting the option preserves the existing guest-gateway-to-host-loopback
   mapping, from the IPv4 gateway to host IPv4 loopback and from the IPv6
   gateway to host IPv6 loopback, without publishing guest ports. The guest
@@ -243,18 +251,23 @@ describes the source definitions.
   `--host-loopback-forward <tcp|udp:HOST-PORT:GUEST-PORT>` binds one localhost
   port and forwards it into the guest, possibly to another guest port. It
   requires explicit `--host-loopback allow`; duplicate bindings and more than
-  64 forwards are rejected before resources are opened. Live forwards are
-  process-local attachments and are rejected for snapshot capture or restore.
+  64 forwards are rejected before resources are opened. A port that OpenVMM
+  cannot bind, such as one that another socket holds, fails the VM's launch
+  with the stable code `E_PORT_FORWARD_BIND`, which leads OpenVMM's fatal
+  error. Live forwards are process-local attachments: snapshot capture rejects
+  them, and so does a restore, unless it installs a new policy with
+  `--restore-network-policy`.
 
   Networked snapshots record the `portable` profile, drain accepted TX and
   endpoint-ready RX at the capture boundary, rewind unused guest RX
   descriptors, and recreate a fresh Consomme endpoint generation on restore.
-  Restore of a networked snapshot requires `--network-profile portable` and
-  the same active egress policy rules. The policy digest binds the saved static
-  identity, including the IPv6 identity, and its derived ARP next hops, which
-  are reconstructed before vCPUs start. A snapshot whose network predates IPv6
-  restores IPv4-only, with its original digest. Native sockets and NAT flow
-  tables are not serialized. The capture
+  Restore of a networked snapshot requires `--network-profile portable` and,
+  unless `--restore-network-policy` replaces the complete deny-all of a
+  platform snapshot or of a snapshot without a tier, the same active egress
+  policy rules. The policy digest binds the
+  saved static identity, including the IPv6 identity, and its derived ARP
+  next hops, which are reconstructed before vCPUs start. Native
+  sockets and NAT flow tables are not serialized. The capture
   protocol does not retain pre-capture endpoint completions; restored guest
   software must establish new host-side flows.
 * `--mount <GUEST_TARGET,HOST_PATH[,ro|rw]>`: With `--machine microvm`, attach
@@ -471,7 +484,9 @@ describes the source definitions.
 
   When the snapshot contains virtio-net, restore also requires
   `--network-profile portable`; the snapshot's profile and canonical egress
-  policy must match the supplied portable configuration.
+  policy must match the supplied portable configuration, unless
+  `--restore-network-policy` installs a new policy on a platform snapshot or
+  a snapshot without a tier.
 
   For sandbox-block snapshots, restore repeats the read-only `distro`
   `--microvm-sandbox-block` argument. Its role, access, and geometry must
@@ -549,6 +564,40 @@ describes the source definitions.
   for a cold boot, for a paired snapshot or one without sandbox blocks, and
   together with a scratch `--microvm-sandbox-block`. A scratch file, when given
   instead, keeps the exact captured length.
+* `--restore-network-policy`: Restore the NIC of a platform snapshot, or of a
+  snapshot without a tier, with the network policy of this restore's options
+  rather than the captured one. The snapshot must be a NIC template: one whose
+  NIC was captured with a complete deny-all policy, `--network-egress deny`
+  and `--host-loopback deny` without egress rules, `--network-proxy`, or
+  ingress. Its guest learned no DNS server and announces no listeners, and its
+  endpoint held no flows, listeners, or forwards, so its restores may each
+  install their own policy, including `--network-ingress allow`, explicit
+  `--host-loopback allow`, and `--host-loopback-forward`. A snapshot without a
+  tier may hold a workload that has already run, but under the complete
+  deny-all that workload had no connectivity, so nothing in the snapshot
+  depends on the policy, and such a restore grants the workload connectivity
+  that it never had. OpenVMM validates the policy as at a cold boot, binds it
+  to the captured identity, which the NIC keeps, and installs it, with its
+  forwards bound, before any vCPU runs; a policy that fails validation, or a
+  forward that cannot bind its port (`E_PORT_FORWARD_BIND`), fails the restore.
+  A restore that wants no connectivity passes the template's own deny-all. The
+  restore cannot readdress the NIC. OpenVMM rejects the option before any vCPU
+  starts for a cold boot, for a `workload-start` or `instance-checkpoint`
+  snapshot, for a snapshot without a NIC, and for a NIC captured with any
+  other policy. The guest keeps its captured command line, so it learns its DNS
+  server and whether to announce its listeners after the restore: a platform
+  clone from its host, and the guest of a snapshot without a tier from the
+  restore packet, which carries them, and whose restore gates host input until
+  the guest acknowledges that it applied them.
+* `--restore-activation-record <PATH>`: End the restore packet of a platform
+  snapshot's clone with the bytes of this file, the clone's activation record,
+  which gives the clone the settings of its own launch. The file holds 1 to
+  1024 bytes, which OpenVMM reads before any vCPU runs and passes to the guest
+  without interpreting them, so they must carry no secret. The restore gates
+  host input until the guest acknowledges it, which the guest does once it has
+  read the packet. OpenVMM rejects the option before any vCPU starts for a
+  cold boot, for a snapshot of another tier or without a tier, and for a file
+  that is empty or longer than 1024 bytes.
 * `--restore-generation-id <32-HEX-DIGITS>`: State the immutable storage
   generation of this restore's sandbox blocks. A `workload-start` or
   `instance-checkpoint` snapshot binds its read-only layers and paired scratch
