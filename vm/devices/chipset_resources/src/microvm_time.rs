@@ -19,14 +19,8 @@ use vm_resource::ResourceKind;
 
 /// The restore packet magic.
 pub const RESTORE_PACKET_MAGIC: [u8; 3] = *b"OVR";
-/// The version of a restore packet without network settings.
-pub const RESTORE_PACKET_VERSION: u8 = 5;
-/// The version of a restore packet that carries network settings: version
-/// 5's fields, with the network byte in place of the reserved byte, and the
-/// DNS server after the entropy. Only a restore that replaces the network
-/// policy of a snapshot without a tier gives one, so that a guest that reads
-/// version 5 alone fails such a restore rather than ignore its settings.
-pub const RESTORE_PACKET_NETWORK_VERSION: u8 = 6;
+/// The restore packet version.
+pub const RESTORE_PACKET_VERSION: u8 = 1;
 /// The length of the restore packet header.
 pub const RESTORE_PACKET_HEADER_LEN: usize = 24;
 /// The length of one memory range record.
@@ -133,6 +127,13 @@ pub enum RestorePacketError {
     /// The host clock status of a time sample is unknown to this version.
     #[error("unknown host clock status {0}")]
     Status(u8),
+    /// The network byte sets reserved bits, or names no DNS server family.
+    #[error("invalid network byte {0:#04x}")]
+    Network(u8),
+    /// The DNS server is unspecified, pads an IPv4 address with a byte that is
+    /// not zero, or is not zero although the network byte names no DNS server.
+    #[error("invalid DNS server")]
+    DnsServer,
     /// The record length does not match its counts.
     #[error("record is {actual} bytes, expected {expected}")]
     Length {
@@ -152,6 +153,110 @@ pub struct RestoreMemoryRange {
     pub length: u64,
 }
 
+/// The DNS server of a [`RestoreNetwork`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, MeshPayload)]
+pub enum RestoreDnsServer {
+    /// An IPv4 server.
+    Ipv4(Ipv4Addr),
+    /// An IPv6 server.
+    Ipv6(Ipv6Addr),
+}
+
+impl From<IpAddr> for RestoreDnsServer {
+    fn from(address: IpAddr) -> Self {
+        match address {
+            IpAddr::V4(address) => Self::Ipv4(address),
+            IpAddr::V6(address) => Self::Ipv6(address),
+        }
+    }
+}
+
+impl From<RestoreDnsServer> for IpAddr {
+    fn from(server: RestoreDnsServer) -> Self {
+        match server {
+            RestoreDnsServer::Ipv4(address) => Self::V4(address),
+            RestoreDnsServer::Ipv6(address) => Self::V6(address),
+        }
+    }
+}
+
+/// The network settings of a restore that replaces the network policy of a
+/// snapshot without a tier, which the packet carries with [`FLAG_NETWORK`]:
+/// what a cold boot under the new policy names on the guest's command line,
+/// and the guest learns from no other source after such a restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, MeshPayload)]
+pub struct RestoreNetwork {
+    /// The guest's DNS server, one of its gateway's addresses, which a cold
+    /// boot names with `virtnet_dns=`.
+    pub dns_server: Option<RestoreDnsServer>,
+    /// Whether the guest announces its listeners to its gateway, which a
+    /// cold boot asks with `virtnet_ingress=`.
+    pub announce_listeners: bool,
+}
+
+impl RestoreNetwork {
+    /// Returns the network byte that encodes the settings.
+    fn byte(&self) -> u8 {
+        let dns = match self.dns_server {
+            None => 0,
+            Some(RestoreDnsServer::Ipv4(_)) => NETWORK_DNS_IPV4,
+            Some(RestoreDnsServer::Ipv6(_)) => NETWORK_DNS_IPV6,
+        };
+        let announce = if self.announce_listeners {
+            NETWORK_ANNOUNCE_LISTENERS
+        } else {
+            0
+        };
+        dns | announce
+    }
+
+    /// Returns the DNS server record that encodes the settings.
+    fn dns_server_record(&self) -> [u8; RESTORE_DNS_SERVER_LEN] {
+        let mut record = [0; RESTORE_DNS_SERVER_LEN];
+        match self.dns_server {
+            None => {}
+            Some(RestoreDnsServer::Ipv4(address)) => record[..4].copy_from_slice(&address.octets()),
+            Some(RestoreDnsServer::Ipv6(address)) => record = address.octets(),
+        }
+        record
+    }
+
+    /// Decodes the settings from the network byte `byte` and the DNS server
+    /// record `record`.
+    fn decode(byte: u8, record: &[u8; RESTORE_DNS_SERVER_LEN]) -> Result<Self, RestorePacketError> {
+        if byte & !NETWORK_BITS != 0 {
+            return Err(RestorePacketError::Network(byte));
+        }
+        let [a, b, c, d, padding @ ..] = *record;
+        let dns_server = match byte & NETWORK_DNS_MASK {
+            0 if *record == [0; RESTORE_DNS_SERVER_LEN] => None,
+            NETWORK_DNS_IPV4 if padding == [0; RESTORE_DNS_SERVER_LEN - 4] => {
+                Some(RestoreDnsServer::Ipv4(Ipv4Addr::new(a, b, c, d)))
+            }
+            NETWORK_DNS_IPV6 => Some(RestoreDnsServer::Ipv6(Ipv6Addr::from(*record))),
+            NETWORK_DNS_MASK => return Err(RestorePacketError::Network(byte)),
+            _ => return Err(RestorePacketError::DnsServer),
+        };
+        let network = Self {
+            dns_server,
+            announce_listeners: byte & NETWORK_ANNOUNCE_LISTENERS != 0,
+        };
+        network.validate()?;
+        Ok(network)
+    }
+
+    /// Checks that the DNS server, if any, is not unspecified.
+    fn validate(&self) -> Result<(), RestorePacketError> {
+        if self
+            .dns_server
+            .is_some_and(|server| IpAddr::from(server).is_unspecified())
+        {
+            return Err(RestorePacketError::DnsServer);
+        }
+        Ok(())
+    }
+}
+
 /// The restore packet fields the controller knows before the worker starts.
 #[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
 pub struct RestorePacketBase {
@@ -167,6 +272,9 @@ pub struct RestorePacketBase {
     pub ranges: Vec<RestoreMemoryRange>,
     /// The restore entropy; its first 16 bytes are the generation ID.
     pub entropy: [u8; RESTORE_ENTROPY_LEN],
+    /// The network settings of a restore that replaces the network policy of
+    /// a snapshot without a tier, which set [`FLAG_NETWORK`].
+    pub network: Option<RestoreNetwork>,
 }
 
 impl RestorePacketBase {
@@ -183,12 +291,18 @@ impl RestorePacketBase {
         if self.generation == 0 {
             return Err(RestorePacketError::Generation);
         }
+        if let Some(network) = &self.network {
+            network.validate()?;
+        }
         Ok(())
     }
 
     /// Returns the encoded length of the packet.
     pub fn encoded_len(&self) -> usize {
-        RESTORE_PACKET_HEADER_LEN + RESTORE_RANGE_LEN * self.ranges.len() + RESTORE_ENTROPY_LEN
+        RESTORE_PACKET_HEADER_LEN
+            + RESTORE_RANGE_LEN * self.ranges.len()
+            + RESTORE_ENTROPY_LEN
+            + RESTORE_DNS_SERVER_LEN
     }
 }
 
@@ -211,14 +325,14 @@ pub struct RestoreTimeRecord {
 /// It carries no host UTC: the guest takes a time sample, which pairs host
 /// UTC with its TSC, to set its clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestorePacketV5 {
+pub struct RestorePacket {
     /// The controller's fields.
     pub base: RestorePacketBase,
     /// The worker's sealed time fields.
     pub time: RestoreTimeRecord,
 }
 
-impl RestorePacketV5 {
+impl RestorePacket {
     /// Encodes the packet.
     pub fn encode(&self) -> Result<Vec<u8>, RestorePacketError> {
         self.base.validate()?;
@@ -231,6 +345,7 @@ impl RestorePacketV5 {
             (self.base.memory_target, FLAG_MEMORY_TARGET),
             (self.base.ack_required, FLAG_ACK_REQUIRED),
             (self.time.test_hooks, FLAG_TEST_HOOKS),
+            (self.base.network.is_some(), FLAG_NETWORK),
         ] {
             if set {
                 flags |= flag;
@@ -243,7 +358,7 @@ impl RestorePacketV5 {
             flags,
             self.base.online_vp_count,
             self.base.ranges.len() as u8,
-            0,
+            self.base.network.map_or(0, |network| network.byte()),
         ]);
         bytes.extend_from_slice(&self.base.generation.to_le_bytes());
         bytes.extend_from_slice(&self.time.rate_deviation.to_le_bytes());
@@ -253,6 +368,14 @@ impl RestorePacketV5 {
             bytes.extend_from_slice(&range.length.to_le_bytes());
         }
         bytes.extend_from_slice(&self.base.entropy);
+        bytes.extend_from_slice(
+            &self
+                .base
+                .network
+                .map_or([0; RESTORE_DNS_SERVER_LEN], |network| {
+                    network.dns_server_record()
+                }),
+        );
         debug_assert_eq!(bytes.len(), self.base.encoded_len());
         Ok(bytes)
     }
@@ -270,12 +393,13 @@ impl RestorePacketV5 {
             return Err(RestorePacketError::Version(header[3]));
         }
         let flags = header[4];
-        if flags & !RESTORE_PACKET_FLAGS != 0 || header[7] != 0 {
+        if flags & !RESTORE_PACKET_FLAGS != 0 {
             return Err(RestorePacketError::Reserved);
         }
         let range_count = usize::from(header[6]);
-        let expected =
-            RESTORE_PACKET_HEADER_LEN + RESTORE_RANGE_LEN * range_count + RESTORE_ENTROPY_LEN;
+        let entropy_offset = RESTORE_PACKET_HEADER_LEN + RESTORE_RANGE_LEN * range_count;
+        let dns_server_offset = entropy_offset + RESTORE_ENTROPY_LEN;
+        let expected = dns_server_offset + RESTORE_DNS_SERVER_LEN;
         if bytes.len() != expected {
             return Err(RestorePacketError::Length {
                 expected,
@@ -295,7 +419,15 @@ impl RestorePacketV5 {
                 }
             })
             .collect();
-        let entropy_offset = expected - RESTORE_ENTROPY_LEN;
+        let dns_server_record: &[u8; RESTORE_DNS_SERVER_LEN] =
+            bytes[dns_server_offset..].try_into().unwrap();
+        let network = if flags & FLAG_NETWORK != 0 {
+            Some(RestoreNetwork::decode(header[7], dns_server_record)?)
+        } else if header[7] != 0 || *dns_server_record != [0; RESTORE_DNS_SERVER_LEN] {
+            return Err(RestorePacketError::Reserved);
+        } else {
+            None
+        };
         let packet = Self {
             base: RestorePacketBase {
                 online_vp_count: header[5],
@@ -303,7 +435,8 @@ impl RestorePacketV5 {
                 ack_required: flags & FLAG_ACK_REQUIRED != 0,
                 generation: u32_at(8),
                 ranges,
-                entropy: bytes[entropy_offset..].try_into().unwrap(),
+                entropy: bytes[entropy_offset..dns_server_offset].try_into().unwrap(),
+                network,
             },
             time: RestoreTimeRecord {
                 downtime_ns: u64_at(16),
@@ -499,8 +632,8 @@ mod tests {
         std::array::from_fn(|i| i as u8)
     }
 
-    fn packet_without_ranges() -> RestorePacketV5 {
-        RestorePacketV5 {
+    fn packet_without_ranges() -> RestorePacket {
+        RestorePacket {
             base: RestorePacketBase {
                 online_vp_count: 2,
                 memory_target: false,
@@ -508,6 +641,7 @@ mod tests {
                 generation: 7,
                 ranges: Vec::new(),
                 entropy: entropy(),
+                network: None,
             },
             time: RestoreTimeRecord {
                 downtime_ns: 0x0102_0304_0506_0708,
@@ -518,8 +652,8 @@ mod tests {
         }
     }
 
-    fn packet_with_ranges() -> RestorePacketV5 {
-        RestorePacketV5 {
+    fn packet_with_ranges() -> RestorePacket {
+        RestorePacket {
             base: RestorePacketBase {
                 online_vp_count: 0,
                 memory_target: true,
@@ -536,6 +670,7 @@ mod tests {
                     },
                 ],
                 entropy: entropy(),
+                network: None,
             },
             time: RestoreTimeRecord {
                 downtime_ns: 30_000_000_000,
@@ -549,23 +684,24 @@ mod tests {
     #[test]
     fn golden_packet_without_ranges() {
         let mut expected = vec![
-            b'O', b'V', b'R', 5, 0x05, 2, 0, 0, // header
+            b'O', b'V', b'R', 1, 0x05, 2, 0, 0, // header
             7, 0, 0, 0, // generation
             0xfe, 0xff, 0xff, 0xff, // rate deviation
             0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // downtime
         ];
         expected.extend(entropy());
+        expected.extend([0; RESTORE_DNS_SERVER_LEN]);
         let packet = packet_without_ranges();
         let bytes = packet.encode().unwrap();
-        assert_eq!(bytes.len(), 88);
+        assert_eq!(bytes.len(), 104);
         assert_eq!(bytes, expected);
-        assert_eq!(RestorePacketV5::decode(&bytes).unwrap(), packet);
+        assert_eq!(RestorePacket::decode(&bytes).unwrap(), packet);
     }
 
     #[test]
     fn golden_packet_with_ranges() {
         let mut expected = vec![
-            b'O', b'V', b'R', 5, 0x0a, 0, 2, 0, // header
+            b'O', b'V', b'R', 1, 0x0a, 0, 2, 0, // header
             1, 0, 0, 0, // generation
             0x00, 0x00, 0xfa, 0x00, // rate deviation 250 * 2^16
             0x00, 0xac, 0x23, 0xfc, 0x06, 0x00, 0x00, 0x00, // downtime 30 s
@@ -575,11 +711,12 @@ mod tests {
             0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, // range 1 length
         ];
         expected.extend(entropy());
+        expected.extend([0; RESTORE_DNS_SERVER_LEN]);
         let packet = packet_with_ranges();
         let bytes = packet.encode().unwrap();
-        assert_eq!(bytes.len(), 120);
+        assert_eq!(bytes.len(), 136);
         assert_eq!(bytes, expected);
-        assert_eq!(RestorePacketV5::decode(&bytes).unwrap(), packet);
+        assert_eq!(RestorePacket::decode(&bytes).unwrap(), packet);
     }
 
     #[test]
@@ -588,11 +725,11 @@ mod tests {
         let mutate = |offset: usize, value: u8| {
             let mut bytes = good.clone();
             bytes[offset] = value;
-            RestorePacketV5::decode(&bytes).unwrap_err()
+            RestorePacket::decode(&bytes).unwrap_err()
         };
         assert_eq!(mutate(0, b'X'), RestorePacketError::Magic);
         assert_eq!(mutate(3, 4), RestorePacketError::Version(4));
-        assert_eq!(mutate(4, 0x1a), RestorePacketError::Reserved);
+        assert_eq!(mutate(4, 0x2a), RestorePacketError::Reserved);
         assert_eq!(mutate(7, 1), RestorePacketError::Reserved);
         assert_eq!(mutate(5, 3), RestorePacketError::OnlineVpCount(3));
         assert_eq!(mutate(4, 0x08), RestorePacketError::MemoryRanges(2));
@@ -603,11 +740,11 @@ mod tests {
             RestorePacketError::RateDeviation(_)
         ));
         assert_eq!(
-            RestorePacketV5::decode(&good[..23]).unwrap_err(),
+            RestorePacket::decode(&good[..23]).unwrap_err(),
             RestorePacketError::Truncated(23)
         );
         assert!(matches!(
-            RestorePacketV5::decode(&good[..good.len() - 1]).unwrap_err(),
+            RestorePacket::decode(&good[..good.len() - 1]).unwrap_err(),
             RestorePacketError::Length { .. }
         ));
     }
@@ -638,6 +775,150 @@ mod tests {
             packet.encode().unwrap_err(),
             RestorePacketError::RateDeviation(_)
         ));
+
+        for unspecified in [
+            RestoreDnsServer::Ipv4(Ipv4Addr::UNSPECIFIED),
+            RestoreDnsServer::Ipv6(Ipv6Addr::UNSPECIFIED),
+        ] {
+            let packet = network_packet(RestoreNetwork {
+                dns_server: Some(unspecified),
+                announce_listeners: false,
+            });
+            assert_eq!(packet.encode().unwrap_err(), RestorePacketError::DnsServer);
+        }
+    }
+
+    fn network_packet(network: RestoreNetwork) -> RestorePacket {
+        let mut packet = packet_without_ranges();
+        packet.base.network = Some(network);
+        packet
+    }
+
+    #[test]
+    fn golden_packets_with_network_settings() {
+        let ipv6: Ipv6Addr = "fd00::a00:1".parse().unwrap();
+        for (network, network_byte, dns_server) in [
+            // An IPv4 DNS server, with the guest's listeners announced.
+            (
+                RestoreNetwork {
+                    dns_server: Some(RestoreDnsServer::Ipv4(Ipv4Addr::new(10, 0, 0, 1))),
+                    announce_listeners: true,
+                },
+                0x05,
+                [10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            // An IPv6 DNS server, without announcements.
+            (
+                RestoreNetwork {
+                    dns_server: Some(RestoreDnsServer::Ipv6(ipv6)),
+                    announce_listeners: false,
+                },
+                0x02,
+                ipv6.octets(),
+            ),
+            // A policy that names no DNS server and publishes no listener.
+            (
+                RestoreNetwork {
+                    dns_server: None,
+                    announce_listeners: false,
+                },
+                0x00,
+                [0; RESTORE_DNS_SERVER_LEN],
+            ),
+        ] {
+            let mut expected = vec![
+                b'O',
+                b'V',
+                b'R',
+                1,
+                0x15,
+                2,
+                0,
+                network_byte, // header
+                7,
+                0,
+                0,
+                0, // generation
+                0xfe,
+                0xff,
+                0xff,
+                0xff, // rate deviation
+                0x08,
+                0x07,
+                0x06,
+                0x05,
+                0x04,
+                0x03,
+                0x02,
+                0x01, // downtime
+            ];
+            expected.extend(entropy());
+            expected.extend(dns_server);
+            let packet = network_packet(network);
+            let bytes = packet.encode().unwrap();
+            assert_eq!(bytes.len(), 104, "{network:?}");
+            assert_eq!(bytes, expected, "{network:?}");
+            assert_eq!(
+                RestorePacket::decode(&bytes).unwrap(),
+                packet,
+                "{network:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_rejects_malformed_network_settings() {
+        let good = network_packet(RestoreNetwork {
+            dns_server: Some(RestoreDnsServer::Ipv4(Ipv4Addr::new(10, 0, 0, 1))),
+            announce_listeners: true,
+        })
+        .encode()
+        .unwrap();
+        let dns_server = good.len() - RESTORE_DNS_SERVER_LEN;
+        let mutate = |offset: usize, value: u8| {
+            let mut bytes = good.clone();
+            bytes[offset] = value;
+            RestorePacket::decode(&bytes).unwrap_err()
+        };
+        // Reserved bits, and the DNS server family that no version defines.
+        assert_eq!(mutate(7, 0x0d), RestorePacketError::Network(0x0d));
+        assert_eq!(mutate(7, 0x07), RestorePacketError::Network(0x07));
+        // A nonzero byte after an IPv4 server, and a server where the network
+        // byte names none.
+        assert_eq!(mutate(dns_server + 4, 1), RestorePacketError::DnsServer);
+        assert_eq!(mutate(7, 0x04), RestorePacketError::DnsServer);
+        // Unspecified servers.
+        let mut unspecified = good.clone();
+        unspecified[dns_server..dns_server + 4].fill(0);
+        assert_eq!(
+            RestorePacket::decode(&unspecified).unwrap_err(),
+            RestorePacketError::DnsServer
+        );
+        unspecified[7] = 0x06;
+        assert_eq!(
+            RestorePacket::decode(&unspecified).unwrap_err(),
+            RestorePacketError::DnsServer
+        );
+        // Without the network flag, the network byte and the DNS server are
+        // zero.
+        assert_eq!(mutate(4, 0x05), RestorePacketError::Reserved);
+        let mut no_network = good.clone();
+        no_network[4] = 0x05;
+        no_network[7] = 0;
+        assert_eq!(
+            RestorePacket::decode(&no_network).unwrap_err(),
+            RestorePacketError::Reserved
+        );
+        no_network[dns_server..].fill(0);
+        assert_eq!(
+            RestorePacket::decode(&no_network).unwrap().base.network,
+            None
+        );
+        assert_eq!(mutate(3, 6), RestorePacketError::Version(6));
+        assert!(matches!(
+            RestorePacket::decode(&good[..dns_server]).unwrap_err(),
+            RestorePacketError::Length { .. }
+        ));
     }
 
     fn sample() -> TimeSample {
@@ -664,7 +945,7 @@ mod tests {
         assert_eq!(
             bytes,
             [
-                2, 0x08, 1, 0, // version, flags, status, reserved
+                1, 0x08, 1, 0, // version, flags, status, reserved
                 3, 0, 0, 0, // generation
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // UTC
                 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // TSC
@@ -678,10 +959,10 @@ mod tests {
         assert_eq!(TimeSample::decode(&bytes).unwrap(), sample);
 
         let mut bad = bytes;
-        bad[0] = 1;
+        bad[0] = 2;
         assert_eq!(
             TimeSample::decode(&bad).unwrap_err(),
-            RestorePacketError::Version(1)
+            RestorePacketError::Version(2)
         );
         let mut bad = bytes;
         bad[1] = 0x01;
