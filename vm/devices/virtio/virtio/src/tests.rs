@@ -1932,7 +1932,7 @@ fn negotiating_device(
         }),
         VirtioDeviceControl::new(),
         driver,
-        GuestMemory::empty(),
+        GuestMemory::allocate(0x4000),
         LineInterrupt::detached(),
         None,
         0,
@@ -1947,6 +1947,11 @@ async fn combined_status_starts_queues_only_after_feature_acceptance(driver: Def
     for reject in [true, false] {
         let (mut dev, started) = negotiating_device(&driver, 1, reject);
         dev.write_u32(32, 2);
+        // DRIVER_OK starts only a queue whose rings lie in guest RAM.
+        dev.write_u32(56, 4);
+        dev.write_u32(128, 0x1000);
+        dev.write_u32(144, 0x2000);
+        dev.write_u32(160, 0x3000);
         dev.write_u32(68, 1);
         let ready = VIRTIO_FEATURES_OK | VIRTIO_DRIVER_OK;
         write_status(&mut dev, 112, &(VIRTIO_DRIVER | ready).to_le_bytes()).await;

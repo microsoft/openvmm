@@ -3461,7 +3461,7 @@ impl InitializedVm {
         let mut pci_device_number = 10;
         let mut virtio_mmio_resources = virtio_mmio_devices.iter();
         let mut microvm_virtio_slots =
-            microvm::VirtioMmioSlots::new(&cfg.microvm.sandbox_blocks, chipset_mmio);
+            microvm::VirtioMmioSlots::new(&cfg.microvm.sandbox_blocks, chipset_mmio, &mem_layout);
         for (bus, device) in cfg.virtio_devices.into_iter() {
             let id = device.id().to_string();
             let control = virtio::VirtioDeviceControl::new();

@@ -144,8 +144,7 @@ impl VirtioTransportCore {
     }
 
     /// Resets the device task when the guest resets a device that is not
-    /// DRIVER_OK, or when DRIVER_OK fails before any queue starts, which resets
-    /// the private state that a restore gave it.
+    /// DRIVER_OK, which resets the private state that a restore gave it.
     pub(super) fn reset_inactive_device(&self) {
         if !self.device_status.driver_ok() {
             self.device_sender
