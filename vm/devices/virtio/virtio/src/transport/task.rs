@@ -134,6 +134,8 @@ pub enum TransportStateResult {
     FeaturesAccepted,
     FeaturesRejected,
     Enabled,
+    /// A queue failed to start, so the device task reset the device.
+    EnableFailed,
     Reset,
     DeviceTaskGone,
 }
@@ -268,7 +270,7 @@ impl DeviceTask {
                     "virtio device start_queue failed"
                 );
                 self.reset().await;
-                return TransportStateResult::Reset;
+                return TransportStateResult::EnableFailed;
             }
         }
         TransportStateResult::Enabled
