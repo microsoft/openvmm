@@ -1782,6 +1782,7 @@ mod test {
             let mp_table = loader::mptable::build_config_table(&loader::mptable::MpTableConfig {
                 apic_ids: &apic_ids,
                 level_triggered_irqs: &[],
+                ioapic_inputs: 24,
             })
             .unwrap();
             // The 44-byte table header is followed by a 20-byte processor

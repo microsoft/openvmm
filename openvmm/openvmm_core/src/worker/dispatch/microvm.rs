@@ -184,6 +184,7 @@ pub(super) fn load_linux_x86_mptable(
         &vm.gm,
         &apic_ids,
         &openvmm_defs::microvm::MICROVM_LEVEL_TRIGGERED_IRQS,
+        openvmm_defs::microvm::MICROVM_IOAPIC_INPUTS,
         &reserved_memory_ranges,
     )?)
 }
@@ -530,7 +531,7 @@ fn virtio_mmio_config(
     let (start, irq, features) = match id {
         "virtio-net" => (
             openvmm_defs::microvm::MICROVM_VIRTIO_NET_MMIO_BASE,
-            openvmm_defs::microvm::microvm_virtio_net_irq(None)?,
+            openvmm_defs::microvm::MICROVM_VIRTIO_NET_IRQ,
             openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES,
         ),
         // The configuration orders virtio-fs devices by slot.
