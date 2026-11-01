@@ -23,7 +23,7 @@ use std::path::Path;
 /// Capability version for the always-present dormant microVM virtio-fs slot.
 pub const MICROVM_FILESYSTEM_SLOT_VERSION: u32 = 1;
 /// Linux-direct MP-table boot layout with shared interrupt status.
-pub const MICROVM_BOOT_LAYOUT_VERSION: u32 = 2;
+pub const MICROVM_BOOT_LAYOUT_VERSION: u32 = 1;
 /// Contract version for one-shot restore-time microVM memory expansion.
 pub const MICROVM_MEMORY_EXPANSION_VERSION: u32 = 1;
 /// Linux memory-block granularity used by the x86-64 microVM guest.
@@ -1081,7 +1081,6 @@ pub fn microvm_machine_contract(
         &net_backend_resources::egress::EgressPolicy,
         SnapshotAttachment,
     )>,
-    filesystem_slot: bool,
     filesystem: Option<MicrovmFilesystemSource<'_>>,
     console_attachment: Option<SnapshotAttachment>,
     control_console_attachment: Option<SnapshotAttachment>,
@@ -1226,11 +1225,11 @@ pub fn microvm_machine_contract(
                 && attachment.reconnect_timeout_ms == 0,
             "microVM network attachment has an unsupported endpoint policy"
         );
-        let irq = openvmm_defs::microvm::microvm_virtio_net_irq(Some(source_hypervisor))?;
         let discovery = format!(
-            "virtio_mmio.device={:#x}@{:#x}:{irq}",
+            "virtio_mmio.device={:#x}@{:#x}:{}",
             openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
             openvmm_defs::microvm::MICROVM_VIRTIO_NET_MMIO_BASE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_NET_IRQ,
         );
         let tokens = effective_command_line
             .split_ascii_whitespace()
@@ -1255,7 +1254,7 @@ pub fn microvm_machine_contract(
                 openvmm_defs::microvm::MICROVM_VIRTIO_NET_MMIO_BASE,
                 openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
             )],
-            irq: Some(irq),
+            irq: Some(openvmm_defs::microvm::MICROVM_VIRTIO_NET_IRQ),
             transport: "virtio-mmio".to_owned(),
             feature_banks: feature_banks(openvmm_defs::microvm::MICROVM_VIRTIO_NET_FEATURES),
             queue_count: 2,
@@ -1812,7 +1811,6 @@ pub(super) fn validate_machine_contract_shape(
         validate_sha256(&network.egress_policy_sha256, "egress policy")?;
     }
     let slot = &openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0];
-    // A snapshot of an earlier OpenVMM can record a second virtio-fs slot.
     anyhow::ensure!(
         contract
             .devices
@@ -1824,7 +1822,7 @@ pub(super) fn validate_machine_contract_shape(
                 .iter()
                 .filter(|attachment| attachment.kind == "virtio-fs")
                 .all(|attachment| attachment.stable_id == slot.stable_id),
-        "snapshot attaches a microVM virtio-fs slot other than {}; this OpenVMM has one virtio-fs slot, so a snapshot that attached a second share cannot be restored",
+        "snapshot attaches a virtio-fs device other than the microVM's slot {}",
         slot.stable_id
     );
     if let Some(filesystem) = &contract.microvm_filesystem {
@@ -2668,9 +2666,8 @@ mod tests {
         mode: net_backend_resources::egress::EgressPolicyMode,
     ) -> SnapshotMachineContract {
         let egress_policy = network.bind_egress_policy(mode).unwrap();
-        let irq = openvmm_defs::microvm::microvm_virtio_net_irq(Some(source_hypervisor)).unwrap();
         let command_line = format!(
-            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0000000:{irq} {}",
+            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0000000:16 virtio_mmio.device=0x1000@0xd0001000:17 {}",
             network.command_line_fragment_with_dns(egress_policy.gateway_dns_server())
         );
         microvm_machine_contract(
@@ -2682,7 +2679,6 @@ mod tests {
                 &egress_policy,
                 microvm_network_attachment(source_hypervisor),
             )),
-            false,
             None,
             None,
             None,
@@ -2701,6 +2697,7 @@ mod tests {
                 "microvm-shutdown",
                 "microvm-snapshot-request",
                 "virtio-net-3489660928",
+                "virtiofs-3489665024",
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -2720,10 +2717,9 @@ mod tests {
         microvm_machine_contract(
             "whp",
             MICROVM_BOOT_LAYOUT_VERSION,
-            "earlycon=xe9 console=hvc1 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0002000:7"
+            "earlycon=xe9 console=hvc1 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:17 virtio_mmio.device=0x1000@0xd0002000:18"
                 .to_owned(),
             None,
-            false,
             None,
             Some(console),
             None,
@@ -2741,6 +2737,7 @@ mod tests {
                 "microvm-portb",
                 "microvm-shutdown",
                 "microvm-snapshot-request",
+                "virtiofs-3489665024",
                 "virtio-console-3489669120",
             ]
             .map(str::to_owned)
@@ -2759,8 +2756,12 @@ mod tests {
              virtio_mmio.device={:#x}@{:#x}:{} \
              virtio_mmio.device={:#x}@{:#x}:{} \
              virtio_mmio.device={:#x}@{:#x}:{} \
+             virtio_mmio.device={:#x}@{:#x}:{} \
              {}",
             openvmm_defs::microvm::MICROVM_CONSOLE_COMMAND_LINE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
+            openvmm_defs::microvm::MICROVM_VIRTIO_FS_MMIO_BASE,
+            openvmm_defs::microvm::MICROVM_VIRTIO_FS_IRQ,
             openvmm_defs::microvm::MICROVM_VIRTIO_MMIO_LEN,
             openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_MMIO_BASE,
             openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_IRQ,
@@ -2780,7 +2781,6 @@ mod tests {
             MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
             None,
-            false,
             None,
             Some(microvm_console_attachment()),
             Some(control_console_attachment),
@@ -2821,6 +2821,10 @@ mod tests {
                 "microvm-portb".to_owned(),
                 "microvm-shutdown".to_owned(),
                 "microvm-snapshot-request".to_owned(),
+                virtio_state_unit_name(
+                    "virtiofs",
+                    openvmm_defs::microvm::MICROVM_VIRTIO_FS_MMIO_BASE,
+                ),
                 virtio_state_unit_name(
                     "virtio-console",
                     openvmm_defs::microvm::MICROVM_VIRTIO_CONSOLE_MMIO_BASE,
@@ -2874,7 +2878,7 @@ mod tests {
         filesystem: &openvmm_defs::microvm::MicrovmFilesystemConfig,
     ) -> SnapshotMachineContract {
         let command_line = format!(
-            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:6 {}",
+            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:17 {}",
             filesystem.command_line_fragment(&openvmm_defs::microvm::MICROVM_FILESYSTEM_SLOTS[0])
         );
         microvm_machine_contract(
@@ -2882,7 +2886,6 @@ mod tests {
             MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
             None,
-            true,
             Some(MicrovmFilesystemSource {
                 config: filesystem,
                 canonical_host_path: Path::new(if cfg!(windows) {
@@ -2923,10 +2926,9 @@ mod tests {
         microvm_machine_contract(
             "whp",
             MICROVM_BOOT_LAYOUT_VERSION,
-            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:6"
+            "earlycon=xe9 console=hvc0 reboot=t panic=-1 virtio_mmio.device=0x1000@0xd0001000:17"
                 .to_owned(),
             None,
-            true,
             None,
             None,
             None,
@@ -2965,7 +2967,6 @@ mod tests {
     fn filesystem_contract(
         source_hypervisor: &str,
         command_line: String,
-        filesystem_slot: bool,
         filesystem: Option<MicrovmFilesystemSource<'_>>,
     ) -> anyhow::Result<SnapshotMachineContract> {
         microvm_machine_contract(
@@ -2973,7 +2974,6 @@ mod tests {
             MICROVM_BOOT_LAYOUT_VERSION,
             command_line,
             None,
-            filesystem_slot,
             filesystem,
             None,
             None,
@@ -3008,7 +3008,6 @@ mod tests {
         openvmm_defs::microvm::append_microvm_virtio_discovery(
             &mut command_line,
             None,
-            true,
             std::slice::from_ref(filesystem),
             false,
             false,
@@ -3040,8 +3039,7 @@ mod tests {
 
     #[test]
     fn microvm_contract_rejects_a_second_virtio_fs_slot() {
-        // A snapshot of an earlier OpenVMM that attached a second share
-        // records a second virtio-fs device and attachment.
+        // A second virtio-fs device and attachment.
         let contract = generated_filesystem_contract("kvm");
         let mut two_slots = contract.clone();
         let mut device = two_slots
@@ -3061,7 +3059,7 @@ mod tests {
         two_slots.attachments.push(attachment);
         let error = validate_machine_contract_shape(&two_slots, 1024, 1).unwrap_err();
         assert!(
-            error.to_string().contains("one virtio-fs slot"),
+            error.to_string().contains("other than the microVM's slot"),
             "{error:#}"
         );
 
@@ -3071,7 +3069,7 @@ mod tests {
         manifest.machine_contract = Some(two_slots);
         let error = validate_microvm_machine_contract(&manifest, &contract).unwrap_err();
         assert!(
-            error.to_string().contains("one virtio-fs slot"),
+            error.to_string().contains("other than the microVM's slot"),
             "{error:#}"
         );
     }
@@ -3080,42 +3078,26 @@ mod tests {
     fn microvm_contract_builder_requires_the_exact_filesystem_bootstrap() {
         let filesystem = workspace_filesystem();
         let command_line = filesystem_command_line(&filesystem);
-        let contract = filesystem_contract(
-            "kvm",
-            command_line.clone(),
-            true,
-            workspace_source(&filesystem),
-        )
-        .unwrap();
+        let contract =
+            filesystem_contract("kvm", command_line.clone(), workspace_source(&filesystem))
+                .unwrap();
         assert_eq!(
             contract.microvm_filesystem.as_ref().unwrap().denied_paths,
             ["secrets"]
         );
 
-        // The filesystem occupies the reserved slot.
-        assert!(
-            filesystem_contract(
-                "kvm",
-                command_line.clone(),
-                false,
-                workspace_source(&filesystem)
-            )
-            .is_err()
-        );
         // The contract requires the slot's discovery token once and the
         // bootstrap tokens exactly.
-        let discovery = " virtio_mmio.device=0x1000@0xd0001000:6";
+        let discovery = " virtio_mmio.device=0x1000@0xd0001000:17";
         for invalid in [
             command_line.replace(discovery, ""),
             command_line.replace(discovery, &format!("{discovery}{discovery}")),
             format!("{command_line} virtfs_mode=ro"),
             format!("{command_line} virtfs_aggregate=1"),
         ] {
-            assert!(
-                filesystem_contract("kvm", invalid, true, workspace_source(&filesystem)).is_err()
-            );
+            assert!(filesystem_contract("kvm", invalid, workspace_source(&filesystem)).is_err());
         }
-        let error = filesystem_contract("kvm", command_line, true, None).unwrap_err();
+        let error = filesystem_contract("kvm", command_line, None).unwrap_err();
         assert!(error.to_string().contains("saved policy"), "{error:#}");
     }
 
@@ -3195,7 +3177,6 @@ mod tests {
             let contract = filesystem_contract(
                 source_hypervisor,
                 filesystem_command_line(&config),
-                true,
                 aggregate_source(&config, &roots),
             )
             .unwrap();
@@ -3261,13 +3242,11 @@ mod tests {
         let contract = filesystem_contract(
             "kvm",
             filesystem_command_line(&config),
-            true,
             aggregate_source(&config, &roots),
         )
         .unwrap();
         let filesystem = contract.microvm_filesystem.as_ref().unwrap();
-        // A directory child records no kind, as snapshots that predate file
-        // children do.
+        // A directory child records no kind.
         assert_eq!(
             filesystem
                 .children
@@ -3317,7 +3296,6 @@ mod tests {
         let contract = filesystem_contract(
             "kvm",
             filesystem_command_line(&config),
-            true,
             aggregate_source(&config, &roots),
         )
         .unwrap();
@@ -3354,14 +3332,12 @@ mod tests {
         let mut source = aggregate_source(&config, &roots).unwrap();
         source.attachment.identity = vec![0; 32];
         assert!(
-            filesystem_contract("kvm", filesystem_command_line(&config), true, Some(source))
-                .is_err()
+            filesystem_contract("kvm", filesystem_command_line(&config), Some(source)).is_err()
         );
         let mut source = aggregate_source(&config, &roots).unwrap();
         source.children.pop();
         assert!(
-            filesystem_contract("kvm", filesystem_command_line(&config), true, Some(source))
-                .is_err()
+            filesystem_contract("kvm", filesystem_command_line(&config), Some(source)).is_err()
         );
     }
 
@@ -3373,7 +3349,7 @@ mod tests {
         assert_eq!(console.state_unit_name, "virtio-console-3489669120");
         assert_eq!(console.ranges[0].start, 0xd000_2000);
         assert_eq!(console.ranges[0].length, 0x1000);
-        assert_eq!(console.irq, Some(7));
+        assert_eq!(console.irq, Some(18));
         assert_eq!(console.transport, "virtio-mmio");
         // Indirect descriptors, event index, and virtio version 1: no console
         // size and no access-platform.
@@ -3425,7 +3401,7 @@ mod tests {
         assert_eq!(control.state_unit_name, "virtio-control-console-3489689600");
         assert_eq!(control.ranges[0].start, 0xd000_7000);
         assert_eq!(control.ranges[0].length, 0x1000);
-        assert_eq!(control.irq, Some(3));
+        assert_eq!(control.irq, Some(23));
         assert_eq!(control.transport, "virtio-mmio");
         assert_eq!(control.feature_banks, boot.feature_banks);
         assert_eq!(control.queue_max_sizes, [256, 256]);
@@ -3463,15 +3439,19 @@ mod tests {
     }
 
     #[test]
-    fn generated_microvm_network_contract_has_backend_specific_fixed_abi() {
-        for (source_hypervisor, irq) in [("kvm", 10), ("mshv", 10), ("whp", 5)] {
+    fn generated_microvm_network_contract_has_one_fixed_abi_on_every_backend() {
+        for source_hypervisor in ["kvm", "mshv", "whp"] {
             let contract = generated_network_contract(source_hypervisor);
-            let network_device = contract.devices.last().unwrap();
+            let network_device = contract
+                .devices
+                .iter()
+                .find(|device| device.kind == "virtio-net")
+                .unwrap();
             assert_eq!(network_device.stable_id, "net:microvm0");
             assert_eq!(network_device.state_unit_name, "virtio-net-3489660928");
             assert_eq!(network_device.ranges[0].start, 0xd000_0000);
             assert_eq!(network_device.ranges[0].length, 0x1000);
-            assert_eq!(network_device.irq, Some(irq));
+            assert_eq!(network_device.irq, Some(16));
             assert_eq!(network_device.transport, "virtio-mmio");
             assert_eq!(network_device.feature_banks, [0x20, 0x1]);
             assert_eq!(network_device.queue_count, 2);
@@ -3668,7 +3648,7 @@ mod tests {
             assert_eq!(filesystem_device.state_unit_name, "virtiofs-3489665024");
             assert_eq!(filesystem_device.ranges[0].start, 0xd000_1000);
             assert_eq!(filesystem_device.ranges[0].length, 0x1000);
-            assert_eq!(filesystem_device.irq, Some(6));
+            assert_eq!(filesystem_device.irq, Some(17));
             assert_eq!(filesystem_device.transport, "virtio-mmio");
             assert_eq!(filesystem_device.feature_banks, [0x3000_0000, 0x0000_0001]);
             assert_eq!(filesystem_device.queue_count, 2);
@@ -3713,7 +3693,7 @@ mod tests {
         assert_eq!(filesystem.stable_id, "fs:microvm0");
         assert_eq!(filesystem.state_unit_name, "virtiofs-3489665024");
         assert_eq!(filesystem.ranges[0].start, 0xd000_1000);
-        assert_eq!(filesystem.irq, Some(6));
+        assert_eq!(filesystem.irq, Some(17));
     }
 
     #[test]
@@ -3737,7 +3717,7 @@ mod tests {
         for mode in ["vmm", "root", "Caller"] {
             assert!(snapshot_microvm_filesystem_owner(mode).is_err());
         }
-        // VMM ownership keeps the encoding of snapshots that predate the field.
+        // VMM ownership records no mode.
         for (owner, mode) in [
             (MicrovmFilesystemOwner::Vmm, ""),
             (MicrovmFilesystemOwner::Caller, "caller"),
@@ -3858,7 +3838,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_microvm_network_contract_rejects_legacy_missing_profile() {
+    fn validate_microvm_network_contract_rejects_a_missing_profile() {
         let contract = generated_network_contract("whp");
         let mut manifest = test_manifest();
         manifest.memory_size_bytes = 1024;
@@ -3922,33 +3902,10 @@ mod tests {
         let mut manifest = test_manifest();
         let expected = test_machine_contract();
         let mut contract = expected.clone();
-        contract.microvm_abi_version = 1;
+        contract.microvm_abi_version = openvmm_defs::microvm::MICROVM_ABI_VERSION + 1;
         manifest.machine_contract = Some(contract);
         let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
-        assert!(err.to_string().contains("ABI version 1 is unsupported"));
-    }
-
-    #[test]
-    fn abi_v2_contracts_are_refused_by_their_version() {
-        // Version 2 offered access-platform on every device but the NIC, and
-        // the console size, so a console of version 2 records other feature
-        // banks than one of version 3. Restore refuses such a contract by its
-        // version, before it compares the devices.
-        const REFUSAL: &str =
-            "snapshot microVM ABI version 2 is unsupported; this OpenVMM supports version 3";
-        let mut contract = generated_console_contract();
-        contract.microvm_abi_version = 2;
-        contract.devices.last_mut().unwrap().feature_banks = vec![0x3000_0001, 0x0000_0003];
-        let err = validate_supported_microvm_contract(&contract).unwrap_err();
-        assert_eq!(err.to_string(), REFUSAL);
-
-        let mut manifest = test_manifest();
-        let expected = test_machine_contract();
-        let mut contract = expected.clone();
-        contract.microvm_abi_version = 2;
-        manifest.machine_contract = Some(contract);
-        let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
-        assert_eq!(err.to_string(), REFUSAL);
+        assert!(err.to_string().contains("ABI version 2 is unsupported"));
     }
 
     #[test]
@@ -4014,12 +3971,12 @@ mod tests {
         let mut manifest = test_manifest();
         let expected = test_machine_contract();
         let mut contract = expected.clone();
-        contract.boot_layout_version = 1;
+        contract.boot_layout_version = MICROVM_BOOT_LAYOUT_VERSION + 1;
         manifest.machine_contract = Some(contract);
         let err = validate_microvm_machine_contract(&manifest, &expected).unwrap_err();
         assert!(
             err.to_string()
-                .contains("boot layout version 1 is unsupported")
+                .contains("boot layout version 2 is unsupported")
         );
     }
 
@@ -4032,7 +3989,7 @@ mod tests {
             assert_eq!(topology.cores_per_die, processor_count);
             assert_eq!(topology.threads_per_core, 1);
             assert_eq!(topology.apic_ids, (0..processor_count).collect::<Vec<_>>());
-            assert_eq!(MICROVM_BOOT_LAYOUT_VERSION, 2);
+            assert_eq!(MICROVM_BOOT_LAYOUT_VERSION, 1);
         }
 
         for processor_count in [0, 3, 5, 16] {
@@ -4214,7 +4171,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_memory_contract_rejects_malformed_and_legacy_snapshots() {
+    fn restore_memory_contract_rejects_malformed_and_fixed_snapshots() {
         const MB: u64 = 1024 * 1024;
         const GB: u64 = 1024 * MB;
 
@@ -4245,10 +4202,10 @@ mod tests {
                 .contains("unsupported")
         );
 
-        let mut legacy = test_manifest();
-        legacy.machine_contract = Some(test_machine_contract());
+        let mut fixed = test_manifest();
+        fixed.machine_contract = Some(test_machine_contract());
         assert!(
-            validate_restore_memory_target(&legacy, 1024)
+            validate_restore_memory_target(&fixed, 1024)
                 .unwrap_err()
                 .to_string()
                 .contains("does not declare")
@@ -4265,7 +4222,6 @@ mod tests {
                 MICROVM_BOOT_LAYOUT_VERSION,
                 "console=hvc0".to_owned(),
                 None,
-                false,
                 None,
                 None,
                 None,
@@ -4334,7 +4290,6 @@ mod tests {
         openvmm_defs::microvm::append_microvm_virtio_discovery(
             &mut command_line,
             None,
-            false,
             &[],
             true,
             true,
@@ -4376,7 +4331,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v3_snapshot_tier_contract_is_canonical() {
+    fn snapshot_tier_contract_is_canonical() {
         let scratch = vec![0x5a; 512];
         let mut manifest = paired_scratch_manifest(&scratch);
         validate_manifest_contents(&manifest).unwrap();
@@ -4691,10 +4646,11 @@ mod tests {
             "earlycon=xe9 console=hvc1 reboot=t panic=-1 \
                   nvx_sandbox=1 nvx_config=0xd0010000,65536 nr_cpus=2 \
                  nvx_snapshot_tier=platform \
-                 virtio_mmio.device=0x1000@0xd0002000:7 \
-                 virtio_mmio.device=0x1000@0xd0003000:4 \
-                 virtio_mmio.device=0x1000@0xd0006000:11 \
-             virtio_mmio.device=0x1000@0xd0007000:3 \
+                 virtio_mmio.device=0x1000@0xd0001000:17 \
+                 virtio_mmio.device=0x1000@0xd0002000:18 \
+                 virtio_mmio.device=0x1000@0xd0003000:19 \
+                 virtio_mmio.device=0x1000@0xd0006000:22 \
+             virtio_mmio.device=0x1000@0xd0007000:23 \
              nvx_control_tty=hvc2"
         );
         validate_manifest_contents(&manifest).unwrap();
@@ -4955,7 +4911,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v3_contract_rejects_scratch_without_a_lower_layer() {
+    fn contract_rejects_scratch_without_a_lower_layer() {
         let scratch = vec![0x5a_u8; 1024];
         let mut manifest = paired_scratch_manifest(&scratch);
         manifest
@@ -4975,7 +4931,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v3_contract_rejects_the_retired_runtime_and_custom_layers() {
+    fn contract_rejects_unknown_sandbox_block_roles() {
         let scratch = vec![0x5a_u8; 1024];
         for role in ["runtime", "custom"] {
             // In place of the distro layer.

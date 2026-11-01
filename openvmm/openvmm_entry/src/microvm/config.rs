@@ -15,7 +15,6 @@ use super::console::validate_microvm_console_attachment_namespace;
 use super::filesystem::EffectiveMicrovmFilesystem;
 use super::filesystem::MicrovmFilesystemRequest;
 use super::filesystem::effective_microvm_filesystem;
-use super::filesystem::microvm_filesystem_slot_from_snapshot;
 use super::network::EffectiveMicrovmNetwork;
 use super::network::effective_microvm_network;
 use super::network::microvm_ingress;
@@ -74,7 +73,6 @@ pub(crate) struct MicrovmConfigBuilder<'a> {
     restore: &'a MicrovmRestore,
     active: bool,
     network: Option<EffectiveMicrovmNetwork>,
-    filesystem_slot: bool,
     filesystem: Option<EffectiveMicrovmFilesystem>,
     gateway_dns: Option<std::net::IpAddr>,
     console: Option<ConsoleEndpoint>,
@@ -101,14 +99,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
             effective_microvm_network(opt, restore_machine_contract)?
         } else {
             None
-        };
-        let filesystem_slot = if active {
-            restore_machine_contract
-                .map(microvm_filesystem_slot_from_snapshot)
-                .transpose()?
-                .unwrap_or(true)
-        } else {
-            false
         };
         let filesystem = if active {
             effective_microvm_filesystem(
@@ -231,7 +221,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
             restore,
             active,
             network,
-            filesystem_slot,
             filesystem,
             gateway_dns,
             console,
@@ -406,6 +395,12 @@ impl<'a> MicrovmConfigBuilder<'a> {
                         .filter(|_| block.role == MicrovmSandboxBlockRole::Distro),
                 )
                 .await?;
+        }
+        if let Some((file, path)) = &self.restore.claimed_scratch {
+            let file = file
+                .try_clone()
+                .context("failed to duplicate the claimed scratch handle")?;
+            storage.add_microvm_claimed_scratch(file, path)?;
         }
         if let Some(geometry) = self.restore.absent_scratch {
             storage.add_microvm_absent_scratch(geometry);
@@ -815,12 +810,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
             let has_control_console = cfg.virtio_devices.iter().any(|(_, device)| {
                 device.id() == openvmm_defs::microvm::MICROVM_VIRTIO_CONTROL_CONSOLE_ID
             });
-            let network_irq = cfg
-                .microvm
-                .network
-                .as_ref()
-                .map(|_| openvmm_defs::microvm::microvm_virtio_net_irq(requested_hypervisor))
-                .transpose()?;
             let ingress = self
                 .network
                 .as_ref()
@@ -829,8 +818,7 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 .microvm
                 .network
                 .as_ref()
-                .zip(network_irq)
-                .map(|(network, irq)| (network, irq, self.gateway_dns, ingress));
+                .map(|network| (network, self.gateway_dns, ingress));
             if let Some(snapshot_tier) = opt.microvm.snapshot_tier {
                 anyhow::ensure!(
                     !cmdline
@@ -847,7 +835,6 @@ impl<'a> MicrovmConfigBuilder<'a> {
             openvmm_defs::microvm::append_microvm_virtio_discovery(
                 cmdline,
                 network,
-                self.filesystem_slot,
                 &cfg.microvm.filesystems,
                 has_console,
                 has_control_console,
