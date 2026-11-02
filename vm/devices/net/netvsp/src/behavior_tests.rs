@@ -1273,13 +1273,16 @@ async fn assert_inaccessible_legacy_parameter_offsets(channel: &mut TestNicChann
 async fn malformed_legacy_parameters_return_precise_failures(driver: DefaultDriver) {
     let mut device = nic(&driver).await;
     let mut channel = ready_channel(&mut device).await;
+    // An unrecognized keyword is accepted whatever its value is, so the cases
+    // with no digit in the value name a keyword that is parsed as a number.
+    let handled: Vec<_> = "*LsoV2IPv4".encode_utf16().collect();
     for data in [
         config(&vec![b'a' as u16; 128], &[b'0' as u16]),
         config(&[b'a' as u16], &vec![b'0' as u16; 128]),
         config(&[0xd800], &[b'0' as u16]),
         config(&[b'a' as u16], &[0xd800]),
-        config(&[b'a' as u16], &[b'x' as u16]),
-        config(&[b'a' as u16], &[]),
+        config(&handled, &[b'x' as u16]),
+        config(&handled, &[]),
     ] {
         assert_set_status(
             &mut channel,
