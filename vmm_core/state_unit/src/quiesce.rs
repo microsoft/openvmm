@@ -21,9 +21,10 @@ impl StateUnits {
     /// [`Self::resume_input_after_save`].
     ///
     /// Sends the request to every unit, running or stopped, and waits for every
-    /// unit, without a deadline: a unit that does not answer stalls the gate.
-    /// Fails, once every unit has answered, if any reported an error or could
-    /// not be reached; the units that did stop their input resume it with
+    /// unit, without a deadline: a unit that does not answer stalls the gate,
+    /// and the log names it while it waits. Fails, once every unit has
+    /// answered, if any reported an error or could not be reached; the units
+    /// that did stop their input resume it with
     /// [`Self::resume_input_after_save`].
     ///
     /// As with the other transitions, drive the returned future to completion,
