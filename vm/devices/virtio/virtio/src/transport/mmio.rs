@@ -415,6 +415,10 @@ impl ChangeDeviceState for VirtioMmioDevice {
         self.core.start(&mut self.mmio);
     }
 
+    async fn confirm_start(&mut self) -> anyhow::Result<()> {
+        self.core.confirm_start().await
+    }
+
     fn quiesce_input(&mut self) -> InputGateWait {
         self.core.quiesce_input()
     }

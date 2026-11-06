@@ -909,6 +909,10 @@ impl ChangeDeviceState for VirtioPciDevice {
         self.core.start(&mut self.pci);
     }
 
+    async fn confirm_start(&mut self) -> anyhow::Result<()> {
+        self.core.confirm_start().await
+    }
+
     fn quiesce_input(&mut self) -> InputGateWait {
         self.core.quiesce_input()
     }
