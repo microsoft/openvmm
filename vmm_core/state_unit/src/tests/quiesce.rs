@@ -187,6 +187,10 @@ async fn an_unreachable_unit_fails_the_input_gate(driver: DefaultDriver) {
                 panic!("expected a start request");
             };
             rpc.complete(());
+            let Ok(StateRequest::ConfirmStart(rpc)) = recv.recv().await else {
+                panic!("expected a start confirmation request");
+            };
+            rpc.complete(Ok(()));
         })
         .unwrap();
     units.start().await.unwrap();

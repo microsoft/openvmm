@@ -5536,6 +5536,8 @@ trait TestTransport {
     fn stop(&mut self) -> impl Future<Output = ()>;
     /// Drive ChangeDeviceState::start().
     fn start(&mut self);
+    /// Drive ChangeDeviceState::confirm_start().
+    fn confirm_start(&mut self) -> impl Future<Output = anyhow::Result<()>>;
     /// Drive ChangeDeviceState::quiesce_input().
     fn quiesce_input(&mut self) -> InputGateWait;
     /// Drive ChangeDeviceState::resume_input().
@@ -5643,6 +5645,9 @@ impl TestTransport for MmioTestTransport {
     }
     fn start(&mut self) {
         ChangeDeviceState::start(&mut self.dev);
+    }
+    async fn confirm_start(&mut self) -> anyhow::Result<()> {
+        ChangeDeviceState::confirm_start(&mut self.dev).await
     }
     fn quiesce_input(&mut self) -> InputGateWait {
         ChangeDeviceState::quiesce_input(&mut self.dev)
@@ -5809,6 +5814,9 @@ impl TestTransport for PciTestTransport {
     }
     fn start(&mut self) {
         ChangeDeviceState::start(&mut self.dev);
+    }
+    async fn confirm_start(&mut self) -> anyhow::Result<()> {
+        ChangeDeviceState::confirm_start(&mut self.dev).await
     }
     fn quiesce_input(&mut self) -> InputGateWait {
         ChangeDeviceState::quiesce_input(&mut self.dev)

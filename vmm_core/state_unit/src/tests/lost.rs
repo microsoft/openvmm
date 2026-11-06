@@ -52,8 +52,8 @@ fn assert_unanswered(error: StateTransitionError, op: &str, name: &str) {
     );
 }
 
-/// Checks that a start, reset, save, and restore of `units` each fail
-/// because the unit named `name` is in a terminal state.
+/// Checks that a start, reset, save, and restore of `units` each fail because
+/// the unit named `name` is in a terminal state.
 async fn assert_terminal(units: &mut StateUnits, name: &str) {
     let error = format!("{:#}", units.start().await.unwrap_err());
     assert!(
