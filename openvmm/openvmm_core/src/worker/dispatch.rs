@@ -4496,10 +4496,15 @@ impl LoadedVm {
                             rpc.complete(Err(RemoteError::new(
                                 error.context("failed to resume VM"),
                             )));
-                            // The failed start left state units that can never
-                            // start again. Tear the VM down, as after a failed
-                            // restart.
-                            break;
+                            // A failed start that left state units running
+                            // left units that can never start again. Tear the
+                            // VM down, as after a failed restart. One that
+                            // stopped every unit again, as a failed start
+                            // confirmation does, leaves the VM paused, and a
+                            // later resume can start it again.
+                            if self.state_units.is_running() {
+                                break;
+                            }
                         }
                     },
                     VmRpc::Pause(rpc) => {
