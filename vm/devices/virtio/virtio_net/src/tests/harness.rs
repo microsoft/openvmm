@@ -330,6 +330,15 @@ impl TestHarness {
     /// Replaces the harness device with one built for save and restore over a
     /// [`ForkMockEndpoint`].
     pub(super) fn new_save_restore(driver: &DefaultDriver) -> Self {
+        Self::new_save_restore_over(driver, |endpoint| endpoint)
+    }
+
+    /// Replaces the harness device with one built for save and restore over
+    /// the endpoint that `wrap` makes of a [`ForkMockEndpoint`].
+    pub(super) fn new_save_restore_over(
+        driver: &DefaultDriver,
+        wrap: impl FnOnce(Box<dyn Endpoint>) -> Box<dyn Endpoint>,
+    ) -> Self {
         let mut harness = Self::new(driver);
         let (queue_tx, queue_handle_rx) = mesh::channel();
         let (queue_config_tx, queue_config_rx) = mesh::channel();
@@ -343,7 +352,7 @@ impl TestHarness {
             },
             egress_policy: None,
         };
-        harness.device = build_save_restore(driver, Box::new(endpoint)).unwrap();
+        harness.device = build_save_restore(driver, wrap(Box::new(endpoint))).unwrap();
         harness.queue_handle_rx = queue_handle_rx;
         harness.queue_config_rx = queue_config_rx;
         harness.endpoint_action_tx = endpoint_action_tx;
