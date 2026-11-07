@@ -1416,6 +1416,130 @@ mod tests {
         }
     }
 
+    /// Asserts that each of `sources` reads the VM time of `keeper`: its stop
+    /// time while VM time is stopped or, while VM time runs, the clock that
+    /// the keeper started, anchored at the keeper's start timestamp.
+    #[track_caller]
+    fn assert_keeper_time(keeper: &VmTimeKeeper, sources: &[&VmTimeAccess]) {
+        match keeper.time {
+            super::TimeState::Stopped(vmtime) => {
+                for source in sources {
+                    assert_eq!(source.now(), vmtime, "{}", source.name);
+                    assert_eq!(source.host_time(vmtime), None, "{}", source.name);
+                }
+            }
+            super::TimeState::Started(start) => {
+                for source in sources {
+                    assert_eq!(
+                        source.host_time(start.vmtime),
+                        Some(start.os_time()),
+                        "{}",
+                        source.name
+                    );
+                    let before = keeper.time.now(Instant::now()).vmtime;
+                    let now = source.now();
+                    let after = keeper.time.now(Instant::now()).vmtime;
+                    assert!(
+                        !now.is_before(before) && !after.is_before(now),
+                        "{}: {before:?} {now:?} {after:?}",
+                        source.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// Checks that a timeout of `access` fires once VM time reaches it.
+    async fn check_timeout_fires(driver: &DefaultDriver, access: &mut VmTimeAccess) {
+        let deadline = access.now().wrapping_add(Duration::from_millis(10));
+        access.set_timeout(deadline);
+        let mut timer = PolledTimer::new(driver);
+        futures::select! {
+            _ = timer.sleep(Duration::from_secs(10)).fuse() => panic!("unexpected timeout"),
+            now = poll_fn(|cx| access.poll_timeout(cx)).fuse() => {
+                assert!(now.is_after(deadline));
+            }
+        }
+    }
+
+    /// Builds a source in each keeper state, with VM time stopped or running,
+    /// from 0 or from a restored later time. The new source reads the keeper's
+    /// VM time and then follows the keeper's stops, starts, resets, and
+    /// restores, like a source built before.
+    #[async_test]
+    async fn test_late_vmtime_source_in_every_keeper_state(driver: DefaultDriver) {
+        let zero = VmTime::from_100ns(0);
+        let later = VmTime::from_100ns(1_000_000);
+        for (vmtime, running) in [(zero, false), (later, false), (zero, true), (later, true)] {
+            let mut keeper = VmTimeKeeper::new(&driver, zero);
+            let existing = keeper
+                .builder()
+                .build(&driver)
+                .await
+                .unwrap()
+                .access("existing");
+            keeper.restore(SavedState::from_vmtime(vmtime)).await;
+            if running {
+                keeper.start().await;
+            }
+            let mut access = keeper.builder().build(&driver).await.unwrap().access("new");
+            assert_keeper_time(&keeper, &[&existing, &access]);
+            if !running {
+                keeper.start().await;
+                assert_keeper_time(&keeper, &[&existing, &access]);
+            }
+            check_timeout_fires(&driver, &mut access).await;
+            let before_stop = access.now();
+            keeper.stop().await;
+            assert!(!keeper.save().vmtime.is_before(before_stop));
+            assert_keeper_time(&keeper, &[&existing, &access]);
+            keeper.reset().await;
+            assert_keeper_time(&keeper, &[&existing, &access]);
+            keeper
+                .restore(SavedState::from_vmtime(VmTime::from_100ns(5_000_000)))
+                .await;
+            assert_keeper_time(&keeper, &[&existing, &access]);
+            keeper.start().await;
+            assert_keeper_time(&keeper, &[&existing, &access]);
+            check_timeout_fires(&driver, &mut access).await;
+            keeper.stop().await;
+            assert_keeper_time(&keeper, &[&existing, &access]);
+        }
+    }
+
+    /// Builds a source just before and one just after each of the keeper's
+    /// restores, starts, and stops. The keeper handles registrations and
+    /// requests one at a time, so a source registered before a request
+    /// receives it with the sources built earlier, and one registered after it
+    /// starts from the state that the request left. Every source then reads
+    /// the keeper's VM time.
+    #[async_test]
+    async fn test_late_vmtime_sources_around_keeper_requests(driver: DefaultDriver) {
+        let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let mut sources = Vec::new();
+        for round in 1..=4 {
+            for request in ["restore", "start", "stop"] {
+                let before = keeper.builder().build(&driver).await.unwrap();
+                sources.push(before.access(format!("before {request} {round}")));
+                match request {
+                    "restore" => {
+                        keeper
+                            .restore(SavedState::from_vmtime(VmTime::from_100ns(
+                                round * 1_000_000,
+                            )))
+                            .await
+                    }
+                    "start" => keeper.start().await,
+                    "stop" => keeper.stop().await,
+                    _ => unreachable!(),
+                }
+                let after = keeper.builder().build(&driver).await.unwrap();
+                sources.push(after.access(format!("after {request} {round}")));
+                assert_keeper_time(&keeper, &sources.iter().collect::<Vec<_>>());
+            }
+        }
+    }
+
     #[async_test]
     async fn test_multi_vmtime(driver: DefaultDriver) {
         let mut keeper = VmTimeKeeper::with_stop_clock(&driver, VmTime::from_100ns(0), || Some(7));
