@@ -31,6 +31,7 @@ use inspect::Inspect;
 use inspect::InspectMut;
 use mesh::MeshPayload;
 use mesh::payload::Protobuf;
+use mesh::rpc::PendingRpc;
 use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend;
 use pal_async::driver::Driver;
@@ -379,6 +380,16 @@ impl TimerState {
 }
 
 /// A time keeper, which tracks the current time and all waiters.
+///
+/// Dropping the future of one of its methods leaves the keeper consistent.
+/// Once a method has asked the time keeping tasks to start, stop, or reset VM
+/// time, that change happens even if the method's future is dropped before it
+/// completes. A stop whose future is dropped stays pending until the next call
+/// to [`stop`](Self::stop), [`start`](Self::start), [`reset`](Self::reset),
+/// [`restore`](Self::restore), or [`advance`](Self::advance), which finishes it
+/// first; `stop` then returns without stopping VM time again.
+/// [`save`](Self::save) cannot wait for a pending stop, so await `stop` again
+/// before saving.
 #[derive(Debug, InspectMut)]
 pub struct VmTimeKeeper {
     #[inspect(skip)]
@@ -395,6 +406,11 @@ pub struct VmTimeKeeper {
     /// advance set one.
     #[inspect(skip)]
     resumed: Option<Instant>,
+    /// The result of a stop that the primary keeper has not yet returned,
+    /// kept here rather than in the stop's future so that dropping that
+    /// future does not lose it. `time` stays started until it arrives.
+    #[inspect(skip)]
+    stopping: Option<PendingRpc<StoppedTime>>,
 }
 
 // UNSAFETY: Needed to derive SavedStateRoot in the same crate it is declared
@@ -553,6 +569,7 @@ impl VmTimeKeeper {
             time,
             stop_host_time: None,
             resumed: None,
+            stopping: None,
             req_send,
             builder: VmTimeSourceBuilder { new_send },
             _task: task,
@@ -560,7 +577,16 @@ impl VmTimeKeeper {
     }
 
     /// Saves the time state.
+    ///
+    /// VM time must be stopped. This method cannot wait for a pending stop,
+    /// whose future was dropped before it completed, so it panics instead of
+    /// saving a time that the stop has not reconciled. Await
+    /// [`stop`](Self::stop) again to finish the stop first.
     pub fn save(&self) -> SavedState {
+        assert!(
+            self.stopping.is_none(),
+            "VM time is still stopping; await `stop` before saving"
+        );
         SavedState {
             vmtime: self.time.stop_time().expect("should be stopped"),
             stop_host_time: self.stop_host_time,
@@ -573,7 +599,7 @@ impl VmTimeKeeper {
             vmtime,
             stop_host_time: _,
         } = state;
-        self.reset_to(vmtime).await
+        self.reset_to(vmtime, None).await
     }
 
     /// Advances stopped VM time by `duration`, the time that passed while it
@@ -582,19 +608,22 @@ impl VmTimeKeeper {
     /// then runs from `resumed` once it starts, rather than from the start,
     /// so that it keeps in step with those clocks.
     pub async fn advance(&mut self, duration: Duration, resumed: Instant) {
+        self.finish_stop().await;
         let vmtime = self
             .time
             .stop_time()
             .expect("VM time must be stopped before advancing")
             .wrapping_add(duration);
-        self.reset_to(vmtime).await;
-        self.resumed = Some(resumed);
+        self.reset_to(vmtime, Some(resumed)).await;
     }
 
-    async fn reset_to(&mut self, vmtime: VmTime) {
+    /// Resets VM time to `vmtime`, which runs from `resumed`, if any, once it
+    /// starts.
+    async fn reset_to(&mut self, vmtime: VmTime, resumed: Option<Instant>) {
+        self.finish_stop().await;
         assert!(!self.time.is_started(), "should be stopped");
         self.stop_host_time = None;
-        self.resumed = None;
+        self.resumed = resumed;
         self.time = TimeState::Stopped(vmtime);
         self.req_send
             .call(KeeperRequest::Reset, vmtime)
@@ -604,13 +633,14 @@ impl VmTimeKeeper {
 
     /// Reset the VM time to 0.
     pub async fn reset(&mut self) {
-        self.reset_to(VmTime::from_100ns(0)).await
+        self.reset_to(VmTime::from_100ns(0), None).await
     }
 
     /// Starts the timer, so that the current time will increase: from the
     /// instant that a preceding [`Self::advance`] named, and otherwise from
     /// now.
     pub async fn start(&mut self) {
+        self.finish_stop().await;
         let vmtime = self.time.stop_time().expect("should be stopped");
         self.stop_host_time = None;
         let now = Instant::now();
@@ -625,11 +655,29 @@ impl VmTimeKeeper {
     }
 
     /// Stops the timer, so that the current time will stop increasing.
+    ///
+    /// If a stop whose future was dropped is pending, finishes that stop
+    /// instead of stopping again.
     pub async fn stop(&mut self) {
-        assert!(self.time.is_started(), "should be running");
-        let stop_time = self.req_send.call(KeeperRequest::Stop, ()).await.unwrap();
-        self.time = TimeState::Stopped(stop_time.vmtime);
-        self.stop_host_time = stop_time.host_time;
+        if self.stopping.is_none() {
+            assert!(self.time.is_started(), "should be running");
+            self.stopping = Some(self.req_send.call(KeeperRequest::Stop, ()));
+        }
+        self.finish_stop().await;
+    }
+
+    /// Finishes a pending stop, if any, by adopting the VM time at which the
+    /// primary keeper stopped VM time and its stop clock's reading then.
+    ///
+    /// The stop's result stays in `self.stopping` until it arrives, so that
+    /// dropping this future leaves the stop pending instead of losing it.
+    async fn finish_stop(&mut self) {
+        if let Some(stopping) = &mut self.stopping {
+            let stopped = stopping.await.unwrap();
+            self.stopping = None;
+            self.time = TimeState::Stopped(stopped.vmtime);
+            self.stop_host_time = stopped.host_time;
+        }
     }
 
     /// Returns a time source builder, which can be used to spawn tasks that
@@ -1134,6 +1182,9 @@ impl VmTimerPeriodic {
         }
     }
 }
+
+#[cfg(test)]
+mod cancel_tests;
 
 #[cfg(test)]
 mod tests {
