@@ -3891,13 +3891,24 @@ impl LoadedVm {
         Ok(true)
     }
 
-    async fn pause(&mut self) -> bool {
+    /// Pauses the VM, returning true if it was running.
+    ///
+    /// Fails if a state unit does not stop. The VM no longer runs then, but
+    /// state units still may, which [`Self::units_left_running`] reports.
+    async fn pause(&mut self) -> anyhow::Result<bool> {
         if !self.running {
-            return false;
+            return Ok(false);
         }
-        self.state_units.stop().await;
         self.running = false;
-        true
+        self.state_units.stop().await?;
+        Ok(true)
+    }
+
+    /// Returns true if state units run while the VM does not, as a failed
+    /// stop, or a start whose rollback did not stop every unit, leaves them.
+    /// They can never start again, so the VM must be torn down.
+    fn units_left_running(&self) -> bool {
+        self.state_units.is_running() && !self.running
     }
 
     /// Assign PCI bus numbers and BAR addresses for all boot modes.
@@ -3940,10 +3951,16 @@ impl LoadedVm {
         .context("PCI resource assignment failed");
 
         // Stop state units again; the caller will resume normally.
-        self.state_units.stop().await;
+        let stopped = self
+            .state_units
+            .stop()
+            .await
+            .context("failed to stop devices after PCI resource assignment");
         drop(stop_guard);
 
-        result
+        // Devices that did not stop can never start again, which outweighs a
+        // failed assignment.
+        stopped.and(result)
     }
 
     pub async fn run(
@@ -3983,6 +4000,13 @@ impl LoadedVm {
         let mut deferred = VecDeque::new();
 
         loop {
+            // A failed stop, or a start whose rollback did not stop every
+            // unit, leaves state units running while the VM is paused. They
+            // can never start again, so tear the VM down.
+            if self.units_left_running() {
+                tracing::error!("state units failed to stop; tearing down the VM");
+                break;
+            }
             let queued = if !device_removal.is_pending() {
                 deferred.pop_front()
             } else {
@@ -4047,6 +4071,7 @@ impl LoadedVm {
                     WorkerRpc::Stop => break,
                     WorkerRpc::Restart(rpc) => {
                         let mut stopped = false;
+                        let mut stop_failed = false;
                         // First run the non-destructive operations.
                         let r = async {
                             let shared_memory = self.inner.memory_manager.shared_memory_backing();
@@ -4056,7 +4081,10 @@ impl LoadedVm {
                                 );
                             }
                             if self.running {
-                                self.state_units.stop().await;
+                                if let Err(error) = self.state_units.stop().await {
+                                    stop_failed = true;
+                                    return Err(error);
+                                }
                                 stopped = true;
                             }
                             let saved_state = self.save().await?;
@@ -4072,6 +4100,14 @@ impl LoadedVm {
                                 return;
                             }
                             Err(err) => {
+                                if stop_failed {
+                                    // The state units that did not stop can
+                                    // never start again, so tear the VM down.
+                                    rpc.complete(Err(RemoteError::new(err.context(
+                                        "worker restart failed and the VM could not stop",
+                                    ))));
+                                    break;
+                                }
                                 if stopped {
                                     if let Err(start_error) = self.state_units.start().await {
                                         rpc.complete(Err(RemoteError::new(start_error.context(
@@ -4127,7 +4163,9 @@ impl LoadedVm {
                             break;
                         }
                     },
-                    VmRpc::Pause(rpc) => rpc.handle(async |()| self.pause().await).await,
+                    VmRpc::Pause(rpc) => {
+                        rpc.handle_failable(async |()| self.pause().await).await
+                    }
                     VmRpc::Save(rpc) => {
                         rpc.handle_failable(async |()| self.save().await.map(ProtobufMessage::new))
                             .await
@@ -4222,7 +4260,7 @@ impl LoadedVm {
                                 return Err(PulseSaveRestoreError::ResetNotSupported);
                             }
                             self.ensure_acpi_pcie_slots_idle_for_save()?;
-                            let paused = self.pause().await;
+                            let paused = self.pause().await?;
                             self.save_reset_restore().await?;
 
                             if paused {
@@ -4586,8 +4624,8 @@ impl LoadedVm {
     /// the partition, and VMBus.
     async fn teardown(mut self) {
         // Stop the state units whenever they run, not only when the VM does: a
-        // failed start, as in a reset, can leave units running while the VM is
-        // paused, and a unit whose start is uncertain may not answer its stop.
+        // failed start, as in a reset, or a failed stop can leave units running
+        // while the VM is paused, and such a unit may not answer its stop.
         if self.state_units.is_running() {
             self.state_units.stop_for_teardown().await;
         }
@@ -4815,7 +4853,7 @@ impl LoadedVm {
 
     async fn reset(&mut self, reload_firmware: bool) -> anyhow::Result<()> {
         anyhow::ensure!(self.inner.partition.supports_reset(), "reset not supported");
-        let resume = self.pause().await;
+        let resume = self.pause().await?;
 
         self.state_units.reset().await?;
         // TODO: _vmnic
