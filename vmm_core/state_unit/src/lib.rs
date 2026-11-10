@@ -33,6 +33,7 @@
 mod inventory;
 mod quiesce;
 mod start;
+mod stop;
 
 use futures::FutureExt;
 use futures::StreamExt;
@@ -271,6 +272,25 @@ enum State {
     Saving,
     Restoring,
     StartUncertain,
+    StopUncertain,
+    ResetUncertain,
+    SaveUncertain,
+    RestoreUncertain,
+}
+
+impl State {
+    /// Whether a unit in this state never changes state again: a request to
+    /// it was not answered, so its state is unknown.
+    fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            State::StartUncertain
+                | State::StopUncertain
+                | State::ResetUncertain
+                | State::SaveUncertain
+                | State::RestoreUncertain
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -534,7 +554,7 @@ impl StateUnits {
             inner
                 .units
                 .values()
-                .filter(|unit| matches!(unit.state, State::StartUncertain))
+                .filter(|unit| unit.state.is_terminal())
                 .map(|unit| {
                     (
                         unit.name.clone(),
@@ -571,67 +591,46 @@ impl StateUnits {
 
     /// Stops all the state units.
     ///
-    /// This also stops the units whose start is uncertain.
-    pub async fn stop(&mut self) {
-        self.stop_units(false).await
+    /// Stops the units in reverse dependency order. A unit in a terminal state
+    /// may be running, so it is sent a stop request too, and keeps its terminal
+    /// marker. If a unit's task does not answer its stop request, the stop
+    /// fails, the unit is left in a terminal state, and the units that it
+    /// depends on keep running, since it may still use them. The units then
+    /// stay running, so that a later stop can stop them.
+    pub async fn stop(&mut self) -> anyhow::Result<()> {
+        assert!(self.running);
+        let failures = self.stop_in_order(false).await;
+        if failures.is_empty() {
+            self.running = false;
+            Ok(())
+        } else {
+            anyhow::bail!("state units could not stop: {}", failures.join("; "))
+        }
     }
 
     /// Stops all the state units before the VM is torn down.
     ///
-    /// Unlike [`StateUnits::stop`], this does not panic when a unit whose start
-    /// is uncertain does not answer its stop, as when its task has exited. It
-    /// logs the failure and stops the other units, including the units that
-    /// such a unit depends on, since the VM is not run again.
+    /// Unlike [`StateUnits::stop`], this does not fail when a unit does not
+    /// answer its stop request, as when its task has exited. It logs the
+    /// failure and stops the other units, including the units that such a unit
+    /// depends on, since the VM is not run again.
     pub async fn stop_for_teardown(&mut self) {
-        self.stop_units(true).await
-    }
-
-    async fn stop_units(&mut self, for_teardown: bool) {
         assert!(self.running);
-        // Make units whose start is uncertain receive Stop, then restore their
-        // terminal markers after the ordered operation.
-        let uncertain_ids = {
-            let mut inner = self.inner.lock();
-            inner
-                .units
-                .iter_mut()
-                .filter(|(_, unit)| unit.state == State::StartUncertain)
-                .map(|(&id, unit)| {
-                    unit.state = State::Running;
-                    id
-                })
-                .collect::<Vec<_>>()
-        };
-        // Stop units in reverse dependency order so that a dependency is not
-        // stopped before its dependant.
-        self.run_op(
-            "stop",
-            None,
-            if for_teardown { &uncertain_ids } else { &[] },
-            State::Running,
-            State::Stopping,
-            State::Stopped,
-            StateRequest::Stop,
-            |_, _| Some(()),
-            |unit| Some(&unit.dependents),
-        )
-        .await;
-        let mut inner = self.inner.lock();
-        for id in uncertain_ids {
-            if let Some(unit) = inner.units.get_mut(&id) {
-                assert_eq!(unit.state, State::Stopped);
-                unit.state = State::StartUncertain;
-            }
+        for failure in self.stop_in_order(true).await {
+            tracing::error!(failure = %failure, "state unit did not stop for teardown");
         }
         self.running = false;
     }
 
     /// Resets all the state units.
     ///
-    /// Panics if running.
+    /// Fails without sending a request while a unit is in a terminal state,
+    /// whether or not the units run. Otherwise panics if running. A unit whose
+    /// task does not answer its reset request fails the reset, and is left in
+    /// a terminal state.
     pub async fn reset(&mut self) -> Result<(), StateTransitionError> {
-        assert!(!self.running);
         self.check_no_terminal_units("reset")?;
+        assert!(!self.running);
         self.restore_allowed = false;
         // Reset in dependency order so that dependants observe their
         // dependencies' reset state.
@@ -639,10 +638,10 @@ impl StateUnits {
             .run_op(
                 "reset",
                 None,
-                &[],
                 State::Stopped,
                 State::Resetting,
                 State::Stopped,
+                State::ResetUncertain,
                 StateRequest::Reset,
                 |_, _| Some(()),
                 |unit| Some(&unit.dependencies),
@@ -656,20 +655,23 @@ impl StateUnits {
 
     /// Saves all the state units.
     ///
-    /// Panics if running.
+    /// Fails without sending a request while a unit is in a terminal state,
+    /// whether or not the units run. Otherwise panics if running. A unit whose
+    /// task does not answer its save request fails the save, and is left in a
+    /// terminal state.
     pub async fn save(&mut self) -> Result<Vec<SavedStateUnit>, StateTransitionError> {
-        assert!(!self.running);
         self.check_no_terminal_units("save")?;
+        assert!(!self.running);
         // Save can occur in any order since it will not observably mutate
         // state.
         let r = self
             .run_op(
                 "save",
                 None,
-                &[],
                 State::Stopped,
                 State::Saving,
                 State::Stopped,
+                State::SaveUncertain,
                 StateRequest::Save,
                 |_, _| Some(()),
                 |_| None,
@@ -693,13 +695,16 @@ impl StateUnits {
     /// unit-name validation errors leave eligibility unchanged. Saving does not
     /// consume eligibility, and saving restored state before start is supported.
     ///
-    /// Panics if running.
+    /// Fails without sending a request while a unit is in a terminal state,
+    /// whether or not the units run. Otherwise panics if running. A unit whose
+    /// task does not answer its restore request fails the restore, and is left
+    /// in a terminal state.
     pub async fn restore(
         &mut self,
         states: Vec<SavedStateUnit>,
     ) -> Result<(), StateTransitionError> {
-        assert!(!self.running);
         self.check_no_terminal_units("restore")?;
+        assert!(!self.running);
         if !self.restore_allowed {
             return Err(StateTransitionError {
                 op: "restore",
@@ -743,10 +748,10 @@ impl StateUnits {
             .run_op(
                 "restore",
                 None,
-                &[],
                 State::Stopped,
                 State::Restoring,
                 State::Stopped,
+                State::RestoreUncertain,
                 StateRequest::Restore,
                 |id, _| states_by_id.remove(&id).map(|(_, blob)| blob),
                 |unit| Some(&unit.dependencies),
@@ -775,10 +780,6 @@ impl StateUnits {
     /// `unit_ids` is the set of the units whose state should be changed. If
     /// `unit_ids` is `None`, all units change states.
     ///
-    /// `tolerated_ids` is the set of the units whose failure to answer the
-    /// request is logged instead of treated as an unrecoverable unit failure,
-    /// such as the units whose start is uncertain when the VM is torn down.
-    ///
     /// The old state for each unit must be `old_state`. During the operation,
     /// the unit is temporarily places in `interim_state`. When complete, the
     /// unit is placed in `new_state`.
@@ -793,18 +794,23 @@ impl StateUnits {
     /// then communication with the unit is skipped, but the unit still
     /// transitions through the interim and into the new state, and its
     /// dependencies are still waited on by its dependents.
-    async fn run_op<I: 'static, R: 'static + Send>(
+    ///
+    /// A unit whose task does not answer its request, as when the task has
+    /// exited, fails the operation and is left in `uncertain_state`, a terminal
+    /// state, since its state is unknown. A unit that is removed during the
+    /// operation does not fail it.
+    async fn run_op<I: 'static, T: 'static + Send>(
         &self,
         op: &str,
         unit_ids: Option<&[u64]>,
-        tolerated_ids: &[u64],
         old_state: State,
         interim_state: State,
         new_state: State,
-        request: impl Copy + FnOnce(Rpc<I, R>) -> StateRequest,
+        uncertain_state: State,
+        request: impl Copy + FnOnce(FailableRpc<I, T>) -> StateRequest,
         mut input: impl FnMut(u64, &Unit) -> Option<I>,
         mut deps: impl FnMut(&Unit) -> Option<&BTreeSet<u64>>,
-    ) -> Vec<(Arc<str>, R)> {
+    ) -> Vec<(Arc<str>, anyhow::Result<T>)> {
         let mut done = Vec::new();
         let ready_set;
         {
@@ -854,17 +860,20 @@ impl StateUnits {
         .await;
 
         let mut inner = self.inner.lock();
-        let r = results
-            .into_iter()
-            .filter_map(|(name, id, r)| match r {
-                Ok(Some(r)) => Some((name, r)),
-                Ok(None) => None,
+        let mut r = Vec::new();
+        for (name, id, result) in results {
+            match result {
+                Ok(Some(result)) => r.push((name, result.map_err(anyhow::Error::from))),
+                Ok(None) => {}
                 Err(err) => {
-                    inner.unanswered_request(id, tolerated_ids, err);
-                    None
+                    // A unit removed during the operation does not fail it.
+                    if let Some(unit) = inner.units.get_mut(&id) {
+                        unit.state = uncertain_state;
+                        r.push((name, Err(err.into())));
+                    }
                 }
-            })
-            .collect();
+            }
+        }
         for (_, unit) in inner
             .units
             .iter_mut()
@@ -873,10 +882,13 @@ impl StateUnits {
             if unit.state == interim_state {
                 unit.state = new_state;
             } else {
-                assert_eq!(
-                    unit.state, new_state,
+                assert!(
+                    unit.state == new_state || unit.state == uncertain_state,
                     "unit {} in {:?} state, should be {:?} or {:?}",
-                    unit.name, unit.state, interim_state, new_state
+                    unit.name,
+                    unit.state,
+                    interim_state,
+                    new_state
                 );
             }
         }
@@ -904,22 +916,6 @@ impl Inner {
             self.units.iter().map(|(id, unit)| map(*id, unit)).collect()
         };
         ReadySet(Arc::new(units))
-    }
-
-    /// Handles a state change request that unit `id` did not answer.
-    ///
-    /// If the unit is in `tolerated_ids`, log the failure. If the unit was
-    /// removed during the operation, ignore it. Otherwise, panic because unit
-    /// failure is not recoverable. FUTURE: reconsider this position.
-    fn unanswered_request(&self, id: u64, tolerated_ids: &[u64], err: UnitRecvError) {
-        if tolerated_ids.contains(&id) {
-            tracing::error!(
-                error = &err as &dyn std::error::Error,
-                "unit whose start is uncertain did not answer"
-            );
-        } else if self.units.contains_key(&id) {
-            panic!("{:?}", err);
-        }
     }
 }
 
@@ -1152,8 +1148,11 @@ impl Ready {
 #[cfg(test)]
 mod tests {
     mod inventory;
+    mod lost;
     mod quiesce;
     mod start;
+    mod stop;
+    mod terminal;
 
     use super::StateTransitionErrorKind;
     use super::StateUnit;
@@ -1328,7 +1327,7 @@ mod tests {
         units.restore(state).await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         units.start().await.unwrap();
-        units.stop().await;
+        units.stop().await.unwrap();
         let state = units.save().await.unwrap();
         assert!(units.restore(state).await.is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 2);
@@ -1406,10 +1405,10 @@ mod tests {
         let _c = units
             .add("c")
             .spawn(&driver, |recv| run_unit(TestUnit::default(), recv));
-        units.stop().await;
+        units.stop().await.unwrap();
         units.start().await.unwrap();
 
-        units.stop().await;
+        units.stop().await.unwrap();
 
         let state = units.save().await.unwrap();
 
@@ -1456,7 +1455,7 @@ mod tests {
             })
             .unwrap();
         units.start().await.unwrap();
-        units.stop().await;
+        units.stop().await.unwrap();
 
         let state = units.save().await.unwrap();
 
@@ -1566,7 +1565,7 @@ mod tests {
         }
 
         units.start().await.unwrap();
-        units.stop().await;
+        units.stop().await.unwrap();
 
         a.remove().await;
         {
@@ -1576,7 +1575,7 @@ mod tests {
         }
 
         units.start().await.unwrap();
-        units.stop().await;
+        units.stop().await.unwrap();
 
         // Removing the remaining unit leaves the set empty.
         c.remove().await;

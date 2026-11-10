@@ -21,7 +21,7 @@ impl LoadedVm {
             self.inner.mem_layout.hotplug_ram().is_empty(),
             "dump-state is not supported for VMs with hotplug RAM"
         );
-        let was_running = self.pause().await;
+        let was_running = self.pause().await?;
         let result = self.dump_state_inner(file).await;
         if was_running {
             self.resume()
