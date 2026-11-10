@@ -29,6 +29,8 @@ impl Worker {
         cfg: Config,
         shared_memory: Option<openvmm_defs::worker::SharedMemoryFd>,
         restore: Option<RestoreParameters>,
+        microvm_snapshot_boundary: Option<crate::openvmm::microvm::SnapshotBoundaryChannels>,
+        restore_gate_timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<(Self, mesh::Receiver<HaltReason>)> {
         let (vm_rpc, rpc_recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
@@ -38,17 +40,20 @@ impl Worker {
             openvmm_helpers::hypervisor::choose_hypervisor,
             openvmm_helpers::hypervisor::microvm::choose_microvm_hypervisor,
         )?;
+        let (snapshot_boundary_requests, snapshot_ready) = microvm_snapshot_boundary
+            .map(|channels| (channels.requests, channels.ready))
+            .unzip();
         let params = VmWorkerParameters {
             hypervisor,
             cfg,
             restore,
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             snapshot_restore_guards: None,
-            snapshot_boundary_requests: None,
-            snapshot_ready: None,
+            snapshot_boundary_requests,
+            snapshot_ready,
             restore_time: None,
             restore_ready_sink: None,
-            restore_gate_timeout: None,
+            restore_gate_timeout,
             restore_vp_count: None,
             rpc: rpc_recv,
             notify: notify_send,
@@ -66,6 +71,11 @@ impl Worker {
 
     pub(crate) async fn pause(&self) -> anyhow::Result<bool> {
         Ok(self.rpc.call_failable(VmRpc::Pause, ()).await?)
+    }
+
+    /// The VM worker's management RPC channel.
+    pub(crate) fn rpc(&self) -> &mesh::Sender<VmRpc> {
+        &self.rpc
     }
 
     pub(crate) async fn resume(&self) -> anyhow::Result<bool> {
