@@ -1490,7 +1490,7 @@ pub(crate) mod tests {
 
         fixture.units.start().await.unwrap();
         assert_eq!(take_events(), ["omitted:start", "saved:start"]);
-        fixture.units.stop().await;
+        fixture.units.stop().await.unwrap();
         assert_eq!(take_events(), ["omitted:stop", "saved:stop"]);
 
         let saved = fixture.units.save().await.unwrap();
