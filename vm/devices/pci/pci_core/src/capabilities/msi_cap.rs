@@ -321,6 +321,10 @@ mod save_restore {
             pub mask_bits: u32,
             #[mesh(6)]
             pub pending_bits: u32,
+            /// An interrupt raised while MSI was disabled, delivered once the guest
+            /// enables MSI. Absent in older saved state, which then restores none.
+            #[mesh(7)]
+            pub interrupt_pending: bool,
         }
     }
 
@@ -342,6 +346,10 @@ mod save_restore {
                 data: state.data,
                 mask_bits: state.mask_bits,
                 pending_bits: state.pending_bits,
+                interrupt_pending: state
+                    .interrupt
+                    .as_ref()
+                    .is_some_and(|interrupt| interrupt.is_pending()),
             })
         }
 
@@ -353,6 +361,7 @@ mod save_restore {
                 data,
                 mask_bits,
                 pending_bits,
+                interrupt_pending,
             } = saved_state;
 
             if multiple_message_enable > 5 {
@@ -378,6 +387,9 @@ mod save_restore {
             state.data = data;
             state.mask_bits = mask_bits;
             state.pending_bits = pending_bits;
+            if let Some(interrupt) = &state.interrupt {
+                interrupt.restore_pending(interrupt_pending);
+            }
 
             // Re-enable interrupt if needed
             if state.enabled {
@@ -496,6 +508,35 @@ mod tests {
         assert_eq!(read_cap_u32(&cap, 4), 0x12345678);
         assert_eq!(read_cap_u32(&cap, 8), 0x9abcdef0);
         assert_eq!(read_cap_u32(&cap, 12), 0x5678);
+    }
+
+    #[test]
+    fn an_interrupt_raised_while_disabled_survives_save_and_restore() {
+        use vmcore::save_restore::SaveRestore;
+
+        let msi_conn = MsiConnection::new();
+        let mut cap = MsiCapability::new(0, true, false, &msi_conn.target());
+        write_cap_u32(&mut cap, 4, 0xfee0_0000);
+        write_cap_u32(&mut cap, 12, 0x41);
+        // Raised while MSI is disabled, so it waits for the guest to enable MSI.
+        cap.interrupt().unwrap().deliver();
+        let saved_state = cap.save().expect("save should succeed");
+
+        let msi_conn = MsiConnection::new();
+        let mut restored = MsiCapability::new(0, true, false, &msi_conn.target());
+        let msi_controller = TestPciInterruptController::new();
+        msi_conn.connect(msi_controller.signal_msi());
+        restored
+            .restore(saved_state)
+            .expect("restore should succeed");
+        assert_eq!(msi_controller.get_next_interrupt(), None);
+
+        write_cap_u32(&mut restored, 0, 0x0001_0005);
+        assert_eq!(
+            msi_controller.get_next_interrupt(),
+            Some((0xfee0_0000, 0x41))
+        );
+        assert_eq!(msi_controller.get_next_interrupt(), None);
     }
 
     #[test]
