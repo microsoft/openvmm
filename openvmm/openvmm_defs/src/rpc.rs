@@ -20,7 +20,11 @@ use vm_resource::kind::VmbusDeviceHandleKind;
 pub enum VmRpc {
     Save(FailableRpc<(), ProtobufMessage>),
     Resume(FailableRpc<(), bool>),
-    Pause(Rpc<(), bool>),
+    /// Pause the VM, returning whether it was running.
+    ///
+    /// Fails if a state unit does not stop; the worker then tears the VM
+    /// down, since that unit can never start again.
+    Pause(FailableRpc<(), bool>),
     ClearHalt(Rpc<(), bool>),
     Reset(FailableRpc<(), ()>),
     Nmi(Rpc<u32, ()>),
