@@ -7,6 +7,8 @@ mod cpu_contract;
 mod extint;
 mod regs;
 pub(crate) mod snp;
+#[cfg(test)]
+mod test_guest;
 mod tsc;
 mod vm_state;
 mod vp_state;
