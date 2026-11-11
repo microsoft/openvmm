@@ -13,13 +13,16 @@ use mesh::rpc::RpcSend;
 use virt::Processor;
 use virt::VpIndex;
 use virt::vp::AccessVpState;
+use virt::x86::vp::LapicRestoreClock;
+use virt::x86::vp::SavedOneShotTimer;
 
 /// A request to set the LAPIC timer of a stopped VP after the synchronized
 /// TSC set of a restore.
 #[derive(Debug, Copy, Clone)]
 pub(super) struct LapicAdvance {
-    downtime_ns: u64,
-    apic_hz: u64,
+    clock: LapicRestoreClock,
+    /// The timer that the restore took out of the VP's saved state, if any.
+    timer: Option<SavedOneShotTimer>,
 }
 
 /// Checks the LAPIC timer of the stopped VP `vp` (`E_LAPIC_PERIODIC`,
@@ -42,7 +45,15 @@ impl LapicAdvance {
     pub(super) fn apply(self, vp: &mut impl Processor) -> anyhow::Result<()> {
         let mut access = vp.access_state(Vtl::Vtl0);
         let mut apic = access.apic().context("failed to read stopped LAPIC")?;
-        apic.advance_one_shot_timer(self.downtime_ns, self.apic_hz)?;
+        match self.timer {
+            Some(timer) => {
+                // Read the TSC after the LAPIC state, so that the time to set
+                // the state can only delay the timer.
+                let now = access.tsc().context("failed to read the restored TSC")?;
+                apic.restore_one_shot_timer(timer, &self.clock, now.value)?;
+            }
+            None => apic.advance_one_shot_timer(self.clock.downtime_ns, self.clock.apic_hz)?,
+        }
         access
             .set_apic(&apic)
             .context("failed to set the restored LAPIC")?;
@@ -83,24 +94,28 @@ impl VpSet {
     /// (`E_LAPIC_PERIODIC`, `E_LAPIC_TSC_DEADLINE`) before any VP runs.
     pub async fn advance_lapic_timers(
         &mut self,
-        downtime_ns: u64,
-        apic_hz: u64,
+        clock: LapicRestoreClock,
+        timers: impl IntoIterator<Item = (VpIndex, SavedOneShotTimer)>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.started,
             "vCPUs must be stopped before advancing LAPIC timers"
         );
+        let mut vp_timers = vec![None; self.vps.len()];
+        for (vp_index, timer) in timers {
+            if let Some(slot) = vp_timers.get_mut(vp_index.index() as usize) {
+                *slot = Some(timer);
+            }
+        }
         self.vps
             .iter()
+            .zip(vp_timers)
             .enumerate()
-            .map(|(index, vp)| async move {
+            .map(|(index, (vp, timer))| async move {
                 vp.send
                     .call_failable(
                         |rpc| VpEvent::State(StateEvent::AdvanceLapic(rpc)),
-                        LapicAdvance {
-                            downtime_ns,
-                            apic_hz,
-                        },
+                        LapicAdvance { clock, timer },
                     )
                     .await
                     .with_context(|| format!("vp{index} LAPIC timer advance"))
