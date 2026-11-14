@@ -13,6 +13,8 @@ cfg_select! {
         mod guest;
         mod native;
         mod reference_time;
+        #[cfg(target_os = "linux")]
+        mod registers;
         mod time;
     }
     _ => {}
