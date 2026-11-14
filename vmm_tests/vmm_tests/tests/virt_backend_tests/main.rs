@@ -17,6 +17,8 @@ cfg_select! {
         mod reference_time;
         #[cfg(target_os = "linux")]
         mod registers;
+        #[cfg(target_os = "linux")]
+        mod save;
         mod time;
     }
     _ => {}
