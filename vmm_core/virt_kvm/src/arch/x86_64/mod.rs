@@ -15,6 +15,7 @@ pub(crate) mod snp;
 mod test_guest;
 mod vm_state;
 mod vp_state;
+mod xsave;
 
 pub(crate) use cpu_profile::KvmCpuProfile;
 pub(crate) use reftime::KvmReferenceTime;

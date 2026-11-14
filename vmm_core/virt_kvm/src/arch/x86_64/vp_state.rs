@@ -3,6 +3,7 @@
 
 use super::KvmProcessor;
 use super::regs::register_to_msr;
+use super::xsave;
 use crate::KvmError;
 use crate::KvmPartitionInner;
 use hvdef::HvRegisterValue;
@@ -165,7 +166,7 @@ pub(crate) fn table_reg_from_kvm(reg: kvm::kvm_dtable) -> TableRegister {
     }
 }
 
-fn check_xstate_bv(value: &vp::Xsave, user_features: u64) -> Result<(), KvmError> {
+pub(super) fn check_xstate_bv(value: &vp::Xsave, user_features: u64) -> Result<(), KvmError> {
     // Check any bitmap that's present, even if the rest of the header is missing.
     let bytes = value.compact().get(XSAVE_LEGACY_LEN..).unwrap_or_default();
     let mut header = XsaveHeader::new_zeroed();
@@ -481,13 +482,7 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
     }
 
     fn set_xsave(&mut self, value: &vp::Xsave) -> Result<(), Self::Error> {
-        // KVM can accept host components outside guest CPUID and silently drop them on save.
-        let caps = &self.vp.partition.caps;
-        check_xstate_bv(value, caps.xsave.features)?;
-        let mut data = [0; 4096];
-        value.write_standard(&mut data, caps);
-        self.kvm().set_xsave(&data)?;
-        Ok(())
+        xsave::restore(&self.kvm(), &self.vp.partition.caps, value)
     }
 
     fn apic(&mut self) -> Result<vp::Apic, Self::Error> {
