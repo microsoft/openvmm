@@ -7,6 +7,7 @@ mod cpu_contract;
 mod cpu_profile;
 mod extint;
 mod fingerprint;
+mod gif;
 mod lapic_timer;
 mod reftime;
 mod regs;
