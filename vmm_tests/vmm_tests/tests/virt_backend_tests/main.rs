@@ -15,6 +15,8 @@ cfg_select! {
         mod apic;
         mod fixture;
         mod guest;
+        #[cfg(target_os = "linux")]
+        mod init_sipi;
         mod native;
         mod reference_time;
         #[cfg(target_os = "linux")]
