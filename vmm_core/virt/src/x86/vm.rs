@@ -396,7 +396,8 @@ mod tests {
     // Expected: The saved state holds the page's sequence number, which the
     //       restore writes back before it sets reference time, so the update
     //       moves the page's sequence number past the saved one, and a guest
-    //       that read the saved one retries its read of the page.
+    //       that read the saved one retries its read of the page. A partition
+    //       without the element refuses the state.
     #[test]
     fn restore_moves_the_page_sequence_past_the_saved_one() {
         let saved = FakeVm::reference_time().save_all().unwrap();
@@ -409,6 +410,14 @@ mod tests {
         vm.sequence = 1;
         vm.restore_all(&saved).unwrap();
         assert_eq!(vm.sequence, 8);
+
+        let mut vm = FakeVm::new(true, true, true);
+        assert!(matches!(
+            vm.restore_all(&saved),
+            Err(StateError::Unsupported {
+                element: "reference_tsc_sequence"
+            })
+        ));
     }
 
     // Test: Restore saved state into a partition whose reference time keeps
@@ -455,7 +464,10 @@ mod tests {
         let phase = |failing, op: fn(&mut FakeVm) -> Result<(), StateError<FakeError>>| {
             let mut vm = FakeVm::new(true, false, true);
             vm.failing = Some(failing);
-            op(&mut vm).unwrap_err().phase
+            match op(&mut vm).unwrap_err() {
+                StateError::Access { phase, .. } => phase,
+                err => panic!("expected an access failure, got {err}"),
+            }
         };
 
         assert_eq!(
