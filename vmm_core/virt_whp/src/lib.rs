@@ -899,6 +899,9 @@ pub enum Error {
     TscFrequencyCpuid(#[from] virt::x86::tsc::TscFrequencyCpuidError),
     #[error("{0} is not supported on this architecture")]
     UnsupportedParameter(&'static str),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("saving or restoring {0} is not supported by WHP")]
+    UnsupportedState(&'static str),
     #[error("WHP does not support nested virtualization on this host")]
     NestedVirtUnsupported,
     #[error("nested_virt requires the in-hypervisor APIC")]
