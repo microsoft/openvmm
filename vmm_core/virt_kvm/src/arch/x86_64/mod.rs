@@ -15,6 +15,7 @@ mod msr_state;
 mod pkru;
 mod reftime;
 mod regs;
+mod smm;
 pub(crate) mod snp;
 #[cfg(test)]
 mod test_guest;
