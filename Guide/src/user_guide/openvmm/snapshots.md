@@ -558,6 +558,19 @@ profile. Their error thus names every violation of each, leads with the code
 of the first that fails, in that order, and goes on with the failures of the
 others.
 
+A snapshot also holds the guest's speculation controls, `IA32_SPEC_CTRL`, when
+the profile's CPUID enumerates IBRS, STIBP, or SSBD, so that a restore gives
+the guest the controls that it had enabled instead of clearing them until it
+next writes the MSR. Of the pinned profiles only `intel.skylake-sp.v1`,
+`intel.alderlake.v1`, and `intel.alderlake.v2` enumerate a control; the
+others hide them, and a guest of
+a profile that hides them has no such state. KVM, MSHV, and WHP save and restore
+the MSR, KVM only on a host that has it. A snapshot that an earlier OpenVMM
+captured holds no value, and an earlier OpenVMM ignores one in a later
+snapshot: either way the restored guest starts with the controls clear, as
+every restored guest did, until it writes the MSR again. The snapshot has no
+version for this; see [VP state elements](../../dev_guide/snapshot_format.md#vp-state-elements).
+
 Restore also requires:
 
 - a snapshot of the same time ABI version (`E_MANIFEST_TIME`);
@@ -755,3 +768,17 @@ immediately with a clear error if any active device does not support it.
   Snapshots from a build that computes a different effective CPUID, or, for a
   host profile, whose policy differs in a way that changes the recorded
   profile, must be recaptured.
+- A restore gives the guest back the guest-writable MSRs that the saved
+  processor state holds, such as `IA32_SPEC_CTRL`, the machine-check banks, and
+  `IA32_MISC_ENABLE`: see [VP state
+  elements](../../dev_guide/snapshot_format.md#vp-state-elements) for the list.
+  A snapshot from a build that predates one of them leaves that state as a new
+  VP has it, and a build that predates it ignores it in a later snapshot, so
+  that can access every MSR that it holds.
+  neither restore fails, and neither keeps what the guest wrote. Only a backend
+  that can access an MSR saves it, KVM only on a host that lists the MSR, and
+  MSHV and WHP only `IA32_SPEC_CTRL` and `IA32_UMWAIT_CONTROL`, the only ones of
+  these MSRs that their hypervisor keeps for a guest; a snapshot restores only
+  on a host that can access every MSR that it holds: on another host, the
+  restore is refused, with an error that names the element, before it changes
+  the VP.
