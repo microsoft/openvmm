@@ -17,6 +17,7 @@ cfg_select! {
         mod guest;
         #[cfg(target_os = "linux")]
         mod init_sipi;
+        mod msr_state;
         mod native;
         mod reference_time;
         #[cfg(target_os = "linux")]
