@@ -21,6 +21,7 @@ cfg_select! {
         mod msr_state;
         mod native;
         mod reference_time;
+        mod nmi;
         #[cfg(target_os = "linux")]
         mod registers;
         #[cfg(target_os = "linux")]
