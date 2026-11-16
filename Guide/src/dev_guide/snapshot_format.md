@@ -375,9 +375,11 @@ elements of a later snapshot in the same way.
 An element can gain an optional field under the same rules. The activity
 element (`virt.x86.Activity`, field 2) holds a VP's MP state, its pending and
 blocked NMIs, its interrupt shadow, and the event and interruption that it was
-about to take. KVM can hold two NMIs pending, when a second NMI reaches a VP
-before it has run, which the Boolean `nmi_pending` cannot say, so the activity
-records the count in its optional field 7, `nmi_pending_count`, when it is 2:
+about to take, and it has two optional fields: the count of pending NMIs and the
+kind of the interrupt shadow. KVM can hold two NMIs pending, when a second NMI
+reaches a VP before it has run, which the Boolean `nmi_pending` cannot say, so
+the activity records the count in its optional field 7, `nmi_pending_count`,
+when it is 2:
 
 - A saved state from a build that predates the field has none, and nor has a
   state that holds at most one pending NMI, so restoring it sets the one
@@ -412,6 +414,56 @@ save records it as the activity's interruption alone and holds no event for it:
 
 A restore refuses any other pending exception, which KVM would drop, before it
 changes the activity. Only a damaged or crafted snapshot holds one.
+
+KVM on an Intel CPU can hold an interrupt shadow of either kind, which the
+Boolean `interrupt_shadow` cannot say: the shadow that a `MOV SS` or `POP SS`
+leaves also blocks NMIs and suppresses certain debug exceptions at the next
+instruction boundary, and the one that an `STI` leaves, with `IF` clear, does
+not. A restore of a shadow that is given no kind sets a `MOV SS` shadow, which
+errs on the safe side, and a restore of no shadow sets none, so the activity
+records the kind in its optional field 8, `interrupt_shadow_kind`, when the
+shadow is an `STI` shadow:
+
+- A saved state from a build that predates the field has none, and nor has a
+  state whose shadow is a `MOV SS` shadow, or that has no shadow, so restoring
+  it sets a `MOV SS` shadow if it has a shadow, and none if it has none, as
+  before, and a save encodes every such state byte for byte as an earlier build
+  did. Only KVM on an Intel CPU saves the field, for an `STI` shadow. An AMD CPU
+  has one kind of shadow, and the interrupt state register of MSHV and WHP has
+  one bit for both, so they save none.
+- A build that predates the field ignores it in a saved state from a later
+  build, so it restores an `STI` shadow as a `MOV SS` shadow, as before: an NMI
+  that the `STI` shadow would let through waits for one more instruction, and an
+  instruction breakpoint at that instruction, which a `MOV SS` shadow suppresses
+  on an Intel CPU and an `STI` shadow does not, is lost.
+
+KVM refuses a kind without a shadow, before it changes the activity. Only a
+damaged or crafted snapshot holds one.
+
+## VM state elements
+
+The partition's own saved state, apart from its VPs', is a
+`virt.x86.VmSavedState` (`vmm_core/virt/src/x86/vm.rs`), whose elements follow
+the rules of [VP state elements](#vp-state-elements): the Hyper-V hypercall
+MSRs (field 1), reference time (field 2), and the reference TSC page MSR (field
+3), each where the partition models Hyper-V.
+
+Field 4, `reference_tsc_sequence`, holds the sequence number of the reference
+TSC page, which the hypervisor keeps, for a microVM partition on MSHV or WHP,
+whose guest keeps time on the page: the register `ReferenceTscSequence`,
+`0x0009001A` on MSHV and `0x501A` on WHP. A guest reads the page between two
+reads of the sequence number, and retries when they differ, so a capture that
+stops a VP between them needs a restore that leaves the page with another
+sequence number than the one that the VP read first. The hypervisor increments
+the sequence number when it updates the page, as it does when the restored
+partition's time first runs, so a restore sets the saved one before it sets
+reference time, and the update moves the sequence number past it. Without it,
+the new partition's page can reach the saved sequence number again, and the VP
+combines the page's contents from both sides of the capture. KVM keeps the page
+in guest RAM, which the snapshot holds, and increments the sequence number that
+it finds there when it rewrites the page, so a KVM partition has no such
+element. Only a microVM snapshot holds it (see
+[Time and CPU compatibility](../user_guide/openvmm/snapshots.md#time-and-cpu-compatibility)).
 
 ## Extending the format
 
