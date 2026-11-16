@@ -430,8 +430,13 @@ shadow is an `STI` shadow:
   instruction breakpoint at that instruction, which a `MOV SS` shadow suppresses
   on an Intel CPU and an `STI` shadow does not, is lost.
 
-KVM refuses a kind without a shadow, before it changes the activity. Only a
-damaged or crafted snapshot holds one.
+A restore never drops a kind that it reads, but into AMD's one shadow. A backend
+that cannot hold the kind, MSHV, WHP, or OpenHCL's, refuses the activity, and
+KVM refuses a kind without a shadow. None changes any state before it refuses.
+KVM on an AMD CPU sets its one shadow for the kind, which reads back with none.
+Only a damaged or crafted snapshot reaches any of them: a snapshot restores only
+on the backend and the CPU generation that captured it, and an AMD capture
+records no kind.
 
 ## Extending the format
 
