@@ -1533,4 +1533,49 @@ mod tests {
             })
         );
     }
+
+    /// A restore programs each vector as the guest programmed it before the
+    /// save, without a write of the table, and delivers nothing itself: an
+    /// unmasked vector delivers its next interrupt to its message, and a
+    /// masked one keeps the interrupt that it received before the save until
+    /// the guest unmasks it, although the guest never read its pending bit.
+    #[test]
+    fn restore_programs_vectors_without_delivering() {
+        use vmcore::save_restore::ProtobufSaveRestore;
+
+        let source_conn = MsiConnection::new();
+        let (mut source, mut source_cap) = MsixEmulator::new(2, 2, &source_conn.target());
+        source_conn.connect(TestPciInterruptController::new().signal_msi());
+        write_cap_u32(&mut source_cap, 0, 0x80000000);
+        for vector in 0..2u64 {
+            source.write_u32(vector * 16, 0xFEE00000);
+            source.write_u32(vector * 16 + 8, 0x40 + vector as u32);
+        }
+        // Vector 0 is unmasked, and vector 1 stays masked with an interrupt
+        // pending.
+        source.write_u32(12, 0);
+        source.interrupt(1).unwrap().deliver();
+        let saved = source_cap.save().unwrap();
+
+        let msi_conn = MsiConnection::new();
+        let (mut msix, mut cap) = MsixEmulator::new(2, 2, &msi_conn.target());
+        let msi_controller = TestPciInterruptController::new();
+        msi_conn.connect(msi_controller.signal_msi());
+        cap.restore(saved).unwrap();
+        assert_eq!(msi_controller.get_next_interrupt(), None);
+        assert_eq!(msix.read_u32(32), 2);
+
+        msix.interrupt(0).unwrap().deliver();
+        assert_eq!(
+            msi_controller.get_next_interrupt(),
+            Some((0xFEE00000, 0x40))
+        );
+        msix.write_u32(16 + 12, 0);
+        assert_eq!(
+            msi_controller.get_next_interrupt(),
+            Some((0xFEE00000, 0x41))
+        );
+        assert_eq!(msi_controller.get_next_interrupt(), None);
+        assert_eq!(msix.read_u32(32), 0);
+    }
 }
