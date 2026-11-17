@@ -1476,6 +1476,10 @@ impl WhpPartitionInner {
                     Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
                 );
                 caps.tsc_deadline &= matches!(vtl0.lapic, LocalApicKind::Offloaded);
+                // The hypervisor leaves a guest's accesses of AMD's OSVW MSRs to
+                // the VMM, which reads them as 0 and refuses writes, so the VP
+                // holds no OSVW state to save.
+                caps.osvw = false;
                 caps.xsaves_state_bv_broken = true;
                 caps.dr6_tsx_broken = true;
                 caps.nested_virt = nested_virt;
