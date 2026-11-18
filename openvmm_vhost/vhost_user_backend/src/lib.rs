@@ -118,6 +118,7 @@ impl VhostUserDeviceServer {
         socket: VhostUserSocket,
     ) -> anyhow::Result<()> {
         let result = self.handle_connection(driver, &socket).await;
+        self.device.stop_device().await;
         self.control.reset();
         self.stop_all_queues().await;
         self.device.reset().await;
@@ -230,6 +231,7 @@ impl VhostUserDeviceServer {
                         "cannot change device features while queues are active"
                     );
                     self.device.accept_features(features).await?;
+                    self.device.start_device();
                     state.negotiated_features = Some(features);
                 }
                 if !uses_protocol_features {
@@ -548,6 +550,7 @@ impl VhostUserDeviceServer {
             }
 
             VhostUserRequestCode::RESET_DEVICE => {
+                self.device.stop_device().await;
                 self.control.reset();
                 self.stop_all_queues().await;
                 self.device.reset().await;
@@ -725,11 +728,13 @@ impl ConnectionState {
         if !self.notify_pending {
             return Ok(());
         }
-        anyhow::ensure!(
-            !self.protocol_negotiated
-                || (self.protocol_features.config() && self.protocol_features.backend_req()),
-            "device requested a configuration notification without negotiated CONFIG and BACKEND_REQ"
-        );
+        if !self.protocol_negotiated {
+            return Ok(());
+        }
+        if !(self.protocol_features.config() && self.protocol_features.backend_req()) {
+            self.notify_pending = false;
+            return Ok(());
+        }
         // All vrings stopped means suspended: no backend-to-frontend messages.
         // SET_VRING_ENABLE and internal worker pauses do not stop protocol vrings.
         if !self.queues.iter().any(QueueSetup::is_started) {
@@ -1193,7 +1198,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn undeliverable_device_requests_end_connection(driver: DefaultDriver) {
+    async fn only_reset_ends_connection_without_backend_requests(driver: DefaultDriver) {
         for request_reset in [false, true] {
             let (frontend, backend) = socket_pair();
             let frontend = VhostUserSocket::new(PolledSocket::new(&driver, frontend).unwrap());
@@ -1206,26 +1211,28 @@ mod tests {
                 let _ = send_and_recv(&frontend, VhostUserRequestCode::GET_FEATURES, &[]).await;
                 if request_reset {
                     control.request_reset();
+                    let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+                    assert!(matches!(
+                        frontend.recv_message(&mut receiver).await,
+                        Err(SocketError::Closed)
+                    ));
                 } else {
+                    send_mem_table(&frontend, 0x10_0000).await;
+                    setup_and_enable_queue(&frontend).await;
+                    let _ = send_and_recv(&frontend, VhostUserRequestCode::GET_FEATURES, &[]).await;
                     control.notify_config();
+                    let _ = send_and_recv(&frontend, VhostUserRequestCode::GET_FEATURES, &[]).await;
                 }
-                let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
-                assert!(matches!(
-                    frontend.recv_message(&mut receiver).await,
-                    Err(SocketError::Closed)
-                ));
+                drop(frontend);
             };
             let (result, ()) =
                 futures::join!(server.serve_connection(&driver, backend), frontend_task);
-            let error = result.unwrap_err().to_string();
-            assert!(
-                error.contains(if request_reset {
-                    "requested a reset"
-                } else {
-                    "without negotiated CONFIG and BACKEND_REQ"
-                }),
-                "{error}"
-            );
+            if request_reset {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("requested a reset"), "{error}");
+            } else {
+                result.expect("config changes must not disconnect an accepted frontend");
+            }
         }
     }
 
