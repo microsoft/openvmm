@@ -52,6 +52,7 @@ use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::blk::VirtioBlkDiscardWriteZeroes;
 use virtio::spec::blk::*;
 use virtio::spec::queue::DescriptorFlags;
+use virtio::test_helpers::ConfigInterrupt;
 use virtio::test_helpers::init_avail_ring;
 use virtio::test_helpers::init_used_ring;
 use virtio::test_helpers::make_available;
@@ -637,6 +638,7 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
             queue_count: 2,
             io_depth: 1,
         },
+        virtio::VirtioDeviceControl::new(),
     )
     .unwrap();
     let mut second = TestHarness::new(&driver, disk, false);
@@ -714,6 +716,7 @@ async fn multiqueue_uses_one_dedicated_thread_per_queue(driver: DefaultDriver) {
             queue_count: 4,
             io_depth: 1,
         },
+        virtio::VirtioDeviceControl::new(),
     )
     .unwrap();
     let features = VirtioDeviceFeatures::new()
@@ -775,6 +778,7 @@ async fn multiqueue_requires_negotiation_and_valid_queue_indices(driver: Default
             queue_count: 2,
             ..Default::default()
         },
+        virtio::VirtioDeviceControl::new(),
     )
     .unwrap();
     assert_eq!(harness.device.traits().max_queues, 2);
@@ -821,6 +825,7 @@ async fn multiqueue_requires_negotiation_and_valid_queue_indices(driver: Default
                     queue_count,
                     io_depth,
                 },
+                virtio::VirtioDeviceControl::new(),
             )
             .is_err()
         );
@@ -853,6 +858,7 @@ async fn configured_depth_backpressures_and_resumes_queue(driver: DefaultDriver)
             io_depth: 2,
             ..Default::default()
         },
+        virtio::VirtioDeviceControl::new(),
     )
     .unwrap();
     harness.enable().await;
@@ -900,6 +906,35 @@ fn ram_disk(size: u64, read_only: bool) -> Disk {
     HookDisk::new(size, 512)
         .with_read_only(read_only)
         .into_disk()
+}
+
+#[async_test]
+async fn disk_resize_updates_guest_capacity(driver: DefaultDriver) {
+    let disk = disklayer_ram::ram_disk_with_sector_size(8192, false, 4096).unwrap();
+    let mut harness = TestHarness::new(&driver, disk.clone(), false);
+    let control = virtio::VirtioDeviceControl::new();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    harness.device = VirtioBlkDevice::with_options(
+        &source,
+        disk.clone(),
+        false,
+        None,
+        Default::default(),
+        control.clone(),
+    )
+    .unwrap();
+    assert_eq!(harness.device.config.lock().capacity, 16);
+    harness.enable().await;
+    let mut config = ConfigInterrupt::new(&driver, harness.device, control).await;
+
+    // The first resize can race with the worker's initial capacity read.
+    // Wait for it before issuing the second resize to test runtime handling.
+    for (sector_count, capacity) in [("4", 32), ("6", 48)] {
+        inspect::update("disk/layers/0/backing/sector_count", sector_count, &disk)
+            .await
+            .unwrap();
+        assert_eq!(config.next(0).await, capacity);
+    }
 }
 
 struct RequeueResources {
@@ -1725,8 +1760,11 @@ async fn copy_only_aligned_io_reaches_backend_without_staging(driver: DefaultDri
     let mut harness =
         TestHarness::with_memory(&driver, disk, false, non_lockable_memory(TOTAL_MEM_SIZE));
     assert!(harness.device.supports_save_restore());
-    assert_eq!(harness.device.config.size_max, 0);
-    assert_eq!(harness.device.config.seg_max, crate::DEFAULT_SEG_MAX);
+    {
+        let config = harness.device.config.lock();
+        assert_eq!(config.size_max, 0);
+        assert_eq!(config.seg_max, crate::DEFAULT_SEG_MAX);
+    }
     assert!(!BlkFeatures::from(harness.device.traits().device_features.bank(0)).size_max());
     harness.enable().await;
     harness.next_data_offset = DATA_BASE + guestmem::PAGE_SIZE as u64 - REQ_HEADER_SIZE as u64;
