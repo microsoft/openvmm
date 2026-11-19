@@ -29,13 +29,12 @@ impl VirtioFsVolume {
         policy: SubtreePolicy,
         pinned_identities: HashMap<(u64, u64), Option<PathBuf>>,
         exposed_file: Option<PathBuf>,
-    ) -> Self {
-        let mut volume = Self::new(volume, id, readonly);
+    ) -> lx::Result<Self> {
+        let mut volume = Self::with_exposed_file(volume, id, readonly, exposed_file)?;
         volume.strict_paths = strict_paths;
         volume.policy = policy;
         volume.pinned_identities = pinned_identities;
-        volume.exposed_file = exposed_file;
-        volume
+        Ok(volume)
     }
 
     pub(crate) fn strict_paths(&self) -> bool {
@@ -147,6 +146,18 @@ impl VirtioFsInode {
         }
         *inode.aliases.write() = aliases;
         Ok(inode)
+    }
+
+    /// Returns the identity of this inode's own object, which a snapshot
+    /// records for the inode: the object that the guest reached when it got
+    /// the node, or that a restore bound the node to, which the node's guest
+    /// inode number numbers.
+    pub(crate) fn object_identity(&self) -> SavedObjectIdentity {
+        SavedObjectIdentity {
+            device_id: self.device_nr(),
+            inode_id: self.inode_nr(),
+            kind: self.file_type(),
+        }
     }
 
     /// Checks that a microVM inode used as a directory is reached without

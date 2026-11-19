@@ -16,6 +16,7 @@ use fuse::DirEntryWriter;
 use fuse::Fuse;
 use fuse::protocol::fuse_entry_out;
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The directory snapshots that the handles of a microVM attachment hold, in
@@ -84,6 +85,10 @@ impl Drop for DirectorySnapshotCharge {
     }
 }
 
+/// The guest inode numbers by which the host lists a directory's entries now,
+/// by name.
+type HostListing = HashMap<Vec<u8>, lx::ino_t>;
+
 impl VirtioFsFile {
     pub(crate) fn read_dir_microvm(
         &self,
@@ -128,6 +133,9 @@ impl VirtioFsFile {
             .map_err(|_| lx::Error::ENOMEM)?;
 
         let mut skipped = 0;
+        // Listed again at most once per read, for the first entry whose
+        // lookup reports another number than the snapshot.
+        let mut host_listing = None;
         for entry in &entries[start..] {
             let name = lx::LxStr::from_bytes(&entry.name);
             if plus {
@@ -140,7 +148,7 @@ impl VirtioFsFile {
                         break;
                     }
                 } else {
-                    match self.write_microvm_entry_plus(fs, &mut buffer, entry) {
+                    match self.write_microvm_entry_plus(fs, &mut buffer, entry, &mut host_listing) {
                         Ok(true) => {}
                         Ok(false) => break,
                         // As in `read_dir_with`, skip an entry whose name is
@@ -188,29 +196,111 @@ impl VirtioFsFile {
     /// entry that does not fit, or that fails, holds none. An entry whose name
     /// reaches the object of this handle's own node hands the guest no node,
     /// so it holds none either.
+    ///
+    /// An entry whose path a rename of an ancestor has made exceed
+    /// [`MAX_PATH_BYTES`](super::saved_state::MAX_PATH_BYTES) since the
+    /// snapshot listed it fails with `ENOENT`, as one whose name is gone does:
+    /// no lookup reaches it, and a new snapshot would leave it out.
     fn write_microvm_entry_plus(
         &self,
         fs: &VirtioFs,
         buffer: &mut Vec<u8>,
         entry: &SavedDirectoryEntry,
+        host_listing: &mut Option<HostListing>,
     ) -> lx::Result<bool> {
         let name = lx::LxStr::from_bytes(&entry.name);
-        // This check must happen before lookup_helper, because a
+        // This check must happen before insert_lookup, because a
         // readdirplus lookup creates a guest lookup reference.
         if !buffer.check_dir_entry_plus(name) {
             return Ok(false);
         }
-        let fuse_entry = fs.lookup_helper(&self.inode, name)?;
-        let node_id = fuse_entry.nodeid;
-        // The guest never receives an entry that fails, so release its
-        // reference.
-        if fuse_entry.attr.ino != entry.guest_inode_id
-            || !buffer.dir_entry_plus(name, entry.next_cookie, fuse_entry)
+        let (child, attr) = self.inode.lookup_child(name)?;
+        // The snapshot numbers each entry as an object of this directory's
+        // host device. The host lists a mount point or a btrfs subvolume,
+        // whose lookup reaches another device, by the number of another
+        // object, so only an entry on this directory's device shows whether
+        // the name still reaches the listed object.
+        if child.device_nr() == self.inode.device_nr() && attr.ino != entry.guest_inode_id {
+            self.check_still_listed(entry, host_listing)?;
+        }
+        // A name can reach the object of this handle's own node: a bind mount
+        // of the directory on one of its own subdirectories does, and so does
+        // the node's directory once the host moves it into a new directory at
+        // the node's path, which a handle opened on the node then lists.
+        // Inserting the object would make the name's path the node's path, at
+        // which this read looks up the directory's other names, and hand the
+        // guest a directory below itself, which the guest cannot hold. So the
+        // entry hands out no node, as `.` and `..` do, and lists the name as
+        // READDIR does.
+        if child.dedup_key() == self.inode.dedup_key()
+            && crate::InodeMap::reuses(&self.inode, &child)
         {
+            return Ok(buffer.dir_entry_plus(
+                name,
+                entry.next_cookie,
+                fuse_entry_out::new_dot(entry.guest_inode_id, entry.kind << 12),
+            ));
+        }
+        let fuse_entry = fs.insert_lookup(child, attr)?;
+        let node_id = fuse_entry.nodeid;
+        if !buffer.dir_entry_plus(name, entry.next_cookie, fuse_entry) {
+            // The guest never receives the entry, so release its reference.
             fs.forget(node_id, 1);
             return Err(lx::Error::EIO);
         }
         Ok(true)
+    }
+
+    /// Checks that `entry`, an entry of this directory's snapshot whose lookup
+    /// reached an object of the directory's host device with another number
+    /// than the snapshot's, still names the listed object.
+    ///
+    /// The host lists some entries on a directory's own device by another
+    /// number than a lookup of the entry reports: a mount point of that
+    /// device, such as a bind mount of one of its directories, by the number
+    /// of what the mount covers, and the placeholder that a btrfs snapshot
+    /// holds of a nested subvolume by the subvolume's ID, while a lookup
+    /// reaches an empty directory numbered 2. Such an entry names the listed
+    /// object as long as the host lists it by the snapshot's number, so the
+    /// directory is listed again, as a snapshot lists it, into
+    /// `host_listing`, at most once per read. An entry that the host now
+    /// lists by another number, as after a rename over it, fails with EIO,
+    /// and one that it no longer lists is gone, which fails with ENOENT. A
+    /// mount point names whatever is mounted on it when the guest looks it
+    /// up, as one of another device does. An entry that the host lists by
+    /// the number 0, as a Windows file system that reports no file IDs does,
+    /// has no number to check, so it fails with EIO too.
+    fn check_still_listed(
+        &self,
+        entry: &SavedDirectoryEntry,
+        host_listing: &mut Option<HostListing>,
+    ) -> lx::Result<()> {
+        if entry.guest_inode_id == self.inode.guest_ino(0) {
+            return Err(lx::Error::EIO);
+        }
+        // The lookup resolved the name in the directory at the inode's path,
+        // which must therefore still be the directory that this handle lists.
+        let listed_directory = self.object_stat()?;
+        let named_directory = self.inode.object_stat()?;
+        if (listed_directory.device_nr, listed_directory.inode_nr)
+            != (named_directory.device_nr, named_directory.inode_nr)
+        {
+            return Err(lx::Error::EIO);
+        }
+        let host_listing = match host_listing {
+            Some(host_listing) => host_listing,
+            None => host_listing.insert(
+                self.build_microvm_directory_snapshot()?
+                    .into_iter()
+                    .map(|listed| (listed.name, listed.guest_inode_id))
+                    .collect(),
+            ),
+        };
+        match host_listing.get(&entry.name) {
+            Some(&guest_inode_id) if guest_inode_id == entry.guest_inode_id => Ok(()),
+            Some(_) => Err(lx::Error::EIO),
+            None => Err(lx::Error::ENOENT),
+        }
     }
 
     /// Lists this handle's directory, `.` and `..` included, in the host's
@@ -223,6 +313,17 @@ impl VirtioFsFile {
     /// [`MAX_DIRECTORY_SNAPSHOT_BYTES`] of names, toward which the entries
     /// that it leaves out never count, wherever the host lists them.
     fn build_microvm_directory_snapshot(&self) -> lx::Result<Vec<SavedDirectoryEntry>> {
+        self.build_microvm_directory_snapshot_within(MAX_DIRECTORY_ENTRIES_PER_HANDLE)
+    }
+
+    /// Lists this handle's directory as
+    /// [`Self::build_microvm_directory_snapshot`] does, into at most
+    /// `max_entries` entries. Tests pass fewer than a handle's bound, since a
+    /// directory of that many entries takes seconds to create on Windows.
+    pub(crate) fn build_microvm_directory_snapshot_within(
+        &self,
+        max_entries: usize,
+    ) -> lx::Result<Vec<SavedDirectoryEntry>> {
         let stat = self.object_stat()?;
         if stat.mode & lx::S_IFMT != lx::S_IFDIR {
             return Err(lx::Error::ENOTDIR);
@@ -232,20 +333,37 @@ impl VirtioFsFile {
         let mut total_bytes = 0usize;
         let mut entries = Vec::new();
         let mut add_entry = |entry: lx::DirEntry| -> lx::Result<bool> {
-            if entries.len() == MAX_DIRECTORY_ENTRIES_PER_HANDLE {
-                return Err(lx::Error::E2BIG);
-            }
             let name = entry.name.as_bytes();
-            if name.is_empty() || name.len() > MAX_DIRECTORY_ENTRY_NAME_BYTES {
-                return Err(lx::Error::EINVAL);
-            }
             if name != b"." && name != b".." {
+                // Leave out, as the entries whose paths the policy hides,
+                // those whose names or paths every lookup refuses: no FUSE
+                // request carries a name that `check_name` refuses, such as
+                // one longer than NAME_MAX, 255 bytes, which a Windows name of
+                // fewer UTF-16 code units can exceed, and `child_path`, as for
+                // a lookup, refuses a name that the share refuses, such as one
+                // that holds `:` or `\`, with EINVAL, and a path that exceeds
+                // MAX_PATH_BYTES with E2BIG. Failing instead would hide every
+                // other entry of the directory too.
+                if fuse::check_name(name).is_err() {
+                    return Ok(true);
+                }
                 match self.inode.child_path(&entry.name) {
                     Ok(path) if self.inode.volume.entry_listable(&path, entry.file_type) => {}
                     Ok(_) => return Ok(true),
-                    Err(error) if error == lx::Error::EACCES => return Ok(true),
+                    Err(error)
+                        if error == lx::Error::EACCES
+                            || error == lx::Error::EINVAL
+                            || error == lx::Error::E2BIG =>
+                    {
+                        return Ok(true);
+                    }
                     Err(error) => return Err(error),
                 }
+            }
+            // Only here, so that the entries left out count toward neither
+            // bound.
+            if entries.len() == max_entries {
+                return Err(lx::Error::E2BIG);
             }
             total_bytes = total_bytes
                 .checked_add(name.len())
