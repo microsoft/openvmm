@@ -32,7 +32,6 @@ use super::state::validate_identity;
 use super::state::validate_microvm_state;
 use super::state::validate_relative_path;
 use super::state::validate_reopenable_alias;
-use super::state::validate_saved_identity;
 use crate::ATTRIBUTE_TIMEOUT;
 use crate::ENTRY_TIMEOUT;
 use crate::FuseNegotiation;
@@ -289,7 +288,7 @@ fn open_microvm_volume(
         policy,
         pinned_identities,
         exposed_file,
-    ));
+    )?);
     let root_entry = volume.root_entry().to_owned();
     let (root_inode, root_stat) = VirtioFsInode::new(Arc::clone(&volume), root_entry)?;
     Ok((volume, root_inode, root_stat))
@@ -538,6 +537,10 @@ impl VirtioFs {
             let mut node_ids = HashMap::with_capacity(inodes.inodes_by_node_id.values.len());
             let mut alias_count = 0usize;
             let mut alias_bytes = 0usize;
+            // A restore keys the nodes of each volume by their names and by
+            // their dedup keys, so no two nodes of one volume may share either.
+            let mut alias_nodes = HashMap::new();
+            let mut object_nodes = HashMap::new();
             for (&node_id, inode) in &inodes.inodes_by_node_id.values {
                 let aliases = inode.aliases();
                 anyhow::ensure!(
@@ -549,20 +552,30 @@ impl VirtioFs {
                     .context("saved alias count overflow")?;
                 anyhow::ensure!(alias_count <= MAX_ALIASES, "saved alias table is too large");
                 let volume = inode.volume();
+                // A restore binds the node only to its own object, which the
+                // node's guest inode number numbers, so every name must still
+                // reach that object rather than one that the host has put in
+                // its place.
+                let object_identity = inode.object_identity();
                 let mut relative_aliases = Vec::with_capacity(aliases.len());
-                let mut object_identity = None;
                 for alias in aliases {
                     validate_relative_path(&alias, true)
                         .map_err(anyhow::Error::from)
                         .context("inode has an unsafe relative alias")?;
                     let stat = validate_reopenable_alias(&volume, &alias)
                         .context("inode alias cannot be revalidated for save")?;
-                    let identity = saved_identity(&stat);
-                    if let Some(expected) = &object_identity {
-                        validate_saved_identity(&identity, expected)
-                            .context("inode aliases identify different objects")?;
-                    } else {
-                        object_identity = Some(identity);
+                    validate_identity(&stat, &object_identity).with_context(|| {
+                        format!(
+                            "node {node_id} (guest inode {}) has a name that reaches another \
+                             host object, as after the host replaced an object that the \
+                             guest holds; the guest must release the object before a save",
+                            inode.guest_inode_nr()
+                        )
+                    })?;
+                    if let Some(other) =
+                        alias_nodes.insert((inode.volume_id(), alias.clone()), node_id)
+                    {
+                        return Err(nodes_of_one_object(other, node_id));
                     }
                     let alias = encode_relative_path(&alias)?;
                     alias_bytes = alias_bytes
@@ -574,13 +587,16 @@ impl VirtioFs {
                     );
                     relative_aliases.push(alias);
                 }
+                if let Some(other) = object_nodes.insert(inode.dedup_key(), node_id) {
+                    return Err(nodes_of_one_object(other, node_id));
+                }
                 saved.push(SavedInode {
                     node_id,
                     volume_id: inode.volume_id(),
                     relative_aliases,
                     lookup_count: inode.lookup_count(),
                     guest_inode_id: inode.guest_inode_nr(),
-                    object_identity: object_identity.context("inode has no aliases")?,
+                    object_identity,
                 });
                 anyhow::ensure!(
                     node_ids
@@ -606,6 +622,15 @@ impl VirtioFs {
                     .object_stat()
                     .map_err(anyhow::Error::from)
                     .context("open handle cannot be revalidated for save")?;
+                // A restore reopens the handle by its node's names, which reach
+                // the node's own object.
+                validate_identity(&stat, &file.inode().object_identity()).with_context(|| {
+                    format!(
+                        "handle {handle_id} of node {node_id} reaches another host object than \
+                         the node, as after the guest opened the node while the host had \
+                         replaced its object; the guest must close the handle before a save"
+                    )
+                })?;
                 let snapshot_entries = file.directory_entries();
                 let directory_snapshot_built = file.directory_snapshot_built();
                 anyhow::ensure!(
@@ -731,6 +756,9 @@ impl VirtioFs {
         let mut restored_inodes = InodeMap::new(profile.is_aggregate());
         let mut node_ids = HashSet::with_capacity(state.inodes.len());
         let mut alias_paths = HashSet::new();
+        // Whether the saved nodes key the inode numbers of objects on other
+        // host devices than their volumes' roots, if any node shows it.
+        let mut device_keys = None;
         for saved in &state.inodes {
             anyhow::ensure!(node_ids.insert(saved.node_id), "duplicate saved inode ID");
             let volume = volumes
@@ -771,13 +799,27 @@ impl VirtioFs {
                 aliases.push(path);
             }
             let stat = first_stat.context("saved inode has no reopenable aliases")?;
-            let inode =
-                VirtioFsInode::from_saved(Arc::clone(volume), aliases, saved.lookup_count, &stat)
-                    .map_err(anyhow::Error::from)?;
+            // A release that numbered objects by inode number alone saved the
+            // objects of other host devices than their volumes' roots without
+            // their devices' keys. The attachment then keeps numbering every
+            // object so, as the guest knows them, so all nodes must agree.
+            let keyed_ino = volume.map_inode_keyed(stat.device_nr, stat.inode_nr, true);
+            let unkeyed_ino = volume.map_inode_keyed(stat.device_nr, stat.inode_nr, false);
             anyhow::ensure!(
-                inode.guest_inode_nr() == saved.guest_inode_id,
+                saved.guest_inode_id == keyed_ino || saved.guest_inode_id == unkeyed_ino,
                 "saved guest inode ID does not match the attachment"
             );
+            if keyed_ino != unkeyed_ino {
+                let keyed = saved.guest_inode_id == keyed_ino;
+                anyhow::ensure!(
+                    *device_keys.get_or_insert(keyed) == keyed,
+                    "saved guest inode IDs number objects both with and without device keys"
+                );
+            }
+            let mut inode =
+                VirtioFsInode::from_saved(Arc::clone(volume), aliases, saved.lookup_count, &stat)
+                    .map_err(anyhow::Error::from)?;
+            inode.set_guest_inode_nr(saved.guest_inode_id);
             let key = inode.dedup_key();
             anyhow::ensure!(
                 !restored_inodes.inodes_by_key.contains_key(&key),
@@ -846,6 +888,12 @@ impl VirtioFs {
             .restore_state(session_state)
             .map_err(anyhow::Error::from)
             .context("saved FUSE negotiation cannot be restored")?;
+        // A snapshot that holds no object of another device than its volume's
+        // root does not show how its release numbered them, so they get keys.
+        let device_keys = device_keys.unwrap_or(true);
+        for volume in volumes.values() {
+            volume.set_device_keys(device_keys);
+        }
         *self.inner.inodes.write() = restored_inodes;
         *self.inner.directory_snapshot_budget.write() = directory_snapshot_budget;
         *self.inner.files.write() = restored_files;
