@@ -8,6 +8,7 @@ use super::policy_tests::create_with_flags;
 use super::policy_tests::error;
 use super::policy_tests::lookup;
 use super::policy_tests::mkdir;
+use super::policy_tests::name;
 use super::policy_tests::open;
 use super::policy_tests::owned;
 use super::policy_tests::read_node;
@@ -90,6 +91,227 @@ fn microvm_state_restores_against_the_same_attachment() {
         .restore_microvm_state(&profile, state, &session)
         .unwrap();
     assert!(destination.get_inode(FUSE_ROOT_ID).is_ok());
+}
+
+/// A saved state may hold the largest lookup count. Each further reference
+/// that the guest gets for the node, from a lookup or a hard link, must leave
+/// the count there rather than wrap it to zero, so that a forget cannot drop
+/// the node while the guest still references it.
+#[test]
+fn largest_restored_lookup_count_saturates() {
+    for link in [false, true] {
+        let temporary_directory = tempdir().unwrap();
+        let root_path = temporary_directory.path();
+        std::fs::write(root_path.join("file"), b"data").unwrap();
+        let profile = MicroVmVirtioFsProfile::from_attachment(
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            microvm_root_identity(root_path).unwrap(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        let source = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+        let node_id = source
+            .lookup(&request(FUSE_ROOT_ID), name("file"))
+            .unwrap()
+            .nodeid;
+        let mut state = source
+            .save_microvm_state(&profile, SessionState::default())
+            .unwrap();
+        state
+            .inodes
+            .iter_mut()
+            .find(|inode| inode.node_id == node_id)
+            .unwrap()
+            .lookup_count = u64::MAX;
+        let destination = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+        let session = Session::new(destination.clone());
+        destination
+            .restore_microvm_state(&profile, state, &session)
+            .unwrap();
+
+        let entry = if link {
+            destination.link(&request(FUSE_ROOT_ID), name("link"), node_id)
+        } else {
+            destination.lookup(&request(FUSE_ROOT_ID), name("file"))
+        };
+        assert_eq!(entry.unwrap().nodeid, node_id);
+        destination.forget(node_id, 1);
+
+        destination.get_attr(&request(node_id), 0, 0).unwrap();
+        let state = destination
+            .save_microvm_state(&profile, SessionState::default())
+            .unwrap();
+        assert!(state.inodes.iter().any(|inode| inode.node_id == node_id));
+    }
+}
+
+/// A saved state may hold the largest next node ID, `u64::MAX`, which no node
+/// takes: the node table is then full, so a lookup of an object that has no
+/// node yet fails with `ENOSPC`, and the state saves with the same next node
+/// ID, which a restore accepts, rather than one wrapped to zero.
+#[test]
+fn largest_restored_next_node_id_is_never_handed_out() {
+    let temporary_directory = tempdir().unwrap();
+    let root_path = temporary_directory.path();
+    std::fs::write(root_path.join("file"), b"data").unwrap();
+    let profile = profile(root_path);
+    let source = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+    let mut state = source
+        .save_microvm_state(&profile, SessionState::default())
+        .unwrap();
+    state.next_node_id = u64::MAX;
+    let destination = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+    let session = Session::new(destination.clone());
+    destination
+        .restore_microvm_state(&profile, state, &session)
+        .unwrap();
+
+    assert_eq!(
+        destination
+            .lookup(&request(FUSE_ROOT_ID), name("file"))
+            .map(|entry| entry.nodeid),
+        Err(lx::Error::ENOSPC)
+    );
+
+    let state = destination
+        .save_microvm_state(&profile, SessionState::default())
+        .unwrap();
+    assert_eq!(state.next_node_id, u64::MAX);
+    let restored = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+    let session = Session::new(restored.clone());
+    restored
+        .restore_microvm_state(&profile, state, &session)
+        .unwrap();
+}
+
+/// A saved state may also hold the last node ID that the node table hands
+/// out, `u64::MAX - 1`. `MKDIR`, `MKNOD`, `SYMLINK`, and `CREATE` reserve the
+/// node ID of the object that they make before they make it on the host, so
+/// the object takes that ID even though the table can hand out no other: the
+/// reply returns the object's node rather than fail and leave the object on
+/// the host without one. The next request that makes an object then fails
+/// with `ENOSPC` before it changes the host, and the state saves the node and
+/// the next node ID `u64::MAX`, which a restore accepts.
+#[test]
+fn a_created_object_takes_the_last_node_id() {
+    for operation in ["MKDIR", "MKNOD", "SYMLINK", "CREATE"] {
+        let temporary_directory = tempdir().unwrap();
+        let root_path = temporary_directory.path();
+        let profile = MicroVmVirtioFsProfile::from_attachment(
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            microvm_root_identity(root_path).unwrap(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        let source = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+        let mut state = source
+            .save_microvm_state(&profile, SessionState::default())
+            .unwrap();
+        state.next_node_id = u64::MAX - 1;
+        let fs = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+        let session = Session::new(fs.clone());
+        fs.restore_microvm_state(&profile, state, &session).unwrap();
+
+        let make = |object: &str| -> lx::Result<u64> {
+            let parent = request(FUSE_ROOT_ID);
+            match operation {
+                "MKDIR" => mkdir(&fs, FUSE_ROOT_ID, object),
+                "MKNOD" => {
+                    let arg = fuse_mknod_in {
+                        mode: lx::S_IFREG | 0o644,
+                        rdev: 0,
+                        umask: 0,
+                        padding: 0,
+                    };
+                    Ok(fs.mknod(&parent, name(object), &arg)?.nodeid)
+                }
+                "SYMLINK" => Ok(fs.symlink(&parent, name(object), name("target"))?.nodeid),
+                "CREATE" => {
+                    let (node_id, fh) = create(&fs, FUSE_ROOT_ID, object)?;
+                    release(&fs, node_id, fh);
+                    Ok(node_id)
+                }
+                _ => unreachable!(),
+            }
+        };
+        let on_host = |object: &str| root_path.join(object).symlink_metadata().is_ok();
+
+        assert_eq!(make("first"), Ok(u64::MAX - 1), "{operation}");
+        assert!(on_host("first"), "{operation}");
+        assert_eq!(lookup(&fs, "first"), Ok(u64::MAX - 1), "{operation}");
+        assert_eq!(make("second"), Err(lx::Error::ENOSPC), "{operation}");
+        assert!(!on_host("second"), "{operation}");
+
+        let state = fs
+            .save_microvm_state(&profile, SessionState::default())
+            .unwrap();
+        assert_eq!(state.next_node_id, u64::MAX, "{operation}");
+        assert!(
+            state
+                .inodes
+                .iter()
+                .any(|inode| inode.node_id == u64::MAX - 1),
+            "{operation}"
+        );
+        let restored = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+        let session = Session::new(restored.clone());
+        restored
+            .restore_microvm_state(&profile, state, &session)
+            .unwrap();
+    }
+}
+
+/// A reset or `FUSE_DESTROY` ends a restored session as it ends a new one, so
+/// a remounting guest gets nodes from 2 and handles from 1 again, even after a
+/// restore whose tables were full.
+#[test]
+fn destroy_restarts_restored_ids_from_the_start() {
+    let temporary_directory = tempdir().unwrap();
+    let root_path = temporary_directory.path();
+    std::fs::write(root_path.join("file"), b"data").unwrap();
+    let profile = profile(root_path);
+    let source = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+    let node_id = source
+        .lookup(&request(FUSE_ROOT_ID), name("file"))
+        .unwrap()
+        .nodeid;
+    let session_state = SessionState::Initialized(SessionInfoState {
+        major: MICROVM_FUSE_MAJOR,
+        minor: MICROVM_FUSE_MIN_MINOR,
+        capable: FUSE_ASYNC_READ,
+        want: FUSE_ASYNC_READ,
+        max_write: MICROVM_FUSE_MAX_WRITE,
+        time_gran: 1,
+        ..Default::default()
+    });
+    *source.inner.negotiation.write() = fuse_negotiation_from_session(session_state);
+    let mut state = source.save_microvm_state(&profile, session_state).unwrap();
+    state.next_node_id = u64::MAX;
+    state.next_handle_id = u64::MAX;
+    let fs = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+    let session = Session::new(fs.clone());
+    fs.restore_microvm_state(&profile, state, &session).unwrap();
+    assert_eq!(
+        fs.open(&request(node_id), lx::O_RDONLY as u32)
+            .map(|open| open.fh),
+        Err(lx::Error::ENOSPC)
+    );
+
+    // As a device reset or a `FUSE_DESTROY` does.
+    session.destroy();
+
+    let node_id = fs
+        .lookup(&request(FUSE_ROOT_ID), name("file"))
+        .unwrap()
+        .nodeid;
+    assert_eq!(node_id, FUSE_ROOT_ID + 1);
+    assert_eq!(
+        fs.open(&request(node_id), lx::O_RDONLY as u32)
+            .map(|open| open.fh),
+        Ok(1)
+    );
 }
 
 #[test]
@@ -1358,6 +1580,77 @@ fn restored_directory_listings_count_toward_the_saved_bound() {
     }
 }
 
+/// A handle's listing holds every entry of its directory that the access
+/// policy shows, `.` and `..` included. A Windows host enumerates a directory
+/// in cached windows of 64 entries, and a read of the directory ends at the
+/// end of a window, so the listing must read on until a read returns no
+/// entry, also past a window whose every entry the policy hides
+/// (microsoft/nvx#1923).
+#[test]
+fn microvm_listings_hold_every_entry_that_the_policy_shows() {
+    let temporary_directory = tempdir().unwrap();
+    let root_path = temporary_directory.path();
+    let names =
+        |prefix: &'static str, count| (0..count).map(move |index| format!("{prefix}{index:03}"));
+    // A Windows host enumerates the names in order, so the hidden ones, as
+    // many as a policy can deny, fill a whole window between the shown ones.
+    let hidden: Vec<_> = names("b", 128).collect();
+    let shown: Vec<_> = names("a", 10).chain(names("c", 10)).collect();
+    for name in hidden.iter().chain(&shown) {
+        std::fs::write(root_path.join(name), b"").unwrap();
+    }
+    let profile = MicroVmVirtioFsProfile::from_attachment(
+        MICROVM_ATTACHMENT_ID.to_owned(),
+        microvm_root_identity(root_path).unwrap(),
+        true,
+        hidden,
+    )
+    .unwrap();
+    let fs = VirtioFs::new_microvm(root_path, profile).unwrap();
+    let root = fs.get_inode(FUSE_ROOT_ID).unwrap();
+    let mut expected: Vec<_> = [".", ".."]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(shown)
+        .collect();
+    expected.sort();
+    for plus in [false, true] {
+        let handle = fs
+            .insert_file(Arc::clone(&root).open(lx::O_RDONLY).unwrap())
+            .unwrap();
+        let directory = fs.get_file(FUSE_ROOT_ID, handle).unwrap();
+        let listed: Vec<_> = crate::tests::read_directory(&fs, &directory, 0, 4096, plus)
+            .into_keys()
+            .collect();
+        assert_eq!(listed, expected, "plus={plus}");
+    }
+}
+
+/// A handle's listing holds at most MAX_DIRECTORY_SNAPSHOT_BYTES of names,
+/// `.` and `..` included, and the first read of a directory whose names take
+/// more fails with E2BIG, although each of the cached windows of 64 entries in
+/// which a Windows host enumerates the directory holds fewer.
+#[test]
+fn microvm_listings_of_more_names_than_a_handle_holds_fail_with_e2big() {
+    let temporary_directory = tempdir().unwrap();
+    let root_path = temporary_directory.path();
+    let name = |index: usize| format!("{index:0>width$}", width = MAX_DIRECTORY_ENTRY_NAME_BYTES);
+    // As many files of the longest name as the bound holds besides the three
+    // bytes of `.` and `..`.
+    let files = (MAX_DIRECTORY_SNAPSHOT_BYTES - 3) / MAX_DIRECTORY_ENTRY_NAME_BYTES;
+    for index in 0..files {
+        std::fs::write(root_path.join(name(index)), b"").unwrap();
+    }
+    let fs = VirtioFs::new_microvm(root_path, profile(root_path)).unwrap();
+    let fh = open_root(&fs);
+    read_root(&fs, fh, false).unwrap();
+    let listed = fs.get_file(FUSE_ROOT_ID, fh).unwrap().directory_entries();
+    assert_eq!(listed.len(), files + 2);
+
+    std::fs::write(root_path.join(name(files)), b"").unwrap();
+    assert_eq!(read_root(&fs, open_root(&fs), false), Err(lx::Error::E2BIG));
+}
+
 /// A handle's listing holds at most MAX_DIRECTORY_ENTRIES_PER_HANDLE entries,
 /// `.` and `..` included, and a directory that shows more fails with E2BIG.
 /// The entries that the access policy hides count toward no bound, so one
@@ -1405,6 +1698,220 @@ fn microvm_listings_count_only_the_entries_that_the_policy_shows() {
             directory.build_microvm_directory_snapshot_within(3).err(),
             Some(lx::Error::E2BIG),
             "hidden={hidden}"
+        );
+    }
+}
+
+/// Returns the names that the directory node `node_id` lists through the
+/// handle `fh` from its start, sorted, as FUSE_READDIR or, with `plus`,
+/// FUSE_READDIRPLUS lists them.
+fn listed_names(fs: &VirtioFs, node_id: u64, fh: u64, plus: bool) -> Vec<String> {
+    let directory = fs.get_file(node_id, fh).unwrap();
+    crate::tests::read_directory(fs, &directory, 0, 4096, plus)
+        .into_keys()
+        .collect()
+}
+
+/// Every path of a microVM share refuses a name that holds a colon or a
+/// backslash, so the guest can look up no entry of such a name. A listing
+/// must leave the entry out, as it leaves out the entries that the access
+/// policy hides, rather than fail and hide every other entry with it
+/// (microsoft/nvx#2133). Windows stores neither character in a name, but
+/// lists the private-use characters that stand for them, as in the names that
+/// WSL gives such files, as the characters themselves, and the one that stands
+/// for NUL as NUL, which no path holds either.
+#[test]
+fn microvm_listings_leave_out_names_that_the_share_refuses() {
+    let temporary_directory = tempdir().unwrap();
+    let root_path = temporary_directory.path();
+    // Each refused name, as the guest sees it and as the host stores it.
+    let refused: &[(&str, &str)] = if cfg!(windows) {
+        &[
+            ("a:b", "a\u{f03a}b"),
+            ("a\\b", "a\u{f05c}b"),
+            ("a\0b", "a\u{f000}b"),
+        ]
+    } else {
+        &[("a:b", "a:b"), ("a\\b", "a\\b")]
+    };
+    std::fs::write(root_path.join("plain"), b"").unwrap();
+    for (_, host_name) in refused {
+        std::fs::write(root_path.join(host_name), b"").unwrap();
+    }
+    let fs = VirtioFs::new_microvm(root_path, profile(root_path)).unwrap();
+    for (guest_name, _) in refused {
+        assert_eq!(
+            lookup(&fs, guest_name),
+            Err(lx::Error::EINVAL),
+            "{guest_name:?}"
+        );
+    }
+    for plus in [false, true] {
+        assert_eq!(
+            listed_names(&fs, FUSE_ROOT_ID, open_root(&fs), plus),
+            [".", "..", "plain"],
+            "plus={plus}"
+        );
+    }
+}
+
+/// Returns the components of a relative path of `characters` ASCII
+/// characters: `a`, then components of at most 100 characters.
+fn path_components(characters: usize) -> Vec<String> {
+    let mut components = vec!["a".to_owned()];
+    let mut left = characters - 1;
+    while left > 0 {
+        // Each component takes a separator too, so leave no room for an
+        // empty one.
+        let length = if left > 102 { 100 } else { left - 1 };
+        components.push("d".repeat(length));
+        left -= length + 1;
+    }
+    components
+}
+
+/// The guest can look up no entry whose path exceeds MAX_PATH_BYTES, which a
+/// rename of an ancestor can make it do. A listing must leave such an entry
+/// out, as it leaves out the entries that the access policy hides, rather
+/// than fail and hide every other entry with it (microsoft/nvx#2133). So must
+/// READDIRPLUS of a listing taken before the rename, as that of a handle that
+/// stays open across it: failing at the entry instead would fail every later
+/// read too, since each starts at the entry, so the guest could never list
+/// past it.
+#[test]
+fn microvm_listings_leave_out_entries_whose_paths_exceed_the_bound() {
+    let temporary_directory = tempdir().unwrap();
+    let root_path = temporary_directory.path();
+    // The bound in ASCII characters, each of which a path holds in one byte
+    // on Linux, and in a UTF-16 code unit of two on Windows.
+    let max_characters = MAX_PATH_BYTES / relative_path_encoded_len(Path::new("a")).unwrap();
+    // A directory below `a` whose path leaves room for the entry `long`
+    // until the guest renames `a` to a name of 255 characters, after which
+    // only `short` fits.
+    let directory = path_components(max_characters - 400);
+    let long = "l".repeat(200);
+    let host_directory = directory
+        .iter()
+        .fold(root_path.to_path_buf(), |path, component| {
+            path.join(component)
+        });
+    std::fs::create_dir_all(&host_directory).unwrap();
+    for entry in ["short", long.as_str()] {
+        std::fs::write(host_directory.join(entry), b"").unwrap();
+    }
+    let profile = MicroVmVirtioFsProfile::from_attachment(
+        MICROVM_ATTACHMENT_ID.to_owned(),
+        microvm_root_identity(root_path).unwrap(),
+        false,
+        Vec::new(),
+    )
+    .unwrap();
+    let fs = VirtioFs::new_microvm(root_path, profile).unwrap();
+    let node_id = lookup(&fs, &directory.join("/")).unwrap();
+    let open_directory = || {
+        fs.open_dir(&request(node_id), lx::O_RDONLY as u32)
+            .unwrap()
+            .fh
+    };
+    let fh = open_directory();
+    assert_eq!(
+        listed_names(&fs, node_id, fh, false),
+        [".", "..", long.as_str(), "short"]
+    );
+    let listing_before = fs.get_file(node_id, fh).unwrap().directory_entries();
+    // Windows renames no directory below an open handle, so a restored
+    // listing stands for that of a handle open across the rename.
+    let mut arg = fuse_release_in::new_zeroed();
+    arg.fh = fh;
+    fs.release_dir(&request(node_id), &arg).unwrap();
+
+    fs.rename(
+        &request(FUSE_ROOT_ID),
+        name("a"),
+        FUSE_ROOT_ID,
+        name(&"a".repeat(255)),
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        fs.lookup(&request(node_id), name(&long)).err(),
+        Some(lx::Error::E2BIG)
+    );
+    for plus in [false, true] {
+        assert_eq!(
+            listed_names(&fs, node_id, open_directory(), plus),
+            [".", "..", "short"],
+            "plus={plus}"
+        );
+    }
+    let fh = open_directory();
+    fs.get_file(node_id, fh)
+        .unwrap()
+        .restore_directory_snapshot(
+            &fs.inner.directory_snapshot_budget.read(),
+            true,
+            listing_before,
+        )
+        .unwrap();
+    assert_eq!(listed_names(&fs, node_id, fh, true), [".", "..", "short"]);
+}
+
+/// READDIRPLUS skips a listed name whose path has grown past MAX_PATH_BYTES,
+/// for which a lookup fails with E2BIG, but must fail at a name whose node
+/// the bound of the names that the nodes hold refuses with E2BIG too: the
+/// guest can look the name up once it forgets other nodes, so skipping it
+/// would leave a reachable entry out of the listing.
+#[test]
+fn readdirplus_fails_at_an_entry_whose_node_exceeds_the_bound_on_names() {
+    let temporary_directory = tempdir().unwrap();
+    let (fs, directory) =
+        microvm_with_an_open_root(temporary_directory.path(), &["entry", "filler"]);
+    // A plain READDIR lists the directory without looking its entries up.
+    directory.read_dir(&fs, 0, 4096, false).unwrap();
+    // Track `filler` under names of the longest path, until the nodes hold
+    // as many bytes of names as they can.
+    let root = fs.get_inode(FUSE_ROOT_ID).unwrap();
+    let (filler, _) = fs
+        .insert_inode(root.lookup_child(name("filler")).unwrap().0)
+        .unwrap();
+    let longest = MAX_PATH_BYTES / relative_path_encoded_len(Path::new("a")).unwrap();
+    for index in 0..MAX_ALIAS_BYTES / MAX_PATH_BYTES {
+        filler.add_alias(PathBuf::from(format!("{index:0>longest$}")));
+    }
+
+    let offset = offset_of(&directory, b"entry");
+    assert_eq!(
+        directory.read_dir(&fs, offset, 4096, true).unwrap_err(),
+        lx::Error::E2BIG
+    );
+}
+
+/// No FUSE request carries a name longer than NAME_MAX, 255 bytes, so the
+/// guest can look up no entry of such a name, which a Windows host stores in
+/// fewer UTF-16 code units, each of which takes up to three bytes in UTF-8. A
+/// listing must leave the entry out, as it leaves out the entries that the
+/// access policy hides, rather than fail and hide every other entry with it
+/// (microsoft/nvx#2133).
+#[cfg(windows)]
+#[test]
+fn microvm_listings_leave_out_names_longer_than_a_request_carries() {
+    let temporary_directory = tempdir().unwrap();
+    let root_path = temporary_directory.path();
+    // 100 UTF-16 code units, and 300 bytes in UTF-8.
+    let long = "\u{4e00}".repeat(100);
+    assert_eq!(
+        fuse::check_name(long.as_bytes()),
+        Err(lx::Error::ENAMETOOLONG)
+    );
+    for entry in ["plain", long.as_str()] {
+        std::fs::write(root_path.join(entry), b"").unwrap();
+    }
+    let fs = VirtioFs::new_microvm(root_path, profile(root_path)).unwrap();
+    for plus in [false, true] {
+        assert_eq!(
+            listed_names(&fs, FUSE_ROOT_ID, open_root(&fs), plus),
+            [".", "..", "plain"],
+            "plus={plus}"
         );
     }
 }
