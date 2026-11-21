@@ -295,6 +295,21 @@ fn open_microvm_volume(
     Ok((volume, root_inode, root_stat))
 }
 
+/// Returns the error of a save whose nodes `first` and `second` share a name or
+/// the dedup key of one host object in one volume, which a restore cannot tell
+/// apart, as after the host gave the inode number of an object that the guest
+/// holds to an object of another type, and then to one of the held object's
+/// type again, while the guest looked up each.
+fn nodes_of_one_object(first: u64, second: u64) -> anyhow::Error {
+    anyhow::anyhow!(
+        "nodes {} and {} name one host object, as after the host replaced an object that \
+         the guest holds by one with its inode number; the guest must release one of them \
+         before a save",
+        first.min(second),
+        first.max(second)
+    )
+}
+
 impl VirtioFs {
     /// Creates a filesystem attachment for the fixed microVM profile.
     ///
