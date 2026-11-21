@@ -214,7 +214,14 @@ impl VirtioFsFile {
         if !buffer.check_dir_entry_plus(name) {
             return Ok(false);
         }
-        let (child, attr) = self.inode.lookup_child(name)?;
+        // A lookup fails with E2BIG only for a path that exceeds
+        // MAX_PATH_BYTES. The E2BIG of insert_lookup instead reports the bound
+        // of the names that the nodes hold, at which the read must fail.
+        let (child, attr) = match self.inode.lookup_child(name) {
+            Ok(found) => found,
+            Err(error) if error == lx::Error::E2BIG => return Err(lx::Error::ENOENT),
+            Err(error) => return Err(error),
+        };
         // The snapshot numbers each entry as an object of this directory's
         // host device. The host lists a mount point or a btrfs subvolume,
         // whose lookup reaches another device, by the number of another
