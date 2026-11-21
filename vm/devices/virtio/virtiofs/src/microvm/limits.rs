@@ -36,10 +36,10 @@ impl InodeMap {
     ///
     /// Unlike [`Self::preflight_microvm_insert`], this does not check that the
     /// table can hand out another node ID, since the insert takes none: a
-    /// request that reserved the last node ID must still be able to insert
-    /// the node of the object that it has made on the host, rather than fail
-    /// and leave that object there without a node. The inode and alias
-    /// limits apply as to any insert.
+    /// request that reserved the last node ID, `u64::MAX - 1`, must still be
+    /// able to insert the node of the object that it has made on the host,
+    /// rather than fail and leave that object there without a node. The
+    /// inode and alias limits apply as to any insert.
     pub(crate) fn preflight_microvm_reserved_insert(
         &self,
         inode: &VirtioFsInode,
