@@ -3,8 +3,13 @@
 
 //! Tests for microVM filesystem persistence and limits.
 
+use super::policy_tests::create_with_flags;
+use super::policy_tests::lookup;
 use super::policy_tests::name;
+use super::policy_tests::open;
+use super::policy_tests::read_node;
 use super::policy_tests::request;
+use super::policy_tests::write;
 use super::profile::MICROVM_ATTACHMENT_ID;
 use super::profile::MICROVM_FUSE_MAJOR;
 use super::profile::MICROVM_FUSE_MAX_WRITE;
@@ -399,7 +404,7 @@ fn microvm_with_an_open_root(root_path: &Path, names: &[&str]) -> (VirtioFs, Arc
     let fs = VirtioFs::new_microvm(root_path, profile(root_path)).unwrap();
     let root = fs.get_inode(FUSE_ROOT_ID).unwrap();
     let handle = fs.insert_file(root.open(lx::O_RDONLY).unwrap()).unwrap();
-    let directory = fs.get_file(handle).unwrap();
+    let directory = fs.get_file(FUSE_ROOT_ID, handle).unwrap();
     (fs, directory)
 }
 
@@ -631,6 +636,89 @@ fn saved_negotiation_must_match_the_exact_microvm_policy() {
     assert!(validate_microvm_state(&state, &profile).is_err());
 }
 
+/// The guest's FUSE client passes `O_DIRECT` in the flags of `FUSE_OPEN` and
+/// `FUSE_CREATE`, which the server accepts, keeps in the handle's open flags,
+/// and passes to the host open. A restore reopens such a handle with
+/// `O_DIRECT` and the access that the guest opened it with, rather than refuse
+/// the saved state.
+#[test]
+fn handles_opened_with_o_direct_restore_with_it() {
+    // The flags that FUSE_OPEN and FUSE_CREATE record for the handles below,
+    // and those with which a restore reopens them, whatever the host
+    // filesystem.
+    for (saved, reopened) in [
+        (lx::O_RDWR | lx::O_DIRECT, lx::O_RDWR | lx::O_DIRECT),
+        (
+            lx::O_WRONLY | lx::O_CREAT | lx::O_DIRECT,
+            lx::O_WRONLY | lx::O_DIRECT,
+        ),
+    ] {
+        assert_eq!(
+            reopen_flags(saved as u32).unwrap(),
+            reopened as u32,
+            "{saved:#x}"
+        );
+    }
+
+    let temporary_directory = tempdir().unwrap();
+    let root_path = temporary_directory.path();
+    std::fs::write(root_path.join("opened"), b"data").unwrap();
+    // Linux lets a filesystem refuse O_DIRECT, as tmpfs did before Linux 6.6.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(lx::O_DIRECT)
+            .open(root_path.join("opened"));
+        match probe {
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                eprintln!("skipping: the host filesystem refuses O_DIRECT: {error}");
+                return;
+            }
+            probe => drop(probe.unwrap()),
+        }
+    }
+    let profile = MicroVmVirtioFsProfile::from_attachment(
+        MICROVM_ATTACHMENT_ID.to_owned(),
+        microvm_root_identity(root_path).unwrap(),
+        false,
+        Vec::new(),
+    )
+    .unwrap();
+    let source = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+    let opened = lookup(&source, "opened").unwrap();
+    let opened_fh = open(&source, opened, lx::O_RDWR | lx::O_DIRECT).unwrap();
+    let (created, created_fh) = create_with_flags(
+        &source,
+        FUSE_ROOT_ID,
+        "created",
+        lx::O_WRONLY | lx::O_CREAT | lx::O_DIRECT,
+    )
+    .unwrap();
+    let state = source
+        .save_microvm_state(&profile, SessionState::default())
+        .unwrap();
+
+    let destination = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+    let session = Session::new(destination.clone());
+    destination
+        .restore_microvm_state(&profile, state, &session)
+        .unwrap();
+    for (node_id, fh, access) in [
+        (opened, opened_fh, lx::O_RDWR),
+        (created, created_fh, lx::O_WRONLY),
+    ] {
+        let file = destination.get_file(node_id, fh).unwrap();
+        assert_eq!(
+            file.open_flags(),
+            (access | lx::O_DIRECT) as u32,
+            "node {node_id}"
+        );
+    }
+}
+
 #[test]
 fn reopen_flags_preserve_safe_status_bits_and_reject_effects() {
     const O_NONBLOCK: u32 = 0x800;
@@ -653,6 +741,53 @@ fn reopen_flags_preserve_safe_status_bits_and_reject_effects() {
     );
     assert!(reopen_flags(O_TMPFILE).is_err());
     assert!(reopen_flags(0x80000000).is_err());
+}
+
+/// A handle that `FUSE_CREATE` returns records the flags that the server
+/// opened the file with, as one that `FUSE_OPEN` returns does, without
+/// `__FMODE_EXEC`, `O_LARGEFILE`, and `O_NOFOLLOW`, which only the guest uses,
+/// so a snapshot restores the handle, still open for writing. A snapshot from
+/// a release that recorded the guest's flags as they came restores it too: a
+/// Linux guest adds `O_LARGEFILE`, whose value depends on the architecture, to
+/// every create, and may add `O_NOFOLLOW`, but never `__FMODE_EXEC`.
+#[test]
+fn a_create_handle_saves_and_restores_without_guest_only_flags() {
+    let guest_only = lx::__FMODE_EXEC | lx::O_LARGEFILE | lx::O_NOFOLLOW;
+    for earlier_release in [false, true] {
+        let temporary_directory = tempdir().unwrap();
+        let root_path = temporary_directory.path();
+        let profile = MicroVmVirtioFsProfile::from_attachment(
+            MICROVM_ATTACHMENT_ID.to_owned(),
+            microvm_root_identity(root_path).unwrap(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        let source = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+        let (node_id, fh) = create_with_flags(
+            &source,
+            FUSE_ROOT_ID,
+            "file",
+            lx::O_RDWR | lx::O_CREAT | guest_only,
+        )
+        .unwrap();
+        let mut state = source
+            .save_microvm_state(&profile, SessionState::default())
+            .unwrap();
+        let saved_flags = state.handles[0].open_flags;
+        if earlier_release {
+            state.handles[0].open_flags |= (lx::O_LARGEFILE | lx::O_NOFOLLOW) as u32;
+        }
+
+        let destination = VirtioFs::new_microvm(root_path, profile.clone()).unwrap();
+        let session = Session::new(destination.clone());
+        destination
+            .restore_microvm_state(&profile, state, &session)
+            .unwrap();
+        assert_eq!(saved_flags, (lx::O_RDWR | lx::O_CREAT) as u32);
+        assert_eq!(write(&destination, node_id, fh, b"guest").unwrap(), 5);
+        assert_eq!(read_node(&destination, node_id), b"guest");
+    }
 }
 
 #[test]
@@ -703,7 +838,7 @@ fn directory_snapshot_survives_host_mutation_after_restore() {
     let handle = source
         .insert_file(Arc::clone(&root).open(lx::O_RDONLY).unwrap())
         .unwrap();
-    let file = source.get_file(handle).unwrap();
+    let file = source.get_file(FUSE_ROOT_ID, handle).unwrap();
 
     let first_page = file.read_dir(&source, 0, 32, false).unwrap();
     assert!(!first_page.is_empty());
@@ -727,7 +862,7 @@ fn directory_snapshot_survives_host_mutation_after_restore() {
         .restore_microvm_state(&profile, state, &session)
         .unwrap();
     let continuation = destination
-        .get_file(handle)
+        .get_file(FUSE_ROOT_ID, handle)
         .unwrap()
         .read_dir(&destination, continuation_offset, 4096, false)
         .unwrap();
@@ -1036,7 +1171,7 @@ fn snapshot_without_device_keys_restores_its_numbers() {
         .insert_file(sys_inode.open(lx::O_RDONLY | lx::O_DIRECTORY).unwrap())
         .unwrap();
     source
-        .get_file(handle)
+        .get_file(sys.nodeid, handle)
         .unwrap()
         .read_dir(&source, 0, 4096, false)
         .unwrap();
@@ -1097,7 +1232,7 @@ fn snapshot_without_device_keys_restores_its_numbers() {
     // except for a mount point, whose lookup reaches another device.
     let entries = crate::tests::read_directory(
         &destination,
-        &destination.get_file(handle).unwrap(),
+        &destination.get_file(sys.nodeid, handle).unwrap(),
         0,
         4096,
         true,
@@ -1154,7 +1289,13 @@ fn readdirplus_lists_mount_points() {
                 .unwrap(),
         )
         .unwrap();
-    let entries = crate::tests::read_directory(&fs, &fs.get_file(handle).unwrap(), 0, 4096, true);
+    let entries = crate::tests::read_directory(
+        &fs,
+        &fs.get_file(FUSE_ROOT_ID, handle).unwrap(),
+        0,
+        4096,
+        true,
+    );
     for name in ["proc", "sys"] {
         let lookup = fs
             .lookup_helper(&root, lx::LxStr::from_bytes(name.as_bytes()))
