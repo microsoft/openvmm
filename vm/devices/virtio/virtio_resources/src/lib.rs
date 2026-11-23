@@ -153,11 +153,13 @@ pub mod blk {
         pub options: VirtioBlkOptions,
     }
 
-    /// Request queue concurrency for a native virtio-blk device.
+    /// Request queue concurrency and execution for a native virtio-blk device.
     #[derive(Clone, Copy, MeshPayload)]
     pub struct VirtioBlkOptions {
         pub queue_count: u16,
         pub io_depth: u16,
+        /// Dedicated worker count; `None` uses the shared executor.
+        pub worker_threads: Option<u16>,
     }
 
     impl Default for VirtioBlkOptions {
@@ -165,6 +167,7 @@ pub mod blk {
             Self {
                 queue_count: 1,
                 io_depth: 64,
+                worker_threads: None,
             }
         }
     }

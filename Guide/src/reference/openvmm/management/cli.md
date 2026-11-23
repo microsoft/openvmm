@@ -530,16 +530,25 @@ Native virtio-blk concurrency is opt-in. Each disk accepts `num_queues=<COUNT>`
 to select 1-256 request queues. When omitted, `--virtio-blk-queues <COUNT>`
 supplies the default (1). `--virtio-blk-io-depth <COUNT>` limits in-flight
 requests per queue (default 64). Additional queues require the guest to negotiate
-`VIRTIO_BLK_F_MQ`; guests without it use queue 0. Queues use the default shared
-executor. These options apply to native `--virtio-blk` disks, not vhost-user
-devices.
+`VIRTIO_BLK_F_MQ`; guests without it use queue 0.
+`--virtio-blk-worker-threads-per-disk <COUNT>` selects dedicated host worker
+threads per disk in the standalone VMM, with queues assigned round-robin.
+This count is independent of the queue count and must be between 1 and each
+disk's configured queue count. When omitted, queues retain the default shared
+executor, regardless of the queue count. These options apply to native
+`--virtio-blk` disks, not vhost-user devices.
 
-For example, four queues with the same aggregate 64-request limit per disk
-as the default configuration:
+For example, four queues sharing two dedicated worker threads per disk, with
+the same aggregate 64-request limit per disk as the default configuration:
 
-```sh
---virtio-blk-queues 4 --virtio-blk-io-depth 16
+```bash
+--virtio-blk-queues 4 --virtio-blk-io-depth 16 \
+  --virtio-blk-worker-threads-per-disk 2
 ```
+
+With six disks this creates twelve dedicated worker threads. Set the worker
+count equal to the queue count for one worker per queue; changing the worker
+count does not change the in-flight limits.
 
 Different disks can override the default independently, including selecting
 a single queue:

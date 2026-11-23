@@ -56,6 +56,7 @@ use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
+use vmcore::vm_task::thread::ThreadDriverBackend;
 use zerocopy::IntoBytes;
 
 // --- Constants ---
@@ -542,6 +543,23 @@ impl TestHarness {
 
 #[async_test]
 async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) {
+    check_multiqueue_completion_and_restart(driver, None).await;
+}
+
+#[async_test]
+async fn multiqueue_threads_complete_independently_and_restart(driver: DefaultDriver) {
+    check_multiqueue_completion_and_restart(driver, Some(2)).await;
+}
+
+#[async_test]
+async fn multiqueue_single_worker_completes_independently_and_restarts(driver: DefaultDriver) {
+    check_multiqueue_completion_and_restart(driver, Some(1)).await;
+}
+
+async fn check_multiqueue_completion_and_restart(
+    driver: DefaultDriver,
+    worker_threads: Option<u16>,
+) {
     let (started, started_recv) = async_channel::unbounded();
     let (release, release_recv) = async_channel::bounded(1);
     let disk = HookDisk::new(64 * 1024, 512)
@@ -550,7 +568,10 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
             let release = release_recv.clone();
             async move {
                 let write = matches!(op, DiskOperation::Write { .. });
-                started.send(write).await.unwrap();
+                started
+                    .send((write, std::thread::current().id()))
+                    .await
+                    .unwrap();
                 if write {
                     release.recv().await.unwrap();
                 }
@@ -558,7 +579,7 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
             }
         })
         .into_disk();
-    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let source = VmTaskDriverSource::new(ThreadDriverBackend::new(driver.clone()));
     let mut first = TestHarness::new(&driver, disk.clone(), false);
     first.device = VirtioBlkDevice::with_options(
         &source,
@@ -568,6 +589,7 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
         VirtioBlkOptions {
             queue_count: 2,
             io_depth: 1,
+            worker_threads,
         },
     )
     .unwrap();
@@ -586,7 +608,7 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
         .unwrap();
 
     let status = first.post_write_request(0, 0, &[0xa5; 512]);
-    let write = with_timeout(
+    let (write, writer_thread) = with_timeout(
         &driver,
         Duration::from_secs(5),
         "first queue did not start its write",
@@ -597,8 +619,19 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
     assert!(write);
     second.post_read_request(0, 1, 512);
     assert_eq!(second.wait_for_used().await, (0, 513));
-    let write = started_recv.recv().await.unwrap();
+    let (write, reader_thread) = started_recv.recv().await.unwrap();
     assert!(!write);
+    if worker_threads == Some(2) {
+        assert_ne!(writer_thread, reader_thread);
+    } else {
+        assert_eq!(writer_thread, reader_thread);
+    }
+    if worker_threads.is_some() {
+        assert_ne!(writer_thread, std::thread::current().id());
+        assert_ne!(reader_thread, std::thread::current().id());
+    } else {
+        assert_eq!(writer_thread, std::thread::current().id());
+    }
     assert_eq!(read_used_idx(&first.mem, USED_ADDR), 0);
 
     let saved = first.device.stop_queue(1).await.unwrap();
@@ -618,6 +651,71 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
     second.mem.read_at(data, &mut actual).unwrap();
     assert_eq!(actual, [0xa5; 512]);
     first.device.stop_queue(1).await.unwrap();
+}
+
+#[async_test]
+async fn multiqueue_shares_dedicated_threads_round_robin(driver: DefaultDriver) {
+    let (started, started_recv) = async_channel::unbounded();
+    let disk = HookDisk::new(64 * 1024, 512)
+        .with_async_hook(move |_| {
+            let started = started.clone();
+            async move {
+                started.send(std::thread::current().id()).await.unwrap();
+                Ok(())
+            }
+        })
+        .into_disk();
+    let source = VmTaskDriverSource::new(ThreadDriverBackend::new(driver.clone()));
+    let mut device = VirtioBlkDevice::with_options(
+        &source,
+        disk.clone(),
+        false,
+        None,
+        VirtioBlkOptions {
+            queue_count: 4,
+            io_depth: 1,
+            worker_threads: Some(2),
+        },
+    )
+    .unwrap();
+    let features = VirtioDeviceFeatures::new().with_device_specific_low(VIRTIO_BLK_F_MQ);
+    let mut queues: Vec<_> = (0..4)
+        .map(|_| TestHarness::new(&driver, disk.clone(), false))
+        .collect();
+    let mut threads = Vec::new();
+    for (index, queue) in queues.iter_mut().enumerate() {
+        device
+            .start_queue(
+                u16::try_from(index).unwrap(),
+                queue.resources(),
+                &features,
+                None,
+            )
+            .await
+            .unwrap();
+        queue.post_read_request(0, 0, 512);
+        assert_eq!(queue.wait_for_used().await, (0, 513));
+        threads.push(started_recv.recv().await.unwrap());
+    }
+    assert_eq!(threads[0], threads[2]);
+    assert_eq!(threads[1], threads[3]);
+    assert_ne!(threads[0], threads[1]);
+    assert!(threads.iter().all(|id| *id != std::thread::current().id()));
+
+    let saved = device.stop_queue(0).await.unwrap();
+    queues[2].post_read_request(2, 0, 512);
+    assert_eq!(queues[2].wait_for_used().await, (2, 513));
+    assert_eq!(started_recv.recv().await.unwrap(), threads[2]);
+    device
+        .start_queue(0, queues[0].resources(), &features, Some(saved))
+        .await
+        .unwrap();
+    queues[0].post_read_request(2, 0, 512);
+    assert_eq!(queues[0].wait_for_used().await, (2, 513));
+    assert_eq!(started_recv.recv().await.unwrap(), threads[0]);
+    for index in 0..4 {
+        device.stop_queue(index).await.unwrap();
+    }
 }
 
 #[async_test]
@@ -678,6 +776,23 @@ async fn multiqueue_requires_negotiation_and_valid_queue_indices(driver: Default
                 VirtioBlkOptions {
                     queue_count,
                     io_depth,
+                    worker_threads: None,
+                },
+            )
+            .is_err()
+        );
+    }
+    for worker_threads in [0, 3] {
+        assert!(
+            VirtioBlkDevice::with_options(
+                &source,
+                disk.clone(),
+                false,
+                None,
+                VirtioBlkOptions {
+                    queue_count: 2,
+                    worker_threads: Some(worker_threads),
+                    ..Default::default()
                 },
             )
             .is_err()
