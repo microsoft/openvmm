@@ -303,7 +303,7 @@ impl Driver for VmTaskDriver {
     }
 
     #[cfg(target_os = "linux")]
-    fn io_uring_probe(&self, opcode: u8) -> bool {
+    fn io_uring_probe(&self, opcode: u8) -> std::io::Result<bool> {
         self.inner.driver().io_uring_probe(opcode)
     }
 
@@ -583,7 +583,7 @@ pub mod thread {
         }
 
         #[cfg(target_os = "linux")]
-        fn io_uring_probe(&self, opcode: u8) -> bool {
+        fn io_uring_probe(&self, opcode: u8) -> std::io::Result<bool> {
             self.with_driver(|d| d.io_uring_probe(opcode))
         }
 
@@ -608,13 +608,7 @@ pub mod thread {
                 // `sqe` remains valid for the lifetime of the future returned
                 // by this method. The submission future is awaited to
                 // completion within that future, so the memory outlives it.
-                unsafe {
-                    driver
-                        .io_uring_submitter()
-                        .ok_or(std::io::ErrorKind::Unsupported)?
-                        .submit(sqe)
-                        .await
-                }
+                unsafe { driver.io_uring_submitter()?.submit(sqe).await }
             })
         }
 
