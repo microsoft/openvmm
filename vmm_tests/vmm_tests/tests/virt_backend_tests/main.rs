@@ -20,8 +20,10 @@ cfg_select! {
         mod msi;
         mod msr_state;
         mod native;
-        mod reference_time;
         mod nmi;
+        #[cfg(target_os = "linux")]
+        mod pv_kick;
+        mod reference_time;
         #[cfg(target_os = "linux")]
         mod registers;
         #[cfg(target_os = "linux")]
