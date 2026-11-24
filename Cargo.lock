@@ -1309,6 +1309,7 @@ dependencies = [
  "mesh_worker",
  "pal_async",
  "socket2",
+ "test_with_tracing",
  "tracelimit",
  "tracing",
  "vmm_core_defs",
