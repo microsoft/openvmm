@@ -849,6 +849,13 @@ impl LxVolume {
         mut options: super::LxCreateOptions,
     ) -> lx::Result<OwnedHandle> {
         assert!(path.is_relative() && !path.as_os_str().is_empty());
+
+        // Linux has no symbolic link with an empty target: symlink(2) fails one with ENOENT,
+        // before it looks at the link's path, so do the same before creating anything.
+        if target.is_empty() {
+            return Err(lx::Error::ENOENT);
+        }
+
         self.check_sandbox_enforcement(path)?;
 
         // Handle filesystems that do not support reparse points.
