@@ -33,8 +33,10 @@ pub fn confidential_event_filter<S: Subscriber>() -> impl Filter<S> {
 mod test {
     use crate::CVM_ALLOWED;
     use crate::CVM_CONFIDENTIAL;
+    use std::io::Write;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc;
     use tracing::Subscriber;
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt;
@@ -97,5 +99,69 @@ mod test {
         let (count, subscriber) = create_test_subscriber();
         log_test_events(subscriber);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 10);
+    }
+
+    #[derive(Clone)]
+    struct Capture(mpsc::Sender<Vec<u8>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.send(bytes.to_vec()).unwrap();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn collect_text(rx: mpsc::Receiver<Vec<u8>>) -> String {
+        String::from_utf8(rx.try_iter().flatten().collect()).unwrap()
+    }
+
+    fn plain_layer<S>(capture: Capture) -> impl Layer<S>
+    where
+        S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        tracing_subscriber::fmt::layer()
+            .without_time()
+            .with_level(false)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(move || capture.clone())
+    }
+
+    // Test: Send ordinary, allowed, confidential, dual-tagged, and
+    //       false-valued confidential events to filtered and unfiltered
+    //       output layers.
+    // Expected: The filtered sink emits only public text without metadata
+    //           tags; confidential-field presence wins without suppressing
+    //           the unfiltered sink.
+    #[test]
+    fn confidentiality_filter_preserves_exact_public_output_and_layer_isolation() {
+        let (ext_tx, ext_rx) = mpsc::channel();
+        let (int_tx, int_rx) = mpsc::channel();
+        let subscriber = tracing_subscriber::registry()
+            .with(plain_layer(Capture(ext_tx)).with_filter(crate::confidential_event_filter()))
+            .with(plain_layer(Capture(int_tx)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(CVM_ALLOWED, "public-event");
+            tracing::info!(CVM_CONFIDENTIAL, key = "secret-value", "secret-event");
+            tracing::warn!(CVM_ALLOWED, CVM_CONFIDENTIAL, "dual-marker-event");
+            tracing::error!(CVM_CONFIDENTIAL = false, "false-valued-confidential-event");
+            tracing::info!("ordinary-event");
+        });
+        assert_eq!(collect_text(ext_rx), "public-event\nordinary-event\n");
+        let internal = collect_text(int_rx);
+        for text in [
+            "public-event",
+            "ordinary-event",
+            "secret-event",
+            "secret-value",
+            "dual-marker-event",
+            "false-valued-confidential-event",
+        ] {
+            assert!(internal.contains(text), "{text} missing from internal sink");
+        }
     }
 }
