@@ -284,7 +284,8 @@ pub fn build_pcie_acpi_tables(
     build_pcie_acpi_tables_with_hotplug(pcie_host_bridges, None)
 }
 
-fn build_pcie_acpi_tables_with_hotplug(
+/// Build PCIe SSDT/CEDT payloads with an optional ACPI hotplug slot.
+pub fn build_pcie_acpi_tables_with_hotplug(
     pcie_host_bridges: &[PcieHostBridge],
     slot: Option<PcieHotplugSlot>,
 ) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
