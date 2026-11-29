@@ -304,8 +304,8 @@ mod tests {
         }
     }
 
-    // Starts a full diagnostics server on local Unix sockets, then cancels with no clients.
-    // Expects serve to finish within one second and release both listening sockets.
+    // Test: Start a full Unix diagnostics server, then cancel with no clients.
+    // Expected: Shutdown finishes within one second and releases both listeners.
     #[async_test]
     async fn test_diag_server_shutdown_after_cancel(driver: DefaultDriver) {
         let directory = tempfile::tempdir().unwrap();
@@ -322,8 +322,8 @@ mod tests {
         assert!(unix_socket::UnixStream::connect(&data).is_err());
     }
 
-    // Opens control and data connections, completes the data handshake, then signals cancellation.
-    // Expects shutdown to close both connections and release both listening sockets.
+    // Test: Complete a data handshake with both service connections open, then cancel.
+    // Expected: Shutdown closes both connections and releases both listeners.
     #[async_test]
     async fn test_diag_server_shutdown_with_connections(driver: DefaultDriver) {
         let directory = tempfile::tempdir().unwrap();
@@ -365,8 +365,8 @@ mod tests {
         }
     }
 
-    // Runs the server with a data socket that cannot accept connections and no cancellation.
-    // Expects the data-listener error to reach the caller rather than report successful shutdown.
+    // Test: Run with a data socket that cannot accept connections, without cancellation.
+    // Expected: The listener error propagates instead of reporting successful shutdown.
     #[async_test]
     async fn test_diag_server_data_listener_error(driver: DefaultDriver) {
         let directory = tempfile::tempdir().unwrap();
@@ -388,8 +388,8 @@ mod tests {
         );
     }
 
-    // Starts only the underlying control RPC server, then drops its cancellation sender.
-    // Expects shutdown within one second and release of its listening socket.
+    // Test: Start the control RPC server, then drop its cancellation sender.
+    // Expected: Shutdown finishes within one second and releases its listener.
     #[async_test]
     async fn test_control_server_shutdown_after_cancel(driver: DefaultDriver) {
         let directory = tempfile::tempdir().unwrap();
@@ -489,6 +489,106 @@ mod tests {
         drop(client);
         cancel.send(());
         server.await.unwrap();
+        assert!(unix_socket::UnixStream::connect(&control).is_err());
+        assert!(unix_socket::UnixStream::connect(&data).is_err());
+    }
+
+    // Test: Inspect and update a mock backend through the public Unix RPC service.
+    // Expected: Leaf paths and values survive the wire protocol; invalid updates
+    //       preserve the last valid value and a non-target peer, then shutdown
+    //       releases the listeners and the backend request channel.
+    #[async_test]
+    async fn unix_inspect_updates_preserve_non_target_values(driver: DefaultDriver) {
+        let directory = tempfile::tempdir().unwrap();
+        let control = directory.path().join("control.sock");
+        let data = directory.path().join("data.sock");
+        let server = DiagServer::new_unix(&control, &data).unwrap();
+        let (cancel, cancelled) = mesh::oneshot();
+        let (requests, mut receive) = mesh::channel();
+        let backend = driver.spawn("test-inspect-backend", async move {
+            let mut value = 7u32;
+            let mut peer = 91u32;
+            while let Ok(request) = receive.recv().await {
+                let DiagRequest::Inspect(deferred) = request else {
+                    panic!("expected inspection")
+                };
+                deferred.respond(|response| {
+                    response.child("settings", |request| {
+                        request
+                            .respond()
+                            .field_mut("value", &mut value)
+                            .field_mut("peer", &mut peer);
+                    });
+                });
+            }
+            (value, peer)
+        });
+        let server_driver = driver.clone();
+        let server = driver.spawn("test-inspect-server", async move {
+            server.serve(&server_driver, cancelled, requests).await
+        });
+        let client = mesh_rpc::Client::new(
+            &driver,
+            mesh_rpc::client::UnixDialier::new(driver.clone(), control.clone()),
+        );
+        for (path, expected) in [("settings/value", 7u32), ("settings/peer", 91)] {
+            let response = client
+                .call()
+                .start(
+                    inspect_proto::InspectService::Inspect,
+                    inspect_proto::InspectRequest {
+                        path: path.into(),
+                        depth: 1,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.result,
+                inspect::Node::Value(inspect::Value::new(expected))
+            );
+        }
+        for requested in ["27", "invalid"] {
+            let result = client
+                .call()
+                .start(
+                    inspect_proto::InspectService::Update,
+                    inspect_proto::UpdateRequest {
+                        path: "settings/value".into(),
+                        value: requested.into(),
+                    },
+                )
+                .await;
+            if requested == "27" {
+                assert_eq!(result.unwrap().new_value, inspect::Value::new(27u32));
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, Code::Unknown as i32);
+                assert!(!error.message.is_empty());
+                assert!(error.details.is_empty());
+            }
+            for (path, expected) in [("settings/value", 27u32), ("settings/peer", 91)] {
+                let response = client
+                    .call()
+                    .start(
+                        inspect_proto::InspectService::Inspect,
+                        inspect_proto::InspectRequest {
+                            path: path.into(),
+                            depth: 1,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.result,
+                    inspect::Node::Value(inspect::Value::new(expected))
+                );
+            }
+        }
+        drop(client);
+        cancel.send(());
+        server.await.unwrap();
+        assert_eq!(backend.await, (27, 91));
         assert!(unix_socket::UnixStream::connect(&control).is_err());
         assert!(unix_socket::UnixStream::connect(&data).is_err());
     }

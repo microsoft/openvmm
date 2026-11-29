@@ -222,25 +222,38 @@ async fn file_streams_preserve_contents_and_report_path_errors(driver: DefaultDr
     }
 }
 
-// Test: Relay bounded pipe records in snapshot and follow modes.
-// Expected: Each record gains one NUL terminator and EOF closes the stream without losing bytes.
+// Test: Relay short and maximum-sized pipe records in snapshot and follow modes.
+// Expected: Each bounded record gains one NUL terminator, including a final
+//       partial record; EOF closes the stream without losing binary bytes.
 #[async_test]
 async fn file_relay_nul_terminates_each_record(driver: DefaultDriver) {
     for follow in [false, true] {
-        let (read_pipe, mut write_pipe) = pal::unix::pipe::pair().unwrap();
-        let (server, client) = unix_socket::UnixStream::pair().unwrap();
-        let file = PolledPipe::new(&driver, read_pipe).unwrap();
-        let server = PolledSocket::new(&driver, Socket::from(OwnedFd::from(server))).unwrap();
-        let mut client = PolledSocket::new(&driver, client).unwrap();
-        io::Write::write_all(&mut write_pipe, b"record\n").unwrap();
-        drop(write_pipe);
-        let (result, data) = futures::join!(relay_read_file(file, server, follow), async {
-            let mut data = Vec::new();
-            client.read_to_end(&mut data).await.unwrap();
-            data
-        });
-        result.unwrap();
-        assert_eq!(data, b"record\n\0");
+        for (input, expected) in [
+            (b"record\n".to_vec(), b"record\n\0".to_vec()),
+            (
+                vec![0xff; FILE_LINE_MAX - 1],
+                [vec![0xff; FILE_LINE_MAX - 1], vec![0]].concat(),
+            ),
+            (
+                [vec![0xff; FILE_LINE_MAX - 1], vec![0x80]].concat(),
+                [vec![0xff; FILE_LINE_MAX - 1], vec![0, 0x80, 0]].concat(),
+            ),
+        ] {
+            let (read_pipe, mut write_pipe) = pal::unix::pipe::pair().unwrap();
+            let (server, client) = unix_socket::UnixStream::pair().unwrap();
+            let file = PolledPipe::new(&driver, read_pipe).unwrap();
+            let server = PolledSocket::new(&driver, Socket::from(OwnedFd::from(server))).unwrap();
+            let mut client = PolledSocket::new(&driver, client).unwrap();
+            io::Write::write_all(&mut write_pipe, &input).unwrap();
+            drop(write_pipe);
+            let (result, data) = futures::join!(relay_read_file(file, server, follow), async {
+                let mut data = Vec::new();
+                client.read_to_end(&mut data).await.unwrap();
+                data
+            });
+            result.unwrap();
+            assert_eq!(data, expected);
+        }
     }
 }
 

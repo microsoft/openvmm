@@ -290,7 +290,9 @@ async fn packet_capture_validates_and_transfers_streams(driver: DefaultDriver) {
 // Expected: Ping succeeds immediately; profiling preserves its PID and exact returned trace bytes.
 #[async_test]
 async fn openhcl_ping_and_memory_trace_dispatch(driver: DefaultDriver) {
-    let mut f = Fixture::new(&driver);
+    let f = Fixture::new(&driver);
+    #[cfg(feature = "mem-profile-tracing")]
+    let mut f = f;
     let (send, receive) = mesh::oneshot();
     f.handler
         .handle_diag2_request(&driver, OpenhclDiag::Ping((), send), CancelContext::new())
@@ -347,4 +349,98 @@ async fn disconnected_services_finish_request_processing(driver: DefaultDriver) 
         .await
         .unwrap();
     assert!(f.requests.try_recv().is_err());
+}
+
+// Test: Cancel a control request after the backend accepts it, then resume.
+// Expected: The caller receives Cancelled even if the backend later completes;
+//       a subsequent request still reaches its own backend and succeeds.
+#[async_test]
+async fn cancelled_control_request_does_not_block_later_requests(driver: DefaultDriver) {
+    let mut f = Fixture::new(&driver);
+    let (context, mut cancel) = CancelContext::new().with_cancel();
+    let (send, receive) = mesh::oneshot();
+    let ((), accepted) = futures::join!(
+        f.handler
+            .handle_diag_request(&driver, UnderhillDiag::Pause((), send), context),
+        async {
+            let DiagRequest::Pause(rpc) = f.requests.recv().await.unwrap() else {
+                panic!("expected pause")
+            };
+            cancel.cancel();
+            rpc
+        },
+    );
+    let error = receive.await.unwrap().unwrap_err();
+    assert_eq!(error.code, mesh_rpc::service::Code::Cancelled as i32);
+    assert!(error.details.is_empty());
+    accepted.complete(Ok(()));
+
+    let (result, ()) = futures::join!(
+        call(&f.handler, &driver, |send| UnderhillDiag::Resume((), send)),
+        async {
+            let DiagRequest::Resume(rpc) = f.requests.recv().await.unwrap() else {
+                panic!("expected resume")
+            };
+            rpc.complete(Ok(()));
+        },
+    );
+    result.unwrap();
+}
+
+// Test: Reject a packet-capture request for an unknown stream while a peer waits.
+// Expected: The failed RPC does not reach the backend or consume the peer;
+//       a later capture transfers that peer once with exact binary bytes.
+#[async_test]
+async fn invalid_capture_preserves_an_unrelated_data_connection(driver: DefaultDriver) {
+    let mut f = Fixture::new(&driver);
+    let (id, mut peer) = f.connect(&driver).await;
+    let request = |conn| NetworkPacketCaptureRequest {
+        operation: Operation::Start as i32,
+        op_data: Some(
+            diag_proto::network_packet_capture_request::OpData::StartData(
+                diag_proto::StartPacketCaptureData {
+                    snaplen: 0,
+                    conns: vec![conn],
+                },
+            ),
+        ),
+    };
+    let error = call(&f.handler, &driver, |send| {
+        UnderhillDiag::PacketCapture(request(u64::MAX), send)
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, mesh_rpc::service::Code::Unknown as i32);
+    assert!(error.message.contains("invalid connection id"));
+    assert!(f.requests.try_recv().is_err());
+
+    let (result, ()) = futures::join!(
+        call(&f.handler, &driver, |send| {
+            UnderhillDiag::PacketCapture(request(id), send)
+        }),
+        async {
+            let DiagRequest::PacketCapture(rpc) = f.requests.recv().await.unwrap() else {
+                panic!("expected capture")
+            };
+            rpc.handle(async |params| {
+                assert!(matches!(params.operation, PacketCaptureOperation::Start));
+                let Some(OperationData::OpStartData(mut data)) = params.op_data else {
+                    panic!("expected capture streams")
+                };
+                assert_eq!(data.snaplen, 0);
+                assert_eq!(data.writers.len(), 1);
+                io::Write::write_all(&mut data.writers[0], &[0, 0xff, 0x80, 7]).unwrap();
+                Ok(PacketCaptureParams {
+                    operation: PacketCaptureOperation::Start,
+                    op_data: None,
+                })
+            })
+            .await;
+        },
+    );
+    assert_eq!(result.unwrap().num_streams, 0);
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, [0, 0xff, 0x80, 7]);
+    assert!(f.handler.take_connection(id).await.is_err());
 }
