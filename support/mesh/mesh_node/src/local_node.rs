@@ -2154,8 +2154,11 @@ impl LocalNode {
             },
         );
         if let Some(peer) = peer {
-            let mut state = PortInner::associate(&port.inner, &self.inner);
+            // Look up the source before taking the port lock. If the source
+            // node is gone, `get_remote` disconnects it again, which locks
+            // every associated port.
             let source = self.get_remote(old_address.node);
+            let mut state = PortInner::associate(&port.inner, &self.inner);
             if let Err(err) = peer.node_status().and_then(|()| source.node_status()) {
                 state.set_activity(PortActivity::Failed(err));
                 port.inner.disassociate(&mut state);
@@ -2821,6 +2824,23 @@ pub mod tests {
             right.try_recv().unwrap_err(),
             TryRecvError::Failed
         ));
+    }
+
+    // Test: Forget all remote nodes, as node shutdown does, then receive a
+    //       port from one of them while its connection is still draining.
+    // Expected: The target port fails instead of the node deadlocking when it
+    //       looks up the forgotten source node a second time.
+    #[async_test]
+    async fn test_receive_port_after_failing_all_nodes(driver: DefaultDriver) {
+        let (node, node2, _h) = new_two_node_mesh(&driver);
+        let (left, mut right) = new_remote_port_pair(&node.node, &node2.node);
+        let (_left2, right2) = <Channel>::new_pair();
+        left.send(SerializedMessage {
+            resources: vec![Resource::Port(right2.into())],
+            ..Default::default()
+        });
+        node2.node.fail_all_nodes();
+        assert!(matches!(right.recv().await, Err(RecvError::Failed)));
     }
 
     #[async_test]
