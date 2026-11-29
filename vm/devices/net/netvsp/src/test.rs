@@ -87,6 +87,8 @@ use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
+use zerocopy::byteorder::network_endian::U16;
+use zerocopy::byteorder::network_endian::U32;
 
 const VMNIC_CHANNEL_TYPE_GUID: Guid = guid::guid!("f8615163-df3e-46c5-913f-f2d2f965ed0e");
 
@@ -7140,25 +7142,76 @@ async fn rndis_send_tcp_checksum_packet_zero_transport_header_offset_ipv6(driver
     );
 }
 
-/// Helper: build a minimal Ethernet/IPv6/TCP frame for checksum-layout tests.
-/// Reuse fixture MAC addresses and provide standard IPv6 and TCP header lengths.
+const TEST_DESTINATION_MAC: [u8; 6] = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15];
+const TEST_SOURCE_MAC: [u8; 6] = [0x20, 0x21, 0x22, 0x23, 0x24, 0x25];
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+struct TestEthernetHeader {
+    destination: [u8; 6],
+    source: [u8; 6],
+    ether_type: U16,
+}
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+struct TestIpv6Header {
+    version_traffic_class_flow_label: U32,
+    payload_length: U16,
+    next_header: u8,
+    hop_limit: u8,
+    source: [u8; 16],
+    destination: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+struct TestTcpHeader {
+    source_port: U16,
+    destination_port: U16,
+    sequence_number: U32,
+    acknowledgment_number: U32,
+    data_offset_reserved: u8,
+    flags: u8,
+    window: U16,
+    checksum: U16,
+    urgent_pointer: U16,
+}
+
+/// Helper: serialize a minimal Ethernet/IPv6/TCP frame for checksum-layout tests.
+/// Preserve fixture addresses and payload while deriving lengths from typed headers.
 fn build_ipv6_tcp_packet() -> Vec<u8> {
-    let mut data = vec![0; 80];
-    data[..12].copy_from_slice(&build_ipv4_tcp_packet()[..12]);
-    data[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
-    data[14] = 0x60;
-    data[18..20].copy_from_slice(&26u16.to_be_bytes());
-    data[20] = 6;
-    data[21] = 64;
-    data[66] = 0x50;
-    data
+    const PAYLOAD: [u8; 6] = [0; 6];
+    let ethernet = TestEthernetHeader {
+        destination: TEST_DESTINATION_MAC,
+        source: TEST_SOURCE_MAC,
+        ether_type: 0x86dd.into(),
+    };
+    let ipv6 = TestIpv6Header {
+        version_traffic_class_flow_label: (6 << 28).into(),
+        payload_length: (size_of::<TestTcpHeader>() as u16 + PAYLOAD.len() as u16).into(),
+        next_header: 6,
+        hop_limit: 64,
+        ..TestIpv6Header::new_zeroed()
+    };
+    let tcp = TestTcpHeader {
+        data_offset_reserved: ((size_of::<TestTcpHeader>() / size_of::<u32>()) as u8) << 4,
+        ..TestTcpHeader::new_zeroed()
+    };
+    [
+        ethernet.as_bytes(),
+        ipv6.as_bytes(),
+        tcp.as_bytes(),
+        &PAYLOAD,
+    ]
+    .concat()
 }
 
 fn build_ipv4_tcp_packet() -> Vec<u8> {
     let mut data = vec![0u8; 60];
 
-    data[..6].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x14, 0x15]); // dst MAC
-    data[6..12].copy_from_slice(&[0x20, 0x21, 0x22, 0x23, 0x24, 0x25]); // src MAC
+    data[..6].copy_from_slice(&TEST_DESTINATION_MAC); // dst MAC
+    data[6..12].copy_from_slice(&TEST_SOURCE_MAC); // src MAC
     data[12..14].copy_from_slice(&0x0800u16.to_be_bytes()); // EtherType = IPv4
 
     data[14] = 0x45; // IPv4, 20-byte header
@@ -8570,8 +8623,28 @@ async fn mixed_vlan_receives_clear_previous_metadata(driver: DefaultDriver) {
     assert!(ppi.vlan.is_none(), "VLAN PPI should not be present");
 }
 
+/// Helper: inspect a subchannel's exact filter after guest traffic proves progress.
+/// Detect stale nonzero filters that payload delivery alone cannot distinguish.
+async fn assert_subchannel_packet_filter(channel: &TestNicChannel<'_>, idx: u32, expected: u32) {
+    let path = format!("queues/{idx}/packet_filter");
+    let mut inspection = inspect::InspectionBuilder::new(&path).inspect(&channel.nic.channel);
+    mesh::CancelContext::new()
+        .with_timeout(Duration::from_secs(5))
+        .until_cancelled(inspection.resolve())
+        .await
+        .expect("subchannel filter inspection must complete");
+    let inspect::Node::Value(value) = inspection.results() else {
+        panic!("expected a packet filter value for subchannel {idx}");
+    };
+    assert_eq!(
+        value.kind,
+        inspect::ValueKind::Unsigned(u64::from(expected)),
+        "subchannel {idx} must use the updated packet filter"
+    );
+}
+
 // Test: Race subchannel restart requests, an endpoint restart and a filter update.
-// Expected: One backend stop coalesces the race and every peer queue delivers data.
+// Expected: One stop coalesces the race; every peer uses the new filter and delivers data.
 #[async_test]
 async fn subchannel_tx_restart(driver: DefaultDriver) {
     const TOTAL_QUEUES: u32 = 4;
@@ -8842,6 +8915,7 @@ async fn subchannel_tx_restart(driver: DefaultDriver) {
             received_retry,
             "queue {idx} must deliver its post-restart packet"
         );
+        assert_subchannel_packet_filter(&channel, idx, NEW_FILTER).await;
     }
 }
 

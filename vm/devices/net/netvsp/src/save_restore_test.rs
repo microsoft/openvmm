@@ -551,9 +551,11 @@ async fn assert_fresh_transmit_after_restore(
     assert_eq!(endpoint.lock().tx_packets, [fresh_transmit]);
 }
 
-/// Helper: save the channel after outstanding traffic has been completed.
+/// Helper: flush queued receive completions with a transmit before saving.
 /// Require no remaining receive ownership or deferred transmit completions.
 async fn assert_saved_channel_idle(channel: &mut TestNicChannel<'_>) {
+    let transaction_id = send_guest_frame(channel, &build_ipv4_tcp_packet()).await;
+    drain_transmit_completions(channel, &[transaction_id]).await;
     let state = stopped_saved_state(channel).await;
     let queue = ready_state(&state).channels[0].as_ref().unwrap();
     assert!(queue.in_use_rx.is_empty());
