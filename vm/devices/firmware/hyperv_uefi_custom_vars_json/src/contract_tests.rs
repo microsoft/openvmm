@@ -157,11 +157,16 @@ fn append_preserves_presence_and_base_signatures() {
 
     let delta =
         parse_delta_json(&serde_json::to_vec(&document("Append", json!({}))).unwrap()).unwrap();
-    let SignaturesDelta::Append(sigs) = delta.signatures else {
+    let SignaturesDelta::Append(sigs) = &delta.signatures else {
         panic!("expected append");
     };
     assert!(sigs.kek.is_none() && sigs.db.is_none() && sigs.dbx.is_none());
     assert!(sigs.moklist.is_none() && sigs.moklistx.is_none());
+    let base = parse_template_json(&serde_json::to_vec(&template()).unwrap()).unwrap();
+    let vars = FinalVars::resolve(Some(base), Some(delta))
+        .unwrap()
+        .into_uefi_vars();
+    assert_template_signatures(&vars.signatures.unwrap());
     let mut doc = template();
     doc["properties"]["uefiSettings"]["signatures"]
         .as_object_mut()
