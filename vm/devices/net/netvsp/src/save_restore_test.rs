@@ -417,10 +417,12 @@ async fn send_invalid_initialization_message(
         | InvalidInitializationCase::UnknownReceiveGpadl => (
             protocol::MESSAGE1_TYPE_SEND_RECEIVE_BUFFER,
             protocol::Message1SendReceiveBuffer {
-                gpadl_handle: if matches!(case, InvalidInitializationCase::RepeatedReceiveBuffer) {
-                    channel.recv_buf_id
-                } else {
-                    GpadlId(u32::MAX)
+                gpadl_handle: match case {
+                    InvalidInitializationCase::ReceiveBeforeConfig => {
+                        channel.prepare_receive_buffer_gpadl(0).await
+                    }
+                    InvalidInitializationCase::UnknownReceiveGpadl => GpadlId(u32::MAX),
+                    _ => channel.recv_buf_id,
                 },
                 id: 0,
                 reserved: 0,

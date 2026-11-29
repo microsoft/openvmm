@@ -1452,7 +1452,9 @@ impl<'a> TestNicChannel<'a> {
         .expect("completion message");
     }
 
-    pub async fn send_receive_buffer_message(&mut self, max_subchannels: usize) {
+    /// Helper: register a receive GPADL sized for the configured MTU and channels.
+    /// Prepare valid shared memory without sending the receive-buffer request.
+    async fn prepare_receive_buffer_gpadl(&mut self, max_subchannels: usize) -> GpadlId {
         // Need room for reserved control channel packets and at least one
         // additional packet per channel.
         let mtu = if (MIN_MTU..=MAX_MTU).contains(&self.mtu) {
@@ -1467,7 +1469,11 @@ impl<'a> TestNicChannel<'a> {
         let recv_range = MultiPagedRangeBuf::from_range_buffer(1, page_array).unwrap();
         self.gpadl_map.add(gpadl_handle, recv_range);
         self.recv_buf_id = gpadl_handle;
+        gpadl_handle
+    }
 
+    pub async fn send_receive_buffer_message(&mut self, max_subchannels: usize) {
+        let gpadl_handle = self.prepare_receive_buffer_gpadl(max_subchannels).await;
         let message = NvspMessage {
             header: protocol::MessageHeader {
                 message_type: protocol::MESSAGE1_TYPE_SEND_RECEIVE_BUFFER,
