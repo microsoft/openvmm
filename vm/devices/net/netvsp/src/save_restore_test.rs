@@ -49,14 +49,16 @@ async fn run_initialization_step(channel: &mut TestNicChannel<'_>, step: Initial
 
 /// Helper: stop the channel and parse its serialized device state.
 /// Expose that state for ownership checks or deliberately corrupted restore cases.
-async fn stopped_saved_state(channel: &mut TestNicChannel<'_>) -> saved_state::SavedState {
+pub(super) async fn stopped_saved_state(
+    channel: &mut TestNicChannel<'_>,
+) -> saved_state::SavedState {
     channel.stop().await;
     channel.save().await.unwrap().unwrap().parse().unwrap()
 }
 
 /// Helper: access the operational primary channel in saved device state.
 /// Reject an unexpected initialization phase before checking pending work.
-fn ready_state(state: &saved_state::SavedState) -> &saved_state::ReadyPrimary {
+pub(super) fn ready_state(state: &saved_state::SavedState) -> &saved_state::ReadyPrimary {
     let saved_state::Primary::Ready(ready) = &state.open.as_ref().unwrap().primary else {
         panic!("expected operational saved state");
     };

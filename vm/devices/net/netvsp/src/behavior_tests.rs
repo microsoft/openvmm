@@ -1423,13 +1423,42 @@ fn malformed_rss_parameters(case: RssParameterCase) -> (Vec<u8>, u32) {
     (data, expected)
 }
 
-// Test: Supply RSS parameters with invalid key/table lengths and out-of-range data.
-// Expected: Invalid lengths return INVALID_DATA and inaccessible buffers fail,
-//       with a subsequent query still completing successfully.
+// Test: Enable RSS, then supply invalid key/table lengths and out-of-range data.
+// Expected: Invalid lengths return INVALID_DATA and inaccessible buffers fail;
+//       each rejection preserves the RSS key/table and control queries still work.
 #[async_test]
 async fn malformed_rss_parameters_do_not_disable_control_queries(driver: DefaultDriver) {
     let mut device = nic(&driver).await;
     let mut channel = ready_channel(&mut device).await;
+    let mut rss = build_rss_enable_params();
+    let params = rndisprot::NdisReceiveScaleParameters::read_from_prefix(&rss)
+        .unwrap()
+        .0;
+    let key_offset = params.hash_secret_key_offset as usize;
+    rss[key_offset..key_offset + usize::from(params.hash_secret_key_size)].fill(0xa5);
+    let table_offset = params.indirection_table_offset as usize;
+    rss[table_offset..table_offset + size_of::<u32>()].copy_from_slice(&1u32.to_le_bytes());
+    assert_set_status(
+        &mut channel,
+        Oid::OID_GEN_RECEIVE_SCALE_PARAMETERS,
+        &rss,
+        rndisprot::STATUS_SUCCESS,
+    )
+    .await;
+    let initial = save_restore_test::stopped_saved_state(&mut channel).await;
+    let initial_rss = save_restore_test::ready_state(&initial)
+        .rss_state
+        .as_ref()
+        .expect("RSS must be enabled before testing rejected requests");
+    assert_eq!(initial_rss.key, [0xa5; 40]);
+    assert!(!initial_rss.indirection_table.is_empty());
+    assert!(
+        initial_rss
+            .indirection_table
+            .iter()
+            .all(|&queue| queue == 1)
+    );
+    channel.start();
     for case in RssParameterCase::ALL {
         let (data, expected) = malformed_rss_parameters(case);
         assert_set_status(
@@ -1439,6 +1468,14 @@ async fn malformed_rss_parameters_do_not_disable_control_queries(driver: Default
             expected,
         )
         .await;
+        let saved = save_restore_test::stopped_saved_state(&mut channel).await;
+        let saved_rss = save_restore_test::ready_state(&saved)
+            .rss_state
+            .as_ref()
+            .expect("rejected RSS parameters must not disable RSS");
+        assert_eq!(saved_rss.key, initial_rss.key);
+        assert_eq!(saved_rss.indirection_table, initial_rss.indirection_table);
+        channel.start();
     }
     assert_adapter_identity(&mut channel).await;
 }
