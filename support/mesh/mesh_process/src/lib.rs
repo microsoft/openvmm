@@ -1016,9 +1016,11 @@ mod tests {
     use pal_async::task::Spawn;
     use test_with_tracing::test;
 
+    // Test: Connect a client and deliver a message through the public listener stream.
+    // Expected: The complete payload arrives before the connection shuts down.
     #[async_test]
     async fn test_listen(driver: DefaultDriver) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let sock_path = dir.path().join("mesh-listen.sock");
 
         let mesh = Mesh::new("test-listen".to_string()).unwrap();
@@ -1068,6 +1070,10 @@ mod tests {
     enum ChildRequest {
         Echo(Rpc<String, String>),
         WaitForCrash(mesh::OneshotSender<()>),
+        RoundTrip(Rpc<(u64, Vec<u8>), (u64, Vec<u8>)>),
+        Forward(Rpc<(mesh::Sender<ChildRequest>, u64, Vec<u8>), (u64, Vec<u8>)>),
+        Delayed(Rpc<(mesh::OneshotSender<()>, OneshotReceiver<()>, String), String>),
+        Stop(mesh::OneshotSender<()>),
     }
 
     type ChildInit = (
@@ -1130,6 +1136,26 @@ mod tests {
                         ready.send(());
                         std::future::pending::<()>().await;
                     }
+                    ChildRequest::RoundTrip(request) => request.handle_sync(|value| value),
+                    ChildRequest::Forward(request) => {
+                        request
+                            .handle(async |(peer, id, bytes)| {
+                                peer.call(ChildRequest::RoundTrip, (id, bytes))
+                                    .await
+                                    .unwrap()
+                            })
+                            .await;
+                    }
+                    ChildRequest::Delayed(request) => {
+                        let ((ready, release, value), response) = request.split();
+                        ready.send(());
+                        release.await.unwrap();
+                        response.complete(value);
+                    }
+                    ChildRequest::Stop(ready) => {
+                        ready.send(());
+                        break;
+                    }
                 }
             }
             Ok(())
@@ -1172,7 +1198,7 @@ mod tests {
     #[async_test]
     async fn launched_worker_receives_configuration_and_exchanges_messages() {
         let mesh = Mesh::new("worker-lifecycle".into()).unwrap();
-        let log = tempfile::NamedTempFile::new().unwrap();
+        let log = tempfile::NamedTempFile::new_in(std::env::current_dir().unwrap()).unwrap();
         let host = launch(
             &mesh,
             child_config("configured-worker")
@@ -1245,7 +1271,7 @@ mod tests {
     #[async_test]
     async fn failed_launch_retains_context_and_allows_retry() {
         let mesh = Mesh::new("failed-launch".into()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let error = mesh
             .launch_host(
                 ProcessConfig::new("missing").process_name(dir.path().join("no-executable")),
@@ -1274,7 +1300,7 @@ mod tests {
     #[async_test]
     async fn crash_request_terminates_only_the_target_worker() {
         let mesh = Mesh::new("crash-lifecycle".into()).unwrap();
-        let log = tempfile::NamedTempFile::new().unwrap();
+        let log = tempfile::NamedTempFile::new_in(std::env::current_dir().unwrap()).unwrap();
         let crashed = launch(
             &mesh,
             child_config("crash-worker").stderr(Some(log.reopen().unwrap())),
@@ -1308,7 +1334,7 @@ mod tests {
     // Expected: Both operations report their failure context and the existing file is unchanged.
     #[async_test]
     async fn invalid_endpoints_report_errors_without_removing_regular_files(driver: DefaultDriver) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let path = dir.path().join("not-a-socket");
         std::fs::write(&path, "preserve this file").unwrap();
         let mesh = Mesh::new("invalid-endpoints".into()).unwrap();
@@ -1341,7 +1367,7 @@ mod tests {
     #[cfg(unix)]
     #[async_test]
     async fn stale_socket_is_replaced_and_clients_remain_independent(driver: DefaultDriver) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let path = dir.path().join("stale.sock");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let mesh = Mesh::new("stale-socket".into()).unwrap();
@@ -1381,7 +1407,7 @@ mod tests {
     //       and reception complete without keeping the sender alive.
     #[async_test]
     async fn graceful_client_shutdown_delivers_queued_messages(driver: DefaultDriver) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let path = dir.path().join("drain.sock");
         let mesh = Mesh::new("drain-client".into()).unwrap();
         let mut listener = mesh.listen::<u32>(&path).await.unwrap();
@@ -1403,6 +1429,110 @@ mod tests {
         });
         assert_eq!(received, (1..=16).collect::<Vec<_>>());
         drop(listener);
+        mesh.shutdown().await;
+    }
+
+    // Test: Transfer a peer's request sender into another worker and queue two
+    //       correlated, multi-page byte payloads before dropping local ownership.
+    // Expected: Both replies preserve every byte and their request IDs after the
+    //       parent's buffers are overwritten and its peer handle is dropped.
+    #[async_test]
+    async fn delegated_peer_channel_preserves_owned_payloads_and_correlation() {
+        let mesh = Mesh::new("delegated-peer".into()).unwrap();
+        let relay = launch(&mesh, child_config("relay")).await;
+        let peer = launch(&mesh, child_config("peer")).await;
+        let mut first: Vec<u8> = (0..8193).map(|i| (i * 37 + 11) as u8).collect();
+        let mut second: Vec<u8> = (0..4097).map(|i| (i * 19 + 7) as u8).collect();
+        let first_reply = relay.requests.call(
+            ChildRequest::Forward,
+            (peer.requests.clone(), 0x1_0000_0001, first.clone()),
+        );
+        let second_reply = relay.requests.call(
+            ChildRequest::Forward,
+            (peer.requests.clone(), 0xffff_ffff_0000_0002, second.clone()),
+        );
+        first.fill(0);
+        second.fill(0);
+        drop(peer);
+        let (first_reply, second_reply) = futures::join!(first_reply, second_reply);
+        assert_eq!(
+            first_reply.unwrap(),
+            (
+                0x1_0000_0001,
+                (0..8193).map(|i| (i * 37 + 11) as u8).collect::<Vec<_>>(),
+            )
+        );
+        assert_eq!(
+            second_reply.unwrap(),
+            (
+                0xffff_ffff_0000_0002,
+                (0..4097).map(|i| (i * 19 + 7) as u8).collect::<Vec<_>>(),
+            )
+        );
+        assert_eq!(
+            echo(&relay, "relay remains usable").await,
+            "relay remains usable"
+        );
+        drop(relay);
+        mesh.shutdown().await;
+    }
+
+    // Test: Drop the reply receiver after a worker accepts a delayed request,
+    //       then release that request and send another RPC on the same channel.
+    // Expected: Completing an abandoned response does not poison the worker or
+    //       another peer; subsequent replies retain their own payloads.
+    #[async_test]
+    async fn canceled_rpc_reply_does_not_block_worker_or_peer_progress() {
+        let mesh = Mesh::new("canceled-reply".into()).unwrap();
+        let worker = launch(&mesh, child_config("delayed-worker")).await;
+        let peer = launch(&mesh, child_config("independent-peer")).await;
+        let (accepted, ready) = mesh::oneshot();
+        let (release, released) = mesh::oneshot();
+        let abandoned = worker.requests.call(
+            ChildRequest::Delayed,
+            (accepted, released, "abandoned response".to_owned()),
+        );
+        ready.await.unwrap();
+        drop(abandoned);
+        assert_eq!(echo(&peer, "peer progresses").await, "peer progresses");
+        release.send(());
+        assert_eq!(
+            echo(&worker, "after cancellation").await,
+            "after cancellation"
+        );
+        drop(worker);
+        drop(peer);
+        mesh.shutdown().await;
+    }
+
+    // Test: Let a worker finish its application while the parent retains its
+    //       request sender, then use a survivor and launch a replacement.
+    // Expected: The exited worker's RPCs fail, while the other worker and a new
+    //       worker continue exchanging messages and the mesh shuts down cleanly.
+    #[async_test]
+    async fn worker_exit_closes_only_its_channel_and_allows_replacement() {
+        let mesh = Mesh::new("worker-exit".into()).unwrap();
+        let exiting = launch(&mesh, child_config("exiting-worker")).await;
+        let survivor = launch(&mesh, child_config("survivor")).await;
+        let (stop, stopped) = mesh::oneshot();
+        exiting.requests.send(ChildRequest::Stop(stop));
+        stopped.await.unwrap();
+        assert!(
+            exiting
+                .requests
+                .call(ChildRequest::Echo, "after exit".to_owned())
+                .await
+                .is_err()
+        );
+        assert_eq!(echo(&survivor, "survivor reply").await, "survivor reply");
+        let replacement = launch(&mesh, child_config("replacement")).await;
+        assert_eq!(
+            echo(&replacement, "replacement reply").await,
+            "replacement reply"
+        );
+        drop(exiting);
+        drop(survivor);
+        drop(replacement);
         mesh.shutdown().await;
     }
 }
