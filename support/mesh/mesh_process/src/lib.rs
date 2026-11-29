@@ -1020,7 +1020,7 @@ mod tests {
     // Expected: The complete payload arrives before the connection shuts down.
     #[async_test]
     async fn test_listen(driver: DefaultDriver) {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("mesh-listen.sock");
 
         let mesh = Mesh::new("test-listen".to_string()).unwrap();
@@ -1198,7 +1198,7 @@ mod tests {
     #[async_test]
     async fn launched_worker_receives_configuration_and_exchanges_messages() {
         let mesh = Mesh::new("worker-lifecycle".into()).unwrap();
-        let log = tempfile::NamedTempFile::new_in(std::env::current_dir().unwrap()).unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
         let host = launch(
             &mesh,
             child_config("configured-worker")
@@ -1271,7 +1271,7 @@ mod tests {
     #[async_test]
     async fn failed_launch_retains_context_and_allows_retry() {
         let mesh = Mesh::new("failed-launch".into()).unwrap();
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let error = mesh
             .launch_host(
                 ProcessConfig::new("missing").process_name(dir.path().join("no-executable")),
@@ -1300,7 +1300,7 @@ mod tests {
     #[async_test]
     async fn crash_request_terminates_only_the_target_worker() {
         let mesh = Mesh::new("crash-lifecycle".into()).unwrap();
-        let log = tempfile::NamedTempFile::new_in(std::env::current_dir().unwrap()).unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
         let crashed = launch(
             &mesh,
             child_config("crash-worker").stderr(Some(log.reopen().unwrap())),
@@ -1334,7 +1334,7 @@ mod tests {
     // Expected: Both operations report their failure context and the existing file is unchanged.
     #[async_test]
     async fn invalid_endpoints_report_errors_without_removing_regular_files(driver: DefaultDriver) {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("not-a-socket");
         std::fs::write(&path, "preserve this file").unwrap();
         let mesh = Mesh::new("invalid-endpoints".into()).unwrap();
@@ -1367,7 +1367,7 @@ mod tests {
     #[cfg(unix)]
     #[async_test]
     async fn stale_socket_is_replaced_and_clients_remain_independent(driver: DefaultDriver) {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stale.sock");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let mesh = Mesh::new("stale-socket".into()).unwrap();
@@ -1407,7 +1407,7 @@ mod tests {
     //       and reception complete without keeping the sender alive.
     #[async_test]
     async fn graceful_client_shutdown_delivers_queued_messages(driver: DefaultDriver) {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("drain.sock");
         let mesh = Mesh::new("drain-client".into()).unwrap();
         let mut listener = mesh.listen::<u32>(&path).await.unwrap();
