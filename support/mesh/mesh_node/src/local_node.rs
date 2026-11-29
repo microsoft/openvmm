@@ -2154,9 +2154,10 @@ impl LocalNode {
             },
         );
         if let Some(peer) = peer {
-            // Look up the source before taking the port lock. If the source
-            // node is gone, `get_remote` disconnects it again, which locks
-            // every associated port.
+            // Look up the source node before `associate` locks this port.
+            // During shutdown, `get_remote` may disconnect the source node,
+            // which locks each of this node's ports in turn. If this port
+            // were already locked, this thread would deadlock on itself.
             let source = self.get_remote(old_address.node);
             let mut state = PortInner::associate(&port.inner, &self.inner);
             if let Err(err) = peer.node_status().and_then(|()| source.node_status()) {
@@ -2175,6 +2176,11 @@ impl LocalNode {
     }
 
     /// Gets or establishes a remote node for `id`.
+    ///
+    /// If the node is unknown and there is no connector, as during shutdown,
+    /// nothing keeps the new node's handle alive. Dropping that handle
+    /// disconnects the node right away, which locks each of this node's ports
+    /// in turn. Do not call this while holding a port lock.
     fn get_remote(&self, id: NodeId) -> Arc<RemoteNode> {
         assert!(id != self.id());
         let mut state = self.inner.state.lock();
