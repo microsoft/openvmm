@@ -698,6 +698,7 @@ impl IommuSharedState {
                 vector: irte.hi.vector(),
                 dm: irte.lo.dm(),
                 int_type: irte.lo.int_type(),
+                rq_eoi: irte.lo.rq_eoi(),
             })
         } else {
             // Basic 32-bit IRTE (4 bytes per entry).
@@ -723,6 +724,7 @@ impl IommuSharedState {
                 vector: irte.vector(),
                 dm: irte.dm(),
                 int_type: irte.int_type(),
+                rq_eoi: irte.rq_eoi(),
             })
         }
     }
@@ -762,13 +764,15 @@ impl IommuSharedState {
             IntCtl::REMAP => {
                 let ri = self.lookup_irte_inner(state, device_id, &dte, data)?;
 
+                // §2.2.5: RqEoi requests level-triggered delivery. The remapped
+                // interrupt is asserted regardless of the source's bits.
                 let interrupt = vmcore::apic::ApicInterrupt {
                     destination: ri.destination,
                     logical: ri.dm,
                     delivery_mode: x86defs::apic::DeliveryMode(ri.int_type),
                     vector: ri.vector,
-                    level_triggered: false,
-                    asserted: false,
+                    level_triggered: ri.rq_eoi,
+                    asserted: true,
                 };
 
                 tracing::trace!(
@@ -1524,6 +1528,8 @@ pub struct RemappedInterrupt {
     pub dm: bool,
     /// Interrupt type (delivery mode).
     pub int_type: u8,
+    /// Request EOI, requiring level-triggered delivery to the local APIC.
+    pub rq_eoi: bool,
 }
 
 // =============================================================================
@@ -4694,6 +4700,79 @@ mod tests {
                 iommu_common::InterruptRemapOutcome::PassThrough,
                 "IV=0 must ignore IntCtl={int_ctl}",
             );
+        }
+    }
+
+    #[test]
+    fn test_remap_msi_trigger_and_assert() {
+        use spec::irte::{IRTE_GA_SIZE, IrteGa, IrteGaHi, IrteGaLo};
+
+        for ga_en in [false, true] {
+            let mut dev = create_test_device_for_translation();
+            let devtab_gpa = 0x1_0000;
+            setup_iommu_with_devtab(&mut dev, devtab_gpa, 256);
+            let ctrl =
+                IommuCtrl::from_bits(mmio_read64(&mut dev, MmioRegister::IOMMU_CTRL.0 as u64))
+                    .with_ga_en(ga_en);
+            mmio_write64(
+                &mut dev,
+                MmioRegister::IOMMU_CTRL.0 as u64,
+                ctrl.into_bits(),
+            );
+
+            let irt_gpa = 0xA_0000;
+            let irte_index = 2;
+            let dte = make_dte_with_interrupt_remap(irt_gpa, 4, IntCtl::REMAP.0);
+            write_dte(&dev, devtab_gpa, 0x10, &dte);
+
+            for rq_eoi in [false, true] {
+                if ga_en {
+                    let irte = IrteGa {
+                        lo: IrteGaLo::new()
+                            .with_remap_en(true)
+                            .with_rq_eoi(rq_eoi)
+                            .with_destination(3),
+                        hi: IrteGaHi::new().with_vector(0x40),
+                    };
+                    dev.shared
+                        .guest_memory
+                        .write_plain(irt_gpa + u64::from(irte_index) * IRTE_GA_SIZE as u64, &irte)
+                        .unwrap();
+                } else {
+                    let irte = Irte::new()
+                        .with_remap_en(true)
+                        .with_rq_eoi(rq_eoi)
+                        .with_destination(3)
+                        .with_vector(0x40);
+                    write_irte(&dev, irt_gpa, irte_index, &irte);
+                }
+
+                // RqEoi controls delivery, not the source's trigger/assert bits.
+                for source_bits in [0, 0x4000, 0x8000, 0xC000] {
+                    let interrupt = expect_remapped(
+                        dev.remap_msi(
+                            0x10,
+                            MsiMessage {
+                                address: 0xFEE0_0000,
+                                data: irte_index | source_bits,
+                            },
+                        )
+                        .unwrap(),
+                    );
+                    assert_eq!(
+                        interrupt,
+                        vmcore::apic::ApicInterrupt {
+                            destination: 3,
+                            logical: false,
+                            delivery_mode: x86defs::apic::DeliveryMode::FIXED,
+                            vector: 0x40,
+                            level_triggered: rq_eoi,
+                            asserted: true,
+                        },
+                        "GAEn={ga_en}, RqEoi={rq_eoi}, source_bits={source_bits:#x}",
+                    );
+                }
+            }
         }
     }
 
