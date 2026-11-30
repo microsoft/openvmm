@@ -369,7 +369,7 @@ fn disk_config(hvsocket_path: &Path, com1_path: &Path) -> vmservice::VmConfig {
 
 /// Sends a request, with an inline handle value for `Register`, and returns
 /// the response.
-async fn request(
+pub(super) async fn request(
     sock: &mut PolledSocket<UnixStream>,
     opcode: u8,
     name: &str,

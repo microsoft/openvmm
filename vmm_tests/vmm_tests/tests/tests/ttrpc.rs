@@ -11,6 +11,8 @@
 mod fd_passing;
 #[cfg(windows)]
 mod handle_passing;
+#[cfg(any(target_os = "linux", windows))]
+mod pmem;
 
 use anyhow::Context;
 use futures::AsyncBufReadExt;
@@ -2604,7 +2606,7 @@ async fn accept_pipette(
 }
 
 /// Waits up to 20 seconds for the guest block device `/dev/{name}`.
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 async fn wait_for_block_device(
     agent: &pipette_client::PipetteClient,
     name: &str,

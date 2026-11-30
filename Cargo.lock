@@ -10573,7 +10573,6 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blocking",
- "fs-err",
  "futures",
  "guestmem",
  "inspect",

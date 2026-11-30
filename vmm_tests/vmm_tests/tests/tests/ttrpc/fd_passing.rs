@@ -157,7 +157,7 @@ async fn fd_passing_tap(
 }
 
 /// Sends a `Register` request carrying `fd` and returns the response.
-async fn register(
+pub(super) async fn register(
     sock: &mut PolledSocket<UnixStream>,
     name: &str,
     fd: BorrowedFd<'_>,
@@ -180,7 +180,7 @@ async fn register_without_fd(
 }
 
 /// Sends a `Deregister` request and returns the response.
-async fn deregister(
+pub(super) async fn deregister(
     sock: &mut PolledSocket<UnixStream>,
     name: &str,
 ) -> anyhow::Result<(u8, String)> {

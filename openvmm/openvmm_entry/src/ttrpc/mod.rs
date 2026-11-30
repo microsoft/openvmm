@@ -3103,16 +3103,32 @@ async fn build_virtio_device(
         }
         Kind::VhostUser(vhost_user) => build_vhost_user_device(vhost_user)?,
         Kind::Fs(config) => build_virtio_fs(config, registry)?.into_resource(),
-        Kind::Pmem(vmservice::VirtioPmem { backend, read_only }) => {
-            let path = match backend
-                .and_then(|b| b.kind)
-                .context("missing pmem backend")?
-            {
-                vmservice::pmem_backend::Kind::File(vmservice::PmemFile { path }) => path,
-            };
-            virtio_resources::pmem::VirtioPmemHandle { path, read_only }.into_resource()
-        }
+        Kind::Pmem(config) => build_virtio_pmem(config, registry)?.into_resource(),
     })
+}
+
+fn build_virtio_pmem(
+    config: vmservice::VirtioPmem,
+    registry: &ResourceRegistry,
+) -> anyhow::Result<virtio_resources::pmem::VirtioPmemHandle> {
+    let vmservice::VirtioPmem { backend, read_only } = config;
+    let file = match backend
+        .and_then(|backend| backend.kind)
+        .context("missing pmem backend")?
+    {
+        vmservice::pmem_backend::Kind::File(vmservice::PmemFile { path }) => {
+            fs_err::OpenOptions::new()
+                .read(true)
+                .write(!read_only)
+                .open(path)?
+                .into()
+        }
+        vmservice::pmem_backend::Kind::ResourceName(name) => registry
+            .resolve(&name)
+            .with_context(|| format!("failed to resolve pmem backing file '{name}'"))?
+            .into(),
+    };
+    Ok(virtio_resources::pmem::VirtioPmemHandle { file, read_only })
 }
 
 const OPENVMM_DEFAULT_VSOCK_GUEST_CID: u64 = 3;
@@ -3431,6 +3447,129 @@ mod tests {
     use vfio_assigned_device_resources::BarAddressConfig;
     #[cfg(target_os = "linux")]
     use vmservice::vfio_bar_address::Source;
+
+    fn pmem_config(kind: vmservice::pmem_backend::Kind, read_only: bool) -> vmservice::VirtioPmem {
+        vmservice::VirtioPmem {
+            backend: Some(vmservice::PmemBackend { kind: Some(kind) }),
+            read_only,
+        }
+    }
+
+    #[test]
+    fn pmem_file_backends() {
+        use std::io::{Read, Write};
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"host data").unwrap();
+        for read_only in [true, false] {
+            let mut resource = build_virtio_pmem(
+                pmem_config(
+                    vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
+                        path: file.path().to_str().unwrap().into(),
+                    }),
+                    read_only,
+                ),
+                &ResourceRegistry::default(),
+            )
+            .unwrap();
+            assert_eq!(resource.read_only, read_only);
+            let mut contents = String::new();
+            resource.file.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "host data");
+            let result = resource.file.write_all(b"!");
+            if read_only {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(file.path()).unwrap(), b"host data!");
+            }
+        }
+    }
+
+    #[test]
+    fn pmem_registered_backends() {
+        use std::io::{Read, Seek, Write};
+
+        let registry = ResourceRegistry::default();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"passed file").unwrap();
+        registry.register("pmem".into(), file.into()).unwrap();
+
+        let mut resources = Vec::new();
+        for read_only in [true, false] {
+            let resource = build_virtio_pmem(
+                pmem_config(
+                    vmservice::pmem_backend::Kind::ResourceName("pmem".into()),
+                    read_only,
+                ),
+                &registry,
+            )
+            .unwrap();
+            assert_eq!(resource.read_only, read_only);
+            resources.push(resource);
+        }
+
+        registry.deregister("pmem");
+        let error = build_virtio_pmem(
+            pmem_config(
+                vmservice::pmem_backend::Kind::ResourceName("pmem".into()),
+                false,
+            ),
+            &registry,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("failed to resolve pmem backing file 'pmem'"));
+        for mut resource in resources {
+            resource.file.rewind().unwrap();
+            let mut contents = String::new();
+            resource.file.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "passed file");
+        }
+    }
+
+    #[test]
+    fn pmem_rejects_missing_backends() {
+        futures::executor::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            for (config, expected) in [
+                (vmservice::VirtioPmem::default(), "missing pmem backend"),
+                (
+                    vmservice::VirtioPmem {
+                        backend: Some(vmservice::PmemBackend::default()),
+                        read_only: false,
+                    },
+                    "missing pmem backend",
+                ),
+                (
+                    pmem_config(
+                        vmservice::pmem_backend::Kind::ResourceName(String::new()),
+                        false,
+                    ),
+                    "failed to resolve pmem backing file ''",
+                ),
+                (
+                    pmem_config(
+                        vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
+                            path: dir.path().join("missing.img").to_str().unwrap().into(),
+                        }),
+                        false,
+                    ),
+                    "missing.img",
+                ),
+            ] {
+                let error = build_virtio_device(
+                    vmservice::VirtioDevice {
+                        kind: Some(vmservice::virtio_device::Kind::Pmem(config)),
+                    },
+                    &ResourceRegistry::default(),
+                )
+                .await
+                .unwrap_err();
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            }
+        });
+    }
 
     #[test]
     fn virtio_fs_windows_options() {
