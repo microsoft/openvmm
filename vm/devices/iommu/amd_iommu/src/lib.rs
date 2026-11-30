@@ -337,7 +337,7 @@ impl IommuSharedState {
         device_id: u16,
         address: u64,
         data: u32,
-    ) -> Result<(u64, u32), IommuFault> {
+    ) -> Result<vmcore::msi::MsiRequest, IommuFault> {
         let state = self.state.read();
         self.remap_msi_inner(&state, device_id, address, data)
     }
@@ -730,10 +730,10 @@ impl IommuSharedState {
         device_id: u16,
         address: u64,
         data: u32,
-    ) -> Result<(u64, u32), IommuFault> {
+    ) -> Result<vmcore::msi::MsiRequest, IommuFault> {
         let ctrl = IommuCtrl::from_bits(state.iommu_ctrl);
         if !ctrl.iommu_en() {
-            return Ok((address, data));
+            return Ok(vmcore::msi::MsiRequest::Msi { address, data });
         }
 
         let dte = self.lookup_dte_inner(state, device_id)?;
@@ -741,7 +741,7 @@ impl IommuSharedState {
         // Per AMD IOMMU spec §2.2.2 Table 8: when V=0, interrupt
         // requests are passed upstream without remapping.
         if !dte.dw0.v() {
-            return Ok((address, data));
+            return Ok(vmcore::msi::MsiRequest::Msi { address, data });
         }
 
         tracing::trace!(
@@ -755,7 +755,7 @@ impl IommuSharedState {
         );
 
         match dte.dw2.int_ctl_mode() {
-            IntCtl::PASS_THROUGH => Ok((address, data)),
+            IntCtl::PASS_THROUGH => Ok(vmcore::msi::MsiRequest::Msi { address, data }),
             IntCtl::ABORT => {
                 // Strictly per spec, IntCtl=ABORT should target-abort all
                 // interrupts. However, during device initialization the
@@ -764,7 +764,7 @@ impl IommuSharedState {
                 // interrupts when IV=0 to avoid dropping MSIs during this
                 // window.
                 if !dte.dw2.iv() {
-                    return Ok((address, data));
+                    return Ok(vmcore::msi::MsiRequest::Msi { address, data });
                 }
                 Err(IommuFault::IllegalDevTableEntry {
                     device_id,
@@ -776,16 +776,20 @@ impl IommuSharedState {
             IntCtl::REMAP => {
                 let ri = self.lookup_irte_inner(state, device_id, &dte, data)?;
 
-                let new_address: u64 =
-                    MSI_ADDRESS_PREFIX | ((ri.destination as u64) << 12) | ((ri.dm as u64) << 2);
-                let new_data: u32 = (ri.vector as u32) | ((ri.int_type as u32) << 8);
+                let interrupt = vmcore::msi::ApicInterrupt {
+                    destination: ri.destination,
+                    logical: ri.dm,
+                    delivery_mode: x86defs::apic::DeliveryMode(ri.int_type),
+                    vector: ri.vector,
+                    level_triggered: false,
+                    asserted: false,
+                };
 
                 tracing::trace!(
                     device_id,
                     address,
                     data,
-                    new_address,
-                    new_data,
+                    ?interrupt,
                     dest = ri.destination,
                     vector = ri.vector,
                     dm = ri.dm,
@@ -793,7 +797,7 @@ impl IommuSharedState {
                     "remap_msi: remapped"
                 );
 
-                Ok((new_address, new_data))
+                Ok(vmcore::msi::MsiRequest::X86(interrupt))
             }
             _ => Err(IommuFault::IllegalDevTableEntry {
                 device_id,
@@ -1002,8 +1006,8 @@ impl SignalMsi for IommuSignalMsi {
         };
         let device_id = device_id as u16;
         match self.shared.remap_msi(device_id, address, data) {
-            Ok((new_address, new_data)) => {
-                self.inner.signal_msi(devid, new_address, new_data);
+            Ok(request) => {
+                self.inner.signal_interrupt(devid, request);
             }
             Err(fault) => {
                 self.shared.queue_event(fault.to_event_entry());
@@ -1014,7 +1018,12 @@ impl SignalMsi for IommuSignalMsi {
 }
 
 impl iommu_common::InterruptRemapper for IommuSharedState {
-    fn remap_msi(&self, device_id: u16, address: u64, data: u32) -> Option<(u64, u32)> {
+    fn remap_msi(
+        &self,
+        device_id: u16,
+        address: u64,
+        data: u32,
+    ) -> Option<vmcore::msi::MsiRequest> {
         match self.remap_msi(device_id, address, data) {
             Ok(result) => Some(result),
             Err(fault) => {
@@ -1511,13 +1520,10 @@ impl AmdIommuDevice {
         device_id: u16,
         address: u64,
         data: u32,
-    ) -> Result<(u64, u32), IommuFault> {
+    ) -> Result<vmcore::msi::MsiRequest, IommuFault> {
         self.shared.remap_msi(device_id, address, data)
     }
 }
-
-/// x86 MSI address prefix: 0xFEE0_0000.
-const MSI_ADDRESS_PREFIX: u64 = 0xFEE0_0000;
 
 /// Result of an IRTE lookup — the remapped interrupt fields needed to
 /// construct the new MSI address/data pair.
@@ -4631,12 +4637,11 @@ mod tests {
         let orig_addr = 0xFEE0_0000u64;
         let orig_data = 0x30u32; // data[10:0] = 0x30 = IRTE index
 
-        let (new_addr, new_data) = dev.remap_msi(0x10, orig_addr, orig_data).unwrap();
-
-        // Remapped: vector 0x40, destination 3, physical.
-        assert_eq!(new_addr, 0xFEE0_0000 | (3u64 << 12)); // dest=3
-        assert_eq!(new_data & 0xFF, 0x40); // vector
-        assert_eq!((new_data >> 8) & 0x7, 0); // delivery mode = Fixed
+        let interrupt = dev.remap_msi(0x10, orig_addr, orig_data).unwrap().as_x86();
+        assert_eq!(interrupt.destination, 3);
+        assert!(!interrupt.logical);
+        assert_eq!(interrupt.vector, 0x40);
+        assert_eq!(interrupt.delivery_mode, x86defs::apic::DeliveryMode::FIXED);
     }
 
     #[test]
@@ -4657,13 +4662,10 @@ mod tests {
         let dte = make_dte_with_interrupt_remap(irt_gpa, 4, IntCtl::REMAP.0);
         write_dte(&dev, devtab_gpa, 0x10, &dte);
 
-        let (new_addr, new_data) = dev.remap_msi(0x10, 0xFEE0_0000, 0).unwrap();
-
-        // Logical destination mode set in bit 2.
-        assert_eq!(new_addr & (1 << 2), 1 << 2);
-        // Destination 0xFF in bits [19:12].
-        assert_eq!((new_addr >> 12) & 0xFF, 0xFF);
-        assert_eq!(new_data & 0xFF, 0x50);
+        let interrupt = dev.remap_msi(0x10, 0xFEE0_0000, 0).unwrap().as_x86();
+        assert!(interrupt.logical);
+        assert_eq!(interrupt.destination, 0xFF);
+        assert_eq!(interrupt.vector, 0x50);
     }
 
     #[test]
@@ -4679,9 +4681,13 @@ mod tests {
         let orig_addr = 0xFEE0_5000u64;
         let orig_data = 0x30u32;
 
-        let (new_addr, new_data) = dev.remap_msi(0x10, orig_addr, orig_data).unwrap();
-        assert_eq!(new_addr, orig_addr);
-        assert_eq!(new_data, orig_data);
+        assert_eq!(
+            dev.remap_msi(0x10, orig_addr, orig_data).unwrap(),
+            vmcore::msi::MsiRequest::Msi {
+                address: orig_addr,
+                data: orig_data
+            }
+        );
     }
 
     #[test]
@@ -4803,13 +4809,14 @@ mod tests {
         write_dte(&dev, devtab_gpa, 0x10, &dte);
 
         // Remap MSI with data=irte_index → should read 128-bit GA IRTE.
-        let (new_addr, new_data) = dev.remap_msi(0x10, 0xFEE0_0000, irte_index).unwrap();
-
-        // Verify remapped values.
-        assert_eq!(new_data & 0xFF, 0x80, "vector should be 0x80");
-        assert_eq!((new_data >> 8) & 0x7, 0, "delivery mode should be Fixed");
-        assert_eq!((new_addr >> 12) & 0xFF, 7, "destination should be 7");
-        assert_eq!(new_addr & (1 << 2), 0, "DM should be physical (0)");
+        let interrupt = dev
+            .remap_msi(0x10, 0xFEE0_0000, irte_index)
+            .unwrap()
+            .as_x86();
+        assert_eq!(interrupt.vector, 0x80);
+        assert_eq!(interrupt.delivery_mode, x86defs::apic::DeliveryMode::FIXED);
+        assert_eq!(interrupt.destination, 7);
+        assert!(!interrupt.logical);
     }
 
     /// Verify that the 128-bit GA-format IRTE walker correctly assembles a
@@ -4853,9 +4860,6 @@ mod tests {
         let dte = make_dte_with_interrupt_remap(irt_gpa, 4, IntCtl::REMAP.0);
         write_dte(&dev, devtab_gpa, 0x10, &dte);
 
-        // Use the IRTE walker directly so we observe the full 32-bit
-        // destination, independent of how the legacy MSI-address encoder
-        // packs the result.
         let ri = dev.lookup_irte(0x10, &dte, irte_index).unwrap();
         assert_eq!(
             ri.destination, 0x0A12_3456,
@@ -4863,6 +4867,32 @@ mod tests {
         );
         assert_eq!(ri.vector, 0x42);
         assert!(!ri.dm, "physical destination mode");
+
+        let target = MockSignalMsi::new();
+        let wrapper = dev.shared.wrap_signal_msi(target.clone());
+        for destination in [0xff, 0x100, 0x7fff, 0x8000, 0x0a12_3456, u32::MAX] {
+            for logical in [false, true] {
+                let ga_irte = IrteGa {
+                    lo: ga_irte
+                        .lo
+                        .with_destination(destination & 0x00ff_ffff)
+                        .with_dm(logical),
+                    hi: ga_irte.hi.with_destination_hi((destination >> 24) as u8),
+                };
+                dev.shared
+                    .guest_memory
+                    .write_plain(irte_gpa, &ga_irte)
+                    .unwrap();
+                wrapper.signal_msi(Some(0x10), 0xFEE0_0000, irte_index);
+                let (_, request) = target.last().unwrap();
+                let vmcore::msi::MsiRequest::X86(interrupt) = request else {
+                    panic!("remapped interrupt must not be re-encoded as an MSI");
+                };
+                assert_eq!(interrupt.destination, destination);
+                assert_eq!(interrupt.logical, logical);
+                assert_eq!(interrupt.vector, 0x42);
+            }
+        }
     }
 
     /// Verify that `ADVERTISED_EXT_FEAT` advertises `XTSup` (bit 2), `IASup`
@@ -4948,9 +4978,13 @@ mod tests {
         let dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
 
         // IOMMU not enabled — MSI should pass through unchanged.
-        let (new_addr, new_data) = dev.remap_msi(0x10, 0xFEE0_0000, 0x30).unwrap();
-        assert_eq!(new_addr, 0xFEE0_0000);
-        assert_eq!(new_data, 0x30);
+        assert_eq!(
+            dev.remap_msi(0x10, 0xFEE0_0000, 0x30).unwrap(),
+            vmcore::msi::MsiRequest::Msi {
+                address: 0xFEE0_0000,
+                data: 0x30
+            }
+        );
     }
 
     #[test]
@@ -4986,10 +5020,13 @@ mod tests {
         let dte = make_dte_with_interrupt_remap(irt_gpa, 4, IntCtl::REMAP.0);
         write_dte(&dev, devtab_gpa, 0x10, &dte);
 
-        let (new_addr, new_data) = dev.remap_msi(0x10, 0xFEE0_0000, 0).unwrap();
-        assert_eq!((new_addr >> 12) & 0xFF, 7); // destination
-        assert_eq!(new_data & 0xFF, 0x80); // vector
-        assert_eq!((new_data >> 8) & 0x7, 1); // delivery mode = Arbitrated
+        let interrupt = dev.remap_msi(0x10, 0xFEE0_0000, 0).unwrap().as_x86();
+        assert_eq!(interrupt.destination, 7);
+        assert_eq!(interrupt.vector, 0x80);
+        assert_eq!(
+            interrupt.delivery_mode,
+            x86defs::apic::DeliveryMode::LOWEST_PRIORITY
+        );
     }
 
     #[test]
@@ -5025,7 +5062,7 @@ mod tests {
 
     /// A mock `SignalMsi` implementation that records the last MSI signaled.
     struct MockSignalMsi {
-        last_msi: parking_lot::Mutex<Option<(Option<u32>, u64, u32)>>,
+        last_msi: parking_lot::Mutex<Option<(Option<u32>, vmcore::msi::MsiRequest)>>,
     }
 
     impl MockSignalMsi {
@@ -5035,14 +5072,18 @@ mod tests {
             })
         }
 
-        fn last(&self) -> Option<(Option<u32>, u64, u32)> {
+        fn last(&self) -> Option<(Option<u32>, vmcore::msi::MsiRequest)> {
             *self.last_msi.lock()
         }
     }
 
     impl SignalMsi for MockSignalMsi {
         fn signal_msi(&self, devid: Option<u32>, address: u64, data: u32) {
-            *self.last_msi.lock() = Some((devid, address, data));
+            self.signal_interrupt(devid, vmcore::msi::MsiRequest::Msi { address, data });
+        }
+
+        fn signal_interrupt(&self, devid: Option<u32>, request: vmcore::msi::MsiRequest) {
+            *self.last_msi.lock() = Some((devid, request));
         }
     }
 
@@ -5279,10 +5320,10 @@ mod tests {
         // Should remap to vector 0x40, dest 3.
         iommu_msi.signal_msi(Some(WRAPPER_DEVICE_ID as u32), 0xFEE0_0000, 0);
 
-        let (devid, addr, data) = mock_msi.last().expect("MSI should have been delivered");
+        let (devid, request) = mock_msi.last().expect("MSI should have been delivered");
         assert_eq!(devid, Some(WRAPPER_DEVICE_ID as u32));
-        assert_eq!(addr, 0xFEE0_0000 | (3u64 << 12)); // destination 3
-        assert_eq!(data & 0xFF, 0x40); // vector 0x40
+        assert_eq!(request.as_x86().destination, 3);
+        assert_eq!(request.as_x86().vector, 0x40);
     }
 
     #[test]
@@ -5303,10 +5344,15 @@ mod tests {
         // IOMMU disabled — MSI should pass through unchanged.
         iommu_msi.signal_msi(Some(5), 0xFEE0_5000, 0x30);
 
-        let (devid, addr, data) = mock_msi.last().expect("MSI should pass through");
+        let (devid, request) = mock_msi.last().expect("MSI should pass through");
         assert_eq!(devid, Some(5));
-        assert_eq!(addr, 0xFEE0_5000);
-        assert_eq!(data, 0x30);
+        assert_eq!(
+            request,
+            vmcore::msi::MsiRequest::Msi {
+                address: 0xFEE0_5000,
+                data: 0x30
+            }
+        );
     }
 
     #[test]
@@ -5751,21 +5797,12 @@ mod tests {
         // to remap to vector 0x40, destination 0, physical.
         iommu_msi.signal_msi(Some(device_id as u32), 0xFEE0_0000, 0x30);
 
-        let (devid, new_addr, new_data) =
-            mock_msi.last().expect("remapped MSI should be delivered");
+        let (devid, request) = mock_msi.last().expect("remapped MSI should be delivered");
         assert_eq!(devid, Some(device_id as u32));
-        // Destination 0 → address = 0xFEE0_0000 | (0 << 12) = 0xFEE0_0000
-        assert_eq!(
-            new_addr, 0xFEE0_0000,
-            "remapped MSI address should have destination 0"
-        );
-        // Vector 0x40, delivery mode Fixed (0)
-        assert_eq!(new_data & 0xFF, 0x40, "remapped vector should be 0x40");
-        assert_eq!(
-            (new_data >> 8) & 0x7,
-            0,
-            "delivery mode should be Fixed (0)"
-        );
+        let interrupt = request.as_x86();
+        assert_eq!(interrupt.destination, 0);
+        assert_eq!(interrupt.vector, 0x40);
+        assert_eq!(interrupt.delivery_mode, x86defs::apic::DeliveryMode::FIXED);
     }
 
     // =========================================================================

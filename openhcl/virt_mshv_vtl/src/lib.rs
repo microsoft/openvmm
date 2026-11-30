@@ -1381,7 +1381,11 @@ struct UhInterruptTarget {
 impl pci_core::msi::SignalMsi for UhInterruptTarget {
     fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
         self.partition
-            .request_msi(self.vtl, MsiRequest { address, data });
+            .request_msi(self.vtl, MsiRequest::Msi { address, data });
+    }
+
+    fn signal_interrupt(&self, _devid: Option<u32>, request: MsiRequest) {
+        self.partition.request_msi(self.vtl, request);
     }
 }
 
@@ -1389,24 +1393,23 @@ impl UhPartitionInner {
     fn request_msi(&self, vtl: GuestVtl, request: MsiRequest) {
         cfg_select! {
             guest_arch = "x86_64" => {
+                let interrupt = request.as_x86();
                 if let Some(lapic) = self.lapic(vtl) {
                     tracing::trace!(?request, "interrupt");
-                    lapic.request_interrupt(request.address, request.data, |vp_index| {
+                    lapic.request_apic_interrupt(interrupt, |vp_index| {
                         self.vp(vp_index).unwrap().wake(vtl, WakeReason::INTCON)
                     });
                 } else {
-                    let (address, data) = request.as_x86();
                     if let Err(err) = self.hcl.request_interrupt(
-                        request.hv_x86_interrupt_control(),
-                        address.virt_destination().into(),
-                        data.vector().into(),
+                        interrupt.hv_interrupt_control(),
+                        interrupt.destination.into(),
+                        interrupt.vector.into(),
                         vtl,
                     ) {
                         tracelimit::warn_ratelimited!(
                             CVM_ALLOWED,
                             error = &err as &dyn std::error::Error,
-                            address = request.address,
-                            data = request.data,
+                            ?request,
                             "failed to request msi"
                         );
                     }

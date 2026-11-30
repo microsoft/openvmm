@@ -786,12 +786,12 @@ impl virt::DeviceBuilder for MshvPartition {
 
 impl MshvPartitionInner {
     fn request_msi(&self, request: MsiRequest) {
-        let (address, data) = request.as_x86();
-        let control = request.hv_x86_interrupt_control();
+        let interrupt = request.as_x86();
+        let control = interrupt.hv_interrupt_control();
         let mshv_req = InterruptRequest {
             interrupt_type: control.interrupt_type().0,
-            apic_id: address.virt_destination().into(),
-            vector: data.vector().into(),
+            apic_id: interrupt.destination.into(),
+            vector: interrupt.vector.into(),
             level_triggered: control.x86_level_triggered(),
             logical_destination_mode: control.x86_logical_destination_mode(),
             long_mode: false,
@@ -799,8 +799,7 @@ impl MshvPartitionInner {
 
         if let Err(err) = self.vmfd.request_virtual_interrupt(&mshv_req) {
             tracelimit::warn_ratelimited!(
-                address = request.address,
-                data = request.data,
+                ?request,
                 error = &err as &dyn std::error::Error,
                 "failed to request msi"
             );
@@ -810,7 +809,11 @@ impl MshvPartitionInner {
 
 impl SignalMsi for MshvPartitionInner {
     fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.request_msi(MsiRequest { address, data });
+        self.request_msi(MsiRequest::Msi { address, data });
+    }
+
+    fn signal_interrupt(&self, _devid: Option<u32>, request: MsiRequest) {
+        self.request_msi(request);
     }
 }
 

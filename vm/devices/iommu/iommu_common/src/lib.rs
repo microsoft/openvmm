@@ -419,9 +419,10 @@ where
 pub trait InterruptRemapper: Send + Sync {
     /// Translate an MSI address/data pair for a device.
     ///
-    /// Returns `Some((address, data))` with the translated values, or `None`
+    /// Returns a raw MSI for passthrough or a decoded APIC interrupt, or `None`
     /// if the MSI should be masked (remapping fault or abort).
-    fn remap_msi(&self, device_id: u16, address: u64, data: u32) -> Option<(u64, u32)>;
+    fn remap_msi(&self, device_id: u16, address: u64, data: u32)
+    -> Option<vmcore::msi::MsiRequest>;
 
     /// Register a route for invalidation callbacks.
     ///

@@ -105,6 +105,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vmcore",
+ "x86defs",
  "zerocopy",
 ]
 
@@ -4215,6 +4216,7 @@ dependencies = [
  "parking_lot",
  "pci_core",
  "thiserror 2.0.16",
+ "vmcore",
 ]
 
 [[package]]
@@ -11141,6 +11143,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vm_resource",
+ "x86defs",
  "zerocopy",
 ]
 

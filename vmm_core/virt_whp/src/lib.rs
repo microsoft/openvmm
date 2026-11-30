@@ -673,8 +673,7 @@ impl virt::Partition for WhpPartition {
     fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
         if let Err(err) = self.inner.interrupt(vtl, request) {
             tracelimit::warn_ratelimited!(
-                address = request.address,
-                data = request.data,
+                ?request,
                 error = &err as &dyn std::error::Error,
                 "failed to request msi"
             );
@@ -2122,8 +2121,7 @@ mod x86 {
             self.irq_routes.assert_irq(irq, |request| {
                 if let Err(err) = self.interrupt(Vtl::Vtl0, request) {
                     tracelimit::warn_ratelimited!(
-                        address = request.address,
-                        data = request.data,
+                        ?request,
                         error = &err as &dyn std::error::Error,
                         "failed to request io-apic interrupt"
                     );

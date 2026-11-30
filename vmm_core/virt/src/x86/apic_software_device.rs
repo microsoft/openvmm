@@ -14,13 +14,12 @@ use std::collections::HashMap;
 use std::collections::hash_map;
 use std::sync::Arc;
 use thiserror::Error;
+use vmcore::msi::MsiRequest;
 use vmcore::vpci_msi::MapVpciInterrupt;
 use vmcore::vpci_msi::MsiAddressData;
 use vmcore::vpci_msi::RegisterInterruptError;
 use vmcore::vpci_msi::VpciInterruptParameters;
-use x86defs::msi::MSI_ADDRESS;
-use x86defs::msi::MsiAddress;
-use x86defs::msi::MsiData;
+use x86defs::apic::DeliveryMode;
 
 /// A set of software devices that can be used to implement VPCI devices on an
 /// APIC (x86) platform.
@@ -151,15 +150,14 @@ struct InterruptEntry {
 }
 
 impl InterruptEntry {
-    fn msi_params(&self) -> MsiAddressData {
-        let address = MsiAddress::new()
-            .with_address(MSI_ADDRESS)
-            .with_virt_destination(self.target_apic_id as u16);
-        let data = MsiData::new().with_vector(self.base_vector as u8);
-        MsiAddressData {
-            address: u32::from(address).into(),
-            data: data.into(),
-        }
+    fn interrupt(&self) -> MsiRequest {
+        MsiRequest::new_x86(
+            DeliveryMode::FIXED,
+            self.target_apic_id,
+            false,
+            self.base_vector as u8,
+            false,
+        )
     }
 }
 
@@ -265,8 +263,7 @@ impl SignalMsi for ApicSoftwareDevice {
         let table = &mut *table;
         let index = InterruptTable::interrupt_index_from_address(address);
         if let Some(interrupt) = table.entries.get(index) {
-            let target = interrupt.msi_params();
-            self.target.signal_msi(None, target.address, target.data)
+            self.target.signal_interrupt(None, interrupt.interrupt())
         } else {
             // A dropped MSI might leave the guest waiting forever for a device
             // notification, so make it visible.
@@ -304,31 +301,34 @@ mod tests {
 
     /// Records every MSI delivered to the APICs.
     #[derive(Default)]
-    struct RecordMsi(Mutex<Vec<(u64, u32)>>);
+    struct RecordMsi(Mutex<Vec<MsiRequest>>);
 
     impl SignalMsi for RecordMsi {
         fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-            self.0.lock().push((address, data));
+            self.signal_interrupt(_devid, MsiRequest::Msi { address, data });
+        }
+
+        fn signal_interrupt(&self, _devid: Option<u32>, request: MsiRequest) {
+            self.0.lock().push(request);
         }
     }
 
     impl RecordMsi {
         /// Returns the destination APIC ID and vector of each delivered MSI.
-        fn take(&self) -> Vec<(u16, u8)> {
+        fn take(&self) -> Vec<(u32, u8)> {
             std::mem::take(&mut *self.0.lock())
                 .into_iter()
-                .map(|(address, data)| {
-                    let address = MsiAddress::from(address as u32);
-                    assert_eq!(address.address(), MSI_ADDRESS);
-                    (address.virt_destination(), MsiData::from(data).vector())
+                .map(|request| {
+                    let interrupt = request.as_x86();
+                    (interrupt.destination, interrupt.vector)
                 })
                 .collect()
         }
     }
 
-    /// VPs 0 through 3 have APIC IDs 0, 2, 4, and 0x123.
+    /// VPs 0 through 3 include an APIC ID outside the guest MSI encoding.
     fn devices() -> ApicSoftwareDevices {
-        ApicSoftwareDevices::new(vec![0, 2, 4, 0x123])
+        ApicSoftwareDevices::new(vec![0, 2, 4, 0x1234_8000])
     }
 
     fn params(vector: u32, target_processors: &[u32]) -> VpciInterruptParameters<'_> {
@@ -362,7 +362,7 @@ mod tests {
 
         device.signal_msi(None, a.address, a.data);
         device.signal_msi(None, b.address, b.data);
-        assert_eq!(msi.take(), [(4, 0x41), (0x123, 0x52)]);
+        assert_eq!(msi.take(), [(4, 0x41), (0x1234_8000, 0x52)]);
     }
 
     // Test: Register interrupts with no vectors, with no target VPs, and with

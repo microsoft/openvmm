@@ -442,13 +442,13 @@ mod x86 {
 
     impl SignalMsi for WhpPartitionAndVtl {
         fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-            if let Err(err) = self
-                .partition
-                .interrupt(self.vtl, MsiRequest { address, data })
-            {
+            self.signal_interrupt(_devid, MsiRequest::Msi { address, data });
+        }
+
+        fn signal_interrupt(&self, _devid: Option<u32>, request: MsiRequest) {
+            if let Err(err) = self.partition.interrupt(self.vtl, request) {
                 tracelimit::warn_ratelimited!(
-                    address,
-                    data,
+                    ?request,
                     error = err.as_error(),
                     "failed to deliver MSI"
                 );

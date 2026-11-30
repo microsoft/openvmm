@@ -266,7 +266,7 @@ impl virt::Partition for MshvPartition {
     }
 
     fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
-        self.inner.signal_msi(None, request.address, request.data);
+        self.inner.signal_interrupt(None, request);
     }
 
     fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {

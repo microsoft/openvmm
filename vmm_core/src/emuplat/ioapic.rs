@@ -15,7 +15,7 @@ impl<T: ?Sized + virt::irqcon::IoApicRouting> chipset_resources::ioapic::IoApicR
     fn set_route(&self, index: u8, request: Option<(u64, u32)>) {
         self.0.set_irq_route(
             index,
-            request.map(|(address, data)| virt::irqcon::MsiRequest { address, data }),
+            request.map(|(address, data)| virt::irqcon::MsiRequest::Msi { address, data }),
         )
     }
 }

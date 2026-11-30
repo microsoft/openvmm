@@ -153,11 +153,11 @@ impl IoApicRoutingInner {
     fn set_route(&self, state: &IoApicRoutingState, irq: u8) {
         let route = &state.routes[irq as usize];
         let translated = match &state.remap {
-            Some(remap) => route.raw.and_then(|r| {
-                remap
-                    .remapper
-                    .remap_msi(remap.rid, r.address, r.data)
-                    .map(|(address, data)| MsiRequest { address, data })
+            Some(remap) => route.raw.and_then(|request| match request {
+                MsiRequest::Msi { address, data } => {
+                    remap.remapper.remap_msi(remap.rid, address, data)
+                }
+                MsiRequest::X86(_) => Some(request),
             }),
             None => route.raw,
         };
@@ -298,14 +298,17 @@ mod tests {
     }
 
     impl InterruptRemapper for TestRemapper {
-        fn remap_msi(&self, device_id: u16, address: u64, data: u32) -> Option<(u64, u32)> {
+        fn remap_msi(&self, device_id: u16, _address: u64, data: u32) -> Option<MsiRequest> {
             self.seen_device_ids.lock().push(device_id);
             if self.fault.load(Ordering::SeqCst) {
                 return None;
             }
-            Some((
-                address + 0x1000,
-                data + self.data_delta.load(Ordering::SeqCst),
+            Some(MsiRequest::new_x86(
+                virt::irqcon::DeliveryMode::FIXED,
+                0x1234_8000,
+                true,
+                (data + self.data_delta.load(Ordering::SeqCst)) as u8,
+                false,
             ))
         }
 
@@ -319,11 +322,33 @@ mod tests {
     }
 
     #[test]
+    fn decoded_routes_are_not_remapped_again() {
+        let hv_routing = Arc::new(RecordingIoApicRouting::default());
+        let connection = IoApicRoutingConnection::new(hv_routing.clone());
+        let remapper = Arc::new(TestRemapper::new(1));
+        connection.connect_remapper(0x00A0, remapper.clone());
+        let target = connection.target();
+        let request = MsiRequest::new_x86(
+            virt::irqcon::DeliveryMode::FIXED,
+            0x8765_4321,
+            true,
+            0x71,
+            false,
+        );
+        target.set_irq_route(4, Some(request));
+        target.assert_irq(4);
+        remapper.routes.invalidate(None);
+        target.assert_irq(4);
+        assert_eq!(*hv_routing.deliveries.lock(), [(4, request), (4, request)]);
+        assert!(remapper.seen_device_ids.lock().is_empty());
+    }
+
+    #[test]
     fn ioapic_routes_are_remapped_and_retranslated() {
         let hv_routing = Arc::new(RecordingIoApicRouting::default());
         let connection = IoApicRoutingConnection::new(hv_routing.clone());
         let target = connection.target();
-        let raw = MsiRequest {
+        let raw = MsiRequest::Msi {
             address: 0xFEE0_0000,
             data: 0x20,
         };
@@ -341,10 +366,13 @@ mod tests {
         target.assert_irq(4);
         assert_eq!(
             hv_routing.last_route(4),
-            Some(MsiRequest {
-                address: raw.address + 0x1000,
-                data: raw.data + 1,
-            })
+            Some(MsiRequest::new_x86(
+                virt::irqcon::DeliveryMode::FIXED,
+                0x1234_8000,
+                true,
+                0x20 + 1,
+                false
+            ))
         );
 
         // Invalidation defers re-translation to the next delivery.
@@ -352,20 +380,26 @@ mod tests {
         remapper.routes.invalidate(None);
         assert_eq!(
             hv_routing.last_route(4),
-            Some(MsiRequest {
-                address: raw.address + 0x1000,
-                data: raw.data + 1,
-            })
+            Some(MsiRequest::new_x86(
+                virt::irqcon::DeliveryMode::FIXED,
+                0x1234_8000,
+                true,
+                0x20 + 1,
+                false
+            ))
         );
 
         // Delivery re-translates against the updated table.
         target.assert_irq(4);
         assert_eq!(
             hv_routing.last_route(4),
-            Some(MsiRequest {
-                address: raw.address + 0x1000,
-                data: raw.data + 2,
-            })
+            Some(MsiRequest::new_x86(
+                virt::irqcon::DeliveryMode::FIXED,
+                0x1234_8000,
+                true,
+                0x20 + 2,
+                false
+            ))
         );
         assert!(
             remapper
@@ -383,14 +417,17 @@ mod tests {
         let target = connection.target();
         let remapper = Arc::new(TestRemapper::new(1));
         connection.connect_remapper(0x00A0, remapper.clone());
-        let raw = MsiRequest {
+        let raw = MsiRequest::Msi {
             address: 0xFEE0_0000,
             data: 0x20,
         };
-        let remapped = MsiRequest {
-            address: raw.address + 0x1000,
-            data: raw.data + 1,
-        };
+        let remapped = MsiRequest::new_x86(
+            virt::irqcon::DeliveryMode::FIXED,
+            0x1234_8000,
+            true,
+            0x20 + 1,
+            false,
+        );
 
         target.set_irq_route(4, Some(raw));
         target.assert_irq(4);
@@ -416,14 +453,17 @@ mod tests {
         let target = connection.target();
         let remapper = Arc::new(TestRemapper::new(1));
         connection.connect_remapper(0x00A0, remapper.clone());
-        let raw = MsiRequest {
+        let raw = MsiRequest::Msi {
             address: 0xFEE0_0000,
             data: 0x20,
         };
-        let remapped = MsiRequest {
-            address: raw.address + 0x1000,
-            data: raw.data + 1,
-        };
+        let remapped = MsiRequest::new_x86(
+            virt::irqcon::DeliveryMode::FIXED,
+            0x1234_8000,
+            true,
+            0x20 + 1,
+            false,
+        );
 
         target.set_irq_route(4, Some(raw));
         target.assert_irq(4);
@@ -445,7 +485,7 @@ mod tests {
         let hv_routing = Arc::new(RecordingIoApicRouting::default());
         let connection = IoApicRoutingConnection::new(hv_routing.clone());
         let target = connection.target();
-        let raw = MsiRequest {
+        let raw = MsiRequest::Msi {
             address: 0xFEE0_0000,
             data: 0x20,
         };
@@ -471,7 +511,7 @@ mod tests {
         // Programming a route must not translate it: no interrupt has fired.
         target.set_irq_route(
             4,
-            Some(MsiRequest {
+            Some(MsiRequest::Msi {
                 address: 0xFEE0_0000,
                 data: 0x20,
             }),
@@ -494,14 +534,17 @@ mod tests {
         let target = connection.target();
         let remapper = Arc::new(TestRemapper::new(1));
         connection.connect_remapper(0x00A0, remapper.clone());
-        let raw = MsiRequest {
+        let raw = MsiRequest::Msi {
             address: 0xFEE0_0000,
             data: 0x20,
         };
-        let remapped = MsiRequest {
-            address: raw.address + 0x1000,
-            data: raw.data + 1,
-        };
+        let remapped = MsiRequest::new_x86(
+            virt::irqcon::DeliveryMode::FIXED,
+            0x1234_8000,
+            true,
+            0x20 + 1,
+            false,
+        );
 
         target.set_irq_route(4, Some(raw));
         target.assert_irq(4);
@@ -526,14 +569,17 @@ mod tests {
         let target = connection.target();
         let remapper = Arc::new(TestRemapper::new(1));
         connection.connect_remapper(0x00A0, remapper.clone());
-        let raw = MsiRequest {
+        let raw = MsiRequest::Msi {
             address: 0xFEE0_0000,
             data: 0x20,
         };
-        let remapped = MsiRequest {
-            address: raw.address + 0x1000,
-            data: raw.data + 1,
-        };
+        let remapped = MsiRequest::new_x86(
+            virt::irqcon::DeliveryMode::FIXED,
+            0x1234_8000,
+            true,
+            0x20 + 1,
+            false,
+        );
 
         target.set_irq_route(4, Some(raw));
         target.assert_irq(4);
@@ -555,7 +601,7 @@ mod tests {
         connection.connect_remapper(0x00A0, remapper.clone());
         target.set_irq_route(
             4,
-            Some(MsiRequest {
+            Some(MsiRequest::Msi {
                 address: 0xFEE0_0000,
                 data: 0x20,
             }),
@@ -586,11 +632,11 @@ mod tests {
         let remapper = Arc::new(TestRemapper::new(1));
         connection.connect_remapper(0x00A0, remapper.clone());
 
-        let raw4 = MsiRequest {
+        let raw4 = MsiRequest::Msi {
             address: 0xFEE0_0000,
             data: 0x20,
         };
-        let raw7 = MsiRequest {
+        let raw7 = MsiRequest::Msi {
             address: 0xFEE0_0000,
             data: 0x21,
         };
@@ -601,10 +647,13 @@ mod tests {
         target.assert_irq(4);
         assert_eq!(
             hv_routing.last_route(4),
-            Some(MsiRequest {
-                address: raw4.address + 0x1000,
-                data: raw4.data + 1,
-            })
+            Some(MsiRequest::new_x86(
+                virt::irqcon::DeliveryMode::FIXED,
+                0x1234_8000,
+                true,
+                0x21,
+                false
+            ))
         );
         assert_eq!(hv_routing.last_route(7), None);
         assert_eq!(remapper.seen_device_ids.lock().len(), 1);
@@ -613,10 +662,13 @@ mod tests {
         target.assert_irq(7);
         assert_eq!(
             hv_routing.last_route(7),
-            Some(MsiRequest {
-                address: raw7.address + 0x1000,
-                data: raw7.data + 1,
-            })
+            Some(MsiRequest::new_x86(
+                virt::irqcon::DeliveryMode::FIXED,
+                0x1234_8000,
+                true,
+                0x22,
+                false
+            ))
         );
         assert_eq!(remapper.seen_device_ids.lock().len(), 2);
     }

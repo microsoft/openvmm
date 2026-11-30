@@ -734,7 +734,7 @@ fn test_route_retranslation_precedes_wait_and_can_reenter_state() {
         write32(&mut dev, 0x018, (1 << 26) | (1 << 24) | (1 << 25));
         let initial =
             iommu_common::InterruptRemapper::remap_msi(&*shared, 0, 0xfee00010, 0).unwrap();
-        assert_eq!(initial.1 & 0xff, 0x45);
+        assert_eq!(initial.as_x86().vector, 0x45);
         gm.write_at(
             0x80000,
             Irte {
@@ -760,7 +760,7 @@ fn test_route_retranslation_precedes_wait_and_can_reenter_state() {
                     let translated =
                         iommu_common::InterruptRemapper::remap_msi(&*shared, 0, 0xfee00010, 0)
                             .unwrap();
-                    assert_eq!(translated.1 & 0xff, 0x46);
+                    assert_eq!(translated.as_x86().vector, 0x46);
                     assert_eq!(gm.read_plain::<u32>(STATUS).unwrap(), 0);
                     assert!(msi.events.lock().is_empty());
                     gm.write_plain(STATUS + 4, &1u32).unwrap();

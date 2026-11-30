@@ -9,6 +9,7 @@ use parking_lot::RwLock;
 use std::sync::Arc;
 use vmcore::irqfd::IrqFd;
 use vmcore::irqfd::IrqFdRoute;
+use vmcore::msi::MsiRequest;
 
 /// An object that can signal MSI interrupts.
 pub trait SignalMsi: Send + Sync {
@@ -19,6 +20,22 @@ pub trait SignalMsi: Send + Sync {
     /// single-function); at the ITS wrapper layer it is the fully composed ITS
     /// device ID; backends that don't need it ignore it.
     fn signal_msi(&self, devid: Option<u32>, address: u64, data: u32);
+
+    /// Delivers an MSI or a decoded interrupt after IOMMU translation.
+    ///
+    /// Targets supporting x86 delivery override this method to accept complete
+    /// APIC destinations. Other targets accept only untranslated MSI messages.
+    fn signal_interrupt(&self, devid: Option<u32>, request: MsiRequest) {
+        match request {
+            MsiRequest::Msi { address, data } => self.signal_msi(devid, address, data),
+            MsiRequest::X86(interrupt) => {
+                tracelimit::error_ratelimited!(
+                    ?interrupt,
+                    "APIC interrupt sent to a target without x86 delivery support"
+                );
+            }
+        }
+    }
 }
 
 /// A kernel-mediated MSI interrupt route for a single vector.
