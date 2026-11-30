@@ -14,6 +14,10 @@ use serde_json::Value;
 use serde_json::json;
 use test_with_tracing::test;
 
+const SHA256_DIGEST_LEN: usize = 32;
+const GUID_LEN: usize = 16;
+const MAX_ATTRIBUTE_BYTES: usize = size_of::<u32>();
+
 fn encoded(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -34,10 +38,10 @@ fn template() -> Value {
         json!({
             "PK": {"type": "x509", "value": [encoded(&[0, 0xff])]},
             "KEK": [{"type": "x509", "value": [encoded(&[1, 2, 3])]}],
-            "db": [{"type": "sha256", "value": [encoded(&[0x5a; 32]), encoded(&[0xa5; 32])]}],
-            "dbx": [{"type": "sha256", "value": [encoded(&[0x11; 32])]}],
+            "db": [{"type": "sha256", "value": [encoded(&[0x5a; SHA256_DIGEST_LEN]), encoded(&[0xa5; SHA256_DIGEST_LEN])]}],
+            "dbx": [{"type": "sha256", "value": [encoded(&[0x11; SHA256_DIGEST_LEN])]}],
             "MokList": [{"type": "x509", "value": [encoded(&[4, 5])]}],
-            "MokListX": [{"type": "sha256", "value": [encoded(&[0x22; 32])]}]
+            "MokListX": [{"type": "sha256", "value": [encoded(&[0x22; SHA256_DIGEST_LEN])]}]
         }),
     )
 }
@@ -55,7 +59,7 @@ fn assert_certificates(signature: &Signature, expected: &[&[u8]]) {
     );
 }
 
-fn assert_digests(signature: &Signature, expected: &[[u8; 32]]) {
+fn assert_digests(signature: &Signature, expected: &[[u8; SHA256_DIGEST_LEN]]) {
     let Signature::Sha256(digests) = signature else {
         panic!("expected SHA256 signature");
     };
@@ -70,13 +74,16 @@ fn assert_template_signatures(sigs: &Signatures) {
     assert_eq!(sigs.kek.len(), 1);
     assert_certificates(&sigs.kek[0], &[&[1, 2, 3]]);
     assert_eq!(sigs.db.len(), 1);
-    assert_digests(&sigs.db[0], &[[0x5a; 32], [0xa5; 32]]);
+    assert_digests(
+        &sigs.db[0],
+        &[[0x5a; SHA256_DIGEST_LEN], [0xa5; SHA256_DIGEST_LEN]],
+    );
     assert_eq!(sigs.dbx.len(), 1);
-    assert_digests(&sigs.dbx[0], &[[0x11; 32]]);
+    assert_digests(&sigs.dbx[0], &[[0x11; SHA256_DIGEST_LEN]]);
     assert_eq!(sigs.moklist.len(), 1);
     assert_certificates(&sigs.moklist[0], &[&[4, 5]]);
     assert_eq!(sigs.moklistx.len(), 1);
-    assert_digests(&sigs.moklistx[0], &[[0x22; 32]]);
+    assert_digests(&sigs.moklistx[0], &[[0x22; SHA256_DIGEST_LEN]]);
 }
 
 // Test: A fully defined template supplies every signature family and opaque vars.
@@ -127,7 +134,7 @@ fn append_preserves_presence_and_base_signatures() {
         "Append",
         json!({
             "KEK": [{"type": "x509", "value": [encoded(&[6, 7])]}],
-            "db": [{"type": "sha256", "value": [encoded(&[0x33; 32])]}],
+            "db": [{"type": "sha256", "value": [encoded(&[0x33; SHA256_DIGEST_LEN])]}],
             "dbx": [],
             "MokList": [{"type": "x509", "value": [encoded(&[8, 9])]}],
             "MokListX": []
@@ -148,15 +155,18 @@ fn append_preserves_presence_and_base_signatures() {
     assert_certificates(&sigs.kek[0], &[&[1, 2, 3]]);
     assert_certificates(&sigs.kek[1], &[&[6, 7]]);
     assert_eq!(sigs.db.len(), 2);
-    assert_digests(&sigs.db[0], &[[0x5a; 32], [0xa5; 32]]);
-    assert_digests(&sigs.db[1], &[[0x33; 32]]);
+    assert_digests(
+        &sigs.db[0],
+        &[[0x5a; SHA256_DIGEST_LEN], [0xa5; SHA256_DIGEST_LEN]],
+    );
+    assert_digests(&sigs.db[1], &[[0x33; SHA256_DIGEST_LEN]]);
     assert_eq!(sigs.dbx.len(), 1);
-    assert_digests(&sigs.dbx[0], &[[0x11; 32]]);
+    assert_digests(&sigs.dbx[0], &[[0x11; SHA256_DIGEST_LEN]]);
     assert_eq!(sigs.moklist.len(), 2);
     assert_certificates(&sigs.moklist[0], &[&[4, 5]]);
     assert_certificates(&sigs.moklist[1], &[&[8, 9]]);
     assert_eq!(sigs.moklistx.len(), 1);
-    assert_digests(&sigs.moklistx[0], &[[0x22; 32]]);
+    assert_digests(&sigs.moklistx[0], &[[0x22; SHA256_DIGEST_LEN]]);
 
     let delta =
         parse_delta_json(&serde_json::to_vec(&document("Append", json!({}))).unwrap()).unwrap();
@@ -265,7 +275,7 @@ fn malformed_wire_fields_are_not_partial_deltas() {
         parse_delta_json(&serde_json::to_vec(&doc).unwrap()),
         Err(ParseJsonError::Json(_))
     ));
-    for length in [31, 33] {
+    for length in [SHA256_DIGEST_LEN - 1, SHA256_DIGEST_LEN + 1] {
         let mut doc = template();
         doc["properties"]["uefiSettings"]["signatures"]["db"][0]["value"] =
             json!([encoded(&vec![0; length])]);
@@ -277,17 +287,25 @@ fn malformed_wire_fields_are_not_partial_deltas() {
     for (field, values) in [
         (
             "guid",
-            vec![encoded(&[0; 15]), encoded(&[0; 17]), "%%%".into()],
+            vec![
+                encoded(&[0; GUID_LEN - 1]),
+                encoded(&[0; GUID_LEN + 1]),
+                "%%%".into(),
+            ],
         ),
         (
             "attributes",
-            vec![encoded(&[]), encoded(&[0; 5]), "%%%".into()],
+            vec![
+                encoded(&[]),
+                encoded(&[0; MAX_ATTRIBUTE_BYTES + 1]),
+                "%%%".into(),
+            ],
         ),
         ("value", vec!["%%%".into()]),
     ] {
         for value in values {
             let mut doc = template();
-            let mut var = json!({"guid": encoded(&[0; 16]), "attributes": encoded(&[7]), "value": encoded(&[1])});
+            let mut var = json!({"guid": encoded(&[0; GUID_LEN]), "attributes": encoded(&[7]), "value": encoded(&[1])});
             var[field] = json!(value);
             doc["properties"]["uefiSettings"]["Invalid"] = var;
             assert!(matches!(
