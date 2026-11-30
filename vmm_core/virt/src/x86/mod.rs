@@ -474,13 +474,7 @@ impl HardwareBreakpoint {
 
     /// Returns a value to OR into DR7 to enable this breakpoint.
     pub fn dr7_bits(&self, reg: usize) -> u64 {
-        let ty = match self.ty {
-            BreakpointType::Execute => 0,
-            BreakpointType::Write => 1,
-            BreakpointType::Invalid => 2,
-            BreakpointType::ReadOrWrite => 3,
-        };
-        ((ty | ((self.size as u64) << 2)) << (16 + reg * 4)) | (1 << (1 + reg * 2))
+        ((self.ty as u64 | ((self.size as u64) << 2)) << (16 + reg * 4)) | (1 << (1 + reg * 2))
     }
 }
 
@@ -490,9 +484,9 @@ pub enum BreakpointType {
     /// Break on execute. Size should be [`BreakpointSize::Byte`].
     Execute = 0,
     /// Invalid type, not used on x86.
-    Invalid = 1,
+    Invalid = 2,
     /// Break on write.
-    Write = 2,
+    Write = 1,
     /// Break on read or write.
     ReadOrWrite = 3,
 }
