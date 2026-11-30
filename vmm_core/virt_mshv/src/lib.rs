@@ -37,7 +37,6 @@ use hvdef::hypercall::HV_INTERCEPT_ACCESS_MASK_EXECUTE;
 use hvdef::hypercall::HvRegisterAssoc;
 use inspect::Inspect;
 use inspect::InspectMut;
-use memory_range::MemoryRange;
 use mshv_bindings::MSHV_SET_MEM_BIT_EXECUTABLE;
 use mshv_bindings::MSHV_SET_MEM_BIT_WRITABLE;
 use mshv_bindings::mshv_install_intercept;
@@ -326,15 +325,10 @@ enum MshvIsolationState {
 }
 
 impl MshvIsolationState {
-    fn validate_device_memory_mapping(&self, _range: MemoryRange) -> Result<(), Error> {
-        match self {
-            Self::None => Ok(()),
-            #[cfg(guest_arch = "x86_64")]
-            Self::Snp(_) => Err(ErrorInner::InvalidConfiguration(
-                "MSHV SNP does not support device-backed memory mappings",
-            )
-            .into()),
-        }
+    fn supports_device_memory(&self) -> bool {
+        // TODO: Track device backing separately from SNP RAM before supporting
+        // it, so it cannot become private or receive SNP host-access operations.
+        matches!(self, Self::None)
     }
 
     #[cfg(guest_arch = "x86_64")]
@@ -1149,6 +1143,10 @@ struct MshvMemoryRange {
 }
 
 impl virt::PartitionMemoryMapper for MshvPartition {
+    fn supports_device_memory(&self) -> bool {
+        self.inner.isolation.supports_device_memory()
+    }
+
     fn memory_mapper(&self, vtl: Vtl) -> Arc<dyn virt::PartitionMemoryMap> {
         assert_eq!(vtl, Vtl::Vtl0);
         self.inner.clone()
@@ -1175,12 +1173,6 @@ impl virt::PartitionHostAccess for MshvPartitionInner {
 }
 
 impl virt::PartitionMemoryMap for MshvPartitionInner {
-    fn validate_device_memory_mapping(&self, range: MemoryRange) -> anyhow::Result<()> {
-        self.isolation
-            .validate_device_memory_mapping(range)
-            .map_err(anyhow::Error::from)
-    }
-
     unsafe fn map_range(
         &self,
         data: *mut u8,

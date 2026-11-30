@@ -156,7 +156,7 @@ pub struct Options {
     /// VMBus rings and synthetic-page loans may be unavailable. Host-owned
     /// I/O buffers are not restricted. MSHV SNP uses non-lockable backing
     /// automatically, without this option.
-    #[clap(long = "force-guest-memory-bounce")]
+    #[clap(long)]
     pub force_guest_memory_bounce: bool,
 
     /// processor count

@@ -10,7 +10,6 @@
 use crate::mapping_manager::VaMapper;
 use crate::region_manager::MapParams;
 use crate::region_manager::MappingType;
-use anyhow::Context;
 use memory_range::MemoryRange;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -24,13 +23,20 @@ pub struct PartitionMapper {
     mapper: Arc<VaMapper>,
     offset: u64,
     pin_mappings: bool,
+    supports_device_memory: bool,
+}
+
+/// Fixed partition mapping capabilities and behavior.
+pub struct PartitionMapperOptions {
+    pub pin_mappings: bool,
+    pub supports_device_memory: bool,
 }
 
 /// Failure to map a region.
 #[derive(Debug, Error)]
 pub enum PartitionMapperError {
-    #[error("partition rejected device memory mapping")]
-    DeviceMemory(#[source] anyhow::Error),
+    #[error("partition does not support device memory mapping for GPA range {0:?}")]
+    DeviceMemory(MemoryRange),
     #[error("failed to map range to partition")]
     Map(#[source] anyhow::Error),
     #[error("failed to pin range to partition")]
@@ -40,12 +46,12 @@ pub enum PartitionMapperError {
 impl PartitionMapper {
     /// Returns a new partition mapper.
     ///
-    /// If `pin_mappings`, call [`PartitionMemoryMap::pin_range`] on any region that is mapped.
+    /// If `options.pin_mappings`, call [`PartitionMemoryMap::pin_range`] on any mapped region.
     pub fn new(
         partition: &Arc<dyn PartitionMemoryMap>,
         mapper: Arc<VaMapper>,
         offset: u64,
-        pin_mappings: bool,
+        options: PartitionMapperOptions,
     ) -> Self {
         assert!(
             mapper.is_eager(),
@@ -55,7 +61,8 @@ impl PartitionMapper {
             partition: Arc::downgrade(partition),
             mapper,
             offset,
-            pin_mappings,
+            pin_mappings: options.pin_mappings,
+            supports_device_memory: options.supports_device_memory,
         }
     }
 
@@ -65,25 +72,8 @@ impl PartitionMapper {
         range: MemoryRange,
         mapping_type: MappingType,
     ) -> Result<(), PartitionMapperError> {
-        if mapping_type == MappingType::Device
-            && let Some(partition) = self.partition.upgrade()
-        {
-            let start = range.start().checked_add(self.offset).ok_or_else(|| {
-                PartitionMapperError::DeviceMemory(anyhow::anyhow!(
-                    "device memory range overflows partition address space"
-                ))
-            })?;
-            let end = range.end().checked_add(self.offset).ok_or_else(|| {
-                PartitionMapperError::DeviceMemory(anyhow::anyhow!(
-                    "device memory range overflows partition address space"
-                ))
-            })?;
-            let range = MemoryRange::try_new(start..end)
-                .map_err(|error| PartitionMapperError::DeviceMemory(error.into()))?;
-            partition
-                .validate_device_memory_mapping(range)
-                .with_context(|| format!("device mapping rejected for GPA range {range:?}"))
-                .map_err(PartitionMapperError::DeviceMemory)?;
+        if mapping_type == MappingType::Device && !self.supports_device_memory {
+            return Err(PartitionMapperError::DeviceMemory(range));
         }
         Ok(())
     }

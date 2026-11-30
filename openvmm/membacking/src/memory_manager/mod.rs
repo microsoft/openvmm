@@ -819,6 +819,10 @@ impl GuestMemoryManager {
     /// `host_access` configures fault-driven host access on the primary VTL0
     /// mapper. It must be `None` when attaching any other VTL.
     ///
+    /// `supports_device_memory` is a fixed partition capability. Unsupported
+    /// device regions are rejected before changing mappings, including when
+    /// replaying existing inactive regions.
+    ///
     /// TODO: currently, all VTLs will get the same mappings--no support for
     /// per-VTL memory protections is supported.
     pub async fn attach_partition(
@@ -827,6 +831,7 @@ impl GuestMemoryManager {
         partition: &Arc<dyn virt::PartitionMemoryMap>,
         process: Option<RemoteProcess>,
         host_access: Option<Arc<dyn virt::PartitionHostAccess>>,
+        supports_device_memory: bool,
     ) -> Result<(), PartitionAttachError> {
         if let Some(host_access) = host_access {
             assert_eq!(
@@ -849,8 +854,15 @@ impl GuestMemoryManager {
 
         if vtl == Vtl::Vtl2 {
             if let Some(offset) = self.vtl0_alias_map_offset {
-                let partition =
-                    PartitionMapper::new(partition, va_mapper.clone(), offset, self.pin_mappings);
+                let partition = PartitionMapper::new(
+                    partition,
+                    va_mapper.clone(),
+                    offset,
+                    crate::partition_mapper::PartitionMapperOptions {
+                        pin_mappings: self.pin_mappings,
+                        supports_device_memory,
+                    },
+                );
                 self.region_manager
                     .client()
                     .add_partition(partition)
@@ -859,7 +871,15 @@ impl GuestMemoryManager {
             }
         }
 
-        let partition = PartitionMapper::new(partition, va_mapper, 0, self.pin_mappings);
+        let partition = PartitionMapper::new(
+            partition,
+            va_mapper,
+            0,
+            crate::partition_mapper::PartitionMapperOptions {
+                pin_mappings: self.pin_mappings,
+                supports_device_memory,
+            },
+        );
         self.region_manager
             .client()
             .add_partition(partition)

@@ -1404,6 +1404,7 @@ impl VmService {
             pcie_generic_initiators: pcie.generic_initiators,
             vpci_devices: vec![],
             numa,
+            disable_guest_memory_locking: false,
             chipset: chipset.chipset,
             processor_topology: ProcessorTopologyConfig {
                 proc_count: config_proc_count,

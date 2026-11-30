@@ -1710,18 +1710,10 @@ mod tests {
     use test_with_tracing::test;
 
     #[test]
-    fn snp_rejects_device_backing_at_any_guest_address() {
+    fn device_memory_support_depends_on_isolation() {
         let snp = MshvIsolationState::Snp(SnpPartitionState::new(false));
-        for range in [
-            MemoryRange::new(0..hvdef::HV_PAGE_SIZE),
-            MemoryRange::new(0x1_0000_0000..0x1_0000_0000 + hvdef::HV_PAGE_SIZE),
-        ] {
-            let error = snp.validate_device_memory_mapping(range).unwrap_err();
-            assert!(matches!(error.0, ErrorInner::InvalidConfiguration(_)));
-            MshvIsolationState::None
-                .validate_device_memory_mapping(range)
-                .unwrap();
-        }
+        assert!(!snp.supports_device_memory());
+        assert!(MshvIsolationState::None.supports_device_memory());
     }
 
     #[test]

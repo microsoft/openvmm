@@ -1434,6 +1434,9 @@ impl MshvProcessor<'_> {
                             vp_index = info.vp_index,
                             "rejected SNP GPA attribute request"
                         );
+                        // TODO: Complete the intercept so the hypervisor fails the
+                        // pending guest visibility change to the guest. This requires
+                        // MSHV support that is not available yet.
                         return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
                     }
                 }

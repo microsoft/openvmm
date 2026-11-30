@@ -2265,8 +2265,8 @@ async fn vm_config_from_command_line(
             }),
             with_isolation,
             nested_virt: opt.nested_virt,
-            disable_guest_memory_locking: opt.force_guest_memory_bounce,
         },
+        disable_guest_memory_locking: opt.force_guest_memory_bounce,
         #[cfg(windows)]
         kernel_vmnics,
         input: mesh::Receiver::new(),

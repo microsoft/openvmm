@@ -4,20 +4,8 @@
 // UNSAFETY: Declaring unsafe trait functions for manual memory management.
 #![expect(unsafe_code)]
 
-use memory_range::MemoryRange;
-
 /// Trait for mapping process memory into a partition.
 pub trait PartitionMemoryMap: Send + Sync {
-    /// Validates device-backed memory before changing partition mappings.
-    ///
-    /// Call before enabling a device region, including one that overlays RAM,
-    /// and before attaching a partition to existing device regions. Rejection
-    /// must precede unmapping an overlap, mapping, or pinning the device memory.
-    /// Validation depends on fixed partition configuration, not mapping state.
-    fn validate_device_memory_mapping(&self, _range: MemoryRange) -> anyhow::Result<()> {
-        Ok(())
-    }
-
     /// Unmaps any ranges in the given guest physical address range.
     ///
     /// The specified range may overlap zero, one, or many ranges mapped with

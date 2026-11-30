@@ -858,6 +858,9 @@ impl RegionManagerTaskInner {
         }
 
         // Map the region into the partitions.
+        // TODO: Recover mapping failures by unwinding partition, DMA, and
+        // backing changes and restoring region selection, or stop the VM if
+        // recovery cannot restore safe state.
         for partition in &mut self.partitions {
             partition
                 .map_region(region.params.range, map_params, region.params.mapping_type)
@@ -1160,6 +1163,7 @@ mod tests {
     use crate::mapping_manager::MemoryPolicy;
     use crate::partition_mapper::PartitionMapper;
     use crate::partition_mapper::PartitionMapperError;
+    use crate::partition_mapper::PartitionMapperOptions;
     use crate::region_manager::AddRegionError;
     use crate::region_manager::DmaMapRequest;
     use crate::region_manager::DmaTarget;
@@ -1178,24 +1182,16 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq)]
     enum PartitionEvent {
-        Validate(MemoryRange),
         Map(MemoryRange),
         Pin(MemoryRange),
         Unmap(MemoryRange),
     }
 
     struct RecordingPartition {
-        reject_device_memory: bool,
         events: Mutex<Vec<PartitionEvent>>,
     }
 
     impl PartitionMemoryMap for RecordingPartition {
-        fn validate_device_memory_mapping(&self, range: MemoryRange) -> anyhow::Result<()> {
-            self.events.lock().push(PartitionEvent::Validate(range));
-            anyhow::ensure!(!self.reject_device_memory, "device memory rejected");
-            Ok(())
-        }
-
         unsafe fn map_range(
             &self,
             _data: *mut u8,
@@ -1264,14 +1260,21 @@ mod tests {
         t.task.add_dma_mapper(dma.clone(), false).await.unwrap();
         dma.take_events();
         let backend = Arc::new(RecordingPartition {
-            reject_device_memory: true,
             events: Mutex::new(Vec::new()),
         });
         let partition: Arc<dyn PartitionMemoryMap> = backend.clone();
         let mapper = t.task.inner.mapping_manager.new_mapper(true).await.unwrap();
         let offset = 0x1_0000_0000;
         t.task
-            .add_partition(PartitionMapper::new(&partition, mapper, offset, true))
+            .add_partition(PartitionMapper::new(
+                &partition,
+                mapper,
+                offset,
+                PartitionMapperOptions {
+                    pin_mappings: true,
+                    supports_device_memory: false,
+                },
+            ))
             .await
             .unwrap();
         backend.events.lock().clear();
@@ -1285,17 +1288,8 @@ mod tests {
             })
             .unwrap();
         let error = t.task.map_region(device, params).await.unwrap_err();
-        assert!(format!("{error:#}").contains("device memory rejected"));
-        assert!(format!("{error:#}").contains(&format!(
-            "{:?}",
-            MemoryRange::new(range.start() + offset..range.end() + offset)
-        )));
-        assert_eq!(
-            *backend.events.lock(),
-            [PartitionEvent::Validate(MemoryRange::new(
-                range.start() + offset..range.end() + offset
-            ),)]
-        );
+        assert!(format!("{error:#}").contains("does not support device memory"));
+        assert!(backend.events.lock().is_empty());
         assert!(dma.take_events().is_empty());
         assert!(t.task.regions[t.task.region_index(ram)].is_active);
         let device_region = &t.task.regions[t.task.region_index(device)];
@@ -1340,14 +1334,21 @@ mod tests {
             }
             assert!(!t.task.regions[t.task.region_index(device)].is_active);
             let backend = Arc::new(RecordingPartition {
-                reject_device_memory: true,
                 events: Mutex::new(Vec::new()),
             });
             let partition: Arc<dyn PartitionMemoryMap> = backend.clone();
             let mapper = t.task.inner.mapping_manager.new_mapper(true).await.unwrap();
             let error = t
                 .task
-                .add_partition(PartitionMapper::new(&partition, mapper, 0, true))
+                .add_partition(PartitionMapper::new(
+                    &partition,
+                    mapper,
+                    0,
+                    PartitionMapperOptions {
+                        pin_mappings: true,
+                        supports_device_memory: false,
+                    },
+                ))
                 .await
                 .unwrap_err();
             assert!(matches!(error, PartitionMapperError::DeviceMemory(_)));
@@ -1384,13 +1385,20 @@ mod tests {
         t.add_mapping(ram, 0..0x1000).await;
         t.task.map_region(ram, params).await.unwrap();
         let backend = Arc::new(RecordingPartition {
-            reject_device_memory: false,
             events: Mutex::new(Vec::new()),
         });
         let partition: Arc<dyn PartitionMemoryMap> = backend.clone();
         let mapper = t.task.inner.mapping_manager.new_mapper(true).await.unwrap();
         t.task
-            .add_partition(PartitionMapper::new(&partition, mapper, 0, true))
+            .add_partition(PartitionMapper::new(
+                &partition,
+                mapper,
+                0,
+                PartitionMapperOptions {
+                    pin_mappings: true,
+                    supports_device_memory: true,
+                },
+            ))
             .await
             .unwrap();
         let device = t

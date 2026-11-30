@@ -947,6 +947,14 @@ impl From<VpStopped> for VpHaltReason {
 }
 
 pub trait PartitionMemoryMapper {
+    /// Whether this partition supports device-backed memory mappings.
+    ///
+    /// This capability is fixed for the partition's lifetime and independent
+    /// of guest-memory locking support.
+    fn supports_device_memory(&self) -> bool {
+        true
+    }
+
     /// Returns a memory mapper for the partition backing `vtl`.
     fn memory_mapper(&self, vtl: Vtl) -> Arc<dyn PartitionMemoryMap>;
 

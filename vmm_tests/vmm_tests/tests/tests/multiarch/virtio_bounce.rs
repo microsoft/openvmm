@@ -52,7 +52,7 @@ async fn virtio_blk_forced_bounce(
             backend
                 .with_pcie_root_topology(1, 1, 2)
                 .with_custom_config(move |config| {
-                    config.hypervisor.disable_guest_memory_locking = true;
+                    config.disable_guest_memory_locking = true;
                     config.pcie_devices.push(PcieDeviceConfig {
                         port_name: "s0rc0rp1".into(),
                         resource: VirtioPciDeviceHandle(
@@ -116,7 +116,7 @@ async fn virtio_net_forced_bounce(
             backend
                 .with_pcie_root_topology(1, 1, 2)
                 .with_custom_config(|config| {
-                    config.hypervisor.disable_guest_memory_locking = true;
+                    config.disable_guest_memory_locking = true;
                     config.pcie_devices.push(PcieDeviceConfig {
                         port_name: "s0rc0rp1".into(),
                         resource: VirtioPciDeviceHandle(
@@ -203,7 +203,7 @@ async fn virtio_vsock_forced_bounce(
             backend
                 .with_pcie_root_topology(1, 1, 1)
                 .with_custom_config(|config| {
-                    config.hypervisor.disable_guest_memory_locking = true;
+                    config.disable_guest_memory_locking = true;
                 })
         })
         .run()
