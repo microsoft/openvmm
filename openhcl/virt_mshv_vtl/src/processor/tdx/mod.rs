@@ -4648,6 +4648,27 @@ impl TlbFlushLockAccess for TdxTlbLockFlushAccess<'_> {
     }
 }
 
+mod save_restore {
+    use super::TdxBacked;
+    use super::UhProcessor;
+    use vmcore::save_restore::RestoreError;
+    use vmcore::save_restore::SaveError;
+    use vmcore::save_restore::SaveRestore;
+    use vmcore::save_restore::SavedStateNotSupported;
+
+    impl SaveRestore for UhProcessor<'_, TdxBacked> {
+        type SavedState = SavedStateNotSupported;
+
+        fn save(&mut self) -> Result<Self::SavedState, SaveError> {
+            Err(SaveError::NotSupported)
+        }
+
+        fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+            match state {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::decode_table_register;
@@ -4675,26 +4696,5 @@ mod tests {
 
         assert_eq!(table.limit, 0x01ff);
         assert_eq!(table.base, 0x0123_4567_89ab_cdef);
-    }
-}
-
-mod save_restore {
-    use super::TdxBacked;
-    use super::UhProcessor;
-    use vmcore::save_restore::RestoreError;
-    use vmcore::save_restore::SaveError;
-    use vmcore::save_restore::SaveRestore;
-    use vmcore::save_restore::SavedStateNotSupported;
-
-    impl SaveRestore for UhProcessor<'_, TdxBacked> {
-        type SavedState = SavedStateNotSupported;
-
-        fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-            Err(SaveError::NotSupported)
-        }
-
-        fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
-            match state {}
-        }
     }
 }
