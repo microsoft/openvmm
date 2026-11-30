@@ -264,17 +264,6 @@ impl virt::Partition for MshvPartition {
         &self.inner.caps
     }
 
-    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        let v2m = match &self.inner.gic_msi {
-            vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
-            _ => return None,
-        };
-        let irqcon = self.inner.clone() as Arc<dyn virt::irqcon::ControlGic>;
-        Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
-            v2m, irqcon,
-        )))
-    }
-
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         Some(Arc::new(crate::irqfd::MshvIrqFd::new(self.inner.clone())))
     }
@@ -301,6 +290,17 @@ impl MshvPartition {
 }
 
 impl virt::Aarch64Partition for MshvPartition {
+    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
+        let v2m = match &self.inner.gic_msi {
+            vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
+            _ => return None,
+        };
+        let irqcon = self.inner.clone() as Arc<dyn virt::irqcon::ControlGic>;
+        Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
+            v2m, irqcon,
+        )))
+    }
+
     fn control_gic(&self, _vtl: Vtl) -> Arc<dyn virt::irqcon::ControlGic> {
         self.inner.clone()
     }

@@ -654,23 +654,6 @@ impl virt::Partition for WhpPartition {
         Some(self.with_vtl(minimum_vtl).clone())
     }
 
-    fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
-        cfg_select! {
-            guest_arch = "x86_64" => Some(self.with_vtl(minimum_vtl).clone()),
-            guest_arch = "aarch64" => {{
-                let v2m = match &self.inner.gic_msi {
-                    vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
-                    _ => return None,
-                };
-                let irqcon =
-                    self.with_vtl(minimum_vtl).clone() as Arc<dyn virt::irqcon::ControlGic>;
-                Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
-                    v2m, irqcon,
-                )))
-            }}
-        }
-    }
-
     fn caps(&self) -> &virt::PartitionCapabilities {
         &self.inner.caps
     }
@@ -728,6 +711,17 @@ impl virt::X86Partition for WhpPartition {
 
 #[cfg(guest_arch = "aarch64")]
 impl virt::Aarch64Partition for WhpPartition {
+    fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
+        let v2m = match &self.inner.gic_msi {
+            vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
+            _ => return None,
+        };
+        let irqcon = self.with_vtl(minimum_vtl).clone() as Arc<dyn virt::irqcon::ControlGic>;
+        Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
+            v2m, irqcon,
+        )))
+    }
+
     fn control_gic(&self, vtl: Vtl) -> Arc<dyn virt::irqcon::ControlGic> {
         self.with_vtl(vtl).clone()
     }

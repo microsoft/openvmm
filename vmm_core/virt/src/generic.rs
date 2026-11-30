@@ -562,15 +562,6 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
         None
     }
 
-    /// Returns an MSI interrupt target for this partition, which can be used to
-    /// create MSI interrupts.
-    ///
-    /// Not all partitions support this.
-    fn as_signal_msi(&self, vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        let _ = vtl;
-        None
-    }
-
     /// Returns an irqfd routing interface for this partition.
     ///
     /// irqfd allows the kernel to inject MSIs directly into the guest when an
@@ -607,6 +598,12 @@ pub trait X86Partition: Partition {
 
 /// ARM64-specific partition methods.
 pub trait Aarch64Partition: Partition {
+    /// Returns a native MSI interrupt target, if supported.
+    fn as_signal_msi(&self, vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
+        let _ = vtl;
+        None
+    }
+
     /// Returns an interface for accessing the GIC interrupt controller for `vtl`.
     fn control_gic(&self, vtl: Vtl) -> Arc<dyn ControlGic>;
 }

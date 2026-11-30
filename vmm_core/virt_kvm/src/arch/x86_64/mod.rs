@@ -45,7 +45,6 @@ use kvm::kvm_ioeventfd_flag_nr_deassign;
 use pal_event::Event;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use pci_core::msi::SignalMsi;
 use std::convert::Infallible;
 use std::fs::OpenOptions;
 use std::future::poll_fn;
@@ -797,10 +796,6 @@ impl Partition for KvmPartition {
         _minimum_vtl: Vtl,
     ) -> Option<Arc<dyn DoorbellRegistration>> {
         Some(self.clone())
-    }
-
-    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        Some(self.inner.clone())
     }
 
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
@@ -2059,14 +2054,6 @@ impl GuestEventPort for KvmGuestEventPort {
 impl vmcore::msi::SignalApicInterrupt for KvmPartitionInner {
     fn signal_apic_interrupt(&self, request: ApicInterrupt) {
         self.request_apic_interrupt(request);
-    }
-}
-
-impl SignalMsi for KvmPartitionInner {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        if let Some(interrupt) = (vmcore::msi::MsiMessage { address, data }).decode_x86() {
-            self.request_apic_interrupt(interrupt);
-        }
     }
 }
 

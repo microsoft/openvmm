@@ -98,7 +98,8 @@ pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
         minimum_vtl: Vtl,
     ) -> Option<Arc<dyn DoorbellRegistration>>;
 
-    /// Gets the [`SignalMsi`] interface for a particular VTL.
+    /// Gets the native Arm [`SignalMsi`] interface for a particular VTL.
+    #[cfg(guest_arch = "aarch64")]
     fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn SignalMsi>>;
 
     /// Gets the irqfd routing interface, if supported.
@@ -260,6 +261,7 @@ where
         self.doorbell_registration(minimum_vtl)
     }
 
+    #[cfg(guest_arch = "aarch64")]
     fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
         self.as_signal_msi(minimum_vtl)
     }

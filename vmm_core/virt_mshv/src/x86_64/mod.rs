@@ -39,7 +39,6 @@ use mshv_ioctls::InterruptRequest;
 use mshv_ioctls::VcpuFd;
 use pal::unix::pthread::Pthread;
 use parking_lot::Mutex;
-use pci_core::msi::SignalMsi;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use virt::Hv1;
@@ -690,10 +689,6 @@ impl virt::Partition for MshvPartition {
         &self.inner.caps
     }
 
-    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        Some(self.inner.clone())
-    }
-
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         Some(Arc::new(crate::irqfd::MshvIrqFd::new(self.inner.clone())))
     }
@@ -807,14 +802,6 @@ impl MshvPartitionInner {
                 error = &err as &dyn std::error::Error,
                 "failed to request msi"
             );
-        }
-    }
-}
-
-impl SignalMsi for MshvPartitionInner {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        if let Some(interrupt) = (vmcore::msi::MsiMessage { address, data }).decode_x86() {
-            self.request_apic_interrupt(interrupt);
         }
     }
 }

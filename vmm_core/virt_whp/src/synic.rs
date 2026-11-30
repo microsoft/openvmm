@@ -436,17 +436,8 @@ impl Drop for WhpDoorbellEntry {
 #[cfg(guest_arch = "x86_64")]
 mod x86 {
     use crate::WhpPartitionAndVtl;
-    use pci_core::msi::SignalMsi;
     use tracing_helpers::ErrorValueExt;
     use virt::irqcon::ApicInterrupt;
-
-    impl SignalMsi for WhpPartitionAndVtl {
-        fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-            if let Some(interrupt) = (vmcore::msi::MsiMessage { address, data }).decode_x86() {
-                vmcore::msi::SignalApicInterrupt::signal_apic_interrupt(self, interrupt);
-            }
-        }
-    }
 
     impl vmcore::msi::SignalApicInterrupt for WhpPartitionAndVtl {
         fn signal_apic_interrupt(&self, request: ApicInterrupt) {
