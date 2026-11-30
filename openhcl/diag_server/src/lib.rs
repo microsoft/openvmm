@@ -15,6 +15,7 @@ use anyhow::Context;
 use cvm_tracing::CVM_ALLOWED;
 use futures::AsyncWriteExt;
 use futures::FutureExt;
+use futures_concurrency::future::Race;
 use mesh::CancelReason;
 use mesh_rpc::server::RpcReceiver;
 use mesh_rpc::service::Code;
@@ -138,12 +139,9 @@ impl DiagServer {
             .process_data_connections(driver, self.data_listener);
 
         let supporting = futures::future::try_join(process, data_connections);
-        let mut supporting = pin!(supporting.fuse());
-        let mut serve = pin!(serve.fuse());
-        futures::select! { // race semantics
-            result = serve => result,
-            result = supporting => result.map(|_| ()),
-        }
+        (serve, supporting.map(|result| result.map(|_| ())))
+            .race()
+            .await
     }
 }
 
