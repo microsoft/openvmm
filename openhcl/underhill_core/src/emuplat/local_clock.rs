@@ -309,8 +309,10 @@ mod tests {
     use local_clock::LocalClock;
     use local_clock::LocalClockDelta;
     use local_clock::LocalClockTime;
+    use pal_async::DefaultDriver;
     use pal_async::DefaultPool;
     use pal_async::async_test;
+    use pal_async::task::Spawn;
     use parking_lot::Mutex;
     use std::sync::Arc;
     use std::time::Duration;
@@ -318,14 +320,11 @@ mod tests {
     use vmcore::non_volatile_store::EphemeralNonVolatileStore;
     use zerocopy::IntoBytes;
 
-    /// Return a GET transport whose host sends `responses` to its requests,
-    /// in order, or answers them itself if `None`. The GET runs on its own
-    /// thread, as it does in Underhill, so that setting the time can block on
-    /// it.
-    async fn get_with_host(responses: Option<Vec<TestGetResponses>>) -> TestGet {
-        let (_, get_driver) = DefaultPool::spawn_on_thread("get");
+    /// Return a GET transport, run on `spawn`, whose host sends `responses` to
+    /// its requests, in order, or answers them itself if `None`.
+    async fn get_with_host(spawn: impl Spawn, responses: Option<Vec<TestGetResponses>>) -> TestGet {
         guest_emulation_transport::test_utilities::new_transport_pair(
-            get_driver,
+            spawn,
             responses,
             get_protocol::ProtocolVersion::NICKEL_REV2,
             None,
@@ -355,7 +354,10 @@ mod tests {
 
     #[async_test]
     async fn linked_clocks_read_the_host() {
-        let get = get_with_host(None).await;
+        // The GET runs on its own thread, as it does in Underhill, so that
+        // setting the time can block on it.
+        let (_, get_driver) = DefaultPool::spawn_on_thread("get");
+        let get = get_with_host(get_driver, None).await;
         let clock = ArcMutexUnderhillLocalClock(Arc::new(Mutex::new(
             UnderhillLocalClock::new(
                 get.client.clone(),
@@ -375,9 +377,9 @@ mod tests {
     }
 
     #[async_test]
-    async fn waiting_for_the_host_does_not_hold_the_clock() {
+    async fn waiting_for_the_host_does_not_hold_the_clock(driver: DefaultDriver) {
         // The host takes the time request and never answers it.
-        let get = get_with_host(Some(vec![TestGetResponses::default()])).await;
+        let get = get_with_host(driver, Some(vec![TestGetResponses::default()])).await;
         let clock = new_clock(&get);
 
         // While a read through one linked clock waits for the host, another
@@ -390,13 +392,18 @@ mod tests {
     }
 
     #[async_test]
-    async fn a_late_reply_does_not_replace_a_later_one() {
+    async fn a_late_reply_does_not_replace_a_later_one(driver: DefaultDriver) {
         const FIRST: i64 = 1_767_225_600;
-        let get = get_with_host(Some(vec![
-            time_reply(FIRST),
-            time_reply(FIRST + 1),
-            time_reply(FIRST + 2),
-        ]))
+        // The GET runs on the test's thread, so the first reply can't arrive
+        // until the second read waits.
+        let get = get_with_host(
+            driver,
+            Some(vec![
+                time_reply(FIRST),
+                time_reply(FIRST + 1),
+                time_reply(FIRST + 2),
+            ]),
+        )
         .await;
         let clock = new_clock(&get);
 
@@ -404,7 +411,7 @@ mod tests {
         // takes its reply first.
         let mut first_clock = clock.new_linked_clock();
         let mut first = first_clock.get_time();
-        let _ = futures::poll!(first.as_mut());
+        assert!(futures::poll!(first.as_mut()).is_pending());
         // Start the second read at a later instant.
         std::thread::sleep(Duration::from_millis(1));
         let second = clock.new_linked_clock().get_time().await;
