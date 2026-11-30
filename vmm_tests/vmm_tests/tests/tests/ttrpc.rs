@@ -2604,6 +2604,7 @@ async fn accept_pipette(
 }
 
 /// Builds a direct-boot `CreateVm` request with the devices in `config`.
+#[cfg_attr(target_os = "macos", expect(dead_code))]
 fn create_vm_request(
     kernel_path: &ResolvedArtifact,
     initrd_path: &Path,
@@ -2634,6 +2635,7 @@ fn create_vm_request(
 }
 
 /// Waits up to 20 seconds for the guest block device `/dev/{name}`.
+#[cfg_attr(target_os = "macos", expect(dead_code))]
 async fn wait_for_block_device(
     agent: &pipette_client::PipetteClient,
     name: &str,
