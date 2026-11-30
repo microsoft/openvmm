@@ -117,15 +117,15 @@ impl MockLocalClockAccessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pal_async::local::block_on;
+    use pal_async::async_test;
 
-    #[test]
-    fn naive_system_time() {
+    #[async_test]
+    async fn naive_system_time() {
         let mut clock = SystemTimeClock::new(LocalClockDelta::ZERO);
 
-        let time = block_on(clock.get_time());
+        let time = clock.get_time().await;
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let new_time = block_on(clock.get_time());
+        let new_time = clock.get_time().await;
 
         let delta = new_time - time;
 
@@ -136,11 +136,11 @@ mod tests {
         assert!(delta < std::time::Duration::from_secs(2).into()); // sanity check
     }
 
-    #[test]
-    fn initial_delta() {
+    #[async_test]
+    async fn initial_delta() {
         let mut clock = SystemTimeClock::new(LocalClockDelta::from_millis(1000));
 
-        let time = block_on(clock.get_time());
+        let time = clock.get_time().await;
         let now = LocalClockTime::from(SystemTime::now());
 
         let delta = time - now;
@@ -152,15 +152,15 @@ mod tests {
         assert!(delta < LocalClockDelta::from_millis(2000)); // sanity check
     }
 
-    #[test]
-    fn naive_set_time_backwards() {
+    #[async_test]
+    async fn naive_set_time_backwards() {
         let mut clock = SystemTimeClock::new(LocalClockDelta::ZERO);
 
         clock.set_time(LocalClockTime::from_millis_since_unix_epoch(0));
 
-        let time = block_on(clock.get_time());
+        let time = clock.get_time().await;
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let new_time = block_on(clock.get_time());
+        let new_time = clock.get_time().await;
 
         let delta = new_time - time;
 
