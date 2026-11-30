@@ -148,12 +148,15 @@ fn append_preserves_presence_and_base_signatures() {
     assert_certificates(&sigs.kek[0], &[&[1, 2, 3]]);
     assert_certificates(&sigs.kek[1], &[&[6, 7]]);
     assert_eq!(sigs.db.len(), 2);
+    assert_digests(&sigs.db[0], &[[0x5a; 32], [0xa5; 32]]);
     assert_digests(&sigs.db[1], &[[0x33; 32]]);
     assert_eq!(sigs.dbx.len(), 1);
     assert_digests(&sigs.dbx[0], &[[0x11; 32]]);
     assert_eq!(sigs.moklist.len(), 2);
+    assert_certificates(&sigs.moklist[0], &[&[4, 5]]);
     assert_certificates(&sigs.moklist[1], &[&[8, 9]]);
     assert_eq!(sigs.moklistx.len(), 1);
+    assert_digests(&sigs.moklistx[0], &[[0x22; 32]]);
 
     let delta =
         parse_delta_json(&serde_json::to_vec(&document("Append", json!({}))).unwrap()).unwrap();
