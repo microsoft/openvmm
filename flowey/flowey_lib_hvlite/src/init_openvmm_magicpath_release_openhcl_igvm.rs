@@ -6,6 +6,8 @@ pub mod resolve {
     use crate::download_release_igvm_files_from_gh;
     use flowey::node::prelude::new_simple_flow_node;
     use flowey::node::prelude::*;
+    use petri_artifacts_core::ArtifactId;
+    use petri_artifacts_vmm_test::artifacts::openhcl_igvm;
 
     new_simple_flow_node!(struct Node);
 
@@ -40,8 +42,6 @@ pub mod resolve {
                     release_version,
                 });
 
-            let release_version_str = release_version.to_string();
-
             ctx.emit_rust_step(
                 "copy downloaded release igvm files to artifact dir",
                 move |ctx| {
@@ -55,21 +55,31 @@ pub mod resolve {
 
                         match arch {
                             CommonArch::Aarch64 => {
-                                let aarch64_name =
-                                    format!("{}-aarch64-openhcl.bin", release_version_str);
                                 if let Some(src) = &latest_release_igvm_files.openhcl_aarch64 {
-                                    fs_err::copy(src, latest_release_artifact.join(&aarch64_name))?;
+                                    fs_err::copy(
+                                        src,
+                                        latest_release_artifact.join(
+                                            openhcl_igvm::LATEST_RELEASE_STANDARD_AARCH64::FILENAME,
+                                        ),
+                                    )?;
                                 }
                             }
                             CommonArch::X86_64 => {
-                                let x64_name = format!("{}-x64-openhcl.bin", release_version_str);
-                                let direct_name =
-                                    format!("{}-x64-direct-openhcl.bin", release_version_str);
                                 if let Some(src) = &latest_release_igvm_files.openhcl {
-                                    fs_err::copy(src, latest_release_artifact.join(&x64_name))?;
+                                    fs_err::copy(
+                                        src,
+                                        latest_release_artifact.join(
+                                            openhcl_igvm::LATEST_RELEASE_STANDARD_X64::FILENAME,
+                                        ),
+                                    )?;
                                 }
                                 if let Some(src) = &latest_release_igvm_files.openhcl_direct {
-                                    fs_err::copy(src, latest_release_artifact.join(&direct_name))?;
+                                    fs_err::copy(
+                                        src,
+                                        latest_release_artifact.join(
+                                            openhcl_igvm::LATEST_RELEASE_LINUX_DIRECT_X64::FILENAME,
+                                        ),
+                                    )?;
                                 }
                             }
                         }
