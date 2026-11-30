@@ -438,14 +438,18 @@ mod x86 {
     use crate::WhpPartitionAndVtl;
     use pci_core::msi::SignalMsi;
     use tracing_helpers::ErrorValueExt;
-    use virt::irqcon::MsiRequest;
+    use virt::irqcon::ApicInterrupt;
 
     impl SignalMsi for WhpPartitionAndVtl {
         fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-            self.signal_interrupt(_devid, MsiRequest::Msi { address, data });
+            if let Some(interrupt) = (vmcore::msi::MsiMessage { address, data }).decode_x86() {
+                vmcore::msi::SignalApicInterrupt::signal_apic_interrupt(self, interrupt);
+            }
         }
+    }
 
-        fn signal_interrupt(&self, _devid: Option<u32>, request: MsiRequest) {
+    impl vmcore::msi::SignalApicInterrupt for WhpPartitionAndVtl {
+        fn signal_apic_interrupt(&self, request: ApicInterrupt) {
             if let Err(err) = self.partition.interrupt(self.vtl, request) {
                 tracelimit::warn_ratelimited!(
                     ?request,

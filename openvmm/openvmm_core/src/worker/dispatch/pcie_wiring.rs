@@ -113,12 +113,13 @@ impl PcieMsiPlatform<'_> {
         // re-pushing on INVALIDATE_INTERRUPT_TABLE commands.
         #[cfg(guest_arch = "x86_64")]
         if let Some(iommu_state) = &self.iommu {
+            let target = self.partition.as_signal_apic(Vtl::Vtl0);
             match iommu_state {
                 X86IommuSharedState::AmdVi(shared) => {
-                    signal_msi = signal_msi.map(|s| shared.wrap_signal_msi(s) as _);
+                    signal_msi = Some(shared.wrap_signal_msi(target));
                 }
                 X86IommuSharedState::IntelVtd(shared) => {
-                    signal_msi = signal_msi.map(|s| shared.wrap_signal_msi(s) as _);
+                    signal_msi = Some(shared.wrap_signal_msi(target));
                 }
             }
             irqfd = None;

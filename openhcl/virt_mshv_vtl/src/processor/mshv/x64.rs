@@ -233,15 +233,16 @@ impl BackingPrivate for HypervisorBackedX86 {
                 vp = this.vp_index().index(),
                 "sending deferred INIT to set startup suspend"
             );
-            this.partition.request_msi(
+            this.partition.request_apic_interrupt(
                 GuestVtl::Vtl0,
-                virt::irqcon::MsiRequest::new_x86(
-                    virt::irqcon::DeliveryMode::INIT,
-                    this.inner.vp_info.apic_id,
-                    false,
-                    0,
-                    true,
-                ),
+                virt::irqcon::ApicInterrupt {
+                    delivery_mode: virt::irqcon::DeliveryMode::INIT,
+                    destination: this.inner.vp_info.apic_id,
+                    logical: false,
+                    vector: 0,
+                    level_triggered: true,
+                    asserted: true,
+                },
             );
         }
     }

@@ -52,7 +52,9 @@ pub(crate) struct MsiRoute {
 #[cfg(guest_arch = "x86_64")]
 fn kernel_supports_msi_address(address: u64) -> bool {
     address >> 32 == 0
-        && vmcore::msi::ApicInterrupt::from_msi(address, 0).destination <= u32::from(u8::MAX)
+        && (vmcore::msi::MsiMessage { address, data: 0 })
+            .decode_x86()
+            .is_some_and(|interrupt| interrupt.destination <= u32::from(u8::MAX))
 }
 
 impl MshvPartitionInner {

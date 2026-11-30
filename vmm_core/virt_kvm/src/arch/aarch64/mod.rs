@@ -912,10 +912,6 @@ impl virt::Partition for KvmPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, _request: virt::irqcon::MsiRequest) {
-        tracelimit::warn_ratelimited!("msis not supported");
-    }
-
     fn as_signal_msi(&self, _minimum_vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
         match &self.inner.gic_msi {
             GicMsiController::Its(its) => Some(Arc::new(GicItsSignalMsi {

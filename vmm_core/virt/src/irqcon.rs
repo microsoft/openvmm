@@ -4,14 +4,13 @@
 //! Types related to supporting an interrupt controller.
 
 pub use vmcore::msi::ApicInterrupt;
-pub use vmcore::msi::MsiRequest;
 pub use x86defs::apic::DeliveryMode;
 
 use inspect::Inspect;
 use parking_lot::Mutex;
 use std::fmt::Debug;
 
-/// Trait for an interrupt controller that can deliver MSIs from an IO-APIC.
+/// Backend routing for resolved APIC interrupts from an IO-APIC.
 ///
 /// This is used to map line interrupts, which may be level triggered. Some
 /// hypervisors (notably KVM) will not generate EOI exits for a
@@ -22,7 +21,7 @@ use std::fmt::Debug;
 /// IO-APIC device) guarantee this, and implementations may panic otherwise.
 pub trait IoApicRouting: Send + Sync {
     /// Sets the associated interrupt request for the given irq.
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>);
+    fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>);
 
     /// Asserts the given irq, using the route established by `set_irq_route`.
     fn assert_irq(&self, irq: u8);
@@ -46,7 +45,7 @@ pub struct IrqRoutes {
     #[inspect(
         with = "|x| inspect::adhoc(|req| inspect::iter_by_index(x.lock().iter()).inspect(req))"
     )]
-    routes: Mutex<Vec<Option<MsiRequest>>>,
+    routes: Mutex<Vec<Option<ApicInterrupt>>>,
 }
 
 impl Default for IrqRoutes {
@@ -64,14 +63,14 @@ impl IrqRoutes {
     }
 
     /// Sets the associated interrupt request for the given irq.
-    pub fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+    pub fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
         self.routes.lock()[irq as usize] = request;
     }
 
     /// Asserts the given irq, using the route established by `set_irq_route`.
     ///
     /// Calls `assert` to deliver the interrupt.
-    pub fn assert_irq(&self, irq: u8, assert: impl FnOnce(MsiRequest)) {
+    pub fn assert_irq(&self, irq: u8, assert: impl FnOnce(ApicInterrupt)) {
         let request = self.routes.lock()[irq as usize];
         match request {
             Some(request) => {
@@ -89,26 +88,6 @@ mod tests {
     use super::*;
     use hvdef::HvInterruptType;
     use test_with_tracing::test;
-
-    // Internal x86 requests must retain destinations not encodable in a guest MSI.
-    #[test]
-    fn x86_msi_request_encodes_requested_fields() {
-        for (mode, destination, logical, vector, level) in [
-            (DeliveryMode::FIXED, 0x12, false, 0x31, false),
-            (DeliveryMode::LOWEST_PRIORITY, 0x1234_8000, true, 0xfe, true),
-            (DeliveryMode::NMI, u32::MAX, false, 0x02, false),
-        ] {
-            let request = MsiRequest::new_x86(mode, destination, logical, vector, level);
-
-            let interrupt = request.as_x86();
-            assert_eq!(interrupt.destination, destination);
-            assert_eq!(interrupt.logical, logical);
-            assert_eq!(interrupt.vector, vector);
-            assert_eq!(interrupt.delivery_mode, mode);
-            assert_eq!(interrupt.level_triggered, level);
-            assert_eq!(interrupt.asserted, level);
-        }
-    }
 
     // Test: Convert MSI requests with each delivery mode to a Microsoft
     //       hypervisor interrupt control.
@@ -137,15 +116,30 @@ mod tests {
             (DeliveryMode::SIPI, HvInterruptType::HvX64InterruptTypeSipi),
             (DeliveryMode::EXTINT, HvInterruptType(!0)),
         ] {
-            let control = MsiRequest::new_x86(mode, 3, true, 0x40, true).hv_x86_interrupt_control();
+            let control = ApicInterrupt {
+                delivery_mode: mode,
+                destination: 3,
+                logical: true,
+                vector: 0x40,
+                level_triggered: true,
+                asserted: true,
+            }
+            .hv_interrupt_control();
 
             assert_eq!(control.interrupt_type(), expected, "{mode:?}");
             assert!(control.x86_level_triggered(), "{mode:?}");
             assert!(control.x86_logical_destination_mode(), "{mode:?}");
         }
 
-        let edge_physical = MsiRequest::new_x86(DeliveryMode::FIXED, 3, false, 0x40, false)
-            .hv_x86_interrupt_control();
+        let edge_physical = ApicInterrupt {
+            delivery_mode: DeliveryMode::FIXED,
+            destination: 3,
+            logical: false,
+            vector: 0x40,
+            level_triggered: false,
+            asserted: false,
+        }
+        .hv_interrupt_control();
         assert!(!edge_physical.x86_level_triggered());
         assert!(!edge_physical.x86_logical_destination_mode());
     }
@@ -157,8 +151,22 @@ mod tests {
     #[test]
     fn irq_routes_deliver_only_the_current_route() {
         let routes = IrqRoutes::new();
-        let first = MsiRequest::new_x86(DeliveryMode::FIXED, 1, false, 0x30, true);
-        let second = MsiRequest::new_x86(DeliveryMode::FIXED, 2, false, 0x31, true);
+        let first = ApicInterrupt {
+            delivery_mode: DeliveryMode::FIXED,
+            destination: 1,
+            logical: false,
+            vector: 0x30,
+            level_triggered: true,
+            asserted: true,
+        };
+        let second = ApicInterrupt {
+            delivery_mode: DeliveryMode::FIXED,
+            destination: 2,
+            logical: false,
+            vector: 0x31,
+            level_triggered: true,
+            asserted: true,
+        };
         let assert_irq = |irq| {
             let mut delivered = None;
             routes.assert_irq(irq, |request| delivered = Some(request));

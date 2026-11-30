@@ -45,7 +45,6 @@ use virt::aarch64::Aarch64PartitionCapabilities;
 use virt::aarch64::gic_software_device::GicSoftwareDevice;
 use virt::io::CpuIo;
 use virt::irqcon::ControlGic as _;
-use virt::irqcon::MsiRequest;
 use virt::state::HvRegisterState;
 use vmcore::reference_time::ReferenceTimeSource;
 use zerocopy::FromZeros;
@@ -263,10 +262,6 @@ impl virt::Partition for MshvPartition {
 
     fn caps(&self) -> &virt::PartitionCapabilities {
         &self.inner.caps
-    }
-
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
-        self.inner.signal_interrupt(None, request);
     }
 
     fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {

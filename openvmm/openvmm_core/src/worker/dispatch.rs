@@ -3879,17 +3879,15 @@ impl LoadedVm {
                             //
                             // AARCH64-TODO: is there an equivalent?
                             #[cfg(guest_arch = "x86_64")]
-                            self.inner.partition.request_msi(
+                            self.inner.partition.request_apic_interrupt(
                                 Vtl::Vtl0,
-                                virt::irqcon::MsiRequest::new_x86(
+                                virt::irqcon::ApicInterrupt::new(
                                     virt::irqcon::DeliveryMode::NMI,
                                     self.inner
                                         .processor_topology
                                         .vp_arch(VpIndex::new(vpindex))
                                         .apic_id,
-                                    false,
                                     0,
-                                    false,
                                 ),
                             );
                         }

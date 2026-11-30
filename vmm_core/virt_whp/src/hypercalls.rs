@@ -1217,17 +1217,20 @@ mod x86 {
                 .partition
                 .interrupt(
                     target_vtl,
-                    virt::irqcon::MsiRequest::new_x86(
-                        x86defs::apic::DeliveryMode(interrupt_control.interrupt_type().0 as u8),
-                        destination_address
+                    virt::irqcon::ApicInterrupt {
+                        delivery_mode: x86defs::apic::DeliveryMode(
+                            interrupt_control.interrupt_type().0 as u8,
+                        ),
+                        destination: destination_address
                             .try_into()
                             .map_err(|_| HvError::InvalidParameter)?,
-                        interrupt_control.x86_logical_destination_mode(),
-                        requested_vector
+                        logical: interrupt_control.x86_logical_destination_mode(),
+                        vector: requested_vector
                             .try_into()
                             .map_err(|_| HvError::InvalidParameter)?,
-                        interrupt_control.x86_level_triggered(),
-                    ),
+                        level_triggered: interrupt_control.x86_level_triggered(),
+                        asserted: interrupt_control.x86_level_triggered(),
+                    },
                 )
                 .map_err(|_| HvError::InvalidParameter)?; // TODO: translate error codes
 

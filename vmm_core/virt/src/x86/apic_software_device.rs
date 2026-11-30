@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use std::collections::hash_map;
 use std::sync::Arc;
 use thiserror::Error;
-use vmcore::msi::MsiRequest;
+use vmcore::msi::ApicInterrupt;
+use vmcore::msi::SignalApicInterrupt;
 use vmcore::vpci_msi::MapVpciInterrupt;
 use vmcore::vpci_msi::MsiAddressData;
 use vmcore::vpci_msi::RegisterInterruptError;
@@ -67,7 +68,7 @@ impl ApicSoftwareDevices {
     /// Creates a new device with the given ID.
     pub fn new_device(
         &self,
-        target: Arc<dyn SignalMsi>,
+        target: Arc<dyn SignalApicInterrupt>,
         device_id: u64,
     ) -> Result<ApicSoftwareDevice, DeviceIdInUse> {
         let table = Arc::new(Mutex::new(InterruptTable::new()));
@@ -123,7 +124,7 @@ impl ApicSoftwareDevices {
 pub struct ApicSoftwareDevice {
     devices: Arc<DevicesInner>,
     table: Arc<Mutex<InterruptTable>>,
-    target: Arc<dyn SignalMsi>,
+    target: Arc<dyn SignalApicInterrupt>,
     id: u64,
 }
 
@@ -150,13 +151,11 @@ struct InterruptEntry {
 }
 
 impl InterruptEntry {
-    fn interrupt(&self) -> MsiRequest {
-        MsiRequest::new_x86(
+    fn interrupt(&self) -> ApicInterrupt {
+        ApicInterrupt::new(
             DeliveryMode::FIXED,
             self.target_apic_id,
-            false,
             self.base_vector as u8,
-            false,
         )
     }
 }
@@ -263,7 +262,7 @@ impl SignalMsi for ApicSoftwareDevice {
         let table = &mut *table;
         let index = InterruptTable::interrupt_index_from_address(address);
         if let Some(interrupt) = table.entries.get(index) {
-            self.target.signal_interrupt(None, interrupt.interrupt())
+            self.target.signal_apic_interrupt(interrupt.interrupt())
         } else {
             // A dropped MSI might leave the guest waiting forever for a device
             // notification, so make it visible.
@@ -301,14 +300,10 @@ mod tests {
 
     /// Records every MSI delivered to the APICs.
     #[derive(Default)]
-    struct RecordMsi(Mutex<Vec<MsiRequest>>);
+    struct RecordMsi(Mutex<Vec<ApicInterrupt>>);
 
-    impl SignalMsi for RecordMsi {
-        fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-            self.signal_interrupt(_devid, MsiRequest::Msi { address, data });
-        }
-
-        fn signal_interrupt(&self, _devid: Option<u32>, request: MsiRequest) {
+    impl SignalApicInterrupt for RecordMsi {
+        fn signal_apic_interrupt(&self, request: ApicInterrupt) {
             self.0.lock().push(request);
         }
     }
@@ -319,7 +314,7 @@ mod tests {
             std::mem::take(&mut *self.0.lock())
                 .into_iter()
                 .map(|request| {
-                    let interrupt = request.as_x86();
+                    let interrupt = request;
                     (interrupt.destination, interrupt.vector)
                 })
                 .collect()

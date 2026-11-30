@@ -14,7 +14,7 @@
 cfg_select! {
     guest_arch = "x86_64" => {
         use virt::X86Partition as ArchPartition;
-        use virt::irqcon::MsiRequest;
+        use virt::irqcon::ApicInterrupt;
         use vmcore::line_interrupt::LineSetTarget;
     }
     guest_arch = "aarch64" => {
@@ -76,9 +76,13 @@ pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
     /// Gets the host-access interface, if the partition requires it.
     fn host_access(&self) -> Option<Arc<dyn virt::PartitionHostAccess>>;
 
-    /// Requests an MSI be delivered to `vtl`.
+    /// Delivers a resolved APIC interrupt to `vtl`.
     #[cfg(guest_arch = "x86_64")]
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest);
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt);
+
+    /// Gets the resolved APIC interrupt target for `vtl`.
+    #[cfg(guest_arch = "x86_64")]
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt>;
 
     /// Gets the [`virt::irqcon::IoApicRouting`] interface.
     #[cfg(guest_arch = "x86_64")]
@@ -230,8 +234,13 @@ where
     }
 
     #[cfg(guest_arch = "x86_64")]
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
-        self.request_msi(vtl, request)
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt) {
+        self.request_apic_interrupt(vtl, request)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt> {
+        self.as_signal_apic(vtl)
     }
 
     #[cfg(guest_arch = "x86_64")]

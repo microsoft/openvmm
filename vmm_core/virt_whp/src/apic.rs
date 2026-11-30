@@ -20,7 +20,7 @@ use inspect::Inspect;
 use std::sync::atomic::Ordering;
 use virt::VpIndex;
 use virt::io::CpuIo;
-use virt::irqcon::MsiRequest;
+use virt::irqcon::ApicInterrupt;
 use virt::x86::MsrError;
 use virt::x86::vp;
 use virt_support_apic::ApicClient;
@@ -70,8 +70,8 @@ impl WhpPartitionInner {
         }
     }
 
-    pub fn interrupt(&self, vtl: Vtl, request: MsiRequest) -> Result<(), whp::WHvError> {
-        let interrupt = request.as_x86();
+    pub fn interrupt(&self, vtl: Vtl, request: ApicInterrupt) -> Result<(), whp::WHvError> {
+        let interrupt = request;
         match &self.vtlp(vtl).lapic {
             LocalApicKind::Emulated(lapic) => {
                 lapic.request_apic_interrupt(interrupt, |vp_index| {

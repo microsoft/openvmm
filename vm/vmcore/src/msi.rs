@@ -9,6 +9,34 @@ use x86defs::apic::DeliveryMode;
 use x86defs::msi::MsiAddress;
 use x86defs::msi::MsiData;
 
+/// A guest-visible MSI message, before interrupt resolution.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
+pub struct MsiMessage {
+    /// The MSI address.
+    #[inspect(hex)]
+    pub address: u64,
+    /// The MSI data.
+    #[inspect(hex)]
+    pub data: u32,
+}
+
+impl MsiMessage {
+    /// Decodes a non-remapped x86 MSI after the remapping decision.
+    pub fn decode_x86(self) -> Option<ApicInterrupt> {
+        if MsiAddress::from(self.address as u32).address() != x86defs::msi::MSI_ADDRESS {
+            tracelimit::warn_ratelimited!(?self, "invalid x86 MSI address");
+            return None;
+        }
+        Some(ApicInterrupt::from_msi(self.address, self.data))
+    }
+}
+
+/// A destination for resolved APIC interrupts, not guest MSI messages.
+pub trait SignalApicInterrupt: Send + Sync {
+    /// Delivers an interrupt whose destination and delivery fields are resolved.
+    fn signal_apic_interrupt(&self, interrupt: ApicInterrupt);
+}
+
 /// An interrupt ready for APIC delivery, without an MSI address encoding.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
 pub struct ApicInterrupt {
@@ -29,9 +57,21 @@ pub struct ApicInterrupt {
 }
 
 impl ApicInterrupt {
+    /// Creates a physical, edge-triggered APIC interrupt.
+    pub fn new(delivery_mode: DeliveryMode, destination: u32, vector: u8) -> Self {
+        Self {
+            destination,
+            logical: false,
+            delivery_mode,
+            vector,
+            level_triggered: false,
+            asserted: false,
+        }
+    }
+
     /// Decodes a non-remapped guest MSI, including the 15-bit virtualization
     /// extension. An IOMMU must consume remappable messages before this step.
-    pub fn from_msi(address: u64, data: u32) -> Self {
+    fn from_msi(address: u64, data: u32) -> Self {
         let address = MsiAddress::from(address as u32);
         let data = MsiData::from(data);
         Self {
@@ -66,59 +106,6 @@ impl ApicInterrupt {
     }
 }
 
-/// An untranslated MSI or an already decoded x86 APIC interrupt.
-///
-/// Remapped APIC destinations must never be encoded using the guest MSI
-/// virtualization extension, which cannot represent all x2APIC destinations.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
-#[inspect(tag = "type")]
-pub enum MsiRequest {
-    /// Guest-visible MSI address and data, before interrupt remapping.
-    Msi {
-        /// The MSI address.
-        #[inspect(hex)]
-        address: u64,
-        /// The MSI data.
-        #[inspect(hex)]
-        data: u32,
-    },
-    /// An interrupt whose destination and delivery fields are already resolved.
-    X86(ApicInterrupt),
-}
-
-impl MsiRequest {
-    /// Creates an x86 interrupt without encoding its destination as an MSI.
-    pub fn new_x86(
-        mode: DeliveryMode,
-        destination: u32,
-        is_logical_destination: bool,
-        vector: u8,
-        is_level_triggered: bool,
-    ) -> Self {
-        Self::X86(ApicInterrupt {
-            destination,
-            logical: is_logical_destination,
-            delivery_mode: mode,
-            vector,
-            level_triggered: is_level_triggered,
-            asserted: is_level_triggered,
-        })
-    }
-
-    /// Resolves an x86 request after optional interrupt remapping.
-    pub fn as_x86(&self) -> ApicInterrupt {
-        match *self {
-            Self::Msi { address, data } => ApicInterrupt::from_msi(address, data),
-            Self::X86(interrupt) => interrupt,
-        }
-    }
-
-    /// Constructs the Microsoft hypervisor interrupt control for this request.
-    pub fn hv_x86_interrupt_control(&self) -> hvdef::HvInterruptControl {
-        self.as_x86().hv_interrupt_control()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,12 +127,12 @@ mod tests {
                         .with_delivery_mode(DeliveryMode::LOWEST_PRIORITY.0)
                         .with_assert(asserted)
                         .with_trigger_mode_level(level_triggered);
-                    let request = MsiRequest::Msi {
+                    let request = MsiMessage {
                         address: u64::from(address.into_bits()),
                         data: data.into_bits(),
                     };
                     assert_eq!(
-                        request.as_x86(),
+                        request.decode_x86().unwrap(),
                         ApicInterrupt {
                             destination: destination.into(),
                             logical,

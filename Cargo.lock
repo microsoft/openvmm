@@ -10306,7 +10306,6 @@ dependencies = [
  "pal_async",
  "pal_uring",
  "parking_lot",
- "pci_core",
  "safe_intrinsics",
  "safeatomic",
  "sidecar_client",

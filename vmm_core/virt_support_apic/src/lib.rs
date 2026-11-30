@@ -417,15 +417,8 @@ impl LocalApicSet {
         apic
     }
 
-    /// Requests a message-signaled interrupt.
-    ///
-    /// Calls `wake` for each processor that should be woken up for APIC
-    /// handling.
-    pub fn request_interrupt(&self, address: u64, data: u32, wake: impl FnMut(VpIndex)) {
-        self.request_apic_interrupt(vmcore::msi::ApicInterrupt::from_msi(address, data), wake);
-    }
-
     /// Delivers an interrupt after its APIC destination has been resolved.
+    /// Calls `wake` for each processor that should handle the interrupt.
     pub fn request_apic_interrupt(
         &self,
         interrupt: vmcore::msi::ApicInterrupt,
@@ -2463,9 +2456,13 @@ mod tests {
             .with_delivery_mode(mode.0)
             .with_trigger_mode_level(level);
         let mut woken = Vec::new();
-        set.request_interrupt(u32::from(address).into(), data.into(), |vp| {
-            woken.push(vp.index())
-        });
+        let interrupt = vmcore::msi::MsiMessage {
+            address: u32::from(address).into(),
+            data: data.into(),
+        }
+        .decode_x86()
+        .unwrap();
+        set.request_apic_interrupt(interrupt, |vp| woken.push(vp.index()));
         woken
     }
 

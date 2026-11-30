@@ -50,7 +50,7 @@ use virt::ProtoPartitionConfig;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
-use virt::irqcon::MsiRequest;
+use virt::irqcon::ApicInterrupt;
 use virt::state::StateElement as _;
 use virt::x86::apic_software_device::ApicSoftwareDevice;
 use virt::x86::apic_software_device::ApicSoftwareDevices;
@@ -690,10 +690,6 @@ impl virt::Partition for MshvPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
-        self.inner.request_msi(request)
-    }
-
     fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
         Some(self.inner.clone())
     }
@@ -718,6 +714,14 @@ impl virt::Partition for MshvPartition {
 }
 
 impl virt::X86Partition for MshvPartition {
+    fn request_apic_interrupt(&self, _vtl: Vtl, request: ApicInterrupt) {
+        self.inner.request_apic_interrupt(request)
+    }
+
+    fn as_signal_apic(&self, _vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt> {
+        self.inner.clone()
+    }
+
     fn ioapic_routing(&self) -> Arc<dyn virt::irqcon::IoApicRouting> {
         self.inner.clone()
     }
@@ -785,8 +789,8 @@ impl virt::DeviceBuilder for MshvPartition {
 }
 
 impl MshvPartitionInner {
-    fn request_msi(&self, request: MsiRequest) {
-        let interrupt = request.as_x86();
+    fn request_apic_interrupt(&self, request: ApicInterrupt) {
+        let interrupt = request;
         let control = interrupt.hv_interrupt_control();
         let mshv_req = InterruptRequest {
             interrupt_type: control.interrupt_type().0,
@@ -809,22 +813,26 @@ impl MshvPartitionInner {
 
 impl SignalMsi for MshvPartitionInner {
     fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.request_msi(MsiRequest::Msi { address, data });
+        if let Some(interrupt) = (vmcore::msi::MsiMessage { address, data }).decode_x86() {
+            self.request_apic_interrupt(interrupt);
+        }
     }
+}
 
-    fn signal_interrupt(&self, _devid: Option<u32>, request: MsiRequest) {
-        self.request_msi(request);
+impl vmcore::msi::SignalApicInterrupt for MshvPartitionInner {
+    fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+        self.request_apic_interrupt(request);
     }
 }
 
 impl virt::irqcon::IoApicRouting for MshvPartitionInner {
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+    fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
         self.irq_routes.set_irq_route(irq, request)
     }
 
     fn assert_irq(&self, irq: u8) {
         self.irq_routes
-            .assert_irq(irq, |request| self.request_msi(request))
+            .assert_irq(irq, |request| self.request_apic_interrupt(request))
     }
 }
 

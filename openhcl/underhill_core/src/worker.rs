@@ -2566,7 +2566,9 @@ async fn new_underhill_vm(
     resolver.add_resolver(vmm_core::platform_resolvers::HaltResolver(halt_vps.clone()));
     #[cfg(guest_arch = "x86_64")]
     resolver.add_resolver(vmm_core::platform_resolvers::IoApicRoutingResolver(
-        partition.ioapic_routing(),
+        Arc::new(vmm_core::emuplat::ioapic::IoApicRouting(
+            partition.ioapic_routing(),
+        )),
     ));
     resolver.add_resolver(
         crate::emuplat::pm_timer_assist::UnderhillPmTimerAssistResolver {

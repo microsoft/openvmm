@@ -10,9 +10,9 @@ pub use vm_topology::processor::VpIndex;
 use crate::CpuidLeaf;
 use crate::PartitionCapabilities;
 use crate::io::CpuIo;
+use crate::irqcon::ApicInterrupt;
 use crate::irqcon::ControlGic;
 use crate::irqcon::IoApicRouting;
-use crate::irqcon::MsiRequest;
 use crate::irqfd::IrqFd;
 use crate::x86::DebugState;
 use crate::x86::HardwareBreakpoint;
@@ -562,15 +562,6 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
         None
     }
 
-    /// Requests an MSI for the specified VTL.
-    ///
-    /// On x86, the MSI format is the architectural APIC format.
-    ///
-    /// On ARM64, the MSI format is currently not defined, since we only support
-    /// Hyper-V-style VMs (which use synthetic MSIs via VPCI). In the future, we
-    /// may want to support either or both SPI- and ITS+LPI-based MSIs.
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest);
-
     /// Returns an MSI interrupt target for this partition, which can be used to
     /// create MSI interrupts.
     ///
@@ -601,6 +592,12 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
 
 /// X86-specific partition methods.
 pub trait X86Partition: Partition {
+    /// Delivers a resolved APIC interrupt to the specified VTL.
+    fn request_apic_interrupt(&self, vtl: Vtl, interrupt: ApicInterrupt);
+
+    /// Returns the resolved APIC interrupt target for the specified VTL.
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt>;
+
     /// Gets the IO-APIC routing control for VTL0.
     fn ioapic_routing(&self) -> Arc<dyn IoApicRouting>;
 
