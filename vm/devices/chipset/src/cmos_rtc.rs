@@ -23,9 +23,9 @@ use inspect::Inspect;
 use inspect::InspectMut;
 use local_clock::InspectableLocalClock;
 use local_clock::LocalClockTime;
-use local_clock::LocalClockTimeFuture;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
+use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -183,7 +183,7 @@ pub struct Rtc {
     enlightened_interrupts: bool,
 
     // Runtime deps
-    real_time_source: Box<dyn InspectableLocalClock>,
+    real_time_source: TimeSource,
     interrupt: LineInterrupt,
     vmtime_alarm: VmTimeAccess,
     vmtimer_periodic: VmTimerPeriodic,
@@ -192,11 +192,16 @@ pub struct Rtc {
     // Runtime book-keeping
     #[inspect(debug)]
     last_update_bit_blip: LocalClockTime,
-    /// Data port reads waiting for the time, and the timer checks that came
-    /// in after them. The first read is the one waiting.
+    /// Data port reads and alarms waiting for their turn to read the time, in
+    /// arrival order.
+    #[inspect(with = "VecDeque::len")]
+    queued: VecDeque<Queued>,
+    /// The time read for the I/O or alarm being run, which reads of the time
+    /// return, so that it uses the time it waited for rather than waiting for
+    /// the host again from `poll_device`.
     #[inspect(skip)]
-    deferred: VecDeque<Deferred>,
-    /// The waker for `poll_device`, while the device is running.
+    sampled_time: Option<LocalClockTime>,
+    /// Wakes `poll_device` to run the queued work, while the device runs.
     #[inspect(skip)]
     waker: Option<Waker>,
 
@@ -204,36 +209,37 @@ pub struct Rtc {
     state: RtcState,
 }
 
-/// A read of a CMOS byte, which can wait for the time.
-struct CmosRead {
-    addr: CmosReg,
-    /// For status A, when the update bit was set, before the time registers
-    /// are updated.
-    update: Option<LocalClockTime>,
-    /// The time being waited for.
-    time: Option<LocalClockTimeFuture>,
+/// The time source, or a read of it, which owns it until the time is read.
+enum TimeSource {
+    Idle(Box<dyn InspectableLocalClock>),
+    Reading(TimeRead),
+    /// Only seen while moving between the two states above.
+    Invalid,
 }
 
-impl CmosRead {
-    fn new(addr: CmosReg) -> Self {
-        Self {
-            addr,
-            update: None,
-            time: None,
+type TimeRead =
+    Pin<Box<dyn Future<Output = (Box<dyn InspectableLocalClock>, LocalClockTime)> + Send>>;
+
+impl Inspect for TimeSource {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        match self {
+            TimeSource::Idle(clock) => clock.inspect(req),
+            TimeSource::Reading(_) => req.value("reading"),
+            TimeSource::Invalid => req.ignore(),
         }
     }
 }
 
-enum Deferred {
-    /// A guest read of the data port, and the guest's buffer to complete it
-    /// with.
+/// Work waiting for its turn to read the time.
+enum Queued {
+    /// A data port read, with the guest's buffer to complete it with.
     Read {
-        read: CmosRead,
+        addr: u8,
         data: Box<[u8]>,
         done: DeferredRead,
     },
-    /// Poll the timers, which the device was polled for.
-    Timers,
+    /// An alarm that expired.
+    Alarm(VmTime),
 }
 
 #[derive(Debug, Inspect)]
@@ -274,15 +280,14 @@ impl ChangeDeviceState for Rtc {
     fn start(&mut self) {}
 
     async fn stop(&mut self) {
-        // Complete the reads waiting for the time, so that none is left once
-        // the device is stopped, and read the time as before until it is
-        // polled again.
-        std::future::poll_fn(|cx| self.poll_deferred(cx, false)).await;
+        // Finish the queued work, and read the time as before until the device
+        // is polled again.
+        std::future::poll_fn(|cx| self.poll_queued(cx)).await;
         self.waker = None;
     }
 
     async fn reset(&mut self) {
-        std::future::poll_fn(|cx| self.poll_deferred(cx, false)).await;
+        std::future::poll_fn(|cx| self.poll_queued(cx)).await;
         self.state = RtcState::new(self.initial_cmos);
 
         self.update_timers();
@@ -370,14 +375,15 @@ impl Rtc {
             initial_cmos,
             enlightened_interrupts,
 
-            real_time_source,
+            real_time_source: TimeSource::Idle(real_time_source),
             interrupt,
             vmtime_alarm: vmtime_source.access("rtc-alarm"),
             vmtimer_periodic: VmTimerPeriodic::new(vmtime_source.access("rtc-periodic")),
             vmtimer_update: VmTimerPeriodic::new(vmtime_source.access("rtc-update")),
 
             last_update_bit_blip: LocalClockTime::from_millis_since_unix_epoch(0),
-            deferred: VecDeque::new(),
+            queued: VecDeque::new(),
+            sampled_time: None,
             waker: None,
 
             state: RtcState::new(initial_cmos),
@@ -630,22 +636,13 @@ impl Rtc {
     /// that inject platform-specific CMOS memory contents. e.g: the AMI RTC
     /// device.
     pub fn get_cmos_byte(&mut self, addr: u8) -> u8 {
-        match self.poll_cmos_byte(&mut CmosRead::new(CmosReg(addr)), None) {
-            Poll::Ready(data) => data,
-            Poll::Pending => unreachable!("reading the time without a context doesn't wait"),
-        }
-    }
-
-    /// Like `get_cmos_byte`, but with `cx`, return `Pending` rather than wait
-    /// for the time, with `read` updated to go on from there.
-    fn poll_cmos_byte(&mut self, read: &mut CmosRead, cx: Option<&mut Context<'_>>) -> Poll<u8> {
-        let addr = read.addr;
+        let addr = CmosReg(addr);
 
         let data = if (CmosReg::STATUS_A..=CmosReg::STATUS_D).contains(&addr) {
-            ready!(self.poll_status_byte(read, cx))
+            self.get_status_byte(addr)
         } else {
             if addr.depends_on_rtc(self.century_reg) {
-                ready!(self.poll_sync_clock_to_cmos(&mut read.time, cx));
+                self.sync_clock_to_cmos();
             }
 
             self.state.cmos[addr]
@@ -653,45 +650,7 @@ impl Rtc {
 
         tracing::trace!(?addr, ?data, "get_cmos_byte");
 
-        Poll::Ready(data)
-    }
-
-    /// Complete the reads waiting for the time, and poll the timers when they
-    /// come up, in order, until a read waits for the time again. Unless
-    /// `timers_last`, timers after the last read aren't polled, as for a
-    /// device that is stopping.
-    fn poll_deferred(&mut self, cx: &mut Context<'_>, timers_last: bool) -> Poll<()> {
-        while let Some(deferred) = self.deferred.pop_front() {
-            match deferred {
-                Deferred::Read {
-                    mut read,
-                    mut data,
-                    done,
-                } => match self.poll_cmos_byte(&mut read, Some(cx)) {
-                    Poll::Ready(byte) => {
-                        data[0] = byte;
-                        done.complete(&data);
-                    }
-                    Poll::Pending => {
-                        self.deferred
-                            .push_front(Deferred::Read { read, data, done });
-                        return Poll::Pending;
-                    }
-                },
-                Deferred::Timers => {
-                    if timers_last
-                        || self
-                            .deferred
-                            .iter()
-                            .any(|deferred| matches!(deferred, Deferred::Read { .. }))
-                    {
-                        let waker = self.waker.clone().unwrap_or_else(|| cx.waker().clone());
-                        self.poll_timers(&mut Context::from_waker(&waker));
-                    }
-                }
-            }
-        }
-        Poll::Ready(())
+        data
     }
 
     fn set_status_byte(&mut self, addr: CmosReg, data: u8) {
@@ -737,12 +696,8 @@ impl Rtc {
         }
     }
 
-    fn poll_status_byte(
-        &mut self,
-        read: &mut CmosRead,
-        mut cx: Option<&mut Context<'_>>,
-    ) -> Poll<u8> {
-        Poll::Ready(match read.addr {
+    fn get_status_byte(&mut self, addr: CmosReg) -> u8 {
+        match addr {
             CmosReg::STATUS_A => {
                 let mut data = StatusRegA::from(self.state.cmos[CmosReg::STATUS_A]);
 
@@ -753,37 +708,31 @@ impl Rtc {
                 // wait for a rising or falling transition of the bit (typically rising edge),
                 // and then the guest OS will wait for another of the same transition.
                 if !StatusRegB::from(self.state.cmos[CmosReg::STATUS_B]).set() {
-                    if read.update.is_none() {
-                        let now = ready!(self.read_time(&mut read.time, cx.as_deref_mut()));
-                        let elapsed = now - self.last_update_bit_blip;
+                    let now = self.get_time();
+                    let elapsed = now - self.last_update_bit_blip;
 
-                        // check if the programmed time jumped backwards
-                        if elapsed.as_millis().is_negative() {
-                            tracing::debug!("clock jumped backwards between update bit blips");
-                            self.last_update_bit_blip =
-                                LocalClockTime::from_millis_since_unix_epoch(0);
-                        }
-
-                        tracing::trace!(
-                            ?self.last_update_bit_blip,
-                            ?now,
-                            ?elapsed,
-                            "get_status_byte"
-                        );
-
-                        let elapsed_millis = elapsed.as_millis();
-                        if elapsed_millis > 1000 {
-                            read.update = Some(now);
-                        }
+                    // check if the programmed time jumped backwards
+                    if elapsed.as_millis().is_negative() {
+                        tracing::debug!("clock jumped backwards between update bit blips");
+                        self.last_update_bit_blip = LocalClockTime::from_millis_since_unix_epoch(0);
                     }
 
-                    if let Some(now) = read.update {
+                    tracing::trace!(
+                        ?self.last_update_bit_blip,
+                        ?now,
+                        ?elapsed,
+                        "get_status_byte"
+                    );
+
+                    let elapsed_millis = elapsed.as_millis();
+                    if elapsed_millis > 1000 {
                         // Update the date/time and note that we set the update bit now.
                         data.set_update(true);
-                        ready!(self.poll_sync_clock_to_cmos(&mut read.time, cx));
+                        self.sync_clock_to_cmos();
                         self.last_update_bit_blip = now;
                         tracing::trace!(
                             ?data,
+                            ?elapsed,
                             cmos_date_time = ?self.read_cmos_date_time(),
                             "blip'd status a update bit"
                         );
@@ -808,7 +757,7 @@ impl Rtc {
                 StatusRegD::new().with_vrt(true).into()
             }
             _ => unreachable!("passed invalid status reg"),
-        })
+        }
     }
 
     fn read_cmos_date_time(&self) -> Result<jiff::civil::DateTime, jiff::Error> {
@@ -847,59 +796,23 @@ impl Rtc {
     /// Update the CMOS RTC registers with the current time from the backing
     /// `real_time_source`.
     fn sync_clock_to_cmos(&mut self) {
-        match self.poll_sync_clock_to_cmos(&mut None, None) {
-            Poll::Ready(()) => {}
-            Poll::Pending => unreachable!("reading the time without a context doesn't wait"),
-        }
-    }
-
-    /// Read the time from `real_time_source`. With `cx`, return `Pending`
-    /// rather than wait for it, keeping the future for the time in `time`.
-    fn read_time(
-        &mut self,
-        time: &mut Option<LocalClockTimeFuture>,
-        cx: Option<&mut Context<'_>>,
-    ) -> Poll<LocalClockTime> {
-        let Some(cx) = cx else {
-            return Poll::Ready(self.real_time_source.get_time());
-        };
-        if time.is_none() {
-            match self.real_time_source.get_time_or_wait() {
-                Ok(time) => return Poll::Ready(time),
-                Err(future) => *time = Some(future),
-            }
-        }
-        let now = ready!(time.as_mut().expect("set above").as_mut().poll(cx));
-        *time = None;
-        Poll::Ready(now)
-    }
-
-    /// Like `sync_clock_to_cmos`, but with `cx`, return `Pending` rather than
-    /// wait for the time.
-    fn poll_sync_clock_to_cmos(
-        &mut self,
-        time: &mut Option<LocalClockTimeFuture>,
-        cx: Option<&mut Context<'_>>,
-    ) -> Poll<()> {
-        if StatusRegA::from(self.state.cmos[CmosReg::STATUS_A]).oscillator_control()
-            != ENABLE_OSCILLATOR_CONTROL
-        {
+        if !self.oscillator_enabled() {
             // Oscillator is disabled
             tracing::trace!(
                 cmos_reg_status_a = self.state.cmos[CmosReg::STATUS_A],
                 "sync_clock_to_cmos: Oscillator is disabled."
             );
 
-            return Poll::Ready(());
+            return;
         }
 
-        let real_time = ready!(self.read_time(time, cx));
+        let real_time = self.get_time();
         let Ok(clock_time): Result<jiff::Timestamp, _> = real_time.try_into() else {
             tracelimit::warn_ratelimited!(
                 ?real_time,
                 "invalid date/time in real_time_source, skipping sync"
             );
-            return Poll::Ready(());
+            return;
         };
 
         let clock_time = clock_time.to_zoned(jiff::tz::TimeZone::UTC).datetime();
@@ -954,8 +867,6 @@ impl Rtc {
             cmos_date_time = ?self.read_cmos_date_time(),
             "sync_clock_to_cmos"
         );
-
-        Poll::Ready(())
     }
 
     /// Write-back the current contents of the CMOS RTC registers into the
@@ -971,7 +882,112 @@ impl Rtc {
                 return;
             }
         };
-        self.real_time_source.set_time(cmos_time.into());
+        self.clock().set_time(cmos_time.into());
+    }
+
+    fn oscillator_enabled(&self) -> bool {
+        StatusRegA::from(self.state.cmos[CmosReg::STATUS_A]).oscillator_control()
+            == ENABLE_OSCILLATOR_CONTROL
+    }
+
+    /// Return whether reading CMOS byte `addr` reads the time.
+    fn reads_time(&self, addr: CmosReg) -> bool {
+        if addr == CmosReg::STATUS_A {
+            !StatusRegB::from(self.state.cmos[CmosReg::STATUS_B]).set()
+        } else {
+            addr.depends_on_rtc(self.century_reg) && self.oscillator_enabled()
+        }
+    }
+
+    /// Return `real_time_source`, once the queued work is done.
+    fn clock(&mut self) -> &mut dyn InspectableLocalClock {
+        self.finish_queued();
+        match &mut self.real_time_source {
+            TimeSource::Idle(clock) => clock.as_mut(),
+            TimeSource::Reading(_) | TimeSource::Invalid => {
+                unreachable!("the time source is idle once the queued work is done")
+            }
+        }
+    }
+
+    /// Return the time from `real_time_source`, waiting for it after the queued
+    /// work, or the time already read for the I/O or alarm being run.
+    fn get_time(&mut self) -> LocalClockTime {
+        match self.sampled_time {
+            Some(time) => time,
+            None => pal_async::local::block_on(self.clock().get_time()),
+        }
+    }
+
+    /// Poll for the time from `real_time_source`, starting a read of it unless
+    /// one is in progress.
+    fn poll_time(&mut self, cx: &mut Context<'_>) -> Poll<LocalClockTime> {
+        let mut read: TimeRead =
+            match std::mem::replace(&mut self.real_time_source, TimeSource::Invalid) {
+                TimeSource::Idle(mut clock) => Box::pin(async move {
+                    let time = clock.get_time().await;
+                    (clock, time)
+                }),
+                TimeSource::Reading(read) => read,
+                TimeSource::Invalid => unreachable!(),
+            };
+        match read.as_mut().poll(cx) {
+            Poll::Ready((clock, time)) => {
+                self.real_time_source = TimeSource::Idle(clock);
+                Poll::Ready(time)
+            }
+            Poll::Pending => {
+                self.real_time_source = TimeSource::Reading(read);
+                Poll::Pending
+            }
+        }
+    }
+
+    /// Run `f`, with the time read for it first if `reads_time`, or return
+    /// `Pending` rather than wait for the time.
+    fn poll_with_time<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reads_time: bool,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> Poll<T> {
+        if reads_time {
+            self.sampled_time = Some(ready!(self.poll_time(cx)));
+        }
+        let result = f(self);
+        self.sampled_time = None;
+        Poll::Ready(result)
+    }
+
+    /// Run the queued work in order, until it waits for the time.
+    fn poll_queued(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        while let Some(queued) = self.queued.front() {
+            let reads_time = match *queued {
+                Queued::Read { addr, .. } => self.reads_time(CmosReg(addr)),
+                Queued::Alarm(_) => self.oscillator_enabled(),
+            };
+            ready!(self.poll_with_time(cx, reads_time, |this| {
+                match this.queued.pop_front().unwrap() {
+                    Queued::Read {
+                        addr,
+                        mut data,
+                        done,
+                    } => {
+                        data[0] = this.get_cmos_byte(addr);
+                        done.complete(&data);
+                    }
+                    Queued::Alarm(now) => this.on_alarm_timer(now),
+                }
+            }));
+        }
+        Poll::Ready(())
+    }
+
+    /// Run the queued work, waiting for the time.
+    fn finish_queued(&mut self) {
+        if !self.queued.is_empty() {
+            pal_async::local::block_on(std::future::poll_fn(|cx| self.poll_queued(cx)));
+        }
     }
 
     #[cfg(test)]
@@ -989,20 +1005,24 @@ impl PortIoIntercept for Rtc {
         data[0] = match RtcIoPort(io_port) {
             RtcIoPort::ADDR => self.state.addr,
             RtcIoPort::DATA => match self.waker.clone() {
-                // Don't wait for the time on the VP: complete the read from
-                // `poll_device` once the time is available, after the reads
-                // before it. A device that isn't running reads as before.
+                // While the device runs, don't wait for the time on the VP:
+                // complete the read from `poll_device`, after the work queued
+                // before it.
                 Some(waker) => {
-                    let mut read = CmosRead::new(CmosReg(self.state.addr));
-                    if self.deferred.is_empty()
-                        && let Poll::Ready(byte) =
-                            self.poll_cmos_byte(&mut read, Some(&mut Context::from_waker(&waker)))
+                    let addr = self.state.addr;
+                    let reads_time = self.reads_time(CmosReg(addr));
+                    if self.queued.is_empty()
+                        && let Poll::Ready(data) = self.poll_with_time(
+                            &mut Context::from_waker(&waker),
+                            reads_time,
+                            |this| this.get_cmos_byte(addr),
+                        )
                     {
-                        byte
+                        data
                     } else {
                         let (done, token) = defer_read();
-                        self.deferred.push_back(Deferred::Read {
-                            read,
+                        self.queued.push_back(Queued::Read {
+                            addr,
                             data: data.into(),
                             done,
                         });
@@ -1021,17 +1041,6 @@ impl PortIoIntercept for Rtc {
         // We assume all accesses are one byte in size. Attempts to
         // access larger sizes will return a single byte of information
         // (zero-extended to the size of the access).
-        if self
-            .deferred
-            .iter()
-            .any(|d| matches!(d, Deferred::Read { .. }))
-        {
-            // A write waits for the reads before it, as it waited for the
-            // device lock before, and is then done here rather than from
-            // `poll_device`, as it can wait for the time and for the store.
-            pal_async::local::block_on(std::future::poll_fn(|cx| self.poll_deferred(cx, true)));
-        }
-
         match RtcIoPort(io_port) {
             RtcIoPort::ADDR => {
                 if data[0] & 0x7F != data[0] {
@@ -1040,7 +1049,12 @@ impl PortIoIntercept for Rtc {
 
                 self.state.addr = data[0] & 0x7F
             }
-            RtcIoPort::DATA => self.set_cmos_byte(self.state.addr, data[0]),
+            RtcIoPort::DATA => {
+                // A write waits for the work queued before it, as it waited for
+                // the device lock before.
+                self.finish_queued();
+                self.set_cmos_byte(self.state.addr, data[0])
+            }
             _ => return IoResult::Err(IoError::InvalidRegister),
         }
 
@@ -1056,23 +1070,12 @@ impl PollDevice for Rtc {
     fn poll_device(&mut self, cx: &mut Context<'_>) {
         self.waker = Some(cx.waker().clone());
 
-        // While a read waits for the time, the timers wait behind the reads
-        // that came in before they are polled.
-        if !self.deferred.is_empty() {
-            if !matches!(self.deferred.back(), Some(Deferred::Timers)) {
-                self.deferred.push_back(Deferred::Timers);
-            }
-            let _ = self.poll_deferred(cx, true);
-        } else {
-            self.poll_timers(cx);
-        }
-    }
-}
-
-impl Rtc {
-    fn poll_timers(&mut self, cx: &mut Context<'_>) {
+        // The alarm reads the time, so it takes its turn after the reads queued
+        // before it.
+        let _ = self.poll_queued(cx);
         while let Poll::Ready(now) = self.vmtime_alarm.poll_timeout(cx) {
-            self.on_alarm_timer(now)
+            self.queued.push_back(Queued::Alarm(now));
+            let _ = self.poll_queued(cx);
         }
 
         if let Poll::Ready(_now) = self.vmtimer_periodic.poll_timeout(cx) {
@@ -1111,8 +1114,8 @@ mod save_restore {
 
         fn save(&mut self) -> Result<Self::SavedState, SaveError> {
             assert!(
-                self.deferred.is_empty(),
-                "reads are finished before the device stops"
+                self.queued.is_empty(),
+                "queued work is done before the device stops"
             );
             let RtcState { addr, ref cmos } = self.state;
 
@@ -1123,8 +1126,8 @@ mod save_restore {
 
         fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
             assert!(
-                self.deferred.is_empty(),
-                "reads are finished before the device stops"
+                self.queued.is_empty(),
+                "queued work is done before the device stops"
             );
             let state::SavedState { addr, cmos } = state;
 
@@ -1349,10 +1352,8 @@ mod tests {
         rtc.io_write(RtcIoPort::DATA.0, &temp).unwrap();
     }
 
-    /// A clock that has to wait for the time. `get_time_or_wait` returns the
-    /// next of `times` if there is one, or else a future that the test
-    /// completes with `answer`. `get_time` takes the next of `times`, and
-    /// counts the calls, which would wait.
+    /// A clock that has to wait for the time: `get_time` returns the next of
+    /// `times` if there is one, or else waits for the test to `answer`.
     #[derive(Inspect)]
     struct SlowClock {
         #[inspect(skip)]
@@ -1376,21 +1377,20 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl LocalClock for SlowClock {
-        fn get_time(&mut self) -> LocalClockTime {
-            let mut state = self.state.lock();
-            state.waits += 1;
-            state.times.pop_front().expect("no time")
-        }
-
-        fn get_time_or_wait(&mut self) -> Result<LocalClockTime, LocalClockTimeFuture> {
-            let mut state = self.state.lock();
-            if let Some(time) = state.times.pop_front() {
-                return Ok(time);
-            }
-            let (send, recv) = mesh::oneshot();
-            state.waiting.push_back(send);
-            Err(Box::pin(async move { recv.await.unwrap() }))
+        async fn get_time(&mut self) -> LocalClockTime {
+            let wait = {
+                let mut state = self.state.lock();
+                if let Some(time) = state.times.pop_front() {
+                    return time;
+                }
+                let (send, recv) = mesh::oneshot();
+                state.waiting.push_back(send);
+                state.waits += 1;
+                recv
+            };
+            wait.await.unwrap()
         }
 
         fn set_time(&mut self, _new_time: LocalClockTime) {}
@@ -1417,16 +1417,15 @@ mod tests {
     fn new_slow_rtc(running: bool) -> SlowRtc {
         let (pool, vm_time_keeper, _, mut rtc) = new_test_rtc();
         let clock = Arc::new(Mutex::new(SlowClockState::default()));
-        rtc.real_time_source = Box::new(SlowClock {
+        rtc.real_time_source = TimeSource::Idle(Box::new(SlowClock {
             state: clock.clone(),
-        });
-        let wakes = Arc::new(WakeCount::default());
+        }));
         let mut slow = SlowRtc {
             pool,
             vm_time_keeper,
             rtc,
             clock,
-            wakes,
+            wakes: Arc::new(WakeCount::default()),
         };
         if running {
             slow.poll();
@@ -1437,7 +1436,28 @@ mod tests {
     impl SlowRtc {
         fn poll(&mut self) {
             let waker = Waker::from(self.wakes.clone());
-            self.rtc.poll_device(&mut Context::from_waker(&waker));
+            self.unblocked(|rtc| rtc.poll_device(&mut Context::from_waker(&waker)));
+        }
+
+        /// Run `f`. If it waits for the time in place for 10 seconds, the
+        /// waits get a time, so that a test expecting it not to wait fails
+        /// rather than hangs.
+        fn unblocked<T>(&mut self, f: impl FnOnce(&mut Rtc) -> T) -> T {
+            let (done, wait) = std::sync::mpsc::channel();
+            let clock = self.clock.clone();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    if wait.recv_timeout(Duration::from_secs(10)).is_err() {
+                        let mut clock = clock.lock();
+                        while let Some(wait) = clock.waiting.pop_front() {
+                            wait.send(time_on_test_day(0, 0, 0));
+                        }
+                    }
+                });
+                let result = f(&mut self.rtc);
+                done.send(()).unwrap();
+                result
+            })
         }
 
         fn select(&mut self, addr: CmosReg) {
@@ -1446,7 +1466,7 @@ mod tests {
 
         /// Start a two-byte read of `io_port`, with the high byte set.
         fn read(&mut self, io_port: RtcIoPort) -> IoResult {
-            self.rtc.io_read(io_port.0, &mut [0, 0xee])
+            self.unblocked(|rtc| rtc.io_read(io_port.0, &mut [0, 0xee]))
         }
 
         fn read_deferred(&mut self, io_port: RtcIoPort) -> DeferredToken {
@@ -1454,6 +1474,25 @@ mod tests {
                 IoResult::Defer(token) => token,
                 result => panic!("read not deferred: {result:?}"),
             }
+        }
+
+        /// Enable the alarm, and make it due by moving the stopped VM time
+        /// past it.
+        fn set_alarm_due(&mut self) {
+            self.clock
+                .lock()
+                .times
+                .push_back(time_on_test_day(13, 0, 0));
+            self.select(CmosReg::STATUS_B);
+            self.rtc.io_write(RtcIoPort::DATA.0, &[0x22]).unwrap();
+            self.rtc.vmtime_alarm.set_timeout(VmTime::from_100ns(0));
+            self.pool.run_until(self.vm_time_keeper.restore(
+                vmcore::vmtime::SavedState::from_vmtime(VmTime::from_100ns(10_000_000)),
+            ));
+        }
+
+        fn alarm_flag(&self) -> bool {
+            StatusRegC::from(self.rtc.state.cmos[CmosReg::STATUS_C]).irq_alarm()
         }
     }
 
@@ -1484,21 +1523,35 @@ mod tests {
         }
     }
 
+    /// Answer the next wait for the time once there is one, giving up after
+    /// 10 seconds.
+    fn answer_when_waited(clock: &Mutex<SlowClockState>, time: LocalClockTime) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            let mut clock = clock.lock();
+            if !clock.waiting.is_empty() {
+                clock.answer(time);
+                return;
+            }
+            drop(clock);
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn read_waits_for_time_without_blocking() {
         let mut slow = new_slow_rtc(true);
         slow.select(CmosReg::SECOND);
 
         // The read is deferred rather than waiting for the time, and is
-        // completed once the time is available, with the bytes the read
-        // didn't set as they were.
+        // completed once the time is read, with the bytes the read didn't set
+        // as they were.
         let mut token = slow.read_deferred(RtcIoPort::DATA);
         assert_eq!(deferred_read(&mut token), None);
         slow.clock.lock().answer(time_on_test_day(13, 0, 30));
         assert_eq!(slow.wakes.count(), 1);
         slow.poll();
         assert_eq!(deferred_read(&mut token), Some([0x30, 0xee]));
-        assert_eq!(slow.clock.lock().waits, 0);
 
         // A read with the time available completes in place.
         slow.clock
@@ -1512,18 +1565,35 @@ mod tests {
         ));
         assert_eq!(data, [0x31, 0xee]);
 
-        // That is what a read that waits for the same time gives: as a device
-        // that isn't running reads.
+        // A device that isn't running waits for the time in place.
         let mut slow = new_slow_rtc(false);
         slow.select(CmosReg::SECOND);
-        slow.clock
-            .lock()
-            .times
-            .push_back(time_on_test_day(13, 0, 30));
+        let clock = slow.clock.clone();
         let mut data = [0, 0xee];
-        slow.rtc.io_read(RtcIoPort::DATA.0, &mut data).unwrap();
+        let result = std::thread::scope(|s| {
+            s.spawn(|| answer_when_waited(&clock, time_on_test_day(13, 0, 30)));
+            slow.rtc.io_read(RtcIoPort::DATA.0, &mut data)
+        });
+        assert!(matches!(result, IoResult::Ok));
         assert_eq!(data, [0x30, 0xee]);
-        assert_eq!(slow.clock.lock().waits, 1);
+    }
+
+    #[test]
+    fn reads_without_the_time_complete_in_place() {
+        let mut slow = new_slow_rtc(true);
+
+        // None of these read the time, so they complete in place even though
+        // the clock would wait.
+        slow.select(CmosReg::STATUS_B);
+        assert!(matches!(slow.read(RtcIoPort::DATA), IoResult::Ok));
+        slow.rtc.io_write(RtcIoPort::DATA.0, &[0x82]).unwrap();
+        slow.select(CmosReg::STATUS_A);
+        assert!(matches!(slow.read(RtcIoPort::DATA), IoResult::Ok));
+        slow.rtc.io_write(RtcIoPort::DATA.0, &[0x06]).unwrap();
+        slow.select(CmosReg::SECOND);
+        assert!(matches!(slow.read(RtcIoPort::DATA), IoResult::Ok));
+        assert_eq!(slow.clock.lock().waits, 0);
+        assert!(slow.rtc.queued.is_empty());
     }
 
     #[test]
@@ -1532,18 +1602,19 @@ mod tests {
         slow.select(CmosReg::SECOND);
         let mut seconds = slow.read_deferred(RtcIoPort::DATA);
 
-        // Another VP reads the address, which nothing before it can change,
-        // and the seconds again, which waits behind the first read without
-        // reading the time yet.
+        // Another VP reads the address, and the seconds again, which waits
+        // behind the first read without reading the time yet. Selecting
+        // another register doesn't change what the reads read.
         let mut addr = [0, 0xee];
         slow.rtc.io_read(RtcIoPort::ADDR.0, &mut addr).unwrap();
         assert_eq!(addr, [CmosReg::SECOND.0, 0xee]);
         let mut again = slow.read_deferred(RtcIoPort::DATA);
         assert_eq!(slow.clock.lock().waiting.len(), 1);
+        slow.select(CmosReg(0x40));
 
-        // Another VP selects the hour. The write waits for the reads before
-        // it, here rather than from `poll_device`, as it can wait for the
-        // time and the store.
+        // Another VP writes a data byte. The write waits for the reads before
+        // it, here rather than from `poll_device`, as it can wait for the time
+        // and the store.
         let clock = slow.clock.clone();
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -1553,36 +1624,23 @@ mod tests {
                 clock.times.push_back(time_on_test_day(13, 0, 31));
                 clock.answer(time_on_test_day(13, 0, 30));
             });
-            slow.select(CmosReg::HOUR);
+            slow.rtc.io_write(RtcIoPort::DATA.0, &[0x55]).unwrap();
         });
         assert_eq!(deferred_read(&mut seconds), Some([0x30, 0xee]));
         assert_eq!(deferred_read(&mut again), Some([0x31, 0xee]));
-        assert_eq!(slow.rtc.state.addr, CmosReg::HOUR.0);
-
-        // Reads after it go on as before.
-        slow.clock
-            .lock()
-            .times
-            .push_back(time_on_test_day(13, 0, 31));
-        let mut data = [0, 0xee];
-        slow.rtc.io_read(RtcIoPort::DATA.0, &mut data).unwrap();
-        assert_eq!(data, [0x13, 0xee]);
-        assert_eq!(slow.clock.lock().waits, 0);
+        assert_eq!(slow.rtc.state.cmos[CmosReg(0x40)], 0x55);
+        assert!(slow.rtc.queued.is_empty());
     }
 
     #[test]
-    fn update_read_goes_on_from_where_it_waited() {
+    fn update_read_uses_the_time_it_waited_for() {
         let mut slow = new_slow_rtc(true);
         slow.select(CmosReg::STATUS_A);
         let mut token = slow.read_deferred(RtcIoPort::DATA);
 
-        // The update bit is set from the first time, and the time registers
-        // are updated from the second. The read waits for each without
-        // reading the first time again.
+        // The update bit is set, and the time registers are updated, from the
+        // one time the read waited for.
         slow.clock.lock().answer(time_on_test_day(13, 0, 30));
-        slow.poll();
-        assert_eq!(deferred_read(&mut token), None);
-        slow.clock.lock().answer(time_on_test_day(13, 0, 31));
         slow.poll();
         let deferred = deferred_read(&mut token).unwrap();
         assert!(slow.clock.lock().waiting.is_empty());
@@ -1591,17 +1649,17 @@ mod tests {
             slow.rtc.last_update_bit_blip,
         );
 
-        // Reading it with the same two times without deferring gives the
-        // same.
+        // A read in place that reads the same time gives the same.
         let mut slow = new_slow_rtc(false);
         slow.select(CmosReg::STATUS_A);
         {
             let mut clock = slow.clock.lock();
             clock.times.push_back(time_on_test_day(13, 0, 30));
-            clock.times.push_back(time_on_test_day(13, 0, 31));
+            clock.times.push_back(time_on_test_day(13, 0, 30));
         }
         let mut data = [0, 0xee];
-        slow.rtc.io_read(RtcIoPort::DATA.0, &mut data).unwrap();
+        slow.unblocked(|rtc| rtc.io_read(RtcIoPort::DATA.0, &mut data))
+            .unwrap();
         assert_eq!(data, deferred);
         assert_eq!(data[0] & 0x80, 0x80);
         assert_eq!(
@@ -1611,36 +1669,38 @@ mod tests {
             ),
             deferred_state
         );
-        assert_eq!(deferred_state.1, time_on_test_day(13, 0, 30));
+        assert_eq!(deferred_state, (0x30, time_on_test_day(13, 0, 30)));
     }
 
     #[test]
-    fn timers_are_polled_between_deferred_reads() {
+    fn alarm_waits_for_time_without_blocking() {
         let mut slow = new_slow_rtc(true);
+        slow.set_alarm_due();
 
-        // Enable the alarm, and make it due by moving the stopped VM time
-        // past it.
-        slow.clock
-            .lock()
-            .times
-            .push_back(time_on_test_day(13, 0, 0));
-        slow.select(CmosReg::STATUS_B);
-        slow.rtc.io_write(RtcIoPort::DATA.0, &[0x22]).unwrap();
-        slow.rtc.vmtime_alarm.set_timeout(VmTime::from_100ns(0));
+        // The alarm needs the time to be rearmed, so it waits for it rather
+        // than blocking the poll, and a read waits behind it.
+        slow.poll();
+        assert!(!slow.alarm_flag());
+        slow.select(CmosReg::STATUS_C);
+        let mut status_c = slow.read_deferred(RtcIoPort::DATA);
+        slow.clock.lock().answer(time_on_test_day(13, 0, 30));
+        slow.poll();
+        assert_eq!(deferred_read(&mut status_c), Some([0xa0, 0xee]));
+        assert!(slow.rtc.vmtime_alarm.get_timeout().is_some());
+    }
 
-        // A read waits for the time, the device is polled for the alarm, and
-        // then another read waits behind the first.
+    #[test]
+    fn alarm_takes_its_turn_between_reads() {
+        let mut slow = new_slow_rtc(true);
+        slow.set_alarm_due();
+
+        // A read waits for the time, the device is polled for the due alarm,
+        // and then another read waits behind the alarm.
         slow.select(CmosReg::SECOND);
         let mut first = slow.read_deferred(RtcIoPort::DATA);
-        slow.pool.run_until(
-            slow.vm_time_keeper
-                .restore(vmcore::vmtime::SavedState::from_vmtime(VmTime::from_100ns(
-                    10_000_000,
-                ))),
-        );
         slow.poll();
         let mut second = slow.read_deferred(RtcIoPort::DATA);
-        assert!(!StatusRegC::from(slow.rtc.state.cmos[CmosReg::STATUS_C]).irq_alarm());
+        assert!(!slow.alarm_flag());
 
         // Once the first read completes, the alarm is taken, before the
         // second read, which still waits.
@@ -1651,7 +1711,7 @@ mod tests {
         }
         slow.poll();
         assert_eq!(deferred_read(&mut first), Some([0x30, 0xee]));
-        assert!(StatusRegC::from(slow.rtc.state.cmos[CmosReg::STATUS_C]).irq_alarm());
+        assert!(slow.alarm_flag());
         assert_eq!(deferred_read(&mut second), None);
         slow.clock.lock().answer(time_on_test_day(13, 0, 31));
         slow.poll();
@@ -1663,7 +1723,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_completes_deferred_reads() {
+    fn stop_completes_queued_work() {
         let mut slow = new_slow_rtc(true);
         slow.select(CmosReg::SECOND);
         let mut token = slow.read_deferred(RtcIoPort::DATA);
@@ -1682,15 +1742,15 @@ mod tests {
         assert_eq!(deferred_read(&mut token), Some([0x30, 0xee]));
         assert_eq!(deferred_read(&mut later), Some([0x31, 0xee]));
 
-        // Stopped, the device reads as before, waiting for the time, and
-        // saves, and restores into another device.
+        // Stopped, the device waits for the time in place, and saves, and
+        // restores into another device.
         use vmcore::save_restore::SaveRestore;
-        slow.clock
-            .lock()
-            .times
-            .push_back(time_on_test_day(13, 0, 32));
-        assert!(matches!(slow.read(RtcIoPort::DATA), IoResult::Ok));
-        assert_eq!(slow.clock.lock().waits, 1);
+        let clock = slow.clock.clone();
+        let result = std::thread::scope(|s| {
+            s.spawn(|| answer_when_waited(&clock, time_on_test_day(13, 0, 32)));
+            slow.rtc.io_read(RtcIoPort::DATA.0, &mut [0])
+        });
+        assert!(matches!(result, IoResult::Ok));
         let state = SaveRestore::save(&mut slow.rtc).unwrap();
         let mut slow = new_slow_rtc(false);
         SaveRestore::restore(&mut slow.rtc, state).unwrap();
@@ -1702,89 +1762,29 @@ mod tests {
     }
 
     #[test]
-    fn stop_does_not_poll_timers_after_the_last_read() {
+    fn stop_does_not_poll_the_alarm() {
         let mut slow = new_slow_rtc(true);
-
-        // Enable the alarm.
-        slow.clock
-            .lock()
-            .times
-            .push_back(time_on_test_day(13, 0, 0));
-        slow.select(CmosReg::STATUS_B);
-        slow.rtc.io_write(RtcIoPort::DATA.0, &[0x22]).unwrap();
-        slow.rtc.vmtime_alarm.set_timeout(VmTime::from_100ns(0));
-
-        // A status A read waits for its first time, and then its second, and
-        // the device is polled in between, while the alarm becomes due.
-        slow.select(CmosReg::STATUS_A);
-        let mut token = slow.read_deferred(RtcIoPort::DATA);
-        slow.clock.lock().answer(time_on_test_day(13, 0, 30));
-        slow.pool.run_until(
-            slow.vm_time_keeper
-                .restore(vmcore::vmtime::SavedState::from_vmtime(VmTime::from_100ns(
-                    10_000_000,
-                ))),
-        );
-        slow.poll();
-        assert_eq!(deferred_read(&mut token), None);
-
-        // Stopping completes the read, and then doesn't take the alarm, which
-        // would read the time again.
-        let waits = slow.clock.lock().waits;
-        let clock = slow.clock.clone();
-        slow.pool.run_until(async {
-            let mut stop = std::pin::pin!(slow.rtc.stop());
-            assert!(futures::poll!(stop.as_mut()).is_pending());
-            clock.lock().answer(time_on_test_day(13, 0, 31));
-            stop.await;
-        });
-        assert!(deferred_read(&mut token).is_some());
-        assert_eq!(slow.clock.lock().waits, waits);
-        assert!(!StatusRegC::from(slow.rtc.state.cmos[CmosReg::STATUS_C]).irq_alarm());
-    }
-
-    #[test]
-    fn stop_polls_timers_between_reads() {
-        let mut slow = new_slow_rtc(true);
-        slow.clock
-            .lock()
-            .times
-            .push_back(time_on_test_day(13, 0, 0));
-        slow.select(CmosReg::STATUS_B);
-        slow.rtc.io_write(RtcIoPort::DATA.0, &[0x22]).unwrap();
-        slow.rtc.vmtime_alarm.set_timeout(VmTime::from_100ns(0));
-
-        // The device is polled for the due alarm between two reads, so
-        // stopping takes the alarm between them.
+        slow.set_alarm_due();
         slow.select(CmosReg::SECOND);
-        let mut first = slow.read_deferred(RtcIoPort::DATA);
-        slow.pool.run_until(
-            slow.vm_time_keeper
-                .restore(vmcore::vmtime::SavedState::from_vmtime(VmTime::from_100ns(
-                    10_000_000,
-                ))),
-        );
-        slow.poll();
-        let mut second = slow.read_deferred(RtcIoPort::DATA);
+        let mut token = slow.read_deferred(RtcIoPort::DATA);
+
+        // The alarm is due, but the device isn't polled for it before it is
+        // stopped, which completes the read and leaves the alarm for when the
+        // device runs again.
         let clock = slow.clock.clone();
         slow.pool.run_until(async {
             let mut stop = std::pin::pin!(slow.rtc.stop());
-            {
-                let mut clock = clock.lock();
-                clock.answer(time_on_test_day(13, 0, 30));
-                clock.times.push_back(time_on_test_day(13, 0, 30));
-            }
             assert!(futures::poll!(stop.as_mut()).is_pending());
-            clock.lock().answer(time_on_test_day(13, 0, 31));
+            clock.lock().answer(time_on_test_day(13, 0, 30));
             stop.await;
         });
-        assert_eq!(deferred_read(&mut first), Some([0x30, 0xee]));
-        assert_eq!(deferred_read(&mut second), Some([0x31, 0xee]));
-        assert!(StatusRegC::from(slow.rtc.state.cmos[CmosReg::STATUS_C]).irq_alarm());
+        assert_eq!(deferred_read(&mut token), Some([0x30, 0xee]));
+        assert!(!slow.alarm_flag());
+        assert!(slow.clock.lock().waiting.is_empty());
     }
 
     #[test]
-    fn reset_completes_deferred_reads() {
+    fn reset_completes_queued_work() {
         let mut slow = new_slow_rtc(true);
         slow.select(CmosReg::SECOND);
         let mut token = slow.read_deferred(RtcIoPort::DATA);
@@ -2161,7 +2161,7 @@ mod tests {
             for (hour, bcd_hour, binary_hour) in hours {
                 let timestamp: jiff::Timestamp =
                     format!("2026-01-01T{hour:02}:00:00Z").parse().unwrap();
-                rtc.real_time_source.set_time(timestamp.into());
+                rtc.clock().set_time(timestamp.into());
                 let expected = match status {
                     0x00 => bcd_hour,
                     0x02 => to_bcd(hour),
@@ -2191,7 +2191,7 @@ mod tests {
                 let timestamp: jiff::Timestamp = format!("2026-01-01T{start_hour:02}:59:59Z")
                     .parse()
                     .unwrap();
-                rtc.real_time_source.set_time(timestamp.into());
+                rtc.clock().set_time(timestamp.into());
                 time.tick(Duration::from_secs(2));
 
                 assert_eq!(
@@ -2214,7 +2214,7 @@ mod tests {
             for (pm_bit, expected_hour) in [(0x00, 0), (0x80, 12)] {
                 set_cmos_data(&mut rtc, CmosReg::STATUS_B, status);
                 let timestamp: jiff::Timestamp = "2026-01-01T06:00:00Z".parse().unwrap();
-                rtc.real_time_source.set_time(timestamp.into());
+                rtc.clock().set_time(timestamp.into());
                 rtc.sync_clock_to_cmos();
                 set_cmos_data(&mut rtc, CmosReg::STATUS_A, 0x06);
                 let encoded_hour = midnight_hour | pm_bit;
@@ -2253,7 +2253,7 @@ mod tests {
                 let timestamp: jiff::Timestamp = format!("2026-01-01T{start_hour:02}:59:59Z")
                     .parse()
                     .unwrap();
-                rtc.real_time_source.set_time(timestamp.into());
+                rtc.clock().set_time(timestamp.into());
                 rtc.sync_clock_to_cmos();
                 set_cmos_data(&mut rtc, CmosReg::HOUR_ALARM, alarm_hours[mode]);
                 set_cmos_data(&mut rtc, CmosReg::MINUTE_ALARM, 0);
@@ -2467,7 +2467,7 @@ mod tests {
 
                 let mut timestamp: jiff::Timestamp = format!("2026-01-01T{time}Z").parse().unwrap();
                 for expected_seconds in delays {
-                    rtc.real_time_source.set_time(timestamp.into());
+                    rtc.clock().set_time(timestamp.into());
                     rtc.sync_clock_to_cmos();
                     assert_eq!(
                         rtc.calculate_alarm_duration(),
@@ -2488,7 +2488,7 @@ mod tests {
         for status in [0x00, 0x02, 0x04, 0x06] {
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, status);
             let timestamp: jiff::Timestamp = "2026-01-01T12:00:00Z".parse().unwrap();
-            rtc.real_time_source.set_time(timestamp.into());
+            rtc.clock().set_time(timestamp.into());
             rtc.sync_clock_to_cmos();
             for invalid_field in 0..3 {
                 for (field, register) in [
@@ -2522,7 +2522,7 @@ mod tests {
         ] {
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, status);
             let timestamp: jiff::Timestamp = "2026-01-01T13:00:00Z".parse().unwrap();
-            rtc.real_time_source.set_time(timestamp.into());
+            rtc.clock().set_time(timestamp.into());
             rtc.sync_clock_to_cmos();
 
             for wildcard in 0xC0..=0xFF {

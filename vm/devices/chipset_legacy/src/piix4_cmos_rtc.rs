@@ -206,9 +206,7 @@ mod tests {
     use super::*;
     use local_clock::LocalClock;
     use local_clock::LocalClockTime;
-    use local_clock::LocalClockTimeFuture;
     use local_clock::MockLocalClock;
-    use std::future::Future;
     use std::task::Context;
     use std::task::Poll;
     use std::task::Waker;
@@ -254,14 +252,10 @@ mod tests {
         time: Option<mesh::OneshotReceiver<LocalClockTime>>,
     }
 
+    #[async_trait::async_trait]
     impl LocalClock for WaitingClock {
-        fn get_time(&mut self) -> LocalClockTime {
-            unreachable!("the time is waited for")
-        }
-
-        fn get_time_or_wait(&mut self) -> Result<LocalClockTime, LocalClockTimeFuture> {
-            let time = self.time.take().expect("one read");
-            Err(Box::pin(async move { time.await.unwrap() }))
+        async fn get_time(&mut self) -> LocalClockTime {
+            self.time.take().expect("one read").await.unwrap()
         }
 
         fn set_time(&mut self, _new_time: LocalClockTime) {}

@@ -2652,7 +2652,7 @@ async fn new_underhill_vm(
         Some(n) => n.to_ne_bytes(),
     };
 
-    let rtc_time_source = ArcMutexUnderhillLocalClock(Arc::new(Mutex::new(
+    let rtc_time_source = ArcMutexUnderhillLocalClock(Arc::new(futures::lock::Mutex::new(
         UnderhillLocalClock::new(
             get_client.clone(),
             if let Some(vmgs_client) = vmgs_client.as_ref() {

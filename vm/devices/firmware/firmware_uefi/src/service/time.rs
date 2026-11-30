@@ -102,9 +102,7 @@ impl TimeServices {
             return Err(TimeServiceError::InvalidArg);
         }
 
-        let timestamp: jiff::Timestamp = self
-            .clock
-            .get_time()
+        let timestamp: jiff::Timestamp = pal_async::local::block_on(self.clock.get_time())
             .try_into()
             .map_err(|_| TimeServiceError::Overflow)?;
         let datetime = timestamp.to_zoned(jiff::tz::TimeZone::UTC).datetime();

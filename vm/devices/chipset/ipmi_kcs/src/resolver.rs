@@ -48,8 +48,7 @@ struct TrustedClockAdapter(Box<dyn InspectableLocalClock>);
 
 impl TrustedClock for TrustedClockAdapter {
     fn unix_seconds(&mut self) -> i64 {
-        self.0
-            .get_time()
+        pal_async::local::block_on(self.0.get_time())
             .as_millis_since_unix_epoch()
             .div_euclid(1000)
     }

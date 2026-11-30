@@ -41,8 +41,9 @@ impl SystemTimeClock {
     }
 }
 
+#[async_trait::async_trait]
 impl LocalClock for SystemTimeClock {
-    fn get_time(&mut self) -> LocalClockTime {
+    async fn get_time(&mut self) -> LocalClockTime {
         LocalClockTime::from(SystemTime::now()) + self.offset_from_system_time
     }
 
@@ -77,8 +78,9 @@ impl MockLocalClock {
     }
 }
 
+#[async_trait::async_trait]
 impl LocalClock for MockLocalClock {
-    fn get_time(&mut self) -> LocalClockTime {
+    async fn get_time(&mut self) -> LocalClockTime {
         *self.time.lock()
     }
 
@@ -115,14 +117,15 @@ impl MockLocalClockAccessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pal_async::local::block_on;
 
     #[test]
     fn naive_system_time() {
         let mut clock = SystemTimeClock::new(LocalClockDelta::ZERO);
 
-        let time = clock.get_time();
+        let time = block_on(clock.get_time());
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let new_time = clock.get_time();
+        let new_time = block_on(clock.get_time());
 
         let delta = new_time - time;
 
@@ -137,7 +140,7 @@ mod tests {
     fn initial_delta() {
         let mut clock = SystemTimeClock::new(LocalClockDelta::from_millis(1000));
 
-        let time = clock.get_time();
+        let time = block_on(clock.get_time());
         let now = LocalClockTime::from(SystemTime::now());
 
         let delta = time - now;
@@ -155,9 +158,9 @@ mod tests {
 
         clock.set_time(LocalClockTime::from_millis_since_unix_epoch(0));
 
-        let time = clock.get_time();
+        let time = block_on(clock.get_time());
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let new_time = clock.get_time();
+        let new_time = block_on(clock.get_time());
 
         let delta = new_time - time;
 
