@@ -27,7 +27,7 @@ const MILLIS_IN_TWO_DAYS: i64 = 1000 * 60 * 60 * 24 * 2;
 pub struct UnderhillLocalClock {
     #[inspect(skip)]
     store: Box<dyn NonVolatileStore>,
-    host_time: HostSystemTimeAccess,
+    host_time: std::sync::Arc<HostSystemTimeAccess>,
     offset_from_host_time: LocalClockDelta,
 }
 
@@ -54,7 +54,7 @@ impl UnderhillLocalClock {
         store: Box<dyn NonVolatileStore>,
         saved_state: Option<<Self as SaveRestore>::SavedState>,
     ) -> anyhow::Result<Self> {
-        let host_time = HostSystemTimeAccess::new(get);
+        let host_time = std::sync::Arc::new(HostSystemTimeAccess::new(get));
 
         let mut this = Self {
             store,
@@ -210,28 +210,23 @@ mod host_time {
             }
 
             let new_time = self.get.host_time().await.to_jiff();
-            *self.cached_host_time.lock() = Some((now, new_time.clone()));
+            // Users of a linked clock can read the time concurrently. Don't
+            // replace a later read with an earlier one.
+            let mut cached_host_time = self.cached_host_time.lock();
+            if cached_host_time
+                .as_ref()
+                .is_none_or(|(last_query, _)| *last_query <= now)
+            {
+                *cached_host_time = Some((now, new_time.clone()));
+            }
             new_time
         }
     }
 }
 
-/// A shared [`UnderhillLocalClock`], whose lock is held while waiting for the
-/// host time, so that its users take turns as with a blocking lock.
-#[derive(Debug)]
-pub struct ArcMutexUnderhillLocalClock(
-    pub std::sync::Arc<futures::lock::Mutex<UnderhillLocalClock>>,
-);
-
-impl Inspect for ArcMutexUnderhillLocalClock {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        // Don't wait for a user that is waiting for the host.
-        match self.0.try_lock() {
-            Some(clock) => clock.inspect(req),
-            None => req.value("busy"),
-        }
-    }
-}
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
+pub struct ArcMutexUnderhillLocalClock(pub std::sync::Arc<parking_lot::Mutex<UnderhillLocalClock>>);
 
 impl ArcMutexUnderhillLocalClock {
     /// Creates a new clock that is backed by the same time source.
@@ -251,11 +246,16 @@ impl ArcMutexUnderhillLocalClock {
 #[async_trait::async_trait]
 impl LocalClock for ArcMutexUnderhillLocalClock {
     async fn get_time(&mut self) -> LocalClockTime {
-        self.0.lock().await.get_time().await
+        // Don't hold the clock while waiting for the host: another user of it
+        // may block the thread that would poll this future, waiting for the
+        // clock.
+        let host_time = self.0.lock().host_time.clone();
+        let now = host_time.now().await;
+        LocalClockTime::from(now) + self.0.lock().offset_from_host_time
     }
 
     fn set_time(&mut self, new_time: LocalClockTime) {
-        pal_async::local::block_on(self.0.lock()).set_time(new_time)
+        self.0.lock().set_time(new_time)
     }
 }
 
@@ -302,13 +302,54 @@ mod save_restore {
 mod tests {
     use super::ArcMutexUnderhillLocalClock;
     use super::UnderhillLocalClock;
+    use super::host_time::HostSystemTimeAccess;
+    use guest_emulation_device::test_utilities::Event;
+    use guest_emulation_device::test_utilities::TestGetResponses;
+    use guest_emulation_transport::test_utilities::TestGet;
     use local_clock::LocalClock;
     use local_clock::LocalClockDelta;
     use local_clock::LocalClockTime;
     use pal_async::local::block_on;
+    use parking_lot::Mutex;
     use std::sync::Arc;
+    use std::task::Context;
+    use std::task::Waker;
+    use std::time::Duration;
     use test_with_tracing::test;
     use vmcore::non_volatile_store::EphemeralNonVolatileStore;
+    use zerocopy::IntoBytes;
+
+    /// A host reply to a time request, with `unix_secs`.
+    fn time_reply(unix_secs: i64) -> TestGetResponses {
+        const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+        let utc = (unix_secs + WINDOWS_TO_UNIX_EPOCH_SECS) * 10_000_000;
+        TestGetResponses::new(Event::Response(
+            get_protocol::TimeResponse::new(0, utc, 0, false)
+                .as_bytes()
+                .to_vec(),
+        ))
+    }
+
+    /// Return a clock whose host sends `responses` to its requests, in order,
+    /// and the transport to keep while using it.
+    fn clock_with_host(responses: Vec<TestGetResponses>) -> (TestGet, ArcMutexUnderhillLocalClock) {
+        let (_, get_driver) = pal_async::DefaultPool::spawn_on_thread("get");
+        let get = block_on(
+            guest_emulation_transport::test_utilities::new_transport_pair(
+                get_driver,
+                Some(responses),
+                get_protocol::ProtocolVersion::NICKEL_REV2,
+                None,
+                None,
+            ),
+        );
+        let clock = ArcMutexUnderhillLocalClock(Arc::new(Mutex::new(UnderhillLocalClock {
+            store: EphemeralNonVolatileStore::new_boxed(),
+            host_time: Arc::new(HostSystemTimeAccess::new(get.client.clone())),
+            offset_from_host_time: LocalClockDelta::ZERO,
+        })));
+        (get, clock)
+    }
 
     #[test]
     fn linked_clocks_read_the_host() {
@@ -322,7 +363,7 @@ mod tests {
                 None,
             ),
         );
-        let clock = ArcMutexUnderhillLocalClock(Arc::new(futures::lock::Mutex::new(
+        let clock = ArcMutexUnderhillLocalClock(Arc::new(Mutex::new(
             block_on(UnderhillLocalClock::new(
                 get.client.clone(),
                 EphemeralNonVolatileStore::new_boxed(),
@@ -337,5 +378,44 @@ mod tests {
         clock.new_linked_clock().set_time(time);
         let read = block_on(clock.new_linked_clock().get_time());
         assert!(read >= time && read - time < LocalClockDelta::from_millis(10_000));
+    }
+
+    #[test]
+    fn waiting_for_the_host_does_not_hold_the_clock() {
+        // The host takes the time request and never answers it.
+        let (_get, clock) = clock_with_host(vec![TestGetResponses::default()]);
+
+        // While a read through one linked clock waits for the host, another
+        // user of the clock can take it without that read being polled again,
+        // as when it blocks the only thread that would poll the read.
+        let mut rtc = clock.new_linked_clock();
+        let mut read = rtc.get_time();
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(clock.0.try_lock().is_some());
+    }
+
+    #[test]
+    fn a_late_reply_does_not_replace_a_later_one() {
+        const FIRST: i64 = 1_767_225_600;
+        let (_get, clock) = clock_with_host(vec![time_reply(FIRST), time_reply(FIRST + 1)]);
+
+        // Two linked clocks read the time, one after the other, and the second
+        // takes its reply first.
+        let mut first_clock = clock.new_linked_clock();
+        let mut first = first_clock.get_time();
+        let _ = first.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        // Start the second read at a later instant.
+        std::thread::sleep(Duration::from_millis(1));
+        let second = block_on(clock.new_linked_clock().get_time());
+        assert_eq!(second.as_millis_since_unix_epoch(), (FIRST + 1) * 1000);
+        assert_eq!(block_on(first).as_millis_since_unix_epoch(), FIRST * 1000);
+
+        // The cache keeps the later reply.
+        let cached = block_on(clock.new_linked_clock().get_time());
+        assert_eq!(cached, second);
     }
 }
