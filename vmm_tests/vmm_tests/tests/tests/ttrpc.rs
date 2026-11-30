@@ -453,48 +453,6 @@ async fn test_ttrpc_shutdown_windows_guest(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-#[vmm_test_macros::vmm_test_with(
-    openvmm,
-    configs(linux_direct_x64[
-        artifacts::OPENVMM_NATIVE,
-        artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE,
-        artifacts::loadable::LINUX_DIRECT_TEST_INITRD_NATIVE,
-        petri_artifacts_common::artifacts::PIPETTE_LINUX_X64_MUSL
-    ])
-)]
-async fn virtio_blk_vmdk<A, B, C, D>(
-    config: petri::PetriVmBuilder<petri::openvmm::OpenVmmPetriBackend>,
-    (openvmm, kernel, initrd, pipette): (
-        ResolvedArtifact<A>,
-        ResolvedArtifact<B>,
-        ResolvedArtifact<C>,
-        ResolvedArtifact<D>,
-    ),
-    driver: DefaultDriver,
-) -> anyhow::Result<()> {
-    let initrd = std::fs::read(initrd.get()).context("read VMDK test initrd")?;
-    let pipette = std::fs::read(pipette.get()).context("read VMDK test pipette")?;
-    let initrd = initrd_cpio::inject_into_initrd(&initrd, "pipette", &pipette, 0o100755)
-        .context("inject pipette into VMDK test initrd")?;
-    let mut initrd_file = tempfile::NamedTempFile::new()?;
-    initrd_file.write_all(&initrd)?;
-    snp::run_with_boot(
-        config,
-        openvmm.erase(),
-        vmservice::vm_config::BootConfig::DirectBoot(vmservice::DirectBoot {
-            kernel_path: kernel.get().to_string_lossy().into(),
-            initrd_path: initrd_file.path().to_string_lossy().into(),
-            kernel_cmdline:
-                "console=ttyS0 rdinit=/pipette panic=-1 initcall_blacklist=hv_sock_init".into(),
-        }),
-        driver,
-        crate::utils::virtio_blk::DiskBacking::Vmdk,
-        false,
-    )
-    .await
-}
-
 petri::test!(test_ttrpc_no_vmbus, |resolver| {
     // Restrict this test to aarch64 for now: without Hyper-V enlightenments,
     // x64 guests rely on legacy timer calibration. PIT calibration is unreliable

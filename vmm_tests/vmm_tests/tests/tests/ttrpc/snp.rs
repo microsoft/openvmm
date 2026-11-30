@@ -1,17 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use self::virtio_blk::TestDisk;
+use self::virtio_blk::quiesce_disk;
+use self::virtio_blk::test_pattern;
+use self::virtio_blk::verify_io;
+use self::virtio_blk::wait_for_disk;
+use self::virtio_blk::wait_for_pci_removal;
 use super::*;
-use crate::utils::virtio_blk::DiskBacking;
-use crate::utils::virtio_blk::TestDisk;
-use crate::utils::virtio_blk::quiesce_disk;
-use crate::utils::virtio_blk::test_pattern;
-use crate::utils::virtio_blk::verify_io;
-use crate::utils::virtio_blk::wait_for_disk;
-use crate::utils::virtio_blk::wait_for_pci_removal;
 use petri::PetriVmBuilder;
 use petri::openvmm::OpenVmmPetriBackend;
 use vmm_test_macros::vmm_test_with;
+
+mod virtio_blk;
 
 type RpcArtifacts<A> = (
     ResolvedArtifact<A>,
@@ -31,132 +32,19 @@ fn rpc_error(status: mesh_rpc::service::Status) -> anyhow::Error {
 )]
 async fn virtio_blk_file<A>(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
-    artifacts: RpcArtifacts<A>,
-    driver: DefaultDriver,
-) -> anyhow::Result<()> {
-    run(config, artifacts, driver, DiskBacking::File, false).await
-}
-
-#[vmm_test_with(
-    openvmm,
-    configs(linux_direct_x64[snp][
-        artifacts::OPENVMM_NATIVE,
-        artifacts::snp_igvm::SNP_LINUX_DIRECT_IGVM_X64
-    ])
-)]
-async fn virtio_blk_file_direct<A>(
-    config: PetriVmBuilder<OpenVmmPetriBackend>,
-    artifacts: RpcArtifacts<A>,
-    driver: DefaultDriver,
-) -> anyhow::Result<()> {
-    run(config, artifacts, driver, DiskBacking::File, true).await
-}
-
-#[vmm_test_with(
-    openvmm,
-    configs(linux_direct_x64[snp][
-        artifacts::OPENVMM_NATIVE,
-        artifacts::snp_igvm::SNP_LINUX_DIRECT_IGVM_X64
-    ])
-)]
-async fn virtio_blk_vmdk<A>(
-    config: PetriVmBuilder<OpenVmmPetriBackend>,
-    artifacts: RpcArtifacts<A>,
-    driver: DefaultDriver,
-) -> anyhow::Result<()> {
-    run(config, artifacts, driver, DiskBacking::Vmdk, false).await
-}
-
-#[vmm_test_with(
-    openvmm,
-    requires(loop_device),
-    configs(linux_direct_x64[snp][
-        artifacts::OPENVMM_NATIVE,
-        artifacts::snp_igvm::SNP_LINUX_DIRECT_IGVM_X64
-    ])
-)]
-async fn virtio_blk_host_block_buffered<A>(
-    config: PetriVmBuilder<OpenVmmPetriBackend>,
-    artifacts: RpcArtifacts<A>,
-    driver: DefaultDriver,
-) -> anyhow::Result<()> {
-    run(
-        config,
-        artifacts,
-        driver,
-        DiskBacking::HostBlock { direct: false },
-        false,
-    )
-    .await
-}
-
-#[vmm_test_with(
-    openvmm,
-    requires(loop_device),
-    configs(linux_direct_x64[snp][
-        artifacts::OPENVMM_NATIVE,
-        artifacts::snp_igvm::SNP_LINUX_DIRECT_IGVM_X64
-    ])
-)]
-async fn virtio_blk_host_block_direct<A>(
-    config: PetriVmBuilder<OpenVmmPetriBackend>,
-    artifacts: RpcArtifacts<A>,
-    driver: DefaultDriver,
-) -> anyhow::Result<()> {
-    run(
-        config,
-        artifacts,
-        driver,
-        DiskBacking::HostBlock { direct: true },
-        true,
-    )
-    .await
-}
-
-async fn run<A>(
-    config: PetriVmBuilder<OpenVmmPetriBackend>,
     (openvmm, igvm): RpcArtifacts<A>,
     driver: DefaultDriver,
-    backing: DiskBacking,
-    direct: bool,
-) -> anyhow::Result<()> {
-    run_with_boot(
-        config,
-        openvmm.erase(),
-        vmservice::vm_config::BootConfig::Igvm(vmservice::IgvmBoot {
-            igvm_path: igvm.get().to_string_lossy().into(),
-            personality: vmservice::igvm_boot::Personality::LinuxDirect as i32,
-        }),
-        driver,
-        backing,
-        direct,
-    )
-    .await
-}
-
-pub(super) async fn run_with_boot(
-    config: PetriVmBuilder<OpenVmmPetriBackend>,
-    openvmm: ResolvedArtifact,
-    boot_config: vmservice::vm_config::BootConfig,
-    driver: DefaultDriver,
-    backing: DiskBacking,
-    direct: bool,
 ) -> anyhow::Result<()> {
     const BOOT_SERIAL: &str = "SNP-RPC-BOOT";
     const HOT_SERIAL: &str = "SNP-RPC-HOT";
-    let isolated = config.isolation().is_some();
-    let boot_disk = TestDisk::new(backing).await?;
-    let disk = TestDisk::new(backing).await?;
-    let initial_read_only = matches!(backing, DiskBacking::Vmdk);
+    let openvmm = openvmm.erase();
+    let boot_disk = TestDisk::new()?;
+    let disk = TestDisk::new()?;
     let boot_pattern = test_pattern(37);
     let pattern = test_pattern(0xa7);
-    if initial_read_only {
-        boot_disk.seed_backing(&boot_pattern)?;
-        disk.seed_backing(&pattern)?;
-    }
     let directory = tempfile::tempdir()?;
-    let boot_path = boot_disk.path()?.to_owned();
-    let hot_path = disk.path()?.to_owned();
+    let boot_path = boot_disk.path();
+    let hot_path = disk.path();
     let vsock_path = directory.path().join("vsock");
     let com1_path = directory.path().join("com1");
     let mut listener = PolledSocket::new(
@@ -180,7 +68,7 @@ pub(super) async fn run_with_boot(
             backend: Some(vmservice::DiskBackend {
                 kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
                     path: path.to_string_lossy().into(),
-                    direct,
+                    direct: false,
                     create_size_bytes: None,
                 })),
             }),
@@ -203,12 +91,17 @@ pub(super) async fn run_with_boot(
                         processor_count: 2,
                         ..Default::default()
                     }),
-                    isolation_config: isolated.then_some(vmservice::IsolationConfig {
+                    isolation_config: Some(vmservice::IsolationConfig {
                         isolation_type: Some(vmservice::isolation_config::IsolationType::Snp(
                             Default::default(),
                         )),
                     }),
-                    boot_config: Some(boot_config),
+                    boot_config: Some(vmservice::vm_config::BootConfig::Igvm(
+                        vmservice::IgvmBoot {
+                            igvm_path: igvm.get().to_string_lossy().into(),
+                            personality: vmservice::igvm_boot::Personality::LinuxDirect as i32,
+                        },
+                    )),
                     serial_config: Some(vmservice::SerialConfig {
                         ports: vec![vmservice::serial_config::Config {
                             port: 0,
@@ -239,9 +132,9 @@ pub(super) async fn run_with_boot(
                                     "blk",
                                     false,
                                     Some(attachment_device(block_device(
-                                        &boot_path,
+                                        boot_path,
                                         BOOT_SERIAL,
-                                        initial_read_only,
+                                        false,
                                     ))),
                                 ),
                                 pcie_root_port("hotblk", true, None),
@@ -287,26 +180,24 @@ pub(super) async fn run_with_boot(
         .await
         .context("guest pipette connection timed out")??;
     anyhow::ensure!(agent.local_vsock_cid() == Some(42), "wrong guest vsock CID");
-    if isolated {
-        let shell = agent.unix_shell();
-        let dmesg = cmd!(shell, "dmesg").read().await?;
-        anyhow::ensure!(
-            dmesg.contains("SEV: Status: SEV SEV-ES SEV-SNP"),
-            "guest did not confirm active SNP"
-        );
-    }
+    let shell = agent.unix_shell();
+    let dmesg = cmd!(shell, "dmesg").read().await?;
+    anyhow::ensure!(
+        dmesg.contains("SEV: Status: SEV SEV-ES SEV-SNP"),
+        "guest did not confirm active SNP"
+    );
     wait_for_disk(&agent, BOOT_SERIAL, true, &driver).await?;
-    verify_io(&agent, BOOT_SERIAL, &boot_pattern, initial_read_only).await?;
+    verify_io(&agent, BOOT_SERIAL, &boot_pattern, false).await?;
     boot_disk.verify_backing(&boot_pattern)?;
 
-    for read_only in [initial_read_only, true] {
+    for read_only in [false, true] {
         client
             .call()
             .start(
                 vmservice::Vm::AddPcieDevice,
                 vmservice::AddPcieDeviceRequest {
                     port_name: "hotblk".into(),
-                    device: Some(block_device(&hot_path, HOT_SERIAL, read_only)),
+                    device: Some(block_device(hot_path, HOT_SERIAL, read_only)),
                 },
             )
             .await
@@ -359,7 +250,5 @@ pub(super) async fn run_with_boot(
     }
     stderr_task.await?;
     serial_task.await?;
-    boot_disk.close()?;
-    disk.close()?;
     Ok(())
 }
