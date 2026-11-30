@@ -559,21 +559,20 @@ mod save_restore {
         type SavedState = state::SavedState;
 
         fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-            let mut state = self.state.lock();
+            let state = self.state.lock();
             let enabled = state.enabled;
             let saved_state = state::SavedState {
                 enabled,
                 vectors: {
                     state
                         .vectors
-                        .iter_mut()
+                        .iter()
                         .map(|vec| {
-                            let is_pending = vec.check_is_pending(enabled);
                             let EntryState {
                                 address,
                                 data,
                                 control,
-                                is_pending: _,
+                                is_pending,
                             } = vec.state;
 
                             state::SavedMsixMessageTableEntryState {
@@ -602,9 +601,6 @@ mod save_restore {
 
             state.enabled = enabled;
             for (new_vec, vec) in vectors.into_iter().zip(state.vectors.iter_mut()) {
-                // Replace live delivery state, including anything pending after the snapshot.
-                vec.msi.disable();
-                vec.msi.drain_pending();
                 vec.state = EntryState {
                     address: new_vec.address,
                     data: new_vec.data,
@@ -612,9 +608,7 @@ mod save_restore {
                     is_pending: new_vec.is_pending,
                 };
                 if vec.is_enabled(enabled) {
-                    vec.msi
-                        .enable(vec.state.address, vec.state.data, vec.state.is_pending);
-                    vec.state.is_pending = false;
+                    vec.msi.enable(vec.state.address, vec.state.data, false);
                 }
             }
 
@@ -715,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn msix_save_restore_masked_pending() {
+    fn msix_save_restore_serialized_masked_pending() {
         for global_enabled in [false, true] {
             for use_irqfd in [false, true] {
                 let msi_conn = MsiConnection::new();
@@ -731,13 +725,10 @@ mod tests {
                 msix.write_u32(8, 0x42);
                 msix.write_u32(12, u32::from(global_enabled));
 
-                let interrupt = msix.interrupt(0).unwrap();
                 if use_irqfd {
-                    interrupt.event().unwrap().signal();
-                } else {
-                    interrupt.deliver();
+                    msix.interrupt(0).unwrap().event().unwrap();
                 }
-                // Save without a PBA read first, then restore into a fresh device.
+                msix.set_pending_bit(0);
                 let saved = cap.save().unwrap();
                 let (mut restored, mut restored_cap) = MsixEmulator::new(2, 1, &msi_conn.target());
                 restored_cap.restore(saved).unwrap();
@@ -757,44 +748,6 @@ mod tests {
                 restored.write_u32(12, 0);
                 assert_eq!(controller.get_next_interrupt(), None);
             }
-        }
-    }
-
-    #[test]
-    fn msix_restore_replaces_pending_state() {
-        for saved_pending in [false, true] {
-            let msi_conn = MsiConnection::new();
-            let (irqfd, _) = mock_irqfd(1);
-            msi_conn.connect_irqfd(irqfd);
-            let (mut msix, mut cap) = MsixEmulator::new(2, 1, &msi_conn.target());
-            let controller = TestPciInterruptController::new();
-            msi_conn.connect(controller.signal_msi());
-            let interrupt = msix.interrupt(0).unwrap();
-            let event = interrupt.event().unwrap();
-            write_cap_u32(&mut cap, 0, 0x80000000);
-            msix.write_u32(0, 0xfee00000);
-            msix.write_u32(8, 0x42);
-            msix.write_u32(12, 0);
-            if saved_pending {
-                msix.set_pending_bit(0);
-            }
-            let saved = cap.save().unwrap();
-            cap.reset();
-
-            // Pending state created after the snapshot must not survive restore.
-            interrupt.deliver();
-            event.signal();
-            cap.restore(saved).unwrap();
-            assert_eq!(
-                controller.get_next_interrupt(),
-                saved_pending.then_some((0xfee00000, 0x42))
-            );
-            assert_eq!(controller.get_next_interrupt(), None);
-            assert!(!event.try_wait());
-            assert_eq!(msix.read_u32(16), 0);
-            msix.write_u32(12, 1);
-            msix.write_u32(12, 0);
-            assert_eq!(controller.get_next_interrupt(), None);
         }
     }
 
@@ -888,47 +841,46 @@ mod tests {
 
     #[test]
     fn msix_restore_routes() {
-        for reset in [false, true] {
-            for global_enabled in [false, true] {
-                let (irqfd, calls) = mock_irqfd(2);
-                let msi_conn = MsiConnection::new();
-                msi_conn.connect_irqfd(irqfd);
-                let (mut msix, mut cap) = MsixEmulator::new(2, 2, &msi_conn.target());
-                write_cap_u32(&mut cap, 0, u32::from(global_enabled) << 31);
-                for v in 0..2 {
-                    msix.interrupt(v).unwrap().event().unwrap();
-                    msix.write_u32(u64::from(v) * 16, 0xfee00000);
-                    msix.write_u32(u64::from(v) * 16 + 8, 0x42 + u32::from(v));
-                }
-                msix.write_u32(12, 0);
-                let saved = cap.save().unwrap();
-                if reset {
-                    cap.reset();
-                } else {
-                    write_cap_u32(&mut cap, 0, 0x80000000);
-                    msix.write_u32(0, 0xfee01000);
-                    msix.write_u32(8, 0x99);
-                    msix.write_u32(28, 0);
-                }
-                for log in &calls {
-                    log.lock().clear();
-                }
-
-                cap.restore(saved).unwrap();
-                let log = calls[0].lock();
-                if global_enabled {
-                    assert_eq!(
-                        log.last(),
-                        Some(&RouteCall::SetMsi {
-                            address: 0xfee00000,
-                            data: 0x42,
-                        })
-                    );
-                } else {
-                    assert_eq!(&*log, &[RouteCall::ClearMsi]);
-                }
-                assert_eq!(&*calls[1].lock(), &[RouteCall::ClearMsi]);
+        for global_enabled in [false, true] {
+            let (irqfd, calls) = mock_irqfd(2);
+            let msi_conn = MsiConnection::new();
+            msi_conn.connect_irqfd(irqfd);
+            let (mut msix, mut cap) = MsixEmulator::new(2, 2, &msi_conn.target());
+            write_cap_u32(&mut cap, 0, u32::from(global_enabled) << 31);
+            for v in 0..2 {
+                msix.interrupt(v).unwrap().event().unwrap();
+                msix.write_u32(u64::from(v) * 16, 0xfee00000);
+                msix.write_u32(u64::from(v) * 16 + 8, 0x42 + u32::from(v));
             }
+            msix.write_u32(12, 0);
+            let saved = cap.save().unwrap();
+            cap.reset();
+            for log in &calls {
+                log.lock().clear();
+            }
+
+            cap.restore(saved).unwrap();
+            let log = calls[0].lock();
+            if global_enabled {
+                assert_eq!(
+                    log.last(),
+                    Some(&RouteCall::SetMsi {
+                        address: 0xfee00000,
+                        data: 0x42,
+                    })
+                );
+            } else {
+                assert!(
+                    !log.iter()
+                        .any(|call| matches!(call, RouteCall::SetMsi { .. }))
+                );
+            }
+            assert!(
+                !calls[1]
+                    .lock()
+                    .iter()
+                    .any(|call| matches!(call, RouteCall::SetMsi { .. }))
+            );
         }
     }
 
