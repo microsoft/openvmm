@@ -108,18 +108,6 @@ If a write fails, OpenVMM logs the error and disconnects the file backend.
 Further console output is discarded; the backend does not automatically retry
 or reopen the file.
 
-## Passing pmem backing files
-
-Set `VirtioPmem.backend.resource_name` to use a file registered with the
-[resource-passing protocol]: a file descriptor on Unix or a file handle on
-Windows. Open the file for reading and, unless `read_only` is set, writing.
-OpenVMM uses the passed file directly, without reopening it by path.
-
-OpenVMM duplicates the registered file while processing `CreateVM`,
-`AddPcieDevice`, or `AddVpciDevice`. After the RPC succeeds, you can deregister
-the name or close the resource-passing connection without affecting the device.
-`VirtioPmem.backend.file.path` remains available for server-side file opening.
-
 ## Passing handles on Windows
 
 Some API fields reference OS handles by name. For example,
@@ -127,7 +115,8 @@ Some API fields reference OS handles by name. For example,
 impersonates for host file access. `DiskBackend.virtual_disk` names a VHD or
 VHDX handle that the client opened with `OpenVirtualDisk` and attached for raw
 access, so OpenVMM accesses the image with the client's rights rather than its
-own.
+own. `VirtioPmem.backend.resource_name` names a pre-opened pmem backing-file
+handle.
 
 Clients register these handles over the same socket using the
 [resource-passing protocol]. Because Windows Unix sockets cannot carry handles,

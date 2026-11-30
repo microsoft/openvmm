@@ -321,11 +321,7 @@ message PmemBackend {
     oneof kind {
         // A host file.
         PmemFile file = 1;
-        // Name of a backing file registered with the resource-passing protocol
-        // (see resource_passing.md): a file descriptor on Unix or a file handle
-        // on Windows. The file must be readable and, unless read_only is set,
-        // writable. OpenVMM duplicates it while processing the request; the
-        // name may be deregistered after the RPC succeeds.
+        // Name of a backing file registered with the resource-passing protocol.
         string resource_name = 2;
     }
 }
