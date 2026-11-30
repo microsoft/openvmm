@@ -2493,8 +2493,12 @@ mod tests {
 
     #[async_test]
     async fn test_nv_read_renews_attestation_report_without_rate_limit() {
+        use tpm_protocol::tpm20proto::SessionTagEnum;
+        use tpm_protocol::tpm20proto::TPM20_RH_OWNER;
+        use tpm_protocol::tpm20proto::TPM20_RS_PW;
         use tpm_protocol::tpm20proto::protocol::NvReadCmd;
         use tpm_protocol::tpm20proto::protocol::TpmCommand;
+        use tpm_protocol::tpm20proto::protocol::common::CmdAuth;
 
         #[derive(Default)]
         struct ReportHelper(AtomicUsize);
@@ -2532,9 +2536,7 @@ mod tests {
         }
 
         for version in [TpmVersion::V138, TpmVersion::V185] {
-            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
-                .await
-                .unwrap();
+            let mut tpm = new_test_tpm(version, None, None).await.unwrap();
             let helper = Arc::new(ReportHelper::default());
             tpm.ak_cert_type = TpmAkCertType::HwAttested(helper.clone());
             tpm.allow_ak_cert_renewal = true;
@@ -2593,15 +2595,11 @@ mod tests {
                 if generation > 1 {
                     tpm.attestation_report_renew_time = Some(std::time::SystemTime::now());
                 }
-                let result = tpm.mmio_write(
+                tpm.mmio_write(
                     TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + ControlArea::OFFSET_OF_START as u64,
                     &1u32.to_le_bytes(),
-                );
-                if let IoResult::Defer(mut token) = result {
-                    complete(&mut tpm, &mut token).await;
-                } else {
-                    result.unwrap();
-                }
+                )
+                .unwrap();
 
                 let mut response = [0; TPM_PAGE_SIZE];
                 tpm.rt
