@@ -92,6 +92,9 @@ tempfile.workspace = true
 fs-err.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+test_with_tracing.workspace = true
+
 [target.'cfg(windows)'.dev-dependencies]
 getrandom.workspace = true
 test_with_tracing.workspace = true

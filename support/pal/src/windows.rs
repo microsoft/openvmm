@@ -48,6 +48,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use widestring::U16CString;
+use widestring::U16String;
 use widestring::Utf16Str;
 use windows_sys::Wdk::Storage::FileSystem::NtCreateDirectoryObject;
 use windows_sys::Wdk::Storage::FileSystem::NtOpenDirectoryObject;
@@ -114,6 +115,37 @@ impl BorrowedHandleExt for BorrowedHandle<'_> {
             }
             Ok(OwnedHandle::from_raw_handle(handle))
         }
+    }
+}
+
+/// Duplicates the handle with value `handle` in this process, with the same
+/// access, returning a new owned handle.
+///
+/// This neither takes ownership of nor closes `handle`, so it cannot invalidate
+/// a handle owned elsewhere in this process. It is intended for handle values
+/// that another process duplicated into this one and passed by value.
+// `handle` is an opaque handle value passed to the kernel, not dereferenced.
+#[expect(clippy::not_unsafe_ptr_arg_deref)]
+pub fn duplicate_raw_handle(handle: RawHandle) -> Result<OwnedHandle> {
+    let mut duplicate = null_mut();
+    // SAFETY: DuplicateHandle does not take ownership of or close `handle`; an
+    // invalid value fails the call. On success, `duplicate` is a new handle
+    // owned by this process.
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        if windows_sys::Win32::Foundation::DuplicateHandle(
+            process,
+            handle,
+            process,
+            &mut duplicate,
+            0,
+            0,
+            windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+        ) == 0
+        {
+            return Err(Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(duplicate))
     }
 }
 
@@ -576,8 +608,8 @@ impl<'a> TryFrom<&'a OsStr> for UnicodeString {
     type Error = StringTooLong;
     fn try_from(value: &'a OsStr) -> std::result::Result<Self, Self::Error> {
         // FUTURE: figure out how to do this without a second allocation.
-        let value16: Vec<_> = value.encode_wide().collect();
-        Self::new(&value16)
+        let value16 = U16String::from_os_str(value);
+        Self::new(value16.as_slice())
     }
 }
 
@@ -1170,23 +1202,28 @@ pub fn disable_hard_error_dialog() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
+    use widestring::u16str;
 
     #[test]
     fn test_dos_to_nt_path() {
         let pathu = dos_to_nt_path("c:\\foo").unwrap();
-        assert!(
-            pathu
-                .as_slice()
-                .iter()
-                .copied()
-                .eq("\\??\\c:\\foo".encode_utf16())
-        );
+        assert_eq!(pathu.as_slice(), u16str!("\\??\\c:\\foo").as_slice());
     }
 
     #[test]
     fn test_alloc_unicode_string() {
         let s: UnicodeString = "abc".try_into().unwrap();
-        assert!(s.as_slice().iter().copied().eq("abc".encode_utf16()));
+        assert_eq!(s.as_slice(), u16str!("abc").as_slice());
+    }
+
+    #[test]
+    fn test_alloc_unicode_string_preserves_code_units() {
+        let value = [b'a' as u16, 0, 0xd83d, 0xde80, 0xd800];
+        let value = U16String::from_vec(value);
+        let s = UnicodeString::try_from(value.to_os_string().as_os_str()).unwrap();
+        assert_eq!(s.as_slice(), value.as_slice());
+        assert_eq!(s.length(), size_of_val(value.as_slice()));
     }
 
     #[test]
