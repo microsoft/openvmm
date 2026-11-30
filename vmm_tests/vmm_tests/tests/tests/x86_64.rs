@@ -705,6 +705,7 @@ async fn virtio_blk_device_vhdx(config: PetriVmBuilder<OpenVmmPetriBackend>) -> 
                         disk,
                         read_only: false,
                         serial: None,
+                        options: Default::default(),
                     }
                     .into_resource(),
                 ));
