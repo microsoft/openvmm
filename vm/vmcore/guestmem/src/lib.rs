@@ -66,10 +66,6 @@ struct NotMapped;
 #[error("page inaccessible in bitmap")]
 struct BitmapFailure;
 
-#[derive(Debug, Error)]
-#[error("mapping fault did not advance after successful fault resolution")]
-struct RepeatedMappingFault;
-
 /// A trait for a guest memory backing that is fully available via a virtual
 /// address mapping, as opposed to the fallback functions such as
 /// [`GuestMemoryAccess::read_fallback`].
@@ -1771,9 +1767,7 @@ impl GuestMemory {
                 return fallback(&mut param);
             };
 
-            // A fault can follow a partial copy. Retry the full operation
-            // after the backing resolves it.
-            let mut furthest_fault = None;
+            // Try until the fault fails to resolve.
             loop {
                 match f(&mut param, mapping) {
                     Ok(t) => return Ok(t),
@@ -1783,35 +1777,20 @@ impl GuestMemory {
                             return Err(GuestMemoryBackingError::other(gpa, fault));
                         }
                         trycopy::MemoryErrorKind::AccessViolation => {
-                            let offset = fault.offset();
-                            if furthest_fault.is_some_and(|furthest| offset <= furthest) {
-                                // Concurrent revocation must not cause an unbounded retry.
-                                tracelimit::warn_ratelimited!(
-                                    gpa = gpa + offset as u64,
-                                    len,
-                                    write = access_type == AccessType::Write,
-                                    fault = ?fault,
-                                    "guest-memory mapping fault did not resolve"
-                                );
-                                return Err(GuestMemoryBackingError::other(
-                                    gpa + offset as u64,
-                                    RepeatedMappingFault,
-                                ));
-                            }
                             match self.inner.imp.page_fault(
-                                gpa + offset as u64,
-                                len - offset,
+                                gpa + fault.offset() as u64,
+                                len - fault.offset(),
                                 access_type == AccessType::Write,
                                 false,
                             ) {
                                 PageFaultAction::Fail(err) => {
                                     return Err(GuestMemoryBackingError::new(
                                         err.kind,
-                                        gpa + offset as u64,
+                                        gpa + fault.offset() as u64,
                                         err.err,
                                     ));
                                 }
-                                PageFaultAction::Retry => furthest_fault = Some(offset),
+                                PageFaultAction::Retry => {}
                                 PageFaultAction::Fallback => return fallback(&mut param),
                             }
                         }
@@ -2909,9 +2888,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum ScopedFault {
         Retry,
-        RetryUnresolved,
+        RetryDelayed,
         RetryOnePage,
-        RetryAlternating,
         Fail,
         Fallback,
     }
@@ -2990,18 +2968,15 @@ mod tests {
                     self.mapping.alloc(0, self.mapping.len()).unwrap();
                     PageFaultAction::Retry
                 }
-                ScopedFault::RetryUnresolved => PageFaultAction::Retry,
+                ScopedFault::RetryDelayed => {
+                    if self.events.lock().len() == 3 {
+                        self.mapping.alloc(0, self.mapping.len()).unwrap();
+                    }
+                    PageFaultAction::Retry
+                }
                 ScopedFault::RetryOnePage => {
                     self.mapping
                         .alloc(address as usize & !(PAGE_SIZE - 1), PAGE_SIZE)
-                        .unwrap();
-                    PageFaultAction::Retry
-                }
-                ScopedFault::RetryAlternating => {
-                    let page = address as usize & !(PAGE_SIZE - 1);
-                    self.mapping.alloc(page, PAGE_SIZE).unwrap();
-                    self.mapping
-                        .unmap(if page == 0 { PAGE_SIZE } else { 0 }, PAGE_SIZE)
                         .unwrap();
                     PageFaultAction::Retry
                 }
@@ -3217,24 +3192,15 @@ mod tests {
     }
 
     #[test]
-    fn repeated_unresolved_mapping_fault_returns_io_error() {
-        let backing = Arc::new(ScopedMapping::new(false, ScopedFault::RetryUnresolved));
-        let gm = GuestMemory::new("unresolved", backing.clone());
-        let error = gm.read_plain_inner::<u64>(0).unwrap_err();
-        assert_eq!(error.gpa, 0);
-        assert!(
-            error
-                .err
-                .downcast_ref::<crate::RepeatedMappingFault>()
-                .is_some()
-        );
-        assert_eq!(backing.take_events().len(), 1);
-        backing.mapping.alloc(0, PAGE_SIZE).unwrap();
+    fn mapping_fault_retries_same_offset_until_resolved() {
+        let backing = Arc::new(ScopedMapping::new(false, ScopedFault::RetryDelayed));
+        let gm = GuestMemory::new("delayed", backing.clone());
         assert_eq!(gm.read_plain::<u64>(0).unwrap(), 0);
+        assert_eq!(backing.take_events().len(), 3);
     }
 
     #[test]
-    fn sequential_first_touch_faults_advance_the_retry_frontier() {
+    fn sequential_first_touch_faults_resolve_multiple_pages() {
         let mut backing = ScopedMapping::new(false, ScopedFault::RetryOnePage);
         let pages = 11;
         backing.mapping = SparseMapping::new(pages * PAGE_SIZE).unwrap();
@@ -3244,18 +3210,6 @@ mod tests {
         gm.read_at(0, &mut bytes).unwrap();
         assert!(bytes.iter().all(|byte| *byte == 0));
         assert_eq!(backing.take_events().len(), pages);
-    }
-
-    #[test]
-    fn alternating_mapping_faults_without_forward_progress_return_io_error() {
-        let backing = Arc::new(ScopedMapping::new(false, ScopedFault::RetryAlternating));
-        let gm = GuestMemory::new("alternating", backing.clone());
-        let mut bytes = vec![0; 2 * PAGE_SIZE];
-        let error = gm.read_at(0, &mut bytes).unwrap_err();
-        assert_eq!(error.kind(), crate::GuestMemoryErrorKind::Other);
-        assert_eq!(backing.take_events().len(), 2);
-        backing.mapping.alloc(0, 2 * PAGE_SIZE).unwrap();
-        gm.read_at(0, &mut bytes).unwrap();
     }
 
     #[test]
