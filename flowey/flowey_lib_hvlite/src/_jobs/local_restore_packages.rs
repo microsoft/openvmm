@@ -51,10 +51,7 @@ impl SimpleFlowNode for Node {
                     .into_side_effect(),
                 );
             }
-            if matches!(
-                ctx.platform(),
-                FlowPlatform::Windows | FlowPlatform::Linux(_)
-            ) {
+            if matches!(ctx.platform(), FlowPlatform::Windows) {
                 deps.push(ctx.reqv(|done| {
                     crate::init_openvmm_magicpath_symcrypt_windows::Request { arch, done }
                 }));
