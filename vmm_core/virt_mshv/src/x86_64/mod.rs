@@ -713,7 +713,7 @@ impl virt::X86Partition for MshvPartition {
         self.inner.request_apic_interrupt(request)
     }
 
-    fn as_signal_apic(&self, _vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt> {
+    fn as_signal_apic(&self, _vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
         self.inner.clone()
     }
 
@@ -786,7 +786,7 @@ impl virt::DeviceBuilder for MshvPartition {
 impl MshvPartitionInner {
     fn request_apic_interrupt(&self, request: ApicInterrupt) {
         let interrupt = request;
-        let control = interrupt.hv_interrupt_control();
+        let control = virt::irqcon::hv_interrupt_control(interrupt);
         let mshv_req = InterruptRequest {
             interrupt_type: control.interrupt_type().0,
             apic_id: interrupt.destination.into(),
@@ -806,7 +806,7 @@ impl MshvPartitionInner {
     }
 }
 
-impl vmcore::msi::SignalApicInterrupt for MshvPartitionInner {
+impl vmcore::apic::SignalApicInterrupt for MshvPartitionInner {
     fn signal_apic_interrupt(&self, request: ApicInterrupt) {
         self.request_apic_interrupt(request);
     }

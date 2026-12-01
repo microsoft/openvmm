@@ -696,7 +696,7 @@ impl virt::X86Partition for WhpPartition {
         }
     }
 
-    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt> {
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
         self.with_vtl(vtl).clone()
     }
 

@@ -439,7 +439,7 @@ mod x86 {
     use tracing_helpers::ErrorValueExt;
     use virt::irqcon::ApicInterrupt;
 
-    impl vmcore::msi::SignalApicInterrupt for WhpPartitionAndVtl {
+    impl vmcore::apic::SignalApicInterrupt for WhpPartitionAndVtl {
         fn signal_apic_interrupt(&self, request: ApicInterrupt) {
             if let Err(err) = self.partition.interrupt(self.vtl, request) {
                 tracelimit::warn_ratelimited!(

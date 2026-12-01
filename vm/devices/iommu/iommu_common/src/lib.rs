@@ -409,12 +409,12 @@ pub enum InterruptRemapOutcome {
     /// Decode the original MSI without remapping.
     PassThrough,
     /// Deliver the resolved interrupt from the interrupt remapping table.
-    Remapped(vmcore::msi::ApicInterrupt),
+    Remapped(vmcore::apic::ApicInterrupt),
 }
 
 impl InterruptRemapOutcome {
     /// Resolves a remapping decision at the raw-MSI ingress boundary.
-    pub fn resolve(self, message: vmcore::msi::MsiMessage) -> Option<vmcore::msi::ApicInterrupt> {
+    pub fn resolve(self, message: vmcore::msi::MsiMessage) -> Option<vmcore::apic::ApicInterrupt> {
         match self {
             Self::PassThrough => message.decode_x86(),
             Self::Remapped(interrupt) => Some(interrupt),
@@ -427,20 +427,23 @@ impl InterruptRemapOutcome {
 /// Disabled remapping returns [`InterruptRemapOutcome::PassThrough`].
 /// On a fault, queue the IOMMU-specific event before returning `None`.
 pub trait InterruptRemapper: Send + Sync {
-    /// Translate an MSI address/data pair for a device.
+    /// Translate a raw MSI message for a device.
     ///
     /// Returns a passthrough decision or a remapped APIC interrupt, or `None`
     /// if the MSI should be masked (remapping fault or abort).
-    fn remap_msi(&self, device_id: u16, address: u64, data: u32) -> Option<InterruptRemapOutcome>;
+    fn remap_msi(
+        &self,
+        device_id: u16,
+        message: vmcore::msi::MsiMessage,
+    ) -> Option<InterruptRemapOutcome>;
 
     /// Resolves a guest MSI into the APIC interrupt accepted by a backend.
     fn resolve_msi(
         &self,
         device_id: u16,
         message: vmcore::msi::MsiMessage,
-    ) -> Option<vmcore::msi::ApicInterrupt> {
-        self.remap_msi(device_id, message.address, message.data)?
-            .resolve(message)
+    ) -> Option<vmcore::apic::ApicInterrupt> {
+        self.remap_msi(device_id, message)?.resolve(message)
     }
 
     /// Register a route for invalidation callbacks.

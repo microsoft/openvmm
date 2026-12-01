@@ -79,7 +79,7 @@ impl WhpPartitionInner {
                 });
             }
             LocalApicKind::Offloaded => {
-                let control = interrupt.hv_interrupt_control();
+                let control = virt::irqcon::hv_interrupt_control(interrupt);
 
                 // WHP interrupt type has the same format as mshv interrupt type.
                 let interrupt_type = whp::abi::WHV_INTERRUPT_TYPE(control.interrupt_type().0);

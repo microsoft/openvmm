@@ -421,7 +421,7 @@ impl LocalApicSet {
     /// Calls `wake` for each processor that should handle the interrupt.
     pub fn request_apic_interrupt(
         &self,
-        interrupt: vmcore::msi::ApicInterrupt,
+        interrupt: vmcore::apic::ApicInterrupt,
         wake: impl FnMut(VpIndex),
     ) {
         self.global.request_interrupt(
@@ -2750,7 +2750,7 @@ mod tests {
                 apic
             })
             .collect();
-        let mut interrupt = vmcore::msi::ApicInterrupt {
+        let mut interrupt = vmcore::apic::ApicInterrupt {
             destination: 0x8001,
             logical: false,
             delivery_mode: DeliveryMode::FIXED,

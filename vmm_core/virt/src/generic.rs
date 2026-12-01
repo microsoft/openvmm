@@ -587,7 +587,7 @@ pub trait X86Partition: Partition {
     fn request_apic_interrupt(&self, vtl: Vtl, interrupt: ApicInterrupt);
 
     /// Returns the resolved APIC interrupt target for the specified VTL.
-    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt>;
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt>;
 
     /// Gets the IO-APIC routing control for VTL0.
     fn ioapic_routing(&self) -> Arc<dyn IoApicRouting>;

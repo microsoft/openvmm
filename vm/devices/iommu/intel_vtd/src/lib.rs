@@ -90,6 +90,7 @@ use spec::scalable::ScalableRootEntry;
 use spec::scalable::ScalableValidationError;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use vmcore::msi::MsiMessage;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::Immutable;
@@ -485,7 +486,7 @@ impl VtdSharedState {
     /// Create a per-device MSI remapping wrapper.
     pub fn wrap_signal_msi(
         self: &Arc<Self>,
-        inner: Arc<dyn vmcore::msi::SignalApicInterrupt>,
+        inner: Arc<dyn vmcore::apic::SignalApicInterrupt>,
     ) -> Arc<VtdSignalMsi> {
         Arc::new(VtdSignalMsi {
             shared: self.clone(),
@@ -1000,9 +1001,9 @@ impl VtdSharedState {
         &self,
         state: &VtdState,
         source_id: u16,
-        address: u64,
-        data: u32,
+        message: MsiMessage,
     ) -> Result<iommu_common::InterruptRemapOutcome, VtdFault> {
+        let MsiMessage { address, data } = message;
         let gsts = state.gsts;
         if !gsts.ires() {
             // IR disabled — pass through.
@@ -1187,7 +1188,7 @@ impl VtdSharedState {
             irte_lo.xapic_destination() as u32
         };
 
-        iommu_common::InterruptRemapOutcome::Remapped(vmcore::msi::ApicInterrupt {
+        iommu_common::InterruptRemapOutcome::Remapped(vmcore::apic::ApicInterrupt {
             destination: dst,
             logical: irte_lo.dm(),
             delivery_mode: x86defs::apic::DeliveryMode(irte_lo.dlm()),
@@ -1540,7 +1541,7 @@ impl VtdTranslator {
 /// through the Interrupt Remapping Table.
 pub struct VtdSignalMsi {
     shared: Arc<VtdSharedState>,
-    inner: Arc<dyn vmcore::msi::SignalApicInterrupt>,
+    inner: Arc<dyn vmcore::apic::SignalApicInterrupt>,
 }
 
 impl SignalMsi for VtdSignalMsi {
@@ -1551,16 +1552,13 @@ impl SignalMsi for VtdSignalMsi {
             return;
         };
         let source_id = device_id as u16;
+        let message = MsiMessage { address, data };
 
         let state = self.shared.state.read();
-        match self
-            .shared
-            .remap_msi_locked(&state, source_id, address, data)
-        {
+        match self.shared.remap_msi_locked(&state, source_id, message) {
             Ok(outcome) => {
                 drop(state);
-                if let Some(interrupt) = outcome.resolve(vmcore::msi::MsiMessage { address, data })
-                {
+                if let Some(interrupt) = outcome.resolve(message) {
                     self.inner.signal_apic_interrupt(interrupt);
                 }
             }
@@ -1584,11 +1582,10 @@ impl iommu_common::InterruptRemapper for VtdSharedState {
     fn remap_msi(
         &self,
         device_id: u16,
-        address: u64,
-        data: u32,
+        message: MsiMessage,
     ) -> Option<iommu_common::InterruptRemapOutcome> {
         let state = self.state.read();
-        match self.remap_msi_locked(&state, device_id, address, data) {
+        match self.remap_msi_locked(&state, device_id, message) {
             Ok(result) => Some(result),
             Err(fault) => {
                 drop(state);
@@ -1599,8 +1596,8 @@ impl iommu_common::InterruptRemapper for VtdSharedState {
                 // lookup and records faults at delivery time.
                 tracelimit::warn_ratelimited!(
                     device_id,
-                    address,
-                    data,
+                    address = message.address,
+                    data = message.data,
                     error = &fault as &dyn std::error::Error,
                     "vtd: interrupt remapping fault on registered-route delivery, dropping interrupt"
                 );
@@ -3521,8 +3518,16 @@ mod tests {
         let addr = 0xFEE0_0010u64;
         let data = 0u32;
         let state = shared.state.read();
-        let iommu_common::InterruptRemapOutcome::Remapped(interrupt) =
-            shared.remap_msi_locked(&state, 0x0000, addr, data).unwrap()
+        let iommu_common::InterruptRemapOutcome::Remapped(interrupt) = shared
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: addr,
+                    data,
+                },
+            )
+            .unwrap()
         else {
             panic!("expected remapping");
         };
@@ -3560,7 +3565,16 @@ mod tests {
 
                 let addr = 0xFEE0_0010u64;
                 let state = shared.state.read();
-                let request = shared.remap_msi_locked(&state, 0x0000, addr, 0).unwrap();
+                let request = shared
+                    .remap_msi_locked(
+                        &state,
+                        0x0000,
+                        MsiMessage {
+                            address: addr,
+                            data: 0,
+                        },
+                    )
+                    .unwrap();
                 let iommu_common::InterruptRemapOutcome::Remapped(interrupt) = request else {
                     panic!("remapped interrupt must not be re-encoded as an MSI");
                 };
@@ -3585,7 +3599,14 @@ mod tests {
         // IR not enabled — pass through.
         let state = shared.state.read();
         let request = shared
-            .remap_msi_locked(&state, 0, 0xFEE0_1234, 0x42)
+            .remap_msi_locked(
+                &state,
+                0,
+                MsiMessage {
+                    address: 0xFEE0_1234,
+                    data: 0x42,
+                },
+            )
             .unwrap();
         assert_eq!(request, iommu_common::InterruptRemapOutcome::PassThrough);
     }
@@ -3604,7 +3625,14 @@ mod tests {
 
         let compat_addr = 0xFEE0_0000u64;
         assert_eq!(
-            iommu_common::InterruptRemapper::remap_msi(&*shared, 0x00A0, compat_addr, 0x31),
+            iommu_common::InterruptRemapper::remap_msi(
+                &*shared,
+                0x00A0,
+                MsiMessage {
+                    address: compat_addr,
+                    data: 0x31,
+                },
+            ),
             Some(iommu_common::InterruptRemapOutcome::PassThrough)
         );
 
@@ -3623,7 +3651,7 @@ mod tests {
         let request = iommu_common::InterruptRemapper::resolve_msi(
             &*shared,
             0x00A0,
-            vmcore::msi::MsiMessage {
+            MsiMessage {
                 address: 0xFEE0_0010,
                 data: 0,
             },
@@ -3651,7 +3679,14 @@ mod tests {
         let addr = 0xFEE0_0010u64;
         let state = shared.state.read();
         let err = shared
-            .remap_msi_locked(&state, 0x0000, addr, 0)
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: addr,
+                    data: 0,
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, VtdFault::IrteNotPresent { .. }));
     }
@@ -3678,7 +3713,14 @@ mod tests {
 
         let state = shared.state.read();
         let err = shared
-            .remap_msi_locked(&state, 0x0000, 0xFEE0_0010, 0)
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: 0xFEE0_0010,
+                    data: 0,
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, VtdFault::IrteReservedField { .. }));
     }
@@ -3745,7 +3787,14 @@ mod tests {
         let addr = 0xFEE0_0000u64; // bit 4 = 0
         let state = shared.state.read();
         let err = shared
-            .remap_msi_locked(&state, 0x0000, addr, 0)
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: addr,
+                    data: 0,
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, VtdFault::CompatibilityFormatBlocked { .. }));
     }
@@ -3774,7 +3823,16 @@ mod tests {
 
         let addr = 0xFEE0_0000u64; // bit 4 = 0
         let state = shared.state.read();
-        let request = shared.remap_msi_locked(&state, 0x0000, addr, 0x42).unwrap();
+        let request = shared
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: addr,
+                    data: 0x42,
+                },
+            )
+            .unwrap();
         assert_eq!(request, iommu_common::InterruptRemapOutcome::PassThrough);
     }
 
@@ -3808,11 +3866,29 @@ mod tests {
         let state = shared.state.read();
 
         // Matching SID should succeed.
-        assert!(shared.remap_msi_locked(&state, 0x0100, addr, 0).is_ok());
+        assert!(
+            shared
+                .remap_msi_locked(
+                    &state,
+                    0x0100,
+                    MsiMessage {
+                        address: addr,
+                        data: 0
+                    }
+                )
+                .is_ok()
+        );
 
         // Non-matching SID should fail.
         let err = shared
-            .remap_msi_locked(&state, 0x0200, addr, 0)
+            .remap_msi_locked(
+                &state,
+                0x0200,
+                MsiMessage {
+                    address: addr,
+                    data: 0,
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, VtdFault::SourceValidationFailed { .. }));
     }
@@ -3953,8 +4029,8 @@ mod tests {
         struct RecordingMsi {
             last_destination: AtomicU64,
         }
-        impl vmcore::msi::SignalApicInterrupt for RecordingMsi {
-            fn signal_apic_interrupt(&self, interrupt: vmcore::msi::ApicInterrupt) {
+        impl vmcore::apic::SignalApicInterrupt for RecordingMsi {
+            fn signal_apic_interrupt(&self, interrupt: vmcore::apic::ApicInterrupt) {
                 self.last_destination
                     .store(interrupt.destination.into(), Ordering::SeqCst);
             }
@@ -3987,8 +4063,8 @@ mod tests {
         struct CountingMsi {
             count: AtomicU32,
         }
-        impl vmcore::msi::SignalApicInterrupt for CountingMsi {
-            fn signal_apic_interrupt(&self, _interrupt: vmcore::msi::ApicInterrupt) {
+        impl vmcore::apic::SignalApicInterrupt for CountingMsi {
+            fn signal_apic_interrupt(&self, _interrupt: vmcore::apic::ApicInterrupt) {
                 self.count.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -4075,7 +4151,7 @@ mod tests {
 
         // -- Recording MSI sink to verify interrupt delivery --
         struct RecordingMsi {
-            last: Mutex<Option<vmcore::msi::ApicInterrupt>>,
+            last: Mutex<Option<vmcore::apic::ApicInterrupt>>,
             count: AtomicU32,
         }
         impl RecordingMsi {
@@ -4088,14 +4164,14 @@ mod tests {
         }
         impl SignalMsi for RecordingMsi {
             fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-                if let Some(interrupt) = (vmcore::msi::MsiMessage { address, data }).decode_x86() {
-                    vmcore::msi::SignalApicInterrupt::signal_apic_interrupt(self, interrupt);
+                if let Some(interrupt) = (MsiMessage { address, data }).decode_x86() {
+                    vmcore::apic::SignalApicInterrupt::signal_apic_interrupt(self, interrupt);
                 }
             }
         }
 
-        impl vmcore::msi::SignalApicInterrupt for RecordingMsi {
-            fn signal_apic_interrupt(&self, request: vmcore::msi::ApicInterrupt) {
+        impl vmcore::apic::SignalApicInterrupt for RecordingMsi {
+            fn signal_apic_interrupt(&self, request: vmcore::apic::ApicInterrupt) {
                 *self.last.lock() = Some(request);
                 self.count.fetch_add(1, Ordering::SeqCst);
             }

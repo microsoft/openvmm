@@ -82,7 +82,7 @@ pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
 
     /// Gets the resolved APIC interrupt target for `vtl`.
     #[cfg(guest_arch = "x86_64")]
-    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt>;
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt>;
 
     /// Gets the [`virt::irqcon::IoApicRouting`] interface.
     #[cfg(guest_arch = "x86_64")]
@@ -240,7 +240,7 @@ where
     }
 
     #[cfg(guest_arch = "x86_64")]
-    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt> {
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
         self.as_signal_apic(vtl)
     }
 

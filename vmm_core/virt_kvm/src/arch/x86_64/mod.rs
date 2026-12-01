@@ -823,7 +823,7 @@ impl virt::X86Partition for KvmPartition {
         self.inner.request_apic_interrupt(request);
     }
 
-    fn as_signal_apic(&self, _vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt> {
+    fn as_signal_apic(&self, _vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
         self.inner.clone()
     }
 
@@ -2051,7 +2051,7 @@ impl GuestEventPort for KvmGuestEventPort {
     }
 }
 
-impl vmcore::msi::SignalApicInterrupt for KvmPartitionInner {
+impl vmcore::apic::SignalApicInterrupt for KvmPartitionInner {
     fn signal_apic_interrupt(&self, request: ApicInterrupt) {
         self.request_apic_interrupt(request);
     }

@@ -941,7 +941,7 @@ impl X86Partition for UhPartition {
             .request_apic_interrupt(vtl.try_into().expect("higher vtl not configured"), request)
     }
 
-    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::msi::SignalApicInterrupt> {
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
         Arc::new(UhInterruptTarget {
             partition: self.inner.clone(),
             vtl: vtl.try_into().expect("higher vtl not configured"),
@@ -1399,7 +1399,7 @@ struct UhInterruptTarget {
 }
 
 #[cfg(guest_arch = "x86_64")]
-impl vmcore::msi::SignalApicInterrupt for UhInterruptTarget {
+impl vmcore::apic::SignalApicInterrupt for UhInterruptTarget {
     fn signal_apic_interrupt(&self, request: ApicInterrupt) {
         self.partition.request_apic_interrupt(self.vtl, request);
     }
@@ -1416,7 +1416,7 @@ impl UhPartitionInner {
             });
         } else {
             if let Err(err) = self.hcl.request_interrupt(
-                interrupt.hv_interrupt_control(),
+                virt::irqcon::hv_interrupt_control(interrupt),
                 interrupt.destination.into(),
                 interrupt.vector.into(),
                 vtl,

@@ -735,7 +735,7 @@ fn test_route_retranslation_precedes_wait_and_can_reenter_state() {
         let initial = iommu_common::InterruptRemapper::resolve_msi(
             &*shared,
             0,
-            vmcore::msi::MsiMessage {
+            MsiMessage {
                 address: 0xfee00010,
                 data: 0,
             },
@@ -767,7 +767,7 @@ fn test_route_retranslation_precedes_wait_and_can_reenter_state() {
                     let translated = iommu_common::InterruptRemapper::resolve_msi(
                         &*shared,
                         0,
-                        vmcore::msi::MsiMessage {
+                        MsiMessage {
                             address: 0xfee00010,
                             data: 0,
                         },

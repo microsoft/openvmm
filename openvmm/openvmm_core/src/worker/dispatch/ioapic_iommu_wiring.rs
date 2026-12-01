@@ -239,7 +239,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use test_with_tracing::test;
     use virt::irqcon::IrqRoutes;
-    use vmcore::msi::ApicInterrupt;
+    use vmcore::apic::ApicInterrupt;
 
     #[derive(Default)]
     struct RecordingIoApicRouting {
@@ -300,12 +300,7 @@ mod tests {
     }
 
     impl InterruptRemapper for TestRemapper {
-        fn remap_msi(
-            &self,
-            device_id: u16,
-            _address: u64,
-            data: u32,
-        ) -> Option<InterruptRemapOutcome> {
+        fn remap_msi(&self, device_id: u16, message: MsiMessage) -> Option<InterruptRemapOutcome> {
             self.seen_device_ids.lock().push(device_id);
             if self.fault.load(Ordering::SeqCst) {
                 return None;
@@ -317,7 +312,7 @@ mod tests {
                 delivery_mode: virt::irqcon::DeliveryMode::FIXED,
                 destination: 0x1234_8000,
                 logical: true,
-                vector: (data + self.data_delta.load(Ordering::SeqCst)) as u8,
+                vector: (message.data + self.data_delta.load(Ordering::SeqCst)) as u8,
                 level_triggered: false,
                 asserted: false,
             }))

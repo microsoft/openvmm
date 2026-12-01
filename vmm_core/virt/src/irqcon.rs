@@ -3,12 +3,35 @@
 
 //! Types related to supporting an interrupt controller.
 
-pub use vmcore::msi::ApicInterrupt;
+pub use vmcore::apic::ApicInterrupt;
 pub use x86defs::apic::DeliveryMode;
 
 use inspect::Inspect;
 use parking_lot::Mutex;
 use std::fmt::Debug;
+
+/// Constructs the Microsoft hypervisor interrupt control for an APIC interrupt.
+///
+/// Unsupported delivery modes produce an invalid control for the hypervisor to
+/// reject, just like other invalid interrupt parameters.
+pub fn hv_interrupt_control(interrupt: ApicInterrupt) -> hvdef::HvInterruptControl {
+    use hvdef::HvInterruptType;
+
+    let ty = match interrupt.delivery_mode {
+        DeliveryMode::FIXED => HvInterruptType::HvX64InterruptTypeFixed,
+        DeliveryMode::LOWEST_PRIORITY => HvInterruptType::HvX64InterruptTypeLowestPriority,
+        DeliveryMode::SMI => HvInterruptType::HvX64InterruptTypeSmi,
+        DeliveryMode::REMOTE_READ => HvInterruptType::HvX64InterruptTypeRemoteRead,
+        DeliveryMode::NMI => HvInterruptType::HvX64InterruptTypeNmi,
+        DeliveryMode::INIT => HvInterruptType::HvX64InterruptTypeInit,
+        DeliveryMode::SIPI => HvInterruptType::HvX64InterruptTypeSipi,
+        _ => HvInterruptType(!0),
+    };
+    hvdef::HvInterruptControl::new()
+        .with_interrupt_type(ty)
+        .with_x86_level_triggered(interrupt.level_triggered)
+        .with_x86_logical_destination_mode(interrupt.logical)
+}
 
 /// Backend routing for resolved APIC interrupts from an IO-APIC.
 ///
@@ -116,30 +139,28 @@ mod tests {
             (DeliveryMode::SIPI, HvInterruptType::HvX64InterruptTypeSipi),
             (DeliveryMode::EXTINT, HvInterruptType(!0)),
         ] {
-            let control = ApicInterrupt {
+            let control = hv_interrupt_control(ApicInterrupt {
                 delivery_mode: mode,
                 destination: 3,
                 logical: true,
                 vector: 0x40,
                 level_triggered: true,
                 asserted: true,
-            }
-            .hv_interrupt_control();
+            });
 
             assert_eq!(control.interrupt_type(), expected, "{mode:?}");
             assert!(control.x86_level_triggered(), "{mode:?}");
             assert!(control.x86_logical_destination_mode(), "{mode:?}");
         }
 
-        let edge_physical = ApicInterrupt {
+        let edge_physical = hv_interrupt_control(ApicInterrupt {
             delivery_mode: DeliveryMode::FIXED,
             destination: 3,
             logical: false,
             vector: 0x40,
             level_triggered: false,
             asserted: false,
-        }
-        .hv_interrupt_control();
+        });
         assert!(!edge_physical.x86_level_triggered());
         assert!(!edge_physical.x86_logical_destination_mode());
     }

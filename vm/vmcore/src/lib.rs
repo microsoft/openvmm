@@ -9,6 +9,7 @@
 // Needed for `save_restore_derive`.
 extern crate self as vmcore;
 
+pub mod apic;
 pub mod device_state;
 pub mod interrupt;
 pub mod irqfd;

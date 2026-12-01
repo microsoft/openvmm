@@ -9,9 +9,9 @@ use pci_core::msi::SignalMsi;
 use std::sync::Arc;
 use virt::X86Partition;
 use vm_topology::processor::VpIndex;
+use vmcore::apic::SignalApicInterrupt;
 use vmcore::line_interrupt::LineSetTarget;
 use vmcore::msi::MsiMessage;
-use vmcore::msi::SignalApicInterrupt;
 
 /// Decodes non-remapped guest MSIs before resolved APIC delivery.
 pub struct ApicMsiTarget {
@@ -61,7 +61,7 @@ mod tests {
     use super::*;
     use parking_lot::Mutex;
     use test_with_tracing::test;
-    use vmcore::msi::ApicInterrupt;
+    use vmcore::apic::ApicInterrupt;
     use x86defs::apic::DeliveryMode;
     use x86defs::msi::MsiAddress;
     use x86defs::msi::MsiData;
