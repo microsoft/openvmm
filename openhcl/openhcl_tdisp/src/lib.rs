@@ -169,9 +169,9 @@ pub trait TdispResourceValidationInterface: Send + Sync {
         range_id: u16,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + Sync + 'a>>;
 
-    /// Make an MMIO range that stays shared with the host reachable from
-    /// `target_vtl`. Only needed on platforms where the lower VTL can't reach
-    /// device MMIO until it's accepted, so by default this does nothing.
+    /// Lets `target_vtl` reach an MMIO range that stays shared with the host.
+    /// Most platforms don't need this, so by default it does nothing. VBS does,
+    /// because VTL0 can't reach device MMIO until VTL2 accepts it.
     ///
     /// * `target_vtl` - The VTL to make the range reachable from.
     /// * `base_gpa` - The base guest physical address of the MMIO range.
@@ -235,10 +235,9 @@ pub trait TdispResourceValidationInterface: Send + Sync {
 ///   to.
 /// * `vtom` - The address mask with the VTOM bit set, marking where VTOM
 ///   addresses start in the CVM. `None` on a partition without one.
-/// * `instance_id` - The instance ID of the VPCI bus the device is on. The VBS
-///   validator derives the hypervisor's logical device ID from it. That's
-///   temporary, to enable the VBS TDISP flows, which will eventually use the
-///   same guest device ID as the other platforms.
+/// * `instance_id` - The instance ID of the device's VPCI bus. For now, the
+///   VBS validator uses it to identify the device to the hypervisor. VBS will
+///   eventually use the same device ID as SNP and TDX.
 /// * `vtl0_mmio` - Where the guest may place device BARs. The VBS validator
 ///   only accepts BARs inside these ranges.
 /// * `is_test_environment` - `true` if running in a test environment.

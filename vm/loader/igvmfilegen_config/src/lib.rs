@@ -1068,11 +1068,9 @@ mod test {
         assert!(checked > 0);
     }
 
-    /// `allow_unattested_devices` lets the relay offer devices that nothing
-    /// attests, as a temporary measure for SIVMs. Only the SIVM product may
-    /// enable it, and only on VBS, as OpenHCL rejects it on SNP and TDX. This
-    /// catches the flag being copied into another manifest, such as a CVM
-    /// release one.
+    /// Only the SIVM manifests may allow unattested devices, and only on VBS.
+    /// This catches the setting being copied into another manifest by mistake,
+    /// such as a CVM release one.
     #[test]
     fn only_sivm_allows_unattested_devices() {
         let mut allowed = 0;

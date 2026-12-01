@@ -18,15 +18,15 @@ use tdisp::devicereport::TdiReportStruct;
 
 /// VBS implementation of [`TdispResourceValidationInterface`].
 ///
-/// On VBS the hypervisor denies DMA from every device assigned to the
-/// partition until it's authorized through the vTSM (virtual TSM). Each
-/// validator is created for one device, so unblocking DMA authorizes that
-/// device, blocking DMA unauthorizes it, and the `device_id` arguments are
-/// unused.
+/// On VBS, the hypervisor blocks DMA from an assigned device until the vTSM
+/// (virtual TSM) authorizes it. Unblocking DMA authorizes the device, and
+/// blocking DMA revokes it. Each validator handles one device, so it ignores
+/// the device IDs it's given.
 ///
-/// VTL0 also can't reach the device's BARs until VTL2 accepts them, each time
-/// the host maps them. VBS can't make device MMIO private, so BARs are only
-/// accepted shared and unblocking MMIO fails. The other operations do nothing.
+/// VTL0 also can't reach the device's BARs until VTL2 accepts them, and the
+/// host maps them again on every activation. VBS can't make device MMIO
+/// private, so BARs are only accepted as shared, and unblocking MMIO fails.
+/// The other operations do nothing.
 pub struct TdispVbsResourceValidator {
     hvcall: MshvHvcall,
     logical_device_id: u64,
@@ -50,7 +50,7 @@ impl TdispVbsResourceValidator {
         })
     }
 
-    /// Authorizes the device's DMA, or unauthorizes it if `authorize` is false.
+    /// Authorizes the device's DMA, or revokes it if `authorize` is false.
     fn authorize_device_io(&self, authorize: bool) -> anyhow::Result<()> {
         self.hvcall
             .authorize_device_io(self.logical_device_id, authorize)
@@ -68,15 +68,15 @@ impl TdispVbsResourceValidator {
     }
 }
 
-/// The hypervisor's logical ID for function 0 on the VPCI bus with
-/// `instance_id`. The guest's VPCI driver derives it the same way.
+/// Returns the hypervisor's ID for function 0 on the VPCI bus with
+/// `instance_id`. The guest's VPCI driver computes it the same way.
 fn logical_device_id(instance_id: &Guid) -> u64 {
     u64::from(instance_id.data2) << 16 | u64::from(instance_id.data3 & 0xfff8)
 }
 
-/// Accepts the pages of `range` that the host maps, shared, and returns the
-/// ones it doesn't. The host emulates those, so they stay unaccepted: VTL0
-/// accesses to them trap to VTL2, which forwards them to the host.
+/// Accepts the pages in `range` as shared, and returns the ones the host hasn't
+/// mapped. The host emulates those pages, so they're left unaccepted. VTL0
+/// accesses to them then trap to VTL2, which forwards them to the host.
 fn accept_mapped_pages(
     hvcall: &MshvHvcall,
     range: MemoryRange,
@@ -153,7 +153,8 @@ impl TdispResourceValidationInterface for TdispVbsResourceValidator {
         length_in_bytes: u64,
         range_id: u16,
     ) -> anyhow::Result<()> {
-        // Checking the range against VTL0 MMIO also keeps `bounding` from panicking.
+        // The guest picks the address, so check it first. This also keeps the
+        // rounding to whole pages below from overflowing.
         let end = base_gpa.saturating_add(length_in_bytes);
         anyhow::ensure!(
             self.vtl0_mmio
@@ -197,11 +198,9 @@ impl TdispResourceValidationInterface for TdispVbsResourceValidator {
 
 #[cfg(test)]
 mod tests {
-    /// The ID is bytes 4-7 of the bus's instance ID with the function bits
-    /// cleared, as the guest's VPCI driver derives it. All three function bits
-    /// are set, so a mask that clears only some of them fails. The expected
-    /// value is the ID a host assigned to a bus whose instance ID differs only
-    /// in those bits.
+    /// The expected ID came from a real host. Its bus had the same instance ID
+    /// except for the function bits. Here all three function bits are set, so
+    /// a mask that misses any of them fails.
     #[test]
     fn logical_device_id_clears_the_function_bits() {
         let instance_id = guid::guid!("c849acf7-18a6-4dbf-b9da-1aff87e1a12a");

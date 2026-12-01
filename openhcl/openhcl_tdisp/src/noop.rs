@@ -35,7 +35,7 @@ pub struct UnblockedMmioRange {
     pub range_id: u16,
 }
 
-/// A single shared MMIO acceptance recorded by the validator.
+/// A shared MMIO range the validator was asked to accept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedSharedMmioRange {
     /// The VTL the MMIO range was made reachable from.

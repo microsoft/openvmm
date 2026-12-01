@@ -2284,7 +2284,7 @@ pub mod hypercall {
     #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
     pub struct VbsVmCallAuthorizeDeviceIo {
         pub logical_device_id: u64,
-        /// 1 to authorize the device's DMA, and 0 to unauthorize it.
+        /// 1 authorizes the device's DMA, and 0 revokes it.
         pub authorize: u8,
         pub reserved: [u8; 7],
     }

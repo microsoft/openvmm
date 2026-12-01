@@ -1428,10 +1428,9 @@ impl MshvHvcall {
         }
     }
 
-    /// Asks the vTSM (virtual TSM) to authorize, or with `authorize` false to
-    /// unauthorize, DMA for the device the host assigned with
-    /// `logical_device_id`, on a VBS-isolated partition. The hypervisor denies
-    /// DMA from every device assigned to the partition until it's authorized.
+    /// Authorizes DMA for the device with `logical_device_id`, or revokes it
+    /// if `authorize` is false. On VBS, the hypervisor blocks DMA from assigned
+    /// devices until they're authorized.
     ///
     /// [`HypercallCode::HvCallVbsVmCallAuthorizeDeviceIo`] must be allowed.
     pub fn authorize_device_io(

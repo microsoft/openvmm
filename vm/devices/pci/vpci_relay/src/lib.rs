@@ -91,9 +91,8 @@ pub struct VpciRelayOptions {
     /// When set, the relay will exercise a mock TDISP flow for emulated TDISP
     /// devices produced by OpenVMM tests.
     pub test_tdisp_flow: bool,
-    /// Allow devices without TDISP attestation. The TDISP flow then skips the
-    /// steps that need it, including the check for a VPCI protocol that carries
-    /// TDISP.
+    /// Allow devices without TDISP attestation, even on hosts whose VPCI
+    /// protocol doesn't support TDISP.
     pub allow_unattested_devices: bool,
 }
 
@@ -549,11 +548,10 @@ impl VpciRelay {
 }
 
 /// Decides whether the relay treats a newly offered device as TDISP capable.
-/// Returns `true` only if the host negotiated a VPCI protocol that carries
-/// TDISP, unless `allow_unattested_devices` is set, and the device reports TDISP
-/// capabilities matching the partition's isolation type. Any failure, including
-/// the host rejecting the query, makes the device non-TDISP rather than failing
-/// the device.
+/// The device has to report TDISP support for the partition's isolation type.
+/// The host's VPCI protocol has to support TDISP too, unless unattested
+/// devices are allowed. If anything fails, the device is treated as non-TDISP
+/// instead of failing.
 ///
 /// The device is not attested here. Attestation is deferred until the guest
 /// first interacts with the device.
