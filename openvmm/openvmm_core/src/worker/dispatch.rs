@@ -2940,10 +2940,7 @@ impl InitializedVm {
                                 },
                                 device_id,
                             )?;
-                            Ok((
-                                hv_device.clone().target(),
-                                hv_device.clone().interrupt_mapper(),
-                            ))
+                            Ok((hv_device.clone(), hv_device.interrupt_mapper()))
                         },
                     )
                     .await?;
@@ -2958,7 +2955,7 @@ impl InitializedVm {
                         .as_ref();
 
                     // TODO: abstract this behind the trait object properly.
-                    let pd = partition.as_any();
+                    let pd = &*partition as &dyn std::any::Any;
                     let p = pd.downcast_ref::<virt_whp::WhpPartition>().unwrap();
                     let (vpci_bus_name, device_name, instance_id, device_id) =
                         make_ids("assigned-device", None);
@@ -4177,10 +4174,7 @@ impl LoadedVm {
                                         .inner
                                         .partition
                                         .new_virtual_device(Vtl::Vtl0, device_id)?;
-                                    Ok((
-                                        hv_device.clone().target(),
-                                        hv_device.interrupt_mapper(),
-                                    ))
+                                    Ok((hv_device.clone(), hv_device.interrupt_mapper()))
                                 },
                             )
                             .await?;

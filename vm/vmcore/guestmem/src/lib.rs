@@ -1459,17 +1459,22 @@ impl GuestMemory {
     ///
     /// Returns `Err(self)` if there are other references to this memory (via
     /// `clone()`).
-    pub fn into_inner_buf(self) -> Result<AlignedHeapMemory, Self> {
+    pub fn into_inner_buf(mut self) -> Result<AlignedHeapMemory, Self> {
         if !self.inner.allocated {
             return Err(self);
         }
-        // FUTURE: consider using `Any` and `Arc::downcast` once trait upcasting is stable.
-        // SAFETY: the inner implementation is guaranteed to be a `AlignedHeapMemory`.
-        let inner = unsafe {
-            Arc::<GuestMemoryInner<AlignedHeapMemory>>::from_raw(Arc::into_raw(self.inner).cast())
+        let Some(inner) = Arc::get_mut(&mut self.inner) else {
+            return Err(self);
         };
-        let inner = Arc::try_unwrap(inner).map_err(|inner| Self { inner })?;
-        Ok(inner.imp)
+        let imp: &mut dyn Any = &mut inner.imp;
+        let imp = imp
+            .downcast_mut::<AlignedHeapMemory>()
+            .expect("allocated guest memory is backed by AlignedHeapMemory");
+        // `self` is uniquely owned and dropped on return, so leave an empty
+        // allocation behind rather than moving out of the unsized backing.
+        Ok(AlignedHeapMemory {
+            pages: std::mem::take(&mut imp.pages),
+        })
     }
 
     /// If this memory was created via [`GuestMemory::allocate`], returns a slice to
@@ -1478,10 +1483,11 @@ impl GuestMemory {
         if !self.inner.allocated {
             return None;
         }
-        // FUTURE: consider using `<dyn Any>::downcast` once trait upcasting is stable.
-        // SAFETY: the inner implementation is guaranteed to be a `AlignedHeapMemory`.
-        let inner = unsafe { &*core::ptr::from_ref(&self.inner.imp).cast::<AlignedHeapMemory>() };
-        Some(inner)
+        let imp: &dyn Any = &self.inner.imp;
+        let imp = imp
+            .downcast_ref::<AlignedHeapMemory>()
+            .expect("allocated guest memory is backed by AlignedHeapMemory");
+        Some(imp)
     }
 
     /// If this memory was created via [`GuestMemory::allocate`] and there are
@@ -1492,9 +1498,10 @@ impl GuestMemory {
             return None;
         }
         let inner = Arc::get_mut(&mut self.inner)?;
-        // FUTURE: consider using `<dyn Any>::downcast` once trait upcasting is stable.
-        // SAFETY: the inner implementation is guaranteed to be a `AlignedHeapMemory`.
-        let imp = unsafe { &mut *core::ptr::from_mut(&mut inner.imp).cast::<AlignedHeapMemory>() };
+        let imp: &mut dyn Any = &mut inner.imp;
+        let imp = imp
+            .downcast_mut::<AlignedHeapMemory>()
+            .expect("allocated guest memory is backed by AlignedHeapMemory");
         Some(imp.as_mut())
     }
 
@@ -3130,7 +3137,8 @@ mod tests {
         let mut gm = gm.into_inner_buf().unwrap_err();
         drop(gm2);
         assert_eq!(gm.inner_buf_mut().unwrap(), &pattern);
-        gm.into_inner_buf().unwrap();
+        let mut buf = gm.into_inner_buf().unwrap();
+        assert_eq!(buf.as_bytes(), &pattern);
     }
 
     /// A backing whose locking support can be toggled, used to exercise
