@@ -14,6 +14,7 @@ inspect.workspace = true
 ipmi_protocol.workspace = true
 local_clock = { workspace = true, features = ["inspect"] }
 mesh.workspace = true
+pal_async.workspace = true
 thiserror.workspace = true
 vm_resource.workspace = true
 vmcore.workspace = true

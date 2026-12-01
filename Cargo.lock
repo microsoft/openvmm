@@ -4229,6 +4229,7 @@ dependencies = [
  "ipmi_protocol",
  "local_clock",
  "mesh",
+ "pal_async",
  "parking_lot",
  "test_with_tracing",
  "thiserror 2.0.16",
@@ -4571,8 +4572,10 @@ dependencies = [
 name = "local_clock"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "inspect",
  "jiff",
+ "pal_async",
  "parking_lot",
 ]
 
@@ -9578,6 +9581,7 @@ dependencies = [
  "get_helpers",
  "get_protocol",
  "getrandom 0.4.2",
+ "guest_emulation_device",
  "guest_emulation_transport",
  "guestmem",
  "guid",

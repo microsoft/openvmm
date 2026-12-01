@@ -15,8 +15,12 @@ inspect = ["dep:inspect"]
 [dependencies]
 inspect = { workspace = true, optional = true, features = ["std"] }
 
+async-trait.workspace = true
 parking_lot.workspace = true
 jiff = { workspace = true, optional = true }
+
+[dev-dependencies]
+pal_async.workspace = true
 
 [lints]
 workspace = true

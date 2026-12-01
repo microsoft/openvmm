@@ -50,7 +50,9 @@ use std::fmt::Debug;
 /// time).
 ///
 /// NOTE: These methods may be invoked fairly often, and as such, implementors
-/// should ensure these methods do not block!
+/// should ensure these methods do not block! If getting the time needs to wait,
+/// `get_time` should wait asynchronously.
+#[async_trait::async_trait]
 pub trait LocalClock: Send {
     /// Return the current clock time.
     ///
@@ -81,7 +83,7 @@ pub trait LocalClock: Send {
     ///
     /// NOTE: implementations SHOULD ensure that real time continues to tick
     /// even when the device / platform itself has shutdown / been paused.
-    fn get_time(&mut self) -> LocalClockTime;
+    async fn get_time(&mut self) -> LocalClockTime;
 
     /// Set the current clock time.
     fn set_time(&mut self, new_time: LocalClockTime);
