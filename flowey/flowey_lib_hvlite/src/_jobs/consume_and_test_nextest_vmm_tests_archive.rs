@@ -35,10 +35,9 @@ pub enum TestContentConfig {
         /// Override the UEFI firmware flavor used by the tests
         uefi_firmware_flavor: Option<crate::download_uefi_mu_msvm::FirmwareFlavor>,
 
-        // TODO: refactor these last two to use one artifact per arch so that
-        // they can be part of `VmmTestsPreBuiltArtifactsSelections`.
+        // TODO: use one virtio-win artifact per arch so that it can be part of
+        // `VmmTestsPreBuiltArtifactsSelections`.
         needs_virtio_win_drivers: bool,
-        needs_release_igvm: bool,
     },
 }
 
@@ -157,7 +156,6 @@ impl SimpleFlowNode for Node {
                     prebuilt_artifacts,
                     uefi_firmware_flavor,
                     needs_virtio_win_drivers,
-                    needs_release_igvm,
                 } => {
                     // use a test content dir with
                     // - short path name to avoid issues with long paths
@@ -182,7 +180,6 @@ impl SimpleFlowNode for Node {
                             prebuilt_artifacts,
                             uefi_firmware_flavor,
                             needs_virtio_win_drivers,
-                            needs_release_igvm,
                         )),
                     )
                 }
@@ -236,23 +233,17 @@ impl SimpleFlowNode for Node {
             .ok()
             .and_then(|a| a.clone());
 
-        if let Some((
-            prebuilt_artifacts,
-            uefi_firmware_flavor,
-            needs_virtio_win_drivers,
-            needs_release_igvm,
-        )) = prebuilt_artifacts
+        if let Some((prebuilt_artifacts, uefi_firmware_flavor, needs_virtio_win_drivers)) =
+            prebuilt_artifacts
         {
             let initialized: ReadVar<()> =
                 ctx.reqv(|v| crate::init_vmm_tests_content_dir::Request {
                     test_content_dir: test_content_dir.clone(),
-                    vmm_tests_target: target.clone(),
                     built_artifacts,
                     prebuilt_artifacts,
                     uefi_firmware_flavor,
                     is_repo_root: test_content_dir_as_repo_root,
                     needs_virtio_win_drivers,
-                    needs_release_igvm,
                     done: v,
                 });
 
