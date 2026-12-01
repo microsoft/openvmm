@@ -52,6 +52,7 @@ use virt::VpIndex;
 use virt::io::CpuIo;
 use virt::irqcon::MsiRequest;
 use virt::state::StateElement as _;
+use virt::vp::AccessVpState as _;
 use virt::x86::apic_software_device::ApicSoftwareDevice;
 use virt::x86::apic_software_device::ApicSoftwareDevices;
 use virt_support_x86emu::emulate::EmuTranslateError;
@@ -914,12 +915,14 @@ impl virt::BindProcessor for MshvProcessorBinder {
         };
 
         if this.partition.cpu_hotplug && !self.vpindex.is_bsp() {
-            // A retained or newly created AP can have an old TSC epoch after
-            // reset. Admission freezes partition time, so copying the BSP's
-            // counter is exact and does not race a running processor.
+            // Unbound APs can miss VM reset when partition scrub is unavailable.
+            // Reset all state on admission, before copying
+            // the BSP's counter while partition time is frozen.
             assert!(*this.partition.time_frozen.lock());
             this.reset_apic()?;
-            virt::vp::x86_init(&mut &mut this, &inner.vp_info)?;
+            (&mut this)
+                .reset_all(&inner.vp_info)
+                .map_err(|error| ErrorInner::ResetState(Box::new(error)))?;
             let mut tsc = [HvRegisterAssoc::from((HvX64RegisterName::Tsc, 0u64))];
             this.partition
                 .bsp_vcpufd
