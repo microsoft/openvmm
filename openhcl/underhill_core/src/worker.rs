@@ -757,16 +757,10 @@ impl UhVmNetworkSettings {
             .collect();
 
         // Only remove the vmbus channels and NICs from the VF Managers
-        let mut nic_channels = Vec::new();
-        let mut i = 0;
-        while i < self.nics.len() {
-            if instance_ids.contains(&self.nics[i].0) {
-                let val = self.nics.remove(i);
-                nic_channels.push(val);
-            } else {
-                i += 1;
-            }
-        }
+        let nic_channels: Vec<_> = self
+            .nics
+            .extract_if(.., |(instance_id, _)| instance_ids.contains(instance_id))
+            .collect();
 
         for instance_id in instance_ids {
             if !nic_channels.iter().any(|(id, _)| *id == instance_id) {
@@ -2656,6 +2650,7 @@ async fn new_underhill_vm(
 
     let rtc_time_source = ArcMutexUnderhillLocalClock(Arc::new(Mutex::new(
         UnderhillLocalClock::new(
+            &driver_source.simple(),
             get_client.clone(),
             if let Some(vmgs_client) = vmgs_client.as_ref() {
                 vmgs_client
@@ -3627,6 +3622,8 @@ async fn new_underhill_vm(
                     VpciRelayOptions {
                         // Exercises a mocked TDISP flow for emulated TDISP devices produced by OpenVMM tests.
                         test_tdisp_flow,
+                        allow_unattested_devices: measured_product_policy
+                            .allow_unattested_devices(),
                     },
                 );
 
@@ -4136,7 +4133,7 @@ async fn new_underhill_vm(
         nvme_manager,
         emuplat_servicing: EmuplatServicing {
             get_backed_adjust_gpa_range: emuplat_adjust_gpa_range,
-            rtc_local_clock: rtc_time_source.0,
+            rtc_local_clock: rtc_time_source,
             netvsp_state,
             network_adapter_index: network_adapter_index.clone(),
         },

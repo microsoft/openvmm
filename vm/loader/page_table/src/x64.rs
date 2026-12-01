@@ -180,25 +180,25 @@ impl PageTableEntry {
         match entry_type {
             PageTableEntryType::Leaf1GbPage(address) => {
                 // Must be 1GB aligned.
-                assert!(address % X64_1GB_PAGE_SIZE == 0);
+                assert!(address.is_multiple_of(X64_1GB_PAGE_SIZE));
                 self.entry |= address;
                 self.entry |= X64_PTE_LARGE_PAGE | X64_PTE_DIRTY;
             }
             PageTableEntryType::Leaf2MbPage(address) => {
                 // Leaf entry, set like UEFI does for 2MB pages. Must be 2MB aligned.
-                assert!(address % X64_LARGE_PAGE_SIZE == 0);
+                assert!(address.is_multiple_of(X64_LARGE_PAGE_SIZE));
                 self.entry |= address;
                 self.entry |= X64_PTE_LARGE_PAGE | X64_PTE_DIRTY;
             }
             PageTableEntryType::Leaf4kPage(address) => {
                 // Must be 4K aligned.
-                assert!(address % X64_PAGE_SIZE == 0);
+                assert!(address.is_multiple_of(X64_PAGE_SIZE));
                 self.entry |= address;
                 self.entry |= X64_PTE_DIRTY;
             }
             PageTableEntryType::Pde(address) => {
                 // Points to another pagetable.
-                assert!(address % X64_PAGE_SIZE == 0);
+                assert!(address.is_multiple_of(X64_PAGE_SIZE));
                 self.entry |= address;
             }
         }

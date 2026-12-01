@@ -205,6 +205,7 @@ impl Manifest {
             vpci_devices: config.vpci_devices,
             hypervisor: config.hypervisor,
             numa: config.numa,
+            disable_guest_memory_locking: config.disable_guest_memory_locking,
             processor_topology: config.processor_topology,
             chipset: config.chipset,
             #[cfg(windows)]
@@ -248,6 +249,7 @@ pub struct Manifest {
     pcie_generic_initiators: Vec<openvmm_defs::config::PcieGenericInitiatorConfig>,
     vpci_devices: Vec<VpciDeviceConfig>,
     numa: NumaTopology,
+    disable_guest_memory_locking: bool,
     processor_topology: ProcessorTopologyConfig,
     hypervisor: HypervisorConfig,
     chipset: BaseChipsetManifest,
@@ -896,6 +898,7 @@ struct LoadedVmInner {
     mem_layout: MemoryLayout,
     processor_topology: ProcessorTopology,
     hypervisor_cfg: HypervisorConfig,
+    disable_guest_memory_locking: bool,
     vmbus_redirect: bool,
     vmbus_devices: Vec<SpawnedUnit<ChannelUnit<dyn VmbusDevice>>>,
 
@@ -1444,6 +1447,9 @@ impl InitializedVm {
 
         let mut memory_builder = GuestMemoryBuilder::new();
         memory_builder = memory_builder
+            .supports_locking(
+                !cfg.disable_guest_memory_locking && proto.supports_guest_memory_locking(),
+            )
             .vtl0_alias_map(vtl0_alias_map)
             .supports_memory_fault_resolution(supports_memory_fault_resolution)
             .x86_legacy_support(
@@ -1556,6 +1562,7 @@ impl InitializedVm {
                 &partition.memory_mapper(Vtl::Vtl0),
                 None,
                 partition.host_access(),
+                partition.supports_device_memory(),
             )
             .await
             .context("failed to attach memory to the partition")?;
@@ -1567,6 +1574,7 @@ impl InitializedVm {
                     &partition.memory_mapper(Vtl::Vtl2),
                     vtl2_memory_process,
                     None,
+                    partition.supports_device_memory(),
                 )
                 .await
                 .context("failed to attach memory to VTL2")?;
@@ -2536,8 +2544,10 @@ impl InitializedVm {
         // Register the VFIO resolver, which spawns a container manager task
         // internally to share containers across assigned devices.
         #[cfg(target_os = "linux")]
-        let (vfio_inspect, vfio_cdev_inspect) = {
-            let dma_mapper_client = memory_manager.dma_mapper_client();
+        let (vfio_inspect, vfio_cdev_inspect) = 'vfio: {
+            let Some(dma_mapper_client) = memory_manager.dma_mapper_client() else {
+                break 'vfio (None, None);
+            };
             let vfio_resolver = vfio_assigned_device::resolver::VfioDeviceResolver::new(
                 driver_source.builder().build("vfio-container-mgr"),
                 dma_mapper_client.clone(),
@@ -3192,6 +3202,7 @@ impl InitializedVm {
                 vmbus_server,
                 vtl2_vmbus_server,
                 hypervisor_cfg: cfg.hypervisor,
+                disable_guest_memory_locking: cfg.disable_guest_memory_locking,
                 numa_cfg: cfg.numa,
                 mem_layout,
                 processor_topology,
@@ -3817,7 +3828,9 @@ impl LoadedVm {
                         let r = async {
                             let shared_memory = self.inner.memory_manager.shared_memory_backing();
                             if shared_memory.is_none() {
-                                anyhow::bail!("restart is not supported with --private-memory");
+                                anyhow::bail!(
+                                    "restart requires a single exportable file-backed memory backing"
+                                );
                             }
                             if self.running {
                                 self.state_units.stop().await;
@@ -4407,6 +4420,7 @@ impl LoadedVm {
             pcie_generic_initiators: vec![], // TODO
             vpci_devices: vec![],            // TODO
             numa: self.inner.numa_cfg,
+            disable_guest_memory_locking: self.inner.disable_guest_memory_locking,
             processor_topology: self.inner.processor_topology.to_config(),
             chipset: self.inner.chipset_cfg,
             vmbus: None,      // TODO

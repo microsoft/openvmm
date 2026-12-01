@@ -73,6 +73,9 @@ pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
     /// Gets the [`PartitionMemoryMap`] interface for `vtl`.
     fn memory_mapper(&self, vtl: Vtl) -> Arc<dyn PartitionMemoryMap>;
 
+    /// Whether this partition supports device-backed memory mappings.
+    fn supports_device_memory(&self) -> bool;
+
     /// Gets the host-access interface, if the partition requires it.
     fn host_access(&self) -> Option<Arc<dyn virt::PartitionHostAccess>>;
 
@@ -232,6 +235,10 @@ where
 
     fn host_access(&self) -> Option<Arc<dyn virt::PartitionHostAccess>> {
         PartitionMemoryMapper::host_access(self)
+    }
+
+    fn supports_device_memory(&self) -> bool {
+        PartitionMemoryMapper::supports_device_memory(self)
     }
 
     #[cfg(guest_arch = "x86_64")]

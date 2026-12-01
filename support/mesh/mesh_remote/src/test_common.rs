@@ -20,7 +20,7 @@ pub(crate) async fn test_message_sizes(left: Port, right: Port, range: RangeIncl
     let _right = right.set_handler(CountHandler(counter.clone()));
     let buf = vec![0; *range.end()];
     for i in range {
-        if i % 0x1000 == 0 {
+        if i.is_multiple_of(0x1000) {
             tracing::info!(i, "at message");
         }
         left.send(Message::serialized(&buf[..i], Vec::new()));

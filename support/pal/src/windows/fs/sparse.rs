@@ -370,8 +370,8 @@ mod tests {
         assert!(
             chunks
                 .iter()
-                .all(|(offset, length)| offset % CLUSTER_SIZE == 0
-                    && length % CLUSTER_SIZE == 0
+                .all(|(offset, length)| offset.is_multiple_of(CLUSTER_SIZE)
+                    && length.is_multiple_of(CLUSTER_SIZE)
                     && *length < REFS_LIMIT)
         );
     }
