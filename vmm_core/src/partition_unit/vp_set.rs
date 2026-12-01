@@ -1862,8 +1862,11 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+    #[cfg(guest_arch = "x86_64")]
     use std::sync::atomic::AtomicBool;
+    #[cfg(guest_arch = "x86_64")]
     use std::sync::atomic::AtomicUsize;
+    #[cfg(guest_arch = "x86_64")]
     use std::sync::atomic::Ordering;
     use test_with_tracing::test;
 
@@ -1999,6 +2002,7 @@ mod tests {
         assert!(run_cancellation(false, true).is_user_cancelled());
     }
 
+    #[cfg(guest_arch = "x86_64")]
     struct TestThread {
         live: Arc<AtomicUsize>,
         fail: Arc<AtomicBool>,
@@ -2009,6 +2013,7 @@ mod tests {
         )>,
     }
 
+    #[cfg(guest_arch = "x86_64")]
     #[async_trait]
     impl VpThread for TestThread {
         async fn start(&mut self, idle: &mut Option<VpRunner>) -> anyhow::Result<()> {
