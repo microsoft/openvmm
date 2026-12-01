@@ -49,10 +49,14 @@ use uefi_specs::uefi::signing::WIN_CERTIFICATE_UEFI_GUID;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
-#[cfg(feature = "fuzzing")]
-pub mod spec_services;
-#[cfg(not(feature = "fuzzing"))]
-mod spec_services;
+cfg_select! {
+    feature = "fuzzing" => {
+        pub mod spec_services;
+    }
+    _ => {
+        mod spec_services;
+    }
+}
 
 const WIN_CERT_REVISION_2_0: u16 = 0x0200;
 const MAX_NVRAM_COMMAND_BUFFER_SIZE: u32 = 4 * 1024 * 1024;
@@ -708,12 +712,12 @@ mod tests {
     use firmware_uefi_custom_vars::ApplyDeltaError;
     use pal_async::async_test;
     use ucs2::Ucs2LeSlice;
+    use ucs2::Ucs2LeVec;
     use uefi_nvram_specvars::signature_list::SignatureData;
     use uefi_nvram_specvars::signature_list::SignatureList;
     use uefi_nvram_storage::EFI_TIME;
     use uefi_nvram_storage::NvramStorage;
     use uefi_nvram_storage::in_memory::InMemoryNvram;
-    use wchar::wchz;
 
     const TEST_SIGNATURE_OWNER: Guid = guid::guid!("00000000-0000-0000-0000-000000000001");
 
@@ -748,11 +752,154 @@ mod tests {
         }
     }
 
-    fn nvram_services(storage: InMemoryNvram) -> NvramServices {
+    fn nvram_services(storage: impl VmmNvramStorage + 'static) -> NvramServices {
         let storage: Box<dyn VmmNvramStorage> = Box::new(storage);
         NvramServices {
             vsm_config: None,
             services: NvramSpecServices::new(storage),
+        }
+    }
+
+    #[async_test]
+    async fn full_nvram_guest_writes_return_out_of_resources() {
+        use hcl_compat_uefi_nvram_storage::HclCompatNvram;
+        use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackend;
+        use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackendError;
+        use uefi_specs::hyperv::nvram::NvramCommand;
+        use uefi_specs::hyperv::nvram::NvramCommandDescriptor;
+        use uefi_specs::hyperv::nvram::NvramVariableCommand;
+        use uefi_specs::uefi::nvram::EfiVariableAttributes;
+
+        #[derive(Default)]
+        struct TestStorage(Option<Vec<u8>>);
+
+        #[async_trait::async_trait]
+        impl StorageBackend for TestStorage {
+            async fn persist(&mut self, data: Vec<u8>) -> Result<(), StorageBackendError> {
+                self.0 = Some(data);
+                Ok(())
+            }
+
+            async fn restore(&mut self) -> Result<Option<Vec<u8>>, StorageBackendError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        async fn set_variable(
+            nvram: &mut NvramServices,
+            gm: &GuestMemory,
+            vendor: Guid,
+            attributes: u32,
+            data: &[u8],
+        ) -> EfiStatus {
+            let name: &[u8] = &Ucs2LeVec::from("var").into_inner();
+            gm.write_at(0x2000, name).unwrap();
+            gm.write_at(0x3000, data).unwrap();
+            gm.write_plain(
+                0x1000,
+                &NvramCommandDescriptor {
+                    command: NvramCommand::SET_VARIABLE,
+                    status: EfiStatus::DEVICE_ERROR.into(),
+                },
+            )
+            .unwrap();
+            gm.write_plain(
+                0x1000 + size_of::<NvramCommandDescriptor>() as u64,
+                &NvramVariableCommand {
+                    attributes,
+                    name_address: 0x2000.into(),
+                    name_bytes: name.len() as u32,
+                    vendor_guid: vendor,
+                    data_address: 0x3000.into(),
+                    data_bytes: data.len() as u32,
+                },
+            )
+            .unwrap();
+            nvram.handle_command(gm, 0x1000).await;
+            EfiStatus::from(
+                gm.read_plain::<NvramCommandDescriptor>(0x1000)
+                    .unwrap()
+                    .status,
+            )
+        }
+
+        let gm = GuestMemory::allocate(64 * 1024);
+        let mut nvram = nvram_services(HclCompatNvram::new(TestStorage::default(), None));
+        let vendors: [Guid; 4] = std::array::from_fn(|_| Guid::new_random());
+        let attributes = EfiVariableAttributes::new()
+            .with_non_volatile(true)
+            .with_bootservice_access(true)
+            .with_runtime_access(true);
+        let data = vec![0x5a; 32 * 1024 - 48 - Ucs2LeVec::from("var").as_bytes().len()];
+        nvram.services.prepare_for_boot();
+
+        for &vendor in &vendors {
+            assert_eq!(
+                set_variable(&mut nvram, &gm, vendor, attributes.into(), &data).await,
+                EfiStatus::SUCCESS
+            );
+        }
+
+        for runtime in [false, true] {
+            if runtime {
+                nvram.services.exit_boot_services();
+            }
+            assert_eq!(
+                set_variable(&mut nvram, &gm, Guid::new_random(), attributes.into(), &[1],).await,
+                EfiStatus::OUT_OF_RESOURCES
+            );
+            assert_eq!(
+                set_variable(
+                    &mut nvram,
+                    &gm,
+                    vendors[0],
+                    attributes.into(),
+                    &vec![1; data.len() + 1],
+                )
+                .await,
+                EfiStatus::OUT_OF_RESOURCES
+            );
+            assert_eq!(
+                set_variable(
+                    &mut nvram,
+                    &gm,
+                    vendors[0],
+                    attributes.with_append_write(true).into(),
+                    &[1],
+                )
+                .await,
+                EfiStatus::OUT_OF_RESOURCES
+            );
+            assert_eq!(
+                set_variable(
+                    &mut nvram,
+                    &gm,
+                    vendors[0],
+                    attributes.into(),
+                    &vec![1; 32 * 1024 + 1],
+                )
+                .await,
+                EfiStatus::INVALID_PARAMETER
+            );
+            assert_eq!(
+                set_variable(
+                    &mut nvram,
+                    &gm,
+                    vendors[0],
+                    attributes.with_append_write(true).into(),
+                    &vec![1; 32 * 1024 - data.len() + 1],
+                )
+                .await,
+                EfiStatus::INVALID_PARAMETER
+            );
+            let name: &Ucs2LeSlice = &Ucs2LeVec::from("var");
+            let (stored_attributes, stored_data) = nvram
+                .services
+                .get_variable_ucs2(vendors[0], name)
+                .await
+                .unwrap();
+            assert_eq!(stored_attributes, u32::from(attributes));
+            assert_eq!(stored_data, data);
         }
     }
 
@@ -936,7 +1083,7 @@ mod tests {
         );
 
         // A legal request still passes the gate and is stored.
-        let name = wchz!(u16, "TestVar");
+        let name = Ucs2LeVec::from("TestVar");
         let name_addr = 0x2000;
         let data_addr = 0x2200;
         let data = b"test";
@@ -1047,7 +1194,7 @@ mod tests {
     #[async_test]
     async fn invalid_templates_are_ignored_after_first_boot_without_secure_boot() {
         let mut storage = InMemoryNvram::new();
-        let name = Ucs2LeSlice::from_slice_with_nul(wchz!(u16, "existing").as_bytes()).unwrap();
+        let name: &Ucs2LeSlice = &Ucs2LeVec::from("existing");
         storage
             .set_variable(name, Guid::default(), 0, vec![1], EFI_TIME::default())
             .await
@@ -1068,7 +1215,7 @@ mod tests {
     #[async_test]
     async fn invalid_base_template_is_ignored_after_first_boot_with_secure_boot() {
         let mut storage = InMemoryNvram::new();
-        let name = Ucs2LeSlice::from_slice_with_nul(wchz!(u16, "existing").as_bytes()).unwrap();
+        let name: &Ucs2LeSlice = &Ucs2LeVec::from("existing");
         storage
             .set_variable(name, Guid::default(), 0, vec![1], EFI_TIME::default())
             .await

@@ -11,6 +11,7 @@ use crate::VirtioBlkDevice;
 use chipset_device::mmio::ExternallyManagedMmioIntercepts;
 use disk_backend::UnmapBehavior;
 use disk_hook::Disk;
+use disk_hook::DiskError;
 use disk_hook::DiskOperation;
 use disk_hook::HookDisk;
 use futures::future::Either;
@@ -51,6 +52,7 @@ use virtio::test_helpers::read_used_idx;
 use virtio::test_helpers::wait_for_used;
 use virtio::test_helpers::write_descriptor;
 use virtio::transport::VirtioPciDevice;
+use virtio_resources::blk::VirtioBlkOptions;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
 use vmcore::vm_task::SingleDriverBackend;
@@ -129,28 +131,30 @@ impl TestHarness {
 
     /// Enable the device with one queue.
     async fn enable(&mut self) {
-        let interrupt = Interrupt::from_event(self.interrupt_event.clone());
+        self.enable_with_features(VirtioDeviceFeatures::new()).await;
+    }
 
+    async fn enable_with_features(&mut self, features: VirtioDeviceFeatures) {
+        let resources = self.resources();
         self.device
-            .start_queue(
-                0,
-                QueueResources {
-                    params: QueueParams {
-                        size: QUEUE_SIZE,
-                        enable: true,
-                        desc_addr: DESC_ADDR,
-                        avail_addr: AVAIL_ADDR,
-                        used_addr: USED_ADDR,
-                    },
-                    notify: interrupt,
-                    event: self.queue_event.clone(),
-                    guest_memory: self.mem.clone(),
-                },
-                &VirtioDeviceFeatures::new(),
-                None,
-            )
+            .start_queue(0, resources, &features, None)
             .await
             .unwrap();
+    }
+
+    fn resources(&self) -> QueueResources {
+        QueueResources {
+            params: QueueParams {
+                size: QUEUE_SIZE,
+                enable: true,
+                desc_addr: DESC_ADDR,
+                avail_addr: AVAIL_ADDR,
+                used_addr: USED_ADDR,
+            },
+            notify: Interrupt::from_event(self.interrupt_event.clone()),
+            event: self.queue_event.clone(),
+            guest_memory: self.mem.clone(),
+        }
     }
 
     /// Allocate a data region in guest memory and return its GPA.
@@ -469,7 +473,7 @@ impl TestHarness {
         status_gpa
     }
 
-    /// Build a request with an arbitrary type code (for testing unsupported types).
+    /// Build a request with an arbitrary type code and no data descriptors.
     fn post_raw_request(&mut self, head_desc: u16, request_type: u32, sector: u64) -> u64 {
         let header_gpa = self.alloc_data(REQ_HEADER_SIZE);
         let status_gpa = self.alloc_data(1);
@@ -540,6 +544,220 @@ impl TestHarness {
 }
 
 // --- Tests ---
+
+#[async_test]
+async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) {
+    let (started, started_recv) = async_channel::unbounded();
+    let (release, release_recv) = async_channel::bounded(1);
+    let disk = HookDisk::new(64 * 1024, 512)
+        .with_async_hook(move |op| {
+            let started = started.clone();
+            let release = release_recv.clone();
+            async move {
+                let write = matches!(op, DiskOperation::Write { .. });
+                started.send(write).await.unwrap();
+                if write {
+                    release.recv().await.unwrap();
+                }
+                Ok(())
+            }
+        })
+        .into_disk();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let mut first = TestHarness::new(&driver, disk.clone(), false);
+    first.device = VirtioBlkDevice::with_options(
+        &source,
+        disk.clone(),
+        false,
+        None,
+        VirtioBlkOptions {
+            queue_count: 2,
+            io_depth: 1,
+        },
+    )
+    .unwrap();
+    let mut second = TestHarness::new(&driver, disk, false);
+    let features = VirtioDeviceFeatures::new().with_device_specific_low(VIRTIO_BLK_F_MQ);
+    let resources = first.resources();
+    first
+        .device
+        .start_queue(0, resources, &features, None)
+        .await
+        .unwrap();
+    first
+        .device
+        .start_queue(1, second.resources(), &features, None)
+        .await
+        .unwrap();
+
+    let status = first.post_write_request(0, 0, &[0xa5; 512]);
+    let write = with_timeout(
+        &driver,
+        Duration::from_secs(5),
+        "first queue did not start its write",
+        started_recv.recv(),
+    )
+    .await
+    .unwrap();
+    assert!(write);
+    second.post_read_request(0, 1, 512);
+    assert_eq!(second.wait_for_used().await, (0, 513));
+    let write = started_recv.recv().await.unwrap();
+    assert!(!write);
+    assert_eq!(read_used_idx(&first.mem, USED_ADDR), 0);
+
+    let saved = first.device.stop_queue(1).await.unwrap();
+    release.send(()).await.unwrap();
+    first.device.stop_queue(0).await.unwrap();
+    assert_eq!(first.wait_for_used().await, (0, 1));
+    assert_eq!(first.read_status(status), VIRTIO_BLK_S_OK);
+
+    first
+        .device
+        .start_queue(1, second.resources(), &features, Some(saved))
+        .await
+        .unwrap();
+    let data = second.post_read_request(2, 0, 512);
+    assert_eq!(second.wait_for_used().await, (2, 513));
+    let mut actual = [0; 512];
+    second.mem.read_at(data, &mut actual).unwrap();
+    assert_eq!(actual, [0xa5; 512]);
+    first.device.stop_queue(1).await.unwrap();
+}
+
+#[async_test]
+async fn multiqueue_requires_negotiation_and_valid_queue_indices(driver: DefaultDriver) {
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let disk = ram_disk(64 * 1024, false);
+    let mut harness = TestHarness::new(&driver, disk.clone(), false);
+    harness.device = VirtioBlkDevice::with_options(
+        &source,
+        disk.clone(),
+        false,
+        None,
+        VirtioBlkOptions {
+            queue_count: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(harness.device.traits().max_queues, 2);
+    assert_ne!(
+        harness
+            .device
+            .traits()
+            .device_features
+            .device_specific_low()
+            & VIRTIO_BLK_F_MQ,
+        0
+    );
+    let resources = harness.resources();
+    assert!(
+        harness
+            .device
+            .start_queue(1, resources, &VirtioDeviceFeatures::new(), None)
+            .await
+            .is_err()
+    );
+    let resources = harness.resources();
+    assert!(
+        harness
+            .device
+            .start_queue(2, resources, &harness.device.traits().device_features, None)
+            .await
+            .is_err()
+    );
+    assert!(harness.device.stop_queue(2).await.is_none());
+    harness.enable().await;
+    harness.post_read_request(0, 0, 512);
+    assert_eq!(harness.wait_for_used().await, (0, 513));
+    harness.device.stop_queue(0).await.unwrap();
+
+    for (queue_count, io_depth) in [(0, 64), (257, 64), (1, 0)] {
+        assert!(
+            VirtioBlkDevice::with_options(
+                &source,
+                disk.clone(),
+                false,
+                None,
+                VirtioBlkOptions {
+                    queue_count,
+                    io_depth,
+                },
+            )
+            .is_err()
+        );
+    }
+}
+
+#[async_test]
+async fn configured_depth_backpressures_and_resumes_queue(driver: DefaultDriver) {
+    let (started, started_recv) = async_channel::unbounded();
+    let (release, release_recv) = async_channel::unbounded();
+    let disk = HookDisk::new(64 * 1024, 512)
+        .with_async_hook(move |_| {
+            let started = started.clone();
+            let release = release_recv.clone();
+            async move {
+                started.send(()).await.unwrap();
+                release.recv().await.unwrap();
+                Ok(())
+            }
+        })
+        .into_disk();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let mut harness = TestHarness::new(&driver, disk.clone(), false);
+    harness.device = VirtioBlkDevice::with_options(
+        &source,
+        disk,
+        false,
+        None,
+        VirtioBlkOptions {
+            io_depth: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    harness.enable().await;
+    for head in [0, 2, 4] {
+        harness.post_read_request(head, 0, 512);
+    }
+    for _ in 0..2 {
+        with_timeout(
+            &driver,
+            Duration::from_secs(5),
+            "queue did not fill configured depth",
+            started_recv.recv(),
+        )
+        .await
+        .unwrap();
+    }
+    PolledTimer::new(&driver)
+        .sleep(Duration::from_millis(20))
+        .await;
+    assert!(started_recv.try_recv().is_err());
+    assert_eq!(read_used_idx(&harness.mem, USED_ADDR), 0);
+    release.send(()).await.unwrap();
+    with_timeout(
+        &driver,
+        Duration::from_secs(5),
+        "queue did not resume after an I/O completed",
+        started_recv.recv(),
+    )
+    .await
+    .unwrap();
+    release.send(()).await.unwrap();
+    release.send(()).await.unwrap();
+    let mut completed = Vec::new();
+    for _ in 0..3 {
+        let (head, len) = harness.wait_for_used().await;
+        assert_eq!(len, 513);
+        completed.push(head);
+    }
+    completed.sort();
+    assert_eq!(completed, [0, 2, 4]);
+    harness.device.stop_queue(0).await.unwrap();
+}
 
 fn ram_disk(size: u64, read_only: bool) -> Disk {
     HookDisk::new(size, 512)
@@ -839,6 +1057,162 @@ async fn write_to_read_only_disk_fails(driver: DefaultDriver) {
 
     let status = harness.read_status(status_gpa);
     assert_eq!(status, VIRTIO_BLK_S_IOERR);
+}
+
+#[async_test]
+async fn write_cache_policy_matches_flush_negotiation(driver: DefaultDriver) {
+    for flush_negotiated in [false, true] {
+        for fua_respected in [false, true] {
+            let (operations, recorded_operations) = std::sync::mpsc::channel();
+            let disk = HookDisk::new(64 * 1024, 512)
+                .with_fua_respected(fua_respected)
+                .with_sync_hook(move |operation| {
+                    operations.send(operation).unwrap();
+                    Ok(())
+                })
+                .into_disk();
+            let mut harness = TestHarness::new(&driver, disk, false);
+            harness
+                .enable_with_features(VirtioDeviceFeatures::new().with_device_specific_low(
+                    if flush_negotiated {
+                        VIRTIO_BLK_F_FLUSH
+                    } else {
+                        0
+                    },
+                ))
+                .await;
+
+            let status_gpa = harness.post_write_request(0, 7, &[0xa5; 512]);
+            assert_eq!(harness.wait_for_used().await, (0, 1));
+            assert_eq!(harness.read_status(status_gpa), VIRTIO_BLK_S_OK);
+
+            let mut expected = vec![DiskOperation::Write {
+                sector: 7,
+                len: 512,
+                fua: !flush_negotiated && fua_respected,
+            }];
+            if !flush_negotiated && !fua_respected {
+                expected.push(DiskOperation::SyncCache);
+            }
+            assert_eq!(
+                recorded_operations.try_iter().collect::<Vec<_>>(),
+                expected,
+                "flush_negotiated={flush_negotiated}, fua_respected={fua_respected}"
+            );
+
+            if flush_negotiated {
+                let status_gpa = harness.post_raw_request(3, VIRTIO_BLK_T_FLUSH, 0);
+                assert_eq!(harness.wait_for_used().await, (3, 1));
+                assert_eq!(harness.read_status(status_gpa), VIRTIO_BLK_S_OK);
+                assert_eq!(
+                    recorded_operations.try_iter().collect::<Vec<_>>(),
+                    [DiskOperation::SyncCache]
+                );
+            }
+        }
+    }
+}
+
+#[async_test]
+async fn write_without_flush_waits_for_sync_cache(driver: DefaultDriver) {
+    for fail_flush in [false, true] {
+        let (write_started, write_started_recv) = async_channel::bounded(1);
+        let (release_write, release_write_recv) = async_channel::bounded(1);
+        let (sync_started, sync_started_recv) = async_channel::bounded(1);
+        let (release_sync, release_sync_recv) = async_channel::bounded(1);
+        let disk = HookDisk::new(64 * 1024, 512)
+            .with_fua_respected(false)
+            .with_async_hook(move |operation| {
+                let write_started = write_started.clone();
+                let release_write = release_write_recv.clone();
+                let sync_started = sync_started.clone();
+                let release_sync = release_sync_recv.clone();
+                async move {
+                    match operation {
+                        DiskOperation::Write { fua: false, .. } => {
+                            write_started.send(()).await.unwrap();
+                            release_write.recv().await.unwrap();
+                            Ok(())
+                        }
+                        DiskOperation::SyncCache => {
+                            sync_started.send(()).await.unwrap();
+                            release_sync.recv().await.unwrap()
+                        }
+                        _ => Ok(()),
+                    }
+                }
+            })
+            .into_disk();
+        let mut harness = TestHarness::new(&driver, disk, false);
+        harness.enable().await;
+        let status_gpa = harness.post_write_request(0, 0, &[0xa5; 512]);
+        harness.mem.write_at(status_gpa, &[0xff]).unwrap();
+
+        match select(
+            pin!(write_started_recv.recv()),
+            pin!(harness.wait_for_used()),
+        )
+        .await
+        {
+            Either::Left((started, _)) => started.unwrap(),
+            Either::Right(_) => panic!("request completed before its backend write"),
+        }
+        assert_eq!(
+            sync_started_recv.try_recv(),
+            Err(async_channel::TryRecvError::Empty),
+            "cache flush started while the backend write was pending"
+        );
+        release_write.send(()).await.unwrap();
+
+        match select(
+            pin!(sync_started_recv.recv()),
+            pin!(harness.wait_for_used()),
+        )
+        .await
+        {
+            Either::Left((started, _)) => started.unwrap(),
+            Either::Right(_) => panic!("write completed before its cache flush"),
+        }
+        assert_eq!(read_used_idx(&harness.mem, USED_ADDR), 0);
+        assert_eq!(harness.read_status(status_gpa), 0xff);
+
+        release_sync
+            .send(if fail_flush {
+                Err(DiskError::Io(std::io::Error::other("cache flush failed")))
+            } else {
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(harness.wait_for_used().await, (0, 1));
+        assert_eq!(
+            harness.read_status(status_gpa),
+            if fail_flush {
+                VIRTIO_BLK_S_IOERR
+            } else {
+                VIRTIO_BLK_S_OK
+            }
+        );
+    }
+}
+
+#[async_test]
+async fn write_without_flush_reports_fua_error(driver: DefaultDriver) {
+    let disk = HookDisk::new(64 * 1024, 512)
+        .with_fua_respected(true)
+        .with_sync_hook(|operation| match operation {
+            DiskOperation::Write { fua: true, .. } => {
+                Err(DiskError::Io(std::io::Error::other("FUA write failed")))
+            }
+            _ => Ok(()),
+        })
+        .into_disk();
+    let mut harness = TestHarness::new(&driver, disk, false);
+    harness.enable().await;
+
+    let status_gpa = harness.post_write_request(0, 0, &[0xa5; 512]);
+    assert_eq!(harness.wait_for_used().await, (0, 1));
+    assert_eq!(harness.read_status(status_gpa), VIRTIO_BLK_S_IOERR);
 }
 
 /// Flush command should succeed.
