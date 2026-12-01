@@ -11,9 +11,9 @@ use crate::KvmPartitionInner;
 use inspect::Inspect;
 use memory_range::MemoryRange;
 #[cfg(guest_arch = "x86_64")]
-use std::fs::File;
-#[cfg(guest_arch = "x86_64")]
 use std::os::fd::AsFd;
+#[cfg(guest_arch = "x86_64")]
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -23,7 +23,7 @@ pub enum MemoryError {
     Kvm(#[from] kvm::Error),
     #[error("cannot resize KVM guest_memfd memory slot")]
     CannotResizeGuestMemfdSlot,
-    #[error("cannot move KVM guest_memfd RAM away from its allocated GPA")]
+    #[error("cannot move an existing KVM guest_memfd memory slot")]
     CannotMoveGuestMemfdSlot,
     #[error("private memory range is not contained in guest_memfd private memory")]
     InvalidPrivateMemoryRange,
@@ -31,8 +31,6 @@ pub enum MemoryError {
     InvalidMapGpaRange,
     #[error("unsupported KVM_HC_MAP_GPA_RANGE attributes: {0:#x}")]
     UnsupportedMapGpaRangeAttributes(u64),
-    #[error("failed to clone guest_memfd backing")]
-    CloneBacking(#[source] std::io::Error),
     #[error(
         "guest_memfd file {file_index} conversion of {range:?} failed; memory state may be partially changed"
     )]
@@ -99,20 +97,11 @@ pub(crate) enum KvmMemoryBackingMode {
 
 #[cfg(guest_arch = "x86_64")]
 #[derive(Debug, Inspect)]
-/// Partition-owned guestmemfds and their packed mappings of guest RAM ranges.
+/// Partition-owned guestmemfds, independent of their guest address mappings.
 #[derive(Default)]
 pub(crate) struct KvmGuestMemfdBacking {
     #[inspect(skip)]
-    files: Vec<File>,
-    #[inspect(iter_by_index)]
-    ranges: Vec<KvmGuestMemfdRange>,
-}
-
-#[cfg(guest_arch = "x86_64")]
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Inspect)]
-struct KvmGuestMemfdRange {
-    range: MemoryRange,
-    mapping: KvmGuestMemfdMapping,
+    files: Vec<Arc<OwnedFd>>,
 }
 
 cfg_select! {
@@ -121,7 +110,7 @@ cfg_select! {
         enum KvmMemoryBacking<'a> {
             Userspace,
             GuestMemfd {
-                file: &'a File,
+                file: &'a OwnedFd,
                 mapping: KvmGuestMemfdMapping,
             },
         }
@@ -139,57 +128,30 @@ impl KvmGuestMemfdBacking {
     pub(crate) fn allocate(
         &mut self,
         kvm: &kvm::Partition,
-        ram_ranges: &[MemoryRange],
-    ) -> Result<File, MemoryError> {
-        let mut file_size = 0u64;
-        let mut ranges = Vec::new();
-        for &range in ram_ranges {
-            if range.is_empty()
-                || !range.start().is_multiple_of(hvdef::HV_PAGE_SIZE)
-                || !range.len().is_multiple_of(hvdef::HV_PAGE_SIZE)
-                || self
-                    .ranges
-                    .iter()
-                    .chain(&ranges)
-                    .any(|existing: &KvmGuestMemfdRange| existing.range.overlaps(&range))
-            {
-                return Err(MemoryError::UnsupportedIsolationConfiguration(
-                    "guest_memfd RAM ranges must be nonempty, page aligned, and nonoverlapping",
-                ));
-            }
-            ranges.push(KvmGuestMemfdRange {
-                range,
-                mapping: KvmGuestMemfdMapping {
-                    file_index: self.files.len(),
-                    file_offset: file_size,
-                },
-            });
-            file_size = file_size.checked_add(range.len()).ok_or(
-                MemoryError::UnsupportedIsolationConfiguration("guest_memfd RAM size overflow"),
-            )?;
-        }
+        size: u64,
+    ) -> Result<Arc<OwnedFd>, MemoryError> {
         let file = kvm.create_guest_memfd(
-            file_size,
+            size,
             kvm::GUEST_MEMFD_FLAG_MMAP_UAPI | kvm::GUEST_MEMFD_FLAG_INIT_SHARED_UAPI,
         )?;
-        let shared_file = file.try_clone().map_err(MemoryError::CloneBacking)?;
-        self.files.push(file);
-        self.ranges.extend(ranges);
-        Ok(shared_file)
+        let file: Arc<OwnedFd> = Arc::new(file.into());
+        self.files.push(file.clone());
+        Ok(file)
     }
 
-    pub(crate) fn validate_ram(&self, ranges: &[MemoryRange]) -> Result<(), MemoryError> {
-        if ranges.len() != self.ranges.len()
-            || self
-                .ranges
-                .iter()
-                .any(|allocated| !ranges.contains(&allocated.range))
-        {
-            return Err(MemoryError::UnsupportedIsolationConfiguration(
-                "all SNP RAM must use backend-allocated guest_memfd backing",
-            ));
-        }
-        Ok(())
+    fn mapping(
+        &self,
+        file: Option<&Arc<OwnedFd>>,
+        file_offset: u64,
+    ) -> Option<KvmGuestMemfdMapping> {
+        let file = file?;
+        self.files
+            .iter()
+            .position(|allocated| Arc::ptr_eq(allocated, file))
+            .map(|file_index| KvmGuestMemfdMapping {
+                file_index,
+                file_offset,
+            })
     }
 }
 
@@ -206,9 +168,11 @@ impl KvmPartitionInner {
         size: usize,
         addr: u64,
         readonly: bool,
+        #[cfg(guest_arch = "x86_64")] backing: KvmMemoryBacking<'_>,
     ) -> anyhow::Result<()> {
+        #[cfg(guest_arch = "aarch64")]
+        let backing = KvmMemoryBacking::Userspace;
         let range = MemoryRange::new(addr..addr + size as u64);
-        let backing = self.memory_backing(range)?;
         #[cfg(guest_arch = "x86_64")]
         if readonly && matches!(&backing, KvmMemoryBacking::GuestMemfd { .. }) {
             return Err(MemoryError::UnsupportedIsolationConfiguration(
@@ -278,7 +242,7 @@ impl KvmPartitionInner {
                         size,
                         addr,
                         readonly,
-                        Some((file, mapping.file_offset)),
+                        Some((file.as_fd(), mapping.file_offset)),
                     )?;
                 };
                 Some(mapping)
@@ -290,33 +254,6 @@ impl KvmPartitionInner {
             guest_memfd,
         });
         Ok(())
-    }
-
-    cfg_select! {
-        guest_arch = "x86_64" => {
-            fn memory_backing(
-                &self,
-                range: MemoryRange,
-            ) -> Result<KvmMemoryBacking<'_>, MemoryError> {
-                match &self.memory_backing_mode {
-                    KvmMemoryBackingMode::Userspace => Ok(KvmMemoryBacking::Userspace),
-                    KvmMemoryBackingMode::GuestMemfd(backing) => {
-                        match classify_guest_memfd_backing(range, &backing.ranges)? {
-                            Some(mapping) => Ok(KvmMemoryBacking::GuestMemfd {
-                                file: &backing.files[mapping.file_index],
-                                mapping,
-                            }),
-                            None => Ok(KvmMemoryBacking::Userspace),
-                        }
-                    }
-                }
-            }
-        }
-        guest_arch = "aarch64" => {
-            fn memory_backing(&self, _range: MemoryRange) -> Result<KvmMemoryBacking, MemoryError> {
-                Ok(KvmMemoryBacking::Userspace)
-            }
-        }
     }
 
     /// # Safety
@@ -564,29 +501,23 @@ fn require_kvm_extension(
 #[cfg(guest_arch = "x86_64")]
 fn classify_guest_memfd_backing(
     range: MemoryRange,
-    ram_ranges: &[KvmGuestMemfdRange],
+    ram_ranges: &[MemoryRange],
+    mapping: Option<KvmGuestMemfdMapping>,
 ) -> Result<Option<KvmGuestMemfdMapping>, MemoryError> {
-    let mut containing_ranges = ram_ranges
-        .iter()
-        .filter(|ram_range| ram_range.range.contains(&range));
-    if let Some(ram_range) = containing_ranges.next() {
-        if containing_ranges.next().is_some() {
-            return Err(MemoryError::UnsupportedIsolationConfiguration(
-                "KVM guest_memfd mappings must be contained in exactly one RAM range",
-            ));
-        }
-        return Ok(Some(KvmGuestMemfdMapping {
-            file_index: ram_range.mapping.file_index,
-            file_offset: ram_range.mapping.file_offset + (range.start() - ram_range.range.start()),
-        }));
+    if mapping.is_some()
+        && ram_ranges
+            .iter()
+            .any(|ram_range| ram_range.contains(&range))
+    {
+        return Ok(mapping);
     }
-
-    if ram_ranges
-        .iter()
-        .any(|ram_range| ram_range.range.overlaps(&range))
+    if mapping.is_some()
+        || ram_ranges
+            .iter()
+            .any(|ram_range| ram_range.overlaps(&range))
     {
         return Err(MemoryError::UnsupportedIsolationConfiguration(
-            "KVM guest_memfd mappings must be fully contained in one RAM range",
+            "SNP RAM mappings must use backend-allocated guest_memfd backing and stay within one RAM range",
         ));
     }
 
@@ -602,6 +533,15 @@ impl virt::PartitionMemoryMapper for KvmPartition {
 
 // TODO: figure out a better abstraction that works for both KVM and WHP.
 impl virt::PartitionMemoryMap for KvmPartitionInner {
+    #[cfg(guest_arch = "x86_64")]
+    fn backing_mapper(&self) -> Option<&dyn virt::PartitionBackingMapper> {
+        matches!(
+            &self.memory_backing_mode,
+            KvmMemoryBackingMode::GuestMemfd(_)
+        )
+        .then_some(self)
+    }
+
     unsafe fn map_range(
         &self,
         data: *mut u8,
@@ -610,11 +550,25 @@ impl virt::PartitionMemoryMap for KvmPartitionInner {
         writable: bool,
         _exec: bool,
     ) -> anyhow::Result<()> {
+        #[cfg(guest_arch = "x86_64")]
+        anyhow::ensure!(
+            matches!(&self.memory_backing_mode, KvmMemoryBackingMode::Userspace),
+            "SNP mappings require backing information"
+        );
         // SAFETY: `PartitionMemoryMap::map_range` requires the caller to keep
         // `data..data+size` valid for the lifetime of the mapping. `map_region`
         // preserves that lifetime requirement and records the mapped range so
         // it can be cleared on unmap.
-        unsafe { self.map_region(data, size, addr, !writable) }
+        unsafe {
+            self.map_region(
+                data,
+                size,
+                addr,
+                !writable,
+                #[cfg(guest_arch = "x86_64")]
+                KvmMemoryBacking::Userspace,
+            )
+        }
     }
 
     fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
@@ -636,6 +590,37 @@ impl virt::PartitionMemoryMap for KvmPartitionInner {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(guest_arch = "x86_64")]
+impl virt::PartitionBackingMapper for KvmPartitionInner {
+    unsafe fn map_backing(&self, mapping: virt::PartitionBackingMapping<'_>) -> anyhow::Result<()> {
+        let KvmMemoryBackingMode::GuestMemfd(backing) = &self.memory_backing_mode else {
+            anyhow::bail!("backing-aware mappings require guest_memfd mode");
+        };
+        let guest_memfd = classify_guest_memfd_backing(
+            mapping.range,
+            &self.ram_ranges,
+            backing.mapping(mapping.file, mapping.file_offset),
+        )?;
+        let backing = match guest_memfd {
+            Some(mapping) => KvmMemoryBacking::GuestMemfd {
+                file: &backing.files[mapping.file_index],
+                mapping,
+            },
+            None => KvmMemoryBacking::Userspace,
+        };
+        // SAFETY: the caller keeps the supplied mapping and backing valid until unmap.
+        unsafe {
+            self.map_region(
+                mapping.data,
+                mapping.range.len() as usize,
+                mapping.range.start(),
+                !mapping.writable,
+                backing,
+            )
+        }
     }
 }
 
@@ -687,85 +672,60 @@ mod tests {
         use super::*;
         use test_with_tracing::test;
 
-        fn guest_memfd_ranges(ranges: &[MemoryRange]) -> Vec<KvmGuestMemfdRange> {
-            let mut file_offset = 0;
-            ranges
-                .iter()
-                .map(|&range| {
-                    let guest_memfd_range = KvmGuestMemfdRange {
-                        range,
-                        mapping: KvmGuestMemfdMapping {
-                            file_index: 0,
-                            file_offset,
-                        },
-                    };
-                    file_offset += range.len();
-                    guest_memfd_range
-                })
-                .collect()
-        }
-
         #[test]
-        fn guest_memfd_classifier_selects_contained_ram() {
-            let ram_ranges =
-                guest_memfd_ranges(&[range(0x1000, 0x9000), range(0x1_0000, 0x2_0000)]);
-
+        fn guest_memfd_mapping_uses_supplied_file_and_offset() {
+            let first: Arc<OwnedFd> = Arc::new(std::fs::File::open("/dev/null").unwrap().into());
+            let second: Arc<OwnedFd> = Arc::new(std::fs::File::open("/dev/null").unwrap().into());
+            let other: Arc<OwnedFd> = Arc::new(std::fs::File::open("/dev/null").unwrap().into());
+            let backing = KvmGuestMemfdBacking {
+                files: vec![first.clone(), second.clone()],
+            };
+            let cloned = second.clone();
+            let mapping = backing.mapping(Some(&cloned), 0x5000).unwrap();
             assert_eq!(
-                classify_guest_memfd_backing(range(0x2000, 0x4000), &ram_ranges).unwrap(),
-                Some(KvmGuestMemfdMapping {
-                    file_index: 0,
-                    file_offset: 0x1000,
-                })
+                mapping,
+                KvmGuestMemfdMapping {
+                    file_index: 1,
+                    file_offset: 0x5000,
+                }
             );
+            assert_eq!(backing.mapping(Some(&other), 0), None);
+            assert_eq!(backing.mapping(None, 0), None);
+            let ram_ranges = [range(0x1000, 0x9000), range(0x1_0000, 0x2_0000)];
             assert_eq!(
-                classify_guest_memfd_backing(range(0x1_1000, 0x1_3000), &ram_ranges).unwrap(),
-                Some(KvmGuestMemfdMapping {
-                    file_index: 0,
-                    file_offset: 0x9000,
-                })
+                classify_guest_memfd_backing(range(0x1_1000, 0x1_3000), &ram_ranges, Some(mapping))
+                    .unwrap(),
+                Some(mapping),
             );
         }
 
         #[test]
         fn guest_memfd_classifier_keeps_non_ram_userspace() {
-            let ram_ranges =
-                guest_memfd_ranges(&[range(0x1000, 0x9000), range(0x1_0000, 0x2_0000)]);
-
+            let ram_ranges = [range(0x1000, 0x9000), range(0x1_0000, 0x2_0000)];
             assert_eq!(
-                classify_guest_memfd_backing(range(0xa000, 0xc000), &ram_ranges).unwrap(),
+                classify_guest_memfd_backing(range(0xa000, 0xc000), &ram_ranges, None).unwrap(),
                 None
             );
         }
 
         #[test]
-        fn guest_memfd_classifier_rejects_partial_ram_overlap() {
-            let ram_ranges =
-                guest_memfd_ranges(&[range(0x1000, 0x9000), range(0x1_0000, 0x2_0000)]);
-
-            assert!(matches!(
-                classify_guest_memfd_backing(range(0x8000, 0xa000), &ram_ranges),
-                Err(MemoryError::UnsupportedIsolationConfiguration(_))
-            ));
-        }
-
-        #[test]
-        fn guest_memfd_classifier_does_not_merge_adjacent_ram_ranges() {
-            let ram_ranges = guest_memfd_ranges(&[range(0x1000, 0x3000), range(0x3000, 0x5000)]);
-
-            assert!(matches!(
-                classify_guest_memfd_backing(range(0x2000, 0x4000), &ram_ranges),
-                Err(MemoryError::UnsupportedIsolationConfiguration(_))
-            ));
-        }
-
-        #[test]
-        fn guest_memfd_classifier_rejects_ambiguous_ram_containment() {
-            let ram_ranges = guest_memfd_ranges(&[range(0x1000, 0x5000), range(0x2000, 0x4000)]);
-
-            assert!(matches!(
-                classify_guest_memfd_backing(range(0x2000, 0x4000), &ram_ranges),
-                Err(MemoryError::UnsupportedIsolationConfiguration(_))
-            ));
+        fn guest_memfd_classifier_rejects_wrong_backing_and_ram_boundaries() {
+            let ram_ranges = [range(0x1000, 0x3000), range(0x3000, 0x5000)];
+            let mapping = Some(KvmGuestMemfdMapping {
+                file_index: 0,
+                file_offset: 0,
+            });
+            for (range, backing) in [
+                (range(0x1000, 0x2000), None),
+                (range(0x2000, 0x4000), mapping),
+                (range(0x4000, 0x6000), mapping),
+                (range(0x6000, 0x7000), mapping),
+            ] {
+                assert!(matches!(
+                    classify_guest_memfd_backing(range, &ram_ranges, backing),
+                    Err(MemoryError::UnsupportedIsolationConfiguration(_))
+                ));
+            }
         }
 
         #[test]

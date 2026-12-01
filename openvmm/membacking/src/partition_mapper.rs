@@ -7,6 +7,7 @@
 // UNSAFETY: Calling unsafe partition memory mapping functions.
 #![expect(unsafe_code)]
 
+use crate::mapping_manager::MappingBacking;
 use crate::mapping_manager::VaMapper;
 use crate::region_manager::MapParams;
 use crate::region_manager::MappingType;
@@ -86,7 +87,25 @@ impl PartitionMapper {
         mapping_type: MappingType,
     ) -> Result<(), PartitionMapperError> {
         self.validate_region(range, mapping_type)?;
+        self.map(range, params, None)
+    }
 
+    /// Maps one backed span for partitions that consume backing information.
+    pub async fn map_backing(
+        &self,
+        range: MemoryRange,
+        backing: &MappingBacking,
+        params: MapParams,
+    ) -> Result<(), PartitionMapperError> {
+        self.map(range, params, Some(backing))
+    }
+
+    fn map(
+        &self,
+        range: MemoryRange,
+        params: MapParams,
+        backing: Option<&MappingBacking>,
+    ) -> Result<(), PartitionMapperError> {
         // Ensure this range does not exceed the mapper's reserved VA range.
         assert!(range.end() <= self.mapper.len() as u64);
 
@@ -95,15 +114,49 @@ impl PartitionMapper {
             return Ok(());
         };
 
+        #[cfg(target_os = "linux")]
+        let backing_mapper = partition.backing_mapper();
+        #[cfg(target_os = "linux")]
+        let maps_backing = backing_mapper.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let maps_backing = false;
+        if maps_backing != backing.is_some() {
+            return Ok(());
+        }
+
         let addr = range.start().strict_add(self.offset);
         let size = range.len() as usize;
         let data = self.mapper.as_ptr().wrapping_add(range.start() as usize);
 
         match self.mapper.process() {
             None => {
-                // SAFETY: Mapper will ensure the VA range is reserved (but not
-                // necessarily mapped) for its lifetime.
-                unsafe { partition.map_range(data, size, addr, params.writable, params.executable) }
+                #[cfg(target_os = "linux")]
+                if let Some(mapper) = backing_mapper {
+                    let backing = backing.expect("backing supplied for backing-aware mapper");
+                    let file = backing.mappable().map(|mappable| mappable.inner_arc());
+                    // SAFETY: The region manager establishes this backing before
+                    // registration and unmaps the partition before removing it.
+                    unsafe {
+                        mapper.map_backing(virt::PartitionBackingMapping {
+                            range: MemoryRange::new(addr..addr + size as u64),
+                            data,
+                            file: file.as_ref(),
+                            file_offset: backing.file_offset(),
+                            writable: params.writable,
+                            executable: params.executable,
+                        })
+                    }
+                } else {
+                    // SAFETY: Mapper keeps the VA reserved for its lifetime.
+                    unsafe {
+                        partition.map_range(data, size, addr, params.writable, params.executable)
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                // SAFETY: Mapper keeps the VA reserved for its lifetime.
+                unsafe {
+                    partition.map_range(data, size, addr, params.writable, params.executable)
+                }
             }
             Some(process) => {
                 match process {
@@ -166,6 +219,20 @@ impl PartitionMapper {
                 .unmap_range(range.start().strict_add(self.offset), range.len())
                 .expect("unmap cannot fail");
         }
+    }
+
+    /// Removes a backed span before its host mapping is invalidated.
+    pub fn unmap_backing(&mut self, range: MemoryRange) {
+        #[cfg(target_os = "linux")]
+        if let Some(partition) = self.partition.upgrade()
+            && partition.backing_mapper().is_some()
+        {
+            partition
+                .unmap_range(range.start().strict_add(self.offset), range.len())
+                .expect("unmap cannot fail");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = range;
     }
 }
 

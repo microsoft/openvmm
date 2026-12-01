@@ -6,6 +6,14 @@
 
 /// Trait for mapping process memory into a partition.
 pub trait PartitionMemoryMap: Send + Sync {
+    /// Returns a mapper that consumes individual backed spans instead of
+    /// whole VA regions. Regions may contain holes or several backing objects.
+    /// Backends that use this interface do not receive `map_range` calls.
+    #[cfg(target_os = "linux")]
+    fn backing_mapper(&self) -> Option<&dyn PartitionBackingMapper> {
+        None
+    }
+
     /// Unmaps any ranges in the given guest physical address range.
     ///
     /// The specified range may overlap zero, one, or many ranges mapped with
@@ -60,6 +68,37 @@ pub trait PartitionMemoryMap: Send + Sync {
         writable: bool,
         exec: bool,
     ) -> anyhow::Result<()>;
+}
+
+/// A backed span to register in a partition.
+#[cfg(target_os = "linux")]
+pub struct PartitionBackingMapping<'a> {
+    /// The guest physical address range.
+    pub range: memory_range::MemoryRange,
+    /// The host mapping of the backing at `file_offset`.
+    pub data: *mut u8,
+    /// The original backing object, or `None` for anonymous memory.
+    pub file: Option<&'a std::sync::Arc<std::os::fd::OwnedFd>>,
+    /// Offset in `file`, or zero for anonymous memory.
+    pub file_offset: u64,
+    /// Whether the guest may write to the mapping.
+    pub writable: bool,
+    /// Whether the guest may execute from the mapping.
+    pub executable: bool,
+}
+
+/// Maps individual backed spans, including their backing object and offset.
+///
+/// Unmapping uses [`PartitionMemoryMap::unmap_range`], before the host backing
+/// is removed. A backend must retain any file references it needs after mapping.
+#[cfg(target_os = "linux")]
+pub trait PartitionBackingMapper: Send + Sync {
+    /// Registers a backed span.
+    ///
+    /// # Safety
+    /// `mapping.data` must map the supplied backing and offset for the whole
+    /// range and remain valid until the partition mapping is removed.
+    unsafe fn map_backing(&self, mapping: PartitionBackingMapping<'_>) -> anyhow::Result<()>;
 }
 
 /// Interface for acquiring host access to guest memory.

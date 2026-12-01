@@ -1031,7 +1031,7 @@ impl Partition {
         size: usize,
         addr: u64,
         readonly: bool,
-        guest_memfd: Option<(&File, u64)>,
+        guest_memfd: Option<(BorrowedFd<'_>, u64)>,
     ) -> Result<()> {
         let (guest_memfd, guest_memfd_offset, guest_memfd_flag) = guest_memfd
             .map(|(file, offset)| (file.as_raw_fd() as u32, offset, KVM_MEM_GUEST_MEMFD))

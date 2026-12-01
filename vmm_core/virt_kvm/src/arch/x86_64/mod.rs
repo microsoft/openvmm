@@ -42,7 +42,6 @@ use inspect::InspectMut;
 use kvm::KVM_CPUID_FLAG_SIGNIFCANT_INDEX;
 use kvm::kvm_ioeventfd_flag_nr_datamatch;
 use kvm::kvm_ioeventfd_flag_nr_deassign;
-use memory_range::MemoryRange;
 use pal_event::Event;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -489,14 +488,11 @@ impl ProtoPartition for KvmProtoPartition<'_> {
     }
 
     #[cfg(target_os = "linux")]
-    fn allocate_ram(
-        &mut self,
-        ranges: &[MemoryRange],
-    ) -> Result<Option<std::fs::File>, Self::Error> {
+    fn allocate_ram(&mut self, size: u64) -> Result<Option<Arc<OwnedFd>>, Self::Error> {
         match &mut self.memory_backing_mode {
             KvmMemoryBackingMode::Userspace => Ok(None),
             KvmMemoryBackingMode::GuestMemfd(backing) => {
-                Ok(Some(backing.allocate(&self.vm, ranges)?))
+                Ok(Some(backing.allocate(&self.vm, size)?))
             }
         }
     }
@@ -588,9 +584,6 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             .chain(config.mem_layout.vtl2_range())
             .collect();
         let memory_backing_mode = self.memory_backing_mode;
-        if let KvmMemoryBackingMode::GuestMemfd(backing) = &memory_backing_mode {
-            backing.validate_ram(&ram_ranges)?;
-        }
 
         let partition = Arc::new(KvmPartitionInner {
             kvm: self.vm,

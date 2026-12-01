@@ -1475,12 +1475,9 @@ impl InitializedVm {
 
             #[cfg(target_os = "linux")]
             let backend_mappable = proto
-                .allocate_ram(&ranges)
+                .allocate_ram(ranges.iter().map(MemoryRange::len).sum())
                 .context("failed to allocate backend RAM")?
-                .map(|file| {
-                    let fd: std::os::fd::OwnedFd = file.into();
-                    membacking::Mappable::from(fd)
-                });
+                .map(membacking::Mappable::from);
             #[cfg(target_os = "linux")]
             if backend_mappable.is_some() {
                 anyhow::ensure!(

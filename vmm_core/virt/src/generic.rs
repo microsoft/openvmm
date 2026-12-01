@@ -5,6 +5,8 @@ mod partition_memory_map;
 
 pub use partition_memory_map::PartitionHostAccess;
 pub use partition_memory_map::PartitionMemoryMap;
+#[cfg(target_os = "linux")]
+pub use partition_memory_map::{PartitionBackingMapper, PartitionBackingMapping};
 pub use vm_topology::processor::VpIndex;
 
 use crate::CpuidLeaf;
@@ -451,17 +453,16 @@ pub trait ProtoPartition {
 
     /// Allocates backend-owned RAM before guest-memory mappings are created.
     ///
-    /// A returned file backs the ranges in their supplied order, packed from
-    /// offset zero. The caller must map that file shared and use those mappings
-    /// when registering these ranges with the partition. The backend retains
-    /// its own reference until the partition is destroyed.
+    /// The caller must map the returned file shared and supply the same backing
+    /// object and offsets through the backing mapper when registering
+    /// memory. Guest addresses are chosen at mapping time.
     ///
     /// `None` leaves allocation to the caller.
     #[cfg(target_os = "linux")]
     fn allocate_ram(
         &mut self,
-        _ranges: &[MemoryRange],
-    ) -> Result<Option<std::fs::File>, Self::Error> {
+        _size: u64,
+    ) -> Result<Option<Arc<std::os::fd::OwnedFd>>, Self::Error> {
         Ok(None)
     }
 
