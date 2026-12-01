@@ -253,8 +253,20 @@ impl CachedRange {
                 state |= WRITE;
             }
         }
-        // Keep the generation captured before preparation, even if preparation
-        // raced with invalidation. The next admission must refresh in that case.
+        // Order readiness, translation and bitmap reads before checking the
+        // generation. An acquire load alone would not order those earlier reads.
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self
+            .invalidation
+            .as_ref()
+            .expect("cache refresh requires an invalidation domain")
+            .generation
+            .load(Ordering::Relaxed)
+            != generation
+        {
+            self.mapping = None;
+            state = 0;
+        }
         self.state = state;
     }
 }
@@ -393,7 +405,6 @@ mod tests {
         pointers: [SendPtrU8; 2],
         active: AtomicUsize,
         checks: AtomicUsize,
-        move_during_prepare: AtomicBool,
         invalidation: Arc<CacheInvalidation>,
     }
 
@@ -408,12 +419,12 @@ mod tests {
                 pointers,
                 active: AtomicUsize::new(0),
                 checks: AtomicUsize::new(0),
-                move_during_prepare: AtomicBool::new(false),
                 invalidation: Arc::new(CacheInvalidation::default()),
             })
         }
 
         fn switch(&self, active: usize) {
+            self.invalidation.invalidate();
             self.active.store(active, Ordering::Release);
             self.invalidation.invalidate();
         }
@@ -439,9 +450,6 @@ mod tests {
             let active = self.active.load(Ordering::Acquire);
             // SAFETY: bounds were checked and both allocations remain owned.
             let pointer = unsafe { self.pointers[active].0.add(address as usize) };
-            if self.move_during_prepare.swap(false, Ordering::Relaxed) {
-                self.switch(1 - active);
-            }
             Some(pointer)
         }
     }
@@ -478,17 +486,128 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_during_preparation_keeps_the_old_generation() {
-        let backing = MovingMemory::new();
-        backing.memories[0].write_plain(0, &11u32).unwrap();
-        backing.memories[1].write_plain(0, &22u32).unwrap();
-        let memory = GuestMemory::new("moving-during-prepare", backing.clone());
-        let mut range = memory.cache_range(0, 64);
-        backing.move_during_prepare.store(true, Ordering::Relaxed);
-        with_access(|scope| {
-            assert_eq!(range.access(scope).read_plain::<u32>(0).unwrap(), 11);
-            assert_eq!(range.access(scope).read_plain::<u32>(0).unwrap(), 22);
+    fn raced_refresh_falls_back_before_using_an_unready_pointer() {
+        struct RacingMemory {
+            memory: GuestMemory,
+            pointer: SendPtrU8,
+            unready: sparse_mmap::SparseMapping,
+            invalidation: Arc<CacheInvalidation>,
+            race: AtomicBool,
+            replacement: AtomicBool,
+            ready: AtomicBool,
+            ordinary_accesses: AtomicUsize,
+        }
+
+        // SAFETY: the ordinary allocation and both VA reservations stay alive.
+        // Replacing a cache translation closes readiness and invalidates before
+        // publishing the unready pointer. Ordinary access remains available.
+        unsafe impl GuestMemoryAccess for RacingMemory {
+            fn mapping(&self) -> Option<NonNull<u8>> {
+                None
+            }
+            fn max_address(&self) -> u64 {
+                crate::PAGE_SIZE64
+            }
+            fn cache_invalidation(&self) -> Option<Arc<CacheInvalidation>> {
+                Some(self.invalidation.clone())
+            }
+            fn cached_access(&self, _: u64, _: usize) -> CachePermissions {
+                if self.ready.load(Ordering::Acquire) {
+                    CachePermissions::READ_WRITE
+                } else {
+                    CachePermissions::NONE
+                }
+            }
+            fn cached_mapping(&self, address: u64, len: usize) -> Option<NonNull<u8>> {
+                if address.checked_add(len as u64)? > self.max_address() {
+                    return None;
+                }
+                if self.race.swap(false, Ordering::Relaxed) {
+                    self.ready.store(false, Ordering::Release);
+                    self.invalidation.invalidate();
+                    self.replacement.store(true, Ordering::Release);
+                }
+                let pointer = if self.replacement.load(Ordering::Acquire) {
+                    self.unready.as_ptr().cast::<u8>()
+                } else {
+                    self.pointer.0.as_ptr()
+                };
+                NonNull::new(pointer.wrapping_add(address as usize))
+            }
+            unsafe fn read_fallback(
+                &self,
+                address: u64,
+                dest: *mut u8,
+                len: usize,
+            ) -> Result<(), GuestMemoryBackingError> {
+                self.ordinary_accesses.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the caller supplies the destination for this read.
+                let dest = unsafe { std::slice::from_raw_parts_mut(dest, len) };
+                self.memory
+                    .read_at(address, dest)
+                    .map_err(|error| GuestMemoryBackingError::other(address, error))
+            }
+            unsafe fn write_fallback(
+                &self,
+                address: u64,
+                src: *const u8,
+                len: usize,
+            ) -> Result<(), GuestMemoryBackingError> {
+                self.ordinary_accesses.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the caller supplies initialized source bytes.
+                let src = unsafe { std::slice::from_raw_parts(src, len) };
+                self.memory
+                    .write_at(address, src)
+                    .map_err(|error| GuestMemoryBackingError::other(address, error))
+            }
+        }
+
+        let heap = Arc::new(AlignedHeapMemory::new(crate::PAGE_SIZE));
+        let pointer = SendPtrU8(heap.mapping().unwrap());
+        let ordinary = GuestMemory::new("race-ordinary", heap);
+        ordinary.write_plain(4, &123u32).unwrap();
+        let backing = Arc::new(RacingMemory {
+            memory: ordinary,
+            pointer,
+            unready: sparse_mmap::SparseMapping::new(crate::PAGE_SIZE).unwrap(),
+            invalidation: Arc::new(CacheInvalidation::default()),
+            race: AtomicBool::new(true),
+            replacement: AtomicBool::new(false),
+            ready: AtomicBool::new(true),
+            ordinary_accesses: AtomicUsize::new(0),
         });
+        let memory = GuestMemory::new("raced-refresh", backing.clone());
+        let mut range = memory.cache_range(0, 64);
+        with_access(|scope| {
+            let access = range.access(scope);
+            assert_eq!(access.read_plain::<u32>(4).unwrap(), 123);
+            access.write_plain(4, &456u32).unwrap();
+            assert!(access.read_mapping.is_none());
+            assert!(access.write_mapping.is_none());
+        });
+        assert_eq!(backing.ordinary_accesses.load(Ordering::Relaxed), 2);
+        assert!(!backing.ready.load(Ordering::Acquire));
+        with_access(|scope| {
+            assert_eq!(range.access(scope).read_plain::<u32>(4).unwrap(), 456);
+        });
+        assert_eq!(backing.ordinary_accesses.load(Ordering::Relaxed), 3);
+
+        backing.replacement.store(false, Ordering::Release);
+        backing.ready.store(true, Ordering::Release);
+        backing.invalidation.invalidate();
+        let mut expected = 456;
+        for value in [789, 987] {
+            with_access(|scope| {
+                let access = range.access(scope);
+                assert!(access.read_mapping.is_some());
+                assert!(access.write_mapping.is_some());
+                assert_eq!(access.read_plain::<u32>(4).unwrap(), expected);
+                access.write_plain(4, &value).unwrap();
+            });
+            expected = value;
+        }
+        assert_eq!(backing.ordinary_accesses.load(Ordering::Relaxed), 3);
+        assert_eq!(backing.memory.read_plain::<u32>(4).unwrap(), 987);
     }
 
     #[test]

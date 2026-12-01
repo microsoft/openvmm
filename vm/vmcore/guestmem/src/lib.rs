@@ -448,6 +448,10 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// linear `mapping()`. Permitted bytes must remain accessible until readers
     /// drain. This must not wait for the caller's grace period. Return `None`
     /// when a contiguous direct translation is unavailable.
+    ///
+    /// Publishing a different pointer must follow invalidation and synchronize
+    /// with readers so observing that pointer also orders the preceding
+    /// invalidation before the reader's final generation check.
     fn cached_mapping(&self, address: u64, len: usize) -> Option<NonNull<u8>> {
         if address.checked_add(len as u64)? > self.max_address() {
             return None;
