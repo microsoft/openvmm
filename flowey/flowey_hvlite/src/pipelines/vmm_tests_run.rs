@@ -172,10 +172,9 @@ struct ResolvedArtifactSelections {
     // Relative paths to artifacts used by the pipeline
     flowey_hvlite_path: Option<PathBuf>,
 
-    // TODO: refactor these last two to use one artifact per arch so that
-    // they can be part of `VmmTestsPreBuiltArtifactsSelections`.
+    // TODO: use one virtio-win artifact per arch so that it can be part of
+    // `VmmTestsPreBuiltArtifactsSelections`.
     needs_virtio_win_drivers: bool,
-    needs_release_igvm: bool,
 }
 
 impl ResolvedArtifactSelections {
@@ -200,7 +199,6 @@ impl ResolvedArtifactSelections {
             flowey_hvlite_path,
 
             needs_virtio_win_drivers: Default::default(),
-            needs_release_igvm: Default::default(),
         })
     }
 }
@@ -801,7 +799,6 @@ fn selections_from_resolved(
         needs_hardware_isolation,
         flowey_hvlite_path,
         needs_virtio_win_drivers,
-        needs_release_igvm,
     } = resolved;
     let needs_whp = build
         .openvmm_for(ArtifactTarget::Triple(target))
@@ -831,7 +828,6 @@ fn selections_from_resolved(
         },
         flowey_hvlite_path,
         needs_virtio_win_drivers,
-        needs_release_igvm,
     }
 }
 
@@ -908,44 +904,6 @@ mod tests {
     use petri_artifacts_vmm_test::artifacts::openhcl_igvm;
     use petri_artifacts_vmm_test::artifacts::vmfw_dll;
     use test_with_tracing::test;
-
-    // Test: Select each released IGVM independently through the VMM-test artifact list.
-    // Expected: Only the requested release variant is selected for download.
-    #[test]
-    fn release_igvm_selections_are_variant_specific() -> anyhow::Result<()> {
-        for (id, expected) in [
-            (
-                openhcl_igvm::LATEST_RELEASE_STANDARD_X64::GLOBAL_UNIQUE_ID,
-                (true, false, false),
-            ),
-            (
-                openhcl_igvm::LATEST_RELEASE_LINUX_DIRECT_X64::GLOBAL_UNIQUE_ID,
-                (false, true, false),
-            ),
-            (
-                openhcl_igvm::LATEST_RELEASE_STANDARD_AARCH64::GLOBAL_UNIQUE_ID,
-                (false, false, true),
-            ),
-        ] {
-            let mut selections =
-                ResolvedArtifactSelections::new(CommonTriple::X86_64_LINUX_GNU.as_triple(), false)?;
-            selections.resolve_artifact(id)?;
-            assert_eq!(
-                (
-                    selections.prebuilt_artifacts.release_openhcl_standard_x64,
-                    selections
-                        .prebuilt_artifacts
-                        .release_openhcl_linux_direct_x64,
-                    selections
-                        .prebuilt_artifacts
-                        .release_openhcl_standard_aarch64,
-                ),
-                expected,
-            );
-            assert!(!selections.needs_release_igvm);
-        }
-        Ok(())
-    }
 
     #[test]
     fn linux_targets_resolve() {

@@ -634,11 +634,6 @@ flowey_request! {
         /// Directory to symlink / copy test contents into. Does not need to be
         /// empty.
         pub test_content_dir: ReadVar<PathBuf>,
-        /// What triple VMM tests are built for.
-        ///
-        /// Used to detect cases of running Windows VMM tests via WSL2, and adjusting
-        /// reported paths appropriately.
-        pub vmm_tests_target: target_lexicon::Triple,
         /// Artifacts used by the tests that are built in the openvmm repo
         pub built_artifacts: VmmTestsBuiltArtifacts,
         /// Artifacts to download that are pre-built as part of OpenVMM deps
@@ -653,8 +648,6 @@ flowey_request! {
         // TODO: use one virtio-win artifact per arch so that it can be part of
         // `VmmTestsPreBuiltArtifactsSelections`.
         pub needs_virtio_win_drivers: bool,
-        /// Include the standard and Linux-direct release images for the test architecture.
-        pub needs_release_igvm: bool,
 
         pub done: WriteVar<SideEffect>
     }
@@ -678,31 +671,16 @@ impl SimpleFlowNode for Node {
     fn process_request(request: Self::Request, ctx: &mut NodeCtx<'_>) -> anyhow::Result<()> {
         let Request {
             test_content_dir,
-            vmm_tests_target,
             built_artifacts,
-            mut prebuilt_artifacts,
+            prebuilt_artifacts,
             uefi_firmware_flavor,
             is_repo_root,
             needs_virtio_win_drivers,
-            needs_release_igvm,
             done,
         } = request;
 
         let openvmm_repo_path =
             is_repo_root.then(|| ctx.reqv(crate::git_checkout_openvmm_repo::req::GetRepoDir));
-
-        let arch = CommonArch::from_architecture(vmm_tests_target.architecture)?;
-        if needs_release_igvm {
-            match arch {
-                CommonArch::X86_64 => {
-                    prebuilt_artifacts.release_openhcl_standard_x64 = true;
-                    prebuilt_artifacts.release_openhcl_linux_direct_x64 = true;
-                }
-                CommonArch::Aarch64 => {
-                    prebuilt_artifacts.release_openhcl_standard_aarch64 = true;
-                }
-            }
-        }
 
         let test_linux_initrd_x64 = prebuilt_artifacts.test_linux_initrd_x64.then(|| {
             ctx.reqv(|v| crate::resolve_openvmm_test_initrd::Request::Get(CommonArch::X86_64, v))
@@ -788,7 +766,7 @@ impl SimpleFlowNode for Node {
                 })
             });
 
-        let release_igvm = |ctx: &mut NodeCtx<'_>, recipe| {
+        let mut release_igvm = |recipe| {
             ctx.reqv(
                 |igvm| crate::download_release_igvm_files_from_gh::resolve::Request {
                     recipe,
@@ -799,13 +777,13 @@ impl SimpleFlowNode for Node {
         };
         let release_openhcl_standard_x64 = prebuilt_artifacts
             .release_openhcl_standard_x64
-            .then(|| release_igvm(ctx, OpenhclIgvmRecipe::X64));
+            .then(|| release_igvm(OpenhclIgvmRecipe::X64));
         let release_openhcl_standard_aarch64 = prebuilt_artifacts
             .release_openhcl_standard_aarch64
-            .then(|| release_igvm(ctx, OpenhclIgvmRecipe::Aarch64));
+            .then(|| release_igvm(OpenhclIgvmRecipe::Aarch64));
         let release_openhcl_linux_direct_x64 = prebuilt_artifacts
             .release_openhcl_linux_direct_x64
-            .then(|| release_igvm(ctx, OpenhclIgvmRecipe::X64TestLinuxDirect));
+            .then(|| release_igvm(OpenhclIgvmRecipe::X64TestLinuxDirect));
 
         let prebuilt_artifacts = VmmTestsPreBuiltArtifacts {
             mshv_test_kernel_x64,
