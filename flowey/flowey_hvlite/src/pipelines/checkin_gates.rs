@@ -116,7 +116,11 @@ impl IntoPipeline for CheckinGatesCli {
                             paths_ignore: ci_paths_ignore.clone(),
                             ..Default::default()
                         })
-                        .gh_set_name("OpenVMM CI");
+                        .gh_set_name("OpenVMM CI")
+                        .gh_add_schedule_trigger(GhScheduleTriggers {
+                            cron: "0 19 1 * *".into(),
+                            timezone: Some("America/Los_Angeles".into()),
+                        });
                 }
                 PipelineConfig::Pr => {
                     pipeline
