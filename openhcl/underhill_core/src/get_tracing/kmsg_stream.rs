@@ -58,9 +58,8 @@ struct SaturatingWriter<'a>(&'a mut [u8]);
 impl Write for SaturatingWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let len = buf.len().min(self.0.len());
-        let (this, rest) = std::mem::take(&mut self.0).split_at_mut(len);
+        let this = self.0.split_off_mut(..len).expect("len fits in buffer");
         this.copy_from_slice(&buf[..len]);
-        self.0 = rest;
         Ok(buf.len())
     }
 

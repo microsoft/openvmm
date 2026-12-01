@@ -64,6 +64,10 @@ describes the source definitions.
   --memory size=4G,file=path/to/memory.bin
   --memory size=4G,thp=off
   ```
+* `--force-guest-memory-bounce`: Disable guest-memory locking and backing
+  exports, using copying paths where supported. Intended for testing; defaults
+  to off. MSHV SNP applies this restriction automatically. This option does not
+  provide kernel memory isolation.
 * `--restore-snapshot <DIR>`: Restore RAM and device state from a snapshot.
   Pass the same boot and device flags used at save time. Uses
   `<DIR>/memory.bin` and conflicts with explicit memory backing files.

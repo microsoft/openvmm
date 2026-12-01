@@ -686,8 +686,7 @@ pub mod io_uring_tests {
 
         std::thread::scope(|s| {
             s.spawn(|| {
-                let waker = futures::task::noop_waker();
-                let mut cx = std::task::Context::from_waker(&waker);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 // Poll once to queue the SQE via the remote path.
                 let _ = fut.lock().as_mut().unwrap().as_mut().poll(&mut cx);
             });
@@ -710,8 +709,7 @@ pub mod io_uring_tests {
         std::thread::scope(|s| {
             for _ in 0..num_threads {
                 s.spawn(|| {
-                    let waker = futures::task::noop_waker();
-                    let mut cx = std::task::Context::from_waker(&waker);
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                     for _ in 0..count_per_thread {
                         let sqe = opcode::Nop::new().build();
                         // SAFETY: NOP references no memory.

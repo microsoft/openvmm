@@ -119,7 +119,13 @@ mod ghcb_page_mapping {
         pub const fn canonicalize(&self) -> VirtAddr4Level {
             // If PML4 is greater than 255, make it upper-half canonical
             // by sign extending the PML4 index.
-            Self::from_bits((self.into_bits().wrapping_shl(16) as i64).wrapping_shr(16) as u64)
+            Self::from_bits(
+                self.into_bits()
+                    .wrapping_shl(16)
+                    .cast_signed()
+                    .wrapping_shr(16)
+                    .cast_unsigned(),
+            )
         }
     }
 

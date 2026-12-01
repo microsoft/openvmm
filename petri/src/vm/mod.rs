@@ -4397,8 +4397,8 @@ pub(crate) fn petri_disk_cache_dir() -> String {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{home}/Library/Caches/petri");
+        if let Some(home) = std::env::home_dir() {
+            return home.join("Library/Caches/petri").display().to_string();
         }
     }
 
@@ -4413,8 +4413,8 @@ pub(crate) fn petri_disk_cache_dir() -> String {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         return format!("{xdg}/petri");
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return format!("{home}/.cache/petri");
+    if let Some(home) = std::env::home_dir() {
+        return home.join(".cache/petri").display().to_string();
     }
 
     ".cache/petri".to_string()

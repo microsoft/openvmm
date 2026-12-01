@@ -11,6 +11,8 @@
 mod fd_passing;
 #[cfg(windows)]
 mod handle_passing;
+#[cfg(target_os = "linux")]
+mod snp;
 
 #[cfg(all(target_os = "linux", guest_arch = "x86_64"))]
 mod cpu_hotplug;
@@ -77,7 +79,7 @@ async fn test_ttrpc_shutdown(
     let pidfile_path = tempdir.path().join("openvmm.pid");
     let (mut child, client, _stderr_task) = launch_openvmm(
         &driver,
-        &params,
+        params.log_source,
         &openvmm,
         &tempdir.path().join("ttrpc.sock"),
         &pidfile_path,
@@ -121,6 +123,7 @@ exec /bin/busybox poweroff -f
             vmservice::ShutdownVmRequest {
                 mechanism: Mechanism::HypervIc as i32,
                 force: false,
+                operation: 0,
             },
         ),
         (
@@ -128,6 +131,7 @@ exec /bin/busybox poweroff -f
             vmservice::ShutdownVmRequest {
                 mechanism: Mechanism::HypervIc as i32,
                 force: true,
+                operation: 0,
             },
         ),
     ] {
@@ -319,7 +323,7 @@ async fn test_ttrpc_shutdown_windows_guest(
     let pidfile_path = tempdir.path().join("openvmm.pid");
     let (mut child, client, _stderr_task) = launch_openvmm(
         &driver,
-        &params,
+        params.log_source,
         &openvmm,
         &tempdir.path().join("ttrpc.sock"),
         &pidfile_path,
@@ -418,6 +422,7 @@ async fn test_ttrpc_shutdown_windows_guest(
             vmservice::ShutdownVmRequest {
                 mechanism: vmservice::shutdown_vm_request::Mechanism::HypervIc as i32,
                 force: false,
+                operation: 0,
             },
         )
         .await
@@ -484,7 +489,7 @@ async fn test_ttrpc_no_vmbus(
     let tempdir = tempfile::tempdir()?;
     let (mut child, client, _stderr_task) = launch_openvmm(
         &driver,
-        &params,
+        params.log_source,
         &openvmm,
         &tempdir.path().join("ttrpc.sock"),
         &tempdir.path().join("openvmm.pid"),
@@ -633,8 +638,14 @@ async fn test_ttrpc_interface(
     let pipette_initrd_file = pipette_initrd(tempdir.path(), &initrd_path, &pipette_path)?;
     let console = linux_console();
 
-    let (mut child, client, stderr_task) =
-        launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let (mut child, client, stderr_task) = launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
 
     let query_props = || {
         client.call().start(
@@ -1974,8 +1985,14 @@ async fn test_ttrpc_uefi_boot(
     let com1_path = tempdir.path().join("com1.sock");
     let vmgs_path = tempdir.path().join("guest.vmgs");
 
-    let (mut child, client, _stderr_task) =
-        launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let (mut child, client, _stderr_task) = launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
 
     client
             .call()
@@ -2632,7 +2649,7 @@ async fn wait_for_block_device(
 /// task (which must be kept alive for the child's lifetime).
 async fn launch_openvmm(
     driver: &DefaultDriver,
-    params: &petri::PetriTestParams<'_>,
+    log_source: &petri::PetriLogSource,
     openvmm: &ResolvedArtifact,
     socket_path: &Path,
     pidfile_path: &Path,
@@ -2680,7 +2697,7 @@ async fn launch_openvmm_server(
     let stderr_task = driver.spawn(
         "stderr",
         petri::log_task(
-            params.log_source.log_file("stderr")?,
+            log_source.log_file("stderr")?,
             PolledPipe::new(driver, stderr_read)?,
             "openvmm stderr",
         ),

@@ -1034,7 +1034,7 @@ mod tests {
             .detach();
         pool.client().set_idle_task({
             let done = done.clone();
-            |_ctl| async move {
+            async move |_ctl| {
                 send.send(()).unwrap();
                 recv2.await.unwrap();
                 done.store(true, Ordering::SeqCst);
