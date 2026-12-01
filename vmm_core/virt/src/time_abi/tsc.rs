@@ -397,7 +397,12 @@ mod tests {
             }),
             "{measured:?}"
         );
-        assert_eq!(measured.reads, 8);
+        assert!((1..=eight.max_reads).contains(&measured.reads));
+        // A quantized host TSC can reach even the zero-uncertainty target early.
+        assert!(
+            measured.reads == eight.max_reads || measured.offset.uncertainty <= eight.target,
+            "{measured:?}"
+        );
         assert_eq!(GuestTscOffset::measure(eight, || Err::<u64, _>(7)), Err(7));
         let none = OffsetSearch {
             attempts: 0,
@@ -478,6 +483,19 @@ mod tests {
             .unwrap();
         assert_eq!(measured.reads, 2);
         assert_eq!(measured.offset.uncertainty, 2_000);
+
+        let measured = GuestTscOffset::search(
+            OffsetSearch {
+                target: 0,
+                ..SEARCH
+            },
+            reads([56_000, 0]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(measured.reads, 2);
+        assert_eq!(measured.offset.uncertainty, 0);
+        assert_eq!(measured.offset.offset, OFFSET);
     }
 
     #[test]
