@@ -1713,6 +1713,8 @@ impl IntoPipeline for CheckinGatesCli {
             test_linux_kernel_x64: true,
             test_linux_bzimage_x64: true,
             uefi_x64: true,
+            release_openhcl_standard_x64: !matches!(backend_hint, PipelineBackendHint::Ado),
+            release_openhcl_linux_direct_x64: !matches!(backend_hint, PipelineBackendHint::Ado),
             ..Default::default()
         };
 
@@ -1785,7 +1787,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: true,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    release_openhcl_linux_direct_x64: false,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Windows,
@@ -1828,7 +1833,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: true,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    release_openhcl_linux_direct_x64: false,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
@@ -1853,6 +1861,7 @@ impl IntoPipeline for CheckinGatesCli {
                     uefi_aarch64: true,
                     qemu_system_aarch64_linux_x64: true,
                     mshv_test_kernel_x64: true,
+                    release_openhcl_standard_x64: false,
                     ..standard_x64_prebuilt_artifacts
                 },
             },
@@ -1875,7 +1884,10 @@ impl IntoPipeline for CheckinGatesCli {
                     hugetlb_2mb_overcommit_pages: None,
                     prepare_vhost_vsock: true,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    release_openhcl_standard_x64: false,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::AzureLinux),
@@ -1924,6 +1936,10 @@ impl IntoPipeline for CheckinGatesCli {
                     test_linux_kernel_aarch64: true,
                     test_linux_initrd_aarch64: true,
                     uefi_aarch64: true,
+                    release_openhcl_standard_aarch64: !matches!(
+                        backend_hint,
+                        PipelineBackendHint::Ado
+                    ),
                     ..Default::default()
                 },
             },
@@ -1967,7 +1983,6 @@ impl IntoPipeline for CheckinGatesCli {
                         uefi_firmware_flavor: patina_nightly
                             .then_some(FirmwareFlavor::PatinaClangPdb),
                         needs_virtio_win_drivers: true,
-                        needs_release_igvm: !matches!(backend_hint, PipelineBackendHint::Ado),
                     },
                     downloaded_artifacts,
                     prep_steps_variants,
