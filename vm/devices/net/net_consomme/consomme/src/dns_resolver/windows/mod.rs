@@ -9,6 +9,7 @@
 mod api;
 
 use super::DnsRequestInternal;
+use super::build_nxdomain_response;
 use super::build_servfail_response;
 use crate::dns_resolver::DnsBackend;
 use crate::dns_resolver::DnsFlow;
@@ -20,6 +21,7 @@ use slab::Slab;
 use std::cell::UnsafeCell;
 use std::ptr::null_mut;
 use std::sync::Arc;
+use windows_sys::Win32::Foundation::DNS_ERROR_INVALID_NAME_CHAR;
 use windows_sys::Win32::Foundation::DNS_REQUEST_PENDING;
 use windows_sys::Win32::Foundation::NO_ERROR;
 use windows_sys::Win32::NetworkManagement::Dns::DNS_PROTOCOL_TCP;
@@ -38,6 +40,26 @@ fn push_servfail_response(sender: &Sender<DnsResponse>, flow: &DnsFlow, query: &
     sender.send(DnsResponse {
         flow: flow.clone(),
         response_data: response,
+    });
+}
+
+fn build_dns_error_response(status: i32, query: &[u8]) -> Vec<u8> {
+    if status == DNS_ERROR_INVALID_NAME_CHAR as i32 {
+        build_nxdomain_response(query)
+    } else {
+        build_servfail_response(query)
+    }
+}
+
+fn push_dns_error_response(
+    sender: &Sender<DnsResponse>,
+    flow: &DnsFlow,
+    query: &[u8],
+    status: i32,
+) {
+    sender.send(DnsResponse {
+        flow: flow.clone(),
+        response_data: build_dns_error_response(status, query),
     });
 }
 
@@ -193,8 +215,12 @@ impl DnsBackend for WindowsDnsResolverBackend {
             unsafe {
                 let _ = Box::from_raw(context_ptr);
             }
-            // Return SERVFAIL response
-            push_servfail_response(&response_sender_clone, &request.flow, request.dns_query);
+            push_dns_error_response(
+                &response_sender_clone,
+                &request.flow,
+                request.dns_query,
+                result,
+            );
         }
     }
 }
@@ -306,8 +332,11 @@ unsafe extern "system" fn dns_query_raw_callback(
             })
         }
         Err(DnsResultError::QueryFailed(status)) => {
-            tracelimit::warn_ratelimited!(status, "DNS query failed, returning SERVFAIL");
-            None
+            tracelimit::warn_ratelimited!(status, "DNS query failed");
+            Some(DnsResponse {
+                flow: context.request.flow.clone(),
+                response_data: build_dns_error_response(status, &context.request.query),
+            })
         }
         Err(e) => {
             tracelimit::warn_ratelimited!(error = ?e, "DNS query failed, returning SERVFAIL");
@@ -332,3 +361,6 @@ unsafe extern "system" fn dns_query_raw_callback(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
