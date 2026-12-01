@@ -175,12 +175,14 @@ impl VirtioDevice for Device {
             return 0;
         }
 
-        let start = context.shared_memory_address.unwrap_or(0);
+        let Some(start) = context.shared_memory_address else {
+            return 0;
+        };
         match offset {
-            0 => start as u32,
-            4 => (start >> 32) as u32,
-            8 => self.len as u32,
-            12 => (self.len as u64 >> 32) as u32,
+            0x00 => start as u32,
+            0x04 => (start >> 32) as u32,
+            0x08 => self.len as u32,
+            0x0c => (self.len as u64 >> 32) as u32,
             _ => 0,
         }
     }
