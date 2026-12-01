@@ -599,7 +599,7 @@ impl MshvPartitionInner {
         let mut args = mshv_root_hvcall {
             code: hvdef::HypercallCode::HvCallPostMessageDirect.0,
             in_sz: size_of::<hvdef::hypercall::PostMessageDirect>() as u16,
-            in_ptr: std::ptr::addr_of!(post_message) as u64,
+            in_ptr: (&raw const post_message) as u64,
             ..Default::default()
         };
         self.vmfd.hvcall(&mut args)
@@ -628,8 +628,8 @@ impl MshvPartitionInner {
             code: hvdef::HypercallCode::HvCallSignalEventDirect.0,
             in_sz: size_of::<hvdef::hypercall::SignalEventDirect>() as u16,
             out_sz: size_of::<hvdef::hypercall::SignalEventDirectOutput>() as u16,
-            in_ptr: std::ptr::addr_of!(input) as u64,
-            out_ptr: std::ptr::addr_of_mut!(output) as u64,
+            in_ptr: (&raw const input) as u64,
+            out_ptr: (&raw mut output) as u64,
             ..Default::default()
         };
         self.vmfd.hvcall(&mut args)

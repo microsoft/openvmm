@@ -560,7 +560,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             let mut args = mshv_bindings::mshv_root_hvcall {
                 code: hvdef::HypercallCode::HvCallRegisterInterceptResult.0,
                 in_sz: size_of_val(&input) as u16,
-                in_ptr: std::ptr::addr_of!(input) as u64,
+                in_ptr: (&raw const input) as u64,
                 ..Default::default()
             };
             self.vmfd
