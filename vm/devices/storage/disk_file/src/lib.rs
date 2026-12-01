@@ -139,6 +139,11 @@ impl FileDisk {
         if ((sector << self.sector_shift) + buffers.len() as u64) > self.metadata.disk_size {
             return Err(DiskError::IllegalBlock);
         }
+        // The handle may be writable even when the disk is read-only, so the
+        // disk has to enforce its own flag.
+        if self.metadata.read_only {
+            return Err(DiskError::ReadOnly);
+        }
         let mut buffer = vec![0; buffers.len()];
         let file = self.file.clone();
         buffers.reader().read(&mut buffer)?;
@@ -217,10 +222,21 @@ impl DiskIo for FileDisk {
 
     async fn unmap(
         &self,
-        _sector: u64,
-        _count: u64,
+        sector: u64,
+        count: u64,
         _block_level_only: bool,
     ) -> Result<(), DiskError> {
+        // Range first, then read-only, as in `write`. The unmap itself is
+        // ignored, but a read-only disk never reports one as done.
+        if sector
+            .checked_add(count)
+            .is_none_or(|end| end > self.sector_count())
+        {
+            return Err(DiskError::IllegalBlock);
+        }
+        if self.metadata.read_only {
+            return Err(DiskError::ReadOnly);
+        }
         Ok(())
     }
 
@@ -234,6 +250,7 @@ mod tests {
     use super::FileDisk;
     use disk_backend::Disk;
     use disk_backend::DiskError;
+    use disk_backend::DiskIo;
     use guestmem::GuestMemory;
     use pal_async::async_test;
     use scsi_buffers::OwnedRequestBuffers;
@@ -273,6 +290,88 @@ mod tests {
     #[async_test]
     async fn sector_range_conformance() {
         storage_tests::sector_range::test_disk_sector_range_conformance(&file_disk()).await;
+    }
+
+    /// Returns a file whose first sector holds `0xab`, and a read-only disk
+    /// over a writable handle to it. The handle is writable on purpose: the
+    /// operating system would refuse a write through a read-only handle, and
+    /// the disk must refuse it on its own.
+    async fn read_only_disk_over_writable_file() -> (std::fs::File, FileDisk) {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(DISK_SIZE).unwrap();
+        let writable = FileDisk::open(file.try_clone().unwrap(), false).unwrap();
+        let mem = GuestMemory::allocate(SECTOR_SIZE);
+        mem.write_at(0, &[0xab; SECTOR_SIZE]).unwrap();
+        writable
+            .write(
+                &OwnedRequestBuffers::linear(0, SECTOR_SIZE, false).buffer(&mem),
+                0,
+                false,
+            )
+            .await
+            .unwrap();
+        let disk = FileDisk::open(file.try_clone().unwrap(), true).unwrap();
+        (file, disk)
+    }
+
+    #[async_test]
+    async fn read_only_refuses_writes() {
+        let (_file, disk) = read_only_disk_over_writable_file().await;
+        let mem = GuestMemory::allocate(SECTOR_SIZE);
+        mem.write_at(0, &[0xcd; SECTOR_SIZE]).unwrap();
+        let buffers = OwnedRequestBuffers::linear(0, SECTOR_SIZE, false);
+
+        let r = disk.write_vectored(&buffers.buffer(&mem), 0, false).await;
+        assert!(matches!(r, Err(DiskError::ReadOnly)), "{r:?}");
+
+        // An out-of-range write still fails with IllegalBlock.
+        let r = disk
+            .write_vectored(&buffers.buffer(&mem), disk.sector_count(), false)
+            .await;
+        assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+
+        disk.read(
+            &OwnedRequestBuffers::linear(0, SECTOR_SIZE, true).buffer(&mem),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut contents = [0; SECTOR_SIZE];
+        mem.read_at(0, &mut contents).unwrap();
+        assert_eq!(contents, [0xab; SECTOR_SIZE]);
+    }
+
+    #[async_test]
+    async fn read_only_refuses_unmap() {
+        let (_file, disk) = read_only_disk_over_writable_file().await;
+
+        let r = disk.unmap(0, 1, false).await;
+        assert!(matches!(r, Err(DiskError::ReadOnly)), "{r:?}");
+
+        let r = disk.unmap(disk.sector_count(), 1, false).await;
+        assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+    }
+
+    /// `Disk::unmap` answers an ignored unmap itself, so a caller that holds
+    /// the backend directly is the only one that reaches this range check.
+    #[async_test]
+    async fn unmap_checks_the_range() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(DISK_SIZE).unwrap();
+        let disk = FileDisk::open(file, false).unwrap();
+
+        disk.unmap(0, 1, false).await.unwrap();
+        let r = disk.unmap(disk.sector_count(), 1, false).await;
+        assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+        let r = disk.unmap(1, u64::MAX, false).await;
+        assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+    }
+
+    #[async_test]
+    async fn read_only_sector_range_conformance() {
+        let (_file, disk) = read_only_disk_over_writable_file().await;
+        storage_tests::sector_range::test_disk_sector_range_conformance(&Disk::new(disk).unwrap())
+            .await;
     }
 
     /// The range check here is in byte units, computing `sector << sector_shift`.
