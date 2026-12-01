@@ -174,6 +174,30 @@ struct DoorbellCache {
     event_idx: Option<CachedRange>,
 }
 
+impl DoorbellCache {
+    fn refresh<'a>(
+        cache: &'a mut Option<Self>,
+        doorbell: &DoorbellMemory,
+        db_offset: u64,
+    ) -> &'a mut Self {
+        if cache
+            .as_ref()
+            .is_none_or(|cache| cache.generation != doorbell.generation)
+        {
+            *cache = Some(Self {
+                generation: doorbell.generation,
+                value: doorbell
+                    .mem
+                    .cache_range(doorbell.offset.wrapping_add(db_offset), 4),
+                event_idx: doorbell
+                    .event_idx_offset
+                    .map(|offset| doorbell.mem.cache_range(offset.wrapping_add(db_offset), 4)),
+            });
+        }
+        cache.as_mut().unwrap()
+    }
+}
+
 impl DoorbellState {
     fn inspect_shadow(&self, resp: &mut inspect::Response<'_>) {
         resp.field_with("doorbell", || {
@@ -202,24 +226,7 @@ impl DoorbellState {
 
     fn probe_inner(&mut self, update_event_idx: bool) -> Option<u32> {
         let doorbell = self.doorbells.read();
-        if self
-            .cache
-            .as_ref()
-            .is_none_or(|cache| cache.generation != doorbell.generation)
-        {
-            self.cache = Some(DoorbellCache {
-                generation: doorbell.generation,
-                value: doorbell
-                    .mem
-                    .cache_range(doorbell.offset.wrapping_add(self.db_offset), 4),
-                event_idx: doorbell.event_idx_offset.map(|offset| {
-                    doorbell
-                        .mem
-                        .cache_range(offset.wrapping_add(self.db_offset), 4)
-                }),
-            });
-        }
-        let cache = self.cache.as_mut().unwrap();
+        let cache = DoorbellCache::refresh(&mut self.cache, &doorbell, self.db_offset);
         with_access(|scope| {
             let value = cache.value.access(scope);
             let read = || {
