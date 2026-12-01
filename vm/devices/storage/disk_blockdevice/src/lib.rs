@@ -519,10 +519,10 @@ impl DeviceMetadata {
         if !physical_block_size.is_power_of_two() {
             anyhow::bail!("invalid physical sector size {physical_block_size}");
         }
-        if disk_size % logical_block_size as u64 != 0 {
+        if !disk_size.is_multiple_of(logical_block_size as u64) {
             anyhow::bail!("invalid disk size {disk_size:#x}");
         }
-        if discard_granularity % logical_block_size != 0 {
+        if !discard_granularity.is_multiple_of(logical_block_size) {
             anyhow::bail!("invalid discard granularity {discard_granularity}");
         }
         Ok(self)

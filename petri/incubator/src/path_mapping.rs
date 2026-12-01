@@ -269,7 +269,7 @@ fn join_guest_path(guest_root: &str, suffix: &Path) -> anyhow::Result<String> {
                 let component = component.to_str().with_context(|| {
                     format!(
                         "mapped host path component '{}' is not valid UTF-8",
-                        component.to_string_lossy()
+                        component.display()
                     )
                 })?;
                 if guest_path != "/" {

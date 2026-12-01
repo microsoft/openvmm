@@ -3387,7 +3387,7 @@ async fn verify_device_multi_queue_pci_inner(
     for i in 0..num_queues {
         guest.add_to_avail_queue(i);
         let address = pci_notification_address(&mut dev, i);
-        if i % 3 == 0 {
+        if i.is_multiple_of(3) {
             dev.pci_device
                 .mmio_write(address, &0u16.to_le_bytes())
                 .unwrap();

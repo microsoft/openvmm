@@ -1412,7 +1412,7 @@ mod test {
                 .allocate(
                     None,
                     ONE_MB,
-                    if i % 2 == 0 {
+                    if i.is_multiple_of(2) {
                         AllocationType::GpaPool
                     } else {
                         AllocationType::SidecarNode
