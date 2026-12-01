@@ -757,16 +757,10 @@ impl UhVmNetworkSettings {
             .collect();
 
         // Only remove the vmbus channels and NICs from the VF Managers
-        let mut nic_channels = Vec::new();
-        let mut i = 0;
-        while i < self.nics.len() {
-            if instance_ids.contains(&self.nics[i].0) {
-                let val = self.nics.remove(i);
-                nic_channels.push(val);
-            } else {
-                i += 1;
-            }
-        }
+        let nic_channels: Vec<_> = self
+            .nics
+            .extract_if(.., |(instance_id, _)| instance_ids.contains(instance_id))
+            .collect();
 
         for instance_id in instance_ids {
             if !nic_channels.iter().any(|(id, _)| *id == instance_id) {

@@ -713,34 +713,25 @@ impl RegionManagerTask {
         let region = &mut self.regions[index];
         let active_range = region.active_range();
 
-        // Collect absolute GPA ranges of mappings being removed (before
-        // mutating the vec) so we can notify DMA mappers.
-        let removed_ranges: Vec<MemoryRange> = if active_range.is_some() {
-            let region_range = region.params.range;
-            region
-                .mappings
-                .iter()
-                .filter(|m| range_in_region.contains(&m.params.range_in_region))
-                .map(|m| range_within(region_range, m.params.range_in_region))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        region.mappings.retain_mut(|mapping| {
-            if !range_in_region.contains(&mapping.params.range_in_region) {
+        let removed_ranges: Vec<MemoryRange> = region
+            .mappings
+            .extract_if(.., |mapping| {
+                if range_in_region.contains(&mapping.params.range_in_region) {
+                    return true;
+                }
                 assert!(
                     !range_in_region.overlaps(&mapping.params.range_in_region),
                     "no partial unmappings allowed"
                 );
-                return true;
-            }
-            false
-        });
+                false
+            })
+            .map(|mapping| mapping.params.range_in_region)
+            .collect();
         if let Some(region_range) = active_range {
             // Unmap DMA mappers first — IOMMU entries must be removed before
             // the VA mappings are torn down (same ordering as disable_region).
             for &removed in &removed_ranges {
+                let removed = range_within(region_range, removed);
                 for dma_mapper in &self.inner.dma_mappers {
                     dma_mapper.unmap_dma(removed);
                 }

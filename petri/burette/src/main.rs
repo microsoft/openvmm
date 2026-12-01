@@ -540,10 +540,7 @@ fn cmd_package(args: PackageArgs) -> anyhow::Result<()> {
     println!("\nTo use on a remote machine:");
     println!("  scp {} remote:", args.output.display());
     println!("  ssh remote");
-    println!(
-        "  tar xzf {}",
-        args.output.file_name().unwrap().to_string_lossy()
-    );
+    println!("  tar xzf {}", args.output.file_name().unwrap().display());
     println!("  cd burette_bundle");
     println!("  VMM_TESTS_CONTENT_DIR=$PWD ./burette run -o report.json");
 

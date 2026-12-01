@@ -783,19 +783,23 @@ impl MappingManagerTask {
     }
 
     async fn remove_mappings(&mut self, range: MemoryRange) {
-        let mut mappers = Vec::new();
-        self.mappings.retain_mut(|mapping| {
-            if !range.contains(&mapping.params.range) {
+        let mut mappers: Vec<_> = self
+            .mappings
+            .extract_if(.., |mapping| {
+                if range.contains(&mapping.params.range) {
+                    return true;
+                }
                 assert!(
                     !range.overlaps(&mapping.params.range),
                     "no partial unmappings allowed"
                 );
-                return true;
-            }
-            tracing::debug!(range = %mapping.params.range, "removing mapping");
-            mappers.append(&mut mapping.active_mappers);
-            false
-        });
+                false
+            })
+            .flat_map(|mapping| {
+                tracing::debug!(range = %mapping.params.range, "removing mapping");
+                mapping.active_mappers
+            })
+            .collect();
         mappers.sort();
         mappers.dedup();
         self.mappers.invalidate(&mappers, range).await;

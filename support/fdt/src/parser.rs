@@ -415,7 +415,7 @@ impl<'a> NodeIter<'a> {
         while !self.nodes.is_empty() {
             // Parse the next token.
             let (token, rest) = read_token(self.nodes).map_err(ErrorKind::NodeToken)?;
-            debug_assert!(rest.len() % size_of::<U32b>() == 0);
+            debug_assert!(rest.len().is_multiple_of(size_of::<U32b>()));
 
             let name = match token {
                 ParsedToken::Nop => {

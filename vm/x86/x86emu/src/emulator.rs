@@ -705,7 +705,7 @@ impl<'a, T: Cpu> Emulator<'a, T> {
         let value = self.op_value(instr, operand, ReadKind::ReadOnly).await?;
         let size = instr.memory_size().size();
         let shift_size = 64 - (size * 8);
-        let new_value = ((value as i64) << shift_size) >> shift_size;
+        let new_value = (value.cast_signed() << shift_size) >> shift_size;
         Ok(new_value)
     }
 
