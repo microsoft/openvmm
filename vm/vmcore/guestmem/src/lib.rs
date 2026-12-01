@@ -438,9 +438,10 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
 
     /// Prepares a dynamic range's current pointer and readiness together.
     ///
-    /// Called only for a [`cached::CacheBacking::dynamic`] capability.
-    /// The scope guarantees caller-held guestmem RCU. The range is relative to
-    /// this backing; implementations must check its bounds before using it.
+    /// GuestMemory calls this for a [`cached::CacheBacking::dynamic`] capability.
+    /// The scope guarantees caller-held guestmem RCU, but this safe method must
+    /// also handle calls made before capability selection. The range is relative
+    /// to this backing; implementations must check its bounds before using it.
     /// Fixed mappings do not call this method. Access bitmaps and the final
     /// invalidation generation are validated separately by GuestMemory.
     ///
