@@ -11,12 +11,14 @@ pub use kvm_bindings::kvm_ioeventfd_flag_nr_datamatch;
 pub use kvm_bindings::kvm_ioeventfd_flag_nr_deassign;
 pub use kvm_bindings::*;
 use pal::unix::pthread::*;
+use parking_lot::Mutex;
 use parking_lot::RwLock;
 use std::fs::File;
 use std::io;
 use std::marker::PhantomData;
 use std::os::unix::prelude::*;
 use std::sync::Once;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -388,25 +390,25 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug)]
 struct Vp {
     vcpu: File,
-    run_data: VpPtr,
     thread: RwLock<Option<Pthread>>,
     _phantom: PhantomData<kvm_run>,
 }
 
-/// Send+Sync wrapper around the mapped kvm_run pointer.
+/// A run mapping owned exclusively by the bound processor's thread.
 #[derive(Debug)]
 struct VpPtr {
     ptr: *mut kvm_run,
     len: usize,
 }
 
-// SAFETY: this type contains a pointer to mapped data. By itself this is
-// Send+Sync since it's just a raw pointer value with no methods, but in context
-// it must be carefully accessed only by one thread at a time. This is mediated
-// by `Vp`.
-unsafe impl Send for VpPtr {}
-// SAFETY: see above comment
-unsafe impl Sync for VpPtr {}
+impl Drop for VpPtr {
+    fn drop(&mut self) {
+        // SAFETY: this object owns the successful mmap and is dropped only
+        // after KVM_RUN and its thread-local signal-handler access have ended.
+        let result = unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        assert_eq!(result, 0, "failed to release KVM run mapping");
+    }
+}
 
 /// An open file to `/dev/kvm`.
 #[derive(Debug)]
@@ -581,6 +583,7 @@ impl Kvm {
             vm,
             vps: Vec::new(),
             mmap_size,
+            vp_creation: Mutex::new(()),
         })
     }
 }
@@ -613,8 +616,9 @@ struct Cpuid {
 #[derive(Debug)]
 pub struct Partition {
     vm: File,
-    vps: Vec<Option<Vp>>,
+    vps: Vec<OnceLock<Vp>>,
     mmap_size: usize,
+    vp_creation: Mutex<()>,
 }
 
 impl Partition {
@@ -846,28 +850,31 @@ impl Partition {
     }
 
     pub fn add_vp(&mut self, vcpu_idx: u32) -> Result<()> {
+        self.reserve_vp(vcpu_idx);
+        self.ensure_vp(vcpu_idx)
+    }
+
+    /// Reserves identity storage, without creating a KVM vCPU or run mapping.
+    pub fn reserve_vp(&mut self, vcpu_idx: u32) {
+        if self.vps.len() <= vcpu_idx as usize {
+            self.vps.resize_with(vcpu_idx as usize + 1, OnceLock::new);
+        }
+    }
+
+    /// Creates a reserved vCPU once. Kernel objects are retained for reuse:
+    /// KVM has no live-vCPU deletion operation.
+    pub fn ensure_vp(&self, vcpu_idx: u32) -> Result<()> {
+        let _creation = self.vp_creation.lock();
+        let slot = &self.vps[vcpu_idx as usize];
+        if slot.get().is_some() {
+            return Ok(());
+        }
         // TODO: We are not checking KVM_CAP_NR_VCPUS or KVM_CAP_MAX_VCPUS first.
         // SAFETY: Calling IOCTL as documented, with no special requirements.
         let vcpu = unsafe {
             let fd = ioctl::kvm_create_vcpu(self.vm.as_raw_fd(), vcpu_idx as i32)
                 .map_err(Error::CreateVCpu)?;
             File::from_raw_fd(fd)
-        };
-
-        // SAFETY: Calling mmap with a null pointer is valid, and vcpu is guaranteed to have a valid fd.
-        let ptr = unsafe {
-            let ptr = libc::mmap(
-                std::ptr::null_mut(),
-                self.mmap_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                vcpu.as_raw_fd(),
-                0,
-            );
-            if ptr == libc::MAP_FAILED {
-                return Err(Error::MmapVCpu(io::Error::last_os_error()));
-            }
-            ptr
         };
 
         #[cfg(target_arch = "aarch64")]
@@ -894,17 +901,10 @@ impl Partition {
 
         let vp = Vp {
             vcpu,
-            run_data: VpPtr {
-                ptr: ptr.cast(),
-                len: self.mmap_size,
-            },
             thread: RwLock::new(None),
             _phantom: PhantomData,
         };
-        if self.vps.len() <= vcpu_idx as usize {
-            self.vps.resize_with(vcpu_idx as usize + 1, || None);
-        }
-        assert!(self.vps[vcpu_idx as usize].replace(vp).is_none());
+        assert!(slot.set(vp).is_ok());
 
         Ok(())
     }
@@ -1340,7 +1340,7 @@ impl<'a> Processor<'a> {
     }
 
     fn get(&self) -> &'a Vp {
-        self.0.vps[self.1 as usize].as_ref().expect("vp exists")
+        self.0.vps[self.1 as usize].get().expect("vp exists")
     }
 
     /// Forces an exit to be returned from the next call to [`VpRunner::run`].
@@ -1348,7 +1348,9 @@ impl<'a> Processor<'a> {
     /// Note that this does nothing if a [`VpRunner`] does not currently exist
     /// for this VP, or if this is called from the same thread as the runner.
     pub fn force_exit(&self) {
-        let vp = self.get();
+        let Some(vp) = self.0.vps.get(self.1 as usize).and_then(|slot| slot.get()) else {
+            return;
+        };
         let thread = vp.thread.read();
         if let Some(thread) = *thread {
             if thread != Pthread::current() {
@@ -1788,7 +1790,26 @@ impl<'a> Processor<'a> {
         }
     }
 
-    pub fn runner(&self) -> VpRunner<'a> {
+    pub fn runner(&self) -> Result<VpRunner<'a>> {
+        // SAFETY: the retained vCPU fd is valid, and this mapping is uniquely
+        // owned by the returned runner until it is unmapped on that thread.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                self.0.mmap_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                self.get().vcpu.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(Error::MmapVCpu(io::Error::last_os_error()));
+        }
+        let run_data = VpPtr {
+            ptr: ptr.cast(),
+            len: self.0.mmap_size,
+        };
         // Ensure this thread is uniquely running the VP, and store the thread
         // ID to support cancellation.
         assert!(
@@ -1799,17 +1820,19 @@ impl<'a> Processor<'a> {
                 .is_none()
         );
 
-        VpRunner {
+        Ok(VpRunner {
             partition: self.0,
             idx: self.1,
+            run_data,
             _not_send_sync: PhantomData,
-        }
+        })
     }
 }
 
 pub struct VpRunner<'a> {
     partition: &'a Partition,
     idx: u32,
+    run_data: VpPtr,
     // This type stores the current thread in `partition` and removes it in
     // `drop`, so don't allow sending or sharing this.
     _not_send_sync: PhantomData<*const u8>,
@@ -1829,22 +1852,20 @@ impl<'a> VpRunner<'a> {
     }
 
     fn run_data(&mut self) -> &mut kvm_run {
-        let vp = self.get();
         // SAFETY: there are no other references to this data right
         // now since this thread is uniquely processing the VP, and
         // the VP is not running (so the kernel is not mutating the
         // structure either).
-        unsafe { &mut *vp.run_data.ptr }
+        unsafe { &mut *self.run_data.ptr }
     }
 
     #[cfg_attr(target_arch = "aarch64", expect(dead_code))]
     fn run_data_slice(&mut self) -> &mut [u8] {
-        let vp = self.get();
         // SAFETY: there are no other references to this data right
         // now since this thread is uniquely processing the VP, and
         // the VP is not running (so the kernel is not mutating the
         // structure either).
-        unsafe { std::slice::from_raw_parts_mut(vp.run_data.ptr.cast::<u8>(), vp.run_data.len) }
+        unsafe { std::slice::from_raw_parts_mut(self.run_data.ptr.cast::<u8>(), self.run_data.len) }
     }
 
     /// Issues an IOCTL to run the VP.
@@ -1858,7 +1879,7 @@ impl<'a> VpRunner<'a> {
 
             // Swap the kvm_run structure pointer in so the signal handler can set
             // immediate_exit if the signal arrives just before the kvm_run ioctl.
-            match r.swap(vp.run_data.ptr as usize, Ordering::Relaxed) {
+            match r.swap(self.run_data.ptr as usize, Ordering::Relaxed) {
                 NO_KVM_RUN => {}
                 CANCEL_KVM_RUN => {
                     // A cancel request signal arrived before the swap. Set
@@ -1871,7 +1892,7 @@ impl<'a> VpRunner<'a> {
                     //
                     // SAFETY: the signal thread that might access the structure
                     // will also use `set_immediate_exit`.
-                    unsafe { set_immediate_exit(vp.run_data.ptr) };
+                    unsafe { set_immediate_exit(self.run_data.ptr) };
                 }
                 state => unreachable!("unexpected state {:#x}", state),
             }

@@ -229,6 +229,8 @@ impl<'a> MshvProtoPartition<'a> {
         }
 
         Ok(MshvProtoPartition {
+            #[cfg(guest_arch = "x86_64")]
+            cpu_hotplug: false,
             config,
             #[cfg(guest_arch = "x86_64")]
             isolation: arch::MshvProtoPartitionIsolation::None,
@@ -301,6 +303,8 @@ pub fn is_snp_available() -> bool {
 
 /// Prototype partition.
 pub struct MshvProtoPartition<'a> {
+    #[cfg(guest_arch = "x86_64")]
+    cpu_hotplug: bool,
     config: ProtoPartitionConfig<'a>,
     #[cfg(guest_arch = "x86_64")]
     isolation: arch::MshvProtoPartitionIsolation,
@@ -369,6 +373,8 @@ impl MshvIsolationState {
 
 #[derive(Inspect)]
 struct MshvPartitionInner {
+    #[cfg(guest_arch = "x86_64")]
+    cpu_hotplug: bool,
     #[inspect(skip)]
     vmfd: VmFd,
     /// The BSP's VcpuFd, retained for partition-level register access
@@ -438,6 +444,9 @@ struct MshvVpInnerCleaner<'a> {
 impl Drop for MshvVpInnerCleaner<'_> {
     fn drop(&mut self) {
         self.vpinner.thread.write().take();
+        // The run-loop waker retains the partition. Keeping it in a stopped
+        // VP forms a cycle and leaks the partition and its backend VP handles.
+        self.vpinner.waker.write().take();
     }
 }
 
@@ -489,6 +498,8 @@ impl virt::ResetPartition for MshvPartition {
             synic_ports: _,
         } = self;
         let MshvPartitionInner {
+            #[cfg(guest_arch = "x86_64")]
+                cpu_hotplug: _,
             vmfd,
             bsp_vcpufd: _,
             memory: _,
@@ -1488,6 +1499,43 @@ mod tests {
     use std::cell::RefCell;
     use test_with_tracing::test;
     use zerocopy::IntoBytes;
+
+    #[test]
+    #[cfg(guest_arch = "x86_64")]
+    fn stopping_a_vp_releases_its_partition_waker() {
+        struct PartitionWake {
+            _partition: Arc<()>,
+        }
+        #[expect(
+            clippy::manual_noop_waker,
+            reason = "the waker must own the partition reference being tested"
+        )]
+        impl std::task::Wake for PartitionWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let partition = Arc::new(());
+        let weak = Arc::downgrade(&partition);
+        let waker = Waker::from(Arc::new(PartitionWake {
+            _partition: partition,
+        }));
+        let topology = vm_topology::processor::TopologyBuilder::new_x86()
+            .build(1)
+            .unwrap();
+        let inner = MshvVpInner {
+            vp_info: topology.vp_arch(VpIndex::BSP),
+            thread: RwLock::new(None),
+            needs_yield: NeedsYield::new(),
+            message_queues: MessageQueues::new(),
+            message_queues_pending: AtomicBool::new(false),
+            waker: RwLock::new(Some(waker)),
+        };
+        assert!(weak.upgrade().is_some());
+        drop(MshvVpInnerCleaner { vpinner: &inner });
+        assert!(
+            weak.upgrade().is_none(),
+            "stopped VP retained the partition through its waker"
+        );
+    }
 
     struct TestCpuIo {
         error: RefCell<Option<Box<dyn std::error::Error + Send + Sync>>>,

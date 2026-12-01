@@ -334,7 +334,7 @@ pub fn build_pcie_acpi_tables(
 
 pub trait AcpiTopology: ArchTopology + Inspect + Sized {
     fn extend_srat(topology: &ProcessorTopology<Self>, srat: &mut Vec<u8>);
-    fn extend_madt(topology: &ProcessorTopology<Self>, madt: &mut Vec<u8>);
+    fn extend_madt(topology: &ProcessorTopology<Self>, madt: &mut Vec<u8>, boot_count: Option<u32>);
     fn needs_iort(_topology: &ProcessorTopology<Self>) -> bool {
         false
     }
@@ -370,18 +370,27 @@ impl AcpiTopology for X86Topology {
         }
     }
 
-    fn extend_madt(topology: &ProcessorTopology<Self>, madt: &mut Vec<u8>) {
+    fn extend_madt(
+        topology: &ProcessorTopology<Self>,
+        madt: &mut Vec<u8>,
+        boot_count: Option<u32>,
+    ) {
         // Add LINT1 as the local NMI source
         madt.extend_from_slice(acpi_spec::madt::MadtLocalNmiSource::new().as_bytes());
 
         for vp in topology.vps_arch() {
             let uid = vp.base.vp_index.index() + 1;
+            let flags = if boot_count.is_some_and(|count| vp.base.vp_index.index() >= count) {
+                acpi_spec::madt::MADT_APIC_ONLINE_CAPABLE
+            } else {
+                acpi_spec::madt::MADT_APIC_ENABLED
+            };
             if vp.apic_id <= MAX_LEGACY_APIC_ID && uid <= u8::MAX.into() {
                 madt.extend_from_slice(
                     acpi_spec::madt::MadtApic {
                         apic_id: vp.apic_id as u8,
                         acpi_processor_uid: uid as u8,
-                        flags: acpi_spec::madt::MADT_APIC_ENABLED,
+                        flags,
                         ..acpi_spec::madt::MadtApic::new()
                     }
                     .as_bytes(),
@@ -391,7 +400,7 @@ impl AcpiTopology for X86Topology {
                     acpi_spec::madt::MadtX2Apic {
                         x2_apic_id: vp.apic_id,
                         acpi_processor_uid: uid,
-                        flags: acpi_spec::madt::MADT_APIC_ENABLED,
+                        flags,
                         ..acpi_spec::madt::MadtX2Apic::new()
                     }
                     .as_bytes(),
@@ -411,7 +420,11 @@ impl AcpiTopology for Aarch64Topology {
         }
     }
 
-    fn extend_madt(topology: &ProcessorTopology<Self>, madt: &mut Vec<u8>) {
+    fn extend_madt(
+        topology: &ProcessorTopology<Self>,
+        madt: &mut Vec<u8>,
+        _boot_count: Option<u32>,
+    ) {
         use vm_topology::processor::aarch64::GicVersion;
 
         let gic_acpi_version: u8 = match topology.gic_version() {
@@ -544,7 +557,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
         ))
     }
 
-    fn with_madt<F, R>(&self, f: F) -> R
+    fn with_madt<F, R>(&self, boot_count: Option<u32>, f: F) -> R
     where
         F: FnOnce(&acpi::builder::Table<'_>) -> R,
     {
@@ -587,7 +600,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             }
         }
 
-        T::extend_madt(self.processor_topology, &mut madt_extra);
+        T::extend_madt(self.processor_topology, &mut madt_extra, boot_count);
 
         let (apic_addr, flags) = match self.arch {
             AcpiArchConfig::X86 { with_pic, .. } => (
@@ -1168,6 +1181,19 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
     where
         F: FnOnce(&mut dsdt::Dsdt),
     {
+        self.build_acpi_tables_with_cpu_hotplug(gpa, None, add_devices_to_dsdt)
+    }
+
+    /// Builds tables with an optional fixed-capacity CPU hotplug namespace.
+    pub fn build_acpi_tables_with_cpu_hotplug<F>(
+        &self,
+        gpa: u64,
+        hotplug: Option<&acpi::cpu_hotplug::CpuHotplugConfig>,
+        add_devices_to_dsdt: F,
+    ) -> BuiltAcpiTables
+    where
+        F: FnOnce(&mut dsdt::Dsdt),
+    {
         let mut dsdt_data = dsdt::Dsdt::new();
         // Name(\_S0, Package(2){0, 0})
         dsdt_data.add_object(&dsdt::NamedObject::new(
@@ -1184,6 +1210,14 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
         // Add processor devices:
         // Device(P###) { Name(_HID, "ACPI0007") Name(_UID, #) Method(_STA, 0) { Return(0xF) } }
         for proc_index in 1..self.processor_topology.vp_count() + 1 {
+            if let Some(config) = hotplug {
+                dsdt_data.add_object(&acpi::cpu_hotplug::processor(
+                    config,
+                    proc_index - 1,
+                    config.apic_ids[(proc_index - 1) as usize],
+                ));
+                continue;
+            }
             // To support more than 1000 processors, increment the first
             // character of the device name beyond P999.
             let c = (b'P' + (proc_index / 1000) as u8) as char;
@@ -1199,10 +1233,21 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             dsdt_data.add_object(&proc);
         }
 
-        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes())
+        if let Some(config) = hotplug {
+            dsdt_data.add_object(&acpi::cpu_hotplug::notification_device(
+                config,
+                self.processor_topology.vp_count(),
+            ));
+        }
+        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes(), hotplug.map(|c| c.boot_count))
     }
 
-    fn build_acpi_tables_inner(&self, gpa: u64, dsdt: &[u8]) -> BuiltAcpiTables {
+    fn build_acpi_tables_inner(
+        &self,
+        gpa: u64,
+        dsdt: &[u8],
+        boot_count: Option<u32>,
+    ) -> BuiltAcpiTables {
         let mut b = acpi::builder::Builder::new(gpa + 0x1000, OEM_INFO);
 
         let dsdt = b.append_raw(dsdt);
@@ -1340,7 +1385,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             ));
         }
 
-        self.with_madt(|t| b.append(t));
+        self.with_madt(boot_count, |t| b.append(t));
         self.with_srat(|t| b.append(t));
         if let Some(info) = self.slit_info {
             self.with_slit(info, |t| b.append(t));
@@ -1392,7 +1437,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
     /// Helper method to construct an MADT without constructing the rest of
     /// the ACPI tables.
     pub fn build_madt(&self) -> Vec<u8> {
-        self.with_madt(|t| t.to_vec(&OEM_INFO))
+        self.with_madt(None, |t| t.to_vec(&OEM_INFO))
     }
 
     /// Helper method to construct an SRAT without constructing the rest of
@@ -1596,6 +1641,61 @@ mod test {
             let fadt = tables.fadt(0xe1000, &OEM_INFO);
             let offset = tables.dsdt.len().next_multiple_of(8);
             assert_eq!(&all.tables[offset..offset + fadt.len()], &fadt);
+        }
+    }
+
+    #[test]
+    fn hotplug_madt_reserves_disabled_slots_with_stable_identity() {
+        for offset in [0, 300] {
+            let mem = new_mem();
+            let topology = TopologyBuilder::new_x86()
+                .build_with_vp_info((0..4).map(|id| X86VpInfo {
+                    base: VpInfo {
+                        vp_index: VpIndex::new(id),
+                        vnode: 0,
+                    },
+                    apic_id: id + offset,
+                }))
+                .unwrap();
+            let pcie = vec![];
+            let builder = new_builder(&mem, &topology, &pcie);
+            let madt = builder.with_madt(Some(2), |table| table.to_vec(&OEM_INFO));
+            assert_eq!(
+                madt.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
+                0
+            );
+            let mut data = &madt[44..];
+            let mut slots = Vec::new();
+            while !data.is_empty() {
+                let len = data[1] as usize;
+                match data[0] {
+                    0 => slots.push((
+                        u32::from(data[2]),
+                        u32::from(data[3]),
+                        u32::from_le_bytes(data[4..8].try_into().unwrap()),
+                    )),
+                    9 => slots.push((
+                        u32::from_le_bytes(data[12..16].try_into().unwrap()),
+                        u32::from_le_bytes(data[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(data[8..12].try_into().unwrap()),
+                    )),
+                    _ => {}
+                }
+                data = &data[len..];
+            }
+            assert_eq!(
+                slots,
+                vec![
+                    (1, offset, 1),
+                    (2, offset + 1, 1),
+                    (3, offset + 2, 2),
+                    (4, offset + 3, 2)
+                ]
+            );
+            assert_eq!(
+                builder.build_madt(),
+                builder.with_madt(Some(4), |table| table.to_vec(&OEM_INFO))
+            );
         }
     }
 

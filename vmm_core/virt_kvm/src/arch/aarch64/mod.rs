@@ -554,7 +554,7 @@ impl virt::BindProcessor for KvmProcessorBinder {
         let vp = KvmProcessor {
             partition: &self.partition,
             inner,
-            runner: kvm.runner(),
+            runner: kvm.runner()?,
             kvm,
             vpindex: self.vpindex,
             vmtime: &mut self.vmtime,

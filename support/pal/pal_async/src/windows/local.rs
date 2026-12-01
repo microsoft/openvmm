@@ -343,6 +343,14 @@ pub(crate) struct WaitCancel {
 }
 
 impl WaitCancel {
+    pub fn prepare(&self) -> io::Result<()> {
+        self.thread.get_or_try_init(|| {
+            // SAFETY: the current-thread pseudo handle is valid for this call.
+            unsafe { BorrowedHandle::borrow_raw(GetCurrentThread()) }.try_clone_to_owned()
+        })?;
+        Ok(())
+    }
+
     pub fn cancel_wait(&self) {
         extern "system" fn no_op(_: usize) {}
 

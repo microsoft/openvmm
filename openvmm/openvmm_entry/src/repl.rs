@@ -110,6 +110,12 @@ enum InteractiveCommand {
     #[clap(visible_alias = "r")]
     Resume,
 
+    /// Request a CPU count change (requires --max-processors).
+    ResizeProcessors { count: u32 },
+
+    /// Show CPU presence and outstanding guest ejections, not guest online state.
+    ProcessorState,
+
     /// Save a snapshot to a directory (requires --memory-backing-file).
     #[clap(visible_alias = "snap")]
     SaveSnapshot {
@@ -913,6 +919,18 @@ pub(crate) async fn run_repl(
                     VmRpc::Reset,
                     StateChange::Reset,
                 );
+            }
+            InteractiveCommand::ResizeProcessors { count } => {
+                match vm_rpc.call_failable(VmRpc::ResizeProcessors, count).await {
+                    Ok(state) => println!("{state:#?}"),
+                    Err(error) => eprintln!("error: CPU resize failed: {error:#}"),
+                }
+            }
+            InteractiveCommand::ProcessorState => {
+                match vm_rpc.call_failable(VmRpc::GetProcessorState, ()).await {
+                    Ok(state) => println!("{state:#?}"),
+                    Err(error) => eprintln!("error: CPU state query failed: {error:#}"),
+                }
             }
             InteractiveCommand::SaveSnapshot { dir } => {
                 match vm_controller

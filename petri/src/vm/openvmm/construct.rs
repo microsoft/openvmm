@@ -617,6 +617,7 @@ impl PetriVmConfigOpenVmm {
 
             ProcessorTopologyConfig {
                 proc_count: vp_count,
+                max_proc_count: None,
                 vps_per_socket,
                 enable_smt,
                 arch: Some(match arch {

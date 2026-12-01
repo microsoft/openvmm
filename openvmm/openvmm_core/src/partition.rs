@@ -445,6 +445,12 @@ impl<T: virt::BindProcessor + Send> BindHvliteVp for T {
 
 #[async_trait(?Send)]
 pub trait HvliteVp {
+    async fn run_cancellable(
+        &mut self,
+        runner: &mut VpRunner,
+        chipset: &vmm_core::vmotherboard_adapter::AdaptedChipset,
+    );
+
     async fn run(
         &mut self,
         runner: VpRunner,
@@ -454,6 +460,19 @@ pub trait HvliteVp {
 
 #[async_trait(?Send)]
 impl<T: Processor> HvliteVp for T {
+    async fn run_cancellable(
+        &mut self,
+        runner: &mut VpRunner,
+        chipset: &vmm_core::vmotherboard_adapter::AdaptedChipset,
+    ) {
+        loop {
+            match runner.run(&mut WrappedVp(self), chipset).await {
+                Err(cancel) if !cancel.is_user_cancelled() => {}
+                _ => break,
+            }
+        }
+    }
+
     async fn run(
         &mut self,
         mut runner: VpRunner,

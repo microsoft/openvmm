@@ -360,6 +360,8 @@ pub struct ProcessorTopologyConfig {
     pub vps_per_socket: Option<u32>,
     pub enable_smt: Option<bool>,
     pub arch: Option<ArchTopologyConfig>,
+    /// Opt in to runtime CPU resizing, reserving this immutable capacity.
+    pub max_proc_count: Option<u32>,
 }
 
 #[derive(Debug, Protobuf, Default, Clone)]

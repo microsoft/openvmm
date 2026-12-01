@@ -117,6 +117,13 @@ pub trait Hypervisor: 'static {
         false
     }
 
+    /// Whether fixed-capacity, non-isolated x86 CPU admission is supported.
+    ///
+    /// This does not promise destruction of backend processor resources.
+    fn supports_cpu_hotplug(&self) -> bool {
+        false
+    }
+
     /// Returns a new prototype partition from the given configuration.
     fn new_partition<'a>(
         &'a mut self,
@@ -420,6 +427,15 @@ pub trait ProtoPartition {
     type ProcessorBinder: 'static + BindProcessor + Send;
     /// The error type when creating the partition.
     type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Defers backend processor allocation until a reserved slot is bound.
+    /// Called only for explicitly configured CPU hotplug partitions.
+    ///
+    /// The caller must stop processors and freeze partition time before
+    /// binding additional processors so their clock state can be synchronized.
+    fn enable_cpu_hotplug(&mut self) -> bool {
+        false
+    }
 
     /// The maximum physical address width that processors and devices for this
     /// partition can access.

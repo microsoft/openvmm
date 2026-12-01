@@ -133,6 +133,9 @@ pub struct KvmPartition {
 
 #[derive(Inspect)]
 struct KvmPartitionInner {
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    created_vps: Mutex<usize>,
     #[inspect(skip)]
     kvm: kvm::Partition,
     #[cfg(guest_arch = "x86_64")]
@@ -225,6 +228,10 @@ pub struct KvmProcessorBinder {
     partition: Arc<KvmPartitionInner>,
     vpindex: VpIndex,
     vmtime: VmTimeAccess,
+    #[cfg(guest_arch = "x86_64")]
+    initialized: bool,
+    #[cfg(guest_arch = "x86_64")]
+    synic_enabled: bool,
 }
 
 impl KvmPartitionInner {
