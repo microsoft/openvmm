@@ -388,10 +388,26 @@ pub(crate) fn private_memory_range_from_slots(
 #[cfg(guest_arch = "x86_64")]
 /// Verifies the KVM capabilities required for guestmemfd private memory.
 pub(crate) fn check_private_memory_extensions(kvm: &kvm::Partition) -> Result<(), MemoryError> {
-    require_kvm_extension(kvm, kvm::KVM_CAP_USER_MEMORY2, "KVM_CAP_USER_MEMORY2")?;
-    require_kvm_extension(kvm, kvm::KVM_CAP_GUEST_MEMFD, "KVM_CAP_GUEST_MEMFD")?;
-    let memory_attributes = require_kvm_extension(
-        kvm,
+    validate_private_memory_extensions(|extension| {
+        kvm.check_extension(extension)
+            .map_err(kvm::Error::CheckExtension)
+    })
+}
+
+#[cfg(guest_arch = "x86_64")]
+fn validate_private_memory_extensions(
+    mut query: impl FnMut(u32) -> Result<i32, kvm::Error>,
+) -> Result<(), MemoryError> {
+    let mut require = |extension, capability| -> Result<i32, MemoryError> {
+        let value = query(extension)?;
+        if value == 0 {
+            return Err(kvm::Error::MissingCapability(capability).into());
+        }
+        Ok(value)
+    };
+    require(kvm::KVM_CAP_USER_MEMORY2, "KVM_CAP_USER_MEMORY2")?;
+    require(kvm::KVM_CAP_GUEST_MEMFD, "KVM_CAP_GUEST_MEMFD")?;
+    let memory_attributes = require(
         kvm::KVM_CAP_GUEST_MEMFD_MEMORY_ATTRIBUTES_UAPI,
         "KVM_CAP_GUEST_MEMFD_MEMORY_ATTRIBUTES (enable kvm.gmem_in_place_conversion=1)",
     )?;
@@ -401,8 +417,7 @@ pub(crate) fn check_private_memory_extensions(kvm: &kvm::Partition) -> Result<()
         )
         .into());
     }
-    let flags = require_kvm_extension(
-        kvm,
+    let flags = require(
         kvm::KVM_CAP_GUEST_MEMFD_FLAGS_UAPI,
         "KVM_CAP_GUEST_MEMFD_FLAGS",
     )? as u64;
@@ -413,21 +428,6 @@ pub(crate) fn check_private_memory_extensions(kvm: &kvm::Partition) -> Result<()
         );
     }
     Ok(())
-}
-
-#[cfg(guest_arch = "x86_64")]
-fn require_kvm_extension(
-    kvm: &kvm::Partition,
-    extension: u32,
-    capability: &'static str,
-) -> Result<i32, MemoryError> {
-    let value = kvm
-        .check_extension(extension)
-        .map_err(kvm::Error::CheckExtension)?;
-    if value == 0 {
-        return Err(kvm::Error::MissingCapability(capability).into());
-    }
-    Ok(value)
 }
 
 #[cfg(guest_arch = "x86_64")]
@@ -581,6 +581,84 @@ mod tests {
     mod guest_memfd {
         use super::*;
         use test_with_tracing::test;
+
+        fn supported_capability(extension: u32) -> i32 {
+            match extension {
+                kvm::KVM_CAP_USER_MEMORY2 | kvm::KVM_CAP_GUEST_MEMFD => 1,
+                kvm::KVM_CAP_GUEST_MEMFD_MEMORY_ATTRIBUTES_UAPI => {
+                    kvm::KVM_MEMORY_ATTRIBUTE_PRIVATE as i32
+                }
+                kvm::KVM_CAP_GUEST_MEMFD_FLAGS_UAPI => {
+                    (kvm::GUEST_MEMFD_FLAG_MMAP_UAPI | kvm::GUEST_MEMFD_FLAG_INIT_SHARED_UAPI)
+                        as i32
+                }
+                _ => panic!("unexpected capability {extension}"),
+            }
+        }
+
+        #[test]
+        fn private_memory_capabilities_accept_required_bits_and_supersets() {
+            for extra in [0, 1 << 20] {
+                validate_private_memory_extensions(|extension| {
+                    Ok(supported_capability(extension) | extra)
+                })
+                .unwrap();
+            }
+        }
+
+        #[test]
+        fn private_memory_capabilities_reject_missing_support() {
+            for (missing, value, expected) in [
+                (kvm::KVM_CAP_USER_MEMORY2, 0, "KVM_CAP_USER_MEMORY2"),
+                (kvm::KVM_CAP_GUEST_MEMFD, 0, "KVM_CAP_GUEST_MEMFD"),
+                (
+                    kvm::KVM_CAP_GUEST_MEMFD_MEMORY_ATTRIBUTES_UAPI,
+                    0,
+                    "KVM_CAP_GUEST_MEMFD_MEMORY_ATTRIBUTES (enable kvm.gmem_in_place_conversion=1)",
+                ),
+                (
+                    kvm::KVM_CAP_GUEST_MEMFD_MEMORY_ATTRIBUTES_UAPI,
+                    1,
+                    "KVM_CAP_GUEST_MEMFD_MEMORY_ATTRIBUTES(PRIVATE)",
+                ),
+                (
+                    kvm::KVM_CAP_GUEST_MEMFD_FLAGS_UAPI,
+                    0,
+                    "KVM_CAP_GUEST_MEMFD_FLAGS",
+                ),
+                (
+                    kvm::KVM_CAP_GUEST_MEMFD_FLAGS_UAPI,
+                    kvm::GUEST_MEMFD_FLAG_MMAP_UAPI as i32,
+                    "KVM_CAP_GUEST_MEMFD_FLAGS(MMAP | INIT_SHARED)",
+                ),
+                (
+                    kvm::KVM_CAP_GUEST_MEMFD_FLAGS_UAPI,
+                    kvm::GUEST_MEMFD_FLAG_INIT_SHARED_UAPI as i32,
+                    "KVM_CAP_GUEST_MEMFD_FLAGS(MMAP | INIT_SHARED)",
+                ),
+            ] {
+                let result = validate_private_memory_extensions(|extension| {
+                    Ok(if extension == missing {
+                        value
+                    } else {
+                        supported_capability(extension)
+                    })
+                });
+                assert!(
+                    matches!(result, Err(MemoryError::Kvm(kvm::Error::MissingCapability(name))) if name == expected)
+                );
+            }
+        }
+
+        #[test]
+        fn private_memory_capabilities_propagate_query_errors() {
+            let result = validate_private_memory_extensions(|_| {
+                Err(kvm::Error::OpenKvm(std::io::Error::other("query failed")))
+            });
+            assert!(
+                matches!(result, Err(MemoryError::Kvm(kvm::Error::OpenKvm(err))) if err.to_string() == "query failed")
+            );
+        }
 
         #[test]
         fn guest_memfd_mapping_accepts_contained_ram() {

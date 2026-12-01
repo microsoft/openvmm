@@ -102,8 +102,8 @@ pub fn whp_nested_reset_available() -> bool {
     }
 }
 
-/// Returns whether KVM advertises SEV-SNP support and this process can open
-/// the SEV device. This does not create or initialize an SNP VM.
+/// Returns whether KVM supports the prerequisites for in-place SNP guests.
+/// See `virt_kvm::is_snp_available` for the temporary uninitialized VM probe.
 pub fn kvm_snp_available() -> bool {
     #[cfg(all(
         target_os = "linux",
@@ -112,26 +112,7 @@ pub fn kvm_snp_available() -> bool {
         guest_arch = "x86_64"
     ))]
     {
-        let probe = || -> anyhow::Result<bool> {
-            if !::kvm::Kvm::new()?.is_snp_supported()? {
-                return Ok(false);
-            }
-            fs_err::File::options()
-                .read(true)
-                .write(true)
-                .open("/dev/sev")?;
-            Ok(true)
-        };
-        match probe() {
-            Ok(supported) => supported,
-            Err(err) => {
-                tracing::warn!(
-                    error = err.as_ref() as &dyn std::error::Error,
-                    "KVM SNP capability probe failed"
-                );
-                false
-            }
-        }
+        virt_kvm::is_snp_available()
     }
     #[cfg(not(all(
         target_os = "linux",

@@ -46,6 +46,36 @@ pub fn is_available() -> Result<bool, KvmError> {
     }
 }
 
+/// Returns whether KVM can create an SNP VM with in-place guestmemfd support.
+///
+/// Creates a temporary VM to check VM-specific capabilities, but does not
+/// initialize SNP or create vCPUs. Success checks prerequisites, not whether
+/// SNP initialization or guest launch will succeed.
+#[cfg(guest_arch = "x86_64")]
+pub fn is_snp_available() -> bool {
+    let probe = || -> anyhow::Result<bool> {
+        let kvm = kvm::Kvm::new().context("open KVM for SNP probe")?;
+        if !kvm.is_snp_supported()? {
+            return Ok(false);
+        }
+        let _sev = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/sev")
+            .context("open SEV device for SNP probe")?;
+        let vm = kvm.new_vm(kvm::VmType::Snp)?;
+        memory::check_private_memory_extensions(&vm)?;
+        Ok(true)
+    };
+    match probe() {
+        Ok(supported) => supported,
+        Err(err) => {
+            tracing::debug!(error = &*err, "KVM SNP capability probe failed");
+            false
+        }
+    }
+}
+
 /// Returns whether KVM supports the nested-state ioctls on this machine.
 #[cfg(guest_arch = "x86_64")]
 pub fn is_nested_state_available() -> bool {
