@@ -1974,8 +1974,11 @@ mod tests {
                 0x10000,
                 None,
                 None,
-                true,
-                MapperRole::Secondary,
+                VaMapperConfig {
+                    eager: true,
+                    role: MapperRole::Secondary,
+                    supports_locking: true,
+                },
             ));
             done_send.send(result.is_err()).unwrap();
         });
@@ -2102,6 +2105,7 @@ mod tests {
             max_addr: 0x10000,
             minimum_va_alignment: None,
             fault_send,
+            supports_locking: true,
         };
         client.add_mapping(test_mapping(0, true)).await.unwrap();
         let mapper = client.new_mapper(true).await.unwrap();

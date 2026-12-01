@@ -1390,6 +1390,7 @@ mod tests {
             mapping.alloc(0, mapping.len()).unwrap();
         }
         let (req_send, _req_recv) = mesh::channel();
+        let (fault_send, _fault_recv) = mesh::channel();
         let mapper = Arc::new(VaMapper {
             inner: Arc::new(MapperInner {
                 mapping,
@@ -1399,6 +1400,9 @@ mod tests {
                 primary: true,
                 supports_memory_fault_resolution: false,
                 req_send,
+                fault_send,
+                cache_invalidation: Arc::new(CacheInvalidation::default()),
+                published: AtomicBool::new(true),
                 host_access: OnceLock::new(),
                 supports_locking: config.supports_locking,
             }),
@@ -1425,6 +1429,7 @@ mod tests {
             MemoryRange::new(start..end),
             MappingProps {
                 private: false,
+                writable,
                 stats: FaultStats::default(),
                 soft_lp: None,
             },
