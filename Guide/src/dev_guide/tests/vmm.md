@@ -8,10 +8,6 @@ The OpenVMM PR and CI pipelines will run the full test suite on all supported
 platforms; you'd typically run only the tests relevant to the changes you're
 working on.
 
-`cargo xflowey vmm-tests-run` downloads released OpenHCL compatibility images
-when the selected tests require them. `cargo xflowey restore-packages` no longer
-downloads these images, so the `--no-compat-igvm` option has been removed.
-
 ## Scheduled Pipelines
 
 The **OpenVMM Burn In** workflow repeatedly runs Windows x64 VMM tests using
