@@ -586,11 +586,11 @@ impl LoadedVm {
         };
 
         self.stop().await;
-        if let Err(err) = self.emuplat_servicing.rtc_local_clock.flush().await {
+        if let Err(err) = self.emuplat_servicing.flush().await {
             tracing::error!(
                 CVM_ALLOWED,
-                error = err.as_ref() as &dyn std::error::Error,
-                "failed to flush RTC skew before teardown"
+                error = &err as &dyn std::error::Error,
+                "failed to flush emulation platform before teardown"
             );
         }
 

@@ -38,11 +38,15 @@ pub struct EmuplatServicing {
 }
 
 impl EmuplatServicing {
-    pub async fn save(&mut self) -> Result<EmuplatSavedState, SaveError> {
+    pub async fn flush(&mut self) -> Result<(), SaveError> {
         self.rtc_local_clock
             .flush()
             .await
-            .map_err(|err| SaveError::Other(err.context("RTC skew flush failed")))?;
+            .map_err(|err| SaveError::Other(err.context("RTC skew flush failed")))
+    }
+
+    pub async fn save(&mut self) -> Result<EmuplatSavedState, SaveError> {
+        self.flush().await?;
         Ok(EmuplatSavedState {
             rtc_local_clock: self.rtc_local_clock.0.lock().save()?,
             get_backed_adjust_gpa_range: {

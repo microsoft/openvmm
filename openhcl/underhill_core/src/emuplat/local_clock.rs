@@ -12,21 +12,23 @@
 
 use self::host_time::HostSystemTimeAccess;
 use cvm_tracing::CVM_ALLOWED;
-use futures::FutureExt;
 use futures::StreamExt;
-use futures::future::Either;
-use futures_concurrency::future::Race;
 use inspect::Inspect;
 use local_clock::LocalClock;
 use local_clock::LocalClockDelta;
 use local_clock::LocalClockTime;
+use mesh::rpc::PendingRpc;
+use mesh::rpc::Rpc;
+use mesh::rpc::RpcSend;
 use pal_async::driver::Driver;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
 use pal_async::timer::Instant;
 use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use vmcore::non_volatile_store::NonVolatileStore;
 use vmcore::non_volatile_store::NonVolatileStoreError;
@@ -173,7 +175,8 @@ struct SkewPersistence {
 
 enum PersistenceRequest {
     Dirty,
-    Flush(mesh::OneshotSender<Result<(), NonVolatileStoreError>>),
+    Persist,
+    Flush(Rpc<(), Result<(), NonVolatileStoreError>>),
 }
 
 impl SkewPersistence {
@@ -198,10 +201,8 @@ impl SkewPersistence {
         }
     }
 
-    fn request_flush(&self) -> mesh::OneshotReceiver<Result<(), NonVolatileStoreError>> {
-        let (send, recv) = mesh::oneshot();
-        self.requests.send(PersistenceRequest::Flush(send));
-        recv
+    fn request_flush(&self) -> PendingRpc<Result<(), NonVolatileStoreError>> {
+        self.requests.call(PersistenceRequest::Flush, ())
     }
 }
 
@@ -211,52 +212,35 @@ async fn persist_skew_worker(
     mut requests: mesh::Receiver<PersistenceRequest>,
     mut timer: PolledTimer,
 ) {
-    let mut deadline = None;
+    let idle_deadline = Instant::from_nanos(u64::MAX);
+    let mut deadline = idle_deadline;
     loop {
-        let wake = if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-            Either::Left(())
-        } else {
-            (
-                async {
-                    match deadline {
-                        Some(deadline) => {
-                            timer.sleep_until(deadline).await;
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                }
-                .map(Either::Left),
-                requests.next().map(Either::Right),
-            )
-                .race()
-                .await
-        };
-        let completion = match wake {
-            Either::Left(()) => None,
-            Either::Right(Some(PersistenceRequest::Dirty)) => {
-                if pending.lock().is_some() {
-                    deadline.get_or_insert_with(|| Instant::now() + RTC_SKEW_PERSIST_DELAY);
-                }
-                continue;
+        match poll_fn(|cx| {
+            if timer.poll_until(cx, deadline).is_ready() {
+                Poll::Ready(Some(PersistenceRequest::Persist))
+            } else {
+                requests.poll_next_unpin(cx)
             }
-            Either::Right(Some(PersistenceRequest::Flush(completion))) => Some(completion),
-            Either::Right(None) => return,
+        })
+        .await
+        {
+            Some(PersistenceRequest::Dirty) => {}
+            Some(PersistenceRequest::Persist) => {
+                let _ = persist_pending_skew(&mut *store, &pending).await;
+                deadline = idle_deadline;
+            }
+            Some(PersistenceRequest::Flush(rpc)) => {
+                rpc.handle(async |()| persist_pending_skew(&mut *store, &pending).await)
+                    .await;
+                deadline = idle_deadline;
+            }
+            None => return,
+        }
+        deadline = if pending.lock().is_some() {
+            deadline.min(Instant::now() + RTC_SKEW_PERSIST_DELAY)
+        } else {
+            idle_deadline
         };
-        let result = persist_pending_skew(&mut *store, &pending).await;
-        if let Err(err) = &result {
-            tracelimit::error_ratelimited!(
-                CVM_ALLOWED,
-                err = err as &dyn std::error::Error,
-                "failed to persist RTC skew"
-            );
-        }
-        if let Some(completion) = completion {
-            completion.send(result);
-        }
-        deadline = pending
-            .lock()
-            .is_some()
-            .then(|| Instant::now() + RTC_SKEW_PERSIST_DELAY);
     }
 }
 
@@ -270,6 +254,11 @@ async fn persist_pending_skew(
     let raw_skew = skew.as_millis() * 10_000;
     if let Err(err) = store.persist(raw_skew.to_le_bytes().into()).await {
         pending.lock().get_or_insert(skew);
+        tracelimit::error_ratelimited!(
+            CVM_ALLOWED,
+            err = &err as &dyn std::error::Error,
+            "failed to persist RTC skew"
+        );
         return Err(err);
     }
     Ok(())
@@ -430,6 +419,8 @@ mod save_restore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt;
+    use futures_concurrency::future::Race;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use test_with_tracing::test;
@@ -572,6 +563,42 @@ mod tests {
         persistence.request_flush().await.unwrap().unwrap();
         persistence.request_flush().await.unwrap().unwrap();
         assert_eq!(*writes.lock(), [2_000_000i64.to_le_bytes().to_vec()]);
+    }
+
+    #[async_test]
+    async fn persistence_worker_preserves_newer_write_after_dropped_flush(driver: DefaultDriver) {
+        for success in [true, false] {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let (complete, completion) = mesh::oneshot();
+            let (send, mut attempts) = mesh::channel();
+            let persistence = SkewPersistence::new(
+                &driver,
+                Box::new(RecordingStore {
+                    writes: writes.clone(),
+                    completion: Some(completion),
+                    attempts: Some(send),
+                }),
+            );
+            persistence.queue(LocalClockDelta::from_millis(100));
+            let flush = persistence.request_flush();
+            assert_eq!(
+                next_attempt(&mut attempts, &driver).await,
+                1_000_000i64.to_le_bytes()
+            );
+            drop(flush);
+            persistence.queue(LocalClockDelta::from_millis(200));
+            let flush = persistence.request_flush();
+            complete.send(success);
+            flush.await.unwrap().unwrap();
+            assert_eq!(
+                *writes.lock(),
+                [
+                    1_000_000i64.to_le_bytes().to_vec(),
+                    2_000_000i64.to_le_bytes().to_vec(),
+                ]
+            );
+            assert!(persistence.pending.lock().is_none());
+        }
     }
 
     #[async_test]
@@ -765,7 +792,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn servicing_save_flushes_without_holding_clock_lock(driver: DefaultDriver) {
+    async fn servicing_flush_and_save_release_clock_lock(driver: DefaultDriver) {
         let get = guest_emulation_transport::test_utilities::new_transport_pair(
             driver.clone(),
             None,
@@ -774,7 +801,7 @@ mod tests {
             None,
         )
         .await;
-        for success in [true, false] {
+        for (save_state, success) in [(true, true), (true, false), (false, true), (false, false)] {
             let writes = Arc::new(Mutex::new(Vec::new()));
             let (complete, completion) = mesh::oneshot();
             let (send, mut attempts) = mesh::channel();
@@ -800,21 +827,28 @@ mod tests {
                 netvsp_state: Vec::new(),
                 network_adapter_index: super::super::netvsp::NetworkAdapterIndex::new(None),
             };
-            let mut save = servicing.save().boxed();
-            assert!(save.as_mut().now_or_never().is_none());
+            let mut operation = async {
+                if save_state {
+                    servicing
+                        .save()
+                        .await
+                        .map(|state| Some(state.rtc_local_clock.offset_from_host_time_millis))
+                } else {
+                    servicing.flush().await.map(|()| None)
+                }
+            }
+            .boxed();
+            assert!(operation.as_mut().now_or_never().is_none());
             assert_eq!(
                 next_attempt(&mut attempts, &driver).await,
                 1_000_000i64.to_le_bytes()
             );
             assert!(clock.try_lock().is_some());
-            assert!(save.as_mut().now_or_never().is_none());
+            assert!(operation.as_mut().now_or_never().is_none());
             complete.send(success);
-            let result = save.await;
+            let result = operation.await;
             if success {
-                assert_eq!(
-                    result.unwrap().rtc_local_clock.offset_from_host_time_millis,
-                    100
-                );
+                assert_eq!(result.unwrap(), save_state.then_some(100));
                 assert!(clock.lock().persistence.pending.lock().is_none());
             } else {
                 assert!(
