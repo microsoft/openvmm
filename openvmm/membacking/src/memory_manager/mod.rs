@@ -67,6 +67,7 @@ pub struct GuestMemoryManager {
 /// A single RAM backing allocation — one memfd or anonymous region.
 #[derive(Debug)]
 struct RamBacking {
+    /// Shared, copy-on-write, hypervisor-owned, or private anonymous backing.
     backing: MappingBacking,
     /// GPA ranges covered by this backing.
     ranges: Vec<MemoryRange>,

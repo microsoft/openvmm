@@ -487,6 +487,10 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         matches!(self.isolation, MshvProtoPartitionIsolation::None)
     }
 
+    fn allocate_ram(&mut self, _size: u64) -> Result<Arc<std::os::fd::OwnedFd>, Self::Error> {
+        Err(ErrorInner::NotSupported.into())
+    }
+
     fn build(
         self,
         config: PartitionConfig<'_>,

@@ -410,6 +410,16 @@ pub trait ResolveMemoryFault: Send + Sync {
     ) -> Result<MemoryRange, GuestMemoryBackingError>;
 }
 
+/// The allocator that must provide a partition's RAM backing.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum RamBackingType {
+    /// The caller allocates ordinary userspace memory.
+    Userspace,
+    /// The partition backend allocates files for its RAM.
+    Hypervisor,
+}
+
 /// Trait for a prototype partition, one that is partially created but still
 /// needs final configuration.
 ///
@@ -451,20 +461,22 @@ pub trait ProtoPartition {
         true
     }
 
+    /// Selects the allocator required for this partition's RAM.
+    #[cfg(target_os = "linux")]
+    fn ram_backing_type(&self) -> RamBackingType {
+        RamBackingType::Userspace
+    }
+
     /// Allocates backend-owned RAM before guest-memory mappings are created.
     ///
     /// The caller must map the returned file shared and supply the same backing
     /// object and offsets through the backing mapper when registering
     /// memory. Guest addresses are chosen at mapping time.
     ///
-    /// `None` leaves allocation to the caller.
+    /// Call only for [`RamBackingType::Hypervisor`]. Unsupported requests and
+    /// allocation failures return an error; they do not select another allocator.
     #[cfg(target_os = "linux")]
-    fn allocate_ram(
-        &mut self,
-        _size: u64,
-    ) -> Result<Option<Arc<std::os::fd::OwnedFd>>, Self::Error> {
-        Ok(None)
-    }
+    fn allocate_ram(&mut self, size: u64) -> Result<Arc<std::os::fd::OwnedFd>, Self::Error>;
 
     /// Constructs the full partition.
     fn build(

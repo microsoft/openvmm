@@ -1474,17 +1474,20 @@ impl InitializedVm {
             }
 
             #[cfg(target_os = "linux")]
-            let backend_mappable = proto
-                .allocate_ram(ranges.iter().map(MemoryRange::len).sum())
-                .context("failed to allocate backend RAM")?
-                .map(membacking::Mappable::from);
-            #[cfg(target_os = "linux")]
-            if backend_mappable.is_some() {
-                anyhow::ensure!(
-                    !mem.private_memory && !mem.hugepages && existing_mappable.is_none(),
-                    "backend-owned RAM does not support private anonymous memory, hugetlb memory, or existing memory backing"
-                );
-            }
+            let backend_mappable = match proto.ram_backing_type() {
+                virt::RamBackingType::Userspace => None,
+                virt::RamBackingType::Hypervisor => {
+                    anyhow::ensure!(
+                        !mem.private_memory && !mem.hugepages && existing_mappable.is_none(),
+                        "backend-owned RAM does not support private anonymous memory, hugetlb memory, or existing memory backing"
+                    );
+                    Some(
+                        proto
+                            .allocate_ram(ranges.iter().map(MemoryRange::len).sum())
+                            .context("failed to allocate backend RAM")?,
+                    )
+                }
+            }.map(membacking::Mappable::from);
 
             let mut backing = membacking::RamBackingRequest::new(ranges)
                 .prefetch(mem.prefetch_memory)

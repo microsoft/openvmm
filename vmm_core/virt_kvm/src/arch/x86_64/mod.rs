@@ -488,15 +488,23 @@ impl ProtoPartition for KvmProtoPartition<'_> {
     }
 
     #[cfg(target_os = "linux")]
-    fn allocate_ram(&mut self, size: u64) -> Result<Option<Arc<OwnedFd>>, Self::Error> {
+    fn ram_backing_type(&self) -> virt::RamBackingType {
+        match self.memory_backing_mode {
+            KvmMemoryBackingMode::Userspace => virt::RamBackingType::Userspace,
+            KvmMemoryBackingMode::GuestMemfd => virt::RamBackingType::Hypervisor,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn allocate_ram(&mut self, size: u64) -> Result<Arc<OwnedFd>, Self::Error> {
         match &mut self.memory_backing_mode {
-            KvmMemoryBackingMode::Userspace => Ok(None),
+            KvmMemoryBackingMode::Userspace => Err(KvmError::NotSupported),
             KvmMemoryBackingMode::GuestMemfd => {
                 let file = self.vm.create_guest_memfd(
                     size,
                     kvm::GUEST_MEMFD_FLAG_MMAP_UAPI | kvm::GUEST_MEMFD_FLAG_INIT_SHARED_UAPI,
                 )?;
-                Ok(Some(Arc::new(file.into())))
+                Ok(Arc::new(file.into()))
             }
         }
     }

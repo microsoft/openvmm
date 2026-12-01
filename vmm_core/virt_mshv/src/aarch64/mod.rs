@@ -188,6 +188,10 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             .expect("failed to get physical address width") as u8
     }
 
+    fn allocate_ram(&mut self, _size: u64) -> Result<Arc<std::os::fd::OwnedFd>, Self::Error> {
+        Err(ErrorInner::NotSupported.into())
+    }
+
     fn build(
         self,
         config: PartitionConfig<'_>,

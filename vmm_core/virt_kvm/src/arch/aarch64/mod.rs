@@ -776,6 +776,10 @@ impl virt::ProtoPartition for KvmProtoPartition<'_> {
         self.ipa_size
     }
 
+    fn allocate_ram(&mut self, _size: u64) -> Result<Arc<std::os::fd::OwnedFd>, Self::Error> {
+        Err(KvmError::NotSupported)
+    }
+
     fn build(
         mut self,
         config: virt::PartitionConfig<'_>,
