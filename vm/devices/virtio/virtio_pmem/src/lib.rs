@@ -6,6 +6,9 @@
 
 pub mod resolver;
 
+#[cfg(test)]
+mod tests;
+
 use anyhow::Context;
 use futures::StreamExt;
 use guestmem::GuestMemory;
