@@ -809,9 +809,12 @@ fn sanitize_snp_cpuid_entry(entry: &mut kvm::kvm_cpuid_entry2) {
             entry.edx = 0;
         }
         (0x80000008, _) => entry.ebx &= !0x02000000,
-        (0x80000021, _) => {
+        (function, _) if function == x86defs::cpuid::CpuidFunction::ExtendedFeatures2.0 => {
             // NO_SMM_CTL_MSR and GP_ON_USER_CPUID can be emulated by KVM.
-            entry.eax &= !((1 << 9) | (1 << 17));
+            entry.eax = x86defs::cpuid::ExtendedFeatures2Eax::from(entry.eax)
+                .with_no_smm_ctl_msr(false)
+                .with_gp_on_user_cpuid(false)
+                .into();
             entry.ecx = 0;
         }
         _ => {}
