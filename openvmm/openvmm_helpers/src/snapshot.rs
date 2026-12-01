@@ -6,6 +6,7 @@
 use mesh::payload::Protobuf;
 use mesh::payload::Timestamp;
 
+mod fs;
 pub mod publish;
 pub mod restore;
 

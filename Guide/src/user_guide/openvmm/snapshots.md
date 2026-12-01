@@ -85,6 +85,15 @@ cargo run -- \
 directory, so `file=...` should not be specified in `--memory` (the two
 options are mutually exclusive).
 
+Restoring a snapshot, with `--restore-snapshot` or the `RestoreVM` management
+API, opens the snapshot directory once and opens its files relative to it.
+`manifest.bin`, `state.bin`, and `memory.bin` must be regular files: OpenVMM
+refuses symbolic links, and on Windows other reparse points, rather than
+following them, and `memory.bin` must have the size that the manifest records.
+OpenVMM keeps these files open for the lifetime of the restored VM. On Windows,
+`manifest.bin` and `state.bin` can't be modified, renamed, or deleted while
+they are open.
+
 Pass the same boot flags and files that were used at save time (for example
 `--uefi` and `--uefi-firmware`, or `--kernel` and `--initrd`). Restore does
 not run the firmware or kernel loader, but they are used if the restored VM is

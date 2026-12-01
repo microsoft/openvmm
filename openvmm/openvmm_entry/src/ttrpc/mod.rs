@@ -407,6 +407,7 @@ impl Worker for TtrpcWorker {
                 lifecycle: VmLifecycle::Uninitialized,
                 snapshot_saved: false,
                 memory_backing_file: None,
+                restored_snapshot: None,
                 rpc_tasks: Vec::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
@@ -821,6 +822,9 @@ struct VmService {
     /// The current VM's guest memory backing file, if any. SaveVM requires
     /// one.
     memory_backing_file: Option<PathBuf>,
+    /// The open handles of the snapshot that the current VM was restored
+    /// from, if any.
+    restored_snapshot: Option<openvmm_helpers::snapshot::restore::SnapshotHandles>,
     rpc_tasks: Vec<Task<()>>,
     transport: ResolvedTransport,
     /// Registry of OS resources passed in over the fd-passing or
@@ -1650,6 +1654,7 @@ impl VmService {
         }));
         self.snapshot_saved = false;
         self.memory_backing_file = active_memory_backing_file;
+        self.restored_snapshot = restore.map(|restore| restore.snapshot.into_handles());
         self.lifecycle = VmLifecycle::Paused;
         Ok(snapshot_id)
     }
@@ -1671,6 +1676,7 @@ impl VmService {
         self.lifecycle = VmLifecycle::Uninitialized;
         self.snapshot_saved = false;
         self.memory_backing_file = None;
+        self.restored_snapshot = None;
         if let Some((_, response)) = self.wait_vm_response.take() {
             response.send(Err(grpc_error(anyhow!("VM torn down"))));
         }
@@ -1937,6 +1943,7 @@ impl VmService {
                 // task will be awaited during final cleanup.
                 self.vm.take();
                 self.vm_controller.take();
+                self.restored_snapshot = None;
                 self.lifecycle = VmLifecycle::Uninitialized;
             }
             VmControllerEvent::VncWorkerStopped { error } => {
@@ -3517,6 +3524,7 @@ mod tests {
             lifecycle: VmLifecycle::Running,
             snapshot_saved: false,
             memory_backing_file: None,
+            restored_snapshot: None,
             rpc_tasks: Vec::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
@@ -4531,6 +4539,7 @@ mod tests {
                     lifecycle: VmLifecycle::Running,
                     snapshot_saved: false,
                     memory_backing_file: None,
+                    restored_snapshot: None,
                     rpc_tasks: vec![driver.spawn("pending-rpc", std::future::pending())],
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),
@@ -4538,6 +4547,35 @@ mod tests {
                 event_send.send(VmControllerEvent::ExitRequested { code });
                 assert_eq!(service.run(listener, worker_recv).await.unwrap(), code);
             }
+        });
+    }
+
+    #[test]
+    fn worker_stopped_releases_restored_snapshot() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir().unwrap();
+            let snapshot_dir = dir.path().join("snapshot");
+            fs_err::create_dir(&snapshot_dir).unwrap();
+            // Opening a snapshot only decodes its manifest, which an empty
+            // file encodes with default fields.
+            for name in ["manifest.bin", "state.bin", "memory.bin"] {
+                fs_err::write(snapshot_dir.join(name), b"").unwrap();
+            }
+            let mut service = service(driver, None);
+            service.restored_snapshot = Some(
+                openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&snapshot_dir)
+                    .unwrap()
+                    .into_handles(),
+            );
+
+            service.handle_controller_event(VmControllerEvent::WorkerStopped { error: None });
+            assert!(service.restored_snapshot.is_none());
+            // On Windows, the retained handles kept manifest.bin from being
+            // opened for writing.
+            fs_err::OpenOptions::new()
+                .write(true)
+                .open(snapshot_dir.join("manifest.bin"))
+                .unwrap();
         });
     }
 

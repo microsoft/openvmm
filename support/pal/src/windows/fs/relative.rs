@@ -144,6 +144,25 @@ pub fn open_relative_read_only(
     )
 }
 
+/// Opens an existing regular file relative to an opened directory for reading
+/// and writing.
+///
+/// Like a handle opened by `std::fs::OpenOptions`, the resulting handle shares
+/// reads, writes, and deletes, so other handles can still change, rename, or
+/// delete the file while it remains open.
+pub fn open_relative_read_write(
+    directory: &fs::File,
+    name: &std::ffi::OsStr,
+) -> io::Result<fs::File> {
+    open_relative_file(
+        directory,
+        name,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        ntioapi::FILE_OPEN,
+    )
+}
+
 /// Opens an existing file relative to a directory without denying access to
 /// other handles. This is intended for identity checks during publication,
 /// not for retaining an immutable restore generation.
@@ -643,6 +662,37 @@ mod tests {
     }
 
     #[test]
+    fn read_write_open_shares_with_other_handles() {
+        let root = TestDirectory::new();
+        let directory = open_directory(root.path(), false);
+        let path = root.path().join("file");
+        let renamed_path = root.path().join("renamed");
+        fs::write(&path, b"contents").unwrap();
+        let mut read_write = open_relative_read_write(&directory, "file".as_ref()).unwrap();
+        read_write.write_all(b"C").unwrap();
+
+        // Other readers and writers are still allowed, and the opened name can
+        // be renamed.
+        assert_eq!(fs::read(&path).unwrap(), b"Contents");
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"c")
+            .unwrap();
+        fs::rename(&path, &renamed_path).unwrap();
+
+        // The handle still refers to the renamed file.
+        assert_eq!(fs::read(&renamed_path).unwrap(), b"contents");
+        assert_eq!(
+            file_identity(&read_write).unwrap(),
+            file_identity(&fs::File::open(&renamed_path).unwrap()).unwrap()
+        );
+        drop(read_write);
+        fs::remove_file(&renamed_path).unwrap();
+    }
+
+    #[test]
     fn relative_open_preserves_native_sharing_violation() {
         let root = TestDirectory::new();
         let directory = open_directory(root.path(), false);
@@ -785,6 +835,10 @@ mod tests {
         let directory = open_directory(&opened, false);
         let identity_file = open_relative_for_identity(&directory, "link".as_ref()).unwrap();
         assert_eq!(file_identity(&identity_file).unwrap(), link_identity);
+
+        let read_write = open_relative_read_write(&directory, "link".as_ref()).unwrap();
+        assert_eq!(file_identity(&read_write).unwrap(), link_identity);
+        drop(read_write);
 
         let mut read_only = open_relative_read_only(&directory, "link".as_ref()).unwrap();
         assert_eq!(file_identity(&read_only).unwrap(), link_identity);
