@@ -57,7 +57,6 @@ pub mod init_openvmm_cargo_config_deny_warnings;
 pub mod init_openvmm_magicpath_openhcl_sysroot;
 pub mod init_openvmm_magicpath_openvmm_deps;
 pub mod init_openvmm_magicpath_protoc;
-pub mod init_openvmm_magicpath_release_openhcl_igvm;
 pub mod init_openvmm_magicpath_uefi_mu_msvm;
 pub mod init_openvmm_magicpath_virtio_win;
 pub mod init_vmm_tests_content_dir;
