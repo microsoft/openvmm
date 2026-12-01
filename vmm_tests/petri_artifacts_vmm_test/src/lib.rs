@@ -427,6 +427,12 @@ pub mod artifacts {
             LINUX_DIRECT_TEST_INITRD_AARCH64("initrd", AARCH64),
             /// Test linux direct bzImage kernel for x64 (from OpenVMM deps)
             LINUX_DIRECT_TEST_BZIMAGE_X64("bzImage", X64),
+            /// Module-free mshv root kernel; not the nested child's kernel.
+            MSHV_TEST_KERNEL_X64("mshv-bzImage", X64),
+            /// Development-only UEFI host boot application for the mshv root.
+            MSHV_HOST_BOOT_X64("mshv_host_boot.efi", X64),
+            /// Extracted, licensed mshv hypervisor/loader payload directory.
+            MSHV_BOOT_ARTIFACTS_X64("mshv-boot-artifacts", X64),
             /// PCAT firmware DLL
             PCAT_FIRMWARE_X64("vmfirmwarepcat.dll", X64),
             /// SVGA firmware DLL
@@ -517,7 +523,7 @@ pub mod artifacts {
             /// OpenHCL IGVM (standard)
             LATEST_STANDARD_X64("openhcl-x64.bin", X64),
             /// OpenHCL IGVM last release (standard)
-            LATEST_RELEASE_STANDARD_X64("release-2511-x64-openhcl.bin", X64),
+            LATEST_RELEASE_STANDARD_X64("release-x64-openhcl.bin", X64),
             /// OpenHCL IGVM (standard, with VTL2 dev kernel)
             LATEST_STANDARD_DEV_KERNEL_X64("openhcl-x64-devkern.bin", X64),
             /// OpenHCL IGVM (for CVM)
@@ -527,11 +533,11 @@ pub mod artifacts {
             /// OpenHCL IGVM with a measured SIVM policy requiring secure boot.
             LATEST_SIVM_TEST_X64("openhcl-x64-test-sivm.bin", X64),
             /// OpenHCL IGVM last release (using a linux direct-boot test image instead of UEFI)
-            LATEST_RELEASE_LINUX_DIRECT_X64("release-2511-x64-direct-openhcl.bin", X64),
+            LATEST_RELEASE_LINUX_DIRECT_X64("release-x64-direct-openhcl.bin", X64),
             /// OpenHCL IGVM (standard AARCH64)
             LATEST_STANDARD_AARCH64("openhcl-aarch64.bin", AARCH64),
             /// OpenHCL IGVM last release (standard AARCH64)
-            LATEST_RELEASE_STANDARD_AARCH64("release-2511-aarch64-openhcl.bin", AARCH64),
+            LATEST_RELEASE_STANDARD_AARCH64("release-aarch64-openhcl.bin", AARCH64),
             /// OpenHCL IGVM (standard AARCH64, with VTL2 dev kernel)
             LATEST_STANDARD_DEV_KERNEL_AARCH64("openhcl-aarch64-devkern.bin", AARCH64),
         }

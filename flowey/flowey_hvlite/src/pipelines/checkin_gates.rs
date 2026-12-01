@@ -880,6 +880,10 @@ impl IntoPipeline for CheckinGatesCli {
                 pipeline.new_typed_artifact(format!("{arch_tag}-linux-musl-vmm-perf-runner"));
             let snp_igvm_artifact = matches!(arch, CommonArch::X86_64)
                 .then(|| pipeline.new_typed_artifact("x64-linux-snp-linux-direct-igvm"));
+            let mshv_host_boot_artifact = matches!(arch, CommonArch::X86_64)
+                .then(|| pipeline.new_typed_artifact("x64-mshv-host-boot"));
+            let mshv_payload_artifact = matches!(arch, CommonArch::X86_64)
+                .then(|| pipeline.new_typed_artifact("x64-mshv-boot-artifacts"));
 
             // skim off interesting artifacts required by the VMM tests job
             match arch {
@@ -909,6 +913,22 @@ impl IntoPipeline for CheckinGatesCli {
                         Some(use_snp_igvm.clone());
                     vmm_tests_artifacts_linux_musl_x86.use_snp_linux_direct_igvm_x64 =
                         Some(use_snp_igvm.clone());
+                    let (_, use_mshv_host_boot) = mshv_host_boot_artifact.as_ref().unwrap();
+                    vmm_tests_artifacts_linux_x86.use_mshv_host_boot_x64 =
+                        Some(use_mshv_host_boot.clone());
+                    vmm_tests_artifacts_windows_x86.use_mshv_host_boot_x64 =
+                        Some(use_mshv_host_boot.clone());
+                    let (_, use_mshv_payloads) = mshv_payload_artifact.as_ref().unwrap();
+                    vmm_tests_artifacts_linux_x86.use_mshv_boot_artifacts_x64 =
+                        Some(use_mshv_payloads.clone());
+                    vmm_tests_artifacts_windows_x86.use_mshv_boot_artifacts_x64 =
+                        Some(use_mshv_payloads.clone());
+                    vmm_tests_artifacts_windows_x86.use_nextest_vmm_tests_archive_linux_musl_x64 =
+                        Some(use_vmm_tests_archive_musl.clone());
+                    vmm_tests_artifacts_windows_x86.use_openvmm_linux_musl_x64 =
+                        Some(use_openvmm_musl.clone());
+                    vmm_tests_artifacts_windows_x86.use_prep_steps_linux_musl_x64 =
+                        Some(use_prep_steps_musl.clone());
                     use_vmm_perf_runner_gnu_x64 = Some(use_vmm_perf_gnu);
                     use_vmm_perf_runner_musl_x64 = Some(use_vmm_perf_musl);
                     use_vmm_perf_openvmm_gnu_x64 = Some(use_openvmm.clone());
@@ -1104,6 +1124,26 @@ impl IntoPipeline for CheckinGatesCli {
                 job.publish(pub_snp_igvm, |snp_linux_direct_igvm| {
                     flowey_lib_hvlite::build_snp_linux_direct_igvm::Request {
                         snp_linux_direct_igvm,
+                    }
+                })
+            } else {
+                job
+            };
+            let job = if let Some((pub_host_boot, _)) = mshv_host_boot_artifact {
+                job.publish(pub_host_boot, |host_boot| {
+                    flowey_lib_hvlite::build_mshv_host_boot::Request {
+                        profile: CommonProfile::from_release(release),
+                        host_boot,
+                    }
+                })
+            } else {
+                job
+            };
+            let job = if let Some((publish, _)) = mshv_payload_artifact {
+                job.publish(publish, |artifacts| {
+                    flowey_lib_hvlite::resolve_mshv_boot_artifacts::Request {
+                        arch: CommonArch::X86_64,
+                        artifacts,
                     }
                 })
             } else {
@@ -1647,12 +1687,12 @@ impl IntoPipeline for CheckinGatesCli {
         // (e.g. boot_no_vmbus_windows needs the no-vmbus prepped VHD).
         let standard_x64_prep_variants: Vec<String> = vec!["no-vmbus".into()];
 
-        // arbitrarily breaking up this string to please rustfmt
-        let mut mi_secure_filter =
-            "test(openhcl) & !test(servicing) & !test(vbs) & !test(memory_validation)".to_string();
-        mi_secure_filter.push_str("& !test(very_heavy) & !test(pcat) & !test(heuristic)");
-        mi_secure_filter
-            .push_str(" & !test(ubuntu_2404_server_x64) & !test(windows_datacenter_core_2025_x64)");
+        // Run the OpenHCL subset of the standard tests against the mi-secure
+        // builds. Exclude tests that check OpenHCL memory usage against fixed
+        // baselines, since mi-secure's guard pages change the memory usage.
+        let mi_secure_filter = format!(
+            "({standard_filter}) & test(openhcl) & !test(memory_validation) & !test(heuristic)"
+        );
 
         // Run everything that we didn't run in the standard filter
         let cvm_filter = format!("!({standard_filter})");
@@ -1673,6 +1713,8 @@ impl IntoPipeline for CheckinGatesCli {
             test_linux_kernel_x64: true,
             test_linux_bzimage_x64: true,
             uefi_x64: true,
+            release_openhcl_standard_x64: !matches!(backend_hint, PipelineBackendHint::Ado),
+            release_openhcl_linux_direct_x64: !matches!(backend_hint, PipelineBackendHint::Ado),
             ..Default::default()
         };
 
@@ -1706,7 +1748,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: false,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    mshv_test_kernel_x64: true,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Windows,
@@ -1742,7 +1787,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: true,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    release_openhcl_linux_direct_x64: false,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Windows,
@@ -1762,7 +1810,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: false,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    mshv_test_kernel_x64: true,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Windows,
@@ -1772,12 +1823,9 @@ impl IntoPipeline for CheckinGatesCli {
                 label: "x64-windows-amd-snp",
                 target: CommonTriple::X86_64_WINDOWS_MSVC,
                 resolve_vmm_tests_artifacts: vmm_tests_artifacts_windows_amd_snp_x86,
-                // - PCAT VMs are unstable on AMD
                 // - Hyper-V VBS VMs fail on AMD with recent prerelease builds
                 // TODO: re-enable once fixed.
-                nextest_filter_expr: format!(
-                    "{cvm_filter} & !test(pcat) & !(test(hyperv) & test(vbs))"
-                ),
+                nextest_filter_expr: format!("{cvm_filter} & !(test(hyperv) & test(vbs))"),
                 downloaded_artifacts: windows_x64_cvm_test_artifacts,
                 prep_steps_variants: vec!["standard".into()],
                 external_deps: VmmTestsExternalDeps::Windows(VmmTestsExternalDepsWindows {
@@ -1785,7 +1833,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: true,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    release_openhcl_linux_direct_x64: false,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
@@ -1809,6 +1860,8 @@ impl IntoPipeline for CheckinGatesCli {
                     test_linux_initrd_aarch64: true,
                     uefi_aarch64: true,
                     qemu_system_aarch64_linux_x64: true,
+                    mshv_test_kernel_x64: true,
+                    release_openhcl_standard_x64: false,
                     ..standard_x64_prebuilt_artifacts
                 },
             },
@@ -1831,7 +1884,10 @@ impl IntoPipeline for CheckinGatesCli {
                     hugetlb_2mb_overcommit_pages: None,
                     prepare_vhost_vsock: true,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    release_openhcl_standard_x64: false,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::AzureLinux),
@@ -1880,6 +1936,10 @@ impl IntoPipeline for CheckinGatesCli {
                     test_linux_kernel_aarch64: true,
                     test_linux_initrd_aarch64: true,
                     uefi_aarch64: true,
+                    release_openhcl_standard_aarch64: !matches!(
+                        backend_hint,
+                        PipelineBackendHint::Ado
+                    ),
                     ..Default::default()
                 },
             },
@@ -1923,7 +1983,6 @@ impl IntoPipeline for CheckinGatesCli {
                         uefi_firmware_flavor: patina_nightly
                             .then_some(FirmwareFlavor::PatinaClangPdb),
                         needs_virtio_win_drivers: true,
-                        needs_release_igvm: !matches!(backend_hint, PipelineBackendHint::Ado),
                     },
                     downloaded_artifacts,
                     prep_steps_variants,
