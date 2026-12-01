@@ -1451,7 +1451,10 @@ pub(crate) mod tests {
         for (id, caps) in pinned_profile_capabilities() {
             assert_eq!(
                 caps.spec_ctrl,
-                matches!(id, "intel.skylake-sp.v1" | "intel.alderlake.v1"),
+                matches!(
+                    id,
+                    "intel.skylake-sp.v1" | "intel.alderlake.v1" | "intel.alderlake.v2"
+                ),
                 "{id}"
             );
         }
@@ -1506,7 +1509,10 @@ pub(crate) mod tests {
         for (id, caps) in pinned_profile_capabilities() {
             assert_eq!(
                 caps.umwait_control,
-                matches!(id, "intel.alderlake.v1" | "intel.graniterapids.v1"),
+                matches!(
+                    id,
+                    "intel.alderlake.v1" | "intel.alderlake.v2" | "intel.graniterapids.v1"
+                ),
                 "{id}"
             );
         }

@@ -1206,6 +1206,9 @@ mod tests {
     use super::*;
     use crate::cpuid::CpuidEntry;
     use crate::test_support::GRANITE_RAPIDS_WHP_HOST;
+    use crate::test_support::alder_lake_kvm_fingerprint;
+    use crate::test_support::alder_lake_s_whp_fingerprint;
+    use crate::test_support::alder_lake_whp_fingerprint;
     use crate::test_support::fingerprint;
     use crate::test_support::fingerprint_with;
     use crate::test_support::genoa_kvm_entries;
@@ -1771,9 +1774,9 @@ mod tests {
     }
 
     /// Returns the fingerprints of the recorded hosts: the hosts of every
-    /// pinned profile, on KVM and WHP, and the recorded AMD and Granite Rapids
-    /// hosts of KVM, MSHV, and WHP, under the kernels and Windows releases that
-    /// they ran.
+    /// pinned profile, on KVM and WHP, and the recorded AMD, Granite Rapids,
+    /// and Alder Lake hosts of KVM, MSHV, and WHP, under the kernels and
+    /// Windows releases that they ran.
     fn recorded_fingerprints() -> Vec<CpuFingerprint> {
         let mut fingerprints = Vec::new();
         for pinned in crate::pinned_profiles() {
@@ -1793,6 +1796,9 @@ mod tests {
             turin_whp_server_2022_fingerprint(),
             granite_rapids_kvm_fingerprint(),
             granite_rapids_whp_fingerprint(),
+            alder_lake_whp_fingerprint(),
+            alder_lake_s_whp_fingerprint(),
+            alder_lake_kvm_fingerprint(),
         ]);
         fingerprints
     }
@@ -2453,6 +2459,111 @@ mod tests {
             pinned.physical_address_width()
         );
         assert_eq!(again.msrs(), pinned.msrs());
+    }
+
+    /// `intel.alderlake.v2` is the policy's profile of the recorded Alder
+    /// Lake hosts (`test_support::alder_lake_*_fingerprint`), whose fixtures
+    /// reproduce the surface digests that `--cpu-fingerprint` recorded: the
+    /// WHP of the Core i9-12900H (Alder Lake-H) that `intel.alderlake.v1`
+    /// derives from, the WHP of a Core i9-12900KF (Alder Lake-S), whose
+    /// 39-bit guest physical address width v1's 46 bits exceed
+    /// (microsoft/nvx#1194), and the KVM of the 12900H under WSL 2, which
+    /// presents neither of v1's `TAA_NO` and `FB_CLEAR`. The WHP hosts'
+    /// signatures and L3 caches tie, and v1's values settle the ties, so v2 is
+    /// v1 but for the address width and those two bits, and every host
+    /// supports it.
+    #[test]
+    fn the_second_alder_lake_profile_serves_the_recorded_hosts() {
+        let pinned = profile("intel.alderlake.v2");
+        let first = profile("intel.alderlake.v1");
+        let hosts = [
+            (
+                alder_lake_whp_fingerprint(),
+                "sha256:8e0184d897cb2641df7306afe86a1d4af5f4740d775719f4be49bcd1e0f15b53",
+            ),
+            (
+                alder_lake_s_whp_fingerprint(),
+                "sha256:ffb2d5b30e0ee9b3c28c44e21712c92649bb5df56901ad6689303c14efabe715",
+            ),
+            (
+                alder_lake_kvm_fingerprint(),
+                "sha256:6400a268cf7969260cacd1278ad55e7551ab7285189ba222c429fd9e04912d96",
+            ),
+        ];
+        for (host, digest) in &hosts {
+            assert_eq!(host.surface_digest, *digest, "{}", host.host.cpu.brand);
+        }
+        let hosts = hosts.map(|(host, _)| host);
+        assert_eq!(
+            &derive_profile(generation("alderlake"), 2, &hosts).unwrap(),
+            pinned
+        );
+        assert!(
+            pinned.provenance().method.ends_with(
+                "; tied votes took the values of intel.alderlake.v1: CPUID 0x1 EAX among the \
+                 whp hosts, CPUID 0x4.3 ECX among the whp hosts"
+            ),
+            "{}",
+            pinned.provenance().method
+        );
+        // Without an earlier revision, the WHP hosts' signatures tie.
+        let tie = derive_profile(generation("alderlake"), 1, &hosts).unwrap_err();
+        assert!(
+            matches!(&tie, DeriveError::Tie { what, .. } if what == "CPUID 0x1 EAX among the whp hosts"),
+            "{tie}"
+        );
+
+        // v1 but for the guest physical address width, TAA_NO, and FB_CLEAR.
+        const TAA_NO: u64 = 1 << 8;
+        const FB_CLEAR: u64 = 1 << 17;
+        assert_eq!(
+            (
+                first.physical_address_width(),
+                pinned.physical_address_width()
+            ),
+            (46, 39)
+        );
+        assert_eq!(
+            (first.lookup(0x8000_0008, 0), pinned.lookup(0x8000_0008, 0)),
+            ([0x302e, 0, 0, 0], [0x3027, 0, 0, 0])
+        );
+        let (value, mask) = first.msr(IA32_ARCH_CAPABILITIES).unwrap();
+        assert_eq!(value & (TAA_NO | FB_CLEAR), TAA_NO | FB_CLEAR);
+        assert_eq!(
+            pinned.msr(IA32_ARCH_CAPABILITIES),
+            Some((value & !(TAA_NO | FB_CLEAR), mask))
+        );
+        assert_eq!(first.cpuid().len(), pinned.cpuid().len());
+        for (first, pinned) in first.cpuid().iter().zip(pinned.cpuid()) {
+            if first.key() != (0x8000_0008, None) {
+                assert_eq!(first, pinned);
+            }
+        }
+        assert_eq!(first.xcr0(), pinned.xcr0());
+        assert_eq!(first.xss(), pinned.xss());
+        assert_eq!(first.xsave_components(), pinned.xsave_components());
+
+        // Every recorded host supports v2, and only the host that v1 derives
+        // from supports v1.
+        let violations = |profile: &CpuProfile, host: &CpuFingerprint| {
+            crate::support_violations(
+                profile,
+                &crate::HostCpuSurface::from_fingerprint(&host.backend),
+            )
+        };
+        for (host, expected) in hosts.iter().zip([
+            &[][..],
+            &["the guest physical address width 46 exceeds the supported 39"],
+            &["MSR 0x10a bits 8, 17 are not supported"],
+        ]) {
+            let host_name = format!("{} on {}", host.host.cpu.brand, host.backend.name);
+            assert_eq!(violations(first, host), expected, "{host_name}");
+            assert_eq!(
+                violations(pinned, host),
+                Vec::<String>::new(),
+                "{host_name}"
+            );
+        }
     }
 
     /// KVM enumerates Intel's speculation controls and

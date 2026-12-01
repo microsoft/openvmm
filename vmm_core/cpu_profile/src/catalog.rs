@@ -537,7 +537,7 @@ mod tests {
     /// The pinned JSON files, the source of the static data, and their golden
     /// digests. Released profiles are immutable: changing a golden digest is
     /// a deliberate act, here.
-    const FILES: [(&str, &str, &str); 10] = [
+    const FILES: [(&str, &str, &str); 11] = [
         (
             "intel.skylake-sp.v1",
             include_str!("../profiles/intel.skylake-sp.v1.json"),
@@ -562,6 +562,11 @@ mod tests {
             "intel.alderlake.v1",
             include_str!("../profiles/intel.alderlake.v1.json"),
             "sha256:2dfb6ccfd5a195b1614e6d963615c3372f40806b8f19b0d8425142f8c18a0c2e",
+        ),
+        (
+            "intel.alderlake.v2",
+            include_str!("../profiles/intel.alderlake.v2.json"),
+            "sha256:a1768d55e74fd7c90ae3ea6daa7131820e93fbded32e74b1c368d834e61bdd95",
         ),
         (
             "amd.milan.v1",
@@ -771,8 +776,8 @@ mod tests {
                 "intel.graniterapids.v1",
                 "graniterapids",
             ),
-            (intel(ALDER_LAKE), "intel.alderlake.v1", "alderlake"),
-            (intel(ALDER_LAKE_S), "intel.alderlake.v1", "alderlake"),
+            (intel(ALDER_LAKE), "intel.alderlake.v2", "alderlake"),
+            (intel(ALDER_LAKE_S), "intel.alderlake.v2", "alderlake"),
             (amd(MILAN), "amd.milan.v1", "milan"),
             (amd(MILAN_X), "amd.milan.v1", "milan"),
             (amd(GENOA), "amd.genoa.v2", "genoa"),
@@ -949,6 +954,12 @@ mod tests {
             select("amd.turin.v1", &amd(TURIN)).unwrap().id(),
             "amd.turin.v1"
         );
+        for host in [intel(ALDER_LAKE), intel(ALDER_LAKE_S)] {
+            assert_eq!(
+                select("intel.alderlake.v1", &host).unwrap().id(),
+                "intel.alderlake.v1"
+            );
+        }
     }
 
     #[test]
@@ -1104,10 +1115,10 @@ mod tests {
         }
         let selected = select(AUTO, &intel(ALDER_LAKE)).unwrap();
         assert!(!selected.is_host());
-        assert_eq!(selected.id(), "intel.alderlake.v1");
+        assert_eq!(selected.id(), "intel.alderlake.v2");
         assert_eq!(
             selected.record(),
-            pinned_record("intel.alderlake.v1").unwrap()
+            pinned_record("intel.alderlake.v2").unwrap()
         );
     }
 

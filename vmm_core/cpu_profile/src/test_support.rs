@@ -1123,6 +1123,221 @@ pub(crate) fn granite_rapids_kvm_fingerprint() -> CpuFingerprint {
     backend.set_feature_msrs([(IA32_ARCH_CAPABILITIES, GRANITE_RAPIDS_KVM_ARCH_CAPABILITIES)]);
     backend_host_fingerprint(backend)
 }
+/// The CPUID of an Intel Core i9-12900H (Alder Lake-H: family 6, model 0x9a,
+/// stepping 3) as WHP presents it on a Windows 11 laptop (Microsoft Hv
+/// 10.0.26100.9911), which `--cpu-fingerprint` recorded: each leaf, subleaf,
+/// and the registers of a probe partition that enables every processor and
+/// XSAVE feature WHP offers ([`ALDER_LAKE_WHP_HOST`]). `intel.alderlake.v1`
+/// derives from it. That WHP offers the x87, SSE, AVX, and CET XSAVE states,
+/// and a 46-bit guest physical address width.
+pub(crate) const ALDER_LAKE_WHP_CPUID: [(u32, Option<u32>, [u32; 4]); 55] = [
+    (0x0, None, [0x1c, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
+    (0x1, None, [0x0009_06a3, 0x800, 0x77fa_3203, 0x0f8b_fbff]),
+    (0x2, None, [0x00fe_ff01, 0xf0, 0, 0]),
+    (0x3, None, [0; 4]),
+    (0x4, Some(0), [0x121, 0x02c0_003f, 0x3f, 0]),
+    (0x4, Some(1), [0x122, 0x01c0_003f, 0x3f, 0]),
+    (0x4, Some(2), [0x143, 0x0240_003f, 0x7ff, 0]),
+    (0x4, Some(3), [0x163, 0x02c0_003f, 0x7fff, 0]),
+    (0x4, Some(4), [0; 4]),
+    (0x5, None, [0; 4]),
+    (0x6, None, [0, 0, 0x1, 0]),
+    (0x7, Some(0), [0x2, 0x219c_27ab, 0x1840_07a4, 0xac10_4410]),
+    (0x7, Some(1), [0x810, 0, 0, 0]),
+    (0x7, Some(2), [0, 0, 0, 0x1]),
+    (0x8, None, [0; 4]),
+    (0x9, None, [0; 4]),
+    (0xa, None, [0; 4]),
+    (0xb, Some(0), [0; 4]),
+    (0xc, None, [0; 4]),
+    (0xd, Some(0), [0x7, 0x340, 0x340, 0]),
+    (0xd, Some(1), [0xf, 0x368, 0x1800, 0]),
+    (0xd, Some(2), [0x100, 0x240, 0, 0]),
+    (0xd, Some(0xb), [0x10, 0, 0x1, 0]),
+    (0xd, Some(0xc), [0x18, 0, 0x1, 0]),
+    (0xe, None, [0; 4]),
+    (0xf, Some(0), [0; 4]),
+    (0xf, Some(1), [0; 4]),
+    (0x10, Some(0), [0; 4]),
+    (0x10, Some(1), [0; 4]),
+    (0x10, Some(2), [0; 4]),
+    (0x10, Some(3), [0; 4]),
+    (0x11, None, [0; 4]),
+    (0x12, Some(0), [0; 4]),
+    (0x12, Some(1), [0; 4]),
+    (0x12, Some(2), [0; 4]),
+    (0x13, None, [0; 4]),
+    (0x14, Some(0), [0; 4]),
+    (0x15, None, [0; 4]),
+    (0x16, None, [0; 4]),
+    (0x17, Some(0), [0; 4]),
+    (0x18, Some(0), [0; 4]),
+    (0x19, None, [0; 4]),
+    (0x1a, None, [0; 4]),
+    (0x1b, None, [0; 4]),
+    (0x1c, None, [0; 4]),
+    (0x4000_0000, None, [0; 4]),
+    (0x8000_0000, None, [0x8000_0008, 0, 0, 0]),
+    (0x8000_0001, None, [0, 0, 0x121, 0x2c10_0800]),
+    (
+        0x8000_0002,
+        None,
+        [0x6874_3231, 0x6e65_4720, 0x746e_4920, 0x5228_6c65],
+    ),
+    (
+        0x8000_0003,
+        None,
+        [0x6f43_2029, 0x5428_6572, 0x6920_294d, 0x3231_2d39],
+    ),
+    (0x8000_0004, None, [0x4830_3039, 0, 0, 0]),
+    (0x8000_0005, None, [0; 4]),
+    (0x8000_0006, None, [0, 0, 0x0500_7040, 0]),
+    (0x8000_0007, None, [0, 0, 0, 0x100]),
+    (0x8000_0008, None, [0x302e, 0, 0, 0]),
+];
+
+/// The processor features that WHP offers the host of
+/// [`ALDER_LAKE_WHP_CPUID`].
+pub(crate) const ALDER_LAKE_WHP_HOST: HvFeatures = HvFeatures {
+    banks: [0x3e1b_fbcf_e7f7_859f, 0x0002_000f_1e97_77e3],
+    xsave: 0x4058_381f,
+};
+
+/// Returns the fingerprint of the WHP host of [`ALDER_LAKE_WHP_CPUID`], with
+/// its processor features, as `--cpu-fingerprint` recorded them.
+pub(crate) fn alder_lake_whp_fingerprint() -> CpuFingerprint {
+    whp_fingerprint(entries(&ALDER_LAKE_WHP_CPUID), ALDER_LAKE_WHP_HOST)
+}
+
+/// The processor features that WHP offers an Intel Core i9-12900KF (Alder
+/// Lake-S: family 6, model 0x97, stepping 2) on a Windows 11 desktop
+/// (Microsoft Hv 10.0.26100.9711): [`ALDER_LAKE_WHP_HOST`]'s but for bank 1,
+/// which lacks `rfds_clear_support`.
+pub(crate) const ALDER_LAKE_S_WHP_HOST: HvFeatures = HvFeatures {
+    banks: [0x3e1b_fbcf_e7f7_859f, 0x0000_000f_1e97_77e3],
+    xsave: 0x4058_381f,
+};
+
+/// Returns the fingerprint of the WHP of [`ALDER_LAKE_S_WHP_HOST`], as
+/// `--cpu-fingerprint` recorded it (microsoft/nvx#1194): its CPUID is
+/// [`ALDER_LAKE_WHP_CPUID`] but for the CPU's signature, its L3 cache, its
+/// brand string, and `0x80000008` EAX, whose 39-bit guest physical address
+/// width `intel.alderlake.v1`'s 46 bits exceed.
+pub(crate) fn alder_lake_s_whp_fingerprint() -> CpuFingerprint {
+    let cpuid = changed_entries(
+        &ALDER_LAKE_WHP_CPUID,
+        &[
+            (0x1, None, [0x0009_0672, 0x800, 0x77fa_3203, 0x0f8b_fbff]),
+            (0x4, Some(3), [0x163, 0x02c0_003f, 0x9fff, 0]),
+            (0x8000_0004, None, [0x4b30_3039, 0x46, 0, 0]),
+            (0x8000_0008, None, [0x3027, 0, 0, 0]),
+        ],
+    );
+    whp_fingerprint(cpuid, ALDER_LAKE_S_WHP_HOST)
+}
+
+/// The CPUID that KVM reports on the Core i9-12900H of
+/// [`ALDER_LAKE_WHP_CPUID`] under WSL 2, with Linux 6.18
+/// (6.18.58.1-microsoft-standard-WSL2) nested in the Microsoft hypervisor,
+/// as `--cpu-fingerprint` recorded it. That KVM offers neither CET nor its
+/// XSAVE states.
+pub(crate) const ALDER_LAKE_KVM_CPUID: [(u32, Option<u32>, [u32; 4]); 48] = [
+    (0x0, None, [0x1c, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
+    (
+        0x1,
+        None,
+        [0x0009_06a3, 0x0020_0800, 0xf7fa_3223, 0x0f8b_fbff],
+    ),
+    (0x2, None, [0x00fe_ff01, 0xf0, 0, 0]),
+    (0x3, None, [0; 4]),
+    (0x4, Some(0), [0x3c00_4121, 0x02c0_003f, 0x3f, 0]),
+    (0x4, Some(1), [0x3c00_4122, 0x01c0_003f, 0x3f, 0]),
+    (0x4, Some(2), [0x3c00_4143, 0x0240_003f, 0x7ff, 0]),
+    (0x4, Some(3), [0x3c07_c163, 0x02c0_003f, 0x7fff, 0]),
+    (0x4, Some(4), [0; 4]),
+    (0x5, None, [0; 4]),
+    (0x6, None, [0x4, 0, 0, 0]),
+    (0x7, Some(0), [0x2, 0x219c_27ab, 0x1840_0724, 0xbc00_4410]),
+    (0x7, Some(1), [0x810, 0, 0, 0]),
+    (0x7, Some(2), [0, 0, 0, 0x11]),
+    (0x8, None, [0; 4]),
+    (0x9, None, [0; 4]),
+    (0xa, None, [0; 4]),
+    (0xb, Some(0), [0; 4]),
+    (0xc, None, [0; 4]),
+    (0xd, Some(0), [0x7, 0x340, 0x340, 0]),
+    (0xd, Some(1), [0xf, 0x340, 0, 0]),
+    (0xd, Some(2), [0x100, 0x240, 0, 0]),
+    (0xe, None, [0; 4]),
+    (0xf, Some(0), [0; 4]),
+    (0x10, Some(0), [0; 4]),
+    (0x11, None, [0; 4]),
+    (0x12, Some(0), [0; 4]),
+    (0x13, None, [0; 4]),
+    (0x14, Some(0), [0; 4]),
+    (0x15, None, [0; 4]),
+    (0x16, None, [0; 4]),
+    (0x17, Some(0), [0; 4]),
+    (0x18, Some(0), [0; 4]),
+    (0x19, None, [0; 4]),
+    (0x1a, None, [0; 4]),
+    (0x1b, None, [0; 4]),
+    (0x1c, None, [0; 4]),
+    (
+        0x4000_0000,
+        None,
+        [0x4000_0001, 0x4b4d_564b, 0x564b_4d56, 0x4d],
+    ),
+    (0x4000_0001, None, [0x0100_7efb, 0, 0, 0]),
+    (0x8000_0000, None, [0x8000_0008, 0, 0, 0]),
+    (0x8000_0001, None, [0, 0, 0x121, 0x2c10_0800]),
+    (0x8000_0002, None, [0; 4]),
+    (0x8000_0003, None, [0; 4]),
+    (0x8000_0004, None, [0; 4]),
+    (0x8000_0005, None, [0; 4]),
+    (0x8000_0006, None, [0, 0, 0x0500_7040, 0]),
+    (0x8000_0007, None, [0, 0, 0, 0x100]),
+    (0x8000_0008, None, [0x002e_302e, 0x0100_d000, 0, 0]),
+];
+
+/// The feature MSRs that the KVM of [`ALDER_LAKE_KVM_CPUID`] reports: the
+/// microcode patch level, `MSR_PLATFORM_INFO`, `IA32_ARCH_CAPABILITIES`,
+/// `IA32_PERF_CAPABILITIES`, and the VMX capability MSRs `0x480` to `0x491`.
+/// Its `IA32_ARCH_CAPABILITIES` has neither `FB_CLEAR` nor `TAA_NO`, which
+/// Linux's KVM clears on every CPU without TSX, Alder Lake's included.
+pub(crate) const ALDER_LAKE_KVM_MSRS: [(u32, u64); 22] = [
+    (0x8b, 0xffff_ffff_0000_0000),
+    (0xce, 0x8000_0000),
+    (IA32_ARCH_CAPABILITIES, 0x4000_0000_1400_e06f),
+    (0x345, 0),
+    (0x480, 0x1d8_1000_11e5_7ed0),
+    (0x481, 0x7f_0000_0016),
+    (0x482, 0xf7f9_fffe_0401_e172),
+    (0x483, 0x7f_ffff_0003_6dff),
+    (0x484, 0xf3ff_0000_11ff),
+    (0x485, 0x2000_0165),
+    (0x486, 0x8000_0021),
+    (0x487, 0xffff_ffff),
+    (0x488, 0x2000),
+    (0x489, 0xb7_2fff),
+    (0x48a, 0x32),
+    (0x48b, 0x612_58ae_0000_0000),
+    (0x48c, 0xf01_0633_4041),
+    (0x48d, 0x7f_0000_0016),
+    (0x48e, 0xf7f9_fffe_0400_6172),
+    (0x48f, 0x7f_ffff_0003_6dfb),
+    (0x490, 0xf3ff_0000_11fb),
+    (0x491, 0),
+];
+
+/// Returns the fingerprint of the KVM of [`ALDER_LAKE_KVM_CPUID`], with its
+/// feature MSRs.
+pub(crate) fn alder_lake_kvm_fingerprint() -> CpuFingerprint {
+    let mut backend = BackendFingerprint::new("kvm", "test", entries(&ALDER_LAKE_KVM_CPUID));
+    backend.set_feature_msrs(ALDER_LAKE_KVM_MSRS);
+    backend_host_fingerprint(backend)
+}
+
 /// Returns a recorded CPUID `table` as fingerprint entries.
 fn entries(table: &[(u32, Option<u32>, [u32; 4])]) -> Vec<CpuidEntry> {
     table

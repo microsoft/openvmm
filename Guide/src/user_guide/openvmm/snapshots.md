@@ -562,10 +562,15 @@ every backend. OpenVMM pins `intel.skylake-sp.v1` (Xeon Scalable, first
 generation: family 6, model 85, steppings 0 to 4), `intel.icelake-sp.v1`
 (Xeon Scalable, third generation: 6/106), `intel.emeraldrapids.v1` (Xeon
 Scalable, fifth generation: 6/207), `intel.graniterapids.v1` (Xeon 6 with
-P-cores: 6/173), `intel.alderlake.v1` (Core, twelfth generation: 6/151 and
-6/154), `amd.milan.v1` (AMD EPYC, third generation: 25/1), `amd.genoa.v1`
-and `amd.genoa.v2` (AMD EPYC, fourth generation: 25/17), and
-`amd.turin.v1` and `amd.turin.v2` (AMD EPYC, fifth generation: 26/2).
+P-cores: 6/173), `intel.alderlake.v1` and `intel.alderlake.v2` (Core,
+twelfth generation: 6/151 and 6/154), `amd.milan.v1` (AMD EPYC, third
+generation: 25/1), `amd.genoa.v1` and `amd.genoa.v2` (AMD EPYC, fourth
+generation: 25/17), and `amd.turin.v1` and `amd.turin.v2` (AMD EPYC, fifth
+generation: 26/2). `intel.alderlake.v2` gives the guest 39 physical address
+bits instead of `intel.alderlake.v1`'s 46, which not every Alder Lake host's
+hypervisor offers, and drops `TAA_NO` and `FB_CLEAR` from
+`IA32_ARCH_CAPABILITIES`, which KVM does not present there: Linux's KVM
+clears `TAA_NO` on every CPU without TSX.
 `amd.genoa.v2` drops what `amd.genoa.v1` presents in `0x80000021`, `LFENCE`
 serialization and the TSA immunities, which not every Genoa host's
 hypervisor presents, and `amd.turin.v2` drops the same from
@@ -639,8 +644,9 @@ others.
 A snapshot also holds the guest's speculation controls, `IA32_SPEC_CTRL`, when
 the profile's CPUID enumerates IBRS, STIBP, or SSBD, so that a restore gives
 the guest the controls that it had enabled instead of clearing them until it
-next writes the MSR. Of the pinned profiles only `intel.skylake-sp.v1` and
-`intel.alderlake.v1` enumerate a control; the others hide them, and a guest of
+next writes the MSR. Of the pinned profiles only `intel.skylake-sp.v1`,
+`intel.alderlake.v1`, and `intel.alderlake.v2` enumerate a control; the
+others hide them, and a guest of
 a profile that hides them has no such state. KVM, MSHV, and WHP save and restore
 the MSR, KVM only on a host that has it. A snapshot that an earlier OpenVMM
 captured holds no value, and an earlier OpenVMM ignores one in a later
