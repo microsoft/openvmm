@@ -665,8 +665,7 @@ fn modify_snp_host_access(
         // SAFETY: the custom header matches `mshv_modify_gpa_host_access`,
         // followed by `page_count` contiguous GPA values.
         let args = unsafe {
-            &*std::ptr::from_ref(&buf.head)
-                .cast::<mshv_bindings::mshv_modify_gpa_host_access>()
+            &*std::ptr::from_ref(&buf.head).cast::<mshv_bindings::mshv_modify_gpa_host_access>()
         };
         vmfd.modify_gpa_host_access(args).map_err(KernelError::from)
     })
@@ -1566,9 +1565,11 @@ impl MshvProcessor<'_> {
         match ghcb_op {
             GHCB_INFO_SPECIAL_DBGPRINT => {}
             GHCB_INFO_HYP_FEATURE_REQUEST if ghcb_data == 0 => {
-                let features =
-                    u64::from(GHCB_HYP_FEATURE_SEV_SNP | GHCB_HYP_FEATURE_SEV_SNP_AP_CREATION)
-                        | x86defs::snp::GHCB_HYP_FEATURE_GHCB_UNREGISTER;
+                let features = x86defs::snp::GhcbHypervisorFeatures::new()
+                    .with_sev_snp(true)
+                    .with_sev_snp_ap_creation(true)
+                    .with_ghcb_unregister(true)
+                    .into_bits();
                 let response =
                     GHCB_INFO_HYP_FEATURE_RESPONSE as u64 | features << GHCB_INFO_BIT_WIDTH;
                 self.sev_set_reg(HvX64RegisterName::Ghcb, response)?;
@@ -2320,7 +2321,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            assert_eq!(counts, [HOST_ACCESS_BATCH_PAGES, HOST_ACCESS_BATCH_PAGES, 3]);
+            assert_eq!(
+                counts,
+                [HOST_ACCESS_BATCH_PAGES, HOST_ACCESS_BATCH_PAGES, 3]
+            );
             assert_eq!(next, start + pages * hvdef::HV_PAGE_SIZE);
         }
     }
@@ -2351,7 +2355,8 @@ mod tests {
                 batch_start,
                 batch_end,
                 ..
-            } = &error else {
+            } = &error
+            else {
                 panic!("unexpected error: {error}");
             };
             assert_eq!(*actual_start, start);

@@ -492,10 +492,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         self,
         config: PartitionConfig<'_>,
     ) -> Result<(Self::Partition, Vec<Self::ProcessorBinder>), Self::Error> {
-        validate_guest_memory_locking(
-            self.supports_guest_memory_locking(),
-            config.guest_memory,
-        )?;
+        validate_guest_memory_locking(self.supports_guest_memory_locking(), config.guest_memory)?;
         let snp_config = match &self.isolation {
             MshvProtoPartitionIsolation::None => None,
             MshvProtoPartitionIsolation::Snp { config, .. } => config.as_deref(),

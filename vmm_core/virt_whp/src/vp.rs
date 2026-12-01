@@ -639,9 +639,9 @@ mod x86 {
                 .with_cpl(
                     x86defs::SegmentAttributes::from(ss.Attributes).descriptor_privilege_level(),
                 )
-                .with_cr0_pe(cr0 & x86defs::X64_CR0_PE != 0)
-                .with_cr0_am(cr0 & x86defs::X64_CR0_AM != 0)
-                .with_efer_lma(efer & x86defs::X64_EFER_LMA != 0)
+                .with_cr0_pe(x86defs::Cr0::from(cr0).pe())
+                .with_cr0_am(x86defs::Cr0::from(cr0).am())
+                .with_efer_lma(x86defs::Efer::from(efer).lma())
                 .with_interruption_pending(pending_interruption.interruption_pending())
                 .with_interrupt_shadow(interrupt_state.interrupt_shadow());
 
