@@ -102,6 +102,25 @@ pub fn pinned(id: &str) -> Result<&'static CpuProfile, ProfileError> {
     load(position(id).ok_or_else(|| unknown(id))?)
 }
 
+/// Returns the latest pinned revision of the profile of `generation` below
+/// `revision`, verified: the revision whose values settle the tied votes of a
+/// derivation of revision `revision`
+/// ([`derive_profile`](crate::derive::derive_profile)).
+///
+/// Offline only, like [`pinned_profiles`]: it panics if that profile is
+/// invalid.
+pub(crate) fn previous_revision(
+    generation: &KnownGeneration,
+    revision: u32,
+) -> Option<&'static CpuProfile> {
+    let index = (0..PINNED.len())
+        .filter(|&index| {
+            *PINNED[index].generation == *generation && self::revision(PINNED[index].id) < revision
+        })
+        .max_by_key(|&index| self::revision(PINNED[index].id))?;
+    Some(load(index).unwrap_or_else(|error| panic!("{error}")))
+}
+
 /// Returns the precomputed record of the pinned profile `id`: its canonical
 /// encoding and digest, constants that a snapshot's CPU profile record
 /// copies at capture and that the restore preflight compares byte for byte.

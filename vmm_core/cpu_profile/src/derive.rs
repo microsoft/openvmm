@@ -11,7 +11,9 @@
 //!    combined by its class: feature flags by intersection, numeric limits
 //!    by minimum, and descriptive values (signature, cache, TLB) by majority,
 //!    one vote per host within a backend and one per backend across them. A
-//!    tie is an error.
+//!    tie takes the value of the generation's latest pinned revision below
+//!    the one derived when that is one of the tied values, and the profile's
+//!    provenance names each vote that it settled; any other tie is an error.
 //! 2. Only the leaves of [`DATA_LEAVES`] keep data, and in AMD profiles also
 //!    those of [`AMD_DATA_LEAVES`], AMD's cache, topology, and speculation
 //!    leaves; every other leaf in range is zero. The time ABI's CPU time bits
@@ -359,6 +361,14 @@ struct Target<'a> {
 
 /// Derives revision `revision` of the profile of `generation` from the
 /// `fingerprints` of its hosts, on any backends.
+///
+/// A tied vote on a descriptive register takes the value of the generation's
+/// latest pinned revision below `revision` when that is one of the tied
+/// values, so that a revision that adds a host of another model or SKU keeps
+/// what the earlier revision presents there; the profile's provenance names
+/// each vote that it settled. Any other tie fails with [`DeriveError::Tie`],
+/// as every tie of a generation's first revision does. Offline only: it reads
+/// the pinned profiles, as [`pinned_profiles`](crate::pinned_profiles) does.
 pub fn derive_profile(
     generation: &KnownGeneration,
     revision: u32,
@@ -376,6 +386,7 @@ pub fn derive_profile(
         },
         revision,
         fingerprints,
+        crate::catalog::previous_revision(generation, revision),
     )
 }
 
@@ -433,6 +444,7 @@ pub fn derive_host_profile(fingerprint: &CpuFingerprint) -> Result<CpuProfile, P
         },
         1,
         std::slice::from_ref(fingerprint),
+        None,
     )
     .map_err(|error| {
         let code = match error {
@@ -459,11 +471,13 @@ fn host_signature(fingerprint: &CpuFingerprint) -> HostCpuSignature {
 }
 
 /// Derives revision `revision` of the profile of `target` from
-/// `fingerprints`; see the module documentation.
+/// `fingerprints`, with the tied votes that `previous`, an earlier revision,
+/// settles; see the module documentation.
 fn derive(
     target: &Target<'_>,
     revision: u32,
     fingerprints: &[CpuFingerprint],
+    previous: Option<&CpuProfile>,
 ) -> Result<CpuProfile, DeriveError> {
     if fingerprints.is_empty() {
         return Err(DeriveError::NoFingerprints);
@@ -489,6 +503,7 @@ fn derive(
             .or_default()
             .push(fingerprint);
     }
+    let mut settled = Vec::new();
     let backend_tables = backends
         .iter()
         .map(|(backend, members)| {
@@ -496,10 +511,10 @@ fn derive(
                 .iter()
                 .map(|member| table(vendor, &member.backend.cpuid))
                 .collect::<Vec<_>>();
-            combine(&tables, &format!("{backend} hosts"))
+            combine(&tables, &format!("{backend} hosts"), previous, &mut settled)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let combined = combine(&backend_tables, "backends")?;
+    let combined = combine(&backend_tables, "backends", previous, &mut settled)?;
 
     let mut leaves = apply_policy(vendor, &combined)?;
 
@@ -603,10 +618,18 @@ fn derive(
         .copied()
         .unwrap_or_default()[0] as u8;
 
+    let note = match previous {
+        Some(previous) if !settled.is_empty() => format!(
+            "; tied votes took the values of {}: {}",
+            previous.id(),
+            settled.join(", ")
+        ),
+        _ => String::new(),
+    };
     let provenance = Provenance {
         method: format!(
             "derived by cpu_profile::derive under {POLICY}: per-register consensus within each \
-             backend, then across backends, of the hosts' supported CPU surfaces"
+             backend, then across backends, of the hosts' supported CPU surfaces{note}"
         ),
         sources: backends
             .iter()
@@ -663,8 +686,15 @@ fn table(vendor: CpuVendor, entries: &[cpuid::CpuidEntry]) -> Table {
         .collect()
 }
 
-/// Combines `tables` register by register; see the module documentation.
-fn combine(tables: &[Table], voters: &str) -> Result<Table, DeriveError> {
+/// Combines `tables` register by register, settling a tied vote with the
+/// value of `previous`, an earlier revision, and recording each vote that it
+/// settles in `settled`; see the module documentation.
+fn combine(
+    tables: &[Table],
+    voters: &str,
+    previous: Option<&CpuProfile>,
+    settled: &mut Vec<String>,
+) -> Result<Table, DeriveError> {
     let keys = tables
         .iter()
         .flat_map(|table| table.keys().copied())
@@ -687,24 +717,36 @@ fn combine(tables: &[Table], voters: &str) -> Result<Table, DeriveError> {
                         .unwrap_or(0);
                     out | minimum << shift
                 }),
-                RegisterClass::Informational => majority(&values).ok_or_else(|| {
-                    let mut votes = BTreeMap::<u32, usize>::new();
-                    for &value in &values {
-                        *votes.entry(value).or_default() += 1;
-                    }
-                    DeriveError::Tie {
-                        what: format!(
+                RegisterClass::Informational => {
+                    let what = || {
+                        format!(
                             "{} {} among the {voters}",
                             describe_leaf(leaf, subleaf),
-                            ["EAX", "EBX", "ECX", "EDX"][register]
-                        ),
-                        values: votes
+                            REGISTERS[register]
+                        )
+                    };
+                    // The earlier revision's value, where it lists the entry.
+                    let earlier = previous.and_then(|profile| {
+                        profile
+                            .cpuid()
                             .iter()
-                            .map(|(value, count)| format!("{value:#x} ({count})"))
-                            .collect::<Vec<_>>()
-                            .join(", "),
+                            .find(|entry| entry.key() == (leaf, subleaf))
+                            .map(|entry| entry.values()[register])
+                    });
+                    match vote(&values, earlier) {
+                        Vote::Majority(value) => value,
+                        Vote::Settled(value) => {
+                            settled.push(what());
+                            value
+                        }
+                        Vote::Tie(values) => {
+                            return Err(DeriveError::Tie {
+                                what: what(),
+                                values,
+                            });
+                        }
                     }
-                })?,
+                }
             };
         }
         combined.insert((leaf, subleaf), registers);
@@ -712,16 +754,41 @@ fn combine(tables: &[Table], voters: &str) -> Result<Table, DeriveError> {
     Ok(combined)
 }
 
-/// Returns the value with the most votes, or `None` on a tie.
-fn majority(values: &[u32]) -> Option<u32> {
+/// The outcome of a vote on a descriptive register.
+enum Vote {
+    /// The value with the most votes.
+    Majority(u32),
+    /// The tied value that the earlier revision holds.
+    Settled(u32),
+    /// A tie that no earlier revision settles, with the tied values and their
+    /// votes.
+    Tie(String),
+}
+
+/// Returns the value with the most votes among `values`, or, on a tie, the
+/// tied value `earlier`, the earlier revision's, if it is one.
+fn vote(values: &[u32], earlier: Option<u32>) -> Vote {
     let mut votes = BTreeMap::<u32, usize>::new();
     for &value in values {
         *votes.entry(value).or_default() += 1;
     }
-    let best = votes.values().copied().max()?;
-    let mut winners = votes.iter().filter(|&(_, &count)| count == best);
-    let (&winner, _) = winners.next()?;
-    winners.next().is_none().then_some(winner)
+    let best = votes.values().copied().max().unwrap_or_default();
+    let winners = votes
+        .iter()
+        .filter(|&(_, &count)| count == best)
+        .map(|(&value, _)| value)
+        .collect::<Vec<_>>();
+    match (winners.as_slice(), earlier) {
+        ([value], _) => Vote::Majority(*value),
+        (_, Some(value)) if winners.contains(&value) => Vote::Settled(value),
+        _ => Vote::Tie(
+            votes
+                .iter()
+                .map(|(value, count)| format!("{value:#x} ({count})"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    }
 }
 
 /// Lays out the profile's leaves from the combined table: the dense leaf and
@@ -1312,12 +1379,93 @@ mod tests {
         assert_eq!(derived.lookup(7, 0)[2], pinned.lookup(7, 0)[2] & !(1 << 1));
         assert_eq!(derived.lookup(2, 0), pinned.lookup(2, 0));
 
-        // Two backends that disagree have no majority.
-        let tie = derive_profile(generation("icelake-sp"), 2, &fingerprints[..2]).unwrap_err();
+        // Two backends that disagree have no majority, and a generation's
+        // first revision has no earlier one to settle their tie.
+        let tie = derive_profile(generation("icelake-sp"), 1, &fingerprints[..2]).unwrap_err();
         assert!(
             matches!(&tie, DeriveError::Tie { what, .. } if what == "CPUID 0x2 EBX among the backends"),
             "{tie}"
         );
+    }
+
+    /// A tied vote takes the value of the generation's latest pinned revision
+    /// below the one derived, when that is one of the tied values, among the
+    /// hosts of a backend and among the backends alike, and the provenance
+    /// names each vote that it settled. Any other tie stays an error, and a
+    /// derivation without a tie records none.
+    #[test]
+    fn the_previous_revision_settles_a_tie() {
+        let pinned = profile(ICELAKE);
+        let tlb = |backend, offset| {
+            edited(pinned, backend, |entries| {
+                set(entries, 2, None, 1, |ebx| ebx + offset);
+            })
+        };
+        let settled_by_v1 = |what: &str| {
+            format!(
+                "{}; tied votes took the values of intel.icelake-sp.v1: {what}",
+                pinned.provenance().method
+            )
+        };
+
+        // Two KVM hosts, one of another TLB descriptor, in either order.
+        let hosts = [fingerprint(pinned, "kvm"), tlb("kvm", 1)];
+        let derived = derive_profile(generation("icelake-sp"), 2, &hosts).unwrap();
+        assert_eq!(derived.id(), "intel.icelake-sp.v2");
+        assert_eq!(derived.cpuid(), pinned.cpuid());
+        assert_eq!(
+            derived.provenance().method,
+            settled_by_v1("CPUID 0x2 EBX among the kvm hosts")
+        );
+        let reversed = [tlb("kvm", 1), fingerprint(pinned, "kvm")];
+        assert_eq!(
+            derive_profile(generation("icelake-sp"), 2, &reversed).unwrap(),
+            derived
+        );
+
+        // Two backends.
+        let backends = [tlb("kvm", 1), fingerprint(pinned, "whp")];
+        let derived = derive_profile(generation("icelake-sp"), 2, &backends).unwrap();
+        assert_eq!(derived.cpuid(), pinned.cpuid());
+        assert_eq!(
+            derived.provenance().method,
+            settled_by_v1("CPUID 0x2 EBX among the backends")
+        );
+
+        // A tie that the previous revision does not settle: a first revision,
+        // and tied values of which the previous revision holds neither.
+        let tie = |revision, hosts: &[CpuFingerprint]| {
+            let error = derive_profile(generation("icelake-sp"), revision, hosts).unwrap_err();
+            match error {
+                DeriveError::Tie { what, values } => (what, values),
+                error => panic!("{error}"),
+            }
+        };
+        let ebx = pinned.lookup(2, 0)[1];
+        assert_eq!(
+            tie(1, &hosts),
+            (
+                "CPUID 0x2 EBX among the kvm hosts".to_owned(),
+                format!("{ebx:#x} (1), {:#x} (1)", ebx + 1)
+            )
+        );
+        assert_eq!(
+            tie(2, &[tlb("kvm", 1), tlb("kvm", 2)]),
+            (
+                "CPUID 0x2 EBX among the kvm hosts".to_owned(),
+                format!("{:#x} (1), {:#x} (1)", ebx + 1, ebx + 2)
+            )
+        );
+
+        // A majority needs no earlier revision, and the provenance names none.
+        let derived = derive_profile(
+            generation("icelake-sp"),
+            2,
+            &[hosts[0].clone(), tlb("kvm", 1), tlb("kvm", 1)],
+        )
+        .unwrap();
+        assert_eq!(derived.lookup(2, 0)[1], ebx + 1);
+        assert_eq!(derived.provenance().method, pinned.provenance().method);
     }
 
     #[test]
