@@ -3,21 +3,12 @@
 
 use flowey::node::prelude::*;
 
-#[derive(Serialize, Deserialize)]
-pub struct ReleaseOutput {
-    // Individual artifact paths (may reside in different directories)
-    pub openhcl_direct: Option<PathBuf>,
-    pub openhcl: Option<PathBuf>,
-    pub openhcl_aarch64: Option<PathBuf>,
-}
-
-impl Artifact for ReleaseOutput {}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Copy)]
+#[derive(Serialize, Deserialize, Clone, Debug, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OpenhclReleaseVersion {
     Release2411,
     Release2505,
     Release2511,
+    Release2607,
 }
 
 impl OpenhclReleaseVersion {
@@ -26,13 +17,15 @@ impl OpenhclReleaseVersion {
             OpenhclReleaseVersion::Release2411 => "release/2411".to_string(),
             OpenhclReleaseVersion::Release2505 => "release/2505".to_string(),
             OpenhclReleaseVersion::Release2511 => "release/1.7.2511".to_string(),
+            OpenhclReleaseVersion::Release2607 => "release/1.8.2607".to_string(),
         }
     }
 
-    pub const ALL: [OpenhclReleaseVersion; 3] = [
+    pub const ALL: [OpenhclReleaseVersion; 4] = [
         OpenhclReleaseVersion::Release2411,
         OpenhclReleaseVersion::Release2505,
         OpenhclReleaseVersion::Release2511,
+        OpenhclReleaseVersion::Release2607,
     ];
 
     pub fn latest() -> Self {
@@ -46,6 +39,7 @@ impl std::fmt::Display for OpenhclReleaseVersion {
             OpenhclReleaseVersion::Release2411 => "release-2411",
             OpenhclReleaseVersion::Release2505 => "release-2505",
             OpenhclReleaseVersion::Release2511 => "release-2511",
+            OpenhclReleaseVersion::Release2607 => "release-2607",
         };
         f.write_str(s)
     }
@@ -53,94 +47,119 @@ impl std::fmt::Display for OpenhclReleaseVersion {
 
 pub mod resolve {
     use super::OpenhclReleaseVersion;
-    use super::ReleaseOutput;
+    use crate::build_openhcl_igvm_from_recipe::OpenhclIgvmOutput;
+    use crate::build_openhcl_igvm_from_recipe::OpenhclIgvmRecipe;
     use crate::common::CommonArch;
     use flowey::node::prelude::*;
+    use flowey_lib_common::_util::group_by;
     use flowey_lib_common::gh_workflow_id;
 
     flowey_request! {
         pub struct Request {
-            pub release_igvm_files: WriteVar<ReleaseOutput>,
+            pub igvm: WriteVar<OpenhclIgvmOutput>,
             pub release_version: OpenhclReleaseVersion,
-            pub arch: CommonArch,
+            pub recipe: OpenhclIgvmRecipe,
         }
     }
 
-    new_simple_flow_node!(struct Node);
+    new_flow_node!(struct Node);
 
-    impl SimpleFlowNode for Node {
+    impl FlowNode for Node {
         type Request = Request;
 
         fn imports(ctx: &mut ImportCtx<'_>) {
             ctx.import::<flowey_lib_common::download_gh_artifact::Node>();
             ctx.import::<gh_workflow_id::Node>();
+            ctx.import::<resolve_artifact::Node>();
         }
 
-        fn process_request(request: Self::Request, ctx: &mut NodeCtx<'_>) -> anyhow::Result<()> {
-            let branch_name: ReadVar<String> =
-                ReadVar::from_static(request.release_version.branch_name());
-
-            let run = ctx.reqv(|v| gh_workflow_id::Request {
-                repo_owner: crate::common::OPENVMM_GITHUB_OWNER.into(),
-                repo_name: crate::common::OPENVMM_GITHUB_REPO.into(),
-                commit_or_branch: gh_workflow_id::GitCommitOrBranch::Branch(branch_name),
-                pipeline_name: "openvmm-ci.yaml".into(),
-                require_run_status: Some(gh_workflow_id::GhRunStatus::Success),
-                require_successful_job_with_name: None,
-                gh_workflow: v,
-            });
-            let run_id = run.map(ctx, |r| r.id);
-
-            let output = request.release_igvm_files;
-
-            let arch_str = match request.arch {
-                CommonArch::X86_64 => "x64",
-                CommonArch::Aarch64 => "aarch64",
-            };
-
-            let downloaded_artifact =
-                ctx.reqv(|v| flowey_lib_common::download_gh_artifact::Request {
+        fn emit(requests: Vec<Self::Request>, ctx: &mut NodeCtx<'_>) -> anyhow::Result<()> {
+            for (version, requests) in group_by(
+                requests
+                    .into_iter()
+                    .map(|r| (r.release_version, (r.recipe, r.igvm))),
+            ) {
+                let legacy = version < OpenhclReleaseVersion::Release2607;
+                let run = ctx.reqv(|v| gh_workflow_id::Request {
                     repo_owner: crate::common::OPENVMM_GITHUB_OWNER.into(),
                     repo_name: crate::common::OPENVMM_GITHUB_REPO.into(),
-                    file_name: format!("{arch_str}-openhcl-igvm"),
-                    path: v,
-                    run_id: run_id.clone(),
+                    commit_or_branch: gh_workflow_id::GitCommitOrBranch::Branch(
+                        ReadVar::from_static(version.branch_name()),
+                    ),
+                    pipeline_name: "openvmm-ci.yaml".into(),
+                    require_run_status: Some(gh_workflow_id::GhRunStatus::Success),
+                    require_successful_job_with_name: None,
+                    gh_workflow: v,
                 });
-            let arch = request.arch;
+                let run_id = run.map(ctx, |r| r.id);
 
-            ctx.emit_minor_rust_step("write to directory variables", |ctx| {
-                let downloaded_artifact = downloaded_artifact.claim(ctx);
-                let write_release_output = output.claim(ctx);
+                let mut artifacts = Vec::new();
+                for (recipe, output) in requests {
+                    let name = if legacy {
+                        // Validate before scheduling downloads for unsupported old recipes.
+                        resolve_legacy_igvm(&recipe, Path::new(""))?;
+                        let arch = match recipe.common_arch() {
+                            CommonArch::X86_64 => "x64",
+                            CommonArch::Aarch64 => "aarch64",
+                        };
+                        format!("{arch}-openhcl-igvm")
+                    } else {
+                        recipe.name(None, None)
+                    };
+                    artifacts.push((name, (recipe, output)));
+                }
 
-                move |rt| {
-                    let downloaded_artifact = rt.read(downloaded_artifact);
-                    let mut openhcl_direct = None;
-                    let mut openhcl = None;
-                    let mut openhcl_aarch64 = None;
-
-                    match arch {
-                        CommonArch::X86_64 => {
-                            // x64 build contains both openhcl.bin and openhcl-direct.bin
-                            openhcl_direct = Some(downloaded_artifact.join("openhcl-direct.bin"));
-                            openhcl = Some(downloaded_artifact.join("openhcl.bin"));
-                        }
-                        CommonArch::Aarch64 => {
-                            openhcl_aarch64 = Some(downloaded_artifact.join("openhcl-aarch64.bin"));
+                for (name, requests) in group_by(artifacts) {
+                    let downloaded_artifact =
+                        ctx.reqv(|v| flowey_lib_common::download_gh_artifact::Request {
+                            repo_owner: crate::common::OPENVMM_GITHUB_OWNER.into(),
+                            repo_name: crate::common::OPENVMM_GITHUB_REPO.into(),
+                            file_name: name,
+                            path: v,
+                            run_id: run_id.clone(),
+                        });
+                    for (recipe, output) in requests {
+                        if legacy {
+                            ctx.emit_rust_step("resolve legacy release IGVM", |ctx| {
+                                let downloaded_artifact = downloaded_artifact.clone().claim(ctx);
+                                let output = output.claim(ctx);
+                                move |rt| {
+                                    let igvm = resolve_legacy_igvm(
+                                        &recipe,
+                                        &rt.read(downloaded_artifact),
+                                    )?;
+                                    rt.write(output, &igvm);
+                                    Ok(())
+                                }
+                            });
+                        } else {
+                            ctx.req(resolve_artifact::Request::new(
+                                downloaded_artifact.clone(),
+                                output,
+                            ));
                         }
                     }
-
-                    rt.write_not_secret(
-                        write_release_output,
-                        &ReleaseOutput {
-                            openhcl_direct,
-                            openhcl,
-                            openhcl_aarch64,
-                        },
-                    );
                 }
-            });
-
+            }
             Ok(())
         }
+    }
+
+    fn resolve_legacy_igvm(
+        recipe: &OpenhclIgvmRecipe,
+        dir: &Path,
+    ) -> anyhow::Result<OpenhclIgvmOutput> {
+        Ok(match recipe {
+            OpenhclIgvmRecipe::X64 => OpenhclIgvmOutput::X64 {
+                igvm_bin: dir.join("openhcl.bin"),
+            },
+            OpenhclIgvmRecipe::X64TestLinuxDirect => OpenhclIgvmOutput::X64TestLinuxDirect {
+                igvm_bin: dir.join("openhcl-direct.bin"),
+            },
+            OpenhclIgvmRecipe::Aarch64 => OpenhclIgvmOutput::Aarch64 {
+                igvm_bin: dir.join("openhcl-aarch64.bin"),
+            },
+            _ => anyhow::bail!("recipe {recipe:?} is not supported before release 2607"),
+        })
     }
 }
