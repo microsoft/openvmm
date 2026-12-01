@@ -88,8 +88,14 @@ async fn handle_passing_virtiofs_user_token(
         .as_handle()
         .duplicate(true, None)?;
     let token_value = token.as_raw_handle() as u64;
-    let (mut child, client, stderr_task) =
-        super::launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let (mut child, client, stderr_task) = super::launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
     drop(token);
 
     let mut conn = PolledSocket::connect_unix(&driver, &socket_path)
@@ -204,8 +210,14 @@ async fn handle_passing_virtual_disk(
     let disk_value = inherited_disk.as_raw_handle() as u64;
     let inherited_pmem = pmem_file.as_handle().duplicate(true, None)?;
     let pmem_value = inherited_pmem.as_raw_handle() as u64;
-    let (mut child, client, stderr_task) =
-        super::launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let (mut child, client, stderr_task) = super::launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
     drop(inherited_disk);
     drop(inherited_pmem);
     drop(pmem_file);

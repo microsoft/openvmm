@@ -63,8 +63,14 @@ async fn fd_passing_tap(
     let com1_path = tempdir.path().join("com1.sock");
     let pipette_initrd_file = super::pipette_initrd(tempdir.path(), &initrd_path, &pipette_path)?;
 
-    let (mut child, client, stderr_task) =
-        super::launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let (mut child, client, stderr_task) = super::launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
 
     // Open a dedicated fd-passing connection and exercise the wire protocol
     // against the live server. Async IO keeps the single-threaded executor
