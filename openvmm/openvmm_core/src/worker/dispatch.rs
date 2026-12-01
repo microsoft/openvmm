@@ -1499,7 +1499,7 @@ impl InitializedVm {
             }
             #[cfg(target_os = "linux")]
             if let Some(mappable) = backend_mappable {
-                backing = backing.existing_mappable(mappable);
+                backing = backing.hypervisor_mappable(mappable);
             }
 
             memory_builder = memory_builder.add_backing(backing);

@@ -90,7 +90,7 @@ impl PartitionMapper {
         self.map(range, params, None)
     }
 
-    /// Maps one backed span for partitions that consume backing information.
+    /// Maps one backed span, passing backend-owned files to their allocator.
     pub async fn map_backing(
         &self,
         range: MemoryRange,
@@ -120,6 +120,11 @@ impl PartitionMapper {
         let maps_backing = backing_mapper.is_some();
         #[cfg(not(target_os = "linux"))]
         let maps_backing = false;
+        if !maps_backing && matches!(backing, Some(MappingBacking::Hypervisor { .. })) {
+            return Err(PartitionMapperError::Map(anyhow::anyhow!(
+                "partition cannot map hypervisor-owned backing"
+            )));
+        }
         if maps_backing != backing.is_some() {
             return Ok(());
         }
@@ -131,17 +136,23 @@ impl PartitionMapper {
         match self.mapper.process() {
             None => {
                 #[cfg(target_os = "linux")]
-                if let Some(mapper) = backing_mapper {
-                    let backing = backing.expect("backing supplied for backing-aware mapper");
-                    let file = backing.mappable().map(|mappable| mappable.inner_arc());
+                if let (
+                    Some(mapper),
+                    Some(MappingBacking::Hypervisor {
+                        mappable,
+                        file_offset,
+                    }),
+                ) = (backing_mapper, backing)
+                {
+                    let file = mappable.inner_arc();
                     // SAFETY: The region manager establishes this backing before
                     // registration and unmaps the partition before removing it.
                     unsafe {
                         mapper.map_backing(virt::PartitionBackingMapping {
                             range: MemoryRange::new(addr..addr + size as u64),
                             data,
-                            file: file.as_ref(),
-                            file_offset: backing.file_offset(),
+                            file: &file,
+                            file_offset: *file_offset,
                             writable: params.writable,
                             executable: params.executable,
                         })

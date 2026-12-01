@@ -434,7 +434,7 @@ impl virt::Hypervisor for Kvm {
                 let vm = self.kvm.new_vm(kvm::VmType::Snp)?;
                 crate::memory::check_private_memory_extensions(&vm)?;
                 vm.enable_hypercall_exits(1 << kvm::KVM_HC_MAP_GPA_RANGE_UAPI)?;
-                (vm, KvmMemoryBackingMode::GuestMemfd(Default::default()))
+                (vm, KvmMemoryBackingMode::GuestMemfd)
             }
             virt::IsolationType::Vbs | virt::IsolationType::Tdx | virt::IsolationType::Cca => {
                 unreachable!()
@@ -491,8 +491,12 @@ impl ProtoPartition for KvmProtoPartition<'_> {
     fn allocate_ram(&mut self, size: u64) -> Result<Option<Arc<OwnedFd>>, Self::Error> {
         match &mut self.memory_backing_mode {
             KvmMemoryBackingMode::Userspace => Ok(None),
-            KvmMemoryBackingMode::GuestMemfd(backing) => {
-                Ok(Some(backing.allocate(&self.vm, size)?))
+            KvmMemoryBackingMode::GuestMemfd => {
+                let file = self.vm.create_guest_memfd(
+                    size,
+                    kvm::GUEST_MEMFD_FLAG_MMAP_UAPI | kvm::GUEST_MEMFD_FLAG_INIT_SHARED_UAPI,
+                )?;
+                Ok(Some(Arc::new(file.into())))
             }
         }
     }

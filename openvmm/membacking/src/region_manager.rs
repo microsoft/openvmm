@@ -1723,7 +1723,7 @@ mod tests {
                 );
                 self.events.lock().push(Event::Backing {
                     range: mapping.range,
-                    file: mapping.file.map(|file| Arc::as_ptr(file) as usize),
+                    file: Some(Arc::as_ptr(mapping.file) as usize),
                     offset: mapping.file_offset,
                     writable: mapping.writable,
                 });
@@ -1765,18 +1765,36 @@ mod tests {
             Ok(())
         }
 
+        async fn add_hypervisor_mapping(t: &mut DmaTestTask, region: RegionId, range: Range<u64>) {
+            t.task
+                .add_mapping(
+                    region,
+                    RegionMappingParams {
+                        range_in_region: MemoryRange::new(range),
+                        backing: MappingBacking::Hypervisor {
+                            mappable: t.mappable.clone(),
+                            file_offset: 0,
+                        },
+                        writable: true,
+                        policy: MemoryPolicy::none(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
         #[async_test]
         async fn replay_preserves_files_offsets_permissions_and_holes(spawn: impl Spawn) {
             let mut t = DmaTestTask::new(&spawn);
             let region = t.add_region(0x10000..0x20000).await;
-            t.add_mapping(region, 0..0x2000).await;
+            add_hypervisor_mapping(&mut t, region, 0..0x2000).await;
             let other = test_mappable();
             t.task
                 .add_mapping(
                     region,
                     RegionMappingParams {
                         range_in_region: MemoryRange::new(0x8000..0xa000),
-                        backing: MappingBacking::File {
+                        backing: MappingBacking::Hypervisor {
                             mappable: other.clone(),
                             file_offset: 0x3000,
                         },
@@ -1810,10 +1828,13 @@ mod tests {
                 mode: Mode::Region,
                 ..Default::default()
             });
-            attach(&mut t, &legacy).await.unwrap();
+            assert!(attach(&mut t, &legacy).await.is_err());
             assert_eq!(
                 legacy.take_events(),
-                vec![Event::Region(MemoryRange::new(0x10000..0x20000))]
+                vec![
+                    Event::Region(MemoryRange::new(0x10000..0x20000)),
+                    Event::Unmap(MemoryRange::new(0..0x200000)),
+                ]
             );
             t.task
                 .remove_mappings(region, MemoryRange::new(0x8000..0xa000))
@@ -1822,6 +1843,25 @@ mod tests {
             assert_eq!(
                 partition.take_events(),
                 vec![Event::Unmap(MemoryRange::new(0x18000..0x1a000))]
+            );
+            t.task
+                .remove_mappings(region, MemoryRange::new(0..0x2000))
+                .await;
+            partition.take_events();
+            attach(&mut t, &legacy).await.unwrap();
+            assert_eq!(
+                legacy.take_events(),
+                vec![Event::Region(MemoryRange::new(0x10000..0x20000))]
+            );
+            t.add_mapping(region, 0..0x2000).await;
+            t.add_private_mapping(region, 0x8000..0xa000).await;
+            assert!(legacy.take_events().is_empty());
+            assert_eq!(
+                partition.take_events(),
+                vec![
+                    Event::Region(MemoryRange::new(0x10000..0x12000)),
+                    Event::Region(MemoryRange::new(0x18000..0x1a000)),
+                ]
             );
         }
 
@@ -1832,13 +1872,13 @@ mod tests {
             attach(&mut t, &partition).await.unwrap();
             let region = t.add_region(0..0x10000).await;
             assert!(partition.take_events().is_empty());
-            t.add_mapping(region, 0x1000..0x3000).await;
+            add_hypervisor_mapping(&mut t, region, 0x1000..0x3000).await;
             t.add_private_mapping(region, 0x8000..0xa000).await;
             assert_eq!(
                 partition.take_events(),
                 vec![
                     backing_event(0x1000..0x3000, Some(&t.mappable.inner_arc()), 0, true),
-                    backing_event(0x8000..0xa000, None, 0, true),
+                    Event::Region(MemoryRange::new(0x8000..0xa000)),
                 ]
             );
             t.task
@@ -1890,7 +1930,7 @@ mod tests {
                     region,
                     RegionMappingParams {
                         range_in_region: MemoryRange::new(0x2000..0x4000),
-                        backing: MappingBacking::File {
+                        backing: MappingBacking::Hypervisor {
                             mappable: t.mappable.clone(),
                             file_offset: 0,
                         },
@@ -1909,7 +1949,7 @@ mod tests {
             );
             assert!(second.take_events().is_empty());
             *second.fail_at.lock() = None;
-            t.add_mapping(region, 0x2000..0x4000).await;
+            add_hypervisor_mapping(&mut t, region, 0x2000..0x4000).await;
             assert_eq!(
                 second.take_events(),
                 vec![backing_event(
@@ -1925,8 +1965,8 @@ mod tests {
         async fn enable_failure_unmaps_partial_registration_and_can_retry(spawn: impl Spawn) {
             let mut t = DmaTestTask::new(&spawn);
             let region = t.add_region(0..0x10000).await;
-            t.add_mapping(region, 0..0x2000).await;
-            t.add_mapping(region, 0x4000..0x6000).await;
+            add_hypervisor_mapping(&mut t, region, 0..0x2000).await;
+            add_hypervisor_mapping(&mut t, region, 0x4000..0x6000).await;
             t.task.unmap_region(region, false).await;
             let partition = Arc::new(RecordingPartition::default());
             attach(&mut t, &partition).await.unwrap();

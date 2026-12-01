@@ -6,9 +6,9 @@
 
 /// Trait for mapping process memory into a partition.
 pub trait PartitionMemoryMap: Send + Sync {
-    /// Returns a mapper that consumes individual backed spans instead of
-    /// whole VA regions. Regions may contain holes or several backing objects.
-    /// Backends that use this interface do not receive `map_range` calls.
+    /// Returns a mapper for backend-allocated files. When present, partition
+    /// mapping uses individual backed spans rather than whole VA regions:
+    /// backend-owned spans use this mapper and ordinary spans use `map_range`.
     #[cfg(target_os = "linux")]
     fn backing_mapper(&self) -> Option<&dyn PartitionBackingMapper> {
         None
@@ -70,16 +70,16 @@ pub trait PartitionMemoryMap: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 
-/// A backed span to register in a partition.
+/// A span of backend-owned memory to register in a partition.
 #[cfg(target_os = "linux")]
 pub struct PartitionBackingMapping<'a> {
     /// The guest physical address range.
     pub range: memory_range::MemoryRange,
     /// The host mapping of the backing at `file_offset`.
     pub data: *mut u8,
-    /// The original backing object, or `None` for anonymous memory.
-    pub file: Option<&'a std::sync::Arc<std::os::fd::OwnedFd>>,
-    /// Offset in `file`, or zero for anonymous memory.
+    /// A file returned by this backend's RAM allocator.
+    pub file: &'a std::sync::Arc<std::os::fd::OwnedFd>,
+    /// Offset in `file`.
     pub file_offset: u64,
     /// Whether the guest may write to the mapping.
     pub writable: bool,
@@ -87,7 +87,7 @@ pub struct PartitionBackingMapping<'a> {
     pub executable: bool,
 }
 
-/// Maps individual backed spans, including their backing object and offset.
+/// Maps spans of files allocated by the hypervisor backend.
 ///
 /// Unmapping uses [`PartitionMemoryMap::unmap_range`], before the host backing
 /// is removed. A backend must retain any file references it needs after mapping.
@@ -96,8 +96,9 @@ pub trait PartitionBackingMapper: Send + Sync {
     /// Registers a backed span.
     ///
     /// # Safety
-    /// `mapping.data` must map the supplied backing and offset for the whole
-    /// range and remain valid until the partition mapping is removed.
+    /// `mapping.file` must come from this backend's RAM allocator.
+    /// `mapping.data` must map that file and offset for the whole range and
+    /// remain valid until the partition mapping is removed.
     unsafe fn map_backing(&self, mapping: PartitionBackingMapping<'_>) -> anyhow::Result<()>;
 }
 

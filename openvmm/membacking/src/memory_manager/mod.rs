@@ -67,11 +67,7 @@ pub struct GuestMemoryManager {
 /// A single RAM backing allocation — one memfd or anonymous region.
 #[derive(Debug)]
 struct RamBacking {
-    /// The file-backed memory handle. `None` for private (anonymous) backings.
-    mappable: Option<Mappable>,
-    /// How `mappable` is mapped. Always [`FileMappingMode::Shared`] for
-    /// private (anonymous) backings.
-    file_mapping_mode: FileMappingMode,
+    backing: MappingBacking,
     /// GPA ranges covered by this backing.
     ranges: Vec<MemoryRange>,
     /// Prefetch pages at build time.
@@ -177,6 +173,9 @@ pub enum MemoryBuildError {
     /// Copy-on-write mappings require an existing file backing.
     #[error("copy-on-write file mapping requires an existing memory backing")]
     CopyOnWriteWithoutExistingBacking,
+    /// Copy-on-write cannot preserve the backend's in-place memory backing.
+    #[error("hypervisor-owned RAM cannot use copy-on-write backing")]
+    CopyOnWriteWithHypervisorBacking,
     /// Copy-on-write mappings are incompatible with x86 legacy support.
     #[error("copy-on-write file mapping is incompatible with x86 legacy support")]
     CopyOnWriteWithLegacy,
@@ -222,7 +221,7 @@ pub struct RamBackingRequest {
     transparent_hugepages: bool,
     hugepages: bool,
     hugepage_size: Option<u64>,
-    existing_mappable: Option<Mappable>,
+    existing_backing: Option<MappingBacking>,
     file_mapping_mode: FileMappingMode,
     host_numa_node: Option<u32>,
 }
@@ -240,7 +239,7 @@ impl RamBackingRequest {
             transparent_hugepages: false,
             hugepages: false,
             hugepage_size: None,
-            existing_mappable: None,
+            existing_backing: None,
             file_mapping_mode: FileMappingMode::Shared,
             host_numa_node: None,
         }
@@ -281,7 +280,21 @@ impl RamBackingRequest {
     /// Reuse an existing file-backed memory handle (restore path).
     /// When set, no new allocation is performed for this backing.
     pub fn existing_mappable(mut self, mappable: Mappable) -> Self {
-        self.existing_mappable = Some(mappable);
+        self.existing_backing = Some(MappingBacking::File {
+            mappable,
+            file_offset: 0,
+        });
+        self
+    }
+
+    /// Uses memory allocated by the hypervisor backend. Its file and offsets
+    /// are passed back to that backend when registering partition mappings.
+    #[cfg(target_os = "linux")]
+    pub fn hypervisor_mappable(mut self, mappable: Mappable) -> Self {
+        self.existing_backing = Some(MappingBacking::Hypervisor {
+            mappable,
+            file_offset: 0,
+        });
         self
     }
 
@@ -468,12 +481,18 @@ impl GuestMemoryBuilder {
             if req.private_memory && self.x86_legacy_support {
                 return Err(MemoryBuildError::PrivateMemoryWithLegacy);
             }
-            if req.private_memory && req.existing_mappable.is_some() {
+            if req.private_memory && req.existing_backing.is_some() {
                 return Err(MemoryBuildError::PrivateMemoryWithExistingBacking);
             }
             if req.file_mapping_mode == FileMappingMode::CopyOnWrite {
-                if req.existing_mappable.is_none() {
+                if req.existing_backing.is_none() {
                     return Err(MemoryBuildError::CopyOnWriteWithoutExistingBacking);
+                }
+                if matches!(
+                    req.existing_backing,
+                    Some(MappingBacking::Hypervisor { .. })
+                ) {
+                    return Err(MemoryBuildError::CopyOnWriteWithHypervisorBacking);
                 }
                 if self.x86_legacy_support {
                     return Err(MemoryBuildError::CopyOnWriteWithLegacy);
@@ -491,7 +510,7 @@ impl GuestMemoryBuilder {
                 if req.private_memory {
                     return Err(MemoryBuildError::HugepagesWithPrivateMemory);
                 }
-                if req.existing_mappable.is_some() {
+                if req.existing_backing.is_some() {
                     return Err(MemoryBuildError::HugepagesWithExistingBacking);
                 }
                 if self.x86_legacy_support {
@@ -535,8 +554,7 @@ impl GuestMemoryBuilder {
 
             if req.private_memory {
                 backings.push(RamBacking {
-                    mappable: None,
-                    file_mapping_mode: FileMappingMode::Shared,
+                    backing: MappingBacking::Private,
                     ranges: req.ranges,
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
@@ -546,8 +564,19 @@ impl GuestMemoryBuilder {
             }
 
             // Shared (file-backed) backing: reuse existing or allocate fresh.
-            let mappable = if let Some(existing) = req.existing_mappable {
-                existing
+            let backing = if let Some(existing) = req.existing_backing {
+                match existing {
+                    MappingBacking::File {
+                        mappable,
+                        file_offset,
+                    } if req.file_mapping_mode == FileMappingMode::CopyOnWrite => {
+                        MappingBacking::CopyOnWriteFile {
+                            mappable,
+                            file_offset,
+                        }
+                    }
+                    backing => backing,
+                }
             } else {
                 let backing_size: usize = size
                     .try_into()
@@ -557,7 +586,7 @@ impl GuestMemoryBuilder {
                 } else {
                     format!("guest-ram-{i}")
                 };
-                if req.hugepages {
+                let mappable = if req.hugepages {
                     let hugepage_size =
                         validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
                     validate_hugepage_ram_alignment(size, &req.ranges, hugepage_size as u64)?;
@@ -585,12 +614,15 @@ impl GuestMemoryBuilder {
                     sparse_mmap::alloc_shared_memory(backing_size, &name)
                         .map_err(MemoryBuildError::AllocationFailed)?
                         .into()
+                };
+                MappingBacking::File {
+                    mappable,
+                    file_offset: 0,
                 }
             };
 
             backings.push(RamBacking {
-                mappable: Some(mappable),
-                file_mapping_mode: req.file_mapping_mode,
+                backing,
                 ranges: req.ranges,
                 // On Windows, hugepage (SEC_LARGE_PAGES) backing only yields 2 MB
                 // SLAT entries when the SLAT is populated in >= 512-page batches;
@@ -680,18 +712,22 @@ impl GuestMemoryBuilder {
                     // region-driven DMA machinery (mapped by host VA). Without
                     // this, an assigned device DMAing to private RAM would take
                     // IOMMU faults (silent DMA failure).
-                    let backing_kind = match (&backing.mappable, backing.file_mapping_mode) {
-                        (Some(mappable), FileMappingMode::Shared) => MappingBacking::File {
+                    let backing_kind = match &backing.backing {
+                        MappingBacking::File { mappable, .. } => MappingBacking::File {
                             mappable: mappable.clone(),
                             file_offset,
                         },
-                        (Some(mappable), FileMappingMode::CopyOnWrite) => {
+                        MappingBacking::Hypervisor { mappable, .. } => MappingBacking::Hypervisor {
+                            mappable: mappable.clone(),
+                            file_offset,
+                        },
+                        MappingBacking::CopyOnWriteFile { mappable, .. } => {
                             MappingBacking::CopyOnWriteFile {
                                 mappable: mappable.clone(),
                                 file_offset,
                             }
                         }
-                        (None, _) => MappingBacking::Private,
+                        MappingBacking::Private => MappingBacking::Private,
                     };
                     region
                         .add_mapping(
@@ -843,9 +879,9 @@ impl GuestMemoryManager {
     /// should be managing a given memory backing at a time, though, or the
     /// guest may see unpredictable results.
     ///
-    /// Returns `None` unless there is exactly one backing and it is a shared
-    /// file backing. This currently means multi-backing, private-memory, and
-    /// copy-on-write configurations cannot be restarted.
+    /// Returns `None` unless there is exactly one ordinary shared file backing.
+    /// Multi-backing, anonymous, copy-on-write, and hypervisor-owned
+    /// configurations cannot be reconstructed this way.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
         if !self.va_mapper.supports_locking() {
             return None;
@@ -856,11 +892,11 @@ impl GuestMemoryManager {
         }
         // The guest's writes to a copy-on-write backing never reach its file,
         // so the file cannot reconstruct the memory state.
-        if self.guest_ram[0].file_mapping_mode != FileMappingMode::Shared {
+        let MappingBacking::File { mappable, .. } = &self.guest_ram[0].backing else {
             return None;
-        }
+        };
         Some(SharedMemoryBacking {
-            guest_ram: self.guest_ram[0].mappable.clone()?,
+            guest_ram: mappable.clone(),
         })
     }
 
@@ -1172,6 +1208,107 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, MemoryBuildError::CopyOnWriteWithLegacy));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn hypervisor_backing_preserves_provenance_and_packed_offsets() {
+        use parking_lot::Mutex;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::fs::FileExt;
+
+        #[derive(Default)]
+        struct Partition(Mutex<Vec<(MemoryRange, u64)>>);
+
+        impl virt::PartitionMemoryMap for Partition {
+            fn backing_mapper(&self) -> Option<&dyn virt::PartitionBackingMapper> {
+                Some(self)
+            }
+
+            #[expect(unsafe_code, reason = "test double does not access memory")]
+            unsafe fn map_range(
+                &self,
+                _data: *mut u8,
+                _size: usize,
+                _addr: u64,
+                _writable: bool,
+                _exec: bool,
+            ) -> anyhow::Result<()> {
+                anyhow::bail!("backend-owned backing took the ordinary mapping path")
+            }
+
+            fn unmap_range(&self, _addr: u64, _size: u64) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl virt::PartitionBackingMapper for Partition {
+            #[expect(unsafe_code, reason = "test double does not access memory")]
+            unsafe fn map_backing(
+                &self,
+                mapping: virt::PartitionBackingMapping<'_>,
+            ) -> anyhow::Result<()> {
+                self.0.lock().push((mapping.range, mapping.file_offset));
+                Ok(())
+            }
+        }
+
+        let file: std::fs::File = sparse_mmap::alloc_shared_memory(0x2000, "test-backend")
+            .unwrap()
+            .into();
+        let mappable = Mappable::from(OwnedFd::from(file.try_clone().unwrap()));
+        let mut manager = GuestMemoryBuilder::new()
+            .add_backing(
+                RamBackingRequest::new(vec![
+                    MemoryRange::new(0x1000..0x2000),
+                    MemoryRange::new(0x5000..0x6000),
+                ])
+                .hypervisor_mappable(mappable),
+            )
+            .build(0x6000)
+            .await
+            .unwrap();
+        let gm = manager.client().guest_memory().await.unwrap();
+        gm.write_at(0x1000, b"low").unwrap();
+        gm.write_at(0x5000, b"high").unwrap();
+        let mut low = [0; 3];
+        let mut high = [0; 4];
+        file.read_exact_at(&mut low, 0).unwrap();
+        file.read_exact_at(&mut high, 0x1000).unwrap();
+        assert_eq!(&low, b"low");
+        assert_eq!(&high, b"high");
+        assert!(manager.shared_memory_backing().is_none());
+        let partition = Arc::new(Partition::default());
+        let mapper: Arc<dyn virt::PartitionMemoryMap> = partition.clone();
+        manager
+            .attach_partition(Vtl::Vtl0, &mapper, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            *partition.0.lock(),
+            vec![
+                (MemoryRange::new(0x1000..0x2000), 0),
+                (MemoryRange::new(0x5000..0x6000), 0x1000),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn hypervisor_backing_rejects_copy_on_write() {
+        let mappable = sparse_mmap::alloc_shared_memory(0x1000, "test-backend").unwrap();
+        let request = RamBackingRequest::new(vec![MemoryRange::new(0..0x1000)])
+            .hypervisor_mappable(mappable.into())
+            .file_mapping_mode(FileMappingMode::CopyOnWrite);
+        let err = GuestMemoryBuilder::new()
+            .add_backing(request)
+            .build(0x1000)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MemoryBuildError::CopyOnWriteWithHypervisorBacking
+        ));
     }
 
     #[test]
