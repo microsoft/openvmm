@@ -2777,7 +2777,9 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 20 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 20 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 20 flowey_lib_common::download_gh_artifact 0
+    - name: download artifacts from github actions run
+      run: flowey.exe e 20 flowey_lib_common::download_gh_artifact 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
     - name: setting up vmm_tests content dir
       run: flowey.exe e 20 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -3003,7 +3005,9 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 21 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 21 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 21 flowey_lib_common::download_gh_artifact 0
+    - name: download artifacts from github actions run
+      run: flowey.exe e 21 flowey_lib_common::download_gh_artifact 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
     - name: setting up vmm_tests content dir
       run: flowey.exe e 21 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -3228,7 +3232,9 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 22 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 22 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 22 flowey_lib_common::download_gh_artifact 0
+    - name: download artifacts from github actions run
+      run: flowey.exe e 22 flowey_lib_common::download_gh_artifact 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
     - name: setting up vmm_tests content dir
       run: flowey.exe e 22 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -3453,7 +3459,9 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 23 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 23 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 23 flowey_lib_common::download_gh_artifact 0
+    - name: download artifacts from github actions run
+      run: flowey.exe e 23 flowey_lib_common::download_gh_artifact 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
     - name: setting up vmm_tests content dir
       run: flowey.exe e 23 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -3678,7 +3686,9 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 24 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 24 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 24 flowey_lib_common::download_gh_artifact 0
+    - name: download artifacts from github actions run
+      run: flowey.exe e 24 flowey_lib_common::download_gh_artifact 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
     - name: setting up vmm_tests content dir
       run: flowey.exe e 24 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -3933,7 +3943,9 @@ jobs:
     - name: get action id by commit
       run: flowey e 25 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey e 25 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey e 25 flowey_lib_common::download_gh_artifact 0
+    - name: download artifacts from github actions run
+      run: flowey e 25 flowey_lib_common::download_gh_artifact 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
     - name: unpack openvmm-test-linux archives
       run: flowey e 25 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (x64)
@@ -4177,7 +4189,9 @@ jobs:
     - name: get action id by commit
       run: flowey e 26 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey e 26 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey e 26 flowey_lib_common::download_gh_artifact 0
+    - name: download artifacts from github actions run
+      run: flowey e 26 flowey_lib_common::download_gh_artifact 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
     - name: setting up vmm_tests content dir
       run: flowey e 26 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 2
     - name: setting up vmm_tests env
@@ -4412,7 +4426,9 @@ jobs:
     - name: get action id by commit
       run: flowey e 27 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey e 27 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey e 27 flowey_lib_common::download_gh_artifact 0
+    - name: download artifacts from github actions run
+      run: flowey e 27 flowey_lib_common::download_gh_artifact 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
     - name: setting up vmm_tests content dir
       run: flowey e 27 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 2
     - name: setting up vmm_tests env

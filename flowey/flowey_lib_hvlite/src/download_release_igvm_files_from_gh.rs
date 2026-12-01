@@ -110,23 +110,47 @@ pub mod resolve {
                     path: v,
                     run_id: run_id.clone(),
                 });
+            let downloaded_direct_artifact = match (request.release_version, request.arch) {
+                (OpenhclReleaseVersion::Release2607, CommonArch::X86_64) => {
+                    ctx.reqv(|v| flowey_lib_common::download_gh_artifact::Request {
+                        repo_owner: crate::common::OPENVMM_GITHUB_OWNER.into(),
+                        repo_name: crate::common::OPENVMM_GITHUB_REPO.into(),
+                        file_name: "x64-openhcl-igvm-test-linux-direct".into(),
+                        path: v,
+                        run_id,
+                    })
+                }
+                _ => downloaded_artifact.clone(),
+            };
             let arch = request.arch;
+            let release_version = request.release_version;
 
             ctx.emit_minor_rust_step("write to directory variables", |ctx| {
                 let downloaded_artifact = downloaded_artifact.claim(ctx);
+                let downloaded_direct_artifact = downloaded_direct_artifact.claim(ctx);
                 let write_release_output = output.claim(ctx);
 
                 move |rt| {
                     let downloaded_artifact = rt.read(downloaded_artifact);
+                    let downloaded_direct_artifact = rt.read(downloaded_direct_artifact);
                     let mut openhcl_direct = None;
                     let mut openhcl = None;
                     let mut openhcl_aarch64 = None;
 
                     match arch {
                         CommonArch::X86_64 => {
-                            // x64 build contains both openhcl.bin and openhcl-direct.bin
-                            openhcl_direct = Some(downloaded_artifact.join("openhcl-direct.bin"));
-                            openhcl = Some(downloaded_artifact.join("openhcl.bin"));
+                            let (standard_filename, direct_filename) = match release_version {
+                                OpenhclReleaseVersion::Release2411
+                                | OpenhclReleaseVersion::Release2505
+                                | OpenhclReleaseVersion::Release2511 => {
+                                    ("openhcl.bin", "openhcl-direct.bin")
+                                }
+                                OpenhclReleaseVersion::Release2607 => {
+                                    ("openhcl-x64.bin", "openhcl-x64-test-linux-direct.bin")
+                                }
+                            };
+                            openhcl_direct = Some(downloaded_direct_artifact.join(direct_filename));
+                            openhcl = Some(downloaded_artifact.join(standard_filename));
                         }
                         CommonArch::Aarch64 => {
                             openhcl_aarch64 = Some(downloaded_artifact.join("openhcl-aarch64.bin"));
