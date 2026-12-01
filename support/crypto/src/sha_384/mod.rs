@@ -11,33 +11,34 @@
     all(native, target_os = "macos")
 ))]
 
-#[cfg(openssl)]
-mod ossl;
-#[cfg(openssl)]
-use ossl as sys;
+cfg_select! {
+    openssl => {
+        mod ossl;
+        use ossl as sys;
+    }
+    rust => {
+        mod rust;
+        use rust as sys;
+    }
+    symcrypt => {
+        mod symcrypt;
+        use symcrypt as sys;
+    }
+    all(native, windows) => {
+        mod win;
+        use win as sys;
+    }
+    all(native, target_os = "macos") => {
+        mod mac;
+        use mac as sys;
+    }
+}
 
-#[cfg(rust)]
-mod rust;
-#[cfg(rust)]
-use rust as sys;
-
-#[cfg(symcrypt)]
-mod symcrypt;
-#[cfg(symcrypt)]
-use symcrypt as sys;
-
-#[cfg(all(native, windows))]
-mod win;
-#[cfg(all(native, windows))]
-use win as sys;
-
-#[cfg(all(native, target_os = "macos"))]
-mod mac;
-#[cfg(all(native, target_os = "macos"))]
-use mac as sys;
+/// The size of a SHA-384 digest in bytes.
+pub const SHA_384_OUTPUT_SIZE_BYTES: usize = 48;
 
 /// Compute the SHA-384 hash of `data`.
-pub fn sha_384(data: &[u8]) -> [u8; 48] {
+pub fn sha_384(data: &[u8]) -> [u8; SHA_384_OUTPUT_SIZE_BYTES] {
     let mut hasher = Sha384::new();
     hasher.update(data);
     hasher.finish()
@@ -60,8 +61,8 @@ impl Sha384 {
         self.0.update(data);
     }
 
-    /// Consume the hasher and return the final 48-byte digest.
-    pub fn finish(self) -> [u8; 48] {
+    /// Consume the hasher and return the final SHA-384 digest.
+    pub fn finish(self) -> [u8; SHA_384_OUTPUT_SIZE_BYTES] {
         self.0.finish()
     }
 }
@@ -72,7 +73,7 @@ mod tests {
 
     #[test]
     fn sha_384_known_vectors() {
-        const EMPTY_HASH: [u8; 48] = [
+        const EMPTY_HASH: [u8; SHA_384_OUTPUT_SIZE_BYTES] = [
             0x38, 0xb0, 0x60, 0xa7, 0x51, 0xac, 0x96, 0x38, 0x4c, 0xd9, 0x32, 0x7e, 0xb1, 0xb1,
             0xe3, 0x6a, 0x21, 0xfd, 0xb7, 0x11, 0x14, 0xbe, 0x07, 0x43, 0x4c, 0x0c, 0xc7, 0xbf,
             0x63, 0xf6, 0xe1, 0xda, 0x27, 0x4e, 0xde, 0xbf, 0xe7, 0x6f, 0x65, 0xfb, 0xd5, 0x1a,
@@ -82,7 +83,7 @@ mod tests {
         let hash = sha_384(&[]);
         assert_eq!(hash, EMPTY_HASH);
 
-        const PANGRAM: [u8; 48] = [
+        const PANGRAM: [u8; SHA_384_OUTPUT_SIZE_BYTES] = [
             0xca, 0x73, 0x7f, 0x10, 0x14, 0xa4, 0x8f, 0x4c, 0x0b, 0x6d, 0xd4, 0x3c, 0xb1, 0x77,
             0xb0, 0xaf, 0xd9, 0xe5, 0x16, 0x93, 0x67, 0x54, 0x4c, 0x49, 0x40, 0x11, 0xe3, 0x31,
             0x7d, 0xbf, 0x9a, 0x50, 0x9c, 0xb1, 0xe5, 0xdc, 0x1e, 0x85, 0xa9, 0x41, 0xbb, 0xee,
@@ -95,7 +96,7 @@ mod tests {
 
     #[test]
     fn sha_384_incremental_known_vectors() {
-        const EMPTY_HASH: [u8; 48] = [
+        const EMPTY_HASH: [u8; SHA_384_OUTPUT_SIZE_BYTES] = [
             0x38, 0xb0, 0x60, 0xa7, 0x51, 0xac, 0x96, 0x38, 0x4c, 0xd9, 0x32, 0x7e, 0xb1, 0xb1,
             0xe3, 0x6a, 0x21, 0xfd, 0xb7, 0x11, 0x14, 0xbe, 0x07, 0x43, 0x4c, 0x0c, 0xc7, 0xbf,
             0x63, 0xf6, 0xe1, 0xda, 0x27, 0x4e, 0xde, 0xbf, 0xe7, 0x6f, 0x65, 0xfb, 0xd5, 0x1a,
@@ -105,7 +106,7 @@ mod tests {
         let hasher = Sha384::new();
         assert_eq!(hasher.finish(), EMPTY_HASH);
 
-        const PANGRAM: [u8; 48] = [
+        const PANGRAM: [u8; SHA_384_OUTPUT_SIZE_BYTES] = [
             0xca, 0x73, 0x7f, 0x10, 0x14, 0xa4, 0x8f, 0x4c, 0x0b, 0x6d, 0xd4, 0x3c, 0xb1, 0x77,
             0xb0, 0xaf, 0xd9, 0xe5, 0x16, 0x93, 0x67, 0x54, 0x4c, 0x49, 0x40, 0x11, 0xe3, 0x31,
             0x7d, 0xbf, 0x9a, 0x50, 0x9c, 0xb1, 0xe5, 0xdc, 0x1e, 0x85, 0xa9, 0x41, 0xbb, 0xee,

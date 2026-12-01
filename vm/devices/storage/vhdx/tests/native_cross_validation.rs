@@ -24,11 +24,13 @@ use std::borrow::Borrow;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use test_with_tracing::test;
 use vhdx::AsyncFile;
 use vhdx::ReadRange;
 use vhdx::TrimMode;
 use vhdx::TrimRequest;
 use vhdx::WriteRange;
+use widestring::U16CString;
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Foundation::HANDLE;
@@ -169,18 +171,6 @@ const VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT: windows::core::GUID = windows::core
 };
 
 // ---------------------------------------------------------------------
-// Path helper
-// ---------------------------------------------------------------------
-
-fn to_wide(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-// ---------------------------------------------------------------------
 // NativeVhdx — RAII wrapper around Windows virtual disk APIs
 // ---------------------------------------------------------------------
 
@@ -197,7 +187,7 @@ impl NativeVhdx {
             VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
         };
 
-        let wide = to_wide(path);
+        let wide = U16CString::from_os_str(path).unwrap();
 
         let mut params = CREATE_VIRTUAL_DISK_PARAMETERS {
             Version: CREATE_VIRTUAL_DISK_VERSION_2,
@@ -239,7 +229,7 @@ impl NativeVhdx {
             VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
         };
 
-        let wide = to_wide(path);
+        let wide = U16CString::from_os_str(path).unwrap();
 
         let params = OPEN_VIRTUAL_DISK_PARAMETERS {
             Version: OPEN_VIRTUAL_DISK_VERSION_2,
@@ -1066,6 +1056,68 @@ async fn trim_native_write_rust_trim_native_read(driver: DefaultDriver) {
 // Differencing Disk Helpers
 // =====================================================================
 
+#[pal_async::async_test]
+async fn set_parent_native_reads_relocated_chain(driver: DefaultDriver) {
+    for native_child in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let parent_path = directory.path().join("parent.vhdx");
+        let child_path = directory.path().join("child.vhdx");
+        let relocated = directory.path().join("relocated");
+        std::fs::create_dir(&relocated).unwrap();
+        let relocated_parent = relocated.join("parent.vhdx");
+        let disk_size = 4 * 1024 * 1024;
+        let block_size = 2 * 1024 * 1024;
+        let parent = RustVhdx::create(&parent_path, disk_size, block_size, &driver).await;
+        parent.write_data(0, &[0x11; 1024]).await;
+        let linkage = parent.vhdx.data_write_guid();
+        parent.close().await;
+        if native_child {
+            drop(NativeVhdx::create_differencing(&child_path, &parent_path));
+        } else {
+            vhdx::create(
+                &StdFile::create(&child_path).unwrap(),
+                &mut vhdx::CreateParams {
+                    disk_size,
+                    block_size,
+                    disk_type: vhdx::DiskType::Differencing(
+                        vhdx::VhdxParent::new(linkage)
+                            .with_relative_path("parent.vhdx")
+                            .unwrap(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let child = RustVhdx::open(&child_path, false, Some(&driver)).await;
+        child.write_data(0, &[0xaa; 512]).await;
+        child.close().await;
+        std::fs::rename(&parent_path, &relocated_parent).unwrap();
+
+        let mut child = RustVhdx::open(&child_path, false, Some(&driver)).await;
+        let child_guid = child.vhdx.data_write_guid();
+        child
+            .vhdx
+            .set_parent(
+                &vhdx::VhdxParent::new(linkage)
+                    .with_relative_path(r"relocated\parent.vhdx")
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(child.vhdx.data_write_guid(), child_guid);
+        child.close().await;
+
+        let mut native = NativeVhdx::open(&child_path, true);
+        let raw = native.attach_raw();
+        let mut data = [0; 1024];
+        assert_eq!(raw.read_at(0, &mut data).unwrap(), data.len());
+        assert_eq!(&data[..512], &[0xaa; 512]);
+        assert_eq!(&data[512..], &[0x11; 512]);
+    }
+}
+
 impl NativeVhdx {
     /// Create a differencing VHDX child (parent must already exist).
     fn create_differencing(path: &Path, parent_path: &Path) -> Self {
@@ -1074,8 +1126,8 @@ impl NativeVhdx {
             VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
         };
 
-        let wide = to_wide(path);
-        let parent_wide = to_wide(parent_path);
+        let wide = U16CString::from_os_str(path).unwrap();
+        let parent_wide = U16CString::from_os_str(parent_path).unwrap();
 
         let mut params = CREATE_VIRTUAL_DISK_PARAMETERS {
             Version: CREATE_VIRTUAL_DISK_VERSION_2,
@@ -1117,10 +1169,8 @@ impl NativeVhdx {
 }
 
 impl RustVhdx {
-    /// Create a differencing VHDX via the Rust API (`has_parent: true`).
+    /// Create a differencing VHDX via the Rust API.
     ///
-    /// No parent locator is written — this is sufficient for Rust-only
-    /// chained reads but NOT for native-open.
     async fn create_diff(
         path: &Path,
         disk_size: u64,
@@ -1131,7 +1181,7 @@ impl RustVhdx {
         let mut params = vhdx::CreateParams {
             disk_size,
             block_size,
-            has_parent: true,
+            disk_type: vhdx::DiskType::Differencing(vhdx::VhdxParent::unlinked()),
             ..Default::default()
         };
         vhdx::create(&file, &mut params)
@@ -1222,7 +1272,7 @@ async fn diff_rust_chained_read_unwritten_child(driver: DefaultDriver) {
         parent.close().await;
     }
 
-    // Step 2: Rust-create diff child (has_parent: true).
+    // Step 2: Rust-create a differencing child.
     let child = RustVhdx::create_diff(&child_path, disk_size, block_size, &driver).await;
 
     // Step 3: child.read_data returns zeros (Unmapped treated as zero).

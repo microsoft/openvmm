@@ -431,8 +431,8 @@ impl<T: HandlePortEvent> PortWithHandler<T> {
         f: impl FnOnce(&mut PortControl<'_, 'a>, &mut T) -> R,
     ) -> R {
         let mut pending_events = PendingEvents::new();
-        let mut state = self.raw.inner.state.lock();
-        let state = &mut *state;
+        let mut guard = self.raw.inner.state.lock();
+        let state = &mut *guard;
         let peer_and_seq = match &state.activity {
             PortActivity::Peered(peer) => Some((peer, &mut state.next_local_seq)),
             _ => None,
@@ -443,6 +443,7 @@ impl<T: HandlePortEvent> PortWithHandler<T> {
         };
         let handler = state.handler.as_mut().unwrap().as_mut() as &mut dyn Any;
         let r = f(&mut control, handler.downcast_mut().unwrap());
+        drop(guard);
         pending_events.process();
         r
     }
@@ -575,7 +576,7 @@ impl Debug for RemoteNode {
 enum RemoteNodeState {
     Queuing(Mutex<Vec<DeferredEvent>>),
     Failed,
-    Active(Box<dyn SendEvent>),
+    Active(Arc<dyn SendEvent>),
 }
 
 /// A node event that has been pended, waiting for a remote node connection to
@@ -605,7 +606,7 @@ impl RemoteNode {
     }
 
     /// Provides a connection for the remote node, flushing any deferred events.
-    fn connect(self: &Arc<Self>, conn: Box<dyn SendEvent>) -> bool {
+    fn connect(self: &Arc<Self>, conn: Arc<dyn SendEvent>) -> bool {
         let events = {
             let mut state = self.state.write();
             match &mut *state {
@@ -644,18 +645,24 @@ impl RemoteNode {
 
     /// Sends an event to the remote node.
     fn event(self: &Arc<Self>, port_id: PortId, seq: Seq, event: PortEvent<'_>) {
-        match &*self.state.read() {
+        let send = match &*self.state.read() {
             RemoteNodeState::Queuing(v) => {
                 v.lock().push(DeferredEvent {
                     port_id,
                     seq,
                     event: event.into_owned(),
                 });
+                None
             }
-            RemoteNodeState::Failed => (),
+            RemoteNodeState::Failed => None,
             RemoteNodeState::Active(conn) => {
-                conn.event(OutgoingEvent::new(port_id, seq, event, self))
+                Some((conn.clone(), OutgoingEvent::new(port_id, seq, event, self)))
             }
+        };
+        // Send outside the lock, since the connection may log, and the log may
+        // be sent back through this node.
+        if let Some((conn, event)) = send {
+            conn.event(event);
         }
         self.check_failed();
     }
@@ -1591,7 +1598,7 @@ impl RemoteNodeHandle {
     /// Establishes the remote node connection.
     pub fn connect<T: 'static + SendEvent>(&self, conn: T) -> bool {
         if let Some(remote_node) = self.remote_node.upgrade() {
-            remote_node.connect(Box::new(conn))
+            remote_node.connect(Arc::new(conn))
         } else {
             false
         }
@@ -2147,8 +2154,12 @@ impl LocalNode {
             },
         );
         if let Some(peer) = peer {
-            let mut state = PortInner::associate(&port.inner, &self.inner);
+            // Look up the source node before `associate` locks this port.
+            // During shutdown, `get_remote` may disconnect the source node,
+            // which locks each of this node's ports in turn. If this port
+            // were already locked, this thread would deadlock on itself.
             let source = self.get_remote(old_address.node);
+            let mut state = PortInner::associate(&port.inner, &self.inner);
             if let Err(err) = peer.node_status().and_then(|()| source.node_status()) {
                 state.set_activity(PortActivity::Failed(err));
                 port.inner.disassociate(&mut state);
@@ -2165,6 +2176,11 @@ impl LocalNode {
     }
 
     /// Gets or establishes a remote node for `id`.
+    ///
+    /// If the node is unknown and there is no connector, as during shutdown,
+    /// nothing keeps the new node's handle alive. Dropping that handle
+    /// disconnects the node right away, which locks each of this node's ports
+    /// in turn. Do not call this while holding a port lock.
     fn get_remote(&self, id: NodeId) -> Arc<RemoteNode> {
         assert!(id != self.id());
         let mut state = self.inner.state.lock();
@@ -2310,6 +2326,7 @@ pub mod tests {
     use std::marker::PhantomData;
     use std::pin::Pin;
     use std::pin::pin;
+    use std::sync::OnceLock;
     use std::task::Context;
     use std::task::Poll;
     use test_with_tracing::test;
@@ -2639,6 +2656,53 @@ pub mod tests {
     }
 
     #[async_test]
+    async fn test_send_from_send_event(driver: DefaultDriver) {
+        // A connection that sends on a port while handling an event, as
+        // happens when the connection logs and the log is sent over the mesh.
+        struct ReentrantEventsFrom {
+            inner: EventsFrom,
+            port: Arc<OnceLock<PortWithHandler<Queue>>>,
+            reentered: AtomicBool,
+        }
+
+        impl SendEvent for ReentrantEventsFrom {
+            fn event(&self, event: OutgoingEvent<'_>) {
+                if !self.reentered.swap(true, Ordering::SeqCst) {
+                    // Neither the port nor the node may be locked while sending.
+                    assert!(event.remote_node.state.try_write().is_some());
+                    let port = self.port.get().unwrap();
+                    assert!(port.raw.inner.state.try_lock().is_some());
+                    port.with_port_and_handler(|control, _| {
+                        control.respond(Message::new((bmsg(b"def"),)));
+                    });
+                }
+                self.inner.event(event);
+            }
+        }
+
+        let node = Arc::new(RemoteLocalNode::new(&driver));
+        let node2 = Arc::new(RemoteLocalNode::new(&driver));
+        let port = Arc::new(OnceLock::new());
+        let handle = node.node.add_remote(node2.node.id());
+        handle.connect(ReentrantEventsFrom {
+            inner: EventsFrom {
+                node_id: node.node.id(),
+                send: node2.send.clone(),
+            },
+            port: port.clone(),
+            reentered: AtomicBool::new(false),
+        });
+        let _handle2 = node2.connect(&node);
+        let (left, mut right) = new_remote_port_pair(&node.node, &node2.node);
+        let left = port.get_or_init(|| left.port);
+        left.with_port_and_handler(|control, _| {
+            control.respond(Message::new((bmsg(b"abc"),)));
+        });
+        assert_eq!(right.recv().await.unwrap().data, b"abc");
+        assert_eq!(right.recv().await.unwrap().data, b"def");
+    }
+
+    #[async_test]
     async fn test_send_port(driver: DefaultDriver) {
         let (node, node2, _h) = new_two_node_mesh(&driver);
         {
@@ -2766,6 +2830,23 @@ pub mod tests {
             right.try_recv().unwrap_err(),
             TryRecvError::Failed
         ));
+    }
+
+    // Test: Forget all remote nodes, as node shutdown does, then receive a
+    //       port from one of them while its connection is still draining.
+    // Expected: The target port fails instead of the node deadlocking when it
+    //       looks up the forgotten source node a second time.
+    #[async_test]
+    async fn test_receive_port_after_failing_all_nodes(driver: DefaultDriver) {
+        let (node, node2, _h) = new_two_node_mesh(&driver);
+        let (left, mut right) = new_remote_port_pair(&node.node, &node2.node);
+        let (_left2, right2) = <Channel>::new_pair();
+        left.send(SerializedMessage {
+            resources: vec![Resource::Port(right2.into())],
+            ..Default::default()
+        });
+        node2.node.fail_all_nodes();
+        assert!(matches!(right.recv().await, Err(RecvError::Failed)));
     }
 
     #[async_test]

@@ -545,10 +545,10 @@ pub(super) fn snp_hv_cpuid_overrides(native_max_leaf: u32) -> [virt::CpuidLeaf; 
     // isolation CPUID contract from MSHV_PT_ISOLATION_SNP. Cloud Hypervisor
     // does not install an equivalent override, but we have not confirmed
     // whether its environment receives the isolation leaves correctly from
-    // MSHV. Without these overrides, ACI Linux does not recognize a
+    // MSHV. Without these overrides, the guest kernel does not recognize a
     // non-paravisor Hyper-V SNP guest and uses the hypercall-page overlay
     // instead of direct VMMCALL hypercalls. Correctly describing isolation
-    // also keeps ACI's restricted-injection doorbell EOI path active, making
+    // also keeps the restricted-injection doorbell EOI path active, making
     // the previous APIC-access recommendation mask unnecessary.
     [
         // Make the isolation configuration leaf discoverable.
@@ -581,8 +581,8 @@ pub(super) fn snp_start_vp_vmsa_gpa(
     context: &hvdef::hypercall::InitialVpContextX64,
 ) -> Option<u64> {
     let encoded = context.rip;
-    // TODO: Confirm this ACI-specific overload is the intended Microsoft
-    // Hypervisor SNP contract. ACI zeroes the nominal register context and
+    // TODO: Confirm this launch-context overload is the intended Microsoft
+    // Hypervisor SNP contract. The guest zeroes the nominal register context and
     // stores `vmsa_gpa | 1` in its first eight bytes for HvCallStartVP.
     if encoded & 1 == 0
         || context.as_bytes()[size_of::<u64>()..]
@@ -1122,6 +1122,9 @@ impl MshvProcessor<'_> {
         dev: &impl CpuIo,
     ) -> Result<(), VpHaltReason> {
         match exit.header.typ {
+            HvMessageType::HvMessageTypeInvalidVpRegisterValue => {
+                Err(handle_invalid_vp_register_exit(self.vpindex, exit, dev))
+            }
             HvMessageType::HvMessageTypeUnrecoverableException => {
                 let info = exit.as_message::<hvdef::HvX64UnrecoverableExceptionMessage>();
                 tracelimit::warn_ratelimited!(
@@ -1870,8 +1873,7 @@ mod tests {
             &virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::DirectBoot {
                 restricted_injection: true,
             }),
-            false,
-            false,
+            Default::default(),
         )
         .unwrap();
         for restricted in [false, true] {
@@ -1885,8 +1887,7 @@ mod tests {
                 &virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::Igvm(Box::new(
                     config.clone(),
                 ))),
-                false,
-                false,
+                Default::default(),
             )
             .unwrap();
             assert_eq!(
@@ -1920,8 +1921,7 @@ mod tests {
                 &virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::DirectBoot {
                     restricted_injection,
                 }),
-                false,
-                false,
+                Default::default(),
             )
             .unwrap();
             let vmsa = virt::x86::snp::vmsa_from_initial_regs(
@@ -1948,8 +1948,8 @@ mod tests {
 
     #[test]
     fn injection_policy_is_snp_only() {
-        let args =
-            partition_create_args(&virt::ProtoPartitionIsolation::None, false, false).unwrap();
+        let args = partition_create_args(&virt::ProtoPartitionIsolation::None, Default::default())
+            .unwrap();
         assert_eq!(args.pt_flags & (3 << MSHV_PT_SNP_INJECTION_POLICY_SHIFT), 0);
     }
 
@@ -1971,8 +1971,7 @@ mod tests {
                     &virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::Igvm(Box::new(
                         config
                     ))),
-                    false,
-                    false,
+                    Default::default(),
                 )
                 .unwrap_err()
                 .0,
@@ -2203,7 +2202,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_aci_snp_start_vp_context() {
+    fn parses_snp_start_vp_context() {
         let mut context = hvdef::hypercall::InitialVpContextX64::new_zeroed();
         context.rip = 0x517001;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), Some(0x517000));

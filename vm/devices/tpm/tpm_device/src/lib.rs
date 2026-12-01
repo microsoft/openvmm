@@ -30,6 +30,9 @@ use base64::Engine;
 use chipset_device::ChipsetDevice;
 use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
+use chipset_device::io::deferred::DeferredToken;
+use chipset_device::io::deferred::DeferredWrite;
+use chipset_device::io::deferred::defer_write;
 use chipset_device::mmio::MmioIntercept;
 use chipset_device::pio::PortIoIntercept;
 use chipset_device::poll_device::PollDevice;
@@ -42,6 +45,7 @@ use inspect::InspectMut;
 use ms_tcg_tpm_sys::MsTpm185Platform;
 use ms_tpm_20_ref::MsTpm20RefPlatform;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
@@ -52,9 +56,11 @@ use thiserror::Error;
 use tpm_protocol::TPM_NV_INDEX_AIK_CERT;
 use tpm_protocol::TPM_NV_INDEX_ATTESTATION_REPORT;
 use tpm_protocol::TPM_NV_INDEX_GUEST_ATTESTATION_INPUT;
+use tpm_protocol::TPM_NV_INDEX_MITIGATED;
 use tpm_protocol::tpm20proto;
 use tpm_protocol::tpm20proto::CommandCodeEnum;
 use tpm_protocol::tpm20proto::TPM20_RH_PLATFORM;
+use tpm_resources::AkCertResponse;
 use tpm_resources::TpmLogEvent;
 use tpm_resources::TpmLogger;
 use tpm_resources::TpmRegisterLayout;
@@ -92,9 +98,7 @@ const SHA_256_OUTPUT_SIZE_BYTES: usize = 32;
 const ATTESTATION_REPORT_DATA_SIZE: usize = 0x40;
 
 // 24 hours (in seconds)
-const AK_CERT_RENEW_PERIOD: std::time::Duration = std::time::Duration::new(24 * 60 * 60, 0);
-// 2 seconds
-const REPORT_TIMER_PERIOD: std::time::Duration = std::time::Duration::new(2, 0);
+const AK_CERT_RENEW_PERIOD: std::time::Duration = std::time::Duration::from_hours(24);
 
 // 16kB and 32kB: These are the sizes of the blob that gets provisioned for the
 // vTPM state. vtpmservice provisions a 16kB blob; HCL/OpenHCL provision a 32kB
@@ -211,9 +215,100 @@ impl ControlArea {
 #[derive(Inspect)]
 #[inspect(skip)]
 struct TpmRuntime {
-    ppi_store: Box<dyn NonVolatileStore>,
-    nvram_store: Box<dyn NonVolatileStore>,
+    stores: StoreState,
     mem: GuestMemory,
+}
+
+struct TpmStores {
+    ppi: Box<dyn NonVolatileStore>,
+    nvram: Box<dyn NonVolatileStore>,
+}
+
+/// The non-volatile stores, or the write that is currently using them.
+///
+/// Writes are driven from [`PollDevice::poll_device`] with the I/O deferred,
+/// because blocking on the store in the I/O handler holds the device lock and
+/// deadlocks against an inspect on the thread that services the store.
+enum StoreState {
+    Idle(TpmStores),
+    Writing(RunningStoreWrite),
+    /// Only seen while moving between the two states above.
+    Invalid,
+}
+
+type StoreWriteFuture = Pin<Box<dyn Future<Output = TpmStores> + Send>>;
+
+/// A store write in progress, which owns the stores until it completes.
+struct RunningStoreWrite {
+    write: StoreWriteFuture,
+    done: DeferredWrite,
+    /// Writes issued by other VPs while this one runs, in arrival order. A VP
+    /// waits for its own I/O, so this holds at most one entry per VP.
+    queued: VecDeque<QueuedStoreWrite>,
+}
+
+/// A store write waiting for the running one to finish.
+struct QueuedStoreWrite {
+    write: StoreWrite,
+    done: DeferredWrite,
+}
+
+/// What a deferred store write persists.
+enum StoreWrite {
+    /// The serialized PPI state.
+    Ppi(Vec<u8>),
+    /// The NVRAM state the TPM engine has committed and not yet persisted.
+    Nvram,
+}
+
+async fn persist_pending_nvram(
+    store: &mut dyn NonVolatileStore,
+    pending_nvram: &Mutex<Vec<u8>>,
+) -> Result<(), NonVolatileStoreError> {
+    let data = {
+        let mut pending_nvram = pending_nvram.lock();
+        if pending_nvram.is_empty() {
+            return Ok(());
+        }
+        std::mem::take(&mut *pending_nvram)
+    };
+
+    store.persist(data).await
+}
+
+fn run_store_write(
+    mut stores: TpmStores,
+    write: StoreWrite,
+    pending_nvram: Arc<Mutex<Vec<u8>>>,
+) -> StoreWriteFuture {
+    Box::pin(async move {
+        match write {
+            StoreWrite::Ppi(data) => {
+                if let Err(e) = stores.ppi.persist(data).await {
+                    tracing::warn!(
+                        CVM_ALLOWED,
+                        "could not persist ppi state to non-volatile store"
+                    );
+                    tracing::warn!(
+                        CVM_CONFIDENTIAL,
+                        error = &e as &dyn std::error::Error,
+                        "could not persist ppi state to non-volatile store"
+                    );
+                }
+            }
+            StoreWrite::Nvram => {
+                if let Err(e) = persist_pending_nvram(&mut *stores.nvram, &pending_nvram).await {
+                    tracing::warn!(CVM_ALLOWED, "could not commit nvram to non-volatile store");
+                    tracing::warn!(
+                        CVM_CONFIDENTIAL,
+                        error = &e as &dyn std::error::Error,
+                        "could not commit nvram to non-volatile store"
+                    );
+                }
+            }
+        }
+        stores
+    })
 }
 
 #[derive(Copy, Clone, Inspect)]
@@ -225,12 +320,14 @@ pub struct TpmKeys {
 }
 
 type AkCertRequestFuture = Box<
-    dyn Send + Future<Output = Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync + 'static>>>,
+    dyn Send
+        + Future<Output = Result<AkCertResponse, Box<dyn std::error::Error + Send + Sync + 'static>>>,
 >;
 
 struct AkCertRequest {
     is_renew: bool,
     start_time: std::time::SystemTime,
+    has_cert: bool,
     fut: Pin<AkCertRequestFuture>,
 }
 
@@ -565,9 +662,11 @@ impl Tpm {
             ak_pub_hash: [0; SHA_256_OUTPUT_SIZE_BYTES],
 
             rt: TpmRuntime {
+                stores: StoreState::Idle(TpmStores {
+                    ppi: ppi_store,
+                    nvram: nvram_store,
+                }),
                 mem,
-                ppi_store,
-                nvram_store,
             },
             ak_cert_type,
             logger,
@@ -599,17 +698,83 @@ impl Tpm {
     }
 
     async fn flush_pending_nvram(&mut self) -> Result<(), NonVolatileStoreError> {
-        let data = {
-            let mut pending_nvram = self.pending_nvram.lock();
-            if pending_nvram.is_empty() {
-                return Ok(());
-            }
-            std::mem::take(&mut *pending_nvram)
+        let StoreState::Idle(stores) = &mut self.rt.stores else {
+            unreachable!("store writes are finished before the stores are used directly")
         };
+        persist_pending_nvram(&mut *stores.nvram, &self.pending_nvram).await
+    }
 
-        (self.rt.nvram_store).persist(data).await?;
+    fn idle_stores(&mut self) -> &mut TpmStores {
+        match &mut self.rt.stores {
+            StoreState::Idle(stores) => stores,
+            StoreState::Writing(_) | StoreState::Invalid => {
+                unreachable!("store writes are finished before the stores are used directly")
+            }
+        }
+    }
 
-        Ok(())
+    /// Starts a deferred store write, or queues it behind the one already
+    /// running.
+    fn start_store_write(&mut self, write: StoreWrite) -> DeferredToken {
+        let (done, token) = defer_write();
+        self.rt.stores = match std::mem::replace(&mut self.rt.stores, StoreState::Invalid) {
+            StoreState::Idle(stores) => {
+                // Ensure poll gets called again.
+                if let Some(waker) = self.waker.take() {
+                    waker.wake();
+                }
+                StoreState::Writing(RunningStoreWrite {
+                    write: run_store_write(stores, write, self.pending_nvram.clone()),
+                    done,
+                    queued: VecDeque::new(),
+                })
+            }
+            StoreState::Writing(mut running) => {
+                running.queued.push_back(QueuedStoreWrite { write, done });
+                StoreState::Writing(running)
+            }
+            StoreState::Invalid => unreachable!(),
+        };
+        token
+    }
+
+    /// Drives the running store write, completing its I/O and starting the
+    /// next queued one when it finishes.
+    fn poll_store_writes(&mut self, cx: &mut std::task::Context<'_>) {
+        while let StoreState::Writing(running) = &mut self.rt.stores {
+            let Poll::Ready(stores) = running.write.as_mut().poll(cx) else {
+                return;
+            };
+            let StoreState::Writing(RunningStoreWrite {
+                write: _,
+                done,
+                mut queued,
+            }) = std::mem::replace(&mut self.rt.stores, StoreState::Invalid)
+            else {
+                unreachable!()
+            };
+            done.complete();
+            self.rt.stores = match queued.pop_front() {
+                Some(QueuedStoreWrite { write, done }) => StoreState::Writing(RunningStoreWrite {
+                    write: run_store_write(stores, write, self.pending_nvram.clone()),
+                    done,
+                    queued,
+                }),
+                None => StoreState::Idle(stores),
+            };
+        }
+    }
+
+    /// Runs every started store write to completion.
+    async fn finish_store_writes(&mut self) {
+        std::future::poll_fn(|cx| {
+            self.poll_store_writes(cx);
+            match self.rt.stores {
+                StoreState::Writing(_) => Poll::Pending,
+                StoreState::Idle(_) | StoreState::Invalid => Poll::Ready(()),
+            }
+        })
+        .await
     }
 
     async fn on_first_boot(
@@ -621,18 +786,19 @@ impl Tpm {
             force_ak_regen: bool,
             large_vtpm_blob: bool,
             fixup_16k_ak_cert: bool,
+            recovered: bool,
         }
 
         let quirks = {
             // Check whether or not we need to pave-over the blank TPM with our
             // existing nvmem state.
-            let existing_nvmem_blob = (self.rt.nvram_store)
+            let existing_nvmem_blob = (self.idle_stores().nvram)
                 .restore()
                 .await
                 .map_err(TpmErrorKind::ReadNvramState)?;
 
             if let Some(mut blob) = existing_nvmem_blob {
-                if matches!(
+                let recovered = if matches!(
                     self.tpm_engine_helper.tpm_engine.version(),
                     TpmVersion::V138
                 ) {
@@ -641,8 +807,10 @@ impl Tpm {
                     // that the TPM nvram is consistent - this code can be removed
                     // once the fix for reporting the NVRAM size correctly is
                     // everywhere.
-                    recover::recover_blob(&mut blob);
-                }
+                    recover::recover_blob(&mut blob)
+                } else {
+                    false
+                };
 
                 if let Err(e) = self.tpm_engine_helper.tpm_engine.reset(Some(&blob)) {
                     if e.is_mismatched_blob_size() {
@@ -666,6 +834,9 @@ impl Tpm {
                     fixup_16k_ak_cert: blob.len() == LEGACY_VTPM_SIZE,
 
                     large_vtpm_blob: blob.len() >= STANDARD_VTPM_SIZE,
+
+                    // Whether the TPM blob was recovered.
+                    recovered,
                 }
             } else {
                 TpmQuirks {
@@ -676,6 +847,8 @@ impl Tpm {
                     // This is a brand-new vTPM and will get provisioned with at
                     // least 32kB of storage.
                     large_vtpm_blob: true,
+                    // No recovery happened.
+                    recovered: false,
                 }
             }
         };
@@ -684,11 +857,30 @@ impl Tpm {
             force_ak_regen,
             fixup_16k_ak_cert,
             large_vtpm_blob,
+            recovered,
         } = quirks;
 
         self.tpm_engine_helper
             .initialize_tpm_engine()
             .map_err(TpmErrorKind::InitializeTpmEngine)?;
+
+        // Read the mitigation marker before refreshing the TPM seeds. Create a
+        // missing AKCert index if the TPM has a large NVRAM, or if this is a
+        // refresh scenario (where OpenHCL was requested to refresh the TPM
+        // seeds) and there is no mitigation marker.
+        let create_if_missing = large_vtpm_blob
+            || (self.refresh_tpm_seeds
+                && match self.tpm_engine_helper.find_nv_index(TPM_NV_INDEX_MITIGATED) {
+                    Ok(index) => index.is_none(),
+                    Err(e) => {
+                        tracing::error!(
+                            CVM_ALLOWED,
+                            err = &e as &dyn std::error::Error,
+                            "error reading TPM mitigation marker"
+                        );
+                        false
+                    }
+                });
 
         // If necessary, recreate EPS & PPS.
         // The host indicates this when VM identity changes.
@@ -701,12 +893,24 @@ impl Tpm {
                 return Err(TpmErrorKind::RefreshTpmSeeds(e).into());
             }
 
+            // Delete any existing AKCert after refreshing seeds.
+            if let Err(e) = self
+                .tpm_engine_helper
+                .nv_undefine_space(TPM20_RH_PLATFORM, TPM_NV_INDEX_AIK_CERT)
+            {
+                tracing::error!(
+                    CVM_ALLOWED,
+                    err = &e as &dyn std::error::Error,
+                    "error deleting AKCert after refreshing seeds"
+                );
+            }
+
             tracing::info!("TPM seeds have been refreshed");
         }
 
         // Execute any pending PPI requests set prior to reboot
         {
-            let raw_ppi_state = (self.rt.ppi_store)
+            let raw_ppi_state = (self.idle_stores().ppi)
                 .restore()
                 .await
                 .map_err(TpmErrorKind::ReadPpiState)?;
@@ -727,8 +931,9 @@ impl Tpm {
                 if self.ppi_state.pending_ppi_operation != PpiOperation::NO_OP {
                     self.execute_pending_ppi()?;
 
-                    (self.rt.ppi_store)
-                        .persist(persist_restore::serialize_ppi_state(self.ppi_state))
+                    let ppi_state = persist_restore::serialize_ppi_state(self.ppi_state);
+                    (self.idle_stores().ppi)
+                        .persist(ppi_state)
                         .await
                         .map_err(TpmErrorKind::PersistPpiState)?;
                 }
@@ -744,7 +949,7 @@ impl Tpm {
 
             // Initialize `TpmKeys`.
             // The procedure also generates randomized AK based on the TPM seed
-            // and writes the AK into `TPM_AZURE_AIK_HANDLE` NV store.
+            // and persists the AK at the Azure AIK handle.
             let start_time = std::time::SystemTime::now();
             tracing::info!(
                 CVM_ALLOWED,
@@ -845,7 +1050,8 @@ impl Tpm {
                         preserve_ak_cert: !self.refresh_tpm_seeds, // Preserve AK cert if TPM seeds are not refreshed
                         support_attestation_report: self.ak_cert_type.attested(),
                         mitigate_legacy_akcert: fixup_16k_ak_cert,
-                        create_if_missing: large_vtpm_blob,
+                        create_if_missing,
+                        recovered,
                     },
                 )
             {
@@ -865,9 +1071,8 @@ impl Tpm {
                 }
                 TpmAkCertType::Trusted(_, _) => {
                     // Otherwise, if the existing AKCert index is platform-
-                    // defined and this appears to be an HCL-provisioned
-                    // vTPM, then handle AKCert renewal from OpenHCL.
-                    self.tpm_engine_helper.has_platform_akcert_index() && large_vtpm_blob
+                    // defined, then handle AKCert renewal from OpenHCL.
+                    self.tpm_engine_helper.has_platform_akcert_index()
                 }
                 // If there's no AKCert, then don't handle renewal.
                 TpmAkCertType::None => false,
@@ -971,6 +1176,7 @@ impl Tpm {
             return IoResult::Err(IoError::InvalidAccessSize);
         };
 
+        let mut persist_ppi = None;
         if control_port {
             self.current_io_command = Some(TpmIoCommand(val));
         } else {
@@ -1018,21 +1224,7 @@ impl Tpm {
             };
 
             if update_ppi {
-                let res = pal_async::local::block_on(
-                    (self.rt.ppi_store)
-                        .persist(persist_restore::serialize_ppi_state(self.ppi_state)),
-                );
-                if let Err(e) = res {
-                    tracing::warn!(
-                        CVM_ALLOWED,
-                        "could not persist ppi state to non-volatile store"
-                    );
-                    tracing::warn!(
-                        CVM_CONFIDENTIAL,
-                        error = &e as &dyn std::error::Error,
-                        "could not persist ppi state to non-volatile store"
-                    );
-                }
+                persist_ppi = Some(persist_restore::serialize_ppi_state(self.ppi_state));
             }
         };
 
@@ -1042,7 +1234,10 @@ impl Tpm {
             ?self.current_io_command,
             "TPM IO write",
         );
-        IoResult::Ok
+        match persist_ppi {
+            Some(data) => IoResult::Defer(self.start_store_write(StoreWrite::Ppi(data))),
+            None => IoResult::Ok,
+        }
     }
 
     fn execute_pending_ppi(&mut self) -> Result<(), TpmError> {
@@ -1129,7 +1324,7 @@ impl Tpm {
     fn create_ak_cert_request_or_attestation_report(
         &mut self,
         is_attestation_report: bool,
-    ) -> Result<Vec<u8>, TpmError> {
+    ) -> Result<tpm_resources::AkCertRequest, TpmError> {
         let mut guest_attestation_input = [0u8; ATTESTATION_REPORT_DATA_SIZE];
 
         // Read the guest attestation input from `TPM_NV_INDEX_GUEST_ATTESTATION_INPUT` nv index
@@ -1145,6 +1340,20 @@ impl Tpm {
                 .map_err(TpmErrorKind::ReadFromNvIndex)?;
         }
 
+        let existing_cert = if !is_attestation_report {
+            match self.read_ak_cert() {
+                Ok(cert) => cert,
+                Err(error) => {
+                    tracelimit::warn_ratelimited!(
+                        error = &error as &dyn std::error::Error,
+                        "Failed to read existing AK certificate; requesting a replacement"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let keys = self.keys.as_ref().expect("Tpm keys uninitialized");
         let request_ak_cert_helper = self
             .ak_cert_type
@@ -1163,6 +1372,7 @@ impl Tpm {
                 &keys.ek_pub.exponent,
                 &guest_attestation_input,
                 is_attestation_report,
+                existing_cert.as_deref(),
             )
             .map_err(|error| TpmErrorKind::CreateAkCertRequest {
                 is_attestation_report,
@@ -1170,6 +1380,23 @@ impl Tpm {
             })?;
 
         Ok(ak_cert_request)
+    }
+
+    fn read_ak_cert(&mut self) -> Result<Option<Vec<u8>>, tpm_lib::Error> {
+        let Some(index) = self
+            .tpm_engine_helper
+            .find_nv_index(TPM_NV_INDEX_AIK_CERT)?
+        else {
+            return Ok(None);
+        };
+        let mut cert = vec![0; usize::from(index.nv_public.nv_public.data_size.get())];
+        match self
+            .tpm_engine_helper
+            .read_from_nv_index(TPM_NV_INDEX_AIK_CERT, &mut cert)?
+        {
+            tpm_lib::NvIndexState::Available => Ok(Some(cert)),
+            tpm_lib::NvIndexState::Unallocated | tpm_lib::NvIndexState::Uninitialized => Ok(None),
+        }
     }
 
     /// Renew the nv index `TPM_NV_INDEX_ATTESTATION_REPORT`.
@@ -1183,7 +1410,7 @@ impl Tpm {
             .write_to_nv_index(
                 auth_value,
                 TPM_NV_INDEX_ATTESTATION_REPORT,
-                &attestation_report,
+                &attestation_report.data,
             )
             .map_err(TpmErrorKind::WriteToNvIndex)?;
 
@@ -1219,6 +1446,7 @@ impl Tpm {
         );
 
         let ak_cert_request = self.create_ak_cert_request_or_attestation_report(false)?;
+        let has_cert = ak_cert_request.has_cert;
         let request_ak_cert_helper = self
             .ak_cert_type
             .get_ak_cert_helper()
@@ -1227,7 +1455,7 @@ impl Tpm {
             let request_ak_cert_helper = request_ak_cert_helper.clone();
             async move {
                 request_ak_cert_helper
-                    .request_ak_cert(ak_cert_request)
+                    .request_ak_cert(ak_cert_request.data)
                     .await
             }
         };
@@ -1235,6 +1463,7 @@ impl Tpm {
         self.async_ak_cert_request = Some(Box::pin(AkCertRequest {
             is_renew,
             start_time: std::time::SystemTime::now(),
+            has_cert,
             fut: Box::pin(fut),
         }));
 
@@ -1248,11 +1477,20 @@ impl Tpm {
 
     /// Poll the AK cert request made by `get_ak_cert`. This function is called by [`PollDevice::poll_device`].
     fn poll_ak_cert_request(&mut self, cx: &mut std::task::Context<'_>) {
+        // get_ak_cert takes this waker to schedule the next request. Refresh it
+        // before polling so even an immediately ready result and early return
+        // leave a waker available for the following renewal.
+        if let Some(waker) = &mut self.waker {
+            waker.clone_from(cx.waker());
+        } else {
+            self.waker = Some(cx.waker().clone());
+        }
         if let Some(async_ak_cert_request) = self.async_ak_cert_request.as_mut() {
             let is_renew = async_ak_cert_request.is_renew;
+            let has_cert = async_ak_cert_request.has_cert;
 
             if let Poll::Ready(result) = async_ak_cert_request.fut.as_mut().poll(cx) {
-                // Once the received the response, update the renew time using `SystemTime::now`.
+                // Capture the response time for successful renewal and retry backoff.
                 // DEVNOTE: The system time may not reflect the real time when suspension and resumption occur.
                 // See more details in `refresh_device_attestation_data_on_nv_read`.
                 let now = std::time::SystemTime::now();
@@ -1263,15 +1501,26 @@ impl Tpm {
 
                 // Parse the response. Empty response indicates that the host agent is unavailable.
                 let response = match result {
-                    Ok(data) if !data.is_empty() => {
-                        // Set the renew time if successfully receiving the data.
-                        // The next renew request will be made after `AK_CERT_RENEW_PERIOD` passes and
-                        // `refresh_device_attestation_data_on_nv_read` is triggered.
+                    Ok(AkCertResponse::NoRenewal) => {
+                        if !has_cert {
+                            tracelimit::warn_ratelimited!(
+                                CVM_ALLOWED,
+                                "Host declined AK certificate renewal without existing certificate metadata"
+                            );
+                            self.logger.log_event(TpmLogEvent::AkCertRenewalFailed);
+                            return;
+                        }
                         self.ak_cert_renew_time = Some(now);
-
-                        data
+                        tracing::info!(
+                            CVM_ALLOWED,
+                            op_type = ?LogOpType::AkCertProvision,
+                            is_renew,
+                            "Host indicated that the existing AK certificate does not need renewal"
+                        );
+                        return;
                     }
-                    Ok(_data) => {
+                    Ok(AkCertResponse::Certificate(data)) if !data.is_empty() => data,
+                    Ok(AkCertResponse::Certificate(_data)) => {
                         tracelimit::warn_ratelimited!(
                             CVM_ALLOWED,
                             op_type = ?LogOpType::AkCertProvision,
@@ -1324,9 +1573,11 @@ impl Tpm {
                         error = &e as &dyn std::error::Error,
                         "Failed write new TPM AK cert to NV index"
                     );
+                    self.logger.log_event(TpmLogEvent::AkCertRenewalFailed);
                     return;
                 }
 
+                self.ak_cert_renew_time = Some(now);
                 let duration = now.duration_since(std::time::UNIX_EPOCH);
 
                 tracing::info!(
@@ -1343,7 +1594,6 @@ impl Tpm {
                 );
             }
         }
-        self.waker = Some(cx.waker().clone());
     }
 
     /// Renew device attestation data (i.e., attestation report and AK cert) on NV_Read if needed
@@ -1378,40 +1628,23 @@ impl Tpm {
             std::time::Duration::new(0, 0)
         };
 
-        let attestation_report_renew_elapsed =
-            if let Some(renew_time) = self.attestation_report_renew_time {
-                now.duration_since(renew_time)
-                    .expect("system clock went backwards")
-            } else {
-                std::time::Duration::new(0, 0)
-            };
-
         // On start of read of attestation report index, refresh report when
         // attestation report is supported.
         if u32::from(nv_read.nv_index) == TPM_NV_INDEX_ATTESTATION_REPORT
             && self.ak_cert_type.attested()
         {
-            if attestation_report_renew_elapsed > REPORT_TIMER_PERIOD
-                || self.attestation_report_renew_time.is_none()
-            {
-                // Renew the attestation report.
-                if let Err(e) = self.renew_attestation_report() {
-                    tracelimit::error_ratelimited!(
-                        CVM_ALLOWED,
-                        error = &e as &dyn std::error::Error,
-                        "Error renewing the attestation report"
-                    );
-                }
-            } else {
-                tracing::warn!("Hardware attestation report generation was rate limited");
+            // Renew the attestation report.
+            if let Err(e) = self.renew_attestation_report() {
+                tracelimit::error_ratelimited!(
+                    CVM_ALLOWED,
+                    error = &e as &dyn std::error::Error,
+                    "Error renewing the attestation report"
+                );
             }
         } else {
-            // Renew AkCert if exceeds 24 hours since renewal, or not populated,
-            // and past hardware renewal period.
-            let renew_cert_needed = (self.ak_cert_renew_time.is_none()
-                || ak_cert_renew_elapsed > AK_CERT_RENEW_PERIOD)
-                && (attestation_report_renew_elapsed > REPORT_TIMER_PERIOD
-                    || self.attestation_report_renew_time.is_none());
+            // Renew AkCert if exceeds 24 hours since renewal, or not populated.
+            let renew_cert_needed =
+                self.ak_cert_renew_time.is_none() || ak_cert_renew_elapsed > AK_CERT_RENEW_PERIOD;
 
             tracing::debug!(renew_cert_needed, ak_cert_renew_time =? self.ak_cert_renew_time, "tpm: cert renew check");
 
@@ -1435,9 +1668,12 @@ impl Tpm {
 impl ChangeDeviceState for Tpm {
     fn start(&mut self) {}
 
-    async fn stop(&mut self) {}
+    async fn stop(&mut self) {
+        self.finish_store_writes().await;
+    }
 
     async fn reset(&mut self) {
+        self.finish_store_writes().await;
         self.control_area = ControlArea::new();
         self.current_io_command = None;
         self.requested_locality = false;
@@ -1449,7 +1685,8 @@ impl ChangeDeviceState for Tpm {
         self.tpm_engine_helper
             .initialize_tpm_engine()
             .expect("failed to send TPM startup commands");
-        pal_async::local::block_on(self.flush_pending_nvram())
+        self.flush_pending_nvram()
+            .await
             .expect("failed to flush nvram on reset");
     }
 }
@@ -1470,6 +1707,7 @@ impl ChipsetDevice for Tpm {
 
 impl PollDevice for Tpm {
     fn poll_device(&mut self, cx: &mut std::task::Context<'_>) {
+        self.poll_store_writes(cx);
         self.poll_ak_cert_request(cx)
     }
 }
@@ -1680,17 +1918,10 @@ impl MmioIntercept for Tpm {
             _ => return IoResult::Err(IoError::InvalidRegister),
         }
 
-        let res = pal_async::local::block_on(self.flush_pending_nvram());
-        if let Err(e) = res {
-            tracing::warn!(CVM_ALLOWED, "could not commit nvram to non-volatile store");
-            tracing::warn!(
-                CVM_CONFIDENTIAL,
-                error = &e as &dyn std::error::Error,
-                "could not commit nvram to non-volatile store"
-            );
-        };
-
-        IoResult::Ok
+        if self.pending_nvram.lock().is_empty() {
+            return IoResult::Ok;
+        }
+        IoResult::Defer(self.start_store_write(StoreWrite::Nvram))
     }
 
     fn get_static_regions(&mut self) -> &[(&str, RangeInclusive<u64>)] {
@@ -2181,12 +2412,28 @@ mod tests {
     use guestmem::GuestMemory;
     use pal_async::async_test;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Wake;
     use tpm_protocol::TPM_NV_INDEX_MITIGATED;
+    use tpm_protocol::tpm20proto::AlgIdEnum;
+    use tpm_protocol::tpm20proto::SessionTagEnum;
+    use tpm_protocol::tpm20proto::TPM20_RH_OWNER;
+    use tpm_protocol::tpm20proto::TPM20_RS_PW;
     use tpm_protocol::tpm20proto::TpmaNvBits;
+    use tpm_protocol::tpm20proto::protocol::NvDefineSpaceCmd;
+    use tpm_protocol::tpm20proto::protocol::TpmsNvPublic;
+    use tpm_protocol::tpm20proto::protocol::common::CmdAuth;
+    use tpm_protocol::tpm20proto::protocol::common::ReplyHeader;
     use tpm_resources::RequestAkCert;
     use tpm_resources::TpmRegisterLayout;
     use vmcore::non_volatile_store::EphemeralNonVolatileStore;
-    struct TestRequestAkCertHelper;
+    #[derive(Default)]
+    struct TestRequestAkCertHelper {
+        expected_input: Option<(bool, Option<Vec<u8>>)>,
+    }
 
     #[async_trait::async_trait]
     impl RequestAkCert for TestRequestAkCertHelper {
@@ -2198,15 +2445,42 @@ mod tests {
             _ek_pub_exponent: &[u8],
             _guest_input: &[u8],
             _is_attestation_report: bool,
-        ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(Vec::new())
+            _existing_cert: Option<&[u8]>,
+        ) -> Result<tpm_resources::AkCertRequest, Box<dyn std::error::Error + Send + Sync>>
+        {
+            if let Some((is_report, cert)) = &self.expected_input {
+                assert_eq!(_is_attestation_report, *is_report);
+                assert_eq!(_existing_cert, cert.as_deref());
+            }
+            Ok(tpm_resources::AkCertRequest {
+                data: Vec::new(),
+                has_cert: _existing_cert.is_some(),
+            })
         }
 
         async fn request_ak_cert(
             &self,
             _request: Vec<u8>,
-        ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync + 'static>> {
-            Ok(Vec::new())
+        ) -> Result<AkCertResponse, Box<dyn std::error::Error + Send + Sync + 'static>> {
+            Ok(AkCertResponse::Certificate(Vec::new()))
+        }
+    }
+
+    #[derive(Default)]
+    struct TestTpmLogger {
+        ak_cert_renewal_failures: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TpmLogger for TestTpmLogger {
+        async fn log_event_and_flush(&self, event: TpmLogEvent) {
+            self.log_event(event);
+        }
+
+        fn log_event(&self, event: TpmLogEvent) {
+            assert!(matches!(event, TpmLogEvent::AkCertRenewalFailed));
+            self.ak_cert_renewal_failures
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -2231,7 +2505,7 @@ mod tests {
             monotonic_timer,
             false,
             false,
-            TpmAkCertType::Trusted(Arc::new(TestRequestAkCertHelper), Some(true)),
+            TpmAkCertType::Trusted(Arc::new(TestRequestAkCertHelper::default()), Some(true)),
             None,
             None,
             false,
@@ -2256,10 +2530,369 @@ mod tests {
             .expect("mitigation marker NV index present");
     }
 
+    fn complete_ak_cert_request(tpm: &mut Tpm, has_cert: bool, response: AkCertResponse) {
+        // Model get_ak_cert consuming the previously registered waker.
+        tpm.waker = None;
+        tpm.async_ak_cert_request = Some(Box::pin(AkCertRequest {
+            is_renew: true,
+            start_time: std::time::SystemTime::now(),
+            has_cert,
+            fut: Box::pin(std::future::ready(Ok(response))),
+        }));
+        tpm.poll_ak_cert_request(&mut Context::from_waker(Waker::noop()));
+        assert!(tpm.async_ak_cert_request.is_none());
+        assert!(tpm.waker.is_some());
+    }
+
+    #[async_test]
+    async fn test_ready_ak_cert_response_wakes_next_request() {
+        #[derive(Default)]
+        struct WakeCounter(AtomicUsize);
+
+        impl Wake for WakeCounter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for version in [TpmVersion::V138, TpmVersion::V185] {
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
+            let key = TpmRsa2kPublic {
+                modulus: [0; 256],
+                exponent: [0; 3],
+            };
+            tpm.keys = Some(TpmKeys {
+                ak_pub: key,
+                ek_pub: key,
+            });
+            tpm.ak_cert_type =
+                TpmAkCertType::Trusted(Arc::new(TestRequestAkCertHelper::default()), Some(true));
+            tpm.allow_ak_cert_renewal = true;
+
+            for (has_cert, result) in [
+                (true, Ok(AkCertResponse::NoRenewal)),
+                (false, Ok(AkCertResponse::NoRenewal)),
+                (false, Ok(AkCertResponse::Certificate(Vec::new()))),
+                (
+                    false,
+                    Err(Box::<dyn std::error::Error + Send + Sync>::from(
+                        std::io::Error::other("test request failure"),
+                    )),
+                ),
+            ] {
+                // Starting a request consumes the stored waker. A different
+                // poll waker must replace it, including on all early returns.
+                let previous = Arc::new(WakeCounter::default());
+                tpm.waker = Some(Waker::from(previous.clone()));
+                tpm.get_ak_cert(true).unwrap();
+                assert_eq!(previous.0.load(Ordering::Relaxed), 1);
+                assert!(tpm.waker.is_none());
+                let request = tpm.async_ak_cert_request.as_mut().unwrap();
+                request.has_cert = has_cert;
+                request.fut = Box::pin(std::future::ready(result));
+
+                let next = Arc::new(WakeCounter::default());
+                let waker = Waker::from(next.clone());
+                tpm.poll_ak_cert_request(&mut Context::from_waker(&waker));
+                assert!(tpm.async_ak_cert_request.is_none());
+                assert!(tpm.waker.as_ref().unwrap().will_wake(&waker));
+
+                tpm.get_ak_cert(true).unwrap();
+                assert!(tpm.async_ak_cert_request.is_some());
+                assert_eq!(next.0.load(Ordering::Relaxed), 1);
+                assert_eq!(previous.0.load(Ordering::Relaxed), 1);
+                tpm.poll_ak_cert_request(&mut Context::from_waker(&waker));
+                assert!(tpm.async_ak_cert_request.is_none());
+            }
+        }
+    }
+
+    #[async_test]
+    async fn test_ak_cert_renewal_lifecycle() {
+        use tpm_protocol::tpm20proto::TPM20_RH_PLATFORM;
+
+        for version in [TpmVersion::V138, TpmVersion::V185] {
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
+            assert!(tpm.read_ak_cert().unwrap().is_none());
+
+            let old_time = std::time::UNIX_EPOCH;
+            tpm.ak_cert_renew_time = Some(old_time);
+            complete_ak_cert_request(&mut tpm, false, AkCertResponse::NoRenewal);
+            assert_eq!(tpm.ak_cert_renew_time, Some(old_time));
+            assert!(tpm.read_ak_cert().unwrap().is_none());
+
+            // Exercise a v1.85 index larger than the legacy 4KiB buffer.
+            let size = match version {
+                TpmVersion::V138 => 1024,
+                TpmVersion::V185 => 8192,
+            };
+            tpm.tpm_engine_helper
+                .nv_define_space(TPM20_RH_PLATFORM, 0, TPM_NV_INDEX_AIK_CERT, size)
+                .unwrap();
+            assert!(tpm.read_ak_cert().unwrap().is_none());
+            let original = vec![0xa5; usize::from(size)];
+            tpm.tpm_engine_helper
+                .write_to_nv_index(0, TPM_NV_INDEX_AIK_CERT, &original)
+                .unwrap();
+            assert_eq!(
+                tpm.read_ak_cert().unwrap().as_deref(),
+                Some(original.as_slice())
+            );
+
+            // No-renewal must not require NV write authorization or alter its bytes.
+            assert!(tpm.auth_value.is_none());
+            complete_ak_cert_request(&mut tpm, true, AkCertResponse::NoRenewal);
+            assert!(tpm.ak_cert_renew_time.unwrap() > old_time);
+            assert_eq!(tpm.read_ak_cert().unwrap().unwrap(), original);
+
+            // Merely having bytes in NV is insufficient if metadata could not be parsed.
+            tpm.ak_cert_renew_time = Some(old_time);
+            complete_ak_cert_request(&mut tpm, false, AkCertResponse::NoRenewal);
+            assert_eq!(tpm.ak_cert_renew_time, Some(old_time));
+            assert_eq!(tpm.read_ak_cert().unwrap().unwrap(), original);
+
+            tpm.auth_value = Some(0);
+            let replacement = b"replacement certificate";
+            complete_ak_cert_request(
+                &mut tpm,
+                true,
+                AkCertResponse::Certificate(replacement.to_vec()),
+            );
+            assert!(tpm.ak_cert_renew_time.unwrap() > old_time);
+            let current = tpm.read_ak_cert().unwrap().unwrap();
+            assert!(current.starts_with(replacement));
+
+            // Each new request reads the current NV data; guest reports omit it.
+            let key = TpmRsa2kPublic {
+                modulus: [0; 256],
+                exponent: [0; 3],
+            };
+            tpm.keys = Some(TpmKeys {
+                ak_pub: key,
+                ek_pub: key,
+            });
+            for is_report in [false, true] {
+                tpm.ak_cert_type = TpmAkCertType::Trusted(
+                    Arc::new(TestRequestAkCertHelper {
+                        expected_input: Some((is_report, (!is_report).then(|| current.clone()))),
+                    }),
+                    Some(true),
+                );
+                let request = tpm
+                    .create_ak_cert_request_or_attestation_report(is_report)
+                    .unwrap();
+                assert_eq!(request.has_cert, !is_report);
+            }
+
+            tpm.ak_cert_renew_time = Some(old_time);
+            complete_ak_cert_request(&mut tpm, false, AkCertResponse::Certificate(Vec::new()));
+            assert!(tpm.ak_cert_renew_time.unwrap() > old_time);
+            assert_eq!(tpm.read_ak_cert().unwrap().unwrap(), current);
+        }
+    }
+
+    #[async_test]
+    async fn test_nv_read_renews_attestation_report_without_rate_limit() {
+        use tpm_protocol::tpm20proto::protocol::NvReadCmd;
+        use tpm_protocol::tpm20proto::protocol::TpmCommand;
+
+        #[derive(Default)]
+        struct ReportHelper(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl RequestAkCert for ReportHelper {
+            fn create_ak_cert_request(
+                &self,
+                _ak_pub_modulus: &[u8],
+                _ak_pub_exponent: &[u8],
+                _ek_pub_modulus: &[u8],
+                _ek_pub_exponent: &[u8],
+                guest_input: &[u8],
+                is_attestation_report: bool,
+                existing_cert: Option<&[u8]>,
+            ) -> Result<tpm_resources::AkCertRequest, Box<dyn std::error::Error + Send + Sync>>
+            {
+                assert!(is_attestation_report);
+                assert!(existing_cert.is_none());
+                let generation = self.0.fetch_add(1, Ordering::Relaxed) as u64 + 1;
+                let mut data = generation.to_be_bytes().to_vec();
+                data.extend_from_slice(guest_input);
+                Ok(tpm_resources::AkCertRequest {
+                    data,
+                    has_cert: false,
+                })
+            }
+
+            async fn request_ak_cert(
+                &self,
+                _request: Vec<u8>,
+            ) -> Result<AkCertResponse, Box<dyn std::error::Error + Send + Sync>> {
+                panic!("NV report reads must not request an AK certificate");
+            }
+        }
+
+        for version in [TpmVersion::V138, TpmVersion::V185] {
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
+            let helper = Arc::new(ReportHelper::default());
+            tpm.ak_cert_type = TpmAkCertType::HwAttested(helper.clone());
+            tpm.allow_ak_cert_renewal = true;
+            tpm.handle_ak_cert_renewal = true;
+            tpm.auth_value = Some(0);
+            let key = TpmRsa2kPublic {
+                modulus: [0; 256],
+                exponent: [0; 3],
+            };
+            tpm.keys = Some(TpmKeys {
+                ak_pub: key,
+                ek_pub: key,
+            });
+            const REPORT_SIZE: usize = size_of::<u64>() + ATTESTATION_REPORT_DATA_SIZE;
+            tpm.tpm_engine_helper
+                .nv_define_space(
+                    TPM20_RH_PLATFORM,
+                    0,
+                    TPM_NV_INDEX_ATTESTATION_REPORT,
+                    REPORT_SIZE as u16,
+                )
+                .unwrap();
+            tpm.tpm_engine_helper
+                .nv_define_space(
+                    TPM20_RH_OWNER,
+                    0,
+                    TPM_NV_INDEX_GUEST_ATTESTATION_INPUT,
+                    ATTESTATION_REPORT_DATA_SIZE as u16,
+                )
+                .unwrap();
+
+            tpm.control_area.command_pa = 0x1000;
+            tpm.control_area.response_pa = 0x2000;
+            let command = NvReadCmd::new(
+                SessionTagEnum::Sessions.into(),
+                TPM20_RH_OWNER,
+                TPM_NV_INDEX_ATTESTATION_REPORT,
+                CmdAuth::new(TPM20_RS_PW, 0, 0, 0),
+                REPORT_SIZE as u16,
+                0,
+            );
+            for generation in 1u64..=2 {
+                let input = [generation as u8; ATTESTATION_REPORT_DATA_SIZE];
+                tpm.tpm_engine_helper
+                    .nv_write(
+                        TPM20_RH_OWNER,
+                        None,
+                        TPM_NV_INDEX_GUEST_ATTESTATION_INPUT,
+                        &input,
+                    )
+                    .unwrap();
+                tpm.rt
+                    .mem
+                    .write_at(tpm.control_area.command_pa, command.as_bytes())
+                    .unwrap();
+                if generation > 1 {
+                    tpm.attestation_report_renew_time = Some(std::time::SystemTime::now());
+                }
+                let result = tpm.mmio_write(
+                    TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + ControlArea::OFFSET_OF_START as u64,
+                    &1u32.to_le_bytes(),
+                );
+                if let IoResult::Defer(mut token) = result {
+                    complete(&mut tpm, &mut token).await;
+                } else {
+                    result.unwrap();
+                }
+
+                let mut response = [0; TPM_PAGE_SIZE];
+                tpm.rt
+                    .mem
+                    .read_at(tpm.control_area.response_pa, &mut response)
+                    .unwrap();
+                let (reply, success) =
+                    NvReadCmd::base_validate_reply(&response, SessionTagEnum::Sessions).unwrap();
+                assert!(success, "NV_Read failed: {:?}", reply.header);
+                assert_eq!(usize::from(reply.data.size.get()), REPORT_SIZE);
+                assert_eq!(
+                    &reply.data.buffer[..size_of::<u64>()],
+                    &generation.to_be_bytes()
+                );
+                assert_eq!(&reply.data.buffer[size_of::<u64>()..REPORT_SIZE], &input);
+                assert_eq!(helper.0.load(Ordering::Relaxed), generation as usize);
+            }
+        }
+    }
+
+    #[async_test]
+    async fn test_ak_cert_write_failure_preserves_renewal_time() {
+        for version in [TpmVersion::V138, TpmVersion::V185] {
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
+            let logger = Arc::new(TestTpmLogger::default());
+            tpm.logger = Some(logger.clone());
+            tpm.tpm_engine_helper
+                .nv_define_space(TPM20_RH_PLATFORM, 0, TPM_NV_INDEX_AIK_CERT, 1024)
+                .unwrap();
+            let original = vec![0xa5; 1024];
+            let replacement = b"replacement certificate";
+            let oversized = vec![0x5a; 1025];
+            let mut failures = 0;
+
+            for old_time in [None, Some(std::time::UNIX_EPOCH)] {
+                for (auth_value, data) in [(0, oversized.as_slice()), (1, replacement.as_slice())] {
+                    tpm.tpm_engine_helper
+                        .write_to_nv_index(0, TPM_NV_INDEX_AIK_CERT, &original)
+                        .unwrap();
+                    tpm.auth_value = Some(auth_value);
+                    tpm.ak_cert_renew_time = old_time;
+                    complete_ak_cert_request(
+                        &mut tpm,
+                        true,
+                        AkCertResponse::Certificate(data.to_vec()),
+                    );
+                    failures += 1;
+                    assert_eq!(tpm.ak_cert_renew_time, old_time);
+                    assert_eq!(
+                        logger.ak_cert_renewal_failures.load(Ordering::Relaxed),
+                        failures
+                    );
+                    assert_eq!(tpm.read_ak_cert().unwrap().unwrap(), original);
+
+                    tpm.auth_value = Some(0);
+                    complete_ak_cert_request(
+                        &mut tpm,
+                        true,
+                        AkCertResponse::Certificate(replacement.to_vec()),
+                    );
+                    assert!(tpm.ak_cert_renew_time > old_time);
+                    assert_eq!(
+                        logger.ak_cert_renewal_failures.load(Ordering::Relaxed),
+                        failures
+                    );
+                    let mut expected = replacement.to_vec();
+                    expected.resize(original.len(), 0);
+                    assert_eq!(tpm.read_ak_cert().unwrap().unwrap(), expected);
+                }
+            }
+        }
+    }
+
     /// Each library validates NVRAM against its compiled-in size.
     #[async_test]
     async fn test_legacy_nvram_size_rejected_for_v185() {
-        let Err(err) = new_test_tpm(TpmVersion::V185, Some(LEGACY_VTPM_SIZE), None).await else {
+        let Err(err) = new_test_tpm(
+            TpmVersion::V185,
+            Some(LEGACY_VTPM_SIZE),
+            None,
+            TpmAkCertType::None,
+            false,
+        )
+        .await
+        else {
             panic!("legacy nvram size must be rejected");
         };
 
@@ -2277,6 +2910,8 @@ mod tests {
             TpmVersion::V185,
             Some(default_vtpm_size(TpmVersion::V185)),
             Some(vec![0; LEGACY_VTPM_SIZE]),
+            TpmAkCertType::None,
+            false,
         )
         .await
         else {
@@ -2292,12 +2927,82 @@ mod tests {
     /// The 1.38 implementation must keep accepting legacy state.
     #[async_test]
     async fn test_legacy_nvram_size_allowed_for_v138() {
-        assert!(
-            new_test_tpm(TpmVersion::V138, Some(LEGACY_VTPM_SIZE), None)
+        for refresh_tpm_seeds in [false, true] {
+            let mut tpm = new_test_tpm(
+                TpmVersion::V138,
+                Some(LEGACY_VTPM_SIZE),
+                Some(vec![0; LEGACY_VTPM_SIZE]),
+                TpmAkCertType::Trusted(Arc::new(TestRequestAkCertHelper::default()), None),
+                refresh_tpm_seeds,
+            )
+            .await
+            .expect("legacy nvram size is supported by 1.38");
+
+            let result = tpm
+                .tpm_engine_helper
+                .find_nv_index(TPM_NV_INDEX_AIK_CERT)
+                .expect("find_nv_index should succeed");
+            assert_eq!(result.is_some(), refresh_tpm_seeds);
+            if let Some(result) = result {
+                let nv_bits = TpmaNvBits::from(result.nv_public.nv_public.attributes.0.get());
+                assert!(nv_bits.nv_platformcreate());
+            }
+            assert_eq!(tpm.handle_ak_cert_renewal, refresh_tpm_seeds);
+        }
+    }
+
+    #[async_test]
+    async fn test_ak_cert_creation_from_existing_nvram() {
+        for nvram_size in [LEGACY_VTPM_SIZE, STANDARD_VTPM_SIZE] {
+            for has_mitigation_marker in [false, true] {
+                let mut tpm = new_test_tpm(
+                    TpmVersion::V138,
+                    Some(nvram_size),
+                    Some(vec![0; nvram_size]),
+                    TpmAkCertType::None,
+                    false,
+                )
                 .await
-                .is_ok(),
-            "legacy nvram size is supported by 1.38"
-        );
+                .unwrap();
+                if has_mitigation_marker {
+                    tpm.tpm_engine_helper
+                        .nv_define_space(TPM20_RH_PLATFORM, 0, TPM_NV_INDEX_MITIGATED, 1)
+                        .unwrap();
+                }
+                tpm.flush_pending_nvram().await.unwrap();
+                let blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
+                assert_eq!(blob.len(), nvram_size);
+
+                // Drop the TPM instance to uninitialize the underlying
+                // platform. Otherwise the next new_test_tpm will fail.
+                drop(tpm);
+
+                for refresh_tpm_seeds in [false, true] {
+                    let mut tpm = new_test_tpm(
+                        TpmVersion::V138,
+                        Some(nvram_size),
+                        Some(blob.clone()),
+                        TpmAkCertType::Trusted(Arc::new(TestRequestAkCertHelper::default()), None),
+                        refresh_tpm_seeds,
+                    )
+                    .await
+                    .unwrap();
+
+                    let expected = nvram_size != LEGACY_VTPM_SIZE
+                        || (refresh_tpm_seeds && !has_mitigation_marker);
+                    let index = tpm
+                        .tpm_engine_helper
+                        .find_nv_index(TPM_NV_INDEX_AIK_CERT)
+                        .unwrap();
+                    assert_eq!(
+                        index.is_some(),
+                        expected,
+                        "size={nvram_size}, refresh={refresh_tpm_seeds}, marker={has_mitigation_marker}"
+                    );
+                    assert_eq!(tpm.handle_ak_cert_renewal, expected);
+                }
+            }
+        }
     }
 
     /// Each library is compiled for a fixed NVRAM size and cannot be handed a
@@ -2306,7 +3011,9 @@ mod tests {
     async fn test_default_nvram_size_initializes_both_versions() {
         for version in [TpmVersion::V138, TpmVersion::V185] {
             assert!(
-                new_test_tpm(version, None, None).await.is_ok(),
+                new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                    .await
+                    .is_ok(),
                 "default nvram size must initialize {version:?}"
             );
         }
@@ -2316,7 +3023,15 @@ mod tests {
     /// cleanly inside the library, so it must be rejected rather than used.
     #[async_test]
     async fn test_standard_nvram_size_rejected_for_v185() {
-        let Err(err) = new_test_tpm(TpmVersion::V185, Some(STANDARD_VTPM_SIZE), None).await else {
+        let Err(err) = new_test_tpm(
+            TpmVersion::V185,
+            Some(STANDARD_VTPM_SIZE),
+            None,
+            TpmAkCertType::None,
+            false,
+        )
+        .await
+        else {
             panic!("32kB nvram size must be rejected for 1.85");
         };
 
@@ -2330,6 +3045,8 @@ mod tests {
         version: TpmVersion,
         nvram_size: Option<usize>,
         nvram_blob: Option<Vec<u8>>,
+        cert_type: TpmAkCertType,
+        refresh_tpm_seeds: bool,
     ) -> Result<Tpm, TpmError> {
         let mut nvram_store = EphemeralNonVolatileStore::new_boxed();
         if let Some(blob) = nvram_blob {
@@ -2344,14 +3061,431 @@ mod tests {
             nvram_store,
             nvram_size,
             Box::new(|| std::time::Duration::new(0, 0)),
+            refresh_tpm_seeds,
             false,
-            false,
-            TpmAkCertType::None,
+            cert_type,
             None,
             None,
             false,
             guid::guid!("00000000-0000-0000-0000-000000000000"),
         )
         .await
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    enum StoreKind {
+        Ppi,
+        Nvram,
+    }
+
+    type RecordedWrites = Arc<Mutex<Vec<(StoreKind, Vec<u8>)>>>;
+
+    /// Once armed, writes wait for permission and record successful persistence.
+    struct GatedStore {
+        inner: Box<dyn NonVolatileStore>,
+        armed: Arc<AtomicBool>,
+        permits: mesh::Receiver<()>,
+        kind: StoreKind,
+        writes: RecordedWrites,
+    }
+
+    #[async_trait::async_trait]
+    impl NonVolatileStore for GatedStore {
+        async fn persist(&mut self, data: Vec<u8>) -> Result<(), NonVolatileStoreError> {
+            if self.armed.load(Ordering::SeqCst) {
+                self.permits.recv().await.unwrap();
+            }
+            self.inner.persist(data.clone()).await?;
+            if self.armed.load(Ordering::SeqCst) {
+                self.writes.lock().push((self.kind, data));
+            }
+            Ok(())
+        }
+
+        async fn restore(&mut self) -> Result<Option<Vec<u8>>, NonVolatileStoreError> {
+            self.inner.restore().await
+        }
+    }
+
+    struct GatedTpm {
+        tpm: Tpm,
+        armed: Arc<AtomicBool>,
+        ppi_permits: mesh::Sender<()>,
+        nvram_permits: mesh::Sender<()>,
+        gm: GuestMemory,
+        writes: RecordedWrites,
+    }
+
+    async fn new_gated_tpm() -> GatedTpm {
+        new_gated_tpm_with_ak_cert(TpmAkCertType::None).await
+    }
+
+    async fn new_gated_tpm_with_ak_cert(ak_cert_type: TpmAkCertType) -> GatedTpm {
+        let armed = Arc::new(AtomicBool::new(false));
+        let (ppi_permits, ppi_recv) = mesh::channel();
+        let (nvram_permits, nvram_recv) = mesh::channel();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let gated = |kind, permits| -> Box<dyn NonVolatileStore> {
+            Box::new(GatedStore {
+                inner: EphemeralNonVolatileStore::new_boxed(),
+                armed: armed.clone(),
+                permits,
+                kind,
+                writes: writes.clone(),
+            })
+        };
+        let gm = GuestMemory::allocate(0x10000);
+
+        let tpm = Tpm::new(
+            TpmVersion::V138,
+            TpmRegisterLayout::IoPort,
+            gm.clone(),
+            gated(StoreKind::Ppi, ppi_recv),
+            gated(StoreKind::Nvram, nvram_recv),
+            None,
+            Box::new(|| std::time::Duration::new(0, 0)),
+            false,
+            false,
+            ak_cert_type,
+            None,
+            None,
+            false,
+            guid::guid!("00000000-0000-0000-0000-000000000000"),
+        )
+        .await
+        .unwrap();
+
+        // Creating the TPM writes to the stores; gate only what comes after.
+        armed.store(true, Ordering::SeqCst);
+        GatedTpm {
+            tpm,
+            armed,
+            ppi_permits,
+            nvram_permits,
+            gm,
+            writes,
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn issue_ppi_write(tpm: &mut Tpm, operation: u32) -> DeferredToken {
+        let port = TPM_DEVICE_IO_PORT_RANGE_BEGIN;
+        tpm.io_write(
+            port + TPM_DEVICE_IO_PORT_CONTROL_OFFSET,
+            &TpmIoCommand::PPI_SET_OPERATION.0.to_le_bytes(),
+        )
+        .unwrap();
+        match tpm.io_write(
+            port + TPM_DEVICE_IO_PORT_DATA_OFFSET,
+            &operation.to_le_bytes(),
+        ) {
+            IoResult::Defer(token) => token,
+            _ => panic!("a PPI write must defer its I/O"),
+        }
+    }
+
+    fn define_nv_index(tpm: &mut Tpm, gm: &GuestMemory) -> DeferredToken {
+        let public = TpmsNvPublic::new(
+            0x01500100,
+            AlgIdEnum::SHA256.into(),
+            TpmaNvBits::new()
+                .with_nv_ownerread(true)
+                .with_nv_ownerwrite(true),
+            &[],
+            8,
+        )
+        .unwrap();
+        let command = NvDefineSpaceCmd::new(
+            SessionTagEnum::Sessions.into(),
+            TPM20_RH_OWNER,
+            CmdAuth::new(TPM20_RS_PW, 0, 0, 0),
+            0,
+            public,
+        )
+        .unwrap();
+        const COMMAND_ADDRESS: u32 = 0x1000;
+        gm.write_at(COMMAND_ADDRESS.into(), &command.serialize())
+            .unwrap();
+        let port = TPM_DEVICE_IO_PORT_RANGE_BEGIN;
+        tpm.io_write(
+            port + TPM_DEVICE_IO_PORT_CONTROL_OFFSET,
+            &TpmIoCommand::MAP_SHARED_MEMORY.0.to_le_bytes(),
+        )
+        .unwrap();
+        tpm.io_write(
+            port + TPM_DEVICE_IO_PORT_DATA_OFFSET,
+            &COMMAND_ADDRESS.to_le_bytes(),
+        )
+        .unwrap();
+        let result = tpm.mmio_write(
+            TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + ControlArea::OFFSET_OF_START as u64,
+            &1u32.to_le_bytes(),
+        );
+        let reply: ReplyHeader = gm
+            .read_plain(u64::from(COMMAND_ADDRESS) + TPM_PAGE_SIZE as u64)
+            .unwrap();
+        assert!(
+            reply
+                .base_validation(
+                    SessionTagEnum::Sessions.into(),
+                    size_of::<ReplyHeader>() as u32,
+                )
+                .unwrap(),
+            "NV_DefineSpace failed: {reply:?}"
+        );
+        match result {
+            IoResult::Defer(token) => token,
+            _ => panic!("a successful NV_DefineSpace must defer until persisted"),
+        }
+    }
+
+    /// Drives the TPM until `token` completes.
+    async fn complete(tpm: &mut Tpm, token: &mut DeferredToken) {
+        std::future::poll_fn(|cx| {
+            tpm.poll_device(cx);
+            token.poll_write(cx)
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A PPI write must not wait for the store inside the I/O handler: the
+    /// store can depend on a thread that is itself waiting for this device's
+    /// lock.
+    #[async_test]
+    async fn ppi_write_defers_instead_of_blocking() {
+        let GatedTpm {
+            mut tpm,
+            armed: _armed,
+            ppi_permits,
+            nvram_permits: _nvram_permits,
+            writes,
+            ..
+        } = new_gated_tpm().await;
+        let waker = Arc::new(CountingWaker::default());
+        tpm.poll_device(&mut Context::from_waker(&waker.clone().into()));
+        let woken_before = waker.0.load(Ordering::SeqCst);
+
+        let mut token = issue_ppi_write(&mut tpm, 5);
+        assert!(
+            waker.0.load(Ordering::SeqCst) > woken_before,
+            "the write must be polled"
+        );
+
+        tpm.poll_device(&mut Context::from_waker(&waker.clone().into()));
+        assert!(
+            token
+                .poll_write(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        assert!(writes.lock().is_empty());
+        ppi_permits.send(());
+        complete(&mut tpm, &mut token).await;
+        let writes = writes.lock();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, StoreKind::Ppi);
+        assert_eq!(
+            persist_restore::deserialize_ppi_state(writes[0].1.clone())
+                .unwrap()
+                .pending_ppi_operation,
+            PpiOperation(5)
+        );
+    }
+
+    #[async_test]
+    async fn ppi_write_after_empty_ak_certificate_wakes_device() {
+        let GatedTpm {
+            mut tpm,
+            armed: _armed,
+            ppi_permits,
+            nvram_permits: _nvram_permits,
+            ..
+        } = new_gated_tpm_with_ak_cert(TpmAkCertType::Trusted(
+            Arc::new(TestRequestAkCertHelper::default()),
+            Some(true),
+        ))
+        .await;
+        let waker = Arc::new(CountingWaker::default());
+        let task_waker = waker.clone().into();
+        let mut cx = Context::from_waker(&task_waker);
+
+        // The certificate provider returns an empty response on the initial poll.
+        tpm.poll_device(&mut cx);
+        let before = waker.0.load(Ordering::SeqCst);
+        let mut token = issue_ppi_write(&mut tpm, 5);
+        assert!(
+            waker.0.load(Ordering::SeqCst) > before,
+            "a deferred write must schedule polling after an empty certificate response"
+        );
+
+        tpm.poll_device(&mut cx);
+        assert!(token.poll_write(&mut cx).is_pending());
+        let before = waker.0.load(Ordering::SeqCst);
+        ppi_permits.send(());
+        assert!(
+            waker.0.load(Ordering::SeqCst) > before,
+            "the store must wake the device when it can finish"
+        );
+        complete(&mut tpm, &mut token).await;
+    }
+
+    /// Committing NVRAM after a register write defers the I/O until the store
+    /// has it, and a write with nothing to commit completes at once.
+    #[async_test]
+    async fn nvram_commit_defers_instead_of_blocking() {
+        let GatedTpm {
+            mut tpm,
+            armed: _armed,
+            ppi_permits: _ppi_permits,
+            nvram_permits,
+            gm,
+            writes,
+        } = new_gated_tpm().await;
+        tpm.poll_device(&mut Context::from_waker(Waker::noop()));
+        let cancel = TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + ControlArea::OFFSET_OF_CANCEL as u64;
+
+        assert!(matches!(
+            tpm.mmio_write(cancel, &0u32.to_le_bytes()),
+            IoResult::Ok
+        ));
+
+        let mut token = define_nv_index(&mut tpm, &gm);
+        tpm.poll_device(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            token
+                .poll_write(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        assert!(writes.lock().is_empty());
+        nvram_permits.send(());
+        complete(&mut tpm, &mut token).await;
+        let writes = writes.lock();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, StoreKind::Nvram);
+        assert!(!writes[0].1.is_empty());
+    }
+
+    /// Writes issued while one is running wait for it and then run in arrival
+    /// order, whichever store each one targets.
+    #[async_test]
+    async fn queued_store_writes_run_in_arrival_order() {
+        let GatedTpm {
+            mut tpm,
+            armed: _armed,
+            ppi_permits,
+            nvram_permits,
+            gm,
+            writes,
+        } = new_gated_tpm().await;
+        tpm.poll_device(&mut Context::from_waker(Waker::noop()));
+        let pending =
+            |token: &mut DeferredToken| token.poll_write(&mut Context::from_waker(Waker::noop()));
+
+        let mut first = issue_ppi_write(&mut tpm, 7);
+        let mut second = define_nv_index(&mut tpm, &gm);
+        let mut third = issue_ppi_write(&mut tpm, 9);
+
+        // The NVRAM store is free to go, but its write must wait behind the
+        // running PPI write.
+        nvram_permits.send(());
+        tpm.poll_device(&mut Context::from_waker(Waker::noop()));
+        assert!(pending(&mut first).is_pending());
+        assert!(pending(&mut second).is_pending());
+        assert!(pending(&mut third).is_pending());
+        assert!(writes.lock().is_empty());
+
+        // Finishing the PPI write runs the NVRAM write next, which completes
+        // with the permit it already has, and only then the second PPI write.
+        ppi_permits.send(());
+        complete(&mut tpm, &mut first).await;
+        tpm.poll_device(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(pending(&mut second), Poll::Ready(Ok(()))),
+            "the NVRAM write runs second"
+        );
+        assert!(pending(&mut third).is_pending());
+        assert!(matches!(
+            writes.lock().as_slice(),
+            [(StoreKind::Ppi, _), (StoreKind::Nvram, _)]
+        ));
+
+        ppi_permits.send(());
+        complete(&mut tpm, &mut third).await;
+        let writes = writes.lock();
+        assert!(matches!(
+            writes.as_slice(),
+            [
+                (StoreKind::Ppi, _),
+                (StoreKind::Nvram, _),
+                (StoreKind::Ppi, _)
+            ]
+        ));
+        assert_eq!(
+            persist_restore::deserialize_ppi_state(writes[0].1.clone())
+                .unwrap()
+                .pending_ppi_operation,
+            PpiOperation(7)
+        );
+        assert!(!writes[1].1.is_empty());
+        assert_eq!(
+            persist_restore::deserialize_ppi_state(writes[2].1.clone())
+                .unwrap()
+                .pending_ppi_operation,
+            PpiOperation(9)
+        );
+    }
+
+    /// Stop waits for both the running write and writes queued behind it.
+    #[async_test]
+    async fn stop_finishes_a_running_store_write() {
+        let GatedTpm {
+            mut tpm,
+            armed: _armed,
+            ppi_permits,
+            nvram_permits,
+            gm,
+            writes,
+        } = new_gated_tpm().await;
+        tpm.poll_device(&mut Context::from_waker(Waker::noop()));
+        let mut first = define_nv_index(&mut tpm, &gm);
+        let mut second = issue_ppi_write(&mut tpm, 9);
+        let waker = Arc::new(CountingWaker::default());
+        let task_waker = waker.clone().into();
+        let mut cx = Context::from_waker(&task_waker);
+        let mut stop = Box::pin(tpm.stop());
+        assert!(stop.as_mut().poll(&mut cx).is_pending());
+        assert!(first.poll_write(&mut cx).is_pending());
+        assert!(second.poll_write(&mut cx).is_pending());
+        assert!(writes.lock().is_empty());
+
+        let before = waker.0.load(Ordering::SeqCst);
+        nvram_permits.send(());
+        assert!(waker.0.load(Ordering::SeqCst) > before);
+        assert!(stop.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(first.poll_write(&mut cx), Poll::Ready(Ok(()))));
+        assert!(second.poll_write(&mut cx).is_pending());
+        assert!(matches!(writes.lock().as_slice(), [(StoreKind::Nvram, _)]));
+
+        ppi_permits.send(());
+        stop.await;
+        second.write_future().await.unwrap();
+        assert!(matches!(
+            writes.lock().as_slice(),
+            [(StoreKind::Nvram, _), (StoreKind::Ppi, _)]
+        ));
     }
 }

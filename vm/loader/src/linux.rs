@@ -3,6 +3,8 @@
 
 //! Linux specific loader definitions and implementation.
 
+pub mod mptable_boot;
+
 use crate::common::ChunkBuf;
 use crate::common::ImportFileRegion;
 use crate::common::ImportFileRegionError;
@@ -14,6 +16,7 @@ use crate::importer::BootPageAcceptance;
 use crate::importer::GuestArch;
 use crate::importer::ImageLoad;
 use crate::importer::X86Register;
+use crate::mptable;
 use aarch64defs::Cpsr64;
 use aarch64defs::IntermPhysAddrSize;
 use aarch64defs::SctlrEl1;
@@ -30,7 +33,7 @@ use page_table::x64::IdentityMapBuilder;
 use page_table::x64::PAGE_TABLE_MAX_BYTES;
 use page_table::x64::PAGE_TABLE_MAX_COUNT;
 use page_table::x64::PageTable;
-use page_table::x64::align_up_to_large_page_size;
+use page_table::x64::X64_LARGE_PAGE_SIZE;
 use page_table::x64::align_up_to_page_size;
 use std::ffi::CString;
 use std::io::Read;
@@ -113,7 +116,7 @@ fn build_zero_page(
     //
     // The RSDP lives at the fixed 0xe0000 and the tables it points to live in
     // reclaimable ACPI memory below; the kernel discovers the RSDP via its
-    // legacy scan, so no `acpi_rsdp_addr` (Linux 5.0+) is required. The SMBIOS
+    // legacy scan, so no `acpi_rsdp_addr` (Linux 4.20+) is required. The SMBIOS
     // structure table sits just above the ACPI tables in its own reserved
     // region so it can grow well past the 64 KiB F-segment.
     const ONE_MB: u64 = 0x100000;
@@ -207,6 +210,8 @@ pub enum Error {
     Importer(#[source] anyhow::Error),
     #[error("failed to import initrd")]
     ImportInitrd(#[source] ImportFileRegionError),
+    #[error("initrd address after kernel {0:#x} cannot be aligned to 2 MiB")]
+    InitrdAddressTooHigh(u64),
     #[error("failed to import bzImage payload")]
     ImportBzImage(#[source] ImportFileRegionError),
     #[error("PageTableBuilder: {0}")]
@@ -221,6 +226,25 @@ pub enum Error {
     TooManyMemoryRanges(usize),
     #[error("acpi tables are empty")]
     EmptyAcpiTables,
+    #[error("MP-table Linux direct boot requires an uncompressed ELF kernel")]
+    MpTableRequiresElf,
+    #[error("failed to construct MP tables")]
+    MpTable(#[from] mptable::Error),
+    #[error("MP table ending at {table_end:#x} overlaps the GDT at {gdt_addr:#x}")]
+    MpTableOverlap { table_end: usize, gdt_addr: u64 },
+    #[error("invalid MP-table reserved memory range {start:#x}..{end:#x}")]
+    InvalidReservedMemoryRange { start: u64, end: u64 },
+    #[error(
+        "MP-table boot image range {image_start:#x}..{image_end:#x} overlaps reserved range {reserved_start:#x}..{reserved_end:#x}"
+    )]
+    MpTableImageOverlap {
+        image_start: u64,
+        image_end: u64,
+        reserved_start: u64,
+        reserved_end: u64,
+    },
+    #[error("the memory layout cannot represent the fixed MP-table platform ranges")]
+    InvalidMpTableMemoryLayout,
 }
 
 /// ACPI tables to place in guest memory: a one-page RSDP plus the tables it
@@ -259,8 +283,8 @@ const LOW_METADATA_END: u64 = CR3_BASE + PAGE_TABLE_MAX_BYTES as u64;
 const ACPI_TABLES_BASE: u64 = LOW_METADATA_END + 0x1000;
 /// The RSDP is pinned at the fixed 0xe0000 so the kernel's legacy RSDP scan of
 /// `[0xe0000, 0x100000)` finds it, with no dependency on
-/// `boot_params.acpi_rsdp_addr` (Linux 5.0+).
-const RSDP_BASE: u64 = 0xe0000;
+/// `boot_params.acpi_rsdp_addr` (Linux 4.20+).
+pub const RSDP_BASE: u64 = 0xe0000;
 /// The x86 kernel brute-force scans the F-segment `[0xf0000, 0x100000)` for the
 /// SMBIOS `_SM3_` DMI anchor, so the 24-byte entry point is pinned there. Its
 /// 64-bit structure-table pointer lets the (potentially large) structure table
@@ -346,20 +370,31 @@ pub struct LoadInfo {
     pub bzimage_setup_header: Option<defs::setup_header>,
 }
 
-fn import_snp_boot_pages(
+/// The SEV-SNP pages that a Linux guest needs on every boot path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnpGuestPages {
+    /// The GPA of the secrets page.
+    pub secrets: u64,
+    /// The GPA of the CPUID page.
+    pub cpuid: u64,
+    /// The GPA of the `cc_blob_sev_info` page that points to the other two.
+    pub cc_blob: u64,
+}
+
+/// Imports the secrets, CPUID, and CC-blob pages at three pages from `base`.
+fn import_snp_guest_pages(
     importer: &mut impl ImageLoad<X86Register>,
-    range: MemoryRange,
-) -> Result<u64, Error> {
-    assert_eq!(range.len(), SNP_BOOT_PAGE_COUNT * HV_PAGE_SIZE);
-    let secrets_address = range.start();
-    let cpuid_address = range.start() + HV_PAGE_SIZE;
-    let cc_blob_address = range.start() + 2 * HV_PAGE_SIZE;
-    let cc_setup_data_address = range.start() + 3 * HV_PAGE_SIZE;
-    let vmsa_address = range.start() + 4 * HV_PAGE_SIZE;
+    base: u64,
+) -> Result<SnpGuestPages, Error> {
+    let pages = SnpGuestPages {
+        secrets: base,
+        cpuid: base + HV_PAGE_SIZE,
+        cc_blob: base + 2 * HV_PAGE_SIZE,
+    };
 
     importer
         .import_pages(
-            secrets_address / HV_PAGE_SIZE,
+            pages.secrets / HV_PAGE_SIZE,
             1,
             "linux-snp-secrets",
             BootPageAcceptance::SecretsPage,
@@ -384,7 +419,7 @@ fn import_snp_boot_pages(
     cpuid_page.count = crate::cpuid::SNP_REQUIRED_CPUID_LEAF_LIST_PARAVISOR.len() as u32;
     importer
         .import_pages(
-            cpuid_address / HV_PAGE_SIZE,
+            pages.cpuid / HV_PAGE_SIZE,
             1,
             "linux-snp-cpuid",
             BootPageAcceptance::CpuidPage,
@@ -396,16 +431,16 @@ fn import_snp_boot_pages(
         magic: defs::CC_BLOB_SEV_INFO_MAGIC,
         version: 0,
         _reserved: 0,
-        secrets_phys: secrets_address,
+        secrets_phys: pages.secrets,
         secrets_len: HV_PAGE_SIZE as u32,
         _rsvd1: 0,
-        cpuid_phys: cpuid_address,
+        cpuid_phys: pages.cpuid,
         cpuid_len: HV_PAGE_SIZE as u32,
         _rsvd2: 0,
     };
     importer
         .import_pages(
-            cc_blob_address / HV_PAGE_SIZE,
+            pages.cc_blob / HV_PAGE_SIZE,
             1,
             "linux-snp-cc-blob",
             BootPageAcceptance::Exclusive,
@@ -413,8 +448,20 @@ fn import_snp_boot_pages(
         )
         .map_err(Error::Importer)?;
 
-    let cc_blob_address = u32::try_from(cc_blob_address)
-        .map_err(|_| Error::SnpCcBlobAddressTooHigh(cc_blob_address))?;
+    Ok(pages)
+}
+
+fn import_snp_boot_pages(
+    importer: &mut impl ImageLoad<X86Register>,
+    range: MemoryRange,
+) -> Result<u64, Error> {
+    assert_eq!(range.len(), SNP_BOOT_PAGE_COUNT * HV_PAGE_SIZE);
+    let pages = import_snp_guest_pages(importer, range.start())?;
+    let cc_setup_data_address = range.start() + 3 * HV_PAGE_SIZE;
+    let vmsa_address = range.start() + 4 * HV_PAGE_SIZE;
+
+    let cc_blob_address =
+        u32::try_from(pages.cc_blob).map_err(|_| Error::SnpCcBlobAddressTooHigh(pages.cc_blob))?;
     let cc_setup_data = defs::cc_setup_data {
         header: defs::setup_data {
             next: 0,
@@ -450,6 +497,12 @@ fn check_address_alignment(address: u64) -> Result<(), Error> {
     }
 }
 
+fn align_initrd_after_kernel(next_addr: u64) -> Result<u64, Error> {
+    next_addr
+        .checked_next_multiple_of(X64_LARGE_PAGE_SIZE)
+        .ok_or(Error::InitrdAddressTooHigh(next_addr))
+}
+
 /// Import initrd
 fn import_initrd<R: GuestArch>(
     initrd: Option<InitrdConfig<'_>>,
@@ -459,7 +512,7 @@ fn import_initrd<R: GuestArch>(
     let initrd_info = match initrd {
         Some(cfg) => {
             let initrd_address = match cfg.initrd_address {
-                InitrdAddressType::AfterKernel => align_up_to_large_page_size(next_addr),
+                InitrdAddressType::AfterKernel => align_initrd_after_kernel(next_addr)?,
                 InitrdAddressType::Address(addr) => addr,
             };
 
@@ -655,29 +708,7 @@ fn import_config(
     }
 
     import_default_gdt(importer, GDT_BASE / HV_PAGE_SIZE).map_err(Error::Importer)?;
-    let mut page_table_work_buffer: Vec<PageTable> =
-        vec![PageTable::new_zeroed(); PAGE_TABLE_MAX_COUNT];
-    let mut page_table: Vec<u8> = vec![0; PAGE_TABLE_MAX_BYTES];
-    let mut page_table_builder = IdentityMapBuilder::new(
-        CR3_BASE,
-        IdentityMapSize::Size4Gb,
-        page_table_work_buffer.as_mut_slice(),
-        page_table.as_mut_slice(),
-    )?;
-    if let Some(snp_boot) = snp_boot {
-        page_table_builder = page_table_builder.with_confidential_bit(snp_boot.c_bit.into());
-    }
-    let page_table = page_table_builder.build();
-    assert!((page_table.len() as u64).is_multiple_of(HV_PAGE_SIZE));
-    importer
-        .import_pages(
-            CR3_BASE / HV_PAGE_SIZE,
-            page_table.len() as u64 / HV_PAGE_SIZE,
-            "linux-pagetables",
-            BootPageAcceptance::Exclusive,
-            page_table,
-        )
-        .map_err(Error::Importer)?;
+    import_identity_map(importer, snp_boot)?;
 
     if acpi.tables.is_empty() {
         return Err(Error::EmptyAcpiTables);
@@ -730,32 +761,16 @@ fn import_config(
         .map_err(Error::Importer)?;
 
     // Set common X64 registers. Segments already set by default gdt.
+    import_long_mode_registers(importer)?;
     let mut import_reg = |register| {
         importer
             .import_vp_register(register)
             .map_err(Error::Importer)
     };
 
-    import_reg(X86Register::Cr0(x86defs::X64_CR0_PG | x86defs::X64_CR0_PE))?;
-    import_reg(X86Register::Cr3(CR3_BASE))?;
-    import_reg(X86Register::Cr4(x86defs::X64_CR4_PAE))?;
-    import_reg(X86Register::Efer(
-        x86defs::X64_EFER_SCE
-            | x86defs::X64_EFER_LME
-            | x86defs::X64_EFER_LMA
-            | x86defs::X64_EFER_NXE,
-    ))?;
-    import_reg(X86Register::Pat(x86defs::X86X_MSR_DEFAULT_PAT))?;
-
     // Set rip to entry point and rsi to zero page.
     import_reg(X86Register::Rip(load_info.kernel.entrypoint))?;
     import_reg(X86Register::Rsi(ZERO_PAGE_BASE))?;
-
-    // No firmware will set MTRR values for the BSP.  Replicate what UEFI does here.
-    // (enable MTRRs, default MTRR is uncached, and set lowest 640KB as WB)
-    import_reg(X86Register::MtrrDefType(0xc00))?;
-    import_reg(X86Register::MtrrFix64k00000(0x0606060606060606))?;
-    import_reg(X86Register::MtrrFix16k80000(0x0606060606060606))?;
 
     if let Some(smbios) = smbios {
         // The `_SM3_` entry point (anchor) goes in the F-segment for the
@@ -786,6 +801,84 @@ fn import_config(
     }
 
     Ok(())
+}
+
+/// Imports the 4-GiB identity map at `CR3_BASE`, with the C-bit for SNP.
+fn import_identity_map(
+    importer: &mut impl ImageLoad<X86Register>,
+    snp_boot: Option<SnpBootConfig>,
+) -> Result<(), Error> {
+    let mut page_table_work_buffer: Vec<PageTable> =
+        vec![PageTable::new_zeroed(); PAGE_TABLE_MAX_COUNT];
+    let mut page_table: Vec<u8> = vec![0; PAGE_TABLE_MAX_BYTES];
+    let mut page_table_builder = IdentityMapBuilder::new(
+        CR3_BASE,
+        IdentityMapSize::Size4Gb,
+        page_table_work_buffer.as_mut_slice(),
+        page_table.as_mut_slice(),
+    )?;
+    if let Some(snp_boot) = snp_boot {
+        page_table_builder = page_table_builder.with_confidential_bit(snp_boot.c_bit.into());
+    }
+    let page_table = page_table_builder.build();
+    assert!((page_table.len() as u64).is_multiple_of(HV_PAGE_SIZE));
+    importer
+        .import_pages(
+            CR3_BASE / HV_PAGE_SIZE,
+            page_table.len() as u64 / HV_PAGE_SIZE,
+            "linux-pagetables",
+            BootPageAcceptance::Exclusive,
+            page_table,
+        )
+        .map_err(Error::Importer)
+}
+
+/// Imports the long-mode control registers, PAT, and MTRRs that use the GDT
+/// at `GDT_BASE` and the identity map at `CR3_BASE`.
+fn import_long_mode_registers(importer: &mut impl ImageLoad<X86Register>) -> Result<(), Error> {
+    let mut import_reg = |register| {
+        importer
+            .import_vp_register(register)
+            .map_err(Error::Importer)
+    };
+
+    import_reg(X86Register::Cr0(x86defs::X64_CR0_PG | x86defs::X64_CR0_PE))?;
+    import_reg(X86Register::Cr3(CR3_BASE))?;
+    import_reg(X86Register::Cr4(x86defs::X64_CR4_PAE))?;
+    import_reg(X86Register::Efer(
+        x86defs::X64_EFER_SCE
+            | x86defs::X64_EFER_LME
+            | x86defs::X64_EFER_LMA
+            | x86defs::X64_EFER_NXE,
+    ))?;
+    import_reg(X86Register::Pat(x86defs::X86X_MSR_DEFAULT_PAT))?;
+
+    // No firmware will set MTRR values for the BSP.  Replicate what UEFI does here.
+    // (enable MTRRs, default MTRR is uncached, and set lowest 640KB as WB)
+    import_reg(X86Register::MtrrDefType(0xc00))?;
+    import_reg(X86Register::MtrrFix64k00000(0x0606060606060606))?;
+    import_reg(X86Register::MtrrFix16k80000(0x0606060606060606))?;
+    Ok(())
+}
+
+/// Imports the initial state for a 64-bit SEV-SNP boot stage that runs before
+/// Linux, such as a bootshim that starts the Linux EFI stub.
+///
+/// This imports a GDT, a 4-GiB identity map with the C-bit, the SEV-SNP guest
+/// pages, and the long-mode registers. It does not build a zero page. The
+/// caller sets RIP and any argument registers.
+///
+/// Returns the SNP guest pages and the end of the low memory that this uses.
+pub fn import_snp_boot_stage(
+    importer: &mut impl ImageLoad<X86Register>,
+    snp_boot: SnpBootConfig,
+) -> Result<(SnpGuestPages, u64), Error> {
+    import_default_gdt(importer, GDT_BASE / HV_PAGE_SIZE).map_err(Error::Importer)?;
+    import_identity_map(importer, Some(snp_boot))?;
+    let pages_base = align_up_to_page_size(LOW_METADATA_END);
+    let pages = import_snp_guest_pages(importer, pages_base)?;
+    import_long_mode_registers(importer)?;
+    Ok((pages, pages_base + 3 * HV_PAGE_SIZE))
 }
 
 /// Place the ACPI tables, SMBIOS tables, boot metadata, zero page, and initial
@@ -1144,6 +1237,7 @@ mod tests {
     use crate::importer::IsolationConfig;
     use crate::importer::ParameterAreaIndex;
     use crate::importer::StartupMemoryType;
+    use std::io::Cursor;
     use test_with_tracing::test;
     use zerocopy::FromBytes;
 
@@ -1708,5 +1802,152 @@ mod tests {
             ),
             Err(Error::LowTablesTooLarge(..))
         ));
+    }
+
+    /// Builds a minimal little-endian x86-64 ELF executable with one `PT_LOAD`
+    /// program header, and no file contents, for each `(paddr, memsz)` in
+    /// `load_segments`.
+    fn test_elf(entrypoint: u64, load_segments: &[(u64, u64)]) -> Cursor<Vec<u8>> {
+        use object::LittleEndian;
+        use object::U16;
+        use object::U32;
+        use object::U64;
+        use object::elf;
+
+        let header_size = size_of::<elf::FileHeader64<LittleEndian>>();
+        let header = elf::FileHeader64::<LittleEndian> {
+            e_ident: elf::Ident {
+                magic: elf::ELFMAG,
+                class: elf::ELFCLASS64,
+                data: elf::ELFDATA2LSB,
+                version: elf::EV_CURRENT,
+                os_abi: elf::ELFOSABI_NONE,
+                abi_version: 0,
+                padding: [0; 7],
+            },
+            e_type: U16::new(LittleEndian, elf::ET_EXEC),
+            e_machine: U16::new(LittleEndian, elf::EM_X86_64),
+            e_version: U32::new(LittleEndian, elf::EV_CURRENT.into()),
+            e_entry: U64::new(LittleEndian, entrypoint),
+            e_phoff: U64::new(LittleEndian, header_size as u64),
+            e_shoff: U64::new(LittleEndian, 0),
+            e_flags: U32::new(LittleEndian, 0),
+            e_ehsize: U16::new(LittleEndian, header_size as u16),
+            e_phentsize: U16::new(
+                LittleEndian,
+                size_of::<elf::ProgramHeader64<LittleEndian>>() as u16,
+            ),
+            e_phnum: U16::new(LittleEndian, load_segments.len().try_into().unwrap()),
+            e_shentsize: U16::new(
+                LittleEndian,
+                size_of::<elf::SectionHeader64<LittleEndian>>() as u16,
+            ),
+            e_shnum: U16::new(LittleEndian, 0),
+            e_shstrndx: U16::new(LittleEndian, 0),
+        };
+        let mut image = object::pod::bytes_of(&header).to_vec();
+        for &(paddr, memsz) in load_segments {
+            let program_header = elf::ProgramHeader64::<LittleEndian> {
+                p_type: U32::new(LittleEndian, elf::PT_LOAD),
+                p_flags: U32::new(LittleEndian, elf::PF_R | elf::PF_X),
+                p_offset: U64::new(LittleEndian, 0),
+                p_vaddr: U64::new(LittleEndian, paddr),
+                p_paddr: U64::new(LittleEndian, paddr),
+                p_filesz: U64::new(LittleEndian, 0),
+                p_memsz: U64::new(LittleEndian, memsz),
+                p_align: U64::new(LittleEndian, HV_PAGE_SIZE),
+            };
+            image.extend_from_slice(object::pod::bytes_of(&program_header));
+        }
+        Cursor::new(image)
+    }
+
+    #[test]
+    fn elf_without_load_segments_is_rejected() {
+        let mut importer = RecordingImporter::default();
+        let mut kernel_image = test_elf(KERNEL_BASE, &[]);
+        let error = load_kernel_and_initrd_x64(&mut importer, &mut kernel_image, KERNEL_BASE, None)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::ElfLoader(crate::elf::Error::NoLoadableSegments)
+        ));
+        assert!(importer.imports.is_empty());
+    }
+
+    #[test]
+    fn mptable_loader_rejects_elf_without_load_segments() {
+        let mut importer = RecordingImporter::default();
+        let mut kernel_image = test_elf(KERNEL_BASE, &[]);
+        let config = mptable::MpTableConfig {
+            apic_ids: &[0],
+            level_triggered_irqs: &[],
+        };
+        let error = mptable_boot::load_x86_mptable(
+            &mut importer,
+            &mut kernel_image,
+            None,
+            &CString::new("").unwrap(),
+            &make_layout(256 * MB),
+            &config,
+            &[],
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::ElfLoader(crate::elf::Error::NoLoadableSegments)
+        ));
+        assert!(importer.imports.is_empty());
+    }
+
+    #[test]
+    fn elf_with_only_empty_load_segment_is_rejected() {
+        let mut importer = RecordingImporter::default();
+        let mut kernel_image = test_elf(KERNEL_BASE + 1, &[(KERNEL_BASE + 1, 0)]);
+        let error = load_kernel_and_initrd_x64(&mut importer, &mut kernel_image, KERNEL_BASE, None)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::ElfLoader(crate::elf::Error::NoLoadableSegments)
+        ));
+        assert!(importer.imports.is_empty());
+    }
+
+    #[test]
+    fn elf_entrypoint_outside_load_segments_is_rejected() {
+        let mut importer = RecordingImporter::default();
+        let mut kernel_image = test_elf(
+            KERNEL_BASE + HV_PAGE_SIZE,
+            &[
+                (KERNEL_BASE, HV_PAGE_SIZE),
+                (KERNEL_BASE + 2 * HV_PAGE_SIZE, HV_PAGE_SIZE),
+            ],
+        );
+        let error = load_kernel_and_initrd_x64(&mut importer, &mut kernel_image, KERNEL_BASE, None)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::ElfLoader(crate::elf::Error::EntryPointNotInLoadableSegment { .. })
+        ));
+        assert!(importer.imports.is_empty());
+    }
+
+    #[test]
+    fn initrd_after_kernel_alignment_overflow_is_rejected() {
+        let mut importer = RecordingImporter::default();
+        let mut initrd = Cursor::new([0]);
+        let error = import_initrd(
+            Some(InitrdConfig {
+                initrd_address: InitrdAddressType::AfterKernel,
+                initrd: &mut initrd,
+                size: 1,
+            }),
+            u64::MAX - HV_PAGE_SIZE + 1,
+            &mut importer,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::InitrdAddressTooHigh(_)));
+        assert!(importer.imports.is_empty());
     }
 }

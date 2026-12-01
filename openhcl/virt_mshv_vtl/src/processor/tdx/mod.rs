@@ -75,6 +75,7 @@ use virt_support_apic::ApicClient;
 use virt_support_apic::OffloadNotSupported;
 use virt_support_x86emu::emulate::EmulatedMemoryOperation;
 use virt_support_x86emu::emulate::EmulatorSupport as X86EmulatorSupport;
+use virt_support_x86emu::emulate::MemoryOpOutcome;
 use virt_support_x86emu::emulate::TranslateMode;
 use virt_support_x86emu::emulate::emulate_insn_memory_op;
 use virt_support_x86emu::emulate::emulate_io;
@@ -559,6 +560,7 @@ struct TdxVtl {
 pub struct TdxEmulationCache {
     segs: [Option<SegmentRegister>; 6],
     cr0: Option<u64>,
+    cr4: Option<u64>,
 }
 
 #[derive(Inspect, Default)]
@@ -673,6 +675,10 @@ impl HardwareIsolatedBacking for TdxBacked {
         vtl: GuestVtl,
         event: HvX64PendingExceptionEvent,
     ) {
+        if event.vector() == u16::from(x86defs::Exception::PAGE_FAULT.0) {
+            this.runner.set_cr2(event.exception_parameter());
+        }
+
         let new_intr = InterruptionInformation::new()
             .with_valid(true)
             .with_deliver_error_code(event.deliver_error_code())
@@ -994,11 +1000,11 @@ impl hv1_emulator::VtlProtectAccess for UntrustedSynicVtlProts<'_> {
         gpn: u64,
         _check_perms: hvdef::HvMapGpaFlags,
         _new_perms: Option<hvdef::HvMapGpaFlags>,
-    ) -> Result<guestmem::LockedPages, HvError> {
+    ) -> Result<guestmem::UserLockedPages, HvError> {
         // Overlay pages are written through the returned locked pages, so lock
         // them for write.
         self.0
-            .lock_gpns(guestmem::AccessType::Write, false, &[gpn])
+            .lock_user_gpns(guestmem::AccessType::Write, &[gpn])
             .map_err(|_| HvError::OperationFailed)
     }
 
@@ -3040,6 +3046,13 @@ impl<T: CpuIo> X86EmulatorSupport for UhEmulationState<'_, '_, T, TdxBacked> {
         *reg
     }
 
+    fn cr4(&mut self) -> u64 {
+        *self
+            .cache
+            .cr4
+            .get_or_insert_with(|| self.vp.backing.vtls[self.vtl].cr4.read(&self.vp.runner))
+    }
+
     fn rflags(&mut self) -> RFlags {
         self.vp.backing.vtls[self.vtl].private_regs.rflags.into()
     }
@@ -3418,7 +3431,7 @@ impl UhProcessor<'_, TdxBacked> {
                     vtl,
                     cache: TdxEmulationCache::default(),
                 };
-                emulate_insn_memory_op(
+                if emulate_insn_memory_op(
                     &mut emulation_state,
                     gm,
                     dev,
@@ -3427,7 +3440,11 @@ impl UhProcessor<'_, TdxBacked> {
                     x86emu::AlignmentMode::Unaligned,
                     EmulatedMemoryOperation::Write(&buf[..len]),
                 )
-                .await?;
+                .await?
+                    == MemoryOpOutcome::FaultInjected
+                {
+                    return Ok(());
+                }
             }
 
             GdtrOrIdtrInstruction::Lgdt | GdtrOrIdtrInstruction::Lidt => {
@@ -3438,7 +3455,7 @@ impl UhProcessor<'_, TdxBacked> {
                     vtl,
                     cache: TdxEmulationCache::default(),
                 };
-                emulate_insn_memory_op(
+                if emulate_insn_memory_op(
                     &mut emulation_state,
                     gm,
                     dev,
@@ -3447,7 +3464,11 @@ impl UhProcessor<'_, TdxBacked> {
                     x86emu::AlignmentMode::Unaligned,
                     EmulatedMemoryOperation::Read(&mut buf[..len]),
                 )
-                .await?;
+                .await?
+                    == MemoryOpOutcome::FaultInjected
+                {
+                    return Ok(());
+                }
                 let table = TableRegister {
                     limit: u16::from_le_bytes(buf[..2].try_into().unwrap()),
                     base: u64::from_le_bytes(buf[2..len].try_into().unwrap()),
@@ -3526,7 +3547,7 @@ impl UhProcessor<'_, TdxBacked> {
                         vtl,
                         cache: TdxEmulationCache::default(),
                     };
-                    emulate_insn_memory_op(
+                    if emulate_insn_memory_op(
                         &mut emulation_state,
                         gm,
                         dev,
@@ -3535,7 +3556,11 @@ impl UhProcessor<'_, TdxBacked> {
                         x86emu::AlignmentMode::Standard,
                         EmulatedMemoryOperation::Write(&value.to_le_bytes()),
                     )
-                    .await?;
+                    .await?
+                        == MemoryOpOutcome::FaultInjected
+                    {
+                        return Ok(());
+                    }
                 }
             }
 
@@ -3561,7 +3586,7 @@ impl UhProcessor<'_, TdxBacked> {
                         cache: TdxEmulationCache::default(),
                     };
                     let mut buf = [0u8; 2];
-                    emulate_insn_memory_op(
+                    if emulate_insn_memory_op(
                         &mut emulation_state,
                         gm,
                         dev,
@@ -3570,7 +3595,11 @@ impl UhProcessor<'_, TdxBacked> {
                         x86emu::AlignmentMode::Standard,
                         EmulatedMemoryOperation::Read(&mut buf),
                     )
-                    .await?;
+                    .await?
+                        == MemoryOpOutcome::FaultInjected
+                    {
+                        return Ok(());
+                    }
                     u16::from_le_bytes(buf)
                 };
                 self.runner.write_vmcs16(
@@ -4192,6 +4221,14 @@ impl AccessVpState for UhVpStateAccess<'_, '_, TdxBacked> {
         Err(vp_state::Error::Unimplemented("tsc"))
     }
 
+    fn tsc_deadline(&mut self) -> Result<vp::TscDeadline, Self::Error> {
+        Err(vp_state::Error::Unimplemented("tsc_deadline"))
+    }
+
+    fn set_tsc_deadline(&mut self, _value: &vp::TscDeadline) -> Result<(), Self::Error> {
+        Err(vp_state::Error::Unimplemented("tsc_deadline"))
+    }
+
     fn tsc_aux(&mut self) -> Result<vp::TscAux, Self::Error> {
         Ok(vp::TscAux {
             value: self.vp.backing.vtls[self.vtl].private_regs.msr_tsc_aux,
@@ -4281,9 +4318,7 @@ fn top_vector(reg: &[ApicRegisterValue; 8]) -> u8 {
     reg.iter()
         .enumerate()
         .rev()
-        .find_map(|(i, r)| {
-            (r.value != 0).then(|| (i as u32 * 32 + (31 - r.value.leading_zeros())) as u8)
-        })
+        .find_map(|(i, r)| r.value.highest_one().map(|bit| (i as u32 * 32 + bit) as u8))
         .unwrap_or(0)
 }
 

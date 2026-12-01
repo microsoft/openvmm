@@ -17,6 +17,7 @@ mod serial_io;
 mod storage_builder;
 mod tracing_init;
 mod ttrpc;
+mod usb;
 mod vm_controller;
 
 // `pub` so that the missing_docs warning fires for options without
@@ -27,20 +28,20 @@ use console_relay::ConsoleLaunchOptions;
 use crate::cli_args::SecureBootTemplateCli;
 use anyhow::Context;
 use anyhow::bail;
+use chipset_resources::acpi_power_button::PowerButtonRpc;
 use chipset_resources::battery::HostBatteryUpdate;
 use cli_args::DiskCliKind;
 use cli_args::EfiDiagnosticsLogLevelCli;
 use cli_args::EndpointConfigCli;
 use cli_args::IgvmPersonalityCli;
 use cli_args::NicConfigCli;
-use cli_args::ProvisionVmgs;
+use cli_args::ProvisionCondition;
 use cli_args::SerialConfigCli;
 use cli_args::TpmVersionCli;
 use cli_args::UefiConsoleModeCli;
 use cli_args::VirtioBusCli;
-use cli_args::VmgsCli;
 use crash_dump::spawn_dump_handler;
-use cxl_spec::test::CxlTestDeviceHandle;
+use cxl::test::CxlTestDeviceHandle;
 use disk_backend_resources::DelayDiskHandle;
 use disk_backend_resources::DiskLayerDescription;
 use disk_backend_resources::layer::DiskLayerHandle;
@@ -67,9 +68,12 @@ use meshworker::VmmMesh;
 use net_backend_resources::mac_address::MacAddress;
 use nvme_resources::NvmeControllerRequest;
 use openvmm_defs::config::Config;
+use openvmm_defs::config::DEFAULT_ACPI_POWER_BUTTON_IRQ_X64;
+use openvmm_defs::config::DEFAULT_ACPI_POWER_BUTTON_SPI_AARCH64;
 use openvmm_defs::config::DEFAULT_PCAT_BOOT_ORDER;
 use openvmm_defs::config::DeviceVtl;
 use openvmm_defs::config::HypervisorConfig;
+use openvmm_defs::config::IgvmPersonality;
 use openvmm_defs::config::LateMapVtl0MemoryPolicy;
 use openvmm_defs::config::LoadMode;
 use openvmm_defs::config::MemoryConfig;
@@ -83,7 +87,7 @@ use openvmm_defs::config::PcieRootComplexConfig;
 use openvmm_defs::config::PcieSwitchConfig;
 use openvmm_defs::config::ProcessorTopologyConfig;
 use openvmm_defs::config::RootComplexCxlConfig;
-use openvmm_defs::config::SerialInformation;
+use openvmm_defs::config::UartId;
 use openvmm_defs::config::VirtioBus;
 use openvmm_defs::config::VmbusConfig;
 use openvmm_defs::config::VpAssignment;
@@ -93,6 +97,7 @@ use openvmm_defs::config::Vtl2Config;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
+use openvmm_helpers::config::supports_acpi_power_button;
 use openvmm_helpers::disk::OpenDiskOptions;
 use openvmm_helpers::disk::create_disk_type;
 use openvmm_helpers::disk::open_disk_type;
@@ -103,6 +108,7 @@ use pal_async::task::Spawn;
 use pal_async::task::Task;
 use serial_16550_resources::ComPort;
 use serial_core::resources::DisconnectedSerialBackendHandle;
+use serial_core::resources::NullSerialBackendHandle;
 use sparse_mmap::alloc_shared_memory;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -136,6 +142,7 @@ use vm_resource::Resource;
 use vm_resource::kind::DiskHandleKind;
 use vm_resource::kind::DiskLayerHandleKind;
 use vm_resource::kind::NetEndpointHandleKind;
+use vm_resource::kind::NonVolatileStoreKind;
 use vm_resource::kind::VirtioDeviceHandle;
 use vm_resource::kind::VmbusDeviceHandleKind;
 use vmbus_serial_resources::VmbusSerialDeviceHandle;
@@ -189,6 +196,7 @@ struct VmResources {
     serial_driver: Option<DefaultDriver>,
     framebuffer_access: Option<FramebufferAccess>,
     shutdown_ic: Option<mesh::Sender<hyperv_ic_resources::shutdown::ShutdownRpc>>,
+    acpi_power_button: Option<mesh::Sender<PowerButtonRpc>>,
     kvp_ic: Option<mesh::Sender<hyperv_ic_resources::kvp::KvpConnectRpc>>,
     scsi_rpc: Option<mesh::Sender<ScsiControllerRequest>>,
     nvme_vtl2_rpc: Option<mesh::Sender<NvmeControllerRequest>>,
@@ -204,6 +212,55 @@ struct VmResources {
 struct ConsoleState<'a> {
     device: &'a str,
     input: Box<dyn AsyncWrite + Unpin + Send>,
+}
+
+/// Builds controller configurations from the USB command-line options. The
+/// controller resolver assigns omitted connectors and validates connectors.
+fn usb_controller_configs(
+    pcie_ports: &[cli_args::UsbXhciCli],
+    devices: &[cli_args::UsbDeviceCli],
+) -> anyhow::Result<Vec<(String, usb_config_resources::UsbControllerConfig)>> {
+    let mut controllers: Vec<_> = pcie_ports
+        .iter()
+        .map(|pcie_port| usb::UsbControllerSpec {
+            port_name: pcie_port.port_name.clone(),
+            devices: Vec::new(),
+            winusb_all: false,
+        })
+        .collect();
+    let default_pcie_port = if let [pcie_port] = pcie_ports {
+        Some(pcie_port.port_name.as_str())
+    } else {
+        None
+    };
+    for device in devices {
+        let pcie_port_name = device
+            .controller_pcie_port()
+            .or(default_pcie_port)
+            .context("on=PCIE_PORT is required unless exactly one xHCI controller is declared")?;
+        let controller = controllers
+            .iter_mut()
+            .find(|controller| controller.port_name == pcie_port_name)
+            .with_context(|| {
+                format!(
+                    "USB device references undeclared controller on PCIe port {pcie_port_name:?}"
+                )
+            })?;
+        match device {
+            cli_args::UsbDeviceCli::Device { location, backend } => controller.devices.push((
+                location.connector.map(cli_args::UsbConnectorCli::number),
+                backend.clone(),
+            )),
+            cli_args::UsbDeviceCli::WinUsbAll { .. } => {
+                anyhow::ensure!(
+                    !controller.winusb_all,
+                    "winusb-all may be selected only once per VM"
+                );
+                controller.winusb_all = true;
+            }
+        }
+    }
+    usb::controller_configs(controllers)
 }
 
 /// Build a flat list of switches with their parent port assignments.
@@ -366,19 +423,9 @@ async fn vm_config_from_command_line(
                     .unwrap();
                 Some(config)
             }
-            SerialConfigCli::File(path) => {
-                let (config, serial) = serial_io::anonymous_serial_pair(&serial_driver)?;
-                let file = fs_err::File::create(path).context("failed to create file")?;
-
-                thread::Builder::new()
-                    .name(name.to_owned())
-                    .spawn(move || {
-                        let _ = block_on(futures::io::copy(serial, &mut AllowStdIo::new(file)));
-                    })
-                    .unwrap();
-                Some(config)
-            }
+            SerialConfigCli::File(path) => Some(serial_io::file_serial(&path, false)?),
             SerialConfigCli::None => None,
+            SerialConfigCli::Null => Some(NullSerialBackendHandle.into_resource()),
             SerialConfigCli::Pipe(path) => {
                 Some(serial_io::bind_serial(&path).context("failed to bind serial")?)
             }
@@ -415,49 +462,37 @@ async fn vm_config_from_command_line(
         opt.com4.as_ref().is_some_and(|c| c.debugger_mode),
     ];
 
+    let [serial0_name, serial1_name, serial2_name, serial3_name] = cfg_select! {
+        guest_arch = "x86_64" => ["ttyS0", "ttyS1", "ttyS2", "ttyS3"],
+        guest_arch = "aarch64" => ["ttyAMA0", "ttyAMA1", "ttyAMA2", "ttyAMA3"],
+    };
     let serial0_cfg = setup_serial(
         "com1",
         opt.com1
             .clone()
             .map_or(SerialConfigCli::Console, |c| c.backend),
-        if cfg!(guest_arch = "x86_64") {
-            "ttyS0"
-        } else {
-            "ttyAMA0"
-        },
+        serial0_name,
     )?;
     let serial1_cfg = setup_serial(
         "com2",
         opt.com2
             .clone()
             .map_or(SerialConfigCli::None, |c| c.backend),
-        if cfg!(guest_arch = "x86_64") {
-            "ttyS1"
-        } else {
-            "ttyAMA1"
-        },
+        serial1_name,
     )?;
     let serial2_cfg = setup_serial(
         "com3",
         opt.com3
             .clone()
             .map_or(SerialConfigCli::None, |c| c.backend),
-        if cfg!(guest_arch = "x86_64") {
-            "ttyS2"
-        } else {
-            "ttyAMA2"
-        },
+        serial2_name,
     )?;
     let serial3_cfg = setup_serial(
         "com4",
         opt.com4
             .clone()
             .map_or(SerialConfigCli::None, |c| c.backend),
-        if cfg!(guest_arch = "x86_64") {
-            "ttyS3"
-        } else {
-            "ttyAMA3"
-        },
+        serial3_name,
     )?;
     let with_vmbus_com1_serial = if let Some(vmbus_com1_cfg) = setup_serial(
         "vmbus_com1",
@@ -596,6 +631,7 @@ async fn vm_config_from_command_line(
         underhill,
         ref pcie_port,
         ref serial,
+        num_queues,
         ref controller,
         nsid,
         lun,
@@ -604,6 +640,9 @@ async fn vm_config_from_command_line(
     {
         if serial.is_some() {
             anyhow::bail!("`serial` is only supported by `--virtio-blk`");
+        }
+        if num_queues.is_some() {
+            anyhow::bail!("`num_queues` is only supported by `--virtio-blk`");
         }
         if controller.is_none() && underhill.is_none() && relay.is_none() {
             tracing::warn!(
@@ -704,6 +743,7 @@ async fn vm_config_from_command_line(
         underhill,
         ref pcie_port,
         ref serial,
+        num_queues,
         controller: _,
         nsid: _,
         lun: _,
@@ -712,6 +752,9 @@ async fn vm_config_from_command_line(
     {
         if serial.is_some() {
             anyhow::bail!("`serial` is only supported by `--virtio-blk`");
+        }
+        if num_queues.is_some() {
+            anyhow::bail!("`num_queues` is only supported by `--virtio-blk`");
         }
         let target = if let Some(port) = pcie_port {
             storage_builder::DiskLocation::Named {
@@ -735,6 +778,7 @@ async fn vm_config_from_command_line(
         ref underhill,
         ref pcie_port,
         ref serial,
+        num_queues,
         controller: _,
         nsid: _,
         lun: _,
@@ -752,6 +796,10 @@ async fn vm_config_from_command_line(
                 storage_builder::DiskLocation::VirtioBlk {
                     pcie_port: pcie_port.clone(),
                     serial: serial.clone(),
+                    options: virtio_resources::blk::VirtioBlkOptions {
+                        queue_count: num_queues.unwrap_or(opt.virtio_blk_queues),
+                        io_depth: opt.virtio_blk_io_depth,
+                    },
                 },
                 kind,
                 is_dvd,
@@ -788,7 +836,7 @@ async fn vm_config_from_command_line(
                 anyhow::bail!("must specify --no-alias-map to offer NICs to VTL2");
             }
             let mana = vpci_mana_nics[openhcl_vtl as usize].get_or_insert_with(|| {
-                let vpci_instance_id = Guid::new_random();
+                let vpci_instance_id = mana_vpci_instance_id(openhcl_vtl as usize);
                 underhill_nics.push(vtl2_settings_proto::NicDeviceLegacy {
                     instance_id: vpci_instance_id.to_string(),
                     subordinate_instance_id: None,
@@ -813,7 +861,9 @@ async fn vm_config_from_command_line(
                     cidr: None,
                     host_fwd: Vec::new(),
                 },
+                mac_address: None,
                 max_queues: None,
+                enable_rx_gso: false,
                 underhill: false,
                 pcie_port: None,
             },
@@ -826,6 +876,12 @@ async fn vm_config_from_command_line(
     // Build initial PCIe devices list from CLI options. Storage devices
     // (e.g., NVMe controllers on PCIe ports) are added later by storage_builder.
     let mut pcie_devices = Vec::new();
+    for (pcie_port_name, config) in usb_controller_configs(&opt.usb_xhci, &opt.usb_device)? {
+        pcie_devices.push(PcieDeviceConfig {
+            port_name: pcie_port_name,
+            resource: config.into_resource(),
+        });
+    }
     for (index, cli_cfg) in opt.pcie_remote.iter().enumerate() {
         tracing::info!(
             port_name = %cli_cfg.port_name,
@@ -889,7 +945,10 @@ async fn vm_config_from_command_line(
             (vtl, None) => {
                 &mut vpci_mana_nics[vtl]
                     .get_or_insert_with(|| {
-                        (Guid::new_random(), GdmaDeviceHandle { vports: Vec::new() })
+                        (
+                            mana_vpci_instance_id(vtl),
+                            GdmaDeviceHandle { vports: Vec::new() },
+                        )
                     })
                     .1
                     .vports
@@ -946,40 +1005,42 @@ async fn vm_config_from_command_line(
         });
     }
 
-    #[cfg(guest_arch = "aarch64")]
-    let arch = MachineArch::Aarch64;
-    #[cfg(guest_arch = "x86_64")]
-    let arch = MachineArch::X86_64;
-
-    #[cfg(guest_arch = "x86_64")]
-    anyhow::ensure!(
-        opt.amd_iommu.is_empty() || opt.intel_vtd.is_empty(),
-        "--amd-iommu and --intel-vtd cannot both be used in the same VM"
-    );
-
-    #[cfg(guest_arch = "x86_64")]
-    let mut amd_iommu_names: HashSet<&str> = opt.amd_iommu.iter().map(|s| s.as_str()).collect();
-    #[cfg(guest_arch = "x86_64")]
-    let mut vtd_names: HashSet<&str> = opt.intel_vtd.iter().map(|s| s.as_str()).collect();
-
-    // Map each `--smmu` entry to its root complex, rejecting duplicate `rc=`
-    // entries up front. Entries are removed as they are matched to a root
-    // complex below; any left over refer to unknown root complexes.
-    #[cfg(guest_arch = "aarch64")]
-    let mut smmu_names: std::collections::HashMap<&str, &cli_args::SmmuCli> = {
-        let mut map = std::collections::HashMap::new();
-        for s in &opt.smmu {
-            if map.insert(s.rc_name.as_str(), s).is_some() {
-                anyhow::bail!(
-                    "--smmu specified multiple times for root complex '{}'",
-                    s.rc_name
-                );
-            }
-        }
-        map
+    let arch = cfg_select! {
+        guest_arch = "x86_64" => MachineArch::X86_64,
+        guest_arch = "aarch64" => MachineArch::Aarch64,
     };
 
+    cfg_select! {
+        guest_arch = "x86_64" => {
+            anyhow::ensure!(
+                opt.amd_iommu.is_empty() || opt.intel_vtd.is_empty(),
+                "--amd-iommu and --intel-vtd cannot both be used in the same VM"
+            );
+
+            let mut amd_iommu_names: HashSet<&str> =
+                opt.amd_iommu.iter().map(|s| s.as_str()).collect();
+            let mut vtd_names: HashSet<&str> = opt.intel_vtd.iter().map(|s| s.as_str()).collect();
+        }
+        guest_arch = "aarch64" => {
+            // Map each `--smmu` entry to its root complex, rejecting duplicate `rc=`
+            // entries up front. Entries are removed as they are matched to a root
+            // complex below; any left over refer to unknown root complexes.
+            let mut smmu_names: std::collections::HashMap<&str, &cli_args::SmmuCli> = {
+                let mut map = std::collections::HashMap::new();
+                for s in &opt.smmu {
+                    if map.insert(s.rc_name.as_str(), s).is_some() {
+                        anyhow::bail!(
+                            "--smmu specified multiple times for root complex '{}'",
+                            s.rc_name
+                        );
+                    }
+                }
+                map
+            };
+        }
+    }
     let mut pcie_root_complexes = Vec::new();
+    let mut legacy_pci_config_io_for_pcie = false;
     for (i, rc_cli) in opt.pcie_root_complex.iter().enumerate() {
         let ports: Vec<PciePortConfig> = opt
             .pcie_root_port
@@ -1014,12 +1075,19 @@ async fn vm_config_from_command_line(
         } else {
             None
         };
+        let legacy_pci_config_io = arch == MachineArch::X86_64
+            && !opt.pcat
+            && rc_cli.segment == 0
+            && rc_cli.start_bus == 0
+            && rc_cli.end_bus == u8::MAX;
+        legacy_pci_config_io_for_pcie |= legacy_pci_config_io;
         pcie_root_complexes.push(PcieRootComplexConfig {
             index: i as u32,
             name: rc_cli.name.clone(),
             segment: rc_cli.segment,
             start_bus: rc_cli.start_bus,
             end_bus: rc_cli.end_bus,
+            legacy_pci_config_io,
             low_mmio: if let Some(base) = rc_cli.low_mmio_base {
                 PcieMmioRangeConfig::Fixed(
                     memory_range::MemoryRange::try_new(base..base.wrapping_add(low_mmio_size))
@@ -1052,6 +1120,12 @@ async fn vm_config_from_command_line(
                             openvmm_defs::config::SmmuOas::Fixed(bits)
                         }
                     },
+                    ssidsize: match s.ssidsize {
+                        cli_args::SmmuSsidSizeCli::Auto => openvmm_defs::config::SmmuSsidSize::Auto,
+                        cli_args::SmmuSsidSizeCli::Fixed(bits) => {
+                            openvmm_defs::config::SmmuSsidSize::Fixed(bits)
+                        }
+                    },
                 }
             }),
             #[cfg(guest_arch = "x86_64")]
@@ -1067,17 +1141,20 @@ async fn vm_config_from_command_line(
         });
     }
 
-    #[cfg(guest_arch = "aarch64")]
-    if let Some(name) = smmu_names.into_keys().next() {
-        anyhow::bail!("--smmu refers to unknown root complex '{name}'");
-    }
-    #[cfg(guest_arch = "x86_64")]
-    if let Some(name) = amd_iommu_names.into_iter().next() {
-        anyhow::bail!("--amd-iommu refers to unknown root complex '{name}'");
-    }
-    #[cfg(guest_arch = "x86_64")]
-    if let Some(name) = vtd_names.into_iter().next() {
-        anyhow::bail!("--intel-vtd refers to unknown root complex '{name}'");
+    cfg_select! {
+        guest_arch = "x86_64" => {
+            if let Some(name) = amd_iommu_names.into_iter().next() {
+                anyhow::bail!("--amd-iommu refers to unknown root complex '{name}'");
+            }
+            if let Some(name) = vtd_names.into_iter().next() {
+                anyhow::bail!("--intel-vtd refers to unknown root complex '{name}'");
+            }
+        }
+        guest_arch = "aarch64" => {
+            if let Some(name) = smmu_names.into_keys().next() {
+                anyhow::bail!("--smmu refers to unknown root complex '{name}'");
+            }
+        }
     }
 
     let pcie_switches = build_switch_list(&opt.pcie_switch);
@@ -1241,6 +1318,10 @@ async fn vm_config_from_command_line(
 
     let mut chipset = VmManifestBuilder::new(base_chipset_type(opt), arch);
 
+    if legacy_pci_config_io_for_pcie {
+        chipset = chipset.with_legacy_pci_config_io_for_pcie();
+    }
+
     if framebuffer.is_some() {
         chipset = chipset.with_framebuffer();
     }
@@ -1267,10 +1348,14 @@ async fn vm_config_from_command_line(
     }
 
     let (base_template, custom_uefi_json) = {
-        #[cfg(guest_arch = "aarch64")]
-        use firmware_uefi_resources::aarch64_secure_boot_templates as secure_boot_templates;
-        #[cfg(guest_arch = "x86_64")]
-        use firmware_uefi_resources::x64_secure_boot_templates as secure_boot_templates;
+        cfg_select! {
+            guest_arch = "x86_64" => {
+                use firmware_uefi_resources::x64_secure_boot_templates as secure_boot_templates;
+            }
+            guest_arch = "aarch64" => {
+                use firmware_uefi_resources::aarch64_secure_boot_templates as secure_boot_templates;
+            }
+        }
         let base_template = opt.secure_boot_template.map(|template| match template {
             SecureBootTemplateCli::Windows => secure_boot_templates::microsoft_windows(),
             SecureBootTemplateCli::UefiCa => secure_boot_templates::microsoft_uefi_ca(),
@@ -1301,11 +1386,8 @@ async fn vm_config_from_command_line(
             EfiDiagnosticsLogLevelCli::Info => firmware_uefi_resources::LogLevel::make_info(),
             EfiDiagnosticsLogLevelCli::Full => firmware_uefi_resources::LogLevel::make_full(),
         };
-        let nvram_storage = if opt.vmgs.is_some() {
-            VmgsFileHandle::new(vmgs_format::FileId::BIOS_NVRAM, true).into_resource()
-        } else {
-            EphemeralNonVolatileStoreHandle.into_resource()
-        };
+        let nvram_storage =
+            non_volatile_store_resource(opt.vmgs.is_some(), vmgs_format::FileId::BIOS_NVRAM);
         chipset = chipset.with_uefi(vm_manifest_builder::UefiManifest::new(
             arch,
             base_template,
@@ -1330,28 +1412,12 @@ async fn vm_config_from_command_line(
     // it cannot honor, so it is delivered as the shared `SmbiosConfig`.
     let ged_smbios = (*smbios).clone();
 
-    let layout_config = chipset.layout_config();
-    let VmChipsetResult {
-        chipset,
-        mut chipset_devices,
-        pci_chipset_devices,
-        isa_dma_controller,
-        capabilities,
-    } = chipset
-        .build()
-        .context("failed to build chipset configuration")?;
-
     let tpm_version = opt.tpm.map(|cli_ver| match cli_ver {
         TpmVersionCli::V138 => TpmVersion::V138,
         TpmVersionCli::V185 => TpmVersion::V185,
     });
 
-    if opt.restore_snapshot.is_some() {
-        // Snapshot restore: skip firmware loading entirely. Device state and
-        // memory come from the snapshot directory.
-        load_mode = LoadMode::None;
-        with_hv = true;
-    } else if let Some(igvm) = &opt.igvm {
+    if let Some(igvm) = &opt.igvm {
         let cli_args::UefiCli {
             firmware,
             debug: _,
@@ -1389,10 +1455,12 @@ async fn vm_config_from_command_line(
             } else {
                 Vtl2BaseAddressType::File
             },
-            com_serial: has_com3.then(|| SerialInformation {
-                io_port: ComPort::Com3.io_port(),
-                irq: ComPort::Com3.irq().into(),
-            }),
+            com_serial: has_com3.then_some(UartId::Com(ComPort::Com3)),
+            personality: match igvm.personality {
+                IgvmPersonalityCli::Openhcl => IgvmPersonality::Openhcl,
+                IgvmPersonalityCli::Uefi => IgvmPersonality::Uefi,
+                IgvmPersonalityCli::LinuxDirect => IgvmPersonality::LinuxDirect,
+            },
         };
 
         // An IGVM launch carries no SMBIOS field of its own; the identity is
@@ -1530,22 +1598,36 @@ async fn vm_config_from_command_line(
         };
     }
 
-    let mut vmgs = Some(if let Some(VmgsCli { kind, provision }) = &opt.vmgs {
-        let disk = VmgsDisk {
-            disk: disk_open(kind, false)
-                .await
-                .context("failed to open vmgs disk")?,
-            encryption_policy: if opt.test_gsp_by_id {
-                GuestStateEncryptionPolicy::GspById(true)
-            } else {
-                GuestStateEncryptionPolicy::None(true)
-            },
+    if supports_acpi_power_button(&load_mode) {
+        let (send, recv) = mesh::channel();
+        let irq = match arch {
+            MachineArch::X86_64 => DEFAULT_ACPI_POWER_BUTTON_IRQ_X64,
+            MachineArch::Aarch64 => DEFAULT_ACPI_POWER_BUTTON_SPI_AARCH64,
         };
-        match provision {
-            ProvisionVmgs::OnEmpty => VmgsResource::Disk(disk),
-            ProvisionVmgs::OnFailure => VmgsResource::ReprovisionOnFailure(disk),
-            ProvisionVmgs::True => VmgsResource::Reprovision(disk),
-        }
+        chipset = chipset.with_acpi_power_button(irq, recv);
+        resources.acpi_power_button = Some(send);
+    }
+
+    let layout_config = chipset.layout_config();
+    let VmChipsetResult {
+        chipset,
+        mut chipset_devices,
+        pci_chipset_devices,
+        isa_dma_controller,
+        capabilities,
+    } = chipset
+        .build()
+        .context("failed to build chipset configuration")?;
+
+    let mut vmgs = Some(if let Some(vmgs) = &opt.vmgs {
+        let encryption_policy = if opt.test_gsp_by_id {
+            GuestStateEncryptionPolicy::GspById(true)
+        } else {
+            GuestStateEncryptionPolicy::None(true)
+        };
+        open_vmgs(&vmgs.kind, vmgs.provision, encryption_policy)
+            .await
+            .context("failed to open vmgs disk")?
     } else {
         VmgsResource::Ephemeral
     });
@@ -1667,23 +1749,17 @@ async fn vm_config_from_command_line(
     if let Some(tpm_version) = tpm_version
         && !opt.vtl2
     {
-        let register_layout = if cfg!(guest_arch = "x86_64") {
-            TpmRegisterLayout::IoPort
-        } else {
-            TpmRegisterLayout::Mmio
+        let register_layout = cfg_select! {
+            guest_arch = "x86_64" => TpmRegisterLayout::IoPort,
+            guest_arch = "aarch64" => TpmRegisterLayout::Mmio,
         };
 
-        let (ppi_store, nvram_store) = if opt.vmgs.is_some() {
-            (
-                VmgsFileHandle::new(vmgs_format::FileId::TPM_PPI, true).into_resource(),
-                VmgsFileHandle::new(tpm_vmgs::tpm_nvram_file_id(tpm_version), true).into_resource(),
-            )
-        } else {
-            (
-                EphemeralNonVolatileStoreHandle.into_resource(),
-                EphemeralNonVolatileStoreHandle.into_resource(),
-            )
-        };
+        let ppi_store =
+            non_volatile_store_resource(opt.vmgs.is_some(), vmgs_format::FileId::TPM_PPI);
+        let nvram_store = non_volatile_store_resource(
+            opt.vmgs.is_some(),
+            tpm_vmgs::tpm_nvram_file_id(tpm_version),
+        );
 
         chipset_devices.push(ChipsetDeviceHandle {
             name: "tpm".to_string(),
@@ -1775,27 +1851,28 @@ async fn vm_config_from_command_line(
         vmbus_devices.push((openhcl_vtl, resource));
     }
 
-    #[cfg(guest_arch = "aarch64")]
-    let topology_arch = openvmm_defs::config::ArchTopologyConfig::Aarch64(
-        openvmm_defs::config::Aarch64TopologyConfig {
-            // TODO: allow this to be configured from the command line
-            gic_config: None,
-            pmu_gsiv: openvmm_defs::config::PmuGsivConfig::Platform,
-            gic_msi: match opt.gic_msi {
-                cli_args::GicMsiCli::Auto => openvmm_defs::config::GicMsiConfig::Auto,
-                cli_args::GicMsiCli::Its => openvmm_defs::config::GicMsiConfig::Its,
-                cli_args::GicMsiCli::V2m => {
-                    openvmm_defs::config::GicMsiConfig::V2m { spi_count: None }
-                }
+    let topology_arch = cfg_select! {
+        guest_arch = "aarch64" => openvmm_defs::config::ArchTopologyConfig::Aarch64(
+            openvmm_defs::config::Aarch64TopologyConfig {
+                // TODO: allow this to be configured from the command line
+                gic_config: None,
+                pmu_gsiv: openvmm_defs::config::PmuGsivConfig::Platform,
+                gic_msi: match opt.gic_msi {
+                    cli_args::GicMsiCli::Auto => openvmm_defs::config::GicMsiConfig::Auto,
+                    cli_args::GicMsiCli::Its => openvmm_defs::config::GicMsiConfig::Its,
+                    cli_args::GicMsiCli::V2m => {
+                        openvmm_defs::config::GicMsiConfig::V2m { spi_count: None }
+                    }
+                },
             },
-        },
-    );
-    #[cfg(guest_arch = "x86_64")]
-    let topology_arch =
-        openvmm_defs::config::ArchTopologyConfig::X86(openvmm_defs::config::X86TopologyConfig {
-            apic_id_offset: opt.apic_id_offset,
-            x2apic: opt.x2apic,
-        });
+        ),
+        guest_arch = "x86_64" => {
+            openvmm_defs::config::ArchTopologyConfig::X86(openvmm_defs::config::X86TopologyConfig {
+                apic_id_offset: opt.apic_id_offset,
+                x2apic: opt.x2apic,
+            })
+        }
+    };
 
     let with_isolation = if let Some(isolation) = &opt.isolation {
         match isolation {
@@ -1885,6 +1962,7 @@ async fn vm_config_from_command_line(
         let vport = parse_endpoint(cli_cfg, &mut nic_index, &mut resources)?;
         let resource = virtio_resources::net::VirtioNetHandle {
             max_queues: vport.max_queues,
+            enable_rx_gso: vport.enable_rx_gso,
             mac_address: vport.mac_address,
             endpoint: vport.endpoint,
         }
@@ -1905,6 +1983,7 @@ async fn vm_config_from_command_line(
             fs: virtio_resources::fs::VirtioFsBackend::HostFs {
                 root_path: args.path.clone(),
                 mount_options: args.options.clone(),
+                windows_options: None,
             },
         }
         .into_resource();
@@ -1956,6 +2035,7 @@ async fn vm_config_from_command_line(
     if let Some(pmem_args) = &opt.virtio_pmem {
         let resource: Resource<VirtioDeviceHandle> = virtio_resources::pmem::VirtioPmemHandle {
             path: pmem_args.path.clone(),
+            read_only: false,
         }
         .into_resource();
         if let Some(pcie_port) = &pmem_args.pcie_port {
@@ -1979,6 +2059,12 @@ async fn vm_config_from_command_line(
         } else {
             add_virtio_device(opt.virtio_rng_bus.clone(), resource, &mut pcie_devices);
         }
+    }
+
+    if let Some(rtc) = &opt.virtio_rtc {
+        let resource: Resource<VirtioDeviceHandle> =
+            virtio_resources::rtc::VirtioRtcHandle.into_resource();
+        add_virtio_device(rtc.bus.clone(), resource, &mut pcie_devices);
     }
 
     if let Some(backend) = virtio_console_backend {
@@ -2294,12 +2380,12 @@ pub(crate) fn openvmm_terminal_app() -> Option<PathBuf> {
 
 // Tries to remove `path` if it is confirmed to be a Unix socket.
 fn cleanup_socket(path: &Path) {
-    #[cfg(windows)]
-    let is_socket = pal::windows::fs::is_unix_socket(path).unwrap_or(false);
-    #[cfg(not(windows))]
-    let is_socket = path
-        .metadata()
-        .is_ok_and(|meta| std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()));
+    let is_socket = cfg_select! {
+        windows => pal::windows::fs::is_unix_socket(path).unwrap_or(false),
+        _ => path
+            .metadata()
+            .is_ok_and(|meta| std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type())),
+    };
 
     if is_socket {
         let _ = std::fs::remove_file(path);
@@ -2369,15 +2455,16 @@ fn parse_endpoint(
             };
             net_backend_resources::consomme::ConsommeHandle {
                 cidr: cidr.clone(),
+                params: Default::default(),
                 ports,
+                internal_dns: true,
                 recv,
             }
             .into_resource()
         }
         EndpointConfigCli::None => net_backend_resources::null::NullHandle.into_resource(),
-        EndpointConfigCli::Dio { id } => {
-            #[cfg(windows)]
-            {
+        EndpointConfigCli::Dio { id } => cfg_select! {
+            windows => {{
                 let (port_id, port) = new_switch_port(id.as_deref())?;
                 resources.switch_ports.push(port);
                 net_backend_resources::dio::WindowsDirectIoHandle {
@@ -2387,33 +2474,30 @@ fn parse_endpoint(
                     },
                 }
                 .into_resource()
-            }
-
-            #[cfg(not(windows))]
-            {
+            }}
+            _ => {{
                 let _ = id;
                 bail!("cannot use dio on non-windows platforms")
-            }
-        }
-        EndpointConfigCli::Tap { name } => {
-            #[cfg(target_os = "linux")]
-            {
+            }}
+        },
+        EndpointConfigCli::Tap { name } => cfg_select! {
+            target_os = "linux" => {{
                 let fd = net_tap::tap::open_tap(name)
                     .with_context(|| format!("failed to open TAP device '{name}'"))?;
                 net_backend_resources::tap::TapHandle { fd }.into_resource()
-            }
-
-            #[cfg(not(target_os = "linux"))]
-            {
+            }}
+            _ => {{
                 let _ = name;
                 bail!("TAP backend is only supported on Linux")
-            }
-        }
+            }}
+        },
     };
 
-    // Pick a random MAC address.
-    let mut mac_address = [0x00, 0x15, 0x5D, 0, 0, 0];
-    getrandom::fill(&mut mac_address[3..]).expect("rng failure");
+    let mac_address = cli_cfg.mac_address.unwrap_or_else(|| {
+        let mut mac_address = [0x00, 0x15, 0x5D, 0, 0, 0];
+        getrandom::fill(&mut mac_address[3..]).expect("rng failure");
+        mac_address.into()
+    });
 
     // Pick a fixed instance ID based on the index.
     const BASE_INSTANCE_ID: Guid = guid::guid!("00000000-da43-11ed-936a-00155d6db52f");
@@ -2427,10 +2511,23 @@ fn parse_endpoint(
         vtl: cli_cfg.vtl,
         instance_id,
         endpoint,
-        mac_address: mac_address.into(),
+        mac_address,
         max_queues: cli_cfg.max_queues,
+        enable_rx_gso: cli_cfg.enable_rx_gso,
         pcie_port: cli_cfg.pcie_port.clone(),
     })
+}
+
+/// Returns the VPCI instance ID of the MANA device for `vtl`.
+///
+/// The ID is fixed so that a guest sees the same device on every boot, rather
+/// than a new one it records alongside the old.
+fn mana_vpci_instance_id(vtl: usize) -> Guid {
+    const BASE_INSTANCE_ID: Guid = guid::guid!("00000000-6a35-477c-a2c0-13484df4873c");
+    Guid {
+        data1: vtl as u32,
+        ..BASE_INSTANCE_ID
+    }
 }
 
 #[derive(Debug)]
@@ -2440,6 +2537,7 @@ struct NicConfig {
     mac_address: MacAddress,
     endpoint: Resource<NetEndpointHandleKind>,
     max_queues: Option<u16>,
+    enable_rx_gso: bool,
     pcie_port: Option<String>,
 }
 
@@ -2456,6 +2554,33 @@ impl NicConfig {
             .into_resource(),
         )
     }
+}
+
+fn non_volatile_store_resource(
+    with_vmgs: bool,
+    file_id: vmgs_format::FileId,
+) -> Resource<NonVolatileStoreKind> {
+    if with_vmgs {
+        VmgsFileHandle::new(file_id, true).into_resource()
+    } else {
+        EphemeralNonVolatileStoreHandle.into_resource()
+    }
+}
+
+async fn open_vmgs(
+    kind: &DiskCliKind,
+    provision: ProvisionCondition,
+    encryption_policy: GuestStateEncryptionPolicy,
+) -> anyhow::Result<VmgsResource> {
+    let disk = VmgsDisk {
+        disk: disk_open(kind, false).await?,
+        encryption_policy,
+    };
+    Ok(match provision {
+        ProvisionCondition::OnEmpty => VmgsResource::Disk(disk),
+        ProvisionCondition::OnFailure => VmgsResource::ReprovisionOnFailure(disk),
+        ProvisionCondition::Single => VmgsResource::ReprovisionSingle(disk),
+    })
 }
 
 enum LayerOrDisk {
@@ -2661,10 +2786,9 @@ pub(crate) fn system_page_size() -> u32 {
 }
 
 /// The guest architecture string, derived from the compile-time `guest_arch` cfg.
-pub(crate) const GUEST_ARCH: &str = if cfg!(guest_arch = "x86_64") {
-    "x86_64"
-} else {
-    "aarch64"
+pub(crate) const GUEST_ARCH: &str = cfg_select! {
+    guest_arch = "x86_64" => "x86_64",
+    guest_arch = "aarch64" => "aarch64",
 };
 
 /// Open a snapshot directory and validate it against the current VM config.
@@ -2718,7 +2842,7 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
     #[cfg(windows)]
     pal::windows::disable_hard_error_dialog();
 
-    tracing_init::enable_tracing()?;
+    let _tracing_guard = tracing_init::enable_tracing()?;
 
     // Try to run as a worker host.
     // On success the worker runs to completion and then exits the process (does
@@ -2774,10 +2898,12 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
                     unix_socket::UnixListener::bind(path).context("failed to bind to socket")?;
 
                 // This is a local launch
+                let (exit_code_send, exit_code_recv) = mesh::oneshot();
                 let mut handle =
                     mesh_worker::launch_local_worker::<ttrpc::TtrpcWorker>(ttrpc::Parameters {
                         listener,
                         transport,
+                        exit_code: exit_code_send,
                     })
                     .await?;
 
@@ -2788,7 +2914,9 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
 
                 handle.join().await?;
 
-                Ok(0)
+                exit_code_recv
+                    .await
+                    .context("RPC worker did not report an exit code")
             });
         }
     }
@@ -2926,10 +3054,9 @@ async fn run_control_inner(
                         listener,
                         req_chan: req_tx,
                         vp_count: vm_config.processor_topology.proc_count,
-                        target_arch: if cfg!(guest_arch = "x86_64") {
-                            debug_worker_defs::TargetArch::X86_64
-                        } else {
-                            debug_worker_defs::TargetArch::Aarch64
+                        target_arch: cfg_select! {
+                            guest_arch = "x86_64" => debug_worker_defs::TargetArch::X86_64,
+                            guest_arch = "aarch64" => debug_worker_defs::TargetArch::Aarch64,
                         },
                     },
                 )
@@ -3054,6 +3181,7 @@ async fn run_control_inner(
             nvme_vtl2_rpc: resources.nvme_vtl2_rpc,
             consomme_rpc: resources.consomme_rpc,
             shutdown_ic: resources.shutdown_ic,
+            acpi_power_button: resources.acpi_power_button,
             kvp_ic: resources.kvp_ic,
             console_in: resources.console_in,
             has_vtl2,
@@ -3186,6 +3314,449 @@ mod tests {
     use clap::Parser;
     use std::fs::File;
     use test_with_tracing::test;
+    use vm_resource::ResourceId;
+
+    /// The same boot flags give the same ACPI power button with and without
+    /// `--restore-snapshot`.
+    #[test]
+    fn restore_builds_the_acpi_power_button_of_its_boot_command_line() {
+        DefaultPool::run_with(async |driver| {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let file = |name: &str| {
+                let path = temp_dir.path().join(name);
+                File::create(&path).unwrap();
+                path.to_str().unwrap().to_owned()
+            };
+            let kernel = file("kernel");
+            let initrd = file("initrd");
+            let uefi = format!("--uefi=firmware={}", file("firmware"));
+            // The config build does not read the snapshot directory.
+            let snapshot = temp_dir.path().join("snapshot");
+            let linux = ["--kernel", kernel.as_str(), "--initrd", initrd.as_str()];
+
+            for (boot, has_button) in [
+                (linux.to_vec(), true),
+                ([&linux[..], &["--device-tree"]].concat(), false),
+                (vec![uefi.as_str()], true),
+            ] {
+                for restore in [false, true] {
+                    let mut args = vec!["openvmm", "--single-process"];
+                    args.extend(&boot);
+                    if restore {
+                        args.extend(["--restore-snapshot", snapshot.to_str().unwrap()]);
+                    }
+                    let opt = Options::try_parse_from(&args).unwrap();
+                    let mesh = VmmMesh::new(&driver, true).unwrap();
+                    let (config, _) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
+                        .await
+                        .unwrap();
+                    mesh.shutdown().await;
+
+                    let built = config
+                        .chipset_devices
+                        .iter()
+                        .any(|device| device.name == "acpi-power-button");
+                    assert_eq!(built, has_button, "{args:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn selects_non_volatile_store_backing() {
+        for file_id in [
+            vmgs_format::FileId::BIOS_NVRAM,
+            vmgs_format::FileId::TPM_PPI,
+            tpm_vmgs::tpm_nvram_file_id(TpmVersion::V138),
+            tpm_vmgs::tpm_nvram_file_id(TpmVersion::V185),
+        ] {
+            assert_eq!(
+                non_volatile_store_resource(true, file_id).id(),
+                <VmgsFileHandle as ResourceId<NonVolatileStoreKind>>::ID
+            );
+            assert_eq!(
+                non_volatile_store_resource(false, file_id).id(),
+                <EphemeralNonVolatileStoreHandle as ResourceId<NonVolatileStoreKind>>::ID
+            );
+        }
+    }
+
+    #[test]
+    fn opens_vmgs_with_provisioning_and_encryption_policy() {
+        block_on(async {
+            for provision in [
+                ProvisionCondition::OnEmpty,
+                ProvisionCondition::OnFailure,
+                ProvisionCondition::Single,
+            ] {
+                for encryption_policy in [
+                    GuestStateEncryptionPolicy::None(true),
+                    GuestStateEncryptionPolicy::GspById(true),
+                ] {
+                    let vmgs = open_vmgs(
+                        &DiskCliKind::Memory(vmgs_format::VMGS_DEFAULT_CAPACITY),
+                        provision,
+                        encryption_policy,
+                    )
+                    .await
+                    .unwrap();
+                    let disk = match (provision, vmgs) {
+                        (ProvisionCondition::OnEmpty, VmgsResource::Disk(disk))
+                        | (
+                            ProvisionCondition::OnFailure,
+                            VmgsResource::ReprovisionOnFailure(disk),
+                        )
+                        | (ProvisionCondition::Single, VmgsResource::ReprovisionSingle(disk)) => {
+                            disk
+                        }
+                        _ => panic!("incorrect VMGS provisioning"),
+                    };
+                    assert!(matches!(
+                        (encryption_policy, disk.encryption_policy),
+                        (
+                            GuestStateEncryptionPolicy::None(true),
+                            GuestStateEncryptionPolicy::None(true)
+                        ) | (
+                            GuestStateEncryptionPolicy::GspById(true),
+                            GuestStateEncryptionPolicy::GspById(true)
+                        )
+                    ));
+                }
+            }
+        });
+    }
+
+    /// Declaring controllers alone must not create implicit device attachments.
+    #[test]
+    fn usb_cli_empty_controllers() {
+        let opt = Options::try_parse_from(["openvmm", "--usb-xhci", "usb0", "--usb-xhci", "usb1"])
+            .unwrap();
+        let controllers = usb_controller_configs(&opt.usb_xhci, &opt.usb_device).unwrap();
+        assert_eq!(controllers.len(), 2);
+        assert!(
+            controllers
+                .iter()
+                .all(|(_, config)| config.devices.is_empty())
+        );
+    }
+
+    /// A sole controller supplies omitted on values; omitted connectors are left to the resolver.
+    #[test]
+    fn usb_cli_infers_single_controller() {
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--usb-xhci",
+            "usb0",
+            "--usb-device",
+            "mock-hid",
+            "--usb-device",
+            "mock-loopback",
+            "--usb-device",
+            "mock-storage",
+            "--usb-device",
+            "mock-mutt",
+            "--usb-device",
+            "mock-supermutt",
+            "--usb-device",
+            r"winusb,instance_id=USB\A",
+            "--usb-device",
+            "winusb-all",
+        ])
+        .unwrap();
+        let controllers = usb_controller_configs(&opt.usb_xhci, &opt.usb_device).unwrap();
+        assert_eq!(controllers[0].0, "usb0");
+        assert_eq!(controllers[0].1.devices.len(), 7);
+        for config in controllers[0].1.devices.iter().take(6) {
+            let usb_config_resources::UsbDeviceConfig::Device { connector, .. } = config else {
+                panic!("expected a device attachment");
+            };
+            assert_eq!(*connector, None);
+        }
+        assert!(matches!(
+            controllers[0].1.devices[6],
+            usb_config_resources::UsbDeviceConfig::Discover(_)
+        ));
+    }
+
+    /// An omitted on value is ambiguous when more than one controller is declared.
+    #[test]
+    fn usb_cli_requires_explicit_controller_when_ambiguous() {
+        for selection in [
+            "mock-hid",
+            "mock-hid,connector=1",
+            r"winusb,instance_id=USB\A",
+            "winusb-all",
+        ] {
+            let opt = Options::try_parse_from([
+                "openvmm",
+                "--usb-xhci",
+                "usb0",
+                "--usb-xhci",
+                "usb1",
+                "--usb-device",
+                selection,
+            ])
+            .unwrap();
+            let error = usb_controller_configs(&opt.usb_xhci, &opt.usb_device).unwrap_err();
+            assert!(error.to_string().contains("on=PCIE_PORT is required"));
+        }
+    }
+
+    /// Normalization preserves one-based connector numbers and explicit mock overrides.
+    #[test]
+    fn usb_cli_preserves_one_based_connectors_and_mock_overrides() {
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--usb-xhci",
+            "usb0",
+            "--usb-xhci",
+            "usb1",
+            "--usb-device",
+            "mock-hid,on=usb0,connector=1,vid=0x1234,pid=65535,serial=HID001",
+            "--usb-device",
+            "mock-storage,on=usb1,connector=15,blocks=4096",
+        ])
+        .unwrap();
+        let controllers = usb_controller_configs(&opt.usb_xhci, &opt.usb_device).unwrap();
+        let usb_config_resources::UsbDeviceConfig::Device { connector, device } =
+            &controllers[0].1.devices[0]
+        else {
+            panic!("expected fixed HID attachment");
+        };
+        assert_eq!(*connector, Some(1));
+        assert_eq!(device.id(), "mock_hid_config");
+        let usb_config_resources::UsbDeviceConfig::Device { connector, .. } =
+            &controllers[1].1.devices[0]
+        else {
+            panic!("expected fixed storage attachment");
+        };
+        assert_eq!(*connector, Some(15));
+        let cli_args::UsbDeviceCli::Device {
+            backend: usb::UsbBackend::Hid(handle),
+            ..
+        } = &opt.usb_device[0]
+        else {
+            panic!("expected HID");
+        };
+        assert_eq!(
+            (handle.identity.vendor_id, handle.identity.product_id),
+            (Some(0x1234), Some(65535))
+        );
+        assert_eq!(handle.identity.serial_number.as_deref(), Some("HID001"));
+        let cli_args::UsbDeviceCli::Device {
+            backend: usb::UsbBackend::Storage(handle),
+            ..
+        } = &opt.usb_device[1]
+        else {
+            panic!("expected storage");
+        };
+        assert_eq!(handle.block_count, Some(4096));
+    }
+
+    /// Explicit host IDs are preserved and automatic discovery remains a separate request.
+    #[test]
+    fn usb_cli_preserves_winusb_ids_and_automatic_selection() {
+        let instance_id = r"USB\MS_COMP_WINUSB\A&B C";
+        let selection = format!("winusb,on=usb0,connector=3,instance_id={instance_id}");
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--usb-xhci",
+            "usb0",
+            "--usb-device",
+            &selection,
+            "--usb-device",
+            "winusb-all,on=usb0",
+        ])
+        .unwrap();
+        let controllers = usb_controller_configs(&opt.usb_xhci, &opt.usb_device).unwrap();
+        let cli_args::UsbDeviceCli::Device {
+            backend: usb::UsbBackend::WinUsb(handle),
+            ..
+        } = &opt.usb_device[0]
+        else {
+            panic!("expected WinUSB");
+        };
+        assert_eq!(handle.instance_id, instance_id);
+        let usb_config_resources::UsbDeviceConfig::Device { connector, device } =
+            &controllers[0].1.devices[0]
+        else {
+            panic!("expected fixed WinUSB attachment");
+        };
+        assert_eq!(*connector, Some(3));
+        assert_eq!(device.id(), "winusb_config");
+        let usb_config_resources::UsbDeviceConfig::Discover(discovery) =
+            &controllers[0].1.devices[1]
+        else {
+            panic!("expected WinUSB discovery");
+        };
+        assert_eq!(discovery.id(), "winusb_all_config");
+    }
+
+    /// Reject malformed backend options and missing, duplicate, or unknown controllers.
+    #[test]
+    fn usb_cli_rejects_bad_syntax_and_unknown_controllers() {
+        for selection in [
+            "usb0:hid",
+            "winusb",
+            "mock-hid,on=usb0,connector=0",
+            "mock-hid,on=usb0,connector=256",
+            "mock-hid,on=usb0,connector=1,vid=0x10000",
+            "mock-hid,on=usb0,connector=1,pid=bad",
+            "mock-hid,on=usb0,connector=1,unknown=1",
+            "mock-hid,on=usb0,connector=1,instance_id=USB",
+            "mock-hid,on=usb0,connector=1,blocks=1",
+            "mock-supermutt,on=usb0,connector=1,vid=1",
+            "mock-storage,on=usb0,connector=1,blocks=0",
+            "winusb,on=usb0,connector=1,instance_id=USB,vid=1",
+            "winusb-all,on=usb0,connector=1",
+        ] {
+            assert!(
+                Options::try_parse_from([
+                    "openvmm",
+                    "--usb-xhci",
+                    "usb0",
+                    "--usb-device",
+                    selection
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            Options::try_parse_from(["openvmm", "--usb-device", "mock-hid,on=usb0,connector=1"])
+                .is_err()
+        );
+        assert!(Options::try_parse_from(["openvmm", "--usb-xhci", "usb0,unknown=1"]).is_err());
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--usb-xhci",
+            "usb0",
+            "--usb-device",
+            "mock-hid,on=missing,connector=1",
+        ])
+        .unwrap();
+        assert!(usb_controller_configs(&opt.usb_xhci, &opt.usb_device).is_err());
+        let opt = Options::try_parse_from(["openvmm", "--usb-xhci", "usb0", "--usb-xhci", "usb0"])
+            .unwrap();
+        assert!(usb_controller_configs(&opt.usb_xhci, &opt.usb_device).is_err());
+    }
+
+    /// Backend defaults, capacity limits, and connector conflicts must not be
+    /// baked into the shared CLI.
+    #[test]
+    fn usb_cli_leaves_defaults_and_implementation_limits_to_resolvers() {
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--usb-xhci",
+            "usb0",
+            "--usb-device",
+            "mock-storage,on=usb0,connector=16,blocks=524289",
+            "--usb-device",
+            "mock-storage,on=usb0,connector=1",
+            "--usb-device",
+            "mock-hid,on=usb0,connector=1",
+        ])
+        .unwrap();
+        assert!(usb_controller_configs(&opt.usb_xhci, &opt.usb_device).is_ok());
+        let cli_args::UsbDeviceCli::Device {
+            backend: usb::UsbBackend::Storage(config),
+            ..
+        } = &opt.usb_device[1]
+        else {
+            panic!("expected storage");
+        };
+        assert_eq!(config.block_count, None);
+        assert_eq!(config.identity, Default::default());
+    }
+
+    /// Discovery excludes explicit host IDs across controllers regardless of option order.
+    /// Resource resolution is async even when the test only decodes configuration.
+    #[pal_async::async_test]
+    async fn usb_cli_excludes_explicit_winusb_across_controllers() {
+        use usb_config_resources::UsbDeviceDiscoveryConfigKind;
+        use usb_config_resources::WinUsbAllConfig;
+        use vm_resource::CanResolveTo;
+        use vm_resource::ResolveResource;
+        use vm_resource::ResourceResolver;
+
+        /// Discovery settings decoded for assertions without host enumeration.
+        struct CapturedDiscoveryConfig {
+            /// The actual configuration emitted by the CLI.
+            config: WinUsbAllConfig,
+        }
+        /// Reads an opaque discovery resource without constructing USB devices.
+        struct CaptureDiscoveryConfig;
+
+        impl CanResolveTo<CapturedDiscoveryConfig> for UsbDeviceDiscoveryConfigKind {
+            type Input<'a> = ();
+        }
+
+        impl ResolveResource<UsbDeviceDiscoveryConfigKind, WinUsbAllConfig> for CaptureDiscoveryConfig {
+            type Output = CapturedDiscoveryConfig;
+            type Error = std::convert::Infallible;
+
+            fn resolve(&self, config: WinUsbAllConfig, _: ()) -> Result<Self::Output, Self::Error> {
+                Ok(CapturedDiscoveryConfig { config })
+            }
+        }
+
+        let mut resolver = ResourceResolver::new();
+        resolver.add_resolver(CaptureDiscoveryConfig);
+        for selections in [
+            [
+                "winusb-all,on=usb0",
+                r"winusb,on=usb1,instance_id=usb\z",
+                r"winusb,on=usb1,instance_id=USB\a",
+            ],
+            [
+                r"winusb,on=usb1,instance_id=usb\z",
+                r"winusb,on=usb1,instance_id=USB\a",
+                "winusb-all,on=usb0",
+            ],
+        ] {
+            let mut opt =
+                Options::try_parse_from(["openvmm", "--usb-xhci", "usb0", "--usb-xhci", "usb1"])
+                    .unwrap();
+            opt.usb_device = selections
+                .into_iter()
+                .map(|selection| selection.parse().unwrap())
+                .collect();
+            let mut controllers = usb_controller_configs(&opt.usb_xhci, &opt.usb_device).unwrap();
+            assert_eq!(controllers[1].1.devices.len(), 2);
+            let usb_config_resources::UsbDeviceConfig::Discover(discovery) =
+                controllers[0].1.devices.pop().unwrap()
+            else {
+                panic!("expected discovery on usb0");
+            };
+            let captured: CapturedDiscoveryConfig = resolver.resolve(discovery, ()).await.unwrap();
+            assert_eq!(captured.config.excluded_instance_ids, [r"USB\A", r"USB\Z"]);
+        }
+    }
+
+    /// Reject duplicate host IDs and multiple automatic discovery requests across the VM.
+    #[test]
+    fn usb_cli_rejects_overlapping_host_selections() {
+        for (first, second) in [
+            (
+                "winusb,on=usb0,connector=1,instance_id=USB\\A",
+                "winusb,on=usb1,connector=1,instance_id=usb\\a",
+            ),
+            ("winusb-all,on=usb0", "winusb-all,on=usb1"),
+        ] {
+            let opt = Options::try_parse_from([
+                "openvmm",
+                "--usb-xhci",
+                "usb0",
+                "--usb-xhci",
+                "usb1",
+                "--usb-device",
+                first,
+                "--usb-device",
+                second,
+            ])
+            .unwrap();
+            assert!(usb_controller_configs(&opt.usb_xhci, &opt.usb_device).is_err());
+        }
+    }
 
     #[test]
     fn maps_igvm_personalities_to_chipsets() {
@@ -3315,6 +3886,7 @@ mod tests {
                 assert!(config.vmbus.is_some());
                 assert!(config.vtl2_vmbus.is_some());
                 assert!(resources.ged_rpc.is_some());
+                assert!(resources.acpi_power_button.is_none());
                 for id in ["ged", "gel"] {
                     assert!(
                         config.vmbus_devices.iter().any(|(vtl, resource)| {
@@ -3499,6 +4071,63 @@ mod tests {
                 .unwrap();
 
             assert_eq!(error.to_string(), "multiple devices use PCIe port 'custom'");
+            mesh.shutdown().await;
+        });
+    }
+
+    /// The MANA devices keep their VPCI instance IDs from one start to the
+    /// next, and VTL2's ID is the one its settings name.
+    #[test]
+    fn mana_vpci_instance_ids_are_stable() {
+        DefaultPool::run_with(async |driver| {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let igvm_path = temp_dir.path().join("guest.igvm");
+            File::create(&igvm_path).unwrap();
+            let igvm_options = format!("firmware={},personality=openhcl", igvm_path.display());
+            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let opt = Options::try_parse_from([
+                "openvmm",
+                "--igvm",
+                &igvm_options,
+                "--hv",
+                "--vtl2",
+                "--no-alias-map",
+                "--single-process",
+                "--mana",
+                "consomme",
+                "--net",
+                "uh:consomme",
+            ])
+            .unwrap();
+
+            let mut starts = Vec::new();
+            for _ in 0..2 {
+                let (config, resources) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
+                    .await
+                    .unwrap();
+                let id = |vtl| {
+                    let ids: Vec<_> = config
+                        .vpci_devices
+                        .iter()
+                        .filter(|device| device.vtl == vtl && device.resource.id() == "gdma")
+                        .map(|device| device.instance_id)
+                        .collect();
+                    assert_eq!(ids.len(), 1, "{vtl:?}");
+                    ids[0]
+                };
+                let (vtl0, vtl2) = (id(DeviceVtl::Vtl0), id(DeviceVtl::Vtl2));
+                assert_ne!(vtl0, vtl2);
+                let nics = resources
+                    .vtl2_settings
+                    .unwrap()
+                    .dynamic
+                    .unwrap()
+                    .nic_devices;
+                assert_eq!(nics.len(), 1);
+                assert_eq!(nics[0].instance_id, vtl2.to_string());
+                starts.push((vtl0, vtl2));
+            }
+            assert_eq!(starts[0], starts[1]);
             mesh.shutdown().await;
         });
     }
