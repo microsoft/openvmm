@@ -67,7 +67,10 @@ use guestmem::GuestMemoryErrorKind;
 use guestmem::GuestMemorySharing;
 use guestmem::PageFaultAction;
 use guestmem::PageFaultError;
+use guestmem::cached::AccessScope;
+use guestmem::cached::CacheBacking;
 use guestmem::cached::CacheInvalidation;
+use guestmem::cached::CacheMapping;
 use guestmem::cached::CachePermissions;
 use inspect::Inspect;
 use inspect_counters::SharedCounter;
@@ -1105,42 +1108,51 @@ unsafe impl GuestMemoryAccess for VaMapper {
         self.inner.mapping.len() as u64
     }
 
-    fn cache_invalidation(&self) -> Option<Arc<CacheInvalidation>> {
+    fn cache_backing(&self) -> Option<CacheBacking> {
         self.inner
             .fault_send
             .as_ref()
-            .map(|_| self.inner.cache_invalidation.clone())
+            .map(|_| CacheBacking::dynamic(self.inner.cache_invalidation.clone()))
     }
 
-    fn cached_access(&self, address: u64, len: usize) -> CachePermissions {
+    fn refresh_cache(
+        &self,
+        _scope: &AccessScope,
+        address: u64,
+        len: usize,
+    ) -> Option<CacheMapping> {
         if self.inner.fault_send.is_none() || self.inner.host_access.get().is_some() {
-            return CachePermissions::NONE;
+            return None;
         }
-        let Some(end) = address
+        let end = address
             .checked_add(len as u64)
-            .filter(|&end| end <= self.inner.mapping.len() as u64)
-        else {
-            return CachePermissions::NONE;
-        };
+            .filter(|&end| end <= self.inner.mapping.len() as u64)?;
         let mut cursor = address;
         let mut writable = true;
         let mappings = self.inner.mappings.read();
         while cursor < end {
-            let Some((_, mapping_end, props)) = mappings.get_entry(&cursor) else {
-                return CachePermissions::NONE;
-            };
+            let (_, mapping_end, props) = mappings.get_entry(&cursor)?;
             // Deferred-protect/host-access mappings retain fault resolution
             // until their permission transitions participate in this protocol.
             if props.soft_lp.is_some() {
-                return CachePermissions::NONE;
+                return None;
             }
             writable &= props.writable;
             cursor = end.min(*mapping_end + 1);
         }
-        CachePermissions {
-            read: true,
-            write: writable,
-        }
+        Some(CacheMapping {
+            pointer: NonNull::new(
+                self.inner
+                    .mapping
+                    .as_ptr()
+                    .cast::<u8>()
+                    .wrapping_add(address as usize),
+            )?,
+            permissions: CachePermissions {
+                read: true,
+                write: writable,
+            },
+        })
     }
 
     fn page_fault(

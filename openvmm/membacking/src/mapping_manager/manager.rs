@@ -1977,7 +1977,7 @@ mod tests {
         client.fault_send = None;
         client.add_mapping(test_mapping(0, true)).await.unwrap();
         let mapper = client.new_mapper(false).await.unwrap();
-        assert!(mapper.cache_invalidation().is_none());
+        assert!(mapper.cache_backing().is_none());
         let memory = GuestMemory::new("legacy", mapper.clone());
         memory.write_plain(0, &123u64).unwrap();
         let mut cache = memory.cache_range(0, 64);
@@ -2085,8 +2085,12 @@ mod tests {
         let mapper = client.new_mapper(false).await.unwrap();
         let memory = GuestMemory::new("cached-lazy", mapper.clone());
         memory.write_plain(0, &123u64).unwrap();
-        assert!(mapper.cached_access(0, 8).read);
-        assert!(!mapper.cached_access(4096, 8).read);
+        assert!(with_access(|scope| mapper
+            .refresh_cache(scope, 0, 8)
+            .is_some()));
+        assert!(with_access(|scope| mapper
+            .refresh_cache(scope, 4096, 8)
+            .is_none()));
         let mut cache = memory.cache_range(0, 64);
         let (entered_send, entered_recv) = mpsc::channel();
         let (reader_send, reader_recv) = mpsc::channel();
@@ -2099,7 +2103,7 @@ mod tests {
                 assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
                 entered_send.send(()).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while reader_mapper.cached_access(0, 8).read {
+                while reader_mapper.refresh_cache(scope, 0, 8).is_some() {
                     assert!(
                         Instant::now() < deadline,
                         "retirement did not close admission"
@@ -2190,7 +2194,7 @@ mod tests {
         entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
         stop_send.send(());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while mapper.cached_access(0, 8).read {
+        while with_access(|scope| mapper.refresh_cache(scope, 0, 8).is_some()) {
             assert!(
                 Instant::now() < deadline,
                 "shutdown did not close admission"
@@ -2224,7 +2228,7 @@ mod tests {
         client.add_mapping(test_mapping(4096, true)).await.unwrap();
         let mapper = client.new_mapper(true).await.unwrap();
         let memory = GuestMemory::new("cached-permissions", mapper.clone());
-        let ready = mapper.cached_access(0, 8192);
+        let ready = with_access(|scope| mapper.refresh_cache(scope, 0, 8192).unwrap().permissions);
         assert!(ready.read);
         assert!(!ready.write);
         let mut cache = memory.cache_range(0, 8192);
@@ -2235,7 +2239,9 @@ mod tests {
             access.write_plain(4096, &42u64).unwrap();
             assert_eq!(access.read_plain::<u64>(4096).unwrap(), 42);
         });
-        assert!(!mapper.cached_access(4096, 8192).read);
+        assert!(with_access(|scope| mapper
+            .refresh_cache(scope, 4096, 8192)
+            .is_none()));
         let mut hole = memory.cache_range(4096, 8192);
         with_access(|scope| {
             let access = hole.access(scope);
