@@ -407,7 +407,6 @@ impl Worker for TtrpcWorker {
                 lifecycle: VmLifecycle::Uninitialized,
                 snapshot_saved: false,
                 memory_backing_file: None,
-                restored_snapshot: None,
                 rpc_tasks: Vec::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
@@ -822,9 +821,6 @@ struct VmService {
     /// The current VM's guest memory backing file, if any. SaveVM requires
     /// one.
     memory_backing_file: Option<PathBuf>,
-    /// The open handles of the snapshot that the current VM was restored
-    /// from, if any.
-    restored_snapshot: Option<openvmm_helpers::snapshot::restore::SnapshotHandles>,
     rpc_tasks: Vec<Task<()>>,
     transport: ResolvedTransport,
     /// Registry of OS resources passed in over the fd-passing or
@@ -1654,7 +1650,6 @@ impl VmService {
         }));
         self.snapshot_saved = false;
         self.memory_backing_file = active_memory_backing_file;
-        self.restored_snapshot = restore.map(|restore| restore.snapshot.into_handles());
         self.lifecycle = VmLifecycle::Paused;
         Ok(snapshot_id)
     }
@@ -1676,7 +1671,6 @@ impl VmService {
         self.lifecycle = VmLifecycle::Uninitialized;
         self.snapshot_saved = false;
         self.memory_backing_file = None;
-        self.restored_snapshot = None;
         if let Some((_, response)) = self.wait_vm_response.take() {
             response.send(Err(grpc_error(anyhow!("VM torn down"))));
         }
@@ -3523,7 +3517,6 @@ mod tests {
             lifecycle: VmLifecycle::Running,
             snapshot_saved: false,
             memory_backing_file: None,
-            restored_snapshot: None,
             rpc_tasks: Vec::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
@@ -4538,7 +4531,6 @@ mod tests {
                     lifecycle: VmLifecycle::Running,
                     snapshot_saved: false,
                     memory_backing_file: None,
-                    restored_snapshot: None,
                     rpc_tasks: vec![driver.spawn("pending-rpc", std::future::pending())],
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),

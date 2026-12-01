@@ -44,15 +44,11 @@ file can't be placed inside it.
 
 ## Restore
 
-Restore opens the snapshot directory once and opens `manifest.bin`,
-`state.bin`, and `memory.bin` relative to that handle, so renaming or replacing
-the directory or its files during a restore can't combine files of different
-snapshots. Each must be a regular file; restore refuses symbolic links and
-reparse points rather than following them. `memory.bin` must have the length
-that the manifest records, and restore fails if `memory.bin` is resized, or on
-Unix written, between being opened and being mapped as guest RAM. These checks
-don't authenticate the contents of the files. The frontend keeps the handles
-open for the lifetime of the restored VM.
+Restore reads `manifest.bin` and `state.bin` and opens `memory.bin`, once
+each, and maps that opened `memory.bin` as guest RAM after checking that it
+has the length that the manifest records. Restore doesn't detect other changes
+to the snapshot, so nothing else may modify or replace its files while a
+restore is in progress.
 
 ## Code references
 
