@@ -518,7 +518,9 @@ impl PetriVmInner {
                         }
                     },
                     force: false,
-                    message: Default::default(),
+                    message: hyperv_ic_resources::shutdown::ShutdownText::new(
+                        "Petri shutdown request",
+                    )?,
                 },
             )
             .await?;

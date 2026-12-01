@@ -33,6 +33,10 @@ async fn shutdown_text_is_preserved_or_rejected(driver: DefaultDriver) {
     let text = "\u{1f680}".repeat(511) + "a";
     for (units, expected) in [
         (vec![0], Some(String::new())),
+        (
+            "Petri shutdown request".encode_utf16().chain([0]).collect(),
+            Some("Petri shutdown request".to_owned()),
+        ),
         (text.encode_utf16().chain([0]).collect(), Some(text.clone())),
         (vec![b'a' as u16; 1024], None),
         (vec![0xd800, 0], None),
@@ -60,14 +64,16 @@ async fn shutdown_text_is_preserved_or_rejected(driver: DefaultDriver) {
         for (bytes, unit) in message.message.as_chunks_mut::<2>().0.iter_mut().zip(units) {
             bytes.copy_from_slice(&unit.to_le_bytes());
         }
+        let mut packet = vec![0];
+        packet.extend_from_slice(message.as_bytes());
         let valid = expected.is_some();
         let (result, ()) = with_timeout(&driver, async {
             futures::join!(
-                channel.handle_shutdown_notification(&header, message.as_bytes(), &ic),
+                channel.handle_shutdown_notification(&header, &packet[1..], &ic),
                 async {
                     if let Some(expected) = expected {
                         let (params, completion) = notifications.next().await.unwrap().split();
-                        assert_eq!(params.message.to_string(), expected);
+                        assert_eq!(String::from(&params.message), expected);
                         assert!(params.force);
                         assert!(matches!(params.shutdown_type, ShutdownType::Reboot));
                         completion.complete(ShutdownResult::Ok);

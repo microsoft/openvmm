@@ -316,6 +316,10 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
         } else {
             ShutdownType::PowerOff
         };
+        #[cfg(target_endian = "little")]
+        let units = <[u16]>::ref_from_bytes(message.message.as_slice())
+            .map_err(|_| Error::TruncatedMessage)?;
+        #[cfg(target_endian = "big")]
         let units: Vec<u16> = message
             .message
             .as_chunks::<2>()
@@ -323,7 +327,7 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
             .iter()
             .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
             .collect();
-        let status = if let Ok(message_text) = ShutdownText::from_terminated_utf16(&units) {
+        let status = if let Ok(message_text) = ShutdownText::from_terminated_utf16(units.as_ref()) {
             let params = ShutdownParams {
                 shutdown_type,
                 force: message.flags.force(),

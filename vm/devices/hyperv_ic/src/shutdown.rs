@@ -212,6 +212,12 @@ impl<M: RingMem + Unpin> ShutdownChannel<M> {
                     }
 
                     let mut text = [0; 2048];
+                    #[cfg(target_endian = "little")]
+                    {
+                        let bytes = params.message.as_utf16().as_bytes();
+                        text[..bytes.len()].copy_from_slice(bytes);
+                    }
+                    #[cfg(target_endian = "big")]
                     for (bytes, unit) in text
                         .as_chunks_mut::<2>()
                         .0
@@ -1120,7 +1126,7 @@ mod tests {
             let saved: save_restore::state::ShutdownParams =
                 mesh::payload::decode(&mesh::payload::encode(saved)).unwrap();
             let restored = ShutdownParams::from(saved);
-            assert_eq!(restored.message.to_string(), message);
+            assert_eq!(String::from(&restored.message), message);
             assert!(restored.force);
             assert!(matches!(restored.shutdown_type, ShutdownType::Reboot));
             let (_send, recv) = mesh::channel();
@@ -1147,7 +1153,7 @@ mod tests {
                     state: ReadyState::SendShutdown(params),
                     ..
                 } => {
-                    assert_eq!(params.message.to_string(), message);
+                    assert_eq!(String::from(&params.message), message);
                 }
                 _ => panic!("unsent shutdown was not restored"),
             }

@@ -60,13 +60,14 @@ impl ShutdownText {
 
     /// Constructs text without NULs that fits the shutdown protocol buffer.
     pub fn new(text: &str) -> Result<Self, ShutdownTextError> {
-        if text.encode_utf16().take(Self::MAX_CODE_UNITS + 1).count() > Self::MAX_CODE_UNITS {
+        let text = widestring::Utf16String::from_str(text);
+        if text.as_slice().len() > Self::MAX_CODE_UNITS {
             return Err(ShutdownTextError::TooLong);
         }
-        if text.contains('\0') {
+        if text.as_slice().contains(&0) {
             return Err(ShutdownTextError::ContainsNul);
         }
-        Ok(Self(widestring::Utf16String::from_str(text)))
+        Ok(Self(text))
     }
 
     /// Constructs text from UTF-16 code units, without a NUL terminator.
@@ -93,9 +94,9 @@ impl ShutdownText {
     }
 }
 
-impl std::fmt::Display for ShutdownText {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
+impl From<&ShutdownText> for String {
+    fn from(text: &ShutdownText) -> Self {
+        text.0.to_string()
     }
 }
 
@@ -131,16 +132,19 @@ mod text_encoding {
     }
 
     impl DescribeField<ShutdownText> for ShutdownTextEncoding {
-        const FIELD_TYPE: FieldType<'static> = FieldType::builtin("string");
+        const FIELD_TYPE: FieldType<'static> = <StringField as DescribeField<String>>::FIELD_TYPE;
     }
 
     impl<Resource> FieldEncode<ShutdownText, Resource> for ShutdownTextEncoding {
         fn write_field(text: ShutdownText, writer: FieldWriter<'_, '_, Resource>) {
-            StringField::write_field(text.to_string(), writer);
+            StringField::write_field(String::from(&text), writer);
         }
 
         fn compute_field_size(text: &mut ShutdownText, sizer: FieldSizer<'_>) {
-            sizer.bytes(text.0.chars().map(char::len_utf8).sum());
+            <StringField as FieldEncode<String, Resource>>::compute_field_size(
+                &mut String::from(&*text),
+                sizer,
+            );
         }
     }
 
@@ -199,7 +203,7 @@ mod tests {
             format!("{}a", "\u{1f600}".repeat(511)),
         ] {
             let message = ShutdownText::new(&text).unwrap();
-            assert_eq!(message.to_string(), text);
+            assert_eq!(String::from(&message), text);
             assert_eq!(
                 ShutdownText::from_utf16(message.as_utf16()).unwrap(),
                 message
@@ -238,9 +242,7 @@ mod tests {
             ShutdownText::default()
         );
         assert_eq!(
-            ShutdownText::from_terminated_utf16(&[65, 0, 66])
-                .unwrap()
-                .to_string(),
+            String::from(&ShutdownText::from_terminated_utf16(&[65, 0, 66]).unwrap()),
             "A"
         );
         assert!(matches!(
@@ -274,7 +276,7 @@ mod tests {
                 message: value.clone(),
             });
             let text: Text = mesh::payload::decode(&legacy).unwrap();
-            assert_eq!(text.message.to_string(), value);
+            assert_eq!(String::from(&text.message), value);
             let encoded = mesh::payload::encode(text);
             assert_eq!(encoded, legacy);
             let decoded: LegacyText = mesh::payload::decode(&encoded).unwrap();
@@ -315,7 +317,7 @@ mod tests {
         let params: ShutdownParams = mesh::Message::serialized(&data, resources).parse().unwrap();
         assert!(matches!(params.shutdown_type, ShutdownType::Reboot));
         assert!(params.force);
-        assert_eq!(params.message.to_string(), message);
+        assert_eq!(String::from(&params.message), message);
         assert_eq!(mesh::Message::new(params).serialize().0, data);
         let (data, resources) = mesh::Message::new(PreviousParams {
             shutdown_type: ShutdownType::PowerOff,
