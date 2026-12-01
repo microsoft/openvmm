@@ -46,10 +46,9 @@ pub struct VmmTestSelections {
     // Relative paths to artifacts used by the pipeline
     pub flowey_hvlite_path: Option<PathBuf>,
 
-    // TODO: refactor these last two to use one artifact per arch so that
-    // they can be part of `VmmTestsPreBuiltArtifactsSelections`.
+    // TODO: use one virtio-win artifact per arch so that it can be part of
+    // `VmmTestsPreBuiltArtifactsSelections`.
     pub needs_virtio_win_drivers: bool,
-    pub needs_release_igvm: bool,
 }
 
 flowey_request! {
@@ -190,7 +189,6 @@ impl SimpleFlowNode for Node {
             external_deps,
             flowey_hvlite_path,
             needs_virtio_win_drivers,
-            needs_release_igvm,
         } = selections;
 
         let openvmm_hcl_profile = if release {
@@ -779,13 +777,11 @@ impl SimpleFlowNode for Node {
         if build_only {
             let initialized = ctx.reqv(|v| crate::init_vmm_tests_content_dir::Request {
                 test_content_dir: ReadVar::from_static(test_content_dir.clone()),
-                vmm_tests_target: target_triple.clone(),
                 built_artifacts,
                 prebuilt_artifacts,
                 uefi_firmware_flavor: None,
                 is_repo_root: true,
                 needs_virtio_win_drivers,
-                needs_release_igvm,
                 done: v,
             });
 
@@ -919,7 +915,6 @@ impl SimpleFlowNode for Node {
                 prebuilt_artifacts,
                 uefi_firmware_flavor: None,
                 needs_virtio_win_drivers,
-                needs_release_igvm,
             };
 
             side_effects.push(ctx.reqv(|v| {
