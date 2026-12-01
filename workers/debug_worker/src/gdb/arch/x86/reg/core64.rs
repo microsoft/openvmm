@@ -81,14 +81,7 @@ impl Registers for X86_64CoreRegs {
     }
 
     fn gdb_deserialize(&mut self, mut bytes: &[u8]) -> Result<(), ()> {
-        let mut take_bytes = |n: usize| -> Result<&[u8], ()> {
-            if bytes.len() < n {
-                return Err(());
-            }
-            let (ret, remaining) = bytes.split_at(n);
-            bytes = remaining;
-            Ok(ret)
-        };
+        let mut take_bytes = |n: usize| -> Result<&[u8], ()> { bytes.split_off(..n).ok_or(()) };
 
         let regs = take_bytes(16 * 8)?
             .chunks_exact(8)

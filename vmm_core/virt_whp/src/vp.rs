@@ -1882,7 +1882,7 @@ mod aarch64 {
                         let mut data = u64::from_ne_bytes(data);
                         if sign_extend {
                             let shift = 64 - len * 8;
-                            data = ((data as i64) << shift >> shift) as u64;
+                            data = ((data.cast_signed() << shift) >> shift).cast_unsigned();
                             if !iss.sf() {
                                 data &= 0xffffffff;
                             }

@@ -84,9 +84,7 @@ fn cca_test_root() -> PathBuf {
 }
 
 fn cca_home_dir() -> anyhow::Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("HOME is not set"))
+    std::env::home_dir().ok_or_else(|| anyhow::anyhow!("could not determine home directory"))
 }
 
 fn cca_shrinkwrap_path() -> anyhow::Result<PathBuf> {

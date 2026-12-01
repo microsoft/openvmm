@@ -859,7 +859,7 @@ pub fn setup_vtl2_memory(
     }
 
     let ram_buffer = if let Some(bounce_buffer) = shim_params.bounce_buffer {
-        assert!(bounce_buffer.start() % X64_LARGE_PAGE_SIZE == 0);
+        assert!(bounce_buffer.start().is_multiple_of(X64_LARGE_PAGE_SIZE));
         assert!(bounce_buffer.len() >= X64_LARGE_PAGE_SIZE);
 
         for range in memory_range::subtract_ranges(

@@ -59,6 +59,10 @@ describes the source definitions.
   --memory size=4G,file=path/to/memory.bin
   --memory size=4G,thp=off
   ```
+* `--force-guest-memory-bounce`: Disable guest-memory locking and backing
+  exports, using copying paths where supported. Intended for testing; defaults
+  to off. MSHV SNP applies this restriction automatically. This option does not
+  provide kernel memory isolation.
 * `--restore-snapshot <DIR>`: Restore RAM and device state from a snapshot.
   Pass the same boot and device flags used at save time. Uses
   `<DIR>/memory.bin` and conflicts with explicit memory backing files.
@@ -285,7 +289,7 @@ describes the source definitions.
   values are `auto`, `mmio`, `pci`, `pcie:PORT`, and `vpci`. Defaults to
   `auto`. `--virtio-rng-pcie-port` overrides this option.
 * `--virtio-rtc [bus=BUS]`: Add a Virtio 1.4 RTC device with one read-only
-  `UTC_MAYBE_SMEARED` clock backed by host wall time. Readings use nanosecond
+  `UTC_SMEARED` clock backed by host wall time. Readings use nanosecond
   units; cross-timestamping and alarms are not supported. The guest needs a
   Virtio RTC driver. The optional `bus` accepts `auto`, `mmio`, `pci`,
   `pcie:PORT`, or `vpci`; bare `--virtio-rtc` uses `auto`. No device is added

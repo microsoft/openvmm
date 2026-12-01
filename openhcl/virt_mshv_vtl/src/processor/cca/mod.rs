@@ -207,7 +207,7 @@ fn extend_mmio_read(data: [u8; size_of::<u64>()], len: usize, sign_extend: bool,
     let value = u64::from_ne_bytes(data);
     if sign_extend {
         let shift = 64 - len * 8;
-        let value = ((value as i64) << shift >> shift) as u64;
+        let value = ((value.cast_signed() << shift) >> shift).cast_unsigned();
         if sf {
             value
         } else {
