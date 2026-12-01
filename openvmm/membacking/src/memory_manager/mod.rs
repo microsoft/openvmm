@@ -1055,7 +1055,7 @@ mod tests {
 
     #[test]
     fn test_single_backing() {
-        DefaultPool::run_with(|_| async {
+        DefaultPool::run_with(async |_| {
             let page = SparseMapping::page_size() as u64;
             let r = MemoryRange::new(0..4 * page);
             let (_mgr, gm) = build_and_get_memory(&[&[r]]).await;
@@ -1074,7 +1074,7 @@ mod tests {
 
     #[test]
     fn test_two_backings() {
-        DefaultPool::run_with(|_| async {
+        DefaultPool::run_with(async |_| {
             let page = SparseMapping::page_size() as u64;
             let r0 = MemoryRange::new(0..2 * page);
             let r1 = MemoryRange::new(2 * page..4 * page);
@@ -1103,7 +1103,7 @@ mod tests {
 
     #[test]
     fn test_two_backings_different_sizes() {
-        DefaultPool::run_with(|_| async {
+        DefaultPool::run_with(async |_| {
             let page = SparseMapping::page_size() as u64;
             let r0 = MemoryRange::new(0..page);
             let r1 = MemoryRange::new(page..4 * page);
@@ -1134,7 +1134,7 @@ mod tests {
 
     #[test]
     fn test_two_backings_with_gap() {
-        DefaultPool::run_with(|_| async {
+        DefaultPool::run_with(async |_| {
             let page = SparseMapping::page_size() as u64;
             let r0 = MemoryRange::new(0..2 * page);
             let r1 = MemoryRange::new(4 * page..6 * page);
