@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Forced owned-buffer I/O on ordinary guest memory.
+//! Owned-buffer I/O on ordinary and SNP guest memory.
 
 use anyhow::Context;
 use net_backend_resources::consomme::ConsommeHandle;
@@ -31,8 +31,8 @@ async fn copy_only_config(
     }
 }
 
-/// Exercise forced block staging without relying on an isolated-memory policy.
-#[openvmm_test(linux_direct_x64)]
+/// Exercise block staging on ordinary and SNP guest memory.
+#[openvmm_test(linux_direct_x64, linux_direct_x64[snp])]
 async fn virtio_blk_forced_bounce(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
 ) -> anyhow::Result<()> {
@@ -105,7 +105,7 @@ async fn virtio_blk_forced_bounce(
 }
 
 /// Verify forced owned TX and RX on a NIC that does not carry test control traffic.
-#[openvmm_test(linux_direct_x64)]
+#[openvmm_test(linux_direct_x64, linux_direct_x64[snp])]
 async fn virtio_net_forced_bounce(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
 ) -> anyhow::Result<()> {
