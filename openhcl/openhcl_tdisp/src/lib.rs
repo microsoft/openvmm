@@ -252,6 +252,7 @@ pub fn new_resource_validator(
         ?isolation,
         ?vtom,
         %instance_id,
+        ?vtl0_mmio,
         is_test_environment,
         "selecting a TDISP resource validator"
     );
