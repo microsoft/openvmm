@@ -1378,7 +1378,7 @@ async fn vhost_user_blk_device<T>(
 
     // Spawn the openvmm_vhost backend process. Pipe stderr so we can
     // forward it to the petri log system.
-    let (stderr_read, stderr_write) = pal::pipe_pair()?;
+    let (stderr_read, stderr_write) = std::io::pipe()?;
     let backend_child = std::process::Command::new(openvmm_vhost_path)
         .arg("--socket")
         .arg(&socket_path)

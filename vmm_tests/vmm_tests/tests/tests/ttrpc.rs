@@ -2636,8 +2636,8 @@ async fn launch_openvmm(
 ) -> anyhow::Result<(TestChild, mesh_rpc::Client, Task<anyhow::Result<()>>)> {
     tracing::info!(socket_path = %socket_path.display(), "launching OpenVMM with ttrpc");
 
-    let (stderr_read, stderr_write) = pal::pipe_pair()?;
-    let (stdout_read, stdout_write) = pal::pipe_pair()?;
+    let (stderr_read, stderr_write) = std::io::pipe()?;
+    let (stdout_read, stdout_write) = std::io::pipe()?;
     let child = std::process::Command::new(openvmm)
         .arg("--rpc")
         .arg(format!("path={},transport=ttrpc", socket_path.display()))

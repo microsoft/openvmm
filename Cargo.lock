@@ -6923,7 +6923,6 @@ dependencies = [
  "openvmm_helpers",
  "openvmm_hypervisors",
  "openvmm_pcat_locator",
- "pal",
  "pal_async",
  "parking_lot",
  "petri_artifact_resolver_openvmm_known_paths",
@@ -7079,7 +7078,6 @@ dependencies = [
  "libc",
  "mesh",
  "mesh_remote",
- "pal",
  "pal_async",
  "parking_lot",
  "pipette_protocol",
@@ -11374,7 +11372,6 @@ name = "vmm_test_igvm_agent"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "pal",
  "tracing",
 ]
 

@@ -35,6 +35,7 @@ use std::ptr::null_mut;
 use std::task::Context;
 use std::task::Poll;
 use std::task::ready;
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
 use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Foundation::ERROR_NO_DATA;
@@ -62,25 +63,20 @@ pub struct PolledPipe {
 }
 
 impl PolledPipe {
-    /// Configures a pipe file for polled use.
+    /// Configures a pipe for polled use.
     ///
     /// Due to platform limitations, this will fail for unidirectional pipes on
     /// older versions of Windows and on unbuffered pipes.
-    pub fn new(driver: &(impl ?Sized + Driver), file: File) -> io::Result<Self> {
+    pub fn new(driver: &(impl ?Sized + Driver), file: impl Into<OwnedHandle>) -> io::Result<Self> {
+        let file = File::from(file.into());
         let message_mode = file.get_pipe_state()? & PIPE_READMODE_MESSAGE != 0;
         Self::new_internal(driver, file, message_mode)
     }
 
     /// Creates a connected pair of polled pipes, returning (read pipe, write pipe).
     pub fn pair(driver: &(impl ?Sized + Driver)) -> io::Result<(Self, Self)> {
-        let (a, b) = Self::file_pair()?;
-        Ok((Self::new(driver, a)?, Self::new(driver, b)?))
-    }
-
-    /// Creates a connected pair of pipes (read pipe, write pipe) suitable for
-    /// passing to [`Self::new`].
-    pub fn file_pair() -> io::Result<(File, File)> {
-        pal::windows::pipe::bidirectional_pair(false)
+        let (read, write) = io::pipe()?;
+        Ok((Self::new(driver, read)?, Self::new(driver, write)?))
     }
 
     /// Returns the inner pipe file.
@@ -168,7 +164,18 @@ impl PolledPipe {
     /// Refreshes the current event state from the pipe.
     fn refresh_events(&mut self) -> io::Result<()> {
         // Capture the current event state.
-        let events = self.file.get_pipe_select_events(&mut self.event_control);
+        let events = match self.file.get_pipe_select_events(&mut self.event_control) {
+            // The write end of a unidirectional pipe lacks the read access
+            // needed to enumerate events. It only needs to know whether the
+            // reader is gone, so assume it is writable: a write that doesn't
+            // fit returns zero and waits for the pipe to signal again.
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                self.file.is_pipe_peer_closed().map(|closed| {
+                    FILE_PIPE_WRITE_READY | if closed { FILE_PIPE_DISCONNECTED } else { 0 }
+                })
+            }
+            events => events,
+        };
         self.update_events(events)
     }
 
@@ -489,5 +496,36 @@ mod tests {
         let mut p1 = PolledPipe::new(&driver, p1).unwrap();
         let mut b = [0];
         assert_eq!(p1.read(&mut b).await.unwrap(), 0);
+    }
+
+    #[async_test]
+    async fn unidirectional_write_end_waits_for_space(driver: DefaultDriver) {
+        const LEN: usize = 1 << 20;
+        let (mut read, write) = std::io::pipe().unwrap();
+        let mut write = PolledPipe::new(&driver, write).unwrap();
+        // Delay reading so the writer fills the pipe and has to wait.
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut read, &mut data).unwrap();
+            data
+        });
+        write.write_all(&vec![0xcc; LEN]).await.unwrap();
+        drop(write);
+        assert_eq!(reader.join().unwrap(), vec![0xcc; LEN]);
+    }
+
+    #[async_test]
+    async fn unidirectional_write_end_reader_closed(driver: DefaultDriver) {
+        let (read, write) = std::io::pipe().unwrap();
+        let mut write = PolledPipe::new(&driver, write).unwrap();
+        // Close the reader while the writer is waiting for space.
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(read);
+        });
+        let err = write.write_all(&vec![0xcc; 1 << 20]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        reader.join().unwrap();
     }
 }

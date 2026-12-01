@@ -55,7 +55,6 @@ use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Ioctl::FILE_ANY_ACCESS;
 use windows_sys::Win32::System::Ioctl::FILE_DEVICE_NAMED_PIPE;
 use windows_sys::Win32::System::Ioctl::METHOD_BUFFERED;
-use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows_sys::Win32::System::Pipes::GetNamedPipeHandleStateW;
@@ -63,22 +62,6 @@ use windows_sys::Win32::System::Pipes::GetNamedPipeInfo;
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Pipes::PIPE_SERVER_END;
 use windows_sys::Win32::System::Pipes::SetNamedPipeHandleState;
-
-/// Creates a pair of pipe files, returning (read, write).
-///
-/// These files are opened _without_ FILE_FLAG_OVERLAPPED, meaning they are
-/// appropriate for passing to another process.
-pub fn pair() -> io::Result<(File, File)> {
-    // SAFETY: calling API as documented.
-    unsafe {
-        let mut read = null_mut();
-        let mut write = null_mut();
-        if CreatePipe(&mut read, &mut write, null_mut(), 0) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok((File::from_raw_handle(read), File::from_raw_handle(write)))
-    }
-}
 
 fn open_pipe_driver() -> io::Result<OwnedHandle> {
     let mut pathu: UnicodeString = "\\Device\\NamedPipe\\".try_into().expect("string fits");

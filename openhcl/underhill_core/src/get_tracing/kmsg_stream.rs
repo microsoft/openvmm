@@ -34,7 +34,7 @@ pub struct KmsgStream {
 impl KmsgStream {
     /// Opens `/dev/kmsg`.
     pub fn new(driver: &(impl Driver + ?Sized)) -> std::io::Result<Self> {
-        let kmsg = fs_err::File::open("/dev/kmsg")?.into();
+        let kmsg = fs_err::File::open("/dev/kmsg")?;
 
         let kmsg_stream = KmsgStream {
             pipe: PolledPipe::new(driver, kmsg)?,
