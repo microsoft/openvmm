@@ -9,8 +9,6 @@ flowey_request! {
     pub struct Request{
         pub arches: Vec<CommonArch>,
         pub done: WriteVar<SideEffect>,
-        /// If `None`, skip downloading OpenHCL IGVM release files.
-        pub release_artifact: Option<ReadVar<PathBuf>>,
     }
 }
 
@@ -22,18 +20,13 @@ impl SimpleFlowNode for Node {
     fn imports(ctx: &mut ImportCtx<'_>) {
         ctx.import::<crate::init_openvmm_magicpath_openhcl_sysroot::Node>();
         ctx.import::<crate::init_openvmm_magicpath_openvmm_deps::Node>();
-        ctx.import::<crate::init_openvmm_magicpath_release_openhcl_igvm::resolve::Node>();
         ctx.import::<crate::init_openvmm_magicpath_protoc::Node>();
         ctx.import::<crate::init_openvmm_magicpath_uefi_mu_msvm::Node>();
         ctx.import::<crate::init_openvmm_magicpath_virtio_win::Node>();
     }
 
     fn process_request(request: Self::Request, ctx: &mut NodeCtx<'_>) -> anyhow::Result<()> {
-        let Request {
-            arches,
-            done,
-            release_artifact,
-        } = request;
+        let Request { arches, done } = request;
 
         let mut deps = vec![
             ctx.reqv(crate::init_openvmm_magicpath_protoc::Request),
@@ -54,21 +47,6 @@ impl SimpleFlowNode for Node {
                 ctx.reqv(|done| crate::init_openvmm_magicpath_uefi_mu_msvm::Request { arch, done }),
                 ctx.reqv(|done| crate::init_openvmm_magicpath_openvmm_deps::Request { arch, done }),
             ]);
-
-            if let Some(release_artifact) = &release_artifact {
-                deps.push(
-                    ctx.reqv(
-                        |v| crate::init_openvmm_magicpath_release_openhcl_igvm::resolve::Request {
-                            arch,
-                            release_version:
-                                crate::download_release_igvm_files_from_gh::OpenhclReleaseVersion::latest(),
-                            release_artifact: release_artifact.clone(),
-                            done: v,
-                        },
-                    )
-                    .into_side_effect(),
-                );
-            }
         }
 
         ctx.emit_side_effect_step(deps, [done]);
