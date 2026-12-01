@@ -139,6 +139,8 @@ mod tests {
     use crate::Hex32;
     use crate::ProfileErrorCode;
     use crate::cpuid::CpuidEntry;
+    use crate::test_support::alder_lake_kvm_fingerprint;
+    use crate::test_support::alder_lake_s_whp_fingerprint;
     use crate::test_support::fingerprint;
     use crate::test_support::fingerprint_with;
     use crate::test_support::genoa_whp_fingerprint;
@@ -296,7 +298,7 @@ mod tests {
             Ok(Some(zeros.to_vec()))
         });
         check.result.as_ref().unwrap();
-        assert_eq!(asked.as_deref(), Some("intel.alderlake.v1"));
+        assert_eq!(asked.as_deref(), Some("intel.alderlake.v2"));
         assert!(
             check
                 .summary_line(&fingerprint)
@@ -417,6 +419,83 @@ mod tests {
             check.summary_line(&fingerprint).starts_with(
                 "NVX-CPU-PROFILE: status=pass backend=whp generation=genoa \
                  profile=amd.genoa.v2 profile_digest=sha256:8ee00e9e"
+            ),
+            "{}",
+            check.summary_line(&fingerprint)
+        );
+    }
+
+    /// The Alder Lake-S host of microsoft/nvx#1194, a Core i9-12900KF that
+    /// WHP serves with a 39-bit guest physical address width, does not
+    /// support `intel.alderlake.v1`, whose 46 bits exceed it, but supports
+    /// `intel.alderlake.v2`, which `auto` selects. Its probe partition
+    /// presents CET's XSAVE components, which a partition configured from the
+    /// profile does not, as on the Alder Lake-H host that v1 derives from.
+    #[test]
+    fn the_alder_lake_s_whp_host_supports_the_second_alder_lake_profile() {
+        let fingerprint = alder_lake_s_whp_fingerprint();
+        // The check that the host reported on intel.alderlake.v1, which auto
+        // selected before intel.alderlake.v2.
+        let surface = HostCpuSurface::from_fingerprint(&fingerprint.backend);
+        let error = verify_support(profile("intel.alderlake.v1"), &surface).unwrap_err();
+        assert_eq!(error.code, ProfileErrorCode::ProfileUnsupported);
+        assert_eq!(
+            error.message,
+            "the backend does not support CPU profile intel.alderlake.v1: the guest physical \
+             address width 46 exceeds the supported 39; CPUID 0xd.11 is outside the profile \
+             and reads EAX 0x10, EBX 0x0, ECX 0x1, EDX 0x0; CPUID 0xd.12 is outside the \
+             profile and reads EAX 0x18, EBX 0x0, ECX 0x1, EDX 0x0"
+        );
+
+        let error = check_fingerprint(&fingerprint).result.unwrap_err();
+        assert_eq!(error.code, ProfileErrorCode::CpuUnlisted);
+        assert!(
+            error.message.starts_with(
+                "the backend presents CPUID entries outside CPU profile intel.alderlake.v2: \
+                 CPUID 0xd.11 is outside the profile"
+            ),
+            "{error}"
+        );
+        let check = check_fingerprint_with(&fingerprint, |profile| {
+            assert_eq!(profile.id(), "intel.alderlake.v2");
+            Ok(Some(vec![
+                CpuidEntry::new(0xd, Some(11), [0; 4]),
+                CpuidEntry::new(0xd, Some(12), [0; 4]),
+            ]))
+        });
+        check.result.as_ref().unwrap();
+        assert!(
+            check.summary_line(&fingerprint).starts_with(
+                "NVX-CPU-PROFILE: status=pass backend=whp generation=alderlake \
+                 profile=intel.alderlake.v2 profile_digest=sha256:a1768d55"
+            ),
+            "{}",
+            check.summary_line(&fingerprint)
+        );
+    }
+
+    /// The KVM of an Alder Lake host, which presents `IA32_ARCH_CAPABILITIES`
+    /// without `TAA_NO` and `FB_CLEAR`, does not support
+    /// `intel.alderlake.v1`, which pins them, but supports
+    /// `intel.alderlake.v2`, which `auto` selects.
+    #[test]
+    fn the_alder_lake_kvm_host_supports_the_second_alder_lake_profile() {
+        let fingerprint = alder_lake_kvm_fingerprint();
+        let surface = HostCpuSurface::from_fingerprint(&fingerprint.backend);
+        let error = verify_support(profile("intel.alderlake.v1"), &surface).unwrap_err();
+        assert_eq!(error.code, ProfileErrorCode::ProfileUnsupported);
+        assert_eq!(
+            error.message,
+            "the backend does not support CPU profile intel.alderlake.v1: MSR 0x10a bits 8, 17 \
+             are not supported"
+        );
+
+        let check = check_fingerprint(&fingerprint);
+        check.result.as_ref().unwrap();
+        assert!(
+            check.summary_line(&fingerprint).starts_with(
+                "NVX-CPU-PROFILE: status=pass backend=kvm generation=alderlake \
+                 profile=intel.alderlake.v2 profile_digest=sha256:a1768d55"
             ),
             "{}",
             check.summary_line(&fingerprint)
