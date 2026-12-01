@@ -298,6 +298,15 @@ pub(crate) struct DnsRequestInternal {
 }
 
 pub(crate) fn build_servfail_response(query: &[u8]) -> Vec<u8> {
+    build_dns_error_response(query, 2)
+}
+
+#[cfg(windows)]
+pub(crate) fn build_nxdomain_response(query: &[u8]) -> Vec<u8> {
+    build_dns_error_response(query, 3)
+}
+
+fn build_dns_error_response(query: &[u8], rcode: u8) -> Vec<u8> {
     // We need at least the DNS header (12 bytes) to build a response
     if query.len() < DNS_HEADER_SIZE {
         // Return an empty response if the query is malformed
@@ -309,10 +318,10 @@ pub(crate) fn build_servfail_response(query: &[u8]) -> Vec<u8> {
     // Copy transaction ID from query (bytes 0-1)
     response.extend_from_slice(&query[0..2]);
 
-    // Build flags: QR=1 (response), OPCODE=0, AA=0, TC=0, RD=query.RD, RA=1, RCODE=2 (SERVFAIL)
+    // Build flags: QR=1 (response), OPCODE=0, AA=0, TC=0, RD=query.RD, RA=1.
     let rd = query[2] & 0x01; // Preserve RD bit from query
     let flags_byte1 = 0x80 | rd; // QR=1, RD preserved
-    let flags_byte2 = 0x82; // RA=1, RCODE=2 (SERVFAIL)
+    let flags_byte2 = 0x80 | rcode; // RA=1, with the supplied response code.
     response.push(flags_byte1);
     response.push(flags_byte2);
 
