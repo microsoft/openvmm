@@ -407,6 +407,7 @@ impl Worker for TtrpcWorker {
                 lifecycle: VmLifecycle::Uninitialized,
                 snapshot_saved: false,
                 memory_backing_file: None,
+                restored_snapshot: None,
                 rpc_tasks: Vec::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
@@ -756,10 +757,9 @@ enum VmLifecycle {
 
 struct RestoreParameters {
     source_dir: PathBuf,
-    /// The snapshot manifest, already validated against the caller's
-    /// expectations and the host.
-    manifest: openvmm_helpers::snapshot::SnapshotManifest,
-    state_bytes: Vec<u8>,
+    /// The opened snapshot, whose manifest was already validated against the
+    /// caller's expectations.
+    snapshot: openvmm_helpers::snapshot::restore::OpenedSnapshot,
 }
 
 struct PreparedRestore {
@@ -768,19 +768,16 @@ struct PreparedRestore {
     snapshot_id: Guid,
 }
 
-/// Validates the snapshot against the VM configuration and opens its memory.
-/// The manifest and saved state were read and checked up front by
-/// `restore_vm`.
+/// Validates the snapshot against the VM configuration and prepares its memory.
+/// The snapshot was opened, and its manifest checked against the caller's
+/// expectations, by `restore_vm`.
 fn prepare_snapshot_restore(
     restore: &RestoreParameters,
     expected_memory_size: u64,
     expected_vp_count: u32,
 ) -> anyhow::Result<PreparedRestore> {
-    let RestoreParameters {
-        source_dir,
-        manifest,
-        state_bytes,
-    } = restore;
+    let snapshot = &restore.snapshot;
+    let manifest = snapshot.manifest();
     openvmm_helpers::snapshot::validate_manifest(
         manifest,
         crate::GUEST_ARCH,
@@ -789,23 +786,12 @@ fn prepare_snapshot_restore(
         crate::system_page_size(),
     )?;
 
-    let memory_file = fs_err::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(source_dir.join("memory.bin"))
-        .context("failed to open snapshot memory.bin")?;
-    let file_size = memory_file.metadata()?.len();
-    if file_size != manifest.memory_size_bytes {
-        return Err(anyhow!(Code::FailedPrecondition).context(format!(
-            "memory.bin size ({file_size} bytes) doesn't match manifest ({} bytes)",
-            manifest.memory_size_bytes,
-        )));
-    }
-
-    let shared_memory =
-        openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file.into())?;
-    let saved_state =
-        mesh::payload::decode(state_bytes).context("failed to decode saved state from snapshot")?;
+    let memory_file = snapshot
+        .duplicate_memory_file()
+        .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
+    let shared_memory = openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?;
+    let saved_state = mesh::payload::decode(snapshot.state_bytes())
+        .context("failed to decode saved state from snapshot")?;
     Ok(PreparedRestore {
         shared_memory,
         saved_state,
@@ -836,6 +822,9 @@ struct VmService {
     /// The current VM's guest memory backing file, if any. SaveVM requires
     /// one.
     memory_backing_file: Option<PathBuf>,
+    /// The open handles of the snapshot that the current VM was restored
+    /// from, if any.
+    restored_snapshot: Option<openvmm_helpers::snapshot::restore::SnapshotHandles>,
     rpc_tasks: Vec<Task<()>>,
     transport: ResolvedTransport,
     /// Registry of OS resources passed in over the fd-passing or
@@ -1075,12 +1064,12 @@ impl VmService {
             return Err(anyhow!(Code::FailedPrecondition).context("VM already created"));
         }
 
-        // Read the manifest and check the snapshot ID before doing any
-        // expensive VM construction, so a wrong snapshot fails fast. The rest
-        // of the manifest is validated against the VM configuration later.
-        let (manifest, state_bytes) = openvmm_helpers::snapshot::read_snapshot(&source_dir)?;
+        // Open the snapshot and check its ID before doing any expensive VM
+        // construction, so a wrong snapshot fails fast. The rest of the
+        // manifest is validated against the VM configuration later.
+        let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?;
         openvmm_helpers::snapshot::validate_expectations(
-            &manifest,
+            snapshot.manifest(),
             &openvmm_helpers::snapshot::SnapshotExpectations {
                 snapshot_id: expected_snapshot_id,
             },
@@ -1092,8 +1081,7 @@ impl VmService {
                 config,
                 Some(RestoreParameters {
                     source_dir,
-                    manifest,
-                    state_bytes,
+                    snapshot,
                 }),
             )
             .await?
@@ -1666,6 +1654,7 @@ impl VmService {
         }));
         self.snapshot_saved = false;
         self.memory_backing_file = active_memory_backing_file;
+        self.restored_snapshot = restore.map(|restore| restore.snapshot.into_handles());
         self.lifecycle = VmLifecycle::Paused;
         Ok(snapshot_id)
     }
@@ -1687,6 +1676,7 @@ impl VmService {
         self.lifecycle = VmLifecycle::Uninitialized;
         self.snapshot_saved = false;
         self.memory_backing_file = None;
+        self.restored_snapshot = None;
         if let Some((_, response)) = self.wait_vm_response.take() {
             response.send(Err(grpc_error(anyhow!("VM torn down"))));
         }
@@ -3533,6 +3523,7 @@ mod tests {
             lifecycle: VmLifecycle::Running,
             snapshot_saved: false,
             memory_backing_file: None,
+            restored_snapshot: None,
             rpc_tasks: Vec::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
@@ -4547,6 +4538,7 @@ mod tests {
                     lifecycle: VmLifecycle::Running,
                     snapshot_saved: false,
                     memory_backing_file: None,
+                    restored_snapshot: None,
                     rpc_tasks: vec![driver.spawn("pending-rpc", std::future::pending())],
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),

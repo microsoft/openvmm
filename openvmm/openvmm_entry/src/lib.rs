@@ -2792,50 +2792,40 @@ pub(crate) const GUEST_ARCH: &str = cfg_select! {
 };
 
 /// Open a snapshot directory and validate it against the current VM config.
-/// Returns the shared memory fd (from memory.bin) and the saved device state.
+/// Returns the shared memory fd (from memory.bin), the saved device state, and
+/// the snapshot's open handles, which must outlive the restored VM.
 fn prepare_snapshot_restore(
     snapshot_dir: &Path,
     opt: &Options,
 ) -> anyhow::Result<(
     openvmm_defs::worker::SharedMemoryFd,
     mesh::payload::message::ProtobufMessage,
+    openvmm_helpers::snapshot::restore::SnapshotHandles,
 )> {
-    let (manifest, state_bytes) = openvmm_helpers::snapshot::read_snapshot(snapshot_dir)?;
+    let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(snapshot_dir)?;
 
     // Validate manifest against current VM config.
     openvmm_helpers::snapshot::validate_manifest(
-        &manifest,
+        snapshot.manifest(),
         GUEST_ARCH,
         opt.memory_size(),
         opt.processors,
         system_page_size(),
     )?;
 
-    // Open memory.bin (existing file, no create, no resize).
-    let memory_file = fs_err::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(snapshot_dir.join("memory.bin"))?;
-
-    // Validate file size matches expected memory size.
-    let file_size = memory_file.metadata()?.len();
-    if file_size != manifest.memory_size_bytes {
-        anyhow::bail!(
-            "memory.bin size ({file_size} bytes) doesn't match manifest ({} bytes)",
-            manifest.memory_size_bytes,
-        );
-    }
-
-    let shared_memory_fd =
-        openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file.into())?;
+    // Use the memory.bin that was opened with the snapshot, after checking
+    // that it is unchanged and has the size that the manifest records.
+    let memory_file = snapshot.duplicate_memory_file()?;
+    let shared_memory_fd = openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?;
 
     // Reconstruct ProtobufMessage from the saved state bytes.
     // The save side wrote mesh::payload::encode(ProtobufMessage), so we decode
     // back to ProtobufMessage.
-    let state_msg: mesh::payload::message::ProtobufMessage = mesh::payload::decode(&state_bytes)
-        .context("failed to decode saved state from snapshot")?;
+    let state_msg: mesh::payload::message::ProtobufMessage =
+        mesh::payload::decode(snapshot.state_bytes())
+            .context("failed to decode saved state from snapshot")?;
 
-    Ok((shared_memory_fd, state_msg))
+    Ok((shared_memory_fd, state_msg, snapshot.into_handles()))
 }
 
 fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> {
@@ -3070,11 +3060,14 @@ async fn run_control_inner(
     // spin up the VM
     let (vm_rpc, rpc_recv) = mesh::channel();
     let (notify_send, notify_recv) = mesh::channel();
+    // A restored snapshot's open handles, kept until the VM has stopped.
+    let mut restored_snapshot = None;
     let vm_worker = {
         let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
 
         let (shared_memory, saved_state) = if let Some(snapshot_dir) = &opt.restore_snapshot {
-            let (fd, state_msg) = prepare_snapshot_restore(snapshot_dir, &opt)?;
+            let (fd, state_msg, snapshot) = prepare_snapshot_restore(snapshot_dir, &opt)?;
+            restored_snapshot = Some(snapshot);
             (Some(fd), Some(state_msg))
         } else {
             let shared_memory = opt
@@ -3193,6 +3186,7 @@ async fn run_control_inner(
     // shuts down the mesh).
     controller_task.await;
     drop(serial_driver);
+    drop(restored_snapshot);
 
     // run_repl returns the exit status: the code the guest drove via an opt-in
     // exit (VmControllerEvent::ExitRequested), or 0 when the VM stopped normally.

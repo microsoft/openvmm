@@ -42,9 +42,23 @@ must reside on the same filesystem. If they are on different filesystems,
 The snapshot directory must not exist before the save, so the memory backing
 file can't be placed inside it.
 
+## Restore
+
+Restore opens the snapshot directory once and opens `manifest.bin`,
+`state.bin`, and `memory.bin` relative to that handle, so renaming or replacing
+the directory or its files during a restore can't combine files of different
+snapshots. Each must be a regular file; restore refuses symbolic links and
+reparse points rather than following them. `memory.bin` must have the length
+that the manifest records, and restore fails if `memory.bin` is resized, or on
+Unix written, between being opened and being mapped as guest RAM. These checks
+don't authenticate the contents of the files. The frontend keeps the handles
+open for the lifetime of the restored VM.
+
 ## Code references
 
 - Manifest type and I/O: `openvmm/openvmm_helpers/src/snapshot.rs`
+- Restore-side file access: `OpenedSnapshot` in
+  `openvmm/openvmm_helpers/src/snapshot/restore.rs`
 - Restore entry point: `prepare_snapshot_restore()` in
   `openvmm/openvmm_entry/src/lib.rs`
 - File-backed memory: `SharedMemoryFd` type alias in
