@@ -1980,7 +1980,7 @@ mod tests {
         assert!(mapper.cache_invalidation().is_none());
         let memory = GuestMemory::new("legacy", mapper.clone());
         memory.write_plain(0, &123u64).unwrap();
-        let mut cache = memory.cache_range(0, 64).unwrap();
+        let mut cache = memory.cache_range(0, 64);
         let (done_send, done_recv) = mpsc::channel();
         let removal_client = client.clone();
         with_access(|scope| {
@@ -2025,7 +2025,7 @@ mod tests {
             .unwrap();
         let mapper = client.new_mapper(true).await.unwrap();
         let memory = GuestMemory::new("held-reader", mapper.clone());
-        let mut cache = memory.cache_range(0, 64).unwrap();
+        let mut cache = memory.cache_range(0, 64);
         let (entered_send, entered_recv) = mpsc::channel();
         let (release_send, release_recv) = mpsc::channel();
         let reader = std::thread::spawn(move || {
@@ -2087,13 +2087,13 @@ mod tests {
         memory.write_plain(0, &123u64).unwrap();
         assert!(mapper.cached_access(0, 8).read);
         assert!(!mapper.cached_access(4096, 8).read);
-        let mut cache = memory.cache_range(0, 64).unwrap();
+        let mut cache = memory.cache_range(0, 64);
         let (entered_send, entered_recv) = mpsc::channel();
         let (reader_send, reader_recv) = mpsc::channel();
         let reader_mapper = mapper.clone();
         let reader_memory = memory.clone();
         let reader = std::thread::spawn(move || {
-            let mut cold = reader_memory.cache_range(4096, 8).unwrap();
+            let mut cold = reader_memory.cache_range(4096, 8);
             with_access(|scope| {
                 let access = cache.access(scope);
                 assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
@@ -2175,7 +2175,7 @@ mod tests {
         let mapper = client.new_mapper(true).await.unwrap();
         let memory = GuestMemory::new("cached-disconnect", mapper.clone());
         memory.write_plain(0, &123u64).unwrap();
-        let mut cache = memory.cache_range(0, 64).unwrap();
+        let mut cache = memory.cache_range(0, 64);
         let (entered_send, entered_recv) = mpsc::channel();
         let (release_send, release_recv) = mpsc::channel();
         let reader = std::thread::spawn(move || {
@@ -2227,7 +2227,7 @@ mod tests {
         let ready = mapper.cached_access(0, 8192);
         assert!(ready.read);
         assert!(!ready.write);
-        let mut cache = memory.cache_range(0, 8192).unwrap();
+        let mut cache = memory.cache_range(0, 8192);
         with_access(|scope| {
             let access = cache.access(scope);
             assert_eq!(access.read_plain::<u64>(0).unwrap(), 0);
@@ -2236,7 +2236,7 @@ mod tests {
             assert_eq!(access.read_plain::<u64>(4096).unwrap(), 42);
         });
         assert!(!mapper.cached_access(4096, 8192).read);
-        let mut hole = memory.cache_range(4096, 8192).unwrap();
+        let mut hole = memory.cache_range(4096, 8192);
         with_access(|scope| {
             let access = hole.access(scope);
             assert_eq!(access.read_plain::<u64>(0).unwrap(), 42);

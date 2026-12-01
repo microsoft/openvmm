@@ -170,22 +170,8 @@ struct DoorbellState {
 
 struct DoorbellCache {
     generation: u64,
-    value: Option<CachedRange>,
+    value: CachedRange,
     event_idx: Option<CachedRange>,
-}
-
-fn cache_range(mem: &GuestMemory, gpa: u64, len: usize) -> Option<CachedRange> {
-    match mem.cache_range(gpa, len) {
-        Ok(cache) => Some(cache),
-        Err(err) => {
-            // A queue can span GuestMemory regions even though a cache cannot.
-            tracing::debug!(
-                error = &err as &dyn std::error::Error,
-                "NVMe metadata range cannot be cached; using ordinary guest memory"
-            );
-            None
-        }
-    }
 }
 
 impl DoorbellState {
@@ -223,30 +209,22 @@ impl DoorbellState {
         {
             self.cache = Some(DoorbellCache {
                 generation: doorbell.generation,
-                value: cache_range(
-                    &doorbell.mem,
-                    doorbell.offset.wrapping_add(self.db_offset),
-                    4,
-                ),
-                event_idx: doorbell.event_idx_offset.and_then(|offset| {
-                    cache_range(&doorbell.mem, offset.wrapping_add(self.db_offset), 4)
+                value: doorbell
+                    .mem
+                    .cache_range(doorbell.offset.wrapping_add(self.db_offset), 4),
+                event_idx: doorbell.event_idx_offset.map(|offset| {
+                    doorbell
+                        .mem
+                        .cache_range(offset.wrapping_add(self.db_offset), 4)
                 }),
             });
         }
         let cache = self.cache.as_mut().unwrap();
         with_access(|scope| {
-            let value = cache.value.as_mut().map(|cache| cache.access(scope));
+            let value = cache.value.access(scope);
             let read = || {
                 value
-                    .as_ref()
-                    .map_or_else(
-                        || {
-                            doorbell
-                                .mem
-                                .read_plain(doorbell.offset.wrapping_add(self.db_offset))
-                        },
-                        |value| value.read_plain::<u32>(0),
-                    )
+                    .read_plain::<u32>(0)
                     .inspect_err(|err| {
                         tracelimit::error_ratelimited!(
                             error = err as &dyn std::error::Error,
@@ -262,15 +240,9 @@ impl DoorbellState {
             if self.event_idx == val || !update_event_idx {
                 return None;
             }
-            let offset = doorbell.event_idx_offset?;
+            let event_idx = cache.event_idx.as_mut()?;
             // Publish the event index and recheck in the same admission.
-            let result = match cache.event_idx.as_mut() {
-                Some(cache) => cache.access(scope).write_plain(0, &val),
-                None => doorbell
-                    .mem
-                    .write_plain(offset.wrapping_add(self.db_offset), &val),
-            };
-            if let Err(err) = result {
+            if let Err(err) = event_idx.access(scope).write_plain(0, &val) {
                 tracelimit::error_ratelimited!(
                     error = &err as &dyn std::error::Error,
                     "failed to write event_idx memory"
@@ -318,8 +290,7 @@ impl DoorbellState {
 #[derive(Inspect)]
 pub struct SubmissionQueue {
     tail: DoorbellState,
-    mem: GuestMemory,
-    cache: Option<CachedRange>,
+    cache: CachedRange,
     #[inspect(hex)]
     head: u32,
     #[inspect(hex)]
@@ -337,14 +308,13 @@ pub enum QueueError {
 impl SubmissionQueue {
     pub fn new(cq: &CompletionQueue, db_id: u16, gpa: u64, len: u16) -> Self {
         let doorbells = cq.head.doorbells.clone();
-        let mem = cq.mem.clone();
+        let mem = &cq.mem;
         doorbells.read().write(db_id, 0);
-        let cache = cache_range(&mem, gpa, usize::from(len) * size_of::<spec::Command>());
+        let cache = mem.cache_range(gpa, usize::from(len) * size_of::<spec::Command>());
         Self {
             tail: DoorbellState::new(doorbells, db_id, len.into()),
             head: 0,
             gpa,
-            mem,
             cache,
         }
     }
@@ -357,11 +327,8 @@ impl SubmissionQueue {
             ready!(self.tail.poll(cx))?;
         }
         let offset = self.head as u64 * size_of::<spec::Command>() as u64;
-        let command = with_access(|scope| match self.cache.as_mut() {
-            Some(cache) => cache.access(scope).read_plain(offset),
-            None => self.mem.read_plain(self.gpa.wrapping_add(offset)),
-        })
-        .map_err(QueueError::Memory)?;
+        let command = with_access(|scope| self.cache.access(scope).read_plain(offset))
+            .map_err(QueueError::Memory)?;
 
         self.head = advance(self.head, self.tail.len);
         Poll::Ready(Ok(command))
@@ -383,7 +350,7 @@ pub struct CompletionQueue {
     #[inspect(with = "Option::is_some")]
     interrupt: Option<Interrupt>,
     mem: GuestMemory,
-    cache: Option<CachedRange>,
+    cache: CachedRange,
 }
 
 impl CompletionQueue {
@@ -396,7 +363,7 @@ impl CompletionQueue {
         len: u16,
     ) -> Self {
         doorbells.read().write(db_id, 0);
-        let cache = cache_range(&mem, gpa, usize::from(len) * size_of::<spec::Completion>());
+        let cache = mem.cache_range(gpa, usize::from(len) * size_of::<spec::Completion>());
         Self {
             tail: 0,
             head: DoorbellState::new(doorbells, db_id, len.into()),
@@ -434,14 +401,10 @@ impl CompletionQueue {
         let [low, high]: [u64; 2] = zerocopy::transmute!(data);
         let offset = self.tail as u64 * size_of::<spec::Completion>() as u64;
         with_access(|scope| {
-            let cache = self.cache.as_mut().map(|cache| cache.access(scope));
-            let write = |offset, value: &u64| match &cache {
-                Some(cache) => cache.write_plain(offset, value),
-                None => self.mem.write_plain(self.gpa.wrapping_add(offset), value),
-            };
-            write(offset, &low)?;
+            let cache = self.cache.access(scope);
+            cache.write_plain(offset, &low)?;
             std::sync::atomic::fence(Ordering::Release);
-            write(offset + 8, &high)?;
+            cache.write_plain(offset + 8, &high)?;
             std::sync::atomic::fence(Ordering::Release);
             Ok(())
         })
@@ -612,8 +575,6 @@ mod tests {
         let doorbells = Arc::new(RwLock::new(DoorbellMemory::new(2)));
         let mut cq = CompletionQueue::new(doorbells.clone(), 1, memory.clone(), None, 4096 - 32, 4);
         let mut sq = SubmissionQueue::new(&cq, 0, 4096 - 128, 4);
-        assert!(cq.cache.is_none());
-        assert!(sq.cache.is_none());
         let mut cx = Context::from_waker(Waker::noop());
         let mut command = spec::Command::new_zeroed();
         command.cdw0.set_cid(42);

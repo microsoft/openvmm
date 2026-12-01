@@ -14,7 +14,7 @@
 //! use guestmem::GuestMemory;
 //!
 //! let mem = GuestMemory::allocate(4096);
-//! let mut cache = mem.cache_range(0, 4096)?;
+//! let mut cache = mem.cache_range(0, 4096);
 //! with_access(|scope| {
 //!     let access = cache.access(scope);
 //!     access.write_plain(8, &42u64)?;
@@ -106,7 +106,7 @@ impl CacheInvalidation {
 /// ```compile_fail
 /// use guestmem::{cached::with_access, GuestMemory};
 /// let mem = GuestMemory::allocate(4096);
-/// let mut cache = mem.cache_range(0, 4096).unwrap();
+/// let mut cache = mem.cache_range(0, 4096);
 /// let escaped = with_access(|scope| cache.access(scope));
 /// escaped.read_plain::<u64>(0).unwrap();
 /// ```
@@ -114,7 +114,7 @@ impl CacheInvalidation {
 /// ```compile_fail
 /// use guestmem::{cached::with_access, GuestMemory};
 /// let mem = GuestMemory::allocate(4096);
-/// let mut cache = mem.cache_range(0, 4096).unwrap();
+/// let mut cache = mem.cache_range(0, 4096);
 /// with_access(|scope| {
 ///     let access = cache.access(scope);
 ///     std::thread::scope(|threads| {
@@ -126,7 +126,7 @@ impl CacheInvalidation {
 /// ```compile_fail
 /// use guestmem::{cached::with_access, GuestMemory};
 /// let mem = GuestMemory::allocate(4096);
-/// let mut cache = mem.cache_range(0, 4096).unwrap();
+/// let mut cache = mem.cache_range(0, 4096);
 /// with_access(|scope| {
 ///     let first = cache.access(scope);
 ///     let second = cache.access(scope);
@@ -155,7 +155,8 @@ pub fn with_access<R>(f: impl FnOnce(&AccessScope) -> R) -> R {
 ///
 /// This object does not hold a read-side critical section or lock guest pages.
 /// Each [`access`](Self::access) validates its generation once for the resulting
-/// view. A range must fit one GuestMemory region.
+/// view. Ranges that cannot use a direct translation retain ordinary per-access
+/// handling, including ranges spanning GuestMemory regions or inaccessible memory.
 #[derive(Debug, inspect::Inspect)]
 #[inspect(skip)]
 pub struct CachedRange {
@@ -168,28 +169,28 @@ pub struct CachedRange {
 }
 
 impl GuestMemory {
-    /// Creates a translation cache without preemptively locking or faulting in
-    /// pages. Backings without direct-cache support retain ordinary access.
-    pub fn cache_range(&self, gpa: u64, len: usize) -> Result<CachedRange, GuestMemoryError> {
-        self.with_op(
-            Some((gpa, len as u64)),
-            GuestMemoryOperation::Subrange,
-            || {
-                self.inner.region(gpa, len as u64)?;
-                let invalidation = self.inner.imp.cache_invalidation(gpa);
-                if invalidation.is_some() && !cfg!(miri) {
-                    trycopy::initialize_try_copy();
-                }
-                Ok(CachedRange {
-                    memory: self.clone(),
-                    gpa,
-                    len,
-                    invalidation,
-                    mapping: None,
-                    state: 0,
-                })
-            },
-        )
+    /// Describes a bounded range without locking or faulting in pages.
+    ///
+    /// Construction does not require the entire range to be accessible or
+    /// cacheable. Each access uses a direct translation when available, or
+    /// ordinary GuestMemory otherwise, and reports errors for the bytes it uses.
+    pub fn cache_range(&self, gpa: u64, len: usize) -> CachedRange {
+        let invalidation = if self.inner.region(gpa, len as u64).is_ok() {
+            self.inner.imp.cache_invalidation(gpa)
+        } else {
+            None
+        };
+        if invalidation.is_some() && !cfg!(miri) {
+            trycopy::initialize_try_copy();
+        }
+        CachedRange {
+            memory: self.clone(),
+            gpa,
+            len,
+            invalidation,
+            mapping: None,
+            state: 0,
+        }
     }
 }
 
@@ -221,14 +222,14 @@ impl CachedRange {
 
     #[cold]
     fn refresh(&mut self, generation: u64) {
-        // The region layout is immutable; construction already validated it.
+        // The region layout is immutable; construction checked direct-cache eligibility.
         let (region, region_offset, _) = self
             .memory
             .inner
             .region(self.gpa, self.len as u64)
-            .expect("cached range was validated");
+            .expect("direct cache range was validated");
         let permits = |access| {
-            // SAFETY: cache_range validated bounds; the backing keeps bitmap
+            // SAFETY: direct-cache eligibility includes bounds; the backing keeps bitmap
             // storage alive and this is called only inside the RCU scope.
             unsafe {
                 region
@@ -281,7 +282,14 @@ impl CachedAccess<'_> {
         op: GuestMemoryOperation,
     ) -> Result<(u64, usize), GuestMemoryError> {
         let gpa = self.gpa.wrapping_add(offset);
-        if offset <= self.len as u64 && len <= self.len - offset as usize {
+        if offset <= self.len as u64
+            && len <= self.len - offset as usize
+            && self
+                .gpa
+                .checked_add(offset)
+                .and_then(|gpa| gpa.checked_add(len as u64))
+                .is_some()
+        {
             Ok((gpa, offset as usize))
         } else {
             Err(self.memory.wrap_err(
@@ -444,8 +452,8 @@ mod tests {
         backing.memories[0].write_plain(0, &11u32).unwrap();
         backing.memories[1].write_plain(0, &22u32).unwrap();
         let memory = GuestMemory::new("moving", backing.clone());
-        let mut range = memory.cache_range(0, 64).unwrap();
-        let mut alias = memory.clone().cache_range(0, 64).unwrap();
+        let mut range = memory.cache_range(0, 64);
+        let mut alias = memory.clone().cache_range(0, 64);
         with_access(|scope| {
             let old = range.access(scope);
             assert_eq!(old.read_plain::<u32>(0).unwrap(), 11);
@@ -475,7 +483,7 @@ mod tests {
         backing.memories[0].write_plain(0, &11u32).unwrap();
         backing.memories[1].write_plain(0, &22u32).unwrap();
         let memory = GuestMemory::new("moving-during-prepare", backing.clone());
-        let mut range = memory.cache_range(0, 64).unwrap();
+        let mut range = memory.cache_range(0, 64);
         backing.move_during_prepare.store(true, Ordering::Relaxed);
         with_access(|scope| {
             assert_eq!(range.access(scope).read_plain::<u32>(0).unwrap(), 11);
@@ -496,7 +504,7 @@ mod tests {
         let memory = GuestMemory::allocate(2 * crate::PAGE_SIZE);
         let gpa = crate::PAGE_SIZE64;
         memory.write_plain(gpa, &[7u8; 64]).unwrap();
-        let mut cache = memory.cache_range(gpa, 64).unwrap();
+        let mut cache = memory.cache_range(gpa, 64);
         let faulting = sparse_mmap::SparseMapping::new(crate::PAGE_SIZE).unwrap();
         let pointer = NonNull::new(faulting.as_ptr().cast()).unwrap();
         with_access(|scope| {
@@ -521,7 +529,7 @@ mod tests {
     fn bounded_unaligned_and_cross_page_access() {
         let memory = GuestMemory::allocate(3 * crate::PAGE_SIZE);
         let start = crate::PAGE_SIZE64 - 3;
-        let mut cache = memory.cache_range(start, 32).unwrap();
+        let mut cache = memory.cache_range(start, 32);
         with_access(|scope| {
             let access = cache.access(scope);
             access.write_plain(1, &0x1122334455667788u64).unwrap();
@@ -542,8 +550,39 @@ mod tests {
         });
         assert_eq!(memory.read_plain::<u8>(start + 31).unwrap(), 3);
         assert_eq!(memory.read_plain::<u8>(start + 32).unwrap(), 0);
-        assert!(memory.cache_range(u64::MAX, 1).is_err());
-        assert!(memory.cache_range(0, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn uncacheable_extents_defer_errors_without_wrapping_addresses() {
+        let memory = GuestMemory::allocate(crate::PAGE_SIZE);
+        memory.write_plain(0, &123u32).unwrap();
+        let mut partial = memory.cache_range(crate::PAGE_SIZE64 - 8, 32);
+        let mut huge = memory.cache_range(0, usize::MAX);
+        let mut wrapping = memory.cache_range(u64::MAX - 3, 16);
+        with_access(|scope| {
+            let partial = partial.access(scope);
+            partial.write_plain(0, &456u32).unwrap();
+            assert_eq!(partial.read_plain::<u32>(0).unwrap(), 456);
+            assert!(partial.read_plain::<u32>(8).is_err());
+            assert!(partial.write_plain(8, &789u32).is_err());
+            assert!(partial.read_plain::<u8>(32).is_err());
+            let huge = huge.access(scope);
+            assert_eq!(huge.read_plain::<u32>(0).unwrap(), 123);
+            assert!(huge.read_plain::<u32>(crate::PAGE_SIZE64).is_err());
+            let wrapping = wrapping.access(scope);
+            assert!(wrapping.read_plain::<u32>(4).is_err());
+            assert!(wrapping.write_plain(4, &999u32).is_err());
+            assert!(wrapping.read_plain::<u64>(0).is_err());
+            let mut dest = [0xff; 4];
+            assert!(wrapping.read_at(4, &mut dest).is_err());
+            assert_eq!(dest, [0xff; 4]);
+            assert!(wrapping.write_at(4, &[9; 4]).is_err());
+        });
+        assert_eq!(memory.read_plain::<u32>(0).unwrap(), 123);
+        assert_eq!(
+            memory.read_plain::<u32>(crate::PAGE_SIZE64 - 8).unwrap(),
+            456
+        );
     }
 
     struct FallbackMemory {
@@ -598,7 +637,7 @@ mod tests {
             fail_write: AtomicBool::new(false),
         });
         let memory = GuestMemory::new("fallback", backing.clone());
-        let mut cache = memory.cache_range(128, 16).unwrap();
+        let mut cache = memory.cache_range(128, 16);
         with_access(|scope| {
             let access = cache.access(scope);
             access.write_plain(0, &1234u32).unwrap();
@@ -633,10 +672,10 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut first = memory.cache_range(64, 16).unwrap();
-        let mut last = memory.cache_range(8 * size + 64, 16).unwrap();
+        let mut first = memory.cache_range(64, 16);
+        let mut last = memory.cache_range(8 * size + 64, 16);
         let subrange = memory.subrange(8 * size + 64, 16, false).unwrap();
-        let mut subrange_cache = subrange.cache_range(0, 16).unwrap();
+        let mut subrange_cache = subrange.cache_range(0, 16);
         with_access(|scope| {
             let first = first.access(scope);
             let last = last.access(scope);
@@ -648,14 +687,21 @@ mod tests {
             subrange.write_plain(8, &123u32).unwrap();
             assert_eq!(subrange.read_plain::<u32>(8).unwrap(), 123);
         });
-        assert!(memory.cache_range(4 * size, 1).is_err());
-        assert!(memory.cache_range(size - 1, 2).is_err());
+        let mut hole = memory.cache_range(4 * size, 1);
+        let mut crossing = memory.cache_range(size - 1, 2);
+        with_access(|scope| {
+            assert!(hole.access(scope).read_plain::<u8>(0).is_err());
+            let crossing = crossing.access(scope);
+            assert_eq!(crossing.read_plain::<u8>(0).unwrap(), 0);
+            assert!(crossing.read_plain::<u8>(1).is_err());
+            assert!(crossing.read_plain::<u16>(0).is_err());
+        });
     }
 
     #[test]
     fn unwind_exits_scope() {
         let memory = GuestMemory::allocate(4096);
-        let mut cache = memory.cache_range(0, 8).unwrap();
+        let mut cache = memory.cache_range(0, 8);
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_access(|scope| {
                 cache.access(scope).write_plain(0, &7u64).unwrap();
@@ -726,8 +772,8 @@ mod tests {
         fn held_reader_delays_revocation_and_regrant_refreshes() {
             let backing = RevocableMemory::new();
             let memory = GuestMemory::new("revocable", backing.clone());
-            let mut cache = memory.cache_range(0, 64).unwrap();
-            let mut alias = memory.clone().cache_range(0, 64).unwrap();
+            let mut cache = memory.cache_range(0, 64);
+            let mut alias = memory.clone().cache_range(0, 64);
             let (closed_send, closed_recv) = mpsc::channel();
             let (exited_send, exited_recv) = mpsc::channel();
             std::thread::scope(|threads| {
@@ -771,7 +817,7 @@ mod tests {
         fn direction_and_cross_page_permissions() {
             let backing = RevocableMemory::new();
             let memory = GuestMemory::new("permissions", backing.clone());
-            let mut cache = memory.cache_range(0, 16).unwrap();
+            let mut cache = memory.cache_range(0, 16);
             with_access(|scope| cache.access(scope).write_plain(0, &42u64).unwrap());
             backing.write.store(0, Ordering::Relaxed);
             backing.invalidation.invalidate();
@@ -794,7 +840,7 @@ mod tests {
             backing.write.store(1, Ordering::Relaxed);
             backing.invalidation.invalidate();
             crate::rcu().synchronize_blocking();
-            let mut crossing = memory.cache_range(crate::PAGE_SIZE64 - 1, 2).unwrap();
+            let mut crossing = memory.cache_range(crate::PAGE_SIZE64 - 1, 2);
             with_access(|scope| {
                 let access = crossing.access(scope);
                 access.write_plain(0, &7u8).unwrap();
@@ -810,11 +856,11 @@ mod tests {
             let backing = RevocableMemory::new();
             let memory = GuestMemory::new("shared-cache", backing.clone());
             memory.write_plain(0, &42u64).unwrap();
-            let mut cache = memory.cache_range(0, 64).unwrap();
+            let mut cache = memory.cache_range(0, 64);
             let start = std::sync::Barrier::new(5);
             std::thread::scope(|threads| {
                 for _ in 0..4 {
-                    let mut cache = memory.cache_range(0, 64).unwrap();
+                    let mut cache = memory.cache_range(0, 64);
                     let start = &start;
                     threads.spawn(move || {
                         start.wait();
