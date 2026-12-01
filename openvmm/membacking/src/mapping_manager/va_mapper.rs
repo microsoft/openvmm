@@ -272,7 +272,7 @@ struct MapperInner {
     /// this is set.
     supports_memory_fault_resolution: bool,
     req_send: mesh::Sender<MappingRequest>,
-    fault_send: Option<mesh::Sender<(MapperId, MemoryRange)>>,
+    fault_send: mesh::Sender<(MapperId, MemoryRange)>,
     cache_invalidation: Arc<CacheInvalidation>,
     /// A returned VaMapper handle can own cached views. Failed registration
     /// and final handle drop cannot have any such readers of this reservation.
@@ -383,16 +383,6 @@ impl MapperTask {
                     // while readers and unrelated lazy faults make progress.
                     self.inner.remove_mapping(range);
                     self.wake_waiters(range, None);
-                    if self.inner.fault_send.is_none() {
-                        // Old coordinators cannot service faults while waiting
-                        // for this reply. They never enable our direct cache.
-                        self.inner
-                            .mapping
-                            .unmap(range.start() as usize, range.len() as usize)
-                            .expect("invalidate request should be valid");
-                        rpc.complete(());
-                        continue;
-                    }
                     let mut timer = PolledTimer::new(&driver);
                     pending = Some(PendingUnmap {
                         range,
@@ -461,7 +451,7 @@ impl MapperTask {
             *mappings = RangeMap::new();
             self.inner.cache_invalidation.invalidate();
         }
-        if self.inner.fault_send.is_some() && self.inner.published.load(Ordering::Acquire) {
+        if self.inner.published.load(Ordering::Acquire) {
             let mut timer = PolledTimer::new(&driver);
             guestmem::rcu()
                 .synchronize(async |duration| {
@@ -860,11 +850,7 @@ impl MapperInner {
             });
 
         tracing::debug!(%range, "waiting for mappings");
-        if let Some(send) = &self.fault_send {
-            send.send((id, range));
-        } else {
-            self.req_send.send(MappingRequest::SendMappings(id, range));
-        }
+        self.fault_send.send((id, range));
         match recv.await {
             Ok(true) => Ok(()),
             Ok(false) | Err(_) => Err(NoMapping(range)),
@@ -927,7 +913,7 @@ impl MapperInner {
 impl VaMapper {
     pub(crate) async fn new(
         req_send: mesh::Sender<MappingRequest>,
-        fault_send: Option<mesh::Sender<(MapperId, MemoryRange)>>,
+        fault_send: mesh::Sender<(MapperId, MemoryRange)>,
         len: u64,
         remote_process: Option<RemoteProcess>,
         minimum_alignment: Option<usize>,
@@ -1109,10 +1095,7 @@ unsafe impl GuestMemoryAccess for VaMapper {
     }
 
     fn cache_backing(&self) -> Option<CacheBacking> {
-        self.inner
-            .fault_send
-            .as_ref()
-            .map(|_| CacheBacking::dynamic(self.inner.cache_invalidation.clone()))
+        Some(CacheBacking::dynamic(self.inner.cache_invalidation.clone()))
     }
 
     fn refresh_cache(
@@ -1121,7 +1104,7 @@ unsafe impl GuestMemoryAccess for VaMapper {
         address: u64,
         len: usize,
     ) -> Option<CacheMapping> {
-        if self.inner.fault_send.is_none() || self.inner.host_access.get().is_some() {
+        if self.inner.host_access.get().is_some() {
             return None;
         }
         let end = address

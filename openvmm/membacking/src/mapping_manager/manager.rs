@@ -105,7 +105,7 @@ impl MappingManager {
         let (fault_send, fault_recv) = mesh::mpsc_channel();
         spawn
             .spawn("mapping_manager", {
-                let mut task = MappingManagerTask::with_faults(fault_recv);
+                let mut task = MappingManagerTask::new(fault_recv);
                 async move {
                     task.run(&mut req_recv).await;
                 }
@@ -118,7 +118,7 @@ impl MappingManager {
                 max_addr,
                 minimum_va_alignment,
                 supports_locking,
-                fault_send: Some(fault_send),
+                fault_send,
             },
         }
     }
@@ -151,9 +151,8 @@ pub struct MappingManagerClient {
     minimum_va_alignment: Option<usize>,
     // Carried over mesh so every mapper has the same fixed locking support.
     supports_locking: bool,
-    /// Absent in older serialized clients. Only the separate fault protocol
-    /// permits a mapper to drain RCU while its coordinator awaits Unmap.
-    fault_send: Option<mesh::Sender<(MapperId, MemoryRange)>>,
+    /// Resolves reader faults independently while structural updates await RCU.
+    fault_send: mesh::Sender<(MapperId, MemoryRange)>,
 }
 
 static MAPPER_CACHE: ObjectCache<VaMapper> = ObjectCache::new();
@@ -306,8 +305,6 @@ pub enum MappingRequest {
     /// Register a new VA mapper.
     AddMapper(FailableRpc<AddMapperParams, MapperId>),
     RemoveMapper(MapperId),
-    /// Legacy clients resolve faults on the structural request channel.
-    SendMappings(MapperId, MemoryRange),
     /// Upgrade a lazy mapper to eager: replay all existing mappings and
     /// mark it for future pushes.
     UpgradeToEager(FailableRpc<MapperId, ()>),
@@ -555,7 +552,7 @@ pub enum MapperRequest {
 }
 
 impl MappingManagerTask {
-    fn with_faults(fault_recv: mesh::Receiver<(MapperId, MemoryRange)>) -> Self {
+    fn new(fault_recv: mesh::Receiver<(MapperId, MemoryRange)>) -> Self {
         Self {
             mappers: Mappers {
                 mappers: Slab::new(),
@@ -563,11 +560,6 @@ impl MappingManagerTask {
             mappings: Vec::new(),
             fault_recv: fault_recv.fuse(),
         }
-    }
-
-    #[cfg(test)]
-    fn new() -> Self {
-        Self::with_faults(mesh::mpsc_channel().1)
     }
 
     async fn run(&mut self, req_recv: &mut mesh::Receiver<MappingRequest>) {
@@ -608,9 +600,6 @@ impl MappingManagerTask {
                 }
                 MappingRequest::RemoveMapper(id) => {
                     self.remove_mapper(id);
-                }
-                MappingRequest::SendMappings(id, range) => {
-                    self.send_mappings(id, range);
                 }
                 MappingRequest::UpgradeToEager(rpc) => {
                     rpc.handle_failable(async |id| self.upgrade_to_eager(id).await)
@@ -1134,7 +1123,7 @@ mod tests {
 
     /// Helper: create a MappingManagerTask and add a mapping.
     async fn task_with_mapping() -> (MappingManagerTask, MappingParams) {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1);
         let mappable: Mappable = sparse_mmap::alloc_shared_memory(0x10000, "test")
             .unwrap()
             .into();
@@ -1201,7 +1190,7 @@ mod tests {
 
     #[pal_async::async_test]
     async fn test_add_mapping_pushes_only_to_eager(_spawn: impl Spawn) {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1);
 
         // Add one eager and one lazy mapper.
         let (eager_send, mut eager_recv) = mesh::channel();
@@ -1307,7 +1296,7 @@ mod tests {
 
     #[pal_async::async_test]
     async fn test_after_upgrade_new_mappings_are_pushed(_spawn: impl Spawn) {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1);
 
         // Add a lazy mapper.
         let (send, mut recv) = mesh::channel();
@@ -1444,7 +1433,7 @@ mod tests {
 
     /// Helper: create a task with two mappings for rollback tests.
     async fn task_with_two_mappings() -> MappingManagerTask {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1);
         for (start, end) in [(0u64, 0x10000u64), (0x10000, 0x20000)] {
             let mappable: Mappable = sparse_mmap::alloc_shared_memory(0x10000, "test")
                 .unwrap()
@@ -1526,7 +1515,7 @@ mod tests {
 
     #[pal_async::async_test]
     async fn test_add_mapping_rollback_on_eager_failure(_spawn: impl Spawn) {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1);
 
         // Add two eager mappers.
         let (send1, mut recv1) = mesh::channel();
@@ -1676,7 +1665,7 @@ mod tests {
         let (req_send, mut req_recv) = mesh::channel::<MappingRequest>();
         let mapper_future = VaMapper::new(
             req_send,
-            Some(mesh::mpsc_channel().0),
+            mesh::mpsc_channel().0,
             0x10000,
             None,
             None,
@@ -1720,7 +1709,7 @@ mod tests {
         let (req_send, mut req_recv) = mesh::channel::<MappingRequest>();
         let mapper_future = VaMapper::new(
             req_send,
-            Some(mesh::mpsc_channel().0),
+            mesh::mpsc_channel().0,
             0x10000,
             None,
             None,
@@ -1788,7 +1777,7 @@ mod tests {
 
         // page_fault calls block_on(request_mapping(...)), which blocks the
         // calling thread. The MappingManager task is running on its own pool
-        // thread, so it can still serve SendMappings while this test thread is
+        // thread, so it can still serve faults while this test thread is
         // blocked here.
         let action = mapper.page_fault(0x1000, 0x1000, false, false);
         assert!(
@@ -1929,7 +1918,7 @@ mod tests {
 
     #[pal_async::async_test]
     async fn closed_fault_channel_keeps_metadata_requests_alive(_spawn: impl Spawn) {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1);
         let (send, mut recv) = mesh::mpsc_channel();
         let mut actor = std::pin::pin!(task.run(&mut recv));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -1942,67 +1931,6 @@ mod tests {
             assert!(regions.is_empty());
             drop(send);
         });
-    }
-
-    #[pal_async::async_test]
-    async fn legacy_client_decodes_without_fault_protocol(_spawn: impl Spawn) {
-        #[derive(MeshPayload)]
-        struct LegacyClient {
-            req_send: mesh::Sender<MappingRequest>,
-            id: ObjectId,
-            max_addr: u64,
-            minimum_va_alignment: Option<usize>,
-        }
-        let legacy = LegacyClient {
-            req_send: mesh::channel().0,
-            id: ObjectId::new(),
-            max_addr: 0x10000,
-            minimum_va_alignment: None,
-        };
-        let client: MappingManagerClient = mesh::OwnedMessage::new(legacy).parse().unwrap();
-        assert!(client.fault_send.is_none());
-    }
-
-    #[pal_async::async_test]
-    async fn legacy_mapper_faults_and_unmaps_without_cache_retirement(_spawn: impl Spawn) {
-        use guestmem::GuestMemory;
-        use guestmem::cached::with_access;
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let (manager_thread, driver) =
-            pal_async::DefaultPool::spawn_on_thread("legacy-mapping-manager");
-        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
-        let mut client = manager.client().clone();
-        client.fault_send = None;
-        client.add_mapping(test_mapping(0, true)).await.unwrap();
-        let mapper = client.new_mapper(false).await.unwrap();
-        assert!(mapper.cache_backing().is_none());
-        let memory = GuestMemory::new("legacy", mapper.clone());
-        memory.write_plain(0, &123u64).unwrap();
-        let mut cache = memory.cache_range(0, 64);
-        let (done_send, done_recv) = mpsc::channel();
-        let removal_client = client.clone();
-        with_access(|scope| {
-            let access = cache.access(scope);
-            assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
-            let removal = std::thread::spawn(move || {
-                futures::executor::block_on(
-                    removal_client.remove_mappings(MemoryRange::new(0..4096)),
-                );
-                done_send.send(()).unwrap();
-            });
-            done_recv.recv_timeout(Duration::from_secs(5)).unwrap();
-            removal.join().unwrap();
-            assert!(access.read_plain::<u64>(0).is_err());
-        });
-        drop(cache);
-        drop(memory);
-        drop(mapper);
-        drop(client);
-        drop(manager);
-        drop(driver);
-        manager_thread.join().unwrap();
     }
 
     #[pal_async::async_test]
@@ -2161,7 +2089,7 @@ mod tests {
         let (stop_send, stop_recv) = mesh::oneshot::<()>();
         driver
             .spawn("disconnectable-manager", async move {
-                let mut task = MappingManagerTask::with_faults(fault_recv);
+                let mut task = MappingManagerTask::new(fault_recv);
                 futures::select! {
                     _ = task.run(&mut req_recv).fuse() => {},
                     _ = stop_recv.fuse() => {},
@@ -2173,7 +2101,7 @@ mod tests {
             id: ObjectId::new(),
             max_addr: 0x10000,
             minimum_va_alignment: None,
-            fault_send: Some(fault_send),
+            fault_send,
         };
         client.add_mapping(test_mapping(0, true)).await.unwrap();
         let mapper = client.new_mapper(true).await.unwrap();
