@@ -117,6 +117,7 @@ impl IntoPipeline for CheckinGatesCli {
                             ..Default::default()
                         })
                         .gh_set_name("OpenVMM CI")
+                        // Keep recent CI artifacts available even when no code changes trigger a run.
                         .gh_add_schedule_trigger(GhScheduleTriggers {
                             cron: "0 19 1 * *".into(),
                             timezone: Some("America/Los_Angeles".into()),
