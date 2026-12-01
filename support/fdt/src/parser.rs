@@ -772,6 +772,7 @@ mod test {
     use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
+    use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -980,6 +981,8 @@ mod test {
         }
     }
 
+    // Test: Round-trip a nested CPU tree with repeated and mixed-width properties.
+    // Expected: Node order, every value, the boot CPU and reservations survive.
     #[test]
     fn test_simple_dt() {
         let dt = Dt {

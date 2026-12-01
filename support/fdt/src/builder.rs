@@ -426,6 +426,7 @@ impl<'a> Iterator for StringBytesWithZeroIter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     fn create_entry(address: u64, size: u64) -> spec::ReserveEntry {
         spec::ReserveEntry {
@@ -434,6 +435,8 @@ mod tests {
         }
     }
 
+    // Test: Validate intersecting, nonidentical reserved address ranges.
+    // Expected: The overlap error identifies both conflicting reservations.
     #[test]
     fn test_overlapping_memory_reservations() {
         let entry1 = create_entry(100, 50);
@@ -446,6 +449,8 @@ mod tests {
         );
     }
 
+    // Test: Validate two identical reservations.
+    // Expected: The duplicate error identifies the repeated reservation.
     #[test]
     fn test_duplicate_memory_reservations() {
         let entry1 = create_entry(100, 50);
@@ -458,6 +463,8 @@ mod tests {
         );
     }
 
+    // Test: Validate the reserved (0, 0) sentinel as an ordinary reservation.
+    // Expected: Validation rejects it rather than terminating the map early.
     #[test]
     fn test_zero_memory_reservation() {
         let entry = create_entry(0, 0);
@@ -469,6 +476,8 @@ mod tests {
         );
     }
 
+    // Test: Validate separated nonempty reserved address ranges.
+    // Expected: Both reservations are accepted.
     #[test]
     fn test_valid_memory_reservations() {
         let entry1 = create_entry(100, 50);
@@ -481,6 +490,8 @@ mod tests {
         );
     }
 
+    // Test: Validate reservations that touch at an endpoint.
+    // Expected: Half-open adjacent ranges are accepted without overlap.
     #[test]
     fn test_valid_adjacent_memory_reservations() {
         let entry1 = create_entry(100, 50);
