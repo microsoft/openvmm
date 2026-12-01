@@ -42,15 +42,12 @@ use windows_sys::Win32::Foundation::GENERIC_READ;
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
 use windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE;
 use windows_sys::Win32::Foundation::STATUS_NAME_TOO_LONG;
-use windows_sys::Win32::Foundation::STATUS_NOT_SUPPORTED;
 use windows_sys::Win32::Foundation::STATUS_PENDING;
 use windows_sys::Win32::Foundation::STATUS_PIPE_DISCONNECTED;
 use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
-use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Ioctl::FILE_ANY_ACCESS;
 use windows_sys::Win32::System::Ioctl::FILE_DEVICE_NAMED_PIPE;
@@ -426,25 +423,14 @@ impl PipeExt for File {
             event_handle: event.as_handle().as_raw_handle() as usize as u64,
         };
         unsafe {
-            let mut status = !0;
-            // Newer versions of Windows support FSCTL_PIPE_EVENT_SELECT, which
-            // works on unidirectional pipes. Older versions require
-            // FSCTL_PIPE_EVENT_SELECT_OLD, which only works on bidirectional
-            // pipes.
-            for fsctl in [FSCTL_PIPE_EVENT_SELECT, FSCTL_PIPE_EVENT_SELECT_OLD] {
-                status = control.fs_control(
-                    self,
-                    fsctl,
-                    std::ptr::from_mut(&mut input).cast(),
-                    size_of_val(&input) as u32,
-                    null_mut(),
-                    0,
-                );
-                if status != STATUS_NOT_SUPPORTED {
-                    break;
-                }
-            }
-            chk_status(status)?;
+            chk_status(control.fs_control(
+                self,
+                FSCTL_PIPE_EVENT_SELECT,
+                std::ptr::from_mut(&mut input).cast(),
+                size_of_val(&input) as u32,
+                null_mut(),
+                0,
+            ))?;
         }
         Ok(())
     }
@@ -561,23 +547,19 @@ const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> 
     (device_type << 16) | (access << 14) | (function << 2) | method
 }
 
+// These FILE_ANY_ACCESS encodings work on both ends of unidirectional pipes,
+// but require Windows 11 or Windows Server 2022.
 const FSCTL_PIPE_EVENT_SELECT: u32 = ctl_code(
     FILE_DEVICE_NAMED_PIPE,
     3071,
     METHOD_BUFFERED,
     FILE_ANY_ACCESS,
 );
-const FSCTL_PIPE_EVENT_SELECT_OLD: u32 = ctl_code(
-    FILE_DEVICE_NAMED_PIPE,
-    3071,
-    METHOD_BUFFERED,
-    FILE_WRITE_DATA,
-);
 const FSCTL_PIPE_EVENT_ENUM: u32 = ctl_code(
     FILE_DEVICE_NAMED_PIPE,
     3072,
     METHOD_BUFFERED,
-    FILE_READ_DATA,
+    FILE_ANY_ACCESS,
 );
 
 #[repr(C)]

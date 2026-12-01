@@ -35,7 +35,6 @@ use std::ptr::null_mut;
 use std::task::Context;
 use std::task::Poll;
 use std::task::ready;
-use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
 use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Foundation::ERROR_NO_DATA;
@@ -65,8 +64,8 @@ pub struct PolledPipe {
 impl PolledPipe {
     /// Configures a pipe for polled use.
     ///
-    /// Due to platform limitations, this will fail for unidirectional pipes on
-    /// older versions of Windows and on unbuffered pipes.
+    /// Due to platform limitations, this will fail on unbuffered pipes and on
+    /// versions of Windows older than Windows 11 or Windows Server 2022.
     pub fn new(driver: &(impl ?Sized + Driver), file: impl Into<OwnedHandle>) -> io::Result<Self> {
         let file = File::from(file.into());
         let message_mode = file.get_pipe_state()? & PIPE_READMODE_MESSAGE != 0;
@@ -164,18 +163,7 @@ impl PolledPipe {
     /// Refreshes the current event state from the pipe.
     fn refresh_events(&mut self) -> io::Result<()> {
         // Capture the current event state.
-        let events = match self.file.get_pipe_select_events(&mut self.event_control) {
-            // The write end of a unidirectional pipe lacks the read access
-            // needed to enumerate events. It only needs to know whether the
-            // reader is gone, so assume it is writable: a write that doesn't
-            // fit returns zero and waits for the pipe to signal again.
-            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                self.file.is_pipe_peer_closed().map(|closed| {
-                    FILE_PIPE_WRITE_READY | if closed { FILE_PIPE_DISCONNECTED } else { 0 }
-                })
-            }
-            events => events,
-        };
+        let events = self.file.get_pipe_select_events(&mut self.event_control);
         self.update_events(events)
     }
 
