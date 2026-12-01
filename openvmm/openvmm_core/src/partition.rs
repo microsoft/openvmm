@@ -29,6 +29,7 @@ use hvdef::Vtl;
 use inspect::Inspect;
 use inspect::InspectMut;
 use pci_core::msi::SignalMsi;
+use std::any::Any;
 use std::convert::Infallible;
 use std::sync::Arc;
 use virt::InitialPageImport;
@@ -57,7 +58,7 @@ use vmm_core::partition_unit::VmPartition;
 use vmm_core::partition_unit::VpRunner;
 
 /// A base partition, with methods needed at rutnime along with methods to initialize the vm.
-pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
+pub trait HvlitePartition: Any + Inspect + Send + Sync + RequestYield {
     /// Gets a line set target to trigger local APIC LINTs.
     ///
     /// The line number is the VP index times 2, plus the LINT number (0 or 1).
@@ -118,12 +119,6 @@ pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
     /// Returns the partition's synic port access, or an error if the
     /// backend cannot support synic in its current configuration.
     fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>>;
-
-    /// Gets an interface to support downcasting to specific partition types.
-    ///
-    /// TODO: remove this.
-    #[cfg(all(windows, feature = "virt_whp"))]
-    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 pub trait BasicPartitionStateAccess: 'static + Send + Sync + Inspect {
@@ -289,11 +284,6 @@ where
     fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>> {
         self.synic()
     }
-
-    #[cfg(all(windows, feature = "virt_whp"))]
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
 /// Wrapper struct that implements [`VmPartition`].
@@ -349,22 +339,15 @@ impl SaveRestore for WrappedPartition {
 }
 
 /// The hypervisor portion of a VPCI device.
-pub trait VpciDevice {
+pub trait VpciDevice: SignalMsi {
     /// Gets the [`VpciInterruptMapper`] interface to create interrupt mapping
     /// table entries.
     fn interrupt_mapper(self: Arc<Self>) -> VpciInterruptMapper;
-
-    /// Gets the [`SignalMsi`] interface to signal interrupts.
-    fn target(self: Arc<Self>) -> Arc<dyn SignalMsi>;
 }
 
 impl<T: 'static + MapVpciInterrupt + SignalMsi> VpciDevice for T {
     fn interrupt_mapper(self: Arc<Self>) -> VpciInterruptMapper {
         VpciInterruptMapper::new(self)
-    }
-
-    fn target(self: Arc<Self>) -> Arc<dyn SignalMsi> {
-        self
     }
 }
 
