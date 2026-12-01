@@ -7712,6 +7712,7 @@ version = "0.0.0"
 name = "safeatomic"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "zerocopy",
 ]
 
@@ -9705,6 +9706,7 @@ dependencies = [
  "guid",
  "libc",
  "pal_async",
+ "tempfile",
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
