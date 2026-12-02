@@ -9,8 +9,9 @@ use super::Fault;
 /// Copy memory from `src` to `dest` in chunks in the forward direction, using
 /// the provided functions for copying 1, 8, and 32 bytes at a time.
 ///
-/// `copy1`, `copy8`, and `copy32` can assume that `length` is non-zero and a
-/// multiple of 1, 8, and 32 respectively.
+/// Each function receives the whole remaining length and copies its largest
+/// multiple of 1, 8, or 32 bytes respectively. Keeping the tail in an existing
+/// register lets fault recovery finish the entire remaining operation.
 pub(crate) fn try_copy_forward_with(
     mut dest: *mut u8,
     mut src: *const u8,
@@ -21,14 +22,14 @@ pub(crate) fn try_copy_forward_with(
 ) -> Result<(), Fault> {
     if length >= 32 {
         let this = length & !31;
-        copy32(dest, src, this)?;
+        copy32(dest, src, length)?;
         dest = dest.wrapping_add(this);
         src = src.wrapping_add(this);
         length &= 31;
     }
     if length >= 8 {
         let this = length & !7;
-        copy8(dest, src, this)?;
+        copy8(dest, src, length)?;
         dest = dest.wrapping_add(this);
         src = src.wrapping_add(this);
         length &= 7;
@@ -42,9 +43,9 @@ pub(crate) fn try_copy_forward_with(
 /// Set memory at `dest` to byte `c` in chunks, using the provided functions
 /// for setting 1, 8, and 32 bytes at a time.
 ///
-/// `set1`, `set8`, and `set32_zero` can assume that `length` is non-zero and a
-/// multiple of 1, 8, and 32 respectively. Note that `set32_zero` is used for
-/// setting 32-byte chunks to zero only.
+/// Each function receives the whole remaining length and sets its largest
+/// multiple of 1, 8, or 32 bytes respectively. `set32_zero` is used for setting
+/// 32-byte chunks to zero only.
 pub(crate) fn try_memset_with(
     mut dest: *mut u8,
     c: u8,
@@ -55,13 +56,13 @@ pub(crate) fn try_memset_with(
 ) -> Result<(), Fault> {
     if c == 0 && length >= 32 {
         let this = length & !31;
-        set32_zero(dest, this)?;
+        set32_zero(dest, length)?;
         dest = dest.wrapping_add(this);
         length &= 31;
     }
     if length >= 8 {
         let this = length & !7;
-        set8(dest, c, this)?;
+        set8(dest, c, length)?;
         dest = dest.wrapping_add(this);
         length &= 7;
     }

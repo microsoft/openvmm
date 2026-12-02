@@ -7,6 +7,80 @@ use super::Context;
 use super::Fault;
 use super::recovery_descriptor;
 
+pub(super) const RESULT_REGISTER: u8 = 0; // X0
+
+pub(super) fn get_context_register(ctx: &Context, register: u8) -> usize {
+    if register == u8::MAX {
+        return 0;
+    }
+    let index = usize::from(register);
+    cfg_select! {
+        target_os = "linux" => ctx.regs[index] as usize,
+        target_os = "macos" => {
+            match index {
+                29 => ctx.__ss.__fp as usize,
+                30 => ctx.__ss.__lr as usize,
+                _ => ctx.__ss.__x[index] as usize,
+            }
+        }
+        windows => {
+            // SAFETY: CONTEXT contains the saved general-purpose registers.
+            unsafe { ctx.Anonymous.X[index] as usize }
+        }
+    }
+}
+
+pub(super) fn get_context_value(ctx: &Context, register: u8) -> [u8; 16] {
+    if register < 32 {
+        return (get_context_register(ctx, register) as u128).to_le_bytes();
+    }
+    let index = usize::from(register - 32);
+    cfg_select! {
+        target_os = "linux" => {
+            #[derive(zerocopy::FromBytes, zerocopy::KnownLayout, zerocopy::Immutable)]
+            #[repr(C)]
+            struct Fpsimd {
+                fpsr: u32,
+                fpcr: u32,
+                vregs: [[u8; 16]; 32],
+            }
+            const FPSIMD_MAGIC: u32 = 0x46508001;
+            super::aarch64_extended_context::<Fpsimd>(ctx, FPSIMD_MAGIC)
+                .expect("missing FPSIMD signal context")
+                .vregs[index]
+        }
+        target_os = "macos" => ctx.__ns.__v[index].to_le_bytes(),
+        windows => {
+            // SAFETY: V contains the saved 128-bit SIMD registers.
+            unsafe { std::ptr::read((&raw const ctx.V[index]).cast()) }
+        }
+    }
+}
+
+macro_rules! recovery_register {
+    ("-") => { ".byte 255\n" };
+    ($register:tt) => {
+        concat!(
+            ".set .Ltrycopy_register_matches, 0\n",
+            ".irp register,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n",
+            ".ifc ", $register, ",x\\register\n",
+            ".byte \\register\n",
+            ".set .Ltrycopy_register_matches, .Ltrycopy_register_matches + 1\n",
+            ".endif\n",
+            ".ifc ", $register, ",q\\register\n",
+            ".byte 32 + \\register\n",
+            ".set .Ltrycopy_register_matches, .Ltrycopy_register_matches + 1\n",
+            ".endif\n",
+            ".endr\n",
+            ".if .Ltrycopy_register_matches != 1\n",
+            ".error \"unsupported trycopy register\"\n",
+            ".endif\n",
+        )
+    };
+}
+
+pub(super) use recovery_register;
+
 pub(super) fn get_context_ip(ctx: &Context) -> usize {
     #[cfg(target_os = "linux")]
     {
@@ -22,27 +96,31 @@ pub(super) fn get_context_ip(ctx: &Context) -> usize {
     }
 }
 
-pub(super) fn set_context_ip_and_result(ctx: &mut Context, ip: usize, result: Option<isize>) {
+pub(super) fn set_context_ip_and_result(ctx: &mut Context, ip: usize, result: Option<(u8, isize)>) {
     #[cfg(target_os = "linux")]
     {
         ctx.pc = ip as _;
-        if let Some(result) = result {
-            ctx.regs[0] = result as _;
+        if let Some((register, result)) = result {
+            ctx.regs[usize::from(register)] = result as _;
         }
     }
     #[cfg(target_os = "macos")]
     {
         ctx.__ss.__pc = ip as _;
-        if let Some(result) = result {
-            ctx.__ss.__x[0] = result as _;
+        if let Some((register, result)) = result {
+            match register {
+                29 => ctx.__ss.__fp = result as _,
+                30 => ctx.__ss.__lr = result as _,
+                _ => ctx.__ss.__x[usize::from(register)] = result as _,
+            }
         }
     }
     #[cfg(windows)]
     {
         ctx.Pc = ip as _;
-        if let Some(result) = result {
+        if let Some((register, result)) = result {
             // SAFETY: the union is always valid.
-            unsafe { ctx.Anonymous.X[0] = result as _ };
+            unsafe { ctx.Anonymous.X[usize::from(register)] = result as _ };
         }
     }
 }
@@ -58,11 +136,15 @@ unsafe fn try_copy_forward(dest: *mut u8, src: *const u8, length: usize) -> Resu
                 "
                 1:
                 ldrb {s1:w}, [{src}], #1
+                3:
                 subs {len}, {len}, #1
+                4:
                 strb {s1:w}, [{dest}], #1
+                5:
                 bne 1b
                 2:",
-                recovery_descriptor!("1b", "2b", "{bail}"),
+                recovery_descriptor!("1b", "3b", "{bail}", "{src}", "-", 0, 1, 0, "-", copy(2, "{src}", "{dest}", "{len}", 0, 0, 0)),
+                recovery_descriptor!("4b", "5b", "{bail}", "{dest}", "-", 0, 1, 1, "{s1}", copy(2, "{src}", "{dest}", "{len}", -1, 0, 1)),
                 dest = inout(reg) dest => _,
                 src = inout(reg) src => _,
                 len = inout(reg) length => _,
@@ -81,14 +163,19 @@ unsafe fn try_copy_forward(dest: *mut u8, src: *const u8, length: usize) -> Resu
                 "
                 1:
                 ldr {s1:x}, [{src}], #8
+                3:
                 subs {len}, {len}, #8
+                4:
                 str {s1:x}, [{dest}], #8
+                5:
                 bne 1b
                 2:",
-                recovery_descriptor!("1b", "2b", "{bail}"),
+                recovery_descriptor!("1b", "3b", "{bail}", "{src}", "-", 0, 8, 0, "-", copy(2, "{src}", "{dest}", "{len}", 0, 0, 0, "{tail}")),
+                recovery_descriptor!("4b", "5b", "{bail}", "{dest}", "-", 0, 8, 1, "{s1}", copy(2, "{src}", "{dest}", "{len}", -8, 0, 8, "{tail}")),
                 dest = inout(reg) dest => _,
                 src = inout(reg) src => _,
-                len = inout(reg) length => _,
+                len = inout(reg) length & !7 => _,
+                tail = in(reg) length & 7,
                 s1 = out(reg) _,
                 bail = label { return Err(Fault) },
                 options(nostack),
@@ -104,16 +191,25 @@ unsafe fn try_copy_forward(dest: *mut u8, src: *const u8, length: usize) -> Resu
                 "
                 1:
                 ldr {s1:q}, [{src}], #16
+                3:
                 ldr {s2:q}, [{src}], #16
+                4:
                 subs {len}, {len}, #32
+                5:
                 str {s1:q}, [{dest}], #16
+                6:
                 str {s2:q}, [{dest}], #16
+                7:
                 bne 1b
                 2:",
-                recovery_descriptor!("1b", "2b", "{bail}"),
+                recovery_descriptor!("1b", "3b", "{bail}", "{src}", "-", 0, 16, 0, "-", copy(2, "{src}", "{dest}", "{len}", 0, 0, 0, "{tail}")),
+                recovery_descriptor!("3b", "4b", "{bail}", "{src}", "-", 0, 16, 0, "-", copy(2, "{src}", "{dest}", "{len}", -16, 0, 0, "{tail}")),
+                recovery_descriptor!("5b", "6b", "{bail}", "{dest}", "-", 0, 16, 1, "{s1:q}", copy(2, "{src}", "{dest}", "{len}", -32, 0, 32, "{tail}")),
+                recovery_descriptor!("6b", "7b", "{bail}", "{dest}", "-", 0, 16, 1, "{s2:q}", copy(2, "{src}", "{dest}", "{len}", -16, 0, 16, "{tail}")),
                 dest = inout(reg) dest => _,
                 src = inout(reg) src => _,
-                len = inout(reg) length => _,
+                len = inout(reg) length & !31 => _,
+                tail = in(reg) length & 31,
                 s1 = out(vreg) _,
                 s2 = out(vreg) _,
                 bail = label { return Err(Fault) },
@@ -139,12 +235,15 @@ unsafe fn try_copy_backward(dest: *mut u8, src: *const u8, length: usize) -> Res
             sub {src}, {src}, #1
             1:
             ldrb {s1:w}, [{src}, {len}]
+            3:
             strb {s1:w}, [{dest}, {len}]
+            4:
             subs {len}, {len}, #1
             bne 1b
             2:
             ",
-            recovery_descriptor!("1b", "2b", "{bail}"),
+            recovery_descriptor!("1b", "3b", "{bail}", "{src}", "{len}", 0, 1, 0, "-", copy(3, "{src}", "{dest}", "{len}", 0, 0, 0)),
+            recovery_descriptor!("3b", "4b", "{bail}", "{dest}", "{len}", 0, 1, 1, "{s1}", copy(3, "{src}", "{dest}", "{len}", 0, 0, 0)),
             dest = inout(reg) dest => _,
             src = inout(reg) src => _,
             len = inout(reg) length => _,
@@ -188,7 +287,7 @@ pub(crate) unsafe fn try_memset(dest: *mut u8, c: u8, length: usize) -> Result<(
                 subs {len}, {len}, #1
                 bne 1b
                 2:",
-                recovery_descriptor!("1b", "2b", "{bail}"),
+                recovery_descriptor!("1b", "2b", "{bail}", "{dest}", "-", 0, 1, 1, "{c:x}", copy(5, "-", "{dest}", "{len}", 0, 0, 0)),
                 dest = inout(reg) dest => _,
                 c = in(reg) c,
                 len = inout(reg) length => _,
@@ -209,10 +308,11 @@ pub(crate) unsafe fn try_memset(dest: *mut u8, c: u8, length: usize) -> Result<(
                 subs {len}, {len}, #8
                 bne 1b
                 2:",
-                recovery_descriptor!("1b", "2b", "{bail}"),
+                recovery_descriptor!("1b", "2b", "{bail}", "{dest}", "-", 0, 8, 1, "{c}", copy(5, "-", "{dest}", "{len}", 0, 0, 0, "{tail}")),
                 dest = inout(reg) dest => _,
                 c = in(reg) c as u64 * 0x0101010101010101,
-                len = inout(reg) length => _,
+                len = inout(reg) length & !7 => _,
+                tail = in(reg) length & 7,
                 bail = label { return Err(Fault) },
                 options(nostack),
             }
@@ -227,14 +327,18 @@ pub(crate) unsafe fn try_memset(dest: *mut u8, c: u8, length: usize) -> Result<(
                 "
                 1:
                 str {zero:q}, [{dest}], #16
+                3:
                 str {zero:q}, [{dest}], #16
+                4:
                 subs {len}, {len}, #32
                 bne 1b
                 2:",
-                recovery_descriptor!("1b", "2b", "{bail}"),
+                recovery_descriptor!("1b", "3b", "{bail}", "{dest}", "-", 0, 16, 1, "{zero:q}", copy(5, "-", "{dest}", "{len}", 0, 0, 0, "{tail}")),
+                recovery_descriptor!("3b", "4b", "{bail}", "{dest}", "-", 0, 16, 1, "{zero:q}", copy(5, "-", "{dest}", "{len}", 0, 0, -16, "{tail}")),
                 dest = inout(reg) dest => _,
                 zero = in(vreg) 0,
-                len = inout(reg) length => _,
+                len = inout(reg) length & !31 => _,
+                tail = in(reg) length & 31,
                 bail = label { return Err(Fault) },
                 options(nostack),
             }
@@ -252,6 +356,21 @@ macro_rules! try_read {
         $vis unsafe fn $func(src: *const $ty) -> Result<$ty, Fault> {
             // SAFETY: caller ensured.
             unsafe {
+                if const { size_of::<$ty>() < 8 } {
+                    let out: u64;
+                    core::arch::asm!(
+                        "1:",
+                        $asm,
+                        "2:",
+                        recovery_descriptor!("1b", "2b", ".", "{src}", "-", 0, "{width}", 0, "{out}"),
+                        out = out(reg) out,
+                        src = in(reg) src,
+                        width = const size_of::<$ty>(),
+                        options(nostack, readonly, preserves_flags),
+                    );
+                    // Narrow loads zero-extend; recovery alone sets the sign bit.
+                    return if (out as i64) < 0 { Err(Fault) } else { Ok(out as $ty) };
+                }
                 let out: u64;
                 let result: i32;
                 core::arch::asm!(
@@ -259,9 +378,10 @@ macro_rules! try_read {
                     $asm,
                     "mov w0, wzr",
                     "2:",
-                    recovery_descriptor!("1b", "2b", "."),
+                    recovery_descriptor!("1b", "2b", ".", "{src}", "-", 0, "{width}", 0, "-"),
                     out = out(reg) out,
                     src = in(reg) src,
+                    width = const size_of::<$ty>(),
                     lateout("x0") result,
                     options(nostack, readonly),
                 );
@@ -292,9 +412,10 @@ macro_rules! try_write {
                     "1:",
                     $asm,
                     "2:",
-                    recovery_descriptor!("1b", "2b", "{bail}"),
+                    recovery_descriptor!("1b", "2b", "{bail}", "{dest}", "-", 0, "{width}", 1, "{val}"),
                     dest = in(reg) dest,
                     val = in(reg) val as u64,
+                    width = const size_of::<$ty>(),
                         bail = label { return Err(Fault) },
                     options(nostack),
                 )
@@ -328,9 +449,10 @@ macro_rules! try_cmpxchg {
                     $asm,
                     "mov w0, wzr",
                     "2:",
-                    recovery_descriptor!("1b", "2b", "."),
+                    recovery_descriptor!("1b", "2b", ".", "{dest}", "-", 0, "{width}", 2, "{desired:x}", atomic("-", "{expected:x}", "-")),
                     dest = in(reg) dest,
                     desired = in(reg) desired,
+                    width = const size_of::<$ty>(),
                     expected = inout(reg) *expected => actual,
                     lateout("x0") result,
                     options(nostack),
@@ -373,7 +495,7 @@ pub(crate) unsafe fn try_cmpxchg128(
             "caspal x2, x3, x4, x5, [{dest}]",
             "mov w0, wzr",
             "2:",
-            recovery_descriptor!("1b", "2b", "."),
+            recovery_descriptor!("1b", "2b", ".", "{dest}", "-", 0, 16, 2, "x4", atomic("x5", "x2", "x3")),
             dest = in(reg) dest,
             inout("x2") *expected as u64 => low,
             inout("x3") (*expected >> 64) as u64 => high,
