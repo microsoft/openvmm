@@ -861,21 +861,22 @@ pub(super) fn snp_hv_cpuid_overrides(native_max_leaf: u32) -> [virt::CpuidLeaf; 
 pub(super) fn snp_start_vp_vmsa_gpa(
     context: &hvdef::hypercall::InitialVpContextX64,
 ) -> Option<u64> {
-    let encoded = context.rip;
-    // TODO: Confirm this launch-context overload is the intended Microsoft
-    // Hypervisor SNP contract. The guest zeroes the nominal register context and
-    // stores `vmsa_gpa | 1` in its first eight bytes for HvCallStartVP.
-    if encoded & 1 == 0
-        || context.as_bytes()[size_of::<u64>()..]
-            .iter()
-            .any(|&x| x != 0)
+    // Hyper-V's SNP StartVP guest ABI carries the SEV control register in
+    // the nominal RIP field, as supplied by Linux's hv_snp_boot_ap().
+    let sev_control = hvdef::HvX64RegisterSevControl::from(context.rip);
+    // Bits 1..=11 of SEV control are reserved.
+    if !sev_control.enable_encrypted_state() || context.rip & 0xffe != 0 {
+        return None;
+    }
+    // OpenVMM requires the unused context fields to be zero; Hyper-V ignores them.
+    if context.as_bytes()[size_of::<u64>()..]
+        .iter()
+        .any(|&x| x != 0)
     {
         return None;
     }
-    let vmsa_gpa = encoded & !1;
-    (vmsa_gpa.is_multiple_of(hvdef::HV_PAGE_SIZE)
-        && !vmsa_gpa.is_multiple_of(SNP_UNSAFE_VMSA_ALIGNMENT))
-    .then_some(vmsa_gpa)
+    let vmsa_gpa = sev_control.vmsa_gpa_page_number() * hvdef::HV_PAGE_SIZE;
+    (!vmsa_gpa.is_multiple_of(SNP_UNSAFE_VMSA_ALIGNMENT)).then_some(vmsa_gpa)
 }
 
 impl virt::AcceptInitialPages for MshvPartition {
@@ -2750,6 +2751,10 @@ mod tests {
         context.rflags = 0;
         context.rip = 0x517000;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
+        for bit in 1..=11 {
+            context.rip = 0x517001 | (1 << bit);
+            assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
+        }
         context.rip = SNP_UNSAFE_VMSA_ALIGNMENT | 1;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
     }
