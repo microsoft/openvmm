@@ -109,18 +109,10 @@ const fn const_parse_version(s: &str) -> [u32; 4] {
     if s.is_empty() {
         return [0, 0, 0, 0];
     }
-    let (major, rest) = match const_split_once_dot(s) {
-        Some(pair) => pair,
-        None => panic!("expected 4 dot-separated components in version string"),
-    };
-    let (minor, rest) = match const_split_once_dot(rest) {
-        Some(pair) => pair,
-        None => panic!("expected 4 dot-separated components in version string"),
-    };
-    let (build, platform) = match const_split_once_dot(rest) {
-        Some(pair) => pair,
-        None => panic!("expected 4 dot-separated components in version string"),
-    };
+    const MSG: &str = "expected 4 dot-separated components in version string";
+    let (major, rest) = const_split_once_dot(s).expect(MSG);
+    let (minor, rest) = const_split_once_dot(rest).expect(MSG);
+    let (build, platform) = const_split_once_dot(rest).expect(MSG);
     // The fourth segment must not contain additional dots.
     assert!(
         const_split_once_dot(platform).is_none(),

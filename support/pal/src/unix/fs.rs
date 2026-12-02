@@ -75,16 +75,14 @@ mod tests {
     }
 
     fn reflink_is_unsupported(error: &io::Error) -> bool {
-        error.kind() == io::ErrorKind::Unsupported
-            || has_raw_error(
-                error,
-                &[libc::EINVAL, libc::ENOTTY, libc::EOPNOTSUPP, libc::EXDEV],
-            )
+        matches!(
+            error.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::CrossesDevices
+        ) || has_raw_error(error, &[libc::EINVAL, libc::ENOTTY])
     }
 
     fn sparse_seek_is_unsupported(error: &io::Error) -> bool {
-        error.kind() == io::ErrorKind::Unsupported
-            || has_raw_error(error, &[libc::EINVAL, libc::EOPNOTSUPP])
+        error.kind() == io::ErrorKind::Unsupported || has_raw_error(error, &[libc::EINVAL])
     }
 
     enum SparseSeekResult {

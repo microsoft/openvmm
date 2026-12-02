@@ -15,7 +15,7 @@ where
 {
     loop {
         match f() {
-            Err(err) if err.raw_os_error() == Some(libc::EINTR) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             r => break r,
         }
     }
@@ -65,7 +65,7 @@ mod eventfd {
                     true
                 }
                 Err(err) => {
-                    assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
+                    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
                     false
                 }
             }
@@ -125,7 +125,7 @@ mod fifo {
             match n {
                 Ok(_) => true,
                 Err(err) => {
-                    assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
+                    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
                     false
                 }
             }
@@ -146,7 +146,7 @@ impl Event {
         };
         match r {
             Ok(n) if n == size_of_val(&c) as isize => {}
-            Err(err) if err.raw_os_error() == Some(libc::EAGAIN) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
             r => {
                 panic!("unexpected event write result: {:?}", r);
             }

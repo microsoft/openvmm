@@ -154,7 +154,7 @@ pub fn ensure_serializable<T: 'static + MeshPayload>() -> (SerializeFn<T>, Deser
 fn set_entries(id: TypeId, serialize: [usize; 2], deserialize: usize) {
     SERIALIZE
         .write()
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_default()
         .insert(id, (serialize, deserialize));
 }
 
