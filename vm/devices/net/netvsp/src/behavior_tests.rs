@@ -420,9 +420,9 @@ fn network_device_with_vf(
     (nic, state)
 }
 
-/// Helper: initialize SR-IOV and complete the guest's VF association handshake.
-/// Wait for the advertised VF to become ready before issuing data-path requests.
-async fn initialize_guest_vf(channel: &mut TestNicChannel<'_>, vf: &TestVirtualFunctionState) {
+/// Helper: negotiate SR-IOV and acknowledge the advertised VF.
+/// Leave callback completion to the caller so readiness can be held pending.
+async fn advertise_guest_vf(channel: &mut TestNicChannel<'_>, vf: &TestVirtualFunctionState) {
     channel
         .initialize(0, protocol::NdisConfigCapabilities::new().with_sriov(true))
         .await;
@@ -452,6 +452,12 @@ async fn initialize_guest_vf(channel: &mut TestNicChannel<'_>, vf: &TestVirtualF
             payload: &[],
         })
         .await;
+}
+
+/// Helper: initialize SR-IOV and complete the guest's VF association handshake.
+/// Wait for the advertised VF to become ready before issuing data-path requests.
+async fn initialize_guest_vf(channel: &mut TestNicChannel<'_>, vf: &TestVirtualFunctionState) {
+    advertise_guest_vf(channel, vf).await;
     vf.await_ready(true, Duration::from_millis(333))
         .await
         .unwrap();
@@ -2643,6 +2649,74 @@ async fn rndis_packet_info_boundaries_preserve_transmit_progress(driver: Default
         let transaction_id = send_guest_frame(&mut channel, &healthy_frame).await;
         drain_transmit_completions(&mut channel, &[transaction_id]).await;
         assert_plain_transmit_recovery(&endpoint.lock(), case, previous_count, &healthy_frame);
+        verify_keepalive_progress(&mut channel).await;
+    }
+}
+
+// Test: Pause the VF readiness callback, then separately test stopping the
+//       device and moving its channel to another virtual processor.
+// Expected: Each operation waits for the callback to finish without cancelling
+//       it, and guest traffic works after the device resumes.
+#[async_test]
+async fn guest_ready_callback_completes_before_stop_or_retarget(driver: DefaultDriver) {
+    for stop_channel in [false, true] {
+        let endpoint = TestNicEndpointState::new();
+        let (nic, vf) = network_device_with_vf(&driver, endpoint);
+        let (ready_send, ready_recv) = mesh::oneshot();
+        *vf.oneshot_ready_callback.lock() = Some(ready_send);
+        let mut device = TestNicDevice::new_with_nic(&driver, nic).await;
+        device.start_vmbus_channel();
+        let mut channel = device.connect_vmbus_channel().await;
+        advertise_guest_vf(&mut channel, &vf).await;
+
+        let ready = mesh::CancelContext::new()
+            .with_timeout(Duration::from_millis(333))
+            .until_cancelled(ready_recv)
+            .await
+            .expect("guest-ready callback must start")
+            .unwrap();
+        assert!(*ready.input());
+        assert!(vf.is_ready_unchanged());
+
+        {
+            // A second poll confirms the stop request reached the held callback,
+            // rather than merely queuing the VMBus operation before releasing it.
+            let repolled = vf.ready_callback_polled.listen();
+            let operation = async {
+                if stop_channel {
+                    channel.stop().await;
+                } else {
+                    channel.retarget_vp(1).await;
+                }
+            };
+            let mut operation = std::pin::pin!(operation);
+            let callback_still_pending = mesh::CancelContext::new()
+                .with_timeout(Duration::from_millis(333))
+                .until_cancelled((repolled.map(|_| true), operation.as_mut().map(|_| false)).race())
+                .await
+                .expect("control request must wake the coordinator");
+            assert!(
+                callback_still_pending,
+                "stop_channel={stop_channel}: operation cancelled the guest-ready callback"
+            );
+            assert!(
+                operation.as_mut().now_or_never().is_none(),
+                "stop_channel={stop_channel}: operation completed before callback release"
+            );
+
+            ready.complete(());
+            operation.await;
+        }
+
+        assert_eq!(
+            vf.await_ready(true, Duration::from_millis(333))
+                .now_or_never(),
+            Some(Ok(())),
+            "guest-ready callback must finish before the operation completes"
+        );
+        if stop_channel {
+            channel.nic.start_vmbus_channel();
+        }
         verify_keepalive_progress(&mut channel).await;
     }
 }

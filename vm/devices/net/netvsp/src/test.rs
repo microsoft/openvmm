@@ -2259,6 +2259,7 @@ struct TestVirtualFunctionState {
     is_ready: Arc<parking_lot::Mutex<bool>>,
     is_ready_update: Arc<(parking_lot::Mutex<Option<bool>>, event_listener::Event)>,
     oneshot_ready_callback: Arc<parking_lot::Mutex<Option<mesh::OneshotSender<Rpc<bool, ()>>>>>,
+    ready_callback_polled: Arc<event_listener::Event>,
 }
 
 impl TestVirtualFunctionState {
@@ -2272,6 +2273,7 @@ impl TestVirtualFunctionState {
             is_ready: Arc::new(parking_lot::Mutex::new(false)),
             is_ready_update: Default::default(),
             oneshot_ready_callback: Arc::new(parking_lot::Mutex::new(None)),
+            ready_callback_polled: Arc::new(event_listener::Event::new()),
         }
     }
 
@@ -2334,7 +2336,13 @@ impl TestVirtualFunctionState {
         *self.is_ready.lock() = is_ready;
         let ready_callback = self.oneshot_ready_callback.lock().take();
         if let Some(ready_callback) = ready_callback {
-            ready_callback.call(|x| x, is_ready).await.unwrap();
+            let mut ready = std::pin::pin!(ready_callback.call(|x| x, is_ready));
+            std::future::poll_fn(|cx| {
+                self.ready_callback_polled.notify(usize::MAX);
+                ready.as_mut().poll(cx)
+            })
+            .await
+            .unwrap();
         }
         *self.is_ready_update.0.lock() = Some(is_ready);
         self.is_ready_update.1.notify(usize::MAX);
