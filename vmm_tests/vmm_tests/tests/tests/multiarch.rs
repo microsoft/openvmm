@@ -69,6 +69,8 @@ mod secureboot;
 mod tpm;
 /// TPM tests that run against the 1.38 TPM reference implementation.
 mod tpm138;
+/// Tests that explicitly force owned virtio I/O staging.
+mod virtio_bounce;
 /// Tests for VLAN (802.1Q) support on virtual NICs.
 mod vlan;
 /// Tests of vmbus relay functionality.
@@ -1378,7 +1380,7 @@ async fn vhost_user_blk_device<T>(
 
     // Spawn the openvmm_vhost backend process. Pipe stderr so we can
     // forward it to the petri log system.
-    let (stderr_read, stderr_write) = pal::pipe_pair()?;
+    let (stderr_read, stderr_write) = std::io::pipe()?;
     let backend_child = std::process::Command::new(openvmm_vhost_path)
         .arg("--socket")
         .arg(&socket_path)

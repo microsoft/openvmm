@@ -610,7 +610,7 @@ impl<
                         let base = reg.read_u64(i * 2).map_err(ErrorKind::Prop)?;
                         let len = reg.read_u64(i * 2 + 1).map_err(ErrorKind::Prop)?;
 
-                        if base % HV_PAGE_SIZE != 0 || len % HV_PAGE_SIZE != 0 {
+                        if !base.is_multiple_of(HV_PAGE_SIZE) || !len.is_multiple_of(HV_PAGE_SIZE) {
                             return Err(ErrorKind::MemoryRegUnaligned {
                                 node_name: child.name,
                                 base,
@@ -884,7 +884,8 @@ fn parse_vmbus<'a>(node: &fdt::parser::Node<'a>) -> Result<VmbusInfo, ErrorKind<
                         });
                     }
 
-                    if child_base % HV_PAGE_SIZE != 0 || len % HV_PAGE_SIZE != 0 {
+                    if !child_base.is_multiple_of(HV_PAGE_SIZE) || !len.is_multiple_of(HV_PAGE_SIZE)
+                    {
                         return Err(ErrorKind::VmbusRangesNotAligned {
                             node_name: node.name,
                             base: child_base,

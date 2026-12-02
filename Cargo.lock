@@ -105,6 +105,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vmcore",
+ "x86defs",
  "zerocopy",
 ]
 
@@ -1459,7 +1460,9 @@ dependencies = [
  "profiler_worker",
  "safe_intrinsics",
  "socket2",
+ "tempfile",
  "term",
+ "test_with_tracing",
  "tracing",
  "underhill_confidentiality",
  "unix_socket",
@@ -1650,6 +1653,7 @@ dependencies = [
  "scsi_buffers",
  "storage_tests",
  "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "vm_resource",
 ]
@@ -4215,6 +4219,7 @@ dependencies = [
  "parking_lot",
  "pci_core",
  "thiserror 2.0.16",
+ "vmcore",
 ]
 
 [[package]]
@@ -4341,6 +4346,7 @@ dependencies = [
 name = "kmsg"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "thiserror 2.0.16",
 ]
 
@@ -4723,6 +4729,8 @@ dependencies = [
  "range_map_vec",
  "slab",
  "sparse_mmap",
+ "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "virt",
@@ -4852,6 +4860,7 @@ dependencies = [
  "mesh_remote",
  "pal",
  "pal_async",
+ "sandbox",
  "slab",
  "tempfile",
  "test_with_tracing",
@@ -5815,6 +5824,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "futures",
+ "guid",
  "hcl",
  "hvdef",
  "inspect",
@@ -6570,20 +6580,17 @@ dependencies = [
 name = "pal"
 version = "0.0.0"
 dependencies = [
- "caps",
  "fs-err",
  "getrandom 0.4.2",
  "headervec",
- "landlock",
  "libc",
  "ntapi",
  "pal_event",
- "seccompiler",
+ "sandbox",
  "socket2",
  "tempfile",
  "test_with_tracing",
  "thiserror 2.0.16",
- "tracing",
  "widestring",
  "winapi",
  "windows 0.62.0",
@@ -6923,7 +6930,6 @@ dependencies = [
  "openvmm_helpers",
  "openvmm_hypervisors",
  "openvmm_pcat_locator",
- "pal",
  "pal_async",
  "parking_lot",
  "petri_artifact_resolver_openvmm_known_paths",
@@ -7079,7 +7085,6 @@ dependencies = [
  "libc",
  "mesh",
  "mesh_remote",
- "pal",
  "pal_async",
  "parking_lot",
  "pipette_protocol",
@@ -7724,6 +7729,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandbox"
+version = "0.0.0"
+dependencies = [
+ "caps",
+ "fs-err",
+ "landlock",
+ "libc",
+ "seccompiler",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracing",
 ]
 
 [[package]]
@@ -10304,7 +10323,6 @@ dependencies = [
  "pal_async",
  "pal_uring",
  "parking_lot",
- "pci_core",
  "safe_intrinsics",
  "safeatomic",
  "sidecar_client",
@@ -10477,8 +10495,10 @@ dependencies = [
  "guestmem",
  "inspect",
  "inspect_counters",
+ "mesh",
  "pal_async",
  "pal_event",
+ "parking_lot",
  "pci_core",
  "scsi_buffers",
  "task_control",
@@ -10573,7 +10593,6 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blocking",
- "fs-err",
  "futures",
  "guestmem",
  "inspect",
@@ -11142,6 +11161,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vm_resource",
+ "x86defs",
  "zerocopy",
 ]
 
@@ -11375,7 +11395,6 @@ name = "vmm_test_igvm_agent"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "pal",
  "tracing",
 ]
 

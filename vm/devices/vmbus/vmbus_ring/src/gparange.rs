@@ -81,7 +81,7 @@ impl MultiPagedRangeBuf {
             return None;
         }
         let first = self.first()?;
-        if first.offset() != 0 || first.len() % PAGE_SIZE != 0 {
+        if first.offset() != 0 || !first.len().is_multiple_of(PAGE_SIZE) {
             return None;
         }
         Some(first)

@@ -1290,7 +1290,7 @@ impl<M: RingMem> Debug for InnerRing<M> {
 impl<M: RingMem> InnerRing<M> {
     pub fn new(mem: M) -> Result<Self, Error> {
         let ring_size = u32::try_from(mem.len()).map_err(|_| Error::InvalidRingMemory)?;
-        if ring_size % 4096 != 0 {
+        if !ring_size.is_multiple_of(4096) {
             return Err(Error::InvalidRingMemory);
         }
         let ring = InnerRing {

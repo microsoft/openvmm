@@ -53,7 +53,7 @@ use hvdef::hypercall::TranslateGvaResultCode;
 use std::iter::zip;
 use virt::Processor;
 use virt::io::CpuIo;
-use virt::irqcon::MsiRequest;
+use virt::irqcon::ApicInterrupt;
 use virt::vp::AccessVpState;
 use virt::x86::MsrError;
 use virt::x86::MsrErrorExt;
@@ -3279,25 +3279,26 @@ impl<B: HardwareIsolatedBacking> hv1_hypercall::AssertVirtualInterrupt
             return Err(HvError::InvalidParameter);
         }
 
-        self.vp.partition.request_msi(
+        self.vp.partition.request_apic_interrupt(
             target_vtl,
-            MsiRequest::new_x86(
-                x86defs::apic::DeliveryMode(
+            ApicInterrupt {
+                delivery_mode: x86defs::apic::DeliveryMode(
                     interrupt_control
                         .interrupt_type()
                         .0
                         .try_into()
                         .map_err(|_| HvError::InvalidParameter)?,
                 ),
-                destination_address
+                destination: destination_address
                     .try_into()
                     .map_err(|_| HvError::InvalidParameter)?,
-                interrupt_control.x86_logical_destination_mode(),
-                requested_vector
+                logical: interrupt_control.x86_logical_destination_mode(),
+                vector: requested_vector
                     .try_into()
                     .map_err(|_| HvError::InvalidParameter)?,
-                interrupt_control.x86_level_triggered(),
-            ),
+                level_triggered: interrupt_control.x86_level_triggered(),
+                asserted: interrupt_control.x86_level_triggered(),
+            },
         );
 
         Ok(())

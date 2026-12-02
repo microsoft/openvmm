@@ -78,7 +78,7 @@ pub const USER_MODE_DPL: u8 = 3;
 /// `bits` effective virtual address bits (48 or 57): the top `64 - bits` bits
 /// must be a sign-extension of the highest used bit.
 pub fn is_canonical_address(v: u64, bits: u32) -> bool {
-    let high = (v as i64) >> (bits - 1);
+    let high = v.cast_signed() >> (bits - 1);
     high == 0 || high == -1
 }
 
