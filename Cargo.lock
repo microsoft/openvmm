@@ -6056,7 +6056,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crypto",
  "embed-resource",
@@ -6089,7 +6089,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm_build_info"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "test_with_tracing",
 ]
