@@ -790,6 +790,39 @@ impl VsockWorker {
         self.queue_pending(pending)
     }
 
+    /// Process already-published TX before a queued reset can target a reused tuple.
+    /// The captured cursor and fixed limit keep a refilling guest from extending this pass.
+    fn handle_queued_tx_before_resets(
+        &mut self,
+        state: &mut VsockWorkerState,
+    ) -> anyhow::Result<()> {
+        let cursor = state
+            .tx_queue
+            .get_ref()
+            .driver_avail_state()
+            .context("failed to inspect queued vsock TX")?;
+        for _ in 0..virtio::MAX_QUEUE_SIZE {
+            if self.pending_resets.is_empty()
+                || state.tx_queue.get_ref().queue_state().avail_index == cursor
+            {
+                return Ok(());
+            }
+            let work = state
+                .tx_queue
+                .get_mut()
+                .try_next()
+                .context("failed to read queued vsock TX")?
+                .context("queued vsock TX disappeared before reset delivery")?;
+            self.handle_guest_tx(state, work)?;
+        }
+        anyhow::ensure!(
+            self.pending_resets.is_empty()
+                || state.tx_queue.get_ref().queue_state().avail_index == cursor,
+            "queued vsock TX exceeds the maximum queue size"
+        );
+        Ok(())
+    }
+
     /// Attempt one reset without waiting for RX buffers or blocking TX progress.
     /// Returns whether an RX descriptor was consumed, even if its buffer was unusable.
     fn flush_one_reset(&mut self, state: &mut VsockWorkerState) -> anyhow::Result<bool> {
@@ -864,6 +897,17 @@ impl AsyncRun<VsockWorkerState> for VsockWorker {
                     }
                 }
                 let transport_reset = self.transport_reset;
+                if transport_reset.is_none() && !self.pending_resets.is_empty() {
+                    if let Err(err) = self.handle_queued_tx_before_resets(state) {
+                        self.failed = true;
+                        tracelimit::error_ratelimited!(
+                            error = err.as_ref() as &dyn std::error::Error,
+                            "failed to process queued TX before vsock resets, stopping worker"
+                        );
+                        return Ok(());
+                    }
+                    check.check()?;
+                }
                 let has_rx_work = if transport_reset.is_some() {
                     false
                 } else if self.pending_resets.is_empty() {

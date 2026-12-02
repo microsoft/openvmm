@@ -1635,6 +1635,134 @@ async fn vsock_port_reuse_preserves_unrelated_resets(driver: DefaultDriver) {
         .await;
 }
 
+#[derive(Clone, Copy)]
+enum QueuedResetTiming {
+    WithoutTransportReset,
+    AckReady,
+    AckHandled,
+}
+
+#[async_test]
+async fn vsock_port_reuse_queued_tx_precedes_reset(driver: DefaultDriver) {
+    queued_replacement_before_reset(&driver, QueuedResetTiming::WithoutTransportReset).await;
+}
+
+#[async_test]
+async fn vsock_port_reuse_ack_and_tx_ready_together(driver: DefaultDriver) {
+    queued_replacement_before_reset(&driver, QueuedResetTiming::AckReady).await;
+}
+
+#[async_test]
+async fn vsock_port_reuse_queued_tx_after_ack_precedes_reset(driver: DefaultDriver) {
+    queued_replacement_before_reset(&driver, QueuedResetTiming::AckHandled).await;
+}
+
+async fn queued_replacement_before_reset(driver: &DefaultDriver, timing: QueuedResetTiming) {
+    for (initial_tx, queued_packets) in [
+        (0u16, 2u16),
+        (0, QUEUE_SIZE),
+        (u16::MAX - 1, 2),
+        (u16::MAX - 1, QUEUE_SIZE),
+    ] {
+        let mut harness = TestHarness::new(driver, tempfile::tempdir().unwrap());
+        let mut listener = harness.create_port_listener(5000);
+        let event = match timing {
+            QueuedResetTiming::WithoutTransportReset => {
+                harness.queue_resets(1);
+                None
+            }
+            QueuedResetTiming::AckReady | QueuedResetTiming::AckHandled => {
+                harness
+                    .device
+                    .restore_device_state(Some(reset_state(1)))
+                    .await
+                    .unwrap();
+                Some(harness.post_event_buffer(size_of::<VsockEvent>() as u32).0)
+            }
+        };
+        harness.tx_avail_idx = initial_tx;
+        harness.tx_used_idx = initial_tx;
+        harness
+            .mem
+            .write_at(TX_AVAIL_ADDR + 2, &initial_tx.to_le_bytes())
+            .unwrap();
+        harness
+            .mem
+            .write_at(TX_USED_ADDR + 2, &initial_tx.to_le_bytes())
+            .unwrap();
+        harness
+            .start_queues([
+                None,
+                Some(QueueState {
+                    avail_index: initial_tx,
+                    used_index: initial_tx,
+                }),
+                None,
+            ])
+            .await;
+        if let Some(event) = event {
+            assert_eq!(
+                harness.wait_for_event_used().await,
+                (event, size_of::<VsockEvent>() as u32)
+            );
+        }
+        if matches!(timing, QueuedResetTiming::AckHandled) {
+            harness.replenish_event(event.unwrap());
+            CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(async {
+                    loop {
+                        yield_now().await;
+                        harness.device.pause().await.unwrap();
+                        if harness.device.worker.task().transport_reset.is_none() {
+                            break;
+                        }
+                        harness.device.resume().await;
+                    }
+                })
+                .await
+                .expect("transport reset acknowledgment was not processed");
+        } else {
+            harness.device.pause().await.unwrap();
+        }
+        assert_eq!(harness.device.worker.task().pending_resets.len(), 1);
+
+        let unrelated = harness.guest_header(10001, 5001, Operation::RST, 0, 0);
+        for _ in 1..queued_packets {
+            harness.post_tx_packet(&unrelated, &[]);
+        }
+        let request = harness.guest_header(10000, 5000, Operation::REQUEST, 0, 0);
+        harness.post_tx_packet(&request, &[]);
+        let (descriptor, gpa) = harness.post_rx_buffer(HDR_SIZE);
+        if matches!(timing, QueuedResetTiming::AckReady) {
+            // Make ACK, RX, and the replacement TX ready before resuming the worker.
+            harness.replenish_event(event.unwrap());
+        }
+        harness.device.resume().await;
+
+        for _ in 0..queued_packets {
+            harness.wait_for_tx_used().await;
+        }
+        assert_eq!(harness.tx_used_idx, initial_tx.wrapping_add(queued_packets));
+        assert_eq!(harness.wait_for_rx_used().await, (descriptor, HDR_SIZE));
+        assert_eq!(harness.read_header(gpa).operation(), Operation::RESPONSE);
+        let (stream, _) = CancelContext::new()
+            .with_timeout(Duration::from_secs(5))
+            .until_cancelled(listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stream = PolledSocket::new(driver, stream).unwrap();
+        harness
+            .exchange(&mut stream, 10000, 5000, b"queued replacement")
+            .await;
+        let (saved, _) = harness.snapshot().await;
+        let saved = saved.parse::<SavedState>().unwrap();
+        assert!(saved.connections_to_reset.is_empty());
+        assert_eq!(saved.pending_event_ack, None);
+    }
+}
+
 #[async_test]
 async fn vsock_port_reuse_rejected_request_preserves_reset(driver: DefaultDriver) {
     for (src_cid, dst_cid, socket_type, host_available) in [
@@ -1663,6 +1791,191 @@ async fn vsock_port_reuse_rejected_request_preserves_reset(driver: DefaultDriver
         assert_eq!(harness.wait_for_rx_used().await, (descriptor, HDR_SIZE));
         harness.assert_reset(gpa, 5000, 10000);
     }
+}
+
+#[async_test]
+async fn vsock_reset_tx_prefix_does_not_follow_refills(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+    harness.queue_resets(1);
+    let header = harness.guest_header(10001, 5001, Operation::RST, 0, 0);
+    harness.post_tx_packet(&header, &[]);
+    let next_descriptor = harness.next_tx_desc;
+    let next_gpa = harness.alloc_data(HDR_SIZE);
+    harness.mem.write_at(next_gpa, header.as_bytes()).unwrap();
+    write_descriptor(
+        &harness.mem,
+        TX_DESC_ADDR,
+        next_descriptor,
+        next_gpa,
+        HDR_SIZE,
+        DescriptorFlags::new(),
+        0,
+    );
+    let (descriptor, gpa) = harness.post_rx_buffer(HDR_SIZE);
+    let tx_at_reset = Arc::new(AtomicUsize::new(usize::MAX));
+    let tx_notifications = Arc::new(AtomicUsize::new(0));
+    for index in 0..3 {
+        let mut resources = harness.queue_resources(index);
+        if index == crate::TX_QUEUE_INDEX {
+            resources.notify = Interrupt::from_fn({
+                let mem = harness.mem.clone();
+                let kick = harness.tx_queue_event.clone();
+                let interrupt = harness.tx_interrupt_event.clone();
+                let notifications = tx_notifications.clone();
+                move || {
+                    if notifications.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let mut available = 1;
+                        make_available(
+                            &mem,
+                            TX_AVAIL_ADDR,
+                            QUEUE_SIZE,
+                            next_descriptor,
+                            &mut available,
+                        );
+                        kick.signal();
+                    }
+                    interrupt.signal();
+                }
+            });
+        } else if index == crate::RX_QUEUE_INDEX {
+            resources.notify = Interrupt::from_fn({
+                let mem = harness.mem.clone();
+                let interrupt = harness.rx_interrupt_event.clone();
+                let tx_at_reset = tx_at_reset.clone();
+                move || {
+                    tx_at_reset.store(
+                        u16::from_le(mem.read_plain::<u16>(TX_USED_ADDR + 2).unwrap()) as usize,
+                        Ordering::SeqCst,
+                    );
+                    interrupt.signal();
+                }
+            });
+        }
+        harness
+            .device
+            .start_queue(index as u16, resources, &harness.features, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(harness.wait_for_rx_used().await, (descriptor, HDR_SIZE));
+    harness.assert_reset(gpa, 5000, 10000);
+    assert_eq!(tx_at_reset.load(Ordering::SeqCst), 1);
+    harness.wait_for_tx_used().await;
+    harness.wait_for_tx_used().await;
+    assert_eq!(harness.tx_used_idx, 2);
+}
+
+#[async_test]
+async fn vsock_reset_tx_prefix_accepts_full_queue(driver: DefaultDriver) {
+    const DESC: u64 = 0x20000;
+    const AVAIL: u64 = 0x24000;
+    const USED: u64 = 0x25000;
+
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+    harness.queue_resets(1);
+    let header = harness.guest_header(10001, 5001, Operation::RST, 0, 0);
+    let payload = harness.alloc_data(HDR_SIZE);
+    harness.mem.write_at(payload, header.as_bytes()).unwrap();
+    init_avail_ring(&harness.mem, AVAIL);
+    init_used_ring(&harness.mem, USED);
+    let mut available = 0;
+    for descriptor in 0..virtio::MAX_QUEUE_SIZE {
+        write_descriptor(
+            &harness.mem,
+            DESC,
+            descriptor,
+            payload,
+            HDR_SIZE,
+            DescriptorFlags::new(),
+            0,
+        );
+        make_available(
+            &harness.mem,
+            AVAIL,
+            virtio::MAX_QUEUE_SIZE,
+            descriptor,
+            &mut available,
+        );
+    }
+    let (descriptor, gpa) = harness.post_rx_buffer(HDR_SIZE);
+    let tx_at_reset = Arc::new(AtomicUsize::new(usize::MAX));
+    for index in 0..3 {
+        let mut resources = harness.queue_resources(index);
+        if index == crate::TX_QUEUE_INDEX {
+            resources.params = QueueParams {
+                size: virtio::MAX_QUEUE_SIZE,
+                enable: true,
+                desc_addr: DESC,
+                avail_addr: AVAIL,
+                used_addr: USED,
+            };
+        } else if index == crate::RX_QUEUE_INDEX {
+            resources.notify = Interrupt::from_fn({
+                let mem = harness.mem.clone();
+                let interrupt = harness.rx_interrupt_event.clone();
+                let tx_at_reset = tx_at_reset.clone();
+                move || {
+                    tx_at_reset.store(
+                        u16::from_le(mem.read_plain::<u16>(USED + 2).unwrap()) as usize,
+                        Ordering::SeqCst,
+                    );
+                    interrupt.signal();
+                }
+            });
+        }
+        harness
+            .device
+            .start_queue(index as u16, resources, &harness.features, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(harness.wait_for_rx_used().await, (descriptor, HDR_SIZE));
+    harness.assert_reset(gpa, 5000, 10000);
+    assert_eq!(
+        tx_at_reset.load(Ordering::SeqCst),
+        usize::from(virtio::MAX_QUEUE_SIZE)
+    );
+    let queues = harness.stop_queues().await;
+    assert_eq!(
+        queues[1],
+        Some(QueueState {
+            avail_index: virtio::MAX_QUEUE_SIZE,
+            used_index: virtio::MAX_QUEUE_SIZE,
+        })
+    );
+    assert!(!harness.device.worker.task().failed);
+    assert!(harness.device.save_device_state().await.is_ok());
+}
+
+#[async_test]
+async fn vsock_reset_tx_prefix_rejects_excessive_publication(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+    harness.queue_resets(1);
+    let header = harness.guest_header(10001, 5001, Operation::RST, 0, 0);
+    harness.post_tx_packet(&header, &[]);
+    harness
+        .mem
+        .write_at(
+            TX_AVAIL_ADDR + 2,
+            &(virtio::MAX_QUEUE_SIZE + 1).to_le_bytes(),
+        )
+        .unwrap();
+    harness.enable().await;
+    CancelContext::new()
+        .with_timeout(Duration::from_secs(5))
+        .until_cancelled(async {
+            while virtio::test_helpers::read_used_idx(&harness.mem, TX_USED_ADDR)
+                < virtio::MAX_QUEUE_SIZE
+            {
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("queued TX exceeded the bounded reset-delivery pass");
+    let queues = harness.stop_queues().await;
+    assert_eq!(queues[1].unwrap().used_index, virtio::MAX_QUEUE_SIZE);
+    assert!(harness.device.worker.task().failed);
+    assert!(harness.device.save_device_state().await.is_err());
 }
 
 #[async_test]
@@ -2099,36 +2412,43 @@ async fn vsock_save_restore_rejects_normal_rx_completion_failure(driver: Default
 
 #[async_test]
 async fn vsock_save_restore_rejects_normal_tx_completion_failure(driver: DefaultDriver) {
-    let mapping = Arc::new(SparseMapping::new(TOTAL_MEM_SIZE).unwrap());
-    mapping.alloc(0, TOTAL_MEM_SIZE).unwrap();
-    let mut harness = TestHarness::with_memory(
-        &driver,
-        tempfile::tempdir().unwrap(),
-        GuestMemory::new("vsock TX completion failure", mapping.clone()),
-    );
-    let mut listener = harness.create_port_listener(5000);
-    harness.enable().await;
-    let stream = harness
-        .connect_guest_to_host(&mut listener, 1024, 5000)
-        .await;
-    let mut stream = PolledSocket::new(&driver, stream).unwrap();
-    mapping.unmap(TX_USED_ADDR as usize, 0x1000).unwrap();
-    mapping.map_zero(TX_USED_ADDR as usize, 0x1000).unwrap();
+    for pending_reset in [false, true] {
+        let mapping = Arc::new(SparseMapping::new(TOTAL_MEM_SIZE).unwrap());
+        mapping.alloc(0, TOTAL_MEM_SIZE).unwrap();
+        let mut harness = TestHarness::with_memory(
+            &driver,
+            tempfile::tempdir().unwrap(),
+            GuestMemory::new("vsock TX completion failure", mapping.clone()),
+        );
+        let mut listener = harness.create_port_listener(5000);
+        harness.enable().await;
+        let stream = harness
+            .connect_guest_to_host(&mut listener, 1024, 5000)
+            .await;
+        let mut stream = PolledSocket::new(&driver, stream).unwrap();
+        harness.device.pause().await.unwrap();
+        if pending_reset {
+            harness.queue_resets(1);
+        }
+        mapping.unmap(TX_USED_ADDR as usize, 0x1000).unwrap();
+        mapping.map_zero(TX_USED_ADDR as usize, 0x1000).unwrap();
 
-    let payload = b"delivered before completion fails";
-    let header = harness.guest_header(1024, 5000, Operation::RW, payload.len() as u32, 0);
-    harness.post_tx_packet(&header, payload);
-    let mut received = vec![0; payload.len()];
-    CancelContext::new()
-        .with_timeout(Duration::from_secs(5))
-        .until_cancelled(stream.read_exact(&mut received))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(received, payload);
-    harness.stop_queues().await;
-    assert!(harness.device.worker.task().failed);
-    assert!(harness.device.save_device_state().await.is_err());
+        let payload = b"delivered before completion fails";
+        let header = harness.guest_header(1024, 5000, Operation::RW, payload.len() as u32, 0);
+        harness.post_tx_packet(&header, payload);
+        harness.device.resume().await;
+        let mut received = vec![0; payload.len()];
+        CancelContext::new()
+            .with_timeout(Duration::from_secs(5))
+            .until_cancelled(stream.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, payload);
+        harness.stop_queues().await;
+        assert!(harness.device.worker.task().failed);
+        assert!(harness.device.save_device_state().await.is_err());
+    }
 }
 
 #[async_test]
