@@ -692,7 +692,7 @@ pub enum RequestError {
     TooLarge,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Error, Copy, Clone, PartialEq, Eq)]
 pub struct NvmeError(spec::Status);
 
 impl NvmeError {
@@ -706,8 +706,6 @@ impl From<spec::Status> for NvmeError {
         Self(value)
     }
 }
-
-impl std::error::Error for NvmeError {}
 
 impl std::fmt::Display for NvmeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

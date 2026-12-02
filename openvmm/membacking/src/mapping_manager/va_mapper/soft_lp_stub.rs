@@ -57,13 +57,5 @@ impl Inspect for SoftLp {
 /// Uninhabited error mirror: the stub's [`SoftLp::resolve`] is unreachable, so a
 /// `RaiseError` is never produced, but the VA mapper's fault path names the type
 /// in its error mapping.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(super) enum RaiseError {}
-
-impl std::fmt::Display for RaiseError {
-    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match *self {}
-    }
-}
-
-impl std::error::Error for RaiseError {}

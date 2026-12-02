@@ -428,7 +428,7 @@ fn check<E: Into<anyhow::Error>>(
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 struct UnitErrorSet(Vec<(Arc<str>, anyhow::Error)>);
 
 impl Display for UnitErrorSet {
@@ -440,8 +440,6 @@ impl Display for UnitErrorSet {
         map.finish()
     }
 }
-
-impl std::error::Error for UnitErrorSet {}
 
 impl StateUnits {
     /// Creates a new instance with no initial units.
