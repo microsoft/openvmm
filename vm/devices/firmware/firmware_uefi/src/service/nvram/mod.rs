@@ -22,6 +22,7 @@ use firmware_uefi_custom_vars::BaseTemplate;
 use firmware_uefi_custom_vars::BaseTemplateVars;
 use firmware_uefi_custom_vars::FinalVars;
 use firmware_uefi_custom_vars::Signature;
+use firmware_uefi_custom_vars::UefiVars;
 use firmware_uefi_custom_vars::UefiVarsDeltaJson;
 use firmware_uefi_resources::platform::VsmConfig;
 use guestmem::GuestMemory;
@@ -235,7 +236,14 @@ impl NvramServices {
             .transpose()
             .map_err(NvramSetupError::LoadCustomUefiJson)?;
         let final_vars = FinalVars::resolve(base_template_vars.cloned(), custom_template_delta)
-            .map_err(NvramSetupError::ApplyCustomTemplate)?;
+            .map_err(NvramSetupError::ApplyCustomTemplate)?
+            .into_uefi_vars();
+
+        for (name, _) in &final_vars.non_signature_vars {
+            if name.chars().any(|ch| ch == '\0' || u32::from(ch) > 0xffff) {
+                return Err(NvramSetupError::UefiVarNotUcs2);
+            }
+        }
 
         tracing::info!("No NVRAM variables (first boot). Loading in initial NVRAM values.");
 
@@ -429,7 +437,7 @@ impl NvramServices {
         Ok(())
     }
 
-    async fn inject_final_vars(&mut self, final_vars: FinalVars) -> Result<(), NvramSetupError> {
+    async fn inject_final_vars(&mut self, final_vars: UefiVars) -> Result<(), NvramSetupError> {
         use firmware_uefi_custom_vars::Sha256Digest;
         use firmware_uefi_custom_vars::Signature;
         use firmware_uefi_custom_vars::UefiVar;
@@ -439,17 +447,13 @@ impl NvramServices {
         use uefi_specs::hyperv::nvram::vars::MSFT_SECURE_BOOT_PRODUCTION_GUID;
         use uefi_specs::uefi::nvram::EFI_VARIABLE_AUTHENTICATION_2;
 
-        let firmware_uefi_custom_vars::UefiVars {
+        let UefiVars {
             signatures,
             non_signature_vars,
-        } = final_vars.into_uefi_vars();
+        } = final_vars;
 
         // Inject non-signature vars first, as some may require an auth bypass.
         for (name, UefiVar { guid, attr, value }) in non_signature_vars {
-            if name.chars().any(|ch| ch == '\0' || u32::from(ch) > 0xffff) {
-                return Err(NvramSetupError::UefiVarNotUcs2);
-            }
-
             tracing::trace!(%name, "Injecting UEFI var");
 
             // the value might need to be prepended with an auth header,
@@ -764,8 +768,8 @@ mod tests {
         }
     }
 
-    fn final_vars_with_name(name: &str) -> FinalVars {
-        let vars = firmware_uefi_custom_vars::UefiVars {
+    fn vars_with_name(name: &str) -> UefiVars {
+        UefiVars {
             signatures: None,
             non_signature_vars: vec![(
                 name.to_owned(),
@@ -775,12 +779,31 @@ mod tests {
                     value: vec![1, 2, 3],
                 },
             )],
-        };
-        FinalVars::resolve(Some(vars.into()), None).unwrap()
+        }
     }
 
     #[async_test]
     async fn injected_variable_names_reject_nuls_and_non_ucs2() {
+        use hcl_compat_uefi_nvram_storage::HclCompatNvram;
+        use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackend;
+        use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackendError;
+        use std::sync::Arc;
+
+        #[derive(Clone, Default)]
+        struct TestStorage(Arc<parking_lot::Mutex<Option<Vec<u8>>>>);
+
+        #[async_trait::async_trait]
+        impl StorageBackend for TestStorage {
+            async fn persist(&mut self, data: Vec<u8>) -> Result<(), StorageBackendError> {
+                *self.0.lock() = Some(data);
+                Ok(())
+            }
+
+            async fn restore(&mut self) -> Result<Option<Vec<u8>>, StorageBackendError> {
+                Ok(self.0.lock().clone())
+            }
+        }
+
         for name in [
             "\0TestVar",
             "Test\0Var",
@@ -788,13 +811,22 @@ mod tests {
             "Test\u{10000}",
             "Test\u{10ffff}",
         ] {
-            let mut nvram = nvram_services(InMemoryNvram::new());
+            let storage = TestStorage::default();
+            let mut nvram = nvram_services(HclCompatNvram::new(storage.clone(), None));
+            let mut vars = vars_with_name("ValidVar");
+            vars.non_signature_vars
+                .extend(vars_with_name(name).non_signature_vars);
+            let base_vars = vars.into();
             assert!(
                 matches!(
-                    nvram.inject_final_vars(final_vars_with_name(name)).await,
+                    nvram.inject_initial_vars(Some(&base_vars), None).await,
                     Err(NvramSetupError::UefiVarNotUcs2)
                 ),
                 "accepted invalid name {name:?}"
+            );
+            assert!(
+                storage.0.lock().is_none(),
+                "persisted invalid configuration {name:?}"
             );
             assert!(nvram.services.is_empty().await.unwrap());
         }
@@ -804,8 +836,9 @@ mod tests {
     async fn injected_variable_names_preserve_valid_ucs2() {
         for name in ["TestVar", "Test\u{e9}\u{d7ff}\u{e000}\u{ffff}"] {
             let mut nvram = nvram_services(InMemoryNvram::new());
+            let base_vars = vars_with_name(name).into();
             nvram
-                .inject_final_vars(final_vars_with_name(name))
+                .inject_initial_vars(Some(&base_vars), None)
                 .await
                 .unwrap();
             let (attr, data) = nvram
