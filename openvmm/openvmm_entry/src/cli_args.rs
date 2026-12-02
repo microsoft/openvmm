@@ -279,6 +279,14 @@ Examples:
     #[clap(short = 'P', long)]
     pub paused: bool,
 
+    /// write structured ptrace syscall logs for each Mesh worker process (Linux debug builds only)
+    #[cfg_attr(
+        all(target_os = "linux", debug_assertions),
+        clap(long, value_name = "DIR")
+    )]
+    #[cfg_attr(not(all(target_os = "linux", debug_assertions)), clap(skip))]
+    pub trace_dir: Option<PathBuf>,
+
     /// kernel image (when using linux direct boot)
     #[clap(short = 'k', long, value_name = "FILE", default_value = default_value_from_arch_env("OPENVMM_LINUX_DIRECT_KERNEL"))]
     pub kernel: OptionalPathBuf,
@@ -4277,6 +4285,25 @@ mod tests {
 
     use std::path::Path;
     use test_with_tracing::test;
+
+    #[test]
+    fn test_trace_build_gating() {
+        assert!(
+            Options::try_parse_from(["openvmm"])
+                .unwrap()
+                .trace_dir
+                .is_none()
+        );
+        let result = Options::try_parse_from(["openvmm", "--trace-dir", "traces"]);
+        if cfg!(all(target_os = "linux", debug_assertions)) {
+            assert_eq!(result.unwrap().trace_dir, Some(PathBuf::from("traces")));
+        } else {
+            assert_eq!(
+                result.err().unwrap().kind(),
+                clap::error::ErrorKind::UnknownArgument
+            );
+        }
+    }
 
     #[test]
     fn vmgs_provision_conditions() {
