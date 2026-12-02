@@ -4,8 +4,6 @@
 use crate::cleanup_socket;
 use anyhow::Context;
 use pal_async::driver::Driver;
-#[cfg(windows)]
-use pal_async::pipe::PolledPipe;
 use serial_socket::net::OpenSocketSerialConfig;
 use std::io;
 use std::net::SocketAddr;
@@ -15,7 +13,6 @@ use vm_resource::IntoResource;
 use vm_resource::Resource;
 use vm_resource::kind::SerialBackendHandle;
 
-#[cfg(unix)]
 pub fn anonymous_serial_pair(
     driver: &(impl Driver + ?Sized),
 ) -> io::Result<(
@@ -25,25 +22,6 @@ pub fn anonymous_serial_pair(
     let (left, right) = unix_socket::UnixStream::pair()?;
     let right = pal_async::socket::PolledSocket::new(driver, right)?;
     Ok((OpenSocketSerialConfig::from(left).into_resource(), right))
-}
-
-#[cfg(windows)]
-pub fn anonymous_serial_pair(
-    driver: &(impl Driver + ?Sized),
-) -> io::Result<(Resource<SerialBackendHandle>, PolledPipe)> {
-    use serial_socket::windows::OpenWindowsPipeSerialConfig;
-
-    // Use named pipes on Windows even though we also support Unix sockets
-    // there. This avoids an unnecessary winsock dependency.
-    let (server, client) = pal::windows::pipe::bidirectional_pair(false)?;
-    let server = PolledPipe::new(driver, server)?;
-    // Use the client for the VM side so that it does not try to reconnect
-    // (which isn't possible via pal_async for pipes opened in non-overlapped
-    // mode, anyway).
-    Ok((
-        OpenWindowsPipeSerialConfig::from(client).into_resource(),
-        server,
-    ))
 }
 
 pub fn file_serial(path: &Path, append: bool) -> anyhow::Result<Resource<SerialBackendHandle>> {

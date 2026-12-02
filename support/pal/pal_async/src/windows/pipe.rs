@@ -478,15 +478,6 @@ mod tests {
     }
 
     #[async_test]
-    async fn half_open(driver: DefaultDriver) {
-        let (p1, p2) = pal::windows::pipe::bidirectional_pair(false).unwrap();
-        drop(p2);
-        let mut p1 = PolledPipe::new(&driver, p1).unwrap();
-        let mut b = [0];
-        assert_eq!(p1.read(&mut b).await.unwrap(), 0);
-    }
-
-    #[async_test]
     async fn unidirectional_write_end_waits_for_space(driver: DefaultDriver) {
         const LEN: usize = 1 << 20;
         let (mut read, write) = std::io::pipe().unwrap();

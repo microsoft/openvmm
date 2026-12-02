@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::UnicodeString;
 use super::chk_status;
 use super::dos_to_nt_path;
 use super::security::SecurityDescriptor;
@@ -17,11 +16,8 @@ use std::mem::zeroed;
 use std::os::windows::prelude::*;
 use std::path::Path;
 use std::ptr::null_mut;
-use std::sync::atomic::AtomicPtr;
-use std::sync::atomic::Ordering;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
-use windows_sys::Wdk::Storage::FileSystem::FILE_NON_DIRECTORY_FILE;
 use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
 use windows_sys::Wdk::Storage::FileSystem::FILE_PIPE_BYTE_STREAM_MODE;
 use windows_sys::Wdk::Storage::FileSystem::FILE_PIPE_BYTE_STREAM_TYPE;
@@ -36,16 +32,12 @@ use windows_sys::Wdk::Storage::FileSystem::FILE_PIPE_QUEUE_OPERATION;
 use windows_sys::Wdk::Storage::FileSystem::FILE_SYNCHRONOUS_IO_NONALERT;
 use windows_sys::Wdk::Storage::FileSystem::FilePipeLocalInformation;
 use windows_sys::Wdk::Storage::FileSystem::NtFsControlFile;
-use windows_sys::Wdk::Storage::FileSystem::NtOpenFile;
 use windows_sys::Wdk::Storage::FileSystem::NtQueryInformationFile;
-use windows_sys::Win32::Foundation::GENERIC_READ;
-use windows_sys::Win32::Foundation::GENERIC_WRITE;
 use windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE;
 use windows_sys::Win32::Foundation::STATUS_NAME_TOO_LONG;
 use windows_sys::Win32::Foundation::STATUS_PENDING;
 use windows_sys::Win32::Foundation::STATUS_PIPE_DISCONNECTED;
 use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
-use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
@@ -59,49 +51,6 @@ use windows_sys::Win32::System::Pipes::GetNamedPipeInfo;
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Pipes::PIPE_SERVER_END;
 use windows_sys::Win32::System::Pipes::SetNamedPipeHandleState;
-
-fn open_pipe_driver() -> io::Result<OwnedHandle> {
-    let mut pathu: UnicodeString = "\\Device\\NamedPipe\\".try_into().expect("string fits");
-    let oa = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: null_mut(),
-        ObjectName: pathu.as_mut_ptr(),
-        Attributes: 0,
-        SecurityDescriptor: null_mut(),
-        SecurityQualityOfService: null_mut(),
-    };
-    unsafe {
-        let mut iosb = zeroed();
-        let mut handle = null_mut();
-        chk_status(NtOpenFile(
-            &mut handle,
-            GENERIC_READ | SYNCHRONIZE,
-            &oa,
-            &mut iosb,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_SYNCHRONOUS_IO_NONALERT,
-        ))?;
-        Ok(OwnedHandle::from_raw_handle(handle.cast::<c_void>()))
-    }
-}
-
-fn pipe_driver_handle() -> io::Result<RawHandle> {
-    static PIPE_DRIVER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-    let mut handle = PIPE_DRIVER.load(Ordering::Relaxed);
-    if handle.is_null() {
-        let new_handle = open_pipe_driver()?;
-        handle = match PIPE_DRIVER.compare_exchange(
-            null_mut(),
-            new_handle.as_raw_handle(),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => new_handle.into_raw_handle(),
-            Err(handle) => handle,
-        };
-    }
-    Ok(handle)
-}
 
 /// The pipe transfer mode.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -225,42 +174,6 @@ fn create_named_pipe(
             std::ptr::from_mut(&mut timeout).cast(),
         ))?;
         Ok(File::from_raw_handle(handle.cast::<c_void>()))
-    }
-}
-
-pub fn bidirectional_pair(message_mode: bool) -> io::Result<(File, File)> {
-    unsafe {
-        let read_pipe = create_named_pipe(
-            pipe_driver_handle()?,
-            "".as_ref(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_CREATE,
-            false,
-            message_mode,
-            None,
-        )?;
-
-        let mut empty_name = zeroed();
-        let oa = OBJECT_ATTRIBUTES {
-            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: read_pipe.as_raw_handle().cast::<c_void>(),
-            ObjectName: &mut empty_name,
-            Attributes: 0,
-            SecurityDescriptor: null_mut(),
-            SecurityQualityOfService: null_mut(),
-        };
-        let mut iosb = zeroed();
-        let mut write_pipe_handle = null_mut();
-        chk_status(NtOpenFile(
-            &mut write_pipe_handle,
-            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
-            &oa,
-            &mut iosb,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-        ))?;
-        let write_pipe = File::from_raw_handle(write_pipe_handle.cast::<c_void>());
-        Ok((read_pipe, write_pipe))
     }
 }
 
@@ -587,6 +500,8 @@ mod tests {
     use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
     use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
     use windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
     use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;

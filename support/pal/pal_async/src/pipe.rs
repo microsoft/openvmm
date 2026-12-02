@@ -27,41 +27,4 @@ mod tests {
         read.await.unwrap();
         assert_eq!(v.as_slice(), b"abcdef");
     }
-
-    #[cfg(windows)] // relies on pipes being bidirectional
-    #[async_test]
-    async fn pipe_relay(driver: DefaultDriver) {
-        let (a, b) = pal::windows::pipe::bidirectional_pair(false).unwrap();
-        let a = PolledPipe::new(&driver, a).unwrap();
-        let b = PolledPipe::new(&driver, b).unwrap();
-        let (a_r, mut a_w) = a.split();
-        let (b_r, mut b_w) = b.split();
-        let relay = async move {
-            assert_eq!(
-                futures::io::copy(b_r.take(0x100000), &mut b_w)
-                    .await
-                    .unwrap(),
-                0x100000
-            );
-            drop(b_w);
-        };
-        let feed = async move {
-            assert_eq!(
-                futures::io::copy(futures::io::repeat(0xcc).take(0x100000), &mut a_w)
-                    .await
-                    .unwrap(),
-                0x100000
-            );
-            drop(a_w);
-        };
-        let drain = async {
-            assert_eq!(
-                futures::io::copy(a_r, &mut futures::io::sink())
-                    .await
-                    .unwrap(),
-                0x100000
-            );
-        };
-        futures::future::join3(relay, feed, drain).await;
-    }
 }
