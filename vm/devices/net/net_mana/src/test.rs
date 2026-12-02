@@ -1325,6 +1325,67 @@ async fn tx_cqe_gdma_err_returns_try_restart(driver: DefaultDriver) {
     endpoint.stop().await;
 }
 
+#[async_test]
+async fn tx_cqe_sa_drop_traces_and_completes_packet(driver: DefaultDriver) {
+    use crate::PostedTx;
+
+    let (mut queue, arena, mut endpoint) = new_test_queue(&driver).await;
+    queue.posted_tx.push_back(PostedTx {
+        id: TxId(3301),
+        wqe_len: 0,
+        bounced_len_with_padding: 0,
+        head_gpa: 0,
+        head_len: 0,
+    });
+    let mut oob = ManaTxCompOob::new_zeroed();
+    oob.cqe_hdr.set_cqe_type(33);
+    oob.cqe_hdr.set_vendor_err(0xe00029);
+    oob.tx_data_offset = 17;
+    oob.offsets.set_tx_sgl_offset(2);
+    oob.offsets.set_tx_wqe_offset(5);
+    let mut params = CqeParams::new();
+    params.set_wq_number(331);
+    let guest_memory = guestmem::GuestMemory::allocate(4096);
+    let (capture, captured_events) = TraceCapture::new("tx completion error");
+
+    let result = tracing::subscriber::with_default(capture, || {
+        queue.handle_tx_cqe(&oob, params, 8, &guest_memory)
+    });
+    let events: Vec<_> = captured_events.try_iter().collect();
+    let state = (
+        queue.stats.tx_errors.get(),
+        queue.stats.tx_stuck.get(),
+        queue.posted_tx.len(),
+    );
+    drop(queue);
+    endpoint.vport.destroy(arena).await;
+    endpoint.stop().await;
+
+    assert!(
+        matches!(result, Ok(TxId(3301))),
+        "expected TxId(3301), got {result:?}"
+    );
+    assert_eq!(state, (1, 0, 0));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].level, tracing::Level::WARN);
+    for (field, expected) in [
+        ("cqe_type", "33"),
+        ("vendor_err", "14680105"),
+        ("wq_number", "331"),
+        ("tx_data_offset", "17"),
+        ("tx_sgl_offset", "2"),
+        ("tx_wqe_offset", "5"),
+        ("done_length", "8"),
+        ("posted_tx_len", "1"),
+    ] {
+        assert_eq!(
+            events[0].fields.get(field).map(String::as_str),
+            Some(expected),
+            "missing or incorrect detailed completion field {field}"
+        );
+    }
+}
+
 enum Bounce {
     None,
     Header,

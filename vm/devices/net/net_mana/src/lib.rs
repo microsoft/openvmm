@@ -21,6 +21,7 @@ use gdma_defs::bnic::CQE_TX_GDMA_ERR;
 use gdma_defs::bnic::CQE_TX_INVALID_ETH_TYPE;
 use gdma_defs::bnic::CQE_TX_INVALID_OOB;
 use gdma_defs::bnic::CQE_TX_OKAY;
+use gdma_defs::bnic::CQE_TX_SA_DROP;
 use gdma_defs::bnic::MANA_LONG_PKT_FMT;
 use gdma_defs::bnic::MANA_SHORT_PKT_FMT;
 use gdma_defs::bnic::ManaQueryStatisticsResponse;
@@ -1233,6 +1234,10 @@ impl<T: DeviceBacking> ManaQueue<T> {
                     tx_oob.offsets.tx_wqe_offset(),
                     guest_memory,
                 );
+            }
+            CQE_TX_SA_DROP => {
+                self.stats.tx_errors.increment();
+                self.trace_tx(tracing::Level::WARN, cqe_params, tx_oob, done_len);
             }
             ty => {
                 tracelimit::error_ratelimited!(
