@@ -2542,7 +2542,7 @@ async fn reject_completion_during_initialization(
             pending_send_size: 0,
             restart: None,
             can_use_ring_size_opt: false,
-            packet_filter: 0,
+            packet_filter: rndisprot::NdisPacketFilter::new(),
         };
         if negotiate_version {
             let message = NvspMessage {
@@ -4157,9 +4157,10 @@ async fn test_save_restore_with_rss_table(
                 revision: 1,
                 size: size_of::<RssParams>() as u16,
             },
-            flags: 0,
+            flags: rndisprot::NdisRssParamFlags::new(),
             base_cpu_number: 0,
-            hash_information: rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
+            hash_information: rndisprot::NdisHashInformation::new()
+                .with_hash_function(rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ),
             indirection_table_size: 4 * size_of::<u32>() as u16,
             pad0: 0,
             indirection_table_offset: offset_of!(RssParams, indirection_table) as u32,
@@ -5358,7 +5359,7 @@ async fn send_rndis_set_packet_filter(driver: DefaultDriver) {
                 information_buffer_offset: size_of::<rndisprot::SetRequest>() as u32,
                 device_vc_handle: 0,
             },
-            &rndisprot::NPROTO_PACKET_FILTER.to_le_bytes(),
+            &rndisprot::NPROTO_PACKET_FILTER.into_bits().to_le_bytes(),
         )
         .await;
 
@@ -5427,7 +5428,7 @@ async fn send_rndis_set_packet_filter(driver: DefaultDriver) {
                 information_buffer_offset: size_of::<rndisprot::SetRequest>() as u32,
                 device_vc_handle: 0,
             },
-            &rndisprot::NDIS_PACKET_TYPE_NONE.to_le_bytes(),
+            &rndisprot::NdisPacketFilter::new().into_bits().to_le_bytes(),
         )
         .await;
 
@@ -5467,7 +5468,7 @@ async fn send_rndis_set_packet_filter(driver: DefaultDriver) {
                 information_buffer_offset: size_of::<rndisprot::SetRequest>() as u32,
                 device_vc_handle: 0,
             },
-            &rndisprot::NPROTO_PACKET_FILTER.to_le_bytes(),
+            &rndisprot::NPROTO_PACKET_FILTER.into_bits().to_le_bytes(),
         )
         .await;
 
@@ -5566,9 +5567,10 @@ async fn set_rss_parameter(driver: DefaultDriver) {
                 revision: 1,
                 size: size_of::<RssParams>() as u16,
             },
-            flags: 0,
+            flags: rndisprot::NdisRssParamFlags::new(),
             base_cpu_number: 0,
-            hash_information: rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
+            hash_information: rndisprot::NdisHashInformation::new()
+                .with_hash_function(rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ),
             indirection_table_size: 4,
             pad0: 0,
             indirection_table_offset: offset_of!(RssParams, indirection_table) as u32,
@@ -5666,9 +5668,10 @@ async fn set_rss_parameter_no_valid_queues(driver: DefaultDriver) {
                 revision: 1,
                 size: size_of::<RssParams>() as u16,
             },
-            flags: 0,
+            flags: rndisprot::NdisRssParamFlags::new(),
             base_cpu_number: 0,
-            hash_information: rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
+            hash_information: rndisprot::NdisHashInformation::new()
+                .with_hash_function(rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ),
             indirection_table_size: 4,
             pad0: 0,
             indirection_table_offset: offset_of!(RssParams, indirection_table) as u32,
@@ -5837,9 +5840,10 @@ async fn set_rss_parameter_unused_first_queue(driver: DefaultDriver) {
                 revision: 1,
                 size: size_of::<RssParams>() as u16,
             },
-            flags: 0,
+            flags: rndisprot::NdisRssParamFlags::new(),
             base_cpu_number: 0,
-            hash_information: rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
+            hash_information: rndisprot::NdisHashInformation::new()
+                .with_hash_function(rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ),
             indirection_table_size: 4,
             pad0: 0,
             indirection_table_offset: offset_of!(RssParams, indirection_table) as u32,
@@ -6232,7 +6236,7 @@ async fn set_rss_parameter_bufs_not_evenly_divisible(driver: DefaultDriver) {
                 information_buffer_offset: size_of::<rndisprot::SetRequest>() as u32,
                 device_vc_handle: 0,
             },
-            &rndisprot::NPROTO_PACKET_FILTER.to_le_bytes(),
+            &rndisprot::NPROTO_PACKET_FILTER.into_bits().to_le_bytes(),
         )
         .await;
 
@@ -6287,9 +6291,10 @@ async fn set_rss_parameter_bufs_not_evenly_divisible(driver: DefaultDriver) {
                 revision: 1,
                 size: size_of::<RssParams>() as u16,
             },
-            flags: 0,
+            flags: rndisprot::NdisRssParamFlags::new(),
             base_cpu_number: 0,
-            hash_information: rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
+            hash_information: rndisprot::NdisHashInformation::new()
+                .with_hash_function(rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ),
             indirection_table_size: 4 * size_of::<u32>() as u16,
             pad0: 0,
             indirection_table_offset: offset_of!(RssParams, indirection_table) as u32,
@@ -7444,7 +7449,7 @@ async fn set_packet_filter(channel: &mut TestNicChannel<'_>) {
                 information_buffer_offset: size_of::<rndisprot::SetRequest>() as u32,
                 device_vc_handle: 0,
             },
-            &rndisprot::NPROTO_PACKET_FILTER.to_le_bytes(),
+            &rndisprot::NPROTO_PACKET_FILTER.into_bits().to_le_bytes(),
         )
         .await;
 
@@ -7783,9 +7788,10 @@ fn build_rss_enable_params() -> Vec<u8> {
                 revision: 1,
                 size: size_of::<RssParams>() as u16,
             },
-            flags: 0,
+            flags: rndisprot::NdisRssParamFlags::new(),
             base_cpu_number: 0,
-            hash_information: rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
+            hash_information: rndisprot::NdisHashInformation::new()
+                .with_hash_function(rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ),
             indirection_table_size: 4,
             pad0: 0,
             indirection_table_offset: offset_of!(RssParams, indirection_table) as u32,
@@ -7804,7 +7810,7 @@ fn build_rss_enable_params() -> Vec<u8> {
 }
 
 /// Helper: builds an RSS-disable parameter block (sets
-/// `NDIS_RSS_PARAM_FLAG_DISABLE_RSS`).
+/// `NdisRssParamFlags::disable_rss`).
 fn build_rss_disable_params() -> Vec<u8> {
     #[repr(C)]
     #[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
@@ -7821,9 +7827,9 @@ fn build_rss_disable_params() -> Vec<u8> {
                 revision: 1,
                 size: size_of::<RssParams>() as u16,
             },
-            flags: NDIS_RSS_PARAM_FLAG_DISABLE_RSS,
+            flags: rndisprot::NdisRssParamFlags::new().with_disable_rss(true),
             base_cpu_number: 0,
-            hash_information: 0,
+            hash_information: rndisprot::NdisHashInformation::new(),
             indirection_table_size: 4,
             pad0: 0,
             indirection_table_offset: offset_of!(RssParams, indirection_table) as u32,
@@ -8269,9 +8275,10 @@ async fn rss_set_with_zero_indirection_table_size_rejected(driver: DefaultDriver
                 revision: 1,
                 size: size_of::<RssParams>() as u16,
             },
-            flags: 0,
+            flags: rndisprot::NdisRssParamFlags::new(),
             base_cpu_number: 0,
-            hash_information: rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
+            hash_information: rndisprot::NdisHashInformation::new()
+                .with_hash_function(rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ),
             indirection_table_size: 0, // invalid — must be rejected
             pad0: 0,
             indirection_table_offset: size_of::<RssParams>() as u32,
@@ -8446,21 +8453,19 @@ async fn oid_query_mac_options_reports_vlan_support(driver: DefaultDriver) {
         size_of::<u32>() as u32,
     );
 
-    let options = response.value;
-    assert_ne!(
-        options & rndisprot::MAC_OPTION_8021P_PRIORITY,
-        0,
+    let options = rndisprot::MacOptions::from(response.value);
+    assert!(
+        options.priority_8021p(),
         "MAC_OPTIONS must advertise 802.1p priority support"
     );
-    assert_ne!(
-        options & rndisprot::MAC_OPTION_8021Q_VLAN,
-        0,
+    assert!(
+        options.vlan_8021q(),
         "MAC_OPTIONS must advertise 802.1Q VLAN support"
     );
     // Verify the baseline flags are still present.
-    assert_ne!(options & rndisprot::MAC_OPTION_NO_LOOPBACK, 0);
-    assert_ne!(options & rndisprot::MAC_OPTION_COPY_LOOKAHEAD_DATA, 0);
-    assert_ne!(options & rndisprot::MAC_OPTION_TRANSFERS_NOT_PEND, 0);
+    assert!(options.no_loopback());
+    assert!(options.copy_lookahead_data());
+    assert!(options.transfers_not_pend());
 }
 
 // Test: Set lookahead before enabling receive delivery.
@@ -8828,7 +8833,7 @@ async fn subchannel_tx_restart(driver: DefaultDriver) {
                 information_buffer_offset: size_of::<rndisprot::SetRequest>() as u32,
                 device_vc_handle: 0,
             },
-            &rndisprot::NPROTO_PACKET_FILTER.to_le_bytes(),
+            &rndisprot::NPROTO_PACKET_FILTER.into_bits().to_le_bytes(),
         )
         .await;
     let set_complete: rndisprot::SetComplete = channel
@@ -8840,7 +8845,8 @@ async fn subchannel_tx_restart(driver: DefaultDriver) {
 
     // Queue a filter-change SET without awaiting its completion.
     // The primary worker sends `CoordinatorMessage::Update`.
-    const NEW_FILTER: u32 = rndisprot::NDIS_PACKET_TYPE_DIRECTED;
+    const NEW_FILTER: rndisprot::NdisPacketFilter =
+        rndisprot::NdisPacketFilter::new().with_directed(true);
     let request_id_filter_change = 457;
     channel
         .send_rndis_control_message_no_completion(
@@ -8852,7 +8858,7 @@ async fn subchannel_tx_restart(driver: DefaultDriver) {
                 information_buffer_offset: size_of::<rndisprot::SetRequest>() as u32,
                 device_vc_handle: 0,
             },
-            &NEW_FILTER.to_le_bytes(),
+            &NEW_FILTER.into_bits().to_le_bytes(),
         )
         .await;
 
@@ -8972,7 +8978,7 @@ async fn subchannel_tx_restart(driver: DefaultDriver) {
             received_retry,
             "queue {idx} must deliver its post-restart packet"
         );
-        assert_subchannel_packet_filter(&channel, idx, NEW_FILTER).await;
+        assert_subchannel_packet_filter(&channel, idx, NEW_FILTER.into_bits()).await;
     }
 }
 
