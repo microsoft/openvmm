@@ -127,7 +127,7 @@ impl From<task_control::Cancelled> for Error {
 }
 
 /// Settings to enable in the guest.
-#[derive(Debug, Clone, Inspect)]
+#[derive(Clone, Inspect)]
 pub struct GuestConfig {
     /// Firmware configuration.
     pub firmware: GuestFirmwareConfig,
@@ -198,17 +198,6 @@ pub struct UefiOverloadImage {
     /// The image bytes.
     #[inspect(with = "|x| x.len()")]
     pub image: std::sync::Arc<[u8]>,
-}
-
-impl std::fmt::Debug for UefiOverloadImage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UefiOverloadImage")
-            .field("token", &format_args!("{:#x}", self.token))
-            .field("base_gpa", &format_args!("{:#x}", self.base_gpa))
-            .field("entry_offset", &format_args!("{:#x}", self.entry_offset))
-            .field("image_len", &self.image.len())
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, Inspect)]
