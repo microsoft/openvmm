@@ -9,6 +9,7 @@
 pub mod _jobs;
 pub mod artifact_openvmm_hcl_sizecheck;
 pub mod assemble_openvmm_vendor_release;
+pub mod benchmark_dependency_cache;
 pub mod build_and_test_vmgs_lib;
 pub mod build_flowey_hvlite;
 pub mod build_guest_test_uefi;
@@ -46,6 +47,7 @@ pub mod cfg_rustup_version;
 pub mod cleanup_leftover_hyperv_vms;
 pub mod collect_unit_test_coverage;
 pub mod common;
+mod dependency_cache;
 pub mod download_openvmm_vmm_tests_artifacts;
 pub mod download_release_igvm_files_from_gh;
 pub mod download_uefi_mu_msvm;

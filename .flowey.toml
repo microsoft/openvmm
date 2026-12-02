@@ -36,3 +36,11 @@ cmd = ["ci", "checkin-gates", "--config=patina-nightly"]
 [[pipeline.flowey_hvlite.ado]]
 file = "ci-flowey/openvmm-pr.yaml"
 cmd = ["ci", "checkin-gates", "--config=pr"]
+
+[[pipeline.flowey_hvlite.github]]
+file = ".github/workflows/openvmm-cache-benchmark-github.yaml"
+cmd = ["ci", "dependency-cache-benchmark", "--runner=github"]
+
+[[pipeline.flowey_hvlite.github]]
+file = ".github/workflows/openvmm-cache-benchmark-1es.yaml"
+cmd = ["ci", "dependency-cache-benchmark", "--runner=one-es"]
