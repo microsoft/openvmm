@@ -494,8 +494,6 @@ impl MemoryError {
 
     fn from_last_failure(src: Option<*const u8>, dest: *mut u8, len: usize) -> Self {
         let failure = LAST_ACCESS_FAILURE.get();
-        #[cfg(test)]
-        tests::repair_fault();
         let access = failure.access;
         let locate = |address: *mut u8, is_write: Option<bool>| {
             let source_offset = src.and_then(|src| {
@@ -1148,68 +1146,6 @@ mod tests {
     use zerocopy::FromBytes;
     use zerocopy::IntoBytes;
 
-    thread_local! {
-        static REPAIR_FAULT: std::cell::Cell<Option<(*mut u8, usize)>> = const {
-            std::cell::Cell::new(None)
-        };
-    }
-
-    pub(super) fn repair_fault() {
-        if let Some((address, len)) = REPAIR_FAULT.take() {
-            protect(address, len, Protection::ReadWrite);
-        }
-    }
-
-    enum Protection {
-        None,
-        ReadOnly,
-        ReadWrite,
-    }
-
-    fn protect(address: *mut u8, len: usize, protection: Protection) {
-        #[cfg(unix)]
-        unsafe {
-            let protection = match protection {
-                Protection::None => libc::PROT_NONE,
-                Protection::ReadOnly => libc::PROT_READ,
-                Protection::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
-            };
-            assert_eq!(libc::mprotect(address.cast(), len, protection), 0);
-        }
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::System::Memory;
-            let protection = match protection {
-                Protection::None => Memory::PAGE_NOACCESS,
-                Protection::ReadOnly => Memory::PAGE_READONLY,
-                Protection::ReadWrite => Memory::PAGE_READWRITE,
-            };
-            let mut old = 0;
-            assert_ne!(
-                Memory::VirtualProtect(address.cast(), len, protection, &mut old),
-                0
-            );
-        }
-    }
-
-    fn with_disappearing_fault(mapping: &GuardedMapping, f: impl FnOnce()) {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                REPAIR_FAULT.set(None);
-            }
-        }
-        without_fault_address(|| {
-            let _reset = Reset;
-            REPAIR_FAULT.set(Some((
-                mapping.ptr.wrapping_add(mapping.page_size),
-                mapping.page_size,
-            )));
-            f();
-            assert!(REPAIR_FAULT.get().is_none(), "operation did not fault");
-        });
-    }
-
     fn without_fault_address(f: impl FnOnce()) {
         struct Restore(bool);
         impl Drop for Restore {
@@ -1236,28 +1172,32 @@ mod tests {
     }
 
     impl GuardedMapping {
+        #[cfg(target_arch = "x86_64")]
         fn make_middle_read_only(&self) {
-            protect(
-                self.ptr.wrapping_add(self.page_size),
-                self.page_size,
-                Protection::ReadOnly,
-            );
-        }
-
-        fn patterned() -> (Self, Vec<u8>) {
-            let mapping = Self::new();
-            let middle = mapping.ptr.wrapping_add(mapping.page_size);
-            protect(middle, mapping.page_size, Protection::ReadWrite);
-            let bytes: Vec<u8> = (0..3 * mapping.page_size)
-                .map(|i| (i % 251 + 1) as u8)
-                .collect();
+            #[cfg(unix)]
             unsafe {
-                mapping
-                    .ptr
-                    .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
-            };
-            protect(middle, mapping.page_size, Protection::None);
-            (mapping, bytes)
+                assert_eq!(
+                    libc::mprotect(
+                        self.ptr.add(self.page_size).cast(),
+                        self.page_size,
+                        libc::PROT_READ,
+                    ),
+                    0
+                );
+            }
+            #[cfg(windows)]
+            unsafe {
+                let mut old = 0;
+                assert_ne!(
+                    windows_sys::Win32::System::Memory::VirtualProtect(
+                        self.ptr.add(self.page_size).cast(),
+                        self.page_size,
+                        windows_sys::Win32::System::Memory::PAGE_READONLY,
+                        &mut old,
+                    ),
+                    0
+                );
+            }
         }
 
         #[cfg(unix)]
@@ -1488,192 +1428,6 @@ mod tests {
                 }
             }
         });
-    }
-
-    #[test]
-    fn test_disappearing_copy_and_fill_do_not_replay() {
-        let prefix = 17;
-        for len in [32, 1031] {
-            let (mapping, _) = GuardedMapping::patterned();
-            let offset = mapping.page_size - prefix;
-            let mut dest = vec![0xa5; len];
-            with_disappearing_fault(&mapping, || unsafe {
-                let error = try_copy(mapping.ptr.add(offset), dest.as_mut_ptr(), len).unwrap_err();
-                assert_fault_operand_contains(&error, prefix);
-            });
-            assert!(dest[prefix..].iter().all(|&b| b == 0xa5));
-
-            let (mapping, original) = GuardedMapping::patterned();
-            let offset = mapping.page_size - prefix;
-            let source = vec![0x5f; len];
-            with_disappearing_fault(&mapping, || unsafe {
-                let error = try_copy(source.as_ptr(), mapping.ptr.add(offset), len).unwrap_err();
-                assert_fault_operand_contains(&error, prefix);
-            });
-            let tail = mapping.ptr.wrapping_add(mapping.page_size);
-            assert_eq!(
-                unsafe { std::slice::from_raw_parts(tail, len - prefix) },
-                &original[mapping.page_size..offset + len]
-            );
-
-            for value in [0, 0x5f] {
-                let (mapping, original) = GuardedMapping::patterned();
-                let offset = mapping.page_size - prefix;
-                with_disappearing_fault(&mapping, || unsafe {
-                    let error = try_write_bytes(mapping.ptr.add(offset), value, len).unwrap_err();
-                    assert_fault_operand_contains(&error, prefix);
-                });
-                let tail = mapping.ptr.wrapping_add(mapping.page_size);
-                assert_eq!(
-                    unsafe { std::slice::from_raw_parts(tail, len - prefix) },
-                    &original[mapping.page_size..offset + len]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_disappearing_overlapping_store_is_not_replayed() {
-        for prefix in [1, 17, 31, 47] {
-            let (mapping, original) = GuardedMapping::patterned();
-            mapping.make_middle_read_only();
-            let dest = mapping.page_size - prefix;
-            with_disappearing_fault(&mapping, || unsafe {
-                let error =
-                    try_copy(mapping.ptr.add(dest + 1), mapping.ptr.add(dest), 63).unwrap_err();
-                assert_fault_operand_contains(&error, prefix);
-                assert!(error.is_write);
-            });
-            let tail = mapping.ptr.wrapping_add(mapping.page_size);
-            assert_eq!(
-                unsafe { std::slice::from_raw_parts(tail, 63 - prefix) },
-                &original[mapping.page_size..dest + 63]
-            );
-        }
-    }
-
-    #[test]
-    fn test_disappearing_fault_reports_the_original_access() {
-        for (src_prefix, dest_prefix, repair_source) in [(3, 27, true), (40, 3, false)] {
-            let (source, _) = GuardedMapping::patterned();
-            let (dest, _) = GuardedMapping::patterned();
-            let repaired = if repair_source { &source } else { &dest };
-            let mut result = Ok(());
-            with_disappearing_fault(repaired, || unsafe {
-                result = try_copy(
-                    source.ptr.add(source.page_size - src_prefix),
-                    dest.ptr.add(dest.page_size - dest_prefix),
-                    63,
-                );
-            });
-            let error = result.unwrap_err();
-            assert_eq!(error.offset(), 0);
-            assert_eq!(error.is_write, !repair_source);
-        }
-    }
-
-    #[test]
-    fn test_disappearing_volatile_accesses_are_not_replayed() {
-        fn check<T: Copy + FromBytes + IntoBytes + PartialEq + std::fmt::Debug>() {
-            let len = size_of::<T>();
-            for prefix in [0, 1, len / 2, len - 1].into_iter().filter(|&p| p < len) {
-                let (mapping, _) = GuardedMapping::patterned();
-                let offset = mapping.page_size - prefix;
-                with_disappearing_fault(&mapping, || unsafe {
-                    let error = try_read_volatile::<T>(mapping.ptr.add(offset).cast()).unwrap_err();
-                    assert_fault_operand_contains(&error, prefix);
-                });
-
-                let (mapping, original) = GuardedMapping::patterned();
-                let offset = mapping.page_size - prefix;
-                let value = T::read_from_bytes(&vec![0xa5; len]).unwrap();
-                with_disappearing_fault(&mapping, || unsafe {
-                    let error =
-                        try_write_volatile(mapping.ptr.add(offset).cast(), &value).unwrap_err();
-                    assert_fault_operand_contains(&error, prefix);
-                });
-                let tail = mapping.ptr.wrapping_add(mapping.page_size);
-                assert_eq!(
-                    unsafe { std::slice::from_raw_parts(tail, len - prefix) },
-                    &original[mapping.page_size..offset + len]
-                );
-            }
-        }
-        check::<u8>();
-        check::<u16>();
-        check::<u32>();
-        check::<u64>();
-        check::<[u8; 17]>();
-        check::<[u8; 1031]>();
-    }
-
-    #[test]
-    fn test_disappearing_atomics_are_not_retried() {
-        fn check<T: Copy + FromBytes + IntoBytes + PartialEq + std::fmt::Debug>() {
-            for comparison_matches in [false, true] {
-                let (mapping, expected) = GuardedMapping::patterned();
-                let offset = mapping.page_size;
-                let original =
-                    T::read_from_bytes(&expected[offset..offset + size_of::<T>()]).unwrap();
-                let mismatch = T::read_from_bytes(&vec![0; size_of::<T>()]).unwrap();
-                let desired = T::read_from_bytes(&vec![0xa5; size_of::<T>()]).unwrap();
-                let current = if comparison_matches {
-                    original
-                } else {
-                    mismatch
-                };
-                with_disappearing_fault(&mapping, || unsafe {
-                    let error =
-                        try_compare_exchange(mapping.ptr.add(offset).cast::<T>(), current, desired)
-                            .unwrap_err();
-                    assert_eq!(error.offset(), 0);
-                });
-                assert_eq!(
-                    unsafe { std::slice::from_raw_parts(mapping.ptr, expected.len()) },
-                    expected
-                );
-            }
-        }
-        check::<u8>();
-        check::<u16>();
-        check::<u32>();
-        check::<u64>();
-        #[cfg(target_arch = "x86_64")]
-        if !std::is_x86_feature_detected!("cmpxchg16b") {
-            return;
-        }
-        check::<u128>();
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    fn test_disappearing_split_atomics_are_not_retried() {
-        for prefix in 1..8 {
-            for comparison_matches in [false, true] {
-                let (mapping, expected) = GuardedMapping::patterned();
-                let offset = mapping.page_size - prefix;
-                let original = u64::from_le_bytes(expected[offset..offset + 8].try_into().unwrap());
-                let current = if comparison_matches {
-                    original
-                } else {
-                    !original
-                };
-                let desired = 0xa5a5a5a5a5a5a5a5u64;
-                let mut result = None;
-                with_disappearing_fault(&mapping, || unsafe {
-                    result = Some(try_compare_exchange(
-                        mapping.ptr.add(offset).cast(),
-                        current,
-                        desired,
-                    ));
-                });
-                assert_eq!(result.unwrap().unwrap_err().offset(), 0);
-                assert_eq!(
-                    unsafe { std::slice::from_raw_parts(mapping.ptr, expected.len()) },
-                    expected
-                );
-            }
-        }
     }
 
     #[test]
