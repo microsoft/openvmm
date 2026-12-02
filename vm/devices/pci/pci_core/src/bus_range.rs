@@ -24,19 +24,13 @@ use std::sync::atomic::Ordering;
 /// and is held separately by the consumer (e.g., ITS wrappers).
 ///
 /// Clone is cheap (just an `Arc` bump).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AssignedBusRange(Arc<AtomicU16>);
-
-impl Default for AssignedBusRange {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 impl AssignedBusRange {
     /// Creates a new bus range initialized to zero.
     pub fn new() -> Self {
-        Self(Arc::new(AtomicU16::new(0)))
+        Self::default()
     }
 
     /// Updates the bus range for the downstream port.

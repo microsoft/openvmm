@@ -26,7 +26,7 @@ pub mod env {
 
 /// A type-erased artifact that holds references to information about a certain
 /// test image that implements `IsHostedOnHvliteAzureBlobStore`
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Eq)]
 pub struct ErasedVmmTestImage {
     artifact_id_str: &'static str,
     filename: &'static str,
@@ -87,8 +87,6 @@ impl Ord for ErasedVmmTestImage {
         self.artifact_id_str.cmp(other.artifact_id_str)
     }
 }
-
-impl Eq for ErasedVmmTestImage {}
 
 impl ErasedVmmTestImage {
     /// used to serialize the artifact handle when querying petri for test requirements

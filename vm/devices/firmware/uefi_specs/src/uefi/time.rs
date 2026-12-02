@@ -7,7 +7,6 @@ use bitfield_struct::bitfield;
 use core::fmt::Display;
 use static_assertions::const_assert_eq;
 use zerocopy::FromBytes;
-use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
@@ -26,8 +25,12 @@ use zerocopy::KnownLayout;
 ///  Nanosecond: 0 - 999,999,999
 ///  TimeZone:   -1440 to 1440 or 2047
 /// ```
+///
+/// The default is the all-zero value specified by UEFI.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, IntoBytes, FromBytes, Immutable, KnownLayout, PartialEq, Eq)]
+#[derive(
+    Copy, Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, PartialEq, Eq,
+)]
 #[cfg_attr(feature = "inspect", derive(inspect::Inspect), inspect(display))]
 pub struct EFI_TIME {
     pub year: u16,
@@ -41,14 +44,6 @@ pub struct EFI_TIME {
     pub timezone: EfiTimezone,
     pub daylight: EfiDaylight,
     pub pad2: u8,
-}
-
-// Default + FromBytes: The UEFI spec explicitly uses all-zero EFI_TIME as a
-// default value
-impl Default for EFI_TIME {
-    fn default() -> Self {
-        Self::new_zeroed()
-    }
 }
 
 const_assert_eq!(size_of::<EFI_TIME>(), 16);
@@ -99,7 +94,9 @@ pub const EFI_UNSPECIFIED_TIMEZONE: EfiTimezone = EfiTimezone(0x07FF);
 /// Timezone in minutes from UTC
 ///
 /// Valid values include -1440 to 1440 or 2047 (EFI_UNSPECIFIED_TIMEZONE)
-#[derive(Copy, Clone, Debug, IntoBytes, FromBytes, Immutable, KnownLayout, PartialEq, Eq)]
+#[derive(
+    Copy, Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, PartialEq, Eq,
+)]
 #[repr(transparent)]
 #[cfg_attr(feature = "inspect", derive(inspect::Inspect), inspect(transparent))]
 pub struct EfiTimezone(pub i16);

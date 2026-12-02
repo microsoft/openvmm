@@ -9,6 +9,7 @@
 use std::mem::size_of;
 
 use zerocopy::FromBytes;
+use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
@@ -69,10 +70,6 @@ pub const IGVM_REQUEST_DATA_OFFSET: usize = IGVM_REQUEST_BASE_SIZE - IGVM_REQUES
 
 impl Default for IgvmAttestRequestBase {
     fn default() -> Self {
-        Self {
-            header: IgvmAttestRequestHeader::default(),
-            attestation_report: [0u8; IGVM_ATTESTATION_REPORT_SIZE_MAX],
-            request_data: IgvmAttestRequestData::default(),
-        }
+        Self::new_zeroed()
     }
 }

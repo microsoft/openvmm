@@ -93,12 +93,8 @@ pub enum CommonHeaderResult {
 
 impl PartialEq for CommonHeaderResult {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Handled, Self::Handled) => true,
-            (Self::Unhandled, Self::Unhandled) => true,
-            (Self::Failed(_), Self::Failed(_)) => true, // Consider all failures equal for testing
-            _ => false,
-        }
+        // Consider all failures equal for testing.
+        std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 }
 

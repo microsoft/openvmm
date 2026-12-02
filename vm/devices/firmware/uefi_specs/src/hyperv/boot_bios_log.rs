@@ -30,7 +30,7 @@ open_enum! {
     /// in PlatformBdsString.uni must be updated
     ///
     /// reSearch query: `BOOT_DEVICE_STATUS`
-    #[derive(IntoBytes, FromBytes, Immutable, KnownLayout)]
+    #[derive(Default, IntoBytes, FromBytes, Immutable, KnownLayout)]
     pub enum BootDeviceStatus: u32 {
         BOOT_PENDING = 0,
         BOOT_DEVICE_NO_FILESYSTEM               = DEVICE_STATUS_BOOT_GROUP,
@@ -61,12 +61,6 @@ open_enum! {
         NETWORK_BOOT_TFTP_ERROR                 = DEVICE_STATUS_NETWORK_GROUP + 9,
         NETWORK_BOOT_NO_BOOT_FILE               = DEVICE_STATUS_NETWORK_GROUP + 10,
         NETWORK_BOOT_UNEXPECTED_FAILURE         = DEVICE_STATUS_NETWORK_GROUP + 11,
-    }
-}
-
-impl Default for BootDeviceStatus {
-    fn default() -> Self {
-        Self::BOOT_PENDING
     }
 }
 

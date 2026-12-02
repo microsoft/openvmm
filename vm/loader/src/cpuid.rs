@@ -119,11 +119,6 @@ pub struct HV_PSP_CPUID_PAGE {
 
 impl Default for HV_PSP_CPUID_PAGE {
     fn default() -> Self {
-        HV_PSP_CPUID_PAGE {
-            count: 0,
-            reserved_z1: 0,
-            reserved_z2: 0,
-            cpuid_leaf_info: [HV_PSP_CPUID_LEAF::new_zeroed(); HV_PSP_CPUID_LEAF_COUNT_MAX],
-        }
+        Self::new_zeroed()
     }
 }

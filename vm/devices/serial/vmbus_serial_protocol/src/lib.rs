@@ -44,7 +44,7 @@ const fn make_version(major: u16, minor: u16) -> u32 {
 
 open_enum! {
     /// Protocol versions.
-    #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+    #[derive(Default, IntoBytes, Immutable, KnownLayout, FromBytes)]
     pub enum ProtocolVersions: u32 {
         /// Represents the MANGANESE protocol version.
         MANGANESE = make_version(1, 0),
@@ -53,7 +53,7 @@ open_enum! {
 
 open_enum! {
     /// Header message versions.
-    #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+    #[derive(Default, IntoBytes, Immutable, KnownLayout, FromBytes)]
     pub enum MessageVersions: u8 {
         /// Invalid version.
         INVALID          = 0,
@@ -64,7 +64,7 @@ open_enum! {
 
 open_enum! {
     /// Enum for the different message types.
-    #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+    #[derive(Default, IntoBytes, Immutable, KnownLayout, FromBytes)]
     pub enum MessageTypes: u8 {
         /// Invalid message type.
         INVALID            = 0,
@@ -145,7 +145,7 @@ open_enum! {
 /// currently unused for anything, just have a wrapper struct with accessor methods for
 /// individual field types.
 #[repr(transparent)]
-#[derive(Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes, PartialEq, Eq)]
+#[derive(Copy, Clone, Default, IntoBytes, Immutable, KnownLayout, FromBytes, PartialEq, Eq)]
 pub struct MessageId(pub u16);
 
 impl Debug for MessageId {
@@ -187,7 +187,7 @@ impl MessageId {
 
 /// A protocol message header.
 #[repr(C)]
-#[derive(Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes, PartialEq, Eq)]
+#[derive(Copy, Clone, Default, IntoBytes, Immutable, KnownLayout, FromBytes, PartialEq, Eq)]
 pub struct Header {
     /// The message version.
     pub message_version: MessageVersions,
@@ -217,16 +217,6 @@ impl Debug for Header {
                 },
             )
             .finish()
-    }
-}
-
-impl Default for Header {
-    fn default() -> Self {
-        Self {
-            message_version: MessageVersions::INVALID,
-            message_type: MessageTypes::INVALID,
-            message_id: MessageId::new_zeroed(),
-        }
     }
 }
 
@@ -332,12 +322,7 @@ pub struct TxDataAvailableMessage {
 
 impl Default for TxDataAvailableMessage {
     fn default() -> Self {
-        Self {
-            header: Header::default(),
-            buffer_length: 0,
-            buffer: [0; UART_MSG_MAX_PAYLOAD],
-            pad: 0,
-        }
+        Self::new_zeroed()
     }
 }
 
@@ -363,21 +348,12 @@ const_assert_eq!(6, size_of::<SetModumStatusMessage>());
 
 /// A version negotiation request sent from the guest to host.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
+#[derive(Copy, Clone, Debug, Default, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct VersionRequestMessage {
     /// The message header.
     pub header: Header,
     /// The requested protocol version to use.
     pub requested_version: ProtocolVersions,
-}
-
-impl Default for VersionRequestMessage {
-    fn default() -> Self {
-        Self {
-            header: Header::default(),
-            requested_version: ProtocolVersions(0),
-        }
-    }
 }
 
 const_assert_eq!(8, size_of::<VersionRequestMessage>());
@@ -414,11 +390,6 @@ const_assert_eq!(70, size_of::<RxDataResponse>());
 
 impl Default for RxDataResponse {
     fn default() -> Self {
-        Self {
-            header: Header::default(),
-            buffer_length: 0,
-            more_data_available: 0,
-            buffer: [0; UART_MSG_MAX_PAYLOAD],
-        }
+        Self::new_zeroed()
     }
 }

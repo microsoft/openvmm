@@ -20,7 +20,6 @@ use ::windows::core::PCWSTR;
 use headervec::HeaderVec;
 use pal::windows;
 use std::ffi;
-use std::mem;
 use std::mem::offset_of;
 use std::os::windows::prelude::*;
 use std::path::Path;
@@ -1102,7 +1101,7 @@ pub fn create_link(
     // at the end removed. u8 arrays are used for fields to remove the need for padding and repr(packed).
     #[expect(non_snake_case)]
     #[repr(C)]
-    #[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+    #[derive(Debug, Clone, Copy, Default, IntoBytes, Immutable, KnownLayout)]
     struct FILE_LINK_INFORMATION {
         ReplaceIfExists: bool,
         pad: [u8; 7],
@@ -1110,14 +1109,6 @@ pub fn create_link(
         FileNameLength: zerocopy::U32<zerocopy::NativeEndian>,
         // The next field is the variable length field.
         // FileName: [u16; 1]
-    }
-
-    // Default + FromBytes: External APIs require Default (even though the
-    // all-zero repr is not a semantically valid default + Immutable + KnownLayout)
-    impl Default for FILE_LINK_INFORMATION {
-        fn default() -> Self {
-            unsafe { mem::zeroed() }
-        }
     }
 
     // TODO: It would be great if we could do this as a static assert, but offset_of is not a const macro.

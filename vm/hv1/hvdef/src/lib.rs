@@ -1173,7 +1173,7 @@ impl From<AlignedU128> for u128 {
 }
 
 open_enum! {
-    #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+    #[derive(Default, IntoBytes, Immutable, KnownLayout, FromBytes)]
     pub enum HvMessageType: u32 {
         #![expect(non_upper_case_globals)]
 
@@ -1219,12 +1219,6 @@ open_enum! {
     }
 }
 
-impl Default for HvMessageType {
-    fn default() -> Self {
-        HvMessageType::HvMessageTypeNone
-    }
-}
-
 pub const HV_SYNIC_INTERCEPTION_SINT_INDEX: u8 = 0;
 
 pub const NUM_SINTS: usize = 16;
@@ -1261,10 +1255,7 @@ pub struct HvMessage {
 
 impl Default for HvMessage {
     fn default() -> Self {
-        Self {
-            header: FromZeros::new_zeroed(),
-            payload_buffer: [0; 240],
-        }
+        Self::new_zeroed()
     }
 }
 

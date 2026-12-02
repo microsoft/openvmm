@@ -62,22 +62,13 @@ use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
 /// A pointer/length pair that is ABI compatible with the iovec type on Linux.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Default)]
 #[repr(C)]
 pub struct AtomicIoVec {
     /// The address of the buffer.
     pub address: *const AtomicU8,
     /// The length of the buffer in bytes.
     pub len: usize,
-}
-
-impl Default for AtomicIoVec {
-    fn default() -> Self {
-        Self {
-            address: std::ptr::null(),
-            len: 0,
-        }
-    }
 }
 
 impl From<&'_ [AtomicU8]> for AtomicIoVec {

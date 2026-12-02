@@ -110,6 +110,7 @@ open_enum::open_enum! {
     /// Virtio device type IDs as defined by the virtio specification.
     ///
     /// Reference: <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html> §5
+    #[derive(Default)]
     pub enum VirtioDeviceType: u16 {
         NET = 1,
         BLK = 2,
