@@ -446,6 +446,10 @@ impl NvramServices {
 
         // Inject non-signature vars first, as some may require an auth bypass.
         for (name, UefiVar { guid, attr, value }) in non_signature_vars {
+            if name.chars().any(|ch| ch == '\0' || u32::from(ch) > 0xffff) {
+                return Err(NvramSetupError::UefiVarNotUcs2);
+            }
+
             tracing::trace!(%name, "Injecting UEFI var");
 
             // the value might need to be prepended with an auth header,
@@ -757,6 +761,60 @@ mod tests {
         NvramServices {
             vsm_config: None,
             services: NvramSpecServices::new(storage),
+        }
+    }
+
+    fn final_vars_with_name(name: &str) -> FinalVars {
+        let vars = firmware_uefi_custom_vars::UefiVars {
+            signatures: None,
+            non_signature_vars: vec![(
+                name.to_owned(),
+                firmware_uefi_custom_vars::UefiVar {
+                    guid: TEST_SIGNATURE_OWNER,
+                    attr: EfiVariableAttributes::DEFAULT_ATTRIBUTES.into(),
+                    value: vec![1, 2, 3],
+                },
+            )],
+        };
+        FinalVars::resolve(Some(vars.into()), None).unwrap()
+    }
+
+    #[async_test]
+    async fn injected_variable_names_reject_nuls_and_non_ucs2() {
+        for name in [
+            "\0TestVar",
+            "Test\0Var",
+            "TestVar\0",
+            "Test\u{10000}",
+            "Test\u{10ffff}",
+        ] {
+            let mut nvram = nvram_services(InMemoryNvram::new());
+            assert!(
+                matches!(
+                    nvram.inject_final_vars(final_vars_with_name(name)).await,
+                    Err(NvramSetupError::UefiVarNotUcs2)
+                ),
+                "accepted invalid name {name:?}"
+            );
+            assert!(nvram.services.is_empty().await.unwrap());
+        }
+    }
+
+    #[async_test]
+    async fn injected_variable_names_preserve_valid_ucs2() {
+        for name in ["TestVar", "Test\u{e9}\u{d7ff}\u{e000}\u{ffff}"] {
+            let mut nvram = nvram_services(InMemoryNvram::new());
+            nvram
+                .inject_final_vars(final_vars_with_name(name))
+                .await
+                .unwrap();
+            let (attr, data) = nvram
+                .services
+                .get_variable(TEST_SIGNATURE_OWNER, name)
+                .await
+                .unwrap();
+            assert_eq!(attr, u32::from(EfiVariableAttributes::DEFAULT_ATTRIBUTES));
+            assert_eq!(data, [1, 2, 3]);
         }
     }
 
