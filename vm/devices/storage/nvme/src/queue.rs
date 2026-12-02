@@ -21,12 +21,16 @@ use thiserror::Error;
 use vmcore::interrupt::Interrupt;
 
 pub struct DoorbellMemory {
-    mem: GuestMemory,
+    backing: Arc<DoorbellBacking>,
     private_mem: GuestMemory,
+    wakers: Vec<Option<Waker>>,
+}
+
+/// Queue caches retain this immutable configuration's identity across replacements.
+struct DoorbellBacking {
+    mem: GuestMemory,
     offset: u64,
     event_idx_offset: Option<u64>,
-    wakers: Vec<Option<Waker>>,
-    generation: u64,
 }
 
 pub struct InvalidDoorbell;
@@ -35,34 +39,31 @@ impl DoorbellMemory {
     pub fn new(num_qids: u16) -> Self {
         let private_mem = GuestMemory::allocate((num_qids as usize) << DOORBELL_STRIDE_BITS);
         Self {
-            mem: private_mem.clone(),
+            backing: Arc::new(DoorbellBacking {
+                mem: private_mem.clone(),
+                offset: 0,
+                event_idx_offset: None,
+            }),
             private_mem,
-            offset: 0,
-            event_idx_offset: None,
             wakers: (0..num_qids).map(|_| None).collect(),
-            generation: 0,
         }
     }
 
     pub fn reset(&mut self) {
         let Self {
-            mem,
+            backing,
             private_mem,
-            offset,
-            event_idx_offset,
             wakers,
-            generation,
         } = self;
         private_mem
             .fill_at(0, 0, wakers.len() << DOORBELL_STRIDE_BITS)
             .expect("private doorbell memory must be writable");
-        *mem = private_mem.clone();
-        *offset = 0;
-        *event_idx_offset = None;
+        *backing = Arc::new(DoorbellBacking {
+            mem: private_mem.clone(),
+            offset: 0,
+            event_idx_offset: None,
+        });
         wakers.fill(None);
-        *generation = generation
-            .checked_add(1)
-            .expect("doorbell generation exhausted");
     }
 
     /// Update the memory used to store the doorbell values. This is used to
@@ -76,19 +77,19 @@ impl DoorbellMemory {
         // Copy the current doorbell values into the new memory.
         let len = self.wakers.len() << DOORBELL_STRIDE_BITS;
         let mut current = vec![0; len];
-        self.mem.read_at(self.offset, &mut current)?;
+        self.backing
+            .mem
+            .read_at(self.backing.offset, &mut current)?;
         mem.write_at(offset, &current)?;
         if let Some(event_idx_offset) = event_idx_offset {
             // Catch eventidx up to the current doorbell value.
             mem.write_at(event_idx_offset, &current)?;
         }
-        self.mem = mem;
-        self.offset = offset;
-        self.event_idx_offset = event_idx_offset;
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("doorbell generation exhausted");
+        self.backing = Arc::new(DoorbellBacking {
+            mem,
+            offset,
+            event_idx_offset,
+        });
         Ok(())
     }
 
@@ -103,9 +104,10 @@ impl DoorbellMemory {
     fn write(&self, db_id: u16, value: u32) {
         assert!((db_id as usize) < self.wakers.len());
         let addr = self
+            .backing
             .offset
             .wrapping_add((db_id as u64) << DOORBELL_STRIDE_BITS);
-        if let Err(err) = self.mem.write_plain(addr, &value) {
+        if let Err(err) = self.backing.mem.write_plain(addr, &value) {
             tracelimit::error_ratelimited!(
                 error = &err as &dyn std::error::Error,
                 "failed to write doorbell memory"
@@ -118,9 +120,11 @@ impl DoorbellMemory {
 
     fn read(&self, db_id: u16) -> Option<u32> {
         assert!((db_id as usize) < self.wakers.len());
-        self.mem
+        self.backing
+            .mem
             .read_plain(
-                self.offset
+                self.backing
+                    .offset
                     .wrapping_add((db_id as u64) << DOORBELL_STRIDE_BITS),
             )
             .inspect_err(|err| {
@@ -134,9 +138,11 @@ impl DoorbellMemory {
 
     fn read_event_idx(&self, db_id: u16) -> Option<u32> {
         assert!((db_id as usize) < self.wakers.len());
-        self.mem
+        self.backing
+            .mem
             .read_plain(
-                self.event_idx_offset?
+                self.backing
+                    .event_idx_offset?
                     .wrapping_add((db_id as u64) << DOORBELL_STRIDE_BITS),
             )
             .inspect_err(|err| {
@@ -169,7 +175,7 @@ struct DoorbellState {
 }
 
 struct DoorbellCache {
-    generation: u64,
+    backing: Arc<DoorbellBacking>,
     value: CachedRange,
     event_idx: Option<CachedRange>,
 }
@@ -182,16 +188,17 @@ impl DoorbellCache {
     ) -> &'a mut Self {
         if cache
             .as_ref()
-            .is_none_or(|cache| cache.generation != doorbell.generation)
+            .is_none_or(|cache| !Arc::ptr_eq(&cache.backing, &doorbell.backing))
         {
+            let backing = &doorbell.backing;
             *cache = Some(Self {
-                generation: doorbell.generation,
-                value: doorbell
+                backing: backing.clone(),
+                value: backing
                     .mem
-                    .cache_range(doorbell.offset.wrapping_add(db_offset), 4),
-                event_idx: doorbell
+                    .cache_range(backing.offset.wrapping_add(db_offset), 4),
+                event_idx: backing
                     .event_idx_offset
-                    .map(|offset| doorbell.mem.cache_range(offset.wrapping_add(db_offset), 4)),
+                    .map(|offset| backing.mem.cache_range(offset.wrapping_add(db_offset), 4)),
             });
         }
         cache.as_mut().unwrap()
@@ -518,14 +525,19 @@ mod tests {
             assert_eq!(second.read_plain::<u32>(768 + offset).unwrap(), 6);
             assert_eq!(first.read_plain::<u32>(512 + offset).unwrap(), 99);
         }
-        let generation = doorbells.read().generation;
         assert!(
             doorbells
                 .write()
                 .replace_mem(GuestMemory::allocate(4096), 4096, None)
                 .is_err()
         );
-        assert_eq!(doorbells.read().generation, generation);
+        for queue in &mut queues {
+            second.write_plain(256 + queue.db_offset, &8u32).unwrap();
+            assert!(queue.probe(true).unwrap());
+            assert_eq!(queue.current, 8);
+            assert!(!queue.probe(true).unwrap());
+            assert_eq!(second.read_plain::<u32>(768 + queue.db_offset).unwrap(), 8);
+        }
         doorbells
             .write()
             .replace_mem(second.clone(), 1024, None)
@@ -535,7 +547,7 @@ mod tests {
             assert!(queue.probe(true).unwrap());
             assert_eq!(queue.current, 7);
             assert!(!queue.probe(true).unwrap());
-            assert_eq!(second.read_plain::<u32>(768 + queue.db_offset).unwrap(), 6);
+            assert_eq!(second.read_plain::<u32>(768 + queue.db_offset).unwrap(), 8);
         }
         doorbells.write().reset();
         for queue in &mut queues {
@@ -543,7 +555,7 @@ mod tests {
             assert!(queue.probe(true).unwrap());
             assert_eq!(queue.current, 0);
             assert!(!queue.probe(true).unwrap());
-            assert_eq!(second.read_plain::<u32>(768 + queue.db_offset).unwrap(), 6);
+            assert_eq!(second.read_plain::<u32>(768 + queue.db_offset).unwrap(), 8);
         }
     }
 
