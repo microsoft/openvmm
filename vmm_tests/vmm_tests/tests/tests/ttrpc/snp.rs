@@ -10,6 +10,8 @@ use self::virtio_blk::wait_for_pci_removal;
 use super::*;
 use petri::PetriVmBuilder;
 use petri::openvmm::OpenVmmPetriBackend;
+use petri::requirements::HostContext;
+use petri::requirements::OpenVmmHypervisor;
 use vmm_test_macros::vmm_test_with;
 
 mod virtio_blk;
@@ -37,6 +39,7 @@ async fn virtio_blk_file<A>(
 ) -> anyhow::Result<()> {
     const BOOT_SERIAL: &str = "SNP-RPC-BOOT";
     const HOT_SERIAL: &str = "SNP-RPC-HOT";
+    let is_kvm = HostContext::new().await.openvmm_hypervisor == Some(OpenVmmHypervisor::Kvm);
     let openvmm = openvmm.erase();
     let boot_disk = TestDisk::new()?;
     let disk = TestDisk::new()?;
@@ -82,6 +85,7 @@ async fn virtio_blk_file<A>(
             vmservice::Vm::CreateVm,
             vmservice::CreateVmRequest {
                 config: Some(vmservice::VmConfig {
+                    disable_hv: is_kvm,
                     disable_vmbus: true,
                     memory_config: Some(vmservice::MemoryConfig {
                         memory_mb: 256,
