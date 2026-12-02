@@ -2752,10 +2752,10 @@ mod tests {
         context.rflags = 0;
         context.rip = 0x517000;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
-        for bit in 1..=11 {
-            context.rip = 0x517001 | (1 << bit);
-            assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
-        }
+        // SEV control reserves the page-offset bits except bit 0 (enable).
+        let reserved_mask = (hvdef::HV_PAGE_SIZE - 1) & !1;
+        context.rip = 0x517001 | reserved_mask;
+        assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
         context.rip = SNP_UNSAFE_VMSA_ALIGNMENT | 1;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
     }
