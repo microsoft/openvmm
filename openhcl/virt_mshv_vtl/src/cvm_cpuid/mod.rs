@@ -218,7 +218,10 @@ impl CpuidResults {
                 secure_avic,
             } => {
                 assert!(
-                    cpuid_pages.len().is_multiple_of(size_of::<HvPspCpuidPage>()) && !cpuid_pages.is_empty()
+                    cpuid_pages
+                        .len()
+                        .is_multiple_of(size_of::<HvPspCpuidPage>())
+                        && !cpuid_pages.is_empty()
                 );
 
                 snp_init = SnpCpuidInitializer::new(cpuid_pages, access_vsm, vtom, secure_avic);
