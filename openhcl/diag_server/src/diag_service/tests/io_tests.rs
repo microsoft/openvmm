@@ -239,7 +239,7 @@ async fn file_relay_nul_terminates_each_record(driver: DefaultDriver) {
                 [vec![0xff; FILE_LINE_MAX - 1], vec![0, 0x80, 0]].concat(),
             ),
         ] {
-            let (read_pipe, mut write_pipe) = pal::unix::pipe::pair().unwrap();
+            let (read_pipe, mut write_pipe) = io::pipe().unwrap();
             let (server, client) = unix_socket::UnixStream::pair().unwrap();
             let file = PolledPipe::new(&driver, read_pipe).unwrap();
             let server = PolledSocket::new(&driver, Socket::from(OwnedFd::from(server))).unwrap();
