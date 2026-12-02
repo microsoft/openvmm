@@ -542,7 +542,7 @@ where
 
     let (initrd_base, initrd_size) = ramdisk.unwrap_or((0, 0));
     // Shim parameters for locations are relative to the base of where the shim is loaded.
-    let calculate_shim_offset = |addr: u64| addr.wrapping_sub(shim_base_addr) as i64;
+    let calculate_shim_offset = |addr: u64| addr.wrapping_sub(shim_base_addr).cast_signed();
     let shim_params = ShimParamsRaw {
         kernel_entry_offset: calculate_shim_offset(kernel_entrypoint),
         cmdline_offset: calculate_shim_offset(cmdline_base),
@@ -848,7 +848,7 @@ where
 
         let (initrd_region, initrd_size) = match linux.load_info.initrd {
             Some(info) => {
-                if info.gpa % HV_PAGE_SIZE != 0 {
+                if !info.gpa.is_multiple_of(HV_PAGE_SIZE) {
                     return Err(Error::MemoryUnaligned(info.gpa));
                 }
                 (
@@ -1201,7 +1201,8 @@ where
     }
 
     // Shim parameters for locations are relative to the base of where the shim is loaded.
-    let calculate_shim_offset = |addr: u64| -> i64 { addr.wrapping_sub(shim_base_addr) as i64 };
+    let calculate_shim_offset =
+        |addr: u64| -> i64 { addr.wrapping_sub(shim_base_addr).cast_signed() };
     let shim_params = ShimParamsRaw {
         kernel_entry_offset: calculate_shim_offset(kernel_entry_point),
         cmdline_offset: calculate_shim_offset(cmdline_base),

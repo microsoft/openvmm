@@ -39,8 +39,6 @@ use x86defs::apic::X2APIC_MSR_BASE;
 use x86defs::apic::X2APIC_MSR_END;
 use x86defs::apic::X2ApicLogicalId;
 use x86defs::apic::XApicClusterLogicalId;
-use x86defs::msi::MsiAddress;
-use x86defs::msi::MsiData;
 
 const NANOS_PER_TICK: u64 = 5; // 200Mhz
 const TIMER_FREQUENCY: u64 = 1_000_000_000 / NANOS_PER_TICK;
@@ -419,22 +417,22 @@ impl LocalApicSet {
         apic
     }
 
-    /// Requests a message-signaled interrupt.
-    ///
-    /// Calls `wake` for each processor that should be woken up for APIC
-    /// handling.
-    pub fn request_interrupt(&self, address: u64, data: u32, wake: impl FnMut(VpIndex)) {
-        let address = MsiAddress::from(address as u32);
-        let data = MsiData::from(data);
+    /// Delivers an interrupt after its APIC destination has been resolved.
+    /// Calls `wake` for each processor that should handle the interrupt.
+    pub fn request_apic_interrupt(
+        &self,
+        interrupt: vmcore::apic::ApicInterrupt,
+        wake: impl FnMut(VpIndex),
+    ) {
         self.global.request_interrupt(
             Destination::from_external(
-                address.destination_mode_logical(),
-                address.virt_destination().into(),
+                interrupt.logical,
+                interrupt.destination,
                 self.global.x2apic_capable,
             ),
-            DeliveryMode(data.delivery_mode()),
-            data.vector(),
-            data.trigger_mode_level(),
+            interrupt.delivery_mode,
+            interrupt.vector,
+            interrupt.level_triggered,
             wake,
         );
     }
@@ -2037,6 +2035,8 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
     use vm_topology::processor::VpInfo;
+    use x86defs::msi::MsiAddress;
+    use x86defs::msi::MsiData;
 
     /// Minimal [`ApicClient`] for driving register accesses in tests.
     #[derive(Default)]
@@ -2460,9 +2460,13 @@ mod tests {
             .with_delivery_mode(mode.0)
             .with_trigger_mode_level(level);
         let mut woken = Vec::new();
-        set.request_interrupt(u32::from(address).into(), data.into(), |vp| {
-            woken.push(vp.index())
-        });
+        let interrupt = vmcore::msi::MsiMessage {
+            address: u32::from(address).into(),
+            data: data.into(),
+        }
+        .decode_x86()
+        .unwrap();
+        set.request_apic_interrupt(interrupt, |vp| woken.push(vp.index()));
         woken
     }
 
@@ -2735,6 +2739,45 @@ mod tests {
 
         write_reg(&mut apics[1], &mut client, ApicRegister::SELF_IPI, 0x73);
         assert_eq!(deliver(&mut apics, &mut client, 0x73), [1]);
+    }
+
+    #[test]
+    fn decoded_interrupts_preserve_x2apic_destinations() {
+        let set = LocalApicSet::builder().x2apic_capable(true).build();
+        let mut client = TestClient::default();
+        let mut apics: Vec<_> = [1, 0x8001]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let mut apic = add_enabled(&set, i as u32, id, &mut client);
+                enter_x2apic(&mut apic, &mut client);
+                apic
+            })
+            .collect();
+        let mut interrupt = vmcore::apic::ApicInterrupt {
+            destination: 0x8001,
+            logical: false,
+            delivery_mode: DeliveryMode::FIXED,
+            vector: 0x70,
+            level_triggered: false,
+            asserted: true,
+        };
+        let mut wakes = Vec::new();
+        set.request_apic_interrupt(interrupt, |vp| wakes.push(vp.index()));
+        assert_eq!(wakes, [1]);
+        assert_eq!(deliver(&mut apics, &mut client, 0x70), [1]);
+
+        interrupt.vector = 0x71;
+        interrupt.logical = true;
+        interrupt.destination = 0x0800_0002; // x2APIC cluster 0x800, APIC bit 1.
+        set.request_apic_interrupt(interrupt, |_| {});
+        assert_eq!(deliver(&mut apics, &mut client, 0x71), [1]);
+
+        interrupt.vector = 0x72;
+        interrupt.logical = false;
+        interrupt.destination = u32::MAX;
+        set.request_apic_interrupt(interrupt, |_| {});
+        assert_eq!(deliver(&mut apics, &mut client, 0x72), [0, 1]);
     }
 
     #[test]

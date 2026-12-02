@@ -18,7 +18,7 @@ pub struct DmaRegion {
 impl DmaRegion {
     pub fn new(mut gpas: Vec<u64>, start: u32, len: u64) -> anyhow::Result<Self> {
         for gpa in &mut gpas {
-            if *gpa % PAGE_SIZE64 != 0 {
+            if !gpa.is_multiple_of(PAGE_SIZE64) {
                 anyhow::bail!("page address is not 4KB aligned");
             }
             *gpa /= PAGE_SIZE64;

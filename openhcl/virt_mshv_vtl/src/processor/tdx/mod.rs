@@ -409,7 +409,7 @@ impl TdxTscDeadlineService {
     /// `a` may still appear after `c` if they are too far apart in the circular space.
     fn is_before(ref_time: u64, ref_time_last: u64) -> bool {
         let delta = ref_time.wrapping_sub(ref_time_last);
-        (delta as i64) < 0
+        delta.cast_signed() < 0
     }
 }
 

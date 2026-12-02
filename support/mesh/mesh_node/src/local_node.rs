@@ -730,7 +730,7 @@ impl<'a, 'm> PortControl<'a, 'm> {
 ///
 /// Such an implementation can be associated with a port by calling
 /// [`Port::set_handler`].
-pub trait HandlePortEvent: 'static + Send {
+pub trait HandlePortEvent: Any + Send {
     /// Handles a new message for the port.
     ///
     /// If an error is returned, the port will be failed (and the caller will
@@ -838,15 +838,11 @@ struct RemoteNodeDisconnected;
 #[error("remote node dropped")]
 struct RemoteNodeDropped;
 
-trait HandlePortEventAndAny: HandlePortEvent + Any {}
-
-impl Debug for dyn HandlePortEventAndAny {
+impl Debug for dyn HandlePortEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad("HandlePortEvent")
     }
 }
-
-impl<T: HandlePortEvent> HandlePortEventAndAny for T {}
 
 /// The mutable interior state of a port.
 #[derive(Debug)]
@@ -855,7 +851,7 @@ struct PortInnerState {
     local_node: Option<Weak<LocalNodeInner>>,
 
     event_queue: EventQueue,
-    handler: Option<Box<dyn HandlePortEventAndAny>>,
+    handler: Option<Box<dyn HandlePortEvent>>,
 
     next_local_seq: Seq,
     is_local_closed: bool,
@@ -1515,7 +1511,7 @@ impl PortInner {
         (lm, rm)
     }
 
-    fn set_handler(&self, mut handler: Box<dyn HandlePortEventAndAny>) {
+    fn set_handler(&self, mut handler: Box<dyn HandlePortEvent>) {
         let mut pending_events = PendingEvents::new();
         {
             let mut state = self.state.lock();
@@ -1554,7 +1550,7 @@ impl PortInner {
         pending_events.process();
     }
 
-    fn drain_queue(&self) -> Option<Box<dyn HandlePortEventAndAny>> {
+    fn drain_queue(&self) -> Option<Box<dyn HandlePortEvent>> {
         let mut state = self.state.lock();
         let mut handler = state.handler.take();
         let messages = handler

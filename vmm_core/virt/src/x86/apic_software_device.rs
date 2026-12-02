@@ -14,13 +14,13 @@ use std::collections::HashMap;
 use std::collections::hash_map;
 use std::sync::Arc;
 use thiserror::Error;
+use vmcore::apic::ApicInterrupt;
+use vmcore::apic::SignalApicInterrupt;
 use vmcore::vpci_msi::MapVpciInterrupt;
 use vmcore::vpci_msi::MsiAddressData;
 use vmcore::vpci_msi::RegisterInterruptError;
 use vmcore::vpci_msi::VpciInterruptParameters;
-use x86defs::msi::MSI_ADDRESS;
-use x86defs::msi::MsiAddress;
-use x86defs::msi::MsiData;
+use x86defs::apic::DeliveryMode;
 
 /// A set of software devices that can be used to implement VPCI devices on an
 /// APIC (x86) platform.
@@ -68,7 +68,7 @@ impl ApicSoftwareDevices {
     /// Creates a new device with the given ID.
     pub fn new_device(
         &self,
-        target: Arc<dyn SignalMsi>,
+        target: Arc<dyn SignalApicInterrupt>,
         device_id: u64,
     ) -> Result<ApicSoftwareDevice, DeviceIdInUse> {
         let table = Arc::new(Mutex::new(InterruptTable::new()));
@@ -124,7 +124,7 @@ impl ApicSoftwareDevices {
 pub struct ApicSoftwareDevice {
     devices: Arc<DevicesInner>,
     table: Arc<Mutex<InterruptTable>>,
-    target: Arc<dyn SignalMsi>,
+    target: Arc<dyn SignalApicInterrupt>,
     id: u64,
 }
 
@@ -151,15 +151,12 @@ struct InterruptEntry {
 }
 
 impl InterruptEntry {
-    fn msi_params(&self) -> MsiAddressData {
-        let address = MsiAddress::new()
-            .with_address(MSI_ADDRESS)
-            .with_virt_destination(self.target_apic_id as u16);
-        let data = MsiData::new().with_vector(self.base_vector as u8);
-        MsiAddressData {
-            address: u32::from(address).into(),
-            data: data.into(),
-        }
+    fn interrupt(&self) -> ApicInterrupt {
+        ApicInterrupt::new(
+            DeliveryMode::FIXED,
+            self.target_apic_id,
+            self.base_vector as u8,
+        )
     }
 }
 
@@ -211,20 +208,24 @@ impl InterruptTable {
             .get_mut(index)
             .ok_or(InvalidRetargetParams::InvalidAddress(address))?;
 
-        interrupt.base_vector = params.vector;
-        interrupt.multicast = params.multicast;
         let mut iter = params.target_processors.iter().map(|&vp_index| {
             apic_id_map
                 .get(vp_index as usize)
                 .copied()
                 .ok_or(InvalidRetargetParams::InvalidVirtualProcessor(vp_index))
         });
-        if let Some(target_apic_id) = iter.next() {
-            interrupt.target_apic_id = target_apic_id?;
-        }
+        let target_apic_id = iter.next().transpose()?;
 
         // Check the rest of the VPs.
-        iter.map(|x| x.map(drop)).collect::<Result<Vec<()>, _>>()?;
+        for target in iter {
+            target?;
+        }
+
+        interrupt.base_vector = params.vector;
+        interrupt.multicast = params.multicast;
+        if let Some(target_apic_id) = target_apic_id {
+            interrupt.target_apic_id = target_apic_id;
+        }
 
         Ok(())
     }
@@ -265,8 +266,7 @@ impl SignalMsi for ApicSoftwareDevice {
         let table = &mut *table;
         let index = InterruptTable::interrupt_index_from_address(address);
         if let Some(interrupt) = table.entries.get(index) {
-            let target = interrupt.msi_params();
-            self.target.signal_msi(None, target.address, target.data)
+            self.target.signal_apic_interrupt(interrupt.interrupt())
         } else {
             // A dropped MSI might leave the guest waiting forever for a device
             // notification, so make it visible.
@@ -304,31 +304,30 @@ mod tests {
 
     /// Records every MSI delivered to the APICs.
     #[derive(Default)]
-    struct RecordMsi(Mutex<Vec<(u64, u32)>>);
+    struct RecordMsi(Mutex<Vec<ApicInterrupt>>);
 
-    impl SignalMsi for RecordMsi {
-        fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-            self.0.lock().push((address, data));
+    impl SignalApicInterrupt for RecordMsi {
+        fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+            self.0.lock().push(request);
         }
     }
 
     impl RecordMsi {
         /// Returns the destination APIC ID and vector of each delivered MSI.
-        fn take(&self) -> Vec<(u16, u8)> {
+        fn take(&self) -> Vec<(u32, u8)> {
             std::mem::take(&mut *self.0.lock())
                 .into_iter()
-                .map(|(address, data)| {
-                    let address = MsiAddress::from(address as u32);
-                    assert_eq!(address.address(), MSI_ADDRESS);
-                    (address.virt_destination(), MsiData::from(data).vector())
+                .map(|request| {
+                    let interrupt = request;
+                    (interrupt.destination, interrupt.vector)
                 })
                 .collect()
         }
     }
 
-    /// VPs 0 through 3 have APIC IDs 0, 2, 4, and 0x123.
+    /// VPs 0 through 3 include an APIC ID outside the guest MSI encoding.
     fn devices() -> ApicSoftwareDevices {
-        ApicSoftwareDevices::new(vec![0, 2, 4, 0x123])
+        ApicSoftwareDevices::new(vec![0, 2, 4, 0x1234_8000])
     }
 
     fn params(vector: u32, target_processors: &[u32]) -> VpciInterruptParameters<'_> {
@@ -362,7 +361,7 @@ mod tests {
 
         device.signal_msi(None, a.address, a.data);
         device.signal_msi(None, b.address, b.data);
-        assert_eq!(msi.take(), [(4, 0x41), (0x123, 0x52)]);
+        assert_eq!(msi.take(), [(4, 0x41), (0x1234_8000, 0x52)]);
     }
 
     // Test: Register interrupts with no vectors, with no target VPs, and with
@@ -435,19 +434,18 @@ mod tests {
             devices.retarget_interrupt(7, interrupt.address, 0, &params(0x60, &[1, 9])),
             Err(HvError::InvalidParameter)
         );
+
+        devices
+            .retarget_interrupt(7, interrupt.address, 0, &params(0x70, &[]))
+            .unwrap();
+        device.signal_msi(None, interrupt.address, 0);
+        assert_eq!(msi.take(), [(2, 0x70)]);
     }
 
-    // IGNORED: this test fails because of a known bug. retarget_interrupt
-    // stores the new vector and multicast flag before it validates the target
-    // VPs, and the first target before validating the remaining VPs. A failed
-    // retarget can therefore change the vector and destination. Re-enable
-    // this test together with the fix by removing #[ignore].
-    //
     // Test: Retarget with an invalid first VP, then with a valid first VP
     //       followed by an invalid VP, signaling after each failed request.
-    // Expected: Each failure preserves the original APIC and vector.
+    // Expected: Each failure preserves the original APIC, vector, and multicast flag.
     #[async_test]
-    #[ignore = "known bug: failed retarget changes the vector or destination"]
     async fn failed_retarget_leaves_interrupt_unchanged() {
         let devices = devices();
         let msi = Arc::new(RecordMsi::default());
@@ -456,15 +454,22 @@ mod tests {
             .register_interrupt(1, &params(0x41, &[2]))
             .await
             .unwrap();
+        let index = InterruptTable::interrupt_index_from_address(interrupt.address);
 
         for targets in [&[9][..], &[1, 9][..]] {
+            let mut request = params(0x60, targets);
+            request.multicast = true;
             assert_eq!(
-                devices.retarget_interrupt(7, interrupt.address, 0, &params(0x60, targets)),
+                devices.retarget_interrupt(7, interrupt.address, 0, &request),
                 Err(HvError::InvalidParameter),
                 "targets: {targets:?}"
             );
             device.signal_msi(None, interrupt.address, 0);
             assert_eq!(msi.take(), [(4, 0x41)], "targets: {targets:?}");
+            assert!(
+                !device.table.lock().entries[index].multicast,
+                "targets: {targets:?}"
+            );
         }
     }
 

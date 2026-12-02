@@ -39,6 +39,9 @@ pub struct Config {
     pub pcie_generic_initiators: Vec<PcieGenericInitiatorConfig>,
     pub vpci_devices: Vec<VpciDeviceConfig>,
     pub numa: NumaTopology,
+    /// Disable persistent guest-memory locking while keeping CPU copies available.
+    /// Host-owned I/O buffers are not restricted.
+    pub disable_guest_memory_locking: bool,
     pub processor_topology: ProcessorTopologyConfig,
     pub hypervisor: HypervisorConfig,
     pub chipset: BaseChipsetManifest,

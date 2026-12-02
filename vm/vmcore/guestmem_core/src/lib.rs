@@ -296,20 +296,18 @@ pub trait MemoryWrite {
 
 impl MemoryRead for &'_ [u8] {
     fn read(&mut self, data: &mut [u8]) -> Result<&mut Self, AccessError> {
-        if self.len() < data.len() {
-            return Err(AccessError::OutOfRange(self.len(), data.len()));
-        }
-        let (source, rest) = self.split_at(data.len());
+        let len = self.len();
+        let source = self
+            .split_off(..data.len())
+            .ok_or(AccessError::OutOfRange(len, data.len()))?;
         data.copy_from_slice(source);
-        *self = rest;
         Ok(self)
     }
 
     fn skip(&mut self, len: usize) -> Result<&mut Self, AccessError> {
-        if self.len() < len {
-            return Err(AccessError::OutOfRange(self.len(), len));
-        }
-        *self = &self[len..];
+        let remaining = self.len();
+        self.split_off(..len)
+            .ok_or(AccessError::OutOfRange(remaining, len))?;
         Ok(self)
     }
 
@@ -320,22 +318,20 @@ impl MemoryRead for &'_ [u8] {
 
 impl MemoryWrite for &mut [u8] {
     fn write(&mut self, data: &[u8]) -> Result<(), AccessError> {
-        if self.len() < data.len() {
-            return Err(AccessError::OutOfRange(self.len(), data.len()));
-        }
-        let (dest, rest) = core::mem::take(self).split_at_mut(data.len());
+        let len = self.len();
+        let dest = self
+            .split_off_mut(..data.len())
+            .ok_or(AccessError::OutOfRange(len, data.len()))?;
         dest.copy_from_slice(data);
-        *self = rest;
         Ok(())
     }
 
     fn fill(&mut self, val: u8, len: usize) -> Result<(), AccessError> {
-        if self.len() < len {
-            return Err(AccessError::OutOfRange(self.len(), len));
-        }
-        let (dest, rest) = core::mem::take(self).split_at_mut(len);
+        let remaining = self.len();
+        let dest = self
+            .split_off_mut(..len)
+            .ok_or(AccessError::OutOfRange(remaining, len))?;
         dest.fill(val);
-        *self = rest;
         Ok(())
     }
 
