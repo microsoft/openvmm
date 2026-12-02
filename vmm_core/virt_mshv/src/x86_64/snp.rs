@@ -665,8 +665,7 @@ fn modify_snp_host_access(
         // SAFETY: the custom header matches `mshv_modify_gpa_host_access`,
         // followed by `page_count` contiguous GPA values.
         let args = unsafe {
-            &*std::ptr::from_ref(&buf.head)
-                .cast::<mshv_bindings::mshv_modify_gpa_host_access>()
+            &*std::ptr::from_ref(&buf.head).cast::<mshv_bindings::mshv_modify_gpa_host_access>()
         };
         vmfd.modify_gpa_host_access(args).map_err(KernelError::from)
     })
@@ -2320,7 +2319,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            assert_eq!(counts, [HOST_ACCESS_BATCH_PAGES, HOST_ACCESS_BATCH_PAGES, 3]);
+            assert_eq!(
+                counts,
+                [HOST_ACCESS_BATCH_PAGES, HOST_ACCESS_BATCH_PAGES, 3]
+            );
             assert_eq!(next, start + pages * hvdef::HV_PAGE_SIZE);
         }
     }
@@ -2351,7 +2353,8 @@ mod tests {
                 batch_start,
                 batch_end,
                 ..
-            } = &error else {
+            } = &error
+            else {
                 panic!("unexpected error: {error}");
             };
             assert_eq!(*actual_start, start);
