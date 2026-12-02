@@ -92,6 +92,12 @@ use zerocopy::byteorder::network_endian::U32;
 
 const VMNIC_CHANNEL_TYPE_GUID: Guid = guid::guid!("f8615163-df3e-46c5-913f-f2d2f965ed0e");
 
+// Legacy NVSP replies use 28 bytes, padded to 32 for VMBus alignment.
+// NVSP 6.1 replies use 40 bytes without extra padding. Keep these expectations
+// independent of production constants so layout regressions cannot change both.
+const EXPECTED_LEGACY_NVSP_WIRE_SIZE: usize = 32;
+const EXPECTED_V61_NVSP_WIRE_SIZE: usize = 40;
+
 enum ChannelResponse {
     Open(bool),
     Close,
@@ -1144,7 +1150,7 @@ fn assert_transmit_status(
         completion.reader(),
         protocol::MESSAGE1_TYPE_SEND_RNDIS_PACKET_COMPLETE,
         protocol::Message1SendRndisPacketComplete { status }.as_bytes(),
-        protocol::PACKET_SIZE_V1.next_multiple_of(8),
+        EXPECTED_LEGACY_NVSP_WIRE_SIZE,
     );
 }
 
@@ -1394,7 +1400,7 @@ impl<'a> TestNicChannel<'a> {
                         status: protocol::Status::SUCCESS,
                     }
                     .as_bytes(),
-                    32,
+                    EXPECTED_LEGACY_NVSP_WIRE_SIZE,
                 );
             }
             _ => panic!("Unexpected packet"),
@@ -2676,7 +2682,7 @@ async fn test_new_subchannel_packet_size(
 }
 
 // Test: Read the first response before any protocol version has taken effect.
-// Expected: INIT_COMPLETE uses the 32-byte aligned legacy wire layout.
+// Expected: INIT_COMPLETE uses legacy NVSP framing with zero padding.
 #[async_test]
 async fn new_worker_without_negotiated_version_uses_v1_packet_size(driver: DefaultDriver) {
     let mut nic = TestNicDevice::new(&driver).await;
@@ -2690,14 +2696,14 @@ async fn new_worker_without_negotiated_version_uses_v1_packet_size(driver: Defau
 // Expected: Its correlated failure completion has legacy framing and zero padding.
 #[async_test]
 async fn new_worker_with_v5_uses_v1_packet_size(driver: DefaultDriver) {
-    test_new_subchannel_packet_size(driver, Version::V5, 32).await;
+    test_new_subchannel_packet_size(driver, Version::V5, EXPECTED_LEGACY_NVSP_WIRE_SIZE).await;
 }
 
 // Test: Negotiate version 6.1 and send an empty packet on a fresh subchannel.
-// Expected: Its correlated failure completion has 40-byte framing and zero padding.
+// Expected: Its correlated failure completion uses NVSP 6.1 framing and zero padding.
 #[async_test]
 async fn new_worker_with_v61_uses_v61_packet_size(driver: DefaultDriver) {
-    test_new_subchannel_packet_size(driver, Version::V61, 40).await;
+    test_new_subchannel_packet_size(driver, Version::V61, EXPECTED_V61_NVSP_WIRE_SIZE).await;
 }
 
 // Test: Negotiate the guest version, NDIS configuration and shared buffers.
@@ -7985,7 +7991,7 @@ async fn tx_inflight_packets_completed_after_endpoint_restart(driver: DefaultDri
                 completion.reader(),
                 protocol::MESSAGE1_TYPE_SEND_RNDIS_PACKET_COMPLETE,
                 &protocol::Status::SUCCESS.0.to_le_bytes(),
-                32,
+                EXPECTED_LEGACY_NVSP_WIRE_SIZE,
             );
         })
         .await
