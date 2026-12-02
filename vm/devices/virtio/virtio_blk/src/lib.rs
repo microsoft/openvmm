@@ -293,12 +293,6 @@ impl VirtioBlkDevice {
             options.io_depth != 0,
             "virtio-blk I/O depth must be nonzero"
         );
-        if let Some(threads) = options.worker_threads {
-            anyhow::ensure!(
-                (1..=options.queue_count).contains(&threads),
-                "virtio-blk worker thread count must be between 1 and the queue count"
-            );
-        }
         let serial = serial.map(parse_serial).transpose()?;
         let sector_count = disk.sector_count();
         let sector_size = disk.sector_size();
@@ -363,18 +357,6 @@ impl VirtioBlkDevice {
 
         let supports_discard = disk.unmap_behavior() != disk_backend::UnmapBehavior::Ignored;
 
-        let drivers: Vec<_> = if let Some(threads) = options.worker_threads {
-            (0..threads)
-                .map(|index| {
-                    driver_source
-                        .builder()
-                        .target_vp(u32::from(index))
-                        .build(format!("virtio-blk-{index}"))
-                })
-                .collect()
-        } else {
-            vec![driver_source.simple()]
-        };
         let workers = (0..options.queue_count)
             .map(|index| QueueWorker {
                 worker: TaskControl::new(BlkWorker {
@@ -385,7 +367,10 @@ impl VirtioBlkDevice {
                     stats: WorkerStats::default(),
                     ios: FuturesUnordered::new(),
                 }),
-                driver: drivers[usize::from(index) % drivers.len()].clone(),
+                driver: driver_source
+                    .builder()
+                    .target_vp(u32::from(index))
+                    .build(format!("virtio-blk-{index}")),
             })
             .collect();
 

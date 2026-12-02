@@ -571,19 +571,13 @@ options:
     #[clap(long = "virtio-blk")]
     pub virtio_blk: Vec<DiskCli>,
 
-    /// Default request queues per native virtio-blk disk (1-256).
+    /// Default request queues and dedicated workers per native virtio-blk disk (1-256).
     #[clap(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=256))]
     pub virtio_blk_queues: u16,
 
     /// Maximum in-flight requests per native virtio-blk queue.
     #[clap(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..))]
     pub virtio_blk_io_depth: u16,
-
-    /// Dedicated host worker threads per native virtio-blk disk (1 to its queue count).
-    ///
-    /// Queues share these threads round-robin. Omit to use the shared executor.
-    #[clap(long, value_parser = clap::value_parser!(u16).range(1..=256))]
-    pub virtio_blk_worker_threads_per_disk: Option<u16>,
 
     /// Attach a vhost-user device via a Unix socket.
     ///
@@ -4607,38 +4601,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(4), Some(1), None]
         );
-    }
-
-    #[test]
-    fn test_virtio_blk_worker_thread_options() {
-        let opt = Options::try_parse_from(["openvmm", "--virtio-blk-queues=4"]).unwrap();
-        assert_eq!(opt.virtio_blk_worker_threads_per_disk, None);
-        let opt = Options::try_parse_from([
-            "openvmm",
-            "--virtio-blk-queues=4",
-            "--virtio-blk-worker-threads-per-disk=2",
-        ])
-        .unwrap();
-        assert_eq!(opt.virtio_blk_queues, 4);
-        assert_eq!(opt.virtio_blk_worker_threads_per_disk, Some(2));
-        for count in [1, 256] {
-            let opt = Options::try_parse_from([
-                "openvmm",
-                "--virtio-blk-queues=256",
-                &format!("--virtio-blk-worker-threads-per-disk={count}"),
-            ])
-            .unwrap();
-            assert_eq!(opt.virtio_blk_worker_threads_per_disk, Some(count));
-        }
-        for count in ["0", "257", "-1"] {
-            assert!(
-                Options::try_parse_from([
-                    "openvmm",
-                    &format!("--virtio-blk-worker-threads-per-disk={count}"),
-                ])
-                .is_err()
-            );
-        }
     }
 
     #[test]
