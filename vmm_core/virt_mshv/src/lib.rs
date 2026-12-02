@@ -7,20 +7,22 @@
 // UNSAFETY: Calling HV APIs and manually managing memory.
 #![expect(unsafe_code)]
 
-#[cfg(guest_arch = "aarch64")]
-mod aarch64;
-#[cfg(guest_arch = "x86_64")]
-mod x86_64;
-
-#[cfg(guest_arch = "aarch64")]
-use aarch64 as arch;
-#[cfg(guest_arch = "x86_64")]
-use x86_64 as arch;
+cfg_select! {
+    guest_arch = "aarch64" => {
+        mod aarch64;
+        use aarch64 as arch;
+    }
+    guest_arch = "x86_64" => {
+        mod x86_64;
+        use x86_64 as arch;
+    }
+}
 
 // irqfd is arch-independent (MSI routing + MSHV_IRQFD), wired up on both
 // x86_64 and aarch64.
 pub mod irqfd;
 
+use anyhow::Context as _;
 use guestmem::DoorbellRegistration;
 use guestmem::GuestMemory;
 use hv1_emulator::message_queues::MessageQueues;
@@ -246,6 +248,28 @@ pub fn is_available() -> Result<bool, Error> {
     }
 }
 
+/// Probes partition scrub support using a temporary, non-isolated partition.
+pub fn is_partition_scrub_available() -> bool {
+    let probe = || -> anyhow::Result<bool> {
+        let hv = LinuxMshv::new().context("open MSHV for partition scrub probe")?;
+        let vmfd = hv
+            .mshv
+            .create_vm()
+            .context("create scrub probe partition")?;
+        vmfd.initialize()
+            .context("initialize scrub probe partition")?;
+        let _vp = vmfd.create_vcpu(0).context("create scrub probe VP")?;
+        scrub_partition(&vmfd).context("scrub probe partition")
+    };
+    match probe() {
+        Ok(supported) => supported,
+        Err(err) => {
+            tracing::warn!(error = &*err, "MSHV partition scrub probe failed");
+            false
+        }
+    }
+}
+
 /// Returns whether MSHV can create SEV-SNP partitions on this machine.
 /// This function currently probes SNP availability by attempting to create
 /// a temporary SNP partition.
@@ -301,6 +325,12 @@ enum MshvIsolationState {
 }
 
 impl MshvIsolationState {
+    fn supports_device_memory(&self) -> bool {
+        // TODO: Track device backing separately from SNP RAM before supporting
+        // it, so it cannot become private or receive SNP host-access operations.
+        matches!(self, Self::None)
+    }
+
     #[cfg(guest_arch = "x86_64")]
     fn initial_vp_state_source(&self) -> virt::InitialVpStateSource {
         match self {
@@ -569,7 +599,7 @@ impl MshvPartitionInner {
         let mut args = mshv_root_hvcall {
             code: hvdef::HypercallCode::HvCallPostMessageDirect.0,
             in_sz: size_of::<hvdef::hypercall::PostMessageDirect>() as u16,
-            in_ptr: std::ptr::addr_of!(post_message) as u64,
+            in_ptr: (&raw const post_message) as u64,
             ..Default::default()
         };
         self.vmfd.hvcall(&mut args)
@@ -598,8 +628,8 @@ impl MshvPartitionInner {
             code: hvdef::HypercallCode::HvCallSignalEventDirect.0,
             in_sz: size_of::<hvdef::hypercall::SignalEventDirect>() as u16,
             out_sz: size_of::<hvdef::hypercall::SignalEventDirectOutput>() as u16,
-            in_ptr: std::ptr::addr_of!(input) as u64,
-            out_ptr: std::ptr::addr_of_mut!(output) as u64,
+            in_ptr: (&raw const input) as u64,
+            out_ptr: (&raw mut output) as u64,
             ..Default::default()
         };
         self.vmfd.hvcall(&mut args)
@@ -634,8 +664,10 @@ impl MshvVpRunner<'_> {
             unsafe { std::mem::transmute::<mshv_bindings::hv_message, HvMessage>(msg) }
         })
     }
+}
 
-    #[cfg(guest_arch = "x86_64")]
+#[cfg(guest_arch = "x86_64")]
+impl MshvVpRunner<'_> {
     fn reg_page(&mut self) -> &mut hvdef::HvX64RegisterPage {
         let page = self
             .reg_page
@@ -646,7 +678,6 @@ impl MshvVpRunner<'_> {
         unsafe { &mut *page }
     }
 
-    #[cfg(guest_arch = "x86_64")]
     fn ghcb_page(&mut self) -> Option<&mut x86defs::snp::GhcbPage> {
         // SAFETY: The mapped page is owned by the mutably borrowed processor
         // binder and remains valid for this processor borrow.
@@ -742,6 +773,29 @@ impl MshvProcessor<'_> {
         inner.reset();
         *deliverability_notifications = HvDeliverabilityNotificationsRegister::new();
     }
+}
+
+#[track_caller]
+fn handle_invalid_vp_register_exit(
+    vp_index: VpIndex,
+    exit: &HvMessage,
+    dev: &impl CpuIo,
+) -> VpHaltReason {
+    let error: Error =
+        if usize::from(exit.header.len) != size_of::<hvdef::HvInvalidVpRegisterMessage>() {
+            ErrorInner::InvalidVpRegisterMessage {
+                vp_index: vp_index.index(),
+                payload_len: exit.header.len,
+            }
+            .into()
+        } else {
+            let message = exit.as_message::<hvdef::HvInvalidVpRegisterMessage>();
+            ErrorInner::InvalidVpRegisterValue {
+                vp_index: message.vp_index,
+            }
+            .into()
+        };
+    dev.fatal_error(error.into())
 }
 
 impl virt::Processor for MshvProcessor<'_> {
@@ -880,6 +934,10 @@ impl<T: Into<ErrorInner>> From<T> for Error {
 enum ErrorInner {
     #[error("operation not supported")]
     NotSupported,
+    #[error("VP {vp_index} reported an invalid register value")]
+    InvalidVpRegisterValue { vp_index: u32 },
+    #[error("invalid VP register message payload length {payload_len} for VP {vp_index}")]
+    InvalidVpRegisterMessage { vp_index: u32, payload_len: u8 },
     #[error("create_vm failed")]
     CreateVMFailed(#[source] KernelError),
     #[error("failed to initialize VM")]
@@ -1085,6 +1143,10 @@ struct MshvMemoryRange {
 }
 
 impl virt::PartitionMemoryMapper for MshvPartition {
+    fn supports_device_memory(&self) -> bool {
+        self.inner.isolation.supports_device_memory()
+    }
+
     fn memory_mapper(&self, vtl: Vtl) -> Arc<dyn virt::PartitionMemoryMap> {
         assert_eq!(vtl, Vtl::Vtl0);
         self.inner.clone()
@@ -1102,16 +1164,9 @@ impl virt::PartitionMemoryMapper for MshvPartition {
 // TODO: figure out a better abstraction that also works for KVM and WHP.
 impl virt::PartitionHostAccess for MshvPartitionInner {
     fn acquire_host_access(&self, _addr: u64, _size: u64, _write: bool) -> anyhow::Result<()> {
-        // TODO: The current prototype only provides the acquisition half of
-        // the host-visibility lifecycle. This is sufficient for single-threaded
-        // bring-up with no concurrent page-state changes, but the GPA attribute
-        // intercept revocation path must share serialized state with
-        // acquire_snp_host_access before concurrent use is safe.
-        // TODO: Investigate whether MSHV supports read-only host-access
-        // requests and use `_write` to avoid granting write access for reads.
         #[cfg(guest_arch = "x86_64")]
-        if self.isolation.snp().is_some() {
-            return arch::acquire_snp_host_access(self, _addr, _size);
+        if let Some(snp) = self.isolation.snp() {
+            return snp.acquire_host_access(self, _addr, _size, _write);
         }
         anyhow::bail!("acquiring host access is not supported")
     }
@@ -1426,5 +1481,131 @@ impl GuestEventPort for MshvGuestEventPort {
     fn set_target_vp(&mut self, vp: u32) -> Result<(), vmcore::synic::HypervisorError> {
         self.params.lock().vp = VpIndex::new(vp);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::cell::RefCell;
+    use test_with_tracing::test;
+    use zerocopy::IntoBytes;
+
+    struct TestCpuIo {
+        error: RefCell<Option<Box<dyn std::error::Error + Send + Sync>>>,
+        halt: Cell<Option<VpHaltReason>>,
+    }
+
+    impl TestCpuIo {
+        fn new(halt: Option<VpHaltReason>) -> Self {
+            Self {
+                error: RefCell::new(None),
+                halt: Cell::new(halt),
+            }
+        }
+    }
+
+    impl CpuIo for TestCpuIo {
+        fn is_mmio(&self, _address: u64) -> bool {
+            unreachable!()
+        }
+
+        fn acknowledge_pic_interrupt(&self) -> Option<u8> {
+            unreachable!()
+        }
+
+        fn handle_eoi(&self, _irq: u32) {
+            unreachable!()
+        }
+
+        async fn read_mmio(&self, _vp: VpIndex, _address: u64, _data: &mut [u8]) {
+            unreachable!()
+        }
+
+        async fn write_mmio(&self, _vp: VpIndex, _address: u64, _data: &[u8]) {
+            unreachable!()
+        }
+
+        async fn read_io(&self, _vp: VpIndex, _port: u16, _data: &mut [u8]) {
+            unreachable!()
+        }
+
+        async fn write_io(&self, _vp: VpIndex, _port: u16, _data: &[u8]) {
+            unreachable!()
+        }
+
+        fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
+            assert!(self.error.replace(Some(error)).is_none());
+            self.halt.take().expect("test fatal policy panic")
+        }
+    }
+
+    fn invalid_vp_register_exit(vp_index: u32) -> HvMessage {
+        let payload = hvdef::HvInvalidVpRegisterMessage {
+            vp_index,
+            reserved: 0,
+        };
+        HvMessage::new(
+            HvMessageType::HvMessageTypeInvalidVpRegisterValue,
+            0,
+            payload.as_bytes(),
+        )
+    }
+
+    #[test]
+    fn invalid_vp_register_exit_reports_vp_and_preserves_policy() {
+        for halt in [VpHaltReason::SingleStep, VpHaltReason::Reset] {
+            let expected = std::mem::discriminant(&halt);
+            let dev = TestCpuIo::new(Some(halt));
+            let exit = invalid_vp_register_exit(7);
+
+            let halt = handle_invalid_vp_register_exit(VpIndex::new(3), &exit, &dev);
+            assert_eq!(std::mem::discriminant(&halt), expected);
+            let error = dev.error.into_inner().unwrap().downcast::<Error>().unwrap();
+            assert!(matches!(
+                &error.0,
+                ErrorInner::InvalidVpRegisterValue { vp_index: 7 }
+            ));
+            assert_eq!(error.to_string(), "VP 7 reported an invalid register value");
+        }
+    }
+
+    #[test]
+    fn invalid_vp_register_exit_validates_payload_lengths() {
+        let expected_len = size_of::<hvdef::HvInvalidVpRegisterMessage>();
+        for payload_len in 0..=u8::MAX {
+            let dev = TestCpuIo::new(Some(VpHaltReason::SingleStep));
+            let mut exit = invalid_vp_register_exit(7);
+            exit.header.len = payload_len;
+
+            assert!(matches!(
+                handle_invalid_vp_register_exit(VpIndex::new(3), &exit, &dev),
+                VpHaltReason::SingleStep
+            ));
+            let error = dev.error.into_inner().unwrap().downcast::<Error>().unwrap();
+            if usize::from(payload_len) == expected_len {
+                assert!(matches!(
+                    &error.0,
+                    ErrorInner::InvalidVpRegisterValue { vp_index: 7 }
+                ));
+            } else {
+                assert!(matches!(
+                    &error.0,
+                    ErrorInner::InvalidVpRegisterMessage {
+                        vp_index: 3,
+                        payload_len: actual,
+                    } if *actual == payload_len
+                ));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "test fatal policy panic")]
+    fn invalid_vp_register_exit_preserves_panicking_policy() {
+        let dev = TestCpuIo::new(None);
+        let _ =
+            handle_invalid_vp_register_exit(VpIndex::new(7), &invalid_vp_register_exit(7), &dev);
     }
 }

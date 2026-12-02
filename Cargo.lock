@@ -105,6 +105,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vmcore",
+ "x86defs",
  "zerocopy",
 ]
 
@@ -288,12 +289,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
-name = "base64"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
 name = "base64-serde"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -374,15 +369,6 @@ dependencies = [
  "radium",
  "tap",
  "wyz",
-]
-
-[[package]]
-name = "block-buffer"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
-dependencies = [
- "generic-array",
 ]
 
 [[package]]
@@ -1025,15 +1011,6 @@ checksum = "5ef0c543070d296ea414df2dd7625d1b24866ce206709d8a4a424f28377f5861"
 
 [[package]]
 name = "cpufeatures"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "cpufeatures"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
@@ -1181,11 +1158,12 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rsa",
- "sha1 0.11.0",
- "sha2 0.11.0",
+ "sha1",
+ "sha2",
  "signature",
  "symcrypt",
  "thiserror 2.0.16",
+ "widestring",
  "windows 0.62.0",
  "windows-result 0.4.0",
  "x509-cert",
@@ -1204,16 +1182,6 @@ dependencies = [
  "rand_core 0.10.1",
  "serdect",
  "zeroize",
-]
-
-[[package]]
-name = "crypto-common"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
-dependencies = [
- "generic-array",
- "typenum",
 ]
 
 [[package]]
@@ -1444,10 +1412,13 @@ dependencies = [
  "guid",
  "inspect",
  "inspect_proto",
+ "mesh",
  "mesh_rpc",
  "pal_async",
  "powershell_builder",
  "socket2",
+ "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "unix_socket",
  "vmsocket",
@@ -1489,7 +1460,9 @@ dependencies = [
  "profiler_worker",
  "safe_intrinsics",
  "socket2",
+ "tempfile",
  "term",
+ "test_with_tracing",
  "tracing",
  "underhill_confidentiality",
  "unix_socket",
@@ -1504,23 +1477,13 @@ checksum = "ab03c107fafeb3ee9f5925686dbb7a73bc76e3932abb0d2b365cb64b169cf04c"
 
 [[package]]
 name = "digest"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
-dependencies = [
- "block-buffer 0.10.4",
- "crypto-common 0.1.7",
-]
-
-[[package]]
-name = "digest"
 version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4850db49bf08e663084f7fb5c87d202ef91a3907271aff24a94eb97ff039153c"
 dependencies = [
- "block-buffer 0.12.0",
+ "block-buffer",
  "const-oid",
- "crypto-common 0.2.1",
+ "crypto-common",
 ]
 
 [[package]]
@@ -1690,6 +1653,7 @@ dependencies = [
  "scsi_buffers",
  "storage_tests",
  "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "vm_resource",
 ]
@@ -1842,6 +1806,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.16",
  "vm_resource",
+ "widestring",
  "windows-sys 0.61.0",
  "zerocopy",
 ]
@@ -2033,28 +1998,6 @@ name = "endian-type"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c34f04666d835ff5d62e058c3995147c06f42fe86ff053337632bca83e42702d"
-
-[[package]]
-name = "enum-display-derive"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f16ef37b2a9b242295d61a154ee91ae884afff6b8b933b486b12481cc58310ca"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
-name = "enum-primitive-derive"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba7795da175654fe16979af73f81f26a8ea27638d8d9823d317016888a63dc4c"
-dependencies = [
- "num-traits",
- "quote",
- "syn 2.0.106",
-]
 
 [[package]]
 name = "enumflags2"
@@ -2332,7 +2275,6 @@ dependencies = [
  "vmcore",
  "vmm_core",
  "watchdog_core",
- "wchar",
  "zerocopy",
 ]
 
@@ -2536,10 +2478,9 @@ dependencies = [
  "petri_artifacts_core",
  "petri_artifacts_vmm_test",
  "powershell_builder",
- "rpm",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2",
  "target-lexicon",
  "tempfile",
  "test_with_tracing",
@@ -3088,16 +3029,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "generic-array"
-version = "0.14.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
-dependencies = [
- "typenum",
- "version_check",
-]
-
-[[package]]
 name = "get_helpers"
 version = "0.0.0"
 dependencies = [
@@ -3557,7 +3488,6 @@ dependencies = [
  "ucs2 0.0.0",
  "uefi_nvram_storage",
  "vmcore",
- "wchar",
  "zerocopy",
 ]
 
@@ -3829,6 +3759,7 @@ dependencies = [
  "static_assertions",
  "tempfile",
  "virt",
+ "widestring",
  "zerocopy",
 ]
 
@@ -3857,6 +3788,7 @@ dependencies = [
  "vmbus_channel",
  "vmbus_ring",
  "vmcore",
+ "widestring",
  "zerocopy",
 ]
 
@@ -4051,7 +3983,7 @@ dependencies = [
  "igvm_defs",
  "open-enum",
  "range_map_vec",
- "sha2 0.11.0",
+ "sha2",
  "static_assertions",
  "thiserror 2.0.16",
  "tracing",
@@ -4098,10 +4030,10 @@ dependencies = [
  "serde",
  "serde_json",
  "test_with_tracing",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "underhill_confidentiality",
- "vm_topology",
  "x86defs",
  "zerocopy",
 ]
@@ -4115,7 +4047,9 @@ dependencies = [
  "product_policy",
  "serde",
  "serde_json",
+ "test_with_tracing",
  "thiserror 2.0.16",
+ "toml_edit",
 ]
 
 [[package]]
@@ -4285,6 +4219,7 @@ dependencies = [
  "parking_lot",
  "pci_core",
  "thiserror 2.0.16",
+ "vmcore",
 ]
 
 [[package]]
@@ -4299,6 +4234,7 @@ dependencies = [
  "ipmi_protocol",
  "local_clock",
  "mesh",
+ "pal_async",
  "parking_lot",
  "test_with_tracing",
  "thiserror 2.0.16",
@@ -4335,15 +4271,6 @@ name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
 dependencies = [
  "either",
 ]
@@ -4417,18 +4344,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "keccak"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
-dependencies = [
- "cpufeatures 0.2.17",
-]
-
-[[package]]
 name = "kmsg"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "thiserror 2.0.16",
 ]
 
@@ -4740,6 +4659,7 @@ name = "make_imc_hive"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "widestring",
  "windows-sys 0.61.0",
 ]
 
@@ -4811,6 +4731,7 @@ dependencies = [
  "slab",
  "sparse_mmap",
  "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "virt",
@@ -4940,6 +4861,7 @@ dependencies = [
  "mesh_remote",
  "pal",
  "pal_async",
+ "sandbox",
  "slab",
  "tempfile",
  "test_with_tracing",
@@ -5418,6 +5340,7 @@ dependencies = [
  "vmbus_core",
  "vmbus_ring",
  "vmcore",
+ "widestring",
  "zerocopy",
 ]
 
@@ -5478,15 +5401,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nom"
-version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "nostd_spin_channel"
 version = "0.0.0"
 dependencies = [
@@ -5510,80 +5424,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a28e057d01f97e61255210fcff094d74ed0466038633e95017f5beb68e4399"
 dependencies = [
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "num"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
-dependencies = [
- "num-bigint",
- "num-complex",
- "num-integer",
- "num-iter",
- "num-rational",
- "num-traits",
-]
-
-[[package]]
-name = "num-bigint"
-version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
-dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-complex"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "num-derive"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.4",
-]
-
-[[package]]
-name = "num-integer"
-version = "0.1.47"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "num-iter"
-version = "0.1.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
-dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-rational"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
-dependencies = [
- "num-bigint",
- "num-integer",
- "num-traits",
 ]
 
 [[package]]
@@ -5946,7 +5786,7 @@ dependencies = [
  "minimal_rt_build",
  "page_table",
  "safe_intrinsics",
- "sha2 0.11.0",
+ "sha2",
  "sidecar_defs",
  "static_assertions",
  "string_page_buf",
@@ -5985,6 +5825,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "futures",
+ "guid",
  "hcl",
  "hvdef",
  "inspect",
@@ -6403,6 +6244,7 @@ dependencies = [
  "dirs",
  "disk_backend_resources",
  "disk_crypt_resources",
+ "disk_vhdmp",
  "firmware_uefi_resources",
  "floppy_resources",
  "framebuffer",
@@ -6460,6 +6302,7 @@ dependencies = [
  "uidevices_resources",
  "unicycle",
  "unix_socket",
+ "usb_config_resources",
  "vfio_assigned_device_resources",
  "video_core",
  "virt_whp",
@@ -6563,6 +6406,7 @@ dependencies = [
  "fs-err",
  "hypervisor_resources",
  "test_with_tracing",
+ "virt_kvm",
  "virt_mshv",
  "virt_whp",
  "vm_resource",
@@ -6738,20 +6582,17 @@ dependencies = [
 name = "pal"
 version = "0.0.0"
 dependencies = [
- "caps",
  "fs-err",
  "getrandom 0.4.2",
  "headervec",
- "landlock",
  "libc",
  "ntapi",
  "pal_event",
- "seccompiler",
+ "sandbox",
  "socket2",
  "tempfile",
  "test_with_tracing",
  "thiserror 2.0.16",
- "tracing",
  "widestring",
  "winapi",
  "windows 0.62.0",
@@ -7091,7 +6932,6 @@ dependencies = [
  "openvmm_helpers",
  "openvmm_hypervisors",
  "openvmm_pcat_locator",
- "pal",
  "pal_async",
  "parking_lot",
  "petri_artifact_resolver_openvmm_known_paths",
@@ -7108,7 +6948,7 @@ dependencies = [
  "serial_16550_resources",
  "serial_core",
  "serial_socket",
- "sha2 0.11.0",
+ "sha2",
  "smbios_defs",
  "sparse_mmap",
  "storvsp_resources",
@@ -7247,7 +7087,6 @@ dependencies = [
  "libc",
  "mesh",
  "mesh_remote",
- "pal",
  "pal_async",
  "parking_lot",
  "pipette_protocol",
@@ -7397,6 +7236,7 @@ dependencies = [
  "fs-err",
  "gptman",
  "guid",
+ "mesh",
  "openvmm_defs",
  "openvmm_helpers",
  "pal_async",
@@ -7741,40 +7581,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
-name = "rpm"
-version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b68d6a873fc57050cd7181cb0ec94c0a3bf0b7b1c558567ea78a4c871dca8b"
-dependencies = [
- "base64 0.23.1",
- "bitflags 2.13.2",
- "digest 0.10.7",
- "enum-display-derive",
- "enum-primitive-derive",
- "hex",
- "itertools 0.15.0",
- "log",
- "memchr",
- "nom",
- "num",
- "num-derive",
- "num-traits",
- "rpm-version",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "sha3",
- "thiserror 2.0.16",
- "zeroize",
- "zstd",
-]
-
-[[package]]
-name = "rpm-version"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61e5905b7c264d3aec4c631f6a90f0b68bec5bcf9dc0be2bb793c4cf797eae7d"
-
-[[package]]
 name = "rsa"
 version = "0.10.0-rc.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7783,11 +7589,11 @@ dependencies = [
  "const-oid",
  "crypto-bigint",
  "crypto-primes",
- "digest 0.11.2",
+ "digest",
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2 0.11.0",
+ "sha2",
  "signature",
  "spki",
  "zeroize",
@@ -7914,6 +7720,7 @@ version = "0.0.0"
 name = "safeatomic"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "zerocopy",
 ]
 
@@ -7924,6 +7731,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandbox"
+version = "0.0.0"
+dependencies = [
+ "caps",
+ "fs-err",
+ "landlock",
+ "libc",
+ "seccompiler",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracing",
 ]
 
 [[package]]
@@ -8118,6 +7939,7 @@ dependencies = [
  "guid",
  "serde",
  "serde_json",
+ "test_with_tracing",
 ]
 
 [[package]]
@@ -8324,35 +8146,13 @@ dependencies = [
 
 [[package]]
 name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.0",
- "digest 0.11.2",
-]
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
@@ -8362,18 +8162,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.0",
- "digest 0.11.2",
-]
-
-[[package]]
-name = "sha3"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
-dependencies = [
- "digest 0.10.7",
- "keccak",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
@@ -8424,6 +8214,7 @@ dependencies = [
  "pal_async",
  "parking_lot",
  "sidecar_defs",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "zerocopy",
@@ -8475,7 +8266,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
- "digest 0.11.2",
+ "digest",
  "rand_core 0.10.1",
 ]
 
@@ -8568,12 +8359,15 @@ dependencies = [
  "acpi_spec",
  "arrayvec",
  "fdt",
+ "guid",
  "loader_defs",
  "memory_range",
  "minimal_rt",
  "minimal_rt_build",
+ "parking_lot",
  "test_with_tracing",
  "thiserror 2.0.16",
+ "uefi_specs",
  "x86defs",
  "zerocopy",
 ]
@@ -8900,15 +8694,19 @@ dependencies = [
  "inspect",
  "pal_async",
  "parking_lot",
+ "test_with_tracing",
 ]
 
 [[package]]
 name = "tdcall"
 version = "0.0.0"
 dependencies = [
+ "cvm_tracing",
  "hvdef",
  "memory_range",
+ "test_with_tracing",
  "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
  "x86defs",
 ]
@@ -8932,8 +8730,16 @@ name = "tdisp_lstoraccel"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "disklayer_ram",
+ "mesh_protobuf",
  "nvme_spec",
+ "pal_async",
  "tdisp",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "vmcore",
+ "vmgs",
+ "vmgs_broker",
  "zerocopy",
 ]
 
@@ -9033,6 +8839,7 @@ dependencies = [
  "test_with_tracing",
  "tracing",
  "tracing-subscriber",
+ "widestring",
  "windows-sys 0.61.0",
 ]
 
@@ -9617,7 +9424,6 @@ dependencies = [
  "ucs2 0.0.0",
  "uefi_specs",
  "vmcore",
- "wchar",
  "zerocopy",
 ]
 
@@ -9631,7 +9437,7 @@ dependencies = [
  "open_enum",
  "static_assertions",
  "ucs2 0.0.0",
- "wchar",
+ "widestring",
  "zerocopy",
 ]
 
@@ -9837,7 +9643,6 @@ dependencies = [
  "pal_async",
  "pal_uring",
  "parking_lot",
- "pci_core",
  "product_policy",
  "profiler_worker",
  "safe_intrinsics",
@@ -9923,11 +9728,15 @@ dependencies = [
  "guid",
  "libc",
  "pal_async",
+ "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "tracing-subscriber",
  "underhill_confidentiality",
  "vmbus_async",
+ "vmbus_channel",
+ "vmbus_ring",
  "vmbus_user_channel",
  "zerocopy",
 ]
@@ -9991,6 +9800,7 @@ dependencies = [
  "pal_async",
  "parking_lot",
  "sparse_mmap",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10090,6 +9900,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
+name = "usb_config_resources"
+version = "0.0.0"
+dependencies = [
+ "mesh",
+ "test_with_tracing",
+ "vm_resource",
+]
+
+[[package]]
 name = "user_driver"
 version = "0.0.0"
 dependencies = [
@@ -10157,12 +9976,6 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
-
-[[package]]
-name = "version_check"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfio-bindings"
@@ -10237,7 +10050,9 @@ dependencies = [
  "pal_async",
  "parking_lot",
  "pci_core",
+ "sparse_mmap",
  "task_control",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "video_core",
@@ -10282,6 +10097,7 @@ dependencies = [
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
+ "widestring",
  "windows 0.62.0",
  "zerocopy",
 ]
@@ -10372,6 +10188,7 @@ dependencies = [
  "inspect",
  "memory_range",
  "mesh_protobuf",
+ "pal_async",
  "pal_event",
  "parking_lot",
  "pci_core",
@@ -10508,10 +10325,10 @@ dependencies = [
  "pal_async",
  "pal_uring",
  "parking_lot",
- "pci_core",
  "safe_intrinsics",
  "safeatomic",
  "sidecar_client",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10552,6 +10369,7 @@ dependencies = [
  "hvdef",
  "inspect",
  "inspect_counters",
+ "pal_async",
  "parking_lot",
  "test_with_tracing",
  "thiserror 2.0.16",
@@ -10586,6 +10404,7 @@ dependencies = [
  "hvdef",
  "iced-x86",
  "pal_async",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10679,8 +10498,10 @@ dependencies = [
  "guestmem",
  "inspect",
  "inspect_counters",
+ "mesh",
  "pal_async",
  "pal_event",
+ "parking_lot",
  "pci_core",
  "scsi_buffers",
  "task_control",
@@ -10775,7 +10596,6 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blocking",
- "fs-err",
  "futures",
  "guestmem",
  "inspect",
@@ -11343,6 +11163,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vm_resource",
+ "x86defs",
  "zerocopy",
 ]
 
@@ -11576,7 +11397,6 @@ name = "vmm_test_igvm_agent"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "pal",
  "tracing",
 ]
 
@@ -11602,6 +11422,7 @@ dependencies = [
  "disk_backend",
  "disk_backend_resources",
  "disk_vhd1",
+ "disk_vhdmp",
  "disk_vmdk",
  "fs-err",
  "futures",
@@ -11655,6 +11476,7 @@ dependencies = [
  "vmgs_resources",
  "vmm_test_igvm_agent",
  "vmm_test_macros",
+ "windows-sys 0.61.0",
  "x509-cert",
  "x86defs",
  "zerocopy",
@@ -11685,12 +11507,14 @@ dependencies = [
  "ide",
  "inspect",
  "inspect_counters",
+ "memory_range",
  "mesh",
  "missing_dev",
  "pal_async",
  "parking_lot",
  "paste",
  "pci_bus",
+ "pci_core",
  "pcie",
  "range_map_vec",
  "state_unit",
@@ -12129,26 +11953,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wchar"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8be48fe4c433c0d4aa71bb8759c5f7b1da6dacb1b99998566ebe16503f6a59c"
-dependencies = [
- "wchar-impl",
-]
-
-[[package]]
-name = "wchar-impl"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "075c93156fed21f9dab57af5e81604d0fdb67432c919a8c1f78bb979f06a3d25"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "web-time"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12188,6 +11992,7 @@ dependencies = [
  "criterion",
  "guid",
  "pal",
+ "widestring",
  "windows-sys 0.61.0",
 ]
 
@@ -12774,7 +12579,7 @@ checksum = "1e21aad3a769f25f3d2d0cbf30ea8b50a1d602354bd6ab687fad112821608ba6"
 dependencies = [
  "const-oid",
  "der",
- "sha1 0.11.0",
+ "sha1",
  "signature",
  "spki",
 ]
@@ -12809,6 +12614,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "iced-x86",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "x86defs",
@@ -12896,31 +12702,3 @@ name = "zeroize"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ced3678a2879b30306d323f4542626697a464a97c0a07c9aebf7ebca65cd4dde"
-
-[[package]]
-name = "zstd"
-version = "0.14.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70"
-dependencies = [
- "zstd-safe",
-]
-
-[[package]]
-name = "zstd-safe"
-version = "8.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ded520f16b29e1a9b771c722221b2b0a0398c2316d9bb3c42b458a5414d7434b"
-dependencies = [
- "zstd-sys",
-]
-
-[[package]]
-name = "zstd-sys"
-version = "2.1.2+zstd.1.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3"
-dependencies = [
- "cc",
- "pkg-config",
-]

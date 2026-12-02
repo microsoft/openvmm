@@ -294,10 +294,6 @@ impl virt::Partition for HvfPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, _request: virt::irqcon::MsiRequest) {
-        tracelimit::warn_ratelimited!("msis not supported");
-    }
-
     fn request_yield(&self, vp_index: VpIndex) {
         let vp = &self.inner.vps[vp_index.index() as usize];
         if vp.needs_yield.request_yield() {
@@ -926,6 +922,20 @@ impl HvfProcessor<'_> {
                 // SAFETY: no requirements.
                 unsafe { abi::mach_absolute_time() }.wrapping_sub(offset)
             }
+            // HVF does not virtualize the PMU and the ID register policy hides
+            // it, but the Windows arm64 boot manager reads the cycle counter
+            // anyway and divides by its delta when calibrating. A constant
+            // zero makes it fault with a divide-by-zero `brk #0xf004` before
+            // the kernel is loaded. Report a counter that advances at roughly
+            // 1 GHz, derived from the 24 MHz host timebase.
+            //
+            // TODO: this is a stopgap. Emulate the cycle counter properly:
+            // honor PMCR_EL0.{E,C}, PMCNTENSET_EL0.C and PMCCFILTR_EL0, and
+            // keep per-VP counter state so it survives save/restore.
+            SystemReg::PMCCNTR_EL0 => {
+                // SAFETY: no requirements.
+                unsafe { abi::mach_absolute_time() }.wrapping_mul(42)
+            }
             _ => return Ok(None),
         };
         Ok(Some(value))
@@ -1310,7 +1320,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                                 let mut data = u64::from_ne_bytes(data);
                                 if sign_extend {
                                     let shift = 64 - len * 8;
-                                    data = ((data as i64) << shift >> shift) as u64;
+                                    data = ((data.cast_signed() << shift) >> shift).cast_unsigned();
                                     if !iss.sf() {
                                         data &= 0xffffffff;
                                     }

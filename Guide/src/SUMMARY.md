@@ -153,6 +153,7 @@
     - [Consomme](./reference/backends/consomme.md)
 - [Architecture](./reference/architecture.md)
   - [Timekeeping](./reference/architecture/timekeeping.md)
+  - [Worker Sandboxing](./reference/architecture/sandbox.md)
   - [OpenVMM Architecture](./reference/architecture/openvmm.md)
     - [Memory Layout](./reference/architecture/openvmm/memory-layout.md)
     - [Memory Backing](./reference/architecture/openvmm/memory-backing.md)
@@ -175,6 +176,7 @@
     - [Sidecar](./reference/architecture/openhcl/sidecar.md)
     - [CPU Scheduling](./reference/architecture/openhcl/cpu_scheduling.md)
     - [IGVM](./reference/architecture/openhcl/igvm.md)
+    - [Measured Product Policy](./reference/architecture/openhcl/product_policy.md)
   - [Device Architecture](./reference/architecture/devices.md)
     - [Storage Pipeline](./reference/architecture/devices/storage.md)
 

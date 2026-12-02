@@ -10,6 +10,7 @@ use super::object_cache::ObjectCache;
 use super::object_cache::ObjectId;
 use super::va_mapper::MapperRole;
 use super::va_mapper::VaMapper;
+use super::va_mapper::VaMapperConfig;
 use super::va_mapper::VaMapperError;
 use crate::RemoteProcess;
 use crate::region_manager::MappingType;
@@ -40,6 +41,14 @@ pub struct MappingManager {
     client: MappingManagerClient,
 }
 
+/// Fixed capabilities for a mapping manager and its mappers.
+pub struct MappingManagerConfig {
+    /// Whether the partition resolves guest-memory faults.
+    pub supports_memory_fault_resolution: bool,
+    /// Whether guest pages can be locked for direct access.
+    pub supports_locking: bool,
+}
+
 impl MappingManager {
     /// Returns a new mapping manager (mapping addresses up to `max_addr`) and
     /// its primary VA mapper.
@@ -60,9 +69,14 @@ impl MappingManager {
         spawn: impl Spawn,
         max_addr: u64,
         minimum_va_alignment: Option<usize>,
-        supports_memory_fault_resolution: bool,
+        config: MappingManagerConfig,
     ) -> Result<(Self, Arc<VaMapper>), VaMapperError> {
-        let this = Self::new_bare(spawn, max_addr, minimum_va_alignment);
+        let this = Self::new_bare(
+            spawn,
+            max_addr,
+            minimum_va_alignment,
+            config.supports_locking,
+        );
         // Create the primary mapper as part of construction. Being first, it is
         // the instance the shared cache hands to every later `new_mapper` in
         // this process.
@@ -71,7 +85,7 @@ impl MappingManager {
             .get_or_create_mapper(
                 true,
                 MapperRole::Primary {
-                    supports_memory_fault_resolution,
+                    supports_memory_fault_resolution: config.supports_memory_fault_resolution,
                 },
             )
             .await?;
@@ -80,7 +94,12 @@ impl MappingManager {
 
     /// Spawns the manager task and builds the client, without creating a primary
     /// mapper.
-    fn new_bare(spawn: impl Spawn, max_addr: u64, minimum_va_alignment: Option<usize>) -> Self {
+    fn new_bare(
+        spawn: impl Spawn,
+        max_addr: u64,
+        minimum_va_alignment: Option<usize>,
+        supports_locking: bool,
+    ) -> Self {
         let (req_send, mut req_recv) = mesh::mpsc_channel();
         spawn
             .spawn("mapping_manager", {
@@ -96,6 +115,7 @@ impl MappingManager {
                 req_send,
                 max_addr,
                 minimum_va_alignment,
+                supports_locking,
             },
         }
     }
@@ -109,7 +129,7 @@ impl MappingManager {
         max_addr: u64,
         minimum_va_alignment: Option<usize>,
     ) -> Self {
-        Self::new_bare(spawn, max_addr, minimum_va_alignment)
+        Self::new_bare(spawn, max_addr, minimum_va_alignment, true)
     }
 
     /// Returns an object used to access the mapping manager, potentially from a
@@ -126,6 +146,8 @@ pub struct MappingManagerClient {
     id: ObjectId,
     max_addr: u64,
     minimum_va_alignment: Option<usize>,
+    // Carried over mesh so every mapper has the same fixed locking support.
+    supports_locking: bool,
 }
 
 static MAPPER_CACHE: ObjectCache<VaMapper> = ObjectCache::new();
@@ -178,8 +200,11 @@ impl MappingManagerClient {
                     self.max_addr,
                     None,
                     self.minimum_va_alignment,
-                    eager,
-                    role,
+                    VaMapperConfig {
+                        eager,
+                        role,
+                        supports_locking: self.supports_locking,
+                    },
                 )
                 .await
             })
@@ -216,13 +241,16 @@ impl MappingManagerClient {
                 self.max_addr,
                 Some(process),
                 self.minimum_va_alignment,
-                true, // eager — remote mappers used for partition mappings
-                // Secondary: this backs a partition from a remote process, but
-                // the soft-large-page work (deferred protect, first-write 2 MB
-                // populate, fault resolution) runs on the single primary mapper
-                // in the owning process. This mapper shares the same section
-                // pages, so it just maps them plain read-write 4 KB.
-                MapperRole::Secondary,
+                VaMapperConfig {
+                    eager: true, // eager — remote mappers used for partition mappings
+                    // Secondary: this backs a partition from a remote process, but
+                    // the soft-large-page work (deferred protect, first-write 2 MB
+                    // populate, fault resolution) runs on the single primary mapper
+                    // in the owning process. This mapper shares the same section
+                    // pages, so it just maps them plain read-write 4 KB.
+                    role: MapperRole::Secondary,
+                    supports_locking: self.supports_locking,
+                },
             )
             .await?,
         ))
@@ -315,6 +343,16 @@ struct Mapping {
     active_mappers: Vec<MapperId>,
 }
 
+/// Controls whether writes to a file-backed mapping reach the file.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FileMappingMode {
+    /// Writes go to the file and are visible through every mapping of it.
+    Shared,
+    /// Reads see the file's contents, but writes go to pages private to the
+    /// mapping and never reach the file.
+    CopyOnWrite,
+}
+
 /// How a guest memory mapping is backed by host memory.
 #[derive(Debug, MeshPayload, Clone)]
 pub enum MappingBacking {
@@ -323,6 +361,23 @@ pub enum MappingBacking {
     /// same physical pages are shared across all mappers (and shareable with
     /// other processes via `GuestMemorySharing`).
     File {
+        /// The OS object to map.
+        mappable: Mappable,
+        /// The file offset into `mappable`.
+        file_offset: u64,
+    },
+    /// Backed by a file mapped privately copy-on-write. The mapping reads the
+    /// file's contents, but writes go to pages private to the VA mapper's
+    /// address space and never reach the file.
+    ///
+    /// Like [`Private`](Self::Private) memory, the written pages exist only in
+    /// one mapper, so this backing is subject to the same single-mapper
+    /// restriction. A second mapper, or a DMA target or process that mapped
+    /// `mappable` itself, would see the file's contents instead of those
+    /// writes. [`mappable`](Self::mappable) therefore does not expose the
+    /// object: the mapping is never shared through `GuestMemorySharing`, and
+    /// DMA targets reach it only by host VA.
+    CopyOnWriteFile {
         /// The OS object to map.
         mappable: Mappable,
         /// The file offset into `mappable`.
@@ -350,20 +405,35 @@ pub enum MappingBacking {
 }
 
 impl MappingBacking {
-    /// Returns the backing object, if this mapping is file-backed.
+    /// Returns the backing object, if the mapping can be shared through it
+    /// with other mappers, processes, and DMA targets.
+    ///
+    /// Returns `None` for private backings, including copy-on-write files,
+    /// whose written pages exist only in one mapper's address space.
     pub fn mappable(&self) -> Option<&Mappable> {
         match self {
             MappingBacking::File { mappable, .. } => Some(mappable),
-            MappingBacking::Private => None,
+            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => None,
         }
     }
 
-    /// Returns the offset within the backing object, or 0 if there is none.
+    /// Returns the offset within the [`mappable`](Self::mappable) backing
+    /// object, or 0 if there is none.
     pub fn file_offset(&self) -> u64 {
         match self {
             MappingBacking::File { file_offset, .. } => *file_offset,
-            MappingBacking::Private => 0,
+            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => 0,
         }
+    }
+
+    /// Returns whether the mapping's contents live only in one mapper's
+    /// address space (anonymous memory or a copy-on-write file), so it cannot
+    /// be shared with a second mapper.
+    pub fn is_private(&self) -> bool {
+        matches!(
+            self,
+            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private
+        )
     }
 }
 
@@ -491,13 +561,15 @@ impl MappingManagerTask {
             match req {
                 MappingRequest::AddMapper(rpc) => {
                     rpc.handle_failable(async |params: AddMapperParams| {
-                        // Private memory is anonymous: its storage *is* a single
-                        // mapper's address space, with no backing fd to share, so
-                        // a second mapper would get its own incoherent copy.
-                        // Private RAM therefore requires at most one mapper.
-                        // Reject a new mapper if private memory is already
-                        // present; the reverse direction (private RAM added
-                        // later) is enforced in `add_mapping`.
+                        // Private memory keeps its contents in a single
+                        // mapper's address space: anonymous memory has no
+                        // backing fd to share, and the writes to a
+                        // copy-on-write view never reach its file. A second
+                        // mapper would get its own incoherent copy, so private
+                        // RAM requires at most one mapper. Reject a new mapper
+                        // if private memory is already present; the reverse
+                        // direction (private RAM added later) is enforced in
+                        // `add_mapping`.
                         if !self.mappers.mappers.is_empty() && self.has_private_mapping() {
                             return Err(MappingError::new(
                                 MemoryRange::EMPTY,
@@ -707,10 +779,11 @@ impl MappingManagerTask {
     async fn add_mapping(&mut self, params: MappingParams) -> anyhow::Result<()> {
         tracing::debug!(range = %params.range, "adding mapping");
 
-        // Private memory is anonymous and lives in a single mapper's address
-        // space, so it requires at most one mapper. Reject adding private RAM
-        // (e.g. via hotplug) while more than one mapper is present.
-        if matches!(params.backing, MappingBacking::Private) && self.mappers.mappers.len() > 1 {
+        // Private memory (anonymous or copy-on-write) lives in a single
+        // mapper's address space, so it requires at most one mapper. Reject
+        // adding private RAM (e.g. via hotplug) while more than one mapper is
+        // present.
+        if params.backing.is_private() && self.mappers.mappers.len() > 1 {
             anyhow::bail!("cannot add private memory while multiple mappers are present");
         }
 
@@ -765,16 +838,15 @@ impl MappingManagerTask {
 
     /// Returns true if any current mapping is backed by private memory.
     fn has_private_mapping(&self) -> bool {
-        self.mappings
-            .iter()
-            .any(|m| matches!(m.params.backing, MappingBacking::Private))
+        self.mappings.iter().any(|m| m.params.backing.is_private())
     }
 
     fn get_dma_target_mappings(&self) -> Vec<MappingParams> {
         self.mappings
             .iter()
-            // Only file-backed RAM can be shared with other processes;
-            // private/anonymous RAM has no fd to hand out.
+            // Only shared file-backed RAM can be shared with other processes;
+            // private RAM (anonymous or copy-on-write) has no fd that would
+            // share its contents.
             .filter(|m| {
                 m.params.mapping_type == MappingType::Ram && m.params.backing.mappable().is_some()
             })
@@ -783,19 +855,23 @@ impl MappingManagerTask {
     }
 
     async fn remove_mappings(&mut self, range: MemoryRange) {
-        let mut mappers = Vec::new();
-        self.mappings.retain_mut(|mapping| {
-            if !range.contains(&mapping.params.range) {
+        let mut mappers: Vec<_> = self
+            .mappings
+            .extract_if(.., |mapping| {
+                if range.contains(&mapping.params.range) {
+                    return true;
+                }
                 assert!(
                     !range.overlaps(&mapping.params.range),
                     "no partial unmappings allowed"
                 );
-                return true;
-            }
-            tracing::debug!(range = %mapping.params.range, "removing mapping");
-            mappers.append(&mut mapping.active_mappers);
-            false
-        });
+                false
+            })
+            .flat_map(|mapping| {
+                tracing::debug!(range = %mapping.params.range, "removing mapping");
+                mapping.active_mappers
+            })
+            .collect();
         mappers.sort();
         mappers.dedup();
         self.mappers.invalidate(&mappers, range).await;
@@ -938,6 +1014,67 @@ mod tests {
         };
         let regions = provider.get_regions().await.unwrap();
         assert!(regions.is_empty());
+    }
+
+    /// A copy-on-write mapping keeps its written pages in one mapper's address
+    /// space, so, like private memory, it is never offered as a shareable
+    /// region, and it allows at most one mapper.
+    #[pal_async::async_test]
+    async fn test_copy_on_write_mapping_is_private(spawn: impl Spawn) {
+        const SIZE: u64 = 0x10000;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(SIZE).unwrap();
+        let mappable: Mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file)
+            .unwrap()
+            .into();
+        let params = MappingParams {
+            range: MemoryRange::new(0..SIZE),
+            backing: MappingBacking::CopyOnWriteFile {
+                mappable,
+                file_offset: 0,
+            },
+            writable: true,
+            mapping_type: MappingType::Ram,
+            policy: MemoryPolicy::none(),
+        };
+
+        let mm = MappingManager::new_without_primary(&spawn, SIZE, None);
+        let req_send = mm.client().req_send.clone();
+        mm.client().add_mapping(params.clone()).await.unwrap();
+
+        let provider = DmaRegionProvider {
+            req_send: req_send.clone(),
+        };
+        assert!(provider.get_regions().await.unwrap().is_empty());
+
+        // The first mapper registers, but a second one is refused.
+        let new_lazy_mapper = || {
+            VaMapper::new(
+                req_send.clone(),
+                SIZE,
+                None,
+                None,
+                VaMapperConfig {
+                    eager: false,
+                    role: MapperRole::Secondary,
+                    supports_locking: true,
+                },
+            )
+        };
+        let _first = new_lazy_mapper().await.unwrap();
+        assert!(matches!(
+            new_lazy_mapper().await,
+            Err(VaMapperError::Registration(_))
+        ));
+
+        // Nor can the mapping be added while two mappers are present.
+        let mut task = MappingManagerTask::new();
+        let (send1, _recv1) = mesh::channel();
+        task.add_mapper(send1, false).await.unwrap();
+        let (send2, _recv2) = mesh::channel();
+        task.add_mapper(send2, false).await.unwrap();
+        assert!(task.add_mapping(params).await.is_err());
+        assert!(task.mappings.is_empty());
     }
 
     /// Helper: create a MappingManagerTask and add a mapping.
@@ -1487,9 +1624,12 @@ mod tests {
             0x10000,
             None,
             None,
-            true, // eager
-            MapperRole::Primary {
-                supports_memory_fault_resolution: false,
+            VaMapperConfig {
+                eager: true,
+                role: MapperRole::Primary {
+                    supports_memory_fault_resolution: false,
+                },
+                supports_locking: true,
             },
         );
         let (mapper, _) = futures::join!(mapper_future, async {
@@ -1527,9 +1667,12 @@ mod tests {
             0x10000,
             None,
             None,
-            true, // eager
-            MapperRole::Primary {
-                supports_memory_fault_resolution: false,
+            VaMapperConfig {
+                eager: true,
+                role: MapperRole::Primary {
+                    supports_memory_fault_resolution: false,
+                },
+                supports_locking: true,
             },
         );
         let (mapper, mapper_req_send) = futures::join!(mapper_future, async {

@@ -79,7 +79,7 @@ impl VmTime {
     /// be after `c`.
     pub fn is_before(self, t: Self) -> bool {
         let delta = self.0.wrapping_sub(t.0);
-        (delta as i64) < 0
+        delta.cast_signed() < 0
     }
 
     /// Returns whether `self` is after `t`.
@@ -87,14 +87,14 @@ impl VmTime {
     /// See the comment about transitivity in [`Self::is_before`].
     pub fn is_after(self, t: Self) -> bool {
         let delta = self.0.wrapping_sub(t.0);
-        (delta as i64) > 0
+        delta.cast_signed() > 0
     }
 
     /// Returns the time between `self` and `t`, returning `None` if `self` is
     /// before `t`.
     pub fn checked_sub(self, t: Self) -> Option<Duration> {
         let delta = self.0.wrapping_sub(t.0);
-        if (delta as i64) >= 0 {
+        if delta.cast_signed() >= 0 {
             Some(duration_from_100ns(delta))
         } else {
             None

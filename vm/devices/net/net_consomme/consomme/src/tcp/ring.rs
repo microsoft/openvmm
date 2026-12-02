@@ -62,9 +62,12 @@ impl Ring {
         if start + len <= self.buf.len() {
             (&mut self.buf[start..start + len], &mut [])
         } else {
-            let end = start + len - self.buf.len();
-            let (buf, a) = self.buf.split_at_mut(start);
-            let (b, _) = buf.split_at_mut(end);
+            let capacity = self.buf.len();
+            let end = start + len - capacity;
+            let [a, b] = self
+                .buf
+                .get_disjoint_mut([start..capacity, 0..end])
+                .expect("unwritten ranges are disjoint and in bounds");
             (a, b)
         }
     }

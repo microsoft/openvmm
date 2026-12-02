@@ -401,7 +401,7 @@ pub fn vtl2_memory_layout_request(
     let size = match vtl2_size {
         Some(vtl2_size) => {
             const TWO_MB: u64 = 2 * 1024 * 1024;
-            if vtl2_size % TWO_MB != 0 {
+            if !vtl2_size.is_multiple_of(TWO_MB) {
                 return Err(Error::Vtl2MemoryAligned(vtl2_size));
             }
 
@@ -469,13 +469,9 @@ pub struct LoadIgvmParams<'a, T: ArchTopology> {
 pub fn load_igvm(
     params: LoadIgvmParams<'_, vm_topology::processor::TargetTopology>,
 ) -> Result<InitialLoad<loader::importer::Register>, Error> {
-    #[cfg(guest_arch = "x86_64")]
-    {
-        load_igvm_x86(params)
-    }
-    #[cfg(guest_arch = "aarch64")]
-    {
-        load_igvm_aarch64(params)
+    cfg_select! {
+        guest_arch = "x86_64" => load_igvm_x86(params),
+        guest_arch = "aarch64" => load_igvm_aarch64(params),
     }
 }
 
@@ -853,7 +849,7 @@ fn load_igvm_x86(
                 parameter_area_index,
                 ref initial_data,
             } => {
-                debug_assert!(number_of_bytes % HV_PAGE_SIZE == 0);
+                debug_assert!(number_of_bytes.is_multiple_of(HV_PAGE_SIZE));
                 debug_assert!(
                     initial_data.is_empty() || initial_data.len() as u64 == number_of_bytes
                 );
@@ -1127,7 +1123,7 @@ fn load_igvm_x86(
                 page_data.flush(&mut loader)?;
                 let gpa = relocate_gpa(gpa);
 
-                debug_assert!(gpa % HV_PAGE_SIZE == 0);
+                debug_assert!(gpa.is_multiple_of(HV_PAGE_SIZE));
 
                 let area = parameter_areas
                     .get_mut(&parameter_area_index)
