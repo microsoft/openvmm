@@ -1207,6 +1207,9 @@ impl AmdIommuDevice {
                     &mut state,
                     IommuCtrl::from_bits(write_mask).cmd_buf_en(),
                 );
+                // TODO: Reconcile pending notifications when IntCapXTEn changes.
+                // An unsent legacy MSI can currently replay after XT delivery
+                // has been selected.
                 // §3.4.4, §3.4.16: unmasking a latched source must notify
                 // software even if no new event or command arrives.
                 let new_ctrl = IommuCtrl::from_bits(state.iommu_ctrl);
