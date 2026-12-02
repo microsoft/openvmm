@@ -987,6 +987,7 @@ impl PetriVmConfigSetupCore<'_> {
                 LoadMode::Linux {
                     kernel,
                     initrd: Some(initrd),
+                    snp_bootshim: None,
                     cmdline,
                     enable_serial: self.enable_serial,
                     isolation: openvmm_defs::config::LinuxIsolationConfig::None,

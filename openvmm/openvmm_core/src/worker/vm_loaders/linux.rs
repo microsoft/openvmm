@@ -4,8 +4,12 @@
 use super::device_tree::DeviceTreeBootType;
 use super::device_tree::DeviceTreeBuilder;
 use super::device_tree::DeviceTreeError;
+#[cfg(guest_arch = "x86_64")]
+use super::device_tree::IgvmBoot;
 use super::device_tree::LinuxDirectBoot;
 use crate::worker::memory_layout::ChipsetMmioRanges;
+#[cfg(guest_arch = "x86_64")]
+use anyhow::Context;
 use guestmem::GuestMemory;
 use loader::importer::Aarch64Register;
 use loader::importer::X86Register;
@@ -14,6 +18,8 @@ use loader::linux::InitrdConfig;
 use memory_range::MemoryRange;
 use serial_uart_resources::UartId;
 use std::ffi::CString;
+#[cfg(guest_arch = "x86_64")]
+use std::io::Read;
 use std::io::Seek;
 use thiserror::Error;
 use vm_loader::InitialLoad;
@@ -34,8 +40,8 @@ pub enum Error {
     Dt(#[source] DeviceTreeError),
     #[error("failed to write EFI/ACPI tables to guest memory")]
     Efi(#[source] guestmem::GuestMemoryError),
-    #[error("failed to finalize SNP VMSA")]
-    SnpVmsa(#[source] anyhow::Error),
+    #[error("command line contains an embedded NUL")]
+    CommandLineNul(#[source] std::ffi::NulError),
 }
 
 struct Aarch64EfiInfo {
@@ -52,60 +58,14 @@ pub struct KernelConfig<'a> {
     pub initrd: &'a Option<std::fs::File>,
     pub cmdline: &'a str,
     pub mem_layout: &'a MemoryLayout,
-    pub isolation: KernelIsolationConfig,
     pub smbios: &'a openvmm_defs::config::SmbiosConfig,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum KernelIsolationConfig {
-    None,
-    #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
-    Snp(SnpKernelConfig),
-}
-
+#[cfg(guest_arch = "x86_64")]
 #[derive(Debug, Clone, Copy)]
 pub struct SnpKernelConfig {
     pub c_bit: u8,
     pub restricted_injection: bool,
-}
-
-// Bring-up hack for SNP Linux direct boot. Without a bootshim or firmware to
-// accept memory after launch, every RAM page must be added to the initial SNP
-// launch context. This makes launch extremely slow and should be removed once
-// SNP boots exclusively through IGVM, or direct boot can accept the remaining
-// RAM after launch instead of pre-accepting it here.
-fn complete_snp_direct_ram_imports(
-    page_imports: &mut Vec<virt::InitialPageImport>,
-    ram_ranges: impl IntoIterator<Item = MemoryRange>,
-) {
-    let mut imported_ranges: Vec<_> = page_imports.iter().map(|page| page.range).collect();
-    imported_ranges.sort_by_key(|range| (range.start(), range.end()));
-
-    for ram_range in ram_ranges {
-        let mut cursor = ram_range.start();
-        for imported_range in &imported_ranges {
-            let start = imported_range.start().max(ram_range.start());
-            let end = imported_range.end().min(ram_range.end());
-            if start >= end {
-                continue;
-            }
-            if cursor < start {
-                page_imports.push(virt::InitialPageImport {
-                    range: MemoryRange::new(cursor..start),
-                    import_type: virt::InitialPageImportType::Normal,
-                    tag: "linux-snp-direct-ram",
-                });
-            }
-            cursor = cursor.max(end);
-        }
-        if cursor < ram_range.end() {
-            page_imports.push(virt::InitialPageImport {
-                range: MemoryRange::new(cursor..ram_range.end()),
-                import_type: virt::InitialPageImportType::Normal,
-                tag: "linux-snp-direct-ram",
-            });
-        }
-    }
 }
 
 /// Merges the owned SMBIOS override config into the borrowed table view the
@@ -171,8 +131,6 @@ fn smbios_tables_from_config(
 pub fn load_linux_x86(
     cfg: &KernelConfig<'_>,
     gm: &GuestMemory,
-    caps: &virt::x86::X86PartitionCapabilities,
-    bsp: &vm_topology::processor::x86::X86VpInfo,
     acpi_at_gpa: impl FnOnce(u64) -> loader::linux::AcpiTables,
 ) -> Result<InitialLoad<X86Register>, Error> {
     let mut kernel_file = cfg.kernel;
@@ -192,12 +150,7 @@ pub fn load_linux_x86(
         size: initrd_size,
     });
 
-    let cmdline = CString::new(cfg.cmdline).unwrap();
-    let snp = match cfg.isolation {
-        KernelIsolationConfig::None => None,
-        KernelIsolationConfig::Snp(snp) => Some(snp),
-    };
-    let snp_boot = snp.map(|snp| loader::linux::SnpBootConfig { c_bit: snp.c_bit });
+    let cmdline = CString::new(cfg.cmdline).map_err(Error::CommandLineNul)?;
 
     let mut loader = Loader::new(gm.clone(), cfg.mem_layout, hvdef::Vtl::Vtl0);
 
@@ -211,34 +164,201 @@ pub fn load_linux_x86(
         cfg.mem_layout,
         acpi_at_gpa,
         Some(smbios_tables_from_config(cfg.smbios)),
-        snp_boot,
     )
     .map_err(Error::Loader)?;
 
-    if let Some(snp) = snp {
-        loader
-            .finalize_snp_vmsa(
-                caps,
-                bsp,
-                virt::x86::snp::SnpVmsaConfig {
-                    restricted_injection: snp.restricted_injection,
-                },
-            )
-            .map_err(Error::SnpVmsa)?;
-    }
+    Ok(loader.initial_regs_and_page_imports())
+}
 
-    let InitialLoad {
-        regs,
-        mut page_imports,
-    } = loader.initial_regs_and_page_imports();
-    if snp.is_some() {
-        complete_snp_direct_ram_imports(
-            &mut page_imports,
-            cfg.mem_layout.ram().iter().map(|range| range.range),
+#[cfg(guest_arch = "x86_64")]
+pub fn load_snp_linux_x86(
+    cfg: &KernelConfig<'_>,
+    snp: SnpKernelConfig,
+    mut bootshim: &std::fs::File,
+    gm: &GuestMemory,
+    caps: &virt::x86::X86PartitionCapabilities,
+    topology: &ProcessorTopology<vm_topology::processor::x86::X86Topology>,
+    dt_uarts: &[UartId],
+    pcie: &[PcieHostBridge],
+    chipset_mmio: ChipsetMmioRanges,
+) -> anyhow::Result<InitialLoad<X86Register>> {
+    use loader::importer::BootPageAcceptance;
+    use loader::importer::ImageLoad;
+    use loader_defs::linux::*;
+
+    anyhow::ensure!(
+        topology.vps().len() <= SNP_BOOT_SHIM_MAX_CPUS,
+        "SNP bootshim supports at most {SNP_BOOT_SHIM_MAX_CPUS} CPUs"
+    );
+    let c_bit_mask = 1u64
+        .checked_shl(snp.c_bit.into())
+        .context("invalid SNP C-bit")?;
+    anyhow::ensure!(
+        cfg.mem_layout.ram().len() <= SNP_BOOT_SHIM_MAX_RAM_RANGES
+            && cfg
+                .mem_layout
+                .ram()
+                .iter()
+                .all(|r| { r.range.end() <= SNP_BOOT_SHIM_MAX_RAM_END.min(c_bit_mask) }),
+        "SNP bootshim supports at most {SNP_BOOT_SHIM_MAX_RAM_RANGES} RAM ranges below 512 GiB"
+    );
+    anyhow::ensure!(
+        pcie.len() <= SNP_BOOT_SHIM_MAX_PCIE_BRIDGES,
+        "SNP bootshim supports at most {SNP_BOOT_SHIM_MAX_PCIE_BRIDGES} PCIe bridges"
+    );
+    for (index, bridge) in pcie.iter().enumerate() {
+        anyhow::ensure!(
+            !pcie[..index].iter().any(|b| b.segment == bridge.segment),
+            "SNP bootshim requires PCIe bridges in distinct segments"
+        );
+        anyhow::ensure!(
+            [bridge.ecam_range, bridge.low_mmio, bridge.high_mmio]
+                .iter()
+                .all(|range| range.end() <= c_bit_mask),
+            "SNP bootshim requires PCIe windows below the C-bit"
         );
     }
+    let mut ram_end = 0;
+    for ram in cfg.mem_layout.ram() {
+        if ram.range.start() != ram_end {
+            break;
+        }
+        ram_end = ram.range.end();
+    }
+    anyhow::ensure!(
+        ram_end != 0,
+        "SNP bootshim requires contiguous low RAM starting at zero"
+    );
 
-    Ok(InitialLoad { regs, page_imports })
+    let mut kernel_file = cfg.kernel;
+    kernel_file.rewind().context("rewinding SNP kernel")?;
+    let mut kernel = Vec::new();
+    kernel_file
+        .read_to_end(&mut kernel)
+        .context("reading SNP kernel")?;
+    anyhow::ensure!(
+        loader::pe::is_pe(&kernel),
+        "the SNP Linux kernel must be a bzImage with an EFI stub (CONFIG_EFI_STUB)"
+    );
+    let kernel_pe = loader::pe::layout(&kernel).context("parsing SNP kernel PE image")?;
+    let bzimage = loader::bzimage::parse_bzimage(&mut std::io::Cursor::new(&kernel))
+        .context("parsing SNP bzImage")?;
+    let initrd = cfg
+        .initrd
+        .as_ref()
+        .map(|mut file| {
+            file.rewind().context("rewinding SNP initrd")?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).context("reading SNP initrd")?;
+            Ok::<_, anyhow::Error>(bytes)
+        })
+        .transpose()?;
+    let cmdline = CString::new(cfg.cmdline).context("SNP command line contains NUL")?;
+    bootshim.rewind().context("rewinding SNP bootshim")?;
+    let mut loader = Loader::new(gm.clone(), cfg.mem_layout, hvdef::Vtl::Vtl0);
+    let mut layout = loader::snp_linux::load(
+        &mut loader,
+        ram_end,
+        snp.c_bit,
+        SnpBootShimPlatformFlags::new(),
+        &loader::snp_linux::Payload {
+            kernel: &kernel_pe,
+            kernel_init_size: bzimage.init_size.into(),
+            kernel_min_address: bzimage.setup_header.pref_address.into(),
+            initrd: initrd.as_deref(),
+            command_line: &cmdline,
+        },
+        &smbios_tables_from_config(cfg.smbios),
+        |importer, base| {
+            loader::elf::load_static_elf(
+                importer,
+                &mut bootshim,
+                0,
+                base,
+                false,
+                BootPageAcceptance::Exclusive,
+                "snp-bootshim",
+            )
+            .context("loading SNP bootshim")
+        },
+    )
+    .context("laying out SNP bootshim payload")?;
+    let mut vmsa_gpa = layout
+        .platform
+        .boot_pool_gpa
+        .checked_add(layout.platform.boot_pool_size)
+        .context("VMSA address overflow")?;
+    // SNP VMSAs must not be 2-MiB aligned.
+    if vmsa_gpa.is_multiple_of(x86defs::X64_LARGE_PAGE_SIZE) {
+        vmsa_gpa = vmsa_gpa
+            .checked_add(hvdef::HV_PAGE_SIZE)
+            .context("VMSA address overflow")?;
+    }
+    anyhow::ensure!(
+        vmsa_gpa
+            .checked_add(hvdef::HV_PAGE_SIZE)
+            .is_some_and(|end| end <= ram_end),
+        "low RAM is too small for the SNP VMSA"
+    );
+    loader.set_vp_context_page(vmsa_gpa / hvdef::HV_PAGE_SIZE)?;
+    layout.platform.vmsa_gpa = vmsa_gpa;
+    layout.import_platform(&mut loader)?;
+    let dt = DeviceTreeBuilder::new(
+        topology,
+        cfg.mem_layout.ram(),
+        dt_uarts,
+        pcie,
+        SNP_BOOT_SHIM_DT_SIZE as usize,
+        DeviceTreeBootType::Igvm(IgvmBoot {
+            chipset_mmio,
+            vtl2_base_address: openvmm_defs::config::Vtl2BaseAddressType::File,
+            protectable_ram: &[],
+            vmbus_redirect: false,
+            entropy: None,
+            personality: openvmm_defs::config::IgvmPersonality::LinuxDirect,
+        }),
+    )
+    .build()
+    .context("building SNP device tree")?;
+    loader.import_pages(
+        layout.platform.dt_gpa / hvdef::HV_PAGE_SIZE,
+        SNP_BOOT_SHIM_DT_SIZE / hvdef::HV_PAGE_SIZE,
+        "snp-bootshim-device-tree",
+        BootPageAcceptance::ExclusiveUnmeasured,
+        &dt,
+    )?;
+    let omitted = snp_omitted_ranges(ram_end, layout.params_gpa, loader.imported_ranges());
+    layout.finish(&mut loader, &omitted)?;
+    loader
+        .finalize_snp_vmsa(
+            caps,
+            &topology.vp_arch(virt::VpIndex::BSP),
+            virt::x86::snp::SnpVmsaConfig {
+                restricted_injection: snp.restricted_injection,
+            },
+        )
+        .context("finalizing SNP VMSA")?;
+    Ok(loader.initial_regs_and_page_imports())
+}
+
+#[cfg(guest_arch = "x86_64")]
+fn snp_omitted_ranges(
+    ram_end: u64,
+    params_gpa: u64,
+    imported: impl Iterator<Item = MemoryRange>,
+) -> Vec<loader_defs::linux::SnpBootShimRange> {
+    let mut imported = imported
+        .chain([MemoryRange::new(
+            params_gpa..params_gpa + hvdef::HV_PAGE_SIZE,
+        )])
+        .collect::<Vec<_>>();
+    imported.sort_by_key(|range| range.start());
+    memory_range::subtract_ranges([MemoryRange::new(0..ram_end)], imported)
+        .map(|range| loader_defs::linux::SnpBootShimRange {
+            start_gpn: range.start() / hvdef::HV_PAGE_SIZE,
+            page_count: range.len() / hvdef::HV_PAGE_SIZE,
+        })
+        .collect()
 }
 
 /// Write synthesized EFI and ACPI structures into guest memory.
@@ -628,43 +748,63 @@ pub fn load_linux_arm64(
     Ok(loader.initial_regs_and_page_imports())
 }
 
-#[cfg(test)]
+#[cfg(all(test, guest_arch = "x86_64"))]
 mod tests {
     use super::*;
+    use loader::importer::BootPageAcceptance;
+    use loader::importer::ImageLoad;
     use test_with_tracing::test;
 
     #[test]
-    fn completes_snp_direct_ram_imports() {
-        let mut page_imports = vec![virt::InitialPageImport {
-            range: MemoryRange::new(0x2000..0x4000),
-            import_type: virt::InitialPageImportType::Secrets,
-            tag: "loader",
-        }];
-
-        complete_snp_direct_ram_imports(
-            &mut page_imports,
-            [
-                MemoryRange::new(0x1000..0x5000),
-                MemoryRange::new(0x8000..0xa000),
-            ],
-        );
-
-        let completed_ranges: Vec<_> = page_imports
-            .iter()
-            .filter(|page| page.tag == "linux-snp-direct-ram")
-            .map(|page| page.range)
-            .collect();
+    fn snp_omissions_exclude_vmsa_device_tree_and_parameters() {
+        let ram_end = 16 * hvdef::HV_PAGE_SIZE;
+        let memory = GuestMemory::allocate(ram_end as usize);
+        let mem_layout = MemoryLayout::new(ram_end, &[], &[], &[], None).unwrap();
+        let mut loader = Loader::<X86Register>::new(memory, &mem_layout, hvdef::Vtl::Vtl0);
+        loader
+            .import_pages(
+                4,
+                2,
+                "device-tree",
+                BootPageAcceptance::ExclusiveUnmeasured,
+                &[],
+            )
+            .unwrap();
+        loader.set_vp_context_page(8).unwrap();
+        let omitted =
+            snp_omitted_ranges(ram_end, 2 * hvdef::HV_PAGE_SIZE, loader.imported_ranges());
         assert_eq!(
-            completed_ranges,
-            [
-                MemoryRange::new(0x1000..0x2000),
-                MemoryRange::new(0x4000..0x5000),
-                MemoryRange::new(0x8000..0xa000),
-            ]
+            omitted
+                .iter()
+                .map(|range| (range.start_gpn, range.page_count))
+                .collect::<Vec<_>>(),
+            [(0, 2), (3, 1), (6, 2), (9, 7)]
+        );
+        assert!(
+            loader
+                .initial_regs_and_page_imports()
+                .page_imports
+                .iter()
+                .any(|page| {
+                    page.import_type == virt::InitialPageImportType::VpContext
+                        && page.range == MemoryRange::from_4k_gpn_range(8..9)
+                })
+        );
+    }
+
+    #[test]
+    fn snp_omissions_stop_at_low_ram_end() {
+        let omitted = snp_omitted_ranges(
+            16 * hvdef::HV_PAGE_SIZE,
+            2 * hvdef::HV_PAGE_SIZE,
+            [MemoryRange::new((4 << 30)..(5 << 30))].into_iter(),
         );
         assert_eq!(
-            page_imports[0].import_type,
-            virt::InitialPageImportType::Secrets
+            omitted
+                .iter()
+                .map(|range| (range.start_gpn, range.page_count))
+                .collect::<Vec<_>>(),
+            [(0, 2), (3, 13)]
         );
     }
 }

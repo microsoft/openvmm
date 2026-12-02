@@ -396,6 +396,10 @@ Examples:
     #[clap(long)]
     pub snp_restricted_injection: bool,
 
+    /// SNP bootshim ELF file, required for SNP kernel/initrd boot
+    #[clap(long, value_name = "FILE")]
+    pub snp_bootshim: Option<PathBuf>,
+
     /// the hybrid vsock listener path
     #[clap(long, value_name = "PATH", alias = "vsock-path")]
     pub vmbus_vsock_path: Option<String>,
@@ -1575,6 +1579,23 @@ impl Options {
 
     /// Validates isolation-specific command-line option combinations.
     pub fn validate_isolation_options(&self) -> anyhow::Result<()> {
+        if self.snp_bootshim.is_some() {
+            anyhow::ensure!(
+                matches!(self.isolation, Some(IsolationCli::Snp)),
+                "--snp-bootshim requires --isolation snp"
+            );
+            anyhow::ensure!(
+                cfg!(guest_arch = "x86_64"),
+                "--snp-bootshim requires an x86_64 guest"
+            );
+            anyhow::ensure!(
+                self.uefi.is_none()
+                    && !self.pcat
+                    && self.igvm.is_none()
+                    && self.restore_snapshot.is_none(),
+                "--snp-bootshim requires Linux direct boot"
+            );
+        }
         if self.snp_restricted_injection && !matches!(self.isolation, Some(IsolationCli::Snp)) {
             anyhow::bail!("--snp-restricted-injection requires --isolation snp");
         }
@@ -1606,6 +1627,14 @@ impl Options {
                     .is_some_and(|nodes| nodes.iter().any(|node| node.memory.hugepages))
             {
                 anyhow::bail!("SNP isolation currently does not support hugetlb memory");
+            }
+            if self.igvm.is_none()
+                && self.uefi.is_none()
+                && !self.pcat
+                && self.restore_snapshot.is_none()
+                && self.snp_bootshim.is_none()
+            {
+                anyhow::bail!("SNP Linux direct boot requires --snp-bootshim <FILE>");
             }
         }
         Ok(())
@@ -6195,6 +6224,65 @@ mod tests {
     }
 
     #[test]
+    #[cfg(guest_arch = "x86_64")]
+    fn snp_kernel_boot_requires_shim() {
+        let opt = Options::try_parse_from(["openvmm", "--isolation", "snp"]).unwrap();
+        assert_eq!(
+            opt.validate_isolation_options().unwrap_err().to_string(),
+            "SNP Linux direct boot requires --snp-bootshim <FILE>"
+        );
+        let opt =
+            Options::try_parse_from(["openvmm", "--isolation", "snp", "--snp-bootshim", "shim"])
+                .unwrap();
+        opt.validate_isolation_options().unwrap();
+    }
+
+    #[test]
+    #[cfg(guest_arch = "x86_64")]
+    fn snp_shim_rejects_other_boot_modes() {
+        for extra in [
+            vec!["--uefi"],
+            vec!["--pcat"],
+            vec!["--igvm", "firmware=guest.bin,personality=linux-direct"],
+            vec!["--restore-snapshot", "snapshot"],
+        ] {
+            let mut args = vec!["openvmm", "--isolation", "snp", "--snp-bootshim", "shim"];
+            args.extend(extra);
+            let opt = Options::try_parse_from(args).unwrap();
+            assert_eq!(
+                opt.validate_isolation_options().unwrap_err().to_string(),
+                "--snp-bootshim requires Linux direct boot"
+            );
+        }
+        let opt = Options::try_parse_from(["openvmm", "--snp-bootshim", "shim"]).unwrap();
+        assert_eq!(
+            opt.validate_isolation_options().unwrap_err().to_string(),
+            "--snp-bootshim requires --isolation snp"
+        );
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--isolation",
+            "snp",
+            "--igvm",
+            "firmware=guest.bin,personality=linux-direct",
+        ])
+        .unwrap();
+        opt.validate_isolation_options().unwrap();
+    }
+
+    #[test]
+    #[cfg(not(guest_arch = "x86_64"))]
+    fn snp_shim_requires_x86_guest() {
+        let opt =
+            Options::try_parse_from(["openvmm", "--isolation", "snp", "--snp-bootshim", "shim"])
+                .unwrap();
+        assert_eq!(
+            opt.validate_isolation_options().unwrap_err().to_string(),
+            "--snp-bootshim requires an x86_64 guest"
+        );
+    }
+
+    #[test]
     fn test_isolation_options_reject_snp_hugepages() {
         for args in [
             vec![
@@ -6250,11 +6338,19 @@ mod tests {
             "--isolation",
             "snp",
             "--snp-restricted-injection",
+            "--snp-bootshim",
+            "shim",
             "--memory",
             "thp=off",
         ])
         .unwrap();
+        #[cfg(guest_arch = "x86_64")]
         opt.validate_isolation_options().unwrap();
+        #[cfg(not(guest_arch = "x86_64"))]
+        assert_eq!(
+            opt.validate_isolation_options().unwrap_err().to_string(),
+            "--snp-bootshim requires an x86_64 guest"
+        );
 
         let opt = Options::try_parse_from([
             "openvmm",

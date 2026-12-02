@@ -150,6 +150,7 @@ enum PlatformError {
     InvalidKernelEntry,
     InvalidStack,
     InvalidCommandLine,
+    InvalidVmsa,
 }
 
 /// UEFI spec 2.3.4 gives an x64 image at least 128 KiB of stack.
@@ -206,6 +207,38 @@ fn validate_platform(
     }
     if p.stack_size < MIN_EFI_STACK_SIZE {
         return Err(PlatformError::InvalidStack);
+    }
+
+    if p.vmsa_gpa != 0 {
+        let vmsa = region("VMSA", p.vmsa_gpa, PAGE_SIZE)?;
+        if p.vmsa_gpa.is_multiple_of(2 << 20)
+            || omitted.iter().any(|r| {
+                vmsa.overlaps(&MemoryRange::new(
+                    r.start_gpn * PAGE_SIZE..(r.start_gpn + r.page_count) * PAGE_SIZE,
+                ))
+            })
+        {
+            return Err(PlatformError::InvalidVmsa);
+        }
+        for (name, gpa, size) in [
+            ("kernel", p.kernel_gpa, p.kernel_size),
+            ("initrd", p.initrd_gpa, p.initrd_size),
+            ("device tree", p.dt_gpa, p.dt_size),
+            ("ACPI output", p.acpi_output_gpa, p.acpi_output_size),
+            ("RSDP", p.rsdp_gpa, PAGE_SIZE),
+            ("SMBIOS", p.smbios_gpa, p.smbios_size),
+            ("command line", p.cmdline_gpa, p.cmdline_size),
+            ("secrets page", p.secrets_gpa, PAGE_SIZE),
+            ("CPUID page", p.cpuid_gpa, PAGE_SIZE),
+            ("CC blob", p.cc_blob_gpa, PAGE_SIZE),
+            ("heap", p.heap_gpa, p.heap_size),
+            ("stack", p.stack_gpa, p.stack_size),
+            ("boot pool", p.boot_pool_gpa, p.boot_pool_size),
+        ] {
+            if size != 0 && vmsa.overlaps(&region(name, gpa, size)?) {
+                return Err(PlatformError::InvalidVmsa);
+            }
+        }
     }
 
     for (name, gpa, size) in [
@@ -915,6 +948,38 @@ mod tests {
             ..valid_platform()
         };
         validate_platform(&platform, RAM_END, &omitted()).unwrap();
+    }
+
+    #[test]
+    fn validates_runtime_vmsa_reservation() {
+        let mut platform = valid_platform();
+        platform.vmsa_gpa = 0x31000;
+        validate_platform(&platform, RAM_END, &omitted()).unwrap();
+        platform.vmsa_gpa = platform.kernel_gpa;
+        assert_eq!(
+            validate_platform(&platform, RAM_END, &omitted()),
+            Err(PlatformError::InvalidVmsa)
+        );
+        platform.vmsa_gpa = platform.heap_gpa + PAGE_SIZE;
+        assert_eq!(
+            validate_platform(&platform, RAM_END, &omitted()),
+            Err(PlatformError::InvalidVmsa)
+        );
+        let work_areas = [SnpBootShimRange {
+            start_gpn: (8 * MB) / PAGE_SIZE,
+            page_count: (40 * MB) / PAGE_SIZE,
+        }];
+        platform.vmsa_gpa = 50 * MB;
+        assert_eq!(
+            validate_platform(&platform, RAM_END, &work_areas),
+            Err(PlatformError::InvalidVmsa)
+        );
+        platform.vmsa_gpa += PAGE_SIZE;
+        validate_platform(&platform, RAM_END, &work_areas).unwrap();
+        assert_eq!(
+            validate_platform(&platform, RAM_END, &omitted()),
+            Err(PlatformError::InvalidVmsa)
+        );
     }
 
     #[test]

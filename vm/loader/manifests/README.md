@@ -67,6 +67,13 @@ The measured handoff supplies the end of the measured RAM and bounded
 workspace locations. Older experimental images and shims are incompatible.
 Rebuild both; there is no static-table fallback.
 
+For development-only kernel/initrd boot, pass `--snp-bootshim` with
+`--isolation snp`. Build OpenVMM and the shim from the same source revision.
+The runtime uses the shared payload loader and reserves its in-RAM VMSA in
+the EFI memory map. The IGVM generator retains its separate VMSA backing.
+The separate-file path requires `CONFIG_UNACCEPTED_MEMORY` and has no IGVM
+ID-block signature. Use IGVM for production and ttrpc boot.
+
 The image contains a small measured bootshim. Only pages containing the
 kernel's PE/COFF image, the initrd, the UTF-16 command line, the SMBIOS tables,
 the SNP special pages, the bootshim, or the bootshim parameters are included as

@@ -414,7 +414,6 @@ fn load_linux(params: LoadLinuxParams<'_>) -> Result<VpContext, Error> {
             }
         },
         Some(smbios_tables),
-        None,
     )
     .map_err(Error::LinuxLoader)?;
 
