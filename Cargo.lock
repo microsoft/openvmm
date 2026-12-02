@@ -7252,6 +7252,7 @@ dependencies = [
  "pipette_protocol",
  "socket2",
  "term",
+ "test_with_tracing",
  "tracing",
  "tracing-subscriber",
  "unicycle",

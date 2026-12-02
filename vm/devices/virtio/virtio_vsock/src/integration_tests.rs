@@ -1336,32 +1336,90 @@ async fn vsock_save_restore_bad_rx_retains_reset(driver: DefaultDriver) {
 }
 
 #[async_test]
-async fn vsock_save_restore_port_reuse_orders_reset_before_response(driver: DefaultDriver) {
+async fn vsock_save_restore_port_reuse_retires_old_reset(driver: DefaultDriver) {
+    for restoring in [false, true] {
+        let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+        let mut listener = harness.create_port_listener(5000);
+        if restoring {
+            harness
+                .device
+                .restore_device_state(Some(reset_state(1)))
+                .await
+                .unwrap();
+        } else {
+            harness.queue_resets(1);
+        }
+        let event = restoring.then(|| harness.post_event_buffer(4).0);
+        harness.enable().await;
+        if let Some(event) = event {
+            assert_eq!(harness.wait_for_event_used().await, (event, 4));
+        }
+        let header = harness.guest_header(10000, 5000, Operation::REQUEST, 0, 0);
+        harness.post_tx_packet(&header, &[]);
+        harness.wait_for_tx_used().await;
+        let (response_descriptor, response_gpa) = harness.post_rx_buffer(HDR_SIZE);
+        if let Some(event) = event {
+            assert!(
+                harness
+                    .wait_for_rx_used_timeout(Duration::from_millis(20))
+                    .await
+                    .is_err()
+            );
+            harness.replenish_event(event);
+        }
+        assert_eq!(
+            harness.wait_for_rx_used().await,
+            (response_descriptor, HDR_SIZE)
+        );
+        assert_eq!(
+            harness.read_header(response_gpa).operation(),
+            Operation::RESPONSE
+        );
+        let (stream, _) = CancelContext::new()
+            .with_timeout(Duration::from_secs(5))
+            .until_cancelled(listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stream = PolledSocket::new(&driver, stream).unwrap();
+        harness
+            .exchange(&mut stream, 10000, 5000, b"reused ports")
+            .await;
+        let (saved, queues) = harness.snapshot().await;
+        assert!(
+            saved
+                .parse::<SavedState>()
+                .unwrap()
+                .connections_to_reset
+                .is_empty()
+        );
+        harness.start_queues(queues).await;
+
+        let header = harness.guest_header(10000, 5000, Operation(u16::MAX), 0, 0);
+        harness.post_tx_packet(&header, &[]);
+        harness.wait_for_tx_used().await;
+        let (descriptor, gpa) = harness.post_rx_buffer(HDR_SIZE);
+        assert_eq!(harness.wait_for_rx_used().await, (descriptor, HDR_SIZE));
+        harness.assert_reset(gpa, 5000, 10000);
+    }
+}
+
+#[async_test]
+async fn vsock_port_reuse_preserves_unrelated_resets(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
     let mut listener = harness.create_port_listener(5000);
-    harness
-        .device
-        .restore_device_state(Some(reset_state(1)))
-        .await
-        .unwrap();
+    harness.queue_resets(2);
     harness.enable().await;
     let header = harness.guest_header(10000, 5000, Operation::REQUEST, 0, 0);
     harness.post_tx_packet(&header, &[]);
     harness.wait_for_tx_used().await;
-    harness.acknowledge_transport_reset().await;
     let (reset_descriptor, reset_gpa) = harness.post_rx_buffer(HDR_SIZE);
     let (response_descriptor, response_gpa) = harness.post_rx_buffer(HDR_SIZE);
     assert_eq!(
         harness.wait_for_rx_used().await,
         (reset_descriptor, HDR_SIZE)
     );
-    harness.assert_reset(reset_gpa, 5000, 10000);
-    let (stream, _) = CancelContext::new()
-        .with_timeout(Duration::from_secs(5))
-        .until_cancelled(listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    harness.assert_reset(reset_gpa, 5000, 10001);
     assert_eq!(
         harness.wait_for_rx_used().await,
         (response_descriptor, HDR_SIZE)
@@ -1370,10 +1428,62 @@ async fn vsock_save_restore_port_reuse_orders_reset_before_response(driver: Defa
         harness.read_header(response_gpa).operation(),
         Operation::RESPONSE
     );
+    let (stream, _) = CancelContext::new()
+        .with_timeout(Duration::from_secs(5))
+        .until_cancelled(listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
     let mut stream = PolledSocket::new(&driver, stream).unwrap();
     harness
-        .exchange(&mut stream, 10000, 5000, b"reused ports")
+        .exchange(&mut stream, 10000, 5000, b"unrelated reset preserved")
         .await;
+}
+
+#[async_test]
+async fn vsock_port_reuse_rejected_request_preserves_reset(driver: DefaultDriver) {
+    for (src_cid, dst_cid, socket_type, host_available) in [
+        (GUEST_CID + 1, VSOCK_CID_HOST, SocketType::STREAM.0, true),
+        (GUEST_CID, VSOCK_CID_HOST + 1, SocketType::STREAM.0, true),
+        (GUEST_CID, VSOCK_CID_HOST, u16::MAX, true),
+        (GUEST_CID, VSOCK_CID_HOST, SocketType::STREAM.0, false),
+    ] {
+        let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+        let _listener = host_available.then(|| harness.create_port_listener(5000));
+        harness.queue_resets(1);
+        harness.enable().await;
+        let mut header = harness.guest_header(10000, 5000, Operation::REQUEST, 0, 0);
+        header.src_cid = src_cid;
+        header.dst_cid = dst_cid;
+        header.socket_type = socket_type;
+        harness.post_tx_packet(&header, &[]);
+        harness.wait_for_tx_used().await;
+        let (saved, queues) = harness.snapshot().await;
+        let saved = saved.parse::<SavedState>().unwrap();
+        assert_eq!(saved.connections_to_reset.len(), 1);
+        assert_eq!(saved.connections_to_reset[0].local_port, 5000);
+        assert_eq!(saved.connections_to_reset[0].peer_port, 10000);
+        harness.start_queues(queues).await;
+        let (descriptor, gpa) = harness.post_rx_buffer(HDR_SIZE);
+        assert_eq!(harness.wait_for_rx_used().await, (descriptor, HDR_SIZE));
+        harness.assert_reset(gpa, 5000, 10000);
+    }
+}
+
+#[async_test]
+async fn vsock_port_reuse_duplicate_request_still_resets(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+    let mut listener = harness.create_port_listener(5000);
+    harness.enable().await;
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 10000, 5000)
+        .await;
+    let header = harness.guest_header(10000, 5000, Operation::REQUEST, 0, 0);
+    harness.post_tx_packet(&header, &[]);
+    harness.wait_for_tx_used().await;
+    let (descriptor, gpa) = harness.post_rx_buffer(HDR_SIZE);
+    assert_eq!(harness.wait_for_rx_used().await, (descriptor, HDR_SIZE));
+    harness.assert_reset(gpa, 5000, 10000);
 }
 
 #[async_test]

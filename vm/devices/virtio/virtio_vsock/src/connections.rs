@@ -964,9 +964,10 @@ impl ConnectionManager {
                 socket,
             )),
         };
-        Ok(PendingFutures::simple_rx(RxReady::Connection(
-            ConnectionInstanceId { key, seq },
-        )))
+        Ok(PendingFutures::accepted_request(ConnectionInstanceId {
+            key,
+            seq,
+        }))
     }
 
     /// Handle a write ready event for a connection, attempting to flush any buffered data to the relay.

@@ -3,6 +3,8 @@
 
 //! Virtio-vsock save/restore tests with real guest sockets.
 
+mod reconnect;
+
 use super::super::ttrpc::attachment_device;
 use super::super::ttrpc::launch_openvmm_with_log;
 use super::super::ttrpc::pcie_root_port;

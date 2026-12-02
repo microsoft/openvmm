@@ -512,6 +512,7 @@ struct PendingFutures {
     rx_ready: Option<RxReadyItem>,
     write_ready: Option<WriteReadyItem>,
     reset: Option<ConnectionKey>,
+    accepted_request: Option<ConnectionKey>,
 }
 
 impl PendingFutures {
@@ -520,6 +521,7 @@ impl PendingFutures {
         rx_ready: None,
         write_ready: None,
         reset: None,
+        accepted_request: None,
     };
 
     /// Create a new `PendingFutures` with the given RxReady future, and no WriteReady future.
@@ -528,6 +530,7 @@ impl PendingFutures {
             rx_ready: future,
             write_ready: None,
             reset: None,
+            accepted_request: None,
         }
     }
 
@@ -538,6 +541,7 @@ impl PendingFutures {
             rx_ready: Some(Box::pin(async move { work })),
             write_ready: None,
             reset: None,
+            accepted_request: None,
         }
     }
 
@@ -547,6 +551,14 @@ impl PendingFutures {
             rx_ready: rx_work.map(|w| -> RxReadyItem { Box::pin(async move { w }) }),
             write_ready: work,
             reset: None,
+            accepted_request: None,
+        }
+    }
+
+    fn accepted_request(id: ConnectionInstanceId) -> Self {
+        Self {
+            accepted_request: Some(id.key),
+            ..Self::simple_rx(RxReady::Connection(id))
         }
     }
 
@@ -592,6 +604,10 @@ impl VsockWorker {
     /// Queue pending futures returned from the connection manager to be processed by the worker run
     /// loop.
     fn queue_pending(&mut self, pending: PendingFutures) -> anyhow::Result<()> {
+        if let Some(key) = pending.accepted_request {
+            // A reset for the previous use of this tuple must not abort its replacement.
+            self.pending_resets.remove(&key);
+        }
         if let Some(key) = pending.reset {
             // TX can generate resets even while the guest supplies no RX buffers.
             anyhow::ensure!(
