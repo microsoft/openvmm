@@ -13,7 +13,10 @@ mod vp;
 
 use core::fmt::Write;
 use core::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicU16;
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Acquire;
+use core::sync::atomic::Ordering::Relaxed;
 use hvdef::HvError;
 use hvdef::HypercallCode;
 use minimal_rt::arch::com3;
@@ -81,7 +84,7 @@ mod addr_space {
     }
 
     fn base_address() -> usize {
-        core::ptr::addr_of!(__ehdr_start) as usize
+        (&raw const __ehdr_start) as usize
     }
 
     fn per_vp(page: usize) -> usize {
@@ -167,9 +170,14 @@ struct VpGlobals {
 
 const _: () = assert!(size_of::<VpGlobals>() <= 0x1000);
 
-static mut VTL_RETURN_OFFSET: u16 = 0;
-static mut VSM_CAPABILITIES: hvdef::HvRegisterVsmCapabilities =
-    hvdef::HvRegisterVsmCapabilities::new();
+// Set by the BSP during init, before any APs are started.
+static VTL_RETURN_OFFSET: AtomicU16 = AtomicU16::new(0);
+static VSM_CAPABILITIES: AtomicU64 = AtomicU64::new(0);
+
+fn vsm_capabilities() -> hvdef::HvRegisterVsmCapabilities {
+    VSM_CAPABILITIES.load(Relaxed).into()
+}
+
 static AFTER_INIT: AtomicBool = AtomicBool::new(false);
 static ENABLE_LOG: AtomicBool = AtomicBool::new(false);
 // The boot shim already initialized the device.

@@ -10,7 +10,6 @@
 //! pure MMIO platform device discovered via the ACPI DMAR table.
 
 use super::ioapic_iommu_wiring::IoapicIommuSelection;
-use anyhow::Context as _;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use std::sync::Arc;
@@ -141,9 +140,9 @@ pub(super) fn setup_intel_vtd(
         // completion events. These MSIs must NOT go through VT-d's own
         // interrupt remapping (VT-d calls signal_msi(None, ...) which the
         // VtdSignalMsi wrapper would drop due to missing devid).
-        let signal_msi = partition
-            .as_signal_msi(Vtl::Vtl0)
-            .context("partition must provide MSI support for VT-d")?;
+        let signal_msi = Arc::new(vmm_core::emuplat::apic::ApicMsiTarget::new(
+            partition.as_signal_apic(Vtl::Vtl0),
+        ));
 
         let builder = chipset_builder.arc_mutex_device(device_name);
         let vtd_dev = builder.add(|_services| {

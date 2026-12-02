@@ -20,7 +20,6 @@ task_control.workspace = true
 anyhow.workspace = true
 blocking.workspace = true
 futures.workspace = true
-fs-err.workspace = true
 pal_async.workspace = true
 tracing.workspace = true
 

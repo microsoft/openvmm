@@ -2797,7 +2797,7 @@ fn tcp_checksum_matches_smoltcp() {
                     ),
                     checksum::data(&pkt.as_ref()[..header_len]),
                     checksum::data(a),
-                    if a.len() % 2 == 0 {
+                    if a.len().is_multiple_of(2) {
                         checksum::data(b)
                     } else {
                         checksum::data(b).swap_bytes()

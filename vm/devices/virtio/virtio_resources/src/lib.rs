@@ -98,12 +98,13 @@ pub mod fs {
 
 pub mod pmem {
     use mesh::MeshPayload;
+    use std::fs::File;
     use vm_resource::ResourceId;
     use vm_resource::kind::VirtioDeviceHandle;
 
     #[derive(MeshPayload)]
     pub struct VirtioPmemHandle {
-        pub path: String,
+        pub file: File,
         pub read_only: bool,
     }
 

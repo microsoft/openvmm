@@ -445,11 +445,10 @@ impl MadtIter<'_> {
         // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
         while let Ok((header, _)) = MadtEntryHeader::read_from_prefix(self.entries) {
             // TODO: zerocopy: ok (https://github.com/microsoft/openvmm/issues/759)
-            if self.entries.len() < header.length as usize {
-                return Err(ParserError);
-            }
-            let (buf, rest) = self.entries.split_at(header.length as usize);
-            self.entries = rest;
+            let buf = self
+                .entries
+                .split_off(..header.length as usize)
+                .ok_or(ParserError)?;
             let entry = match header.typ {
                 MadtType::APIC => {
                     MadtEntry::Apic(FromBytes::read_from_prefix(buf).map_err(|_| ParserError)?.0)

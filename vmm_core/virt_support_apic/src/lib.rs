@@ -39,8 +39,6 @@ use x86defs::apic::X2APIC_MSR_BASE;
 use x86defs::apic::X2APIC_MSR_END;
 use x86defs::apic::X2ApicLogicalId;
 use x86defs::apic::XApicClusterLogicalId;
-use x86defs::msi::MsiAddress;
-use x86defs::msi::MsiData;
 
 const NANOS_PER_TICK: u64 = 5; // 200Mhz
 const TIMER_FREQUENCY: u64 = 1_000_000_000 / NANOS_PER_TICK;
@@ -163,11 +161,13 @@ fn bank_mask(vector: u8) -> (usize, u32) {
     (vector as usize / 32, 1 << (vector % 32))
 }
 
-fn cluster_mode(value: u32) -> bool {
+/// Returns whether a DFR value selects cluster mode, or `None` if its model
+/// field is reserved.
+fn cluster_mode(value: u32) -> Option<bool> {
     match Dfr(value | 0x0fff_ffff) {
-        Dfr::CLUSTERED_MODE => true,
-        Dfr::FLAT_MODE => false,
-        _ => unreachable!("Unknown DFR value {value}"),
+        Dfr::CLUSTERED_MODE => Some(true),
+        Dfr::FLAT_MODE => Some(false),
+        _ => None,
     }
 }
 
@@ -417,22 +417,22 @@ impl LocalApicSet {
         apic
     }
 
-    /// Requests a message-signaled interrupt.
-    ///
-    /// Calls `wake` for each processor that should be woken up for APIC
-    /// handling.
-    pub fn request_interrupt(&self, address: u64, data: u32, wake: impl FnMut(VpIndex)) {
-        let address = MsiAddress::from(address as u32);
-        let data = MsiData::from(data);
+    /// Delivers an interrupt after its APIC destination has been resolved.
+    /// Calls `wake` for each processor that should handle the interrupt.
+    pub fn request_apic_interrupt(
+        &self,
+        interrupt: vmcore::apic::ApicInterrupt,
+        wake: impl FnMut(VpIndex),
+    ) {
         self.global.request_interrupt(
             Destination::from_external(
-                address.destination_mode_logical(),
-                address.virt_destination().into(),
+                interrupt.logical,
+                interrupt.destination,
                 self.global.x2apic_capable,
             ),
-            DeliveryMode(data.delivery_mode()),
-            data.vector(),
-            data.trigger_mode_level(),
+            interrupt.delivery_mode,
+            interrupt.vector,
+            interrupt.level_triggered,
             wake,
         );
     }
@@ -924,8 +924,12 @@ impl<T: ApicClient> LocalApicAccess<'_, T> {
                 self.apic.update_slot();
             }
             ApicRegister::DFR if !self.apic.x2apic_enabled() => {
-                self.apic.cluster_mode = cluster_mode(value);
-                self.apic.update_slot();
+                if let Some(cluster) = cluster_mode(value) {
+                    self.apic.cluster_mode = cluster;
+                    self.apic.update_slot();
+                } else {
+                    tracelimit::warn_ratelimited!(value, "ignoring dfr write with reserved model");
+                }
             }
             ApicRegister::SVR => {
                 // The APIC may be disabled by this, so we need to reevaluate
@@ -1908,7 +1912,14 @@ impl LocalApic {
         if !self.x2apic_enabled() {
             self.ldr = ldr & 0xff000000;
         }
-        self.cluster_mode = cluster_mode(dfr);
+        // `save` only produces flat, cluster, or (in x2APIC mode) zero, which
+        // decodes as cluster, so a reserved model means the saved state is
+        // malformed. Use flat, the architectural reset value, rather than
+        // failing the whole restore over this one register.
+        self.cluster_mode = cluster_mode(dfr).unwrap_or_else(|| {
+            tracelimit::warn_ratelimited!(dfr, "restoring dfr with reserved model as flat");
+            false
+        });
         self.svr = svr;
         self.irr = irr;
         self.tmr = tmr;
@@ -2020,6 +2031,8 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
     use vm_topology::processor::VpInfo;
+    use x86defs::msi::MsiAddress;
+    use x86defs::msi::MsiData;
 
     /// Minimal [`ApicClient`] for driving register accesses in tests.
     #[derive(Default)]
@@ -2443,9 +2456,13 @@ mod tests {
             .with_delivery_mode(mode.0)
             .with_trigger_mode_level(level);
         let mut woken = Vec::new();
-        set.request_interrupt(u32::from(address).into(), data.into(), |vp| {
-            woken.push(vp.index())
-        });
+        let interrupt = vmcore::msi::MsiMessage {
+            address: u32::from(address).into(),
+            data: data.into(),
+        }
+        .decode_x86()
+        .unwrap();
+        set.request_apic_interrupt(interrupt, |vp| woken.push(vp.index()));
         woken
     }
 
@@ -2718,6 +2735,45 @@ mod tests {
 
         write_reg(&mut apics[1], &mut client, ApicRegister::SELF_IPI, 0x73);
         assert_eq!(deliver(&mut apics, &mut client, 0x73), [1]);
+    }
+
+    #[test]
+    fn decoded_interrupts_preserve_x2apic_destinations() {
+        let set = LocalApicSet::builder().x2apic_capable(true).build();
+        let mut client = TestClient::default();
+        let mut apics: Vec<_> = [1, 0x8001]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let mut apic = add_enabled(&set, i as u32, id, &mut client);
+                enter_x2apic(&mut apic, &mut client);
+                apic
+            })
+            .collect();
+        let mut interrupt = vmcore::apic::ApicInterrupt {
+            destination: 0x8001,
+            logical: false,
+            delivery_mode: DeliveryMode::FIXED,
+            vector: 0x70,
+            level_triggered: false,
+            asserted: true,
+        };
+        let mut wakes = Vec::new();
+        set.request_apic_interrupt(interrupt, |vp| wakes.push(vp.index()));
+        assert_eq!(wakes, [1]);
+        assert_eq!(deliver(&mut apics, &mut client, 0x70), [1]);
+
+        interrupt.vector = 0x71;
+        interrupt.logical = true;
+        interrupt.destination = 0x0800_0002; // x2APIC cluster 0x800, APIC bit 1.
+        set.request_apic_interrupt(interrupt, |_| {});
+        assert_eq!(deliver(&mut apics, &mut client, 0x71), [1]);
+
+        interrupt.vector = 0x72;
+        interrupt.logical = false;
+        interrupt.destination = u32::MAX;
+        set.request_apic_interrupt(interrupt, |_| {});
+        assert_eq!(deliver(&mut apics, &mut client, 0x72), [0, 1]);
     }
 
     #[test]
@@ -3216,15 +3272,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known bug: DFR writes with an unknown model panic (unreachable!)"]
     fn dfr_write_with_unknown_model_does_not_panic() {
         // Test: a guest writes the DFR with a model value other than flat
         // (0xF) or cluster (0x0), then keeps using the APIC.
         // Expected: the write does not panic and the APIC keeps delivering
         // interrupts.
-        // Known bug: `cluster_mode()` hits `unreachable!` for these values, so
-        // a single guest MMIO write crashes the VMM or paravisor. `restore()`
-        // with such a DFR panics the same way.
         let set = LocalApicSet::builder().build();
         let mut client = TestClient::default();
         let mut apic = add_enabled(&set, 0, 0, &mut client);
@@ -3680,5 +3732,38 @@ mod tests {
         target.enable_offload();
         fixed_msi(&set, 1, 0x80, false);
         assert_eq!(target.scan(&mut vmtime, true).interrupt, None);
+    }
+
+    #[test]
+    fn dfr_with_reserved_model_is_ignored() {
+        // Test: a guest writes the DFR with a reserved model value in flat and
+        // in cluster mode, and a saved state with such a DFR is restored.
+        // Expected: nothing panics; the guest write leaves the current mode in
+        // place, and the restore falls back to flat mode.
+        const DFR_ADDR: u64 = ((APIC_BASE_PAGE as u64) << 12) | 0xe0;
+        fn read_dfr(apic: &mut LocalApic, client: &mut TestClient) -> u32 {
+            let mut data = [0; 4];
+            apic.access(client).mmio_read(DFR_ADDR, &mut data);
+            u32::from_ne_bytes(data)
+        }
+
+        let (_set, mut apic) = new_apic();
+        let mut client = TestClient::default();
+        for mode in [Dfr::FLAT_MODE, Dfr::CLUSTERED_MODE] {
+            apic.access(&mut client)
+                .mmio_write(DFR_ADDR, &mode.0.to_ne_bytes());
+            apic.access(&mut client)
+                .mmio_write(DFR_ADDR, &0x5fff_ffffu32.to_ne_bytes());
+            assert_eq!(read_dfr(&mut apic, &mut client), mode.0);
+            // A high-byte write reaches the model field too.
+            apic.access(&mut client).mmio_write(DFR_ADDR + 3, &[0x70]);
+            assert_eq!(read_dfr(&mut apic, &mut client), mode.0);
+        }
+
+        let mut state = apic.save();
+        state.registers[ApicRegister::DFR.0 as usize] = 0x5fff_ffff;
+        let (_set, mut restored) = new_apic();
+        restored.restore(&state).unwrap();
+        assert_eq!(read_dfr(&mut restored, &mut client), Dfr::FLAT_MODE.0);
     }
 }

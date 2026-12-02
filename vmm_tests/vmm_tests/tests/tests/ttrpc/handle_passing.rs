@@ -11,8 +11,8 @@
 //! registration during `CreateVm`. How virtio-fs uses the token is covered by
 //! the virtiofs crate's tests.
 //!
-//! It also registers a VHD handle and confirms that `DiskBackend.virtual_disk`
-//! backs a virtio-blk device whose data the guest and host both observe.
+//! It also registers VHD and pmem backing-file handles and checks guest I/O
+//! after deregistering them.
 
 use anyhow::Context;
 use futures::AsyncWriteExt as _;
@@ -44,6 +44,7 @@ const OPCODE_DEREGISTER: u8 = 2;
 const TOKEN_NAME: &str = "user-token";
 
 const DISK_NAME: &str = "disk";
+const PMEM_NAME: &str = "pmem";
 const DISK_SIZE: u64 = 16 * 1024 * 1024;
 /// I/O size for raw disk access, which must be sector aligned.
 const DISK_BLOCK_SIZE: usize = 4096;
@@ -87,8 +88,14 @@ async fn handle_passing_virtiofs_user_token(
         .as_handle()
         .duplicate(true, None)?;
     let token_value = token.as_raw_handle() as u64;
-    let (mut child, client, stderr_task) =
-        super::launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let (mut child, client, stderr_task) = super::launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
     drop(token);
 
     let mut conn = PolledSocket::connect_unix(&driver, &socket_path)
@@ -105,7 +112,7 @@ async fn handle_passing_virtiofs_user_token(
         .call()
         .start(
             vmservice::Vm::CreateVm,
-            create_vm_request(
+            super::create_vm_request(
                 &kernel_path,
                 initrd_path.get(),
                 String::new(),
@@ -126,7 +133,7 @@ async fn handle_passing_virtiofs_user_token(
         .call()
         .start(
             vmservice::Vm::CreateVm,
-            create_vm_request(
+            super::create_vm_request(
                 &kernel_path,
                 initrd_path.get(),
                 String::new(),
@@ -188,13 +195,32 @@ async fn handle_passing_virtual_disk(
         .open(&image_path)
         .context("failed to open disk image")?;
 
+    let pmem_path = tempdir.path().join("pmem.img");
+    let pmem_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&pmem_path)?;
+    pmem_file.set_len(super::PMEM_SIZE)?;
+    pmem_file.seek_write(super::PMEM_HOST_MARKER.as_bytes(), 0)?;
+
     // As in the virtio-fs test, an inheritable duplicate stands in for one a
     // real client would `DuplicateHandle` into OpenVMM.
     let inherited_disk = vhd.as_handle().duplicate(true, None)?;
     let disk_value = inherited_disk.as_raw_handle() as u64;
-    let (mut child, client, stderr_task) =
-        super::launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let inherited_pmem = pmem_file.as_handle().duplicate(true, None)?;
+    let pmem_value = inherited_pmem.as_raw_handle() as u64;
+    let (mut child, client, stderr_task) = super::launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
     drop(inherited_disk);
+    drop(inherited_pmem);
+    drop(pmem_file);
 
     let mut conn = PolledSocket::connect_unix(&driver, &socket_path)
         .await
@@ -205,27 +231,40 @@ async fn handle_passing_virtual_disk(
     let (status, msg) = request(&mut conn, OPCODE_REGISTER, DISK_NAME, Some(disk_value)).await?;
     anyhow::ensure!(status == 0, "register '{DISK_NAME}' failed: {msg}");
 
+    let vm_request = super::create_vm_request(
+        &kernel_path,
+        pipette_initrd_file.path(),
+        format!(
+            "console={} rdinit=/pipette panic=-1 initcall_blacklist=virtio_vsock_init",
+            super::linux_console()
+        ),
+        disk_config(&hvsocket_path, &com1_path),
+    );
+    let err = client
+        .call()
+        .start(vmservice::Vm::CreateVm, vm_request.clone())
+        .await
+        .unwrap_err();
+    anyhow::ensure!(
+        err.message.contains("failed to resolve pmem backing file"),
+        "expected resource lookup failure, got: {}",
+        err.message
+    );
+    let (status, msg) = request(&mut conn, OPCODE_REGISTER, PMEM_NAME, Some(pmem_value)).await?;
+    anyhow::ensure!(status == 0, "register '{PMEM_NAME}' failed: {msg}");
+
     let mut pipette_listener = super::listen_for_pipette(&driver, &hvsocket_path)?;
     client
         .call()
-        .start(
-            vmservice::Vm::CreateVm,
-            create_vm_request(
-                &kernel_path,
-                pipette_initrd_file.path(),
-                format!(
-                    "console={} rdinit=/pipette panic=-1 initcall_blacklist=virtio_vsock_init",
-                    super::linux_console()
-                ),
-                disk_config(&hvsocket_path, &com1_path),
-            ),
-        )
+        .start(vmservice::Vm::CreateVm, vm_request)
         .await
         .map_err(|err| anyhow::anyhow!("CreateVm failed: {}", err.message))?;
 
-    // The device holds its own duplicate, so the name is no longer needed.
-    let (status, msg) = request(&mut conn, OPCODE_DEREGISTER, DISK_NAME, None).await?;
-    anyhow::ensure!(status == 0, "deregister '{DISK_NAME}' failed: {msg}");
+    // The devices hold their own duplicates, so the names are no longer needed.
+    for name in [DISK_NAME, PMEM_NAME] {
+        let (status, msg) = request(&mut conn, OPCODE_DEREGISTER, name, None).await?;
+        anyhow::ensure!(status == 0, "deregister '{name}' failed: {msg}");
+    }
     drop(conn);
 
     let _com1_task = driver.spawn(
@@ -277,6 +316,9 @@ async fn handle_passing_virtual_disk(
     );
     cmd!(sh, "sh -c {command}").run().await?;
 
+    super::wait_for_block_device(&agent, "pmem0").await?;
+    super::validate_pmem(&agent, &pmem_path, "pmem0").await?;
+
     agent.power_off().await?;
     CancelContext::new()
         .with_timeout(Duration::from_mins(1))
@@ -321,8 +363,8 @@ fn marker_block(marker: &str) -> Vec<u8> {
     block
 }
 
-/// Returns VM configuration exposing the registered disk as a writable
-/// virtio-blk device, with pipette reachable over `hvsocket_path`.
+/// Returns VM configuration exposing registered virtio-blk and pmem storage,
+/// with pipette reachable over `hvsocket_path`.
 fn disk_config(hvsocket_path: &Path, com1_path: &Path) -> vmservice::VmConfig {
     let disk = vmservice::DiskBackend {
         kind: Some(vmservice::disk_backend::Kind::VirtualDisk(
@@ -338,17 +380,26 @@ fn disk_config(hvsocket_path: &Path, com1_path: &Path) -> vmservice::VmConfig {
                 end_bus: 255,
                 low_mmio: 64 * 1024 * 1024,
                 high_mmio: 1024 * 1024 * 1024,
-                root_ports: vec![super::pcie_root_port(
-                    "blk",
-                    false,
-                    Some(super::attachment_device(super::virtio_device(
-                        vmservice::virtio_device::Kind::Blk(vmservice::VirtioBlk {
-                            backend: Some(disk),
-                            read_only: false,
-                            serial: None,
-                        }),
-                    ))),
-                )],
+                root_ports: vec![
+                    super::pcie_root_port(
+                        "blk",
+                        false,
+                        Some(super::attachment_device(super::virtio_device(
+                            vmservice::virtio_device::Kind::Blk(vmservice::VirtioBlk {
+                                backend: Some(disk),
+                                read_only: false,
+                                serial: None,
+                            }),
+                        ))),
+                    ),
+                    super::pcie_root_port(
+                        "pmem",
+                        false,
+                        Some(super::attachment_device(super::virtio_device(super::pmem(
+                            vmservice::pmem_backend::Kind::ResourceName(PMEM_NAME.into()),
+                        )))),
+                    ),
+                ],
                 ..Default::default()
             }],
             ..Default::default()
@@ -401,35 +452,5 @@ fn virtiofs_config(share_root: &Path, user_token_name: &str) -> vmservice::VmCon
             ..Default::default()
         }),
         ..Default::default()
-    }
-}
-
-/// Builds a direct-boot `CreateVm` request with the devices in `config`.
-fn create_vm_request(
-    kernel_path: &ResolvedArtifact,
-    initrd_path: &Path,
-    kernel_cmdline: String,
-    config: vmservice::VmConfig,
-) -> vmservice::CreateVmRequest {
-    vmservice::CreateVmRequest {
-        config: Some(vmservice::VmConfig {
-            memory_config: Some(vmservice::MemoryConfig {
-                memory_mb: 256,
-                ..Default::default()
-            }),
-            processor_config: Some(vmservice::ProcessorConfig {
-                processor_count: 1,
-                ..Default::default()
-            }),
-            boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
-                vmservice::DirectBoot {
-                    kernel_path: kernel_path.get().to_string_lossy().into_owned(),
-                    initrd_path: initrd_path.to_string_lossy().into_owned(),
-                    kernel_cmdline,
-                },
-            )),
-            ..config
-        }),
-        log_id: String::new(),
     }
 }

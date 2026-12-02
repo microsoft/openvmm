@@ -538,11 +538,9 @@ impl<'a> LayoutBuilder<'a> {
         // allocations are still reported.
         while state
             .allocations
-            .last()
-            .is_some_and(|allocation| allocation.kind == PlacedRangeKind::Reserved)
-        {
-            state.allocations.pop();
-        }
+            .pop_if(|allocation| allocation.kind == PlacedRangeKind::Reserved)
+            .is_some()
+        {}
         Ok(state.allocations)
     }
 }
