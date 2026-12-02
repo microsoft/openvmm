@@ -63,8 +63,10 @@ use spec::registers::IommuStatus;
 use spec::registers::MiscInfo0;
 use spec::registers::MmioRegister;
 use spec::registers::Range;
+use spec::registers::XtIntCtrl;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use vmcore::apic::SignalApicInterrupt;
 use vmcore::interrupt::Interrupt;
 use vmcore::msi::MsiMessage;
 use zerocopy::Immutable;
@@ -87,14 +89,9 @@ const AMD_IOMMU_CAP_ID: CapabilityId = CapabilityId(spec::registers::CAP_ID);
 ///
 /// This is an emulator policy choice, not a spec value. Bits set:
 ///
-/// - Bit 2: `XTSup` — x2APIC support. Truthful because the 128-bit GA-format
-///   IRTE walker (`lookup_irte_inner`) already reassembles the 32-bit
-///   destination from `destination_lo` (24 bits) and `destination_hi` (8 bits)
-///   per §2.2.5.2, and `CONTROL[XTEn]`, `CONTROL[IntCapXTEn]`, and the XT
-///   Interrupt Control Registers (§3.4.13) are implemented as software-visible
-///   state. The emulator does not source MSIs from the XT Interrupt Control
-///   Registers because IOMMU-internal interrupts are not delivered to the
-///   guest — events are surfaced through `IOMMU_STATUS` only.
+/// - Bit 2: `XTSup` — x2APIC support. GA-format IRTEs preserve 32-bit
+///   destinations, and IOMMU-owned event and completion interrupts use the
+///   General XT Interrupt Control register when `CONTROL[IntCapXTEn]=1`.
 /// - Bit 6: `IASup` — INVALIDATE_IOMMU_ALL command supported.
 /// - Bit 7: `GASup` — Guest virtual APIC support. Required so the Linux
 ///   driver's `init_iommu_one()` reads the IVHD EFR via
@@ -253,16 +250,15 @@ struct AmdIommuState {
     iommu_status: u64,
     /// General XT Interrupt Control Register (MMIO 0x0170).
     ///
-    /// IOMMU's own MSI destination in x2APIC format. Per spec, sourced for
-    /// the event log / general interrupt when `CONTROL[IntCapXTEn]=1`. The
-    /// emulator stores the value for round-trip reads but does not source
-    /// MSIs from it, since IOMMU-internal interrupts are not delivered to
-    /// the guest.
+    /// Event-log and completion-wait destination when `CONTROL[IntCapXTEn]=1`.
     #[inspect(hex)]
     gen_xt_int_ctrl: u64,
     /// PPR XT Interrupt Control Register (MMIO 0x0178). See `gen_xt_int_ctrl`.
     #[inspect(hex)]
     ppr_xt_int_ctrl: u64,
+    /// GA Log XT Interrupt Control Register (MMIO 0x0180).
+    #[inspect(hex)]
+    ga_xt_int_ctrl: u64,
 }
 
 // =============================================================================
@@ -283,24 +279,47 @@ pub struct IommuSharedState {
     /// MSI interrupt for the IOMMU's own interrupts (completion wait,
     /// event log). Configured by the guest via the PCI MSI capability.
     msi_interrupt: Option<Interrupt>,
+    /// Direct delivery for IOMMU-owned x2APIC interrupts, without remapping.
+    xt_interrupt_target: Arc<dyn SignalApicInterrupt>,
     /// Registered interrupt routes for invalidation callbacks.
     retranslate_interrupts: iommu_common::RetranslateInterruptsList,
 }
 
 impl IommuSharedState {
     /// Create new shared state with the given guest memory and MSI interrupt.
-    fn new(guest_memory: GuestMemory, msi_interrupt: Option<Interrupt>) -> Self {
+    fn new(
+        guest_memory: GuestMemory,
+        msi_interrupt: Option<Interrupt>,
+        xt_interrupt_target: Arc<dyn SignalApicInterrupt>,
+    ) -> Self {
         Self {
             guest_memory,
             state: RwLock::new(AmdIommuState::default()),
             msi_interrupt,
+            xt_interrupt_target,
             retranslate_interrupts: iommu_common::RetranslateInterruptsList::new(),
         }
     }
 
-    /// Deliver the IOMMU's own MSI interrupt (if configured by the guest).
-    fn deliver_interrupt(&self) {
-        if let Some(interrupt) = &self.msi_interrupt {
+    /// Deliver an event-log or completion-wait interrupt without remapping.
+    fn deliver_interrupt(&self, state: &AmdIommuState) {
+        if IommuCtrl::from_bits(state.iommu_ctrl).int_cap_xt_en() {
+            let control = XtIntCtrl::from_bits(state.gen_xt_int_ctrl);
+            self.xt_interrupt_target
+                .signal_apic_interrupt(vmcore::apic::ApicInterrupt {
+                    destination: control.xt_int_dest_low()
+                        | (u32::from(control.xt_int_dest_high()) << 24),
+                    logical: control.xt_int_dest_mode(),
+                    delivery_mode: if control.xt_int_dm() {
+                        x86defs::apic::DeliveryMode::LOWEST_PRIORITY
+                    } else {
+                        x86defs::apic::DeliveryMode::FIXED
+                    },
+                    vector: control.xt_int_vector(),
+                    level_triggered: false,
+                    asserted: true,
+                });
+        } else if let Some(interrupt) = &self.msi_interrupt {
             interrupt.deliver();
         }
     }
@@ -345,12 +364,7 @@ impl IommuSharedState {
     /// Queue a fault event to the event log.
     pub fn queue_event(&self, event: EventEntry) {
         let mut state = self.state.write();
-        Self::write_event_inner(
-            &self.guest_memory,
-            &mut state,
-            event,
-            self.msi_interrupt.as_ref(),
-        );
+        self.write_event_inner(&mut state, event);
     }
 
     /// Look up a Device Table Entry for the given DeviceID.
@@ -384,7 +398,7 @@ impl IommuSharedState {
     /// Interrupt Remapping Table.
     pub fn wrap_signal_msi(
         self: &Arc<Self>,
-        inner_msi: Arc<dyn vmcore::apic::SignalApicInterrupt>,
+        inner_msi: Arc<dyn SignalApicInterrupt>,
     ) -> Arc<IommuSignalMsi> {
         Arc::new(IommuSignalMsi {
             shared: self.clone(),
@@ -798,12 +812,7 @@ impl IommuSharedState {
         }
     }
 
-    fn write_event_inner(
-        guest_memory: &GuestMemory,
-        state: &mut AmdIommuState,
-        event: EventEntry,
-        msi_interrupt: Option<&Interrupt>,
-    ) {
+    fn write_event_inner(&self, state: &mut AmdIommuState, event: EventEntry) {
         let ctrl = IommuCtrl::from_bits(state.iommu_ctrl);
         if !ctrl.iommu_en() || !ctrl.evt_log_en() {
             return;
@@ -847,15 +856,13 @@ impl IommuSharedState {
             state.iommu_status = status.into_bits();
             // §2.5.1: deliver MSI on overflow when EventIntEn is set.
             if ctrl.evt_int_en() {
-                if let Some(interrupt) = msi_interrupt {
-                    interrupt.deliver();
-                }
+                self.deliver_interrupt(state);
             }
             return;
         }
 
         let entry_gpa = base_gpa + tail_offset;
-        if let Err(e) = guest_memory.write_plain(entry_gpa, &event) {
+        if let Err(e) = self.guest_memory.write_plain(entry_gpa, &event) {
             tracelimit::warn_ratelimited!(
                 error = %e,
                 gpa = entry_gpa,
@@ -867,13 +874,13 @@ impl IommuSharedState {
         let new_tail = EvtLogTail::new().with_tail_ptr((next_tail >> 4) as u32);
         state.evt_log_tail = new_tail.into_bits();
 
+        // §3.4.16: EventLogInt records a written entry independently of
+        // EventIntEn, which gates notification only.
+        let mut status = IommuStatus::from_bits(state.iommu_status);
+        status.set_evt_log_int(true);
+        state.iommu_status = status.into_bits();
         if ctrl.evt_int_en() {
-            let mut status = IommuStatus::from_bits(state.iommu_status);
-            status.set_evt_log_int(true);
-            state.iommu_status = status.into_bits();
-            if let Some(interrupt) = msi_interrupt {
-                interrupt.deliver();
-            }
+            self.deliver_interrupt(state);
         }
     }
 }
@@ -981,7 +988,7 @@ pub struct IommuSignalMsi {
     /// Reference to the shared IOMMU state.
     shared: Arc<IommuSharedState>,
     /// The resolved interrupt target (delivers to the partition APIC).
-    inner: Arc<dyn vmcore::apic::SignalApicInterrupt>,
+    inner: Arc<dyn SignalApicInterrupt>,
 }
 
 impl SignalMsi for IommuSignalMsi {
@@ -1050,11 +1057,13 @@ impl AmdIommuDevice {
     /// Create a new AMD IOMMU device with the given configuration.
     ///
     /// `msi_target` is used for the IOMMU's own MSI capability, which the
-    /// guest driver uses for completion wait and event log interrupts.
+    /// guest driver uses when `IntCapXTEn=0`. `xt_interrupt_target` receives
+    /// resolved interrupts with full-width destinations when `IntCapXTEn=1`.
     pub fn new(
         guest_memory: GuestMemory,
         config: AmdIommuConfig,
         msi_target: &pci_core::msi::MsiTarget,
+        xt_interrupt_target: Arc<dyn SignalApicInterrupt>,
     ) -> Self {
         let mmio_base = config.mmio_base;
 
@@ -1099,7 +1108,11 @@ impl AmdIommuDevice {
             mmio_base,
             static_regions,
             pci_bdf: config.pci_bdf,
-            shared: Arc::new(IommuSharedState::new(guest_memory, msi_interrupt)),
+            shared: Arc::new(IommuSharedState::new(
+                guest_memory,
+                msi_interrupt,
+                xt_interrupt_target,
+            )),
         }
     }
 
@@ -1138,6 +1151,7 @@ impl AmdIommuDevice {
             MmioRegister::IOMMU_STATUS => state.iommu_status,
             MmioRegister::GEN_XT_INT_CTRL => state.gen_xt_int_ctrl,
             MmioRegister::PPR_XT_INT_CTRL => state.ppr_xt_int_ctrl,
+            MmioRegister::GA_XT_INT_CTRL => state.ga_xt_int_ctrl,
             _ => {
                 tracelimit::warn_ratelimited!(offset, "MMIO read from unknown register");
                 0
@@ -1193,6 +1207,16 @@ impl AmdIommuDevice {
                     &mut state,
                     IommuCtrl::from_bits(write_mask).cmd_buf_en(),
                 );
+                // §3.4.4, §3.4.16: unmasking a latched source must notify
+                // software even if no new event or command arrives.
+                let new_ctrl = IommuCtrl::from_bits(state.iommu_ctrl);
+                if (!ctrl.com_wait_int_en() && new_ctrl.com_wait_int_en() && status.com_wait_int())
+                    || (!ctrl.evt_int_en()
+                        && new_ctrl.evt_int_en()
+                        && (status.evt_log_int() || status.evt_overflow()))
+                {
+                    self.shared.deliver_interrupt(&state);
+                }
                 // A write of CmdBufEn=1 restarts a halted engine even if the
                 // enable bit was already set (AMD IOMMU §3.4.1).
                 if !was_running && IommuStatus::from_bits(state.iommu_status).cmd_buf_run() {
@@ -1239,16 +1263,15 @@ impl AmdIommuDevice {
                 state.iommu_status = new_status.into_bits();
             }
             MmioRegister::GEN_XT_INT_CTRL => {
-                // IOMMU's own MSI destination in x2APIC format. Stored
-                // verbatim; the emulator does not source MSIs from this
-                // register because IOMMU-internal interrupts are not
-                // delivered to the guest.
                 state.gen_xt_int_ctrl = value;
             }
             MmioRegister::PPR_XT_INT_CTRL => {
                 // PPR log MSI destination in x2APIC format. Stored verbatim;
                 // the PPR log is not implemented.
                 state.ppr_xt_int_ctrl = value;
+            }
+            MmioRegister::GA_XT_INT_CTRL => {
+                state.ga_xt_int_ctrl = value;
             }
             _ => {
                 tracelimit::warn_ratelimited!(offset, value, "MMIO write to unknown register");
@@ -1299,12 +1322,7 @@ impl AmdIommuDevice {
     #[cfg(test)]
     fn write_event(&mut self, event: EventEntry) {
         let mut state = self.shared.state.write();
-        IommuSharedState::write_event_inner(
-            &self.shared.guest_memory,
-            &mut state,
-            event,
-            self.shared.msi_interrupt.as_ref(),
-        );
+        self.shared.write_event_inner(&mut state, event);
     }
 
     // =========================================================================
@@ -1371,12 +1389,7 @@ impl AmdIommuDevice {
                     );
                     // §2.5.7: log COMMAND_HARDWARE_ERROR event.
                     let event = EventEntry::command_hardware_error(entry_gpa);
-                    IommuSharedState::write_event_inner(
-                        &shared.guest_memory,
-                        state,
-                        event,
-                        shared.msi_interrupt.as_ref(),
-                    );
+                    shared.write_event_inner(state, event);
                     let mut status = IommuStatus::from_bits(state.iommu_status);
                     status.set_cmd_buf_run(false);
                     state.iommu_status = status.into_bits();
@@ -1422,12 +1435,7 @@ impl AmdIommuDevice {
                         "unknown command opcode, halting command buffer"
                     );
                     let event = EventEntry::illegal_command_error(entry_gpa);
-                    IommuSharedState::write_event_inner(
-                        &shared.guest_memory,
-                        state,
-                        event,
-                        shared.msi_interrupt.as_ref(),
-                    );
+                    shared.write_event_inner(state, event);
 
                     let mut status = IommuStatus::from_bits(state.iommu_status);
                     status.set_cmd_buf_run(false);
@@ -1477,7 +1485,7 @@ impl AmdIommuDevice {
 
             let ctrl = IommuCtrl::from_bits(state.iommu_ctrl);
             if ctrl.com_wait_int_en() {
-                shared.deliver_interrupt();
+                shared.deliver_interrupt(state);
             }
         }
     }
@@ -1783,6 +1791,7 @@ mod tests {
     use spec::registers::DevTabBase;
     use spec::registers::EvtLogHead;
     use spec::registers::ExtFeat;
+    use test_with_tracing::test;
 
     /// Test-only MMIO base address.
     const TEST_MMIO_BASE: u64 = 0xFD00_0000;
@@ -1797,7 +1806,12 @@ mod tests {
     fn create_test_device() -> AmdIommuDevice {
         let guest_memory = GuestMemory::empty();
         let msi_conn = pci_core::msi::MsiConnection::new();
-        AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target())
+        AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        )
     }
 
     /// Helper to read a 32-bit PCI config register.
@@ -2237,7 +2251,12 @@ mod tests {
     fn create_test_device_with_memory() -> AmdIommuDevice {
         let guest_memory = GuestMemory::allocate(0x10000);
         let msi_conn = pci_core::msi::MsiConnection::new();
-        AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target())
+        AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        )
     }
 
     /// Configure and enable the IOMMU with command buffer and event log.
@@ -2804,7 +2823,12 @@ mod tests {
         let msi_conn = pci_core::msi::MsiConnection::new();
         let msi_controller = pci_core::test_helpers::TestPciInterruptController::new();
         msi_conn.connect(msi_controller.signal_msi());
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         // Enable MSI on the IOMMU's PCI config space.
         // The MSI capability is the second capability. Find its offset.
@@ -3081,7 +3105,12 @@ mod tests {
     fn create_test_device_for_translation() -> AmdIommuDevice {
         let guest_memory = GuestMemory::allocate(0x10_0000); // 1MB
         let msi_conn = pci_core::msi::MsiConnection::new();
-        AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target())
+        AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        )
     }
 
     /// Set up the IOMMU with a device table at a given GPA.
@@ -5090,11 +5119,381 @@ mod tests {
         assert!(readback.int_cap_xt_en(), "IntCapXTEn must round-trip");
     }
 
-    /// Verify that the General and PPR XT Interrupt Control registers
-    /// round-trip arbitrary 64-bit values via MMIO. When `EFR[XTSup]=1`,
-    /// these registers (§3.4.13) hold the IOMMU's own MSI destination in
-    /// x2APIC format and must not fall through to the "unknown register"
-    /// warn-and-discard path.
+    fn configure_test_msi(dev: &mut AmdIommuDevice, enabled: bool) {
+        let capability = ((pci_read(dev, PCI_CAP_OFFSET) >> 8) & 0xff) as u16;
+        for (offset, value) in [(4, 0xfee0_3000), (8, 0), (12, 0x41)] {
+            assert!(matches!(
+                dev.pci_cfg_write(
+                    capability + offset,
+                    ByteEnabledDwordWrite::with_all_bytes_enabled(value),
+                ),
+                IoResult::Ok
+            ));
+        }
+        let control = pci_read(dev, capability);
+        assert!(matches!(
+            dev.pci_cfg_write(
+                capability,
+                ByteEnabledDwordWrite::with_all_bytes_enabled(
+                    (control & !(1 << 16)) | (u32::from(enabled) << 16)
+                ),
+            ),
+            IoResult::Ok
+        ));
+    }
+
+    #[test]
+    fn xt_completion_wait_delivers_resolved_interrupt() {
+        for pci_enabled in [false, true] {
+            for logical in [false, true] {
+                for arbitrated in [false, true] {
+                    let msi = pci_core::msi::MsiConnection::new();
+                    let legacy = pci_core::test_helpers::TestPciInterruptController::new();
+                    msi.connect(legacy.signal_msi());
+                    let target = MockSignalMsi::new();
+                    let mut dev = AmdIommuDevice::new(
+                        GuestMemory::allocate(0x10000),
+                        test_config(),
+                        &msi.target(),
+                        target.clone(),
+                    );
+                    configure_test_msi(&mut dev, pci_enabled);
+                    setup_iommu_enabled(&mut dev);
+                    let destination = 0xa512_3456;
+                    let xt = XtIntCtrl::new()
+                        .with_xt_int_dest_low(destination & 0x00ff_ffff)
+                        .with_xt_int_dest_high((destination >> 24) as u8)
+                        .with_xt_int_vector(0x73)
+                        .with_xt_int_dest_mode(logical)
+                        .with_xt_int_dm(arbitrated);
+                    mmio_write64(
+                        &mut dev,
+                        MmioRegister::GEN_XT_INT_CTRL.0 as u64,
+                        xt.into_bits(),
+                    );
+                    let control = dev
+                        .iommu_ctrl()
+                        .with_xt_en(true)
+                        .with_ga_en(true)
+                        .with_int_cap_xt_en(true);
+                    mmio_write64(
+                        &mut dev,
+                        MmioRegister::IOMMU_CTRL.0 as u64,
+                        control.into_bits(),
+                    );
+                    write_cmd(&dev, 0, &completion_wait_interrupt());
+                    poke_tail(&mut dev, 1);
+                    assert_eq!(
+                        target.last(),
+                        Some(vmcore::apic::ApicInterrupt {
+                            destination,
+                            logical,
+                            delivery_mode: if arbitrated {
+                                x86defs::apic::DeliveryMode::LOWEST_PRIORITY
+                            } else {
+                                x86defs::apic::DeliveryMode::FIXED
+                            },
+                            vector: 0x73,
+                            level_triggered: false,
+                            asserted: true,
+                        }),
+                        "PCI MSI enabled={pci_enabled}, logical={logical}, arbitrated={arbitrated}"
+                    );
+                    assert!(legacy.get_next_interrupt().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xt_event_and_overflow_use_general_destination() {
+        let msi = pci_core::msi::MsiConnection::new();
+        let legacy = pci_core::test_helpers::TestPciInterruptController::new();
+        msi.connect(legacy.signal_msi());
+        let target = MockSignalMsi::new();
+        let mut dev = AmdIommuDevice::new(
+            GuestMemory::allocate(0x10000),
+            test_config(),
+            &msi.target(),
+            target.clone(),
+        );
+        configure_test_msi(&mut dev, true);
+        setup_iommu_enabled(&mut dev);
+        let general = XtIntCtrl::new()
+            .with_xt_int_dest_low(0x123456)
+            .with_xt_int_dest_high(0x98)
+            .with_xt_int_vector(0x53);
+        mmio_write64(
+            &mut dev,
+            MmioRegister::GEN_XT_INT_CTRL.0 as u64,
+            general.into_bits(),
+        );
+        let other = general.with_xt_int_vector(0x54);
+        mmio_write64(
+            &mut dev,
+            MmioRegister::PPR_XT_INT_CTRL.0 as u64,
+            other.into_bits(),
+        );
+        let control = dev
+            .iommu_ctrl()
+            .with_xt_en(true)
+            .with_ga_en(true)
+            .with_int_cap_xt_en(true);
+        mmio_write64(
+            &mut dev,
+            MmioRegister::IOMMU_CTRL.0 as u64,
+            control.into_bits(),
+        );
+        let expected = vmcore::apic::ApicInterrupt {
+            destination: 0x9812_3456,
+            logical: false,
+            delivery_mode: x86defs::apic::DeliveryMode::FIXED,
+            vector: 0x53,
+            level_triggered: false,
+            asserted: true,
+        };
+        let event = EventEntry::io_page_fault(0x100, 1, false, false, 0);
+        dev.write_event(event);
+        assert_eq!(target.last_msi.lock().take(), Some(expected));
+        for _ in 1..255 {
+            dev.write_event(event);
+        }
+        target.last_msi.lock().take();
+        dev.write_event(event);
+        assert!(
+            IommuStatus::from_bits(mmio_read64(&mut dev, MmioRegister::IOMMU_STATUS.0 as u64))
+                .evt_overflow()
+        );
+        assert_eq!(target.last_msi.lock().take(), Some(expected));
+        dev.write_event(event);
+        assert!(target.last().is_none());
+        assert!(legacy.get_next_interrupt().is_none());
+    }
+
+    #[test]
+    fn xt_selection_preserves_legacy_msi_and_source_masks() {
+        let msi = pci_core::msi::MsiConnection::new();
+        let legacy = pci_core::test_helpers::TestPciInterruptController::new();
+        msi.connect(legacy.signal_msi());
+        let target = MockSignalMsi::new();
+        let mut dev = AmdIommuDevice::new(
+            GuestMemory::allocate(0x10000),
+            test_config(),
+            &msi.target(),
+            target.clone(),
+        );
+        configure_test_msi(&mut dev, true);
+        setup_iommu_enabled(&mut dev);
+        let xt = XtIntCtrl::new()
+            .with_xt_int_dest_low(0x654321)
+            .with_xt_int_dest_high(0xab)
+            .with_xt_int_vector(0x52);
+        mmio_write64(
+            &mut dev,
+            MmioRegister::GEN_XT_INT_CTRL.0 as u64,
+            xt.into_bits(),
+        );
+        write_cmd(&dev, 0, &completion_wait_interrupt());
+        poke_tail(&mut dev, 1);
+        assert_eq!(legacy.get_next_interrupt(), Some((0xfee0_3000, 0x41)));
+        assert!(target.last().is_none());
+
+        let mut control = dev
+            .iommu_ctrl()
+            .with_xt_en(true)
+            .with_ga_en(true)
+            .with_int_cap_xt_en(true)
+            .with_com_wait_int_en(false)
+            .with_evt_int_en(false);
+        mmio_write64(
+            &mut dev,
+            MmioRegister::IOMMU_CTRL.0 as u64,
+            control.into_bits(),
+        );
+        mmio_write64(
+            &mut dev,
+            MmioRegister::IOMMU_STATUS.0 as u64,
+            IommuStatus::new().with_com_wait_int(true).into_bits(),
+        );
+        write_cmd(&dev, 1, &completion_wait_interrupt());
+        poke_tail(&mut dev, 2);
+        dev.write_event(EventEntry::io_page_fault(0x100, 1, false, false, 0));
+        assert!(
+            IommuStatus::from_bits(mmio_read64(&mut dev, MmioRegister::IOMMU_STATUS.0 as u64))
+                .com_wait_int()
+        );
+        assert!(legacy.get_next_interrupt().is_none());
+        assert!(target.last().is_none());
+
+        mmio_write64(
+            &mut dev,
+            MmioRegister::IOMMU_STATUS.0 as u64,
+            IommuStatus::new()
+                .with_com_wait_int(true)
+                .with_evt_log_int(true)
+                .into_bits(),
+        );
+        control.set_com_wait_int_en(true);
+        control.set_int_cap_xt_en(false);
+        mmio_write64(
+            &mut dev,
+            MmioRegister::IOMMU_CTRL.0 as u64,
+            control.into_bits(),
+        );
+        write_cmd(&dev, 2, &completion_wait_interrupt());
+        poke_tail(&mut dev, 3);
+        assert_eq!(legacy.get_next_interrupt(), Some((0xfee0_3000, 0x41)));
+        assert!(target.last().is_none());
+    }
+
+    #[test]
+    fn masked_sources_latch_status_and_notify_on_unmask() {
+        #[derive(Clone, Copy, Debug)]
+        enum Source {
+            Completion,
+            Event,
+            Overflow,
+        }
+
+        for xt in [false, true] {
+            for source in [Source::Completion, Source::Event, Source::Overflow] {
+                let msi = pci_core::msi::MsiConnection::new();
+                let legacy = pci_core::test_helpers::TestPciInterruptController::new();
+                msi.connect(legacy.signal_msi());
+                let target = MockSignalMsi::new();
+                let mut dev = AmdIommuDevice::new(
+                    GuestMemory::allocate(0x10000),
+                    test_config(),
+                    &msi.target(),
+                    target.clone(),
+                );
+                configure_test_msi(&mut dev, !xt);
+                setup_iommu_enabled(&mut dev);
+                // §3.4.10: destination[31:24], DM, vector, destination[23:0], mode.
+                mmio_write64(&mut dev, 0x170, 0xa500_0173_1234_5604);
+                let control = dev
+                    .iommu_ctrl()
+                    .with_int_cap_xt_en(xt)
+                    .with_com_wait_int_en(false)
+                    .with_evt_int_en(false);
+                mmio_write64(
+                    &mut dev,
+                    MmioRegister::IOMMU_CTRL.0 as u64,
+                    control.into_bits(),
+                );
+                let pending = match source {
+                    Source::Completion => {
+                        write_cmd(&dev, 0, &completion_wait_interrupt());
+                        poke_tail(&mut dev, 1);
+                        IommuStatus::new().with_com_wait_int(true)
+                    }
+                    Source::Event | Source::Overflow => {
+                        let event = EventEntry::io_page_fault(0x100, 1, false, false, 0);
+                        dev.write_event(event);
+                        assert!(
+                            IommuStatus::from_bits(mmio_read64(
+                                &mut dev,
+                                MmioRegister::IOMMU_STATUS.0 as u64,
+                            ))
+                            .evt_log_int(),
+                            "masked event must latch status: xt={xt}"
+                        );
+                        if matches!(source, Source::Overflow) {
+                            for _ in 1..256 {
+                                dev.write_event(event);
+                            }
+                            mmio_write64(
+                                &mut dev,
+                                MmioRegister::IOMMU_STATUS.0 as u64,
+                                IommuStatus::new().with_evt_log_int(true).into_bits(),
+                            );
+                            IommuStatus::new().with_evt_overflow(true)
+                        } else {
+                            IommuStatus::new().with_evt_log_int(true)
+                        }
+                    }
+                };
+                assert_eq!(
+                    mmio_read64(&mut dev, MmioRegister::IOMMU_STATUS.0 as u64)
+                        & pending.into_bits(),
+                    pending.into_bits()
+                );
+                assert!(target.last().is_none());
+                assert!(legacy.get_next_interrupt().is_none());
+
+                let enabled = match source {
+                    Source::Completion => control.with_com_wait_int_en(true),
+                    Source::Event | Source::Overflow => control.with_evt_int_en(true),
+                };
+                mmio_write32(
+                    &mut dev,
+                    MmioRegister::IOMMU_CTRL.0 as u64,
+                    enabled.into_bits() as u32,
+                );
+                if xt {
+                    assert_eq!(
+                        target.last_msi.lock().take(),
+                        Some(vmcore::apic::ApicInterrupt {
+                            destination: 0xa512_3456,
+                            logical: true,
+                            delivery_mode: x86defs::apic::DeliveryMode::LOWEST_PRIORITY,
+                            vector: 0x73,
+                            level_triggered: false,
+                            asserted: true,
+                        }),
+                        "{source:?}"
+                    );
+                    assert!(legacy.get_next_interrupt().is_none());
+                } else {
+                    assert_eq!(
+                        legacy.get_next_interrupt(),
+                        Some((0xfee0_3000, 0x41)),
+                        "{source:?}"
+                    );
+                    assert!(target.last().is_none());
+                }
+
+                // Rewriting an enabled mask must not notify the same pending source.
+                mmio_write64(
+                    &mut dev,
+                    MmioRegister::IOMMU_CTRL.0 as u64,
+                    enabled.into_bits(),
+                );
+                assert!(target.last().is_none());
+                assert!(legacy.get_next_interrupt().is_none());
+
+                mmio_write64(
+                    &mut dev,
+                    MmioRegister::IOMMU_CTRL.0 as u64,
+                    control.into_bits(),
+                );
+                mmio_write64(
+                    &mut dev,
+                    MmioRegister::IOMMU_STATUS.0 as u64,
+                    pending.into_bits(),
+                );
+                mmio_write64(
+                    &mut dev,
+                    MmioRegister::IOMMU_CTRL.0 as u64,
+                    enabled.into_bits(),
+                );
+                assert!(target.last().is_none());
+                assert!(legacy.get_next_interrupt().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn ga_xt_control_accepts_both_mmio_widths() {
+        let mut dev = create_test_device();
+        mmio_write64(&mut dev, 0x180, 0xab00_0173_1234_5604);
+        assert_eq!(mmio_read64(&mut dev, 0x180), 0xab00_0173_1234_5604);
+        mmio_write32(&mut dev, 0x180, 0x6543_2100);
+        mmio_write32(&mut dev, 0x184, 0x9800_0052);
+        assert_eq!(mmio_read64(&mut dev, 0x180), 0x9800_0052_6543_2100);
+    }
+
+    /// XT control registers (§3.4.10) retain the complete x2APIC destination.
     #[test]
     fn test_xt_interrupt_control_registers_roundtrip() {
         use spec::registers::XtIntCtrl;
@@ -5135,7 +5534,12 @@ mod tests {
     fn test_remap_msi_iommu_disabled() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         // IOMMU not enabled — MSI should pass through unchanged.
         assert_eq!(
@@ -5271,7 +5675,7 @@ mod tests {
         }
     }
 
-    impl vmcore::apic::SignalApicInterrupt for MockSignalMsi {
+    impl SignalApicInterrupt for MockSignalMsi {
         fn signal_apic_interrupt(&self, request: vmcore::apic::ApicInterrupt) {
             *self.last_msi.lock() = Some(request);
         }
@@ -5297,7 +5701,12 @@ mod tests {
     fn setup_iommu_for_wrappers() -> AmdIommuDevice {
         let guest_memory = GuestMemory::allocate(0x10_0000); // 1MB
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         let devtab_gpa = 0x1_0000;
         setup_iommu_with_devtab(&mut dev, devtab_gpa, 512);
@@ -5360,7 +5769,7 @@ mod tests {
         shared: &Arc<IommuSharedState>,
         bus_range: AssignedBusRange,
         inner_gm: &GuestMemory,
-        inner_msi: Arc<dyn vmcore::apic::SignalApicInterrupt>,
+        inner_msi: Arc<dyn SignalApicInterrupt>,
     ) -> (GuestMemory, Arc<IommuSignalMsi>) {
         let translator = shared.translator();
         let gm = iommu_common::TranslatingMemory::new_guest_memory(
@@ -5424,7 +5833,12 @@ mod tests {
     fn test_translating_memory_passthrough() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         let devtab_gpa = 0x1_0000;
         setup_iommu_with_devtab(&mut dev, devtab_gpa, 512);
@@ -5474,7 +5888,12 @@ mod tests {
     fn test_translating_memory_disabled_bypass() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
         // IOMMU not enabled — all accesses should pass through.
 
         let shared = dev.shared_state().clone();
@@ -5519,7 +5938,12 @@ mod tests {
     fn test_signal_msi_iommu_disabled() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         let shared = dev.shared_state().clone();
         let mock_msi = MockSignalMsi::new();
@@ -5636,7 +6060,12 @@ mod tests {
 
         let guest_memory = GuestMemory::allocate(0x20_0000); // 2MB
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         let devtab_gpa: u64 = 0x00_0000;
         let cmdbuf_gpa: u64 = 0x00_8000;
@@ -6006,7 +6435,12 @@ mod tests {
     fn setup_iommu_two_pages() -> AmdIommuDevice {
         let guest_memory = GuestMemory::allocate(0x20_0000); // 2MB
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         let devtab_gpa = 0x1_0000;
         setup_iommu_with_devtab(&mut dev, devtab_gpa, 512);
@@ -6057,7 +6491,12 @@ mod tests {
         )
         .unwrap();
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         let devtab_gpa = 0x1000;
         setup_iommu_with_devtab(&mut dev, devtab_gpa, 512);
@@ -6431,7 +6870,12 @@ mod tests {
     fn test_translating_memory_3level_high_iova() {
         let guest_memory = GuestMemory::allocate(0x20_0000); // 2MB
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         let devtab_gpa = 0x1_0000;
         setup_iommu_with_devtab(&mut dev, devtab_gpa, 512);
@@ -6663,7 +7107,12 @@ mod tests {
     fn test_translating_memory_iova_overflow() {
         let guest_memory = GuestMemory::allocate(0x10_0000);
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         let devtab_gpa = 0x1_0000;
         setup_iommu_with_devtab(&mut dev, devtab_gpa, 512);
@@ -6781,7 +7230,12 @@ mod tests {
         let msi_conn = pci_core::msi::MsiConnection::new();
         let msi_controller = pci_core::test_helpers::TestPciInterruptController::new();
         msi_conn.connect(msi_controller.signal_msi());
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         // Enable MSI on PCI config space.
         let iommu_cap_header = pci_read(&mut dev, 0x40);
@@ -6904,7 +7358,12 @@ mod tests {
         // beyond it so that reading a command entry fails.
         let guest_memory = GuestMemory::allocate(0x10000);
         let msi_conn = pci_core::msi::MsiConnection::new();
-        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let mut dev = AmdIommuDevice::new(
+            guest_memory,
+            test_config(),
+            &msi_conn.target(),
+            MockSignalMsi::new(),
+        );
 
         // Event log at valid GPA 0x1000.
         let evt_base = EvtLogBase::new()
