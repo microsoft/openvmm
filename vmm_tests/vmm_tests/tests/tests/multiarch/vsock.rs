@@ -355,7 +355,7 @@ async fn vsock_save_restore_ttrpc_pci(
     };
     let (mut source, client, source_stderr) = launch_openvmm_with_log(
         &driver,
-        &params,
+        params.log_source,
         &openvmm,
         &tempdir.path().join("source-rpc"),
         &tempdir.path().join("source.pid"),
@@ -489,7 +489,7 @@ async fn vsock_save_restore_ttrpc_pci(
     config.memory_config.as_mut().unwrap().backing_file_path = None;
     let (mut restored, client, restored_stderr) = launch_openvmm_with_log(
         &driver,
-        &params,
+        params.log_source,
         &openvmm,
         &tempdir.path().join("restored-rpc"),
         &tempdir.path().join("restored.pid"),
@@ -666,7 +666,7 @@ async fn file_snapshot_case(
     input.write_all(b"save-snapshot snapshot\nquit\n").await?;
     finish_snapshot_process(&mut source, logs).await?;
     drop(agent);
-    let (manifest, state) = openvmm_helpers::snapshot::read_snapshot(&snapshot_path)?;
+    let (manifest, state) = openvmm_helpers::snapshot::restore::read_snapshot(&snapshot_path)?;
     assert!(!state.is_empty());
     assert_eq!(manifest.memory_size_bytes, 256 * 1024 * 1024);
     assert_eq!(manifest.vp_count, 1);
@@ -739,9 +739,9 @@ fn launch_snapshot_process(
     command: &mut Command,
     name: &str,
 ) -> anyhow::Result<(TestChild, PolledPipe, [Task<anyhow::Result<()>>; 2])> {
-    let (stdin_read, stdin_write) = pal::pipe_pair()?;
-    let (stdout_read, stdout_write) = pal::pipe_pair()?;
-    let (stderr_read, stderr_write) = pal::pipe_pair()?;
+    let (stdin_read, stdin_write) = std::io::pipe()?;
+    let (stdout_read, stdout_write) = std::io::pipe()?;
+    let (stderr_read, stderr_write) = std::io::pipe()?;
     let child = command
         .stdin(stdin_read)
         .stdout(stdout_write)

@@ -44,11 +44,10 @@ cfg_select! {
         use processor::cca::CcaBackedShared;
         use safe_intrinsics::read_cntfrq_el0;
     }
-    _ => {}
 }
 
 mod processor;
-use hv1_emulator::hv::ProcessorVtlHv;
+
 pub use processor::Backing;
 pub use processor::UhProcessor;
 
@@ -64,6 +63,7 @@ use hcl::GuestVtl;
 use hcl::ioctl::Hcl;
 use hcl::ioctl::SetVsmPartitionConfigError;
 use hv1_emulator::hv::GlobalHv;
+use hv1_emulator::hv::ProcessorVtlHv;
 use hv1_emulator::message_queues::MessageQueues;
 use hv1_emulator::synic::GlobalSynic;
 use hv1_emulator::synic::SintProxied;
@@ -117,8 +117,10 @@ use user_driver::DmaClient;
 use virt::IsolationType;
 use virt::PartitionCapabilities;
 use virt::VpIndex;
+#[cfg(guest_arch = "x86_64")]
+use virt::irqcon::ApicInterrupt;
+#[cfg(guest_arch = "x86_64")]
 use virt::irqcon::IoApicRouting;
-use virt::irqcon::MsiRequest;
 use virt::x86::apic_software_device::ApicSoftwareDevices;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::ProcessorTopology;
@@ -208,6 +210,7 @@ pub struct UhPartition {
     #[inspect(flatten)]
     inner: Arc<UhPartitionInner>,
     // TODO: remove this extra indirection by refactoring some traits.
+    #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     interrupt_targets: VtlArray<Arc<UhInterruptTarget>, 2>,
     #[inspect(skip)]
@@ -314,13 +317,9 @@ impl BackingShared {
 
     fn untrusted_synic(&self) -> Option<&GlobalSynic> {
         match self {
-            BackingShared::Hypervisor(_) => None,
-            #[cfg(guest_arch = "x86_64")]
-            BackingShared::Snp(_) => None,
             #[cfg(guest_arch = "x86_64")]
             BackingShared::Tdx(s) => s.untrusted_synic.as_ref(),
-            #[cfg(guest_arch = "aarch64")]
-            BackingShared::Cca(_) => None,
+            _ => None,
         }
     }
 }
@@ -531,7 +530,7 @@ struct UhCvmPartitionState {
     proxy_interrupt_redirect: bool,
 }
 
-#[cfg_attr(guest_arch = "aarch64", expect(dead_code))]
+#[cfg(guest_arch = "x86_64")]
 impl UhCvmPartitionState {
     fn vp_inner(&self, vp_index: u32) -> &UhCvmVpInner {
         &self.vps[vp_index as usize]
@@ -655,19 +654,16 @@ impl TscReferenceTimeSource {
 /// A time implementation based on TSC.
 impl GetReferenceTime for TscReferenceTimeSource {
     fn now(&self) -> ReferenceTimeResult {
-        #[cfg(guest_arch = "x86_64")]
-        {
-            let tsc = safe_intrinsics::rdtsc();
-            let ref_time = self.tsc_scale.carrying_mul(tsc, 0).1;
-            ReferenceTimeResult {
-                ref_time,
-                system_time: None,
-            }
-        }
-
-        #[cfg(guest_arch = "aarch64")]
-        {
-            todo!("AARCH64_TODO");
+        cfg_select! {
+            guest_arch = "x86_64" => {{
+                let tsc = safe_intrinsics::rdtsc();
+                let ref_time = self.tsc_scale.carrying_mul(tsc, 0).1;
+                ReferenceTimeResult {
+                    ref_time,
+                    system_time: None,
+                }
+            }}
+            guest_arch = "aarch64" => todo!("AARCH64_TODO"),
         }
     }
 }
@@ -933,11 +929,6 @@ impl virt::Partition for UhPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
-        self.inner
-            .request_msi(vtl.try_into().expect("higher vtl not configured"), request)
-    }
-
     fn request_yield(&self, _vp_index: VpIndex) {
         unimplemented!()
     }
@@ -945,6 +936,18 @@ impl virt::Partition for UhPartition {
 
 #[cfg(guest_arch = "x86_64")]
 impl X86Partition for UhPartition {
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt) {
+        self.inner
+            .request_apic_interrupt(vtl.try_into().expect("higher vtl not configured"), request)
+    }
+
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        Arc::new(UhInterruptTarget {
+            partition: self.inner.clone(),
+            vtl: vtl.try_into().expect("higher vtl not configured"),
+        })
+    }
+
     fn ioapic_routing(&self) -> Arc<dyn IoApicRouting> {
         self.inner.clone()
     }
@@ -1237,31 +1240,29 @@ impl virt::synic::SynicMonitor for UhPartitionInner {
 }
 
 impl UhPartitionInner {
-    #[cfg(guest_arch = "x86_64")]
     pub(crate) fn synic_interrupt(
         &self,
         vp_index: VpIndex,
         vtl: GuestVtl,
     ) -> impl '_ + hv1_emulator::RequestInterrupt {
-        // TODO CVM: optimize for SNP with secure avic to avoid internal wake
-        // and for TDX to avoid trip to user mode
-        move |vector, auto_eoi| {
-            self.lapic(vtl).unwrap().synic_interrupt(
-                vp_index,
-                vector as u8,
-                auto_eoi,
-                |vp_index| self.vp(vp_index).unwrap().wake(vtl, WakeReason::INTCON),
-            );
+        cfg_select! {
+            guest_arch = "x86_64" => {
+                // TODO CVM: optimize for SNP with secure avic to avoid internal wake
+                // and for TDX to avoid trip to user mode
+                move |vector, auto_eoi| {
+                    self.lapic(vtl).unwrap().synic_interrupt(
+                        vp_index,
+                        vector as u8,
+                        auto_eoi,
+                        |vp_index| self.vp(vp_index).unwrap().wake(vtl, WakeReason::INTCON),
+                    );
+                }
+            }
+            guest_arch = "aarch64" => {
+                let _ = (vp_index, vtl);
+                move |_, _| {}
+            }
         }
-    }
-
-    #[cfg(guest_arch = "aarch64")]
-    fn synic_interrupt(
-        &self,
-        _vp_index: VpIndex,
-        _vtl: GuestVtl,
-    ) -> impl '_ + hv1_emulator::RequestInterrupt {
-        move |_, _| {}
     }
 }
 
@@ -1347,10 +1348,18 @@ impl virt::Hv1 for UhPartition {
         })
     }
 
+    #[cfg(guest_arch = "x86_64")]
     fn new_virtual_device(
         &self,
     ) -> Option<&dyn virt::DeviceBuilder<Device = Self::Device, Error = Self::Error>> {
         self.inner.software_devices.is_some().then_some(self)
+    }
+
+    #[cfg(guest_arch = "aarch64")]
+    fn new_virtual_device(
+        &self,
+    ) -> Option<&dyn virt::DeviceBuilder<Device = Self::Device, Error = Self::Error>> {
+        None
     }
 
     fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>> {
@@ -1367,6 +1376,7 @@ impl GetReferenceTime for UhPartitionInner {
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 impl virt::DeviceBuilder for UhPartition {
     fn build(&self, vtl: Vtl, device_id: u64) -> Result<Self::Device, Self::Error> {
         let vtl = GuestVtl::try_from(vtl).expect("higher vtl not configured");
@@ -1382,69 +1392,57 @@ impl virt::DeviceBuilder for UhPartition {
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 struct UhInterruptTarget {
     partition: Arc<UhPartitionInner>,
     vtl: GuestVtl,
 }
 
-impl pci_core::msi::SignalMsi for UhInterruptTarget {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.partition
-            .request_msi(self.vtl, MsiRequest { address, data });
+#[cfg(guest_arch = "x86_64")]
+impl vmcore::apic::SignalApicInterrupt for UhInterruptTarget {
+    fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+        self.partition.request_apic_interrupt(self.vtl, request);
     }
 }
 
 impl UhPartitionInner {
     #[cfg(guest_arch = "x86_64")]
-    fn request_msi(&self, vtl: GuestVtl, request: MsiRequest) {
+    fn request_apic_interrupt(&self, vtl: GuestVtl, request: ApicInterrupt) {
+        let interrupt = request;
         if let Some(lapic) = self.lapic(vtl) {
             tracing::trace!(?request, "interrupt");
-            lapic.request_interrupt(request.address, request.data, |vp_index| {
+            lapic.request_apic_interrupt(interrupt, |vp_index| {
                 self.vp(vp_index).unwrap().wake(vtl, WakeReason::INTCON)
             });
         } else {
-            let (address, data) = request.as_x86();
             if let Err(err) = self.hcl.request_interrupt(
-                request.hv_x86_interrupt_control(),
-                address.virt_destination().into(),
-                data.vector().into(),
+                virt::irqcon::hv_interrupt_control(interrupt),
+                interrupt.destination.into(),
+                interrupt.vector.into(),
                 vtl,
             ) {
                 tracelimit::warn_ratelimited!(
                     CVM_ALLOWED,
                     error = &err as &dyn std::error::Error,
-                    address = request.address,
-                    data = request.data,
+                    ?request,
                     "failed to request msi"
                 );
             }
         }
     }
-
-    #[cfg(guest_arch = "aarch64")]
-    fn request_msi(&self, vtl: GuestVtl, request: MsiRequest) {
-        match self.isolation {
-            IsolationType::Cca => {
-                tracelimit::warn_ratelimited!(
-                    ?vtl,
-                    ?request,
-                    "ignoring MSI request for CCA on aarch64: MSI routing is not implemented"
-                );
-            }
-            _ => unimplemented!("MSI routing is not implemented on aarch64"),
-        }
-    }
 }
 
+#[cfg(guest_arch = "x86_64")]
 impl IoApicRouting for UhPartitionInner {
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+    fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
         self.irq_routes.set_irq_route(irq, request)
     }
 
     // The IO-APIC is always hooked up to VTL0.
     fn assert_irq(&self, irq: u8) {
-        self.irq_routes
-            .assert_irq(irq, |request| self.request_msi(GuestVtl::Vtl0, request))
+        self.irq_routes.assert_irq(irq, |request| {
+            self.request_apic_interrupt(GuestVtl::Vtl0, request)
+        })
     }
 }
 
@@ -2005,59 +2003,60 @@ impl<'a> UhProtoPartition<'a> {
             .collect();
 
         // Enable support for VPCI devices if the hypervisor supports it.
-        #[cfg(guest_arch = "x86_64")]
-        let software_devices = {
-            let res = if !is_hardware_isolated {
-                hcl.register_intercept(
-                    HvInterceptType::HvInterceptTypeRetargetInterruptWithUnknownDeviceId,
-                    HV_INTERCEPT_ACCESS_MASK_EXECUTE,
-                    HvInterceptParameters::new_zeroed(),
-                )
-            } else {
-                Ok(())
-            };
-            match res {
-                Ok(()) => Some(ApicSoftwareDevices::new(
-                    params.topology.vps_arch().map(|vp| vp.apic_id).collect(),
-                )),
-                Err(HvError::InvalidParameter | HvError::AccessDenied) => None,
-                Err(err) => {
-                    return Err(Error::InstallIntercept(
+        let software_devices = cfg_select! {
+            guest_arch = "x86_64" => {{
+                let res = if !is_hardware_isolated {
+                    hcl.register_intercept(
                         HvInterceptType::HvInterceptTypeRetargetInterruptWithUnknownDeviceId,
-                        err,
-                    ));
+                        HV_INTERCEPT_ACCESS_MASK_EXECUTE,
+                        HvInterceptParameters::new_zeroed(),
+                    )
+                } else {
+                    Ok(())
+                };
+                match res {
+                    Ok(()) => Some(ApicSoftwareDevices::new(
+                        params.topology.vps_arch().map(|vp| vp.apic_id).collect(),
+                    )),
+                    Err(HvError::InvalidParameter | HvError::AccessDenied) => None,
+                    Err(err) => {
+                        return Err(Error::InstallIntercept(
+                            HvInterceptType::HvInterceptTypeRetargetInterruptWithUnknownDeviceId,
+                            err,
+                        ));
+                    }
                 }
+            }}
+            // TODO: CCA: will probably need to add some support here like above
+            guest_arch = "aarch64" => None,
+        };
+
+        cfg_select! {
+            guest_arch = "x86_64" => {
+                let cpuid = UhPartition::construct_cpuid_results(
+                    cpuid,
+                    &late_params.cpuid,
+                    params.topology,
+                    isolation,
+                    params.hide_isolation,
+                );
+
+                let caps = UhPartition::construct_capabilities(
+                    params.topology,
+                    &cpuid,
+                    isolation,
+                    params.hide_isolation,
+                )
+                .map_err(Error::Capabilities)?;
             }
-        };
-
-        // TODO: CCA: will probably need to add some support here like above
-        #[cfg(guest_arch = "aarch64")]
-        let software_devices = None;
-
-        #[cfg(guest_arch = "aarch64")]
-        let caps = virt::aarch64::Aarch64PartitionCapabilities {
-            isolation: params.isolation,
-            vendor: Vendor::ARM,
-            supports_aarch32_el0: false,
-        };
-
-        #[cfg(guest_arch = "x86_64")]
-        let cpuid = UhPartition::construct_cpuid_results(
-            cpuid,
-            &late_params.cpuid,
-            params.topology,
-            isolation,
-            params.hide_isolation,
-        );
-
-        #[cfg(guest_arch = "x86_64")]
-        let caps = UhPartition::construct_capabilities(
-            params.topology,
-            &cpuid,
-            isolation,
-            params.hide_isolation,
-        )
-        .map_err(Error::Capabilities)?;
+            guest_arch = "aarch64" => {
+                let caps = virt::aarch64::Aarch64PartitionCapabilities {
+                    isolation: params.isolation,
+                    vendor: Vendor::ARM,
+                    supports_aarch32_el0: false,
+                };
+            }
+        }
 
         if params.handle_synic && !matches!(isolation, IsolationType::Tdx) {
             // The hypervisor will manage the untrusted SINTs (or the whole
@@ -2156,6 +2155,7 @@ impl<'a> UhProtoPartition<'a> {
             UhPartition {
                 synic_ports: Arc::new(virt::synic::SynicPorts::new(partition.clone())),
                 inner: partition.clone(),
+                #[cfg(guest_arch = "x86_64")]
                 interrupt_targets: VtlArray::from_fn(|vtl| {
                     Arc::new(UhInterruptTarget {
                         partition: partition.clone(),
@@ -2206,31 +2206,36 @@ impl UhPartition {
     }
 
     /// Trigger the LINT1 interrupt vector on the LAPIC of the BSP.
-    #[cfg(guest_arch = "x86_64")]
+    ///
+    /// Debug interrupts are not supported on aarch64.
     pub fn assert_debug_interrupt(&self, vtl: Vtl) {
-        const LINT_INDEX_1: u8 = 1;
-        // For SNP CVMs, only deliver the debug NMI when the host CPU
-        // supports virtual NMI (CPUID Fn8000_000A_EDX[V_NMI]). Without
-        // V_NMI, injecting multiple NMIs can corrupt the NMI stack in the
-        // guest.
-        if self.inner.isolation == IsolationType::Snp {
-            let vnmi = match &self.inner.backing_shared {
-                BackingShared::Snp(snp) => snp.vnmi,
-                _ => false,
-            };
-            if !vnmi {
-                tracing::error!("debug interrupt is not supported on SNP without virtual NMI");
-                return;
+        cfg_select! {
+            guest_arch = "x86_64" => {
+                const LINT_INDEX_1: u8 = 1;
+                // For SNP CVMs, only deliver the debug NMI when the host CPU
+                // supports virtual NMI (CPUID Fn8000_000A_EDX[V_NMI]). Without
+                // V_NMI, injecting multiple NMIs can corrupt the NMI stack in the
+                // guest.
+                if self.inner.isolation == IsolationType::Snp {
+                    let vnmi = match &self.inner.backing_shared {
+                        BackingShared::Snp(snp) => snp.vnmi,
+                        _ => false,
+                    };
+                    if !vnmi {
+                        tracing::error!(
+                            "debug interrupt is not supported on SNP without virtual NMI"
+                        );
+                        return;
+                    }
+                }
+                let bsp_index = VpIndex::new(0);
+                self.pulse_lint(bsp_index, vtl, LINT_INDEX_1);
+            }
+            guest_arch = "aarch64" => {
+                let _ = vtl;
+                tracing::error!("debug interrupts are not supported on aarch64");
             }
         }
-        let bsp_index = VpIndex::new(0);
-        self.pulse_lint(bsp_index, vtl, LINT_INDEX_1);
-    }
-
-    /// Debug interrupts are not supported on aarch64.
-    #[cfg(guest_arch = "aarch64")]
-    pub fn assert_debug_interrupt(&self, _vtl: Vtl) {
-        tracing::error!("debug interrupts are not supported on aarch64");
     }
 
     /// Enables or disables the PM timer assist.
@@ -2428,8 +2433,8 @@ impl UhProtoPartition<'_> {
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 impl UhPartition {
-    #[cfg(guest_arch = "x86_64")]
     /// Constructs the set of cpuid results to show to the guest
     fn construct_cpuid_results(
         cpuid: virt::CpuidLeafSet,
@@ -2477,7 +2482,6 @@ impl UhPartition {
         virt::CpuidLeafSet::new(cpuid)
     }
 
-    #[cfg(guest_arch = "x86_64")]
     /// Computes the partition capabilities
     fn construct_capabilities(
         topology: &ProcessorTopology,
@@ -2530,48 +2534,50 @@ impl UhPartition {
 fn get_tsc_frequency(isolation: IsolationType) -> Result<u64, Error> {
     // Always get the frequency from the hypervisor. It's believed that, as long
     // as the hypervisor is behaving, it will provide the most precise and accurate frequency.
-    #[cfg(guest_arch = "x86_64")]
-    let hv_frequency = {
-        let msr = MsrDevice::new(0).map_err(Error::OpenMsr)?;
-        msr.read_msr(hvdef::HV_X64_MSR_TSC_FREQUENCY)
-            .map_err(Error::ReadTscFrequency)?
+    let hv_frequency = cfg_select! {
+        guest_arch = "x86_64" => {{
+            let msr = MsrDevice::new(0).map_err(Error::OpenMsr)?;
+            msr.read_msr(hvdef::HV_X64_MSR_TSC_FREQUENCY)
+                .map_err(Error::ReadTscFrequency)?
+        }}
+        guest_arch = "aarch64" => read_cntfrq_el0(),
     };
-    #[cfg(guest_arch = "aarch64")]
-    let hv_frequency = read_cntfrq_el0();
 
     // Get the hardware-advertised frequency and validate that the
     // hypervisor frequency is not too far off.
     let hw_info: Option<(u64, u64)> = match isolation {
-        #[cfg(guest_arch = "x86_64")]
-        IsolationType::Tdx => {
-            // TDX provides the TSC frequency via cpuid.
-            let max_function =
-                safe_intrinsics::cpuid(x86defs::cpuid::CpuidFunction::VendorAndMaxFunction.0, 0)
-                    .eax;
+        IsolationType::Tdx => cfg_select! {
+            guest_arch = "x86_64" => {{
+                // TDX provides the TSC frequency via cpuid.
+                let max_function = safe_intrinsics::cpuid(
+                    x86defs::cpuid::CpuidFunction::VendorAndMaxFunction.0,
+                    0,
+                )
+                .eax;
 
-            if max_function < x86defs::cpuid::CpuidFunction::CoreCrystalClockInformation.0 {
-                return Err(Error::BadCpuidTsc);
-            }
-            let result = safe_intrinsics::cpuid(
-                x86defs::cpuid::CpuidFunction::CoreCrystalClockInformation.0,
-                0,
-            );
-            let ratio_denom = result.eax;
-            let ratio_num = result.ebx;
-            let clock = result.ecx;
-            if ratio_num == 0 || ratio_denom == 0 || clock == 0 {
-                return Err(Error::BadCpuidTsc);
-            }
-            // TDX TSC is configurable in units of 25MHz, so allow up to 12.5MHz
-            // error.
-            let allowed_error = 12_500_000;
-            Some((
-                clock as u64 * ratio_num as u64 / ratio_denom as u64,
-                allowed_error,
-            ))
-        }
-        #[cfg(not(guest_arch = "x86_64"))]
-        IsolationType::Tdx => None,
+                if max_function < x86defs::cpuid::CpuidFunction::CoreCrystalClockInformation.0 {
+                    return Err(Error::BadCpuidTsc);
+                }
+                let result = safe_intrinsics::cpuid(
+                    x86defs::cpuid::CpuidFunction::CoreCrystalClockInformation.0,
+                    0,
+                );
+                let ratio_denom = result.eax;
+                let ratio_num = result.ebx;
+                let clock = result.ecx;
+                if ratio_num == 0 || ratio_denom == 0 || clock == 0 {
+                    return Err(Error::BadCpuidTsc);
+                }
+                // TDX TSC is configurable in units of 25MHz, so allow up to 12.5MHz
+                // error.
+                let allowed_error = 12_500_000;
+                Some((
+                    clock as u64 * ratio_num as u64 / ratio_denom as u64,
+                    allowed_error,
+                ))
+            }}
+            _ => None,
+        },
         IsolationType::Snp => {
             // SNP currently does not provide the frequency.
             None
@@ -2708,7 +2714,7 @@ pub struct VtlCrash {
 
 /// Validate that flags is a valid setting for VTL memory protection when
 /// applied to VTL 1.
-#[cfg_attr(guest_arch = "aarch64", expect(dead_code))]
+#[cfg(guest_arch = "x86_64")]
 fn validate_vtl_gpa_flags(
     flags: HvMapGpaFlags,
     mbec_enabled: bool,

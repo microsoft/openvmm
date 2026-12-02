@@ -26,6 +26,10 @@ use std::io::Write;
 use std::sync::Arc;
 use vm_resource::IntoResource;
 
+fn pcie_device_supports_save_restore(id: &str) -> bool {
+    !matches!(id, "nvme" | "gdma" | "usb_xhci" | "usb_xhci_config")
+}
+
 impl PetriVmConfigOpenVmm {
     pub(super) async fn run_core(self) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
         self.run_core_inner(None).await
@@ -103,14 +107,14 @@ impl PetriVmConfigOpenVmm {
         // TODO: OpenHCL needs virt_whp support
         // TODO: PCAT needs vga device support
         // TODO: arm64 is broken?
-        // TODO: VPCI and some PCIe endpoints (NVMe/GDMA) don't support
+        // TODO: VPCI and some PCIe endpoints (NVMe/GDMA/USB) don't support
         // TODO: kernel vhost-vsock and virtio console don't support save/restore yet
         // TODO: 9p shares don't support save/restore yet
         // TODO: nested virt doesn't support save/restore yet
         let has_unsupported_pcie_save_restore_device = config
             .pcie_devices
             .iter()
-            .any(|device| matches!(device.resource.id(), "nvme" | "gdma"));
+            .any(|device| !pcie_device_supports_save_restore(device.resource.id()));
         #[cfg(target_os = "linux")]
         let has_kernel_vsock = resources.properties.vhost_vsock_guest_cid.is_some();
         #[cfg(not(target_os = "linux"))]
@@ -294,15 +298,12 @@ impl PetriVmConfigOpenVmm {
     ) -> anyhow::Result<(WorkerHost, i32)> {
         // Copy the child's stderr to this process's, since internally this is
         // wrapped by the test harness.
-        let (stderr_read, stderr_write) = pal::pipe_pair()?;
+        let (stderr_read, stderr_write) = std::io::pipe()?;
+        let stderr_read = PolledPipe::new(&resources.driver, stderr_read)
+            .context("failed to create polled pipe")?;
         let task = resources.driver.spawn(
             "serial log",
-            crate::log_task(
-                log_file,
-                PolledPipe::new(&resources.driver, stderr_read)
-                    .context("failed to create polled pipe")?,
-                "openvmm stderr",
-            ),
+            crate::log_task(log_file, stderr_read, "openvmm stderr"),
         );
         resources.log_stream_tasks.push(task);
 
@@ -311,11 +312,25 @@ impl PetriVmConfigOpenVmm {
             .launch_host(
                 ProcessConfig::new("vmm")
                     .process_name(&resources.openvmm_path)
-                    .stderr(Some(stderr_write))
+                    .stderr(Some(pipe_to_file(stderr_write)))
                     .env(vmm_env),
                 openvmm_defs::entrypoint::MeshHostParams { runner },
             )
             .await?;
         Ok((host, pid))
     }
+}
+
+/// Converts an owned pipe end into a [`std::fs::File`], for APIs such as
+/// [`ProcessConfig::stderr`] that require one.
+#[cfg(unix)]
+fn pipe_to_file(pipe: impl Into<std::os::unix::io::OwnedFd>) -> std::fs::File {
+    std::fs::File::from(pipe.into())
+}
+
+/// Converts an owned pipe end into a [`std::fs::File`], for APIs such as
+/// [`ProcessConfig::stderr`] that require one.
+#[cfg(windows)]
+fn pipe_to_file(pipe: impl Into<std::os::windows::io::OwnedHandle>) -> std::fs::File {
+    std::fs::File::from(pipe.into())
 }

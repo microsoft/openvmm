@@ -75,9 +75,9 @@ openvmm_ttrpc_vmservice.workspace = true
 mesh_rpc.workspace = true
 
 tempfile.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
 pipette_client.workspace = true
-serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
 guestmem.workspace = true
@@ -93,7 +93,9 @@ virt_mshv.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 der.workspace = true
+disk_vhdmp.workspace = true
 virt_whp.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Security"] }
 x509-cert.workspace = true
 
 [build-dependencies]

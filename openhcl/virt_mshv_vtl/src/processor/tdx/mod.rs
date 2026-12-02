@@ -75,6 +75,7 @@ use virt_support_apic::ApicClient;
 use virt_support_apic::OffloadNotSupported;
 use virt_support_x86emu::emulate::EmulatedMemoryOperation;
 use virt_support_x86emu::emulate::EmulatorSupport as X86EmulatorSupport;
+use virt_support_x86emu::emulate::MemoryOpOutcome;
 use virt_support_x86emu::emulate::TranslateMode;
 use virt_support_x86emu::emulate::emulate_insn_memory_op;
 use virt_support_x86emu::emulate::emulate_io;
@@ -408,7 +409,7 @@ impl TdxTscDeadlineService {
     /// `a` may still appear after `c` if they are too far apart in the circular space.
     fn is_before(ref_time: u64, ref_time_last: u64) -> bool {
         let delta = ref_time.wrapping_sub(ref_time_last);
-        (delta as i64) < 0
+        delta.cast_signed() < 0
     }
 }
 
@@ -559,6 +560,7 @@ struct TdxVtl {
 pub struct TdxEmulationCache {
     segs: [Option<SegmentRegister>; 6],
     cr0: Option<u64>,
+    cr4: Option<u64>,
 }
 
 #[derive(Inspect, Default)]
@@ -673,6 +675,10 @@ impl HardwareIsolatedBacking for TdxBacked {
         vtl: GuestVtl,
         event: HvX64PendingExceptionEvent,
     ) {
+        if event.vector() == u16::from(x86defs::Exception::PAGE_FAULT.0) {
+            this.runner.set_cr2(event.exception_parameter());
+        }
+
         let new_intr = InterruptionInformation::new()
             .with_valid(true)
             .with_deliver_error_code(event.deliver_error_code())
@@ -3040,6 +3046,13 @@ impl<T: CpuIo> X86EmulatorSupport for UhEmulationState<'_, '_, T, TdxBacked> {
         *reg
     }
 
+    fn cr4(&mut self) -> u64 {
+        *self
+            .cache
+            .cr4
+            .get_or_insert_with(|| self.vp.backing.vtls[self.vtl].cr4.read(&self.vp.runner))
+    }
+
     fn rflags(&mut self) -> RFlags {
         self.vp.backing.vtls[self.vtl].private_regs.rflags.into()
     }
@@ -3246,6 +3259,20 @@ impl TdxSegmentReg {
     }
 }
 
+fn decode_table_register(buf: &[u8]) -> TableRegister {
+    let base_bytes = match buf.len() {
+        6 | 10 => &buf[2..],
+        len => panic!("invalid descriptor length {len}"),
+    };
+    // Zero-padding the little-endian base zero-extends a legacy 32-bit base.
+    let mut base = [0u8; 8];
+    base[..base_bytes.len()].copy_from_slice(base_bytes);
+    TableRegister {
+        limit: u16::from_le_bytes([buf[0], buf[1]]),
+        base: u64::from_le_bytes(base),
+    }
+}
+
 #[derive(Debug)]
 enum TdxTableReg {
     Idtr,
@@ -3418,7 +3445,7 @@ impl UhProcessor<'_, TdxBacked> {
                     vtl,
                     cache: TdxEmulationCache::default(),
                 };
-                emulate_insn_memory_op(
+                if emulate_insn_memory_op(
                     &mut emulation_state,
                     gm,
                     dev,
@@ -3427,7 +3454,11 @@ impl UhProcessor<'_, TdxBacked> {
                     x86emu::AlignmentMode::Unaligned,
                     EmulatedMemoryOperation::Write(&buf[..len]),
                 )
-                .await?;
+                .await?
+                    == MemoryOpOutcome::FaultInjected
+                {
+                    return Ok(());
+                }
             }
 
             GdtrOrIdtrInstruction::Lgdt | GdtrOrIdtrInstruction::Lidt => {
@@ -3438,7 +3469,7 @@ impl UhProcessor<'_, TdxBacked> {
                     vtl,
                     cache: TdxEmulationCache::default(),
                 };
-                emulate_insn_memory_op(
+                if emulate_insn_memory_op(
                     &mut emulation_state,
                     gm,
                     dev,
@@ -3447,11 +3478,12 @@ impl UhProcessor<'_, TdxBacked> {
                     x86emu::AlignmentMode::Unaligned,
                     EmulatedMemoryOperation::Read(&mut buf[..len]),
                 )
-                .await?;
-                let table = TableRegister {
-                    limit: u16::from_le_bytes(buf[..2].try_into().unwrap()),
-                    base: u64::from_le_bytes(buf[2..len].try_into().unwrap()),
-                };
+                .await?
+                    == MemoryOpOutcome::FaultInjected
+                {
+                    return Ok(());
+                }
+                let table = decode_table_register(&buf[..len]);
                 self.write_table_register(
                     vtl,
                     if matches!(instr_info.instruction(), GdtrOrIdtrInstruction::Lidt) {
@@ -3526,7 +3558,7 @@ impl UhProcessor<'_, TdxBacked> {
                         vtl,
                         cache: TdxEmulationCache::default(),
                     };
-                    emulate_insn_memory_op(
+                    if emulate_insn_memory_op(
                         &mut emulation_state,
                         gm,
                         dev,
@@ -3535,7 +3567,11 @@ impl UhProcessor<'_, TdxBacked> {
                         x86emu::AlignmentMode::Standard,
                         EmulatedMemoryOperation::Write(&value.to_le_bytes()),
                     )
-                    .await?;
+                    .await?
+                        == MemoryOpOutcome::FaultInjected
+                    {
+                        return Ok(());
+                    }
                 }
             }
 
@@ -3561,7 +3597,7 @@ impl UhProcessor<'_, TdxBacked> {
                         cache: TdxEmulationCache::default(),
                     };
                     let mut buf = [0u8; 2];
-                    emulate_insn_memory_op(
+                    if emulate_insn_memory_op(
                         &mut emulation_state,
                         gm,
                         dev,
@@ -3570,7 +3606,11 @@ impl UhProcessor<'_, TdxBacked> {
                         x86emu::AlignmentMode::Standard,
                         EmulatedMemoryOperation::Read(&mut buf),
                     )
-                    .await?;
+                    .await?
+                        == MemoryOpOutcome::FaultInjected
+                    {
+                        return Ok(());
+                    }
                     u16::from_le_bytes(buf)
                 };
                 self.runner.write_vmcs16(
@@ -4626,5 +4666,35 @@ mod save_restore {
         fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
             match state {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_table_register;
+    use test_with_tracing::test;
+
+    // Test: Decode a valid six-byte descriptor used by legacy LGDT/LIDT.
+    // Expected: Return its limit and zero-extended 32-bit base without panicking.
+    #[test]
+    fn legacy_descriptor_load_decodes_limit_and_base() {
+        let descriptor = [0x3f, 0x00, 0x78, 0x56, 0x34, 0x12];
+
+        let table = decode_table_register(&descriptor);
+
+        assert_eq!(table.limit, 0x003f);
+        assert_eq!(table.base, 0x0000_0000_1234_5678);
+    }
+
+    // Test: Decode a valid ten-byte descriptor used by long-mode LGDT/LIDT.
+    // Expected: Return its limit and preserve all 64 bits of its base.
+    #[test]
+    fn long_mode_descriptor_load_decodes_limit_and_base() {
+        let descriptor = [0xff, 0x01, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01];
+
+        let table = decode_table_register(&descriptor);
+
+        assert_eq!(table.limit, 0x01ff);
+        assert_eq!(table.base, 0x0123_4567_89ab_cdef);
     }
 }

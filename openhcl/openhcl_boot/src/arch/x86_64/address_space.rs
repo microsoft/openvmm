@@ -67,7 +67,7 @@ impl PageTableEntry {
         match entry_type {
             PageTableEntryType::Leaf2MbPage(address) => {
                 // Leaf entry, set like UEFI does for 2MB pages. Must be 2MB aligned.
-                assert!(address % X64_LARGE_PAGE_SIZE == 0);
+                assert!(address.is_multiple_of(X64_LARGE_PAGE_SIZE));
                 entry |= address;
                 entry |= X64_PTE_LARGE_PAGE | X64_PTE_DIRTY;
             }

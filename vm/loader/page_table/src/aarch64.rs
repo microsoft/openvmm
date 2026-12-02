@@ -248,7 +248,7 @@ pub struct VirtualAddress {
 impl VirtualAddress {
     pub fn is_canonical(&self) -> bool {
         // The 16 most significant bits must be eqial to the 47th one.
-        ((self.0 as i64) << 16 >> 16) == self.0 as i64
+        ((self.0.cast_signed() << 16) >> 16) == self.0.cast_signed()
     }
 
     pub fn lvl_index(&self, index: usize) -> usize {

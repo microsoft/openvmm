@@ -8,10 +8,12 @@ mod device_memory;
 pub use device_memory::DeviceMemoryMapper;
 
 use crate::RemoteProcess;
+use crate::mapping_manager::FileMappingMode;
 use crate::mapping_manager::Mappable;
 use crate::mapping_manager::MappingBacking;
 use crate::mapping_manager::MappingManager;
 use crate::mapping_manager::MappingManagerClient;
+use crate::mapping_manager::MappingManagerConfig;
 use crate::mapping_manager::MemoryPolicy;
 use crate::mapping_manager::VaMapper;
 use crate::mapping_manager::VaMapperError;
@@ -67,6 +69,9 @@ pub struct GuestMemoryManager {
 struct RamBacking {
     /// The file-backed memory handle. `None` for private (anonymous) backings.
     mappable: Option<Mappable>,
+    /// How `mappable` is mapped. Always [`FileMappingMode::Shared`] for
+    /// private (anonymous) backings.
+    file_mapping_mode: FileMappingMode,
     /// GPA ranges covered by this backing.
     ranges: Vec<MemoryRange>,
     /// Prefetch pages at build time.
@@ -169,6 +174,12 @@ pub enum MemoryBuildError {
     /// Hugepages are incompatible with x86 legacy RAM splitting.
     #[error("hugepages are incompatible with x86 legacy RAM splitting")]
     HugepagesWithLegacy,
+    /// Copy-on-write mappings require an existing file backing.
+    #[error("copy-on-write file mapping requires an existing memory backing")]
+    CopyOnWriteWithoutExistingBacking,
+    /// Copy-on-write mappings are incompatible with x86 legacy support.
+    #[error("copy-on-write file mapping is incompatible with x86 legacy support")]
+    CopyOnWriteWithLegacy,
     /// Invalid hugepage size.
     #[error("hugepage size {0} must be a power of two and at least the host page size")]
     InvalidHugepageSize(MemorySize),
@@ -212,6 +223,7 @@ pub struct RamBackingRequest {
     hugepages: bool,
     hugepage_size: Option<u64>,
     existing_mappable: Option<Mappable>,
+    file_mapping_mode: FileMappingMode,
     host_numa_node: Option<u32>,
 }
 
@@ -229,6 +241,7 @@ impl RamBackingRequest {
             hugepages: false,
             hugepage_size: None,
             existing_mappable: None,
+            file_mapping_mode: FileMappingMode::Shared,
             host_numa_node: None,
         }
     }
@@ -269,6 +282,28 @@ impl RamBackingRequest {
     /// When set, no new allocation is performed for this backing.
     pub fn existing_mappable(mut self, mappable: Mappable) -> Self {
         self.existing_mappable = Some(mappable);
+        self
+    }
+
+    /// Selects how the [`existing_mappable`](Self::existing_mappable) backing
+    /// is mapped. Defaults to [`FileMappingMode::Shared`].
+    ///
+    /// With [`FileMappingMode::CopyOnWrite`], the guest reads the file's
+    /// contents, but its writes go to pages private to this process and never
+    /// reach the file, so one file can back several VMs without being copied
+    /// first. `sparse_mmap::new_mappable_from_file_copy_on_write` creates a
+    /// suitable mappable from a file.
+    ///
+    /// Like private memory, copy-on-write RAM exists only in this process's
+    /// address space. The memory manager therefore allows a single VA mapper
+    /// while it is present and does not share it with other processes: DMA
+    /// targets reach it only by host VA, and
+    /// [`GuestMemoryManager::shared_memory_backing`] does not return it.
+    /// Copy-on-write requires an existing backing and is incompatible with x86
+    /// legacy support, which remaps legacy RAM regions as their visibility
+    /// changes and would discard the guest's writes to them.
+    pub fn file_mapping_mode(mut self, mode: FileMappingMode) -> Self {
+        self.file_mapping_mode = mode;
         self
     }
 
@@ -349,6 +384,7 @@ pub struct GuestMemoryBuilder {
     x86_legacy_support: bool,
     supports_memory_fault_resolution: bool,
     backing_requests: Vec<RamBackingRequest>,
+    supports_locking: bool,
 }
 
 impl GuestMemoryBuilder {
@@ -360,6 +396,7 @@ impl GuestMemoryBuilder {
             x86_legacy_support: false,
             supports_memory_fault_resolution: false,
             backing_requests: Vec::new(),
+            supports_locking: true,
         }
     }
 
@@ -411,6 +448,12 @@ impl GuestMemoryBuilder {
         self
     }
 
+    /// Records backing locking support before constructing any guest-memory view.
+    pub fn supports_locking(mut self, supports: bool) -> Self {
+        self.supports_locking = supports;
+        self
+    }
+
     /// Builds the memory backing, allocating one memfd or anonymous region
     /// per backing request.
     ///
@@ -427,6 +470,14 @@ impl GuestMemoryBuilder {
             }
             if req.private_memory && req.existing_mappable.is_some() {
                 return Err(MemoryBuildError::PrivateMemoryWithExistingBacking);
+            }
+            if req.file_mapping_mode == FileMappingMode::CopyOnWrite {
+                if req.existing_mappable.is_none() {
+                    return Err(MemoryBuildError::CopyOnWriteWithoutExistingBacking);
+                }
+                if self.x86_legacy_support {
+                    return Err(MemoryBuildError::CopyOnWriteWithLegacy);
+                }
             }
             if req.host_numa_node.is_some()
                 && cfg!(not(any(target_os = "linux", target_os = "windows")))
@@ -485,6 +536,7 @@ impl GuestMemoryBuilder {
             if req.private_memory {
                 backings.push(RamBacking {
                     mappable: None,
+                    file_mapping_mode: FileMappingMode::Shared,
                     ranges: req.ranges,
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
@@ -538,6 +590,7 @@ impl GuestMemoryBuilder {
 
             backings.push(RamBacking {
                 mappable: Some(mappable),
+                file_mapping_mode: req.file_mapping_mode,
                 ranges: req.ranges,
                 // On Windows, hugepage (SEC_LARGE_PAGES) backing only yields 2 MB
                 // SLAT entries when the SLAT is populated in >= 512-page batches;
@@ -574,7 +627,10 @@ impl GuestMemoryBuilder {
             &spawner,
             max_addr,
             max_hugepage_size,
-            self.supports_memory_fault_resolution,
+            MappingManagerConfig {
+                supports_memory_fault_resolution: self.supports_memory_fault_resolution,
+                supports_locking: self.supports_locking,
+            },
         )
         .await
         .map_err(MemoryBuildError::VaMapper)?;
@@ -616,19 +672,26 @@ impl GuestMemoryBuilder {
                         .expect("regions cannot overlap yet");
 
                     // Register the mapping with the region. File-backed RAM
-                    // passes its `Mappable` so the mapping manager mmaps it.
+                    // passes its `Mappable` so the mapping manager mmaps it,
+                    // shared or, for copy-on-write RAM, privately.
                     // Private/anonymous RAM passes `MappingBacking::Private`:
                     // the mapping manager commits its anonymous pages directly
                     // (there is no fd to mmap), but it still participates in the
                     // region-driven DMA machinery (mapped by host VA). Without
                     // this, an assigned device DMAing to private RAM would take
                     // IOMMU faults (silent DMA failure).
-                    let backing_kind = match &backing.mappable {
-                        Some(mappable) => MappingBacking::File {
+                    let backing_kind = match (&backing.mappable, backing.file_mapping_mode) {
+                        (Some(mappable), FileMappingMode::Shared) => MappingBacking::File {
                             mappable: mappable.clone(),
                             file_offset,
                         },
-                        None => MappingBacking::Private,
+                        (Some(mappable), FileMappingMode::CopyOnWrite) => {
+                            MappingBacking::CopyOnWriteFile {
+                                mappable: mappable.clone(),
+                                file_offset,
+                            }
+                        }
+                        (None, _) => MappingBacking::Private,
                     };
                     region
                         .add_mapping(
@@ -752,9 +815,15 @@ impl GuestMemoryManager {
         DeviceMemoryMapper::new(self.region_manager.client().clone())
     }
 
-    /// Returns a client for registering DMA mappers (VFIO, iommufd).
-    pub fn dma_mapper_client(&self) -> crate::region_manager::DmaMapperClient {
-        crate::region_manager::DmaMapperClient::new(self.region_manager.client())
+    /// Returns a client for registering DMA mappers (VFIO, iommufd), unless
+    /// the guest backing forbids I/O exports.
+    pub fn dma_mapper_client(&self) -> Option<crate::region_manager::DmaMapperClient> {
+        if !self.va_mapper.supports_locking() {
+            return None;
+        }
+        Some(crate::region_manager::DmaMapperClient::new(
+            self.region_manager.client(),
+        ))
     }
 
     /// Returns an object for manipulating the visibility state of different RAM
@@ -774,12 +843,20 @@ impl GuestMemoryManager {
     /// should be managing a given memory backing at a time, though, or the
     /// guest may see unpredictable results.
     ///
-    /// Returns `None` unless there is exactly one backing and it is
-    /// file-backed. This currently means multi-backing and private-memory
-    /// configurations cannot be restarted.
+    /// Returns `None` unless there is exactly one backing and it is a shared
+    /// file backing. This currently means multi-backing, private-memory, and
+    /// copy-on-write configurations cannot be restarted.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
+        if !self.va_mapper.supports_locking() {
+            return None;
+        }
         // Require exactly one backing, and it must be file-backed.
         if self.guest_ram.len() != 1 {
+            return None;
+        }
+        // The guest's writes to a copy-on-write backing never reach its file,
+        // so the file cannot reconstruct the memory state.
+        if self.guest_ram[0].file_mapping_mode != FileMappingMode::Shared {
             return None;
         }
         Some(SharedMemoryBacking {
@@ -798,6 +875,10 @@ impl GuestMemoryManager {
     /// `host_access` configures fault-driven host access on the primary VTL0
     /// mapper. It must be `None` when attaching any other VTL.
     ///
+    /// `supports_device_memory` is a fixed partition capability. Unsupported
+    /// device regions are rejected before changing mappings, including when
+    /// replaying existing inactive regions.
+    ///
     /// TODO: currently, all VTLs will get the same mappings--no support for
     /// per-VTL memory protections is supported.
     pub async fn attach_partition(
@@ -806,6 +887,7 @@ impl GuestMemoryManager {
         partition: &Arc<dyn virt::PartitionMemoryMap>,
         process: Option<RemoteProcess>,
         host_access: Option<Arc<dyn virt::PartitionHostAccess>>,
+        supports_device_memory: bool,
     ) -> Result<(), PartitionAttachError> {
         if let Some(host_access) = host_access {
             assert_eq!(
@@ -828,8 +910,15 @@ impl GuestMemoryManager {
 
         if vtl == Vtl::Vtl2 {
             if let Some(offset) = self.vtl0_alias_map_offset {
-                let partition =
-                    PartitionMapper::new(partition, va_mapper.clone(), offset, self.pin_mappings);
+                let partition = PartitionMapper::new(
+                    partition,
+                    va_mapper.clone(),
+                    offset,
+                    crate::partition_mapper::PartitionMapperOptions {
+                        pin_mappings: self.pin_mappings,
+                        supports_device_memory,
+                    },
+                );
                 self.region_manager
                     .client()
                     .add_partition(partition)
@@ -838,7 +927,15 @@ impl GuestMemoryManager {
             }
         }
 
-        let partition = PartitionMapper::new(partition, va_mapper, 0, self.pin_mappings);
+        let partition = PartitionMapper::new(
+            partition,
+            va_mapper,
+            0,
+            crate::partition_mapper::PartitionMapperOptions {
+                pin_mappings: self.pin_mappings,
+                supports_device_memory,
+            },
+        );
         self.region_manager
             .client()
             .add_partition(partition)
@@ -926,6 +1023,9 @@ mod tests {
     use super::*;
     use pal_async::async_test;
     use std::error::Error as _;
+    use std::io::Read;
+    use std::io::Seek;
+    use std::io::Write;
 
     /// Build a GuestMemoryManager with the given backing range groups,
     /// and return a GuestMemory handle for read/write testing.
@@ -964,6 +1064,114 @@ mod tests {
             err,
             MemoryBuildError::HugepagesWithExistingBacking
         ));
+    }
+
+    /// Guest RAM mapped copy-on-write from a file reads the file's contents,
+    /// keeps the guest's writes private, and is never exported.
+    #[async_test]
+    async fn test_copy_on_write_existing_backing_is_private() {
+        let size = SparseMapping::page_size() as u64;
+        let original = vec![0x5a_u8; size as usize];
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&original).unwrap();
+        file.sync_all().unwrap();
+        let mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file).unwrap();
+        let backing = RamBackingRequest::new(vec![MemoryRange::new(0..size)])
+            .existing_mappable(mappable.into())
+            .file_mapping_mode(FileMappingMode::CopyOnWrite);
+        let manager = GuestMemoryBuilder::new()
+            .add_backing(backing)
+            .build(size)
+            .await
+            .unwrap();
+        let memory = manager.client().guest_memory().await.unwrap();
+
+        assert_eq!(memory.read_plain::<u8>(0).unwrap(), 0x5a);
+        memory.write_at(0, &[0xa5]).unwrap();
+        assert_eq!(memory.read_plain::<u8>(0).unwrap(), 0xa5);
+        assert_eq!(memory.read_plain::<u8>(1).unwrap(), 0x5a);
+
+        assert!(manager.shared_memory_backing().is_none());
+        assert!(memory.sharing().is_none());
+
+        file.rewind().unwrap();
+        let mut file_bytes = Vec::new();
+        file.read_to_end(&mut file_bytes).unwrap();
+        assert_eq!(file_bytes, original);
+    }
+
+    /// A copy-on-write backing and a private anonymous backing can back one VM
+    /// together, each keeping its own contents.
+    #[async_test]
+    async fn test_copy_on_write_and_private_backings_are_independent() {
+        let page = SparseMapping::page_size() as u64;
+        let original = vec![0x5a_u8; page as usize];
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&original).unwrap();
+        file.sync_all().unwrap();
+        let mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file).unwrap();
+
+        let manager = GuestMemoryBuilder::new()
+            .add_backing(
+                RamBackingRequest::new(vec![MemoryRange::new(0..page)])
+                    .existing_mappable(mappable.into())
+                    .file_mapping_mode(FileMappingMode::CopyOnWrite),
+            )
+            .add_backing(
+                RamBackingRequest::new(vec![MemoryRange::new(page..2 * page)]).private_memory(true),
+            )
+            .build(2 * page)
+            .await
+            .unwrap();
+        let memory = manager.client().guest_memory().await.unwrap();
+
+        assert_eq!(memory.read_plain::<u8>(0).unwrap(), 0x5a);
+        assert_eq!(memory.read_plain::<u8>(page).unwrap(), 0);
+        memory.write_at(0, &[0xa5]).unwrap();
+        memory.write_at(page, &[0xcc]).unwrap();
+        assert_eq!(memory.read_plain::<u8>(0).unwrap(), 0xa5);
+        assert_eq!(memory.read_plain::<u8>(page).unwrap(), 0xcc);
+
+        file.rewind().unwrap();
+        let mut file_bytes = Vec::new();
+        file.read_to_end(&mut file_bytes).unwrap();
+        assert_eq!(file_bytes, original);
+    }
+
+    #[async_test]
+    async fn test_copy_on_write_without_existing_backing_rejected() {
+        let size = SparseMapping::page_size() as u64;
+        let backing = RamBackingRequest::new(vec![MemoryRange::new(0..size)])
+            .file_mapping_mode(FileMappingMode::CopyOnWrite);
+        let err = GuestMemoryBuilder::new()
+            .add_backing(backing)
+            .build(size)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MemoryBuildError::CopyOnWriteWithoutExistingBacking
+        ));
+    }
+
+    /// x86 legacy support remaps the legacy RAM regions as their visibility
+    /// changes, which would discard the guest's writes to copy-on-write RAM.
+    #[async_test]
+    async fn test_copy_on_write_with_legacy_rejected() {
+        const SIZE: u64 = 0x200000;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(SIZE).unwrap();
+        let mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file).unwrap();
+        let backing = RamBackingRequest::new(vec![MemoryRange::new(0..SIZE)])
+            .existing_mappable(mappable.into())
+            .file_mapping_mode(FileMappingMode::CopyOnWrite);
+        let err = GuestMemoryBuilder::new()
+            .x86_legacy_support(true)
+            .add_backing(backing)
+            .build(SIZE)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryBuildError::CopyOnWriteWithLegacy));
     }
 
     #[test]
@@ -1055,7 +1263,7 @@ mod tests {
 
     #[test]
     fn test_single_backing() {
-        DefaultPool::run_with(|_| async {
+        DefaultPool::run_with(async |_| {
             let page = SparseMapping::page_size() as u64;
             let r = MemoryRange::new(0..4 * page);
             let (_mgr, gm) = build_and_get_memory(&[&[r]]).await;
@@ -1074,7 +1282,7 @@ mod tests {
 
     #[test]
     fn test_two_backings() {
-        DefaultPool::run_with(|_| async {
+        DefaultPool::run_with(async |_| {
             let page = SparseMapping::page_size() as u64;
             let r0 = MemoryRange::new(0..2 * page);
             let r1 = MemoryRange::new(2 * page..4 * page);
@@ -1103,7 +1311,7 @@ mod tests {
 
     #[test]
     fn test_two_backings_different_sizes() {
-        DefaultPool::run_with(|_| async {
+        DefaultPool::run_with(async |_| {
             let page = SparseMapping::page_size() as u64;
             let r0 = MemoryRange::new(0..page);
             let r1 = MemoryRange::new(page..4 * page);
@@ -1134,7 +1342,7 @@ mod tests {
 
     #[test]
     fn test_two_backings_with_gap() {
-        DefaultPool::run_with(|_| async {
+        DefaultPool::run_with(async |_| {
             let page = SparseMapping::page_size() as u64;
             let r0 = MemoryRange::new(0..2 * page);
             let r1 = MemoryRange::new(4 * page..6 * page);

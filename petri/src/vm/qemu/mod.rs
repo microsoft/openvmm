@@ -196,7 +196,7 @@ impl PetriVmmBackend for QemuPetriBackend {
 
         let mut log_tasks = Vec::new();
 
-        let qemu_stdout_pipe = PolledPipe::new(driver, child_pipe_to_file(qemu_stdout))
+        let qemu_stdout_pipe = PolledPipe::new(driver, qemu_stdout)
             .context("failed to create polled pipe for qemu stdout")?;
         // Since we pass `-serial mon:stdio` to qemu, the guest outputs to stdout.
         let qemu_stdout_log_file = log_source.log_file("guest")?;
@@ -206,7 +206,7 @@ impl PetriVmmBackend for QemuPetriBackend {
         );
         log_tasks.push(qemu_stdout_task);
 
-        let qemu_stderr_pipe = PolledPipe::new(driver, child_pipe_to_file(qemu_stderr))
+        let qemu_stderr_pipe = PolledPipe::new(driver, qemu_stderr)
             .context("failed to create polled pipe for qemu stderr")?;
         // QEMU error messages are printed to stderr.
         let qemu_stderr_log_file = log_source.log_file("qemu")?;
@@ -423,22 +423,6 @@ impl QemuPetriRuntime {
             .race()
             .await
     }
-}
-
-/// Convert a child process's stdout/stderr pipe into a [`std::fs::File`] so it
-/// can be wrapped in a [`PolledPipe`]. The owned-handle type differs by
-/// platform, but the conversion is otherwise identical.
-#[cfg(unix)]
-pub fn child_pipe_to_file(pipe: impl Into<std::os::unix::io::OwnedFd>) -> std::fs::File {
-    std::fs::File::from(pipe.into())
-}
-
-/// Convert a child process's stdout/stderr pipe into a [`std::fs::File`] so it
-/// can be wrapped in a [`PolledPipe`]. The owned-handle type differs by
-/// platform, but the conversion is otherwise identical.
-#[cfg(windows)]
-pub fn child_pipe_to_file(pipe: impl Into<std::os::windows::io::OwnedHandle>) -> std::fs::File {
-    std::fs::File::from(pipe.into())
 }
 
 /// Find a free TCP port by binding to port 0 and reading the assigned port.
