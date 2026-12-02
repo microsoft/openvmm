@@ -5,11 +5,11 @@ provides process-confinement mechanisms for worker hosts. It separates the
 policy describing a worker's authority from the process-launch code that
 establishes it.
 
-**Integration status:** Linux confinement and optional PAL/Mesh launch support
-are implemented. Existing OpenVMM workers still use ordinary launches; this
-infrastructure does not enable sandboxing automatically. Windows preparation
-data exists, but neither PAL's sandboxed Windows launch nor the worker-side
-backend is implemented. Requesting those paths returns an error.
+**Integration status:** OpenVMM enables Linux confinement for separate VM and TPM
+worker processes through PAL/Mesh launch support and early worker-side
+`sandbox::apply` calls. Single-process mode runs workers in the control process.
+Windows preparation data exists, but neither PAL's sandboxed Windows launch nor
+the worker-side backend is implemented. Requesting those paths returns an error.
 
 ## Scope and trust boundary
 
@@ -70,9 +70,9 @@ There are three API stages and a small pre-exec step in the process builder:
    additional restrictions. Linux currently supports additional seccomp
    denials synchronized across all threads; path revocation is unsupported.
 
-The Linux launch flow below shows the intended consumer integration.
-Mesh prepares the launch but does not invoke `apply` in the child; existing
-workers do not yet wire up that step.
+The Linux launch flow below shows the worker integration. Mesh prepares the
+launch, and the OpenVMM entry point invokes `apply` in the child before worker
+initialization.
 
 ```mermaid
 flowchart TD

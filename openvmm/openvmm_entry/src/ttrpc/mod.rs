@@ -117,6 +117,7 @@ use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+use sandbox::profiles::SandboxRole;
 use scsidisk_resources::SimpleScsiDiskHandle;
 use std::fs::File;
 use std::future::Future;
@@ -127,6 +128,9 @@ use std::time::Duration;
 use storvsp_resources::ScsiControllerHandle;
 use storvsp_resources::ScsiControllerRequest;
 use storvsp_resources::ScsiDeviceAndPath;
+use tpm_resources::TpmDeviceHandle;
+use tpm_resources::TpmRegisterLayout;
+use tpm_resources::TpmVersion;
 use unicycle::FuturesUnordered;
 use unix_socket::UnixListener;
 use virtio_resources::VirtioPciDeviceHandle;
@@ -139,8 +143,10 @@ use vm_resource::kind::PciDeviceHandleKind;
 use vm_resource::kind::SerialBackendHandle;
 use vm_resource::kind::VirtioDeviceHandle;
 use vm_resource::kind::VmbusDeviceHandleKind;
+use vmcore::non_volatile_store::resources::EphemeralNonVolatileStoreHandle;
 use vmgs_resources::GuestStateEncryptionPolicy;
 use vmgs_resources::VmgsResource;
+use vmotherboard::ChipsetDeviceHandle;
 use vmservice::uefi::initial_variables::SecureBootTemplate;
 
 #[cfg(guest_arch = "aarch64")]
@@ -194,6 +200,8 @@ pub struct Parameters {
     pub listener: UnixListener,
     pub transport: RpcTransport,
     pub exit_code: mesh::OneshotSender<i32>,
+    pub trace_dir: Option<Vec<u8>>,
+    pub tpm_version: Option<TpmVersion>,
 }
 
 #[derive(Copy, Clone, mesh::MeshPayload)]
@@ -369,6 +377,8 @@ pub struct TtrpcWorker {
     listener: UnixListener,
     transport: ResolvedTransport,
     exit_code: mesh::OneshotSender<i32>,
+    trace_dir: Option<PathBuf>,
+    tpm_version: Option<TpmVersion>,
 }
 
 pub const TTRPC_WORKER: WorkerId<Parameters> = WorkerId::new("TtrpcWorker");
@@ -392,6 +402,14 @@ impl Worker for TtrpcWorker {
                 #[allow(unreachable_patterns)]
                 transport => bail!("unsupported transport {transport}"),
             },
+            trace_dir: cfg_select! {
+                target_os = "linux" => {{
+                    use std::os::unix::ffi::OsStringExt;
+                    parameters.trace_dir.map(|path| std::ffi::OsString::from_vec(path).into())
+                }}
+                _ => None,
+            },
+            tpm_version: parameters.tpm_version,
         })
     }
 
@@ -414,6 +432,8 @@ impl Worker for TtrpcWorker {
                 rpc_tasks: FuturesUnordered::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
+                trace_dir: self.trace_dir,
+                tpm_version: self.tpm_version,
             };
             let code = service.run(self.listener, recv).await?;
             self.exit_code.send(code);
@@ -951,6 +971,8 @@ impl From<&VmLifecycle> for vmservice::VmState {
 
 struct VmService {
     driver: DefaultDriver,
+    trace_dir: Option<PathBuf>,
+    tpm_version: Option<TpmVersion>,
     vm: Option<Arc<Vm>>,
     vm_controller: Option<mesh::Sender<VmControllerRpc>>,
     vm_controller_events: Option<mesh::Receiver<VmControllerEvent>>,
@@ -1463,7 +1485,7 @@ impl VmService {
                         enable_memory_protections: false,
                         enable_debugging: false,
                         disable_frontpage: false,
-                        tpm_version: None,
+                        tpm_version: self.tpm_version,
                         enable_battery: false,
                         enable_vpci_boot: false,
                         default_boot_always_attempt: false,
@@ -1747,10 +1769,37 @@ impl VmService {
         let (send, recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
 
-        // Create a VmmMesh for local/in-process workers.
-        let mesh = VmmMesh::new(&self.driver, true)?;
+        // Keep the VM worker in a separate process so its sandbox is applied.
+        let mesh = VmmMesh::new(&self.driver, false, self.trace_dir.clone())?;
+        if let Some(version) = self.tpm_version {
+            config.chipset_devices.push(ChipsetDeviceHandle {
+                name: "tpm".to_string(),
+                resource: chipset_device_worker_defs::RemoteChipsetDeviceHandle {
+                    device: TpmDeviceHandle {
+                        version,
+                        ppi_store: EphemeralNonVolatileStoreHandle.into_resource(),
+                        nvram_store: EphemeralNonVolatileStoreHandle.into_resource(),
+                        nvram_size: None,
+                        refresh_tpm_seeds: false,
+                        ak_cert_type: tpm_resources::TpmAkCertTypeResource::None,
+                        register_layout: if cfg!(guest_arch = "x86_64") {
+                            TpmRegisterLayout::IoPort
+                        } else {
+                            TpmRegisterLayout::Mmio
+                        },
+                        guest_secret_key: None,
+                        logger: None,
+                        is_confidential_vm: false,
+                        bios_guid: Guid::new_random(),
+                    }
+                    .into_resource(),
+                    worker_host: mesh.make_sandboxed_host(SandboxRole::Tpm, None).await?,
+                }
+                .into_resource(),
+            });
+        }
         let vm_host = mesh
-            .make_host("vm", None)
+            .make_sandboxed_host(SandboxRole::Vm, None)
             .await
             .context("spawning vm process failed")?;
 
@@ -4664,6 +4713,8 @@ mod tests {
             rpc_tasks: FuturesUnordered::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
+            trace_dir: None,
+            tpm_version: None,
         }
     }
 
@@ -6090,6 +6141,8 @@ mod tests {
                         .collect(),
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),
+                    trace_dir: None,
+                    tpm_version: None,
                 };
                 event_send.send(VmControllerEvent::ExitRequested { code });
                 assert_eq!(service.run(listener, worker_recv).await.unwrap(), code);
