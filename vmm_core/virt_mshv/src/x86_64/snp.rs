@@ -1565,9 +1565,11 @@ impl MshvProcessor<'_> {
         match ghcb_op {
             GHCB_INFO_SPECIAL_DBGPRINT => {}
             GHCB_INFO_HYP_FEATURE_REQUEST if ghcb_data == 0 => {
-                let features =
-                    u64::from(GHCB_HYP_FEATURE_SEV_SNP | GHCB_HYP_FEATURE_SEV_SNP_AP_CREATION)
-                        | x86defs::snp::GHCB_HYP_FEATURE_GHCB_UNREGISTER;
+                let features = x86defs::snp::GhcbHypervisorFeatures::new()
+                    .with_sev_snp(true)
+                    .with_sev_snp_ap_creation(true)
+                    .with_ghcb_unregister(true)
+                    .into_bits();
                 let response =
                     GHCB_INFO_HYP_FEATURE_RESPONSE as u64 | features << GHCB_INFO_BIT_WIDTH;
                 self.sev_set_reg(HvX64RegisterName::Ghcb, response)?;

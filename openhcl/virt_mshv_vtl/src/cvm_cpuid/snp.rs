@@ -262,7 +262,7 @@ impl CpuidArchInitializer for SnpCpuidInitializer {
         results: &mut CpuidSubtable,
         extended_state_mask: u64,
     ) -> Result<(), CpuidResultsError> {
-        let summary_mask = extended_state_mask & !xsave::X86X_XSAVE_LEGACY_FEATURES;
+        let summary_mask = extended_state_mask & !xsave::XsaveFeatures::LEGACY.into_bits();
 
         for i in 0..=super::MAX_EXTENDED_STATE_ENUMERATION_SUBLEAF {
             if ((1 << i) & summary_mask != 0) && results.get(&i).is_none() {
