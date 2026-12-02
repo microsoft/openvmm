@@ -327,7 +327,9 @@ impl<M: RingMem + Unpin> ShutdownGuestChannel<M> {
             .iter()
             .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
             .collect();
-        let status = if let Ok(message_text) = ShutdownText::from_terminated_utf16(units.as_ref()) {
+        #[cfg(target_endian = "big")]
+        let units = units.as_slice();
+        let status = if let Ok(message_text) = ShutdownText::from_terminated_utf16(units) {
             let params = ShutdownParams {
                 shutdown_type,
                 force: message.flags.force(),
