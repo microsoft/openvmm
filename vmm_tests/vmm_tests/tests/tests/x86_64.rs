@@ -721,11 +721,7 @@ async fn virtio_pmem_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyh
     file.as_file().set_len(PMEM_SIZE)?;
     file.write_all(HOST_DATA)?;
     file.flush()?;
-    let path = file
-        .path()
-        .to_str()
-        .context("non-utf8 temp path")?
-        .to_owned();
+    let backing_file = file.reopen()?;
 
     let (vm, agent) = config
         .modify_backend(move |b| {
@@ -734,7 +730,7 @@ async fn virtio_pmem_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyh
                     port_name: "s0rc0rp0".to_string(),
                     resource: VirtioPciDeviceHandle(
                         VirtioPmemHandle {
-                            path,
+                            file: backing_file,
                             read_only: false,
                         }
                         .into_resource(),
