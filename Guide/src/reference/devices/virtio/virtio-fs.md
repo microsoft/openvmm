@@ -335,6 +335,17 @@ host users might execute guest-created files. Grant OpenVMM only
 identity.
 ```
 
+With the default `vmm` owner on a Windows host, HostFs records the guest
+creator's numeric UID and GID on each new entry when the host filesystem
+supports Linux metadata, as NTFS does. Opening an existing entry does not
+change its ownership. These Linux extended attributes remain visible to
+tools such as WSL when they use Linux metadata; they do not change the
+Windows owner or ACL. The guest owner can `chmod` the entry, but individual
+POSIX permission bits are not stored: on a regular file, clearing all write
+bits sets the Windows read-only attribute, and setting a write bit clears
+it. On filesystems without Linux metadata, entries still report the default
+`0:0` owner, and a non-root workload cannot `chmod` them.
+
 `SectionFs`, alternate tags, PCI transport, DAX, and extra queues are not part
 of the microVM profile.
 

@@ -257,6 +257,8 @@ fn open_microvm_volume(
         .readonly(read_only)
         .sandbox(true)
         .confine_paths(true);
+    #[cfg(windows)]
+    mount_options.record_creation_owner();
     let volume = mount_options.new_volume(directory)?;
     let mut pinned_identities = HashMap::new();
     for (path, reachable_at) in policy.pinned_paths() {
