@@ -294,10 +294,6 @@ impl virt::Partition for HvfPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, _request: virt::irqcon::MsiRequest) {
-        tracelimit::warn_ratelimited!("msis not supported");
-    }
-
     fn request_yield(&self, vp_index: VpIndex) {
         let vp = &self.inner.vps[vp_index.index() as usize];
         if vp.needs_yield.request_yield() {

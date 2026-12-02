@@ -105,6 +105,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vmcore",
+ "x86defs",
  "zerocopy",
 ]
 
@@ -3862,6 +3863,7 @@ dependencies = [
  "serde",
  "serde_helpers",
  "serde_json",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -4218,6 +4220,7 @@ dependencies = [
  "parking_lot",
  "pci_core",
  "thiserror 2.0.16",
+ "vmcore",
 ]
 
 [[package]]
@@ -4232,6 +4235,7 @@ dependencies = [
  "ipmi_protocol",
  "local_clock",
  "mesh",
+ "pal_async",
  "parking_lot",
  "test_with_tracing",
  "thiserror 2.0.16",
@@ -4344,6 +4348,7 @@ dependencies = [
 name = "kmsg"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "thiserror 2.0.16",
 ]
 
@@ -4857,6 +4862,7 @@ dependencies = [
  "mesh_remote",
  "pal",
  "pal_async",
+ "sandbox",
  "slab",
  "tempfile",
  "test_with_tracing",
@@ -5309,7 +5315,6 @@ dependencies = [
  "event-listener",
  "futures",
  "futures-concurrency",
- "getrandom 0.4.2",
  "guestmem",
  "guid",
  "hvdef",
@@ -5478,6 +5483,7 @@ dependencies = [
  "scsi_buffers",
  "slab",
  "task_control",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -6050,7 +6056,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crypto",
  "embed-resource",
@@ -6083,7 +6089,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm_build_info"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "test_with_tracing",
 ]
@@ -6576,20 +6582,17 @@ dependencies = [
 name = "pal"
 version = "0.0.0"
 dependencies = [
- "caps",
  "fs-err",
  "getrandom 0.4.2",
  "headervec",
- "landlock",
  "libc",
  "ntapi",
  "pal_event",
- "seccompiler",
+ "sandbox",
  "socket2",
  "tempfile",
  "test_with_tracing",
  "thiserror 2.0.16",
- "tracing",
  "widestring",
  "winapi",
  "windows 0.62.0",
@@ -7731,6 +7734,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox"
+version = "0.0.0"
+dependencies = [
+ "caps",
+ "fs-err",
+ "landlock",
+ "libc",
+ "seccompiler",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracing",
+]
+
+[[package]]
 name = "save_restore_derive"
 version = "0.0.0"
 dependencies = [
@@ -8733,6 +8750,7 @@ dependencies = [
  "inspect",
  "prost",
  "prost-build",
+ "test_with_tracing",
  "thiserror 2.0.16",
 ]
 
@@ -10308,10 +10326,10 @@ dependencies = [
  "pal_async",
  "pal_uring",
  "parking_lot",
- "pci_core",
  "safe_intrinsics",
  "safeatomic",
  "sidecar_client",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10579,7 +10597,6 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blocking",
- "fs-err",
  "futures",
  "guestmem",
  "inspect",
@@ -10993,6 +11010,7 @@ dependencies = [
  "guestmem_core",
  "inspect",
  "safeatomic",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -11147,6 +11165,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vm_resource",
+ "x86defs",
  "zerocopy",
 ]
 

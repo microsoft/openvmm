@@ -332,6 +332,8 @@ message PmemBackend {
     oneof kind {
         // A host file.
         PmemFile file = 1;
+        // Name of a backing file registered with the resource-passing protocol.
+        string resource_name = 2;
     }
 }
 

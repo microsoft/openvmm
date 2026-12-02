@@ -2033,7 +2033,11 @@ async fn vm_config_from_command_line(
 
     if let Some(pmem_args) = &opt.virtio_pmem {
         let resource: Resource<VirtioDeviceHandle> = virtio_resources::pmem::VirtioPmemHandle {
-            path: pmem_args.path.clone(),
+            file: fs_err::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pmem_args.path)?
+                .into(),
             read_only: false,
         }
         .into_resource();

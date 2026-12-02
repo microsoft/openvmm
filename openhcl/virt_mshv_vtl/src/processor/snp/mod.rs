@@ -266,12 +266,9 @@ enum UhDirectOverlay {
 impl SnpBacked {
     // Fix up the efer value to have the correct long mode flags and SVM flag
     fn calculate_efer(efer: u64, cr0: u64) -> u64 {
-        let new_efer = if efer & x86defs::X64_EFER_LME != 0 && cr0 & x86defs::X64_CR0_PG != 0 {
-            efer | x86defs::X64_EFER_LMA
-        } else {
-            efer & !x86defs::X64_EFER_LMA
-        };
-        new_efer | x86defs::X64_EFER_SVME
+        let efer = x86defs::Efer::from(efer);
+        let lma = efer.lme() && x86defs::Cr0::from(cr0).pg();
+        efer.with_lma(lma).with_svme(true).into_bits()
     }
 
     /// Gets the number of pages that will be allocated from the shared page pool
@@ -424,7 +421,7 @@ impl HardwareIsolatedBacking for SnpBacked {
         InterceptMessageState {
             instruction_length_and_cr8: instr_len,
             cpl: vmsa.cpl(),
-            efer_lma: vmsa.efer() & x86defs::X64_EFER_LMA != 0,
+            efer_lma: x86defs::Efer::from(vmsa.efer()).lma(),
             cs: virt_seg_from_snp(vmsa.cs()).into(),
             rip: vmsa.rip(),
             rflags: vmsa.rflags(),
@@ -1047,7 +1044,7 @@ fn init_vmsa(
 
     // Efer has a value that is different than the architectural default (for SNP, efer
     // must always have the SVME bit set).
-    vmsa.set_efer(x86defs::X64_EFER_SVME);
+    vmsa.set_efer(x86defs::Efer::new().with_svme(true).into_bits());
 }
 
 struct SnpApicClient<'a, T> {
@@ -1998,7 +1995,7 @@ impl UhProcessor<'_, SnpBacked> {
                 // AMD64 always supports at least 4 core performance counters (PerfCtr0-3). Return 0
                 // when the guest reads one of the core perf counters, otherwise inject an exception.
                 let cr4 = vmsa.cr4();
-                if ((vmsa.cpl() > 0) && (cr4 & x86defs::X64_CR4_PCE == 0))
+                if ((vmsa.cpl() > 0) && (!x86defs::Cr4::from(cr4).pce()))
                     || (vmsa.rcx() as u32 >= 4)
                 {
                     vmsa.set_event_inject(
@@ -2296,7 +2293,7 @@ impl UhProcessor<'_, SnpBacked> {
 
     fn long_mode(&self, vtl: GuestVtl) -> bool {
         let vmsa = self.runner.vmsa(vtl);
-        vmsa.cr0() & x86defs::X64_CR0_PE != 0 && vmsa.efer() & x86defs::X64_EFER_LMA != 0
+        x86defs::Cr0::from(vmsa.cr0()).pe() && x86defs::Efer::from(vmsa.efer()).lma()
     }
 
     fn handle_cpuid(&mut self, vtl: GuestVtl) {
