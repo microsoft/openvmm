@@ -15,6 +15,7 @@ extern crate alloc;
 mod aml;
 pub mod builder;
 pub mod cedt;
+pub mod cpu_hotplug;
 pub mod dsdt;
 pub mod minimal;
 mod power_button;

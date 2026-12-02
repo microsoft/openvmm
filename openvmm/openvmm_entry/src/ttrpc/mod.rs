@@ -587,6 +587,7 @@ impl VmService {
 }
 
 struct Vm {
+    cpu_hotplug: bool,
     worker_rpc: mesh::Sender<VmRpc>,
     shutdown_rpc: Option<mesh::Sender<ShutdownRpc>>,
     acpi_power_button_rpc: Option<mesh::Sender<PowerButtonRpc>>,
@@ -966,6 +967,14 @@ impl VmService {
                 let r = self.remove_vpci_device(request);
                 self.start_rpc(response, r);
             }
+            vmservice::Vm::ResizeProcessors(request, response) => {
+                let r = self.processor_rpc(Some(request.processor_count));
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::GetProcessorState((), response) => {
+                let r = self.processor_rpc(None);
+                self.start_rpc(response, r);
+            }
         }
         HandleAction::None
     }
@@ -1056,6 +1065,13 @@ impl VmService {
         let config = request
             .config
             .ok_or_else(|| anyhow!(Code::InvalidArgument).context("missing configuration"))?;
+        anyhow::ensure!(
+            !config
+                .processor_config
+                .as_ref()
+                .is_some_and(|c| c.maximum_processor_count.is_some()),
+            anyhow!(Code::FailedPrecondition).context("restoring CPU hotplug VMs is not supported")
+        );
         if self.vm.is_some() {
             return Err(anyhow!(Code::FailedPrecondition).context("VM already created"));
         }
@@ -1392,6 +1408,10 @@ impl VmService {
             chipset: chipset.chipset,
             processor_topology: ProcessorTopologyConfig {
                 proc_count: config_proc_count,
+                max_proc_count: req_config
+                    .processor_config
+                    .as_ref()
+                    .and_then(|c| c.maximum_processor_count),
                 vps_per_socket: None,
                 enable_smt: None,
                 arch,
@@ -1627,6 +1647,10 @@ impl VmService {
             memory_backing_file: active_memory_backing_file.clone(),
             memory,
             processors,
+            cpu_hotplug: req_config
+                .processor_config
+                .as_ref()
+                .is_some_and(|c| c.maximum_processor_count.is_some()),
             log_file: None,
             crash_dump_path: req_config.crash_dump_path.map(Into::into),
             guest_power_actions,
@@ -1642,6 +1666,10 @@ impl VmService {
         self.vm_controller_events = Some(event_recv);
         self.controller_task = Some(controller_task);
         self.vm = Some(Arc::new(Vm {
+            cpu_hotplug: req_config
+                .processor_config
+                .as_ref()
+                .is_some_and(|c| c.maximum_processor_count.is_some()),
             shutdown_rpc,
             acpi_power_button_rpc,
             scsi_rpc,
@@ -1863,6 +1891,10 @@ impl VmService {
         &mut self,
         request: vmservice::SaveVmRequest,
     ) -> anyhow::Result<vmservice::SaveVmResponse> {
+        anyhow::ensure!(
+            !self.vm.as_ref().is_some_and(|vm| vm.cpu_hotplug),
+            anyhow!(Code::FailedPrecondition).context("saving CPU hotplug VMs is not supported")
+        );
         if request.destination_dir.is_empty() {
             return Err(
                 anyhow!(Code::InvalidArgument).context("missing snapshot destination directory")
@@ -1960,6 +1992,35 @@ impl VmService {
             }
         }
         None
+    }
+
+    fn processor_rpc(
+        &self,
+        count: Option<u32>,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::ProcessorState>> + use<>>
+    {
+        if count.is_some() {
+            anyhow::ensure!(
+                matches!(self.lifecycle, VmLifecycle::Running | VmLifecycle::Paused),
+                "CPU resize requires a running or paused VM"
+            );
+        }
+        let vm = self.vm.as_ref().context("VM not created yet")?;
+        let rpc = vm.worker_rpc.clone();
+        Ok(async move {
+            let state = if let Some(count) = count {
+                rpc.call_failable(VmRpc::ResizeProcessors, count).await?
+            } else {
+                rpc.call_failable(VmRpc::GetProcessorState, ()).await?
+            };
+            Ok(vmservice::ProcessorState {
+                maximum_processor_count: state.maximum,
+                requested_processor_count: state.requested,
+                present_processors: state.present,
+                pending_removal: state.pending_removal,
+                error: state.error,
+            })
+        })
     }
 
     fn add_pcie_device(
@@ -3656,6 +3717,7 @@ mod tests {
         VmService {
             driver,
             vm: Some(Arc::new(Vm {
+                cpu_hotplug: false,
                 worker_rpc,
                 shutdown_rpc,
                 acpi_power_button_rpc: None,

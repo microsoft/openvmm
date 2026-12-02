@@ -51,6 +51,7 @@ use virt::VpIndex;
 use virt::io::CpuIo;
 use virt::irqcon::ApicInterrupt;
 use virt::state::StateElement as _;
+use virt::vp::AccessVpState as _;
 use virt::x86::apic_software_device::ApicSoftwareDevice;
 use virt::x86::apic_software_device::ApicSoftwareDevices;
 use virt_support_x86emu::emulate::EmuTranslateError;
@@ -102,6 +103,10 @@ impl virt::Hypervisor for LinuxMshv {
 
     fn platform_info(&self) -> virt::PlatformInfo {
         virt::PlatformInfo {}
+    }
+
+    fn supports_cpu_hotplug(&self) -> bool {
+        true
     }
 
     fn new_partition<'a>(
@@ -479,6 +484,14 @@ impl ProtoPartition for MshvProtoPartition<'_> {
     type ProcessorBinder = MshvProcessorBinder;
     type Error = Error;
 
+    fn enable_cpu_hotplug(&mut self) -> bool {
+        if !matches!(self.isolation, MshvProtoPartitionIsolation::None) {
+            return false;
+        }
+        self.cpu_hotplug = true;
+        true
+    }
+
     fn max_physical_address_size(&self) -> u8 {
         self.max_physical_address_size()
     }
@@ -512,6 +525,20 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             }
         }
         let mut cpuid = config.cpuid.to_vec();
+        if self.cpu_hotplug {
+            // Root-scheduler flush hypercalls can wait for retained offline VPs
+            // whose host threads have been removed. Linux must use architectural
+            // shootdowns to its online CPU mask instead of these recommendations.
+            let remote_flush_hint = hvdef::HvEnlightenmentInformation::new()
+                .with_use_hypercall_for_remote_flush_and_local_flush_entire(true);
+            cpuid.push(
+                virt::CpuidLeaf::new(
+                    hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
+                    [0; 4],
+                )
+                .masked([u128::from(remote_flush_hint) as u32, 0, 0, 0]),
+            );
+        }
         if matches!(&self.isolation, MshvProtoPartitionIsolation::Snp { .. }) {
             let expose_hypervisor = self.config.hv_config.is_some();
             cpuid.extend(snp_cpuid_overrides(expose_hypervisor));
@@ -621,6 +648,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             )),
         };
         let inner = Arc::new(MshvPartitionInner {
+            cpu_hotplug: self.cpu_hotplug,
             vmfd: self.vmfd,
             bsp_vcpufd: self.bsp,
             memory: Default::default(),
@@ -895,7 +923,7 @@ impl virt::BindProcessor for MshvProcessorBinder {
             },
         };
 
-        let this = MshvProcessor {
+        let mut this = MshvProcessor {
             partition: &self.partition,
             inner,
             vpindex: self.vpindex,
@@ -903,7 +931,26 @@ impl virt::BindProcessor for MshvProcessorBinder {
             deliverability_notifications: HvDeliverabilityNotificationsRegister::new(),
         };
 
-        if this.partition.isolation.snp().is_none() {
+        if this.partition.cpu_hotplug && !self.vpindex.is_bsp() {
+            // Unbound APs can miss VM reset when partition scrub is unavailable.
+            // Reset all state on admission, before copying
+            // the BSP's counter while partition time is frozen.
+            assert!(*this.partition.time_frozen.lock());
+            this.reset_apic()?;
+            (&mut this)
+                .reset_all(&inner.vp_info)
+                .map_err(|error| ErrorInner::ResetState(Box::new(error)))?;
+            let mut tsc = [HvRegisterAssoc::from((HvX64RegisterName::Tsc, 0u64))];
+            this.partition
+                .bsp_vcpufd
+                .get_hvdef_regs(&mut tsc)
+                .map_err(ErrorInner::Register)?;
+            this.runner
+                .vcpufd
+                .set_hvdef_regs(&tsc)
+                .map_err(ErrorInner::Register)?;
+            this.reset_local_state();
+        } else if this.partition.isolation.snp().is_none() {
             this.finish_reset()?;
         }
 

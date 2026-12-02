@@ -77,6 +77,12 @@ service VM {
     // an unknown or previously removed instance ID returns an error.
     rpc RemoveVpciDevice(RemoveVpciDeviceRequest) returns (google.protobuf.Empty);
 
+    // Changes the requested CPU count. Removal requires guest cooperation;
+    // acceptance is not guest online/offline or ejection completion.
+    rpc ResizeProcessors(ResizeProcessorsRequest) returns (ProcessorState);
+    // Reports VMM presence and pending ejections, not guest scheduler state.
+    rpc GetProcessorState(google.protobuf.Empty) returns (ProcessorState);
+
     // Quit will shutdown the process hosting the ttrpc server.
     rpc Quit(google.protobuf.Empty) returns (google.protobuf.Empty);
 }
@@ -228,6 +234,26 @@ message ProcessorConfig {
         ProcessorX86Config x86 = 4;
         ProcessorAarch64Config aarch64 = 5;
     }
+    // Opt in to runtime VP allocation on x86 KVM/MSHV with Linux direct boot.
+    // Requires VMConfig.disable_vmbus for current Linux guest-driver compatibility.
+    // This declares possible identities; it does not allocate maximum VPs/threads.
+    // Omission preserves static CPU behavior. Reset returns to processor_count.
+    optional uint32 maximum_processor_count = 6;
+}
+
+message ResizeProcessorsRequest {
+    uint32 processor_count = 1;
+}
+
+message ProcessorState {
+    uint32 maximum_processor_count = 1;
+    uint32 requested_processor_count = 2;
+    repeated uint32 present_processors = 3;
+    // Includes guest-cooperation, host-stop, and guest completion waits.
+    repeated uint32 pending_removal = 4;
+    // A refusal before detach is cleared by a new accepted request.
+    // Failures after detach require reset. Never force-remove on timeout.
+    optional string error = 5;
 }
 
 // Reflects the overrides of the `X86TopologyConfig`.

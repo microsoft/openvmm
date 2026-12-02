@@ -51,6 +51,22 @@ use vmm_core_defs::debug_rpc::DebuggerVpState;
 
 const NUM_VTLS: usize = 3;
 
+/// Owns the backing execution thread for a dynamically bound processor.
+#[async_trait]
+pub trait VpThread: Send + Sync {
+    /// Takes the idle runner on success; restores it on failure.
+    async fn start(&mut self, runner: &mut Option<VpRunner>) -> anyhow::Result<()>;
+
+    /// Cancels and joins the backing thread, returning its stopped runner.
+    async fn stop(&mut self, runner: &mut Option<VpRunner>) -> anyhow::Result<()>;
+}
+
+struct DynamicVp {
+    thread: Box<dyn VpThread>,
+    // None while the backing thread owns the runner.
+    idle: Option<VpRunner>,
+}
+
 /// Trait for controlling a VP on a bound partition.
 #[async_trait(?Send)]
 trait ControlVp: ProtobufSaveRestore {
@@ -756,19 +772,70 @@ pub struct VpSet {
     vps: Vec<Vp>,
     #[inspect(skip)]
     started: bool,
+    #[inspect(skip)]
+    initial_regs: [Option<Arc<InitialRegs>>; NUM_VTLS],
 }
 
-#[derive(Inspect)]
 struct Vp {
-    #[inspect(flatten, send = "|req| VpEvent::State(StateEvent::Inspect(req))")]
     send: mesh::Sender<VpEvent>,
-    #[inspect(skip)]
     done: mesh::OneshotReceiver<()>,
-    #[inspect(flatten)]
     vp_info: TargetVpInfo,
+    admitted: bool,
+    dynamic: Option<DynamicVp>,
+}
+
+impl Vp {
+    fn bound(&self) -> bool {
+        self.dynamic
+            .as_ref()
+            .is_none_or(|dynamic| dynamic.idle.is_none())
+    }
+
+    async fn bind(&mut self) -> anyhow::Result<()> {
+        if let Some(dynamic) = &mut self.dynamic
+            && dynamic.idle.is_some()
+        {
+            dynamic.thread.start(&mut dynamic.idle).await?;
+        }
+        Ok(())
+    }
+
+    async fn unbind(&mut self) -> anyhow::Result<()> {
+        if let Some(dynamic) = &mut self.dynamic
+            && dynamic.idle.is_none()
+        {
+            dynamic.thread.stop(&mut dynamic.idle).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Inspect for Vp {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let mut response = req.respond();
+        response
+            .field("admitted", self.admitted)
+            .field("bound", self.bound())
+            .merge(&self.vp_info);
+        if self.bound() {
+            response.merge(inspect::send(&self.send, |req| {
+                VpEvent::State(StateEvent::Inspect(req))
+            }));
+        } else {
+            response.field("state", "unbound");
+        }
+    }
 }
 
 impl VpSet {
+    #[cfg(any(feature = "dump", feature = "gdb"))]
+    fn bound_vp(&self, index: VpIndex) -> anyhow::Result<&Vp> {
+        self.vps
+            .get(index.index() as usize)
+            .filter(|vp| vp.bound())
+            .context("processor has no backing thread")
+    }
+
     pub fn new(vtl_guest_memory: [Option<GuestMemory>; NUM_VTLS], halt: Arc<Halt>) -> Self {
         let inner = Inner {
             vtl_guest_memory,
@@ -778,6 +845,7 @@ impl VpSet {
             inner: Arc::new(inner),
             vps: Vec::new(),
             started: false,
+            initial_regs: Default::default(),
         }
     }
 
@@ -790,6 +858,8 @@ impl VpSet {
             send,
             done: done_recv,
             vp_info: vp,
+            admitted: true,
+            dynamic: None,
         });
         let (cancel_send, cancel_recv) = mesh::channel();
         VpRunner {
@@ -805,11 +875,49 @@ impl VpSet {
         }
     }
 
+    /// Installs thread owners before any processor has started.
+    pub fn install_threads(
+        &mut self,
+        threads: Vec<(VpRunner, Box<dyn VpThread>)>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.started && threads.len() == self.vps.len(),
+            "invalid VP thread installation"
+        );
+        anyhow::ensure!(
+            self.vps.iter().all(|vp| vp.dynamic.is_none()),
+            "VP threads already installed"
+        );
+        for (vp, (runner, thread)) in self.vps.iter_mut().zip(threads) {
+            vp.admitted = false;
+            vp.dynamic = Some(DynamicVp {
+                thread,
+                idle: Some(runner),
+            });
+        }
+        Ok(())
+    }
+
+    /// Re-establishes the boot subset, joining threads no longer needed.
+    pub async fn restore_boot_admission(&mut self, count: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.started && count > 0 && count as usize <= self.vps.len(),
+            "invalid boot processor count"
+        );
+        for index in 0..self.vps.len() {
+            self.set_admitted(VpIndex::new(index as u32), index < count as usize)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Starts all VPs.
     pub fn start(&mut self) {
         if !self.started {
             for vp in &self.vps {
-                vp.send.send(VpEvent::Start);
+                if vp.admitted {
+                    vp.send.send(VpEvent::Start(None));
+                }
             }
             self.started = true;
         }
@@ -834,6 +942,7 @@ impl VpSet {
         if self.started {
             self.vps
                 .iter()
+                .filter(|vp| vp.admitted)
                 .map(|vp| {
                     let (send, recv) = mesh::oneshot();
                     vp.send.send(VpEvent::Stop(send));
@@ -849,9 +958,11 @@ impl VpSet {
     /// Resets per-VP state on all VPs concurrently.
     pub async fn reset(&mut self) -> anyhow::Result<()> {
         assert!(!self.started);
+        self.initial_regs = Default::default();
         self.vps
             .iter()
             .enumerate()
+            .filter(|(_, vp)| vp.bound())
             .map(|(index, vp)| async move {
                 vp.send
                     .call_failable(|x| VpEvent::State(StateEvent::Reset(x)), ())
@@ -863,12 +974,81 @@ impl VpSet {
         Ok(())
     }
 
+    /// Changes whether a VP participates in partition execution.
+    ///
+    /// Deactivation waits for execution to stop and, for dynamic VPs, for
+    /// unbinding and thread join. The idle control runner is retained for reuse.
+    pub async fn set_admitted(&mut self, index: VpIndex, admitted: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !index.is_bsp() || admitted,
+            "cannot eject the bootstrap processor"
+        );
+        let vp = self
+            .vps
+            .get_mut(index.index() as usize)
+            .context("invalid VP index")?;
+        if vp.admitted == admitted {
+            return Ok(());
+        }
+        if admitted {
+            vp.bind().await?;
+            for (vtl, initial_regs) in self.initial_regs.iter().enumerate() {
+                if let Some(initial_regs) = initial_regs {
+                    let result = vp
+                        .send
+                        .call(
+                            |rpc| VpEvent::State(StateEvent::SetInitialRegs(rpc)),
+                            (
+                                Vtl::try_from(vtl as u8).unwrap(),
+                                initial_regs.clone(),
+                                RegistersToSet::All,
+                            ),
+                        )
+                        .await;
+                    if let Err(error) = result
+                        .context("VP runner disappeared during initialization")
+                        .and_then(|r| r.map_err(Into::into))
+                    {
+                        vp.unbind()
+                            .await
+                            .context("failed to reclaim VP after initialization failure")?;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if self.started {
+            if admitted {
+                let (send, recv) = mesh::oneshot();
+                vp.send.send(VpEvent::Start(Some(send)));
+                if let Err(error) = recv.await {
+                    vp.unbind()
+                        .await
+                        .context("failed to reclaim VP after admission failure")?;
+                    return Err(anyhow::Error::new(error)
+                        .context("VP runner disappeared before admission acknowledgement"));
+                }
+            } else {
+                let (send, recv) = mesh::oneshot();
+                vp.send.send(VpEvent::Stop(send));
+                recv.await
+                    .context("VP runner disappeared before stop acknowledgement")?;
+            }
+        }
+        vp.admitted = admitted;
+        if !admitted {
+            vp.unbind().await?;
+        }
+        Ok(())
+    }
+
     /// Scrubs per-VP state for a VTL on all VPs concurrently.
     pub async fn scrub(&mut self, vtl: Vtl) -> anyhow::Result<()> {
         assert!(!self.started);
         self.vps
             .iter()
             .enumerate()
+            .filter(|(_, vp)| vp.bound())
             .map(|(index, vp)| async move {
                 vp.send
                     .call_failable(|x| VpEvent::State(StateEvent::Scrub(x)), vtl)
@@ -885,6 +1065,7 @@ impl VpSet {
         self.vps
             .iter()
             .enumerate()
+            .filter(|(_, vp)| vp.bound())
             .map(async |(index, vp)| {
                 let data = vp
                     .send
@@ -909,7 +1090,7 @@ impl VpSet {
             .map(|(vp_index, data)| {
                 let vp = self.vps.get(vp_index.index() as usize);
                 async move {
-                    let vp = vp.ok_or_else(|| {
+                    let vp = vp.filter(|vp| vp.bound()).ok_or_else(|| {
                         RestoreError::UnknownEntryId(format!("vp{}", vp_index.index()))
                     })?;
                     vp.send
@@ -932,10 +1113,26 @@ impl VpSet {
     }
 
     /// Tears down the VPs.
-    pub async fn teardown(self) {
+    pub async fn teardown(mut self) {
+        self.stop().await;
+        for vp in &mut self.vps {
+            if let Err(error) = vp.unbind().await {
+                tracing::error!(error = %error, "failed to join processor during teardown");
+            }
+        }
         self.vps
             .into_iter()
-            .map(|vp| vp.done.map(drop))
+            .map(|vp| {
+                let Vp {
+                    send,
+                    done,
+                    dynamic,
+                    ..
+                } = vp;
+                drop(send);
+                drop(dynamic);
+                done.map(drop)
+            })
             .collect::<JoinAll<_>>()
             .await;
     }
@@ -946,8 +1143,10 @@ impl VpSet {
         initial_regs: Arc<InitialRegs>,
         to_set: RegistersToSet,
     ) -> Result<(), RegisterSetError> {
+        self.initial_regs[vtl as usize] = Some(initial_regs.clone());
         self.vps
             .iter()
+            .filter(|vp| vp.bound())
             .map(|vp| {
                 let initial_regs = initial_regs.clone();
                 async move {
@@ -980,6 +1179,23 @@ struct RunnerGoneError(#[source] RpcError);
 
 #[cfg(feature = "dump")]
 impl VpSet {
+    /// Gets dump state for processors with backing threads, preserving VP IDs.
+    pub async fn get_dump_vp_states(
+        &self,
+        vtl: Vtl,
+    ) -> anyhow::Result<Vec<(VpIndex, hyperv_dump::VpState)>> {
+        let mut states = Vec::new();
+        for vp in self.vps.iter().filter(|vp| vp.bound()) {
+            let index = vp.vp_info.as_ref().vp_index;
+            let state = self
+                .get_dump_vp_state(index, vtl)
+                .await
+                .with_context(|| format!("failed to get state for VP {}", index.index()))?;
+            states.push((index, state));
+        }
+        Ok(states)
+    }
+
     /// Gets full VP state for dump generation.
     ///
     /// Returns all registers needed for a `.vmrs` dump file.
@@ -988,7 +1204,7 @@ impl VpSet {
         vp: VpIndex,
         vtl: Vtl,
     ) -> anyhow::Result<hyperv_dump::VpState> {
-        self.vps[vp.index() as usize]
+        self.bound_vp(vp)?
             .send
             .call(|x| VpEvent::State(StateEvent::GetDumpVpState(x)), vtl)
             .await
@@ -1004,7 +1220,7 @@ impl VpSet {
         vp: VpIndex,
         state: virt::x86::DebugState,
     ) -> anyhow::Result<()> {
-        self.vps[vp.index() as usize]
+        self.bound_vp(vp)?
             .send
             .call(
                 |x| VpEvent::State(StateEvent::Debug(DebugEvent::SetDebugState(x))),
@@ -1016,7 +1232,7 @@ impl VpSet {
 
     /// Clear the debug state for all VPs.
     pub async fn clear_debug_state(&self) -> anyhow::Result<()> {
-        for vp in &self.vps {
+        for vp in self.vps.iter().filter(|vp| vp.bound()) {
             vp.send
                 .call(
                     |x| VpEvent::State(StateEvent::Debug(DebugEvent::SetDebugState(x))),
@@ -1033,7 +1249,7 @@ impl VpSet {
         vp: VpIndex,
         state: Box<DebuggerVpState>,
     ) -> anyhow::Result<()> {
-        self.vps[vp.index() as usize]
+        self.bound_vp(vp)?
             .send
             .call(
                 |x| VpEvent::State(StateEvent::Debug(DebugEvent::SetVpState(x))),
@@ -1044,7 +1260,7 @@ impl VpSet {
     }
 
     pub async fn get_vp_state(&self, vp: VpIndex) -> anyhow::Result<Box<DebuggerVpState>> {
-        self.vps[vp.index() as usize]
+        self.bound_vp(vp)?
             .send
             .call(
                 |x| VpEvent::State(StateEvent::Debug(DebugEvent::GetVpState(x))),
@@ -1060,7 +1276,7 @@ impl VpSet {
         gva: u64,
         len: usize,
     ) -> anyhow::Result<Vec<u8>> {
-        self.vps[vp.index() as usize]
+        self.bound_vp(vp)?
             .send
             .call(
                 |x| VpEvent::State(StateEvent::Debug(DebugEvent::ReadVirtualMemory(x))),
@@ -1076,7 +1292,7 @@ impl VpSet {
         gva: u64,
         data: Vec<u8>,
     ) -> anyhow::Result<()> {
-        self.vps[vp.index() as usize]
+        self.bound_vp(vp)?
             .send
             .call(
                 |x| VpEvent::State(StateEvent::Debug(DebugEvent::WriteVirtualMemory(x))),
@@ -1089,7 +1305,7 @@ impl VpSet {
 
 #[derive(Debug)]
 enum VpEvent {
-    Start,
+    Start(Option<mesh::OneshotSender<()>>),
     Stop(mesh::OneshotSender<()>),
     State(StateEvent),
 }
@@ -1198,9 +1414,12 @@ impl VpRunner {
                     .await
                     .map_err(|_| RunCancelled(true))?;
                 match r {
-                    Some(VpEvent::Start) => {
+                    Some(VpEvent::Start(send)) => {
                         assert_eq!(self.inner.state, VpState::Stopped);
                         self.inner.state = VpState::Running;
+                        if let Some(send) = send {
+                            send.send(());
+                        }
                     }
                     Some(VpEvent::Stop(send)) => {
                         assert_eq!(self.inner.state, VpState::Halted);
@@ -1264,7 +1483,7 @@ impl VpRunner {
                 // Wait for stop or a VP failure.
                 while let Some(event) = s.next().await {
                     match event {
-                        Event::Vp(VpEvent::Start) => panic!("vp already started"),
+                        Event::Vp(VpEvent::Start(_)) => panic!("vp already started"),
                         Event::Vp(VpEvent::Stop(send)) => {
                             tracing::debug!("stopping VP");
                             stop.stop();
@@ -1621,8 +1840,17 @@ impl<T: virt::Partition> RequestYield for T {
 /// Blocks on a future, where the future may run a VP (and so the associated
 /// waker needs to ask the VP to yield).
 pub fn block_on_vp<F: Future>(partition: Arc<dyn RequestYield>, vp: VpIndex, fut: F) -> F::Output {
+    try_block_on_vp(partition, vp, fut).expect("VP executor initialization failed")
+}
+
+/// Fallible executor setup for runtime processor thread creation.
+pub fn try_block_on_vp<F: Future>(
+    partition: Arc<dyn RequestYield>,
+    vp: VpIndex,
+    fut: F,
+) -> std::io::Result<F::Output> {
     let mut fut = pin!(fut);
-    pal_async::local::block_on(std::future::poll_fn(|cx| {
+    pal_async::local::try_block_on(std::future::poll_fn(|cx| {
         let waker = Arc::new(VpWaker::new(partition.clone(), vp, cx.waker().clone())).into();
         let mut cx = Context::from_waker(&waker);
         fut.poll_unpin(&mut cx)
@@ -1632,10 +1860,19 @@ pub fn block_on_vp<F: Future>(partition: Arc<dyn RequestYield>, vp: VpIndex, fut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    #[cfg(guest_arch = "x86_64")]
+    use std::sync::atomic::AtomicBool;
+    #[cfg(guest_arch = "x86_64")]
+    use std::sync::atomic::AtomicUsize;
+    #[cfg(guest_arch = "x86_64")]
+    use std::sync::atomic::Ordering;
     use test_with_tracing::test;
 
     struct TestVp {
         completed: mesh::OneshotReceiver<()>,
+        runs: Rc<Cell<u32>>,
     }
 
     impl ProtobufSaveRestore for TestVp {
@@ -1655,6 +1892,7 @@ mod tests {
             _: &[Option<GuestMemory>; NUM_VTLS],
             mut stop: StopVp<'_>,
         ) -> Result<StopReason, HaltReason> {
+            self.runs.set(self.runs.get() + 1);
             match stop.until_stop(&mut self.completed).await {
                 Ok(completed) => {
                     completed.unwrap();
@@ -1692,7 +1930,22 @@ mod tests {
 
         #[cfg(feature = "dump")]
         fn get_dump_vp_state(&mut self, _: Vtl) -> anyhow::Result<hyperv_dump::VpState> {
-            unreachable!("unexpected VP dump")
+            #[cfg(guest_arch = "x86_64")]
+            {
+                Ok(hyperv_dump::VpState::X64(hyperv_dump::X64VpState {
+                    registers: Default::default(),
+                    debug_registers: Default::default(),
+                    xsave: virt::x86::vp::Xsave { data: Vec::new() },
+                    xcr0: Default::default(),
+                }))
+            }
+            #[cfg(guest_arch = "aarch64")]
+            {
+                Ok(hyperv_dump::VpState::Aarch64(hyperv_dump::Aarch64VpState {
+                    registers: Default::default(),
+                    system_registers: None,
+                }))
+            }
         }
     }
 
@@ -1715,10 +1968,13 @@ mod tests {
                 state: VpState::Stopped,
             },
         };
-        control_send.send(VpEvent::Start);
+        control_send.send(VpEvent::Start(None));
         let mut canceller = runner.canceller();
         let (completed_send, completed) = mesh::oneshot();
-        let mut vp = TestVp { completed };
+        let mut vp = TestVp {
+            completed,
+            runs: Default::default(),
+        };
         let mut run = pin!(runner.run_inner(&mut vp));
         assert!(run.as_mut().now_or_never().is_none());
 
@@ -1744,5 +2000,217 @@ mod tests {
     #[test]
     fn explicit_cancellation_stops_pending_run() {
         assert!(run_cancellation(false, true).is_user_cancelled());
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    struct TestThread {
+        live: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+        running: Option<(
+            RunnerCanceller,
+            mesh::OneshotReceiver<()>,
+            std::thread::JoinHandle<VpRunner>,
+        )>,
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[async_trait]
+    impl VpThread for TestThread {
+        async fn start(&mut self, idle: &mut Option<VpRunner>) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !self.fail.load(Ordering::SeqCst),
+                "injected thread startup failure"
+            );
+            let mut runner = idle.take().unwrap();
+            let cancel = runner.canceller();
+            let (ready, ready_recv) = mesh::oneshot();
+            let (done, done_recv) = mesh::oneshot();
+            let live = self.live.clone();
+            let join = std::thread::spawn(move || {
+                let (_complete, completed) = mesh::oneshot();
+                let mut vp = TestVp {
+                    completed,
+                    runs: Default::default(),
+                };
+                live.fetch_add(1, Ordering::SeqCst);
+                ready.send(());
+                futures::executor::block_on(runner.run_inner(&mut vp)).unwrap_err();
+                live.fetch_sub(1, Ordering::SeqCst);
+                done.send(());
+                runner
+            });
+            self.running = Some((cancel, done_recv, join));
+            ready_recv.await?;
+            Ok(())
+        }
+
+        async fn stop(&mut self, idle: &mut Option<VpRunner>) -> anyhow::Result<()> {
+            let (mut cancel, done, join) = self.running.take().unwrap();
+            cancel.cancel();
+            done.await?;
+            *idle = Some(join.join().unwrap());
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[cfg(guest_arch = "x86_64")]
+    fn dynamic_threads_are_lazy_joined_and_reusable_after_failure() {
+        futures::executor::block_on(async {
+            let topology = vm_topology::processor::TopologyBuilder::new_x86()
+                .build(8)
+                .unwrap();
+            let (halt, _halt_recv) = Halt::new();
+            let mut set = VpSet::new([None, None, None], Arc::new(halt));
+            let live = Arc::new(AtomicUsize::new(0));
+            let fail = Arc::new(AtomicBool::new(false));
+            let threads = topology
+                .vps_arch()
+                .map(|vp| {
+                    (
+                        set.add(vp),
+                        Box::new(TestThread {
+                            live: live.clone(),
+                            fail: fail.clone(),
+                            running: None,
+                        }) as Box<dyn VpThread>,
+                    )
+                })
+                .collect();
+            set.install_threads(threads).unwrap();
+            assert_eq!(live.load(Ordering::SeqCst), 0);
+            set.restore_boot_admission(1).await.unwrap();
+            assert_eq!(live.load(Ordering::SeqCst), 1);
+            #[cfg(feature = "dump")]
+            assert_eq!(
+                set.get_dump_vp_states(Vtl::Vtl0)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|(vp, _)| vp.index())
+                    .collect::<Vec<_>>(),
+                [0],
+                "never-created slots must not prevent a dump"
+            );
+            set.start();
+            for _ in 0..3 {
+                fail.store(true, Ordering::SeqCst);
+                assert!(set.set_admitted(VpIndex::new(1), true).await.is_err());
+                assert!(!set.vps[1].admitted && !set.vps[1].bound());
+                assert_eq!(live.load(Ordering::SeqCst), 1);
+                fail.store(false, Ordering::SeqCst);
+                set.set_admitted(VpIndex::new(1), true).await.unwrap();
+                assert_eq!(live.load(Ordering::SeqCst), 2);
+                set.set_admitted(VpIndex::new(1), false).await.unwrap();
+                assert_eq!(
+                    live.load(Ordering::SeqCst),
+                    1,
+                    "ejection must join, not park"
+                );
+                set.stop().await;
+                #[cfg(feature = "dump")]
+                assert_eq!(
+                    set.get_dump_vp_states(Vtl::Vtl0)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .map(|(vp, _)| vp.index())
+                        .collect::<Vec<_>>(),
+                    [0],
+                    "ejected slots must not prevent a dump"
+                );
+                set.start();
+                assert_eq!(live.load(Ordering::SeqCst), 1);
+            }
+            set.stop().await;
+            set.restore_boot_admission(2).await.unwrap();
+            assert_eq!(live.load(Ordering::SeqCst), 2);
+            set.restore_boot_admission(1).await.unwrap();
+            assert_eq!(live.load(Ordering::SeqCst), 1);
+            set.teardown().await;
+            assert_eq!(live.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    #[cfg(guest_arch = "x86_64")]
+    fn missing_runner_cannot_be_admitted() {
+        futures::executor::block_on(async {
+            let topology = vm_topology::processor::TopologyBuilder::new_x86()
+                .build(2)
+                .unwrap();
+            let (halt, _halt_recv) = Halt::new();
+            let mut set = VpSet::new([None, None, None], Arc::new(halt));
+            for vp in topology.vps_arch() {
+                drop(set.add(vp));
+            }
+            set.restore_boot_admission(1).await.unwrap();
+            set.start();
+            assert!(set.set_admitted(VpIndex::new(1), true).await.is_err());
+            assert!(!set.vps[1].admitted);
+            set.stop().await;
+        });
+    }
+
+    #[test]
+    #[cfg(guest_arch = "x86_64")]
+    fn admission_survives_pause_resume_and_repeated_ejection() {
+        futures::executor::block_on(async {
+            let topology = vm_topology::processor::TopologyBuilder::new_x86()
+                .build(2)
+                .unwrap();
+            let (halt, _halt_recv) = Halt::new();
+            let mut set = VpSet::new([None, None, None], Arc::new(halt));
+            let mut runners = topology.vps_arch().map(|vp| set.add(vp));
+            let mut runner0 = runners.next().unwrap();
+            let mut runner1 = runners.next().unwrap();
+            drop(runners);
+            set.restore_boot_admission(1).await.unwrap();
+            let (_complete0, completed0) = mesh::oneshot();
+            let (_complete1, completed1) = mesh::oneshot();
+            let count = Rc::new(Cell::new(0));
+            let mut vp0 = TestVp {
+                completed: completed0,
+                runs: Default::default(),
+            };
+            let mut vp1 = TestVp {
+                completed: completed1,
+                runs: count.clone(),
+            };
+            let control = async move {
+                assert!(set.set_admitted(VpIndex::BSP, false).await.is_err());
+                assert!(set.set_admitted(VpIndex::new(2), true).await.is_err());
+                assert!(set.restore_boot_admission(0).await.is_err());
+                for _ in 0..3 {
+                    // Admission while paused must not run a VP.
+                    set.set_admitted(VpIndex::new(1), true).await.unwrap();
+                    let before = count.get();
+                    set.set_admitted(VpIndex::new(1), false).await.unwrap();
+                    assert_eq!(count.get(), before);
+                    set.start();
+                    set.set_admitted(VpIndex::new(1), true).await.unwrap();
+                    set.set_admitted(VpIndex::new(1), false).await.unwrap();
+                    let after_eject = count.get();
+                    assert!(after_eject > before);
+                    set.stop().await;
+                    set.start();
+                    set.stop().await;
+                    assert_eq!(count.get(), after_eject, "resume ran an absent VP");
+                }
+                set.restore_boot_admission(2).await.unwrap();
+                set.start();
+                set.stop().await;
+                assert!(count.get() > 0);
+                drop(set);
+            };
+            let (_, a, b) = futures::future::join3(
+                control,
+                runner0.run_inner(&mut vp0),
+                runner1.run_inner(&mut vp1),
+            )
+            .await;
+            a.unwrap();
+            b.unwrap();
+        });
     }
 }

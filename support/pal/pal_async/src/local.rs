@@ -32,6 +32,18 @@ where
     block_with_io(|_| fut)
 }
 
+/// Blocks on a future after fallibly reserving the executor's wake resource.
+///
+/// The future is not polled if the initial wake resource cannot be allocated.
+pub fn try_block_on<Fut>(fut: Fut) -> std::io::Result<Fut::Output>
+where
+    Fut: Future,
+{
+    let mut executor = LocalExecutor::new();
+    executor.inner.wait_cancel.prepare()?;
+    Ok(executor.run_until(pin!(fut)))
+}
+
 /// Polls a future that needs to issue IO until it completes.
 pub fn block_with_io<F, R>(f: F) -> R
 where

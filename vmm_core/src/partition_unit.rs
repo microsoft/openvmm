@@ -13,11 +13,11 @@ pub use vp_set::RequestYield;
 pub use vp_set::RunCancelled;
 pub use vp_set::RunnerCanceller;
 pub use vp_set::VpRunner;
+pub use vp_set::VpThread;
 pub use vp_set::block_on_vp;
+pub use vp_set::try_block_on_vp;
 
 use self::vp_set::RegisterSetError;
-#[cfg(feature = "dump")]
-use anyhow::Context as _;
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
@@ -25,6 +25,7 @@ use guestmem::GuestMemory;
 use hvdef::Vtl;
 use inspect::InspectMut;
 use mesh::Receiver;
+use mesh::rpc::FailableRpc;
 use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend;
 use pal_async::task::Spawn;
@@ -39,7 +40,6 @@ use thiserror::Error;
 use virt::InitialPageImport;
 use virt::InitialRegs;
 use virt::InitialVpStateSource;
-#[cfg(feature = "dump")]
 use virt::VpIndex;
 use vm_topology::processor::ProcessorTopology;
 use vmcore::save_restore::ProtobufSaveRestore;
@@ -100,6 +100,8 @@ struct PartitionUnitRunner {
     req_recv: Receiver<PartitionRequest>,
     topology: ProcessorTopology,
     initial_regs: Option<Arc<InitialRegs>>,
+    boot_vp_count: Option<u32>,
+    cpu_hotplug_epoch: u64,
 
     #[cfg(feature = "gdb")]
     debugger_state: debug::DebuggerState,
@@ -136,6 +138,9 @@ impl InspectMut for PartitionUnitRunner {
 }
 
 enum PartitionRequest {
+    InstallVpThreads(FailableRpc<Vec<(VpRunner, Box<dyn VpThread>)>, ()>),
+    ConfigureCpuHotplug(FailableRpc<(u32, u64), ()>),
+    SetVpAdmitted(FailableRpc<(VpIndex, bool, u64), ()>),
     ClearHalt(Rpc<(), bool>), // TODO: remove this, and use DebugRequest::Resume
     SetInitialRegs(Rpc<(Vtl, Arc<InitialRegs>), Result<(), InitialRegError>>),
     AcceptInitialPages(Rpc<Vec<InitialPageImport>, Result<(), AcceptInitialPagesError>>),
@@ -231,6 +236,8 @@ impl PartitionUnit {
             req_recv,
             topology: params.processor_topology.clone(),
             initial_regs: None,
+            boot_vp_count: None,
+            cpu_hotplug_epoch: 0,
             #[cfg(feature = "gdb")]
             debugger_state: debug::DebuggerState::new(
                 params.vtl_guest_memory[0]
@@ -253,6 +260,44 @@ impl PartitionUnit {
     /// Gets the handle for the partition unit.
     pub fn unit_handle(&self) -> &UnitHandle {
         self.handle.handle()
+    }
+
+    /// Installs on-demand backing-thread owners without allocating backend VPs.
+    pub async fn install_vp_threads(
+        &self,
+        threads: Vec<(VpRunner, Box<dyn VpThread>)>,
+    ) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(PartitionRequest::InstallVpThreads, threads)
+            .await?;
+        Ok(())
+    }
+
+    /// Configures the boot subset of a fixed maximum processor topology.
+    pub async fn configure_cpu_hotplug(&self, boot_count: u32, epoch: u64) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(PartitionRequest::ConfigureCpuHotplug, (boot_count, epoch))
+            .await?;
+        Ok(())
+    }
+
+    /// Changes a processor's execution admission in the current reset generation.
+    ///
+    /// The caller must pause the VM before admitting a new processor; removal
+    /// stops only the selected processor.
+    pub fn set_vp_admitted(
+        &self,
+        index: VpIndex,
+        admitted: bool,
+        epoch: u64,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + use<> {
+        let result = self
+            .req_send
+            .call_failable(PartitionRequest::SetVpAdmitted, (index, admitted, epoch));
+        async move {
+            result.await?;
+            Ok(())
+        }
     }
 
     /// Tears down the state unit, returning the `client_notify_send` sender
@@ -368,6 +413,33 @@ impl PartitionUnitRunner {
                     self.handle_halt(reason).await;
                 }
                 Event::Request(request) => match request {
+                    PartitionRequest::InstallVpThreads(rpc) => {
+                        rpc.handle_failable_sync(|threads| self.vp_set.install_threads(threads));
+                    }
+                    PartitionRequest::ConfigureCpuHotplug(rpc) => {
+                        rpc.handle_failable(async |(count, epoch)| {
+                            anyhow::ensure!(!self.unit_started, "partition already started");
+                            self.vp_set.restore_boot_admission(count).await?;
+                            self.boot_vp_count = Some(count);
+                            self.cpu_hotplug_epoch = epoch;
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await;
+                    }
+                    PartitionRequest::SetVpAdmitted(rpc) => {
+                        rpc.handle_failable(async |(index, admitted, epoch)| {
+                            anyhow::ensure!(
+                                self.boot_vp_count.is_some(),
+                                "CPU hotplug is not configured"
+                            );
+                            anyhow::ensure!(
+                                epoch == self.cpu_hotplug_epoch,
+                                "stale CPU operation from before reset"
+                            );
+                            self.vp_set.set_admitted(index, admitted).await
+                        })
+                        .await;
+                    }
                     PartitionRequest::ClearHalt(rpc) => rpc.handle_sync(|()| self.clear_halt()),
                     PartitionRequest::SetInitialRegs(rpc) => {
                         rpc.handle(async |(vtl, state)| self.set_initial_regs(vtl, state).await)
@@ -561,16 +633,9 @@ impl PartitionUnitRunner {
         let mut builder = PartitionStateBuilder::new(arch);
         builder.set_os_id(self.partition.guest_os_id());
 
-        let vp_count = self.topology.vp_count();
-        for vp_idx in 0..vp_count {
-            let vtl = Vtl::Vtl0;
-            let vp_state = self
-                .vp_set
-                .get_dump_vp_state(VpIndex::new(vp_idx), vtl)
-                .await
-                .with_context(|| format!("failed to get state for VP {vp_idx}"))?;
-
-            builder.add_vp(vp_idx, vec![(vtl, vp_state)]);
+        let vtl = Vtl::Vtl0;
+        for (vp, state) in self.vp_set.get_dump_vp_states(vtl).await? {
+            builder.add_vp(vp.index(), vec![(vtl, state)]);
         }
 
         Ok(builder.finish())
@@ -608,6 +673,9 @@ impl StateUnit for PartitionUnitRunner {
     async fn reset(&mut self) -> anyhow::Result<()> {
         self.partition.reset()?;
         self.vp_set.reset().await?;
+        if let Some(count) = self.boot_vp_count {
+            self.vp_set.restore_boot_admission(count).await?;
+        }
         self.clear_halt();
         self.needs_reset = false;
         Ok(())

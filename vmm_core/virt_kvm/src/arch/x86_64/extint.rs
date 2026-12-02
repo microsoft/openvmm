@@ -248,7 +248,7 @@ mod tests {
                 }
             });
 
-            let mut runner = vp.runner();
+            let mut runner = vp.runner().unwrap();
             deliver(&mut runner, &vp);
             assert_eq!(next_out_port(&mut runner, timed_out), HANDLER_PORT.into());
             assert_eq!(vp.get_vcpu_events().unwrap().interrupt.injected, 0);

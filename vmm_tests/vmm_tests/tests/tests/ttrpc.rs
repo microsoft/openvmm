@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Integration tests for OpenVMM's TTRPC interface.
+//! Integration tests for OpenVMM's VM-service RPC interface.
 
 // Tests for the resource-passing protocols, which share the TTRPC socket. The
 // UNIX fd-passing test resolves a tap `fd_name`, which is Linux-only; the
@@ -13,6 +13,9 @@ mod fd_passing;
 mod handle_passing;
 #[cfg(target_os = "linux")]
 mod snp;
+
+#[cfg(all(target_os = "linux", guest_arch = "x86_64"))]
+mod cpu_hotplug;
 
 use anyhow::Context;
 use futures::AsyncBufReadExt;
@@ -2682,13 +2685,33 @@ async fn launch_openvmm(
     socket_path: &Path,
     pidfile_path: &Path,
 ) -> anyhow::Result<(TestChild, mesh_rpc::Client, Task<anyhow::Result<()>>)> {
-    tracing::info!(socket_path = %socket_path.display(), "launching OpenVMM with ttrpc");
+    let (child, stderr_task) =
+        launch_openvmm_server(driver, params, openvmm, socket_path, pidfile_path, "ttrpc").await?;
+    let client = mesh_rpc::Client::new(
+        driver,
+        mesh_rpc::client::UnixDialier::new(driver.clone(), socket_path.to_path_buf()),
+    );
+    Ok((child, client, stderr_task))
+}
+
+async fn launch_openvmm_server(
+    driver: &DefaultDriver,
+    params: &petri::PetriTestParams<'_>,
+    openvmm: &ResolvedArtifact,
+    socket_path: &Path,
+    pidfile_path: &Path,
+    transport: &str,
+) -> anyhow::Result<(TestChild, Task<anyhow::Result<()>>)> {
+    tracing::info!(socket_path = %socket_path.display(), transport, "launching OpenVMM");
 
     let (stderr_read, stderr_write) = std::io::pipe()?;
     let (stdout_read, stdout_write) = std::io::pipe()?;
     let child = std::process::Command::new(openvmm)
         .arg("--rpc")
-        .arg(format!("path={},transport=ttrpc", socket_path.display()))
+        .arg(format!(
+            "path={},transport={transport}",
+            socket_path.display()
+        ))
         .arg("--pidfile")
         .arg(pidfile_path)
         .stdin(Stdio::null())
@@ -2750,12 +2773,7 @@ async fn launch_openvmm(
         "pidfile should contain the child PID"
     );
 
-    let client = mesh_rpc::Client::new(
-        driver,
-        mesh_rpc::client::UnixDialier::new(driver.clone(), socket_path.to_path_buf()),
-    );
-
-    Ok((child, client, stderr_task))
+    Ok((child, stderr_task))
 }
 
 /// Sends a resource-passing client handshake with `magic` and validates the

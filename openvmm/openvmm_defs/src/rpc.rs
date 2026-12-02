@@ -53,6 +53,10 @@ pub enum VmRpc {
     /// handle to write to (typically a temporary file that gets renamed
     /// into place on success).
     DumpState(FailableRpc<File, ()>),
+    /// Change the requested count; guest ejection may remain pending.
+    ResizeProcessors(FailableRpc<u32, ProcessorState>),
+    /// Query guest presence and pending host/guest removal completion.
+    GetProcessorState(FailableRpc<(), ProcessorState>),
 }
 
 #[derive(Debug, MeshPayload, thiserror::Error)]
@@ -72,6 +76,8 @@ impl From<anyhow::Error> for PulseSaveRestoreError {
 impl fmt::Debug for VmRpc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
+            VmRpc::ResizeProcessors(_) => "ResizeProcessors",
+            VmRpc::GetProcessorState(_) => "GetProcessorState",
             VmRpc::Reset(_) => "Reset",
             VmRpc::Save(_) => "Save",
             VmRpc::Resume(_) => "Resume",
@@ -96,4 +102,14 @@ impl fmt::Debug for VmRpc {
         };
         f.pad(s)
     }
+}
+
+/// VMM CPU presence and outstanding ejections, independent of guest online state.
+#[derive(Debug, MeshPayload)]
+pub struct ProcessorState {
+    pub maximum: u32,
+    pub requested: u32,
+    pub present: Vec<u32>,
+    pub pending_removal: Vec<u32>,
+    pub error: Option<String>,
 }

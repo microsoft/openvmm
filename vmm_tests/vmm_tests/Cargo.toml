@@ -87,6 +87,10 @@ vmcore.workspace = true
 x86defs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+h2.workspace = true
+http.workspace = true
+prost.workspace = true
+tokio.workspace = true
 virt_kvm.workspace = true
 virt_mshv.workspace = true
 

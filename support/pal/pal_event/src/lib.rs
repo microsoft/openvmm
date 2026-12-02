@@ -27,6 +27,11 @@ cfg_select! {
 pub struct Event(sys::Inner);
 
 impl Event {
+    /// Creates an event, reporting host resource exhaustion to the caller.
+    pub fn try_new() -> std::io::Result<Self> {
+        Self::new_inner()
+    }
+
     /// Creates a new event.
     ///
     /// Panics if the event cannot be created. This should only be due to low

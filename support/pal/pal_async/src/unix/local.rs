@@ -36,6 +36,13 @@ pub(crate) struct WaitCancel {
 }
 
 impl WaitCancel {
+    pub fn prepare(&self) -> io::Result<()> {
+        if self.event.get().is_none() {
+            let _ = self.event.set(Event::try_new()?);
+        }
+        Ok(())
+    }
+
     pub fn cancel_wait(&self) {
         self.event.get().unwrap().signal();
     }

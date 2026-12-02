@@ -2249,6 +2249,7 @@ async fn vm_config_from_command_line(
         },
         processor_topology: ProcessorTopologyConfig {
             proc_count: opt.processors,
+            max_proc_count: opt.max_processors,
             vps_per_socket: opt.vps_per_socket,
             enable_smt: match opt.smt {
                 cli_args::SmtConfigCli::Auto => None,
@@ -3150,6 +3151,7 @@ async fn run_control_inner(
         memory_backing_file: opt.memory_backing_file().cloned(),
         memory: opt.memory_size(),
         processors: opt.processors,
+        cpu_hotplug: opt.max_processors.is_some(),
         log_file: opt.log_file.clone(),
         crash_dump_path: opt.crash_dump_path.clone(),
         guest_power_actions: vm_controller::GuestPowerActions {

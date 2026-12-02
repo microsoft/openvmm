@@ -162,6 +162,11 @@ pub struct Options {
     /// processor count
     #[clap(short = 'p', long, value_name = "COUNT", default_value = "1")]
     pub processors: u32,
+    /// maximum processor identities for runtime allocation
+    ///
+    /// Requires KVM/MSHV, x86 Linux direct boot, and --no-vmbus.
+    #[clap(long, value_name = "COUNT")]
+    pub max_processors: Option<u32>,
 
     /// guest RAM configuration (`SIZE` or `key=value[,key=value...]`)
     #[clap(

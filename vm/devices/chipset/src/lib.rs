@@ -19,6 +19,7 @@
 pub mod acpi_power_button;
 pub mod battery;
 pub mod cmos_rtc;
+pub mod cpu_hotplug;
 pub mod dma;
 pub mod i8042;
 pub mod ioapic;

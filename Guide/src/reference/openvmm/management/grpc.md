@@ -43,7 +43,17 @@ before their implementation is connected end to end.
 * RemovePcieDevice
 * AddVpciDevice
 * RemoveVpciDevice
+* ResizeProcessors
+* GetProcessorState
 * Quit
+
+## CPU hotplug
+
+Set `ProcessorConfig.maximum_processor_count` when creating a supported VM
+to enable `ResizeProcessors`. Use `GetProcessorState` to track pending
+ejections and errors; neither RPC reports the guest scheduler's online state.
+See [CPU Hotplug](cpu_hotplug.md) for configuration, guest coordination, and
+completion semantics. Both gRPC and ttrpc use the same operations.
 
 ## Snapshots (SaveVM and RestoreVM)
 

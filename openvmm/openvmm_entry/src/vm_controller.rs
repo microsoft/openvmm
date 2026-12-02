@@ -124,6 +124,7 @@ pub struct VmController {
     pub(crate) memory_backing_file: Option<PathBuf>,
     pub(crate) memory: u64,
     pub(crate) processors: u32,
+    pub(crate) cpu_hotplug: bool,
     pub(crate) log_file: Option<PathBuf>,
     pub(crate) crash_dump_path: Option<PathBuf>,
     pub(crate) guest_power_actions: GuestPowerActions,
@@ -460,6 +461,7 @@ impl VmController {
     }
 
     async fn handle_save_snapshot(&self, dir: &Path) -> anyhow::Result<Guid> {
+        anyhow::ensure!(!self.cpu_hotplug, "saving CPU hotplug VMs is not supported");
         let memory_file_path = self
             .memory_backing_file
             .as_ref()

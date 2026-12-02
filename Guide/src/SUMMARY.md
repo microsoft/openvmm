@@ -92,6 +92,7 @@
     - [CLI](./reference/openvmm/management/cli.md)
     - [Interactive Console](./reference/openvmm/management/interactive_console.md)
     - [gRPC / ttrpc](./reference/openvmm/management/grpc.md)
+    - [CPU Hotplug](./reference/openvmm/management/cpu_hotplug.md)
   - [Graphical Console](./reference/openvmm/graphical_console.md)
   - [Logging](./reference/openvmm/logging.md)
 - [OpenHCL Features](./reference/openhcl.md)
