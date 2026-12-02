@@ -16,4 +16,5 @@ pub mod paravisor;
 pub mod pcat;
 pub mod pe;
 pub mod smbios;
+pub mod snp_linux;
 pub mod uefi;
