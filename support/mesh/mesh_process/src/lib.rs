@@ -22,7 +22,6 @@
 cfg_select! {
     windows => {
         use pal::windows::process;
-        use pal::windows::process::Builder as ProcessBuilder;
         use std::os::windows::prelude::*;
 
         mod plat {
@@ -32,7 +31,6 @@ cfg_select! {
     }
     unix => {
         use mesh_remote::InvitationAddress;
-        use pal::unix::process::Builder as ProcessBuilder;
         use pal_async::DefaultPool;
         use std::os::unix::prelude::*;
 
@@ -276,23 +274,6 @@ pub struct Mesh {
     task: Task<()>,
 }
 
-/// Sandbox profile trait used for mesh hosts.
-pub trait SandboxProfile: Send {
-    /// Apply executes in the parent context and configures any sandbox
-    /// features that will be applied to the newly created process via
-    /// the pal builder object.
-    fn apply(&mut self, builder: &mut ProcessBuilder<'_>);
-
-    /// Finalize is intended to execute in the child process context after
-    /// application specific initialization is complete. It's optional as not
-    /// every sandbox profile will need to perform additional sandboxing.
-    /// In addition, the child will need to be aware enough to instantiate its
-    /// sandbox profile and invoke this method.
-    fn finalize(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-
 /// Configuration for launching a new process in the mesh.
 pub struct ProcessConfig {
     name: String,
@@ -300,7 +281,7 @@ pub struct ProcessConfig {
     process_args: Vec<OsString>,
     stderr: Option<File>,
     skip_worker_arg: bool,
-    sandbox_profile: Option<Box<dyn SandboxProfile + Sync>>,
+    sandbox_profile: Option<Box<sandbox::Profile>>,
     env_vars: Vec<(OsString, OsString)>,
 }
 
@@ -319,19 +300,26 @@ impl ProcessConfig {
         }
     }
 
-    /// Returns a new process configuration using the current process as the
-    /// process name.
-    pub fn new_with_sandbox(
-        name: impl Into<String>,
-        sandbox_profile: Box<dyn SandboxProfile + Sync>,
-    ) -> Self {
+    /// Returns a process configuration with sandbox launch preparation, using
+    /// the current process as the process name.
+    ///
+    /// Mesh uses the profile to prepare PAL's launch restrictions. It does not
+    /// send the profile to the child, call [`sandbox::apply`] in the child, or
+    /// verify that the child applies the same profile.
+    ///
+    /// The consumer must arrange for the child to call [`sandbox::apply`] with
+    /// the same profile before starting worker threads, joining Mesh, or
+    /// processing untrusted input, and terminate if application fails. Without
+    /// that call, only launch-time restrictions are established; worker-side
+    /// confinement is not applied.
+    pub fn new_with_sandbox(name: impl Into<String>, sandbox_profile: sandbox::Profile) -> Self {
         Self {
             name: name.into(),
             process_name: None,
             process_args: Vec::new(),
             stderr: None,
             skip_worker_arg: false,
-            sandbox_profile: Some(sandbox_profile),
+            sandbox_profile: Some(Box::new(sandbox_profile)),
             env_vars: Vec::new(),
         }
     }
@@ -870,8 +858,16 @@ impl MeshInner {
                     builder.stderr(process::Stdio::Handle(log_file.as_handle()));
                 }
 
-                if let Some(mut sandbox_profile) = config.sandbox_profile {
-                    sandbox_profile.apply(&mut builder);
+                if let Some(profile) = &config.sandbox_profile {
+                    let preparation = sandbox::prepare(
+                        profile,
+                        &sandbox::Identity::default(),
+                        &[sandbox::RawHandle(directory.as_raw_handle() as usize as u64)],
+                    )
+                    .context("failed to prepare sandboxed Mesh process")?;
+                    builder
+                        .configure_sandbox_launch(preparation)
+                        .context("failed to configure sandboxed Mesh process")?;
                 }
 
                 // Launch the child process on a separate thread to isolate
@@ -928,8 +924,16 @@ impl MeshInner {
                     command.stderr(process::Stdio::Fd(log_file.as_fd()));
                 }
 
-                if let Some(mut sandbox_profile) = config.sandbox_profile {
-                    sandbox_profile.apply(&mut command);
+                if let Some(profile) = &config.sandbox_profile {
+                    let preparation = sandbox::prepare(
+                        profile,
+                        &sandbox::Identity::default(),
+                        &[sandbox::RawHandle(IPC_FD as u64)],
+                    )
+                    .context("failed to prepare sandboxed Mesh process")?;
+                    command
+                        .configure_sandbox_launch(preparation)
+                        .context("failed to configure sandboxed Mesh process")?;
                 }
 
                 // Launch the child process on a separate thread to isolate
