@@ -3572,6 +3572,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restore_rejects_invalid_snapshot_memory_source() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            service.vm = None;
+            let dir = tempfile::tempdir().unwrap();
+            let snapshot = |population| vmservice::MemorySource {
+                kind: Some(vmservice::memory_source::Kind::Snapshot(
+                    vmservice::SnapshotMemorySource { population },
+                )),
+            };
+            // The source is validated before the snapshot is opened, so a
+            // missing snapshot directory would fail differently if a malformed
+            // source fell back to shared-in-place restore.
+            for source in [
+                vmservice::MemorySource::default(),
+                snapshot(vmservice::SnapshotMemoryPopulation::Unspecified as i32),
+                snapshot(3),
+                snapshot(-1),
+            ] {
+                let error = service
+                    .restore_vm(vmservice::RestoreVmRequest {
+                        source_dir: dir.path().join("missing").to_string_lossy().into_owned(),
+                        config: Some(vmservice::VmConfig {
+                            memory_config: Some(vmservice::MemoryConfig {
+                                source: Some(source),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref::<Code>(), Some(&Code::InvalidArgument));
+            }
+        });
+    }
+
     fn pmem_config(kind: vmservice::pmem_backend::Kind, read_only: bool) -> vmservice::VirtioPmem {
         vmservice::VirtioPmem {
             backend: Some(vmservice::PmemBackend { kind: Some(kind) }),
