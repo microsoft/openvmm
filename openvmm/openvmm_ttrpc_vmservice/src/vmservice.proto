@@ -223,11 +223,11 @@ message SnapshotMemorySource {
 
 enum SnapshotMemoryPopulation {
     SNAPSHOT_MEMORY_POPULATION_UNSPECIFIED = 0;
+    // Map the snapshot memory directly as mutable guest RAM.
+    SNAPSHOT_MEMORY_POPULATION_SHARED_IN_PLACE = 1;
     // Copy the snapshot memory into independent guest RAM before restoring
     // device state. The snapshot is not modified.
-    SNAPSHOT_MEMORY_POPULATION_EAGER_COPY = 1;
-    // Map the snapshot memory directly as mutable guest RAM.
-    SNAPSHOT_MEMORY_POPULATION_SHARED_IN_PLACE = 2;
+    SNAPSHOT_MEMORY_POPULATION_EAGER_COPY = 3;
 }
 
 message ProcessorConfig {
