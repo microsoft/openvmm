@@ -822,15 +822,16 @@ pub(super) fn snp_hv_cpuid_overrides(native_max_leaf: u32) -> [virt::CpuidLeaf; 
         .into_bits();
     let privilege_high = (privileges >> 32) as u32;
 
-    // TODO: Investigate why this MSHV environment does not derive the Hyper-V
-    // isolation CPUID contract from MSHV_PT_ISOLATION_SNP. Cloud Hypervisor
-    // does not install an equivalent override, but we have not confirmed
-    // whether its environment receives the isolation leaves correctly from
-    // MSHV. Without these overrides, the guest kernel does not recognize a
-    // non-paravisor Hyper-V SNP guest and uses the hypercall-page overlay
-    // instead of direct VMMCALL hypercalls. Correctly describing isolation
-    // also keeps the restricted-injection doorbell EOI path active, making
-    // the previous APIC-access recommendation mask unnecessary.
+    // MSHV uses EXO partitions. Hyper-V selects their synthetic CPUID limit
+    // before checking isolation, so SNP does not make the isolation leaf
+    // discoverable. EXO partitions also do not receive the default isolation
+    // and StartVP privileges granted to ordinary isolated partitions. Supply
+    // the guest-facing isolation contract and advertise OpenVMM's StartVP
+    // handling here.
+    //
+    // Without these overrides, Linux uses the hypercall-page overlay instead
+    // of direct VMMCALL hypercalls. Describing non-paravisor SNP isolation also
+    // keeps the restricted-injection doorbell EOI path active.
     [
         // Make the isolation configuration leaf discoverable.
         virt::CpuidLeaf::new(
