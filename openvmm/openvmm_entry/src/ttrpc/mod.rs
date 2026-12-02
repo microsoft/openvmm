@@ -3010,12 +3010,9 @@ async fn build_nvme_controller(
             backend,
             read_only,
         } = ns;
-        let disk = build_disk_backend(
-            backend.context("missing namespace backend")?,
-            read_only,
-            registry,
-        )
-        .await?;
+        let disk = DeviceDiskBackend::try_from(backend.context("missing namespace backend")?)?
+            .into_resource(read_only, registry)
+            .await?;
         namespaces.push(nvme_resources::NamespaceDefinition {
             nsid,
             read_only,
@@ -3046,9 +3043,9 @@ async fn build_virtio_device(
             read_only,
             serial,
         }) => {
-            let disk =
-                build_disk_backend(backend.context("missing blk backend")?, read_only, registry)
-                    .await?;
+            let disk = DeviceDiskBackend::try_from(backend.context("missing blk backend")?)?
+                .into_resource(read_only, registry)
+                .await?;
             virtio_resources::blk::VirtioBlkHandle {
                 disk,
                 read_only,
@@ -3189,98 +3186,128 @@ fn build_virtio_fs_windows_options(
     }
 }
 
-/// Builds a disk backend resource from the proto `DiskBackend`.
-async fn build_disk_backend(
-    backend: vmservice::DiskBackend,
-    read_only: bool,
-    registry: &ResourceRegistry,
-) -> anyhow::Result<Resource<DiskHandleKind>> {
-    if let Some((disk, handle_name)) = backend.kind.as_ref().and_then(RegisteredDisk::from_proto) {
-        return disk.resolve(handle_name, registry);
-    }
-    crate::disk_open(&disk_backend_from_proto(backend)?, read_only).await
+/// The disk backend of a storage device, such as a virtio-blk device or an NVMe
+/// namespace, parsed from the proto `DiskBackend`.
+#[derive(Debug)]
+enum DeviceDiskBackend {
+    /// A disk that OpenVMM opens itself, as for the equivalent `--disk`
+    /// argument.
+    Open(DiskCliKind),
+    /// The name of a disk resource registered with the resource-passing
+    /// protocol.
+    Registered(String),
 }
 
-/// A kind of disk that a client passes as a registered handle.
-#[derive(Clone, Copy)]
-enum RegisteredDisk {
-    /// A host physical disk opened for synchronous I/O.
-    Physical,
-    /// A VHD or VHDX opened and attached for raw access.
-    Virtual,
-}
+impl TryFrom<vmservice::FileDisk> for DeviceDiskBackend {
+    type Error = anyhow::Error;
 
-impl RegisteredDisk {
-    /// Returns the kind of disk and the handle name if `kind` references a
-    /// registered handle.
-    fn from_proto(kind: &vmservice::disk_backend::Kind) -> Option<(Self, &str)> {
-        match kind {
-            vmservice::disk_backend::Kind::PhysicalDisk(disk) => {
-                Some((Self::Physical, &disk.handle_name))
-            }
-            vmservice::disk_backend::Kind::VirtualDisk(disk) => {
-                Some((Self::Virtual, &disk.handle_name))
-            }
-            _ => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Physical => "physical disk",
-            Self::Virtual => "virtual disk",
-        }
-    }
-
-    /// Resolves the handle registered as `handle_name` as this kind of disk.
-    fn resolve(
-        self,
-        handle_name: &str,
-        registry: &ResourceRegistry,
-    ) -> anyhow::Result<Resource<DiskHandleKind>> {
-        #[cfg(windows)]
-        {
-            let file: File = registry
-                .resolve(handle_name)
-                .with_context(|| format!("failed to resolve {} '{handle_name}'", self.name()))?
-                .into();
-            Ok(match self {
-                Self::Physical => disk_backend_resources::PhysicalDiskHandle(file).into_resource(),
-                Self::Virtual => disk_vhdmp::OpenVhdmpDiskConfig(disk_vhdmp::Vhd::from_file(file))
-                    .into_resource(),
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (handle_name, registry);
-            anyhow::bail!("{} backends are only supported on Windows", self.name())
-        }
-    }
-}
-
-fn disk_backend_from_proto(backend: vmservice::DiskBackend) -> anyhow::Result<DiskCliKind> {
-    let vmservice::DiskBackend { kind } = backend;
-    Ok(match kind.context("missing disk backend kind")? {
-        vmservice::disk_backend::Kind::File(vmservice::FileDisk {
-            path,
+    fn try_from(disk: vmservice::FileDisk) -> anyhow::Result<Self> {
+        let vmservice::FileDisk {
+            source,
             direct,
             create_size_bytes,
-        }) => DiskCliKind::File {
-            path: path.into(),
-            create_with_len: create_size_bytes,
-            direct,
-        },
-        vmservice::disk_backend::Kind::Memory(vmservice::MemoryDisk { size_bytes }) => {
-            DiskCliKind::Memory(size_bytes)
+        } = disk;
+        Ok(match source.context("missing file disk source")? {
+            vmservice::file_disk::Source::Path(path) => Self::Open(DiskCliKind::File {
+                path: path.into(),
+                create_with_len: create_size_bytes,
+                direct,
+            }),
+            vmservice::file_disk::Source::ResourceName(name) => {
+                anyhow::ensure!(
+                    !direct && create_size_bytes.is_none(),
+                    "direct and create_size_bytes require a file disk path"
+                );
+                Self::Registered(name)
+            }
+        })
+    }
+}
+
+impl TryFrom<vmservice::DiskBackend> for DeviceDiskBackend {
+    type Error = anyhow::Error;
+
+    fn try_from(backend: vmservice::DiskBackend) -> anyhow::Result<Self> {
+        match backend.kind {
+            Some(vmservice::disk_backend::Kind::File(disk)) => disk.try_into(),
+            kind => Ok(Self::Open(vmservice::DiskBackend { kind }.try_into()?)),
         }
-        vmservice::disk_backend::Kind::PhysicalDisk(_)
-        | vmservice::disk_backend::Kind::VirtualDisk(_) => {
-            anyhow::bail!("registered disk handles must be a storage device's own backend")
+    }
+}
+
+/// Parses a disk backend that OpenVMM opens itself, such as a VMGS backend or
+/// the lower disk of a memory diff overlay, which cannot name a disk resource.
+impl TryFrom<vmservice::DiskBackend> for DiskCliKind {
+    type Error = anyhow::Error;
+
+    fn try_from(backend: vmservice::DiskBackend) -> anyhow::Result<Self> {
+        use vmservice::disk_backend::Kind;
+        Ok(match backend.kind.context("missing disk backend kind")? {
+            Kind::File(disk) => match DeviceDiskBackend::try_from(disk)? {
+                DeviceDiskBackend::Open(kind) => kind,
+                DeviceDiskBackend::Registered(_) => {
+                    anyhow::bail!("disk resources must be a storage device's own backend")
+                }
+            },
+            Kind::Memory(vmservice::MemoryDisk { size_bytes }) => DiskCliKind::Memory(size_bytes),
+            Kind::MemoryDiff(overlay) => DiskCliKind::MemoryDiff(Box::new(
+                (*overlay.lower.context("missing memory diff lower disk")?).try_into()?,
+            )),
+        })
+    }
+}
+
+impl DeviceDiskBackend {
+    /// Builds the disk resource, opening the disk or resolving the registered
+    /// disk resource.
+    async fn into_resource(
+        self,
+        read_only: bool,
+        registry: &ResourceRegistry,
+    ) -> anyhow::Result<Resource<DiskHandleKind>> {
+        match self {
+            Self::Open(kind) => crate::disk_open(&kind, read_only).await,
+            Self::Registered(name) => {
+                let file: File = registry
+                    .resolve(&name)
+                    .with_context(|| format!("failed to resolve disk resource '{name}'"))?
+                    .into();
+                Self::identify_registered(file)
+                    .with_context(|| format!("invalid disk resource '{name}'"))
+            }
         }
-        vmservice::disk_backend::Kind::MemoryDiff(overlay) => DiskCliKind::MemoryDiff(Box::new(
-            disk_backend_from_proto(*overlay.lower.context("missing memory diff lower disk")?)?,
-        )),
-    })
+    }
+
+    /// Returns the disk resource for a registered disk resource's file.
+    ///
+    /// The file must be positively identified as a kind of disk; anything
+    /// else, including a regular file, is rejected.
+    fn identify_registered(file: File) -> anyhow::Result<Resource<DiskHandleKind>> {
+        cfg_select! {
+            windows => {{
+                let file = match disk_vhdmp::Vhd::try_from(file) {
+                    Ok(vhd) => return Ok(disk_vhdmp::OpenVhdmpDiskConfig(vhd).into_resource()),
+                    Err(file) => file,
+                };
+                disk_physical::PhysicalDisk::ensure_physical_disk(&file)
+                    .context("expected an attached virtual disk or a whole physical disk")?;
+                Ok(disk_backend_resources::PhysicalDiskHandle(file).into_resource())
+            }}
+            target_os = "linux" => {{
+                use std::os::unix::fs::FileTypeExt;
+                let file_type = file
+                    .metadata()
+                    .context("failed to query file type")?
+                    .file_type();
+                anyhow::ensure!(file_type.is_block_device(), "expected a block device");
+                Ok(disk_backend_resources::BlockDeviceDiskHandle { file }.into_resource())
+            }}
+            _ => {{
+                let _ = file;
+                anyhow::bail!("disk resources are only supported on Windows and Linux")
+            }}
+        }
+    }
 }
 
 async fn build_vmgs(config: Option<vmservice::VmgsConfig>) -> anyhow::Result<Option<VmgsResource>> {
@@ -3301,7 +3328,7 @@ async fn build_vmgs(config: Option<vmservice::VmgsConfig>) -> anyhow::Result<Opt
         vmservice::vmgs_config::ProvisionCondition::OnFailure => ProvisionCondition::OnFailure,
         vmservice::vmgs_config::ProvisionCondition::Single => ProvisionCondition::Single,
     };
-    let kind = disk_backend_from_proto(config.backend.context("missing VMGS backend")?)
+    let kind = DiskCliKind::try_from(config.backend.context("missing VMGS backend")?)
         .context("failed to open VMGS disk")?;
     Ok(Some(
         crate::open_vmgs(&kind, provision, GuestStateEncryptionPolicy::None(true))
@@ -3925,7 +3952,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("guest.vmgs");
             let mut backend = vmservice::FileDisk {
-                path: path.to_str().unwrap().into(),
+                source: Some(vmservice::file_disk::Source::Path(
+                    path.to_str().unwrap().into(),
+                )),
                 ..Default::default()
             };
             let config = |file| vmservice::VmgsConfig {
@@ -3977,7 +4006,9 @@ mod tests {
                             lower: Some(Box::new(vmservice::DiskBackend {
                                 kind: Some(vmservice::disk_backend::Kind::File(
                                     vmservice::FileDisk {
-                                        path: "guest.vmgs".into(),
+                                        source: Some(vmservice::file_disk::Source::Path(
+                                            "guest.vmgs".into(),
+                                        )),
                                         create_size_bytes: Some(vmgs_format::VMGS_DEFAULT_CAPACITY),
                                         ..Default::default()
                                     },
@@ -3991,7 +4022,7 @@ mod tests {
             (
                 vmservice::DiskBackend {
                     kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
-                        path: "disk.img".into(),
+                        source: Some(vmservice::file_disk::Source::Path("disk.img".into())),
                         direct: true,
                         ..Default::default()
                     })),
@@ -4002,60 +4033,52 @@ mod tests {
             let backend =
                 vmservice::DiskBackend::decode(backend.encode_to_vec().as_slice()).unwrap();
             assert_eq!(
-                disk_backend_from_proto(backend).unwrap(),
+                DiskCliKind::try_from(backend).unwrap(),
                 cli.parse::<DiskCliKind>().unwrap()
             );
         }
     }
 
-    type RegisteredDiskKind = fn(String) -> vmservice::disk_backend::Kind;
-
-    /// The disk backends that reference a registered handle, with the name
-    /// used for them in errors and the ID of the resource they resolve to.
-    const REGISTERED_DISKS: [(RegisteredDiskKind, &str, &str); 2] = [
-        (
-            |handle_name| {
-                vmservice::disk_backend::Kind::PhysicalDisk(vmservice::PhysicalDisk { handle_name })
-            },
-            "physical disk",
-            "physical_disk",
-        ),
-        (
-            |handle_name| {
-                vmservice::disk_backend::Kind::VirtualDisk(vmservice::VirtualDisk { handle_name })
-            },
-            "virtual disk",
-            "vhdmp",
-        ),
-    ];
-
-    fn registered_disk(kind: RegisteredDiskKind, name: &str) -> vmservice::DiskBackend {
+    fn disk_resource(name: &str) -> vmservice::DiskBackend {
         vmservice::DiskBackend {
-            kind: Some(kind(name.into())),
+            kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
+                source: Some(vmservice::file_disk::Source::ResourceName(name.into())),
+                ..Default::default()
+            })),
         }
     }
 
+    async fn build_disk_resource(
+        name: &str,
+        registry: &ResourceRegistry,
+    ) -> anyhow::Result<Resource<DiskHandleKind>> {
+        DeviceDiskBackend::try_from(disk_resource(name))?
+            .into_resource(false, registry)
+            .await
+    }
+
+    /// A virtual disk handle is identified as a VHDMP disk, whether a device
+    /// uses it as a virtio-blk or NVMe backend.
     #[cfg(windows)]
     #[test]
-    fn registered_disk_backends() {
-        for (kind, name_of_kind, id) in REGISTERED_DISKS {
-            registered_disk_backend(kind, name_of_kind, id);
-        }
-    }
-
-    #[cfg(windows)]
-    fn registered_disk_backend(kind: RegisteredDiskKind, name_of_kind: &str, id: &str) {
+    fn disk_resource_identifies_virtual_disk() {
         DefaultPool::run_with(async |_driver| {
+            let dir = tempfile::tempdir().unwrap();
+            let vhd =
+                disk_vhdmp::Vhd::create_dynamic(&dir.path().join("disk.vhdx"), 64, true).unwrap();
+            let file = File::from(
+                std::os::windows::io::AsHandle::as_handle(&vhd)
+                    .try_clone_to_owned()
+                    .unwrap(),
+            );
             let registry = ResourceRegistry::default();
-            let file = tempfile::tempfile().unwrap();
             registry.register("disk".into(), file.into()).unwrap();
-            let backend = || registered_disk(kind, "disk");
 
             build_nvme_controller(
                 vmservice::NvmeConfig {
                     namespaces: vec![vmservice::NvmeNamespace {
                         nsid: 1,
-                        backend: Some(backend()),
+                        backend: Some(disk_resource("disk")),
                         read_only: true,
                     }],
                     ..Default::default()
@@ -4067,7 +4090,7 @@ mod tests {
             build_virtio_device(
                 vmservice::VirtioDevice {
                     kind: Some(vmservice::virtio_device::Kind::Blk(vmservice::VirtioBlk {
-                        backend: Some(backend()),
+                        backend: Some(disk_resource("disk")),
                         read_only: true,
                         ..Default::default()
                     })),
@@ -4076,54 +4099,84 @@ mod tests {
             )
             .await
             .unwrap();
-            // Registered handles are resolved by their backend kind, not as files.
-            let disk = build_disk_backend(backend(), true, &registry)
-                .await
-                .unwrap();
-            assert_eq!(disk.id(), id);
+            let disk = build_disk_resource("disk", &registry).await.unwrap();
+            assert_eq!(disk.id(), "vhdmp");
 
             // Names are resolved when the device is built, so a deregistered
             // name no longer resolves.
             registry.deregister("disk");
-            let error = build_disk_backend(backend(), true, &registry)
-                .await
-                .unwrap_err();
+            let error = build_disk_resource("disk", &registry).await.unwrap_err();
             assert_eq!(
                 format!("{error:#}"),
-                format!(
-                    "failed to resolve {name_of_kind} 'disk': no handle registered under name 'disk'"
-                )
+                "failed to resolve disk resource 'disk': no handle registered under name 'disk'"
             );
         });
     }
 
-    /// Registered disks can only be a storage device's own backend, not, for
-    /// example, a VMGS backend or the lower disk of a memory diff overlay.
+    /// A regular file is not a disk resource, so it is rejected rather than
+    /// exposed as raw bytes, which for a VHDX would be its container format.
     #[test]
-    fn registered_disk_backends_must_be_used_directly() {
+    fn disk_resource_rejects_regular_file() {
         DefaultPool::run_with(async |_driver| {
             let registry = ResourceRegistry::default();
-            for (kind, _, _) in REGISTERED_DISKS {
-                let diff = vmservice::DiskBackend {
-                    kind: Some(vmservice::disk_backend::Kind::MemoryDiff(Box::new(
-                        vmservice::MemoryDiffDisk {
-                            lower: Some(Box::new(registered_disk(kind, "disk"))),
-                        },
-                    ))),
-                };
-                for error in [
-                    disk_backend_from_proto(registered_disk(kind, "disk")).unwrap_err(),
-                    build_disk_backend(diff, false, &registry)
-                        .await
-                        .unwrap_err(),
-                ] {
-                    assert_eq!(
-                        error.to_string(),
-                        "registered disk handles must be a storage device's own backend"
-                    );
+            registry
+                .register("disk".into(), tempfile::tempfile().unwrap().into())
+                .unwrap();
+            let error = build_disk_resource("disk", &registry).await.unwrap_err();
+            let expected = cfg_select! {
+                windows => {
+                    "invalid disk resource 'disk': expected an attached virtual disk or a whole physical disk: handle is not a whole physical disk"
                 }
-            }
+                target_os = "linux" => "invalid disk resource 'disk': expected a block device",
+                _ => "invalid disk resource 'disk': disk resources are only supported on Windows and Linux",
+            };
+            assert_eq!(format!("{error:#}"), expected);
         });
+    }
+
+    /// Disk resources can only be a storage device's own backend, not, for
+    /// example, a VMGS backend or the lower disk of a memory diff overlay, and
+    /// they cannot be combined with options that apply to paths.
+    #[test]
+    fn disk_resource_must_be_used_directly() {
+        let diff = vmservice::DiskBackend {
+            kind: Some(vmservice::disk_backend::Kind::MemoryDiff(Box::new(
+                vmservice::MemoryDiffDisk {
+                    lower: Some(Box::new(disk_resource("disk"))),
+                },
+            ))),
+        };
+        for error in [
+            DiskCliKind::try_from(disk_resource("disk")).unwrap_err(),
+            DeviceDiskBackend::try_from(diff).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "disk resources must be a storage device's own backend"
+            );
+        }
+
+        let with_path_option = |update: fn(&mut vmservice::FileDisk)| {
+            let mut disk = vmservice::FileDisk {
+                source: Some(vmservice::file_disk::Source::ResourceName("disk".into())),
+                ..Default::default()
+            };
+            update(&mut disk);
+            vmservice::DiskBackend {
+                kind: Some(vmservice::disk_backend::Kind::File(disk)),
+            }
+        };
+        for backend in [
+            with_path_option(|disk| disk.direct = true),
+            with_path_option(|disk| disk.create_size_bytes = Some(1024 * 1024)),
+        ] {
+            assert_eq!(
+                DeviceDiskBackend::try_from(backend)
+                    .unwrap_err()
+                    .to_string(),
+                "direct and create_size_bytes require a file disk path"
+            );
+        }
     }
 
     #[test]
@@ -4941,7 +4994,7 @@ mod tests {
         vmservice::VirtioBlk {
             backend: Some(vmservice::DiskBackend {
                 kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
-                    path: path.into(),
+                    source: Some(vmservice::file_disk::Source::Path(path.into())),
                     direct,
                     create_size_bytes: None,
                 })),

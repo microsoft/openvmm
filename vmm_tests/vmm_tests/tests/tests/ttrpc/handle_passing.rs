@@ -13,10 +13,10 @@
 //!
 //! It also registers a disk image's handle and a pmem backing-file handle and
 //! checks guest I/O after deregistering them. The disk image backs a
-//! virtio-blk device whose data the guest and host both observe: once as a
-//! host physical disk through `DiskBackend.physical_disk`, which requires an
-//! elevated process and is skipped on non-elevated hosts, and once as a
-//! virtual disk through `DiskBackend.virtual_disk`.
+//! virtio-blk device through `FileDisk.resource_name`, whose data the guest
+//! and host both observe: once as a host physical disk, which requires an
+//! elevated process and is skipped on non-elevated hosts, and once as an
+//! attached virtual disk.
 
 use anyhow::Context;
 use futures::AsyncWriteExt as _;
@@ -323,7 +323,7 @@ async fn handle_passing_disk(
             "console={} rdinit=/pipette panic=-1 initcall_blacklist=virtio_vsock_init",
             super::linux_console()
         ),
-        disk_config(host_disk, &hvsocket_path, &com1_path),
+        disk_config(&hvsocket_path, &com1_path),
     );
     let err = client
         .call()
@@ -451,17 +451,15 @@ fn marker_block(marker: &str) -> Vec<u8> {
 /// Returns VM configuration exposing the registered disk as a writable
 /// virtio-blk device and the registered pmem backing file, with pipette
 /// reachable over `hvsocket_path`.
-fn disk_config(host_disk: HostDisk, hvsocket_path: &Path, com1_path: &Path) -> vmservice::VmConfig {
-    let handle_name = DISK_NAME.to_string();
-    let kind = match host_disk {
-        HostDisk::Physical => {
-            vmservice::disk_backend::Kind::PhysicalDisk(vmservice::PhysicalDisk { handle_name })
-        }
-        HostDisk::Virtual => {
-            vmservice::disk_backend::Kind::VirtualDisk(vmservice::VirtualDisk { handle_name })
-        }
+fn disk_config(hvsocket_path: &Path, com1_path: &Path) -> vmservice::VmConfig {
+    let disk = vmservice::DiskBackend {
+        kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
+            source: Some(vmservice::file_disk::Source::ResourceName(
+                DISK_NAME.to_string(),
+            )),
+            ..Default::default()
+        })),
     };
-    let disk = vmservice::DiskBackend { kind: Some(kind) };
     vmservice::VmConfig {
         pcie: Some(vmservice::PcieTopologyConfig {
             root_complexes: vec![vmservice::PcieRootComplex {

@@ -497,15 +497,6 @@ impl OpenOptions {
 }
 
 impl Vhd {
-    /// Wraps a virtual disk handle opened by another component, such as a
-    /// client that passed it to this process.
-    ///
-    /// `file` must have been opened with `OpenVirtualDisk` and attached for
-    /// raw access, as [`OpenOptions::open()`] does.
-    pub fn from_file(file: fs::File) -> Self {
-        Self(file)
-    }
-
     /// Create a new dynamic VHD
     pub fn create_dynamic(path: &Path, max_size_mb: u64, vhdx: bool) -> std::io::Result<Self> {
         let path16 = wide_path(path)?;
@@ -735,6 +726,25 @@ impl Vhd {
                 .u
                 .IsLoaded
                 != 0)
+        }
+    }
+}
+
+impl TryFrom<fs::File> for Vhd {
+    type Error = fs::File;
+
+    /// Identifies `file` as a virtual disk handle opened by another component,
+    /// such as a client that opened it with `OpenVirtualDisk` and passed it to
+    /// this process, returning `file` unchanged if it is not one.
+    ///
+    /// A handle is a virtual disk if it answers the query for whether the disk
+    /// is attached, whatever the answer. [`VhdmpDisk::new`] requires that it be
+    /// attached.
+    fn try_from(file: fs::File) -> Result<Self, Self::Error> {
+        let vhd = Self(file);
+        match vhd.is_attached() {
+            Ok(_) => Ok(vhd),
+            Err(_) => Err(vhd.0),
         }
     }
 }
@@ -1079,6 +1089,19 @@ mod tests {
             VhdmpDisk::new(vhd, false),
             Err(super::Error::NotAttached)
         ));
+    }
+
+    /// Only virtual disk handles are identified, attached or not. A plain
+    /// handle to the same image is returned unchanged.
+    #[test]
+    fn identifies_virtual_disk_handles() {
+        let path = make_test_vhd();
+        let file = Vhd::try_from(std::fs::File::open(&path).unwrap()).unwrap_err();
+        assert!(file.metadata().unwrap().is_file());
+        drop(file);
+
+        let vhd = VhdmpDisk::options().open_raw(path.as_ref()).unwrap();
+        Vhd::try_from(vhd.0).unwrap();
     }
 
     #[test]

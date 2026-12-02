@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Windows physical disk (for example `\\.\PhysicalDriveN`) geometry queries.
+//! Windows physical disk (for example `\\.\PhysicalDriveN`) identification and
+//! geometry queries.
 
 // UNSAFETY: Calling DeviceIoControl and GetFileInformationByHandleEx with
 // properly sized input and output buffers.
@@ -14,6 +15,7 @@ use std::os::windows::io::AsRawHandle;
 use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
 use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
 use windows_sys::Win32::Storage::FileSystem::FILE_ALIGNMENT_INFO;
+use windows_sys::Win32::Storage::FileSystem::FILE_DEVICE_DISK;
 use windows_sys::Win32::Storage::FileSystem::FileAlignmentInfo;
 use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -21,9 +23,11 @@ use windows_sys::Win32::System::Ioctl::DISK_GEOMETRY;
 use windows_sys::Win32::System::Ioctl::GET_LENGTH_INFORMATION;
 use windows_sys::Win32::System::Ioctl::IOCTL_DISK_GET_DRIVE_GEOMETRY;
 use windows_sys::Win32::System::Ioctl::IOCTL_DISK_GET_LENGTH_INFO;
+use windows_sys::Win32::System::Ioctl::IOCTL_STORAGE_GET_DEVICE_NUMBER;
 use windows_sys::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
 use windows_sys::Win32::System::Ioctl::PropertyStandardQuery;
 use windows_sys::Win32::System::Ioctl::STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR;
+use windows_sys::Win32::System::Ioctl::STORAGE_DEVICE_NUMBER;
 use windows_sys::Win32::System::Ioctl::STORAGE_PROPERTY_QUERY;
 use windows_sys::Win32::System::Ioctl::StorageAccessAlignmentProperty;
 
@@ -61,6 +65,34 @@ fn ioctl<I, O: Default>(file: &fs::File, code: u32, input: Option<&I>) -> io::Re
         return Err(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED as i32));
     }
     Ok(output)
+}
+
+/// Fails unless `file` is a whole physical disk.
+///
+/// The disk is identified by a query that succeeds only for disk devices.
+/// Queries that do not apply to a handle fail with errors that vary by handle
+/// type, so any failure means the handle is not a physical disk. Partitions and
+/// volumes, such as `\\.\C:`, are rejected.
+pub(crate) fn ensure_whole_disk(file: &fs::File) -> io::Result<()> {
+    if let Ok(number) =
+        ioctl::<(), STORAGE_DEVICE_NUMBER>(file, IOCTL_STORAGE_GET_DEVICE_NUMBER, None)
+    {
+        if number.DeviceType == FILE_DEVICE_DISK {
+            // Partitions and volumes report the disk's device type with a
+            // nonzero partition number.
+            if number.PartitionNumber == 0 {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "handle is a partition or volume, not a whole physical disk",
+            ));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "handle is not a whole physical disk",
+    ))
 }
 
 /// Queries the size and sector sizes of a physical disk.

@@ -11,51 +11,14 @@
 #![deny(unsafe_code)]
 
 mod geometry;
+pub mod resolver;
 
 use disk_backend::DiskError;
 use disk_backend::DiskIo;
-use disk_backend::resolve::ResolveDiskParameters;
-use disk_backend::resolve::ResolvedDisk;
-use disk_backend_resources::PhysicalDiskHandle;
 use disk_file::FileDisk;
 use inspect::Inspect;
 use scsi_buffers::RequestBuffers;
 use std::fs::File;
-use thiserror::Error;
-use vm_resource::ResolveResource;
-use vm_resource::declare_static_resolver;
-use vm_resource::kind::DiskHandleKind;
-
-/// Resolver for [`PhysicalDiskHandle`].
-pub struct PhysicalDiskResolver;
-declare_static_resolver!(PhysicalDiskResolver, (DiskHandleKind, PhysicalDiskHandle));
-
-/// An error resolving a [`PhysicalDiskHandle`].
-#[derive(Debug, Error)]
-pub enum ResolvePhysicalDiskError {
-    /// The physical disk could not be opened.
-    #[error("failed to open physical disk")]
-    Open(#[source] std::io::Error),
-    /// The disk is invalid.
-    #[error("invalid disk")]
-    InvalidDisk(#[source] disk_backend::InvalidDisk),
-}
-
-impl ResolveResource<DiskHandleKind, PhysicalDiskHandle> for PhysicalDiskResolver {
-    type Output = ResolvedDisk;
-    type Error = ResolvePhysicalDiskError;
-
-    fn resolve(
-        &self,
-        rsrc: PhysicalDiskHandle,
-        input: ResolveDiskParameters<'_>,
-    ) -> Result<Self::Output, Self::Error> {
-        ResolvedDisk::new(
-            PhysicalDisk::open(rsrc.0, input.read_only).map_err(ResolvePhysicalDiskError::Open)?,
-        )
-        .map_err(ResolvePhysicalDiskError::InvalidDisk)
-    }
-}
 
 /// A disk backed by a Windows physical disk.
 #[derive(Debug, Inspect)]
@@ -65,14 +28,22 @@ pub struct PhysicalDisk {
 }
 
 impl PhysicalDisk {
+    /// Fails unless `file` is a whole physical disk, such as
+    /// `\\.\PhysicalDriveN`. Partitions and volumes, such as `\\.\C:`, are
+    /// rejected.
+    pub fn ensure_physical_disk(file: &File) -> std::io::Result<()> {
+        geometry::ensure_whole_disk(file)
+    }
+
     /// Opens a physical disk, querying its size and sector sizes.
     ///
-    /// Fails if `file` is not a disk device, was opened for overlapped I/O, or
-    /// requires buffers more strictly aligned than `FileDisk` provides.
+    /// Fails if `file` is not a whole physical disk, was opened for overlapped
+    /// I/O, or requires buffers more strictly aligned than `FileDisk` provides.
     pub fn open(file: File, read_only: bool) -> std::io::Result<Self> {
         // FileDisk issues blocking reads and writes, which cannot complete on
         // an overlapped handle.
         pal::windows::fs::ensure_synchronous(&file)?;
+        Self::ensure_physical_disk(&file)?;
         let geometry = geometry::query_disk_geometry(&file)?;
         let alignment = geometry::query_buffer_alignment(&file)?;
         // The handle may have been opened for unbuffered I/O, which requires
@@ -143,15 +114,15 @@ impl DiskIo for PhysicalDisk {
 
     async fn unmap(
         &self,
-        _sector: u64,
-        _count: u64,
-        _block_level_only: bool,
+        sector: u64,
+        count: u64,
+        block_level_only: bool,
     ) -> Result<(), DiskError> {
-        Ok(())
+        self.file.unmap(sector, count, block_level_only).await
     }
 
     fn unmap_behavior(&self) -> disk_backend::UnmapBehavior {
-        disk_backend::UnmapBehavior::Ignored
+        self.file.unmap_behavior()
     }
 }
 
@@ -181,5 +152,32 @@ mod tests {
         let err = PhysicalDisk::open(file, false).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("synchronous I/O"), "{err}");
+    }
+
+    /// Regular files and directories are not physical disks, so they are
+    /// rejected rather than having their contents exposed as a disk.
+    #[test]
+    fn rejects_files_and_directories() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::tempfile_in(dir.path()).unwrap();
+        file.set_len(DISK_SIZE).unwrap();
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir.path())
+            .unwrap();
+        for handle in [file, directory] {
+            let err = PhysicalDisk::ensure_physical_disk(&handle).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            let err = PhysicalDisk::open(handle, false).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("not a whole physical disk"),
+                "{err}"
+            );
+        }
     }
 }

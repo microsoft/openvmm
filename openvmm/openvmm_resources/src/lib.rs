@@ -66,7 +66,7 @@ vm_resource::register_static_resolvers! {
     disk_crypt::resolver::DiskCryptResolver,
     disk_file::FileDiskResolver,
     #[cfg(windows)]
-    disk_physical::PhysicalDiskResolver,
+    disk_physical::resolver::PhysicalDiskResolver,
     #[cfg(target_os = "linux")]
     disk_blockdevice::resolver::StaticBlockDeviceResolver,
     disk_prwrap::DiskWithReservationsResolver,

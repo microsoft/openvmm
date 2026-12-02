@@ -42,11 +42,21 @@ pub struct OpenDiskOptions {
 /// parent-locator walking for differencing chains.
 ///
 /// If the file ends with .vmdk, the VMDK backend is used for all platforms.
+///
+/// On Windows, a path naming a whole physical disk, such as
+/// `\\.\PhysicalDrive1`, is opened as a physical disk.
 pub async fn open_disk_type(
     path: &Path,
     options: OpenDiskOptions,
 ) -> anyhow::Result<Resource<DiskHandleKind>> {
     let read_only = options.read_only;
+    #[cfg(windows)]
+    if is_physical_drive_path(path) {
+        if options.direct {
+            anyhow::bail!("direct I/O is not supported for physical disks");
+        }
+        return open_physical_disk(path, read_only);
+    }
     let ensure_no_direct = |ext| {
         if options.direct {
             anyhow::bail!("direct I/O is not supported for {ext} files");
@@ -128,6 +138,10 @@ pub fn create_disk_type(
     size: u64,
     options: OpenDiskOptions,
 ) -> anyhow::Result<Resource<DiskHandleKind>> {
+    #[cfg(windows)]
+    if is_physical_drive_path(path) {
+        anyhow::bail!("creating a physical disk is not supported");
+    }
     Ok(match path.extension().and_then(|s| s.to_str()) {
         Some("vhd") | Some("vmgs") => {
             if options.direct {
@@ -156,6 +170,43 @@ pub fn create_disk_type(
         }
         _ => open_raw_disk(path, options, Some(size))?,
     })
+}
+
+/// Returns whether `path` names a whole Windows physical disk, such as
+/// `\\.\PhysicalDrive1`.
+#[cfg(windows)]
+fn is_physical_drive_path(path: &Path) -> bool {
+    const PREFIX: &str = "PhysicalDrive";
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    let Some(name) = path
+        .strip_prefix(r"\\.\")
+        .or_else(|| path.strip_prefix(r"\\?\"))
+    else {
+        return false;
+    };
+    let Some((prefix, number)) = name.split_at_checked(PREFIX.len()) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(PREFIX)
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Opens a whole Windows physical disk, such as `\\.\PhysicalDrive1`.
+///
+/// The disk is verified to be a whole physical disk when it is resolved.
+#[cfg(windows)]
+fn open_physical_disk(path: &Path, read_only: bool) -> anyhow::Result<Resource<DiskHandleKind>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(!read_only)
+        .open(path)
+        .with_context(|| disk_open_error(path, "failed to open"))?;
+    Ok(Resource::new(disk_backend_resources::PhysicalDiskHandle(
+        file,
+    )))
 }
 
 /// Open or create a raw file or block device, returning the appropriate
@@ -279,5 +330,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Only whole physical disk names are opened as physical disks; volumes and
+    /// files with similar names are opened by their usual rules.
+    #[cfg(windows)]
+    #[test]
+    fn physical_drive_paths() {
+        for path in [
+            r"\\.\PhysicalDrive0",
+            r"\\.\physicaldrive12",
+            r"\\?\PhysicalDrive3",
+        ] {
+            assert!(is_physical_drive_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            r"\\.\PhysicalDrive",
+            r"\\.\PhysicalDrive1a",
+            r"\\.\PhysicalDrive+1",
+            r"\\.\C:",
+            r"\\.\Phys",
+            r"C:\images\PhysicalDrive1",
+            r"PhysicalDrive1",
+        ] {
+            assert!(!is_physical_drive_path(Path::new(path)), "{path}");
+        }
     }
 }
