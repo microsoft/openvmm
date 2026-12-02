@@ -144,7 +144,7 @@ mod tests {
         // The client and server are the same process here, so the token's own
         // value stands in for one duplicated into the server.
         let token = process_token();
-        let value = token.as_raw_handle() as usize as u64;
+        let value = token.as_raw_handle().addr() as u64;
 
         assert_eq!(
             client.request(wire::OPCODE_REGISTER, "t0", Some(value)),

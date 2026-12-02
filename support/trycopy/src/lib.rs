@@ -961,14 +961,15 @@ fn recover(context: &mut Context, mut failure: AccessFailure) -> bool {
                 _ => unreachable!("invalid recovery descriptor"),
             };
             failure.access = FaultingAccess {
-                address: get_context_register(context, r.base)
-                    .wrapping_add(get_context_register(context, r.index))
-                    .wrapping_add_signed(r.displacement as isize)
-                    as *mut u8,
+                address: std::ptr::without_provenance_mut(
+                    get_context_register(context, r.base)
+                        .wrapping_add(get_context_register(context, r.index))
+                        .wrapping_add_signed(r.displacement as isize),
+                ),
                 width: r.width as usize,
                 kind,
                 copy_dest: if matches!(kind, AccessKind::Copy) {
-                    get_context_register(context, r.value) as *mut u8
+                    std::ptr::without_provenance_mut(get_context_register(context, r.value))
                 } else {
                     std::ptr::null_mut()
                 },
@@ -1165,6 +1166,13 @@ mod tests {
             "{error:?}, width={width}, inaccessible_offset={inaccessible_offset}"
         );
     }
+
+    /// An address in the first page, which is never mapped.
+    const UNMAPPED: *mut u8 = std::ptr::without_provenance_mut(0x100);
+
+    /// Noncanonical with either 48- or 57-bit linear addresses.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const NONCANONICAL: *mut u8 = std::ptr::without_provenance_mut(0x0100_0000_0000_0000);
 
     struct GuardedMapping {
         ptr: *mut u8,
@@ -1492,9 +1500,9 @@ mod tests {
     #[test]
     fn test_general_protection_fault_recovers_operand() {
         initialize_try_copy();
-        // Noncanonical with either 48- or 57-bit linear addresses. These
-        // low-level routines use it only as an assembly memory operand.
-        let address = 0x0100_0000_0000_0000usize as *mut u64;
+        // These low-level routines use the noncanonical address only as an
+        // assembly memory operand.
+        let address = NONCANONICAL.cast::<u64>();
         unsafe {
             for width in [1, 2, 4, 8] {
                 match width {
@@ -1712,9 +1720,9 @@ mod tests {
         let dest_addr = std::ptr::from_mut(&mut dest);
         let src = 0x5555_5555_5555_5555u64;
         let src_addr = std::ptr::from_ref(&src).cast::<()>();
-        let bad_addr_mut = 0x100 as *mut (); // Within 0..0x1000
+        let bad_addr_mut = UNMAPPED.cast::<()>();
         let bad_addr = bad_addr_mut.cast_const();
-        let nonsense_addr = !0u64 as *mut ();
+        let nonsense_addr = std::ptr::dangling_mut::<()>();
         let expected = if size != Size::Bit64 {
             dest.wrapping_shl(size as u32) | src.wrapping_shr(64 - (size as u32))
         } else {
@@ -1913,7 +1921,7 @@ mod tests {
                     .unwrap(),
                 2
             );
-            try_compare_exchange(0x1000 as *mut u8, 0, 2).unwrap_err();
+            try_compare_exchange(UNMAPPED, 0, 2).unwrap_err();
         }
     }
 }
