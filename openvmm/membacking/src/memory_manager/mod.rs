@@ -230,7 +230,7 @@ pub struct RamBackingRequest {
     transparent_hugepages: bool,
     hugepages: bool,
     hugepage_size: Option<u64>,
-    existing_backing: Option<MappingBacking>,
+    existing_mappable: Option<Mappable>,
     file_mapping_mode: FileMappingMode,
     host_numa_node: Option<u32>,
 }
@@ -248,7 +248,7 @@ impl RamBackingRequest {
             transparent_hugepages: false,
             hugepages: false,
             hugepage_size: None,
-            existing_backing: None,
+            existing_mappable: None,
             file_mapping_mode: FileMappingMode::Shared,
             host_numa_node: None,
         }
@@ -289,10 +289,7 @@ impl RamBackingRequest {
     /// Reuse an existing file-backed memory handle (restore path).
     /// When set, no new allocation is performed for this backing.
     pub fn existing_mappable(mut self, mappable: Mappable) -> Self {
-        self.existing_backing = Some(MappingBacking::File {
-            mappable,
-            file_offset: 0,
-        });
+        self.existing_mappable = Some(mappable);
         self
     }
 
@@ -513,18 +510,18 @@ impl GuestMemoryBuilder {
                 if req.file_mapping_mode == FileMappingMode::CopyOnWrite {
                     return Err(MemoryBuildError::CopyOnWriteWithHypervisorBacking);
                 }
-                if req.private_memory || req.hugepages || req.existing_backing.is_some() {
+                if req.private_memory || req.hugepages || req.existing_mappable.is_some() {
                     return Err(MemoryBuildError::BackendMemoryConfiguration);
                 }
             }
             if req.private_memory && self.x86_legacy_support {
                 return Err(MemoryBuildError::PrivateMemoryWithLegacy);
             }
-            if req.private_memory && req.existing_backing.is_some() {
+            if req.private_memory && req.existing_mappable.is_some() {
                 return Err(MemoryBuildError::PrivateMemoryWithExistingBacking);
             }
             if req.file_mapping_mode == FileMappingMode::CopyOnWrite {
-                if req.existing_backing.is_none() {
+                if req.existing_mappable.is_none() {
                     return Err(MemoryBuildError::CopyOnWriteWithoutExistingBacking);
                 }
                 if self.x86_legacy_support {
@@ -543,7 +540,7 @@ impl GuestMemoryBuilder {
                 if req.private_memory {
                     return Err(MemoryBuildError::HugepagesWithPrivateMemory);
                 }
-                if req.existing_backing.is_some() {
+                if req.existing_mappable.is_some() {
                     return Err(MemoryBuildError::HugepagesWithExistingBacking);
                 }
                 if self.x86_legacy_support {
@@ -613,18 +610,16 @@ impl GuestMemoryBuilder {
             let backend_backing = None;
             let backing = if let Some(backing) = backend_backing {
                 backing
-            } else if let Some(existing) = req.existing_backing {
-                match existing {
-                    MappingBacking::File {
+            } else if let Some(mappable) = req.existing_mappable {
+                match req.file_mapping_mode {
+                    FileMappingMode::Shared => MappingBacking::File {
                         mappable,
-                        file_offset,
-                    } if req.file_mapping_mode == FileMappingMode::CopyOnWrite => {
-                        MappingBacking::CopyOnWriteFile {
-                            mappable,
-                            file_offset,
-                        }
-                    }
-                    backing => backing,
+                        file_offset: 0,
+                    },
+                    FileMappingMode::CopyOnWrite => MappingBacking::CopyOnWriteFile {
+                        mappable,
+                        file_offset: 0,
+                    },
                 }
             } else {
                 let backing_size: usize = size

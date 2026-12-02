@@ -595,7 +595,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             snp_launch_state: Mutex::new(SnpLaunchState::NotStarted),
             memory: Default::default(),
             memory_backing_mode,
-            mem_layout: config.mem_layout.clone(),
+            ram_ranges: crate::ram_ranges(config.mem_layout),
             hv1_enabled: self.config.hv_config.is_some(),
             gm: config.guest_memory.clone(),
             bsp_cpuid: kvm_cpuid_entries(

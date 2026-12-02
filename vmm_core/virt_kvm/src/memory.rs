@@ -15,17 +15,6 @@ use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use thiserror::Error;
-use vm_topology::memory::MemoryLayout;
-
-/// RAM from the validated layout, including any nonempty VTL2 allocation.
-pub(crate) fn ram_ranges(layout: &MemoryLayout) -> impl Iterator<Item = MemoryRange> + Clone {
-    layout
-        .ram()
-        .iter()
-        .map(|range| range.range)
-        .chain(layout.vtl2_range())
-        .filter(|range| !range.is_empty())
-}
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -35,8 +24,6 @@ pub enum MemoryError {
     CannotResizeGuestMemfdSlot,
     #[error("cannot move an existing KVM guest_memfd memory slot")]
     CannotMoveGuestMemfdSlot,
-    #[error("private memory range is not contained in guest_memfd private memory")]
-    InvalidPrivateMemoryRange,
     #[error("invalid KVM_HC_MAP_GPA_RANGE request")]
     InvalidMapGpaRange,
     #[error("unsupported KVM_HC_MAP_GPA_RANGE attributes: {0:#x}")]
@@ -80,15 +67,6 @@ pub(crate) struct KvmMemoryRangeState {
     pub(crate) ranges: Vec<Option<KvmMemoryRange>>,
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-/// A guestmemfd range paired with its initially shared userspace mapping.
-pub(crate) struct KvmPrivateMemoryRange {
-    /// Guest-physical range covered by the private slot.
-    pub(crate) gpa: MemoryRange,
-    /// Host address, usable only while the file range is shared.
-    pub(crate) hva: *mut u8,
-}
-
 #[cfg(guest_arch = "x86_64")]
 #[derive(Debug, Clone)]
 struct KvmMemoryRangeSegment {
@@ -119,8 +97,8 @@ impl KvmPartitionInner {
     ///
     /// `data..data+size` must be and remain an allocated VA range until the
     /// partition is destroyed or the region is unmapped.
-    /// RAM must map its backend-allocated file and offset. A different backing
-    /// must not overlay SNP RAM: KVM does not check the host mapping's identity.
+    /// For guestmemfd-backed slots, `data` must map the supplied file and
+    /// offset: KVM does not check the host mapping's identity.
     unsafe fn map_region(
         &self,
         data: *mut u8,
@@ -371,31 +349,6 @@ fn guest_memfd_range_segments(
     Ok(segments)
 }
 
-#[cfg_attr(guest_arch = "aarch64", expect(dead_code))]
-/// Resolves an imported range to its initially shared guestmemfd mapping.
-///
-/// The caller must finish host access before converting the range private.
-pub(crate) fn private_memory_range_from_slots(
-    range: MemoryRange,
-    slots: &[Option<KvmMemoryRange>],
-) -> Result<KvmPrivateMemoryRange, MemoryError> {
-    let slot = slots
-        .iter()
-        .flatten()
-        .find(|slot| slot.range.contains(&range))
-        .ok_or(MemoryError::InvalidPrivateMemoryRange)?;
-
-    if slot.guest_memfd.is_none() {
-        return Err(MemoryError::InvalidPrivateMemoryRange);
-    }
-
-    let offset = range.start() - slot.range.start();
-    Ok(KvmPrivateMemoryRange {
-        gpa: range,
-        hva: slot.host_addr.wrapping_add(offset as usize),
-    })
-}
-
 #[cfg(guest_arch = "x86_64")]
 /// Verifies the KVM capabilities required for guestmemfd private memory.
 pub(crate) fn check_private_memory_extensions(kvm: &kvm::Partition) -> Result<(), MemoryError> {
@@ -441,19 +394,6 @@ fn validate_private_memory_extensions(
     Ok(())
 }
 
-#[cfg(guest_arch = "x86_64")]
-fn validate_guest_memfd_mapping(
-    range: MemoryRange,
-    layout: &MemoryLayout,
-) -> Result<(), MemoryError> {
-    if ram_ranges(layout).any(|ram_range| ram_range.contains(&range)) {
-        return Ok(());
-    }
-    Err(MemoryError::UnsupportedIsolationConfiguration(
-        "guest_memfd mappings must stay within one RAM range",
-    ))
-}
-
 impl virt::PartitionMemoryMapper for KvmPartition {
     fn memory_mapper(&self, vtl: hvdef::Vtl) -> Arc<dyn virt::PartitionMemoryMap> {
         assert_eq!(vtl, hvdef::Vtl::Vtl0);
@@ -476,13 +416,6 @@ impl virt::PartitionMemoryMap for KvmPartitionInner {
         writable: bool,
         _exec: bool,
     ) -> anyhow::Result<()> {
-        #[cfg(guest_arch = "x86_64")]
-        anyhow::ensure!(
-            !matches!(&self.memory_backing_mode, KvmMemoryBackingMode::GuestMemfd)
-                || !ram_ranges(&self.mem_layout)
-                    .any(|range| range.overlaps(&MemoryRange::new(addr..addr + size as u64))),
-            "SNP RAM requires backend-owned backing"
-        );
         // SAFETY: `PartitionMemoryMap::map_range` requires the caller to keep
         // `data..data+size` valid for the lifetime of the mapping. `map_region`
         // preserves that lifetime requirement and records the mapped range so
@@ -518,7 +451,6 @@ impl virt::PartitionBackingMapper for KvmPartitionInner {
         let KvmMemoryBackingMode::GuestMemfd = &self.memory_backing_mode else {
             anyhow::bail!("backing-aware mappings require guest_memfd mode");
         };
-        validate_guest_memfd_mapping(mapping.range, &self.mem_layout)?;
         let backing = KvmMemoryBacking::GuestMemfd(KvmGuestMemfdMapping {
             file: mapping.file.clone(),
             file_offset: mapping.file_offset,
@@ -536,7 +468,7 @@ impl virt::PartitionBackingMapper for KvmPartitionInner {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, guest_arch = "x86_64"))]
 mod tests {
     use super::*;
     use test_with_tracing::test;
@@ -549,52 +481,10 @@ mod tests {
         Arc::new(std::fs::File::open("/dev/null").unwrap().into())
     }
 
-    #[test]
-    fn private_memory_range_resolves_hva_offset() {
-        let mut backing = vec![0u8; 0x4000];
-        let host_addr = backing.as_mut_ptr();
-        let slots = [Some(KvmMemoryRange {
-            host_addr,
-            range: range(0x1000, 0x5000),
-            guest_memfd: Some(KvmGuestMemfdMapping {
-                file: test_file(),
-                file_offset: 0,
-            }),
-        })];
-
-        let resolved = private_memory_range_from_slots(range(0x3000, 0x5000), &slots).unwrap();
-
-        assert_eq!(resolved.gpa, range(0x3000, 0x5000));
-        assert_eq!(resolved.hva, host_addr.wrapping_add(0x2000));
-    }
-
-    #[test]
-    fn private_memory_range_rejects_non_guest_memfd_slots() {
-        let mut backing = vec![0u8; 0x4000];
-        let host_addr = backing.as_mut_ptr();
-        let userspace_slots = [Some(KvmMemoryRange {
-            host_addr,
-            range: range(0x1000, 0x5000),
-            guest_memfd: None,
-        })];
-        assert!(matches!(
-            private_memory_range_from_slots(range(0x1000, 0x2000), &userspace_slots),
-            Err(MemoryError::InvalidPrivateMemoryRange)
-        ));
-    }
-
     #[cfg(guest_arch = "x86_64")]
     mod guest_memfd {
         use super::*;
         use test_with_tracing::test;
-
-        fn memory_layout(ram: &[MemoryRange]) -> MemoryLayout {
-            let ram = ram
-                .iter()
-                .map(|&range| vm_topology::memory::MemoryRangeWithNode { range, vnode: 0 })
-                .collect::<Vec<_>>();
-            MemoryLayout::new_from_ranges(&ram, &[]).unwrap()
-        }
 
         fn supported_capability(extension: u32) -> i32 {
             match extension {
@@ -672,28 +562,6 @@ mod tests {
             assert!(
                 matches!(result, Err(MemoryError::Kvm(kvm::Error::OpenKvm(err))) if err.to_string() == "query failed")
             );
-        }
-
-        #[test]
-        fn guest_memfd_mapping_accepts_contained_ram() {
-            let layout = memory_layout(&[range(0x1000, 0x9000), range(0x1_0000, 0x2_0000)]);
-            validate_guest_memfd_mapping(range(0x2000, 0x4000), &layout).unwrap();
-            validate_guest_memfd_mapping(range(0x1_1000, 0x1_3000), &layout).unwrap();
-        }
-
-        #[test]
-        fn guest_memfd_mapping_rejects_ram_boundaries_and_non_ram() {
-            let layout = memory_layout(&[range(0x1000, 0x3000), range(0x3000, 0x5000)]);
-            for range in [
-                range(0x2000, 0x4000),
-                range(0x4000, 0x6000),
-                range(0x6000, 0x7000),
-            ] {
-                assert!(matches!(
-                    validate_guest_memfd_mapping(range, &layout),
-                    Err(MemoryError::UnsupportedIsolationConfiguration(_))
-                ));
-            }
         }
 
         #[test]

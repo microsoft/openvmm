@@ -31,10 +31,23 @@ use guestmem::GuestMemory;
 use inspect::Inspect;
 use memory::KvmMemoryBackingMode;
 use memory::KvmMemoryRangeState;
+use memory_range::MemoryRange;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use thiserror::Error;
 use virt::state::StateError;
+
+/// Retains the validated layout's RAM projection for SNP launch, not mapping
+/// policy. An empty optional VTL2 range has no memory to import.
+fn ram_ranges(layout: &vm_topology::memory::MemoryLayout) -> Vec<MemoryRange> {
+    layout
+        .ram()
+        .iter()
+        .map(|range| range.range)
+        .chain(layout.vtl2_range())
+        .filter(|range| !range.is_empty())
+        .collect()
+}
 
 /// Returns whether KVM is available on this machine.
 pub fn is_available() -> Result<bool, KvmError> {
@@ -175,8 +188,8 @@ struct KvmPartitionInner {
     snp_launch_state: Mutex<SnpLaunchState>,
     memory: Mutex<KvmMemoryRangeState>,
     memory_backing_mode: KvmMemoryBackingMode,
-    #[inspect(with = "|layout| inspect::iter_by_index(memory::ram_ranges(layout))")]
-    mem_layout: vm_topology::memory::MemoryLayout,
+    #[inspect(iter_by_index)]
+    ram_ranges: Vec<MemoryRange>,
     hv1_enabled: bool,
     gm: GuestMemory,
     #[cfg(guest_arch = "x86_64")]
