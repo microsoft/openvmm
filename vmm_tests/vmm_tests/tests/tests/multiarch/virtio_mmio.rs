@@ -1,8 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#[cfg(target_os = "linux")]
-use super::vm_host_emu;
+use crate::aarch64_exclusive::vm_host_emu;
 use anyhow::Context;
 use disk_backend_resources::LayeredDiskHandle;
 use disk_backend_resources::layer::RamDiskLayerHandle;
@@ -14,9 +13,7 @@ use petri::PetriVmBuilder;
 use petri::openvmm::OpenVmmPetriBackend;
 use petri::pipette::cmd;
 use petri_artifacts_common::tags::MachineArch;
-#[cfg(target_os = "linux")]
 use petri_artifacts_vmm_test::artifacts::host_tools::NEXTEST_VMM_TESTS_ARCHIVE_LINUX_AARCH64_MUSL;
-#[cfg(target_os = "linux")]
 use petri_artifacts_vmm_test::artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_CCA_AARCH64;
 use virtio_resources::blk::VirtioBlkHandle;
 use vm_resource::IntoResource;
