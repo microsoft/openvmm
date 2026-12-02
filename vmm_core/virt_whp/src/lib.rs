@@ -70,7 +70,8 @@ use virt::StopVp;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
-use virt::irqcon::MsiRequest;
+#[cfg(guest_arch = "x86_64")]
+use virt::irqcon::ApicInterrupt;
 use virt::vm::AccessVmState;
 use virt::vp::AccessVpState;
 use vm_topology::memory::MemoryLayout;
@@ -653,34 +654,6 @@ impl virt::Partition for WhpPartition {
         Some(self.with_vtl(minimum_vtl).clone())
     }
 
-    fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
-        cfg_select! {
-            guest_arch = "x86_64" => Some(self.with_vtl(minimum_vtl).clone()),
-            guest_arch = "aarch64" => {{
-                let v2m = match &self.inner.gic_msi {
-                    vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
-                    _ => return None,
-                };
-                let irqcon =
-                    self.with_vtl(minimum_vtl).clone() as Arc<dyn virt::irqcon::ControlGic>;
-                Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
-                    v2m, irqcon,
-                )))
-            }}
-        }
-    }
-
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
-        if let Err(err) = self.inner.interrupt(vtl, request) {
-            tracelimit::warn_ratelimited!(
-                address = request.address,
-                data = request.data,
-                error = &err as &dyn std::error::Error,
-                "failed to request msi"
-            );
-        }
-    }
-
     fn caps(&self) -> &virt::PartitionCapabilities {
         &self.inner.caps
     }
@@ -713,6 +686,20 @@ impl virt::Partition for WhpPartition {
 
 #[cfg(guest_arch = "x86_64")]
 impl virt::X86Partition for WhpPartition {
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt) {
+        if let Err(err) = self.inner.interrupt(vtl, request) {
+            tracelimit::warn_ratelimited!(
+                ?request,
+                error = &err as &dyn std::error::Error,
+                "failed to request APIC interrupt"
+            );
+        }
+    }
+
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        self.with_vtl(vtl).clone()
+    }
+
     fn ioapic_routing(&self) -> Arc<dyn virt::irqcon::IoApicRouting> {
         self.inner.clone()
     }
@@ -724,6 +711,17 @@ impl virt::X86Partition for WhpPartition {
 
 #[cfg(guest_arch = "aarch64")]
 impl virt::Aarch64Partition for WhpPartition {
+    fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
+        let v2m = match &self.inner.gic_msi {
+            vm_topology::processor::aarch64::GicMsiController::V2m(v2m) => v2m,
+            _ => return None,
+        };
+        let irqcon = self.with_vtl(minimum_vtl).clone() as Arc<dyn virt::irqcon::ControlGic>;
+        Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
+            v2m, irqcon,
+        )))
+    }
+
     fn control_gic(&self, vtl: Vtl) -> Arc<dyn virt::irqcon::ControlGic> {
         self.with_vtl(vtl).clone()
     }
@@ -2084,7 +2082,7 @@ mod x86 {
     use crate::WhpPartitionInner;
     use hvdef::Vtl;
     use virt::VpIndex;
-    use virt::irqcon::MsiRequest;
+    use virt::irqcon::ApicInterrupt;
 
     impl WhpPartitionInner {
         pub(crate) fn synic_interrupt(
@@ -2114,7 +2112,7 @@ mod x86 {
     }
 
     impl virt::irqcon::IoApicRouting for WhpPartitionInner {
-        fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+        fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
             self.irq_routes.set_irq_route(irq, request)
         }
 
@@ -2122,8 +2120,7 @@ mod x86 {
             self.irq_routes.assert_irq(irq, |request| {
                 if let Err(err) = self.interrupt(Vtl::Vtl0, request) {
                     tracelimit::warn_ratelimited!(
-                        address = request.address,
-                        data = request.data,
+                        ?request,
                         error = &err as &dyn std::error::Error,
                         "failed to request io-apic interrupt"
                     );
@@ -2135,13 +2132,12 @@ mod x86 {
 
 #[cfg(guest_arch = "aarch64")]
 mod aarch64 {
-    use crate::Error;
+
     use crate::WhpPartition;
     use crate::WhpPartitionAndVtl;
     use crate::WhpPartitionInner;
     use hvdef::Vtl;
     use virt::VpIndex;
-    use virt::irqcon::MsiRequest;
 
     /// On aarch64, the platform configured GSIV value for the PMU.
     pub const WHP_PMU_GSIV: u32 = 0x17;
@@ -2163,13 +2159,6 @@ mod aarch64 {
             Ok(virt::aarch64::gic_software_device::GicSoftwareDevice::new(
                 self.with_vtl(vtl).clone(),
             ))
-        }
-    }
-
-    impl WhpPartitionInner {
-        pub(crate) fn interrupt(&self, _vtl: Vtl, _request: MsiRequest) -> Result<(), Error> {
-            tracelimit::warn_ratelimited!("msis not supported");
-            Ok(())
         }
     }
 
