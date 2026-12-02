@@ -23,8 +23,8 @@ use x86defs::cpuid::ExtendedSevFeaturesEax;
 use x86defs::cpuid::ExtendedSevFeaturesEbx;
 use x86defs::cpuid::SgxCpuidSubleafEax;
 use x86defs::cpuid::Vendor;
-use x86defs::xsave::XCOMP_COMPRESSED;
 use x86defs::xsave::XSAVE_VARIABLE_OFFSET;
+use x86defs::xsave::XsaveFeatures;
 
 /// VP state that can be set for initial boot.
 #[derive(Debug, PartialEq, Eq, Protobuf)]
@@ -311,8 +311,12 @@ pub struct XsaveFeature {
 
 impl XsaveCapabilities {
     fn variable_features(&self, mask: u64) -> impl Iterator<Item = (u32, &XsaveFeature)> {
-        // Bits 0-1 belong to the legacy area; bit 63 marks compact format.
-        let mut mask = mask & !(3 | XCOMP_COMPRESSED);
+        // x87 and SSE belong to the legacy area; bit 63 marks compact format.
+        let mut mask = XsaveFeatures::from(mask)
+            .with_x87(false)
+            .with_sse(false)
+            .with_compacted(false)
+            .into_bits();
         std::iter::from_fn(move || {
             let i = mask.lowest_one()?;
             mask &= !(1 << i);
@@ -457,8 +461,8 @@ impl HardwareBreakpoint {
         let v = dr7 >> (16 + reg * 4);
         let ty = match v & 3 {
             0 => BreakpointType::Execute,
-            1 => BreakpointType::Invalid,
-            2 => BreakpointType::Write,
+            1 => BreakpointType::Write,
+            2 => BreakpointType::Invalid,
             3 => BreakpointType::ReadOrWrite,
             _ => unreachable!(),
         };
@@ -484,9 +488,9 @@ pub enum BreakpointType {
     /// Break on execute. Size should be [`BreakpointSize::Byte`].
     Execute = 0,
     /// Invalid type, not used on x86.
-    Invalid = 1,
+    Invalid = 2,
     /// Break on write.
-    Write = 2,
+    Write = 1,
     /// Break on read or write.
     ReadOrWrite = 3,
 }
@@ -944,11 +948,19 @@ pub(crate) mod tests {
         let base_len = XSAVE_VARIABLE_OFFSET as u32;
         for (mask, indices, standard_len, compact_len) in [
             (0, &[][..], base_len, base_len),
-            (3 | XCOMP_COMPRESSED, &[][..], base_len, base_len),
+            (
+                XsaveFeatures::LEGACY.with_compacted(true).into_bits(),
+                &[][..],
+                base_len,
+                base_len,
+            ),
             (1 << 2, &[2][..], 1040, base_len + 16),
             (1 << 62, &[62][..], 4104, base_len + 8),
             (
-                3 | (1 << 2) | (1 << 5) | (1 << 62) | XCOMP_COMPRESSED,
+                XsaveFeatures::LEGACY.with_compacted(true).into_bits()
+                    | (1 << 2)
+                    | (1 << 5)
+                    | (1 << 62),
                 &[2, 5, 62][..],
                 4104,
                 680,
@@ -1022,21 +1034,13 @@ pub(crate) mod tests {
         }
     }
 
-    // IGNORED: this test fails because of a known bug. BreakpointType::Write has
-    // value 2, so dr7_bits() programs the DR7 R/W field as 10b (an I/O breakpoint,
-    // undefined without CR4.DE) instead of 01b (break on data writes), and
-    // from_dr7() decodes a hardware 01b as Invalid. Write watchpoints from the gdb
-    // stub therefore do not trigger on KVM or OpenHCL. Re-enable this test together
-    // with the fix (swap the Write and Invalid/I/O values) by removing #[ignore].
-    //
     // Test: Encode every breakpoint type and size into DR7 for each debug
-    //       register.
-    // Expected: The bits match the Intel SDM DR7 layout: the register's
+    //       register and decode independently specified architectural bits.
+    // Expected: Encoding and decoding match the Intel SDM DR7 layout: the register's
     //       global-enable bit, R/W = 00b execute, 01b data write, 11b data
     //       read/write, and LEN = 00b 1 byte, 01b 2 bytes, 11b 4 bytes,
     //       10b 8 bytes.
     #[test]
-    #[ignore = "known bug: DR7 write breakpoints use the I/O encoding (see comment)"]
     fn hardware_breakpoint_dr7_bits_match_architectural_encoding() {
         for reg in 0..4 {
             for ty in BREAKPOINT_TYPES {
@@ -1061,8 +1065,29 @@ pub(crate) mod tests {
 
                     let expected = (1 << (1 + reg * 2)) | ((rw | (len << 2)) << (16 + reg * 4));
                     assert_eq!(bp.dr7_bits(reg), expected, "reg {reg}, {ty:?}, {size:?}");
+                    assert_eq!(
+                        HardwareBreakpoint::from_dr7(expected, bp.address, reg),
+                        bp,
+                        "reg {reg}, {ty:?}, {size:?}"
+                    );
                 }
             }
+        }
+    }
+
+    // Test: Decode the architectural I/O breakpoint encoding in each debug register.
+    // Expected: It remains unsupported rather than becoming a data-write breakpoint.
+    #[test]
+    fn hardware_breakpoint_io_encoding_is_invalid() {
+        for reg in 0..4 {
+            let bits = (1 << (1 + reg * 2)) | (0b10 << (16 + reg * 4));
+            let bp = HardwareBreakpoint {
+                address: 0x1234,
+                ty: BreakpointType::Invalid,
+                size: BreakpointSize::Byte,
+            };
+            assert_eq!(HardwareBreakpoint::from_dr7(bits, bp.address, reg), bp);
+            assert_eq!(bp.dr7_bits(reg), bits);
         }
     }
 

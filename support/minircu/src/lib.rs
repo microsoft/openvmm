@@ -63,7 +63,7 @@
 //!     }).await;
 //!
 //!     // Asynchronous synchronization
-//!     global().synchronize(|duration| async move {
+//!     global().synchronize(async |duration| {
 //!         // This should be a sleep call, e.g. using tokio::time::sleep.
 //!         std::future::pending().await
 //!     }).await;

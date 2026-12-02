@@ -468,7 +468,11 @@ mod tests {
         let mut map = MemoryMap::default();
         // Alternate types so that no entries merge.
         for index in 0..CAPACITY as u64 - 1 {
-            let ty = if index % 2 == 0 { BS_DATA } else { UNACCEPTED };
+            let ty = if index.is_multiple_of(2) {
+                BS_DATA
+            } else {
+                UNACCEPTED
+            };
             map.set(range(index * MB, (index + 1) * MB), ty).unwrap();
         }
         assert_eq!(

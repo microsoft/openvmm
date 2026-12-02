@@ -349,7 +349,9 @@ impl EpollFd {
                     self.0.as_raw_fd(),
                     events.as_mut_ptr(),
                     maxevents,
-                    timeout.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                    timeout
+                        .as_ref()
+                        .map_or(std::ptr::null(), std::ptr::from_ref),
                     std::ptr::null::<libc::sigset_t>(),
                     0usize,
                 ) as isize

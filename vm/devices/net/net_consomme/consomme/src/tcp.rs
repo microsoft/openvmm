@@ -1360,7 +1360,7 @@ impl<T: Client> Sender<'_, T> {
                 pseudo_header,
                 checksum::data(&tcp_packet.as_ref()[..tcp_header_len]),
                 checksum::data(a),
-                if a.len() % 2 == 0 {
+                if a.len().is_multiple_of(2) {
                     checksum::data(b)
                 } else {
                     checksum::data(b).swap_bytes()

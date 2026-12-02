@@ -299,7 +299,10 @@ impl LoadStoreRegister {
                 } else {
                     unsigned_addr as i32
                 } as i64;
-                (start_address as i64).wrapping_add(signed_addr) as u64
+                start_address
+                    .cast_signed()
+                    .wrapping_add(signed_addr)
+                    .cast_unsigned()
             }
             Aarch64DecodeLoadStoreGroup::RegisterUnsignedImmediate => {
                 let size = self.data_size()?;
@@ -600,7 +603,8 @@ impl LoadStoreRegisterPair {
         } else {
             emulate.cpu.sp()
         };
-        let end_address = (start_address as i64 + self.imm() * (size_bytes as i64)) as u64;
+        let end_address =
+            (start_address.cast_signed() + self.imm() * (size_bytes as i64)).cast_unsigned();
         let address = if matches!(op_group, Aarch64DecodeLoadStoreGroup::RegisterPairPostIndex) {
             start_address
         } else {
