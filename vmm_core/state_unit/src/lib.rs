@@ -206,10 +206,13 @@ impl StateRequest {
 }
 
 /// A set of state units.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
 pub struct StateUnits {
     inner: Arc<Mutex<Inner>>,
+    #[inspect(skip)]
     running: bool,
+    #[inspect(skip)]
     restore_allowed: bool,
 }
 
@@ -317,12 +320,6 @@ impl UnitHandle {
 /// state transitions may be in flight.
 pub struct StateUnitsInspector {
     inner: Weak<Mutex<Inner>>,
-}
-
-impl Inspect for StateUnits {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.inner.lock().inspect(req);
-    }
 }
 
 impl Inspect for StateUnitsInspector {

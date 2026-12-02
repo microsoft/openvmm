@@ -16,7 +16,7 @@ use memory_range::MemoryRange;
 use sparse_mmap::SparseMapping;
 
 /// Uninhabited stand-in for the Windows `SoftLp`: never constructed off Windows.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
 pub(super) enum SoftLp {}
 
 impl SoftLp {
@@ -44,12 +44,6 @@ impl SoftLp {
         _start: u64,
         _end: u64,
     ) -> Result<MemoryRange, RaiseError> {
-        match *self {}
-    }
-}
-
-impl Inspect for SoftLp {
-    fn inspect(&self, _req: inspect::Request<'_>) {
         match *self {}
     }
 }

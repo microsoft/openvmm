@@ -1528,6 +1528,8 @@ mod tests {
         assert_eq!(u16::from(serial.state.ris), 0b10000100001);
     }
 
+    #[derive(InspectMut)]
+    #[inspect(skip)]
     struct DebuggerBackend {
         state: Arc<Mutex<DebuggerBackendState>>,
     }
@@ -1562,12 +1564,6 @@ mod tests {
                 },
                 DebuggerBackendHandle { state },
             )
-        }
-    }
-
-    impl InspectMut for DebuggerBackend {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
         }
     }
 
