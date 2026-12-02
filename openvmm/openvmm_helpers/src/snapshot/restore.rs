@@ -29,10 +29,18 @@ impl OpenedSnapshot {
     /// `memory.bin` is opened for reading and writing, since a restore uses it
     /// in place as guest RAM.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
+        Self::open_with_options(dir, fs_err::OpenOptions::new().read(true).write(true))
+    }
+
+    /// Opens a snapshot with read-only memory access, for restores that never
+    /// write `memory.bin`.
+    pub fn open_read_only(dir: &Path) -> anyhow::Result<Self> {
+        Self::open_with_options(dir, fs_err::OpenOptions::new().read(true))
+    }
+
+    fn open_with_options(dir: &Path, options: &fs_err::OpenOptions) -> anyhow::Result<Self> {
         let (manifest, state_bytes) = read_snapshot(dir)?;
-        let memory_file = fs_err::OpenOptions::new()
-            .read(true)
-            .write(true)
+        let memory_file = options
             .open(dir.join(MEMORY_FILE_NAME))
             .context("failed to open memory.bin")?
             .into();
