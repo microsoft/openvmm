@@ -239,17 +239,6 @@ pub struct CrashTestFile {
     inner: Mutex<CrashTestFileInner>,
 }
 
-impl std::fmt::Debug for CrashTestFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let inner = self.inner.lock();
-        f.debug_struct("CrashTestFile")
-            .field("durable_len", &inner.durable.len())
-            .field("volatile_len", &inner.volatile.len())
-            .field("flush_count", &inner.flush_count)
-            .finish()
-    }
-}
-
 struct CrashTestFileInner {
     /// Data that has survived flush — survives power failure.
     durable: Vec<u8>,

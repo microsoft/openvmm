@@ -568,7 +568,7 @@ impl Debug for RemoteNode {
             .field("local_node", &self.local_node.id)
             .field("id", &self.id)
             .field("failed", &self.failed)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1565,17 +1565,10 @@ impl PortInner {
 
 /// A handle to a remote node connection. When dropped, the connection is
 /// failed, along with any associated ports.
+#[derive(Debug)]
 pub struct RemoteNodeHandle {
     id: NodeId,
     remote_node: Weak<RemoteNode>,
-}
-
-impl Debug for RemoteNodeHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteNodeHandle")
-            .field("id", &self.id)
-            .finish()
-    }
 }
 
 impl Drop for RemoteNodeHandle {

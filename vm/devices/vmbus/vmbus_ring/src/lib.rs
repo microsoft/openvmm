@@ -604,12 +604,6 @@ impl FlatRingMem {
     }
 }
 
-impl Debug for FlatRingMem {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("FlatRingMem").finish()
-    }
-}
-
 impl RingMem for FlatRingMem {
     fn read_at(&self, mut addr: usize, data: &mut [u8]) {
         if addr > self.len() {

@@ -225,8 +225,8 @@ pub struct SratMemory {
 impl core::fmt::Debug for SratMemory {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let address =
-            u64::read_from_bytes([self.low_address, self.high_address].as_bytes()).unwrap();
-        let length = u64::read_from_bytes([self.low_length, self.high_length].as_bytes()).unwrap();
+            u64::from(self.low_address.get()) | (u64::from(self.high_address.get()) << 32);
+        let length = u64::from(self.low_length.get()) | (u64::from(self.high_length.get()) << 32);
 
         f.debug_struct("SratMemory")
             .field("typ", &self.typ)
@@ -234,8 +234,8 @@ impl core::fmt::Debug for SratMemory {
             .field("proximity_domain", &self.proximity_domain)
             .field("rsvd1", &self.rsvd1)
             .field("address", &address)
-            .field("_end_address", &(address + length))
-            .field("length", &length)
+            .field("_end_address", &address.wrapping_add(length))
+            .field("region_length", &length)
             .field("rsvd2", &self.rsvd2)
             .field("flags", &self.flags)
             .field("rsvd3", &self.rsvd3)

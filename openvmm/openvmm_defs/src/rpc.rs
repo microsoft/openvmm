@@ -11,7 +11,6 @@ use mesh::error::RemoteError;
 use mesh::payload::message::ProtobufMessage;
 use mesh::rpc::FailableRpc;
 use mesh::rpc::Rpc;
-use std::fmt;
 use std::fs::File;
 use vm_resource::Resource;
 use vm_resource::kind::PciDeviceHandleKind;
@@ -66,34 +65,5 @@ pub enum PulseSaveRestoreError {
 impl From<anyhow::Error> for PulseSaveRestoreError {
     fn from(err: anyhow::Error) -> Self {
         Self::Other(RemoteError::new(err))
-    }
-}
-
-impl fmt::Debug for VmRpc {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            VmRpc::Reset(_) => "Reset",
-            VmRpc::Save(_) => "Save",
-            VmRpc::Resume(_) => "Resume",
-            VmRpc::Pause(_) => "Pause",
-            VmRpc::ClearHalt(_) => "ClearHalt",
-            VmRpc::Nmi(_) => "Nmi",
-            VmRpc::AddVmbusDevice(_) => "AddVmbusDevice",
-            VmRpc::ConnectHvsock(_) => "ConnectHvsock",
-            VmRpc::AddHvsockListener(_) => "AddHvsockListener",
-            VmRpc::RemoveHvsockListener(_) => "RemoveHvsockListener",
-            VmRpc::PulseSaveRestore(_) => "PulseSaveRestore",
-            VmRpc::StartReloadIgvm(_) => "StartReloadIgvm",
-            VmRpc::CompleteReloadIgvm(_) => "CompleteReloadIgvm",
-            VmRpc::ReadMemory(_) => "ReadMemory",
-            VmRpc::WriteMemory(_) => "WriteMemory",
-            VmRpc::UpdateCliParams(_) => "UpdateCliParams",
-            VmRpc::AddPcieDevice(_) => "AddPcieDevice",
-            VmRpc::RemovePcieDevice(_) => "RemovePcieDevice",
-            VmRpc::AddVpciDevice(_) => "AddVpciDevice",
-            VmRpc::RemoveVpciDevice(_) => "RemoveVpciDevice",
-            VmRpc::DumpState(_) => "DumpState",
-        };
-        f.pad(s)
     }
 }

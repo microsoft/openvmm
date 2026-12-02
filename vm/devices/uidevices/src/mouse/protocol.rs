@@ -5,7 +5,6 @@
 
 use guid::Guid;
 use static_assertions::const_assert_eq;
-use std::fmt;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
@@ -101,7 +100,7 @@ pub struct MessageProtocolResponse {
 const_assert_eq!(0x5, size_of::<MessageProtocolResponse>());
 
 #[repr(C, packed)]
-#[derive(Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]
+#[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct MessageDeviceInfo {
     pub device_attributes: HidAttributes,
     pub descriptor_info: HidDescriptor,
@@ -109,14 +108,6 @@ pub struct MessageDeviceInfo {
 }
 
 const_assert_eq!(169, size_of::<MessageDeviceInfo>());
-
-impl fmt::Debug for MessageDeviceInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MessageDeviceInfo")
-            .field("descriptor_info", &self.descriptor_info)
-            .finish()
-    }
-}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]

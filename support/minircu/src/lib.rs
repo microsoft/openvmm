@@ -156,13 +156,6 @@ pub struct RcuDomain {
     data: &'static RcuData,
 }
 
-impl std::fmt::Debug for RcuDomain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { tls: _, data } = self;
-        f.debug_struct("RcuDomain").field("data", data).finish()
-    }
-}
-
 /// Domain-global RCU state.
 #[doc(hidden)]
 #[derive(Debug)]
@@ -238,18 +231,6 @@ pub struct ThreadData {
     current_seq: AtomicU64,
     /// The RCU domain this thread is registered with.
     data: Cell<Option<&'static RcuData>>,
-}
-
-impl std::fmt::Debug for ThreadData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            current_seq: my_seq,
-            data: _,
-        } = self;
-        f.debug_struct("ThreadData")
-            .field("my_seq", my_seq)
-            .finish()
-    }
 }
 
 impl Drop for ThreadData {

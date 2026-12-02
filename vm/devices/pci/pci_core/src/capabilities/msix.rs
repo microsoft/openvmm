@@ -154,7 +154,7 @@ impl Debug for MsiInterruptInner {
             .field("address", &self.address)
             .field("data", &self.data)
             .field("has_route", &self.route.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

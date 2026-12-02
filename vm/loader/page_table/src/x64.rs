@@ -97,16 +97,6 @@ impl MappedRange {
     }
 }
 
-impl core::fmt::Debug for PageTableEntry {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PageTableEntry")
-            .field("entry", &self.entry)
-            .field("is_present", &self.is_present())
-            .field("gpa", &self.gpa())
-            .finish()
-    }
-}
-
 #[derive(Debug, Copy, Clone)]
 pub enum PageTableEntryType {
     /// 1GB page in a PDPT
