@@ -1075,6 +1075,153 @@ async fn vsock_lifecycle_queue_restore_rejects_uncompleted_work(driver: DefaultD
 }
 
 #[async_test]
+async fn vsock_lifecycle_queue_restore_rejects_invalid_event_ack(driver: DefaultDriver) {
+    for queue_size in [4, 8] {
+        for cursor in [queue_size, 0x8000 | queue_size, 0x7fff, u16::MAX] {
+            let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+            let mut saved = reset_state(0).parse::<SavedState>().unwrap();
+            saved.pending_event_ack = Some(cursor);
+            harness
+                .device
+                .restore_device_state(Some(SavedStateBlob::new(saved)))
+                .await
+                .unwrap();
+            let features = harness.features.with_ring_packed(true);
+            let mut resources = harness.queue_resources(crate::EVENT_QUEUE_INDEX);
+            resources.params.size = queue_size;
+            let state = QueueState {
+                avail_index: cursor & 0x8000,
+                used_index: cursor & 0x8000,
+            };
+            let error = harness
+                .device
+                .restore_queue(crate::EVENT_QUEUE_INDEX as u16, resources, &features, state)
+                .unwrap_err();
+            let vmcore::save_restore::RestoreError::InvalidSavedState(error) = error else {
+                panic!("unexpected restore error: {error}");
+            };
+            assert!(error.is::<crate::VsockStateError>());
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid packed event acknowledgment cursor {cursor:#x} for queue size {queue_size}"
+                ),
+            );
+            assert!(harness.device.started_queues.iter().all(Option::is_none));
+            assert!(!harness.device.worker.has_state());
+            assert!(!harness.device.worker.task().failed);
+        }
+    }
+}
+
+#[async_test]
+async fn vsock_lifecycle_queue_restore_preserves_event_ack(driver: DefaultDriver) {
+    for queue_size in [4, 8] {
+        for packed in [false, true] {
+            let cursors = if packed {
+                [
+                    None,
+                    Some(0),
+                    Some(queue_size - 1),
+                    Some(0x8000),
+                    Some(0x8001),
+                    Some(0x8000 | (queue_size - 1)),
+                ]
+            } else {
+                [
+                    None,
+                    Some(0),
+                    Some(queue_size),
+                    Some(100),
+                    Some(0x8003),
+                    Some(u16::MAX),
+                ]
+            };
+            for pending_event_ack in cursors {
+                let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+                let mut saved = reset_state(0).parse::<SavedState>().unwrap();
+                saved.pending_event_ack = pending_event_ack;
+                harness
+                    .device
+                    .restore_device_state(Some(SavedStateBlob::new(saved)))
+                    .await
+                    .unwrap();
+                let features = harness.features.with_ring_packed(packed);
+                let mut resources = harness.queue_resources(crate::EVENT_QUEUE_INDEX);
+                resources.params.size = queue_size;
+                let cursor = pending_event_ack.unwrap_or_default();
+                let progress = if packed { cursor & 0x8000 } else { cursor };
+                let state = QueueState {
+                    avail_index: progress,
+                    used_index: progress,
+                };
+                assert_eq!(
+                    harness
+                        .device
+                        .restore_queue(
+                            crate::EVENT_QUEUE_INDEX as u16,
+                            resources,
+                            &features,
+                            state,
+                        )
+                        .unwrap(),
+                    state,
+                );
+                let saved = harness
+                    .device
+                    .save_device_state()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .parse::<SavedState>()
+                    .unwrap();
+                assert_eq!(saved.pending_event_ack, pending_event_ack);
+                assert!(harness.device.started_queues.iter().all(Option::is_none));
+                assert!(!harness.device.worker.has_state());
+            }
+        }
+    }
+}
+
+#[async_test]
+async fn vsock_lifecycle_queue_restore_scopes_event_ack_validation(driver: DefaultDriver) {
+    for cursor in [None, Some(0x8007)] {
+        let mut harness = TestHarness::new(&driver, tempfile::tempdir().unwrap());
+        if cursor.is_some() {
+            let mut saved = reset_state(0).parse::<SavedState>().unwrap();
+            saved.pending_event_ack = cursor;
+            harness
+                .device
+                .restore_device_state(Some(SavedStateBlob::new(saved)))
+                .await
+                .unwrap();
+        }
+        let features = harness.features.with_ring_packed(true);
+        let state = QueueState {
+            avail_index: 0x8000,
+            used_index: 0x8000,
+        };
+        for index in 0..crate::QUEUE_COUNT {
+            let mut resources = harness.queue_resources(index);
+            resources.params.size = if index == crate::EVENT_QUEUE_INDEX {
+                8
+            } else {
+                4
+            };
+            assert_eq!(
+                harness
+                    .device
+                    .restore_queue(index as u16, resources, &features, state)
+                    .unwrap(),
+                state,
+            );
+        }
+        assert!(harness.device.started_queues.iter().all(Option::is_none));
+        assert!(!harness.device.worker.has_state());
+    }
+}
+
+#[async_test]
 async fn vsock_queue_creation_checks_stream_features_on_restore_and_start(driver: DefaultDriver) {
     for stream in [false, true] {
         for seqpacket in [false, true] {

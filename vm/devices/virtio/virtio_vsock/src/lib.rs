@@ -326,17 +326,30 @@ impl VirtioDevice for VirtioVsockDevice {
 
     fn restore_queue(
         &mut self,
-        _idx: u16,
+        idx: u16,
         resources: virtio::QueueResources,
         features: &VirtioDeviceFeatures,
         state: virtio::queue::QueueState,
     ) -> Result<virtio::queue::QueueState, RestoreError> {
         let restore = || -> anyhow::Result<virtio::queue::QueueState> {
+            let queue_size = resources.params.size;
             let queue = self.create_queue(resources, features, Some(state))?;
             anyhow::ensure!(
                 state.avail_index == state.used_index,
                 "saved vsock queue contains an uncompleted descriptor"
             );
+            if usize::from(idx) == EVENT_QUEUE_INDEX
+                && features.ring_packed()
+                && let Some(cursor) = self
+                    .pending_restore
+                    .as_ref()
+                    .and_then(|state| state.pending_event_ack)
+            {
+                anyhow::ensure!(
+                    (cursor & 0x7fff) < queue_size,
+                    VsockStateError::EventAckCursor { cursor, queue_size }
+                );
+            }
             Ok(queue.queue_state())
         };
         restore().map_err(RestoreError::InvalidSavedState)
@@ -395,6 +408,7 @@ mod saved_state {
         #[mesh(2)]
         pub connections_to_reset: Vec<SavedConnection>,
         /// Driver event-queue cursor sampled before publishing an unacknowledged reset.
+        /// Packed cursors include the wrap bit; the index must fit the EVENT queue.
         #[mesh(3)]
         pub pending_event_ack: Option<u16>,
     }
@@ -419,6 +433,8 @@ enum VsockStateError {
     MissingState,
     #[error("saved guest CID {saved} does not match configured CID {configured}")]
     GuestCid { saved: u64, configured: u64 },
+    #[error("invalid packed event acknowledgment cursor {cursor:#x} for queue size {queue_size}")]
+    EventAckCursor { cursor: u16, queue_size: u16 },
     #[error("too many saved vsock connections: {0} (maximum {MAX_SAVED_CONNECTIONS})")]
     TooManyConnections(usize),
 }
