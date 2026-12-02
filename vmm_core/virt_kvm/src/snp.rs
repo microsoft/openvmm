@@ -199,7 +199,7 @@ impl KvmPartitionInner {
     ) -> Result<(), SnpError> {
         let sev = self.sev.as_ref().ok_or(SnpError::IsolationNotSupported)?;
         let private_ranges =
-            initial_private_ranges(&self.ram_ranges, pages, self.snp_config.is_some())?;
+            initial_private_ranges(&self.mem_layout, pages, self.snp_config.is_some())?;
         if let Some(config) = &self.snp_config {
             validate_vp_context_imports(pages, &config.generic)?;
         } else {
@@ -401,49 +401,60 @@ impl KvmPartitionInner {
     }
 }
 
+/// Selects all RAM that must become private before SNP launch updates.
+///
+/// The validated layout supplies sorted, nonoverlapping RAM. Leave only
+/// explicitly shared imports accessible to the host; unpopulated RAM must
+/// also be private so KVM can allocate it lazily for the guest.
+///
+/// IGVM VP-context markers are excluded when `skip_vp_context` is set: KVM
+/// creates and measures VMSAs from vCPU state, not those marked RAM pages.
+/// Validate every remaining import before changing any memory visibility.
 fn initial_private_ranges(
-    ram: &[memory_range::MemoryRange],
+    layout: &vm_topology::memory::MemoryLayout,
     pages: &[virt::InitialPageImport],
     skip_vp_context: bool,
 ) -> Result<Vec<memory_range::MemoryRange>, SnpError> {
-    let mut ram = ram.to_vec();
-    ram.sort_by_key(|range| range.start());
-    if ram.iter().any(|range| {
-        range.is_empty()
-            || !range.start().is_multiple_of(hvdef::HV_PAGE_SIZE)
-            || !range.len().is_multiple_of(hvdef::HV_PAGE_SIZE)
-    }) || ram.windows(2).any(|pair| pair[0].overlaps(&pair[1]))
-    {
-        return Err(SnpError::InvalidLaunchRange);
-    }
-
     let mut imports = pages
         .iter()
         .filter(|page| !(skip_vp_context && page.import_type == InitialPageImportType::VpContext))
         .collect::<Vec<_>>();
     imports.sort_by_key(|page| page.range.start());
+    validate_initial_imports(layout, &imports)?;
+
+    // Shared holes remain host-accessible; everything else, including RAM
+    // absent from the loader's imports, uses the private guestmemfd state.
+    let shared = imports
+        .iter()
+        .filter(|page| page.import_type == InitialPageImportType::Shared)
+        .map(|page| page.range);
+    Ok(memory_range::subtract_ranges(crate::memory::ram_ranges(layout), shared).collect())
+}
+
+/// Rejects malformed loader imports after sorting them by GPA, independently
+/// of the trusted RAM layout invariants.
+fn validate_initial_imports(
+    layout: &vm_topology::memory::MemoryLayout,
+    imports: &[&virt::InitialPageImport],
+) -> Result<(), SnpError> {
     if imports
         .windows(2)
         .any(|pair| pair[0].range.overlaps(&pair[1].range))
     {
         return Err(SnpError::InvalidLaunchRange);
     }
-    for page in &imports {
+    for page in imports {
         if page.range.is_empty()
             || !page.range.start().is_multiple_of(hvdef::HV_PAGE_SIZE)
             || !page.range.len().is_multiple_of(hvdef::HV_PAGE_SIZE)
-            || memory_range::subtract_ranges([page.range], ram.iter().copied())
+            || memory_range::subtract_ranges([page.range], crate::memory::ram_ranges(layout))
                 .next()
                 .is_some()
         {
             return Err(SnpError::InvalidLaunchRange);
         }
     }
-    let shared = imports
-        .iter()
-        .filter(|page| page.import_type == InitialPageImportType::Shared)
-        .map(|page| page.range);
-    Ok(memory_range::subtract_ranges(ram, shared).collect())
+    Ok(())
 }
 
 /// Verifies that loader-generated VP-context markers match the contexts
@@ -798,7 +809,12 @@ fn write_snp_cpuid_page(
     Ok(())
 }
 
-/// Removes KVM-synthetic CPUID bits that SNP firmware validates against hardware.
+/// Filters the copied CPUID entries used to build the SNP launch page.
+///
+/// KVM can advertise software-emulated features even when the host CPU lacks
+/// them. SNP firmware validates this page against physical CPU support, not
+/// KVM's emulation. Clearing these bits neither enables emulation nor changes
+/// the CPUID table configured on KVM's vCPUs.
 fn sanitize_snp_cpuid_entry(entry: &mut kvm::kvm_cpuid_entry2) {
     match (entry.function, entry.index) {
         // SNP firmware validates the CPUID page against hardware-supported
@@ -810,7 +826,7 @@ fn sanitize_snp_cpuid_entry(entry: &mut kvm::kvm_cpuid_entry2) {
         }
         (0x80000008, _) => entry.ebx &= !0x02000000,
         (function, _) if function == x86defs::cpuid::CpuidFunction::ExtendedFeatures2.0 => {
-            // NO_SMM_CTL_MSR and GP_ON_USER_CPUID can be emulated by KVM.
+            // Do not claim KVM-emulated features in the firmware-validated page.
             entry.eax = x86defs::cpuid::ExtendedFeatures2Eax::from(entry.eax)
                 .with_no_smm_ctl_msr(false)
                 .with_gp_on_user_cpuid(false)
@@ -901,13 +917,22 @@ mod tests {
         }
     }
 
+    fn memory_layout(ram: &[memory_range::MemoryRange]) -> vm_topology::memory::MemoryLayout {
+        let ram = ram
+            .iter()
+            .map(|&range| vm_topology::memory::MemoryRangeWithNode { range, vnode: 0 })
+            .collect::<Vec<_>>();
+        vm_topology::memory::MemoryLayout::new_from_ranges(&ram, &[]).unwrap()
+    }
+
     #[test]
     fn initial_private_ram_excludes_only_explicit_shared_imports() {
         use memory_range::MemoryRange;
         let ram = [
-            MemoryRange::new(0x10_000..0x14_000),
             MemoryRange::new(0..0x8000),
+            MemoryRange::new(0x10_000..0x14_000),
         ];
+        let layout = memory_layout(&ram);
         let pages = [
             page_import(0x11_000, InitialPageImportType::Shared),
             page_import(0x2000, InitialPageImportType::Cpuid),
@@ -915,7 +940,7 @@ mod tests {
             page_import(0x1000, InitialPageImportType::Shared),
         ];
         assert_eq!(
-            initial_private_ranges(&ram, &pages, true).unwrap(),
+            initial_private_ranges(&layout, &pages, true).unwrap(),
             [
                 MemoryRange::new(0..0x1000),
                 MemoryRange::new(0x2000..0x8000),
@@ -923,17 +948,14 @@ mod tests {
                 MemoryRange::new(0x12_000..0x14_000),
             ],
         );
-        assert!(initial_private_ranges(&ram, &pages, false).is_err());
-        assert_eq!(
-            initial_private_ranges(&ram, &[], false).unwrap(),
-            [ram[1], ram[0]],
-        );
+        assert!(initial_private_ranges(&layout, &pages, false).is_err());
+        assert_eq!(initial_private_ranges(&layout, &[], false).unwrap(), ram,);
     }
 
     #[test]
     fn initial_private_ram_rejects_conflicting_or_outside_imports() {
         use memory_range::MemoryRange;
-        let ram = [MemoryRange::new(0..0x4000)];
+        let layout = memory_layout(&[MemoryRange::new(0..0x4000)]);
         for pages in [
             vec![
                 page_import(0x1000, InitialPageImportType::Shared),
@@ -947,9 +969,43 @@ mod tests {
             }],
         ] {
             assert!(matches!(
-                initial_private_ranges(&ram, &pages, false),
+                initial_private_ranges(&layout, &pages, false),
                 Err(SnpError::InvalidLaunchRange),
             ));
+        }
+    }
+
+    #[test]
+    fn initial_private_ram_uses_validated_optional_vtl2_ranges() {
+        use memory_range::MemoryRange;
+        use vm_topology::memory::MemoryLayout;
+        use vm_topology::memory::MemoryRangeWithNode;
+
+        let ram = MemoryRange::new(0..0x4000);
+        for vtl2 in [
+            MemoryRange::new(0x8000..0x8000),
+            MemoryRange::new(0x8000..0xa000),
+        ] {
+            let layout = MemoryLayout::new_from_resolved_ranges(
+                vec![MemoryRangeWithNode {
+                    range: ram,
+                    vnode: 0,
+                }],
+                vec![],
+                vec![],
+                vec![],
+                Some(vtl2),
+            )
+            .unwrap();
+            let expected = if vtl2.is_empty() {
+                vec![ram]
+            } else {
+                vec![ram, vtl2]
+            };
+            assert_eq!(
+                initial_private_ranges(&layout, &[], false).unwrap(),
+                expected
+            );
         }
     }
 

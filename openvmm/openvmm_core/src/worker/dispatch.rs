@@ -1473,22 +1473,6 @@ impl InitializedVm {
                 anyhow::bail!("node {vnode}: hugepage_size={size} requires hugepages=on");
             }
 
-            #[cfg(target_os = "linux")]
-            let backend_mappable = match proto.ram_backing_type() {
-                virt::RamBackingType::Userspace => None,
-                virt::RamBackingType::Hypervisor => {
-                    anyhow::ensure!(
-                        !mem.private_memory && !mem.hugepages && existing_mappable.is_none(),
-                        "backend-owned RAM does not support private anonymous memory, hugetlb memory, or existing memory backing"
-                    );
-                    Some(
-                        proto
-                            .allocate_ram(ranges.iter().map(MemoryRange::len).sum())
-                            .context("failed to allocate backend RAM")?,
-                    )
-                }
-            }.map(membacking::Mappable::from);
-
             let mut backing = membacking::RamBackingRequest::new(ranges)
                 .prefetch(mem.prefetch_memory)
                 .private_memory(mem.private_memory)
@@ -1500,11 +1484,6 @@ impl InitializedVm {
             if let Some(mappable) = existing_mappable.take() {
                 backing = backing.existing_mappable(mappable);
             }
-            #[cfg(target_os = "linux")]
-            if let Some(mappable) = backend_mappable {
-                backing = backing.hypervisor_mappable(mappable);
-            }
-
             memory_builder = memory_builder.add_backing(backing);
         }
 
@@ -1531,10 +1510,10 @@ impl InitializedVm {
             .end_of_layout()
             .max(mem_layout.vtl2_range().map_or(0, |r| r.end()));
 
-        let mut memory_manager = memory_builder
-            .build(max_addr)
-            .await
-            .context("failed to build guest memory")?;
+        let mut memory_manager = cfg_select! {
+            target_os = "linux" => memory_builder.build_with_allocator(max_addr, proto.ram_allocator()).await,
+            _ => memory_builder.build(max_addr).await,
+        }.context("failed to build guest memory")?;
 
         let gm = memory_manager
             .client()

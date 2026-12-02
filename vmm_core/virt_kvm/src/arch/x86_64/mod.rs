@@ -478,6 +478,18 @@ pub struct KvmProtoPartition<'a> {
     supported_mce_cap: u64,
 }
 
+impl virt::RamAllocator for KvmProtoPartition<'_> {
+    type Error = KvmError;
+
+    fn allocate_ram(&mut self, size: u64) -> Result<Arc<OwnedFd>, Self::Error> {
+        let file = self.vm.create_guest_memfd(
+            size,
+            kvm::GUEST_MEMFD_FLAG_MMAP_UAPI | kvm::GUEST_MEMFD_FLAG_INIT_SHARED_UAPI,
+        )?;
+        Ok(Arc::new(file.into()))
+    }
+}
+
 impl ProtoPartition for KvmProtoPartition<'_> {
     type Partition = KvmPartition;
     type Error = KvmError;
@@ -488,24 +500,10 @@ impl ProtoPartition for KvmProtoPartition<'_> {
     }
 
     #[cfg(target_os = "linux")]
-    fn ram_backing_type(&self) -> virt::RamBackingType {
+    fn ram_allocator(&mut self) -> Option<&mut dyn virt::RamAllocator<Error = Self::Error>> {
         match self.memory_backing_mode {
-            KvmMemoryBackingMode::Userspace => virt::RamBackingType::Userspace,
-            KvmMemoryBackingMode::GuestMemfd => virt::RamBackingType::Hypervisor,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn allocate_ram(&mut self, size: u64) -> Result<Arc<OwnedFd>, Self::Error> {
-        match &mut self.memory_backing_mode {
-            KvmMemoryBackingMode::Userspace => Err(KvmError::NotSupported),
-            KvmMemoryBackingMode::GuestMemfd => {
-                let file = self.vm.create_guest_memfd(
-                    size,
-                    kvm::GUEST_MEMFD_FLAG_MMAP_UAPI | kvm::GUEST_MEMFD_FLAG_INIT_SHARED_UAPI,
-                )?;
-                Ok(Arc::new(file.into()))
-            }
+            KvmMemoryBackingMode::Userspace => None,
+            KvmMemoryBackingMode::GuestMemfd => Some(self),
         }
     }
 
@@ -588,13 +586,6 @@ impl ProtoPartition for KvmProtoPartition<'_> {
 
         gsi_routing.update_routes(&self.vm);
 
-        let ram_ranges: Vec<_> = config
-            .mem_layout
-            .ram()
-            .iter()
-            .map(|range| range.range)
-            .chain(config.mem_layout.vtl2_range())
-            .collect();
         let memory_backing_mode = self.memory_backing_mode;
 
         let partition = Arc::new(KvmPartitionInner {
@@ -604,7 +595,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             snp_launch_state: Mutex::new(SnpLaunchState::NotStarted),
             memory: Default::default(),
             memory_backing_mode,
-            ram_ranges,
+            mem_layout: config.mem_layout.clone(),
             hv1_enabled: self.config.hv_config.is_some(),
             gm: config.guest_memory.clone(),
             bsp_cpuid: kvm_cpuid_entries(

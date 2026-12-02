@@ -776,10 +776,6 @@ impl virt::ProtoPartition for KvmProtoPartition<'_> {
         self.ipa_size
     }
 
-    fn allocate_ram(&mut self, _size: u64) -> Result<Arc<std::os::fd::OwnedFd>, Self::Error> {
-        Err(KvmError::NotSupported)
-    }
-
     fn build(
         mut self,
         config: virt::PartitionConfig<'_>,
@@ -849,13 +845,7 @@ impl virt::ProtoPartition for KvmProtoPartition<'_> {
             kvm: self.vm,
             memory: Default::default(),
             memory_backing_mode: KvmMemoryBackingMode::Userspace,
-            ram_ranges: config
-                .mem_layout
-                .ram()
-                .iter()
-                .map(|range| range.range)
-                .chain(config.mem_layout.vtl2_range())
-                .collect(),
+            mem_layout: config.mem_layout.clone(),
             hv1_enabled: self.config.hv_config.is_some(),
             gm: config.guest_memory.clone(),
             vps: self

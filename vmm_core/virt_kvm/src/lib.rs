@@ -31,7 +31,6 @@ use guestmem::GuestMemory;
 use inspect::Inspect;
 use memory::KvmMemoryBackingMode;
 use memory::KvmMemoryRangeState;
-use memory_range::MemoryRange;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use thiserror::Error;
@@ -176,8 +175,8 @@ struct KvmPartitionInner {
     snp_launch_state: Mutex<SnpLaunchState>,
     memory: Mutex<KvmMemoryRangeState>,
     memory_backing_mode: KvmMemoryBackingMode,
-    #[inspect(iter_by_index)]
-    ram_ranges: Vec<MemoryRange>,
+    #[inspect(with = "|layout| inspect::iter_by_index(memory::ram_ranges(layout))")]
+    mem_layout: vm_topology::memory::MemoryLayout,
     hv1_enabled: bool,
     gm: GuestMemory,
     #[cfg(guest_arch = "x86_64")]

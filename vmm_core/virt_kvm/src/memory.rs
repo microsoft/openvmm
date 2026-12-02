@@ -15,6 +15,17 @@ use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use thiserror::Error;
+use vm_topology::memory::MemoryLayout;
+
+/// RAM from the validated layout, including any nonempty VTL2 allocation.
+pub(crate) fn ram_ranges(layout: &MemoryLayout) -> impl Iterator<Item = MemoryRange> + Clone {
+    layout
+        .ram()
+        .iter()
+        .map(|range| range.range)
+        .chain(layout.vtl2_range())
+        .filter(|range| !range.is_empty())
+}
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -433,12 +444,9 @@ fn validate_private_memory_extensions(
 #[cfg(guest_arch = "x86_64")]
 fn validate_guest_memfd_mapping(
     range: MemoryRange,
-    ram_ranges: &[MemoryRange],
+    layout: &MemoryLayout,
 ) -> Result<(), MemoryError> {
-    if ram_ranges
-        .iter()
-        .any(|ram_range| ram_range.contains(&range))
-    {
+    if ram_ranges(layout).any(|ram_range| ram_range.contains(&range)) {
         return Ok(());
     }
     Err(MemoryError::UnsupportedIsolationConfiguration(
@@ -471,9 +479,7 @@ impl virt::PartitionMemoryMap for KvmPartitionInner {
         #[cfg(guest_arch = "x86_64")]
         anyhow::ensure!(
             !matches!(&self.memory_backing_mode, KvmMemoryBackingMode::GuestMemfd)
-                || !self
-                    .ram_ranges
-                    .iter()
+                || !ram_ranges(&self.mem_layout)
                     .any(|range| range.overlaps(&MemoryRange::new(addr..addr + size as u64))),
             "SNP RAM requires backend-owned backing"
         );
@@ -512,7 +518,7 @@ impl virt::PartitionBackingMapper for KvmPartitionInner {
         let KvmMemoryBackingMode::GuestMemfd = &self.memory_backing_mode else {
             anyhow::bail!("backing-aware mappings require guest_memfd mode");
         };
-        validate_guest_memfd_mapping(mapping.range, &self.ram_ranges)?;
+        validate_guest_memfd_mapping(mapping.range, &self.mem_layout)?;
         let backing = KvmMemoryBacking::GuestMemfd(KvmGuestMemfdMapping {
             file: mapping.file.clone(),
             file_offset: mapping.file_offset,
@@ -581,6 +587,14 @@ mod tests {
     mod guest_memfd {
         use super::*;
         use test_with_tracing::test;
+
+        fn memory_layout(ram: &[MemoryRange]) -> MemoryLayout {
+            let ram = ram
+                .iter()
+                .map(|&range| vm_topology::memory::MemoryRangeWithNode { range, vnode: 0 })
+                .collect::<Vec<_>>();
+            MemoryLayout::new_from_ranges(&ram, &[]).unwrap()
+        }
 
         fn supported_capability(extension: u32) -> i32 {
             match extension {
@@ -662,21 +676,21 @@ mod tests {
 
         #[test]
         fn guest_memfd_mapping_accepts_contained_ram() {
-            let ram_ranges = [range(0x1000, 0x9000), range(0x1_0000, 0x2_0000)];
-            validate_guest_memfd_mapping(range(0x2000, 0x4000), &ram_ranges).unwrap();
-            validate_guest_memfd_mapping(range(0x1_1000, 0x1_3000), &ram_ranges).unwrap();
+            let layout = memory_layout(&[range(0x1000, 0x9000), range(0x1_0000, 0x2_0000)]);
+            validate_guest_memfd_mapping(range(0x2000, 0x4000), &layout).unwrap();
+            validate_guest_memfd_mapping(range(0x1_1000, 0x1_3000), &layout).unwrap();
         }
 
         #[test]
         fn guest_memfd_mapping_rejects_ram_boundaries_and_non_ram() {
-            let ram_ranges = [range(0x1000, 0x3000), range(0x3000, 0x5000)];
+            let layout = memory_layout(&[range(0x1000, 0x3000), range(0x3000, 0x5000)]);
             for range in [
                 range(0x2000, 0x4000),
                 range(0x4000, 0x6000),
                 range(0x6000, 0x7000),
             ] {
                 assert!(matches!(
-                    validate_guest_memfd_mapping(range, &ram_ranges),
+                    validate_guest_memfd_mapping(range, &layout),
                     Err(MemoryError::UnsupportedIsolationConfiguration(_))
                 ));
             }
