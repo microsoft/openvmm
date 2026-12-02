@@ -6641,6 +6641,7 @@ dependencies = [
  "ntapi",
  "pal_event",
  "sandbox",
+ "seccompiler",
  "socket2",
  "tempfile",
  "test_with_tracing",
