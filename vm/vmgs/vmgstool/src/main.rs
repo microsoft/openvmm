@@ -1484,8 +1484,6 @@ mod tests {
     use pal_async::async_test;
     use tempfile::tempdir;
 
-    const ONE_MEGA_BYTE: u64 = 1024 * 1024;
-
     pub(crate) async fn test_vmgs_create(
         path: impl AsRef<Path>,
         file_size: Option<u64>,
@@ -2197,39 +2195,53 @@ mod tests {
         pe
     }
 
+    async fn read_guest_firmware(path: &Path) -> Vec<u8> {
+        let mut vmgs = test_vmgs_open(path, OpenMode::ReadOnlyWarn, None)
+            .await
+            .unwrap();
+        vmgs.read_file(FileId::GUEST_FIRMWARE).await.unwrap()
+    }
+
     #[async_test]
-    async fn read_write_igvmfile() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("test.vmgs");
+    async fn copy_igvmfile_openhcl_to_empty_vmgs() {
+        let (dir, path) = new_path();
+        let dll = dir.path().join("firmware.dll");
+        let payload = b"OpenHCL";
+        fs_err::write(&dll, create_test_vmfw_dll(payload, 1)).unwrap();
+        test_vmgs_create(&path, None, false, None).await.unwrap();
 
-        // Create a test DLL with VMFW resource
-        let expected_payload = b"TEST_IGVM_FIRMWARE_PAYLOAD_DATA";
-        let dll_data = create_test_vmfw_dll(expected_payload, ResourceCode::Snp as u32);
+        vmgs_file_copy_igvmfile(&path, &dll, false, ResourceCode::OpenHcl)
+            .await
+            .unwrap();
+        assert_eq!(read_guest_firmware(&path).await, payload);
+    }
 
-        // Write the test DLL to a temp file
-        let dll_path = dir.path().join("test_vmfw.dll");
-        fs_err::write(&dll_path, &dll_data).unwrap();
-
-        test_vmgs_create(&path, Some(ONE_MEGA_BYTE * 8), false, None)
+    #[async_test]
+    async fn copy_igvmfile_overwrite() {
+        let (dir, path) = new_path();
+        let dll = dir.path().join("firmware.dll");
+        test_vmgs_create(&path, None, false, None).await.unwrap();
+        fs_err::write(&dll, create_test_vmfw_dll(b"legacy SNP", 13515)).unwrap();
+        vmgs_file_copy_igvmfile(&path, &dll, false, ResourceCode::Snp)
             .await
             .unwrap();
 
-        let mut vmgs = test_vmgs_open(&path, OpenMode::ReadWriteIgnore, None)
+        // A missing resource must leave file 8 intact
+        let result = vmgs_file_copy_igvmfile(&path, &dll, true, ResourceCode::OpenHcl).await;
+        assert!(matches!(result, Err(Error::IgvmFile(_))));
+        assert_eq!(read_guest_firmware(&path).await, b"legacy SNP");
+
+        fs_err::write(&dll, create_test_vmfw_dll(b"OpenHCL", 1)).unwrap();
+        let result = vmgs_file_copy_igvmfile(&path, &dll, false, ResourceCode::OpenHcl).await;
+        assert!(matches!(
+            result,
+            Err(Error::FileIdExists(FileId::GUEST_FIRMWARE))
+        ));
+        assert_eq!(read_guest_firmware(&path).await, b"legacy SNP");
+
+        vmgs_file_copy_igvmfile(&path, &dll, true, ResourceCode::OpenHcl)
             .await
             .unwrap();
-
-        let buf = read_igvmfile(dll_path, ResourceCode::Snp).await.unwrap();
-
-        assert_eq!(buf, expected_payload);
-
-        vmgs_write(&mut vmgs, FileId::GUEST_FIRMWARE, &buf, false, false)
-            .await
-            .unwrap();
-
-        let read_buf = vmgs_read(&mut vmgs, FileId::GUEST_FIRMWARE, false)
-            .await
-            .unwrap();
-
-        assert_eq!(buf, read_buf);
+        assert_eq!(read_guest_firmware(&path).await, b"OpenHCL");
     }
 }

@@ -84,6 +84,37 @@ fn expected_ak_cert_hex() -> String {
     hex
 }
 
+#[cfg(windows)]
+pub(super) async fn read_windows_snp_report(
+    agent: &PipetteClient,
+    probe: &Path,
+) -> anyhow::Result<x86defs::snp::SnpReport> {
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestReportType;
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase;
+    use zerocopy::FromBytes;
+
+    let guest_path = TPM_GUEST_TESTS_WINDOWS_GUEST_PATH;
+    TpmGuestTests::send_tpm_guest_tests(agent, probe, guest_path, OsFlavor::Windows).await?;
+    let report_path = format!("{guest_path}.report");
+    let sh = agent.windows_shell();
+    cmd!(sh, "{guest_path} report --output-file {report_path}")
+        .run()
+        .await?;
+
+    let bytes = agent.read_file(&report_path).await?;
+    let (request, _) = IgvmAttestRequestBase::read_from_prefix(&bytes)
+        .ok()
+        .context("truncated guest attestation report")?;
+    ensure!(
+        request.request_data.report_type == IgvmAttestReportType::SNP_VM_REPORT,
+        "expected an SNP report, got {:?}",
+        request.request_data.report_type
+    );
+    x86defs::snp::SnpReport::read_from_bytes(&request.attestation_report)
+        .ok()
+        .context("invalid SNP report size")
+}
+
 struct TpmGuestTests<'a> {
     os_flavor: OsFlavor,
     guest_binary_path: String,
