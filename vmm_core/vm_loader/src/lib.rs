@@ -88,6 +88,13 @@ impl<R> Loader<'_, R> {
         self.regs.into_values().collect()
     }
 
+    /// Guest RAM pages already imported, including any in-RAM VP context.
+    pub fn imported_ranges(&self) -> impl Iterator<Item = MemoryRange> + '_ {
+        self.page_imports
+            .iter()
+            .map(|(range, _)| MemoryRange::from_4k_gpn_range(*range.start()..*range.end() + 1))
+    }
+
     /// Returns initial state with page imports coalesced in GPA order.
     ///
     /// VP-context markers require import-call ordering and must be collected

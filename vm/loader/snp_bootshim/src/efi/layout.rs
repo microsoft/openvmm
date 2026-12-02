@@ -105,6 +105,12 @@ pub(crate) fn build_memory_map(layout: &ImageLayout<'_>) -> Result<MemoryMap, Er
     ] {
         map.set(range, ty)?;
     }
+    if p.vmsa_gpa != 0 {
+        map.set(
+            region(p.vmsa_gpa, EFI_PAGE_SIZE),
+            EfiMemoryType::EFI_RESERVED_MEMORY_TYPE,
+        )?;
+    }
     // Apply these last. A typed region can contain omitted pages, such as a
     // hole between the shim's ELF segments, and those pages stay unaccepted.
     for range in layout.omitted {
@@ -211,6 +217,41 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn runtime_vmsa_is_not_reclaimable_or_accepted() {
+        let mut platform = test_platform();
+        platform.vmsa_gpa = 0x31000;
+        let ram = [Ram {
+            range: MemoryRange::new(0..64 * MB),
+            vnode: 0,
+        }];
+        let omitted = [range(0x32000, MB), range(6 * MB, 48 * MB)];
+        let layout = ImageLayout {
+            ram: &ram,
+            measured_ram_end: 48 * MB,
+            omitted: &omitted,
+            platform: &platform,
+            shim: MemoryRange::new(5 * MB..6 * MB),
+        };
+        let mut map = build_memory_map(&layout).unwrap();
+        let vmsa = MemoryRange::new(platform.vmsa_gpa..platform.vmsa_gpa + EFI_PAGE_SIZE);
+        assert!(map.descriptors().any(|d| {
+            d.typ == EfiMemoryType::EFI_RESERVED_MEMORY_TYPE
+                && d.physical_start <= vmsa.start()
+                && d.physical_start + d.number_of_pages * EFI_PAGE_SIZE >= vmsa.end()
+        }));
+        assert!(initial_acceptance(&layout).all(|(range, _)| !range.overlaps(&vmsa)));
+        let mut accepted = false;
+        assert_eq!(
+            map.accept(vmsa, EfiMemoryType::EFI_CONVENTIONAL_MEMORY, &mut |_| {
+                accepted = true;
+                true
+            }),
+            Err(Error::NotFound)
+        );
+        assert!(!accepted);
     }
 
     #[test]

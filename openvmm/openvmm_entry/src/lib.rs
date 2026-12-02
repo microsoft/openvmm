@@ -1579,6 +1579,13 @@ async fn vm_config_from_command_line(
         load_mode = LoadMode::Linux {
             kernel: kernel.into(),
             initrd: initrd.map(Into::into),
+            snp_bootshim: opt
+                .snp_bootshim
+                .as_ref()
+                .map(fs_err::File::open)
+                .transpose()
+                .context("failed to open SNP bootshim")?
+                .map(Into::into),
             cmdline,
             enable_serial: any_serial_configured,
             isolation: if matches!(opt.isolation, Some(cli_args::IsolationCli::Snp)) {

@@ -100,7 +100,8 @@ describes the source definitions.
   `snp`.
 
   SNP support is currently limited to Linux direct boot and is intended for
-  bring-up. It supports either loader-based kernel/initrd boot or an SNP IGVM
+  bring-up. Kernel/initrd boot requires `--snp-bootshim <FILE>`. It also
+  supports an SNP IGVM
   selected with `--igvm firmware=<FILE>,personality=linux-direct`.
   MSHV SNP can expose Hyper-V
   enlightenments with `--hv --no-vmbus`; VMBus devices remain unsupported.
@@ -122,6 +123,12 @@ describes the source definitions.
     --com1 console \
     --hv --no-vmbus -m 160MB -p 1
   ```
+* `--snp-bootshim <FILE>`: Load `snp_bootshim` for development-only SNP
+  kernel/initrd boot. Requires `--isolation snp` and an x86_64 bzImage with
+  `CONFIG_EFI_STUB` and `CONFIG_UNACCEPTED_MEMORY`. It cannot be used with
+  `--igvm`, `--uefi`, `--pcat`, or snapshot restore. Build the shim from the
+  same source revision as OpenVMM. See
+  [SNP kernel/initrd boot](../../devices/firmware/linux_direct.md#snp-kernelinitrd-boot).
 * `--snp-restricted-injection`: Enable restricted interrupt injection in the
   MSHV partition and loader-generated SNP VMSA. This is only supported on mshv
   today.

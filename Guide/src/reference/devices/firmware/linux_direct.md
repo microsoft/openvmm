@@ -16,7 +16,8 @@ useful for lightweight testing and development scenarios.
 | x86_64 | Yes | Uncompressed ELF (`vmlinux`) or compressed `bzImage` | Linux boot protocol (zero page) |
 | AArch64 | Yes | ARM64 `Image` (flat binary) | ARM64 Image boot (device tree or ACPI) |
 
-On x86_64, both uncompressed `vmlinux` ELF images and compressed `bzImage`
+For non-isolated x86_64 guests, both uncompressed `vmlinux` ELF images and
+compressed `bzImage`
 (vmlinuz) files are supported. When a bzImage is detected, the loader places
 the protected-mode code directly into guest memory and relies on the kernel's
 built-in decompressor to run at boot time. All standard bzImage compression
@@ -26,7 +27,8 @@ On AArch64, pass the uncompressed `Image` file (not `Image.gz`).
 
 ## x86_64 Boot Flow
 
-On x86_64, OpenVMM follows the standard Linux boot protocol:
+For non-isolated x86_64 guests, OpenVMM follows the standard Linux boot
+protocol:
 
 1. The kernel image is loaded at the conventional 1 MB address.
 2. An initrd (if provided) is placed after the kernel.
@@ -152,6 +154,30 @@ segments. It puts every bridge on NUMA node 0, with identity MMIO windows and
 native x86 MSI/MSI-X. The guest does not see an IOMMU or CXL.
 
 See `vm/loader/manifests/README.md` for the build and launch recipe.
+
+### SNP Kernel/Initrd Boot
+
+For development, OpenVMM can load the kernel, initrd, and shim as separate
+files. Pass `--snp-bootshim` with `--isolation snp`. The kernel must be a
+bzImage with `CONFIG_EFI_STUB` and `CONFIG_UNACCEPTED_MEMORY`; an ELF
+`vmlinux` cannot use this path.
+
+```bash
+openvmm --hypervisor mshv --isolation snp \
+    --kernel path/to/bzImage --initrd path/to/initrd \
+    --snp-bootshim path/to/snp_bootshim \
+    --cmdline "console=ttyS0" --com1 console \
+    --hv --no-vmbus --memory size=2G,thp=off
+```
+
+This path uses the same shim payload layout and EFI boot as SNP IGVM boot.
+It accepts only the boot work areas before handing control to Linux, rather
+than importing all RAM at launch. The CPU, RAM, and PCIe limits above also
+apply. Low RAM must start at zero and be large enough for the payload and the
+kernel's boot pool. Build OpenVMM and the shim from the same source revision.
+
+Use IGVM for production and ttrpc boot. The separate-file path has no IGVM
+ID-block measurement or signature.
 
 ## SMBIOS / DMI Identity
 

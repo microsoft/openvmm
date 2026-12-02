@@ -777,6 +777,7 @@ mod tests {
         LoadMode::Linux {
             kernel: File::open(std::env::current_exe().unwrap()).unwrap(),
             initrd: None,
+            snp_bootshim: None,
             cmdline: String::new(),
             enable_serial: false,
             isolation,
@@ -3373,6 +3374,7 @@ impl LoadedVmInner {
             &LoadMode::Linux {
                 ref kernel,
                 ref initrd,
+                ref snp_bootshim,
                 ref cmdline,
                 enable_serial,
                 isolation,
@@ -3385,13 +3387,21 @@ impl LoadedVmInner {
                     }
                     openvmm_defs::config::LinuxDirectBootMode::Acpi => {}
                 }
-                let isolation = match (isolation, self.hypervisor_cfg.with_isolation) {
+                let kernel_config = super::vm_loaders::linux::KernelConfig {
+                    kernel,
+                    initrd,
+                    cmdline,
+                    mem_layout: &self.mem_layout,
+                    smbios,
+                };
+                match (isolation, self.hypervisor_cfg.with_isolation) {
                     (
                         openvmm_defs::config::LinuxIsolationConfig::Snp {
                             restricted_injection,
                         },
                         Some(openvmm_defs::config::IsolationType::Snp { .. }),
-                    ) => super::vm_loaders::linux::KernelIsolationConfig::Snp(
+                    ) => super::vm_loaders::linux::load_snp_linux_x86(
+                        &kernel_config,
                         super::vm_loaders::linux::SnpKernelConfig {
                             c_bit: self
                                 .partition
@@ -3400,7 +3410,16 @@ impl LoadedVmInner {
                                 .context("missing SNP C-bit CPUID information")?,
                             restricted_injection,
                         },
-                    ),
+                        snp_bootshim
+                            .as_ref()
+                            .context("SNP Linux direct boot requires a bootshim")?,
+                        &self.gm,
+                        self.partition.caps(),
+                        &self.processor_topology,
+                        &self.dt_uarts,
+                        &self.pcie_host_bridges,
+                        self.chipset_mmio,
+                    )?,
                     (
                         openvmm_defs::config::LinuxIsolationConfig::None,
                         Some(openvmm_defs::config::IsolationType::Snp { .. }),
@@ -3409,48 +3428,38 @@ impl LoadedVmInner {
                         anyhow::bail!("SNP Linux loader configuration requires SNP isolation")
                     }
                     (openvmm_defs::config::LinuxIsolationConfig::None, _) => {
-                        super::vm_loaders::linux::KernelIsolationConfig::None
-                    }
-                };
-                let kernel_config = super::vm_loaders::linux::KernelConfig {
-                    kernel,
-                    initrd,
-                    cmdline,
-                    mem_layout: &self.mem_layout,
-                    isolation,
-                    smbios,
-                };
-                super::vm_loaders::linux::load_linux_x86(
-                    &kernel_config,
-                    &self.gm,
-                    self.partition.caps(),
-                    &self.processor_topology.vp_arch(VpIndex::BSP),
-                    |gpa| {
-                        let tables = acpi_builder.build_acpi_tables(gpa, |dsdt| {
-                            add_devices_to_dsdt_x64(
-                                dsdt,
-                                &self.chipset_cfg,
-                                &self.chipset_capabilities,
-                                enable_serial,
-                                self.vmbus_server.is_some(),
-                                &self.chipset_mmio,
-                                self.virtio_mmio_region,
-                                self.virtio_mmio_irq,
-                                &self.pci_legacy_interrupts,
-                            )
-                        });
+                        anyhow::ensure!(
+                            snp_bootshim.is_none(),
+                            "SNP bootshim requires SNP isolation"
+                        );
+                        super::vm_loaders::linux::load_linux_x86(&kernel_config, &self.gm, |gpa| {
+                            let tables = acpi_builder.build_acpi_tables(gpa, |dsdt| {
+                                add_devices_to_dsdt_x64(
+                                    dsdt,
+                                    &self.chipset_cfg,
+                                    &self.chipset_capabilities,
+                                    enable_serial,
+                                    self.vmbus_server.is_some(),
+                                    &self.chipset_mmio,
+                                    self.virtio_mmio_region,
+                                    self.virtio_mmio_irq,
+                                    &self.pci_legacy_interrupts,
+                                )
+                            });
 
-                        loader::linux::AcpiTables {
-                            rsdp: tables.rsdp,
-                            tables: tables.tables,
-                        }
-                    },
-                )?
+                            loader::linux::AcpiTables {
+                                rsdp: tables.rsdp,
+                                tables: tables.tables,
+                            }
+                        })?
+                    }
+                }
             }
             #[cfg(guest_arch = "aarch64")]
             &LoadMode::Linux {
                 ref kernel,
                 ref initrd,
+                ref snp_bootshim,
                 ref cmdline,
                 enable_serial,
                 isolation,
@@ -3459,7 +3468,9 @@ impl LoadedVmInner {
             } => {
                 use openvmm_defs::config::LinuxDirectBootMode;
 
-                if isolation != openvmm_defs::config::LinuxIsolationConfig::None {
+                if isolation != openvmm_defs::config::LinuxIsolationConfig::None
+                    || snp_bootshim.is_some()
+                {
                     anyhow::bail!("SNP Linux loader configuration is not supported on aarch64");
                 }
                 let kernel_config = super::vm_loaders::linux::KernelConfig {
@@ -3467,7 +3478,6 @@ impl LoadedVmInner {
                     initrd,
                     cmdline,
                     mem_layout: &self.mem_layout,
-                    isolation: super::vm_loaders::linux::KernelIsolationConfig::None,
                     smbios,
                 };
 

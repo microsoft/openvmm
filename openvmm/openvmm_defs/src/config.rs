@@ -151,6 +151,8 @@ pub enum LoadMode {
     Linux {
         kernel: File,
         initrd: Option<File>,
+        /// Required for SNP Linux direct boot; absent for other boot paths.
+        snp_bootshim: Option<File>,
         cmdline: String,
         enable_serial: bool,
         isolation: LinuxIsolationConfig,

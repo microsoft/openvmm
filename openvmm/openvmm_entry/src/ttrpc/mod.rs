@@ -1178,6 +1178,7 @@ impl VmService {
                     LoadMode::Linux {
                         kernel,
                         initrd,
+                        snp_bootshim: None,
                         cmdline: boot.kernel_cmdline,
                         enable_serial: true,
                         isolation: openvmm_defs::config::LinuxIsolationConfig::None,
