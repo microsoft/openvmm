@@ -158,6 +158,31 @@ pub struct MappingManagerClient {
 static MAPPER_CACHE: ObjectCache<VaMapper> = ObjectCache::new();
 
 impl MappingManagerClient {
+    /// Changes direct-cache eligibility without changing VA mappings.
+    ///
+    /// Revocation completes only after previously admitted readers drain.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "production caller arrives with the dynamic RAM owner"
+        )
+    )]
+    pub async fn set_cache_eligibility(
+        &self,
+        range: MemoryRange,
+        eligible: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !range.is_empty() && range.end() <= self.max_addr,
+            "invalid cache range"
+        );
+        self.req_send
+            .call_failable(MappingRequest::SetCacheEligibility, (range, eligible))
+            .await?;
+        Ok(())
+    }
+
     /// Returns a secondary VA mapper for this guest memory.
     ///
     /// A *secondary* mapper is any host-side view of guest memory other than the
@@ -310,6 +335,7 @@ pub enum MappingRequest {
     UpgradeToEager(FailableRpc<MapperId, ()>),
     AddMapping(FailableRpc<MappingParams, ()>),
     RemoveMappings(Rpc<MemoryRange, ()>),
+    SetCacheEligibility(FailableRpc<(MemoryRange, bool), ()>),
     /// Returns all mappings that have [`MappingType::Ram`] type.
     GetDmaTargetMappings(Rpc<(), Vec<MappingParams>>),
     Inspect(inspect::Deferred),
@@ -323,6 +349,55 @@ struct MappingManagerTask {
     mappers: Mappers,
     #[inspect(skip)]
     fault_recv: futures::stream::Fuse<mesh::Receiver<(MapperId, MemoryRange)>>,
+    #[inspect(skip)]
+    cache_eligibility: CacheEligibility,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CacheEligibility {
+    excluded: Vec<MemoryRange>,
+}
+
+impl CacheEligibility {
+    pub(crate) fn permits(&self, start: u64, end: u64) -> bool {
+        !self
+            .excluded
+            .iter()
+            .any(|range| range.start() < end && start < range.end())
+    }
+
+    pub(crate) fn set(&mut self, range: MemoryRange, eligible: bool) {
+        if eligible {
+            let mut retained = Vec::new();
+            for old in self.excluded.drain(..) {
+                if !old.overlaps(&range) {
+                    retained.push(old);
+                    continue;
+                }
+                if old.start() < range.start() {
+                    retained.push(MemoryRange::new(old.start()..range.start()));
+                }
+                if range.end() < old.end() {
+                    retained.push(MemoryRange::new(range.end()..old.end()));
+                }
+            }
+            self.excluded = retained;
+        } else {
+            self.excluded.push(range);
+            self.excluded.sort_by_key(MemoryRange::start);
+            let mut merged: Vec<MemoryRange> = Vec::new();
+            for range in self.excluded.drain(..) {
+                if let Some(last) = merged.last_mut()
+                    && range.start() <= last.end()
+                {
+                    *last = MemoryRange::new(last.start()..last.end().max(range.end()));
+                } else {
+                    merged.push(range);
+                }
+            }
+            self.excluded = merged;
+        }
+    }
 }
 
 fn inspect_mappings(mappings: &Vec<Mapping>) -> impl '_ + Inspect {
@@ -545,6 +620,8 @@ pub enum MapperRequest {
     NoMapping(MemoryRange),
     /// Unmap the specified range and send a response when it's done.
     Unmap(Rpc<MemoryRange, ()>),
+    /// Change cache readiness, draining readers on revocation but retaining VA.
+    SetCacheEligibility(Rpc<(MemoryRange, bool), ()>),
     /// Mark this mapper as eager and respond when done. Sent after all
     /// replay `MapEager` Rpcs have completed, so the mapper task
     /// processes it after all replays.
@@ -559,6 +636,7 @@ impl MappingManagerTask {
             },
             mappings: Vec::new(),
             fault_recv: fault_recv.fuse(),
+            cache_eligibility: CacheEligibility::default(),
         }
     }
 
@@ -613,6 +691,30 @@ impl MappingManagerTask {
                     rpc.handle(async |range| self.remove_mappings(range).await)
                         .await
                 }
+                MappingRequest::SetCacheEligibility(rpc) => {
+                    rpc.handle_failable(async |(range, eligible)| {
+                        self.cache_eligibility.set(range, eligible);
+                        let senders: Vec<_> = self
+                            .mappers
+                            .mappers
+                            .iter()
+                            .map(|(_, mapper)| mapper.req_send.clone())
+                            .collect();
+                        let update = async move {
+                            let results = join_all(senders.into_iter().map(|send| async move {
+                                send.call(MapperRequest::SetCacheEligibility, (range, eligible))
+                                    .await
+                            }))
+                            .await;
+                            for result in results {
+                                result?;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        };
+                        self.with_fault_progress(update).await
+                    })
+                    .await
+                }
                 MappingRequest::GetDmaTargetMappings(rpc) => {
                     rpc.handle_sync(|()| self.get_dma_target_mappings())
                 }
@@ -640,6 +742,12 @@ impl MappingManagerTask {
         req_send: mesh::Sender<MapperRequest>,
         eager: bool,
     ) -> Result<MapperId, MappingError> {
+        for &range in &self.cache_eligibility.excluded {
+            req_send
+                .call(MapperRequest::SetCacheEligibility, (range, false))
+                .await
+                .map_err(|error| MappingError::new(range, std::io::Error::other(error)))?;
+        }
         let id = self.mappers.mappers.insert(MapperComm { req_send, eager });
         let mapper_id = MapperId(id);
         tracing::debug!(?id, eager, "adding mapper");
@@ -1915,6 +2023,121 @@ mod tests {
             mapping_type: MappingType::Ram,
             policy: MemoryPolicy::none(),
         }
+    }
+
+    #[pal_async::async_test]
+    async fn cache_revocation_retains_va_and_drains_readers(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+        use guestmem::cached::with_access;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (thread, driver) = pal_async::DefaultPool::spawn_on_thread("cache-readiness");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+        client.add_mapping(test_mapping(0, true)).await.unwrap();
+        client.add_mapping(test_mapping(4096, true)).await.unwrap();
+        let mapper = client.new_mapper(false).await.unwrap();
+        let memory = GuestMemory::new("cache-readiness", mapper.clone());
+        memory.write_plain(0, &123u64).unwrap();
+        let mut cache = memory.cache_range(0, 64);
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (closed_send, closed_recv) = mpsc::channel();
+        let (release_send, release_recv) = mpsc::channel();
+        let reader_mapper = mapper.clone();
+        let reader_memory = memory.clone();
+        let reader = std::thread::spawn(move || {
+            with_access(|scope| {
+                let access = cache.access(scope);
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+                entered_send.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reader_mapper.refresh_cache(scope, 0, 8).is_some() {
+                    assert!(Instant::now() < deadline, "cache admission stayed open");
+                    std::thread::yield_now();
+                }
+                // Lazy faults must progress while the revoke RPC drains this reader.
+                assert_eq!(reader_memory.read_plain::<u64>(4096).unwrap(), 0);
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+                closed_send.send(()).unwrap();
+                release_recv.recv().unwrap();
+            });
+            cache
+        });
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let revoke_client = client.clone();
+        let (done_send, done_recv) = mpsc::channel();
+        let revoke = std::thread::spawn(move || {
+            futures::executor::block_on(
+                revoke_client.set_cache_eligibility(MemoryRange::new(0..4096), false),
+            )
+            .unwrap();
+            done_send.send(()).unwrap();
+        });
+        closed_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            done_recv.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        release_send.send(()).unwrap();
+        let mut cache = reader.join().unwrap();
+        done_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        revoke.join().unwrap();
+        assert!(with_access(|scope| mapper.refresh_cache(scope, 0, 8)).is_none());
+        with_access(|scope| {
+            cache.access(scope).write_plain(0, &456u64).unwrap();
+        });
+        assert_eq!(memory.read_plain::<u64>(0).unwrap(), 456);
+        client
+            .set_cache_eligibility(MemoryRange::new(0..4096), true)
+            .await
+            .unwrap();
+        assert!(with_access(|scope| mapper.refresh_cache(scope, 0, 8)).is_some());
+        with_access(|scope| assert_eq!(cache.access(scope).read_plain::<u64>(0).unwrap(), 456));
+        drop(cache);
+        drop(memory);
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn cache_exclusions_replay_and_split(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+        use guestmem::cached::with_access;
+
+        let (thread, driver) = pal_async::DefaultPool::spawn_on_thread("cache-replay");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+        client
+            .set_cache_eligibility(MemoryRange::new(0..12288), false)
+            .await
+            .unwrap();
+        client
+            .set_cache_eligibility(MemoryRange::new(4096..8192), true)
+            .await
+            .unwrap();
+        for start in [0, 4096, 8192] {
+            client.add_mapping(test_mapping(start, true)).await.unwrap();
+        }
+        let mapper = client.new_mapper(true).await.unwrap();
+        let memory = GuestMemory::new("cache-replay", mapper.clone());
+        for (start, ready) in [(0, false), (4096, true), (8192, false)] {
+            assert_eq!(
+                with_access(|scope| mapper.refresh_cache(scope, start, 8)).is_some(),
+                ready
+            );
+            memory.write_plain(start, &42u64).unwrap();
+        }
+        assert!(with_access(|scope| mapper.refresh_cache(scope, 4096, 8192)).is_none());
+        drop(memory);
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        thread.join().unwrap();
     }
 
     #[pal_async::async_test]

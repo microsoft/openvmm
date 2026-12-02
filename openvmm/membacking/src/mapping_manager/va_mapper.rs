@@ -288,6 +288,7 @@ impl std::fmt::Debug for HostAccess {
 }
 
 mod mapping_state {
+    use super::super::manager::CacheEligibility;
     use super::CacheBacking;
     use super::CacheInvalidation;
     use super::HostAccess;
@@ -304,6 +305,7 @@ mod mapping_state {
     #[derive(Debug, Default)]
     pub(super) struct MappingState {
         mappings: RwLock<RangeMap<u64, MappingProps>>,
+        cache_eligibility: RwLock<CacheEligibility>,
         invalidation: Arc<CacheInvalidation>,
         /// Weak to avoid a reference cycle with the partition.
         host_access: OnceLock<HostAccess>,
@@ -316,6 +318,16 @@ mod mapping_state {
 
         pub(super) fn cache_backing(&self) -> CacheBacking {
             CacheBacking::dynamic(self.invalidation.clone())
+        }
+
+        pub(super) fn permits_cache(&self, start: u64, end: u64) -> bool {
+            self.cache_eligibility.read().permits(start, end)
+        }
+
+        pub(super) fn set_cache_eligibility(&self, range: MemoryRange, eligible: bool) {
+            let mut eligibility = self.cache_eligibility.write();
+            eligibility.set(range, eligible);
+            self.invalidation.invalidate();
         }
 
         pub(super) fn host_access(&self) -> Option<&HostAccess> {
@@ -406,17 +418,23 @@ struct MapperTask {
     inner: Arc<MapperInner>,
 }
 
-struct PendingUnmap {
+enum RetirementAction {
+    Unmap,
+    RetainMapping,
+}
+
+struct PendingRetirement {
     range: MemoryRange,
     rpc: Rpc<(), ()>,
     drain: LocalBoxFuture<'static, ()>,
+    action: RetirementAction,
 }
 
 impl MapperTask {
     async fn run(mut self, mut req_recv: mesh::Receiver<MapperRequest>, driver: DefaultDriver) {
         // Retirement closes admission first, then keeps servicing requests:
         // an admitted reader may need an unrelated lazy fault before it exits.
-        let mut pending: Option<PendingUnmap> = None;
+        let mut pending: Option<PendingRetirement> = None;
         loop {
             enum Event {
                 Request(Result<MapperRequest, mesh::RecvError>),
@@ -446,10 +464,12 @@ impl MapperTask {
                     // No admitted reader can still use this VA. Only now may
                     // the coordinator reclaim its backing after our reply.
                     let pending = pending.take().unwrap();
-                    self.inner
-                        .mapping
-                        .unmap(pending.range.start() as usize, pending.range.len() as usize)
-                        .expect("invalidate request should be valid");
+                    if matches!(pending.action, RetirementAction::Unmap) {
+                        self.inner
+                            .mapping
+                            .unmap(pending.range.start() as usize, pending.range.len() as usize)
+                            .expect("invalidate request should be valid");
+                    }
                     pending.rpc.complete(());
                     continue;
                 }
@@ -467,9 +487,10 @@ impl MapperTask {
                     self.inner.mappings.remove(range);
                     self.wake_waiters(range, None);
                     let mut timer = PolledTimer::new(&driver);
-                    pending = Some(PendingUnmap {
+                    pending = Some(PendingRetirement {
                         range,
                         rpc,
+                        action: RetirementAction::Unmap,
                         drain: async move {
                             guestmem::rcu()
                                 .synchronize(async |duration| {
@@ -480,13 +501,36 @@ impl MapperTask {
                         .boxed_local(),
                     });
                 }
+                MapperRequest::SetCacheEligibility(rpc) => {
+                    let ((range, eligible), rpc) = rpc.split();
+                    self.inner.mappings.set_cache_eligibility(range, eligible);
+                    if eligible || !self.inner.published.load(Ordering::Acquire) {
+                        rpc.complete(());
+                    } else {
+                        assert!(pending.is_none(), "mapping manager serializes retirement");
+                        let mut timer = PolledTimer::new(&driver);
+                        pending = Some(PendingRetirement {
+                            range,
+                            rpc,
+                            action: RetirementAction::RetainMapping,
+                            drain: async move {
+                                guestmem::rcu()
+                                    .synchronize(async |duration| {
+                                        timer.sleep(duration).await;
+                                    })
+                                    .await;
+                            }
+                            .boxed_local(),
+                        });
+                    }
+                }
                 MapperRequest::MapEager(rpc) => {
                     rpc.handle_failable_sync(|params| {
                         // Do not repopulate a retiring range before its readers drain.
-                        if pending
-                            .as_ref()
-                            .is_some_and(|p| p.range.overlaps(&params.range))
-                        {
+                        if pending.as_ref().is_some_and(|p| {
+                            matches!(p.action, RetirementAction::Unmap)
+                                && p.range.overlaps(&params.range)
+                        }) {
                             return Err(MappingError::new(
                                 params.range,
                                 std::io::Error::other("mapping is being retired"),
@@ -499,7 +543,9 @@ impl MapperTask {
                 MapperRequest::MapLazy(params) => {
                     tracing::debug!(range = %params.range, "lazy mapping received");
                     let (range, writable) = (params.range, params.writable);
-                    if pending.as_ref().is_some_and(|p| p.range.overlaps(&range)) {
+                    if pending.as_ref().is_some_and(|p| {
+                        matches!(p.action, RetirementAction::Unmap) && p.range.overlaps(&range)
+                    }) {
                         self.wake_waiters(range, None);
                         continue;
                     }
@@ -1157,6 +1203,11 @@ unsafe impl GuestMemoryAccess for VaMapper {
         let end = address
             .checked_add(len as u64)
             .filter(|&end| end <= self.inner.mapping.len() as u64)?;
+        // Cache readiness is independent of whether the retained VA is accessible.
+        // Use the unaligned byte extent rather than constructing a MemoryRange.
+        if !self.inner.mappings.permits_cache(address, end) {
+            return None;
+        }
         let mut cursor = address;
         let mut writable = true;
         let mappings = self.inner.mappings.read();

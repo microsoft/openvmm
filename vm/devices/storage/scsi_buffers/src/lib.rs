@@ -250,7 +250,8 @@ impl<const INLINE_CAPACITY: usize> LockedIoVecs<INLINE_CAPACITY> {
     }
 }
 
-impl<'a, const INLINE_CAPACITY: usize> LockedRange<'a> for LockedIoVecs<INLINE_CAPACITY> {
+// SAFETY: descriptors are only exposed through the owning LockedIoBuffers guard.
+unsafe impl<'a, const INLINE_CAPACITY: usize> LockedRange<'a> for LockedIoVecs<INLINE_CAPACITY> {
     fn push_sub_range(&mut self, sub_range: &'a [AtomicU8]) {
         self.0.push(sub_range.into());
     }
