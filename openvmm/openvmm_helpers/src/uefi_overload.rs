@@ -12,7 +12,7 @@ use std::path::Path;
 /// itself with: its `major.minor`, with major in the high byte.
 ///
 /// Returns `None` if the image has no version record.
-pub fn uefi_firmware_token(image: &[u8]) -> anyhow::Result<Option<u64>> {
+fn uefi_firmware_token(image: &[u8]) -> anyhow::Result<Option<u64>> {
     let Some(version) = loader::uefi::firmware_version::find_in_firmware_image(image)
         .context("invalid uefi firmware version record")?
     else {
@@ -27,7 +27,7 @@ pub fn uefi_firmware_token(image: &[u8]) -> anyhow::Result<Option<u64>> {
 ///
 /// Fails if the image's version record reports a firmware interface the
 /// loader doesn't support.
-pub fn uefi_overload_image(token: u64, image: Vec<u8>) -> anyhow::Result<UefiOverloadImage> {
+fn uefi_overload_image(token: u64, image: Vec<u8>) -> anyhow::Result<UefiOverloadImage> {
     if let Some(version) = loader::uefi::firmware_version::find_in_firmware_image(&image)
         .context("invalid uefi firmware version record")?
     {
@@ -52,11 +52,11 @@ pub fn uefi_overload_image(token: u64, image: Vec<u8>) -> anyhow::Result<UefiOve
 
 /// The legacy `LoadFirmware` token of OpenHCL 1.8, from before tokens tracked
 /// the UEFI version.
-pub const OPENHCL_1_8_TOKEN: u64 = 0x0108;
+const OPENHCL_1_8_TOKEN: u64 = 0x0108;
 
 /// Reads the UEFI image at `path` and builds the GED overload catalog it
 /// serves: the token it identifies itself with (if it has a version record)
-/// and [`OPENHCL_1_8_TOKEN`].
+/// and OpenHCL 1.8's legacy token.
 pub fn uefi_overload_images_from_file(path: &Path) -> anyhow::Result<Vec<UefiOverloadImage>> {
     let image = fs_err::read(path)?;
     let mut tokens = Vec::new();
