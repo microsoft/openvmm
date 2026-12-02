@@ -1095,6 +1095,7 @@ mod tests {
         let new_lazy_mapper = || {
             VaMapper::new(
                 req_send.clone(),
+                mm.client().fault_send.clone(),
                 SIZE,
                 None,
                 None,
@@ -1112,7 +1113,7 @@ mod tests {
         ));
 
         // Nor can the mapping be added while two mappers are present.
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1);
         let (send1, _recv1) = mesh::channel();
         task.add_mapper(send1, false).await.unwrap();
         let (send2, _recv2) = mesh::channel();
