@@ -440,6 +440,10 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// `address` is the address where the access failed. `len` is the remainder
     /// of the access; it is not necessarily the case that all `len` bytes are
     /// inaccessible in the bitmap or mapping.
+    /// If the OS cannot identify the precise address, `address` can be the
+    /// start of a memory operand that straddles the inaccessible page. Fault
+    /// resolution must account for the remaining range, not assume its first
+    /// page is necessarily the inaccessible one.
     ///
     /// Returns whether the faulting operation should be retried, failed, or that
     /// one of the fallback operations (e.g. `read_fallback`) should be called.
