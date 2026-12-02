@@ -3092,7 +3092,7 @@ async fn run_control_inner(
             hypervisor,
             cfg: vm_config,
             saved_state,
-            shared_memory,
+            guest_ram: shared_memory.map(openvmm_defs::worker::GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
         };

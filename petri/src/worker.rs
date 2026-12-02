@@ -34,7 +34,7 @@ impl Worker {
             hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
             cfg,
             saved_state,
-            shared_memory,
+            guest_ram: shared_memory.map(openvmm_defs::worker::GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
         };
