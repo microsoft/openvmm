@@ -346,7 +346,8 @@ Type 1 (System Information):
     family=<STRING>          product family (product_family)
 
 Type 4 (Processor Information):
-    version=<STRING>         processor version
+    version=<STRING>         processor version. On macOS UEFI boot, defaults
+                             to the host CPU brand string.
 
 Examples:
     --smbios type=1,manufacturer=Contoso,product="Virtual Machine"

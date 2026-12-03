@@ -375,6 +375,45 @@ fn smbios_config_from_cli(
     })
 }
 
+/// Fills in the SMBIOS identity that UEFI firmware reports from the host
+/// unless overridden: on macOS, the Type 4 processor version is the host CPU
+/// brand string.
+fn with_host_smbios_defaults(
+    mut smbios: Box<openvmm_defs::config::SmbiosConfig>,
+) -> Box<openvmm_defs::config::SmbiosConfig> {
+    if smbios.processor.version.is_none() {
+        smbios.processor.version = host_processor_version();
+    }
+    smbios
+}
+
+/// Queries the host CPU brand string for SMBIOS Type 4 (`Processor Version`)
+/// when the guest architecture matches the host architecture.
+fn host_processor_version() -> Option<String> {
+    cfg_select! {
+        target_os = "macos" => {
+            if !cfg!(guest_is_native) {
+                return None;
+            }
+            let raw = pal::unix::sysctl_by_name(c"machdep.cpu.brand_string").ok()?;
+            sanitize_smbios_processor_version(&raw).map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+/// Sanitizes raw host bytes into a printable ASCII, non-empty SMBIOS string.
+#[cfg_attr(not(any(test, target_os = "macos")), expect(dead_code))]
+fn sanitize_smbios_processor_version(raw: &[u8]) -> Option<&str> {
+    const MAX_SMBIOS_PROCESSOR_VERSION_LEN: usize = 64;
+    let bytes = raw.split(|&b| b == 0).next().unwrap_or(raw);
+    let s = std::str::from_utf8(bytes).ok()?.trim();
+    if s.is_empty() || !s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return None;
+    }
+    Some(s[..s.len().min(MAX_SMBIOS_PROCESSOR_VERSION_LEN)].trim_end())
+}
+
 async fn vm_config_from_command_line(
     spawner: impl Spawn,
     mesh: &VmmMesh,
@@ -1546,7 +1585,7 @@ async fn vm_config_from_command_line(
                 UefiConsoleModeCli::None => UefiConsoleMode::None,
             }),
             default_boot_always_attempt: *default_boot_always_attempt,
-            smbios,
+            smbios: with_host_smbios_defaults(smbios),
             enable_vmbus: !opt.no_vmbus,
             force_dma_bounce: *force_dma_bounce,
             enable_hv: !opt.no_hv,
@@ -3320,6 +3359,59 @@ mod tests {
     use std::fs::File;
     use test_with_tracing::test;
     use vm_resource::ResourceId;
+
+    #[test]
+    fn processor_version_sanitization() {
+        assert_eq!(
+            sanitize_smbios_processor_version(b"Apple M1 Ultra\0"),
+            Some("Apple M1 Ultra")
+        );
+        assert_eq!(
+            sanitize_smbios_processor_version(b"  Apple M1 Ultra  \n\0"),
+            Some("Apple M1 Ultra")
+        );
+        assert_eq!(sanitize_smbios_processor_version(b""), None);
+        assert_eq!(sanitize_smbios_processor_version(b"\0"), None);
+        assert_eq!(sanitize_smbios_processor_version(b"   \0"), None);
+        assert_eq!(
+            sanitize_smbios_processor_version(b"Apple M1\0extra"),
+            Some("Apple M1")
+        );
+        assert_eq!(sanitize_smbios_processor_version(b"Bad\x07Char\0"), None);
+        assert_eq!(sanitize_smbios_processor_version(b"Bad\xc2\xae\0"), None);
+
+        let long = [b'A'; 80];
+        assert_eq!(
+            sanitize_smbios_processor_version(&long).map(str::len),
+            Some(64)
+        );
+        let mut space_at_64 = vec![b'A'; 62];
+        space_at_64.extend_from_slice(b"   trailing");
+        assert_eq!(
+            sanitize_smbios_processor_version(&space_at_64).map(str::len),
+            Some(62)
+        );
+    }
+
+    #[test]
+    fn host_smbios_defaults_keep_overrides() {
+        let mut smbios = Box::<openvmm_defs::config::SmbiosConfig>::default();
+        smbios.processor.version = Some("Contoso CPU".into());
+        assert_eq!(
+            with_host_smbios_defaults(smbios)
+                .processor
+                .version
+                .as_deref(),
+            Some("Contoso CPU")
+        );
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", guest_is_native))]
+    fn macos_host_processor_version_is_populated() {
+        let smbios = with_host_smbios_defaults(Default::default());
+        assert!(!smbios.processor.version.unwrap().is_empty());
+    }
 
     /// The same boot flags give the same ACPI power button with and without
     /// `--restore-snapshot`.
