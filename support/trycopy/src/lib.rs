@@ -495,12 +495,12 @@ impl MemoryError {
     fn from_last_failure(src: Option<*const u8>, dest: *mut u8, len: usize) -> Self {
         let failure = LAST_ACCESS_FAILURE.get();
         let access = failure.access;
-        let locate = |address: *mut u8, is_write: Option<bool>| {
+        let locate = |address: usize, is_write: Option<bool>| {
             let source_offset = src.and_then(|src| {
-                let offset = address.addr().wrapping_sub(src.addr());
+                let offset = address.wrapping_sub(src.addr());
                 (offset < len).then_some((offset, false))
             });
-            let offset = address.addr().wrapping_sub(dest.addr());
+            let offset = address.wrapping_sub(dest.addr());
             let dest_offset = (offset < len).then_some((offset, true));
             if is_write == Some(false) {
                 source_offset.or(dest_offset)
@@ -509,10 +509,11 @@ impl MemoryError {
             }
         };
         let reported_address_is_valid = !failure.address.is_null()
-            && (failure.address.addr().wrapping_sub(access.address.addr()) < access.width
-                || matches!(access.kind, AccessKind::Copy) && failure.address == access.copy_dest);
+            && (failure.address.addr().wrapping_sub(access.address) < access.width
+                || matches!(access.kind, AccessKind::Copy)
+                    && failure.address.addr() == access.copy_dest);
         let (offset, is_write) = if let Some(position) = reported_address_is_valid
-            .then(|| locate(failure.address, failure.is_write))
+            .then(|| locate(failure.address.addr(), failure.is_write))
             .flatten()
         {
             position
@@ -527,7 +528,7 @@ impl MemoryError {
             };
             locate(address, direction).unwrap_or_else(|| {
                 panic!(
-                    "invalid recovered address: {:p} src: {src:?} dest: {dest:p} len: {len:#x}",
+                    "invalid recovered address: {:#x} src: {src:?} dest: {dest:p} len: {len:#x}",
                     address
                 )
             })
@@ -585,10 +586,10 @@ impl AccessFailure {
             address: std::ptr::null_mut(),
             is_write: None,
             access: FaultingAccess {
-                address: std::ptr::null_mut(),
+                address: 0,
                 width: 1,
                 kind: AccessKind::Read,
-                copy_dest: std::ptr::null_mut(),
+                copy_dest: 0,
             },
             #[cfg(unix)]
             si_signo: 0,
@@ -613,10 +614,12 @@ enum AccessKind {
 
 #[derive(Copy, Clone)]
 struct FaultingAccess {
-    address: *mut u8,
+    /// Reconstructed operand address. Only compared, never dereferenced.
+    address: usize,
     width: usize,
     kind: AccessKind,
-    copy_dest: *mut u8,
+    /// Destination address for copies. Only compared, never dereferenced.
+    copy_dest: usize,
 }
 
 thread_local! {
@@ -961,17 +964,15 @@ fn recover(context: &mut Context, mut failure: AccessFailure) -> bool {
                 _ => unreachable!("invalid recovery descriptor"),
             };
             failure.access = FaultingAccess {
-                address: std::ptr::without_provenance_mut(
-                    get_context_register(context, r.base)
-                        .wrapping_add(get_context_register(context, r.index))
-                        .wrapping_add_signed(r.displacement as isize),
-                ),
+                address: get_context_register(context, r.base)
+                    .wrapping_add(get_context_register(context, r.index))
+                    .wrapping_add_signed(r.displacement as isize),
                 width: r.width as usize,
                 kind,
                 copy_dest: if matches!(kind, AccessKind::Copy) {
-                    std::ptr::without_provenance_mut(get_context_register(context, r.value))
+                    get_context_register(context, r.value)
                 } else {
-                    std::ptr::null_mut()
+                    0
                 },
             };
             failure.is_write = match kind {
@@ -1516,7 +1517,7 @@ mod tests {
                 let failure = LAST_ACCESS_FAILURE.get();
                 assert_eq!(failure.trapno, 13);
                 assert!(failure.address.is_null());
-                assert_eq!(failure.access.address, address.cast());
+                assert_eq!(failure.access.address, address.addr());
                 let error = super::MemoryError::from_last_failure(
                     Some(address.cast()),
                     std::ptr::null_mut(),
@@ -1529,7 +1530,7 @@ mod tests {
             try_write64(address, 0x0123456789abcdef).unwrap_err();
             let failure = LAST_ACCESS_FAILURE.get();
             assert_eq!(failure.trapno, 13);
-            assert_eq!(failure.access.address, address.cast());
+            assert_eq!(failure.access.address, address.addr());
             let error = super::MemoryError::from_last_failure(None, address.cast(), 8);
             assert_eq!(error.offset(), 0);
             assert!(error.is_write);
