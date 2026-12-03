@@ -51,6 +51,7 @@ use openvmm_defs::microvm::MachineProfile;
 use openvmm_defs::microvm::MicrovmFilesystemAccess;
 use openvmm_defs::microvm::MicrovmFilesystemChildKind;
 use openvmm_defs::microvm::MicrovmSandboxBlockRole;
+use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_ttrpc_vmservice as vmservice;
 use pal_async::DefaultDriver;
@@ -822,8 +823,8 @@ pub(super) async fn create(
             }],
             distances: Vec::new(),
         },
-        chipset: chipset.chipset,
         disable_guest_memory_locking: opt.force_guest_memory_bounce,
+        chipset: chipset.chipset,
         processor_topology: ProcessorTopologyConfig {
             proc_count: opt.processors,
             vps_per_socket: None,
@@ -897,8 +898,13 @@ pub(super) async fn create(
             hypervisor,
             cfg: config,
             saved_state,
-            shared_memory,
-            shared_memory_copy_on_write: worker_restore.shared_memory_copy_on_write,
+            guest_ram: shared_memory.map(|fd| {
+                if worker_restore.shared_memory_copy_on_write {
+                    GuestRamSource::MapPrivate(fd)
+                } else {
+                    GuestRamSource::MapShared(fd)
+                }
+            }),
             snapshot_restore_guards: worker_restore.guards,
             snapshot_boundary_requests,
             snapshot_ready,

@@ -1324,7 +1324,7 @@ impl InitializedVm {
         let device_assignment_msi_iova_range =
             resolve_device_assignment_msi_iova_range(platform_info.device_assignment_msi_iova);
         let lazy_memory_registration =
-            microvm::uses_lazy_memory_registration(&cfg, shared_memory.as_ref());
+            microvm::uses_lazy_memory_registration(&cfg, guest_ram.as_ref());
         let user_mode_memory_faults = !lazy_memory_registration;
 
         #[cfg(guest_arch = "x86_64")]

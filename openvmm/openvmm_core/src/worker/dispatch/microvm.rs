@@ -21,7 +21,6 @@ use hvdef::Vtl;
 use membacking::FileMappingMode;
 use membacking::GuestMemoryBuilder;
 use membacking::Mappable;
-use membacking::SharedMemoryBacking;
 use memory_range::MemoryRange;
 use mesh::MeshPayload;
 use mesh::error::RemoteError;
@@ -31,6 +30,7 @@ use openvmm_defs::microvm::MachineProfile;
 use openvmm_defs::microvm::MicrovmConfig;
 use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VmWorkerParameters;
 use std::sync::Arc;
 use virtio::VirtioMmioDevice;
@@ -780,7 +780,7 @@ fn coalesce_adjacent_ranges(ranges: &[MemoryRange]) -> anyhow::Result<Vec<Memory
 
 pub(super) fn uses_lazy_memory_registration(
     cfg: &Manifest,
-    shared_memory: Option<&SharedMemoryBacking>,
+    guest_ram: Option<&GuestRamSource>,
 ) -> bool {
     #[cfg(all(windows, feature = "virt_whp"))]
     let has_vpci_resources = !cfg.vpci_resources.is_empty();
@@ -798,7 +798,7 @@ pub(super) fn uses_lazy_memory_registration(
         && cfg.microvm.restore_memory_ranges.is_empty()
         && !has_vpci_resources
         && !prefetch_memory
-        && shared_memory.is_some_and(SharedMemoryBacking::is_copy_on_write)
+        && matches!(guest_ram, Some(GuestRamSource::MapPrivate(_)))
 }
 
 /// Returns the number of virtio-mmio slots that the memory layout allocates.
