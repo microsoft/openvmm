@@ -14,9 +14,9 @@ mod restore;
 mod verify;
 
 pub(crate) use config::MicrovmConfigBuilder;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "ttrpc", feature = "grpc")))]
 pub(crate) use console::MICROVM_CONSOLE_ATTACHMENT_KIND;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "ttrpc", feature = "grpc")))]
 pub(crate) use console::MICROVM_CONSOLE_STABLE_ID;
 pub(crate) use console::MICROVM_CONSOLE_TCP_REFUSED;
 #[cfg(any(feature = "ttrpc", feature = "grpc"))]
