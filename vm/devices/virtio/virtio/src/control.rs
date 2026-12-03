@@ -84,6 +84,10 @@ impl RemoteDeviceControl {
     pub fn reset(&self) {
         self.control.reset();
     }
+
+    pub fn needs_reset(&self) -> bool {
+        self.control.0.state.lock().needs_reset
+    }
 }
 
 impl VirtioDeviceControl {

@@ -1383,6 +1383,7 @@ struct TestDevice {
 enum ResetFault {
     Error,
     RequestReset,
+    QueueShutdown,
 }
 
 impl TestDevice {
@@ -1508,6 +1509,11 @@ impl VirtioDevice for TestDevice {
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
+        if matches!(self.next_reset_fault, Some(ResetFault::QueueShutdown)) {
+            self.next_reset_fault = None;
+            self.config.control.request_reset();
+            return None;
+        }
         let idx = idx as usize;
         if idx >= self.workers.len() || !self.workers[idx].has_state() {
             return None;
@@ -1522,6 +1528,7 @@ impl VirtioDevice for TestDevice {
         match self.next_reset_fault.take() {
             Some(ResetFault::Error) => anyhow::bail!("injected reset failure"),
             Some(ResetFault::RequestReset) => self.config.control.request_reset(),
+            Some(ResetFault::QueueShutdown) => panic!("queue shutdown was skipped"),
             None => (),
         }
         Ok(())
@@ -1766,9 +1773,12 @@ async fn failed_reset_or_request_during_reset_survives_status_completion(driver:
         (ResetFault::Error, false),
         (ResetFault::RequestReset, false),
         (ResetFault::RequestReset, true),
+        (ResetFault::QueueShutdown, true),
     ] {
-        let (mut device, control) =
-            mmio_config_test_device(&driver, |d| d.next_reset_fault = Some(fault));
+        let (mut device, control) = mmio_config_test_device(&driver, |d| {
+            d.traits.max_queues = 1;
+            d.next_reset_fault = Some(fault);
+        });
         let ready = VIRTIO_ACKNOWLEDGE | VIRTIO_DRIVER | VIRTIO_FEATURES_OK | VIRTIO_DRIVER_OK;
         write_status(&mut device, 112, &ready.to_le_bytes()).await;
         assert_eq!(device.read_u32(112), ready);

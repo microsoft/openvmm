@@ -118,8 +118,8 @@ impl VhostUserDeviceServer {
         socket: VhostUserSocket,
     ) -> anyhow::Result<()> {
         let result = self.handle_connection(driver, &socket).await;
-        self.stop_all_queues().await;
         self.control.reset();
+        self.stop_all_queues().await;
         let reset = self.device.reset().await;
         result.and(reset)
     }
@@ -542,9 +542,13 @@ impl VhostUserDeviceServer {
             }
 
             VhostUserRequestCode::RESET_DEVICE => {
-                self.stop_all_queues().await;
                 self.control.reset();
+                self.stop_all_queues().await;
                 self.device.reset().await?;
+                anyhow::ensure!(
+                    !self.control.needs_reset(),
+                    "device still needs reset after queue shutdown and reset"
+                );
                 state.reset(&self.device.traits());
                 maybe_ack(socket, hdr, state).await?;
             }

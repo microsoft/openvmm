@@ -255,10 +255,10 @@ impl DeviceTask {
     }
 
     async fn reset(&mut self) {
-        self.stop_all_queues().await;
-        // Retire pre-reset requests only. A failure (or independent device
-        // request) during reset belongs to the new transport state.
+        // Queue shutdown is part of reset. Preserve requests raised by
+        // stop_queue as well as by the device reset hook.
         self.control.reset();
+        self.stop_all_queues().await;
         if let Err(err) = self.device.reset().await {
             tracelimit::error_ratelimited!(
                 error = &*err as &dyn std::error::Error,
