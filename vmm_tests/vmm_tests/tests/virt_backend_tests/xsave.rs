@@ -10,9 +10,9 @@ use virt::Partition;
 use virt::Processor;
 use virt::vp::AccessVpState as _;
 use virt::x86::vp::Xsave;
-use x86defs::xsave::X86X_XSAVE_LEGACY_FEATURES;
 use x86defs::xsave::XSAVE_LEGACY_LEN;
 use x86defs::xsave::XSAVE_VARIABLE_OFFSET;
+use x86defs::xsave::XsaveFeatures;
 
 /// The XCOMP_BV bit that marks a compacted XSAVE area.
 const XCOMP_COMPRESSED: u64 = x86defs::xsave::XsaveFeatures::new()
@@ -65,7 +65,7 @@ fn refuses_a_short_or_malformed_xsave_area(
     // a host that has it, in XSTATE_BV and XCOMP_BV, so that the header places
     // it right after itself, are refused when they end before the component
     // does, and restore when they end where it does.
-    if let Some(component) = (xsave.features & !X86X_XSAVE_LEGACY_FEATURES).lowest_one() {
+    if let Some(component) = (xsave.features & !XsaveFeatures::LEGACY.into_bits()).lowest_one() {
         let size = xsave.feature_info[component as usize].len as usize;
         let end = (XSAVE_VARIABLE_OFFSET + size).div_ceil(size_of::<u64>());
         let selecting = |words| {
