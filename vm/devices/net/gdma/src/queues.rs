@@ -40,6 +40,11 @@ use zerocopy::KnownLayout;
 // Offset the queue IDs seen by the guest.
 const ID_OFFSET: usize = 24;
 
+const MAX_SQS: usize = 64;
+const MAX_RQS: usize = 64;
+const MAX_CQS: usize = 128;
+const MAX_EQS: usize = 64;
+
 #[derive(Inspect)]
 struct CqEq<T> {
     #[inspect(skip)]
@@ -310,10 +315,10 @@ impl Queues {
         Self {
             gm,
             driver,
-            sqs: [(); 64].map(|_| Mutex::new(None)).into(),
-            rqs: [(); 64].map(|_| Mutex::new(None)).into(),
-            cqs: [(); 128].map(|_| Mutex::new(None)).into(),
-            eqs: [(); 64].map(|_| Mutex::new(None)).into(),
+            sqs: [(); MAX_SQS].map(|_| Mutex::new(None)).into(),
+            rqs: [(); MAX_RQS].map(|_| Mutex::new(None)).into(),
+            cqs: [(); MAX_CQS].map(|_| Mutex::new(None)).into(),
+            eqs: [(); MAX_EQS].map(|_| Mutex::new(None)).into(),
             msis,
         }
     }
@@ -560,10 +565,10 @@ mod tests {
         let pool = DefaultPool::new();
         let queues = helper::queues(&pool, None);
         for (ty, capacity, count) in [
-            (GdmaQueueType::GDMA_SQ, 64, queues.max_sqs()),
-            (GdmaQueueType::GDMA_RQ, 64, queues.max_rqs()),
-            (GdmaQueueType::GDMA_CQ, 128, queues.max_cqs()),
-            (GdmaQueueType::GDMA_EQ, 64, queues.max_eqs()),
+            (GdmaQueueType::GDMA_SQ, MAX_SQS, queues.max_sqs()),
+            (GdmaQueueType::GDMA_RQ, MAX_RQS, queues.max_rqs()),
+            (GdmaQueueType::GDMA_CQ, MAX_CQS, queues.max_cqs()),
+            (GdmaQueueType::GDMA_EQ, MAX_EQS, queues.max_eqs()),
         ] {
             assert_eq!(count as usize, capacity, "{ty:?}");
             let allocate = || match ty {
