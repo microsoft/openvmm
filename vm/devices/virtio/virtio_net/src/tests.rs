@@ -39,12 +39,14 @@ use test_with_tracing::test;
 use virtio::QueueResources;
 use virtio::VirtioDevice;
 use virtio::queue::QueueParams;
+use virtio::queue::QueueState;
 use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::queue::DescriptorFlags;
 use virtio::test_helpers::init_avail_ring;
 use virtio::test_helpers::init_used_ring;
 use virtio::test_helpers::make_available;
 use virtio::test_helpers::read_used;
+use virtio::test_helpers::read_used_idx;
 use virtio::test_helpers::wait_for_used;
 use virtio::test_helpers::write_descriptor;
 use vmcore::interrupt::Interrupt;
@@ -583,6 +585,14 @@ impl TestHarness {
         &mut self,
         features: VirtioDeviceFeatures,
     ) -> MockQueueHandle {
+        self.start_and_get_handle(features, [None; 2]).await
+    }
+
+    async fn start_and_get_handle(
+        &mut self,
+        features: VirtioDeviceFeatures,
+        states: [Option<QueueState>; 2],
+    ) -> MockQueueHandle {
         let rx_interrupt = Interrupt::from_event(self.rx_interrupt_event.clone());
         let tx_interrupt = Interrupt::from_event(self.tx_interrupt_event.clone());
 
@@ -603,7 +613,7 @@ impl TestHarness {
                     guest_memory: self.mem.clone(),
                 },
                 &features,
-                None,
+                states[0],
             )
             .await
             .unwrap();
@@ -625,7 +635,7 @@ impl TestHarness {
                     guest_memory: self.mem.clone(),
                 },
                 &features,
-                None,
+                states[1],
             )
             .await
             .unwrap();
@@ -1632,6 +1642,63 @@ async fn disable_and_reenable(driver: DefaultDriver) {
     let (used_id, _) = harness.wait_for_used().await;
     assert_eq!(used_id, 0);
     drop(handle);
+}
+
+#[async_test]
+async fn queue_progress_survives_stop_and_start(driver: DefaultDriver) {
+    for stop_order in [[0, 1], [1, 0]] {
+        let mut harness = TestHarness::new(&driver);
+        let mut handle = harness.enable_and_get_handle().await;
+
+        for _ in 0..=QUEUE_SIZE {
+            harness.post_tx_and_signal(0, 64);
+            assert_eq!(harness.wait_for_used().await, (0, 0));
+            harness.post_rx_buffer_and_signal(0, 1500);
+            handle.wait_for_rx_pending().await;
+            handle.inject_rx_packet(b"before pause");
+            assert_eq!(
+                harness.wait_for_rx_used().await,
+                (0, NET_HEADER_SIZE + b"before pause".len() as u32)
+            );
+        }
+
+        let mut states = [None; 2];
+        for idx in stop_order {
+            states[idx as usize] = harness.device.stop_queue(idx).await;
+            assert_eq!(harness.device.stop_queue(idx).await, None);
+        }
+        drop(handle);
+        handle = harness
+            .start_and_get_handle(VirtioDeviceFeatures::new(), states)
+            .await;
+        harness.settle().await;
+
+        assert_eq!(read_used_idx(&harness.mem, TX_USED_ADDR), QUEUE_SIZE + 1);
+        assert_eq!(read_used_idx(&harness.mem, RX_USED_ADDR), QUEUE_SIZE + 1);
+        assert!(
+            handle.take_tx_avail_log().is_empty(),
+            "completed transmits must not be replayed"
+        );
+        assert!(
+            handle.rx_pending.lock().is_empty(),
+            "completed receive buffers must not be reposted"
+        );
+
+        harness.post_tx_and_signal(2, 64);
+        assert_eq!(harness.wait_for_used().await, (2, 0));
+        assert_eq!(read_used_idx(&harness.mem, TX_USED_ADDR), QUEUE_SIZE + 2);
+
+        let gpa = harness.post_rx_buffer_and_signal(1, 1500);
+        handle.wait_for_rx_pending().await;
+        handle.inject_rx_packet(b"after resume");
+        assert_eq!(
+            harness.wait_for_rx_used().await,
+            (1, NET_HEADER_SIZE + b"after resume".len() as u32)
+        );
+        assert_eq!(read_used_idx(&harness.mem, RX_USED_ADDR), QUEUE_SIZE + 2);
+        assert_rx_payload(&harness.mem, gpa, b"after resume");
+        harness.disable().await;
+    }
 }
 
 /// Queue recreation must reuse the receive-offload policy negotiated when the
