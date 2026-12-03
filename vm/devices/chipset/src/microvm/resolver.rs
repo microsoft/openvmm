@@ -67,7 +67,7 @@ impl AsyncResolveResource<ChipsetDeviceHandleKind, MicrovmPortbHandle> for Micro
             .resolve::<TimeSampleSourceKind, _>(PlatformResource.into_resource(), ())
             .await
             .map_err(ResolveMicrovmPortbError::ResolveTimeSampleSource)?;
-        let portb = MicrovmPortb::new(io.0.into_io(), resource.generation_id, resource.time_abi)
+        let portb = MicrovmPortb::new(io.0, resource.generation_id, resource.time_abi)
             .with_output_drain(resource.output_drain)
             .with_time_sample_source(source.0);
         Ok(portb.into())

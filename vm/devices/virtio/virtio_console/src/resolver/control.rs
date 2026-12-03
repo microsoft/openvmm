@@ -77,5 +77,5 @@ async fn resolve_backend(
             },
         )
         .await?;
-    Ok(io.0.into_io())
+    Ok(io.0)
 }
