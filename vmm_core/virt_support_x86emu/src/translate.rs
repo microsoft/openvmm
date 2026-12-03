@@ -9,19 +9,13 @@ use guestmem::GuestMemory;
 use hvdef::hypercall::TranslateGvaControlFlagsX64;
 use hvdef::hypercall::TranslateGvaResultCode;
 use thiserror::Error;
+use x86defs::Cr0;
+use x86defs::Cr4;
+use x86defs::Efer;
 use x86defs::LargePde;
 use x86defs::Pte;
 use x86defs::RFlags;
 use x86defs::SegmentRegister;
-use x86defs::X64_CR0_PG;
-use x86defs::X64_CR0_WP;
-use x86defs::X64_CR4_LA57;
-use x86defs::X64_CR4_PAE;
-use x86defs::X64_CR4_PSE;
-use x86defs::X64_CR4_SMAP;
-use x86defs::X64_CR4_SMEP;
-use x86defs::X64_EFER_LMA;
-use x86defs::X64_EFER_NXE;
 use x86defs::is_canonical_address;
 
 /// Registers needed to walk the page table.
@@ -181,12 +175,12 @@ pub fn translate_gva_to_gpa(
 ) -> Result<TranslateResult, Error> {
     tracing::trace!(gva, ?registers, ?flags, "translating gva");
 
-    let long_mode = registers.efer & X64_EFER_LMA != 0;
+    let long_mode = Efer::from(registers.efer).lma();
     // Truncate the address if operating in 32-bit mode.
     let gva = if long_mode { gva } else { gva as u32 as u64 };
 
     // If paging is disabled, just return the GVA as the GPA.
-    if registers.cr0 & X64_CR0_PG == 0 {
+    if !Cr0::from(registers.cr0).pg() {
         return Ok(TranslateResult {
             gpa: gva,
             cache_info: TranslateCachingInfo::NoPaging,
@@ -197,7 +191,7 @@ pub fn translate_gva_to_gpa(
     let large_pte;
     if long_mode {
         large_pte = true;
-        address_bits = if registers.cr4 & X64_CR4_LA57 != 0 {
+        address_bits = if Cr4::from(registers.cr4).la57() {
             57
         } else {
             48
@@ -206,7 +200,7 @@ pub fn translate_gva_to_gpa(
         if !is_canonical_address(gva, address_bits) {
             return Err(Error::NonCanonicalAddress);
         }
-    } else if registers.cr4 & X64_CR4_PAE != 0 {
+    } else if Cr4::from(registers.cr4).pae() {
         large_pte = true;
         // Only 32 bits are used from the input address; higher bits are zeroed
         // above. Bits 30..32 are used on x86 to index into the PDP table, but
@@ -233,12 +227,12 @@ pub fn translate_gva_to_gpa(
 
     let pae = !long_mode && large_pte;
     let check_write = flags.validate_write
-        && (user_access || !supervisor_access || registers.cr0 & X64_CR0_WP != 0);
+        && (user_access || !supervisor_access || Cr0::from(registers.cr0).wp());
     let mut no_user_access = supervisor_access
-        && ((flags.validate_execute && registers.cr4 & X64_CR4_SMEP != 0)
+        && ((flags.validate_execute && Cr4::from(registers.cr4).smep())
             || ((flags.validate_read || flags.validate_write)
                 && !flags.override_smap
-                && registers.cr4 & X64_CR4_SMAP != 0
+                && Cr4::from(registers.cr4).smap()
                 && (flags.enforce_smap || !RFlags::from(registers.rflags).alignment_check())));
 
     let mut gpa_base = if pae {
@@ -308,7 +302,7 @@ pub fn translate_gva_to_gpa(
                     return Err(Error::InvalidPageTableFlags);
                 }
             } else if (pae && pte.available1() != 0)
-                || (large_pte && registers.efer & X64_EFER_NXE == 0 && pte.no_execute())
+                || (large_pte && !Efer::from(registers.efer).nxe() && pte.no_execute())
             {
                 return Err(Error::InvalidPageTableFlags);
             }
@@ -318,7 +312,7 @@ pub fn translate_gva_to_gpa(
                 return Err(Error::InvalidPageTableFlags);
             }
             let done = remaining_bits == 12
-                || (!pae_pdpte && (large_pte || registers.cr4 & X64_CR4_PSE != 0) && pte.pat());
+                || (!pae_pdpte && (large_pte || Cr4::from(registers.cr4).pse()) && pte.pat());
             if done && large_pte && remaining_bits > 12 {
                 let reserved_address_bits = ((1u64 << remaining_bits) - 1) & !0x1fff;
                 if gpa_base & reserved_address_bits != 0 {
@@ -456,9 +450,13 @@ mod tests {
         gm.write_plain(0x2000, &entry.with_pfn(3)).unwrap();
         gm.write_plain(0x3008, &entry.with_pfn(4)).unwrap();
         let registers = TranslationRegisters {
-            cr0: X64_CR0_PG | x86defs::X64_CR0_PE | X64_CR0_WP,
-            cr4: X64_CR4_PAE,
-            efer: X64_EFER_NXE,
+            cr0: Cr0::new()
+                .with_pg(true)
+                .with_pe(true)
+                .with_wp(true)
+                .into_bits(),
+            cr4: Cr4::new().with_pae(true).into_bits(),
+            efer: Efer::new().with_nxe(true).into_bits(),
             cr3: 0x1020,
             rflags: 0,
             ss: SegmentRegister {
@@ -512,7 +510,7 @@ mod tests {
                         .attributes
                         .set_descriptor_privilege_level(if user_mode { 3 } else { 0 });
                     if !write_protect {
-                        registers.cr0 &= !X64_CR0_WP;
+                        registers.cr0 = Cr0::from(registers.cr0).with_wp(false).into_bits();
                     }
                     let result = translate_gva_to_gpa(
                         &gm,
@@ -604,7 +602,7 @@ mod tests {
                     .with_read_write(true)
                     .with_user(true);
                 let leaf_address = if long_mode {
-                    registers.efer |= X64_EFER_LMA;
+                    registers.efer = Efer::from(registers.efer).with_lma(true).into_bits();
                     registers.cr3 = 0x1000;
                     gm.write_plain(0x1000, &entry.with_pfn(2)).unwrap();
                     0x3000
@@ -639,9 +637,9 @@ mod tests {
             registers.ss.attributes.set_descriptor_privilege_level(0);
             registers.efer = 0;
             registers.cr4 |= if mode == TranslateMode::Execute {
-                X64_CR4_SMEP
+                Cr4::new().with_smep(true).into_bits()
             } else {
-                X64_CR4_SMAP
+                Cr4::new().with_smap(true).into_bits()
             };
             let flags = translation_flags(mode);
             assert!(matches!(
@@ -677,7 +675,7 @@ mod tests {
             }
         }
         let (gm, mut registers) = pae_memory();
-        registers.efer |= X64_EFER_LMA;
+        registers.efer = Efer::from(registers.efer).with_lma(true).into_bits();
         let mut support = Support { gm, registers };
         let Err(error) =
             emulate_translate_gva(&mut support, 0x0000_8000_0000_0000, TranslateMode::Read)
@@ -703,9 +701,9 @@ mod tests {
             let (_, mut registers) = pae_memory();
             let gm = GuestMemory::allocate(0x7000);
             registers.cr3 = 0x1000;
-            registers.efer |= X64_EFER_LMA;
+            registers.efer = Efer::from(registers.efer).with_lma(true).into_bits();
             if la57 {
-                registers.cr4 |= X64_CR4_LA57;
+                registers.cr4 = Cr4::from(registers.cr4).with_la57(true).into_bits();
             }
             let entry = Pte::new()
                 .with_present(true)
@@ -744,12 +742,12 @@ mod tests {
                 ),
                 Err(Error::PrivilegeViolation),
             ));
-            registers.efer &= !X64_EFER_NXE;
+            registers.efer = Efer::from(registers.efer).with_nxe(false).into_bits();
             assert!(matches!(
                 translate_gva_to_gpa(&gm, gva, &registers, read.clone()),
                 Err(Error::InvalidPageTableFlags),
             ));
-            registers.efer |= X64_EFER_NXE;
+            registers.efer = Efer::from(registers.efer).with_nxe(true).into_bits();
             gm.write_plain(root_entry, &entry.with_pfn(2).with_pat(true))
                 .unwrap();
             assert!(matches!(

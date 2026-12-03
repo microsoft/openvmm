@@ -80,7 +80,7 @@ rust-version = "1.97"
 edition = "2024"
 # The canonical OpenVMM version. It remains at the most recently released
 # version until a reviewed pull request selects the next release.
-version = "0.5.0"
+version = "0.6.0"
 
 [workspace.dependencies]
 xtask_fuzz = { path = "xtask/xtask_fuzz" }
@@ -186,6 +186,7 @@ powershell_builder = { path = "support/powershell_builder" }
 resource_dll_parser = { path = "support/resource_dll_parser" }
 safe_intrinsics = { path = "support/safe_intrinsics" }
 safeatomic = { path = "support/safeatomic" }
+sandbox = { path = "support/sandbox" }
 serde_helpers = { path = "support/serde_helpers" }
 sev_guest_device = { path = "support/sev_guest_device" }
 sev_guest_device_tio = { path = "support/sev_guest_device/sev_guest_device_tio" }
@@ -563,7 +564,6 @@ serde_json = { version = "1.0", default-features = false }
 serde_yaml = "0.9"
 toml_edit = "0.23"
 urlencoding = "2.1.3"
-wchar = "0.11"
 widestring = "1.0"
 # We add the derive feature here since the vast majority of our crates use it.
 zerocopy = { version = "0.8.25", features = ["derive"]}

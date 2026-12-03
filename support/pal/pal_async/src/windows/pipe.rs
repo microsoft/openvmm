@@ -62,25 +62,20 @@ pub struct PolledPipe {
 }
 
 impl PolledPipe {
-    /// Configures a pipe file for polled use.
+    /// Configures a pipe for polled use.
     ///
-    /// Due to platform limitations, this will fail for unidirectional pipes on
-    /// older versions of Windows and on unbuffered pipes.
-    pub fn new(driver: &(impl ?Sized + Driver), file: File) -> io::Result<Self> {
+    /// Due to platform limitations, this will fail on unbuffered pipes and on
+    /// versions of Windows older than Windows 11 or Windows Server 2022.
+    pub fn new(driver: &(impl ?Sized + Driver), file: impl Into<OwnedHandle>) -> io::Result<Self> {
+        let file = File::from(file.into());
         let message_mode = file.get_pipe_state()? & PIPE_READMODE_MESSAGE != 0;
         Self::new_internal(driver, file, message_mode)
     }
 
     /// Creates a connected pair of polled pipes, returning (read pipe, write pipe).
     pub fn pair(driver: &(impl ?Sized + Driver)) -> io::Result<(Self, Self)> {
-        let (a, b) = Self::file_pair()?;
-        Ok((Self::new(driver, a)?, Self::new(driver, b)?))
-    }
-
-    /// Creates a connected pair of pipes (read pipe, write pipe) suitable for
-    /// passing to [`Self::new`].
-    pub fn file_pair() -> io::Result<(File, File)> {
-        pal::windows::pipe::bidirectional_pair(false)
+        let (read, write) = io::pipe()?;
+        Ok((Self::new(driver, read)?, Self::new(driver, write)?))
     }
 
     /// Returns the inner pipe file.
@@ -489,5 +484,36 @@ mod tests {
         let mut p1 = PolledPipe::new(&driver, p1).unwrap();
         let mut b = [0];
         assert_eq!(p1.read(&mut b).await.unwrap(), 0);
+    }
+
+    #[async_test]
+    async fn unidirectional_write_end_waits_for_space(driver: DefaultDriver) {
+        const LEN: usize = 1 << 20;
+        let (mut read, write) = std::io::pipe().unwrap();
+        let mut write = PolledPipe::new(&driver, write).unwrap();
+        // Delay reading so the writer fills the pipe and has to wait.
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut read, &mut data).unwrap();
+            data
+        });
+        write.write_all(&vec![0xcc; LEN]).await.unwrap();
+        drop(write);
+        assert_eq!(reader.join().unwrap(), vec![0xcc; LEN]);
+    }
+
+    #[async_test]
+    async fn unidirectional_write_end_reader_closed(driver: DefaultDriver) {
+        let (read, write) = std::io::pipe().unwrap();
+        let mut write = PolledPipe::new(&driver, write).unwrap();
+        // Close the reader while the writer is waiting for space.
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(read);
+        });
+        let err = write.write_all(&vec![0xcc; 1 << 20]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        reader.join().unwrap();
     }
 }

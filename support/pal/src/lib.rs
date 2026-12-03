@@ -33,7 +33,6 @@ pub use windows_result;
 pub use windows_sys;
 
 pub use sys::close_stdout;
-pub use sys::pipe::pair as pipe_pair;
 
 /// Runs a closure when the instance goes out of scope.
 pub struct ScopeExit<F: FnOnce()> {

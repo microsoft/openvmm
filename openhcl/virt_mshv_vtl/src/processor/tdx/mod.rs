@@ -75,6 +75,7 @@ use virt_support_apic::ApicClient;
 use virt_support_apic::OffloadNotSupported;
 use virt_support_x86emu::emulate::EmulatedMemoryOperation;
 use virt_support_x86emu::emulate::EmulatorSupport as X86EmulatorSupport;
+use virt_support_x86emu::emulate::MemoryOpOutcome;
 use virt_support_x86emu::emulate::TranslateMode;
 use virt_support_x86emu::emulate::emulate_insn_memory_op;
 use virt_support_x86emu::emulate::emulate_io;
@@ -82,19 +83,10 @@ use virt_support_x86emu::emulate::emulate_translate_gva;
 use virt_support_x86emu::translate::TranslationRegisters;
 use vmcore::vmtime::VmTimeAccess;
 use x86defs::ApicRegisterValue;
+use x86defs::Cr0;
+use x86defs::Cr4;
+use x86defs::Efer;
 use x86defs::RFlags;
-use x86defs::X64_CR0_ET;
-use x86defs::X64_CR0_NE;
-use x86defs::X64_CR0_PE;
-use x86defs::X64_CR0_PG;
-use x86defs::X64_CR4_MCE;
-use x86defs::X64_CR4_UMIP;
-use x86defs::X64_CR4_VMXE;
-use x86defs::X64_EFER_FFXSR;
-use x86defs::X64_EFER_LMA;
-use x86defs::X64_EFER_LME;
-use x86defs::X64_EFER_NXE;
-use x86defs::X64_EFER_SVME;
 use x86defs::X86X_MSR_EFER;
 use x86defs::apic::X2APIC_MSR_BASE;
 use x86defs::tdx::TdCallResultCode;
@@ -122,9 +114,9 @@ use x86defs::vmx::LdtrOrTrInstruction;
 use x86defs::vmx::LdtrOrTrInstructionInfo;
 use x86defs::vmx::ProcessorControls;
 use x86defs::vmx::SecondaryProcessorControls;
-use x86defs::vmx::VMX_ENTRY_CONTROL_LONG_MODE_GUEST;
 use x86defs::vmx::VmcsField;
 use x86defs::vmx::VmxApicPage;
+use x86defs::vmx::VmxEntryControls;
 use x86defs::vmx::VmxEptExitQualification;
 use x86defs::vmx::VmxExit;
 use x86defs::vmx::VmxExitBasic;
@@ -261,36 +253,36 @@ impl ShadowedRegister {
         // owned when the physical register bit is always set to the virtual
         // register bit (subject to validation of the virtual register).
         match self {
-            Self::Cr0 => {
-                X64_CR0_ET
-                    | x86defs::X64_CR0_MP
-                    | x86defs::X64_CR0_EM
-                    | x86defs::X64_CR0_TS
-                    | x86defs::X64_CR0_WP
-                    | x86defs::X64_CR0_AM
-                    | X64_CR0_PE
-                    | X64_CR0_PG
-            }
-            Self::Cr4 => {
-                x86defs::X64_CR4_VME
-                    | x86defs::X64_CR4_PVI
-                    | x86defs::X64_CR4_TSD
-                    | x86defs::X64_CR4_DE
-                    | x86defs::X64_CR4_PSE
-                    | x86defs::X64_CR4_PAE
-                    | x86defs::X64_CR4_PGE
-                    | x86defs::X64_CR4_PCE
-                    | x86defs::X64_CR4_FXSR
-                    | x86defs::X64_CR4_XMMEXCPT
-                    | X64_CR4_UMIP
-                    | x86defs::X64_CR4_LA57
-                    | x86defs::X64_CR4_RWFSGS
-                    | x86defs::X64_CR4_PCIDE
-                    | x86defs::X64_CR4_OSXSAVE
-                    | x86defs::X64_CR4_SMEP
-                    | x86defs::X64_CR4_SMAP
-                    | x86defs::X64_CR4_CET
-            }
+            Self::Cr0 => Cr0::new()
+                .with_et(true)
+                .with_mp(true)
+                .with_em(true)
+                .with_ts(true)
+                .with_wp(true)
+                .with_am(true)
+                .with_pe(true)
+                .with_pg(true)
+                .into_bits(),
+            Self::Cr4 => Cr4::new()
+                .with_vme(true)
+                .with_pvi(true)
+                .with_tsd(true)
+                .with_de(true)
+                .with_pse(true)
+                .with_pae(true)
+                .with_pge(true)
+                .with_pce(true)
+                .with_fxsr(true)
+                .with_xmmexcpt(true)
+                .with_umip(true)
+                .with_la57(true)
+                .with_rwfsgs(true)
+                .with_pcide(true)
+                .with_osxsave(true)
+                .with_smep(true)
+                .with_smap(true)
+                .with_cet(true)
+                .into_bits(),
         }
     }
 }
@@ -408,7 +400,7 @@ impl TdxTscDeadlineService {
     /// `a` may still appear after `c` if they are too far apart in the circular space.
     fn is_before(ref_time: u64, ref_time_last: u64) -> bool {
         let delta = ref_time.wrapping_sub(ref_time_last);
-        (delta as i64) < 0
+        delta.cast_signed() < 0
     }
 }
 
@@ -674,6 +666,10 @@ impl HardwareIsolatedBacking for TdxBacked {
         vtl: GuestVtl,
         event: HvX64PendingExceptionEvent,
     ) {
+        if event.vector() == u16::from(x86defs::Exception::PAGE_FAULT.0) {
+            this.runner.set_cr2(event.exception_parameter());
+        }
+
         let new_intr = InterruptionInformation::new()
             .with_valid(true)
             .with_deliver_error_code(event.deliver_error_code())
@@ -704,7 +700,7 @@ impl HardwareIsolatedBacking for TdxBacked {
         super::InterceptMessageState {
             instruction_length_and_cr8: exit.instr_info().length() as u8,
             cpl: exit.cpl(),
-            efer_lma: backing_vtl.efer & X64_EFER_LMA != 0,
+            efer_lma: Efer::from(backing_vtl.efer).lma(),
             cs: exit.cs().into(),
             rip: backing_vtl.private_regs.rip,
             rflags: backing_vtl.private_regs.rflags,
@@ -925,8 +921,9 @@ impl TdxBackedShared {
 
         // TODO TDX: Consider just using MSR kernel module instead of explicit ioctl.
         let cr4_fixed1 = params.hcl.read_vmx_cr4_fixed1();
-        let cr4_allowed_bits =
-            (ShadowedRegister::Cr4.guest_owned_mask() | X64_CR4_MCE) & cr4_fixed1;
+        let cr4_allowed_bits = (ShadowedRegister::Cr4.guest_owned_mask()
+            | Cr4::new().with_mce(true).into_bits())
+            & cr4_fixed1;
 
         let cvm = params.cvm_state.unwrap();
 
@@ -967,7 +964,8 @@ impl TdxBackedShared {
     fn cr_guest_host_mask(&self, reg: ShadowedRegister) -> u64 {
         match reg {
             ShadowedRegister::Cr0 => {
-                !ShadowedRegister::Cr0.guest_owned_mask() | X64_CR0_PE | X64_CR0_PG
+                !ShadowedRegister::Cr0.guest_owned_mask()
+                    | Cr0::new().with_pe(true).with_pg(true).into_bits()
             }
             ShadowedRegister::Cr4 => {
                 !(ShadowedRegister::Cr4.guest_owned_mask() & self.cr4_allowed_bits)
@@ -1060,7 +1058,10 @@ impl BackingPrivate for TdxBacked {
             let initial_cr0 = params
                 .runner
                 .read_vmcs64(vtl, VmcsField::VMX_VMCS_GUEST_CR0);
-            assert_eq!(initial_cr0, X64_CR0_PE | X64_CR0_NE);
+            assert_eq!(
+                initial_cr0,
+                Cr0::new().with_pe(true).with_ne(true).into_bits()
+            );
 
             // N.B. CR0.PE and CR0.PG are guest owned but still intercept when they
             // are changed for caching purposes and to ensure EFER is managed
@@ -1069,7 +1070,7 @@ impl BackingPrivate for TdxBacked {
                 vtl,
                 VmcsField::VMX_VMCS_CR0_READ_SHADOW,
                 !0,
-                X64_CR0_PE | X64_CR0_NE,
+                Cr0::new().with_pe(true).with_ne(true).into_bits(),
             );
             params.runner.write_vmcs64(
                 vtl,
@@ -1081,7 +1082,10 @@ impl BackingPrivate for TdxBacked {
             let initial_cr4 = params
                 .runner
                 .read_vmcs64(vtl, VmcsField::VMX_VMCS_GUEST_CR4);
-            assert_eq!(initial_cr4, X64_CR4_MCE | X64_CR4_VMXE);
+            assert_eq!(
+                initial_cr4,
+                Cr4::new().with_mce(true).with_vmxe(true).into_bits()
+            );
 
             params
                 .runner
@@ -2970,7 +2974,7 @@ impl UhProcessor<'_, TdxBacked> {
 
     fn long_mode(&self, vtl: GuestVtl) -> bool {
         let backing = &self.backing.vtls[vtl];
-        backing.cr0.read(&self.runner) & X64_CR0_PE != 0 && backing.efer & X64_EFER_LMA != 0
+        Cr0::from(backing.cr0.read(&self.runner)).pe() && Efer::from(backing.efer).lma()
     }
 }
 
@@ -3254,6 +3258,20 @@ impl TdxSegmentReg {
     }
 }
 
+fn decode_table_register(buf: &[u8]) -> TableRegister {
+    let base_bytes = match buf.len() {
+        6 | 10 => &buf[2..],
+        len => panic!("invalid descriptor length {len}"),
+    };
+    // Zero-padding the little-endian base zero-extends a legacy 32-bit base.
+    let mut base = [0u8; 8];
+    base[..base_bytes.len()].copy_from_slice(base_bytes);
+    TableRegister {
+        limit: u16::from_le_bytes([buf[0], buf[1]]),
+        base: u64::from_le_bytes(base),
+    }
+}
+
 #[derive(Debug)]
 enum TdxTableReg {
     Idtr,
@@ -3283,7 +3301,8 @@ impl UhProcessor<'_, TdxBacked> {
     /// Note that a caller must also call [`Self::update_execution_mode`] after
     /// updating EFER.
     fn write_efer(&mut self, vtl: GuestVtl, efer: u64) -> Result<(), vp_state::Error> {
-        if efer & (X64_EFER_SVME | X64_EFER_FFXSR) != 0 {
+        let efer_bits = Efer::from(efer);
+        if efer_bits.svme() || efer_bits.ffxsr() {
             return Err(vp_state::Error::InvalidValue(
                 efer,
                 "EFER",
@@ -3292,7 +3311,7 @@ impl UhProcessor<'_, TdxBacked> {
         }
 
         // EFER.NXE must be 1.
-        if efer & X64_EFER_NXE == 0 {
+        if !efer_bits.nxe() {
             return Err(vp_state::Error::InvalidValue(efer, "EFER", "NXE not set"));
         }
 
@@ -3316,7 +3335,7 @@ impl UhProcessor<'_, TdxBacked> {
     fn write_cr0(&mut self, vtl: GuestVtl, value: u64) -> Result<(), vp_state::Error> {
         self.backing.vtls[vtl]
             .cr0
-            .write(value | X64_CR0_ET, &mut self.runner)
+            .write(Cr0::from(value).with_et(true).into_bits(), &mut self.runner)
     }
 
     fn read_cr4(&self, vtl: GuestVtl) -> u64 {
@@ -3346,14 +3365,13 @@ impl UhProcessor<'_, TdxBacked> {
 
     /// Update execution mode when CR0 or EFER is changed.
     fn update_execution_mode(&mut self, vtl: GuestVtl) {
-        let lme = self.backing.vtls[vtl].efer & X64_EFER_LME == X64_EFER_LME;
-        let pg = self.read_cr0(vtl) & X64_CR0_PG == X64_CR0_PG;
-        let efer_lma = self.backing.vtls[vtl].efer & X64_EFER_LMA == X64_EFER_LMA;
-        let lma = lme && pg;
+        let efer = Efer::from(self.backing.vtls[vtl].efer);
+        let pg = Cr0::from(self.read_cr0(vtl)).pg();
+        let lma = efer.lme() && pg;
 
-        if lma != efer_lma {
+        if lma != efer.lma() {
             // Flip only the LMA bit.
-            let new_efer = self.backing.vtls[vtl].efer ^ X64_EFER_LMA;
+            let new_efer = efer.with_lma(lma).into_bits();
             self.write_efer(vtl, new_efer)
                 .expect("EFER was valid before, it should still be valid");
         }
@@ -3361,12 +3379,12 @@ impl UhProcessor<'_, TdxBacked> {
         self.runner.write_vmcs32(
             vtl,
             VmcsField::VMX_VMCS_ENTRY_CONTROLS,
-            VMX_ENTRY_CONTROL_LONG_MODE_GUEST,
-            if lma {
-                VMX_ENTRY_CONTROL_LONG_MODE_GUEST
-            } else {
-                0
-            },
+            VmxEntryControls::new()
+                .with_ia32e_mode_guest(true)
+                .into_bits(),
+            VmxEntryControls::new()
+                .with_ia32e_mode_guest(lma)
+                .into_bits(),
         );
     }
 
@@ -3387,7 +3405,7 @@ impl UhProcessor<'_, TdxBacked> {
         if (instr_info.instruction().is_load() && exit_info.cpl() != 0)
             || (!instr_info.instruction().is_load()
                 && exit_info.cpl() > 0
-                && self.read_cr4(vtl) & X64_CR4_UMIP != 0)
+                && Cr4::from(self.read_cr4(vtl)).umip())
         {
             self.inject_gpf(vtl);
             return Ok(());
@@ -3426,7 +3444,7 @@ impl UhProcessor<'_, TdxBacked> {
                     vtl,
                     cache: TdxEmulationCache::default(),
                 };
-                emulate_insn_memory_op(
+                if emulate_insn_memory_op(
                     &mut emulation_state,
                     gm,
                     dev,
@@ -3435,7 +3453,11 @@ impl UhProcessor<'_, TdxBacked> {
                     x86emu::AlignmentMode::Unaligned,
                     EmulatedMemoryOperation::Write(&buf[..len]),
                 )
-                .await?;
+                .await?
+                    == MemoryOpOutcome::FaultInjected
+                {
+                    return Ok(());
+                }
             }
 
             GdtrOrIdtrInstruction::Lgdt | GdtrOrIdtrInstruction::Lidt => {
@@ -3446,7 +3468,7 @@ impl UhProcessor<'_, TdxBacked> {
                     vtl,
                     cache: TdxEmulationCache::default(),
                 };
-                emulate_insn_memory_op(
+                if emulate_insn_memory_op(
                     &mut emulation_state,
                     gm,
                     dev,
@@ -3455,11 +3477,12 @@ impl UhProcessor<'_, TdxBacked> {
                     x86emu::AlignmentMode::Unaligned,
                     EmulatedMemoryOperation::Read(&mut buf[..len]),
                 )
-                .await?;
-                let table = TableRegister {
-                    limit: u16::from_le_bytes(buf[..2].try_into().unwrap()),
-                    base: u64::from_le_bytes(buf[2..len].try_into().unwrap()),
-                };
+                .await?
+                    == MemoryOpOutcome::FaultInjected
+                {
+                    return Ok(());
+                }
+                let table = decode_table_register(&buf[..len]);
                 self.write_table_register(
                     vtl,
                     if matches!(instr_info.instruction(), GdtrOrIdtrInstruction::Lidt) {
@@ -3493,7 +3516,7 @@ impl UhProcessor<'_, TdxBacked> {
         if (instr_info.instruction().is_load() && exit_info.cpl() != 0)
             || (!instr_info.instruction().is_load()
                 && exit_info.cpl() > 0
-                && self.read_cr4(vtl) & X64_CR4_UMIP != 0)
+                && Cr4::from(self.read_cr4(vtl)).umip())
         {
             self.inject_gpf(vtl);
             return Ok(());
@@ -3534,7 +3557,7 @@ impl UhProcessor<'_, TdxBacked> {
                         vtl,
                         cache: TdxEmulationCache::default(),
                     };
-                    emulate_insn_memory_op(
+                    if emulate_insn_memory_op(
                         &mut emulation_state,
                         gm,
                         dev,
@@ -3543,7 +3566,11 @@ impl UhProcessor<'_, TdxBacked> {
                         x86emu::AlignmentMode::Standard,
                         EmulatedMemoryOperation::Write(&value.to_le_bytes()),
                     )
-                    .await?;
+                    .await?
+                        == MemoryOpOutcome::FaultInjected
+                    {
+                        return Ok(());
+                    }
                 }
             }
 
@@ -3569,7 +3596,7 @@ impl UhProcessor<'_, TdxBacked> {
                         cache: TdxEmulationCache::default(),
                     };
                     let mut buf = [0u8; 2];
-                    emulate_insn_memory_op(
+                    if emulate_insn_memory_op(
                         &mut emulation_state,
                         gm,
                         dev,
@@ -3578,7 +3605,11 @@ impl UhProcessor<'_, TdxBacked> {
                         x86emu::AlignmentMode::Standard,
                         EmulatedMemoryOperation::Read(&mut buf),
                     )
-                    .await?;
+                    .await?
+                        == MemoryOpOutcome::FaultInjected
+                    {
+                        return Ok(());
+                    }
                     u16::from_le_bytes(buf)
                 };
                 self.runner.write_vmcs16(
@@ -4634,5 +4665,35 @@ mod save_restore {
         fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
             match state {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_table_register;
+    use test_with_tracing::test;
+
+    // Test: Decode a valid six-byte descriptor used by legacy LGDT/LIDT.
+    // Expected: Return its limit and zero-extended 32-bit base without panicking.
+    #[test]
+    fn legacy_descriptor_load_decodes_limit_and_base() {
+        let descriptor = [0x3f, 0x00, 0x78, 0x56, 0x34, 0x12];
+
+        let table = decode_table_register(&descriptor);
+
+        assert_eq!(table.limit, 0x003f);
+        assert_eq!(table.base, 0x0000_0000_1234_5678);
+    }
+
+    // Test: Decode a valid ten-byte descriptor used by long-mode LGDT/LIDT.
+    // Expected: Return its limit and preserve all 64 bits of its base.
+    #[test]
+    fn long_mode_descriptor_load_decodes_limit_and_base() {
+        let descriptor = [0xff, 0x01, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01];
+
+        let table = decode_table_register(&descriptor);
+
+        assert_eq!(table.limit, 0x01ff);
+        assert_eq!(table.base, 0x0123_4567_89ab_cdef);
     }
 }

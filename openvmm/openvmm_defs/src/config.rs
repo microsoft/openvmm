@@ -39,6 +39,9 @@ pub struct Config {
     pub pcie_generic_initiators: Vec<PcieGenericInitiatorConfig>,
     pub vpci_devices: Vec<VpciDeviceConfig>,
     pub numa: NumaTopology,
+    /// Disable persistent guest-memory locking while keeping CPU copies available.
+    /// Host-owned I/O buffers are not restricted.
+    pub disable_guest_memory_locking: bool,
     pub processor_topology: ProcessorTopologyConfig,
     pub hypervisor: HypervisorConfig,
     pub chipset: BaseChipsetManifest,
@@ -298,7 +301,7 @@ pub struct PciePortConfig {
     /// error. Honored for both root-complex root ports and switch downstream
     /// ports.
     pub devfn: Option<u8>,
-    /// Enables PCIe hotplug capabilities for this port.
+    /// Advertises native PCIe slot hotplug capability.
     pub hotplug: bool,
     /// Optional ACS capability bitmask to expose on this port.
     pub acs_capabilities_supported: Option<u16>,
@@ -309,6 +312,9 @@ pub struct PciePortConfig {
     pub cxl: bool,
     /// Enables PASID support for functions downstream of this port.
     pub pasid: bool,
+    /// Routes hotplug through ACPI even if the port advertises native PCIe
+    /// hotplug capability. Only one root port per VM may use ACPI hotplug.
+    pub acpi_hotplug: bool,
 }
 
 #[derive(Debug, MeshPayload)]

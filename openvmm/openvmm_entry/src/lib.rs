@@ -96,6 +96,7 @@ use openvmm_defs::config::VpciDeviceConfig;
 use openvmm_defs::config::Vtl2BaseAddressType;
 use openvmm_defs::config::Vtl2Config;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_helpers::config::supports_acpi_power_button;
@@ -279,6 +280,7 @@ fn build_switch_list(all_switches: &[cli_args::GenericPcieSwitchCli]) -> Vec<Pci
                     name: format!("{}-downstream-{}", switch_cli.name, i),
                     devfn: None,
                     hotplug: switch_cli.hotplug,
+                    acpi_hotplug: false,
                     acs_capabilities_supported: switch_cli.acs_capabilities_supported,
                     cxl: false,
                     pasid: switch_cli.pasid,
@@ -373,8 +375,7 @@ async fn vm_config_from_command_line(
     mesh: &VmmMesh,
     opt: &Options,
 ) -> anyhow::Result<(Config, VmResources)> {
-    opt.validate_isolation_options()?;
-    opt.validate_igvm_options()?;
+    opt.validate_vm_options()?;
 
     let (_, serial_driver) = DefaultPool::spawn_on_thread("serial");
     let uefi = opt.effective_uefi()?;
@@ -837,7 +838,7 @@ async fn vm_config_from_command_line(
                 anyhow::bail!("must specify --no-alias-map to offer NICs to VTL2");
             }
             let mana = vpci_mana_nics[openhcl_vtl as usize].get_or_insert_with(|| {
-                let vpci_instance_id = Guid::new_random();
+                let vpci_instance_id = mana_vpci_instance_id(openhcl_vtl as usize);
                 underhill_nics.push(vtl2_settings_proto::NicDeviceLegacy {
                     instance_id: vpci_instance_id.to_string(),
                     subordinate_instance_id: None,
@@ -946,7 +947,10 @@ async fn vm_config_from_command_line(
             (vtl, None) => {
                 &mut vpci_mana_nics[vtl]
                     .get_or_insert_with(|| {
-                        (Guid::new_random(), GdmaDeviceHandle { vports: Vec::new() })
+                        (
+                            mana_vpci_instance_id(vtl),
+                            GdmaDeviceHandle { vports: Vec::new() },
+                        )
                     })
                     .1
                     .vports
@@ -1048,6 +1052,7 @@ async fn vm_config_from_command_line(
                 name: port_cli.name.clone(),
                 devfn: port_cli.devfn,
                 hotplug: port_cli.hotplug,
+                acpi_hotplug: false,
                 acs_capabilities_supported: port_cli.acs_capabilities_supported,
                 cxl: port_cli.cxl,
                 pasid: port_cli.pasid,
@@ -2032,7 +2037,11 @@ async fn vm_config_from_command_line(
 
     if let Some(pmem_args) = &opt.virtio_pmem {
         let resource: Resource<VirtioDeviceHandle> = virtio_resources::pmem::VirtioPmemHandle {
-            path: pmem_args.path.clone(),
+            file: fs_err::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pmem_args.path)?
+                .into(),
             read_only: false,
         }
         .into_resource();
@@ -2268,6 +2277,7 @@ async fn vm_config_from_command_line(
             with_isolation,
             nested_virt: opt.nested_virt,
         },
+        disable_guest_memory_locking: opt.force_guest_memory_bounce,
         #[cfg(windows)]
         kernel_vmnics,
         input: mesh::Receiver::new(),
@@ -2514,6 +2524,18 @@ fn parse_endpoint(
         enable_rx_gso: cli_cfg.enable_rx_gso,
         pcie_port: cli_cfg.pcie_port.clone(),
     })
+}
+
+/// Returns the VPCI instance ID of the MANA device for `vtl`.
+///
+/// The ID is fixed so that a guest sees the same device on every boot, rather
+/// than a new one it records alongside the old.
+fn mana_vpci_instance_id(vtl: usize) -> Guid {
+    const BASE_INSTANCE_ID: Guid = guid::guid!("00000000-6a35-477c-a2c0-13484df4873c");
+    Guid {
+        data1: vtl as u32,
+        ..BASE_INSTANCE_ID
+    }
 }
 
 #[derive(Debug)]
@@ -2786,40 +2808,28 @@ fn prepare_snapshot_restore(
     openvmm_defs::worker::SharedMemoryFd,
     mesh::payload::message::ProtobufMessage,
 )> {
-    let (manifest, state_bytes) = openvmm_helpers::snapshot::read_snapshot(snapshot_dir)?;
+    let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(snapshot_dir)?;
 
     // Validate manifest against current VM config.
     openvmm_helpers::snapshot::validate_manifest(
-        &manifest,
+        snapshot.manifest(),
         GUEST_ARCH,
         opt.memory_size(),
         opt.processors,
         system_page_size(),
     )?;
 
-    // Open memory.bin (existing file, no create, no resize).
-    let memory_file = fs_err::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(snapshot_dir.join("memory.bin"))?;
-
-    // Validate file size matches expected memory size.
-    let file_size = memory_file.metadata()?.len();
-    if file_size != manifest.memory_size_bytes {
-        anyhow::bail!(
-            "memory.bin size ({file_size} bytes) doesn't match manifest ({} bytes)",
-            manifest.memory_size_bytes,
-        );
-    }
-
-    let shared_memory_fd =
-        openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file.into())?;
+    // Use the memory.bin that was opened with the snapshot, after checking
+    // that it has the size that the manifest records.
+    let memory_file = snapshot.duplicate_memory_file()?;
+    let shared_memory_fd = openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?;
 
     // Reconstruct ProtobufMessage from the saved state bytes.
     // The save side wrote mesh::payload::encode(ProtobufMessage), so we decode
     // back to ProtobufMessage.
-    let state_msg: mesh::payload::message::ProtobufMessage = mesh::payload::decode(&state_bytes)
-        .context("failed to decode saved state from snapshot")?;
+    let state_msg: mesh::payload::message::ProtobufMessage =
+        mesh::payload::decode(snapshot.state_bytes())
+            .context("failed to decode saved state from snapshot")?;
 
     Ok((shared_memory_fd, state_msg))
 }
@@ -2836,6 +2846,7 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
     meshworker::run_vmm_mesh_host()?;
 
     let opt = cli_args::parse_options();
+    opt.validate_vm_options()?;
 
     // Print the version number. This comes after argument parsing to not interfere
     // with --version and --help.
@@ -2933,8 +2944,14 @@ async fn run_control(driver: &DefaultDriver, opt: Options) -> anyhow::Result<i32
 async fn run_control_inner(
     driver: &DefaultDriver,
     mesh_slot: &mut Option<VmmMesh>,
-    opt: Options,
+    mut opt: Options,
 ) -> anyhow::Result<i32> {
+    let hypervisor = match &opt.hypervisor {
+        Some(name) => openvmm_helpers::hypervisor::hypervisor_resource(name)?,
+        None => openvmm_helpers::hypervisor::choose_hypervisor()?,
+    };
+    // Keep general validation tied to the selected backend, including auto.
+    opt.hypervisor = Some(hypervisor.id().to_owned());
     let mesh = mesh_slot.as_ref().unwrap();
     let (mut vm_config, mut resources) = vm_config_from_command_line(driver, mesh, &opt).await?;
 
@@ -3083,13 +3100,10 @@ async fn run_control_inner(
         };
 
         let params = VmWorkerParameters {
-            hypervisor: match &opt.hypervisor {
-                Some(name) => openvmm_helpers::hypervisor::hypervisor_resource(name)?,
-                None => openvmm_helpers::hypervisor::choose_hypervisor()?,
-            },
+            hypervisor,
             cfg: vm_config,
             restore,
-            shared_memory,
+            guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
         };
@@ -3936,6 +3950,8 @@ mod tests {
             let initrd_path = temp_dir.path().join("initrd");
             File::create(&initrd_path).unwrap();
             let socket_path = temp_dir.path().join("vsock");
+            let cwd = std::env::current_dir().unwrap();
+            let socket_path = socket_path.strip_prefix(cwd).unwrap_or(&socket_path);
             let opt = Options::try_parse_from([
                 "openvmm",
                 "--kernel",
@@ -4067,6 +4083,63 @@ mod tests {
                 .unwrap();
 
             assert_eq!(error.to_string(), "multiple devices use PCIe port 'custom'");
+            mesh.shutdown().await;
+        });
+    }
+
+    /// The MANA devices keep their VPCI instance IDs from one start to the
+    /// next, and VTL2's ID is the one its settings name.
+    #[test]
+    fn mana_vpci_instance_ids_are_stable() {
+        DefaultPool::run_with(async |driver| {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let igvm_path = temp_dir.path().join("guest.igvm");
+            File::create(&igvm_path).unwrap();
+            let igvm_options = format!("firmware={},personality=openhcl", igvm_path.display());
+            let mesh = VmmMesh::new(&driver, true).unwrap();
+            let opt = Options::try_parse_from([
+                "openvmm",
+                "--igvm",
+                &igvm_options,
+                "--hv",
+                "--vtl2",
+                "--no-alias-map",
+                "--single-process",
+                "--mana",
+                "consomme",
+                "--net",
+                "uh:consomme",
+            ])
+            .unwrap();
+
+            let mut starts = Vec::new();
+            for _ in 0..2 {
+                let (config, resources) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
+                    .await
+                    .unwrap();
+                let id = |vtl| {
+                    let ids: Vec<_> = config
+                        .vpci_devices
+                        .iter()
+                        .filter(|device| device.vtl == vtl && device.resource.id() == "gdma")
+                        .map(|device| device.instance_id)
+                        .collect();
+                    assert_eq!(ids.len(), 1, "{vtl:?}");
+                    ids[0]
+                };
+                let (vtl0, vtl2) = (id(DeviceVtl::Vtl0), id(DeviceVtl::Vtl2));
+                assert_ne!(vtl0, vtl2);
+                let nics = resources
+                    .vtl2_settings
+                    .unwrap()
+                    .dynamic
+                    .unwrap()
+                    .nic_devices;
+                assert_eq!(nics.len(), 1);
+                assert_eq!(nics[0].instance_id, vtl2.to_string());
+                starts.push((vtl0, vtl2));
+            }
+            assert_eq!(starts[0], starts[1]);
             mesh.shutdown().await;
         });
     }

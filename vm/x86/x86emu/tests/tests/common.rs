@@ -630,9 +630,12 @@ impl<T: TestRegister> TestCpu for SingleCellCpu<T> {
             segs: [seg; 6],
             rip: 0,
             rflags,
-            cr0: x86defs::X64_CR0_PE,
+            cr0: x86defs::Cr0::new().with_pe(true).into_bits(),
             cr4: 0,
-            efer: x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME,
+            efer: x86defs::Efer::new()
+                .with_lma(true)
+                .with_lme(true)
+                .into_bits(),
         };
         SingleCellCpu {
             valid_gva: 0,
@@ -684,9 +687,12 @@ impl TestCpu for MultipleCellCpu {
             segs: [seg; 6],
             rip: 0,
             rflags,
-            cr0: x86defs::X64_CR0_PE,
+            cr0: x86defs::Cr0::new().with_pe(true).into_bits(),
             cr4: 0,
-            efer: x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME,
+            efer: x86defs::Efer::new()
+                .with_lma(true)
+                .with_lme(true)
+                .into_bits(),
         };
         MultipleCellCpu {
             valid_gva: 0,

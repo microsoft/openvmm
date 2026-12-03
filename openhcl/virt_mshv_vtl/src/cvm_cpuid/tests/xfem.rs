@@ -60,7 +60,7 @@ fn extended_state_enumeration_wrong_page() {
         cpuid_result(&cpuid, CpuidFunction::ExtendedStateEnumeration, 0),
         CpuidResult {
             eax: u32::from(XSAVE_ADDITIONAL_SUBLEAF_MASK)
-                | xsave::X86X_XSAVE_LEGACY_FEATURES as u32,
+                | xsave::XsaveFeatures::LEGACY.into_bits() as u32,
             ebx: 0xffffffff,
             ecx: 0x240,
             edx: 0
@@ -298,7 +298,7 @@ fn run_fake_xfem_test(
         // All other leaves should be filtered out
         (1u64 << index)
             & (u32::from(XSAVE_ADDITIONAL_SUBLEAF_MASK) as u64
-                | xsave::XSAVE_SUPERVISOR_FEATURE_CET)
+                | xsave::XsaveFeatures::CET.into_bits())
             != 0
     };
 
@@ -388,7 +388,7 @@ fn xfem_baseline() {
             cpuid_result(cpuid, CpuidFunction::ExtendedStateEnumeration, 0),
             CpuidResult {
                 eax: u32::from(XSAVE_ADDITIONAL_SUBLEAF_MASK)
-                    | xsave::X86X_XSAVE_LEGACY_FEATURES as u32,
+                    | xsave::XsaveFeatures::LEGACY.into_bits() as u32,
                 ebx: 0x0,
                 ecx: 0x240,
                 edx: 0x0
@@ -400,7 +400,7 @@ fn xfem_baseline() {
             CpuidResult {
                 eax: 0xb,
                 ebx: 0xffffffff,
-                ecx: xsave::XSAVE_SUPERVISOR_FEATURE_CET as u32,
+                ecx: xsave::XsaveFeatures::CET.into_bits() as u32,
                 edx: 0x0
             }
         );
@@ -456,7 +456,7 @@ fn xfem_cet() {
     let xsave_mask_low = 0xffffffff;
 
     // zero CET bits to check they get suppressed
-    let xss_mask_low = !(xsave::XSAVE_SUPERVISOR_FEATURE_CET as u32);
+    let xss_mask_low = !(xsave::XsaveFeatures::CET.into_bits() as u32);
 
     // make xsave_s and xsave_c true so that the xss mask is considered
     let xss_eax = 0xffffffff;
@@ -482,7 +482,7 @@ fn xfem_cet() {
             cpuid_result(cpuid, CpuidFunction::ExtendedStateEnumeration, 0),
             CpuidResult {
                 eax: u32::from(XSAVE_ADDITIONAL_SUBLEAF_MASK)
-                    | xsave::X86X_XSAVE_LEGACY_FEATURES as u32,
+                    | xsave::XsaveFeatures::LEGACY.into_bits() as u32,
                 ebx: 0x0,
                 ecx: 0x240,
                 edx: 0x0
@@ -564,7 +564,7 @@ fn xfem_xsave_mask() {
             cpuid_result(cpuid, CpuidFunction::ExtendedStateEnumeration, 0),
             CpuidResult {
                 eax: u32::from(XSAVE_ADDITIONAL_SUBLEAF_MASK)
-                    | xsave::X86X_XSAVE_LEGACY_FEATURES as u32,
+                    | xsave::XsaveFeatures::LEGACY.into_bits() as u32,
                 ebx: 0x0,
                 ecx: 0x240,
                 edx: 0x0
@@ -645,7 +645,7 @@ fn xfem_xss_mask() {
         assert_eq!(
             cpuid_result(cpuid, CpuidFunction::ExtendedStateEnumeration, 0),
             CpuidResult {
-                eax: xsave::X86X_XSAVE_LEGACY_FEATURES as u32,
+                eax: xsave::XsaveFeatures::LEGACY.into_bits() as u32,
                 ebx: 0x0,
                 ecx: 0x240,
                 edx: 0x0
@@ -657,7 +657,7 @@ fn xfem_xss_mask() {
             CpuidResult {
                 eax: 0xb,
                 ebx: 0xffffffff,
-                ecx: xsave::XSAVE_SUPERVISOR_FEATURE_CET as u32,
+                ecx: xsave::XsaveFeatures::CET.into_bits() as u32,
                 edx: 0x0
             }
         );
@@ -729,7 +729,7 @@ fn xfem_masked_out() {
         assert_eq!(
             cpuid_result(cpuid, CpuidFunction::ExtendedStateEnumeration, 0),
             CpuidResult {
-                eax: xsave::X86X_XSAVE_LEGACY_FEATURES as u32,
+                eax: xsave::XsaveFeatures::LEGACY.into_bits() as u32,
                 ebx: 0x0,
                 ecx: 0x240,
                 edx: 0x0
@@ -815,7 +815,7 @@ fn xfem_xsave_cs() {
             cpuid_result(cpuid, CpuidFunction::ExtendedStateEnumeration, 0),
             CpuidResult {
                 eax: u32::from(XSAVE_ADDITIONAL_SUBLEAF_MASK)
-                    | xsave::X86X_XSAVE_LEGACY_FEATURES as u32,
+                    | xsave::XsaveFeatures::LEGACY.into_bits() as u32,
                 ebx: 0x0,
                 ecx: 0x240,
                 edx: 0x0
@@ -970,7 +970,7 @@ fn xfem_bounds() {
         cpuid_result(&cpuid, CpuidFunction::ExtendedStateEnumeration, 0),
         CpuidResult {
             eax: u32::from(XSAVE_ADDITIONAL_SUBLEAF_MASK)
-                | xsave::X86X_XSAVE_LEGACY_FEATURES as u32,
+                | xsave::XsaveFeatures::LEGACY.into_bits() as u32,
             ebx: 0x0,
             ecx: 0x240,
             edx: 0x0
@@ -982,7 +982,7 @@ fn xfem_bounds() {
         CpuidResult {
             eax: 0xb,
             ebx: 0xffffffff,
-            ecx: xsave::XSAVE_SUPERVISOR_FEATURE_CET as u32,
+            ecx: xsave::XsaveFeatures::CET.into_bits() as u32,
             edx: 0x0
         }
     );
