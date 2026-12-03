@@ -1128,6 +1128,14 @@ impl<'p> Processor for HvfProcessor<'p> {
         dev: &impl CpuIo,
     ) -> Result<Infallible, VpHaltReason> {
         let vp_index = self.inner.vp_info.base.vp_index;
+        let partition = self.partition;
+        // Wakes a VP whose interrupts this VP changed. This VP itself rechecks
+        // its interrupts before reentering the guest.
+        let wake_other = move |index: usize| {
+            if index != vp_index.index() as usize {
+                partition.vps[index].wake();
+            }
+        };
         let mut last_waker = None;
         loop {
             self.inner.needs_yield.maybe_yield().await;
@@ -1291,11 +1299,11 @@ impl<'p> Processor for HvfProcessor<'p> {
                                     _ => unreachable!(),
                                 }
                                 .to_ne_bytes();
-                                if !self
-                                    .partition
-                                    .gicd
-                                    .write(exception.physical_address, &data[..len])
-                                {
+                                if !self.partition.gicd.write(
+                                    exception.physical_address,
+                                    &data[..len],
+                                    wake_other,
+                                ) {
                                     dev.write_mmio(
                                         vp_index,
                                         exception.physical_address,
@@ -1359,7 +1367,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                                     &mut self.gicr,
                                     reg,
                                     value,
-                                    |index| self.partition.vps[index].wake(),
+                                    wake_other,
                                 ) {
                                     tracelimit::warn_ratelimited!(
                                         ?reg,

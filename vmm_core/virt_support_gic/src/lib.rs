@@ -671,13 +671,18 @@ mod gicd {
             }
         }
 
-        pub fn write(&self, address: u64, data: &[u8]) -> bool {
+        /// Handles an MMIO write, calling `wake` with the index of each VP whose
+        /// interrupt state the write may have changed.
+        pub fn write(&self, address: u64, data: &[u8], mut wake: impl FnMut(usize)) -> bool {
             if self.gicd_range.contains_addr(address) {
                 self.write_gicd(address - self.gicd_range.start(), data);
+                // All SPIs target VP 0.
+                wake(0);
             } else if self.gicr_range.contains_addr(address) {
                 let vp = (address - self.gicr_range.start()) / aarch64defs::GIC_REDISTRIBUTOR_SIZE;
                 if let Some(gicr) = self.gicr.get(vp as usize) {
                     gicr.write(address - self.gicr_range.start(), data);
+                    wake(vp as usize);
                 } else {
                     tracelimit::warn_ratelimited!(
                         address,
@@ -1120,7 +1125,7 @@ mod tests {
     }
 
     fn mmio_write(distributor: &Distributor, address: u64, data: &[u8]) -> bool {
-        distributor.write(address, data)
+        distributor.write(address, data, |_| {})
     }
 
     #[test]
@@ -1515,6 +1520,29 @@ mod tests {
         assert_eq!(ack(&distributor, &mut gicr, true), 2);
         eoi(&distributor, &mut gicr, 2);
         assert_eq!(ack(&distributor, &mut gicr, true), 39);
+    }
+
+    #[test]
+    fn mmio_writes_wake_the_affected_vp() {
+        let (distributor, _gicrs) = distributor(2);
+        let mut woken = Vec::new();
+
+        let vp1_ispendr = sgi_reg(GicrSgiRegister::ISPENDR0) + aarch64defs::GIC_REDISTRIBUTOR_SIZE;
+        assert!(
+            distributor.write(vp1_ispendr, &(1u32 << 3).to_le_bytes(), |vp| {
+                woken.push(vp)
+            })
+        );
+        assert_eq!(woken, [1]);
+
+        woken.clear();
+        let gicd_isenabler1 = u64::from(GicdRegister::ISENABLER.start) + 4;
+        assert!(
+            distributor.write(gicd_isenabler1, &1u32.to_le_bytes(), |vp| {
+                woken.push(vp)
+            })
+        );
+        assert_eq!(woken, [0]);
     }
 
     #[test]
