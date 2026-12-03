@@ -1600,7 +1600,7 @@ async fn insn_memory_op_page_fault_is_injected_not_fatal() {
         ));
         assert!(event.event_pending());
         assert_eq!(event.event_type(), hvdef::HV_X64_PENDING_EVENT_EXCEPTION);
-        assert_eq!(event.vector(), x86defs::Exception::PAGE_FAULT.0.into());
+        assert_eq!(event.vector(), u16::from(x86defs::Exception::PAGE_FAULT.0));
         assert!(event.deliver_error_code());
         assert_eq!(
             event.error_code(),
