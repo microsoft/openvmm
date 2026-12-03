@@ -615,9 +615,10 @@ pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Res
 
     // The buffer contains the target name twice, once for the actual target name
     // and once for the display name.
-    let local_size = offset_of!(FileSystem::REPARSE_DATA_BUFFER, Anonymous)
-        + offset_of!(FileSystem::REPARSE_DATA_BUFFER_0_0, PathBuffer)
-        + (link_target.length() * 2);
+    let local_size = offset_of!(
+        FileSystem::REPARSE_DATA_BUFFER,
+        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
+    ) + (link_target.length() * 2);
 
     if local_size > u16::MAX as usize {
         return Err(lx::Error::ENAMETOOLONG);
@@ -652,8 +653,10 @@ pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Res
         path::unescape_path_in_place(link_target.as_mut_slice());
     }
 
-    let path_buffer = &mut reparse[offset_of!(FileSystem::REPARSE_DATA_BUFFER, Anonymous)
-        + offset_of!(FileSystem::REPARSE_DATA_BUFFER_0_0, PathBuffer)..];
+    let path_buffer = &mut reparse[offset_of!(
+        FileSystem::REPARSE_DATA_BUFFER,
+        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
+    )..];
 
     let link_bytes = link_target.as_slice().as_bytes();
     path_buffer[..link_bytes.len()].copy_from_slice(link_bytes);

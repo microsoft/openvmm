@@ -358,7 +358,7 @@ impl VirtioBlkDevice {
         let supports_discard = disk.unmap_behavior() != disk_backend::UnmapBehavior::Ignored;
 
         let workers = (0..options.queue_count)
-            .map(|_| QueueWorker {
+            .map(|index| QueueWorker {
                 worker: TaskControl::new(BlkWorker {
                     disk: disk.clone(),
                     read_only,
@@ -367,7 +367,10 @@ impl VirtioBlkDevice {
                     stats: WorkerStats::default(),
                     ios: FuturesUnordered::new(),
                 }),
-                driver: driver_source.simple(),
+                driver: driver_source
+                    .builder()
+                    .target_vp(u32::from(index))
+                    .build(format!("virtio-blk-{index}")),
             })
             .collect();
 

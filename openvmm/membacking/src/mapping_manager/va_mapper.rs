@@ -188,7 +188,7 @@ impl std::fmt::Debug for VaMapper {
         f.debug_struct("VaMapper")
             .field("inner", &self.inner)
             .field("_thread", &self._thread)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -283,7 +283,7 @@ struct HostAccess(std::sync::Weak<dyn virt::PartitionHostAccess>);
 
 impl std::fmt::Debug for HostAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("HostAccess")
+        f.debug_tuple("HostAccess").finish_non_exhaustive()
     }
 }
 
@@ -387,7 +387,7 @@ impl MapWaiter {
     /// needed), or `None` if the waiter still has remaining range.
     fn complete(&mut self, range: MemoryRange, writable: Option<bool>) -> Option<bool> {
         if range.contains_addr(self.range.start()) {
-            if writable.is_none() || (self.writable && writable == Some(false)) {
+            if writable.is_none_or(|writable| self.writable && !writable) {
                 return Some(false);
             }
             let new_start = self.range.end().min(range.end());

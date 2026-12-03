@@ -514,7 +514,7 @@ enum IoState<T> {
 
 impl<T, Init: Borrow<IoInitiator>> Debug for Io<T, Init> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("Io")
+        f.debug_struct("Io").finish_non_exhaustive()
     }
 }
 

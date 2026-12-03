@@ -185,7 +185,10 @@ const ISO_SECTOR_SIZE: u32 = 2048;
 
 impl SimpleScsiDvd {
     pub fn new(disk: Option<Disk>) -> Self {
-        assert!(disk.as_ref().is_none() || disk.as_ref().unwrap().sector_size() <= ISO_SECTOR_SIZE);
+        assert!(
+            disk.as_ref()
+                .is_none_or(|disk| disk.sector_size() <= ISO_SECTOR_SIZE)
+        );
 
         let (media, pending_medium_event, drive_state) = if let Some(disk) = disk {
             (

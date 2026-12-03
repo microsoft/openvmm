@@ -571,7 +571,8 @@ impl LockedIoSlice<'_> {
     }
 }
 
-impl<'a> LockedRange<'a> for LockedIoSlice<'a> {
+// SAFETY: the private slices are used only while their owning lock guard is held.
+unsafe impl<'a> LockedRange<'a> for LockedIoSlice<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
         // SAFETY: Treating AtomicU8 as u8 for vectored IO. The lifetime annotations ensure the
         // sub_range lives long enough for the IoSlice.
@@ -590,7 +591,8 @@ impl LockedIoSliceMut<'_> {
     }
 }
 
-impl<'a> LockedRange<'a> for LockedIoSliceMut<'a> {
+// SAFETY: the private slices are used only while their owning lock guard is held.
+unsafe impl<'a> LockedRange<'a> for LockedIoSliceMut<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
         // SAFETY: Treating AtomicU8 as mut u8 for vectored IO. The lifetime annotations ensure the
         // sub_range lives long enough for the IoSliceMut. Treating the memory as mutable should be

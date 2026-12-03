@@ -37,7 +37,7 @@ pub struct ErasedVmmTestImage {
 
 impl std::fmt::Debug for ErasedVmmTestImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.global_unique_id())
+        f.pad(self.global_unique_id())
     }
 }
 

@@ -6,152 +6,107 @@
 use super::spec;
 use super::spec::U32b;
 use super::spec::U64b;
-use core::fmt::Display;
 use core::mem::size_of;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::KnownLayout;
 
 /// Errors returned when parsing a FDT.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct Error<'a>(ErrorKind<'a>);
 
-impl Display for Error<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-// TODO: Once core::error::Error is stablized, we can remove this feature gate.
-impl core::error::Error for Error<'_> {}
-
 /// Types of errors when parsing a FDT.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum ErrorKind<'a> {
     /// Buffer is not aligned to u32
+    #[error("Buffer is not aligned to u32")]
     BufferAlignment,
     /// Buffer too small for fixed header
+    #[error("Buffer too small for fixed FDT header")]
     NoHeader,
     /// Fixed header magic invalid
+    #[error("FDT header magic field invalid")]
     HeaderMagic,
     /// Total size described in the fixed header is greater than buffer provided
+    #[error("FDT header total size greater than provided buffer")]
     HeaderTotalSize,
     /// Header version is invalid
+    #[error("FDT header version invalid")]
     HeaderVersion,
     /// Structure block not contained within buffer
+    #[error("Structure block not contained within buffer")]
     StructureBlock,
     /// Structure block not aligned to u32
+    #[error("Structure block offset is not aligned to u32")]
     StructureBlockAlignment,
     /// Memory reservation block not contained within buffer
+    #[error("Memory reservation block not contained within buffer")]
     MemoryReservationBlock,
     /// Memory reservation block did not end with an empty entry
+    #[error("Memory reservation block did not end with an empty entry")]
     MemoryReservationBlockEnd,
     /// Strings block not contained within buffer
+    #[error("Strings block not contained within buffer")]
     StringsBlock,
     /// No root node present
+    #[error("No root node present")]
     RootNode,
     /// More than one node at the root
+    #[error("More than one node at the root")]
     MultipleRootNodes,
     /// Unable to parse FDT token when parsing nodes
+    #[error("Unable to parse FDT token when parsing nodes {0}")]
     NodeToken(ParseTokenError),
     /// Unexpected token when parsing begin node
+    #[error("Unexpected token when parsing begin node {0}")]
     NodeBegin(u32),
     /// Unexpected token when parsing node properties
+    #[error("Unexpected token when parsing node properties {0}")]
     NodeProp(u32),
     /// Unexpected token when parsing children nodes
+    #[error("Unexpected token when parsing children nodes {0}")]
     NodeChildren(u32),
     /// Property data buffer len is not a multiple of requested type size
+    #[error(
+        "Property {prop_name} data buffer len is not multiple of type size for node {node_name}"
+    )]
     PropertyDataTypeBuffer {
         node_name: &'a str,
         prop_name: &'a str,
     },
     /// Property requested at offset is larger than data buffer
+    #[error(
+        "Property {prop_name} requested at offset is larger than data buffer for node {node_name}"
+    )]
     PropertyOffset {
         node_name: &'a str,
         prop_name: &'a str,
     },
     /// Property data is not a a valid string
+    #[error("Property data is not a a valid string for node {node_name}: {error}")]
     PropertyStr {
         node_name: &'a str,
         error: StringError,
     },
     /// Unable to parse FDT token when parsing properties
+    #[error("Unable to parse FDT token when parsing properties for node {node_name}: {error}")]
     PropertyTokenParse {
         node_name: &'a str,
         error: ParseTokenError,
     },
     /// Unexpected FDT token when parsing properties
+    #[error("Unexpected FDT token when parsing properties for node {node_name}: {token}")]
     PropertyToken { node_name: &'a str, token: u32 },
     /// Property name string is not a valid string
+    #[error("Property name string is not a valid string for node {node_name}: {error}")]
     PropertyNameStr {
         node_name: &'a str,
         error: StringError,
     },
     /// FDT end token not present at end of structure block
+    #[error("FDT end token not present at end of structure block")]
     FdtEnd,
-}
-
-impl Display for ErrorKind<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            ErrorKind::BufferAlignment => f.write_str("Buffer is not aligned to u32"),
-            ErrorKind::NoHeader => f.write_str("Buffer too small for fixed FDT header"),
-            ErrorKind::HeaderMagic => f.write_str("FDT header magic field invalid"),
-            ErrorKind::HeaderTotalSize => {
-                f.write_str("FDT header total size greater than provided buffer")
-            }
-            ErrorKind::HeaderVersion => f.write_str("FDT header version invalid"),
-            ErrorKind::StructureBlock => f.write_str("Structure block not contained within buffer"),
-            ErrorKind::StructureBlockAlignment => {
-                f.write_str("Structure block offset is not aligned to u32")
-            }
-            ErrorKind::MemoryReservationBlock => {
-                f.write_str("Memory reservation block not contained within buffer")
-            }
-            ErrorKind::MemoryReservationBlockEnd => {
-                f.write_str("Memory reservation block did not end with an empty entry")
-            }
-            ErrorKind::StringsBlock => f.write_str("Strings block not contained within buffer"),
-            ErrorKind::RootNode => f.write_str("No root node present"),
-            ErrorKind::MultipleRootNodes => f.write_str("More than one node at the root"),
-            ErrorKind::NodeToken(e) => f.write_fmt(format_args!(
-                "Unable to parse FDT token when parsing nodes {}",
-                e
-            )),
-            ErrorKind::NodeBegin(token) => f.write_fmt(format_args!(
-                "Unexpected token when parsing begin node {}",
-                token
-            )),
-            ErrorKind::NodeProp(token) => f.write_fmt(format_args!(
-                "Unexpected token when parsing node properties {}",
-                token
-            )),
-            ErrorKind::NodeChildren(token) => f.write_fmt(format_args!(
-                "Unexpected token when parsing children nodes {}",
-                token
-            )),
-            ErrorKind::PropertyDataTypeBuffer { node_name, prop_name } => f.write_fmt(format_args!(
-                "Property {prop_name} data buffer len is not multiple of type size for node {node_name}"
-            )),
-            ErrorKind::PropertyOffset { node_name, prop_name } => f.write_fmt(format_args!(
-                "Property {prop_name} requested at offset is larger than data buffer for node {node_name}"
-            )),
-            ErrorKind::PropertyStr { node_name, error } => f.write_fmt(format_args!(
-                "Property data is not a a valid string for node {node_name}: {error}"
-            )),
-            ErrorKind::PropertyTokenParse { node_name, error } => f.write_fmt(format_args!(
-                "Unable to parse FDT token when parsing properties for node {node_name}: {error}",
-            )),
-            ErrorKind::PropertyToken { node_name, token } => f.write_fmt(format_args!(
-                "Unexpected FDT token when parsing properties for node {node_name}: {}",
-                token
-            )),
-            ErrorKind::PropertyNameStr { node_name, error } => f.write_fmt(format_args!(
-                "Property name string is not a valid string for node {node_name}: {error}",
-            )),
-            ErrorKind::FdtEnd => f.write_str("FDT end token not present at end of structure block"),
-        }
-    }
 }
 
 /// A parser used to parse a FDT.
@@ -322,41 +277,26 @@ impl ParsedToken<'_> {
 }
 
 /// Errors returned when parsing FDT tokens.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum ParseTokenError {
     /// Unknown token
+    #[error("Unknown FDT token {0}")]
     Unknown(u32),
     /// Buf too small
+    #[error("Buffer too small to read token")]
     BufLen,
     /// Buf too small for prop header
+    #[error("Buffer too small to read property header")]
     PropHeader,
     /// Buf too small for prop data described in prop header
+    #[error("Buffer too small to read property data encoded in property header")]
     PropData,
     /// Begin node name is not valid
+    #[error("Node name is not valid {0}")]
     BeginName(StringError),
     /// Buf too small for begin node name alignment
+    #[error("Buffer is too small for begin node name alignment")]
     BeginNameAlignment,
-}
-
-impl Display for ParseTokenError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            ParseTokenError::Unknown(token) => {
-                f.write_fmt(format_args!("Unknown FDT token {}", token))
-            }
-            ParseTokenError::BufLen => f.write_str("Buffer too small to read token"),
-            ParseTokenError::PropHeader => f.write_str("Buffer too small to read property header"),
-            ParseTokenError::PropData => {
-                f.write_str("Buffer too small to read property data encoded in property header")
-            }
-            ParseTokenError::BeginName(e) => {
-                f.write_fmt(format_args!("Node name is not valid {}", e))
-            }
-            ParseTokenError::BeginNameAlignment => {
-                f.write_str("Buffer is too small for begin node name alignment")
-            }
-        }
-    }
 }
 
 /// Read to the next token from `buf`, returning `(token, remaining_buffer)`.
@@ -693,24 +633,17 @@ impl<'a> Property<'a> {
 }
 
 /// Errors when reading a string from the FDT.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum StringError {
     /// Invalid string block offset
+    #[error("Invalid string block offset")]
     Offset,
     /// No null terminator found
+    #[error("No null terminator found")]
     Null,
     /// String is not utf8
+    #[error("String is not utf8 {0}")]
     Utf8(core::str::Utf8Error),
-}
-
-impl Display for StringError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            StringError::Offset => f.write_str("Invalid string block offset"),
-            StringError::Null => f.write_str("No null terminator found"),
-            StringError::Utf8(e) => f.write_fmt(format_args!("String is not utf8 {}", e)),
-        }
-    }
 }
 
 /// An iterator to parse through memory reservations.
@@ -744,8 +677,6 @@ impl<'a> Iterator for MemoryReserveIter<'a> {
         self.parse().map_err(Error).transpose()
     }
 }
-
-impl core::error::Error for StringError {}
 
 /// Extract a string from bytes treated as a C String, stopping at the first null terminator.
 fn extract_str_from_bytes(bytes: &[u8]) -> Result<&str, StringError> {
