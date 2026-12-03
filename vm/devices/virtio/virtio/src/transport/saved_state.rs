@@ -54,6 +54,8 @@ pub mod state {
         pub config_unobserved: bool,
         #[mesh(8)]
         pub config_notify_pending: bool,
+        #[mesh(9)]
+        pub config_observation: Option<Vec<u8>>,
     }
 }
 

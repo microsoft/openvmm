@@ -1374,6 +1374,15 @@ struct TestDevice {
     workers: Vec<TaskControl<TestDeviceTask, TestDeviceQueue>>,
     config: Arc<TestConfig>,
     config_read_pause: Option<mesh::Sender<mesh::rpc::Rpc<(), ()>>>,
+    // When present, reads refresh the cached image from this external backing.
+    external_config: Option<u64>,
+    next_reset_fault: Option<ResetFault>,
+}
+
+#[derive(Clone, Copy)]
+enum ResetFault {
+    Error,
+    RequestReset,
 }
 
 impl TestDevice {
@@ -1393,6 +1402,8 @@ impl TestDevice {
                 control,
             }),
             config_read_pause: None,
+            external_config: None,
+            next_reset_fault: None,
         }
     }
 }
@@ -1400,6 +1411,19 @@ impl TestDevice {
 impl VirtioDevice for TestDevice {
     fn config_revision(&self) -> crate::ConfigRevision {
         crate::ConfigRevision::new(self.config.snapshot.lock().1)
+    }
+
+    fn save_config_observation(&self) -> Option<Vec<u8>> {
+        self.external_config
+            .map(|_| self.config.snapshot.lock().0.to_le_bytes().to_vec())
+    }
+
+    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool> {
+        let Some(saved) = saved else {
+            return Ok(self.external_config.is_none());
+        };
+        self.config.publish(u64::from_le_bytes(saved.try_into()?));
+        Ok(true)
     }
 
     fn traits(&self) -> DeviceTraits {
@@ -1411,6 +1435,9 @@ impl VirtioDevice for TestDevice {
             !dst.is_empty(),
             "revision sampling must not invoke read_config"
         );
+        if let Some(value) = self.external_config {
+            self.config.publish(value);
+        }
         let (value, revision) = *self.config.snapshot.lock();
         let bytes = value.to_le_bytes();
         for (i, dst) in dst.iter_mut().enumerate() {
@@ -1490,8 +1517,14 @@ impl VirtioDevice for TestDevice {
         Some(state)
     }
 
-    async fn reset(&mut self) {
+    async fn reset(&mut self) -> anyhow::Result<()> {
         self.workers.clear();
+        match self.next_reset_fault.take() {
+            Some(ResetFault::Error) => anyhow::bail!("injected reset failure"),
+            Some(ResetFault::RequestReset) => self.config.control.request_reset(),
+            None => (),
+        }
+        Ok(())
     }
 
     fn supports_save_restore(&self) -> bool {
@@ -1695,6 +1728,109 @@ async fn read_config_u32(device: &mut impl MmioIntercept, address: u64) -> u32 {
     u32::from_le_bytes(read_config_bytes(device, address).await)
 }
 
+fn mmio_config_test_device(
+    driver: &DefaultDriver,
+    configure: impl FnOnce(&mut TestDevice),
+) -> (VirtioMmioDevice, VirtioDeviceControl) {
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let control = VirtioDeviceControl::new();
+    let mut backend = TestDevice::new(
+        &driver_source,
+        control.clone(),
+        DeviceTraits {
+            device_id: VirtioDeviceType::CONSOLE,
+            max_queues: 0,
+            device_register_length: 8,
+            ..Default::default()
+        },
+        None,
+    );
+    configure(&mut backend);
+    let device = VirtioMmioDevice::new(
+        Box::new(backend),
+        control.clone(),
+        driver,
+        GuestMemory::empty(),
+        LineInterrupt::detached(),
+        None,
+        0,
+        0x1000,
+    )
+    .unwrap();
+    (device, control)
+}
+
+#[async_test]
+async fn failed_reset_or_request_during_reset_survives_status_completion(driver: DefaultDriver) {
+    for (fault, already_sticky) in [
+        (ResetFault::Error, false),
+        (ResetFault::RequestReset, false),
+        (ResetFault::RequestReset, true),
+    ] {
+        let (mut device, control) =
+            mmio_config_test_device(&driver, |d| d.next_reset_fault = Some(fault));
+        let ready = VIRTIO_ACKNOWLEDGE | VIRTIO_DRIVER | VIRTIO_FEATURES_OK | VIRTIO_DRIVER_OK;
+        write_status(&mut device, 112, &ready.to_le_bytes()).await;
+        assert_eq!(device.read_u32(112), ready);
+        if already_sticky {
+            control.request_reset();
+            yield_and_poll_device(&mut device).await;
+            assert_eq!(device.read_u32(112), ready | VIRTIO_DEVICE_NEEDS_RESET);
+            assert_eq!(device.read_u32(96), 2);
+            device.write_u32(100, 2);
+        }
+
+        write_status(&mut device, 112, &0u32.to_le_bytes()).await;
+        assert_eq!(device.read_u32(112), VIRTIO_DEVICE_NEEDS_RESET);
+        yield_and_poll_device(&mut device).await;
+        assert_eq!(device.read_u32(96), 0);
+
+        write_status(&mut device, 112, &0u32.to_le_bytes()).await;
+        assert_eq!(device.read_u32(112), 0);
+        assert_eq!(device.read_u32(96), 0);
+    }
+}
+
+#[async_test]
+async fn config_read_spanning_restore_compares_saved_image(driver: DefaultDriver) {
+    use vmcore::save_restore::AsyncSaveRestore;
+
+    let old = 0x0000_0001_ffff_ffffu64;
+    let changed = 0x0000_0002_0000_0000u64;
+    let (mut source, _) = mmio_config_test_device(&driver, |d| d.external_config = Some(old));
+    assert_eq!(read_config_u32(&mut source, 0x104).await, 1);
+    let generation = source.read_u32(0xfc);
+    assert_eq!(read_config_u32(&mut source, 0x100).await, u32::MAX);
+    source.stop().await;
+
+    for (backing, cached, legacy) in [(old, 0, false), (changed, changed, false), (old, old, true)]
+    {
+        let mut saved = source.save().await.unwrap();
+        if legacy {
+            saved.common.config_observation = None;
+        }
+        let (mut destination, _) = mmio_config_test_device(&driver, |d| {
+            d.config.publish(cached);
+            d.external_config = Some(backing);
+        });
+        destination.restore(saved).await.unwrap();
+        assert_eq!(destination.read_u32(0xfc), generation);
+
+        // The guest resumes between the low and high halves of a config read.
+        assert_eq!(
+            read_config_u32(&mut destination, 0x104).await,
+            (backing >> 32) as u32
+        );
+        let after = generation + u32::from(legacy || backing != old);
+        assert_eq!(destination.read_u32(0xfc), after);
+        assert_eq!(
+            read_config_u32(&mut destination, 0x100).await,
+            backing as u32
+        );
+        assert_eq!(destination.read_u32(0xfc), after);
+    }
+}
+
 #[derive(InspectMut)]
 #[inspect(skip)]
 struct NegotiatingDevice {
@@ -1748,8 +1884,9 @@ impl VirtioDevice for NegotiatingDevice {
         None
     }
 
-    async fn reset(&mut self) {
+    async fn reset(&mut self) -> anyhow::Result<()> {
         self.accepted = 0;
+        Ok(())
     }
 
     fn supports_save_restore(&self) -> bool {
@@ -4900,8 +5037,9 @@ impl VirtioDevice for PartialFailTestDevice {
         self.stopped.push(idx);
         None
     }
-    async fn reset(&mut self) {
+    async fn reset(&mut self) -> anyhow::Result<()> {
         self.reset_count += 1;
+        Ok(())
     }
 }
 

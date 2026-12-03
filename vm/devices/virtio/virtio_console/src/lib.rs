@@ -192,8 +192,6 @@ impl VirtioDevice for VirtioConsoleDevice {
 
         queue.map(|q| q.queue_state())
     }
-
-    async fn reset(&mut self) {}
 }
 
 #[derive(InspectMut)]

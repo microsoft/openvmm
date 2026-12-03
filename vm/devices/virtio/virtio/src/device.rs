@@ -70,6 +70,19 @@ pub trait VirtioDevice: InspectMut + Send {
         ConfigRevision::FIXED
     }
 
+    /// Optional comparison baseline for adapters that version externally
+    /// owned config by comparing images. This is not the backend's state.
+    fn save_config_observation(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Install the source observation after feature restoration. Return false
+    /// if no comparable baseline exists (e.g. a legacy frontend snapshot).
+    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool> {
+        anyhow::ensure!(saved.is_none(), "unexpected saved configuration image");
+        Ok(true)
+    }
+
     /// Read a range from one configuration publication and return its revision.
     /// The bytes and token must come from the same snapshot, using the same
     /// token as [`Self::config_revision`] for that snapshot. Devices with
@@ -163,8 +176,8 @@ pub trait VirtioDevice: InspectMut + Send {
     ///
     /// Called after all queues have been stopped on guest-initiated reset.
     /// Default: no-op.
-    fn reset(&mut self) -> impl Future<Output = ()> + Send {
-        async {}
+    fn reset(&mut self) -> impl Future<Output = anyhow::Result<()>> + Send {
+        async { Ok(()) }
     }
 
     /// Whether the device supports save/restore.
@@ -193,6 +206,8 @@ pub trait DynVirtioDevice: InspectMut + Send {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
     fn set_shared_memory_address(&mut self, address: Option<u64>);
     fn config_revision(&self) -> ConfigRevision;
+    fn save_config_observation(&self) -> Option<Vec<u8>>;
+    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool>;
 
     fn read_config<'a>(
         &'a mut self,
@@ -235,7 +250,7 @@ pub trait DynVirtioDevice: InspectMut + Send {
     ) -> Pin<Box<dyn Future<Output = Option<QueueState>> + Send + '_>>;
 
     /// Reset device-internal state.
-    fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn reset(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
 
     /// Whether the device supports save/restore.
     fn supports_save_restore(&self) -> bool;
@@ -255,6 +270,14 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
 
     fn config_revision(&self) -> ConfigRevision {
         VirtioDevice::config_revision(self)
+    }
+
+    fn save_config_observation(&self) -> Option<Vec<u8>> {
+        VirtioDevice::save_config_observation(self)
+    }
+
+    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool> {
+        VirtioDevice::restore_config_observation(self, saved)
     }
 
     fn read_config<'a>(
@@ -311,7 +334,7 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
         Box::pin(VirtioDevice::stop_queue(self, idx))
     }
 
-    fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn reset(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
         Box::pin(VirtioDevice::reset(self))
     }
 

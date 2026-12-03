@@ -38,7 +38,9 @@ pub enum DeviceCommand {
     /// ChangeDeviceState::stop() — stop queues, return states for resume.
     Stop(Rpc<(), Vec<Option<QueueState>>>),
     /// Reinstate negotiated features on the stopped device before sampling its revision.
-    RestoreConfig(FailableRpc<Option<VirtioDeviceFeatures>, ConfigRevision>),
+    RestoreConfig(
+        FailableRpc<(Option<VirtioDeviceFeatures>, Option<Vec<u8>>), (ConfigRevision, bool)>,
+    ),
     SetSharedMemoryAddress(Option<u64>),
     /// ChangeDeviceState::start() — restart queues with saved states.
     Start(FailableRpc<StartParams, ()>),
@@ -125,6 +127,7 @@ pub enum TransportStateResult {
     FeaturesRejected,
     Enabled,
     Reset,
+    DeviceTaskGone,
 }
 
 impl TransportState {
@@ -156,12 +159,14 @@ impl TransportState {
             TransportState::Enabling { rpc } => {
                 let result = std::task::ready!(Pin::new(rpc).poll(cx));
                 *self = TransportState::Ready;
-                Poll::Ready(result.unwrap_or(TransportStateResult::Reset))
+                Poll::Ready(result.unwrap_or(TransportStateResult::DeviceTaskGone))
             }
             TransportState::Disabling { rpc } => {
-                let _ = std::task::ready!(Pin::new(rpc).poll(cx));
+                let result = std::task::ready!(Pin::new(rpc).poll(cx));
                 *self = TransportState::Ready;
-                Poll::Ready(TransportStateResult::Reset)
+                Poll::Ready(result.map_or(TransportStateResult::DeviceTaskGone, |()| {
+                    TransportStateResult::Reset
+                }))
             }
         }
     }
@@ -172,12 +177,14 @@ impl TransportState {
     pub async fn drain(&mut self) -> Option<TransportStateResult> {
         match std::mem::replace(self, TransportState::Ready) {
             TransportState::Enabling { rpc } => {
-                Some(rpc.await.unwrap_or(TransportStateResult::Reset))
+                Some(rpc.await.unwrap_or(TransportStateResult::DeviceTaskGone))
             }
-            TransportState::Disabling { rpc } => {
-                let _ = rpc.await;
-                Some(TransportStateResult::Reset)
-            }
+            TransportState::Disabling { rpc } => Some(
+                rpc.await
+                    .map_or(TransportStateResult::DeviceTaskGone, |()| {
+                        TransportStateResult::Reset
+                    }),
+            ),
             TransportState::Ready => None,
         }
     }
@@ -186,6 +193,7 @@ impl TransportState {
 /// Owns the virtio device and processes commands from the transport.
 struct DeviceTask {
     device: Box<dyn DynVirtioDevice>,
+    control: crate::VirtioDeviceControl,
     max_queues: u16,
 }
 
@@ -214,17 +222,11 @@ impl DeviceTask {
                     idx,
                     "virtio device start_queue failed"
                 );
-                self.stop_all_queues().await;
-                self.device.reset().await;
+                self.reset().await;
                 return TransportStateResult::Reset;
             }
         }
         TransportStateResult::Enabled
-    }
-
-    async fn disable(&mut self) {
-        self.stop_all_queues().await;
-        self.device.reset().await;
     }
 
     async fn stop(&mut self) -> Vec<Option<QueueState>> {
@@ -254,7 +256,16 @@ impl DeviceTask {
 
     async fn reset(&mut self) {
         self.stop_all_queues().await;
-        self.device.reset().await;
+        // Retire pre-reset requests only. A failure (or independent device
+        // request) during reset belongs to the new transport state.
+        self.control.reset();
+        if let Err(err) = self.device.reset().await {
+            tracelimit::error_ratelimited!(
+                error = &*err as &dyn std::error::Error,
+                "virtio device reset failed"
+            );
+            self.control.request_reset();
+        }
     }
 
     async fn stop_all_queues(&mut self) {
@@ -269,9 +280,11 @@ pub(super) async fn run_device_task(
     device: Box<dyn DynVirtioDevice>,
     mut recv: mesh::Receiver<DeviceCommand>,
     cursor: std::sync::Arc<parking_lot::Mutex<ConfigCursor>>,
+    control: crate::VirtioDeviceControl,
 ) {
     let mut task = DeviceTask {
         max_queues: device.traits().max_queues,
+        control,
         device,
     };
 
@@ -281,14 +294,15 @@ pub(super) async fn run_device_task(
                 rpc.handle(async |params| task.enable(params).await).await;
             }
             DeviceCommand::Disable(rpc) => {
-                rpc.handle(async |()| task.disable().await).await;
+                rpc.handle(async |()| task.reset().await).await;
             }
             DeviceCommand::Stop(rpc) => {
                 rpc.handle(async |()| {
                     let queues = task.stop().await;
                     if task.device.supports_save_restore() {
                         let revision = task.device.config_revision();
-                        cursor.lock().stopped(revision);
+                        let observation = task.device.save_config_observation();
+                        cursor.lock().stopped(revision, observation);
                     }
                     queues
                 })
@@ -304,11 +318,14 @@ pub(super) async fn run_device_task(
                     .await;
             }
             DeviceCommand::RestoreConfig(rpc) => {
-                rpc.handle_failable(async |features| {
+                rpc.handle_failable(async |(features, observation)| {
                     if let Some(features) = features {
                         task.device.accept_features(features).await?;
                     }
-                    anyhow::Ok(task.device.config_revision())
+                    let known = task
+                        .device
+                        .restore_config_observation(observation.as_deref())?;
+                    anyhow::Ok((task.device.config_revision(), known))
                 })
                 .await;
             }

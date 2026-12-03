@@ -394,7 +394,7 @@ impl VirtioDevice for VhostUserFrontend {
     }
 
     async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> ConfigRevision {
-        if self.backend_config_len != 0 {
+        if self.protocol_features.config() {
             let image = send_get_config(
                 &self.socket,
                 &mut self.receiver,
@@ -685,7 +685,8 @@ impl VirtioDevice for VhostUserFrontend {
         })
     }
 
-    async fn reset(&mut self) {
+    async fn reset(&mut self) -> anyhow::Result<()> {
+        let mut failure = None;
         // Stop all active queues.
         for idx in 0..self.queues.len() {
             if self.queues[idx].active {
@@ -699,22 +700,12 @@ impl VirtioDevice for VhostUserFrontend {
                 )
                 .await
                 {
-                    tracelimit::warn_ratelimited!(
-                        error = &*e as &dyn std::error::Error,
-                        idx,
-                        "SET_VRING_ENABLE(0) failed during reset"
-                    );
-                    self.control.request_reset();
+                    failure.get_or_insert_with(|| e.context(format!("disabling queue {idx}")));
                 }
                 if let Err(e) =
                     send_get_vring_base(&self.socket, &mut self.receiver, idx as u16).await
                 {
-                    tracelimit::warn_ratelimited!(
-                        error = &*e as &dyn std::error::Error,
-                        idx,
-                        "GET_VRING_BASE failed during reset"
-                    );
-                    self.control.request_reset();
+                    failure.get_or_insert_with(|| e.context(format!("stopping queue {idx}")));
                 }
                 self.queues[idx].active = false;
                 self.queues[idx].params = None;
@@ -724,28 +715,60 @@ impl VirtioDevice for VhostUserFrontend {
         self.accepted_features = None;
         // Send RESET_DEVICE if negotiated.
         if self.protocol_features.reset_device() {
-            if let Err(e) = send_simple(
-                &self.socket,
-                &mut self.receiver,
-                VhostUserRequestCode::RESET_DEVICE,
-                self.protocol_features.reply_ack(),
-            )
-            .await
-            {
-                tracelimit::warn_ratelimited!(
-                    error = &*e as &dyn std::error::Error,
-                    "RESET_DEVICE failed during reset"
-                );
-                self.control.request_reset();
+            let reply_ack = self.protocol_features.reply_ack();
+            let reset = async {
+                send_simple(
+                    &self.socket,
+                    &mut self.receiver,
+                    VhostUserRequestCode::RESET_DEVICE,
+                    reply_ack,
+                )
+                .await?;
+                if !reply_ack {
+                    // A peer without REPLY_ACK can close the connection on
+                    // failure. Wait for it to process RESET_DEVICE.
+                    send_get_u64(
+                        &self.socket,
+                        &mut self.receiver,
+                        VhostUserRequestCode::GET_FEATURES,
+                    )
+                    .await?;
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = reset.await {
+                failure.get_or_insert_with(|| e.context("RESET_DEVICE failed"));
             }
         }
+        if let Some(e) = failure {
+            self.control.request_reset();
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn supports_save_restore(&self) -> bool {
-        // Stopping the vrings does not freeze remote config producers or
-        // transfer their state. Queue stop/resume on the same connection
-        // still works, but cannot provide a migratable config snapshot.
-        !self.protocol_features.config()
+        true
+    }
+
+    fn save_config_observation(&self) -> Option<Vec<u8>> {
+        self.protocol_features
+            .config()
+            .then(|| self.config_image.clone())
+    }
+
+    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool> {
+        let Some(image) = saved else {
+            return Ok(!self.protocol_features.config());
+        };
+        anyhow::ensure!(
+            self.protocol_features.config() && image.len() == self.config_image.len(),
+            "saved vhost-user config image does not match the device aperture"
+        );
+        // This is the last guest-visible image, not state to write to the
+        // backend. The next read compares a fresh GET_CONFIG against it.
+        self.config_image.copy_from_slice(image);
+        Ok(true)
     }
 }
 
@@ -1331,6 +1354,7 @@ mod tests {
         started_queues: Vec<u16>,
         accepted: Option<VirtioDeviceFeatures>,
         config: Arc<AtomicU32>,
+        reject_next_reset: bool,
     }
 
     impl MockBackendDevice {
@@ -1346,6 +1370,7 @@ mod tests {
                 started_queues: Vec::new(),
                 accepted: None,
                 config: Arc::default(),
+                reject_next_reset: false,
             }
         }
     }
@@ -1407,10 +1432,15 @@ mod tests {
             }
         }
 
-        async fn reset(&mut self) {
+        async fn reset(&mut self) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !std::mem::take(&mut self.reject_next_reset),
+                "rejected reset"
+            );
             self.started_queues.clear();
             self.accepted = None;
             self.config.store(0, Ordering::Relaxed);
+            Ok(())
         }
     }
 
@@ -1460,9 +1490,29 @@ mod tests {
         assert_eq!(traits.max_queues, 2);
 
         // Reset.
-        frontend.reset().await;
-        assert!(!frontend.supports_save_restore());
+        frontend.reset().await.unwrap();
+        assert!(frontend.supports_save_restore());
 
+        drop(frontend);
+        backend_task.await;
+    }
+
+    #[async_test]
+    async fn backend_rejects_reset_device(driver: DefaultDriver) {
+        use virtio::transport::{DeviceControlRequest, RemoteDeviceControl};
+
+        let mut device = MockBackendDevice::new();
+        device.reject_next_reset = true;
+        let (mut frontend, _, backend_task) =
+            setup_frontend_backend_with_device(&driver, device).await;
+        let transport = RemoteDeviceControl::new(frontend.control.clone());
+        let error = frontend.reset().await.unwrap_err();
+        assert!(format!("{error:#}").contains("backend returned error in ACK"));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            transport.poll_request(&mut cx),
+            std::task::Poll::Ready(DeviceControlRequest::NeedsReset)
+        ));
         drop(frontend);
         backend_task.await;
     }
@@ -1489,7 +1539,7 @@ mod tests {
         assert!(!frontend.mem_table_sent);
         assert!(frontend.accept_features(rejected).await.is_err());
         assert_eq!(read_u32(&mut frontend, 0).await, 1);
-        frontend.reset().await;
+        frontend.reset().await.unwrap();
         assert_eq!(read_u32(&mut frontend, 0).await, 0);
         frontend.accept_features(selected).await.unwrap();
         assert_eq!(read_u32(&mut frontend, 0).await, 1);
@@ -1550,6 +1600,68 @@ mod tests {
         ));
         assert_eq!(read_u32(&mut frontend, 0).await, 0xaa000042);
         assert_eq!(frontend.config_revision(), next);
+    }
+
+    #[async_test]
+    async fn config_observation_migrates_between_connections(driver: DefaultDriver) {
+        use virtio::transport::RemoteDeviceControl;
+
+        for (extent, src_value, dst_value, src_patch, dst_patch, changed) in [
+            (4, 17u32, 17u32, 5u8, 5u8, false),
+            (4, 17, 18, 5, 5, true),
+            (0, 0, 0, 5, 6, true),
+        ] {
+            let connect = |value, patch| {
+                let mut device = MockBackendDevice::new();
+                device.traits.device_register_length = extent;
+                device.config.store(value, Ordering::Relaxed);
+                setup_frontend_backend_with_config(
+                    &driver,
+                    device,
+                    VhostUserConfig {
+                        device_id: VirtioDeviceType::BLK,
+                        use_backend_config: true,
+                        queue_sizes: vec![DEFAULT_QUEUE_SIZE],
+                        config_patches: vec![(4, vec![patch])],
+                    },
+                )
+            };
+            let (mut source, _, server) = connect(src_value, src_patch).await;
+            assert_eq!(read_u32(&mut source, 0).await, src_value);
+            let saved = source.save_config_observation().unwrap();
+            drop(source);
+            server.await;
+
+            let (mut dest, _, server) = connect(dst_value, dst_patch).await;
+            let transport = RemoteDeviceControl::new(dest.control.clone());
+            assert!(dest.restore_config_observation(Some(&saved)).unwrap());
+            let baseline = dest.config_revision();
+            let mut bytes = [0; 5];
+            let revision = dest.read_config(0, &mut bytes).await;
+            assert_eq!(revision != baseline, changed);
+            assert_eq!(bytes[..4], dst_value.to_le_bytes());
+            assert_eq!(bytes[4], dst_patch);
+            assert_eq!(dest.read_config(0, &mut bytes).await, revision);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(transport.poll_request(&mut cx).is_pending());
+            drop(dest);
+            server.await;
+        }
+    }
+
+    #[async_test]
+    async fn config_observation_validates_saved_aperture(driver: DefaultDriver) {
+        let (mut frontend, _, server) = setup_frontend_backend(&driver).await;
+        let saved = frontend.save_config_observation().unwrap();
+        assert!(
+            frontend
+                .restore_config_observation(Some(&saved[1..]))
+                .is_err()
+        );
+        assert_eq!(frontend.save_config_observation().unwrap(), saved);
+        assert!(!frontend.restore_config_observation(None).unwrap());
+        drop(frontend);
+        server.await;
     }
 
     #[async_test]
@@ -1779,9 +1891,12 @@ mod tests {
         .unwrap();
         let features = frontend.traits().device_features;
         assert_eq!(features.into_bits(), 1);
+        assert!(frontend.save_config_observation().is_none());
+        assert!(frontend.restore_config_observation(None).unwrap());
+        assert!(frontend.restore_config_observation(Some(&[])).is_err());
         frontend.accept_features(features).await.unwrap();
         frontend.accept_features(features).await.unwrap();
-        frontend.reset().await;
+        frontend.reset().await.unwrap();
         frontend.accept_features(features).await.unwrap();
         drop(frontend);
         backend_task.await;
@@ -1931,7 +2046,7 @@ mod tests {
             .await
             .expect("start_queue failed");
 
-        frontend.reset().await;
+        frontend.reset().await.unwrap();
 
         assert!(frontend.accepted_features.is_none());
         assert!(!frontend.queues[0].active);
@@ -2079,8 +2194,9 @@ mod tests {
             }
         }
 
-        async fn reset(&mut self) {
+        async fn reset(&mut self) -> anyhow::Result<()> {
             self.started_queues.clear();
+            Ok(())
         }
     }
 

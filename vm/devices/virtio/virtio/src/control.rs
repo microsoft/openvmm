@@ -111,12 +111,15 @@ impl VirtioDeviceControl {
     }
 
     pub(crate) fn restore(&self, status: VirtioDeviceStatus, notify_pending: bool) {
-        *self.0.state.lock() = State {
-            driver_ok: status.driver_ok(),
-            needs_reset: status.device_needs_reset(),
-            notify_pending,
-        };
-        if notify_pending {
+        // A newly attached backend may already have requested a notification
+        // or failed. Restoring the source's latches must not discard either.
+        let mut state = self.0.state.lock();
+        state.driver_ok = status.driver_ok();
+        state.notify_pending |= notify_pending || (state.needs_reset && state.driver_ok);
+        state.needs_reset |= status.device_needs_reset();
+        let wake = state.notify_pending;
+        drop(state);
+        if wake {
             self.0.waker.wake();
         }
     }

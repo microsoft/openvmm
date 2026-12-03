@@ -113,6 +113,7 @@ pub(super) struct ConfigCursor {
     generation: u32,
     observed: Option<ConfigRevision>,
     stopped_revision: ConfigRevision,
+    config_observation: Option<Vec<u8>>,
 }
 
 impl ConfigCursor {
@@ -123,8 +124,9 @@ impl ConfigCursor {
         }
     }
 
-    pub(super) fn stopped(&mut self, revision: ConfigRevision) {
+    pub(super) fn stopped(&mut self, revision: ConfigRevision, observation: Option<Vec<u8>>) {
         self.stopped_revision = revision;
+        self.config_observation = observation;
     }
 }
 
@@ -172,13 +174,15 @@ impl VirtioTransportCore {
         let config_cursor = Arc::new(parking_lot::Mutex::new(ConfigCursor {
             observed: Some(initial_revision),
             stopped_revision: initial_revision,
+            config_observation: device.save_config_observation(),
             ..Default::default()
         }));
 
         let (sender, receiver) = mesh::channel();
         let cursor = config_cursor.clone();
+        let task_control = control.clone();
         let device_task = driver.spawn("virtio-device-task", async move {
-            run_device_task(device, receiver, cursor).await;
+            run_device_task(device, receiver, cursor, task_control).await;
         });
 
         Ok(Self {
@@ -250,7 +254,7 @@ impl VirtioTransportCore {
             // Deferred IO — drop pending writes and stalled accesses.
             pending_status_deferred,
             stalled_io,
-            control,
+            control: _,
             config_cursor: _,
 
             // Reset below.
@@ -267,7 +271,6 @@ impl VirtioTransportCore {
         stalled_io.clear();
 
         doorbells.clear();
-        control.reset();
         *device_status = VirtioDeviceStatus::new();
         ops.reset_interrupts();
 
@@ -313,6 +316,11 @@ impl VirtioTransportCore {
             TransportStateResult::Reset => {
                 self.reset_status(ops);
             }
+            TransportStateResult::DeviceTaskGone => {
+                self.control.reset();
+                self.control.request_reset();
+                self.reset_status(ops);
+            }
         }
     }
 
@@ -341,6 +349,7 @@ impl VirtioTransportCore {
                 return;
             }
             if !status.driver_ok() && !status.features_ok() && !status.device_needs_reset() {
+                self.control.reset();
                 self.reset_status(ops);
             } else {
                 self.doorbells.clear();
@@ -488,7 +497,15 @@ impl VirtioTransportCore {
     /// `ChangeDeviceState::reset()` implementation.
     pub async fn reset(&mut self, ops: &mut dyn TransportOps) {
         let _ = self.state.drain().await;
-        let _ = self.device_sender.call(DeviceCommand::Reset, ()).await;
+        if self
+            .device_sender
+            .call(DeviceCommand::Reset, ())
+            .await
+            .is_err()
+        {
+            self.control.reset();
+            self.control.request_reset();
+        }
         self.reset_status(ops);
     }
 
@@ -529,6 +546,7 @@ impl VirtioTransportCore {
             config_generation: cursor.generation,
             config_unobserved: cursor.observed != Some(cursor.stopped_revision),
             config_notify_pending,
+            config_observation: cursor.config_observation.clone(),
         })
     }
 
@@ -600,12 +618,15 @@ impl VirtioTransportCore {
         }
 
         self.device_status = VirtioDeviceStatus::from(common.device_status);
-        let revision = self
+        let (revision, known_baseline) = self
             .device_sender
             .call_failable(
                 DeviceCommand::RestoreConfig,
-                (self.device_status.features_ok() || self.device_status.driver_ok())
-                    .then_some(self.driver_feature),
+                (
+                    (self.device_status.features_ok() || self.device_status.driver_ok())
+                        .then_some(self.driver_feature),
+                    common.config_observation.clone(),
+                ),
             )
             .await
             .map_err(|err| RestoreError::Other(err.into()))?;
@@ -615,7 +636,10 @@ impl VirtioTransportCore {
             let mut cursor = self.config_cursor.lock();
             cursor.generation = common.config_generation;
             cursor.stopped_revision = revision;
-            cursor.observed = (!common.config_unobserved).then_some(revision);
+            cursor.observed = (known_baseline && !common.config_unobserved).then_some(revision);
+            cursor
+                .config_observation
+                .clone_from(&common.config_observation);
         }
 
         // Verify ephemeral runtime state.
