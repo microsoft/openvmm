@@ -188,6 +188,7 @@ async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
     let (vm, agent) = config
         .with_openhcl_from_vmgs()
         .with_tpm(true)
+        .with_tpm_state_persistence(true)
         .with_guest_state_lifetime(PetriGuestStateLifetime::Disk)
         .with_persistent_vmgs(&vmgs_path)
         .run()
