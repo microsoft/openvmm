@@ -852,6 +852,10 @@ impl Drop for HvfVcpu {
 
 const MAX_HOST_TIMER_WAIT: Duration = Duration::from_hours(24);
 
+/// How long a VP runs guest code before it comes back for a synthetic timer
+/// that was due again right after its timers were rescanned.
+const TIMER_RESCAN_DELAY: Duration = Duration::from_micros(100);
+
 /// Converts an architected counter comparison into a bounded host wait.
 ///
 /// Arm DDI 0601 (2026-06), `CNTVCT_EL0` and `CNTV_CVAL_EL0`, defines the
@@ -1141,7 +1145,8 @@ impl<'p> Processor for HvfProcessor<'p> {
             self.inner.needs_yield.maybe_yield().await;
 
             poll_fn(|cx| {
-                loop {
+                let mut rescanned_timers = false;
+                'scan: loop {
                     stop.check()?;
 
                     if !last_waker
@@ -1184,6 +1189,8 @@ impl<'p> Processor for HvfProcessor<'p> {
                         let ref_duration = Duration::from_nanos_u128(u128::from(ref_diff) * 100);
                         let timeout = self.vmtime.now().wrapping_add(ref_duration);
                         self.vmtime.set_timeout_if_before(timeout);
+                    } else {
+                        self.vmtime.cancel_timeout();
                     }
 
                     if ready_sints != 0 {
@@ -1225,6 +1232,24 @@ impl<'p> Processor for HvfProcessor<'p> {
                             continue;
                         }
                         return Poll::Pending;
+                    }
+
+                    // Rescan once if a synthetic timer expired meanwhile, but no
+                    // more, so that a very short periodic timer cannot keep the
+                    // VP from entering the guest. If the timeout has expired
+                    // again by then, enter the guest anyway and come back
+                    // shortly: `poll_timeout` wakes the VP only for a timeout
+                    // that has not expired yet, and the timer would otherwise
+                    // wait for the VP's next exit.
+                    while next_ref_time.is_some()
+                        && let Poll::Ready(now) = self.vmtime.poll_timeout(cx)
+                    {
+                        if !rescanned_timers {
+                            rescanned_timers = true;
+                            continue 'scan;
+                        }
+                        self.vmtime
+                            .set_timeout(now.wrapping_add(TIMER_RESCAN_DELAY));
                     }
 
                     break Poll::Ready(Result::<_, VpHaltReason>::Ok(()));
