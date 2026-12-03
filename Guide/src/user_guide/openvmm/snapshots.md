@@ -205,7 +205,13 @@ runtime is discarded and staged metadata is installed only on activation.
 Saving a restored-but-not-started VM preserves that staged state. Invalid queue
 state is reported during restore, before any worker is started.
 
-This requires a guest driver that handles and replenishes event-queue buffers.
+The guest driver must finish processing a transport-reset event before
+replenishing event-queue buffers. OpenVMM uses this replenishment as
+confirmation before releasing new RX deliveries; it is not a separate
+virtio acknowledgment packet. This matches the Linux driver's
+handle-then-refill ordering. Other guest drivers must guarantee the same
+ordering.
+
 Host sockets and buffered stream data are not preserved. Individual connection
 errors still use targeted reset packets rather than resetting the transport.
 ```

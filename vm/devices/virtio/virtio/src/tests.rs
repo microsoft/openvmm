@@ -5139,6 +5139,38 @@ fn lifecycle_core(
     core
 }
 
+async fn lifecycle_pci(
+    driver: &DefaultDriver,
+    probe: Arc<LifecycleProbe>,
+    retained: bool,
+) -> VirtioPciDevice {
+    use vmcore::save_restore::AsyncSaveRestore;
+
+    let msi = MsiConnection::new();
+    let mut device = VirtioPciDevice::new(
+        Box::new(LifecycleDevice {
+            probe,
+            retained,
+            queue: None,
+            staged: None,
+        }),
+        driver,
+        GuestMemory::empty(),
+        PciInterruptModel::Msix(&msi.target()),
+        None,
+        &mut ExternallyManagedMmioIntercepts,
+        None,
+    )
+    .unwrap();
+    let mut saved = device.save().await.unwrap();
+    saved.common.device_status = VirtioDeviceStatus::new().with_driver_ok(true).into();
+    saved.queues[0].common.enable = true;
+    device.restore(saved).await.unwrap();
+    device.start();
+    device.stop().await;
+    device
+}
+
 #[async_test]
 async fn lifecycle_retained_pause_and_metadata_activation(driver: DefaultDriver) {
     for retained in [false, true] {
@@ -5801,6 +5833,111 @@ async fn mmio_save_restore_round_trip(driver: DefaultDriver) {
 }
 
 #[async_test]
+async fn pci_restore_config_failure_blocks_start_and_save_until_reset(driver: DefaultDriver) {
+    use crate::transport::saved_state::VirtioRestoreError;
+    use vmcore::save_restore::AsyncSaveRestore;
+    use vmcore::save_restore::RestoreError;
+    use vmcore::save_restore::SaveError;
+    use vmcore::save_restore::SavedStateBlob;
+
+    for retained in [false, true] {
+        for invalid_command in [false, true] {
+            let probe = Arc::new(LifecycleProbe::default());
+            probe.value.store(42, Ordering::Relaxed);
+            let mut device = lifecycle_pci(&driver, probe.clone(), retained).await;
+            let good = device.save().await.unwrap();
+            let mut bad = device.save().await.unwrap();
+            bad.cfg_space.interrupt_line = 42;
+            if invalid_command {
+                bad.cfg_space.command |= 0x8000;
+            } else {
+                bad.cfg_space.capabilities.push((
+                    "unknown-test-capability".into(),
+                    SavedStateBlob::new(TestDeviceSavedState { value: 0 }),
+                ));
+            }
+            probe.calls.lock().clear();
+            let error = device.restore(bad).await.unwrap_err();
+            let RestoreError::InvalidSavedState(error) = error else {
+                panic!("unexpected restore error: {error}");
+            };
+            assert!(error.to_string().contains(if invalid_command {
+                "invalid config bits"
+            } else {
+                "unexpected capability"
+            }));
+            let error = device
+                .save()
+                .await
+                .err()
+                .expect("save after failed PCI configuration restore must fail");
+            let SaveError::Other(error) = error else {
+                panic!("unexpected save error: {error}");
+            };
+            assert!(matches!(
+                error.downcast_ref::<VirtioRestoreError>(),
+                Some(VirtioRestoreError::IncompleteRestore)
+            ));
+            device.start();
+            device.stop().await;
+            assert!(probe.calls.lock().is_empty());
+
+            device.reset().await;
+            assert_eq!(*probe.calls.lock(), ["reset"]);
+            let reset = device.save().await.unwrap();
+            assert_eq!(
+                reset
+                    .common
+                    .device_state
+                    .unwrap()
+                    .parse::<TestDeviceSavedState>()
+                    .unwrap()
+                    .value,
+                0
+            );
+            device.restore(good).await.unwrap();
+            device.start();
+            device.stop().await;
+            assert_eq!(probe.value.load(Ordering::Relaxed), 42);
+            assert!(probe.calls.lock().contains(&"start"));
+            device.teardown().await;
+        }
+    }
+}
+
+#[async_test]
+async fn pci_restore_running_does_not_change_config(driver: DefaultDriver) {
+    use crate::transport::saved_state::VirtioRestoreError;
+    use vmcore::save_restore::AsyncSaveRestore;
+    use vmcore::save_restore::RestoreError;
+
+    for retained in [false, true] {
+        let probe = Arc::new(LifecycleProbe::default());
+        probe.value.store(42, Ordering::Relaxed);
+        let mut device = lifecycle_pci(&driver, probe.clone(), retained).await;
+        let before = mesh::payload::encode(device.save().await.unwrap().cfg_space);
+        let mut saved = device.save().await.unwrap();
+        saved.cfg_space.interrupt_line ^= 1;
+        probe.calls.lock().clear();
+        device.start();
+        let error = device.restore(saved).await.unwrap_err();
+        let RestoreError::Other(error) = error else {
+            panic!("unexpected restore error: {error}");
+        };
+        assert!(matches!(
+            error.downcast_ref::<VirtioRestoreError>(),
+            Some(VirtioRestoreError::DeviceRunning)
+        ));
+        device.stop().await;
+        let after = device.save().await.unwrap();
+        assert_eq!(mesh::payload::encode(after.cfg_space), before);
+        assert_eq!(probe.value.load(Ordering::Relaxed), 42);
+        assert!(!probe.calls.lock().contains(&"stage"));
+        device.teardown().await;
+    }
+}
+
+#[async_test]
 async fn pci_restore_validates_supplied_queue_progress(driver: DefaultDriver) {
     use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::save_restore::RestoreError;
@@ -5974,6 +6111,7 @@ async fn pci_save_restore_incompatible_features(driver: DefaultDriver) {
 #[async_test]
 async fn pci_save_not_supported_device(_driver: DefaultDriver) {
     use vmcore::save_restore::AsyncSaveRestore;
+    use vmcore::save_restore::RestoreError;
 
     let msi_conn = MsiConnection::new();
 
@@ -5999,6 +6137,29 @@ async fn pci_save_not_supported_device(_driver: DefaultDriver) {
 
     let result = dev.save().await;
     assert!(result.is_err(), "save should fail for unsupported device");
+
+    let mut source = lifecycle_pci(&_driver, Arc::new(LifecycleProbe::default()), true).await;
+    let mut saved = source.save().await.unwrap();
+    saved.cfg_space.interrupt_line = 42;
+    let mut before = 0;
+    dev.pci_cfg_read(
+        0x3c,
+        ByteEnabledDwordRead::with_all_bytes_enabled(&mut before),
+    )
+    .unwrap();
+    assert!(matches!(
+        dev.restore(saved).await.unwrap_err(),
+        RestoreError::SavedStateNotSupported
+    ));
+    let mut after = 0;
+    dev.pci_cfg_read(
+        0x3c,
+        ByteEnabledDwordRead::with_all_bytes_enabled(&mut after),
+    )
+    .unwrap();
+    assert_eq!(after, before);
+    source.teardown().await;
+    dev.teardown().await;
 }
 
 #[async_test]

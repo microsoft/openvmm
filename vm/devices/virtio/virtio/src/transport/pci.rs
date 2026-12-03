@@ -949,6 +949,13 @@ mod saved_state {
         }
 
         async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+            self.core.check_restore_allowed()?;
+            // Arm the failure guard before PCI configuration can be modified.
+            self.core
+                .device_task
+                .state_mut()
+                .expect("device state exists")
+                .prepare_restore();
             let saved_queue_count = state.queues.len();
 
             // Restore the PCI config space (BARs, command register, etc.) so

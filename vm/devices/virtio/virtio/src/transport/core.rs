@@ -528,6 +528,19 @@ impl VirtioTransportCore {
         }
     }
 
+    /// Check restore support and parked execution before changing any state.
+    pub fn check_restore_allowed(&self) -> Result<(), RestoreError> {
+        if !self.supports_save_restore {
+            return Err(RestoreError::SavedStateNotSupported);
+        }
+        if self.device_task.is_running() {
+            return Err(RestoreError::Other(
+                VirtioRestoreError::DeviceRunning.into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Restore the transport-agnostic portion of the common configuration.
     ///
     /// Validates the saved state, then restores feature negotiation, queue
@@ -541,14 +554,7 @@ impl VirtioTransportCore {
         queue_states: impl Iterator<Item = (super::saved_state::state::CommonQueueState, u16)>,
         saved_queue_count: usize,
     ) -> Result<(), RestoreError> {
-        if !self.supports_save_restore {
-            return Err(RestoreError::SavedStateNotSupported);
-        }
-        if self.device_task.is_running() {
-            return Err(RestoreError::Other(
-                VirtioRestoreError::DeviceRunning.into(),
-            ));
-        }
+        self.check_restore_allowed()?;
         let device = self
             .device_task
             .state_mut()
