@@ -12,14 +12,15 @@ use virt::Hypervisor;
 use virt::Partition;
 use virt::PartitionMemoryMapper;
 use virt::Processor;
+use virt::X86Partition;
+use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
-use virt::irqcon::MsiRequest;
 use virt::vp;
 use virt::vp::AccessVpState as _;
 
 /// Sends the VP, whose APIC ID is 0, `mode`, as a device's MSI does.
-fn send(partition: &impl Partition, mode: DeliveryMode) {
-    partition.request_msi(Vtl::Vtl0, MsiRequest::new_x86(mode, 0, false, 0, false));
+fn send(partition: &impl X86Partition, mode: DeliveryMode) {
+    partition.request_apic_interrupt(Vtl::Vtl0, ApicInterrupt::new(mode, 0, 0));
 }
 
 // KVM never reports an injected soft exception, #BP or #OF: delivering one
@@ -93,7 +94,7 @@ fn refuses_an_injected_soft_exception(
 // an SMI is pending.
 backend_test!(setting_the_activity_drops_an_smi, kvm_only, requires: []);
 fn setting_the_activity_drops_an_smi(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
 ) -> anyhow::Result<()> {
     let mut state = processor.access_state(Vtl::Vtl0);
@@ -137,7 +138,7 @@ fn setting_the_activity_drops_an_smi(
 // have had no INIT when it was saved.
 backend_test!(setting_the_activity_drops_a_latched_init, kvm_only, requires: []);
 fn setting_the_activity_drops_a_latched_init(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
 ) -> anyhow::Result<()> {
     let mut state = processor.access_state(Vtl::Vtl0);
@@ -170,7 +171,7 @@ fn setting_the_activity_drops_a_latched_init(
 // restore would otherwise have dropped.
 backend_test!(refusing_an_activity_keeps_an_smi, kvm_only, requires: []);
 fn refusing_an_activity_keeps_an_smi(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
 ) -> anyhow::Result<()> {
     let mut state = processor.access_state(Vtl::Vtl0);
@@ -212,7 +213,7 @@ fn refusing_an_activity_keeps_an_smi(
 // out of SMM and drops its SMI too.
 backend_test!(reset_drops_an_smi, kvm_only, requires: [reset]);
 fn reset_drops_an_smi(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
 ) -> anyhow::Result<()> {
     send(partition, DeliveryMode::SMI);

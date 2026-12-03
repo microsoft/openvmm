@@ -9,14 +9,14 @@ use anyhow::Context as _;
 use hvdef::Vtl;
 use std::cell::RefCell;
 use virt::BindProcessor as _;
-use virt::Partition as _;
 use virt::Processor as _;
 use virt::StopVpSource;
 use virt::VpHaltReason;
 use virt::VpIndex;
+use virt::X86Partition as _;
 use virt::io::CpuIo;
+use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
-use virt::irqcon::MsiRequest;
 use virt::vp::AccessVpState as _;
 
 /// The RAM that the contract maps: enough for KVM's default SMBASE, 0x30000,
@@ -106,10 +106,7 @@ async fn a_guest_smi_enters_smm_instead_of_killing_the_vm(
         .write_at(SMI_HANDLER, &[0xe7, 0x80, 0xeb, 0xfc])
         .context("failed to write the SMI handler")?;
     let mut processor = binder.bind()?;
-    partition.request_msi(
-        Vtl::Vtl0,
-        MsiRequest::new_x86(DeliveryMode::SMI, 0, false, 0, false),
-    );
+    partition.request_apic_interrupt(Vtl::Vtl0, ApicInterrupt::new(DeliveryMode::SMI, 0, 0));
     // A KVM without SMM drops the SMI, and the VP would run its reset code.
     let held = processor.access_state(Vtl::Vtl0).check_saveable();
     anyhow::ensure!(

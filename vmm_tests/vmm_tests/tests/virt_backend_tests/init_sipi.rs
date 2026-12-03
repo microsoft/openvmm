@@ -5,10 +5,10 @@
 
 use super::native::backend_test;
 use hvdef::Vtl;
-use virt::Partition;
 use virt::Processor;
+use virt::X86Partition;
+use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
-use virt::irqcon::MsiRequest;
 use virt::vp;
 use virt::vp::AccessVpState as _;
 
@@ -17,11 +17,8 @@ const SIPI_VECTOR: u8 = 0x08;
 
 /// Sends the VP, whose APIC ID is 0, an INIT or a SIPI, as another VP would
 /// while this one is stopped.
-fn send(partition: &impl Partition, mode: DeliveryMode, vector: u8) {
-    partition.request_msi(
-        Vtl::Vtl0,
-        MsiRequest::new_x86(mode, 0, false, vector, false),
-    );
+fn send(partition: &impl X86Partition, mode: DeliveryMode, vector: u8) {
+    partition.request_apic_interrupt(Vtl::Vtl0, ApicInterrupt::new(mode, 0, vector));
 }
 
 /// Reads the VP's activity, which makes KVM accept what the VP holds, and then
@@ -39,7 +36,7 @@ fn read(processor: &mut impl Processor) -> anyhow::Result<(vp::Activity, vp::Reg
 // asking must not accept the INIT, which the capture leaves for the VP.
 backend_test!(reports_an_init_that_it_has_not_accepted, kvm_only, requires: []);
 fn reports_an_init_that_it_has_not_accepted(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -87,7 +84,7 @@ fn reports_an_init_that_it_has_not_accepted(
 // arrives.
 backend_test!(reports_a_sipi_that_a_waiting_vp_has_not_accepted, kvm_only, requires: []);
 fn reports_a_sipi_that_a_waiting_vp_has_not_accepted(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
 ) -> anyhow::Result<()> {
     let waiting = vp::Activity {

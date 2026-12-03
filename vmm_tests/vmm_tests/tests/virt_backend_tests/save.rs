@@ -8,8 +8,9 @@ use anyhow::Context as _;
 use hvdef::Vtl;
 use virt::Partition;
 use virt::Processor;
+use virt::X86Partition;
+use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
-use virt::irqcon::MsiRequest;
 use virt::vp::AccessVpState as _;
 
 // KVM keeps the global interrupt flag (GIF) of an AMD vCPU only in its nested
@@ -36,7 +37,7 @@ fn saves_a_new_vp(
 // rolls back.
 backend_test!(refuses_a_vp_with_an_smi_pending, kvm_only, requires: []);
 fn refuses_a_vp_with_an_smi_pending(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
 ) -> anyhow::Result<()> {
     let mut state = processor.access_state(Vtl::Vtl0);
@@ -44,10 +45,7 @@ fn refuses_a_vp_with_an_smi_pending(
         .check_saveable()
         .context("the check refused a new VP's save")?;
 
-    partition.request_msi(
-        Vtl::Vtl0,
-        MsiRequest::new_x86(DeliveryMode::SMI, 0, false, 0, false),
-    );
+    partition.request_apic_interrupt(Vtl::Vtl0, ApicInterrupt::new(DeliveryMode::SMI, 0, 0));
 
     for attempt in 1..=2 {
         anyhow::ensure!(
