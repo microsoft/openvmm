@@ -247,12 +247,15 @@ describes the source definitions.
 * `--smbios <PARAMS>`: Override the SMBIOS (DMI) identity reported to the
   guest (repeatable), using `type=N,key=value[,key=value...]`.
   Type 0 supports `vendor`, `version`, `date`, and `release`; Type 1 supports
-  `manufacturer`, `product`, `version`, `serial`, `uuid`, `sku`, and `family`.
+  `manufacturer`, `product`, `version`, `serial`, `uuid`, `sku`, and `family`;
+  Type 4 supports `version` (the processor version, which defaults to the
+  host CPU brand string for UEFI boot on macOS).
   Use `uuid=random` to generate a per-VM system UUID.
 
-  OpenVMM Linux direct boot supports both types. OpenHCL Linux direct and UEFI
-  support Type 1 only. PCAT supports only Type 1 `serial` and `uuid`.
-  Unsupported fields are rejected.
+  OpenVMM Linux direct boot supports Types 0 and 1. UEFI supports Types 1
+  and 4; OpenHCL Linux direct, Type 1 only. PCAT supports only Type 1
+  `serial` and `uuid`. Unsupported fields are rejected, except that OpenHCL
+  Linux direct boot ignores Type 4.
 
   ```bash
   --smbios type=1,manufacturer=Contoso,product="Virtual Machine"

@@ -345,6 +345,9 @@ fn smbios_config_from_cli(
                 family: system_family,
                 uuid: system_uuid,
             },
+        processor: cli_args::SmbiosProcessorCli {
+            version: processor_version,
+        },
     } = merged;
     Ok(openvmm_defs::config::SmbiosConfig {
         bios: openvmm_defs::config::SmbiosBiosOverrides {
@@ -365,6 +368,9 @@ fn smbios_config_from_cli(
                 Some(cli_args::SmbiosUuid::Random) => Guid::new_random(),
                 Some(cli_args::SmbiosUuid::Fixed(guid)) => guid,
             },
+        },
+        processor: openvmm_defs::config::SmbiosProcessorOverrides {
+            version: processor_version,
         },
     })
 }

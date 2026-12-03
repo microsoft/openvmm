@@ -37,6 +37,8 @@ pub enum Error {
     Efi(#[source] guestmem::GuestMemoryError),
     #[error("failed to finalize SNP VMSA")]
     SnpVmsa(#[source] anyhow::Error),
+    #[error("SMBIOS {0} override is not supported for Linux direct boot")]
+    UnsupportedSmbiosField(&'static str),
 }
 
 struct Aarch64EfiInfo {
@@ -114,11 +116,23 @@ fn complete_snp_direct_ram_imports(
 /// unset (`None`) override.
 fn smbios_tables_from_config(
     config: &openvmm_defs::config::SmbiosConfig,
-) -> loader::smbios::SmbiosTables<'_> {
+) -> Result<loader::smbios::SmbiosTables<'_>, Error> {
     use loader::smbios;
 
     // Destructure fully so new fields must be wired into the table view.
-    let openvmm_defs::config::SmbiosConfig { bios, system } = config;
+    let openvmm_defs::config::SmbiosConfig {
+        bios,
+        system,
+        processor,
+    } = config;
+    // No Type 4 (Processor Information) structure is built, so reject an
+    // override rather than silently dropping it.
+    let openvmm_defs::config::SmbiosProcessorOverrides {
+        version: processor_version,
+    } = processor;
+    if processor_version.is_some() {
+        return Err(Error::UnsupportedSmbiosField("processor version"));
+    }
     let openvmm_defs::config::SmbiosBiosOverrides {
         vendor,
         version: bios_version,
@@ -143,7 +157,7 @@ fn smbios_tables_from_config(
     const DEFAULT_MANUFACTURER: &str = "OpenVMM";
     const DEFAULT_PRODUCT_NAME: &str = "OpenVMM Virtual Machine";
 
-    smbios::SmbiosTables {
+    Ok(smbios::SmbiosTables {
         bios: smbios::SmbiosBiosInfo {
             vendor: vendor.as_deref().unwrap_or(DEFAULT_BIOS_VENDOR),
             version: bios_version.as_deref().unwrap_or(DEFAULT_BIOS_VERSION),
@@ -165,7 +179,7 @@ fn smbios_tables_from_config(
             // same `product_uuid` whether booted via UEFI or direct boot.
             uuid: (*uuid).into(),
         },
-    }
+    })
 }
 
 #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
@@ -211,7 +225,7 @@ pub fn load_linux_x86(
         &cmdline,
         cfg.mem_layout,
         acpi_at_gpa,
-        Some(smbios_tables_from_config(cfg.smbios)),
+        Some(smbios_tables_from_config(cfg.smbios)?),
         snp_boot,
     )
     .map_err(Error::Loader)?;
@@ -338,7 +352,7 @@ fn write_efi_and_acpi_tables(
     cursor += loader::smbios::ENTRY_POINT_SIZE as u64;
     cursor = align_up(cursor, 16);
     let smbios_table_addr = cursor;
-    let smbios = loader::smbios::build(&smbios_tables_from_config(smbios), smbios_table_addr);
+    let smbios = loader::smbios::build(&smbios_tables_from_config(smbios)?, smbios_table_addr);
     cursor += smbios.structure_table.len() as u64;
 
     // Compute how many pages the metadata region spans.

@@ -323,9 +323,11 @@ Syntax: type=N,key=value[,key=value...]
 Unset keys use the loader's built-in default identity. Repeat --smbios to set
 fields across multiple structure types.
 
-OpenVMM Linux direct boot supports all listed fields. OpenHCL Linux direct
-boot and UEFI boot support Type 1 fields only. PCAT boot supports only Type 1
-`serial` and `uuid`. Unsupported fields are rejected with an error.
+OpenVMM Linux direct boot supports the Type 0 and Type 1 fields. UEFI boot
+supports the Type 1 and Type 4 fields; OpenHCL Linux direct boot, Type 1 only.
+PCAT boot supports only Type 1 `serial` and `uuid`. Unsupported fields are
+rejected with an error, except that OpenHCL Linux direct boot ignores the
+Type 4 fields.
 
 Type 0 (BIOS Information):
     vendor=<STRING>          BIOS vendor
@@ -343,11 +345,15 @@ Type 1 (System Information):
     sku=<STRING>             SKU number (product_sku)
     family=<STRING>          product family (product_family)
 
+Type 4 (Processor Information):
+    version=<STRING>         processor version
+
 Examples:
     --smbios type=1,manufacturer=Contoso,product="Virtual Machine"
     --smbios type=1,uuid=12345678-9abc-def0-1234-56789abcdef0
     --smbios type=1,uuid=random
-    --smbios type=0,vendor=Contoso,version=1.0"#
+    --smbios type=0,vendor=Contoso,version=1.0
+    --smbios type=4,version="Contoso CPU""#
     )]
     pub smbios: Vec<SmbiosCli>,
 
@@ -2025,6 +2031,16 @@ pub struct SmbiosCli {
     pub bios: SmbiosBiosCli,
     /// Type 1 (System Information) overrides.
     pub system: SmbiosSystemCli,
+    /// Type 4 (Processor Information) overrides.
+    pub processor: SmbiosProcessorCli,
+}
+
+/// SMBIOS Type 4 (Processor Information) overrides parsed from a
+/// `--smbios type=4,…` argument. Field names mirror `SmbiosProcessorOverrides`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, vmm_cli::KeyValueArgs)]
+pub struct SmbiosProcessorCli {
+    /// Processor version (`version`).
+    pub version: Option<String>,
 }
 
 /// Set an override slot, erroring if it is already set.
@@ -2056,6 +2072,10 @@ impl SmbiosCli {
                     family,
                     uuid,
                 },
+            processor:
+                SmbiosProcessorCli {
+                    version: processor_version,
+                },
         } = other;
         merge_smbios_field(&mut self.bios.vendor, vendor, 0, "vendor")?;
         merge_smbios_field(&mut self.bios.version, bios_version, 0, "version")?;
@@ -2073,6 +2093,7 @@ impl SmbiosCli {
         merge_smbios_field(&mut self.system.sku_number, sku_number, 1, "sku")?;
         merge_smbios_field(&mut self.system.family, family, 1, "family")?;
         merge_smbios_field(&mut self.system.uuid, uuid, 1, "uuid")?;
+        merge_smbios_field(&mut self.processor.version, processor_version, 4, "version")?;
         Ok(())
     }
 }
@@ -2130,7 +2151,11 @@ fn parse_smbios(s: &str) -> anyhow::Result<SmbiosCli> {
             system: rest.parse()?,
             ..Default::default()
         },
-        other => anyhow::bail!("unsupported smbios type '{other}' (expected 0 or 1)"),
+        4 => SmbiosCli {
+            processor: rest.parse()?,
+            ..Default::default()
+        },
+        other => anyhow::bail!("unsupported smbios type '{other}' (expected 0, 1, or 4)"),
     })
 }
 
@@ -6006,7 +6031,8 @@ mod tests {
 
     #[test]
     fn test_smbios_version_disambiguated_by_type() {
-        // `version` belongs to BIOS under type=0 and System under type=1.
+        // `version` belongs to BIOS under type=0, System under type=1, and
+        // Processor under type=4.
         let bios = parse_smbios("type=0,version=1.0").unwrap();
         assert_eq!(bios.bios.version.as_deref(), Some("1.0"));
         assert_eq!(bios.system.version, None);
@@ -6014,6 +6040,11 @@ mod tests {
         let system = parse_smbios("type=1,version=2.0").unwrap();
         assert_eq!(system.system.version.as_deref(), Some("2.0"));
         assert_eq!(system.bios.version, None);
+
+        let processor = parse_smbios("type=4,version=Contoso CPU").unwrap();
+        assert_eq!(processor.processor.version.as_deref(), Some("Contoso CPU"));
+        assert_eq!(processor.system.version, None);
+        assert!(parse_smbios("type=4,vendor=Contoso").is_err());
     }
 
     #[test]
@@ -6046,6 +6077,9 @@ mod tests {
         merged
             .merge(parse_smbios("type=1,manufacturer=M,family=F").unwrap())
             .unwrap();
+        merged
+            .merge(parse_smbios("type=4,version=Contoso CPU").unwrap())
+            .unwrap();
         assert_eq!(
             merged,
             SmbiosCli {
@@ -6057,6 +6091,9 @@ mod tests {
                     manufacturer: Some("M".to_string()),
                     family: Some("F".to_string()),
                     ..Default::default()
+                },
+                processor: SmbiosProcessorCli {
+                    version: Some("Contoso CPU".to_string()),
                 },
             }
         );
