@@ -22,6 +22,7 @@ memory_range.workspace = true
 inspect = { workspace = true, features = ["std"] }
 inspect_counters.workspace = true
 open_enum.workspace = true
+pal.workspace = true
 pci_core.workspace = true
 safe_intrinsics.workspace = true
 tracelimit.workspace = true

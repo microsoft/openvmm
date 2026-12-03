@@ -82,6 +82,7 @@ use vmcore::reference_time::ReferenceTimeSource;
 use vmcore::synic::GuestEventPort;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
+use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 
 const HV_ARM64_HVC_SMCCC_IDENTIFIER: u32 = (1 << 30) | (6 << 24) | 1;
@@ -100,6 +101,66 @@ impl From<HvfError> for Error {
             .unwrap_err()
             .into()
     }
+}
+
+/// Returns the number of host CPUs.
+fn host_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Returns the number of host performance cores, or of all host CPUs when the
+/// host does not report performance levels.
+fn host_performance_cores() -> usize {
+    pal::unix::sysctl_by_name(c"hw.perflevel0.physicalcpu")
+        .ok()
+        .and_then(|bytes| u32::read_from_bytes(&bytes).ok())
+        .map(|n| n as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or_else(host_cpus)
+}
+
+/// Refuses more VPs than host performance cores without Hyper-V
+/// enlightenments.
+///
+/// Guests sometimes need every processor at the same time. While loading boot
+/// drivers, for example, Windows replaces each page of their non-paged
+/// sections under an IPI rendezvous (`KeIpiGenericCall` from
+/// `MiWritePteHighLevel`): the initiator calls the rendezvous routine
+/// directly, and every other processor spins in the IPI handler until all have
+/// arrived and the initiator has finished. With enlightenments, the spinning
+/// processors periodically call `HvNotifyLongSpinWait`, which exits to the VMM
+/// and lets the backend back off (see `back_off_contended_spin`). Without
+/// them, they spin in guest code: HVF has no pause-loop exiting, and the
+/// `CNTVCT_EL0` reads in those loops do not trap, so the backend cannot tell
+/// spinning from work.
+///
+/// With more VPs than host performance cores, macOS cannot run every VP at
+/// once: some wait for a core or land on an efficiency core. The spinning VPs
+/// keep their cores busy while a VP that the rendezvous waits for sits
+/// descheduled, so each rendezvous costs about a host scheduling quantum, and
+/// a Windows boot that performs thousands of them stalls.
+///
+/// Heuristics did not make such boots reliable: backing off VPs that stay
+/// inside an interrupt handler, and forcing out VPs that run guest code long
+/// without exiting. As of December 2026, on an M1 Ultra (16 performance
+/// cores), Windows 11 without enlightenments booted with 20 VPs in one of four
+/// tries with them and never with 32. Linux rarely needs every processor at
+/// once and boots in this configuration, but the backend cannot tell which
+/// guest will run, so it refuses the configuration rather than let a guest
+/// stall.
+fn check_unenlightened_vp_count(
+    vp_count: u32,
+    enlightened: bool,
+    performance_cores: usize,
+) -> anyhow::Result<()> {
+    if !enlightened && vp_count as usize > performance_cores {
+        anyhow::bail!(
+            "{vp_count} VPs without Hyper-V enlightenments exceed the host's \
+             {performance_cores} performance cores; enable the enlightenments \
+             or use at most {performance_cores} VPs"
+        );
+    }
+    Ok(())
 }
 
 impl virt::Hypervisor for HvfHypervisor {
@@ -123,6 +184,11 @@ impl virt::Hypervisor for HvfHypervisor {
         if config.isolation.is_isolated() {
             return Err(anyhow::anyhow!("HVF does not support isolated partitions").into());
         }
+        check_unenlightened_vp_count(
+            config.processor_topology.vp_count(),
+            config.hv_config.is_some(),
+            host_performance_cores(),
+        )?;
 
         let mut ipa_bit_length = 0;
         // SAFETY: `ipa_bit_length` is a valid out parameter.
@@ -213,8 +279,7 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
             },
             virt_timer_ppi: self.config.processor_topology.virt_timer_ppi(),
             gic_msi: self.config.processor_topology.gic_msi(),
-            oversubscribed: self.config.processor_topology.vp_count() as usize
-                > std::thread::available_parallelism().map_or(1, |n| n.get()),
+            oversubscribed: self.config.processor_topology.vp_count() as usize > host_cpus(),
             reference_clock,
             vps: self
                 .config
@@ -1760,6 +1825,18 @@ impl<'p> Processor for HvfProcessor<'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unenlightened_vps_must_fit_the_performance_cores() {
+        check_unenlightened_vp_count(16, false, 16).unwrap();
+        check_unenlightened_vp_count(32, true, 16).unwrap();
+        let err = check_unenlightened_vp_count(17, false, 16).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "17 VPs without Hyper-V enlightenments exceed the host's 16 performance \
+             cores; enable the enlightenments or use at most 16 VPs"
+        );
+    }
 
     #[test]
     fn reference_clock_scales_the_counter_to_100ns_units() {

@@ -10233,6 +10233,7 @@ dependencies = [
  "inspect_counters",
  "memory_range",
  "open_enum",
+ "pal",
  "parking_lot",
  "pci_core",
  "safe_intrinsics",
