@@ -181,10 +181,11 @@ const HIBERNATE_ACTION_JSON: &[u8] = br#"{
     }
 }"#;
 
-/// Encoding of `hibernate::Token::CURRENT` (`Hibernated { 26, 0 }`) as written to
-/// `vmgs::FileId::HIBERNATION_TOKEN`. Keep in sync with
-/// `underhill_core::hibernate::Token::CURRENT`.
-const HIBERNATE_TOKEN_CURRENT: u64 = 0x1A00;
+/// The hibernate token OpenHCL records for its current firmware: the
+/// `major.minor` of the mu_msvm release the build pins, which `uefi` is.
+fn current_token(uefi: &ResolvedArtifact<impl IsLoadable>) -> anyhow::Result<u64> {
+    openvmm_helpers::uefi_overload::uefi_firmware_token_from_file(uefi.get())
+}
 
 /// Verify that a guest hibernation request halts the VM with a hibernate reason.
 ///
@@ -227,14 +228,17 @@ async fn hibernate_halts<T: PetriVmmBackend>(config: PetriVmBuilder<T>) -> anyho
 /// omitted pending WHP hibernate-intercept support.
 #[vmm_test_with(
     noagent,
-    configs(openvmm_openhcl_uefi_x64(guest_test_uefi_x64)[VMGSTOOL_NATIVE])
+    configs(openvmm_openhcl_uefi_x64(guest_test_uefi_x64)[VMGSTOOL_NATIVE, UEFI_FIRMWARE_X64])
 )]
 async fn hibernate_token<T: PetriVmmBackend>(
     config: PetriVmBuilder<T>,
-    (vmgstool,): (ResolvedArtifact<impl IsVmgsTool>,),
+    (vmgstool, uefi): (
+        ResolvedArtifact<impl IsVmgsTool>,
+        ResolvedArtifact<impl IsLoadable>,
+    ),
 ) -> anyhow::Result<()> {
     let token = hibernate_and_read_token(config, vmgstool, None).await?;
-    expect_token(token, HIBERNATE_TOKEN_CURRENT)
+    expect_token(token, current_token(&uefi)?)
 }
 
 /// Verify that resuming under a down-level firmware version overloads VTL0's
@@ -272,25 +276,29 @@ async fn hibernate_token_overload_rejected<T: PetriVmmBackend>(
 ) -> anyhow::Result<()> {
     // Legacy OpenHCL 1.7 moniker, which the host has no UEFI for.
     const OLDER_VERSION: u64 = 0x0107;
+    let current = current_token(&uefi)?;
     let config = config.with_uefi_overload_firmware(uefi);
     let token = hibernate_and_read_token(config, vmgstool, Some(OLDER_VERSION)).await?;
-    expect_token(token, HIBERNATE_TOKEN_CURRENT)
+    expect_token(token, current)
 }
 
 /// Verify that an unrecognized hibernate token is ignored and the current
 /// firmware version is recorded instead.
 #[vmm_test_with(
     noagent,
-    configs(openvmm_openhcl_uefi_x64(guest_test_uefi_x64)[VMGSTOOL_NATIVE])
+    configs(openvmm_openhcl_uefi_x64(guest_test_uefi_x64)[VMGSTOOL_NATIVE, UEFI_FIRMWARE_X64])
 )]
 async fn hibernate_token_corrupt<T: PetriVmmBackend>(
     config: PetriVmBuilder<T>,
-    (vmgstool,): (ResolvedArtifact<impl IsVmgsTool>,),
+    (vmgstool, uefi): (
+        ResolvedArtifact<impl IsVmgsTool>,
+        ResolvedArtifact<impl IsLoadable>,
+    ),
 ) -> anyhow::Result<()> {
     // Just past the firmware-version range, so OpenHCL treats it as unrecognized.
     const OUT_OF_RANGE: u64 = 0x1_0000;
     let token = hibernate_and_read_token(config, vmgstool, Some(OUT_OF_RANGE)).await?;
-    expect_token(token, HIBERNATE_TOKEN_CURRENT)
+    expect_token(token, current_token(&uefi)?)
 }
 
 fn expect_token(token: u64, expected: u64) -> anyhow::Result<()> {
