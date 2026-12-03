@@ -19,7 +19,6 @@ fn cachemem_primary_section_len() -> usize {
 }
 
 /// Sparse representation of a 64-KiB CXL component register aperture.
-#[derive(Default)]
 pub struct CxlComponentRegisters {
     registers: Vec<MappedComponentRegister>,
     cachemem_primary_entries: BTreeMap<u16, Vec<CacheMemDirectoryEntry>>,
@@ -84,7 +83,10 @@ fn cachemem_region_base_for_offset(offset: usize) -> Option<usize> {
 impl CxlComponentRegisters {
     /// Creates an empty CXL component register space.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            registers: Vec::new(),
+            cachemem_primary_entries: BTreeMap::new(),
+        }
     }
 
     fn cachemem_entries_for_region(

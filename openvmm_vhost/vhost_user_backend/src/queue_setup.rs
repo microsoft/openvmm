@@ -16,7 +16,6 @@ use virtio::queue::QueueState;
 use vmcore::interrupt::Interrupt;
 
 /// Accumulated vring setup state for a single queue.
-#[derive(Default)]
 pub struct QueueSetup {
     /// Queue size from SET_VRING_NUM.
     size: Option<u16>,
@@ -49,7 +48,15 @@ struct QueueAddrs {
 impl QueueSetup {
     /// Create a new queue setup in the initial (inactive) state.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            size: None,
+            addrs: None,
+            kick: None,
+            call: None,
+            base: 0,
+            active: false,
+            saved_state: None,
+        }
     }
 
     /// Store the queue size (from SET_VRING_NUM).

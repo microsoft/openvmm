@@ -31,7 +31,7 @@ use cxl_spec::pci_registers::cxl_port_dvsec::CxlPortDvsecRegisterOffset;
 use cxl_spec::pci_registers::cxl_port_dvsec::CxlPortDvsecStatus;
 
 /// CXL Port PCIe Designated Vendor-Specific Extended Capability (DVSEC).
-#[derive(Clone, Default, Inspect)]
+#[derive(Clone, Inspect)]
 pub struct CxlPortDvsecExtendedCapability {
     pub(crate) status: CxlPortDvsecStatus,
     pub(crate) control: CxlPortDvsecControl,
@@ -52,7 +52,22 @@ pub struct CxlPortDvsecExtendedCapability {
 impl CxlPortDvsecExtendedCapability {
     /// Creates a new CXL Port DVSEC capability.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            status: CxlPortDvsecStatus::new(),
+            control: CxlPortDvsecControl::new(),
+            alt_bus_base: 0,
+            alt_bus_limit: 0,
+            alt_mem_base: CxlPortDvsecAltMemoryBase::new(),
+            alt_mem_limit: CxlPortDvsecAltMemoryLimit::new(),
+            alt_prefetch_mem_base: CxlPortDvsecAltPrefetchableMemoryBase::new(),
+            alt_prefetch_mem_limit: CxlPortDvsecAltPrefetchableMemoryLimit::new(),
+            alt_prefetch_mem_base_high: 0,
+            alt_prefetch_mem_limit_high: 0,
+            cxl_rcrb_base: CxlPortDvsecRcrbBase::new(),
+            cxl_rcrb_base_high: 0,
+            supports_uio_to_hdm_enable: false,
+            supports_viral: false,
+        }
     }
 
     /// Enables support for the `uio_to_hdm_enable` control bit.
@@ -195,7 +210,7 @@ impl CxlPortDvsecExtendedCapability {
     }
 
     fn reset_state(&mut self) {
-        *self = Self::default();
+        *self = Self::new();
     }
 
     fn dvsec_header1() -> DvsecHeader1 {

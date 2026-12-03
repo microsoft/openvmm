@@ -11,7 +11,6 @@ use crate::service::diagnostics::log::MAX_MESSAGE_LENGTH;
 /// Handles multi-part messages where a single logical log entry spans
 /// multiple buffer entries. Messages are accumulated until a newline
 /// is encountered, then emitted as a complete log.
-#[derive(Default)]
 pub struct LogAccumulator {
     /// The current log being accumulated (if any)
     current: Option<Log>,
@@ -22,7 +21,10 @@ pub struct LogAccumulator {
 impl LogAccumulator {
     /// Create a new log accumulator
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            current: None,
+            discarding: false,
+        }
     }
 
     /// Feed a log entry into the accumulator

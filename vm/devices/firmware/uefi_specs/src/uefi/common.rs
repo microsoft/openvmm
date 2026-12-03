@@ -27,7 +27,6 @@ open_enum! {
     /// does not preserve the error bit, use
     /// [`EfiStatus64NoErrorBit`](crate::hyperv::common::EfiStatus64NoErrorBit).
     #[must_use]
-    #[derive(Default)]
     pub enum EfiStatus: u64 {
         SUCCESS =                   0,
         LOAD_ERROR =                1 | Self::ERROR_BIT,

@@ -30,7 +30,7 @@ open_enum! {
     /// in PlatformBdsString.uni must be updated
     ///
     /// reSearch query: `BOOT_DEVICE_STATUS`
-    #[derive(Default, IntoBytes, FromBytes, Immutable, KnownLayout)]
+    #[derive(IntoBytes, FromBytes, Immutable, KnownLayout)]
     pub enum BootDeviceStatus: u32 {
         BOOT_PENDING = 0,
         BOOT_DEVICE_NO_FILESYSTEM               = DEVICE_STATUS_BOOT_GROUP,

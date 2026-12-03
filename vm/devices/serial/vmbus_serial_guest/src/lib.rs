@@ -480,6 +480,7 @@ mod tests {
     use vmbus_serial_host::Serial;
     use vmbus_serial_host::SerialChannel;
     use vmbus_serial_protocol::*;
+    use zerocopy::FromZeros;
     use zerocopy::IntoBytes;
 
     #[async_test]
@@ -487,7 +488,7 @@ mod tests {
         let (mut host_vmbus, guest_vmbus) = vmbus_async::pipe::connected_message_pipes(4096);
 
         let host_task = driver.spawn("test", async move {
-            let mut version_request = VersionRequestMessage::default();
+            let mut version_request = VersionRequestMessage::new_zeroed();
             let len = host_vmbus
                 .recv(version_request.as_mut_bytes())
                 .await

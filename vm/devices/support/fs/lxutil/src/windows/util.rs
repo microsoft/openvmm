@@ -1101,7 +1101,7 @@ pub fn create_link(
     // at the end removed. u8 arrays are used for fields to remove the need for padding and repr(packed).
     #[expect(non_snake_case)]
     #[repr(C)]
-    #[derive(Debug, Clone, Copy, Default, IntoBytes, Immutable, KnownLayout)]
+    #[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout)]
     struct FILE_LINK_INFORMATION {
         ReplaceIfExists: bool,
         pad: [u8; 7],

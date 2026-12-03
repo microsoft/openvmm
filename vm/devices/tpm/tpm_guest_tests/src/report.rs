@@ -9,7 +9,6 @@
 use std::mem::size_of;
 
 use zerocopy::FromBytes;
-use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
@@ -36,7 +35,7 @@ pub const SNP_ID_KEY_DIGEST_OFFSET: usize = 224;
 pub const SNP_ID_KEY_DIGEST_SIZE: usize = 48;
 
 #[repr(C)]
-#[derive(Clone, Copy, IntoBytes, FromBytes, Immutable, Default)]
+#[derive(Clone, Copy, IntoBytes, FromBytes, Immutable)]
 pub struct IgvmAttestRequestHeader {
     pub signature: u32,
     pub version: u32,
@@ -47,7 +46,7 @@ pub struct IgvmAttestRequestHeader {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, IntoBytes, FromBytes, Immutable, Default)]
+#[derive(Clone, Copy, IntoBytes, FromBytes, Immutable)]
 pub struct IgvmAttestRequestData {
     pub data_size: u32,
     pub version: u32,
@@ -67,9 +66,3 @@ pub struct IgvmAttestRequestBase {
 pub const IGVM_REQUEST_DATA_SIZE: usize = size_of::<IgvmAttestRequestData>();
 pub const IGVM_REQUEST_BASE_SIZE: usize = size_of::<IgvmAttestRequestBase>();
 pub const IGVM_REQUEST_DATA_OFFSET: usize = IGVM_REQUEST_BASE_SIZE - IGVM_REQUEST_DATA_SIZE;
-
-impl Default for IgvmAttestRequestBase {
-    fn default() -> Self {
-        Self::new_zeroed()
-    }
-}

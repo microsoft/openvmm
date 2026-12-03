@@ -104,7 +104,6 @@ pub struct PlacedRange {
 }
 
 /// A builder for computing a deterministic VM address-space layout.
-#[derive(Default)]
 pub struct LayoutBuilder<'a> {
     reserved: Vec<ReservedRequest>,
     fixed: Vec<FixedRequest>,
@@ -430,7 +429,14 @@ pub enum AllocateError {
 impl<'a> LayoutBuilder<'a> {
     /// Creates a new layout builder.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            reserved: Vec::new(),
+            fixed: Vec::new(),
+            mmio32: Vec::new(),
+            ram: Vec::new(),
+            mmio64: Vec::new(),
+            post_mmio: Vec::new(),
+        }
     }
 
     /// Reserves a range so no allocation can use it.

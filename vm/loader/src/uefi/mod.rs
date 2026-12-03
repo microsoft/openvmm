@@ -829,7 +829,7 @@ pub mod x86_64 {
 
     /// Create a hypervisor SNP CPUID page with the default values.
     fn create_snp_cpuid_page() -> HV_PSP_CPUID_PAGE {
-        let mut cpuid_page = HV_PSP_CPUID_PAGE::default();
+        let mut cpuid_page = HV_PSP_CPUID_PAGE::new_zeroed();
 
         for (i, required_leaf) in crate::cpuid::SNP_REQUIRED_CPUID_LEAF_LIST_UEFI
             .iter()

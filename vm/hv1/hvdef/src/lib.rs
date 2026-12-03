@@ -1179,7 +1179,7 @@ impl From<AlignedU128> for u128 {
 }
 
 open_enum! {
-    #[derive(Default, IntoBytes, Immutable, KnownLayout, FromBytes)]
+    #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
     pub enum HvMessageType: u32 {
         #![expect(non_upper_case_globals)]
 

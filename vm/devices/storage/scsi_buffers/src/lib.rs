@@ -62,7 +62,7 @@ use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
 /// A pointer/length pair that is ABI compatible with the iovec type on Linux.
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone)]
 #[repr(C)]
 pub struct AtomicIoVec {
     /// The address of the buffer.
@@ -100,7 +100,7 @@ unsafe impl Sync for AtomicIoVec {}
 
 /// Wrapper around an &[AtomicU8] guaranteed to be ABI compatible with the
 /// `iovec` type on Linux.
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone)]
 #[repr(transparent)]
 pub struct IoBuffer<'a> {
     io_vec: AtomicIoVec,
