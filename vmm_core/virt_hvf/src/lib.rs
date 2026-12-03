@@ -205,6 +205,8 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
                 vendor: Vendor::ARM,
             },
             virt_timer_ppi: self.config.processor_topology.virt_timer_ppi(),
+            oversubscribed: self.config.processor_topology.vp_count() as usize
+                > std::thread::available_parallelism().map_or(1, |n| n.get()),
             vps: self
                 .config
                 .processor_topology
@@ -526,6 +528,8 @@ impl AccessVmState for HvfPartitionStateAccess<'_> {
 struct HvfPartitionInner {
     caps: Aarch64PartitionCapabilities,
     virt_timer_ppi: u32,
+    /// Whether there are more VPs than host CPUs.
+    oversubscribed: bool,
     #[inspect(skip)]
     vps: Vec<HvfVpInner>,
     gicd: gic::Distributor,
@@ -581,6 +585,12 @@ struct CpuOnState {
     pc: u64,
     x0: u64,
 }
+
+/// How long to park a VP thread that is spinning on a contended lock or
+/// barrier when the host is oversubscribed. There, `sched_yield` on macOS keeps
+/// spinning threads on XNU's run queue (`TH_RUN`); sleeping briefly lets XNU
+/// schedule preempted lock-holder and IPI-target VPs onto physical cores.
+const CONTENDED_SPIN_BACKOFF: Duration = Duration::from_micros(50);
 
 impl HvfVpInner {
     /// Forces the vCPU to exit `hv_vcpu_run`, or to return from its next run
@@ -943,6 +953,17 @@ fn trapped_wfx_is_wfi(iss: u32) -> bool {
 }
 
 impl HvfProcessor<'_> {
+    /// Backs off after the guest reports spinning on a contended lock or
+    /// barrier.
+    ///
+    /// Without oversubscription the lock holder or IPI target is running on
+    /// another host CPU, so return to the guest right away.
+    fn back_off_contended_spin(&self) {
+        if self.partition.oversubscribed {
+            std::thread::sleep(CONTENDED_SPIN_BACKOFF);
+        }
+    }
+
     /// Reflects the physical and virtual Arm system-counter bases.
     ///
     /// Apple's `hv_vcpu.h` defines the virtual count as
@@ -1502,6 +1523,9 @@ impl<'p> Processor for HvfProcessor<'p> {
                         ExceptionClass::WFI => {
                             if trapped_wfx_is_wfi(exception.syndrome.iss()) {
                                 self.wfi = true;
+                            } else {
+                                // A trapped WFE indicates a contended spin-wait.
+                                self.back_off_contended_spin();
                             }
                             advance(&mut self.vcpu);
                         }
