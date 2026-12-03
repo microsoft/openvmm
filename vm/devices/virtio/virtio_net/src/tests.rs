@@ -117,6 +117,8 @@ impl Default for TxAvailBehavior {
 
 // --- MockQueue ---
 
+#[derive(InspectMut)]
+#[inspect(skip)]
 struct MockQueue {
     tx_avail_behavior: Arc<Mutex<TxAvailBehavior>>,
     tx_avail_log: Arc<Mutex<Vec<Vec<TxSegmentInfo>>>>,
@@ -126,12 +128,6 @@ struct MockQueue {
     ready_waker: Arc<Mutex<Option<Waker>>>,
     rx_avail_notify: mesh::Sender<()>,
     tx_avail_notify: mesh::Sender<()>,
-}
-
-impl InspectMut for MockQueue {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
 }
 
 #[async_trait]
@@ -397,17 +393,13 @@ fn new_mock_queue() -> (MockQueue, MockQueueHandle) {
 
 // --- MockEndpoint ---
 
+#[derive(InspectMut)]
+#[inspect(skip)]
 struct MockEndpoint {
     queue_tx: mesh::Sender<MockQueueHandle>,
     queue_config_tx: mesh::Sender<RxOffloadSupport>,
     endpoint_action_rx: mesh::Receiver<EndpointAction>,
     is_ordered: bool,
-}
-
-impl InspectMut for MockEndpoint {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
 }
 
 #[async_trait]
@@ -2629,15 +2621,11 @@ async fn link_speed_boundaries(driver: DefaultDriver) {
 }
 
 // Mock endpoint that reports specific transmit offload support.
+#[derive(InspectMut)]
+#[inspect(skip)]
 struct MockEndpointWithTxOffloads {
     offloads: TxOffloadSupport,
     link_speed: u64,
-}
-
-impl InspectMut for MockEndpointWithTxOffloads {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
 }
 
 #[async_trait]

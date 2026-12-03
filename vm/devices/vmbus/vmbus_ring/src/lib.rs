@@ -812,15 +812,10 @@ pub trait Ring {
 }
 
 /// The interface to the receiving endpoint of a ring buffer.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
 pub struct IncomingRing<M: RingMem> {
     inner: InnerRing<M>,
-}
-
-impl<M: RingMem> Inspect for IncomingRing<M> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.inner.inspect(req);
-    }
 }
 
 /// The current incoming ring state.
@@ -982,15 +977,10 @@ impl<M: RingMem> IncomingRing<M> {
 }
 
 /// The sending side of a ring buffer.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
 pub struct OutgoingRing<M: RingMem> {
     inner: InnerRing<M>,
-}
-
-impl<M: RingMem> Inspect for OutgoingRing<M> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.inner.inspect(req);
-    }
 }
 
 /// An outgoing ring offset, used to determine the position to write packets to.
