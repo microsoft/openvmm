@@ -9,9 +9,26 @@
 pub use gicd::Distributor;
 pub use gicr::Redistributor;
 
+/// Handles a byte or word read of `IPRIORITYR` starting at `first_intid`.
+fn read_priorities(priority: &[u8], first_intid: usize, data: &mut [u8]) {
+    match priority.get(first_intid..first_intid + data.len()) {
+        Some(priority) => data.copy_from_slice(priority),
+        None => data.fill(0),
+    }
+}
+
+/// Handles a byte or word write of `IPRIORITYR` starting at `first_intid`.
+fn write_priorities(priority: &mut [u8], first_intid: usize, data: &[u8]) {
+    if let Some(priority) = priority.get_mut(first_intid..first_intid + data.len()) {
+        priority.copy_from_slice(data);
+    }
+}
+
 mod gicd {
     use super::Redistributor;
     use super::gicr::SharedState;
+    use super::read_priorities;
+    use super::write_priorities;
     use aarch64defs::MpidrEl1;
     use aarch64defs::SystemReg;
     use aarch64defs::gic::GicdCtlr;
@@ -45,8 +62,9 @@ mod gicd {
         enable: Vec<u32>,
         #[inspect(iter_by_index)]
         cfg: Vec<u32>,
+        /// Indexed by INTID; the SGI and PPI entries are unused.
         #[inspect(iter_by_index)]
-        priority: Vec<u32>,
+        priority: Vec<u8>,
         #[inspect(iter_by_index)]
         route: Vec<u64>,
         enable_grp0: bool,
@@ -62,7 +80,7 @@ mod gicd {
                     active: vec![0; n],
                     enable: vec![0; n],
                     cfg: vec![0; n * 2],
-                    priority: vec![0; n * 8],
+                    priority: vec![0; n * 32],
                     route: vec![0; n * 64],
                     enable_grp0: false,
                     enable_grp1: false,
@@ -258,14 +276,6 @@ mod gicd {
                         }
                     }
                 }
-                r if GicdRegister::IPRIORITYR.contains(&r.0) => {
-                    let n = (r.0 & 0x3ff) / 4;
-                    if n >= 8 {
-                        if let Some(priority) = self.state.lock().priority.get_mut(n as usize) {
-                            *priority = value;
-                        }
-                    }
-                }
                 r if GicdRegister::ISACTIVER.contains(&r.0) => {
                     let n = (r.0 & 0x7f) / 4;
                     if n != 0 {
@@ -327,15 +337,6 @@ mod gicd {
                 r if GicdRegister::ICFGR.contains(&r.0) => {
                     let n = (r.0 & 0xff) / 4;
                     self.state.lock().cfg.get(n as usize).copied().unwrap_or(0)
-                }
-                r if GicdRegister::IPRIORITYR.contains(&r.0) => {
-                    let n = (r.0 & 0x3ff) / 4;
-                    self.state
-                        .lock()
-                        .priority
-                        .get(n as usize)
-                        .copied()
-                        .unwrap_or(0)
                 }
                 r if GicdRegister::ICACTIVER.contains(&r.0)
                     || GicdRegister::ISACTIVER.contains(&r.0) =>
@@ -426,6 +427,11 @@ mod gicd {
             }
             let address = GicdRegister(address as u16);
             let handled = match data.len() {
+                1 | 4 if GicdRegister::IPRIORITYR.contains(&address.0) => {
+                    let intid = (address.0 - GicdRegister::IPRIORITYR.start) as usize;
+                    read_priorities(&self.state.lock().priority, intid, data);
+                    true
+                }
                 4 => {
                     if let Some(v) = self.read32(address) {
                         data.copy_from_slice(&v.to_ne_bytes());
@@ -477,6 +483,14 @@ mod gicd {
             }
             let address = GicdRegister(address as u16);
             let handled = match data.len() {
+                1 | 4 if GicdRegister::IPRIORITYR.contains(&address.0) => {
+                    let intid = (address.0 - GicdRegister::IPRIORITYR.start) as usize;
+                    // SGI and PPI priorities live in the redistributors.
+                    if intid >= 32 {
+                        write_priorities(&mut self.state.lock().priority, intid, data);
+                    }
+                    true
+                }
                 4 => self.write32(address, u32::from_ne_bytes(data.try_into().unwrap())),
                 8 => self.write64(address, u64::from_ne_bytes(data.try_into().unwrap())),
                 _ => false,
@@ -489,6 +503,8 @@ mod gicd {
 }
 
 mod gicr {
+    use super::read_priorities;
+    use super::write_priorities;
     use aarch64defs::MpidrEl1;
     use aarch64defs::gic::GicrCtlr;
     use aarch64defs::gic::GicrRdRegister;
@@ -526,7 +542,7 @@ mod gicr {
         #[inspect(hex)]
         ppi_cfg: u32,
         #[inspect(iter_by_index)]
-        priority: [u32; 8],
+        priority: [u8; 32],
         sleep: bool,
     }
 
@@ -571,6 +587,11 @@ mod gicr {
             } else {
                 let address = GicrSgiRegister(address as u16);
                 let handled = match data.len() {
+                    1 | 4 if GicrSgiRegister::IPRIORITYR.contains(&address.0) => {
+                        let intid = (address.0 - GicrSgiRegister::IPRIORITYR.start) as usize;
+                        read_priorities(&self.mutable.lock().priority, intid, data);
+                        true
+                    }
                     4 => {
                         if let Some(v) = self.sgi_read32(address) {
                             data.copy_from_slice(&v.to_ne_bytes());
@@ -621,6 +642,11 @@ mod gicr {
             } else {
                 let address = GicrSgiRegister(address as u16);
                 let handled = match data.len() {
+                    1 | 4 if GicrSgiRegister::IPRIORITYR.contains(&address.0) => {
+                        let intid = (address.0 - GicrSgiRegister::IPRIORITYR.start) as usize;
+                        write_priorities(&mut self.mutable.lock().priority, intid, data);
+                        true
+                    }
                     4 => {
                         let data = u32::from_ne_bytes(data.try_into().unwrap());
                         self.sgi_write32(address, data)
@@ -706,10 +732,6 @@ mod gicr {
                     0xaaaaaaaa
                 }
                 GicrSgiRegister::ICFGR1 => self.mutable.lock().ppi_cfg,
-                r if GicrSgiRegister::IPRIORITYR.contains(&r.0) => {
-                    let n = (r.0 & 0x1f) / 4;
-                    self.mutable.lock().priority[n as usize]
-                }
                 _ => return None,
             };
             tracing::debug!(?address, v, "gicr sgi read32");
@@ -727,10 +749,6 @@ mod gicr {
                     // Cannot change trigger mode for SGIs.
                 }
                 GicrSgiRegister::ICFGR1 => self.mutable.lock().ppi_cfg = data,
-                r if GicrSgiRegister::IPRIORITYR.contains(&r.0) => {
-                    let n = (r.0 & 0x1f) / 4;
-                    self.mutable.lock().priority[n as usize] = data;
-                }
                 _ => return false,
             }
             tracing::debug!(?address, data, "gicr sgi write32");
@@ -748,7 +766,7 @@ mod gicr {
                     active: 0,
                     enable: 0,
                     ppi_cfg: 0,
-                    priority: [0; 8],
+                    priority: [0; 32],
                     sleep: false,
                 }),
             });
@@ -925,6 +943,41 @@ mod tests {
         let mut redistributor = redistributor;
         redistributor.raise(2);
         assert!(distributor.irq_pending(&redistributor));
+    }
+
+    #[test]
+    fn byte_priority_access_updates_single_interrupt_lane() {
+        let (distributor, _redistributor) = spi(39, false);
+
+        // Byte writes and reads on GICD_IPRIORITYR (SPIs 35 and 39).
+        let gicd_word = u64::from(GicdRegister::IPRIORITYR.start) + 32;
+        assert!(distributor.write(gicd_word, &0x10203048u32.to_le_bytes()));
+        assert!(distributor.write(gicd_word + 3, &[0x40]));
+        assert!(distributor.write(gicd_word + 7, &[0x50]));
+
+        let mut word = [0u8; 4];
+        assert!(distributor.read(gicd_word, &mut word));
+        assert_eq!(u32::from_le_bytes(word), 0x40203048);
+
+        let mut byte = [0u8; 1];
+        assert!(distributor.read(gicd_word + 3, &mut byte));
+        assert_eq!(byte, [0x40]);
+        assert!(distributor.read(gicd_word + 7, &mut byte));
+        assert_eq!(byte, [0x50]);
+
+        // Byte writes and reads on GICR_IPRIORITYR (SGI 8 and PPI 27).
+        let gicr_priority =
+            0x20000 + 0x10000 + u64::from(aarch64defs::gic::GicrSgiRegister::IPRIORITYR.start);
+        assert!(distributor.write(gicr_priority + 8, &0xa8b0c0d0u32.to_le_bytes()));
+        assert!(distributor.write(gicr_priority + 8, &[0x30]));
+        assert!(distributor.write(gicr_priority + 27, &[0x60]));
+
+        assert!(distributor.read(gicr_priority + 8, &mut word));
+        assert_eq!(u32::from_le_bytes(word), 0xa8b0c030);
+        assert!(distributor.read(gicr_priority + 8, &mut byte));
+        assert_eq!(byte, [0x30]);
+        assert!(distributor.read(gicr_priority + 27, &mut byte));
+        assert_eq!(byte, [0x60]);
     }
 
     #[test]
