@@ -23,6 +23,11 @@ fn uefi_firmware_token(image: &[u8]) -> anyhow::Result<Option<u64>> {
         .map(Some)
 }
 
+/// Returns the hibernate firmware token of the mu_msvm UEFI image at `path`.
+pub fn uefi_firmware_token_from_file(path: &Path) -> anyhow::Result<u64> {
+    uefi_firmware_token(&fs_err::read(path)?)?.context("uefi image has no version record")
+}
+
 /// Builds the GED overload image that loads `image` for `token`.
 fn uefi_overload_image(token: u64, image: Vec<u8>) -> anyhow::Result<UefiOverloadImage> {
     let layout = loader::uefi::image_layout(&image).context("invalid uefi image")?;
