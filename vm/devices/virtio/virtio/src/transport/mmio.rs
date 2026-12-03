@@ -10,7 +10,6 @@ use super::task::defer_config_read;
 use super::task::defer_config_write;
 use crate::DynVirtioDevice;
 use crate::MAX_QUEUE_SIZE;
-use crate::device::DeviceConfigReadContext;
 use crate::spec::VIRTIO_MMIO_INTERRUPT_STATUS_CONFIG_CHANGE;
 use crate::spec::VIRTIO_MMIO_INTERRUPT_STATUS_USED_BUFFER;
 use crate::spec::mmio::VirtioMmioRegister;
@@ -114,6 +113,7 @@ impl fmt::Debug for VirtioMmioDevice {
 impl VirtioMmioDevice {
     pub fn new(
         device: Box<dyn DynVirtioDevice>,
+        control: crate::VirtioDeviceControl,
         driver: &impl Spawn,
         guest_memory: GuestMemory,
         interrupt: LineInterrupt,
@@ -127,7 +127,8 @@ impl VirtioMmioDevice {
             status: 0,
         }));
 
-        let core = VirtioTransportCore::new(device, driver, guest_memory, doorbell_registration)?;
+        let core =
+            VirtioTransportCore::new(device, control, driver, guest_memory, doorbell_registration)?;
 
         Ok(Self {
             core,
@@ -191,7 +192,7 @@ impl VirtioMmioDevice {
             VirtioMmioRegister::QUEUE_NOTIFY => 0,
             VirtioMmioRegister::INTERRUPT_STATUS => self.mmio.interrupt_state.lock().status,
             VirtioMmioRegister::INTERRUPT_ACK => 0,
-            VirtioMmioRegister::STATUS => self.core.device_status.as_u32(),
+            VirtioMmioRegister::STATUS => self.core.status().as_u32(),
             VirtioMmioRegister::QUEUE_DESC_LOW => self
                 .core
                 .queues
@@ -222,7 +223,7 @@ impl VirtioMmioDevice {
                 .queues
                 .get(queue_select)
                 .map_or(0, |qd| (qd.params.used_addr >> 32) as u32),
-            VirtioMmioRegister::CONFIG_GENERATION => self.core.config_generation,
+            VirtioMmioRegister::CONFIG_GENERATION => self.core.config_generation(),
             _ => 0xffffffff,
         }
     }
@@ -424,12 +425,12 @@ mod saved_state {
     }
 
     use super::*;
-    use vmcore::save_restore::SaveRestore;
+    use vmcore::save_restore::AsyncSaveRestore;
 
-    impl SaveRestore for VirtioMmioDevice {
+    impl AsyncSaveRestore for VirtioMmioDevice {
         type SavedState = state::SavedState;
 
-        fn save(&mut self) -> Result<Self::SavedState, vmcore::save_restore::SaveError> {
+        async fn save(&mut self) -> Result<Self::SavedState, vmcore::save_restore::SaveError> {
             Ok(state::SavedState {
                 common: self.core.save_common()?,
                 queues: (0..self.core.queues.len())
@@ -441,17 +442,19 @@ mod saved_state {
             })
         }
 
-        fn restore(
+        async fn restore(
             &mut self,
             state: Self::SavedState,
         ) -> Result<(), vmcore::save_restore::RestoreError> {
             let saved_queue_count = state.queues.len();
-            self.core.restore_common(
-                &mut self.mmio,
-                &state.common,
-                state.queues.into_iter().map(|sq| (sq.common, 0)),
-                saved_queue_count,
-            )?;
+            self.core
+                .restore_common(
+                    &mut self.mmio,
+                    &state.common,
+                    state.queues.into_iter().map(|sq| (sq.common, 0)),
+                    saved_queue_count,
+                )
+                .await?;
 
             // Restore MMIO-specific interrupt state.
             {
@@ -472,11 +475,7 @@ impl MmioIntercept for VirtioMmioDevice {
             return defer_config_read(
                 &self.core.device_sender,
                 offset - VirtioMmioRegister::CONFIG.0,
-                data.len() as u8,
-                DeviceConfigReadContext {
-                    features: self.core.driver_feature,
-                    shared_memory_address: None,
-                },
+                data.len(),
                 ConfigReadCompletion::Exact,
             );
         }

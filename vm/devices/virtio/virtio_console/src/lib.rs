@@ -99,8 +99,13 @@ impl VirtioDevice for VirtioConsoleDevice {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-        self.config.read_u32(offset)
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
+        let config = [
+            self.config.cols.to_le_bytes(),
+            self.config.rows.to_le_bytes(),
+        ];
+        virtio::read_config_bytes(config.as_flattened(), offset, dst);
+        virtio::ConfigRevision::FIXED
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {

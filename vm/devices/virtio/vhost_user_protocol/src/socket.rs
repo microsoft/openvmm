@@ -51,6 +51,12 @@ impl VhostUserSocket {
         }
     }
 
+    /// Duplicate the socket for a separate hangup-only poll registration.
+    /// The observer must not consume any protocol data.
+    pub fn clone_for_hangup(&self) -> io::Result<UnixStream> {
+        self.socket.lock().get().try_clone()
+    }
+
     /// Receive a vhost-user message (header + payload + optional fds).
     ///
     /// The caller provides a [`ScmReceiver`] (typically reused across the

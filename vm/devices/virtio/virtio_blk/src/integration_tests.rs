@@ -948,6 +948,7 @@ async fn teardown_releases_disk_backend(driver: DefaultDriver) {
     let msi = MsiConnection::new();
     let mut transport = VirtioPciDevice::new(
         Box::new(device),
+        virtio::VirtioDeviceControl::new(),
         &driver,
         GuestMemory::empty(),
         PciInterruptModel::Msix(&msi.target()),
