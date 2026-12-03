@@ -1039,16 +1039,12 @@ impl IntoPipeline for CheckinGatesCli {
             // we will exclude these tests from running in the internal mirror.
             // Our standard runners also need to be updated to run Hyper-V
             // servicing tests.
-            match backend_hint {
-                PipelineBackendHint::Ado => {
-                    filter.push_str(
-                        " & !(test(servicing) & (test(upgrade) + test(downgrade) + test(hyperv)))",
-                    );
-                }
-                _ => {
-                    filter.push_str(" & !(test(servicing) & test(hyperv))");
-                }
-            }
+            //
+            // Disabling servicing tests requiring 2505 artifacts since they have expired.
+            filter.push_str(
+                " & !(test(servicing) & (test(upgrade) + test(downgrade) + test(hyperv)))",
+            );
+
             filter
         };
 
@@ -1075,16 +1071,9 @@ impl IntoPipeline for CheckinGatesCli {
             }
 
             // See comment for standard filter. Run hyper-v servicing tests on CVM runners.
-            match backend_hint {
-                PipelineBackendHint::Ado => {
-                    filter.push_str(
-                        " + (test(servicing) & !(test(upgrade) + test(downgrade)) & test(hyperv))",
-                    );
-                }
-                _ => {
-                    filter.push_str(" + (test(servicing) & test(hyperv))");
-                }
-            }
+            filter.push_str(
+                " + (test(servicing) & !(test(upgrade) + test(downgrade)) & test(hyperv))",
+            );
 
             // Exclude any PCAT tests that were picked up by other filters
             if isolation_type == "snp" {
