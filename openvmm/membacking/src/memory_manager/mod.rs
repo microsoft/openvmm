@@ -144,6 +144,18 @@ pub enum MemoryBuildError {
         #[source]
         error: mesh::error::RemoteError,
     },
+    /// Failed to fault in the primary writable host mapping.
+    #[cfg(target_os = "linux")]
+    #[error("failed to prefault {backing} RAM range {range} for write")]
+    RamPrefault {
+        /// The type of RAM backing.
+        backing: &'static str,
+        /// The GPA range that failed.
+        range: MemoryRange,
+        /// The error returned by the host.
+        #[source]
+        error: io::Error,
+    },
     /// Memory layout incompatible with VTL0 alias map.
     #[error("not enough guest address space available for the vtl0 alias map")]
     AliasMapWontFit,
@@ -722,6 +734,22 @@ impl GuestMemoryBuilder {
                             error,
                         })?;
 
+                    // Populate the primary mapping once, not when secondary mappers replay it.
+                    #[cfg(target_os = "linux")]
+                    if backing.prefetch {
+                        va_mapper.populate_write(*sub_range).map_err(|error| {
+                            MemoryBuildError::RamPrefault {
+                                backing: match (&backing.mappable, backing.file_mapping_mode) {
+                                    (None, _) => "anonymous",
+                                    (Some(_), FileMappingMode::Shared) => "shared",
+                                    (Some(_), FileMappingMode::CopyOnWrite) => "copy-on-write",
+                                },
+                                range: *sub_range,
+                                error,
+                            }
+                        })?;
+                    }
+
                     ram_regions.push(RamRegion {
                         range: *sub_range,
                         handle: region,
@@ -1066,6 +1094,72 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn test_prefetch_initial_ram_ranges() {
+        use std::os::unix::fs::FileExt;
+
+        let page = SparseMapping::page_size() as u64;
+        let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+        for private in [true, false] {
+            let manager = GuestMemoryBuilder::new()
+                .add_backing(
+                    RamBackingRequest::new(vec![
+                        MemoryRange::new(0..2 * page),
+                        MemoryRange::new(4 * page..6 * page),
+                    ])
+                    .private_memory(private)
+                    .prefetch(true),
+                )
+                .add_backing(RamBackingRequest::new(vec![MemoryRange::new(
+                    6 * page..7 * page,
+                )]))
+                .build(7 * page)
+                .await
+                .unwrap();
+
+            // Read the page-table state without faulting in the pages under test.
+            let base_page = manager.va_mapper.as_ptr() as u64 / page;
+            for (i, expected) in [true, true, false, false, true, true, false]
+                .into_iter()
+                .enumerate()
+            {
+                let mut entry = [0; 8];
+                pagemap
+                    .read_exact_at(&mut entry, (base_page + i as u64) * 8)
+                    .unwrap();
+                let entry = u64::from_ne_bytes(entry);
+                assert_eq!(entry >> 63 != 0, expected, "page {i} present");
+                if private && expected {
+                    // A read fault could install the shared zero page instead.
+                    assert_ne!(entry & (1 << 56), 0, "page {i} not exclusively mapped");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn test_prefetch_past_backing_eof_fails_build() {
+        let page = SparseMapping::page_size() as u64;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(page).unwrap();
+        let past_eof = MemoryRange::new(2 * page..3 * page);
+        let backing = RamBackingRequest::new(vec![MemoryRange::new(0..page), past_eof])
+            .existing_mappable(
+                sparse_mmap::new_mappable_from_file(&file, true, false)
+                    .unwrap()
+                    .into(),
+            )
+            .prefetch(true);
+        let err = GuestMemoryBuilder::new()
+            .add_backing(backing)
+            .build(past_eof.end())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryBuildError::RamPrefault { range, .. } if range == past_eof));
+    }
+
     /// Guest RAM mapped copy-on-write from a file reads the file's contents,
     /// keeps the guest's writes private, and is never exported.
     #[async_test]
@@ -1078,7 +1172,8 @@ mod tests {
         let mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file).unwrap();
         let backing = RamBackingRequest::new(vec![MemoryRange::new(0..size)])
             .existing_mappable(mappable.into())
-            .file_mapping_mode(FileMappingMode::CopyOnWrite);
+            .file_mapping_mode(FileMappingMode::CopyOnWrite)
+            .prefetch(true);
         let manager = GuestMemoryBuilder::new()
             .add_backing(backing)
             .build(size)

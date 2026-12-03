@@ -49,24 +49,25 @@ otherwise, for the lighter-weight anonymous backing.
 
 ## Prefetch
 
-`prefetch=on|off` asks OpenVMM to commit guest RAM and program it into the
-hypervisor's second-stage page tables (the SLAT) up front, instead of faulting
-each page in lazily on first guest access.
+`prefetch=on` moves first-touch work into VM creation. It applies to shared
+and private guest RAM and can increase startup time and initial memory use.
+Prefetch is off by default.
 
-This is a tradeoff. Prefetching forces the whole guest RAM range to be
-allocated in advance and inserted into the SLAT before the guest runs, which
-raises initial memory use and lengthens startup. In exchange, the guest does
-not take a fault/exit the first time it touches each page. With prefetch off
-(the default), startup is fast and only the memory the guest actually touches
-is committed, but each first touch costs a fault.
+- **Linux (KVM and mshv):** OpenVMM faults in each selected initial RAM range
+  for write access with `MADV_POPULATE_WRITE` (Linux 5.14 or later). This
+  preserves existing data, but makes private copies of copy-on-write pages.
+  If the host cannot populate a range, VM creation fails. Prefetch does not
+  pin pages, select the page size, or install the hypervisor's second-stage
+  page tables.
 
-Prefetch applies to both **shared** (file-backed) and **private** (anonymous)
-guest RAM.
-
-One thing limits where it has any effect: only the **WHP** (Windows) backend
-implements it. On **KVM** and **mshv**, `prefetch=on` is a no-op — those
-backends do not pre-populate their second-stage page tables or pre-fault the
-host mapping, so guest RAM is always faulted in on demand.
+  With `file=<PATH>` on disk, prefetch allocates space for the entire shared
+  guest RAM mapping, including holes in a sparse file. This checks at VM
+  creation that the filesystem can supply the space. It also marks every
+  mapped page dirty even though the data is unchanged. For a 256 GiB
+  mapping, that can mean about 256 GiB of writeback. Linux can flush those
+  pages after VM creation; prefetch does not wait for them to reach disk.
+- **Windows (WHP):** OpenVMM asks the hypervisor to populate each mapped
+  guest-physical range for write access up front.
 
 ## Huge pages
 
@@ -151,14 +152,14 @@ memory or explicit huge pages.
 | Save/restore to a specific file | `file=<PATH>` |
 | Opportunistic 2 MB pages, Linux | on by default (`thp=off` to disable) |
 | Guaranteed large pages, best TLB behavior | `hugepages=on` |
-| Avoid first-touch faults (WHP only) | add `prefetch=on` |
+| Prepare writable RAM up front (Linux or WHP) | add `prefetch=on` |
 
 ## Compatibility summary
 
 | Option | Requires | Platform | Notes |
 |---|---|---|---|
 | `shared=off` (private) | — | all | No snapshots/out-of-process sharing; not with PCAT legacy RAM |
-| `prefetch=on` | — | WHP only | Commits + populates SLAT up front; no-op on KVM/mshv |
+| `prefetch=on` | — | Linux, WHP | Prefaults writable host backing on Linux; requests partition range population on WHP |
 | `thp=on|off` | — | Linux | On by default; best-effort 2 MB pages; suppressed under `hugepages=on` |
 | `hugepages=on` | `shared=on` | Linux, Windows | Guaranteed; size/range must be huge-page aligned |
 | `hugepage_size=<SIZE>` | `hugepages=on` | Linux (any), Windows (2 MB only) | Default 2 MB |
