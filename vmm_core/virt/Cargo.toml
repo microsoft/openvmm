@@ -23,7 +23,6 @@ tracelimit.workspace = true
 
 anyhow.workspace = true
 parking_lot.workspace = true
-slab.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
