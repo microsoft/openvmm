@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 use petri::CommandError;
+#[cfg(windows)]
+use petri::IsolationType;
 use petri::PetriGuestStateLifetime;
 use petri::PetriVmBuilder;
 use petri::PetriVmmBackend;
@@ -162,6 +164,9 @@ async fn vmgstool_create<T: PetriVmmBackend>(
     hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped))[
         VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM, TPM_GUEST_TESTS_WINDOWS_X64
     ],
+    hyperv_openhcl_uefi_x64[tdx](vhd(windows_datacenter_core_2025_x64_prepped))[
+        VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM, TPM_GUEST_TESTS_WINDOWS_X64
+    ],
 )]
 async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
     config: PetriVmBuilder<T>,
@@ -174,13 +179,11 @@ async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
 ) -> Result<(), anyhow::Error> {
     let temp_dir = tempfile::tempdir()?;
     let vmgs_path = temp_dir.path().join("test.vmgs");
-    let expected = create_vmgs_with_openhcl(
-        vmgstool.get(),
-        &vmgs_path,
-        firmware_dll.get(),
-        igvm.get(),
-    )
-    .await?;
+    let expected = {
+        let igvm = fs_err::read(igvm.get())?;
+        create_vmgs_with_openhcl(vmgstool.get(), &vmgs_path, firmware_dll.get(), &igvm).await?;
+        FirmwareIdentity::from_igvm(&igvm, config.isolation())?
+    };
 
     let (vm, agent) = config
         .with_openhcl_from_vmgs()
@@ -190,14 +193,11 @@ async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
         .run()
         .await?;
 
-    let report = super::tpm::read_windows_snp_report(&agent, tpm_guest_tests.get()).await?;
+    let report = super::tpm::read_windows_attestation_report(&agent, tpm_guest_tests.get()).await?;
     assert_eq!(
-        report.measurement, expected.measurement,
-        "running SNP launch measurement does not match the VMGS image"
-    );
-    assert_eq!(
-        report.id_key_digest, expected.id_key_digest,
-        "running SNP image was not signed by the VMGS image's ID key"
+        FirmwareIdentity::from_report(&report)?,
+        expected,
+        "running firmware identity does not match the VMGS image"
     );
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;
@@ -206,14 +206,44 @@ async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
 }
 
 #[cfg(windows)]
-struct SnpFirmwareIdentity {
-    measurement: [u8; 48],
-    id_key_digest: [u8; 48],
+#[derive(Debug, PartialEq, Eq)]
+enum FirmwareIdentity {
+    Snp {
+        measurement: [u8; 48],
+        id_key_digest: [u8; 48],
+    },
+    Tdx {
+        mrtd: [u8; 48],
+    },
 }
 
 #[cfg(windows)]
-impl SnpFirmwareIdentity {
-    fn from_igvm(bytes: &[u8]) -> anyhow::Result<Self> {
+impl FirmwareIdentity {
+    fn from_igvm(bytes: &[u8], isolation: Option<IsolationType>) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use igvm::IgvmPlatformHeader;
+
+        let igvm = igvm::IgvmFile::new_from_binary(bytes, None).context("parsing the CVM IGVM")?;
+        match isolation {
+            Some(IsolationType::Snp) => Self::from_snp_id_block(&igvm),
+            Some(IsolationType::Tdx) => {
+                let mask = igvm
+                    .platforms()
+                    .iter()
+                    .find_map(|IgvmPlatformHeader::SupportedPlatform(p)| {
+                        (p.platform_type == igvm::IsolationType::Tdx.into())
+                            .then_some(p.compatibility_mask)
+                    })
+                    .context("CVM IGVM has no TDX platform")?;
+                let mrtd = igvm::measurement::generate_tdx_measurement(igvm.directives(), mask)
+                    .context("computing the CVM IGVM's TDX launch measurement")?;
+                Ok(Self::Tdx { mrtd })
+            }
+            _ => anyhow::bail!("expected SNP or TDX isolation, got {isolation:?}"),
+        }
+    }
+
+    fn from_snp_id_block(igvm: &igvm::IgvmFile) -> anyhow::Result<Self> {
         use anyhow::Context;
         use igvm::IgvmDirectiveHeader;
         use sha2::Digest;
@@ -221,7 +251,6 @@ impl SnpFirmwareIdentity {
         use zerocopy::FromZeros;
         use zerocopy::IntoBytes;
 
-        let igvm = igvm::IgvmFile::new_from_binary(bytes, None).context("parsing the CVM IGVM")?;
         let mut blocks = igvm.directives().iter().filter_map(|header| match header {
             IgvmDirectiveHeader::SnpIdBlock {
                 ld, id_public_key, ..
@@ -241,10 +270,41 @@ impl SnpFirmwareIdentity {
             qy: key.qy,
             ..SnpPspIdAuthPublicKey::new_zeroed()
         };
-        Ok(Self {
+        Ok(Self::Snp {
             measurement,
             id_key_digest: sha2::Sha384::digest(public_key.as_bytes()).into(),
         })
+    }
+
+    fn from_report(
+        request: &openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestReportType;
+        use zerocopy::FromBytes;
+
+        match request.request_data.report_type {
+            IgvmAttestReportType::SNP_VM_REPORT => {
+                let report = x86defs::snp::SnpReport::read_from_bytes(&request.attestation_report)
+                    .ok()
+                    .context("invalid SNP report size")?;
+                Ok(Self::Snp {
+                    measurement: report.measurement,
+                    id_key_digest: report.id_key_digest,
+                })
+            }
+            IgvmAttestReportType::TDX_VM_REPORT => {
+                // The vTPM report field is larger than a TDREPORT so the report is padded with extra bytes
+                let (report, _) =
+                    x86defs::tdx::TdReport::read_from_prefix(&request.attestation_report)
+                        .ok()
+                        .context("truncated TDX report")?;
+                Ok(Self::Tdx {
+                    mrtd: report.td_info.td_info_base.mr_td,
+                })
+            }
+            other => anyhow::bail!("expected an SNP or TDX attestation report, got {other:?}"),
+        }
     }
 }
 
@@ -253,10 +313,9 @@ async fn create_vmgs_with_openhcl(
     vmgstool: &Path,
     vmgs_path: &Path,
     firmware_dll: &Path,
-    igvm_path: &Path,
-) -> anyhow::Result<SnpFirmwareIdentity> {
+    igvm: &[u8],
+) -> anyhow::Result<()> {
     const MIB: u64 = 1024 * 1024;
-    let igvm = fs_err::read(igvm_path)?;
     // Leave room for VMGS metadata and the state Windows writes during boot
     let capacity = (igvm.len() as u64).next_multiple_of(MIB) + 64 * MIB;
 
@@ -286,7 +345,7 @@ async fn create_vmgs_with_openhcl(
         vmgs.read_file(vmgs::FileId::GUEST_FIRMWARE).await? == igvm,
         "VMGS GUEST_FIRMWARE does not match the CVM IGVM"
     );
-    SnpFirmwareIdentity::from_igvm(&igvm)
+    Ok(())
 }
 
 /// Test vmgstool remove-boot-entries command to make sure it removes the
