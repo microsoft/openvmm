@@ -3059,12 +3059,9 @@ async fn run_control_inner(
     let vm_worker = {
         let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
 
-        let (shared_memory, restore) = if let Some(snapshot_dir) = &opt.restore_snapshot {
-            let (fd, saved_state) = prepare_snapshot_restore(snapshot_dir, &opt)?;
-            let kind = match opt
-                .restore_kind
-                .context("--restore-snapshot requires --restore-kind")?
-            {
+        let (shared_memory, restore) = if let Some(restore) = &opt.restore {
+            let (fd, saved_state) = prepare_snapshot_restore(&restore.path, &opt)?;
+            let kind = match restore.kind {
                 RestoreKindCli::SameVm => openvmm_defs::worker::RestoreKind::SameVm,
                 RestoreKindCli::Clone => openvmm_defs::worker::RestoreKind::Clone,
             };
@@ -3102,7 +3099,7 @@ async fn run_control_inner(
             .context("failed to launch vm worker")?
     };
 
-    if opt.restore_snapshot.is_some() {
+    if opt.restore.is_some() {
         tracing::info!("restoring VM from snapshot");
     }
 
@@ -3313,7 +3310,7 @@ mod tests {
     use vm_resource::ResourceId;
 
     /// The same boot flags give the same ACPI power button with and without
-    /// `--restore-snapshot`.
+    /// `--restore`.
     #[test]
     fn restore_builds_the_acpi_power_button_of_its_boot_command_line() {
         DefaultPool::run_with(async |driver| {
@@ -3327,7 +3324,10 @@ mod tests {
             let initrd = file("initrd");
             let uefi = format!("--uefi=firmware={}", file("firmware"));
             // The config build does not read the snapshot directory.
-            let snapshot = temp_dir.path().join("snapshot");
+            let restore_options = format!(
+                "path={},kind=same-vm",
+                temp_dir.path().join("snapshot").display()
+            );
             let linux = ["--kernel", kernel.as_str(), "--initrd", initrd.as_str()];
 
             for (boot, has_button) in [
@@ -3339,12 +3339,7 @@ mod tests {
                     let mut args = vec!["openvmm", "--single-process"];
                     args.extend(&boot);
                     if restore {
-                        args.extend([
-                            "--restore-snapshot",
-                            snapshot.to_str().unwrap(),
-                            "--restore-kind",
-                            "same-vm",
-                        ]);
+                        args.extend(["--restore", restore_options.as_str()]);
                     }
                     let opt = Options::try_parse_from(&args).unwrap();
                     let mesh = VmmMesh::new(&driver, true).unwrap();

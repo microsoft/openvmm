@@ -59,11 +59,11 @@ describes the source definitions.
   --memory size=4G,file=path/to/memory.bin
   --memory size=4G,thp=off
   ```
-* `--restore-snapshot <DIR>`: Restore RAM and device state from a snapshot.
-  Pass the same boot and device flags used at save time. Uses
-  `<DIR>/memory.bin` and conflicts with explicit memory backing files.
-* `--restore-kind <same-vm|clone>`: Required with `--restore-snapshot`. Whether
-  the restored VM is the saved VM (`same-vm`) or a new copy of it (`clone`).
+* `--restore path=<DIR>,kind=<same-vm|clone>`: Restore RAM and device state
+  from a snapshot. Both options are required. `kind` says whether the restored
+  VM is the saved VM (`same-vm`) or a new copy of it (`clone`). Pass the same
+  boot and device flags used at save time. Uses `<DIR>/memory.bin` and
+  conflicts with explicit memory backing files.
 * `--hv`: Exposes Hyper-V enlightenments. VMBus is enabled by default
   when `--hv` is active; pass `--no-vmbus` to suppress VMBus while keeping
   enlightenments.

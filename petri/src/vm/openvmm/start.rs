@@ -38,7 +38,7 @@ impl PetriVmConfigOpenVmm {
     }
 
     /// Launch a fresh worker that restores from `saved_state`, mirroring
-    /// production `--restore-snapshot`. Exercises the path the in-process
+    /// production `--restore`. Exercises the path the in-process
     /// pulse (`verify_save_restore`) cannot reach. The restored VM is the VM
     /// that was saved, not a clone of it.
     pub(crate) async fn run_restore(
