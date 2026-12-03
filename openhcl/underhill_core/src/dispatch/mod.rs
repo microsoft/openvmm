@@ -593,7 +593,13 @@ impl LoadedVm {
             }
         };
 
-        self.stop().await;
+        if let Err(err) = self.stop().await {
+            tracing::error!(
+                CVM_ALLOWED,
+                error = err.as_ref() as &dyn std::error::Error,
+                "failed to stop the VM before teardown"
+            );
+        }
         if let Err(err) = self.emuplat_servicing.flush().await {
             tracing::error!(
                 CVM_ALLOWED,
