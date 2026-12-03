@@ -539,11 +539,11 @@ mod tests {
         let disk = wrap_in_layered_disk(layer).await;
         assert_eq!(disk.sector_count(), 128);
 
-        let first: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
-        let last: Vec<u8> = (0..512).map(|i| ((i * 3 + 7) % 251) as u8).collect();
+        let first_sector_pattern: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+        let last_sector_pattern: Vec<u8> = (0..512).map(|i| ((i * 3 + 7) % 251) as u8).collect();
         let mem = GuestMemory::allocate(512);
         let write = OwnedRequestBuffers::linear(0, 512, false);
-        for (sector, pattern) in [(0, &first), (127, &last)] {
+        for (sector, pattern) in [(0, &first_sector_pattern), (127, &last_sector_pattern)] {
             mem.write_at(0, pattern).unwrap();
             disk.write_vectored(&write.buffer(&mem), sector, false)
                 .await
@@ -553,7 +553,11 @@ mod tests {
         let zeroes = vec![0u8; 512];
         let read = OwnedRequestBuffers::linear(0, 512, true);
         let mut actual = vec![0u8; 512];
-        for (sector, expected) in [(0, &first), (127, &last), (64, &zeroes)] {
+        for (sector, expected) in [
+            (0, &first_sector_pattern),
+            (127, &last_sector_pattern),
+            (64, &zeroes),
+        ] {
             mem.write_at(0, &[0xFF; 512]).unwrap();
             disk.read_vectored(&read.buffer(&mem), sector)
                 .await
