@@ -50,7 +50,7 @@ const PAGE_TABLE_SIZE: usize = PAGE_TABLE_ENTRY_COUNT * PAGE_TABLE_ENTRY_SIZE;
 pub const PAGE_TABLE_MAX_BYTES: usize = PAGE_TABLE_MAX_COUNT * X64_PAGE_SIZE as usize;
 
 /// An x64 page table entry
-#[bitfield(u64, debug = false)]
+#[bitfield(u64)]
 #[derive(PartialEq, Eq, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct PageTableEntry {
     /// The entry is present.
