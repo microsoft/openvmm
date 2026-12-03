@@ -1438,11 +1438,9 @@ impl MshvHvcall {
         logical_device_id: u64,
         authorize: bool,
     ) -> Result<(), HvError> {
-        let input = hvdef::hypercall::VbsVmCallAuthorizeDeviceIo {
-            logical_device_id,
-            authorize: authorize.into(),
-            reserved: [0; 7],
-        };
+        let input = hvdef::hypercall::VbsVmCallAuthorizeDeviceIo::new()
+            .with_logical_device_id(logical_device_id)
+            .with_authorize(authorize);
 
         // SAFETY: The input is the correct type for this hypercall, which has
         //         no output.

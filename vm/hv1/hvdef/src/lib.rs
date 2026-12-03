@@ -2280,13 +2280,14 @@ pub mod hypercall {
     }
 
     /// Input for [`HypercallCode::HvCallVbsVmCallAuthorizeDeviceIo`].
-    #[repr(C)]
-    #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
+    #[bitfield(u128)]
+    #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
     pub struct VbsVmCallAuthorizeDeviceIo {
         pub logical_device_id: u64,
-        /// 1 authorizes the device's DMA, and 0 revokes it.
-        pub authorize: u8,
-        pub reserved: [u8; 7],
+        /// Authorizes the device's DMA if true, and revokes it if false.
+        pub authorize: bool,
+        #[bits(63)]
+        _reserved: u64,
     }
     const_assert!(size_of::<VbsVmCallAuthorizeDeviceIo>() == 16);
 
