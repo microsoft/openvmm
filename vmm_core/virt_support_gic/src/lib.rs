@@ -9,6 +9,44 @@
 pub use gicd::Distributor;
 pub use gicr::Redistributor;
 
+use aarch64defs::SystemReg;
+use inspect::Inspect;
+
+const IDLE_PRIORITY: u8 = 0xff;
+const SPURIOUS_INTID: u32 = 1023;
+/// INTIDs 1020..=1023 are special and are never activated or deactivated.
+const FIRST_SPECIAL_INTID: u32 = 1020;
+
+/// The number of implemented priority bits, reported via
+/// `ICC_CTLR_EL1.PRIbits`. The low bits of every priority are RAZ/WI.
+const PRIORITY_BITS: u32 = 5;
+const PRIORITY_MASK: u8 = !0 << (8 - PRIORITY_BITS);
+/// The minimum binary point values for the implemented priority bits.
+const MIN_BPR0: u8 = 7 - PRIORITY_BITS as u8;
+const MIN_BPR1: u8 = MIN_BPR0 + 1;
+
+/// Returns the highest-priority (numerically lowest) interrupt among the set
+/// bits of `words`, given as `(word index, bits)` pairs, along with its
+/// priority. Priority ties go to the first interrupt visited, scanning each
+/// word from its highest bit.
+fn highest_priority(
+    priority: &[u8],
+    words: impl IntoIterator<Item = (usize, u32)>,
+) -> Option<(u32, u8)> {
+    let mut best: Option<(u32, u8)> = None;
+    for (index, mut bits) in words {
+        while let Some(bit) = bits.highest_one() {
+            bits &= !(1 << bit);
+            let intid = index as u32 * 32 + bit;
+            let prio = priority[intid as usize];
+            if best.is_none_or(|(_, best_prio)| prio < best_prio) {
+                best = Some((intid, prio));
+            }
+        }
+    }
+    best
+}
+
 /// Handles a byte or word read of `IPRIORITYR` starting at `first_intid`.
 fn read_priorities(priority: &[u8], first_intid: usize, data: &mut [u8]) {
     match priority.get(first_intid..first_intid + data.len()) {
@@ -20,13 +58,143 @@ fn read_priorities(priority: &[u8], first_intid: usize, data: &mut [u8]) {
 /// Handles a byte or word write of `IPRIORITYR` starting at `first_intid`.
 fn write_priorities(priority: &mut [u8], first_intid: usize, data: &[u8]) {
     if let Some(priority) = priority.get_mut(first_intid..first_intid + data.len()) {
-        priority.copy_from_slice(data);
+        for (priority, &value) in priority.iter_mut().zip(data) {
+            *priority = value & PRIORITY_MASK;
+        }
+    }
+}
+
+/// The GICv3 CPU interface (`ICC_*_EL1`) state of one VP.
+///
+/// Only the owning VP accesses this state, through system register traps.
+/// Per-group state is indexed by `group1 as usize`.
+#[derive(Debug, Inspect)]
+struct CpuInterface {
+    #[inspect(hex)]
+    pmr: u8,
+    #[inspect(iter_by_index)]
+    bpr: [u8; 2],
+    cbpr: bool,
+    eoi_mode: bool,
+    #[inspect(iter_by_index)]
+    igrpen: [bool; 2],
+    /// The active priorities (`ICC_AP0R0_EL1` and `ICC_AP1R0_EL1`): bit `n`
+    /// is set while group priority `n << (8 - PRIORITY_BITS)` is active.
+    #[inspect(hex, iter_by_index)]
+    apr: [u32; 2],
+}
+
+impl CpuInterface {
+    fn new() -> Self {
+        Self {
+            // Leave interrupts unmasked and both groups enabled so that guests
+            // that never program the CPU interface still receive interrupts.
+            pmr: IDLE_PRIORITY,
+            bpr: [MIN_BPR0, MIN_BPR1],
+            cbpr: false,
+            eoi_mode: false,
+            igrpen: [true, true],
+            apr: [0, 0],
+        }
+    }
+
+    /// Returns the mask selecting the group priority field, which decides
+    /// preemption, of the priority of an interrupt in `group1`'s group.
+    fn group_priority_mask(&self, group1: bool) -> u8 {
+        let shift = if group1 && !self.cbpr {
+            self.bpr[1]
+        } else {
+            self.bpr[0] + 1
+        };
+        (!0u8).checked_shl(shift.into()).unwrap_or(0)
+    }
+
+    /// Returns the highest active group priority, if any.
+    fn running_priority(&self) -> Option<u8> {
+        let bit = (self.apr[0] | self.apr[1]).lowest_one()?;
+        Some((bit << (8 - PRIORITY_BITS)) as u8)
+    }
+
+    /// Returns whether an interrupt of `priority` in `group1`'s group passes
+    /// the priority mask and can preempt the running priority.
+    fn can_signal(&self, group1: bool, priority: u8) -> bool {
+        let mask = self.group_priority_mask(group1);
+        priority < self.pmr
+            && self
+                .running_priority()
+                .is_none_or(|rpr| priority & mask < rpr & mask)
+    }
+
+    /// Marks the group priority of an acknowledged interrupt as active.
+    fn activate(&mut self, group1: bool, priority: u8) {
+        let group_priority = priority & self.group_priority_mask(group1);
+        self.apr[group1 as usize] |= 1 << (group_priority >> (8 - PRIORITY_BITS));
+    }
+
+    /// Drops the running priority of `group1`'s group, as an EOI does.
+    fn drop_priority(&mut self, group1: bool) {
+        let apr = &mut self.apr[group1 as usize];
+        *apr &= apr.wrapping_sub(1);
+    }
+
+    fn read(&self, reg: SystemReg) -> Option<u64> {
+        let v = match reg {
+            SystemReg::ICC_RPR_EL1 => self.running_priority().unwrap_or(IDLE_PRIORITY).into(),
+            SystemReg::ICC_PMR_EL1 => self.pmr.into(),
+            SystemReg::ICC_BPR0_EL1 => self.bpr[0].into(),
+            SystemReg::ICC_BPR1_EL1 => u64::from(if self.cbpr {
+                (self.bpr[0] + 1).min(7)
+            } else {
+                self.bpr[1]
+            }),
+            SystemReg::ICC_CTLR_EL1 => {
+                // PRIbits, A3V = 1, EOImode, and CBPR.
+                (u64::from(PRIORITY_BITS - 1) << 8)
+                    | (1 << 15)
+                    | (u64::from(self.eoi_mode) << 1)
+                    | u64::from(self.cbpr)
+            }
+            SystemReg::ICC_IGRPEN0_EL1 => self.igrpen[0].into(),
+            SystemReg::ICC_IGRPEN1_EL1 => self.igrpen[1].into(),
+            SystemReg::ICC_AP0R0_EL1 => self.apr[0].into(),
+            SystemReg::ICC_AP1R0_EL1 => self.apr[1].into(),
+            SystemReg::ICC_SRE_EL1 => 0x7,
+            _ => return None,
+        };
+        Some(v)
+    }
+
+    fn write(&mut self, reg: SystemReg, value: u64) -> bool {
+        match reg {
+            SystemReg::ICC_PMR_EL1 => self.pmr = value as u8 & PRIORITY_MASK,
+            SystemReg::ICC_BPR0_EL1 => self.bpr[0] = (value as u8 & 7).max(MIN_BPR0),
+            SystemReg::ICC_BPR1_EL1 => {
+                // While CBPR is set, ICC_BPR0_EL1 controls both groups.
+                if !self.cbpr {
+                    self.bpr[1] = (value as u8 & 7).max(MIN_BPR1);
+                }
+            }
+            SystemReg::ICC_CTLR_EL1 => {
+                self.cbpr = value & 1 != 0;
+                self.eoi_mode = value & 2 != 0;
+            }
+            SystemReg::ICC_IGRPEN0_EL1 => self.igrpen[0] = value & 1 != 0,
+            SystemReg::ICC_IGRPEN1_EL1 => self.igrpen[1] = value & 1 != 0,
+            SystemReg::ICC_AP0R0_EL1 => self.apr[0] = value as u32,
+            SystemReg::ICC_AP1R0_EL1 => self.apr[1] = value as u32,
+            SystemReg::ICC_SRE_EL1 => {}
+            _ => return false,
+        }
+        true
     }
 }
 
 mod gicd {
+    use super::FIRST_SPECIAL_INTID;
     use super::Redistributor;
+    use super::SPURIOUS_INTID;
     use super::gicr::SharedState;
+    use super::highest_priority;
     use super::read_priorities;
     use super::write_priorities;
     use aarch64defs::MpidrEl1;
@@ -39,6 +207,7 @@ mod gicd {
     use inspect::Inspect;
     use memory_range::MemoryRange;
     use parking_lot::Mutex;
+    use parking_lot::MutexGuard;
     use std::sync::Arc;
     use vm_topology::processor::VpIndex;
 
@@ -69,6 +238,18 @@ mod gicd {
         route: Vec<u64>,
         enable_grp0: bool,
         enable_grp1: bool,
+    }
+
+    impl DistributorState {
+        /// Returns the highest-priority pending, enabled, inactive SPI.
+        fn best_pending(&self) -> Option<(u32, u8)> {
+            highest_priority(
+                &self.priority,
+                (1..self.pending.len())
+                    .rev()
+                    .map(|i| (i, self.pending[i] & !self.active[i] & self.enable[i])),
+            )
+        }
     }
 
     impl Distributor {
@@ -133,46 +314,92 @@ mod gicd {
             }
         }
 
-        pub fn irq_pending(&self, gicr: &Redistributor) -> bool {
-            if gicr.irq_pending() {
-                return true;
-            }
-            if gicr.index != 0 {
-                return false;
-            }
-            let state = self.state.lock();
-            state
-                .pending
-                .iter()
-                .zip(&state.active)
-                .zip(&state.enable)
-                .any(|((&p, &a), e)| p & !a & e != 0)
+        /// Locks the SPI state if SPIs target `gicr`'s VP.
+        ///
+        /// FUTURE: honor `GICD_IROUTER<n>`. All SPIs currently target VP 0.
+        fn spis(&self, gicr: &Redistributor) -> Option<MutexGuard<'_, DistributorState>> {
+            (gicr.index == 0).then(|| self.state.lock())
         }
 
-        pub fn ack(&self, gicr: &mut Redistributor, group1: bool) -> u32 {
-            if let Some(intid) = gicr.ack(group1) {
-                return intid;
+        /// Returns the highest-priority pending interrupt in `group1`'s group
+        /// for `gicr`'s CPU interface, regardless of priority masking.
+        ///
+        /// The guest sees the Non-secure view of a GIC with two Security
+        /// states, in which every interrupt it can configure is Group 1.
+        fn highest_pending(
+            gicr: &Redistributor,
+            spis: Option<&DistributorState>,
+            group1: bool,
+        ) -> Option<(u32, u8)> {
+            if !group1 || !gicr.cpu.igrpen[1] {
+                return None;
             }
-            if gicr.index != 0 {
-                return 1023;
-            }
-            let mut state = self.state.lock();
-            let state = &mut *state;
-            if let Some((i, (p, a))) = state
-                .pending
-                .iter_mut()
-                .zip(&mut state.active)
-                .enumerate()
-                .find(|(_, (p, a))| **p & !**a != 0)
-            {
-                let v = 31 - (*p & !*a).leading_zeros();
-                *p &= !(1 << v);
-                *a |= 1 << v;
-                let intid = i as u32 * 32 + v;
-                tracing::debug!(intid, "gicd ack");
-                intid
+            let local = gicr.best_pending();
+            let spi = spis.and_then(|state| state.best_pending());
+            // `min_by_key` returns the first minimum, so SGIs and PPIs win
+            // priority ties.
+            [local, spi]
+                .into_iter()
+                .flatten()
+                .min_by_key(|&(_, priority)| priority)
+        }
+
+        /// Returns whether to signal an IRQ to `gicr`'s VP.
+        pub fn irq_pending(&self, gicr: &Redistributor) -> bool {
+            let spis = self.spis(gicr);
+            Self::highest_pending(gicr, spis.as_deref(), true)
+                .is_some_and(|(_, priority)| gicr.cpu.can_signal(true, priority))
+        }
+
+        fn ack(&self, gicr: &mut Redistributor, group1: bool) -> u32 {
+            let mut spis = self.spis(gicr);
+            let Some((intid, priority)) = Self::highest_pending(gicr, spis.as_deref(), group1)
+                .filter(|&(_, priority)| gicr.cpu.can_signal(group1, priority))
+            else {
+                return SPURIOUS_INTID;
+            };
+            if intid < 32 {
+                gicr.activate(intid);
             } else {
-                1023
+                let state = spis
+                    .as_mut()
+                    .expect("SPIs are only selected with the lock held");
+                let word = intid as usize / 32;
+                let mask = 1 << (intid % 32);
+                state.pending[word] &= !mask;
+                state.active[word] |= mask;
+                tracing::debug!(intid, "gicd ack");
+            }
+            gicr.cpu.activate(group1, priority);
+            intid
+        }
+
+        fn hppir(&self, gicr: &Redistributor, group1: bool) -> u32 {
+            let spis = self.spis(gicr);
+            Self::highest_pending(gicr, spis.as_deref(), group1)
+                .map_or(SPURIOUS_INTID, |(intid, _)| intid)
+        }
+
+        fn eoi(&self, gicr: &mut Redistributor, group1: bool, intid: u32) {
+            if intid >= FIRST_SPECIAL_INTID {
+                return;
+            }
+            gicr.cpu.drop_priority(group1);
+            if !gicr.cpu.eoi_mode {
+                self.deactivate(gicr, intid);
+            }
+        }
+
+        /// Deactivates `intid`. Any CPU interface may deactivate an SPI.
+        fn deactivate(&self, gicr: &Redistributor, intid: u32) {
+            if intid >= FIRST_SPECIAL_INTID {
+                return;
+            }
+            if intid < 32 {
+                gicr.deactivate(intid);
+            } else if let Some(active) = self.state.lock().active.get_mut(intid as usize / 32) {
+                tracing::debug!(intid, "gicd deactivate");
+                *active &= !(1 << (intid % 32));
             }
         }
 
@@ -186,20 +413,19 @@ mod gicd {
             match reg {
                 SystemReg::ICC_EOIR0_EL1 => self.eoi(gicr, false, value as u32),
                 SystemReg::ICC_EOIR1_EL1 => self.eoi(gicr, true, value as u32),
-                SystemReg::ICC_SGI0R_EL1 => self.sgi(gicr, false, value, wake),
-                SystemReg::ICC_SGI1R_EL1 => self.sgi(gicr, true, value, wake),
-                _ => return false,
+                SystemReg::ICC_DIR_EL1 => {
+                    // DIR only deactivates when EOI is split from deactivation.
+                    if gicr.cpu.eoi_mode {
+                        self.deactivate(gicr, value as u32);
+                    }
+                }
+                SystemReg::ICC_SGI0R_EL1 | SystemReg::ICC_SGI1R_EL1 => self.sgi(gicr, value, wake),
+                _ => return gicr.cpu.write(reg, value),
             }
             true
         }
 
-        fn sgi(
-            &self,
-            this: &mut Redistributor,
-            _group1: bool,
-            value: u64,
-            mut wake: impl FnMut(usize),
-        ) {
+        fn sgi(&self, this: &Redistributor, value: u64, mut wake: impl FnMut(usize)) {
             let value = GicrSgi::from(value);
             for (index, gicr) in self.gicr.iter().enumerate() {
                 if (value.irm() && !Arc::ptr_eq(&this.shared, gicr))
@@ -220,22 +446,11 @@ mod gicd {
             let v = match reg {
                 SystemReg::ICC_IAR0_EL1 => self.ack(gicr, false).into(),
                 SystemReg::ICC_IAR1_EL1 => self.ack(gicr, true).into(),
-                _ => return None,
+                SystemReg::ICC_HPPIR0_EL1 => self.hppir(gicr, false).into(),
+                SystemReg::ICC_HPPIR1_EL1 => self.hppir(gicr, true).into(),
+                _ => return gicr.cpu.read(reg),
             };
             Some(v)
-        }
-
-        fn eoi(&self, gicr: &mut Redistributor, group1: bool, intid: u32) {
-            if intid < 32 {
-                gicr.eoi(group1, intid);
-                return;
-            }
-            if gicr.index != 0 {
-                return;
-            }
-            tracing::debug!(intid, "gicd eoi");
-            let v = &mut self.state.lock().active[intid as usize / 32];
-            *v &= !(1 << (intid & 31));
         }
 
         fn write32(&self, address: GicdRegister, value: u32) -> bool {
@@ -503,6 +718,8 @@ mod gicd {
 }
 
 mod gicr {
+    use super::CpuInterface;
+    use super::highest_priority;
     use super::read_priorities;
     use super::write_priorities;
     use aarch64defs::MpidrEl1;
@@ -522,6 +739,7 @@ mod gicr {
         #[inspect(flatten)]
         pub(super) shared: Arc<SharedState>,
         pub(super) index: usize,
+        pub(super) cpu: CpuInterface,
     }
 
     #[derive(Debug, Inspect)]
@@ -547,6 +765,8 @@ mod gicr {
     }
 
     impl SharedState {
+        /// Makes SGI or PPI `intid` pending, returning whether it was not
+        /// already pending.
         pub fn raise(&self, intid: u32) -> bool {
             let mask = 1 << intid;
             self.pending.fetch_or(mask, Ordering::Relaxed) & mask == 0
@@ -745,6 +965,12 @@ mod gicr {
                 GicrSgiRegister::ICACTIVER0 => self.mutable.lock().active &= !data,
                 GicrSgiRegister::ISENABLER0 => self.mutable.lock().enable |= data,
                 GicrSgiRegister::ICENABLER0 => self.mutable.lock().enable &= !data,
+                GicrSgiRegister::ISPENDR0 => {
+                    self.pending.fetch_or(data, Ordering::Relaxed);
+                }
+                GicrSgiRegister::ICPENDR0 => {
+                    self.pending.fetch_and(!data, Ordering::Relaxed);
+                }
                 GicrSgiRegister::ICFGR0 => {
                     // Cannot change trigger mode for SGIs.
                 }
@@ -774,22 +1000,14 @@ mod gicr {
                 Self {
                     index,
                     shared: shared.clone(),
+                    cpu: CpuInterface::new(),
                 },
                 shared,
             )
         }
 
         pub fn raise(&mut self, intid: u32) {
-            self.shared.pending.fetch_or(1 << intid, Ordering::Relaxed);
-        }
-
-        pub(crate) fn irq_pending(&self) -> bool {
-            let pending = self.shared.pending.load(Ordering::Relaxed);
-            if pending == 0 {
-                return false;
-            }
-            let state = self.shared.mutable.lock();
-            (pending & !state.active & state.enable) != 0
+            self.shared.raise(intid);
         }
 
         pub fn is_pending_or_active(&self, intid: u32) -> bool {
@@ -797,73 +1015,31 @@ mod gicr {
             (self.shared.pending.load(Ordering::Relaxed) | state.active) & (1 << intid) != 0
         }
 
-        pub(crate) fn ack(&mut self, _group1: bool) -> Option<u32> {
+        /// Returns the highest-priority pending, enabled, inactive SGI or PPI.
+        pub(super) fn best_pending(&self) -> Option<(u32, u8)> {
             let pending = self.shared.pending.load(Ordering::Relaxed);
             if pending == 0 {
-                None
-            } else {
-                let mut state = self.shared.mutable.lock();
-                let intid = (pending & !state.active).highest_one()?;
-                tracing::trace!(intid, "ack");
-                self.shared
-                    .pending
-                    .fetch_and(!(1 << intid), Ordering::Relaxed);
-                state.active |= 1 << intid;
-                Some(intid)
+                return None;
             }
+            let state = self.shared.mutable.lock();
+            highest_priority(
+                &state.priority,
+                [(0, pending & !state.active & state.enable)],
+            )
         }
 
-        pub(crate) fn eoi(&mut self, _group1: bool, intid: u32) {
-            assert!(intid < 32);
-            tracing::trace!(intid, "eoi");
+        /// Marks SGI or PPI `intid` active and no longer pending.
+        pub(super) fn activate(&self, intid: u32) {
+            tracing::trace!(intid, "ack");
+            let mask = 1 << intid;
+            self.shared.pending.fetch_and(!mask, Ordering::Relaxed);
+            self.shared.mutable.lock().active |= mask;
+        }
+
+        /// Deactivates SGI or PPI `intid`.
+        pub(super) fn deactivate(&self, intid: u32) {
+            tracing::trace!(intid, "deactivate");
             self.shared.mutable.lock().active &= !(1 << intid);
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use test_with_tracing::test;
-
-        #[test]
-        fn distributor_ack_skips_active_and_empty_bits() {
-            let mut distributor = crate::Distributor::new(
-                0,
-                memory_range::MemoryRange::new(
-                    0x100000..0x100000 + aarch64defs::GIC_REDISTRIBUTOR_SIZE,
-                ),
-                64,
-            );
-            let mut gicr = distributor.add_redistributor(0, true);
-            assert_eq!(distributor.ack(&mut gicr, true), 1023);
-
-            distributor.set_pending(32, true);
-            distributor.set_pending(63, true);
-            assert_eq!(distributor.ack(&mut gicr, true), 63);
-            assert_eq!(distributor.ack(&mut gicr, true), 32);
-            assert_eq!(distributor.ack(&mut gicr, true), 1023);
-
-            distributor.set_pending(63, true);
-            assert_eq!(distributor.ack(&mut gicr, true), 1023);
-        }
-
-        #[test]
-        fn ack_selects_highest_pending_inactive_bit() {
-            let (mut gicr, _) = Redistributor::new(0, 0, true);
-            assert_eq!(gicr.ack(true), None);
-
-            for intid in [0, 7, 31] {
-                gicr.raise(intid);
-            }
-            assert_eq!(gicr.ack(true), Some(31));
-            assert_eq!(gicr.ack(true), Some(7));
-            assert_eq!(gicr.ack(true), Some(0));
-            assert_eq!(gicr.ack(true), None);
-
-            gicr.raise(31);
-            assert_eq!(gicr.ack(true), None);
-            gicr.eoi(true, 31);
-            assert_eq!(gicr.ack(true), Some(31));
         }
     }
 }
@@ -871,89 +1047,137 @@ mod gicr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aarch64defs::SystemReg;
     use aarch64defs::gic::GicdRegister;
+    use aarch64defs::gic::GicrSgiRegister;
     use memory_range::MemoryRange;
     use test_with_tracing::test;
 
-    fn spi(intid: u32, edge: bool) -> (Distributor, Redistributor) {
+    const GICR_BASE: u64 = 0x20000;
+    const GICR_SGI_BASE: u64 = GICR_BASE + 0x10000;
+
+    fn distributor(vp_count: u64) -> (Distributor, Vec<Redistributor>) {
         let mut distributor = Distributor::new(
             0,
-            MemoryRange::new(0x20000..0x20000 + aarch64defs::GIC_REDISTRIBUTOR_SIZE),
+            MemoryRange::new(GICR_BASE..GICR_BASE + vp_count * aarch64defs::GIC_REDISTRIBUTOR_SIZE),
             160,
         );
-        let redistributor = distributor.add_redistributor(0, true);
-        assert!(distributor.write(
+        let redistributors = (0..vp_count)
+            .map(|vp| distributor.add_redistributor(vp, vp + 1 == vp_count))
+            .collect();
+        (distributor, redistributors)
+    }
+
+    fn spi(intid: u32, edge: bool) -> (Distributor, Redistributor) {
+        let (distributor, mut redistributors) = distributor(1);
+        assert!(mmio_write(
+            &distributor,
             u64::from(GicdRegister::ICFGR.start) + u64::from(intid / 16 * 4),
             &(u32::from(edge) << ((intid & 15) * 2 + 1)).to_le_bytes(),
         ));
-        assert!(distributor.write(
+        assert!(mmio_write(
+            &distributor,
             u64::from(GicdRegister::ISENABLER.start) + u64::from(intid / 32 * 4),
             &(1u32 << (intid & 31)).to_le_bytes(),
         ));
-        (distributor, redistributor)
+        (distributor, redistributors.remove(0))
+    }
+
+    fn sgi_reg(reg: GicrSgiRegister) -> u64 {
+        GICR_SGI_BASE + u64::from(reg.0)
+    }
+
+    fn sgi_priority(intid: u64) -> u64 {
+        GICR_SGI_BASE + u64::from(GicrSgiRegister::IPRIORITYR.start) + intid
+    }
+
+    fn sysreg(distributor: &Distributor, gicr: &mut Redistributor, reg: SystemReg) -> u64 {
+        distributor.read_sysreg(gicr, reg).unwrap()
+    }
+
+    fn set_sysreg(distributor: &Distributor, gicr: &mut Redistributor, reg: SystemReg, v: u64) {
+        assert!(distributor.write_sysreg(gicr, reg, v, |_| {}));
+    }
+
+    fn ack(distributor: &Distributor, gicr: &mut Redistributor, group1: bool) -> u32 {
+        let reg = if group1 {
+            SystemReg::ICC_IAR1_EL1
+        } else {
+            SystemReg::ICC_IAR0_EL1
+        };
+        sysreg(distributor, gicr, reg) as u32
+    }
+
+    fn eoi(distributor: &Distributor, gicr: &mut Redistributor, intid: u32) {
+        set_sysreg(distributor, gicr, SystemReg::ICC_EOIR1_EL1, intid.into());
+    }
+
+    fn irq_pending(distributor: &Distributor, gicr: &Redistributor) -> bool {
+        distributor.irq_pending(gicr)
+    }
+
+    fn mmio_write(distributor: &Distributor, address: u64, data: &[u8]) -> bool {
+        distributor.write(address, data)
     }
 
     #[test]
     fn edge_triggered_spi_pulse_stays_pending_until_acknowledged() {
         for intid in [32, 39, 47, 48, 63] {
-            let (distributor, mut redistributor) = spi(intid, true);
+            let (distributor, mut gicr) = spi(intid, true);
             for _ in 0..2 {
                 assert_eq!(distributor.set_pending(intid, true), Some(0));
                 assert_eq!(distributor.set_pending(intid, false), None);
-                assert!(distributor.irq_pending(&redistributor));
-                assert_eq!(distributor.ack(&mut redistributor, true), intid);
-                assert!(!distributor.irq_pending(&redistributor));
-                assert!(distributor.write_sysreg(
-                    &mut redistributor,
-                    SystemReg::ICC_EOIR1_EL1,
-                    u64::from(intid),
-                    |_| {},
-                ));
-                assert_eq!(distributor.ack(&mut redistributor, true), 1023);
+                assert!(irq_pending(&distributor, &gicr));
+                assert_eq!(ack(&distributor, &mut gicr, true), intid);
+                assert!(!irq_pending(&distributor, &gicr));
+                eoi(&distributor, &mut gicr, intid);
+                assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
             }
         }
     }
 
     #[test]
-    fn non_secure_view_keeps_interrupts_in_group1() {
-        let (distributor, redistributor) = spi(39, true);
-        let mut word = [0u8; 4];
+    fn level_triggered_spi_deassertion_clears_pending() {
+        let (distributor, mut gicr) = spi(39, false);
+        distributor.set_pending(39, true);
+        assert!(irq_pending(&distributor, &gicr));
+        distributor.set_pending(39, false);
+        assert!(!irq_pending(&distributor, &gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
+    }
 
-        // Two Security states, seen from the Non-secure side.
-        assert!(distributor.read(u64::from(GicdRegister::TYPER.0), &mut word));
-        assert!(aarch64defs::gic::GicdTyper::from(u32::from_le_bytes(word)).security_extn());
-        assert!(distributor.read(u64::from(GicdRegister::CTLR.0), &mut word));
-        assert!(!aarch64defs::gic::GicdCtlr::from(u32::from_le_bytes(word)).ds());
+    #[test]
+    fn priority_write_preserves_level_triggered_spi_configuration() {
+        let (distributor, mut gicr) = spi(130, false);
+        let address = u64::from(GicdRegister::IPRIORITYR.start) + 8 * 4;
+        assert!(mmio_write(
+            &distributor,
+            address,
+            &0xa0a0a0a0u32.to_le_bytes()
+        ));
+        let mut priority = [0; 4];
+        assert!(distributor.read(address, &mut priority));
+        assert_eq!(u32::from_le_bytes(priority), 0xa0a0a0a0);
 
-        // The group registers are RAZ/WI, and interrupts stay in Group 1, so an
-        // SGI is delivered without the guest configuring its group.
-        let gicd_igroupr1 = u64::from(GicdRegister::IGROUPR.start) + 4;
-        assert!(distributor.write(gicd_igroupr1, &0u32.to_le_bytes()));
-        assert!(distributor.read(gicd_igroupr1, &mut word));
-        assert_eq!(word, [0; 4]);
-        let sgi_base = 0x20000 + 0x10000;
-        let igroupr0 = sgi_base + u64::from(aarch64defs::gic::GicrSgiRegister::IGROUPR0.0);
-        assert!(distributor.write(igroupr0, &0u32.to_le_bytes()));
-        assert!(distributor.read(igroupr0, &mut word));
-        assert_eq!(word, [0; 4]);
-
-        let isenabler0 = sgi_base + u64::from(aarch64defs::gic::GicrSgiRegister::ISENABLER0.0);
-        assert!(distributor.write(isenabler0, &(1u32 << 2).to_le_bytes()));
-        let mut redistributor = redistributor;
-        redistributor.raise(2);
-        assert!(distributor.irq_pending(&redistributor));
+        distributor.set_pending(130, true);
+        assert!(irq_pending(&distributor, &gicr));
+        distributor.set_pending(130, false);
+        assert!(!irq_pending(&distributor, &gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
     }
 
     #[test]
     fn byte_priority_access_updates_single_interrupt_lane() {
-        let (distributor, _redistributor) = spi(39, false);
+        let (distributor, _gicr) = spi(39, false);
 
         // Byte writes and reads on GICD_IPRIORITYR (SPIs 35 and 39).
         let gicd_word = u64::from(GicdRegister::IPRIORITYR.start) + 32;
-        assert!(distributor.write(gicd_word, &0x10203048u32.to_le_bytes()));
-        assert!(distributor.write(gicd_word + 3, &[0x40]));
-        assert!(distributor.write(gicd_word + 7, &[0x50]));
+        assert!(mmio_write(
+            &distributor,
+            gicd_word,
+            &0x10203048u32.to_le_bytes()
+        ));
+        assert!(mmio_write(&distributor, gicd_word + 3, &[0x40]));
+        assert!(mmio_write(&distributor, gicd_word + 7, &[0x50]));
 
         let mut word = [0u8; 4];
         assert!(distributor.read(gicd_word, &mut word));
@@ -966,43 +1190,352 @@ mod tests {
         assert_eq!(byte, [0x50]);
 
         // Byte writes and reads on GICR_IPRIORITYR (SGI 8 and PPI 27).
-        let gicr_priority =
-            0x20000 + 0x10000 + u64::from(aarch64defs::gic::GicrSgiRegister::IPRIORITYR.start);
-        assert!(distributor.write(gicr_priority + 8, &0xa8b0c0d0u32.to_le_bytes()));
-        assert!(distributor.write(gicr_priority + 8, &[0x30]));
-        assert!(distributor.write(gicr_priority + 27, &[0x60]));
+        assert!(mmio_write(
+            &distributor,
+            sgi_priority(8),
+            &0xa8b0c0d0u32.to_le_bytes()
+        ));
+        assert!(mmio_write(&distributor, sgi_priority(8), &[0x30]));
+        assert!(mmio_write(&distributor, sgi_priority(27), &[0x60]));
 
-        assert!(distributor.read(gicr_priority + 8, &mut word));
+        assert!(distributor.read(sgi_priority(8), &mut word));
         assert_eq!(u32::from_le_bytes(word), 0xa8b0c030);
-        assert!(distributor.read(gicr_priority + 8, &mut byte));
+        assert!(distributor.read(sgi_priority(8), &mut byte));
         assert_eq!(byte, [0x30]);
-        assert!(distributor.read(gicr_priority + 27, &mut byte));
+        assert!(distributor.read(sgi_priority(27), &mut byte));
         assert_eq!(byte, [0x60]);
     }
 
     #[test]
-    fn level_triggered_spi_deassertion_clears_pending() {
-        let (distributor, mut redistributor) = spi(39, false);
-        distributor.set_pending(39, true);
-        assert!(distributor.irq_pending(&redistributor));
-        distributor.set_pending(39, false);
-        assert!(!distributor.irq_pending(&redistributor));
-        assert_eq!(distributor.ack(&mut redistributor, true), 1023);
+    fn priorities_and_pmr_implement_five_bits() {
+        let (distributor, mut gicr) = spi(39, false);
+        let mut byte = [0u8; 1];
+
+        assert!(mmio_write(&distributor, sgi_priority(3), &[0xff]));
+        assert!(distributor.read(sgi_priority(3), &mut byte));
+        assert_eq!(byte, [0xf8]);
+
+        let spi_priority = u64::from(GicdRegister::IPRIORITYR.start) + 39;
+        assert!(mmio_write(&distributor, spi_priority, &[0x27]));
+        assert!(distributor.read(spi_priority, &mut byte));
+        assert_eq!(byte, [0x20]);
+
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1, 0xff);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1),
+            0xf8
+        );
+        assert_eq!(
+            (sysreg(&distributor, &mut gicr, SystemReg::ICC_CTLR_EL1) >> 8) & 7,
+            u64::from(PRIORITY_BITS - 1)
+        );
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_BPR1_EL1, 0);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_BPR1_EL1),
+            u64::from(MIN_BPR1)
+        );
     }
 
     #[test]
-    fn priority_write_preserves_level_triggered_spi_configuration() {
-        let (distributor, mut redistributor) = spi(130, false);
-        let address = u64::from(GicdRegister::IPRIORITYR.start) + 8 * 4;
-        assert!(distributor.write(address, &0xa0a0a0a0u32.to_le_bytes()));
-        let mut priority = [0; 4];
-        assert!(distributor.read(address, &mut priority));
-        assert_eq!(u32::from_le_bytes(priority), 0xa0a0a0a0);
+    fn distributor_ack_skips_active_and_empty_bits() {
+        let (distributor, mut gicrs) = distributor(1);
+        let gicr = &mut gicrs[0];
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
 
-        distributor.set_pending(130, true);
-        assert!(distributor.irq_pending(&redistributor));
-        distributor.set_pending(130, false);
-        assert!(!distributor.irq_pending(&redistributor));
-        assert_eq!(distributor.ack(&mut redistributor, true), 1023);
+        distributor.set_pending(32, true);
+        distributor.set_pending(63, true);
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
+
+        assert!(mmio_write(
+            &distributor,
+            u64::from(GicdRegister::ISENABLER.start) + 4,
+            &((1u32 << 0) | (1u32 << 31)).to_le_bytes(),
+        ));
+        assert_eq!(ack(&distributor, gicr, true), 63);
+        // Equal-priority SPI 32 cannot preempt active SPI 63 until EOI.
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
+        eoi(&distributor, gicr, 63);
+        assert_eq!(ack(&distributor, gicr, true), 32);
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
+
+        // SPI 32 is still active, so a new edge stays pending.
+        distributor.set_pending(32, true);
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
+    }
+
+    #[test]
+    fn ack_selects_highest_pending_inactive_bit() {
+        let (distributor, mut gicrs) = distributor(1);
+        let gicr = &mut gicrs[0];
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
+
+        for intid in [0, 7, 27, 31] {
+            gicr.raise(intid);
+        }
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
+
+        assert!(mmio_write(
+            &distributor,
+            sgi_reg(GicrSgiRegister::ISENABLER0),
+            &((1u32 << 0) | (1 << 7) | (1 << 31)).to_le_bytes(),
+        ));
+        assert_eq!(ack(&distributor, gicr, true), 31);
+        // Equal-priority interrupts wait until the active interrupt EOIs.
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
+        gicr.raise(31);
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
+        eoi(&distributor, gicr, 31);
+        assert_eq!(ack(&distributor, gicr, true), 31);
+        eoi(&distributor, gicr, 31);
+        assert_eq!(ack(&distributor, gicr, true), 7);
+        eoi(&distributor, gicr, 7);
+        assert_eq!(ack(&distributor, gicr, true), 0);
+        eoi(&distributor, gicr, 0);
+        assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
+    }
+
+    #[test]
+    fn running_priority_and_pmr_prevent_lower_priority_preemption() {
+        let (distributor, mut gicr) = spi(39, true);
+
+        // Configure SGI 0 (prio 0x10), SGI 4 (prio 0x20), and SGI 8 (prio 0xb0).
+        assert!(mmio_write(&distributor, sgi_priority(0), &[0x10]));
+        assert!(mmio_write(&distributor, sgi_priority(4), &[0x20]));
+        assert!(mmio_write(&distributor, sgi_priority(8), &[0xb0]));
+        assert!(mmio_write(
+            &distributor,
+            sgi_reg(GicrSgiRegister::ISENABLER0),
+            &((1u32 << 0) | (1 << 4) | (1 << 8)).to_le_bytes()
+        ));
+
+        // PMR = 0x80 masks SGI 8 (0xb0) while allowing SGI 4 (0x20).
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1, 0x80);
+        gicr.raise(8);
+        assert!(!irq_pending(&distributor, &gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
+
+        // Unmask PMR, raise SGI 4 (0x20) alongside pending SGI 8 (0xb0):
+        // SGI 4 must be acknowledged first, and while SGI 4 is active, SGI 8
+        // must NOT preempt it.
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1, 0xff);
+        gicr.raise(4);
+        assert_eq!(ack(&distributor, &mut gicr, true), 4);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_RPR_EL1),
+            0x20
+        );
+        assert!(!irq_pending(&distributor, &gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
+
+        // Higher-priority SGI 0 (0x10 < 0x20) CAN preempt SGI 4 with the
+        // minimum binary point, but not when BPR1 = 7 disables preemption.
+        gicr.raise(0);
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_BPR1_EL1, 7);
+        assert!(!irq_pending(&distributor, &gicr));
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_BPR1_EL1, 0);
+        assert!(irq_pending(&distributor, &gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), 0);
+
+        // EOI SGI 0 then SGI 4; deferred SGI 8 now becomes signalable.
+        eoi(&distributor, &mut gicr, 0);
+        assert!(!irq_pending(&distributor, &gicr));
+        eoi(&distributor, &mut gicr, 4);
+        assert!(irq_pending(&distributor, &gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), 8);
+        eoi(&distributor, &mut gicr, 8);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_RPR_EL1),
+            u64::from(IDLE_PRIORITY)
+        );
+    }
+
+    #[test]
+    fn hppir_ignores_priority_mask_and_running_priority() {
+        let (distributor, mut gicr) = spi(39, true);
+        assert!(mmio_write(&distributor, sgi_priority(4), &[0x20]));
+        assert!(mmio_write(&distributor, sgi_priority(8), &[0xb0]));
+        assert!(mmio_write(
+            &distributor,
+            sgi_reg(GicrSgiRegister::ISENABLER0),
+            &((1u32 << 4) | (1 << 8)).to_le_bytes()
+        ));
+
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1, 0x80);
+        gicr.raise(8);
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_HPPIR1_EL1),
+            8
+        );
+
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1, 0xff);
+        gicr.raise(4);
+        assert_eq!(ack(&distributor, &mut gicr, true), 4);
+        // SGI 8 cannot preempt SGI 4 but is still the highest pending.
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_HPPIR1_EL1),
+            8
+        );
+        // Group 0 has nothing pending.
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_HPPIR0_EL1),
+            u64::from(SPURIOUS_INTID)
+        );
+    }
+
+    #[test]
+    fn active_priority_registers_follow_ack_eoi_and_writes() {
+        let (distributor, mut gicr) = spi(39, true);
+        assert!(mmio_write(&distributor, sgi_priority(4), &[0x20]));
+        assert!(mmio_write(
+            &distributor,
+            sgi_reg(GicrSgiRegister::ISENABLER0),
+            &(1u32 << 4).to_le_bytes()
+        ));
+
+        gicr.raise(4);
+        assert_eq!(ack(&distributor, &mut gicr, true), 4);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_AP1R0_EL1),
+            1 << (0x20 >> 3)
+        );
+        assert_eq!(sysreg(&distributor, &mut gicr, SystemReg::ICC_AP0R0_EL1), 0);
+
+        // Clearing Group 0 active priorities leaves Group 1 in place.
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_AP0R0_EL1, 0);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_RPR_EL1),
+            0x20
+        );
+
+        // Restoring active priorities restores the running priority.
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_AP1R0_EL1, 1 << 2);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_RPR_EL1),
+            0x10
+        );
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_AP1R0_EL1, 1 << 4);
+
+        eoi(&distributor, &mut gicr, 4);
+        assert_eq!(sysreg(&distributor, &mut gicr, SystemReg::ICC_AP1R0_EL1), 0);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_RPR_EL1),
+            u64::from(IDLE_PRIORITY)
+        );
+    }
+
+    #[test]
+    fn active_state_writes_do_not_change_running_priority() {
+        let (distributor, mut gicr) = spi(39, true);
+        assert!(mmio_write(&distributor, sgi_priority(4), &[0x20]));
+        assert!(mmio_write(&distributor, sgi_priority(8), &[0x40]));
+        assert!(mmio_write(
+            &distributor,
+            sgi_reg(GicrSgiRegister::ISENABLER0),
+            &((1u32 << 0) | (1 << 4) | (1 << 8)).to_le_bytes()
+        ));
+
+        // Marking priority-0 SGI 0 active does not block other interrupts.
+        assert!(mmio_write(
+            &distributor,
+            sgi_reg(GicrSgiRegister::ISACTIVER0),
+            &1u32.to_le_bytes()
+        ));
+        let spi_active = u64::from(GicdRegister::ISACTIVER.start) + 4;
+        assert!(mmio_write(
+            &distributor,
+            spi_active,
+            &(1u32 << 7).to_le_bytes()
+        ));
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_RPR_EL1),
+            u64::from(IDLE_PRIORITY)
+        );
+        gicr.raise(4);
+        assert_eq!(ack(&distributor, &mut gicr, true), 4);
+
+        // Deactivating SGI 4 does not drop its priority before EOI.
+        assert!(mmio_write(
+            &distributor,
+            sgi_reg(GicrSgiRegister::ICACTIVER0),
+            &(1u32 << 4).to_le_bytes()
+        ));
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_RPR_EL1),
+            0x20
+        );
+        gicr.raise(8);
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
+        eoi(&distributor, &mut gicr, 4);
+        assert_eq!(ack(&distributor, &mut gicr, true), 8);
+    }
+
+    #[test]
+    fn non_secure_view_keeps_interrupts_in_group1() {
+        let (distributor, mut gicr) = spi(39, true);
+        let mut word = [0u8; 4];
+
+        // Two Security states, seen from the Non-secure side.
+        assert!(distributor.read(u64::from(GicdRegister::TYPER.0), &mut word));
+        assert!(aarch64defs::gic::GicdTyper::from(u32::from_le_bytes(word)).security_extn());
+        assert!(distributor.read(u64::from(GicdRegister::CTLR.0), &mut word));
+        assert!(!aarch64defs::gic::GicdCtlr::from(u32::from_le_bytes(word)).ds());
+
+        // The group registers are RAZ/WI, and interrupts stay in Group 1.
+        let gicd_igroupr1 = u64::from(GicdRegister::IGROUPR.start) + 4;
+        assert!(mmio_write(&distributor, gicd_igroupr1, &0u32.to_le_bytes()));
+        assert!(distributor.read(gicd_igroupr1, &mut word));
+        assert_eq!(word, [0; 4]);
+        assert!(mmio_write(
+            &distributor,
+            sgi_reg(GicrSgiRegister::IGROUPR0),
+            &0u32.to_le_bytes()
+        ));
+        assert!(distributor.read(sgi_reg(GicrSgiRegister::IGROUPR0), &mut word));
+        assert_eq!(word, [0; 4]);
+
+        assert!(mmio_write(
+            &distributor,
+            sgi_reg(GicrSgiRegister::ISENABLER0),
+            &(1u32 << 2).to_le_bytes()
+        ));
+        gicr.raise(2);
+        distributor.set_pending(39, true);
+        assert!(irq_pending(&distributor, &gicr));
+        assert_eq!(ack(&distributor, &mut gicr, false), SPURIOUS_INTID);
+        assert_eq!(
+            sysreg(&distributor, &mut gicr, SystemReg::ICC_HPPIR0_EL1),
+            u64::from(SPURIOUS_INTID)
+        );
+        assert_eq!(ack(&distributor, &mut gicr, true), 2);
+        eoi(&distributor, &mut gicr, 2);
+        assert_eq!(ack(&distributor, &mut gicr, true), 39);
+    }
+
+    #[test]
+    fn split_eoi_deactivates_spis_from_any_cpu() {
+        let (distributor, mut gicrs) = distributor(2);
+        assert!(mmio_write(
+            &distributor,
+            u64::from(GicdRegister::ISENABLER.start) + 4,
+            &(1u32 << 8).to_le_bytes(),
+        ));
+        for gicr in &mut gicrs {
+            set_sysreg(&distributor, gicr, SystemReg::ICC_CTLR_EL1, 2);
+        }
+        let [vp0, vp1] = &mut gicrs[..] else {
+            unreachable!()
+        };
+
+        distributor.set_pending(40, true);
+        assert_eq!(ack(&distributor, vp0, true), 40);
+        // Priority drop alone leaves SPI 40 active.
+        eoi(&distributor, vp0, 40);
+        distributor.set_pending(40, true);
+        assert_eq!(ack(&distributor, vp0, true), SPURIOUS_INTID);
+
+        set_sysreg(&distributor, vp1, SystemReg::ICC_DIR_EL1, 40);
+        assert_eq!(ack(&distributor, vp0, true), 40);
     }
 }
