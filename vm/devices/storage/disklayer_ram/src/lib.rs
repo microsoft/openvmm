@@ -114,7 +114,7 @@ impl Debug for RamDiskLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RamDiskLayer")
             .field("sector_count", &self.sector_count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

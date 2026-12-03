@@ -188,7 +188,7 @@ impl std::fmt::Debug for VaMapper {
         f.debug_struct("VaMapper")
             .field("inner", &self.inner)
             .field("_thread", &self._thread)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -283,7 +283,7 @@ struct HostAccess(std::sync::Weak<dyn virt::PartitionHostAccess>);
 
 impl std::fmt::Debug for HostAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("HostAccess")
+        f.debug_tuple("HostAccess").finish_non_exhaustive()
     }
 }
 

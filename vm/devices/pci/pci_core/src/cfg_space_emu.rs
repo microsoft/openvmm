@@ -996,11 +996,12 @@ pub enum BarMemoryKind {
 impl std::fmt::Debug for BarMemoryKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Intercept(control) => {
-                write!(f, "Intercept(region_name: {}, ..)", control.region_name())
-            }
-            Self::SharedMem(_) => write!(f, "Mmap(..)"),
-            Self::Dummy => write!(f, "Dummy"),
+            Self::Intercept(control) => f
+                .debug_struct("Intercept")
+                .field("region_name", &control.region_name())
+                .finish_non_exhaustive(),
+            Self::SharedMem(_) => f.debug_tuple("SharedMem").finish_non_exhaustive(),
+            Self::Dummy => f.write_str("Dummy"),
         }
     }
 }
