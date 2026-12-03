@@ -1053,6 +1053,8 @@ mod tests {
     use test_with_tracing::test;
     use vmcore::line_interrupt::LineInterrupt;
 
+    #[derive(InspectMut)]
+    #[inspect(skip)]
     struct MockBackend {
         state: Arc<Mutex<MockState>>,
     }
@@ -1087,12 +1089,6 @@ mod tests {
                 },
                 MockHandle { state },
             )
-        }
-    }
-
-    impl InspectMut for MockBackend {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
         }
     }
 

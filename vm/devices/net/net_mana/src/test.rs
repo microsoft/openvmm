@@ -550,15 +550,11 @@ async fn test_multi_mixed_packet(driver: DefaultDriver) {
 }
 
 /// A loopback endpoint that records whether it was asked for the VLAN tag out of band.
+#[derive(InspectMut)]
+#[inspect(skip)]
 struct VlanRecordingEndpoint {
     inner: LoopbackEndpoint,
     vlan: Arc<AtomicBool>,
-}
-
-impl InspectMut for VlanRecordingEndpoint {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
 }
 
 #[async_trait]

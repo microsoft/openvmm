@@ -110,6 +110,7 @@ pub(super) fn setup_amd_iommu(
                 gm.clone(),
                 iommu_config,
                 &iommu_msi_conn.msi_target(iommu_bus_range, 0),
+                partition.as_signal_apic(Vtl::Vtl0),
             )
         })?;
         iommu_msi_conn.connect(Arc::new(vmm_core::emuplat::apic::ApicMsiTarget::new(
