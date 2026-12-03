@@ -10234,6 +10234,7 @@ dependencies = [
  "memory_range",
  "open_enum",
  "parking_lot",
+ "pci_core",
  "safe_intrinsics",
  "thiserror 2.0.16",
  "tracelimit",

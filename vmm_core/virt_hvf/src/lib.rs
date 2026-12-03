@@ -212,6 +212,7 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
                 vendor: Vendor::ARM,
             },
             virt_timer_ppi: self.config.processor_topology.virt_timer_ppi(),
+            gic_msi: self.config.processor_topology.gic_msi(),
             oversubscribed: self.config.processor_topology.vp_count() as usize
                 > std::thread::available_parallelism().map_or(1, |n| n.get()),
             reference_clock,
@@ -324,6 +325,18 @@ impl virt::Partition for HvfPartition {
 }
 
 impl virt::Aarch64Partition for HvfPartition {
+    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
+        // Deliver MSIs written to the GICv2m frame as edge-triggered SPIs.
+        let vm_topology::processor::aarch64::GicMsiController::V2m(v2m) = &self.inner.gic_msi
+        else {
+            return None;
+        };
+        Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
+            v2m,
+            self.inner.clone(),
+        )))
+    }
+
     fn control_gic(&self, _vtl: Vtl) -> Arc<dyn virt::irqcon::ControlGic> {
         self.inner.clone()
     }
@@ -593,6 +606,8 @@ impl AccessVmState for HvfPartitionStateAccess<'_> {
 struct HvfPartitionInner {
     caps: Aarch64PartitionCapabilities,
     virt_timer_ppi: u32,
+    #[inspect(debug)]
+    gic_msi: vm_topology::processor::aarch64::GicMsiController,
     /// Whether there are more VPs than host CPUs.
     oversubscribed: bool,
     reference_clock: ReferenceClock,
