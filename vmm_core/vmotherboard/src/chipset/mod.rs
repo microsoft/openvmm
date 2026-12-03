@@ -544,6 +544,8 @@ pub(crate) mod tests {
         Defer,
     }
 
+    #[derive(InspectMut)]
+    #[inspect(skip)]
     pub(crate) struct TestDevice {
         pub(crate) name: &'static str,
         pub(crate) mmio: Vec<(&'static str, RangeInclusive<u64>)>,
@@ -617,12 +619,6 @@ pub(crate) mod tests {
                     IoResult::Defer(token)
                 }
             }
-        }
-    }
-
-    impl InspectMut for TestDevice {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
         }
     }
 

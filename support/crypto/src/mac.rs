@@ -229,7 +229,7 @@ pub(crate) fn cf_dict(
 ///
 /// Displays a human-readable message via `SecCopyErrorMessageString` when
 /// available, falling back to just the numeric code.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
 #[repr(transparent)]
 pub struct OsStatusCode(pub i32);
 
@@ -255,5 +255,3 @@ impl fmt::Display for OsStatusCode {
         }
     }
 }
-
-impl std::error::Error for OsStatusCode {}
