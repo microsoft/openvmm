@@ -2460,6 +2460,7 @@ mod tests {
             tsc_deadline: false,
             vtom: None,
             physical_address_width: 48,
+            mtrrs: false,
             snp_c_bit: None,
             can_freeze_time: false,
             xsaves_state_bv_broken,

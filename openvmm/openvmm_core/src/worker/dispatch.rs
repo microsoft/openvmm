@@ -3779,10 +3779,10 @@ impl LoadedVmInner {
             _ => anyhow::bail!("load mode not supported on this platform"),
         };
 
-        // Don't setup variable MTRRs if VTL2 is present. It's expected that
-        // VTL2 will setup MTRRs for VTL0 if needed.
+        // Only set up variable MTRRs if the guest supports them. If VTL2 is
+        // present, it is expected to set up MTRRs for VTL0 if needed.
         #[cfg(guest_arch = "x86_64")]
-        if self.hypervisor_cfg.with_vtl2.is_none() {
+        if self.hypervisor_cfg.with_vtl2.is_none() && self.partition.caps().mtrrs {
             regs.extend(loader::common::compute_variable_mtrrs(
                 &self.mem_layout,
                 self.partition.caps().physical_address_width,
