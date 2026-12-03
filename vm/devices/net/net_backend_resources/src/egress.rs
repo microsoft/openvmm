@@ -1212,9 +1212,10 @@ impl EgressPolicy {
         let target_hardware = &frame[offset + 18..offset + 24];
         let broadcast_request =
             ethernet_destination == ETHERNET_BROADCAST && target_hardware == ETHERNET_UNSPECIFIED;
-        let unicast_refresh = ethernet_destination[0] & 1 == 0
+        // Linux probes a cached neighbor by unicast with an unspecified ARP target MAC.
+        let unicast_request = ethernet_destination[0] & 1 == 0
             && ethernet_destination != ETHERNET_UNSPECIFIED
-            && target_hardware == ethernet_destination;
+            && (target_hardware == ETHERNET_UNSPECIFIED || target_hardware == ethernet_destination);
         let sender = read_ipv4(frame, offset + 14);
         let target = read_ipv4(frame, offset + 24);
         if sender_hardware != self.guest_mac.to_bytes()
@@ -1225,7 +1226,7 @@ impl EgressPolicy {
                 }
                 _ => self.next_hops.contains(&target),
             } || (self.allows_ingress() && self.ipv4_subnet_contains(target)))
-            || (!broadcast_request && !unicast_refresh)
+            || (!broadcast_request && !unicast_request)
         {
             return Err(EgressDenied::ArpDenied);
         }
@@ -2155,6 +2156,26 @@ mod tests {
         assert_eq!(
             policy.authorize_frame(&broadcast[..40], broadcast.len()),
             Err(EgressDenied::Malformed("ARP packet"))
+        );
+    }
+
+    #[test]
+    fn unicast_arp_probe_to_the_gateway() {
+        let gateway = Ipv4Addr::new(10, 0, 0, 1);
+        let gateway_mac = [0x52, 0x54, 0, 0, 0, 1];
+        let probe = arp_request(gateway, gateway_mac, ETHERNET_UNSPECIFIED);
+        let policy = rule_policy(EgressAction::Allow, &[], &["10.0.0.1:tcp:8765"]);
+        assert_eq!(policy.authorize_frame(&probe, probe.len()), Ok(()));
+
+        let deny = rule_policy(EgressAction::Deny, &[], &[]);
+        assert_eq!(
+            deny.authorize_frame(&probe, probe.len()),
+            Err(EgressDenied::ArpDenied)
+        );
+        let mismatched = arp_request(gateway, gateway_mac, [0x52, 0x54, 0, 0, 0, 9]);
+        assert_eq!(
+            policy.authorize_frame(&mismatched, mismatched.len()),
+            Err(EgressDenied::ArpDenied)
         );
     }
 
