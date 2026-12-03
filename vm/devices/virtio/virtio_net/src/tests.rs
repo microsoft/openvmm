@@ -1701,6 +1701,60 @@ async fn queue_progress_survives_stop_and_start(driver: DefaultDriver) {
     }
 }
 
+#[async_test]
+async fn pending_packets_survive_stop_and_start(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let mut handle = harness.enable_and_get_handle().await;
+
+    harness.post_tx_and_signal(0, 64);
+    assert_eq!(harness.wait_for_used().await, (0, 0));
+    handle.wait_for_tx_avail().await;
+    harness.post_rx_buffer_and_signal(0, 1500);
+    handle.wait_for_rx_pending().await;
+    handle.inject_rx_packet(b"before pause");
+    assert_eq!(
+        harness.wait_for_rx_used().await,
+        (0, NET_HEADER_SIZE + b"before pause".len() as u32)
+    );
+
+    handle.tx_avail_behavior.lock().sync = false;
+    harness.post_tx_and_signal(2, 64);
+    handle.wait_for_tx_avail().await;
+    let gpa = harness.post_rx_buffer_and_signal(1, 1500);
+    handle.wait_for_rx_pending().await;
+    harness.post_rx_buffer_and_signal(2, NET_HEADER_SIZE + ETHERNET_HEADER_LEN - 1);
+    harness.settle().await;
+    assert_eq!(harness.try_read_tx_used(), None);
+    assert_eq!(harness.try_read_rx_used(), None);
+
+    let states = [
+        harness.device.stop_queue(0).await,
+        harness.device.stop_queue(1).await,
+    ];
+    drop(handle);
+    let mut handle = harness
+        .start_and_get_handle(VirtioDeviceFeatures::new(), states)
+        .await;
+
+    assert_eq!(harness.wait_for_used().await, (2, 0));
+    assert_eq!(read_used_idx(&harness.mem, TX_USED_ADDR), 2);
+    let log = handle.take_tx_avail_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].len(), 1);
+    assert_eq!(log[0][0].tx_id, Some(2));
+
+    handle.wait_for_rx_pending().await;
+    handle.inject_rx_packet(b"after resume");
+    assert_eq!(
+        harness.wait_for_rx_used().await,
+        (1, NET_HEADER_SIZE + b"after resume".len() as u32)
+    );
+    assert_eq!(harness.wait_for_rx_used().await, (2, 0));
+    assert_eq!(read_used_idx(&harness.mem, RX_USED_ADDR), 3);
+    assert_rx_payload(&harness.mem, gpa, b"after resume");
+    harness.disable().await;
+}
+
 /// Queue recreation must reuse the receive-offload policy negotiated when the
 /// virtio queues were activated rather than falling back to the default.
 #[async_test]
