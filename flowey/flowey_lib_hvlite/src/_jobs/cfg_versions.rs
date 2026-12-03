@@ -71,6 +71,7 @@ impl FlowNode for Node {
         ctx.import::<crate::resolve_openvmm_test_linux_kernel::Node>();
         ctx.import::<crate::resolve_mshv_boot_artifacts::Node>();
         ctx.import::<crate::resolve_openvmm_test_virtio_win::Node>();
+        ctx.import::<crate::init_openvmm_magicpath_symcrypt_windows::Node>();
         ctx.import::<crate::download_uefi_mu_msvm::Node>();
         ctx.import::<crate::cfg_rustup_version::Node>();
         ctx.import::<flowey_lib_common::download_azcopy::Node>();
@@ -260,6 +261,9 @@ impl FlowNode for Node {
         ctx.config(crate::resolve_openvmm_qemu::Config {
             version: Some(OPENVMM_DEPS.into()),
             ..Default::default()
+        });
+        ctx.config(crate::init_openvmm_magicpath_symcrypt_windows::Config {
+            version: Some(OPENVMM_DEPS.into()),
         });
         if !has_local_uefi {
             ctx.config(crate::download_uefi_mu_msvm::Config {
