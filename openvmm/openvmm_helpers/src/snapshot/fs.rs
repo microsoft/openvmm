@@ -1049,8 +1049,20 @@ fn accept_opened_regular_file(
 ) -> anyhow::Result<()> {
     validate_opened_regular_file(file, description, path)?;
     #[cfg(unix)]
-    pal::unix::pipe::set_nonblocking(file, false)
+    clear_nonblocking(file)
         .with_context(|| format!("failed to make opened {description} blocking"))?;
+    Ok(())
+}
+
+/// Clears `O_NONBLOCK` from the status flags of `file`.
+#[cfg(unix)]
+fn clear_nonblocking(file: &std::fs::File) -> nix::Result<()> {
+    use nix::fcntl::FcntlArg;
+    use nix::fcntl::OFlag;
+    use nix::fcntl::fcntl;
+
+    let flags = OFlag::from_bits_retain(fcntl(file, FcntlArg::F_GETFL)?);
+    fcntl(file, FcntlArg::F_SETFL(flags.difference(OFlag::O_NONBLOCK)))?;
     Ok(())
 }
 

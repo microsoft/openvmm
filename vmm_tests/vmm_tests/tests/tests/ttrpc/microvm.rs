@@ -1120,8 +1120,8 @@ async fn run_command_line(
     marker: &[u8],
 ) -> anyhow::Result<()> {
     tracing::info!(?args, "running the {name} OpenVMM command line");
-    let (stderr_read, stderr_write) = pal::pipe_pair()?;
-    let (stdout_read, stdout_write) = pal::pipe_pair()?;
+    let (stderr_read, stderr_write) = std::io::pipe()?;
+    let (stdout_read, stdout_write) = std::io::pipe()?;
     let child = std::process::Command::new(openvmm.get())
         .args(&args)
         .stdin(Stdio::null())

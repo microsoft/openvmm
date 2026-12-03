@@ -131,7 +131,18 @@ pub fn read_control_capability(mut file: File) -> io::Result<[u8; 32]> {
                 "control authentication input is not a one-way pipe",
             ));
         }
-        pal::unix::pipe::set_nonblocking(&file, true)?;
+        // SAFETY: `file` owns its descriptor, and F_GETFL and F_SETFL only
+        // read and change its status flags.
+        unsafe {
+            use std::os::fd::AsRawFd;
+
+            let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+            if flags < 0
+                || libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
     }
     #[cfg(windows)]
     {
@@ -268,12 +279,12 @@ mod tests {
     use test_with_tracing::test;
 
     fn read_capability_payload(payload: &[u8], keep_writer_open: bool) -> io::Result<[u8; 32]> {
-        let (read, mut write) = pal::pipe_pair()?;
+        let (read, mut write) = io::pipe()?;
         write.write_all(payload)?;
         if !keep_writer_open {
             drop(write);
         }
-        read_control_capability(read)
+        read_control_capability(File::from(std::os::fd::OwnedFd::from(read)))
     }
 
     #[test]
@@ -351,7 +362,7 @@ mod tests {
         use std::time::Instant;
 
         for scenario in ["valid", "open-writer", "non-pipe"] {
-            let (read, mut write) = pal::pipe_pair().unwrap();
+            let (read, mut write) = io::pipe().unwrap();
             let mut capability = [0x5a; 32];
             capability[0] = 0;
             write.write_all(&capability).unwrap();
@@ -359,7 +370,7 @@ mod tests {
             let input = if scenario == "non-pipe" {
                 tempfile::tempfile().unwrap()
             } else {
-                read
+                File::from(std::os::fd::OwnedFd::from(read))
             };
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -412,20 +423,28 @@ mod windows_tests {
     use std::io::Write as _;
     use test_with_tracing::test;
 
+    /// Returns the read end of a pipe as the file that the console reads.
+    fn pipe_file(read: io::PipeReader) -> File {
+        File::from(std::os::windows::io::OwnedHandle::from(read))
+    }
+
     #[test]
     fn control_capability_requires_an_exact_closed_windows_pipe() {
-        let (read, mut write) = pal::windows::pipe::pair().unwrap();
+        let (read, mut write) = io::pipe().unwrap();
         let mut capability = [0x5a; 32];
         capability[0] = 0;
         write.write_all(&capability).unwrap();
         drop(write);
-        assert_eq!(read_control_capability(read).unwrap(), capability);
+        assert_eq!(
+            read_control_capability(pipe_file(read)).unwrap(),
+            capability
+        );
 
-        let (read, mut write) = pal::windows::pipe::pair().unwrap();
+        let (read, mut write) = io::pipe().unwrap();
         write.write_all(&capability[..31]).unwrap();
         drop(write);
         assert_eq!(
-            read_control_capability(read).unwrap_err().kind(),
+            read_control_capability(pipe_file(read)).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
     }

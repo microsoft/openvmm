@@ -31,8 +31,6 @@ tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["dir", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
