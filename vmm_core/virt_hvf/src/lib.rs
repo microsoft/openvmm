@@ -441,7 +441,7 @@ impl ReferenceClock {
 impl virt::irqcon::ControlGic for HvfPartitionInner {
     fn set_spi_irq(&self, irq_id: u32, high: bool) {
         if let Some(vp) = self.gicd.set_pending(irq_id, high) {
-            if let Some(vp) = self.vps.get(vp as usize) {
+            if let Some(vp) = self.vps.get(vp) {
                 vp.wake();
             }
         }
