@@ -21,12 +21,14 @@ memory_range.workspace = true
 
 inspect = { workspace = true, features = ["std"] }
 open_enum.workspace = true
+safe_intrinsics.workspace = true
 tracelimit.workspace = true
 
 anyhow.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zerocopy.workspace = true
 
 [build-dependencies]
 build_rs_guest_arch.workspace = true

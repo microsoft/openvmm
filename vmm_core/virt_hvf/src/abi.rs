@@ -108,6 +108,9 @@ unsafe extern "C" {
     /// Apple `hv_vcpu.h`: reads the offset in
     /// `CNTVCT_EL0 = mach_absolute_time() - offset`.
     pub fn hv_vcpu_get_vtimer_offset(vcpu: u64, vtimer_offset: *mut u64) -> HvfResult;
+    /// Apple `hv_vcpu.h`: sets the offset in
+    /// `CNTVCT_EL0 = mach_absolute_time() - offset`.
+    pub fn hv_vcpu_set_vtimer_offset(vcpu: u64, vtimer_offset: u64) -> HvfResult;
 }
 
 #[link(name = "System")]

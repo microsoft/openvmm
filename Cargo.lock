@@ -10233,6 +10233,7 @@ dependencies = [
  "memory_range",
  "open_enum",
  "parking_lot",
+ "safe_intrinsics",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10240,6 +10241,7 @@ dependencies = [
  "virt_support_gic",
  "vm_topology",
  "vmcore",
+ "zerocopy",
 ]
 
 [[package]]

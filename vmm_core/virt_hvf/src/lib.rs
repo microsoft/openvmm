@@ -81,6 +81,7 @@ use vmcore::reference_time::ReferenceTimeSource;
 use vmcore::synic::GuestEventPort;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
+use zerocopy::FromZeros;
 
 const HV_ARM64_HVC_SMCCC_IDENTIFIER: u32 = (1 << 30) | (6 << 24) | 1;
 
@@ -168,6 +169,10 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
             }
         };
 
+        // Do this before creating the VM: nothing destroys the VM if this
+        // function fails after creating it.
+        let reference_clock = ReferenceClock::new()?;
+
         // SAFETY: no safety requirements. A null configuration selects the
         // default IPA width queried when the prototype partition was created.
         unsafe { abi::hv_vm_create(null_mut()) }.chk()?;
@@ -207,6 +212,7 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
             virt_timer_ppi: self.config.processor_topology.virt_timer_ppi(),
             oversubscribed: self.config.processor_topology.vp_count() as usize
                 > std::thread::available_parallelism().map_or(1, |n| n.get()),
+            reference_clock,
             vps: self
                 .config
                 .processor_topology
@@ -353,9 +359,67 @@ impl virt::DeviceBuilder for HvfPartition {
 impl GetReferenceTime for HvfPartitionInner {
     fn now(&self) -> ReferenceTimeResult {
         ReferenceTimeResult {
-            ref_time: self.vmtime.now().as_100ns(),
+            ref_time: self.reference_clock.now(),
             system_time: None,
         }
+    }
+}
+
+/// The partition reference time, in 100 ns units.
+///
+/// It is derived from the guest's virtual counter so that the guest can read
+/// it through the reference TSC page without exiting: reference time is
+/// `((CNTVCT_EL0 * scale) >> 64) + offset`. Every vCPU's vtimer offset is set
+/// to zero, so `CNTVCT_EL0` is `mach_absolute_time()`.
+#[derive(Debug, Inspect)]
+struct ReferenceClock {
+    #[inspect(hex)]
+    scale: u64,
+    offset: i64,
+}
+
+impl ReferenceClock {
+    fn new() -> anyhow::Result<Self> {
+        let frequency = counter_frequency()?;
+        let mut clock = Self {
+            scale: Self::scale(frequency).with_context(|| {
+                format!("the {frequency} Hz counter is too slow for reference time")
+            })?,
+            offset: 0,
+        };
+        // Start the reference time at zero.
+        clock.offset = (clock.now() as i64).wrapping_neg();
+        Ok(clock)
+    }
+
+    /// Returns the 64.64 fixed-point factor converting counter ticks to 100 ns
+    /// units.
+    ///
+    /// Returns `None` for a counter that ticks no faster than every 100 ns:
+    /// the reference TSC page holds only the fractional 64 bits of the factor,
+    /// so the factor must be less than one.
+    fn scale(frequency: NonZeroU64) -> Option<u64> {
+        u64::try_from((10_000_000_u128 << 64) / u128::from(frequency.get())).ok()
+    }
+
+    /// Returns the reference TSC page contents, from which the guest computes
+    /// the same reference time as [`Self::now`].
+    fn tsc_page(&self) -> hvdef::HvReferenceTscPage {
+        hvdef::HvReferenceTscPage {
+            // The scale and offset never change, so the sequence never needs
+            // to.
+            tsc_sequence: 1,
+            tsc_scale: self.scale,
+            tsc_offset: self.offset,
+            ..FromZeros::new_zeroed()
+        }
+    }
+
+    fn now(&self) -> u64 {
+        // SAFETY: no requirements.
+        let counter = unsafe { abi::mach_absolute_time() };
+        let scaled = (u128::from(counter) * u128::from(self.scale)) >> 64;
+        (scaled as u64).wrapping_add_signed(self.offset)
     }
 }
 
@@ -529,6 +593,7 @@ struct HvfPartitionInner {
     virt_timer_ppi: u32,
     /// Whether there are more VPs than host CPUs.
     oversubscribed: bool,
+    reference_clock: ReferenceClock,
     #[inspect(skip)]
     vps: Vec<HvfVpInner>,
     gicd: gic::Distributor,
@@ -546,6 +611,7 @@ struct HvfPartitionInner {
 struct HvfHv1State {
     guest_os_id: AtomicU64,
     partition_info_page: Mutex<OverlayPageRegister>,
+    reference_tsc_page: Mutex<OverlayPageRegister>,
     #[inspect(iter_by_index)]
     guest_crash_p: [AtomicU64; 5],
     synic: GlobalSynic,
@@ -556,6 +622,7 @@ impl HvfHv1State {
         Self {
             guest_os_id: 0.into(),
             partition_info_page: Default::default(),
+            reference_tsc_page: Default::default(),
             guest_crash_p: Default::default(),
             synic: GlobalSynic::new(max_vp_count),
         }
@@ -759,6 +826,9 @@ impl BindProcessor for HvfProcessorBinder {
 
     fn bind(&mut self) -> Result<Self::Processor<'_>, Self::Error> {
         let mut vcpu = HvfVcpu::new()?;
+        // The reference clock takes `CNTVCT_EL0` to be `mach_absolute_time()`.
+        // SAFETY: no requirements.
+        unsafe { abi::hv_vcpu_set_vtimer_offset(vcpu.vcpu, 0) }.chk()?;
 
         let state = self.state.take().unwrap();
         let inner = &self.partition.vps[self.vp_index.index() as usize];
@@ -966,17 +1036,9 @@ fn vtimer_wait_duration(counter: u64, compare: u64, frequency: NonZeroU64) -> Op
     )
 }
 
-fn read_cntfrq() -> u64 {
-    let freq: u64;
-    // SAFETY: CNTFRQ_EL0 is unprivileged-readable and has no side effects.
-    unsafe {
-        core::arch::asm!(
-            "mrs {}, cntfrq_el0",
-            out(reg) freq,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    freq
+/// Returns the frequency of the counter that the host and the guest share.
+fn counter_frequency() -> anyhow::Result<NonZeroU64> {
+    NonZeroU64::new(safe_intrinsics::read_cntfrq_el0()).context("CNTFRQ_EL0 reported zero")
 }
 
 /// Decodes `ESR_EL2.ISS.Rt` for a trapped system-register instruction.
@@ -1100,7 +1162,7 @@ impl HvfProcessor<'_> {
             .context("failed to read the virtual timer offset")?;
         // SAFETY: no requirements.
         let guest_now = unsafe { abi::mach_absolute_time() }.wrapping_sub(offset);
-        let frequency = NonZeroU64::new(read_cntfrq()).context("CNTFRQ_EL0 reported zero")?;
+        let frequency = counter_frequency()?;
 
         Ok(Some(
             vtimer_wait_duration(guest_now, cval, frequency)
@@ -1277,7 +1339,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                     self.hv1
                         .request_sint_readiness(self.inner.message_queues.pending_sints());
 
-                    let ref_time_now = self.vmtime.now().as_100ns();
+                    let ref_time_now = self.partition.reference_clock.now();
                     let (ready_sints, next_ref_time) =
                         self.hv1.scan(ref_time_now, &mut |ppi, _auto_eoi| {
                             tracing::debug!(ppi, "ppi from message");
@@ -1602,6 +1664,42 @@ impl<'p> Processor for HvfProcessor<'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_clock_scales_the_counter_to_100ns_units() {
+        // Apple silicon's 24 MHz counter ticks 5/12 of 100 ns.
+        let scale = ReferenceClock::scale(NonZeroU64::new(24_000_000).unwrap()).unwrap();
+        assert_eq!(scale, 0x6aaa_aaaa_aaaa_aaaa);
+        let ticks_per_second = 24_000_000_u128;
+        assert_eq!((ticks_per_second * u128::from(scale)) >> 64, 9_999_999);
+
+        // A factor of one or more does not fit the 64 fractional bits.
+        assert_eq!(
+            ReferenceClock::scale(NonZeroU64::new(10_000_001).unwrap()),
+            Some(0xffff_fe52_80d9_24c8)
+        );
+        for frequency in [10_000_000, 9_999_999, 1] {
+            assert_eq!(
+                ReferenceClock::scale(NonZeroU64::new(frequency).unwrap()),
+                None,
+                "{frequency}"
+            );
+        }
+
+        let clock = ReferenceClock::new().unwrap();
+        // Bound the elapsed reference time by the host's own measurement
+        // rather than a fixed limit, which a loaded host can overshoot.
+        let start = std::time::Instant::now();
+        let first = clock.now();
+        assert!(first < 10_000_000, "reference time should start near zero");
+        std::thread::sleep(Duration::from_millis(20));
+        let elapsed = clock.now() - first;
+        let host_elapsed = (start.elapsed().as_nanos() / 100) as u64;
+        assert!(
+            (150_000..=host_elapsed + 10_000).contains(&elapsed),
+            "{elapsed} reference time units in {host_elapsed} units of host time"
+        );
+    }
 
     #[test]
     fn policy_preserves_unowned_fields_and_hides_unvirtualized_features() {
