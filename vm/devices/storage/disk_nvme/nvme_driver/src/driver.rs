@@ -1049,8 +1049,8 @@ impl<D: DeviceBacking> NvmeDriver<D> {
         // back on once we run on devices with fixed interrupt assignment behavior.
         //
         // Interrupt vector 0 is shared between Admin queue and I/O queue #1.
-        let allow_lazy_restore = saved_state.worker_data.allow_lazy_restore.unwrap_or(false);
-        assert!(!fused_keepalive_device || !allow_lazy_restore);
+        let allow_lazy_restore =
+            !fused_keepalive_device && saved_state.worker_data.allow_lazy_restore.unwrap_or(false);
         tracing::info!(allow_lazy_restore, ?pci_id, "io queue restore strategy");
 
         let mut max_seen_qid = 1;
