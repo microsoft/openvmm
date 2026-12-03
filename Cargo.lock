@@ -10227,6 +10227,7 @@ dependencies = [
  "guestmem",
  "hv1_emulator",
  "hv1_hypercall",
+ "hv1_structs",
  "hvdef",
  "inspect",
  "memory_range",

@@ -12,6 +12,8 @@ use hv1_hypercall::NotifyLongSpinWait;
 use hv1_hypercall::PostMessage;
 use hv1_hypercall::SetVpRegisters;
 use hv1_hypercall::SignalEvent;
+use hv1_hypercall::SyncContext;
+use hv1_structs::ProcessorSet;
 use hvdef::HvArm64RegisterName;
 use hvdef::HvError;
 use hvdef::HvRegisterVpAssistPage;
@@ -19,6 +21,7 @@ use hvdef::HvSynicSint;
 use hvdef::HvSynicStimerConfig;
 use hvdef::Vtl;
 use hvdef::hypercall::HvRegisterAssoc;
+use hvdef::hypercall::HvSyncContextFlags;
 use inspect::Inspect;
 use std::sync::atomic::Ordering;
 
@@ -33,6 +36,7 @@ impl<'a, 'b> HvfHypercallHandler<'a, 'b> {
             hv1_hypercall::HvGetVpRegisters,
             hv1_hypercall::HvSetVpRegisters,
             hv1_hypercall::HvNotifyLongSpinWait,
+            hv1_hypercall::HvSyncContext,
             hv1_hypercall::HvPostMessage,
             hv1_hypercall::HvSignalEvent,
         ]
@@ -206,6 +210,7 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
                 HvArm64RegisterName::SyntheticException => {
                     self.vp.synthetic_exception_vector.into()
                 }
+                HvArm64RegisterName::InterfaceVersion => u32::from_le_bytes(*b"Hv#1").into(),
                 HvArm64RegisterName::HypervisorVersion => 0u128.into(),
                 HvArm64RegisterName::PrivilegesAndFeaturesInfo => {
                     u128::from(ADVERTISED_FEATURES).into()
@@ -367,6 +372,48 @@ impl NotifyLongSpinWait for HvfHypercallHandler<'_, '_> {
     }
 }
 
+/// Returns the VPs other than `self_vp` that an `HvSyncContext` call targets.
+fn sync_context_targets(
+    self_vp: usize,
+    vp_count: usize,
+    processor_set: ProcessorSet<'_>,
+    flags: HvSyncContextFlags,
+) -> Result<Vec<usize>, HvError> {
+    let mut targets: Vec<usize> = if flags.all_processors() {
+        (0..vp_count).collect()
+    } else {
+        processor_set.into_iter().map(|vp| vp as usize).collect()
+    };
+    if targets.iter().any(|&vp| vp >= vp_count) {
+        return Err(HvError::InvalidParameter);
+    }
+    targets.retain(|&vp| vp != self_vp);
+    Ok(targets)
+}
+
+impl SyncContext for HvfHypercallHandler<'_, '_> {
+    fn sync_context(
+        &mut self,
+        processor_set: ProcessorSet<'_>,
+        flags: HvSyncContextFlags,
+    ) -> hvdef::HvResult<()> {
+        let self_vp = self.vp.inner.vp_info.base.vp_index.index() as usize;
+        let vps = &self.vp.partition.vps;
+
+        // A VP that is not running guest code synchronizes its context when it
+        // next enters the guest. Force the running ones out, and wait for each
+        // to return from `hv_vcpu_run`.
+        let running: Vec<_> = sync_context_targets(self_vp, vps.len(), processor_set, flags)?
+            .into_iter()
+            .filter_map(|vp| vps[vp].force_exit().map(|exits| (&vps[vp], exits)))
+            .collect();
+        for (vp, exits) in running {
+            vp.wait_for_exit(exits);
+        }
+        Ok(())
+    }
+}
+
 impl PostMessage for HvfHypercallHandler<'_, '_> {
     fn post_message(&mut self, connection_id: u32, message: &[u8]) -> hvdef::HvResult<()> {
         self.vp
@@ -499,5 +546,28 @@ mod tests {
             Ok(())
         );
         assert_eq!(validate_synic_vector(HvArm64RegisterName::Sipp, !0), Ok(()));
+    }
+
+    #[test]
+    fn sync_context_target_selection_excludes_self_and_validates_bounds() {
+        let masks = [0u64];
+        let set = ProcessorSet::from_processor_masks(1, &masks).unwrap();
+        let all = HvSyncContextFlags::new().with_all_processors(true);
+        assert_eq!(sync_context_targets(1, 4, set, all), Ok(vec![0, 2, 3]));
+
+        let masks = [0b1011u64];
+        let set = ProcessorSet::from_processor_masks(1, &masks).unwrap();
+        assert_eq!(
+            sync_context_targets(1, 4, set, HvSyncContextFlags::new()),
+            Ok(vec![0, 3])
+        );
+
+        // An out-of-range VP fails the call, whatever else it targets.
+        let masks = [0b1_0001u64];
+        let set = ProcessorSet::from_processor_masks(1, &masks).unwrap();
+        assert_eq!(
+            sync_context_targets(1, 4, set, HvSyncContextFlags::new()),
+            Err(HvError::InvalidParameter)
+        );
     }
 }
