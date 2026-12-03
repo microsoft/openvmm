@@ -387,7 +387,7 @@ impl MapWaiter {
     /// needed), or `None` if the waiter still has remaining range.
     fn complete(&mut self, range: MemoryRange, writable: Option<bool>) -> Option<bool> {
         if range.contains_addr(self.range.start()) {
-            if writable.is_none() || (self.writable && writable == Some(false)) {
+            if writable.is_none_or(|writable| self.writable && !writable) {
                 return Some(false);
             }
             let new_start = self.range.end().min(range.end());

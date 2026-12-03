@@ -972,15 +972,12 @@ impl PortRef {
 
     /// Returns whether messages to this port can reference `port`.
     fn is_compatible_node(&self, local_node: &Option<Weak<LocalNodeInner>>) -> bool {
-        match local_node {
-            None => true,
-            Some(local_node) => match self {
-                PortRef::LocalPort(_) => true,
-                PortRef::RemotePort(node, _) => {
-                    Weak::as_ptr(local_node) == Arc::as_ptr(&node.local_node)
-                }
-            },
-        }
+        local_node.as_ref().is_none_or(|local_node| match self {
+            PortRef::LocalPort(_) => true,
+            PortRef::RemotePort(node, _) => {
+                Weak::as_ptr(local_node) == Arc::as_ptr(&node.local_node)
+            }
+        })
     }
 }
 
