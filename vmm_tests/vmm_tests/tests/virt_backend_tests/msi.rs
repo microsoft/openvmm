@@ -127,7 +127,6 @@ mod irqfd {
     use super::RESERVED_VECTOR;
     use super::ensure_only_fixed_arrived;
     use super::halt_with_apic_enabled;
-    use super::msi;
     use super::read;
     use super::requests;
     use crate::native::backend_test;
@@ -137,11 +136,23 @@ mod irqfd {
     use virt::Partition;
     use virt::Processor;
     use virt::irqcon::DeliveryMode;
+    use x86defs::msi::MsiAddress;
+    use x86defs::msi::MsiData;
 
     const IRQFD_VECTOR: u8 = 0x43;
 
     /// How long to wait for an interrupt that an irqfd injects.
     const IRQFD_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// The guest MSI address and data of an edge-triggered interrupt to the
+    /// VP, whose APIC ID is 0, in physical destination mode.
+    fn msi_message(mode: DeliveryMode, vector: u8) -> (u64, u32) {
+        let address = MsiAddress::new().with_address(x86defs::msi::MSI_ADDRESS);
+        let data = MsiData::new()
+            .with_delivery_mode(mode.0)
+            .with_vector(vector);
+        (address.into_bits().into(), data.into_bits())
+    }
 
     // KVM can inject for an irqfd after the signal returns, so the fixed
     // interrupt's event follows the reserved one's, and the check waits for the
@@ -157,10 +168,10 @@ mod irqfd {
 
         let reserved_route = irqfd.new_irqfd_route().context("no irqfd route")?;
         let fixed_route = irqfd.new_irqfd_route().context("no second irqfd route")?;
-        let reserved = msi(DeliveryMode::REMOTE_READ, RESERVED_VECTOR);
-        reserved_route.enable(reserved.address, reserved.data, None);
-        let fixed = msi(DeliveryMode::FIXED, IRQFD_VECTOR);
-        fixed_route.enable(fixed.address, fixed.data, None);
+        let (address, data) = msi_message(DeliveryMode::REMOTE_READ, RESERVED_VECTOR);
+        reserved_route.enable(address, data, None);
+        let (address, data) = msi_message(DeliveryMode::FIXED, IRQFD_VECTOR);
+        fixed_route.enable(address, data, None);
         reserved_route.event().signal();
         fixed_route.event().signal();
 

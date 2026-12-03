@@ -323,7 +323,7 @@ fn refuses_a_pending_nmi_count_that_kvm_would_not_hold(
 // could not show that the restore wrote them.
 fn restores_two_pending_nmis<H: Hypervisor>(fixture: &Fixture, hv: &mut H) -> anyhow::Result<()>
 where
-    H::Partition: Partition + PartitionMemoryMapper,
+    H::Partition: X86Partition + PartitionMemoryMapper,
 {
     let (saved, activity) = {
         let (partition, mut binder) = fixture.build(hv, false)?;
