@@ -42,6 +42,7 @@ use hvdef::HvMessageType;
 use hvdef::Vtl;
 use inspect::Inspect;
 use inspect::InspectMut;
+use inspect_counters::Counter;
 use memory_range::MemoryRange;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -847,6 +848,7 @@ impl BindProcessor for HvfProcessorBinder {
             vcpu,
             wfi: false,
             on: inner.vp_info.base.vp_index.is_bsp(),
+            exits: Default::default(),
             gicr: state.gicr,
             hv1: state.hv1,
             vp_assist_page: Default::default(),
@@ -884,6 +886,7 @@ pub struct HvfProcessor<'a> {
     vcpu: HvfVcpu,
     wfi: bool,
     on: bool,
+    exits: ExitStats,
 }
 
 #[derive(Debug, Inspect)]
@@ -1057,6 +1060,67 @@ fn system_register_operand(rt: u8) -> Option<u8> {
 /// the others return until event and timed-wait semantics are implemented.
 fn trapped_wfx_is_wfi(iss: u32) -> bool {
     iss & 0b11 == 0
+}
+
+/// Counts returns from `hv_vcpu_run`, by reason.
+#[derive(Debug, Default, Inspect)]
+struct ExitStats {
+    canceled: Counter,
+    mmio: Counter,
+    sysreg: SysregExitStats,
+    hypercall: Counter,
+    get_vp_registers: Counter,
+    get_time_ref_count: Counter,
+    set_vp_registers: Counter,
+    post_message: Counter,
+    signal_event: Counter,
+    long_spin_wait: Counter,
+    sync_context: Counter,
+    smccc: Counter,
+    wfi: Counter,
+    wfe: Counter,
+    vtimer: Counter,
+}
+
+/// Counts trapped system register accesses, splitting out the emulated GIC
+/// CPU interface.
+#[derive(Debug, Default, Inspect)]
+struct SysregExitStats {
+    icc_iar: Counter,
+    icc_eoir: Counter,
+    icc_dir: Counter,
+    icc_pmr: Counter,
+    icc_sgi: Counter,
+    icc_other: Counter,
+    counter: Counter,
+    cycle_counter: Counter,
+    other: Counter,
+}
+
+impl SysregExitStats {
+    fn counter(&mut self, reg: SystemReg) -> &mut Counter {
+        match reg {
+            SystemReg::ICC_IAR0_EL1 | SystemReg::ICC_IAR1_EL1 => &mut self.icc_iar,
+            SystemReg::ICC_EOIR0_EL1 | SystemReg::ICC_EOIR1_EL1 => &mut self.icc_eoir,
+            SystemReg::ICC_DIR_EL1 => &mut self.icc_dir,
+            SystemReg::ICC_PMR_EL1 => &mut self.icc_pmr,
+            SystemReg::ICC_SGI0R_EL1 | SystemReg::ICC_SGI1R_EL1 => &mut self.icc_sgi,
+            SystemReg::ICC_RPR_EL1
+            | SystemReg::ICC_HPPIR0_EL1
+            | SystemReg::ICC_HPPIR1_EL1
+            | SystemReg::ICC_BPR0_EL1
+            | SystemReg::ICC_BPR1_EL1
+            | SystemReg::ICC_CTLR_EL1
+            | SystemReg::ICC_IGRPEN0_EL1
+            | SystemReg::ICC_IGRPEN1_EL1
+            | SystemReg::ICC_AP0R0_EL1
+            | SystemReg::ICC_AP1R0_EL1
+            | SystemReg::ICC_SRE_EL1 => &mut self.icc_other,
+            SystemReg::CNTPCT_EL0 | SystemReg::CNTVCT_EL0 => &mut self.counter,
+            SystemReg::PMCCNTR_EL0 => &mut self.cycle_counter,
+            _ => &mut self.other,
+        }
+    }
 }
 
 impl HvfProcessor<'_> {
@@ -1444,6 +1508,7 @@ impl<'p> Processor for HvfProcessor<'p> {
 
             match self.vcpu.exit.reason {
                 abi::HvExitReason::CANCELED => {
+                    self.exits.canceled.increment();
                     continue;
                 }
                 abi::HvExitReason::EXCEPTION => {
@@ -1461,6 +1526,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                     };
                     match ExceptionClass(exception.syndrome.ec()) {
                         ExceptionClass::DATA_ABORT_LOWER => {
+                            self.exits.mmio.increment();
                             let iss = IssDataAbort::from(exception.syndrome.iss());
                             if !iss.isv() {
                                 return Err(dev.fatal_error(
@@ -1533,6 +1599,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                         ExceptionClass::SYSTEM => {
                             let iss = IssSystem::from(exception.syndrome.iss());
                             let reg = iss.system_reg();
+                            self.exits.sysreg.counter(reg).increment();
                             if iss.direction() {
                                 let value = if let Some(value) =
                                     self.partition.gicd.read_sysreg(&mut self.gicr, reg)
@@ -1574,6 +1641,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                         ec @ (ExceptionClass::HVC | ExceptionClass::SMC) => {
                             // HVC automatically advances pc.
                             let mut advance_pc = ec == ExceptionClass::SMC;
+                            let mut hypercall = false;
                             match exception.syndrome.iss() as u16 {
                                 0 => {
                                     let x0 = self.vcpu.gp(0) as u32;
@@ -1597,6 +1665,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                                                 HV_ARM64_HVC_SMCCC_IDENTIFIER
                                                     if ec == ExceptionClass::HVC =>
                                                 {
+                                                    hypercall = true;
                                                     self.hypercall(dev, true);
                                                     advance_pc = false;
                                                 }
@@ -1611,11 +1680,19 @@ impl<'p> Processor for HvfProcessor<'p> {
                                         self.vcpu.set_gp(0, !0);
                                     }
                                 }
-                                1 => self.hypercall(dev, false),
+                                1 => {
+                                    hypercall = true;
+                                    self.hypercall(dev, false);
+                                }
                                 immed => {
                                     tracing::warn!(immed, ?ec, "ignoring HVC/SMC");
                                     self.vcpu.set_gp(0, !0);
                                 }
+                            }
+                            if hypercall {
+                                self.exits.hypercall.increment();
+                            } else {
+                                self.exits.smccc.increment();
                             }
                             if advance_pc {
                                 advance(&mut self.vcpu);
@@ -1623,9 +1700,11 @@ impl<'p> Processor for HvfProcessor<'p> {
                         }
                         ExceptionClass::WFI => {
                             if trapped_wfx_is_wfi(exception.syndrome.iss()) {
+                                self.exits.wfi.increment();
                                 self.wfi = true;
                             } else {
                                 // A trapped WFE indicates a contended spin-wait.
+                                self.exits.wfe.increment();
                                 self.back_off_contended_spin();
                             }
                             advance(&mut self.vcpu);
@@ -1642,6 +1721,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                     }
                 }
                 abi::HvExitReason::VTIMER_ACTIVATED => {
+                    self.exits.vtimer.increment();
                     self.gicr.raise(self.partition.virt_timer_ppi);
                 }
                 reason => {

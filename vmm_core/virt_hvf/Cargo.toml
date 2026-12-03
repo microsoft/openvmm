@@ -20,6 +20,7 @@ vm_topology.workspace = true
 memory_range.workspace = true
 
 inspect = { workspace = true, features = ["std"] }
+inspect_counters.workspace = true
 open_enum.workspace = true
 safe_intrinsics.workspace = true
 tracelimit.workspace = true

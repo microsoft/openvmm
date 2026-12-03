@@ -176,6 +176,7 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
         registers: &[hvdef::HvRegisterName],
         output: &mut [hvdef::HvRegisterValue],
     ) -> HvRepResult {
+        self.vp.exits.get_vp_registers.increment();
         validate_target(
             partition_id,
             vp_index,
@@ -188,7 +189,10 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
             *output = match name.into() {
                 r if is_synic_reg(r) => self.vp.hv1.read_reg(name).map_err(|e| (e, i))?,
                 HvArm64RegisterName::VpRuntime => 0u64.into(),
-                HvArm64RegisterName::TimeRefCount => self.vp.partition.reference_clock.now().into(),
+                HvArm64RegisterName::TimeRefCount => {
+                    self.vp.exits.get_time_ref_count.increment();
+                    self.vp.partition.reference_clock.now().into()
+                }
                 HvArm64RegisterName::ReferenceTsc => self
                     .vp
                     .partition
@@ -264,6 +268,7 @@ impl SetVpRegisters for HvfHypercallHandler<'_, '_> {
         vtl: Option<Vtl>,
         registers: &[HvRegisterAssoc],
     ) -> HvRepResult {
+        self.vp.exits.set_vp_registers.increment();
         validate_target(
             partition_id,
             vp_index,
@@ -380,6 +385,7 @@ const LONG_SPIN_WAIT_COUNT: u32 = 0x800;
 
 impl NotifyLongSpinWait for HvfHypercallHandler<'_, '_> {
     fn notify_long_spin_wait(&mut self, spinwait_count: u64) -> hvdef::HvResult<()> {
+        self.vp.exits.long_spin_wait.increment();
         if spinwait_count <= u64::from(LONG_SPIN_WAIT_COUNT) * 2 {
             std::thread::yield_now();
         } else {
@@ -414,6 +420,7 @@ impl SyncContext for HvfHypercallHandler<'_, '_> {
         processor_set: ProcessorSet<'_>,
         flags: HvSyncContextFlags,
     ) -> hvdef::HvResult<()> {
+        self.vp.exits.sync_context.increment();
         let self_vp = self.vp.inner.vp_info.base.vp_index.index() as usize;
         let vps = &self.vp.partition.vps;
 
@@ -433,6 +440,7 @@ impl SyncContext for HvfHypercallHandler<'_, '_> {
 
 impl PostMessage for HvfHypercallHandler<'_, '_> {
     fn post_message(&mut self, connection_id: u32, message: &[u8]) -> hvdef::HvResult<()> {
+        self.vp.exits.post_message.increment();
         self.vp
             .partition
             .synic_ports
@@ -442,6 +450,7 @@ impl PostMessage for HvfHypercallHandler<'_, '_> {
 
 impl SignalEvent for HvfHypercallHandler<'_, '_> {
     fn signal_event(&mut self, connection_id: u32, flag: u16) -> hvdef::HvResult<()> {
+        self.vp.exits.signal_event.increment();
         self.vp
             .partition
             .synic_ports
