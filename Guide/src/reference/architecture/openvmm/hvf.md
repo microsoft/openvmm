@@ -29,6 +29,12 @@ codesign --entitlements build_support/macos/entitlements.xml -f -s - target/rele
 
 ## Running guests
 
+```admonish note title="See also"
+[Running OpenVMM on macOS](../../../user_guide/openvmm/macos.md) for building
+and signing, Secure Boot, installing guests, preparing Windows images for
+NVMe and virtio-net, and tested Linux and Windows configurations.
+```
+
 UEFI guests use the [`mu_msvm` firmware](../../devices/firmware/mu_msvm_uefi.md)
 that `cargo xflowey restore-packages` downloads. A Windows 11 Arm64 guest
 with VMBus storage and networking:

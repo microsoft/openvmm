@@ -7,6 +7,7 @@
 - [OpenVMM](./user_guide/openvmm.md)
   - [Running OpenVMM](./user_guide/openvmm/run.md)
     - [Alpine Linux](./user_guide/openvmm/alpine.md)
+    - [On macOS](./user_guide/openvmm/macos.md)
   - [VM Configurations](./user_guide/openvmm/vm_configurations.md)
   - [VFIO Device Assignment](./user_guide/openvmm/vfio.md)
   - [Troubleshooting](./user_guide/openvmm/troubleshooting.md)
