@@ -296,10 +296,7 @@ impl IdeDevice {
                 None
             }
             _ => {
-                if self.bus_master_state.cmd_status_reg
-                    & protocol::PCI_CONFIG_STATUS_IO_SPACE_ENABLE_MASK
-                    == 0
-                {
+                if !Command::from(self.bus_master_state.cmd_status_reg as u16).pio_enabled() {
                     return None;
                 }
 
@@ -1026,10 +1023,8 @@ impl PciConfigSpace for IdeDevice {
                     self.bus_master_state.cmd_status_reg |= value & BUS_MASTER_IO_ENABLE_MASK;
 
                     // Is the io address space enabled for bus mastering and is bus mastering enabled?
-                    if (self.bus_master_state.cmd_status_reg
-                        & protocol::CFCS_BUS_MASTER_IO_ENABLE_MASK)
-                        != protocol::CFCS_BUS_MASTER_IO_ENABLE_MASK
-                    {
+                    let command = Command::from(self.bus_master_state.cmd_status_reg as u16);
+                    if !(command.pio_enabled() && command.bus_master()) {
                         self.bus_master_pio_dynamic.unmap();
                         tracing::trace!("disabling bus master io range");
                     } else {

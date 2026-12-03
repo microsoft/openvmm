@@ -822,15 +822,16 @@ pub(super) fn snp_hv_cpuid_overrides(native_max_leaf: u32) -> [virt::CpuidLeaf; 
         .into_bits();
     let privilege_high = (privileges >> 32) as u32;
 
-    // TODO: Investigate why this MSHV environment does not derive the Hyper-V
-    // isolation CPUID contract from MSHV_PT_ISOLATION_SNP. Cloud Hypervisor
-    // does not install an equivalent override, but we have not confirmed
-    // whether its environment receives the isolation leaves correctly from
-    // MSHV. Without these overrides, the guest kernel does not recognize a
-    // non-paravisor Hyper-V SNP guest and uses the hypercall-page overlay
-    // instead of direct VMMCALL hypercalls. Correctly describing isolation
-    // also keeps the restricted-injection doorbell EOI path active, making
-    // the previous APIC-access recommendation mask unnecessary.
+    // MSHV uses EXO partitions. Hyper-V selects their synthetic CPUID limit
+    // before checking isolation, so SNP does not make the isolation leaf
+    // discoverable. EXO partitions also do not receive the default isolation
+    // and StartVP privileges granted to ordinary isolated partitions. Supply
+    // the guest-facing isolation contract and advertise OpenVMM's StartVP
+    // handling here.
+    //
+    // Without these overrides, Linux uses the hypercall-page overlay instead
+    // of direct VMMCALL hypercalls. Describing non-paravisor SNP isolation also
+    // keeps the restricted-injection doorbell EOI path active.
     [
         // Make the isolation configuration leaf discoverable.
         virt::CpuidLeaf::new(
@@ -861,21 +862,22 @@ pub(super) fn snp_hv_cpuid_overrides(native_max_leaf: u32) -> [virt::CpuidLeaf; 
 pub(super) fn snp_start_vp_vmsa_gpa(
     context: &hvdef::hypercall::InitialVpContextX64,
 ) -> Option<u64> {
-    let encoded = context.rip;
-    // TODO: Confirm this launch-context overload is the intended Microsoft
-    // Hypervisor SNP contract. The guest zeroes the nominal register context and
-    // stores `vmsa_gpa | 1` in its first eight bytes for HvCallStartVP.
-    if encoded & 1 == 0
-        || context.as_bytes()[size_of::<u64>()..]
-            .iter()
-            .any(|&x| x != 0)
+    // Hyper-V's SNP StartVP guest ABI carries the SEV control register in
+    // the nominal RIP field, as supplied by Linux's hv_snp_boot_ap().
+    let sev_control = hvdef::HvX64RegisterSevControl::from(context.rip);
+    // Bits 1..=11 of SEV control are reserved.
+    if !sev_control.enable_encrypted_state() || context.rip & 0xffe != 0 {
+        return None;
+    }
+    // OpenVMM requires the unused context fields to be zero; Hyper-V ignores them.
+    if context.as_bytes()[size_of::<u64>()..]
+        .iter()
+        .any(|&x| x != 0)
     {
         return None;
     }
-    let vmsa_gpa = encoded & !1;
-    (vmsa_gpa.is_multiple_of(hvdef::HV_PAGE_SIZE)
-        && !vmsa_gpa.is_multiple_of(SNP_UNSAFE_VMSA_ALIGNMENT))
-    .then_some(vmsa_gpa)
+    let vmsa_gpa = sev_control.vmsa_gpa_page_number() * hvdef::HV_PAGE_SIZE;
+    (!vmsa_gpa.is_multiple_of(SNP_UNSAFE_VMSA_ALIGNMENT)).then_some(vmsa_gpa)
 }
 
 impl virt::AcceptInitialPages for MshvPartition {
@@ -1026,34 +1028,17 @@ impl MshvPartitionInner {
             return Err(SnpError::TooManyCpuidEntries(count).into());
         }
         if self.caps.hv1 {
-            // TODO: Determine the correct long-term strategy for exposing
-            // synthetic Hyper-V CPUID leaves to direct-boot SNP guests: include
-            // them in the measured CPUID page, rely on GHCB CPUID fallback, or
-            // support both based on the guest contract.
+            // Add Hyper-V leaves to the loader's SNP CPUID page. Their values depend
+            // on the MSHV partition configuration and are filled in below before import.
             //
-            // The loader creates this page with the architectural x86 and AMD
-            // leaves needed by an SNP guest. Add the synthetic Hyper-V leaf
-            // requests here because their values depend on the MSHV partition
-            // configuration. The loop below queries MSHV for every requested
-            // leaf and writes the results into this page before it is imported
-            // through the SNP launch API. The PSP consequently measures these
-            // synthetic values along with the rest of the CPUID page.
+            // The SNP and GHCB protocols do not require these leaves in the CPUID page;
+            // guests can request them through GHCB instead. This is needed for Linux
+            // compatibility: upstream Linux returns zeros for missing synthetic leaves
+            // rather than falling back to GHCB. A zero vendor leaf (0x40000000) prevents
+            // Hyper-V detection.
             //
-            // This is not inherently required by the SNP or GHCB protocols. A
-            // guest can treat a synthetic leaf absent from the measured table
-            // as unsupported by that table and retry it through the GHCB CPUID
-            // protocol. With CPUID VMGEXIT offloading enabled, the hypervisor
-            // can answer that request using the CPUID intercept results
-            // registered above. With offloading disabled, OpenVMM answers the
-            // forwarded MSR or page-protocol request.
-            //
-            // Some Linux versions instead treat an absent, out-of-range
-            // synthetic leaf as a successful all-zero result. In particular,
-            // returning zeros for 0x40000000 prevents Hyper-V vendor detection
-            // and therefore disables the entire Hyper-V guest interface. Keep
-            // appending the leaves for compatibility with those guests. A
-            // guest that returns -EOPNOTSUPP for missing synthetic leaves does
-            // not require this augmentation.
+            // FUTURE: Consider relying on GHCB CPUID fallback instead. Removing these
+            // entries requires updating all supported guests that lack this fallback.
             add_snp_hyperv_cpuid_leaves(&mut page).map_err(SnpError::TooManyCpuidEntries)?;
         }
         let count = page.count as usize;
@@ -2751,6 +2736,10 @@ mod tests {
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
         context.rflags = 0;
         context.rip = 0x517000;
+        assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
+        // SEV control reserves the page-offset bits except bit 0 (enable).
+        let reserved_mask = (hvdef::HV_PAGE_SIZE - 1) & !1;
+        context.rip = 0x517001 | reserved_mask;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
         context.rip = SNP_UNSAFE_VMSA_ALIGNMENT | 1;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);

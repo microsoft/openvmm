@@ -612,7 +612,8 @@ async fn multiqueue_completes_independently_and_restarts(driver: DefaultDriver) 
     )
     .unwrap();
     let mut second = TestHarness::new(&driver, disk, false);
-    let features = VirtioDeviceFeatures::new().with_device_specific_low(VIRTIO_BLK_F_MQ);
+    let features = VirtioDeviceFeatures::new()
+        .with_device_specific_low(BlkFeatures::new().with_mq(true).into_bits());
     let resources = first.resources();
     first
         .device
@@ -677,14 +678,15 @@ async fn multiqueue_requires_negotiation_and_valid_queue_indices(driver: Default
     )
     .unwrap();
     assert_eq!(harness.device.traits().max_queues, 2);
-    assert_ne!(
-        harness
-            .device
-            .traits()
-            .device_features
-            .device_specific_low()
-            & VIRTIO_BLK_F_MQ,
-        0
+    assert!(
+        BlkFeatures::from(
+            harness
+                .device
+                .traits()
+                .device_features
+                .device_specific_low()
+        )
+        .mq()
     );
     let resources = harness.resources();
     assert!(
@@ -1123,11 +1125,7 @@ async fn write_cache_policy_matches_flush_negotiation(driver: DefaultDriver) {
             let mut harness = TestHarness::new(&driver, disk, false);
             harness
                 .enable_with_features(VirtioDeviceFeatures::new().with_device_specific_low(
-                    if flush_negotiated {
-                        VIRTIO_BLK_F_FLUSH
-                    } else {
-                        0
-                    },
+                    BlkFeatures::new().with_flush(flush_negotiated).into_bits(),
                 ))
                 .await;
 
@@ -1633,10 +1631,7 @@ async fn copy_only_aligned_io_reaches_backend_without_staging(driver: DefaultDri
     assert!(harness.device.supports_save_restore());
     assert_eq!(harness.device.config.size_max, 0);
     assert_eq!(harness.device.config.seg_max, crate::DEFAULT_SEG_MAX);
-    assert_eq!(
-        harness.device.traits().device_features.bank(0) & VIRTIO_BLK_F_SIZE_MAX,
-        0
-    );
+    assert!(!BlkFeatures::from(harness.device.traits().device_features.bank(0)).size_max());
     harness.enable().await;
     harness.next_data_offset = DATA_BASE + guestmem::PAGE_SIZE as u64 - REQ_HEADER_SIZE as u64;
     let pattern = vec![0x5a; guestmem::PAGE_SIZE];
