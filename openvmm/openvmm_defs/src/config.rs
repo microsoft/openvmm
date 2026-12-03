@@ -3,6 +3,8 @@
 
 //! Configuration for the VM worker.
 
+mod memory;
+pub use memory::{MemoryAllocationConfig, MemoryAllocationKind};
 pub use serial_uart_resources::UartId;
 pub use smbios_defs::SmbiosBiosOverrides;
 pub use smbios_defs::SmbiosConfig;
@@ -42,6 +44,8 @@ pub struct Config {
     /// Disable persistent guest-memory locking while keeping CPU copies available.
     /// Host-owned I/O buffers are not restricted.
     pub disable_guest_memory_locking: bool,
+    /// Named allocations, independent of guest NUMA topology.
+    pub memory_allocations: Vec<MemoryAllocationConfig>,
     pub processor_topology: ProcessorTopologyConfig,
     pub hypervisor: HypervisorConfig,
     pub chipset: BaseChipsetManifest,
@@ -496,7 +500,7 @@ pub enum ArchTopologyConfig {
     Aarch64(Aarch64TopologyConfig),
 }
 
-/// Per-node memory allocation configuration.
+/// Allocation size and backing policy, independent of guest NUMA topology.
 #[derive(Debug, Clone, Copy, MeshPayload)]
 pub struct MemoryConfig {
     pub mem_size: u64,
@@ -523,8 +527,8 @@ pub struct NumaTopology {
 /// A single virtual NUMA node.
 #[derive(Debug, MeshPayload)]
 pub struct NumaNode {
-    /// Memory allocation for this node. `None` means a CPU-only or
-    /// device-only node.
+    /// Legacy boot-memory shorthand. Normalized into named allocations before
+    /// constructing the VM; explicit allocations cannot be mixed with it.
     pub mem: Option<MemoryConfig>,
     /// VP assignment for this node.
     pub vps: VpAssignment,

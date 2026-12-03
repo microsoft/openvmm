@@ -2199,22 +2199,26 @@ async fn vm_config_from_command_line(
                                 None => VpAssignment::FromTopology,
                             };
                             Ok(NumaNode {
-                                mem: Some(MemoryConfig {
-                                    mem_size: n
-                                        .memory
-                                        .size
-                                        .expect("NUMA memory size was validated")
-                                        .0,
-                                    prefetch_memory: n.memory.prefetch,
-                                    private_memory: n.memory.shared == Some(false),
-                                    transparent_hugepages: n
-                                        .memory
-                                        .transparent_hugepages
-                                        .unwrap_or(!n.memory.hugepages),
-                                    hugepages: n.memory.hugepages,
-                                    hugepage_size: n.memory.hugepage_size.map(|m| m.0),
-                                    host_numa_node: n.host_numa_node,
-                                }),
+                                mem: if !opt.memory_allocations.is_empty() {
+                                    None
+                                } else {
+                                    Some(MemoryConfig {
+                                        mem_size: n
+                                            .memory
+                                            .size
+                                            .expect("NUMA memory size was validated")
+                                            .0,
+                                        prefetch_memory: n.memory.prefetch,
+                                        private_memory: n.memory.shared == Some(false),
+                                        transparent_hugepages: n
+                                            .memory
+                                            .transparent_hugepages
+                                            .unwrap_or(!n.memory.hugepages),
+                                        hugepages: n.memory.hugepages,
+                                        hugepage_size: n.memory.hugepage_size.map(|m| m.0),
+                                        host_numa_node: n.host_numa_node,
+                                    })
+                                },
                                 vps,
                             })
                         })
@@ -2235,21 +2239,30 @@ async fn vm_config_from_command_line(
                 // Single-node default from --memory.
                 NumaTopology {
                     nodes: vec![NumaNode {
-                        mem: Some(MemoryConfig {
-                            mem_size: opt.memory_size(),
-                            prefetch_memory: opt.prefetch_memory(),
-                            private_memory: opt.private_memory(),
-                            transparent_hugepages: opt.transparent_hugepages(),
-                            hugepages: opt.memory.hugepages,
-                            hugepage_size: opt.memory.hugepage_size.map(|m| m.0),
-                            host_numa_node: None,
-                        }),
+                        mem: if !opt.memory_allocations.is_empty() {
+                            None
+                        } else {
+                            Some(MemoryConfig {
+                                mem_size: opt.memory_size(),
+                                prefetch_memory: opt.prefetch_memory(),
+                                private_memory: opt.private_memory(),
+                                transparent_hugepages: opt.transparent_hugepages(),
+                                hugepages: opt.memory.hugepages,
+                                hugepage_size: opt.memory.hugepage_size.map(|m| m.0),
+                                host_numa_node: None,
+                            })
+                        },
                         vps: VpAssignment::FromTopology,
                     }],
                     distances: vec![],
                 }
             }
         },
+        memory_allocations: opt
+            .memory_allocations
+            .iter()
+            .map(cli_args::MemoryAllocationCli::to_config)
+            .collect::<anyhow::Result<_>>()?,
         processor_topology: ProcessorTopologyConfig {
             proc_count: opt.processors,
             vps_per_socket: opt.vps_per_socket,
@@ -2311,6 +2324,23 @@ async fn vm_config_from_command_line(
         rtc_delta_milliseconds: 0,
     };
 
+    openvmm_defs::config::MemoryAllocationConfig::normalize(
+        &mut cfg.memory_allocations,
+        &mut cfg.numa,
+    )?;
+    for allocation in &opt.memory_allocations {
+        if let Some(path) = &allocation.memory.file {
+            let resolved = cfg
+                .memory_allocations
+                .iter_mut()
+                .find(|memory| memory.id == allocation.id)
+                .expect("validated allocation");
+            resolved.file = Some(openvmm_helpers::shared_memory::open_memory_backing_file(
+                path,
+                resolved.memory.mem_size,
+            )?);
+        }
+    }
     storage.build_config(&mut cfg, &mut resources, opt.scsi_sub_channels)?;
     let mut pcie_port_names = HashSet::new();
     for device in &cfg.pcie_devices {

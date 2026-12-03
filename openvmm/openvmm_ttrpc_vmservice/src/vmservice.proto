@@ -620,7 +620,8 @@ message NumaConfig {
 
 // A single virtual NUMA node.
 message NumaNode {
-    // Memory for this node. Absent => CPU-only / device-only node.
+    // Legacy inline boot allocation. Absent => no inline memory; independent
+    // memory_allocations may still reference this node.
     optional NodeMemoryConfig memory = 1;
     // VP assignment for this node:
     //   - absent: VPs assigned by topology (sockets distributed round-robin
@@ -638,7 +639,7 @@ message VpAssignment {
     repeated uint32 vp_index = 1;
 }
 
-// Per-node memory allocation configuration.
+// Legacy per-node boot memory shorthand.
 message NodeMemoryConfig {
     // Memory size for this node, in MiB.
     uint64 memory_mb = 1;
@@ -667,6 +668,35 @@ message NumaDistance {
     // (a u8 in the config); out-of-range values are rejected when the topology
     // is realized.
     uint32 distance = 3;
+}
+
+// Independent backing allocation, separate from guest NUMA topology.
+message MemoryAllocationConfig {
+    enum Kind {
+        KIND_UNSPECIFIED = 0;
+        KIND_BOOT = 1;
+    }
+    string id = 1;
+    uint32 guest_numa_node = 2;
+    uint64 size_bytes = 3;
+    Kind kind = 4;
+    MemoryBackingConfig backing = 5;
+}
+
+message MemoryBackingConfig {
+    bool private_memory = 1;
+    optional bool transparent_hugepages = 2;
+    bool hugepages = 3;
+    optional uint64 hugepage_size_bytes = 4;
+    bool prefetch = 5;
+    optional uint32 host_numa_node = 6;
+    optional string backing_file_path = 7;
+}
+
+// MMIO layout is independent of RAM allocation and guest NUMA topology.
+message MmioLayoutConfig {
+    optional uint64 low_gap_size_bytes = 1;
+    optional uint64 high_gap_size_bytes = 2;
 }
 
 //
@@ -870,6 +900,12 @@ message VMConfig {
     // Enable the guest watchdog device. Timeout behavior is configured
     // separately by guest_power_actions.watchdog.
     bool guest_watchdog = 22;
+    // Explicit allocations conflict with memory_config and inline
+    // numa_config.nodes[].memory. Topology-only NUMA nodes are allowed.
+    repeated MemoryAllocationConfig memory_allocations = 23;
+    // Independent replacement for the legacy memory_config MMIO gap sizes.
+    // Cannot be combined with nonzero legacy MMIO overrides.
+    MmioLayoutConfig mmio_layout = 25;
 }
 
 // WindowsOptions contains virtual machine configurations that are only present on a Windows host.

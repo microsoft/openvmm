@@ -157,6 +157,42 @@ const ARCH_RESERVED: MemoryRange = cfg_select! {
     guest_arch = "aarch64" => MemoryRange::new(0xEF00_0000..0x1_0000_0000),
 };
 
+/// Splits node-ordered boot GPA ranges into independently backed allocations.
+pub(super) fn allocate_boot_ranges(
+    allocations: &[openvmm_defs::config::MemoryAllocationConfig],
+    ranges: Vec<Vec<MemoryRange>>,
+) -> anyhow::Result<Vec<Vec<MemoryRange>>> {
+    let mut ranges: Vec<std::collections::VecDeque<_>> =
+        ranges.into_iter().map(Into::into).collect();
+    let mut result = Vec::with_capacity(allocations.len());
+    for allocation in allocations {
+        let mut assigned = Vec::new();
+        if allocation.kind == openvmm_defs::config::MemoryAllocationKind::Boot {
+            let node = ranges
+                .get_mut(allocation.vnode as usize)
+                .context("unknown allocation NUMA node")?;
+            let mut remaining = allocation.memory.mem_size;
+            while remaining != 0 {
+                let range = node
+                    .pop_front()
+                    .context("allocation exceeds node boot RAM")?;
+                let size = remaining.min(range.len());
+                assigned.push(MemoryRange::new(range.start()..range.start() + size));
+                if size < range.len() {
+                    node.push_front(MemoryRange::new(range.start() + size..range.end()));
+                }
+                remaining -= size;
+            }
+        }
+        result.push(assigned);
+    }
+    anyhow::ensure!(
+        ranges.iter().all(|node| node.is_empty()),
+        "unassigned boot RAM"
+    );
+    Ok(result)
+}
+
 pub(super) fn resolve_memory_layout(
     input: MemoryLayoutInput<'_>,
 ) -> anyhow::Result<ResolvedMemoryLayout> {
@@ -642,6 +678,48 @@ mod tests {
         chipset_high_mmio_size: DEFAULT_CHIPSET_HIGH_MMIO_SIZE,
         vtl2_chipset_mmio_size: 0,
     };
+
+    #[test]
+    fn independent_backings_split_node_ranges_without_losing_holes() {
+        use openvmm_defs::config::{MemoryAllocationConfig, MemoryAllocationKind, MemoryConfig};
+        let allocation = |id: &str, size, vnode| MemoryAllocationConfig {
+            id: id.into(),
+            vnode,
+            kind: MemoryAllocationKind::Boot,
+            memory: MemoryConfig {
+                mem_size: size,
+                prefetch_memory: false,
+                private_memory: false,
+                transparent_hugepages: false,
+                hugepages: false,
+                hugepage_size: None,
+                host_numa_node: None,
+            },
+            file: None,
+        };
+        let allocations = vec![
+            allocation("first", 3 * GB, 0),
+            allocation("other-node", GB, 1),
+            allocation("second", GB, 0),
+        ];
+        let ranges = vec![
+            vec![
+                MemoryRange::new(0..2 * GB),
+                MemoryRange::new(4 * GB..6 * GB),
+            ],
+            vec![MemoryRange::new(6 * GB..7 * GB)],
+        ];
+        let result = allocate_boot_ranges(&allocations, ranges).unwrap();
+        assert_eq!(
+            result[0],
+            [
+                MemoryRange::new(0..2 * GB),
+                MemoryRange::new(4 * GB..5 * GB)
+            ]
+        );
+        assert_eq!(result[1], [MemoryRange::new(6 * GB..7 * GB)]);
+        assert_eq!(result[2], [MemoryRange::new(5 * GB..6 * GB)]);
+    }
 
     fn input(
         node_mem_sizes: &[u64],

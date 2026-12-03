@@ -6218,6 +6218,7 @@ dependencies = [
  "openvmm_pcat_locator",
  "serial_uart_resources",
  "smbios_defs",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tpm_resources",
  "unix_socket",

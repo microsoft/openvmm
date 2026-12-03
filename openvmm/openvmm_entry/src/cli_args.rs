@@ -128,6 +128,73 @@ pub struct NumaNodeCli {
     pub vps: Option<vmm_cli::BracketRangeList>,
 }
 
+/// Guest presentation for a CLI memory allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAllocationKindCli {
+    Boot,
+}
+
+impl FromStr for MemoryAllocationKindCli {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "boot" => Ok(Self::Boot),
+            _ => anyhow::bail!("allocation kind must be boot"),
+        }
+    }
+}
+
+/// An independent backing allocation and its guest NUMA association.
+#[derive(Debug, Clone, PartialEq, Eq, vmm_cli::KeyValueArgs)]
+pub struct MemoryAllocationCli {
+    pub id: String,
+    #[kv(default = 0)]
+    pub node: u32,
+    #[kv(default = MemoryAllocationKindCli::Boot)]
+    pub kind: MemoryAllocationKindCli,
+    #[kv(flatten)]
+    pub memory: MemoryCli,
+    pub host_numa_node: Option<u32>,
+}
+
+impl MemoryAllocationCli {
+    pub fn to_config(&self) -> anyhow::Result<openvmm_defs::config::MemoryAllocationConfig> {
+        use openvmm_defs::config::{MemoryAllocationConfig, MemoryAllocationKind, MemoryConfig};
+        self.memory.validate()?;
+        let size = self
+            .memory
+            .size
+            .context("memory allocation requires size")?
+            .0;
+        let kind = match self.kind {
+            MemoryAllocationKindCli::Boot => MemoryAllocationKind::Boot,
+        };
+        anyhow::ensure!(
+            self.memory.file.is_none() || self.memory.shared != Some(false),
+            "file backing conflicts with shared=off"
+        );
+        Ok(MemoryAllocationConfig {
+            id: self.id.clone(),
+            vnode: self.node,
+            kind,
+            memory: MemoryConfig {
+                mem_size: size,
+                prefetch_memory: self.memory.prefetch,
+                private_memory: self.memory.shared == Some(false),
+                transparent_hugepages: self
+                    .memory
+                    .transparent_hugepages
+                    .unwrap_or(!self.memory.hugepages),
+                hugepages: self.memory.hugepages,
+                hugepage_size: self.memory.hugepage_size.map(|size| size.0),
+                host_numa_node: self.host_numa_node,
+            },
+            file: None,
+        })
+    }
+}
+
 /// NUMA distance parsed from `--numa-distance`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumaDistanceCli {
@@ -194,6 +261,13 @@ Examples:
     )]
     pub memory: MemoryCli,
 
+    /// Independent boot RAM allocation. Repeatable. Node is
+    /// a guest NUMA node index; host_numa_node controls host placement separately.
+    #[clap(long = "memory-allocation", value_name = "id=ID,size=SIZE[,node=N,kind=boot,...]",
+        conflicts_with_all = ["memory", "deprecated_private_memory", "deprecated_prefetch",
+            "deprecated_thp", "deprecated_memory_backing_file", "restore_snapshot"])]
+    pub memory_allocations: Vec<MemoryAllocationCli>,
+
     /// NUMA node configuration (repeatable, one per node).
     ///
     /// Each --numa specifies one guest NUMA node. Mutually exclusive with
@@ -208,7 +282,7 @@ Examples:
 Syntax: key=value[,key=value...]
 
 Options:
-    size=<SIZE>              RAM for this node (required)
+    size=<SIZE>              boot RAM for this node (required unless --memory-allocation is used)
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark node RAM as THP-eligible (Linux), default on
@@ -1524,6 +1598,15 @@ impl Options {
 
     /// Returns the effective guest RAM size.
     pub fn memory_size(&self) -> u64 {
+        if !self.memory_allocations.is_empty() {
+            return self
+                .memory_allocations
+                .iter()
+                .filter(|allocation| allocation.kind == MemoryAllocationKindCli::Boot)
+                .filter_map(|allocation| allocation.memory.size)
+                .map(|size| size.0)
+                .sum();
+        }
         self.memory.size.map(|m| m.0).unwrap_or(DEFAULT_MEMORY_SIZE)
     }
 
@@ -1561,6 +1644,37 @@ impl Options {
     /// vs. legacy RAM, etc.) are enforced by the membacking builder at VM
     /// build time; those are not duplicated here.
     pub fn validate_memory_options(&self) -> anyhow::Result<()> {
+        if !self.memory_allocations.is_empty() {
+            let mut total = 0u64;
+            for allocation in &self.memory_allocations {
+                anyhow::ensure!(!allocation.id.is_empty(), "allocation ID must not be empty");
+                allocation.memory.validate()?;
+                let size = allocation
+                    .memory
+                    .size
+                    .context("memory allocation requires size")?
+                    .0;
+                if allocation.kind == MemoryAllocationKindCli::Boot {
+                    total = total
+                        .checked_add(size)
+                        .context("total boot memory size overflow")?;
+                }
+            }
+            anyhow::ensure!(total != 0, "VM requires boot memory");
+            if let Some(nodes) = &self.numa {
+                for node in nodes {
+                    anyhow::ensure!(
+                        node.memory == MemoryCli::default() && node.host_numa_node.is_none(),
+                        "--numa backing and size options conflict with --memory-allocation"
+                    );
+                }
+            }
+        } else if let Some(nodes) = &self.numa {
+            anyhow::ensure!(
+                nodes.iter().all(|node| node.memory.size.is_some()),
+                "numa node requires 'size' unless --memory-allocation is used"
+            );
+        }
         if self.memory.file.is_some() && self.deprecated_memory_backing_file.is_some() {
             anyhow::bail!("--memory file=... conflicts with --memory-backing-file");
         }
@@ -2150,10 +2264,6 @@ fn parse_memory_config(s: &str) -> anyhow::Result<MemoryCli> {
 
 fn parse_numa_node(s: &str) -> anyhow::Result<NumaNodeCli> {
     let node: NumaNodeCli = s.parse()?;
-    anyhow::ensure!(
-        node.memory.size.is_some(),
-        "numa node requires 'size' option"
-    );
     anyhow::ensure!(
         node.memory.file.is_none(),
         "'file' is not supported in --numa"
@@ -5203,6 +5313,48 @@ mod tests {
     }
 
     #[test]
+    fn test_independent_memory_allocation_cli() {
+        let options = Options::try_parse_from([
+            "openvmm",
+            "--numa",
+            "vps=[0,1]",
+            "--memory-allocation",
+            "id=boot,size=1G,shared=off,host_numa_node=2",
+            "--memory-allocation",
+            "id=other,size=2G,thp=off",
+        ])
+        .unwrap();
+        options.validate_memory_options().unwrap();
+        assert_eq!(options.memory_size(), 3 << 30);
+        let boot = options.memory_allocations[0].to_config().unwrap();
+        let hot = options.memory_allocations[1].to_config().unwrap();
+        assert!(boot.memory.private_memory);
+        assert_eq!(boot.memory.host_numa_node, Some(2));
+        assert!(!hot.memory.private_memory);
+        assert!(!hot.memory.transparent_hugepages);
+        assert_eq!(hot.memory.host_numa_node, None);
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--memory",
+                "1G",
+                "--memory-allocation",
+                "id=x,size=1G",
+            ])
+            .is_err()
+        );
+        let options = Options::try_parse_from([
+            "openvmm",
+            "--numa",
+            "size=1G",
+            "--memory-allocation",
+            "id=x,size=1G",
+        ])
+        .unwrap();
+        assert!(options.validate_memory_options().is_err());
+    }
+
+    #[test]
     fn test_virtio_pmem_args_pcie_port() {
         // Without pcie_port
         let args = VirtioPmemArgs::from_str("/path/to/file").unwrap();
@@ -7081,8 +7233,11 @@ mod tests {
         assert_eq!(n.host_numa_node, Some(0));
         assert!(n.memory.hugepages);
 
-        // Missing size.
-        assert!(parse_numa_node("vps=[0,1]").is_err());
+        // Topology-only nodes are parsed here; size is required at validation
+        // unless independent allocations supply the memory.
+        assert!(parse_numa_node("vps=[0,1]").is_ok());
+        let options = Options::try_parse_from(["openvmm", "--numa", "vps=[0,1]"]).unwrap();
+        assert!(options.validate_memory_options().is_err());
 
         // Bare vps without brackets.
         assert!(parse_numa_node("size=1G,vps=0,1").is_err());

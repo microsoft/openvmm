@@ -211,6 +211,7 @@ impl Manifest {
             hypervisor: config.hypervisor,
             numa: config.numa,
             disable_guest_memory_locking: config.disable_guest_memory_locking,
+            memory_allocations: config.memory_allocations,
             processor_topology: config.processor_topology,
             chipset: config.chipset,
             #[cfg(windows)]
@@ -265,6 +266,7 @@ pub struct Manifest {
     vga_firmware: Option<RomFileLocation>,
     vtl2_gfx: bool,
     virtio_devices: Vec<(VirtioBus, Resource<VirtioDeviceHandle>)>,
+    memory_allocations: Vec<openvmm_defs::config::MemoryAllocationConfig>,
     vmbus: Option<VmbusConfig>,
     vtl2_vmbus: Option<VmbusConfig>,
     #[cfg(all(windows, feature = "virt_whp"))]
@@ -909,6 +911,7 @@ struct LoadedVmInner {
     #[cfg(windows)]
     _kernel_vmnics: Vec<vmswitch::kernel::KernelVmNic>,
     numa_cfg: NumaTopology,
+    memory_allocations: Vec<openvmm_defs::config::MemoryAllocationConfig>,
     mem_layout: MemoryLayout,
     processor_topology: ProcessorTopology,
     hypervisor_cfg: HypervisorConfig,
@@ -1120,7 +1123,7 @@ impl InitializedVm {
         hypervisor: &mut H,
         #[cfg_attr(not(guest_arch = "aarch64"), expect(unused_variables))]
         platform_info: virt::PlatformInfo,
-        cfg: Manifest,
+        mut cfg: Manifest,
         guest_ram: Option<GuestRamSource>,
     ) -> anyhow::Result<Self>
     where
@@ -1129,12 +1132,14 @@ impl InitializedVm {
     {
         let has_acpi_hotplug_port =
             pcie_topology::has_acpi_hotplug_port(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
-        let node_mem_sizes: Vec<u64> = cfg
-            .numa
-            .nodes
-            .iter()
-            .map(|n| n.mem.as_ref().map_or(0, |m| m.mem_size))
-            .collect();
+        openvmm_defs::config::MemoryAllocationConfig::normalize(
+            &mut cfg.memory_allocations,
+            &mut cfg.numa,
+        )?;
+        let node_mem_sizes = openvmm_defs::config::MemoryAllocationConfig::boot_sizes(
+            &cfg.memory_allocations,
+            cfg.numa.nodes.len(),
+        )?;
 
         let vmtime_keeper = VmTimeKeeper::new(&driver_source.simple(), VmTime::from_100ns(0));
         let vmtime_source = vmtime_keeper
@@ -1459,22 +1464,24 @@ impl InitializedVm {
             ranges_by_node[r.vnode as usize].push(r.range);
         }
 
-        // VTL2 memory goes on the first node with memory.
-        if let Some(vtl2_range) = mem_layout.vtl2_range() {
-            let first_mem_node = cfg
-                .numa
-                .nodes
-                .iter()
-                .position(|n| n.mem.is_some())
-                .unwrap_or(0);
-            ranges_by_node[first_mem_node].push(vtl2_range);
-        }
-
-        // A guest RAM source can only be applied to single-node
-        // configurations.
-        let nodes_with_ranges = ranges_by_node.iter().filter(|r| !r.is_empty()).count();
-        if guest_ram.is_some() && nodes_with_ranges > 1 {
-            anyhow::bail!("guest RAM source not supported with {nodes_with_ranges} memory nodes");
+        // An existing guest RAM source backs exactly one boot allocation.
+        let boot_allocations = cfg
+            .memory_allocations
+            .iter()
+            .filter(|allocation| {
+                allocation.kind == openvmm_defs::config::MemoryAllocationKind::Boot
+            })
+            .count();
+        if guest_ram.is_some()
+            && (boot_allocations != 1
+                || cfg
+                    .memory_allocations
+                    .iter()
+                    .any(|allocation| allocation.file.is_some()))
+        {
+            anyhow::bail!(
+                "guest RAM source requires one boot allocation without explicit file backing"
+            );
         }
         let mut existing_mappable = match guest_ram {
             None => None,
@@ -1497,15 +1504,27 @@ impl InitializedVm {
                 matches!(cfg.load_mode, LoadMode::Pcat { .. }) || cfg.chipset.with_hyperv_vga,
             );
 
-        for (vnode, ranges) in ranges_by_node.into_iter().enumerate() {
-            if ranges.is_empty() {
+        let mut allocation_ranges =
+            super::memory_layout::allocate_boot_ranges(&cfg.memory_allocations, ranges_by_node)?;
+        if let Some(vtl2_range) = mem_layout.vtl2_range() {
+            let first = cfg
+                .memory_allocations
+                .iter()
+                .enumerate()
+                .filter(|(_, allocation)| {
+                    allocation.kind == openvmm_defs::config::MemoryAllocationKind::Boot
+                })
+                .min_by_key(|(_, allocation)| allocation.vnode)
+                .map(|(index, _)| index)
+                .context("VTL2 requires boot memory")?;
+            allocation_ranges[first].push(vtl2_range);
+        }
+        for (allocation, ranges) in cfg.memory_allocations.iter_mut().zip(allocation_ranges) {
+            if allocation.kind != openvmm_defs::config::MemoryAllocationKind::Boot {
                 continue;
             }
-
-            let mem = cfg.numa.nodes[vnode]
-                .mem
-                .as_ref()
-                .with_context(|| format!("node {vnode} has RAM ranges but no memory config"))?;
+            let vnode = allocation.vnode;
+            let mem = &allocation.memory;
 
             if let Some(size) = mem.hugepage_size
                 && !mem.hugepages
@@ -1525,6 +1544,9 @@ impl InitializedVm {
                 backing = backing
                     .existing_mappable(mappable)
                     .file_mapping_mode(file_mapping_mode);
+            }
+            if let Some(file) = allocation.file.take() {
+                backing = backing.existing_mappable(file.into());
             }
 
             memory_builder = memory_builder.add_backing(backing);
@@ -3335,6 +3357,7 @@ impl InitializedVm {
                 hypervisor_cfg: cfg.hypervisor,
                 disable_guest_memory_locking: cfg.disable_guest_memory_locking,
                 numa_cfg: cfg.numa,
+                memory_allocations: cfg.memory_allocations,
                 mem_layout,
                 processor_topology,
                 vmbus_redirect,
@@ -4648,9 +4671,10 @@ impl LoadedVm {
             vga_firmware: None,     // TODO
             vtl2_gfx: false,        // TODO
             virtio_devices: vec![], // TODO
+            memory_allocations: self.inner.memory_allocations,
             #[cfg(all(windows, feature = "virt_whp"))]
             vpci_resources: vec![], // TODO
-            vmgs: None,             // TODO
+            vmgs: None, // TODO
             firmware_event_send: self.inner.firmware_event_send,
             debugger_rpc: None,          // TODO
             vmbus_devices: vec![],       // TODO

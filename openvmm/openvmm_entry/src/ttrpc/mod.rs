@@ -1319,7 +1319,11 @@ impl VmService {
             chipset_builder = chipset_builder.with_uefi(uefi_manifest);
         }
         let layout_config = chipset_builder.layout_config();
-        let layout_config = apply_mmio_overrides(layout_config, req_config.memory_config.as_ref())?;
+        let layout_config = apply_mmio_overrides(
+            layout_config,
+            req_config.memory_config.as_ref(),
+            req_config.mmio_layout.as_ref(),
+        )?;
         let chipset = chipset_builder
             .build()
             .context("failed to build vm configuration")?;
@@ -1339,11 +1343,31 @@ impl VmService {
                 .context("memory backing file cannot be specified when restoring a snapshot"));
         }
 
-        let (numa, config_mem_size) = if let Some(numa_config) = req_config.numa_config.take() {
+        let explicit_memory = !req_config.memory_allocations.is_empty();
+        anyhow::ensure!(
+            !explicit_memory || req_config.memory_config.is_none(),
+            "memory_allocations and memory_config are mutually exclusive"
+        );
+        anyhow::ensure!(
+            restore.is_none() || !explicit_memory,
+            "explicit allocations do not support snapshot restore"
+        );
+        let (mut numa, _) = if let Some(numa_config) = req_config.numa_config.take() {
             if req_config.memory_config.is_some() {
                 bail!("memory_config and numa_config are mutually exclusive");
             }
             build_numa_topology(numa_config)?
+        } else if explicit_memory {
+            (
+                NumaTopology {
+                    nodes: vec![NumaNode {
+                        mem: None,
+                        vps: VpAssignment::FromTopology,
+                    }],
+                    distances: vec![],
+                },
+                0,
+            )
         } else {
             let mem_size = req_config
                 .memory_config
@@ -1369,6 +1393,10 @@ impl VmService {
             };
             (numa, mem_size)
         };
+        let (memory_allocations, config_mem_size) = build_memory_allocations(
+            &mut numa,
+            std::mem::take(&mut req_config.memory_allocations),
+        )?;
 
         let config_proc_count = req_config
             .processor_config
@@ -1390,6 +1418,7 @@ impl VmService {
             vpci_devices: vec![],
             numa,
             disable_guest_memory_locking: false,
+            memory_allocations,
             chipset: chipset.chipset,
             processor_topology: ProcessorTopologyConfig {
                 proc_count: config_proc_count,
@@ -2537,16 +2566,22 @@ async fn make_disk_config(disk: vmservice::ScsiDisk) -> anyhow::Result<ScsiDevic
     })
 }
 
-/// Applies the MMIO gap sizes from the request's `MemoryConfig` to the
-/// chipset's default layout. A zero-sized request field leaves the chipset
-/// default in place.
+/// Applies either legacy nonzero MiB overrides or explicit optional byte sizes.
 fn apply_mmio_overrides(
     mut layout: vmm_core_defs::LayoutConfig,
     memory_config: Option<&vmservice::MemoryConfig>,
+    explicit: Option<&vmservice::MmioLayoutConfig>,
 ) -> anyhow::Result<vmm_core_defs::LayoutConfig> {
     const MB: u64 = 0x100000;
 
     if let Some(memory_config) = memory_config {
+        anyhow::ensure!(
+            explicit.is_none()
+                || (memory_config.low_mmio_gap_in_mb == 0
+                    && memory_config.high_mmio_gap_in_mb == 0
+                    && memory_config.high_mmio_base_in_mb == 0),
+            "mmio_layout conflicts with legacy memory_config MMIO overrides"
+        );
         if memory_config.low_mmio_gap_in_mb != 0 {
             layout.chipset_low_mmio_size = memory_config
                 .low_mmio_gap_in_mb
@@ -2562,7 +2597,73 @@ fn apply_mmio_overrides(
         }
     }
 
+    if let Some(explicit) = explicit {
+        if let Some(size) = explicit.low_gap_size_bytes {
+            layout.chipset_low_mmio_size =
+                size.try_into().context("low MMIO gap exceeds 32 bits")?;
+        }
+        if let Some(size) = explicit.high_gap_size_bytes {
+            layout.chipset_high_mmio_size = size;
+        }
+    }
     Ok(layout)
+}
+
+fn build_memory_allocations(
+    numa: &mut NumaTopology,
+    requests: Vec<vmservice::MemoryAllocationConfig>,
+) -> anyhow::Result<(Vec<openvmm_defs::config::MemoryAllocationConfig>, u64)> {
+    use openvmm_defs::config::{MemoryAllocationConfig, MemoryAllocationKind};
+    use vmservice::memory_allocation_config::Kind;
+
+    let mut allocations = Vec::new();
+    let mut files = Vec::new();
+    for request in requests {
+        let kind = match Kind::from_i32(request.kind).context("unknown allocation kind")? {
+            Kind::Boot => MemoryAllocationKind::Boot,
+            Kind::Unspecified => anyhow::bail!("memory allocation kind is required"),
+        };
+        let backing = request.backing.unwrap_or_default();
+        anyhow::ensure!(
+            backing.backing_file_path.is_none() || (!backing.private_memory && !backing.hugepages),
+            "file backing conflicts with private memory or hugepages"
+        );
+        files.push(backing.backing_file_path);
+        allocations.push(MemoryAllocationConfig {
+            id: request.id,
+            vnode: request.guest_numa_node,
+            kind,
+            memory: MemoryConfig {
+                mem_size: request.size_bytes,
+                prefetch_memory: backing.prefetch,
+                private_memory: backing.private_memory,
+                transparent_hugepages: backing.transparent_hugepages.unwrap_or(!backing.hugepages),
+                hugepages: backing.hugepages,
+                hugepage_size: backing.hugepage_size_bytes,
+                host_numa_node: backing.host_numa_node,
+            },
+            file: None,
+        });
+    }
+    MemoryAllocationConfig::normalize(&mut allocations, numa)?;
+    let size = MemoryAllocationConfig::boot_sizes(&allocations, numa.nodes.len())?
+        .into_iter()
+        .try_fold(0u64, |total, size| {
+            total.checked_add(size).context("total memory overflow")
+        })?;
+    for (allocation, path) in allocations.iter_mut().zip(files) {
+        if let Some(path) = path {
+            anyhow::ensure!(
+                !path.is_empty(),
+                "allocation backing file path must not be empty"
+            );
+            allocation.file = Some(openvmm_helpers::shared_memory::open_memory_backing_file(
+                Path::new(&path),
+                allocation.memory.mem_size,
+            )?);
+        }
+    }
+    Ok((allocations, size))
 }
 
 /// Builds a [`NumaTopology`] from the proto `NumaConfig`, returning the
@@ -3570,6 +3671,90 @@ mod tests {
                 assert!(format!("{error:#}").contains(expected), "{error:#}");
             }
         });
+    }
+
+    #[test]
+    fn explicit_mmio_layout_is_independent_of_ram_configuration() {
+        let baseline = vmm_core_defs::LayoutConfig {
+            chipset_low_mmio_size: 128 << 20,
+            chipset_high_mmio_size: 512 << 20,
+            vtl2_chipset_mmio_size: 0,
+        };
+        let request = vmservice::MmioLayoutConfig {
+            low_gap_size_bytes: Some(256 << 20),
+            high_gap_size_bytes: Some(2 << 30),
+        };
+        let layout = apply_mmio_overrides(baseline.clone(), None, Some(&request)).unwrap();
+        assert_eq!(layout.chipset_low_mmio_size, 256 << 20);
+        assert_eq!(layout.chipset_high_mmio_size, 2 << 30);
+        assert!(
+            apply_mmio_overrides(
+                baseline.clone(),
+                None,
+                Some(&vmservice::MmioLayoutConfig {
+                    low_gap_size_bytes: Some(1 << 32),
+                    high_gap_size_bytes: None,
+                })
+            )
+            .is_err()
+        );
+        let legacy = vmservice::MemoryConfig {
+            low_mmio_gap_in_mb: 128,
+            ..Default::default()
+        };
+        assert!(apply_mmio_overrides(baseline.clone(), Some(&legacy), Some(&request)).is_err());
+        let layout = apply_mmio_overrides(baseline, Some(&legacy), None).unwrap();
+        assert_eq!(layout.chipset_low_mmio_size, 128 << 20);
+    }
+
+    #[test]
+    fn independent_memory_rpc_resolves_boot_allocations() {
+        let mut numa = NumaTopology {
+            nodes: vec![NumaNode {
+                mem: None,
+                vps: VpAssignment::FromTopology,
+            }],
+            distances: vec![],
+        };
+        let request = |id: &str, kind| vmservice::MemoryAllocationConfig {
+            id: id.into(),
+            guest_numa_node: 0,
+            size_bytes: 128 << 20,
+            kind,
+            backing: None,
+        };
+        let requests = vec![request("boot", 1), request("other", 1)];
+        let (allocations, total) = build_memory_allocations(&mut numa, requests).unwrap();
+        assert_eq!(total, 256 << 20);
+        assert_eq!(allocations.len(), 2);
+        assert!(numa.nodes[0].mem.is_none());
+        assert!(build_memory_allocations(&mut numa, vec![request("boot", 0)]).is_err());
+        assert!(build_memory_allocations(&mut numa, vec![request("boot", 99)]).is_err());
+    }
+
+    #[test]
+    fn rejected_memory_rpc_does_not_create_backing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory");
+        let mut numa = NumaTopology {
+            nodes: vec![NumaNode {
+                mem: None,
+                vps: VpAssignment::FromTopology,
+            }],
+            distances: vec![],
+        };
+        let request = vmservice::MemoryAllocationConfig {
+            id: "boot".into(),
+            guest_numa_node: 4,
+            size_bytes: 128 << 20,
+            kind: 1,
+            backing: Some(vmservice::MemoryBackingConfig {
+                backing_file_path: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+        };
+        assert!(build_memory_allocations(&mut numa, vec![request]).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
