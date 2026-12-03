@@ -3198,7 +3198,7 @@ mod tests {
 
     #[test]
     fn adjacent_32bit_bars_probe_and_map_independently() {
-        let mut emu = ConfigSpaceCommonHeaderEmulatorType0::new(
+        let mut emu = ConfigSpaceType0Emulator::new(
             HardwareIds {
                 vendor_id: 0x1111,
                 device_id: 0x2222,
@@ -3230,27 +3230,13 @@ mod tests {
             (4u8, 0xf4000000u32, 0x20000u32, 0u32),
             (5, 0xf5000000, 0x1000, 8),
         ] {
-            let address = PciConfigAddress::new(0, 0, (0x10 + u16::from(index) * 4) / 4).unwrap();
-            assert!(matches!(
-                emu.write(
-                    address,
-                    ByteEnabledDwordWrite::with_all_bytes_enabled(u32::MAX)
-                ),
-                CommonHeaderResult::Handled
-            ));
-            assert_eq!(
-                emu.base_addresses()[usize::from(index)],
-                !(size - 1) | attributes
-            );
-            assert!(matches!(
-                emu.write(
-                    address,
-                    ByteEnabledDwordWrite::with_all_bytes_enabled(base | 0xf)
-                ),
-                CommonHeaderResult::Handled
-            ));
-            emu.update_mmio_enabled(true);
-            assert_eq!(emu.base_addresses()[usize::from(index)], base | attributes);
+            let offset = 0x10 + u16::from(index) * 4;
+            emu.write_u32(0x04, 0);
+            emu.write_u32(offset, u32::MAX);
+            assert_eq!(emu.read_u32(offset), !(size - 1) | attributes);
+            emu.write_u32(offset, base | 0xf);
+            emu.write_u32(0x04, 2);
+            assert_eq!(emu.read_u32(offset), base | attributes);
             assert_eq!(
                 emu.find_bar(u64::from(base) + u64::from(size) - 1),
                 Some((index, u64::from(size) - 1))
@@ -3301,6 +3287,19 @@ mod tests {
             }
         };
         assert_reset_bars(&emu);
+        for (offset, expected) in [
+            (0x10, 0xffff_f000),
+            (0x14, 0xffff_f008),
+            (0x18, 0xffff_f00c),
+            (0x1c, u32::MAX),
+            (0x20, 0),
+            (0x24, 0),
+        ] {
+            emu.write_u32(offset, u32::MAX);
+            assert_eq!(emu.read_u32(offset), expected);
+        }
+        emu.reset();
+        assert_reset_bars(&emu);
         for (offset, value, expected) in [
             (0x10, 0x1000_000f, 0x1000_0000),
             (0x14, 0x2000_000f, 0x2000_0008),
@@ -3312,6 +3311,44 @@ mod tests {
         }
         emu.reset();
         assert_reset_bars(&emu);
+    }
+
+    #[test]
+    fn bars_reject_overlap_with_64bit_upper_word() {
+        for prefetchability in [
+            None,
+            Some(Prefetchability::NonPrefetchable),
+            Some(Prefetchability::Prefetchable),
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let bars = DeviceBars::new().bar64(1, 4096, BarMemoryKind::Dummy);
+                    let bars = match prefetchability {
+                        Some(prefetchability) => {
+                            bars.bar32(2, 4096, prefetchability, BarMemoryKind::Dummy)
+                        }
+                        None => bars.bar64(2, 4096, BarMemoryKind::Dummy),
+                    };
+                    ConfigSpaceCommonHeaderEmulatorType0::new(
+                        HardwareIds {
+                            vendor_id: 0x1111,
+                            device_id: 0x2222,
+                            revision_id: 1,
+                            prog_if: ProgrammingInterface::NONE,
+                            sub_class: Subclass::NONE,
+                            base_class: ClassCode::UNCLASSIFIED,
+                            type0_sub_vendor_id: 0,
+                            type0_sub_system_id: 0,
+                        },
+                        vec![],
+                        vec![],
+                        bars,
+                    )
+                })
+                .is_err(),
+                "BAR2 must not overlap BAR1's upper word ({prefetchability:?})"
+            );
+        }
     }
 
     #[test]
