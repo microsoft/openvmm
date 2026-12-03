@@ -1,10 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::Hv1State;
-use crate::WhpProcessor;
-use crate::memory::VtlAccess;
-use crate::vtl2;
 cfg_select! {
     guest_arch = "aarch64" => {
         use aarch64 as arch;
@@ -12,10 +8,12 @@ cfg_select! {
     guest_arch = "x86_64" => {
         use x86 as arch;
     }
-    _ => {
-        compile_error!("unsupported guest architecture");
-    }
 }
+
+use crate::Hv1State;
+use crate::WhpProcessor;
+use crate::memory::VtlAccess;
+use crate::vtl2;
 use hv1_hypercall::HvRepResult;
 use hvdef::HV_PAGE_SIZE;
 use hvdef::HV_PARTITION_ID_SELF;
@@ -1071,9 +1069,7 @@ mod x86 {
                     self.vp.state.vtls[self.vp.state.active_vtl].vp_assist_page()
                 {
                     match self.vp.vp.partition.gm.read_plain::<[u64; 2]>(
-                        base_gpa
-                            + offset_of!(hvdef::HvVpAssistPage, vtl_control) as u64
-                            + offset_of!(hvdef::HvVpVtlControl, registers) as u64,
+                        base_gpa + offset_of!(hvdef::HvVpAssistPage, vtl_control.registers) as u64,
                     ) {
                         Ok([rax, rcx]) => {
                             self.registers.info.Rax = rax;
@@ -1219,17 +1215,20 @@ mod x86 {
                 .partition
                 .interrupt(
                     target_vtl,
-                    virt::irqcon::MsiRequest::new_x86(
-                        x86defs::apic::DeliveryMode(interrupt_control.interrupt_type().0 as u8),
-                        destination_address
+                    virt::irqcon::ApicInterrupt {
+                        delivery_mode: x86defs::apic::DeliveryMode(
+                            interrupt_control.interrupt_type().0 as u8,
+                        ),
+                        destination: destination_address
                             .try_into()
                             .map_err(|_| HvError::InvalidParameter)?,
-                        interrupt_control.x86_logical_destination_mode(),
-                        requested_vector
+                        logical: interrupt_control.x86_logical_destination_mode(),
+                        vector: requested_vector
                             .try_into()
                             .map_err(|_| HvError::InvalidParameter)?,
-                        interrupt_control.x86_level_triggered(),
-                    ),
+                        level_triggered: interrupt_control.x86_level_triggered(),
+                        asserted: interrupt_control.x86_level_triggered(),
+                    },
                 )
                 .map_err(|_| HvError::InvalidParameter)?; // TODO: translate error codes
 
@@ -1488,7 +1487,7 @@ mod x86 {
                         .unwrap();
 
                         let is_64bit =
-                            cr0 & x86defs::X64_CR0_PE != 0 && efer & x86defs::X64_EFER_LMA != 0;
+                            x86defs::Cr0::from(cr0).pe() && x86defs::Efer::from(efer).lma();
 
                         hv.vsm_code_page_offsets(is_64bit)
                     } else {

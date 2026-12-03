@@ -95,14 +95,10 @@ struct MockShared {
 /// The device side uses this via the `SerialIo` trait; the test side uses
 /// `MockSerialHandle` to inject data, read written data, and control
 /// connect/disconnect.
+#[derive(InspectMut)]
+#[inspect(skip)]
 struct MockSerialIo {
     shared: Arc<Mutex<MockShared>>,
-}
-
-impl InspectMut for MockSerialIo {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
 }
 
 impl SerialIo for MockSerialIo {

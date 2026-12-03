@@ -13,9 +13,6 @@ cfg_select! {
     guest_arch = "x86_64" => {
         use x86_64 as arch;
     }
-    _ => {
-        compile_error!("unsupported guest architecture");
-    }
 }
 
 pub use arch::CONFIG_BLOB_GPA_BASE;
@@ -532,7 +529,12 @@ pub mod x86_64 {
 
         // Set CR0
         import_reg(X86Register::Cr0(
-            x86defs::X64_CR0_PG | x86defs::X64_CR0_NE | x86defs::X64_CR0_MP | x86defs::X64_CR0_PE,
+            x86defs::Cr0::new()
+                .with_pg(true)
+                .with_ne(true)
+                .with_mp(true)
+                .with_pe(true)
+                .into_bits(),
         ))?;
 
         // Set CR3 to point to page table which starts right after the image.
@@ -540,15 +542,21 @@ pub mod x86_64 {
 
         // Set CR4
         import_reg(X86Register::Cr4(
-            x86defs::X64_CR4_PAE
-                | x86defs::X64_CR4_MCE
-                | x86defs::X64_CR4_FXSR
-                | x86defs::X64_CR4_XMMEXCPT,
+            x86defs::Cr4::new()
+                .with_pae(true)
+                .with_mce(true)
+                .with_fxsr(true)
+                .with_xmmexcpt(true)
+                .into_bits(),
         ))?;
 
         // Set EFER to LME, LMA, and NXE for 64 bit mode.
         import_reg(X86Register::Efer(
-            x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME | x86defs::X64_EFER_NXE,
+            x86defs::Efer::new()
+                .with_lma(true)
+                .with_lme(true)
+                .with_nxe(true)
+                .into_bits(),
         ))?;
 
         // Set PAT
@@ -844,6 +852,10 @@ pub mod aarch64 {
     use crate::importer::BootPageAcceptance;
     use crate::importer::ImageLoad;
     use aarch64defs::Cpsr64;
+    use aarch64defs::Pte;
+    use aarch64defs::SctlrEl1;
+    use aarch64defs::TranslationControlEl1;
+    use aarch64defs::TranslationGranule0;
     use hvdef::HV_PAGE_SIZE;
 
     use zerocopy::IntoBytes;
@@ -968,46 +980,32 @@ pub mod aarch64 {
         ))?;
 
         // System control register.
-        const ARM64_SCTLR_M: u64 = 0x00000001;
-        const ARM64_SCTLR_C: u64 = 0x00000004;
-        const ARM64_SCTLR_RES1_11: u64 = 0x00000800;
-        const ARM64_SCTLR_I: u64 = 0x00001000;
-        const ARM64_SCTLR_RES1_20: u64 = 0x00100000;
-        const ARM64_SCTLR_RES1_22: u64 = 0x00400000;
-        const ARM64_SCTLR_RES1_23: u64 = 0x00800000;
-        const ARM64_SCTLR_RES1_28: u64 = 0x10000000;
-        const ARM64_SCTLR_RES1_29: u64 = 0x20000000;
-
         import_reg(Aarch64Register::SctlrEl1(
-            ARM64_SCTLR_M
-                | ARM64_SCTLR_C
-                | ARM64_SCTLR_I
-                | ARM64_SCTLR_RES1_11
-                | ARM64_SCTLR_RES1_20
-                | ARM64_SCTLR_RES1_22
-                | ARM64_SCTLR_RES1_23
-                | ARM64_SCTLR_RES1_28
-                | ARM64_SCTLR_RES1_29,
+            SctlrEl1::new()
+                .with_m(true)
+                .with_c(true)
+                .with_i(true)
+                // Reserved flags, must be set
+                .with_eos(true)
+                .with_tscxt(true)
+                .with_eis(true)
+                .with_span(true)
+                .with_n_tlsmd(true)
+                .with_lsmaoe(true)
+                .into(),
         ))?;
 
         // Translation control register.
-
-        const ARM64_TCR_IRGN0_WBWA: u64 = 0x0000000000000100;
-        const ARM64_TCR_ORGN0_WBWA: u64 = 0x0000000000000400;
-        const ARM64_TCR_SH0_INNER_SHARED: u64 = 0x0000000000003000;
-        const ARM64_TCR_TG0_4K: u64 = 0x0000000000000000;
-        const ARM64_TCR_EPD1: u64 = 0x0000000000800000;
-        const ARM64_TCR_T0SZ_SHIFT: u32 = 0;
-        const ARM64_TCR_T1SZ_SHIFT: u32 = 16;
-
         import_reg(Aarch64Register::TcrEl1(
-            ARM64_TCR_EPD1
-                | ARM64_TCR_TG0_4K
-                | ARM64_TCR_SH0_INNER_SHARED
-                | ARM64_TCR_ORGN0_WBWA
-                | ARM64_TCR_IRGN0_WBWA
-                | (16 << ARM64_TCR_T0SZ_SHIFT)
-                | (16 << ARM64_TCR_T1SZ_SHIFT),
+            TranslationControlEl1::new()
+                .with_t0sz(16)
+                .with_irgn0(1)
+                .with_orgn0(1)
+                .with_sh0(3)
+                .with_tg0(TranslationGranule0::TG_4KB)
+                .with_t1sz(16)
+                .with_epd1(1)
+                .into(),
         ))?;
 
         Ok(LoadInfo {
@@ -1017,35 +1015,33 @@ pub mod aarch64 {
         })
     }
 
-    const PTE_VALID: u64 = 1 << 0;
-    const PTE_NOT_LARGE: u64 = 1 << 1;
-    const PTE_MAIR_WB: u64 = 0 << 2;
-    const PTE_MAIR_UC: u64 = 1 << 2;
-    const PTE_SHARABILITY_INNER: u64 = 3 << 8;
-    const PTE_ACCESSED: u64 = 1 << 10;
-    const PTE_USER_NX: u64 = 1 << 54;
+    const MAIR_INDEX_WB: u64 = 0;
+    const MAIR_INDEX_UC: u64 = 1;
+    const SHAREABILITY_INNER: u64 = 3;
 
     fn large_leaf_entry(normal: bool, address: u64) -> u64 {
-        address
-            | PTE_VALID
-            | PTE_ACCESSED
-            | PTE_SHARABILITY_INNER
-            | PTE_USER_NX
-            | if normal { PTE_MAIR_WB } else { PTE_MAIR_UC }
+        Pte::new()
+            .with_valid(true)
+            .with_access_flag(true)
+            .with_shareability(SHAREABILITY_INNER)
+            .with_user_no_execute(true)
+            .with_attribute_index(if normal { MAIR_INDEX_WB } else { MAIR_INDEX_UC })
+            .with_pfn(address >> 12)
+            .into()
     }
 
     fn non_leaf_entry(address: u64) -> u64 {
-        address | PTE_VALID | PTE_NOT_LARGE
+        Pte::new()
+            .with_valid(true)
+            .with_not_large_page(true)
+            .with_pfn(address >> 12)
+            .into()
     }
 
     fn leaf_entry(normal: bool, address: u64) -> u64 {
-        address
-            | PTE_VALID
-            | PTE_ACCESSED
-            | PTE_NOT_LARGE
-            | PTE_SHARABILITY_INNER
-            | PTE_USER_NX
-            | if normal { PTE_MAIR_WB } else { PTE_MAIR_UC }
+        Pte::from(large_leaf_entry(normal, address))
+            .with_not_large_page(true)
+            .into()
     }
 
     fn table_index(va: u64, level: u32) -> usize {
@@ -1096,7 +1092,7 @@ pub mod aarch64 {
 
             // Try to use a 1 GB page (level 1 block entry) if possible.
             let level1_index = table_index(va, 1);
-            if level1[level1_index] & PTE_VALID == 0
+            if !Pte::from(level1[level1_index]).valid()
                 && ((va & (VA_1GB - 1)) == 0)
                 && (end_va - va >= VA_1GB)
             {
@@ -1109,7 +1105,7 @@ pub mod aarch64 {
             // Allocate and link level 2 translation table (PD) if it does not yet
             // exist.
             //
-            if level1[level1_index] & PTE_VALID == 0 {
+            if !Pte::from(level1[level1_index]).valid() {
                 level1[level1_index] = non_leaf_entry(address + PT_SIZE * 2);
             }
 
@@ -1117,7 +1113,7 @@ pub mod aarch64 {
             // Try to use a 2 MB page (level 2 block entry) if possible.
             //
             let level2_index = table_index(va, 2);
-            if level2[level2_index] & PTE_VALID == 0
+            if !Pte::from(level2[level2_index]).valid()
                 && ((va & (VA_2MB - 1)) == 0)
                 && (end_va - va >= VA_2MB)
             {
@@ -1130,7 +1126,7 @@ pub mod aarch64 {
             // Allocate and link level 1 translation table (PT) if it does not yet
             // exist.
             //
-            if level2[level2_index] & PTE_VALID == 0 {
+            if !Pte::from(level2[level2_index]).valid() {
                 level2[level2_index] = non_leaf_entry(address + PT_SIZE * 3);
             }
 

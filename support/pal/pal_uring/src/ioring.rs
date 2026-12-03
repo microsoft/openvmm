@@ -56,7 +56,7 @@ impl IoMemory {
 
 impl Debug for IoMemory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("IoMemory")
+        f.debug_tuple("IoMemory").finish_non_exhaustive()
     }
 }
 
@@ -85,7 +85,7 @@ struct RingState {
 
 impl Debug for IoRing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IoRing").finish()
+        f.debug_struct("IoRing").finish_non_exhaustive()
     }
 }
 

@@ -100,7 +100,7 @@ impl HvCall {
     #[cfg(target_arch = "x86_64")]
     pub fn hypercall_page(&mut self) -> u64 {
         self.init_if_needed();
-        core::ptr::addr_of!(minimal_rt::arch::hypercall::HYPERCALL_PAGE) as u64
+        (&raw const minimal_rt::arch::hypercall::HYPERCALL_PAGE) as u64
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -516,12 +516,15 @@ impl HvCall {
     }
 }
 
-/// The "hardware ID" used for [`HvCall::get_vp_index_from_hw_id`]. This is the
-/// APIC ID on x64.
-#[cfg(target_arch = "x86_64")]
-pub type HwId = u32;
-
-/// The "hardware ID" used for [`HvCall::get_vp_index_from_hw_id`]. This is the
-/// MPIDR on ARM64.
-#[cfg(target_arch = "aarch64")]
-pub type HwId = u64;
+cfg_select! {
+    target_arch = "x86_64" => {
+        /// The "hardware ID" used for [`HvCall::get_vp_index_from_hw_id`]. This is the
+        /// APIC ID on x64.
+        pub type HwId = u32;
+    }
+    target_arch = "aarch64" => {
+        /// The "hardware ID" used for [`HvCall::get_vp_index_from_hw_id`]. This is the
+        /// MPIDR on ARM64.
+        pub type HwId = u64;
+    }
+}

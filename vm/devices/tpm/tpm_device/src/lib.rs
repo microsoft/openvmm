@@ -56,6 +56,7 @@ use thiserror::Error;
 use tpm_protocol::TPM_NV_INDEX_AIK_CERT;
 use tpm_protocol::TPM_NV_INDEX_ATTESTATION_REPORT;
 use tpm_protocol::TPM_NV_INDEX_GUEST_ATTESTATION_INPUT;
+use tpm_protocol::TPM_NV_INDEX_MITIGATED;
 use tpm_protocol::tpm20proto;
 use tpm_protocol::tpm20proto::CommandCodeEnum;
 use tpm_protocol::tpm20proto::TPM20_RH_PLATFORM;
@@ -98,8 +99,6 @@ const ATTESTATION_REPORT_DATA_SIZE: usize = 0x40;
 
 // 24 hours (in seconds)
 const AK_CERT_RENEW_PERIOD: std::time::Duration = std::time::Duration::from_hours(24);
-// 2 seconds
-const REPORT_TIMER_PERIOD: std::time::Duration = std::time::Duration::new(2, 0);
 
 // 16kB and 32kB: These are the sizes of the blob that gets provisioned for the
 // vTPM state. vtpmservice provisions a 16kB blob; HCL/OpenHCL provision a 32kB
@@ -787,6 +786,7 @@ impl Tpm {
             force_ak_regen: bool,
             large_vtpm_blob: bool,
             fixup_16k_ak_cert: bool,
+            recovered: bool,
         }
 
         let quirks = {
@@ -798,7 +798,7 @@ impl Tpm {
                 .map_err(TpmErrorKind::ReadNvramState)?;
 
             if let Some(mut blob) = existing_nvmem_blob {
-                if matches!(
+                let recovered = if matches!(
                     self.tpm_engine_helper.tpm_engine.version(),
                     TpmVersion::V138
                 ) {
@@ -807,8 +807,10 @@ impl Tpm {
                     // that the TPM nvram is consistent - this code can be removed
                     // once the fix for reporting the NVRAM size correctly is
                     // everywhere.
-                    recover::recover_blob(&mut blob);
-                }
+                    recover::recover_blob(&mut blob)
+                } else {
+                    false
+                };
 
                 if let Err(e) = self.tpm_engine_helper.tpm_engine.reset(Some(&blob)) {
                     if e.is_mismatched_blob_size() {
@@ -832,6 +834,9 @@ impl Tpm {
                     fixup_16k_ak_cert: blob.len() == LEGACY_VTPM_SIZE,
 
                     large_vtpm_blob: blob.len() >= STANDARD_VTPM_SIZE,
+
+                    // Whether the TPM blob was recovered.
+                    recovered,
                 }
             } else {
                 TpmQuirks {
@@ -842,6 +847,8 @@ impl Tpm {
                     // This is a brand-new vTPM and will get provisioned with at
                     // least 32kB of storage.
                     large_vtpm_blob: true,
+                    // No recovery happened.
+                    recovered: false,
                 }
             }
         };
@@ -850,11 +857,30 @@ impl Tpm {
             force_ak_regen,
             fixup_16k_ak_cert,
             large_vtpm_blob,
+            recovered,
         } = quirks;
 
         self.tpm_engine_helper
             .initialize_tpm_engine()
             .map_err(TpmErrorKind::InitializeTpmEngine)?;
+
+        // Read the mitigation marker before refreshing the TPM seeds. Create a
+        // missing AKCert index if the TPM has a large NVRAM, or if this is a
+        // refresh scenario (where OpenHCL was requested to refresh the TPM
+        // seeds) and there is no mitigation marker.
+        let create_if_missing = large_vtpm_blob
+            || (self.refresh_tpm_seeds
+                && match self.tpm_engine_helper.find_nv_index(TPM_NV_INDEX_MITIGATED) {
+                    Ok(index) => index.is_none(),
+                    Err(e) => {
+                        tracing::error!(
+                            CVM_ALLOWED,
+                            err = &e as &dyn std::error::Error,
+                            "error reading TPM mitigation marker"
+                        );
+                        false
+                    }
+                });
 
         // If necessary, recreate EPS & PPS.
         // The host indicates this when VM identity changes.
@@ -865,6 +891,18 @@ impl Tpm {
                     .await;
 
                 return Err(TpmErrorKind::RefreshTpmSeeds(e).into());
+            }
+
+            // Delete any existing AKCert after refreshing seeds.
+            if let Err(e) = self
+                .tpm_engine_helper
+                .nv_undefine_space(TPM20_RH_PLATFORM, TPM_NV_INDEX_AIK_CERT)
+            {
+                tracing::error!(
+                    CVM_ALLOWED,
+                    err = &e as &dyn std::error::Error,
+                    "error deleting AKCert after refreshing seeds"
+                );
             }
 
             tracing::info!("TPM seeds have been refreshed");
@@ -1012,7 +1050,8 @@ impl Tpm {
                         preserve_ak_cert: !self.refresh_tpm_seeds, // Preserve AK cert if TPM seeds are not refreshed
                         support_attestation_report: self.ak_cert_type.attested(),
                         mitigate_legacy_akcert: fixup_16k_ak_cert,
-                        create_if_missing: large_vtpm_blob,
+                        create_if_missing,
+                        recovered,
                     },
                 )
             {
@@ -1032,9 +1071,8 @@ impl Tpm {
                 }
                 TpmAkCertType::Trusted(_, _) => {
                     // Otherwise, if the existing AKCert index is platform-
-                    // defined and this appears to be an HCL-provisioned
-                    // vTPM, then handle AKCert renewal from OpenHCL.
-                    self.tpm_engine_helper.has_platform_akcert_index() && large_vtpm_blob
+                    // defined, then handle AKCert renewal from OpenHCL.
+                    self.tpm_engine_helper.has_platform_akcert_index()
                 }
                 // If there's no AKCert, then don't handle renewal.
                 TpmAkCertType::None => false,
@@ -1590,40 +1628,23 @@ impl Tpm {
             std::time::Duration::new(0, 0)
         };
 
-        let attestation_report_renew_elapsed =
-            if let Some(renew_time) = self.attestation_report_renew_time {
-                now.duration_since(renew_time)
-                    .expect("system clock went backwards")
-            } else {
-                std::time::Duration::new(0, 0)
-            };
-
         // On start of read of attestation report index, refresh report when
         // attestation report is supported.
         if u32::from(nv_read.nv_index) == TPM_NV_INDEX_ATTESTATION_REPORT
             && self.ak_cert_type.attested()
         {
-            if attestation_report_renew_elapsed > REPORT_TIMER_PERIOD
-                || self.attestation_report_renew_time.is_none()
-            {
-                // Renew the attestation report.
-                if let Err(e) = self.renew_attestation_report() {
-                    tracelimit::error_ratelimited!(
-                        CVM_ALLOWED,
-                        error = &e as &dyn std::error::Error,
-                        "Error renewing the attestation report"
-                    );
-                }
-            } else {
-                tracing::warn!("Hardware attestation report generation was rate limited");
+            // Renew the attestation report.
+            if let Err(e) = self.renew_attestation_report() {
+                tracelimit::error_ratelimited!(
+                    CVM_ALLOWED,
+                    error = &e as &dyn std::error::Error,
+                    "Error renewing the attestation report"
+                );
             }
         } else {
-            // Renew AkCert if exceeds 24 hours since renewal, or not populated,
-            // and past hardware renewal period.
-            let renew_cert_needed = (self.ak_cert_renew_time.is_none()
-                || ak_cert_renew_elapsed > AK_CERT_RENEW_PERIOD)
-                && (attestation_report_renew_elapsed > REPORT_TIMER_PERIOD
-                    || self.attestation_report_renew_time.is_none());
+            // Renew AkCert if exceeds 24 hours since renewal, or not populated.
+            let renew_cert_needed =
+                self.ak_cert_renew_time.is_none() || ak_cert_renew_elapsed > AK_CERT_RENEW_PERIOD;
 
             tracing::debug!(renew_cert_needed, ak_cert_renew_time =? self.ak_cert_renew_time, "tpm: cert renew check");
 
@@ -2535,7 +2556,9 @@ mod tests {
         }
 
         for version in [TpmVersion::V138, TpmVersion::V185] {
-            let mut tpm = new_test_tpm(version, None, None).await.unwrap();
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
             let key = TpmRsa2kPublic {
                 modulus: [0; 256],
                 exponent: [0; 3],
@@ -2591,7 +2614,9 @@ mod tests {
         use tpm_protocol::tpm20proto::TPM20_RH_PLATFORM;
 
         for version in [TpmVersion::V138, TpmVersion::V185] {
-            let mut tpm = new_test_tpm(version, None, None).await.unwrap();
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
             assert!(tpm.read_ak_cert().unwrap().is_none());
 
             let old_time = std::time::UNIX_EPOCH;
@@ -2671,9 +2696,142 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_nv_read_renews_attestation_report_without_rate_limit() {
+        use tpm_protocol::tpm20proto::protocol::NvReadCmd;
+        use tpm_protocol::tpm20proto::protocol::TpmCommand;
+
+        #[derive(Default)]
+        struct ReportHelper(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl RequestAkCert for ReportHelper {
+            fn create_ak_cert_request(
+                &self,
+                _ak_pub_modulus: &[u8],
+                _ak_pub_exponent: &[u8],
+                _ek_pub_modulus: &[u8],
+                _ek_pub_exponent: &[u8],
+                guest_input: &[u8],
+                is_attestation_report: bool,
+                existing_cert: Option<&[u8]>,
+            ) -> Result<tpm_resources::AkCertRequest, Box<dyn std::error::Error + Send + Sync>>
+            {
+                assert!(is_attestation_report);
+                assert!(existing_cert.is_none());
+                let generation = self.0.fetch_add(1, Ordering::Relaxed) as u64 + 1;
+                let mut data = generation.to_be_bytes().to_vec();
+                data.extend_from_slice(guest_input);
+                Ok(tpm_resources::AkCertRequest {
+                    data,
+                    has_cert: false,
+                })
+            }
+
+            async fn request_ak_cert(
+                &self,
+                _request: Vec<u8>,
+            ) -> Result<AkCertResponse, Box<dyn std::error::Error + Send + Sync>> {
+                panic!("NV report reads must not request an AK certificate");
+            }
+        }
+
+        for version in [TpmVersion::V138, TpmVersion::V185] {
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
+            let helper = Arc::new(ReportHelper::default());
+            tpm.ak_cert_type = TpmAkCertType::HwAttested(helper.clone());
+            tpm.allow_ak_cert_renewal = true;
+            tpm.handle_ak_cert_renewal = true;
+            tpm.auth_value = Some(0);
+            let key = TpmRsa2kPublic {
+                modulus: [0; 256],
+                exponent: [0; 3],
+            };
+            tpm.keys = Some(TpmKeys {
+                ak_pub: key,
+                ek_pub: key,
+            });
+            const REPORT_SIZE: usize = size_of::<u64>() + ATTESTATION_REPORT_DATA_SIZE;
+            tpm.tpm_engine_helper
+                .nv_define_space(
+                    TPM20_RH_PLATFORM,
+                    0,
+                    TPM_NV_INDEX_ATTESTATION_REPORT,
+                    REPORT_SIZE as u16,
+                )
+                .unwrap();
+            tpm.tpm_engine_helper
+                .nv_define_space(
+                    TPM20_RH_OWNER,
+                    0,
+                    TPM_NV_INDEX_GUEST_ATTESTATION_INPUT,
+                    ATTESTATION_REPORT_DATA_SIZE as u16,
+                )
+                .unwrap();
+
+            tpm.control_area.command_pa = 0x1000;
+            tpm.control_area.response_pa = 0x2000;
+            let command = NvReadCmd::new(
+                SessionTagEnum::Sessions.into(),
+                TPM20_RH_OWNER,
+                TPM_NV_INDEX_ATTESTATION_REPORT,
+                CmdAuth::new(TPM20_RS_PW, 0, 0, 0),
+                REPORT_SIZE as u16,
+                0,
+            );
+            for generation in 1u64..=2 {
+                let input = [generation as u8; ATTESTATION_REPORT_DATA_SIZE];
+                tpm.tpm_engine_helper
+                    .nv_write(
+                        TPM20_RH_OWNER,
+                        None,
+                        TPM_NV_INDEX_GUEST_ATTESTATION_INPUT,
+                        &input,
+                    )
+                    .unwrap();
+                tpm.rt
+                    .mem
+                    .write_at(tpm.control_area.command_pa, command.as_bytes())
+                    .unwrap();
+                if generation > 1 {
+                    tpm.attestation_report_renew_time = Some(std::time::SystemTime::now());
+                }
+                let result = tpm.mmio_write(
+                    TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + ControlArea::OFFSET_OF_START as u64,
+                    &1u32.to_le_bytes(),
+                );
+                if let IoResult::Defer(mut token) = result {
+                    complete(&mut tpm, &mut token).await;
+                } else {
+                    result.unwrap();
+                }
+
+                let mut response = [0; TPM_PAGE_SIZE];
+                tpm.rt
+                    .mem
+                    .read_at(tpm.control_area.response_pa, &mut response)
+                    .unwrap();
+                let (reply, success) =
+                    NvReadCmd::base_validate_reply(&response, SessionTagEnum::Sessions).unwrap();
+                assert!(success, "NV_Read failed: {:?}", reply.header);
+                assert_eq!(usize::from(reply.data.size.get()), REPORT_SIZE);
+                assert_eq!(
+                    &reply.data.buffer[..size_of::<u64>()],
+                    &generation.to_be_bytes()
+                );
+                assert_eq!(&reply.data.buffer[size_of::<u64>()..REPORT_SIZE], &input);
+                assert_eq!(helper.0.load(Ordering::Relaxed), generation as usize);
+            }
+        }
+    }
+
+    #[async_test]
     async fn test_ak_cert_write_failure_preserves_renewal_time() {
         for version in [TpmVersion::V138, TpmVersion::V185] {
-            let mut tpm = new_test_tpm(version, None, None).await.unwrap();
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
             let logger = Arc::new(TestTpmLogger::default());
             tpm.logger = Some(logger.clone());
             tpm.tpm_engine_helper
@@ -2726,7 +2884,15 @@ mod tests {
     /// Each library validates NVRAM against its compiled-in size.
     #[async_test]
     async fn test_legacy_nvram_size_rejected_for_v185() {
-        let Err(err) = new_test_tpm(TpmVersion::V185, Some(LEGACY_VTPM_SIZE), None).await else {
+        let Err(err) = new_test_tpm(
+            TpmVersion::V185,
+            Some(LEGACY_VTPM_SIZE),
+            None,
+            TpmAkCertType::None,
+            false,
+        )
+        .await
+        else {
             panic!("legacy nvram size must be rejected");
         };
 
@@ -2744,6 +2910,8 @@ mod tests {
             TpmVersion::V185,
             Some(default_vtpm_size(TpmVersion::V185)),
             Some(vec![0; LEGACY_VTPM_SIZE]),
+            TpmAkCertType::None,
+            false,
         )
         .await
         else {
@@ -2759,12 +2927,82 @@ mod tests {
     /// The 1.38 implementation must keep accepting legacy state.
     #[async_test]
     async fn test_legacy_nvram_size_allowed_for_v138() {
-        assert!(
-            new_test_tpm(TpmVersion::V138, Some(LEGACY_VTPM_SIZE), None)
+        for refresh_tpm_seeds in [false, true] {
+            let mut tpm = new_test_tpm(
+                TpmVersion::V138,
+                Some(LEGACY_VTPM_SIZE),
+                Some(vec![0; LEGACY_VTPM_SIZE]),
+                TpmAkCertType::Trusted(Arc::new(TestRequestAkCertHelper::default()), None),
+                refresh_tpm_seeds,
+            )
+            .await
+            .expect("legacy nvram size is supported by 1.38");
+
+            let result = tpm
+                .tpm_engine_helper
+                .find_nv_index(TPM_NV_INDEX_AIK_CERT)
+                .expect("find_nv_index should succeed");
+            assert_eq!(result.is_some(), refresh_tpm_seeds);
+            if let Some(result) = result {
+                let nv_bits = TpmaNvBits::from(result.nv_public.nv_public.attributes.0.get());
+                assert!(nv_bits.nv_platformcreate());
+            }
+            assert_eq!(tpm.handle_ak_cert_renewal, refresh_tpm_seeds);
+        }
+    }
+
+    #[async_test]
+    async fn test_ak_cert_creation_from_existing_nvram() {
+        for nvram_size in [LEGACY_VTPM_SIZE, STANDARD_VTPM_SIZE] {
+            for has_mitigation_marker in [false, true] {
+                let mut tpm = new_test_tpm(
+                    TpmVersion::V138,
+                    Some(nvram_size),
+                    Some(vec![0; nvram_size]),
+                    TpmAkCertType::None,
+                    false,
+                )
                 .await
-                .is_ok(),
-            "legacy nvram size is supported by 1.38"
-        );
+                .unwrap();
+                if has_mitigation_marker {
+                    tpm.tpm_engine_helper
+                        .nv_define_space(TPM20_RH_PLATFORM, 0, TPM_NV_INDEX_MITIGATED, 1)
+                        .unwrap();
+                }
+                tpm.flush_pending_nvram().await.unwrap();
+                let blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
+                assert_eq!(blob.len(), nvram_size);
+
+                // Drop the TPM instance to uninitialize the underlying
+                // platform. Otherwise the next new_test_tpm will fail.
+                drop(tpm);
+
+                for refresh_tpm_seeds in [false, true] {
+                    let mut tpm = new_test_tpm(
+                        TpmVersion::V138,
+                        Some(nvram_size),
+                        Some(blob.clone()),
+                        TpmAkCertType::Trusted(Arc::new(TestRequestAkCertHelper::default()), None),
+                        refresh_tpm_seeds,
+                    )
+                    .await
+                    .unwrap();
+
+                    let expected = nvram_size != LEGACY_VTPM_SIZE
+                        || (refresh_tpm_seeds && !has_mitigation_marker);
+                    let index = tpm
+                        .tpm_engine_helper
+                        .find_nv_index(TPM_NV_INDEX_AIK_CERT)
+                        .unwrap();
+                    assert_eq!(
+                        index.is_some(),
+                        expected,
+                        "size={nvram_size}, refresh={refresh_tpm_seeds}, marker={has_mitigation_marker}"
+                    );
+                    assert_eq!(tpm.handle_ak_cert_renewal, expected);
+                }
+            }
+        }
     }
 
     /// Each library is compiled for a fixed NVRAM size and cannot be handed a
@@ -2773,7 +3011,9 @@ mod tests {
     async fn test_default_nvram_size_initializes_both_versions() {
         for version in [TpmVersion::V138, TpmVersion::V185] {
             assert!(
-                new_test_tpm(version, None, None).await.is_ok(),
+                new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                    .await
+                    .is_ok(),
                 "default nvram size must initialize {version:?}"
             );
         }
@@ -2783,7 +3023,15 @@ mod tests {
     /// cleanly inside the library, so it must be rejected rather than used.
     #[async_test]
     async fn test_standard_nvram_size_rejected_for_v185() {
-        let Err(err) = new_test_tpm(TpmVersion::V185, Some(STANDARD_VTPM_SIZE), None).await else {
+        let Err(err) = new_test_tpm(
+            TpmVersion::V185,
+            Some(STANDARD_VTPM_SIZE),
+            None,
+            TpmAkCertType::None,
+            false,
+        )
+        .await
+        else {
             panic!("32kB nvram size must be rejected for 1.85");
         };
 
@@ -2797,6 +3045,8 @@ mod tests {
         version: TpmVersion,
         nvram_size: Option<usize>,
         nvram_blob: Option<Vec<u8>>,
+        cert_type: TpmAkCertType,
+        refresh_tpm_seeds: bool,
     ) -> Result<Tpm, TpmError> {
         let mut nvram_store = EphemeralNonVolatileStore::new_boxed();
         if let Some(blob) = nvram_blob {
@@ -2811,9 +3061,9 @@ mod tests {
             nvram_store,
             nvram_size,
             Box::new(|| std::time::Duration::new(0, 0)),
+            refresh_tpm_seeds,
             false,
-            false,
-            TpmAkCertType::None,
+            cert_type,
             None,
             None,
             false,

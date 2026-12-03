@@ -33,17 +33,19 @@ open_enum! {
         EXCL_LIMIT          = 0x0028,
         /// Extended Feature Register (64-bit, RO).
         EXT_FEAT            = 0x0030,
-        /// General XT Interrupt Control Register (64-bit). §3.4.8.
+        /// General XT Interrupt Control Register (64-bit). §3.4.10.
         ///
         /// IOMMU's own MSI destination in X2APIC (XT) format. Used when
         /// `IntCapXTEn=1` for the event log / IOMMU general interrupt,
         /// replacing the legacy MSI capability registers at 0x158..0x164.
         GEN_XT_INT_CTRL     = 0x0170,
-        /// PPR XT Interrupt Control Register (64-bit). §3.4.8.
+        /// PPR XT Interrupt Control Register (64-bit). §3.4.10.
         ///
         /// IOMMU's own MSI destination in X2APIC (XT) format for the PPR
         /// log interrupt. Used when `IntCapXTEn=1`.
         PPR_XT_INT_CTRL     = 0x0178,
+        /// GA Log XT Interrupt Control Register (64-bit). §3.4.10.
+        GA_XT_INT_CTRL      = 0x0180,
         /// Command Buffer Head Pointer (64-bit).
         CMD_BUF_HEAD        = 0x2000,
         /// Command Buffer Tail Pointer (64-bit).
@@ -383,17 +385,11 @@ pub struct ExtFeat {
     pub snp_sup: bool,
 }
 
-/// XT Interrupt Control Register (MMIO offsets 0x0170, 0x0178, 64-bit).
+/// XT Interrupt Control Register (MMIO offsets 0x0170, 0x0178, 0x0180).
 ///
-/// §3.4.13. Specifies the IOMMU's own MSI destination in x2APIC format,
+/// §3.4.10. Specifies the IOMMU's own interrupt destination in x2APIC format,
 /// used when `CONTROL[IntCapXTEn]=1`. Implemented when `EFR[XTSup]=1`. There
-/// are two instances with the same layout: `GEN_XT_INT_CTRL` (0x0170) for
-/// the event log / general interrupt and `PPR_XT_INT_CTRL` (0x0178) for the
-/// PPR log interrupt.
-///
-/// The emulator stores writes to these registers verbatim but does not source
-/// MSIs from them, because IOMMU-internal interrupts are not delivered to the
-/// guest (events are surfaced through `IOMMU_STATUS` only).
+/// are three instances: General (event-log and completion-wait), PPR, and GA Log.
 #[bitfield(u64)]
 #[derive(Inspect)]
 #[rustfmt::skip]
@@ -410,7 +406,7 @@ pub struct XtIntCtrl {
     /// Interrupt vector.
     #[bits(8)]
     pub xt_int_vector: u8,
-    /// Delivery mode (0 = fixed, etc.; AMD reuses APIC encoding).
+    /// Delivery mode (0 = fixed, 1 = arbitrated).
     pub xt_int_dm: bool,
     #[bits(15)]
     _reserved3: u64,

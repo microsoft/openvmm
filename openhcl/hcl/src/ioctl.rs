@@ -1426,6 +1426,36 @@ impl MshvHvcall {
             Err(status.result().unwrap_err())
         }
     }
+
+    /// Asks the vTSM (virtual TSM) to authorize, or with `authorize` false to
+    /// unauthorize, DMA for the device the host assigned with
+    /// `logical_device_id`, on a VBS-isolated partition. The hypervisor denies
+    /// DMA from every device assigned to the partition until it's authorized.
+    ///
+    /// [`HypercallCode::HvCallVbsVmCallAuthorizeDeviceIo`] must be allowed.
+    pub fn authorize_device_io(
+        &self,
+        logical_device_id: u64,
+        authorize: bool,
+    ) -> Result<(), HvError> {
+        let input = hvdef::hypercall::VbsVmCallAuthorizeDeviceIo {
+            logical_device_id,
+            authorize: authorize.into(),
+            reserved: [0; 7],
+        };
+
+        // SAFETY: The input is the correct type for this hypercall, which has
+        //         no output.
+        unsafe {
+            self.hvcall(
+                HypercallCode::HvCallVbsVmCallAuthorizeDeviceIo,
+                &input,
+                &mut (),
+            )
+            .expect("submitting hypercall should not fail")
+            .result()
+        }
+    }
 }
 
 /// The HCL device and collection of fds.
@@ -1874,30 +1904,6 @@ impl Hcl {
             }
         };
 
-        #[cfg(guest_arch = "x86_64")]
-        {
-            // xtask-fmt allow-target-arch cpu-intrinsic
-            #[cfg(target_arch = "x86_64")]
-            let supported_isolation = {
-                let result = safe_intrinsics::cpuid(
-                    hvdef::HV_CPUID_FUNCTION_MS_HV_ISOLATION_CONFIGURATION,
-                    0,
-                );
-                match result.ebx & 0xF {
-                    0 => IsolationType::None,
-                    1 => IsolationType::Vbs,
-                    2 => IsolationType::Snp,
-                    3 => IsolationType::Tdx,
-                    ty => panic!("unknown isolation type {ty:#x}"),
-                }
-            };
-            // xtask-fmt allow-target-arch cpu-intrinsic
-            #[cfg(not(target_arch = "x86_64"))]
-            let supported_isolation = unreachable!();
-
-            validate_isolation(supported_isolation)?;
-        }
-
         let supports_vtl_ret_action = mshv_fd.check_extension(HCL_CAP_VTL_RETURN_ACTION)?;
         let supports_register_page = mshv_fd.check_extension(HCL_CAP_REGISTER_PAGE)?;
         let dr6_shared = mshv_fd.check_extension(HCL_CAP_DR6_SHARED)?;
@@ -1923,28 +1929,38 @@ impl Hcl {
 
         let vtl_fd = mshv_fd.create_vtl()?;
 
-        cfg_select! {
-            guest_arch = "x86_64" => {}
-            guest_arch = "aarch64" => {
-                let supported_isolation = match isolation {
-                    IsolationType::Cca => {
-                        // Realm-visible ID registers can be sanitized, so use the
-                        // HCL/RMM path to validate that CCA is actually available.
-                        if vtl_fd.get_realm_config().is_ok() {
-                            IsolationType::Cca
-                        } else {
-                            IsolationType::None
-                        }
+        let supported_isolation = cfg_select! {
+            guest_arch = "x86_64" => cfg_select! {
+                // xtask-fmt allow-target-arch cpu-intrinsic
+                target_arch = "x86_64" => {{
+                    let result = safe_intrinsics::cpuid(
+                        hvdef::HV_CPUID_FUNCTION_MS_HV_ISOLATION_CONFIGURATION,
+                        0,
+                    );
+                    match result.ebx & 0xF {
+                        0 => IsolationType::None,
+                        1 => IsolationType::Vbs,
+                        2 => IsolationType::Snp,
+                        3 => IsolationType::Tdx,
+                        ty => panic!("unknown isolation type {ty:#x}"),
                     }
-                    _ => IsolationType::None,
-                };
-
-                validate_isolation(supported_isolation)?;
-            }
-            _ => {
-                validate_isolation(IsolationType::None)?;
-            }
-        }
+                }}
+                _ => unreachable!(),
+            },
+            guest_arch = "aarch64" => match isolation {
+                IsolationType::Cca => {
+                    // Realm-visible ID registers can be sanitized, so use the
+                    // HCL/RMM path to validate that CCA is actually available.
+                    if vtl_fd.get_realm_config().is_ok() {
+                        IsolationType::Cca
+                    } else {
+                        IsolationType::None
+                    }
+                }
+                _ => IsolationType::None,
+            },
+        };
+        validate_isolation(supported_isolation)?;
 
         // Open the hypercall pseudo-device
         let mshv_hvcall = MshvHvcall::new()?;
@@ -2076,10 +2092,11 @@ impl Hcl {
         // SAFETY: The run page is guaranteed to be mapped and valid.
         // While the exit message might not be filled in yet we're only computing its address.
         let intercept_message = unsafe {
-            &*sidecar.as_ref().map_or(
-                std::ptr::addr_of!((*vp.run.as_ptr()).exit_message).cast(),
-                |s| s.intercept_message().cast(),
-            )
+            &*sidecar
+                .as_ref()
+                .map_or((&raw const (*vp.run.as_ptr()).exit_message).cast(), |s| {
+                    s.intercept_message().cast()
+                })
         };
 
         Ok(ProcessorRunner {

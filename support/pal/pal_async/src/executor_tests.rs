@@ -139,12 +139,11 @@ async fn pend_once() {
 /// Runs wait-related tests.
 pub async fn wait_tests(driver: impl Driver) {
     let event = Event::new();
-    #[cfg(windows)]
-    let mut poller = driver
-        .new_dyn_wait(event.as_handle().as_raw_handle())
-        .unwrap();
-    #[cfg(unix)]
-    let mut poller = driver.new_dyn_wait(event.as_fd().as_raw_fd(), 8).unwrap();
+    let mut poller = cfg_select! {
+        windows => driver.new_dyn_wait(event.as_handle().as_raw_handle()),
+        unix => driver.new_dyn_wait(event.as_fd().as_raw_fd(), 8),
+    }
+    .unwrap();
     let mut op = poll_fn(|cx| poller.poll_wait(cx));
     assert!(futures::poll!(&mut op).is_pending());
     pend_once().await;
@@ -586,6 +585,7 @@ pub mod io_uring_tests {
     use crate::driver::Driver;
     use io_uring::opcode;
     use io_uring::types;
+    use std::os::fd::AsRawFd;
     use std::task::Poll;
 
     /// Runs all io-uring tests.
@@ -687,8 +687,7 @@ pub mod io_uring_tests {
 
         std::thread::scope(|s| {
             s.spawn(|| {
-                let waker = futures::task::noop_waker();
-                let mut cx = std::task::Context::from_waker(&waker);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 // Poll once to queue the SQE via the remote path.
                 let _ = fut.lock().as_mut().unwrap().as_mut().poll(&mut cx);
             });
@@ -711,8 +710,7 @@ pub mod io_uring_tests {
         std::thread::scope(|s| {
             for _ in 0..num_threads {
                 s.spawn(|| {
-                    let waker = futures::task::noop_waker();
-                    let mut cx = std::task::Context::from_waker(&waker);
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                     for _ in 0..count_per_thread {
                         let sqe = opcode::Nop::new().build();
                         // SAFETY: NOP references no memory.
@@ -798,16 +796,12 @@ pub mod io_uring_tests {
     /// Submit a write + read via io-uring to a pipe, verifying the
     /// data round-trips correctly.
     async fn uring_pipe_round_trip(uring: &dyn Driver) {
-        let mut fds = [0i32; 2];
-        // SAFETY: pipe2 with valid args.
-        let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-        assert_eq!(ret, 0);
-        let [read_fd, write_fd] = fds;
+        let (read_pipe, write_pipe) = std::io::pipe().unwrap();
 
         // Write "hello" via io-uring.
         let write_buf = b"hello";
         let write_sqe = opcode::Write::new(
-            types::Fd(write_fd),
+            types::Fd(write_pipe.as_raw_fd()),
             write_buf.as_ptr(),
             write_buf.len() as u32,
         )
@@ -820,7 +814,7 @@ pub mod io_uring_tests {
         // Read back via io-uring.
         let mut read_buf = [0u8; 5];
         let read_sqe = opcode::Read::new(
-            types::Fd(read_fd),
+            types::Fd(read_pipe.as_raw_fd()),
             read_buf.as_mut_ptr(),
             read_buf.len() as u32,
         )
@@ -830,12 +824,6 @@ pub mod io_uring_tests {
         let result = unsafe { uring.io_uring_submit(read_sqe) }.await.unwrap();
         assert_eq!(result, 5);
         assert_eq!(&read_buf, b"hello");
-
-        // SAFETY: closing valid fds.
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
     }
 }
 

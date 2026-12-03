@@ -568,7 +568,7 @@ impl Debug for RemoteNode {
             .field("local_node", &self.local_node.id)
             .field("id", &self.id)
             .field("failed", &self.failed)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -730,7 +730,7 @@ impl<'a, 'm> PortControl<'a, 'm> {
 ///
 /// Such an implementation can be associated with a port by calling
 /// [`Port::set_handler`].
-pub trait HandlePortEvent: 'static + Send {
+pub trait HandlePortEvent: Any + Send {
     /// Handles a new message for the port.
     ///
     /// If an error is returned, the port will be failed (and the caller will
@@ -838,15 +838,11 @@ struct RemoteNodeDisconnected;
 #[error("remote node dropped")]
 struct RemoteNodeDropped;
 
-trait HandlePortEventAndAny: HandlePortEvent + Any {}
-
-impl Debug for dyn HandlePortEventAndAny {
+impl Debug for dyn HandlePortEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad("HandlePortEvent")
     }
 }
-
-impl<T: HandlePortEvent> HandlePortEventAndAny for T {}
 
 /// The mutable interior state of a port.
 #[derive(Debug)]
@@ -855,7 +851,7 @@ struct PortInnerState {
     local_node: Option<Weak<LocalNodeInner>>,
 
     event_queue: EventQueue,
-    handler: Option<Box<dyn HandlePortEventAndAny>>,
+    handler: Option<Box<dyn HandlePortEvent>>,
 
     next_local_seq: Seq,
     is_local_closed: bool,
@@ -976,15 +972,12 @@ impl PortRef {
 
     /// Returns whether messages to this port can reference `port`.
     fn is_compatible_node(&self, local_node: &Option<Weak<LocalNodeInner>>) -> bool {
-        match local_node {
-            None => true,
-            Some(local_node) => match self {
-                PortRef::LocalPort(_) => true,
-                PortRef::RemotePort(node, _) => {
-                    Weak::as_ptr(local_node) == Arc::as_ptr(&node.local_node)
-                }
-            },
-        }
+        local_node.as_ref().is_none_or(|local_node| match self {
+            PortRef::LocalPort(_) => true,
+            PortRef::RemotePort(node, _) => {
+                Weak::as_ptr(local_node) == Arc::as_ptr(&node.local_node)
+            }
+        })
     }
 }
 
@@ -1515,7 +1508,7 @@ impl PortInner {
         (lm, rm)
     }
 
-    fn set_handler(&self, mut handler: Box<dyn HandlePortEventAndAny>) {
+    fn set_handler(&self, mut handler: Box<dyn HandlePortEvent>) {
         let mut pending_events = PendingEvents::new();
         {
             let mut state = self.state.lock();
@@ -1554,7 +1547,7 @@ impl PortInner {
         pending_events.process();
     }
 
-    fn drain_queue(&self) -> Option<Box<dyn HandlePortEventAndAny>> {
+    fn drain_queue(&self) -> Option<Box<dyn HandlePortEvent>> {
         let mut state = self.state.lock();
         let mut handler = state.handler.take();
         let messages = handler
@@ -1569,17 +1562,10 @@ impl PortInner {
 
 /// A handle to a remote node connection. When dropped, the connection is
 /// failed, along with any associated ports.
+#[derive(Debug)]
 pub struct RemoteNodeHandle {
     id: NodeId,
     remote_node: Weak<RemoteNode>,
-}
-
-impl Debug for RemoteNodeHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteNodeHandle")
-            .field("id", &self.id)
-            .finish()
-    }
 }
 
 impl Drop for RemoteNodeHandle {
@@ -2154,8 +2140,12 @@ impl LocalNode {
             },
         );
         if let Some(peer) = peer {
-            let mut state = PortInner::associate(&port.inner, &self.inner);
+            // Look up the source node before `associate` locks this port.
+            // During shutdown, `get_remote` may disconnect the source node,
+            // which locks each of this node's ports in turn. If this port
+            // were already locked, this thread would deadlock on itself.
             let source = self.get_remote(old_address.node);
+            let mut state = PortInner::associate(&port.inner, &self.inner);
             if let Err(err) = peer.node_status().and_then(|()| source.node_status()) {
                 state.set_activity(PortActivity::Failed(err));
                 port.inner.disassociate(&mut state);
@@ -2172,6 +2162,11 @@ impl LocalNode {
     }
 
     /// Gets or establishes a remote node for `id`.
+    ///
+    /// If the node is unknown and there is no connector, as during shutdown,
+    /// nothing keeps the new node's handle alive. Dropping that handle
+    /// disconnects the node right away, which locks each of this node's ports
+    /// in turn. Do not call this while holding a port lock.
     fn get_remote(&self, id: NodeId) -> Arc<RemoteNode> {
         assert!(id != self.id());
         let mut state = self.inner.state.lock();
@@ -2821,6 +2816,23 @@ pub mod tests {
             right.try_recv().unwrap_err(),
             TryRecvError::Failed
         ));
+    }
+
+    // Test: Forget all remote nodes, as node shutdown does, then receive a
+    //       port from one of them while its connection is still draining.
+    // Expected: The target port fails instead of the node deadlocking when it
+    //       looks up the forgotten source node a second time.
+    #[async_test]
+    async fn test_receive_port_after_failing_all_nodes(driver: DefaultDriver) {
+        let (node, node2, _h) = new_two_node_mesh(&driver);
+        let (left, mut right) = new_remote_port_pair(&node.node, &node2.node);
+        let (_left2, right2) = <Channel>::new_pair();
+        left.send(SerializedMessage {
+            resources: vec![Resource::Port(right2.into())],
+            ..Default::default()
+        });
+        node2.node.fail_all_nodes();
+        assert!(matches!(right.recv().await, Err(RecvError::Failed)));
     }
 
     #[async_test]

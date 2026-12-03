@@ -143,7 +143,7 @@ pub struct EdidBlock(pub [u8; EDID_BLOCK_SIZE]);
 
 impl std::fmt::Debug for EdidBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "edid")
+        f.debug_tuple("EdidBlock").finish_non_exhaustive()
     }
 }
 
