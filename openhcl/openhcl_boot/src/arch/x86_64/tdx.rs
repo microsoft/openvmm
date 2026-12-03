@@ -216,9 +216,16 @@ pub fn tdx_prepare_ap_trampoline(cr3: u64) {
     tdxcontext.idtr_limit = 0;
     tdxcontext.code_selector = 0;
     tdxcontext.task_selector = 0;
-    tdxcontext.cr0 |= x86defs::X64_CR0_PG | x86defs::X64_CR0_PE | x86defs::X64_CR0_NE;
+    tdxcontext.cr0 = x86defs::Cr0::from(tdxcontext.cr0)
+        .with_pg(true)
+        .with_pe(true)
+        .with_ne(true)
+        .into_bits();
     tdxcontext.cr3 = cr3;
-    tdxcontext.cr4 |= x86defs::X64_CR4_PAE | x86defs::X64_CR4_MCE;
+    tdxcontext.cr4 = x86defs::Cr4::from(tdxcontext.cr4)
+        .with_pae(true)
+        .with_mce(true)
+        .into_bits();
 }
 
 pub fn setup_vtl2_vp(partition_info: &PartitionInfo) {
