@@ -135,8 +135,8 @@ mod kvm_tests {
     use kvm::kvm_vcpu_events;
     use kvm::kvm_vcpu_events__bindgen_ty_4 as Smi;
     use test_with_tracing::test;
+    use virt::irqcon::ApicInterrupt;
     use virt::irqcon::DeliveryMode;
-    use virt::irqcon::MsiRequest;
 
     /// A VM of one VP, whose APIC ID is 0, with a split interrupt controller.
     fn partition() -> Partition {
@@ -159,7 +159,7 @@ mod kvm_tests {
             address_lo,
             address_hi,
             data,
-        } = KvmMsi::new(MsiRequest::new_x86(DeliveryMode::SMI, 0, false, 0, false)).unwrap();
+        } = KvmMsi::new(ApicInterrupt::new(DeliveryMode::SMI, 0, 0)).unwrap();
         partition
             .request_msi(&kvm_msi {
                 address_lo,
@@ -281,13 +281,13 @@ mod ram_tests {
     use test_with_tracing::test;
     use virt::BindProcessor;
     use virt::Hypervisor;
-    use virt::Partition;
     use virt::PartitionConfig;
     use virt::PartitionMemoryMapper;
     use virt::ProtoPartition;
     use virt::ProtoPartitionConfig;
+    use virt::X86Partition;
+    use virt::irqcon::ApicInterrupt;
     use virt::irqcon::DeliveryMode;
-    use virt::irqcon::MsiRequest;
     use vm_topology::memory::MemoryLayout;
     use vm_topology::processor::TopologyBuilder;
     use vmcore::vmtime::VmTime;
@@ -400,8 +400,8 @@ mod ram_tests {
 
     /// Sends the VP an SMI as a device's MSI does, and checks that KVM holds it.
     fn send_smi(partition: &KvmPartition, vp: &KvmProcessor<'_>) {
-        let msi = MsiRequest::new_x86(DeliveryMode::SMI, vp.inner.vp_info.apic_id, false, 0, false);
-        partition.request_msi(Vtl::Vtl0, msi);
+        let interrupt = ApicInterrupt::new(DeliveryMode::SMI, vp.inner.vp_info.apic_id, 0);
+        partition.request_apic_interrupt(Vtl::Vtl0, interrupt);
         assert_eq!(
             vp.kvm.get_vcpu_events().unwrap().smi.pending,
             1,

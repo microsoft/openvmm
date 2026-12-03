@@ -2029,8 +2029,9 @@ mod nmi_shadow_kvm_tests {
     use virt::Processor;
     use virt::ProtoPartition;
     use virt::ProtoPartitionConfig;
+    use virt::X86Partition;
+    use virt::irqcon::ApicInterrupt;
     use virt::irqcon::DeliveryMode;
-    use virt::irqcon::MsiRequest;
     use virt::state::StateElement;
     use virt::x86::vp;
     use virt::x86::vp::AccessVpState;
@@ -2119,9 +2120,9 @@ mod nmi_shadow_kvm_tests {
 
         for (vp, vp_info) in vps.iter_mut().zip(topology.vps_arch()) {
             if nmi {
-                partition.request_msi(
+                partition.request_apic_interrupt(
                     Vtl::Vtl0,
-                    MsiRequest::new_x86(DeliveryMode::NMI, vp_info.apic_id, false, 0, false),
+                    ApicInterrupt::new(DeliveryMode::NMI, vp_info.apic_id, 0),
                 );
             }
             let mut access = vp.access_state(Vtl::Vtl0);

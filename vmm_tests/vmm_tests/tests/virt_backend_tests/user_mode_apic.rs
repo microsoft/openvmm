@@ -13,11 +13,11 @@ use anyhow::Context as _;
 use hvdef::Vtl;
 use virt::BindProcessor as _;
 use virt::Hypervisor;
-use virt::Partition;
 use virt::PartitionMemoryMapper;
 use virt::Processor;
+use virt::X86Partition;
+use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
-use virt::irqcon::MsiRequest;
 use virt::vp;
 use virt::vp::AccessVpState as _;
 
@@ -64,7 +64,7 @@ fn restores_the_activity_in_each_state<H: Hypervisor>(
     hv: &mut H,
 ) -> anyhow::Result<()>
 where
-    H::Partition: Partition + PartitionMemoryMapper,
+    H::Partition: X86Partition + PartitionMemoryMapper,
 {
     for activity in activities() {
         let saved = {
@@ -107,7 +107,7 @@ fn restores_a_new_vp_into_a_new_partition<H: Hypervisor>(
     hv1: bool,
 ) -> anyhow::Result<()>
 where
-    H::Partition: Partition + PartitionMemoryMapper,
+    H::Partition: X86Partition + PartitionMemoryMapper,
 {
     let (saved, activity) = {
         let (_partition, mut binder) = fixture.build(hv, hv1)?;
@@ -135,15 +135,12 @@ where
 /// would before it ran, and as it does before the VMM saves it. Returns the
 /// AP's activity and registers then.
 fn send(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     ap: &mut impl Processor,
     mode: DeliveryMode,
     vector: u8,
 ) -> anyhow::Result<(vp::Activity, vp::Registers)> {
-    partition.request_msi(
-        Vtl::Vtl0,
-        MsiRequest::new_x86(mode, 1, false, vector, false),
-    );
+    partition.request_apic_interrupt(Vtl::Vtl0, ApicInterrupt::new(mode, 1, vector));
     ap.flush_async_requests();
     let mut state = ap.access_state(Vtl::Vtl0);
     Ok((state.activity()?, state.registers()?))
@@ -158,7 +155,7 @@ fn an_init_makes_an_ap_wait_for_a_sipi<H: Hypervisor>(
     hv: &mut H,
 ) -> anyhow::Result<()>
 where
-    H::Partition: Partition + PartitionMemoryMapper,
+    H::Partition: X86Partition + PartitionMemoryMapper,
 {
     let (partition, mut binders) = fixture.build_all(hv, false)?;
     let mut ap = binders

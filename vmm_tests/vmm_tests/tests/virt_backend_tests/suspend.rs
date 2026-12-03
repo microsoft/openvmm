@@ -24,14 +24,14 @@ use std::time::Duration;
 use std::time::Instant;
 use virt::BindProcessor as _;
 use virt::Hypervisor;
-use virt::Partition;
 use virt::PartitionMemoryMapper;
 use virt::Processor;
 use virt::StopVpSource;
 use virt::VpHaltReason;
+use virt::X86Partition;
 use virt::io::CpuIo;
+use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
-use virt::irqcon::MsiRequest;
 use virt::vp;
 use virt::vp::AccessVpState as _;
 use virt::x86::SegmentRegister;
@@ -123,16 +123,13 @@ enum Wake {
 }
 
 impl Wake {
-    fn request(self, partition: &impl Partition) {
+    fn request(self, partition: &impl X86Partition) {
         let (mode, vector) = match self {
             Self::Nmi => (DeliveryMode::NMI, 0),
             Self::Vector => (DeliveryMode::FIXED, VECTOR),
             Self::Never => return,
         };
-        partition.request_msi(
-            Vtl::Vtl0,
-            MsiRequest::new_x86(mode, 0, false, vector, false),
-        );
+        partition.request_apic_interrupt(Vtl::Vtl0, ApicInterrupt::new(mode, 0, vector));
     }
 
     /// The marks of a VP that the wake-up resumed after its suspending
@@ -253,7 +250,7 @@ impl CpuIo for GuestIo {
 /// VP once `watch` returns, with the partition's time running only while it
 /// runs.
 fn run_while<T: Send>(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
     io: &GuestIo,
     watch: impl FnOnce() -> T + Send,
@@ -366,7 +363,7 @@ fn start_guest(processor: &mut impl Processor, mode: Mode) -> anyhow::Result<()>
 /// Runs the guest until its VP suspends itself, and stops it, in the state
 /// that `suspend` gives it.
 fn run_until_suspended(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
     suspend: Suspend,
 ) -> anyhow::Result<()> {
@@ -402,7 +399,7 @@ fn run_until_suspended(
 /// that the guest runs nothing until the wake-up, and then resumes after its
 /// suspending instruction.
 fn check_restored(
-    partition: &impl Partition,
+    partition: &impl X86Partition,
     processor: &mut impl Processor,
     saved: &vp::VpSavedState,
     case: Case,
@@ -472,7 +469,7 @@ fn run_case<H: Hypervisor>(
     case: Case,
 ) -> anyhow::Result<()>
 where
-    H::Partition: Partition + PartitionMemoryMapper,
+    H::Partition: X86Partition + PartitionMemoryMapper,
 {
     write_guest(fixture, case)?;
 

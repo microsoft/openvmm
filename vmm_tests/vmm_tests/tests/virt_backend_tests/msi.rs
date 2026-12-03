@@ -7,8 +7,8 @@ use super::native::backend_test;
 use hvdef::Vtl;
 use virt::Processor;
 use virt::X86Partition;
+use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
-use virt::irqcon::MsiRequest;
 use virt::vp;
 use virt::vp::AccessVpState as _;
 use x86defs::apic::ApicBase;
@@ -23,9 +23,9 @@ const IOAPIC_VECTOR: u8 = 0x42;
 /// The IO-APIC input that the test routes.
 const IRQ: u8 = 5;
 
-/// An MSI to the VP, whose APIC ID is 0, with an edge trigger.
-fn msi(mode: DeliveryMode, vector: u8) -> MsiRequest {
-    MsiRequest::new_x86(mode, 0, false, vector, false)
+/// An MSI's interrupt to the VP, whose APIC ID is 0, with an edge trigger.
+fn msi(mode: DeliveryMode, vector: u8) -> ApicInterrupt {
+    ApicInterrupt::new(mode, 0, vector)
 }
 
 /// Whether the APIC requests `vector`.
@@ -104,8 +104,8 @@ fn a_reserved_delivery_mode_delivers_nothing(
     );
     let reserved = msi(DeliveryMode::REMOTE_READ, RESERVED_VECTOR);
 
-    partition.request_msi(Vtl::Vtl0, reserved);
-    partition.request_msi(Vtl::Vtl0, msi(DeliveryMode::FIXED, MSI_VECTOR));
+    partition.request_apic_interrupt(Vtl::Vtl0, reserved);
+    partition.request_apic_interrupt(Vtl::Vtl0, msi(DeliveryMode::FIXED, MSI_VECTOR));
     ensure_only_fixed_arrived(processor, &before, "an MSI", MSI_VECTOR)?;
 
     let ioapic = partition.ioapic_routing();
