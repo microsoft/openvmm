@@ -723,7 +723,13 @@ impl<const N: usize> ConfigSpaceCommonHeaderEmulator<N> {
 
         let bar_index = self.get_bar_index(offset);
         value.set(if bar_index < N {
-            self.state.base_addresses[bar_index]
+            let mut bar_value = self.state.base_addresses[bar_index];
+            if self.mapped_memory[bar_index].is_some() {
+                const BAR_ATTR_MASK: u32 = 0xF;
+                bar_value =
+                    (bar_value & !BAR_ATTR_MASK) | (self.bar_masks[bar_index] & BAR_ATTR_MASK);
+            }
+            bar_value
         } else {
             0
         });
@@ -1045,12 +1051,12 @@ impl BarMemoryKind {
     }
 }
 
-/// Whether reads from a PCI memory BAR may be prefetched.
+/// Whether a PCI memory BAR permits prefetching and write merging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prefetchability {
-    /// Reads may have side effects and must not be prefetched.
+    /// Do not permit prefetching or write merging.
     NonPrefetchable,
-    /// Reads have no side effects and may be prefetched.
+    /// Reads have no side effects and the region tolerates write merging.
     Prefetchable,
 }
 
@@ -3255,6 +3261,57 @@ mod tests {
         assert_eq!(emu.find_bar(0xf5000000), Some((5, 0)));
         assert_eq!(emu.find_bar(0x1_f4000000), None);
         assert_eq!(emu.find_bar(0x1_f5000000), None);
+    }
+
+    #[test]
+    fn bar_reads_preserve_attributes_before_writes_and_after_reset() {
+        let mut emu = ConfigSpaceType0Emulator::new(
+            HardwareIds {
+                vendor_id: 0x1111,
+                device_id: 0x2222,
+                revision_id: 1,
+                prog_if: ProgrammingInterface::NONE,
+                sub_class: Subclass::NONE,
+                base_class: ClassCode::UNCLASSIFIED,
+                type0_sub_vendor_id: 0,
+                type0_sub_system_id: 0,
+            },
+            vec![],
+            vec![],
+            DeviceBars::new()
+                .bar32(
+                    0,
+                    4096,
+                    Prefetchability::NonPrefetchable,
+                    BarMemoryKind::Dummy,
+                )
+                .bar32(1, 4096, Prefetchability::Prefetchable, BarMemoryKind::Dummy)
+                .bar64(2, 4096, BarMemoryKind::Dummy),
+        );
+        let assert_reset_bars = |emu: &ConfigSpaceType0Emulator| {
+            for (offset, expected) in [
+                (0x10, 0),
+                (0x14, 8),
+                (0x18, 0xc),
+                (0x1c, 0),
+                (0x20, 0),
+                (0x24, 0),
+            ] {
+                assert_eq!(emu.read_u32(offset), expected);
+            }
+        };
+        assert_reset_bars(&emu);
+        for (offset, value, expected) in [
+            (0x10, 0x1000_000f, 0x1000_0000),
+            (0x14, 0x2000_000f, 0x2000_0008),
+            (0x18, 0x3000_000f, 0x3000_000c),
+            (0x1c, 0x1234_5675, 0x1234_5675),
+        ] {
+            emu.write_u32(offset, value);
+            assert_eq!(emu.read_u32(offset), expected);
+        }
+        emu.reset();
+        assert_reset_bars(&emu);
     }
 
     #[test]
