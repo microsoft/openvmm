@@ -53,7 +53,7 @@ use hvdef::hypercall::TranslateGvaResultCode;
 use std::iter::zip;
 use virt::Processor;
 use virt::io::CpuIo;
-use virt::irqcon::MsiRequest;
+use virt::irqcon::ApicInterrupt;
 use virt::vp::AccessVpState;
 use virt::x86::MsrError;
 use virt::x86::MsrErrorExt;
@@ -63,25 +63,13 @@ use virt_support_x86emu::translate::TranslationRegisters;
 use vm_topology::memory::AddressType;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
-use x86defs::X64_CR0_CD;
-use x86defs::X64_CR0_NW;
-use x86defs::X64_CR0_PE;
-use x86defs::X64_CR0_PG;
-use x86defs::X64_CR0_RSVDZ_MASK;
-use x86defs::X64_CR4_LA57;
-use x86defs::X64_EFER_FFXSR;
-use x86defs::X64_EFER_LMA;
-use x86defs::X64_EFER_LME;
-use x86defs::X64_EFER_NXE;
-use x86defs::X64_EFER_SCE;
-use x86defs::X64_EFER_SVME;
-use x86defs::X64_EFER_TCE;
+use x86defs::Cr0;
+use x86defs::Cr4;
+use x86defs::Efer;
 use x86defs::cpuid;
 use x86defs::cpuid::CpuidFunction;
 use x86defs::is_canonical_address;
-use x86defs::xsave::XSAVE_SUPERVISOR_FEATURE_CET_S;
-use x86defs::xsave::XSAVE_SUPERVISOR_FEATURE_CET_U;
-use x86defs::xsave::XSAVE_SUPERVISOR_FEATURE_PASID;
+use x86defs::xsave::XsaveFeatures;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
@@ -156,16 +144,38 @@ const CVM_GUEST_VA_BITS_57: u32 = 57;
 /// - Bit 27 (LASS): linear-address space separation.
 /// - Bit 32 (FRED): flexible return and event delivery.
 /// - Bits 15, 26, 28-31, 33-63: architecturally reserved.
-const X64_CR4_INVALID_MASK: u64 = 0xFFFF_FFFF_FF48_E000;
+const X64_CR4_INVALID_MASK: u64 = !Cr4::new()
+    .with_vme(true)
+    .with_pvi(true)
+    .with_tsd(true)
+    .with_de(true)
+    .with_pse(true)
+    .with_pae(true)
+    .with_mce(true)
+    .with_pge(true)
+    .with_pce(true)
+    .with_fxsr(true)
+    .with_xmmexcpt(true)
+    .with_umip(true)
+    .with_la57(true)
+    .with_rwfsgs(true)
+    .with_pcide(true)
+    .with_osxsave(true)
+    .with_smep(true)
+    .with_smap(true)
+    .with_cet(true)
+    .into_bits();
 
 /// EFER bits allowed for a CVM guest.
-const X64_EFER_VALID_MASK: u64 = X64_EFER_SCE
-    | X64_EFER_LME
-    | X64_EFER_LMA
-    | X64_EFER_NXE
-    | X64_EFER_SVME
-    | X64_EFER_FFXSR
-    | X64_EFER_TCE;
+const X64_EFER_VALID_MASK: u64 = Efer::new()
+    .with_sce(true)
+    .with_lme(true)
+    .with_lma(true)
+    .with_nxe(true)
+    .with_svme(true)
+    .with_ffxsr(true)
+    .with_tce(true)
+    .into_bits();
 
 /// `IA32_FMASK` reserved bits (only low 32 are defined).
 const SFMASK_MSR_RESERVED_MASK: u64 = 0xFFFF_FFFF_0000_0000;
@@ -174,20 +184,36 @@ const SFMASK_MSR_RESERVED_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 const PLX_SSP_MSR_RESERVED_MASK: u64 = 0x3;
 
 /// Corresponds to PASID (bit 10), CET_U (bit 11), and CET_S (bit 12).
-const XSS_VALID_MASK: u64 = XSAVE_SUPERVISOR_FEATURE_PASID
-    | XSAVE_SUPERVISOR_FEATURE_CET_U
-    | XSAVE_SUPERVISOR_FEATURE_CET_S;
+const XSS_VALID_MASK: u64 = XsaveFeatures::new()
+    .with_pasid(true)
+    .with_cet_u(true)
+    .with_cet_s(true)
+    .into_bits();
 
 /// Returns true if `v` is a valid linear address to load into a currently-in-
 /// use paging state whose EFER.LMA / CR4.LA57 bits are as given.
 pub(crate) fn validate_canonical_address(v: u64, efer: u64, cr4: u64) -> bool {
-    let la57_active = (efer & X64_EFER_LMA) != 0 && (cr4 & X64_CR4_LA57) != 0;
+    let la57_active = Efer::from(efer).lma() && Cr4::from(cr4).la57();
     let bits = if la57_active {
         CVM_GUEST_VA_BITS_57
     } else {
         CVM_GUEST_VA_BITS_48
     };
     is_canonical_address(v, bits)
+}
+
+/// Validates a CR0 value being written by a CVM guest, returning the value to
+/// use or `None` if the write is invalid. Writes to reserved bits in the low 32
+/// bits are silently ignored.
+fn sanitize_cr0_write(value: u64) -> Option<u64> {
+    let cr0 = Cr0::from(value)
+        .with_reserved_6_15(0)
+        .with_reserved_17(false)
+        .with_reserved_19_28(0);
+    if cr0.reserved_high() != 0 || (cr0.pg() && !cr0.pe()) || (cr0.nw() && !cr0.cd()) {
+        return None;
+    }
+    Some(cr0.into_bits())
 }
 
 /// Validates a PAT MSR value: each of the 8 entries must be a valid memory
@@ -825,15 +851,8 @@ impl<B: HardwareIsolatedBacking> UhHypercallHandler<'_, '_, B> {
             }
 
             HvX64RegisterName::Cr0 | HvX64RegisterName::IntermediateCr0 => {
-                // Writes to CR0 reserved bits in the Low 32 are silently ignored.
-                let mut cr0 = reg.value.as_u64();
-                cr0 &= !X64_CR0_RSVDZ_MASK;
-                if cr0 & 0xFFFF_FFFF_0000_0000 != 0
-                    || (cr0 & X64_CR0_PG != 0 && cr0 & X64_CR0_PE == 0)
-                    || (cr0 & X64_CR0_NW != 0 && cr0 & X64_CR0_CD == 0)
-                {
-                    return Err(HvError::InvalidRegisterValue);
-                }
+                let cr0 =
+                    sanitize_cr0_write(reg.value.as_u64()).ok_or(HvError::InvalidRegisterValue)?;
                 reg.value = HvRegisterValue::from(cr0);
             }
 
@@ -2157,7 +2176,7 @@ impl<B: HardwareIsolatedBacking> UhProcessor<'_, B> {
             CpuidFunction::VersionAndFeatures => {
                 let cr4 = B::cr4(self, vtl);
                 ecx = cpuid::VersionAndFeaturesEcx::from(ecx)
-                    .with_os_xsave(cr4 & x86defs::X64_CR4_OSXSAVE != 0)
+                    .with_os_xsave(Cr4::from(cr4).osxsave())
                     .into();
                 ebx = cpuid::VersionAndFeaturesEbx::from(ebx)
                     .with_initial_apic_id(self.inner.vp_info.apic_id as u8)
@@ -3115,15 +3134,14 @@ pub(crate) fn validate_xsetbv_exit(input: XsetbvExitInput) -> Option<u64> {
         return None;
     }
 
-    let osxsave_flag = cr4 & x86defs::X64_CR4_OSXSAVE;
-    if osxsave_flag == 0 {
+    if !Cr4::from(cr4).osxsave() {
         tracelimit::warn_ratelimited!(CVM_ALLOWED, cr4, "xsetbv exit: cr4 osxsave not set");
         return None;
     }
 
     let xfem = (rdx << 32) | (rax & 0xffffffff);
 
-    if (xfem & x86defs::xsave::XFEATURE_X87) == 0 {
+    if !XsaveFeatures::from(xfem).x87() {
         tracelimit::warn_ratelimited!(
             CVM_ALLOWED,
             xfem,
@@ -3279,25 +3297,26 @@ impl<B: HardwareIsolatedBacking> hv1_hypercall::AssertVirtualInterrupt
             return Err(HvError::InvalidParameter);
         }
 
-        self.vp.partition.request_msi(
+        self.vp.partition.request_apic_interrupt(
             target_vtl,
-            MsiRequest::new_x86(
-                x86defs::apic::DeliveryMode(
+            ApicInterrupt {
+                delivery_mode: x86defs::apic::DeliveryMode(
                     interrupt_control
                         .interrupt_type()
                         .0
                         .try_into()
                         .map_err(|_| HvError::InvalidParameter)?,
                 ),
-                destination_address
+                destination: destination_address
                     .try_into()
                     .map_err(|_| HvError::InvalidParameter)?,
-                interrupt_control.x86_logical_destination_mode(),
-                requested_vector
+                logical: interrupt_control.x86_logical_destination_mode(),
+                vector: requested_vector
                     .try_into()
                     .map_err(|_| HvError::InvalidParameter)?,
-                interrupt_control.x86_level_triggered(),
-            ),
+                level_triggered: interrupt_control.x86_level_triggered(),
+                asserted: interrupt_control.x86_level_triggered(),
+            },
         );
 
         Ok(())
@@ -3381,8 +3400,8 @@ mod tests {
 
     #[test]
     fn canonical_current_paging_mode() {
-        let lma_la57 = X64_EFER_LMA;
-        let cr4_la57 = X64_CR4_LA57;
+        let lma_la57 = Efer::new().with_lma(true).into_bits();
+        let cr4_la57 = Cr4::new().with_la57(true).into_bits();
         let cr4_no_la57 = 0;
         // 48-bit canonical: always OK.
         assert!(validate_canonical_address(
@@ -3434,18 +3453,36 @@ mod tests {
     fn efer_valid_mask_covers_expected_bits() {
         // Baseline long-mode EFER bits: LME | LMA | NXE | SCE.
         assert_eq!(
-            (X64_EFER_SCE | X64_EFER_LME | X64_EFER_LMA | X64_EFER_NXE) & !X64_EFER_VALID_MASK,
+            (Efer::new()
+                .with_sce(true)
+                .with_lme(true)
+                .with_lma(true)
+                .with_nxe(true)
+                .into_bits())
+                & !X64_EFER_VALID_MASK,
             0
         );
         // SVME is permitted (required by SNP).
-        assert_eq!(X64_EFER_SVME & !X64_EFER_VALID_MASK, 0);
+        assert_eq!(
+            Efer::new().with_svme(true).into_bits() & !X64_EFER_VALID_MASK,
+            0
+        );
         // TCE (bit 15) is permitted, matching the Windows HCL allowlist.
-        assert_eq!(X64_EFER_TCE & !X64_EFER_VALID_MASK, 0);
+        assert_eq!(
+            Efer::new().with_tce(true).into_bits() & !X64_EFER_VALID_MASK,
+            0
+        );
         // FFXSR (bit 14) is permitted (allowed by HCL on SEV; TDX rejects it
         // separately in `write_efer`).
-        assert_eq!(X64_EFER_FFXSR & !X64_EFER_VALID_MASK, 0);
+        assert_eq!(
+            Efer::new().with_ffxsr(true).into_bits() & !X64_EFER_VALID_MASK,
+            0
+        );
         // LMSLE (bit 13) is not permitted.
-        assert_ne!((1u64 << 13) & !X64_EFER_VALID_MASK, 0);
+        assert_ne!(
+            Efer::new().with_lmsle(true).into_bits() & !X64_EFER_VALID_MASK,
+            0
+        );
         // Reserved bits (bit 1) must be zero.
         assert_ne!((1u64 << 1) & !X64_EFER_VALID_MASK, 0);
     }
@@ -3467,6 +3504,7 @@ mod tests {
 
     #[test]
     fn cr4_invalid_mask_covers_expected_bits() {
+        assert_eq!(X64_CR4_INVALID_MASK, 0xFFFF_FFFF_FF48_E000);
         // Reserved and unsupported bits per the Windows reference:
         // 13 VMXE, 14 SMXE, 15 rsvd, 19 KL, 22 PKE, 24 PKS, 25 UINTR,
         // 26 rsvd, 27 LASS, 28-31 rsvd, 32 FRED, 33-63 rsvd.
@@ -3488,22 +3526,32 @@ mod tests {
     }
 
     #[test]
-    fn cr0_reserved_low32_mask_covers_expected_bits() {
+    fn cr0_write_masks_reserved_low32_bits() {
+        let base = Cr0::new().with_pe(true).with_cd(true).into_bits();
         // Silently-masked reserved bits per the CR0 layout: 6-15, 17, 19-28.
         for bit in [6, 7, 8, 15, 17, 19, 28] {
-            assert!(
-                X64_CR0_RSVDZ_MASK & (1u64 << bit) != 0,
+            assert_eq!(
+                sanitize_cr0_write(base | (1u64 << bit)),
+                Some(base),
                 "expected CR0 bit {bit} to be silently masked"
             );
         }
         // Live bits must not be masked.
         for bit in [0, 1, 2, 3, 4, 5, 16, 18, 29, 30, 31] {
-            assert!(
-                X64_CR0_RSVDZ_MASK & (1u64 << bit) == 0,
+            let value = base | (1u64 << bit);
+            assert_eq!(
+                sanitize_cr0_write(value),
+                Some(value),
                 "did not expect CR0 bit {bit} to be masked"
             );
         }
-        // The mask only covers the low 32 bits — the upper 32 are hard-rejected.
-        assert_eq!(X64_CR0_RSVDZ_MASK & 0xFFFF_FFFF_0000_0000, 0);
+        // The upper 32 bits are hard-rejected.
+        for bit in [32, 47, 63] {
+            assert_eq!(
+                sanitize_cr0_write(base | (1u64 << bit)),
+                None,
+                "expected CR0 bit {bit} to be rejected"
+            );
+        }
     }
 }

@@ -14,7 +14,7 @@
 cfg_select! {
     guest_arch = "x86_64" => {
         use virt::X86Partition as ArchPartition;
-        use virt::irqcon::MsiRequest;
+        use virt::irqcon::ApicInterrupt;
         use vmcore::line_interrupt::LineSetTarget;
     }
     guest_arch = "aarch64" => {
@@ -29,6 +29,7 @@ use hvdef::Vtl;
 use inspect::Inspect;
 use inspect::InspectMut;
 use pci_core::msi::SignalMsi;
+use std::any::Any;
 use std::convert::Infallible;
 use std::sync::Arc;
 use virt::InitialPageImport;
@@ -57,7 +58,7 @@ use vmm_core::partition_unit::VmPartition;
 use vmm_core::partition_unit::VpRunner;
 
 /// A base partition, with methods needed at rutnime along with methods to initialize the vm.
-pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
+pub trait HvlitePartition: Any + Inspect + Send + Sync + RequestYield {
     /// Gets a line set target to trigger local APIC LINTs.
     ///
     /// The line number is the VP index times 2, plus the LINT number (0 or 1).
@@ -79,9 +80,13 @@ pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
     /// Gets the host-access interface, if the partition requires it.
     fn host_access(&self) -> Option<Arc<dyn virt::PartitionHostAccess>>;
 
-    /// Requests an MSI be delivered to `vtl`.
+    /// Delivers a resolved APIC interrupt to `vtl`.
     #[cfg(guest_arch = "x86_64")]
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest);
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt);
+
+    /// Gets the resolved APIC interrupt target for `vtl`.
+    #[cfg(guest_arch = "x86_64")]
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt>;
 
     /// Gets the [`virt::irqcon::IoApicRouting`] interface.
     #[cfg(guest_arch = "x86_64")]
@@ -97,7 +102,8 @@ pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
         minimum_vtl: Vtl,
     ) -> Option<Arc<dyn DoorbellRegistration>>;
 
-    /// Gets the [`SignalMsi`] interface for a particular VTL.
+    /// Gets the native Arm [`SignalMsi`] interface for a particular VTL.
+    #[cfg(guest_arch = "aarch64")]
     fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn SignalMsi>>;
 
     /// Gets the irqfd routing interface, if supported.
@@ -118,12 +124,6 @@ pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
     /// Returns the partition's synic port access, or an error if the
     /// backend cannot support synic in its current configuration.
     fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>>;
-
-    /// Gets an interface to support downcasting to specific partition types.
-    ///
-    /// TODO: remove this.
-    #[cfg(all(windows, feature = "virt_whp"))]
-    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 pub trait BasicPartitionStateAccess: 'static + Send + Sync + Inspect {
@@ -237,8 +237,13 @@ where
     }
 
     #[cfg(guest_arch = "x86_64")]
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
-        self.request_msi(vtl, request)
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt) {
+        self.request_apic_interrupt(vtl, request)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        self.as_signal_apic(vtl)
     }
 
     #[cfg(guest_arch = "x86_64")]
@@ -258,6 +263,7 @@ where
         self.doorbell_registration(minimum_vtl)
     }
 
+    #[cfg(guest_arch = "aarch64")]
     fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
         self.as_signal_msi(minimum_vtl)
     }
@@ -288,11 +294,6 @@ where
 
     fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>> {
         self.synic()
-    }
-
-    #[cfg(all(windows, feature = "virt_whp"))]
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
     }
 }
 
@@ -349,22 +350,15 @@ impl SaveRestore for WrappedPartition {
 }
 
 /// The hypervisor portion of a VPCI device.
-pub trait VpciDevice {
+pub trait VpciDevice: SignalMsi {
     /// Gets the [`VpciInterruptMapper`] interface to create interrupt mapping
     /// table entries.
     fn interrupt_mapper(self: Arc<Self>) -> VpciInterruptMapper;
-
-    /// Gets the [`SignalMsi`] interface to signal interrupts.
-    fn target(self: Arc<Self>) -> Arc<dyn SignalMsi>;
 }
 
 impl<T: 'static + MapVpciInterrupt + SignalMsi> VpciDevice for T {
     fn interrupt_mapper(self: Arc<Self>) -> VpciInterruptMapper {
         VpciInterruptMapper::new(self)
-    }
-
-    fn target(self: Arc<Self>) -> Arc<dyn SignalMsi> {
-        self
     }
 }
 

@@ -3,8 +3,8 @@
 
 //! PCI Express root complex and root port emulation.
 
-use crate::BDF_BUS_SHIFT;
-use crate::BDF_DEVICE_FUNCTION_MASK;
+use crate::Bdf;
+use crate::DevFn;
 use crate::MAX_FUNCTIONS_PER_BUS;
 use crate::PAGE_OFFSET_MASK;
 use crate::PAGE_SHIFT;
@@ -303,7 +303,7 @@ impl<'a> GenericPcieRootComplexBuilder<'a> {
             let placements = crate::assign_port_devfns(&ports, first_port_device_number)?;
 
             for (i, (definition, placement)) in ports.into_iter().zip(placements).enumerate() {
-                let device = placement.devfn >> crate::BDF_DEVICE_SHIFT;
+                let device = DevFn::from(placement.devfn).device();
                 if device_number_is_reserved(reserved_device_numbers, device) {
                     return Err(InvalidRootComplexError::ReservedDeviceCollision {
                         port_index: i,
@@ -510,7 +510,7 @@ impl GenericPcieRootComplex {
         name: impl Into<Arc<str>>,
         dev: Box<dyn GenericPciBusDevice>,
     ) -> Result<(), Arc<str>> {
-        let device = devfn >> crate::BDF_DEVICE_SHIFT;
+        let device = DevFn::from(devfn).device();
         if device_number_is_reserved(self.reserved_device_numbers, device) {
             return Err(format!("reserved device number {device:#x}").into());
         }
@@ -539,9 +539,9 @@ impl GenericPcieRootComplex {
         len: usize,
     ) -> Result<(PciConfigAddress, PciConfigByteEnable), IoError> {
         let ecam_offset = self.ecam.offset_of(addr).ok_or(IoError::InvalidRegister)?;
-        let ecam_based_bdf = (ecam_offset >> PAGE_SHIFT) as u16;
-        let bus = ((ecam_based_bdf >> BDF_BUS_SHIFT) as u8) + self.start_bus;
-        let devfn = (ecam_based_bdf & BDF_DEVICE_FUNCTION_MASK) as u8;
+        let ecam_based_bdf = Bdf::from((ecam_offset >> PAGE_SHIFT) as u16);
+        let bus = ecam_based_bdf.bus() + self.start_bus;
+        let devfn = ecam_based_bdf.devfn().into_bits();
         let offset = (ecam_offset & PAGE_OFFSET_MASK) as u16;
 
         let addr = PciConfigAddress::new(bus, devfn, offset / 4).ok_or(IoError::InvalidRegister)?;

@@ -1506,8 +1506,8 @@ mod vp_state {
 
     #[cfg(guest_arch = "x86_64")]
     fn bits(regs: &virt::x86::vp::Registers) -> u32 {
-        if regs.cr0 & x86defs::X64_CR0_PE != 0 {
-            if regs.efer & x86defs::X64_EFER_LMA != 0 {
+        if x86defs::Cr0::from(regs.cr0).pe() {
+            if x86defs::Efer::from(regs.efer).lma() {
                 64
             } else {
                 32

@@ -327,9 +327,7 @@ impl VarDb {
                     if is_raw_string {
                         // account for bash HEREDOCs including a trailing newline
                         // TODO: probably want this to be configurable.
-                        if matches!(data.last(), Some(b'\n')) {
-                            data.pop();
-                        }
+                        data.pop_if(|byte| *byte == b'\n');
 
                         let s = String::from_utf8(data).unwrap();
                         data = serde_json::to_vec(&s).unwrap();

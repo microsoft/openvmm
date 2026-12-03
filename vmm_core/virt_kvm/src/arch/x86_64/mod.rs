@@ -45,7 +45,6 @@ use kvm::kvm_ioeventfd_flag_nr_deassign;
 use pal_event::Event;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use pci_core::msi::SignalMsi;
 use std::convert::Infallible;
 use std::fs::OpenOptions;
 use std::future::poll_fn;
@@ -73,9 +72,9 @@ use virt::StopVp;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
+use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
 use virt::irqcon::IoApicRouting;
-use virt::irqcon::MsiRequest;
 use virt::state::StateElement;
 use virt::vm::AccessVmState;
 use virt::x86::HardwareBreakpoint;
@@ -799,10 +798,6 @@ impl Partition for KvmPartition {
         Some(self.clone())
     }
 
-    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        Some(self.inner.clone())
-    }
-
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         Some(self.irqfd_state.clone())
     }
@@ -820,13 +815,17 @@ impl Partition for KvmPartition {
             self.inner.evaluate_vp(vp_index);
         }
     }
-
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
-        self.inner.request_msi(request);
-    }
 }
 
 impl virt::X86Partition for KvmPartition {
+    fn request_apic_interrupt(&self, _vtl: Vtl, request: ApicInterrupt) {
+        self.inner.request_apic_interrupt(request);
+    }
+
+    fn as_signal_apic(&self, _vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        self.inner.clone()
+    }
+
     fn ioapic_routing(&self) -> Arc<dyn IoApicRouting> {
         self.inner.clone()
     }
@@ -1245,32 +1244,29 @@ pub(crate) struct KvmMsi {
 }
 
 impl KvmMsi {
-    pub(crate) fn new(request: MsiRequest) -> Option<Self> {
-        // TODO: validate the high bits of the request as well, across the codebase.
-        let request_address = MsiAddress::from(request.address as u32);
-        if request_address.address() != x86defs::msi::MSI_ADDRESS {
+    pub(crate) fn new(request: ApicInterrupt) -> Option<Self> {
+        let interrupt = request;
+        if interrupt.delivery_mode.0 > 7 {
             return None;
         }
-        let request_data = MsiData::from(request.data);
 
         // Although architecturally the destination mode bit is only supposed to
         // be considered when the redirection hint bit is set, KVM always gets
         // the destination mode from this bit instead of from the MSI data.
         let address_lo = MsiAddress::new()
             .with_address(x86defs::msi::MSI_ADDRESS)
-            .with_destination(request_address.destination())
-            .with_destination_mode_logical(request_address.destination_mode_logical())
-            .with_redirection_hint(request_data.delivery_mode() == DeliveryMode::LOWEST_PRIORITY.0)
+            .with_destination(interrupt.destination as u8)
+            .with_destination_mode_logical(interrupt.logical)
+            .with_redirection_hint(interrupt.delivery_mode == DeliveryMode::LOWEST_PRIORITY)
             .into();
 
         // High bits of the destination go into the high bits of the address.
-        let address_hi = (request_address.virt_destination() & !0xff).into();
+        let address_hi = interrupt.destination & !0xff;
         let data = MsiData::new()
-            .with_delivery_mode(request_data.delivery_mode())
-            .with_assert(request_data.assert())
-            .with_destination_mode_logical(request_data.destination_mode_logical())
-            .with_trigger_mode_level(request_data.trigger_mode_level())
-            .with_vector(request_data.vector())
+            .with_delivery_mode(interrupt.delivery_mode.0)
+            .with_assert(interrupt.asserted)
+            .with_trigger_mode_level(interrupt.level_triggered)
+            .with_vector(interrupt.vector)
             .into();
 
         Some(Self {
@@ -1282,18 +1278,14 @@ impl KvmMsi {
 }
 
 impl KvmPartitionInner {
-    fn request_msi(&self, request: MsiRequest) {
+    fn request_apic_interrupt(&self, request: ApicInterrupt) {
         let Some(KvmMsi {
             address_lo,
             address_hi,
             data,
         }) = KvmMsi::new(request)
         else {
-            tracelimit::warn_ratelimited!(
-                address = request.address,
-                data = request.data,
-                "invalid MSI address"
-            );
+            tracelimit::warn_ratelimited!(?request, "invalid interrupt request");
             return;
         };
         if let Err(err) = self.kvm.request_msi(&kvm::kvm_msi {
@@ -1305,8 +1297,7 @@ impl KvmPartitionInner {
             pad: [0; 12],
         }) {
             tracelimit::warn_ratelimited!(
-                address = request.address,
-                data = request.data,
+                ?request,
                 error = &err as &dyn std::error::Error,
                 "failed to request MSI"
             );
@@ -1328,7 +1319,7 @@ impl MsiRouteBuilder for KvmX86MsiRouteBuilder {
             address_lo,
             address_hi,
             data,
-        } = KvmMsi::new(MsiRequest { address, data })?;
+        } = KvmMsi::new((vmcore::msi::MsiMessage { address, data }).decode_x86()?)?;
         Some(kvm::RoutingEntry::Msi {
             address_lo,
             address_hi,
@@ -1345,7 +1336,7 @@ impl virt::irqfd::IrqFd for KvmIrqFdState {
 }
 
 impl IoApicRouting for KvmPartitionInner {
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+    fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
         let entry = match request {
             Some(request) => match KvmMsi::new(request) {
                 Some(KvmMsi {
@@ -1361,9 +1352,8 @@ impl IoApicRouting for KvmPartitionInner {
                 None => {
                     tracelimit::warn_ratelimited!(
                         irq,
-                        address = request.address,
-                        data = request.data,
-                        "invalid MSI address for IO-APIC route"
+                        ?request,
+                        "invalid interrupt request for IO-APIC route"
                     );
                     None
                 }
@@ -1852,11 +1842,12 @@ impl<'p> Processor for KvmProcessor<'p> {
                         dr6,
                         dr7,
                     } => {
-                        if let Some(i) = (dr6 & x86defs::DR6_BREAKPOINT_MASK).lowest_one() {
+                        let dr6_bits = x86defs::Dr6::from(dr6);
+                        if let Some(i) = dr6_bits.breakpoints().lowest_one() {
                             let i = i as usize;
                             let bp = HardwareBreakpoint::from_dr7(dr7, self.guest_debug_db[i], i);
                             return Err(VpHaltReason::HwBreak(bp));
-                        } else if dr6 & x86defs::DR6_SINGLE_STEP != 0 {
+                        } else if dr6_bits.bs() {
                             return Err(VpHaltReason::SingleStep);
                         } else {
                             tracing::warn!(dr6, "debug exit with unknown dr6 condition");
@@ -2057,19 +2048,98 @@ impl GuestEventPort for KvmGuestEventPort {
     }
 }
 
-impl SignalMsi for KvmPartitionInner {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.request_msi(MsiRequest { address, data });
+impl vmcore::apic::SignalApicInterrupt for KvmPartitionInner {
+    fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+        self.request_apic_interrupt(request);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::KvmMsi;
     use super::kvm_recommends_hyperv_apic_msrs;
     use hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION;
     use hvdef::HV_CPUID_FUNCTION_MS_HV_FEATURES;
     use hvdef::HvEnlightenmentInformation;
     use test_with_tracing::test;
+    use virt::irqcon::ApicInterrupt;
+    use x86defs::apic::DeliveryMode;
+    use x86defs::msi::MsiAddress;
+    use x86defs::msi::MsiData;
+
+    #[test]
+    fn kvm_msi_preserves_decoded_destinations_and_delivery_fields() {
+        for destination in [0xff, 0x100, 0x7fff, 0x8000, 0x1234_5678, u32::MAX] {
+            for logical in [false, true] {
+                for level in [false, true] {
+                    let request = ApicInterrupt {
+                        delivery_mode: DeliveryMode::LOWEST_PRIORITY,
+                        destination,
+                        logical,
+                        vector: 0x71,
+                        level_triggered: level,
+                        asserted: level,
+                    };
+                    let msi = KvmMsi::new(request).unwrap();
+                    let address = MsiAddress::from(msi.address_lo);
+                    let data = MsiData::from(msi.data);
+                    assert_eq!(address.address(), x86defs::msi::MSI_ADDRESS);
+                    assert_eq!(
+                        (msi.address_hi & !0xff) | u32::from(address.destination()),
+                        destination
+                    );
+                    assert_eq!(msi.address_hi & 0xff, 0);
+                    assert_eq!(address.destination_mode_logical(), logical);
+                    assert!(address.redirection_hint());
+                    assert_eq!(data.vector(), 0x71);
+                    assert_eq!(data.delivery_mode(), DeliveryMode::LOWEST_PRIORITY.0);
+                    assert_eq!(data.assert(), level);
+                    assert_eq!(data.trigger_mode_level(), level);
+                }
+            }
+        }
+        let address = MsiAddress::new()
+            .with_address(x86defs::msi::MSI_ADDRESS)
+            .with_virt_destination(0x7fff);
+        let data = MsiData::new()
+            .with_vector(0x72)
+            .with_delivery_mode(DeliveryMode::NMI.0)
+            .with_destination_mode_logical(true)
+            .with_trigger_mode_level(true);
+        let interrupt = vmcore::msi::MsiMessage {
+            address: address.into_bits().into(),
+            data: data.into_bits(),
+        }
+        .decode_x86()
+        .unwrap();
+        let msi = KvmMsi::new(interrupt).unwrap();
+        assert_eq!(msi.address_hi, 0x7f00);
+        assert_eq!(MsiAddress::from(msi.address_lo).destination(), 0xff);
+        assert_eq!(MsiData::from(msi.data).vector(), 0x72);
+        assert_eq!(MsiData::from(msi.data).delivery_mode(), DeliveryMode::NMI.0);
+        assert!(MsiData::from(msi.data).trigger_mode_level());
+        assert!(!MsiAddress::from(msi.address_lo).destination_mode_logical());
+        assert!(!MsiData::from(msi.data).destination_mode_logical());
+        assert!(
+            vmcore::msi::MsiMessage {
+                address: 0,
+                data: 0x71
+            }
+            .decode_x86()
+            .is_none()
+        );
+        assert!(
+            KvmMsi::new(ApicInterrupt {
+                delivery_mode: DeliveryMode(8),
+                destination: 0,
+                logical: false,
+                vector: 0x71,
+                level_triggered: false,
+                asserted: false
+            })
+            .is_none()
+        );
+    }
 
     #[test]
     fn only_recommends_apic_msrs_when_kvm_does() {
