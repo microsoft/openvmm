@@ -805,7 +805,7 @@ fn prepare_snapshot_restore(
             Some(restore.source_dir.join("memory.bin")),
         ),
         RestoreMemoryPopulation::CopyOnWrite => (
-            GuestRamSource::MapCopyOnWrite(
+            GuestRamSource::MapPrivate(
                 openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?,
             ),
             // memory.bin lacks the VM's private writes, so SaveVM can't use it.
@@ -3555,7 +3555,7 @@ mod tests {
         let prepared = prepare_snapshot_restore(&restore, page_size as u64, 1).unwrap();
         // SaveVM must not use memory.bin, which lacks the VM's writes.
         assert!(prepared.active_memory_backing_file.is_none());
-        let GuestRamSource::MapCopyOnWrite(fd) = prepared.guest_ram else {
+        let GuestRamSource::MapPrivate(fd) = prepared.guest_ram else {
             panic!("expected copy-on-write guest RAM");
         };
         let mapping = SparseMapping::new(page_size).unwrap();

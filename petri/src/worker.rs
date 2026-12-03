@@ -11,6 +11,7 @@ use mesh_worker::WorkerHost;
 use openvmm_defs::config::Config;
 use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
 use vmm_core_defs::HaltReason;
@@ -34,7 +35,7 @@ impl Worker {
             hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
             cfg,
             saved_state,
-            guest_ram: shared_memory.map(openvmm_defs::worker::GuestRamSource::MapShared),
+            guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
         };

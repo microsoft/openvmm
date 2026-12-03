@@ -23,8 +23,8 @@ use x86defs::cpuid::ExtendedSevFeaturesEax;
 use x86defs::cpuid::ExtendedSevFeaturesEbx;
 use x86defs::cpuid::SgxCpuidSubleafEax;
 use x86defs::cpuid::Vendor;
-use x86defs::xsave::XCOMP_COMPRESSED;
 use x86defs::xsave::XSAVE_VARIABLE_OFFSET;
+use x86defs::xsave::XsaveFeatures;
 
 /// VP state that can be set for initial boot.
 #[derive(Debug, PartialEq, Eq, Protobuf)]
@@ -311,8 +311,12 @@ pub struct XsaveFeature {
 
 impl XsaveCapabilities {
     fn variable_features(&self, mask: u64) -> impl Iterator<Item = (u32, &XsaveFeature)> {
-        // Bits 0-1 belong to the legacy area; bit 63 marks compact format.
-        let mut mask = mask & !(3 | XCOMP_COMPRESSED);
+        // x87 and SSE belong to the legacy area; bit 63 marks compact format.
+        let mut mask = XsaveFeatures::from(mask)
+            .with_x87(false)
+            .with_sse(false)
+            .with_compacted(false)
+            .into_bits();
         std::iter::from_fn(move || {
             let i = mask.lowest_one()?;
             mask &= !(1 << i);
@@ -944,11 +948,19 @@ pub(crate) mod tests {
         let base_len = XSAVE_VARIABLE_OFFSET as u32;
         for (mask, indices, standard_len, compact_len) in [
             (0, &[][..], base_len, base_len),
-            (3 | XCOMP_COMPRESSED, &[][..], base_len, base_len),
+            (
+                XsaveFeatures::LEGACY.with_compacted(true).into_bits(),
+                &[][..],
+                base_len,
+                base_len,
+            ),
             (1 << 2, &[2][..], 1040, base_len + 16),
             (1 << 62, &[62][..], 4104, base_len + 8),
             (
-                3 | (1 << 2) | (1 << 5) | (1 << 62) | XCOMP_COMPRESSED,
+                XsaveFeatures::LEGACY.with_compacted(true).into_bits()
+                    | (1 << 2)
+                    | (1 << 5)
+                    | (1 << 62),
                 &[2, 5, 62][..],
                 4104,
                 680,

@@ -1489,7 +1489,7 @@ mod x86 {
                         .unwrap();
 
                         let is_64bit =
-                            cr0 & x86defs::X64_CR0_PE != 0 && efer & x86defs::X64_EFER_LMA != 0;
+                            x86defs::Cr0::from(cr0).pe() && x86defs::Efer::from(efer).lma();
 
                         hv.vsm_code_page_offsets(is_64bit)
                     } else {
