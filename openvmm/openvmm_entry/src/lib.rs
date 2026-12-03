@@ -4228,9 +4228,14 @@ mod tests {
 
             let mut starts = Vec::new();
             for _ in 0..2 {
-                let (config, resources) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
-                    .await
-                    .unwrap();
+                let (config, resources) = vm_config_from_command_line(
+                    driver.clone(),
+                    &mesh,
+                    &opt,
+                    &microvm::MicrovmRestore::default(),
+                )
+                .await
+                .unwrap();
                 let id = |vtl| {
                     let ids: Vec<_> = config
                         .vpci_devices
