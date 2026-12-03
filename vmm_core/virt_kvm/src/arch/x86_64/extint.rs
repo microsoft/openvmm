@@ -94,13 +94,13 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use test_with_tracing::test;
+    use x86defs::RFlags;
 
     const VECTOR: u8 = 0x20;
     const CODE_GPA: u64 = 0x1000;
     const HANDLER_GPA: u64 = 0x2000;
     const RESUMED_PORT: u8 = 0x80;
     const HANDLER_PORT: u8 = 0x81;
-    const RFLAGS_IF: u64 = 1 << 9;
 
     /// Guest RAM at GPA 0, in memory slot 0 of a VM.
     struct GuestRam<'a> {
@@ -220,7 +220,10 @@ mod tests {
         vp.set_regs(&kvm_regs {
             rip: CODE_GPA + 1,
             rsp: 0x8000,
-            rflags: RFLAGS_IF | 2,
+            rflags: RFlags::new()
+                .with_interrupt_enable(true)
+                .with_reserved_must_be_1(true)
+                .into(),
             ..Default::default()
         })
         .unwrap();
@@ -340,7 +343,9 @@ mod tests {
 
             // Disable interrupts from user mode, as a restore might.
             let mut regs = vp.get_regs().unwrap();
-            regs.rflags &= !RFLAGS_IF;
+            regs.rflags = RFlags::from(regs.rflags)
+                .with_interrupt_enable(false)
+                .into();
             vp.set_regs(&regs).unwrap();
             refresh_interrupt_window(runner);
             assert!(!runner.check_or_request_interrupt_window());
@@ -350,7 +355,7 @@ mod tests {
             // still registered, but KVM would not wake a halted VP to report
             // that the window is now open, so check the window again. Finding
             // it open withdraws the request.
-            regs.rflags |= RFLAGS_IF;
+            regs.rflags = RFlags::from(regs.rflags).with_interrupt_enable(true).into();
             vp.set_regs(&regs).unwrap();
             assert!(runner.interrupt_window_requested());
             refresh_interrupt_window(runner);

@@ -39,7 +39,6 @@ use mshv_ioctls::InterruptRequest;
 use mshv_ioctls::VcpuFd;
 use pal::unix::pthread::Pthread;
 use parking_lot::Mutex;
-use pci_core::msi::SignalMsi;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use virt::Hv1;
@@ -50,7 +49,7 @@ use virt::ProtoPartitionConfig;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
-use virt::irqcon::MsiRequest;
+use virt::irqcon::ApicInterrupt;
 use virt::state::StateElement as _;
 use virt::x86::apic_software_device::ApicSoftwareDevice;
 use virt::x86::apic_software_device::ApicSoftwareDevices;
@@ -75,7 +74,6 @@ pub(super) use snp::SnpError;
 pub(crate) use snp::SnpLaunchState;
 pub(crate) use snp::SnpPartitionState;
 pub(crate) use snp::SnpVpState;
-pub(crate) use snp::acquire_snp_host_access;
 use snp::prepare_snp_config;
 use snp::snp_cpuid_overrides;
 use snp::snp_hv_cpuid_overrides;
@@ -485,10 +483,15 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         self.max_physical_address_size()
     }
 
+    fn supports_guest_memory_locking(&self) -> bool {
+        matches!(self.isolation, MshvProtoPartitionIsolation::None)
+    }
+
     fn build(
         self,
         config: PartitionConfig<'_>,
     ) -> Result<(Self::Partition, Vec<Self::ProcessorBinder>), Self::Error> {
+        validate_guest_memory_locking(self.supports_guest_memory_locking(), config.guest_memory)?;
         let snp_config = match &self.isolation {
             MshvProtoPartitionIsolation::None => None,
             MshvProtoPartitionIsolation::Snp { config, .. } => config.as_deref(),
@@ -553,7 +556,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             let mut args = mshv_bindings::mshv_root_hvcall {
                 code: hvdef::HypercallCode::HvCallRegisterInterceptResult.0,
                 in_sz: size_of_val(&input) as u16,
-                in_ptr: std::ptr::addr_of!(input) as u64,
+                in_ptr: (&raw const input) as u64,
                 ..Default::default()
             };
             self.vmfd
@@ -658,6 +661,21 @@ impl ProtoPartition for MshvProtoPartition<'_> {
     }
 }
 
+fn validate_guest_memory_locking(
+    supports_locking: bool,
+    guest_memory: &GuestMemory,
+) -> Result<(), Error> {
+    if !supports_locking
+        && (guest_memory.supports_kernel_lock() || guest_memory.supports_user_lock())
+    {
+        return Err(ErrorInner::InvalidConfiguration(
+            "MSHV requires non-lockable guest memory for this mode",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl virt::Partition for MshvPartition {
     fn initial_vp_state_source(&self) -> virt::InitialVpStateSource {
         self.inner.isolation.initial_vp_state_source()
@@ -690,14 +708,6 @@ impl virt::Partition for MshvPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
-        self.inner.request_msi(request)
-    }
-
-    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        Some(self.inner.clone())
-    }
-
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         Some(Arc::new(crate::irqfd::MshvIrqFd::new(self.inner.clone())))
     }
@@ -718,6 +728,14 @@ impl virt::Partition for MshvPartition {
 }
 
 impl virt::X86Partition for MshvPartition {
+    fn request_apic_interrupt(&self, _vtl: Vtl, request: ApicInterrupt) {
+        self.inner.request_apic_interrupt(request)
+    }
+
+    fn as_signal_apic(&self, _vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        self.inner.clone()
+    }
+
     fn ioapic_routing(&self) -> Arc<dyn virt::irqcon::IoApicRouting> {
         self.inner.clone()
     }
@@ -785,13 +803,13 @@ impl virt::DeviceBuilder for MshvPartition {
 }
 
 impl MshvPartitionInner {
-    fn request_msi(&self, request: MsiRequest) {
-        let (address, data) = request.as_x86();
-        let control = request.hv_x86_interrupt_control();
+    fn request_apic_interrupt(&self, request: ApicInterrupt) {
+        let interrupt = request;
+        let control = virt::irqcon::hv_interrupt_control(interrupt);
         let mshv_req = InterruptRequest {
             interrupt_type: control.interrupt_type().0,
-            apic_id: address.virt_destination().into(),
-            vector: data.vector().into(),
+            apic_id: interrupt.destination.into(),
+            vector: interrupt.vector.into(),
             level_triggered: control.x86_level_triggered(),
             logical_destination_mode: control.x86_logical_destination_mode(),
             long_mode: false,
@@ -799,8 +817,7 @@ impl MshvPartitionInner {
 
         if let Err(err) = self.vmfd.request_virtual_interrupt(&mshv_req) {
             tracelimit::warn_ratelimited!(
-                address = request.address,
-                data = request.data,
+                ?request,
                 error = &err as &dyn std::error::Error,
                 "failed to request msi"
             );
@@ -808,20 +825,20 @@ impl MshvPartitionInner {
     }
 }
 
-impl SignalMsi for MshvPartitionInner {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.request_msi(MsiRequest { address, data });
+impl vmcore::apic::SignalApicInterrupt for MshvPartitionInner {
+    fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+        self.request_apic_interrupt(request);
     }
 }
 
 impl virt::irqcon::IoApicRouting for MshvPartitionInner {
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+    fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
         self.irq_routes.set_irq_route(irq, request)
     }
 
     fn assert_irq(&self, irq: u8) {
         self.irq_routes
-            .assert_irq(irq, |request| self.request_msi(request))
+            .assert_irq(irq, |request| self.request_apic_interrupt(request))
     }
 }
 
@@ -1686,6 +1703,64 @@ fn supported_xsave_features() -> hvdef::HvX64PartitionProcessorXsaveFeatures {
 mod tests {
     use super::*;
     use test_with_tracing::test;
+
+    #[test]
+    fn device_memory_support_depends_on_isolation() {
+        let snp = MshvIsolationState::Snp(SnpPartitionState::new(false));
+        assert!(!snp.supports_device_memory());
+        assert!(MshvIsolationState::None.supports_device_memory());
+    }
+
+    #[test]
+    fn non_lockable_mode_rejects_either_locking_capability() {
+        struct Backing {
+            memory: guestmem::AlignedHeapMemory,
+            kernel_lockable: bool,
+            user_lockable: bool,
+        }
+
+        // SAFETY: the owned allocation keeps the mapping alive and stable.
+        unsafe impl guestmem::GuestMemoryAccess for Backing {
+            fn mapping(&self) -> Option<std::ptr::NonNull<u8>> {
+                self.memory.mapping()
+            }
+
+            fn max_address(&self) -> u64 {
+                self.memory.max_address()
+            }
+
+            fn supports_kernel_lock(&self) -> bool {
+                self.kernel_lockable
+            }
+
+            fn supports_user_lock(&self) -> bool {
+                self.user_lockable
+            }
+        }
+
+        for kernel_lockable in [false, true] {
+            for user_lockable in [false, true] {
+                let memory = GuestMemory::new(
+                    "capabilities",
+                    Backing {
+                        memory: guestmem::AlignedHeapMemory::new(hvdef::HV_PAGE_SIZE as usize),
+                        kernel_lockable,
+                        user_lockable,
+                    },
+                );
+                let result = validate_guest_memory_locking(false, &memory);
+                if kernel_lockable || user_lockable {
+                    assert!(matches!(
+                        result.unwrap_err().0,
+                        ErrorInner::InvalidConfiguration(_)
+                    ));
+                } else {
+                    result.unwrap();
+                }
+                validate_guest_memory_locking(true, &memory).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn can_disable_snp_cpuid_offloads() {

@@ -117,8 +117,10 @@ use user_driver::DmaClient;
 use virt::IsolationType;
 use virt::PartitionCapabilities;
 use virt::VpIndex;
+#[cfg(guest_arch = "x86_64")]
+use virt::irqcon::ApicInterrupt;
+#[cfg(guest_arch = "x86_64")]
 use virt::irqcon::IoApicRouting;
-use virt::irqcon::MsiRequest;
 use virt::x86::apic_software_device::ApicSoftwareDevices;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::ProcessorTopology;
@@ -208,6 +210,7 @@ pub struct UhPartition {
     #[inspect(flatten)]
     inner: Arc<UhPartitionInner>,
     // TODO: remove this extra indirection by refactoring some traits.
+    #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     interrupt_targets: VtlArray<Arc<UhInterruptTarget>, 2>,
     #[inspect(skip)]
@@ -926,11 +929,6 @@ impl virt::Partition for UhPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
-        self.inner
-            .request_msi(vtl.try_into().expect("higher vtl not configured"), request)
-    }
-
     fn request_yield(&self, _vp_index: VpIndex) {
         unimplemented!()
     }
@@ -938,6 +936,18 @@ impl virt::Partition for UhPartition {
 
 #[cfg(guest_arch = "x86_64")]
 impl X86Partition for UhPartition {
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt) {
+        self.inner
+            .request_apic_interrupt(vtl.try_into().expect("higher vtl not configured"), request)
+    }
+
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        Arc::new(UhInterruptTarget {
+            partition: self.inner.clone(),
+            vtl: vtl.try_into().expect("higher vtl not configured"),
+        })
+    }
+
     fn ioapic_routing(&self) -> Arc<dyn IoApicRouting> {
         self.inner.clone()
     }
@@ -1338,10 +1348,18 @@ impl virt::Hv1 for UhPartition {
         })
     }
 
+    #[cfg(guest_arch = "x86_64")]
     fn new_virtual_device(
         &self,
     ) -> Option<&dyn virt::DeviceBuilder<Device = Self::Device, Error = Self::Error>> {
         self.inner.software_devices.is_some().then_some(self)
+    }
+
+    #[cfg(guest_arch = "aarch64")]
+    fn new_virtual_device(
+        &self,
+    ) -> Option<&dyn virt::DeviceBuilder<Device = Self::Device, Error = Self::Error>> {
+        None
     }
 
     fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>> {
@@ -1358,6 +1376,7 @@ impl GetReferenceTime for UhPartitionInner {
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 impl virt::DeviceBuilder for UhPartition {
     fn build(&self, vtl: Vtl, device_id: u64) -> Result<Self::Device, Self::Error> {
         let vtl = GuestVtl::try_from(vtl).expect("higher vtl not configured");
@@ -1373,68 +1392,57 @@ impl virt::DeviceBuilder for UhPartition {
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 struct UhInterruptTarget {
     partition: Arc<UhPartitionInner>,
     vtl: GuestVtl,
 }
 
-impl pci_core::msi::SignalMsi for UhInterruptTarget {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.partition
-            .request_msi(self.vtl, MsiRequest { address, data });
+#[cfg(guest_arch = "x86_64")]
+impl vmcore::apic::SignalApicInterrupt for UhInterruptTarget {
+    fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+        self.partition.request_apic_interrupt(self.vtl, request);
     }
 }
 
 impl UhPartitionInner {
-    fn request_msi(&self, vtl: GuestVtl, request: MsiRequest) {
-        cfg_select! {
-            guest_arch = "x86_64" => {
-                if let Some(lapic) = self.lapic(vtl) {
-                    tracing::trace!(?request, "interrupt");
-                    lapic.request_interrupt(request.address, request.data, |vp_index| {
-                        self.vp(vp_index).unwrap().wake(vtl, WakeReason::INTCON)
-                    });
-                } else {
-                    let (address, data) = request.as_x86();
-                    if let Err(err) = self.hcl.request_interrupt(
-                        request.hv_x86_interrupt_control(),
-                        address.virt_destination().into(),
-                        data.vector().into(),
-                        vtl,
-                    ) {
-                        tracelimit::warn_ratelimited!(
-                            CVM_ALLOWED,
-                            error = &err as &dyn std::error::Error,
-                            address = request.address,
-                            data = request.data,
-                            "failed to request msi"
-                        );
-                    }
-                }
+    #[cfg(guest_arch = "x86_64")]
+    fn request_apic_interrupt(&self, vtl: GuestVtl, request: ApicInterrupt) {
+        let interrupt = request;
+        if let Some(lapic) = self.lapic(vtl) {
+            tracing::trace!(?request, "interrupt");
+            lapic.request_apic_interrupt(interrupt, |vp_index| {
+                self.vp(vp_index).unwrap().wake(vtl, WakeReason::INTCON)
+            });
+        } else {
+            if let Err(err) = self.hcl.request_interrupt(
+                virt::irqcon::hv_interrupt_control(interrupt),
+                interrupt.destination.into(),
+                interrupt.vector.into(),
+                vtl,
+            ) {
+                tracelimit::warn_ratelimited!(
+                    CVM_ALLOWED,
+                    error = &err as &dyn std::error::Error,
+                    ?request,
+                    "failed to request msi"
+                );
             }
-            guest_arch = "aarch64" => match self.isolation {
-                IsolationType::Cca => {
-                    tracelimit::warn_ratelimited!(
-                        ?vtl,
-                        ?request,
-                        "ignoring MSI request for CCA on aarch64: MSI routing is not implemented"
-                    );
-                }
-                _ => unimplemented!("MSI routing is not implemented on aarch64"),
-            },
         }
     }
 }
 
+#[cfg(guest_arch = "x86_64")]
 impl IoApicRouting for UhPartitionInner {
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+    fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
         self.irq_routes.set_irq_route(irq, request)
     }
 
     // The IO-APIC is always hooked up to VTL0.
     fn assert_irq(&self, irq: u8) {
-        self.irq_routes
-            .assert_irq(irq, |request| self.request_msi(GuestVtl::Vtl0, request))
+        self.irq_routes.assert_irq(irq, |request| {
+            self.request_apic_interrupt(GuestVtl::Vtl0, request)
+        })
     }
 }
 
@@ -2147,6 +2155,7 @@ impl<'a> UhProtoPartition<'a> {
             UhPartition {
                 synic_ports: Arc::new(virt::synic::SynicPorts::new(partition.clone())),
                 inner: partition.clone(),
+                #[cfg(guest_arch = "x86_64")]
                 interrupt_targets: VtlArray::from_fn(|vtl| {
                     Arc::new(UhInterruptTarget {
                         partition: partition.clone(),

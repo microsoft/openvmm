@@ -1326,14 +1326,14 @@ jobs:
     - name: check if openvmm needs to be cloned
       run: |-
         flowey.exe e 14 flowey_lib_common::git_checkout 0
-        flowey.exe v 14 'flowey_lib_common::git_checkout:0:flowey_lib_common/src/git_checkout.rs' --is-raw-string --condvar flowey_lib_common::git_checkout:1:flowey_lib_common/src/git_checkout.rs write-to-env github floweyvar8
+        flowey.exe v 14 'flowey_lib_common::git_checkout:0:flowey_lib_common/src/git_checkout.rs' --is-raw-string --condvar flowey_lib_common::git_checkout:1:flowey_lib_common/src/git_checkout.rs write-to-env github floweyvar9
         flowey.exe v 14 'flowey_lib_common::git_checkout:1:flowey_lib_common/src/git_checkout.rs' write-to-env github FLOWEY_CONDITION
     - id: flowey_lib_common__git_checkout__1
       uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       with:
         fetch-depth: '1'
         path: repo0
-        persist-credentials: ${{ env.floweyvar8 }}
+        persist-credentials: ${{ env.floweyvar9 }}
       name: checkout repo openvmm
       if: ${{ fromJSON(env.FLOWEY_CONDITION) }}
     - name: report cloned repo directories
@@ -1343,21 +1343,19 @@ jobs:
         EOF
         flowey.exe e 14 flowey_lib_common::git_checkout 3
     - name: print system info
-      run: flowey.exe e 14 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
-    - name: set '-Dwarnings' in .cargo/config.toml
-      run: flowey.exe e 14 flowey_lib_hvlite::init_openvmm_cargo_config_deny_warnings 0
+      run: flowey.exe e 14 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::cfg_openvmm_magicpath 0
     - name: create gh-release-download cache dir
       run: flowey.exe e 14 flowey_lib_common::download_gh_release 0
     - name: Pre-processing cache vars
       run: |-
         flowey.exe e 14 flowey_lib_common::cache 4
-        flowey.exe v 14 'flowey_lib_common::cache:10:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar6
-        flowey.exe v 14 'flowey_lib_common::cache:9:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar7
+        flowey.exe v 14 'flowey_lib_common::cache:10:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar7
+        flowey.exe v 14 'flowey_lib_common::cache:9:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar8
     - id: flowey_lib_common__cache__5
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
       with:
-        key: ${{ env.floweyvar6 }}
-        path: ${{ env.floweyvar7 }}
+        key: ${{ env.floweyvar7 }}
+        path: ${{ env.floweyvar8 }}
       name: 'Restore cache: gh-release-download'
     - name: download artifacts from github releases
       run: |-
@@ -1365,8 +1363,12 @@ jobs:
         ${{ steps.flowey_lib_common__cache__5.outputs.cache-hit }}
         EOF
         flowey.exe e 14 flowey_lib_common::cache 6 flowey_lib_common::download_gh_release 1
+    - name: restore x86_64 Windows SymCrypt
+      run: flowey.exe e 14 flowey_lib_hvlite::init_openvmm_magicpath_symcrypt_windows 0
+    - name: set '-Dwarnings' in .cargo/config.toml
+      run: flowey.exe e 14 flowey_lib_hvlite::init_openvmm_cargo_config_deny_warnings 0
     - name: unpack protoc
-      run: flowey.exe e 14 flowey_lib_common::resolve_protoc 0 flowey_lib_hvlite::cfg_openvmm_magicpath 0
+      run: flowey.exe e 14 flowey_lib_common::resolve_protoc 0
     - name: symlink protoc
       run: flowey.exe e 14 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0 flowey_lib_hvlite::init_cross_build 0 flowey_lib_hvlite::init_cross_build 2
     - name: cargo build xtask
@@ -1379,18 +1381,20 @@ jobs:
       run: flowey.exe e 14 flowey_lib_common::run_cargo_clippy 1
     - name: cargo clippy
       run: flowey.exe e 14 flowey_lib_common::run_cargo_clippy 2
+    - name: cargo clippy
+      run: flowey.exe e 14 flowey_lib_common::run_cargo_clippy 3
     - name: create cargo-nextest cache dir
       run: flowey.exe e 14 flowey_lib_common::download_cargo_nextest 0 flowey_lib_common::download_cargo_nextest 1
     - name: Pre-processing cache vars
       run: |-
         flowey.exe e 14 flowey_lib_common::cache 0
-        flowey.exe v 14 'flowey_lib_common::cache:2:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar4
-        flowey.exe v 14 'flowey_lib_common::cache:1:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar5
+        flowey.exe v 14 'flowey_lib_common::cache:2:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar5
+        flowey.exe v 14 'flowey_lib_common::cache:1:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar6
     - id: flowey_lib_common__cache__1
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
       with:
-        key: ${{ env.floweyvar4 }}
-        path: ${{ env.floweyvar5 }}
+        key: ${{ env.floweyvar5 }}
+        path: ${{ env.floweyvar6 }}
       name: 'Restore cache: cargo-nextest'
     - name: downloading cargo-nextest
       run: |-
@@ -1416,10 +1420,24 @@ jobs:
         path: ${{ env.floweyvar3 }}
       name: 'publish test results: x64-windows-unit-tests-crypto-rust (JUnit XML)'
       if: ${{ fromJSON(env.FLOWEY_CONDITION) }}
+    - name: generate nextest command
+      run: flowey.exe e 14 flowey_lib_hvlite::run_cargo_nextest_run 3 flowey_lib_common::gen_cargo_nextest_run_cmd 2
+    - name: run 'x64-windows-unit-tests-crypto-symcrypt' nextest tests
+      run: |-
+        flowey.exe e 14 flowey_lib_common::run_cargo_nextest_run 6 flowey_lib_common::run_cargo_nextest_run 7 flowey_lib_common::publish_test_results 9 flowey_lib_common::publish_test_results 10
+        flowey.exe v 14 'flowey_lib_common::publish_test_results:17:flowey_lib_common/src/publish_test_results.rs' --is-raw-string --condvar flowey_lib_common::publish_test_results:15:flowey_lib_common/src/publish_test_results.rs write-to-env github floweyvar4
+        flowey.exe v 14 'flowey_lib_common::publish_test_results:15:flowey_lib_common/src/publish_test_results.rs' write-to-env github FLOWEY_CONDITION
+    - id: flowey_lib_common__publish_test_results__11
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: x64-windows-unit-tests-crypto-symcrypt-junit-xml
+        path: ${{ env.floweyvar4 }}
+      name: 'publish test results: x64-windows-unit-tests-crypto-symcrypt (JUnit XML)'
+      if: ${{ fromJSON(env.FLOWEY_CONDITION) }}
     - name: determine unit test exclusions
       run: flowey.exe e 14 flowey_lib_hvlite::build_nextest_unit_tests 0 flowey_lib_hvlite::run_cargo_nextest_run 0
     - name: generate nextest command
-      run: flowey.exe e 14 flowey_lib_common::gen_cargo_nextest_run_cmd 2
+      run: flowey.exe e 14 flowey_lib_common::gen_cargo_nextest_run_cmd 3
     - name: run 'x64-windows-unit-tests-base' nextest tests
       run: |-
         flowey.exe e 14 flowey_lib_common::run_cargo_nextest_run 0 flowey_lib_common::run_cargo_nextest_run 1 flowey_lib_common::publish_test_results 0 flowey_lib_common::publish_test_results 1
@@ -2027,14 +2045,14 @@ jobs:
     - name: check if openvmm needs to be cloned
       run: |-
         flowey.exe e 17 flowey_lib_common::git_checkout 0
-        flowey.exe v 17 'flowey_lib_common::git_checkout:0:flowey_lib_common/src/git_checkout.rs' --is-raw-string --condvar flowey_lib_common::git_checkout:1:flowey_lib_common/src/git_checkout.rs write-to-env github floweyvar8
+        flowey.exe v 17 'flowey_lib_common::git_checkout:0:flowey_lib_common/src/git_checkout.rs' --is-raw-string --condvar flowey_lib_common::git_checkout:1:flowey_lib_common/src/git_checkout.rs write-to-env github floweyvar9
         flowey.exe v 17 'flowey_lib_common::git_checkout:1:flowey_lib_common/src/git_checkout.rs' write-to-env github FLOWEY_CONDITION
     - id: flowey_lib_common__git_checkout__1
       uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       with:
         fetch-depth: '1'
         path: repo0
-        persist-credentials: ${{ env.floweyvar8 }}
+        persist-credentials: ${{ env.floweyvar9 }}
       name: checkout repo openvmm
       if: ${{ fromJSON(env.FLOWEY_CONDITION) }}
     - name: report cloned repo directories
@@ -2044,21 +2062,19 @@ jobs:
         EOF
         flowey.exe e 17 flowey_lib_common::git_checkout 3
     - name: print system info
-      run: flowey.exe e 17 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
-    - name: set '-Dwarnings' in .cargo/config.toml
-      run: flowey.exe e 17 flowey_lib_hvlite::init_openvmm_cargo_config_deny_warnings 0
+      run: flowey.exe e 17 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::cfg_openvmm_magicpath 0
     - name: create gh-release-download cache dir
       run: flowey.exe e 17 flowey_lib_common::download_gh_release 0
     - name: Pre-processing cache vars
       run: |-
         flowey.exe e 17 flowey_lib_common::cache 4
-        flowey.exe v 17 'flowey_lib_common::cache:10:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar6
-        flowey.exe v 17 'flowey_lib_common::cache:9:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar7
+        flowey.exe v 17 'flowey_lib_common::cache:10:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar7
+        flowey.exe v 17 'flowey_lib_common::cache:9:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar8
     - id: flowey_lib_common__cache__5
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
       with:
-        key: ${{ env.floweyvar6 }}
-        path: ${{ env.floweyvar7 }}
+        key: ${{ env.floweyvar7 }}
+        path: ${{ env.floweyvar8 }}
       name: 'Restore cache: gh-release-download'
     - name: download artifacts from github releases
       run: |-
@@ -2066,8 +2082,12 @@ jobs:
         ${{ steps.flowey_lib_common__cache__5.outputs.cache-hit }}
         EOF
         flowey.exe e 17 flowey_lib_common::cache 6 flowey_lib_common::download_gh_release 1
+    - name: restore aarch64 Windows SymCrypt
+      run: flowey.exe e 17 flowey_lib_hvlite::init_openvmm_magicpath_symcrypt_windows 0
+    - name: set '-Dwarnings' in .cargo/config.toml
+      run: flowey.exe e 17 flowey_lib_hvlite::init_openvmm_cargo_config_deny_warnings 0
     - name: unpack protoc
-      run: flowey.exe e 17 flowey_lib_common::resolve_protoc 0 flowey_lib_hvlite::cfg_openvmm_magicpath 0
+      run: flowey.exe e 17 flowey_lib_common::resolve_protoc 0
     - name: symlink protoc
       run: flowey.exe e 17 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0 flowey_lib_hvlite::init_cross_build 0 flowey_lib_hvlite::init_cross_build 2
     - name: cargo build xtask
@@ -2080,18 +2100,20 @@ jobs:
       run: flowey.exe e 17 flowey_lib_common::run_cargo_clippy 1
     - name: cargo clippy
       run: flowey.exe e 17 flowey_lib_common::run_cargo_clippy 2
+    - name: cargo clippy
+      run: flowey.exe e 17 flowey_lib_common::run_cargo_clippy 3
     - name: create cargo-nextest cache dir
       run: flowey.exe e 17 flowey_lib_common::download_cargo_nextest 0 flowey_lib_common::download_cargo_nextest 1
     - name: Pre-processing cache vars
       run: |-
         flowey.exe e 17 flowey_lib_common::cache 0
-        flowey.exe v 17 'flowey_lib_common::cache:2:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar4
-        flowey.exe v 17 'flowey_lib_common::cache:1:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar5
+        flowey.exe v 17 'flowey_lib_common::cache:2:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar5
+        flowey.exe v 17 'flowey_lib_common::cache:1:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar6
     - id: flowey_lib_common__cache__1
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
       with:
-        key: ${{ env.floweyvar4 }}
-        path: ${{ env.floweyvar5 }}
+        key: ${{ env.floweyvar5 }}
+        path: ${{ env.floweyvar6 }}
       name: 'Restore cache: cargo-nextest'
     - name: downloading cargo-nextest
       run: |-
@@ -2117,10 +2139,24 @@ jobs:
         path: ${{ env.floweyvar3 }}
       name: 'publish test results: aarch64-windows-unit-tests-crypto-rust (JUnit XML)'
       if: ${{ fromJSON(env.FLOWEY_CONDITION) }}
+    - name: generate nextest command
+      run: flowey.exe e 17 flowey_lib_hvlite::run_cargo_nextest_run 3 flowey_lib_common::gen_cargo_nextest_run_cmd 2
+    - name: run 'aarch64-windows-unit-tests-crypto-symcrypt' nextest tests
+      run: |-
+        flowey.exe e 17 flowey_lib_common::run_cargo_nextest_run 6 flowey_lib_common::run_cargo_nextest_run 7 flowey_lib_common::publish_test_results 9 flowey_lib_common::publish_test_results 10
+        flowey.exe v 17 'flowey_lib_common::publish_test_results:17:flowey_lib_common/src/publish_test_results.rs' --is-raw-string --condvar flowey_lib_common::publish_test_results:15:flowey_lib_common/src/publish_test_results.rs write-to-env github floweyvar4
+        flowey.exe v 17 'flowey_lib_common::publish_test_results:15:flowey_lib_common/src/publish_test_results.rs' write-to-env github FLOWEY_CONDITION
+    - id: flowey_lib_common__publish_test_results__11
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: aarch64-windows-unit-tests-crypto-symcrypt-junit-xml
+        path: ${{ env.floweyvar4 }}
+      name: 'publish test results: aarch64-windows-unit-tests-crypto-symcrypt (JUnit XML)'
+      if: ${{ fromJSON(env.FLOWEY_CONDITION) }}
     - name: determine unit test exclusions
       run: flowey.exe e 17 flowey_lib_hvlite::build_nextest_unit_tests 0 flowey_lib_hvlite::run_cargo_nextest_run 0
     - name: generate nextest command
-      run: flowey.exe e 17 flowey_lib_common::gen_cargo_nextest_run_cmd 2
+      run: flowey.exe e 17 flowey_lib_common::gen_cargo_nextest_run_cmd 3
     - name: run 'aarch64-windows-unit-tests-base' nextest tests
       run: |-
         flowey.exe e 17 flowey_lib_common::run_cargo_nextest_run 0 flowey_lib_common::run_cargo_nextest_run 1 flowey_lib_common::publish_test_results 0 flowey_lib_common::publish_test_results 1
@@ -2897,8 +2933,6 @@ jobs:
       run: flowey.exe e 20 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (x64)
       run: flowey.exe e 20 flowey_lib_hvlite::download_uefi_mu_msvm 0
-    - name: unpack openvmm-test-virtio-win archive
-      run: flowey.exe e 20 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: create gh cache dir
       run: flowey.exe e 20 flowey_lib_common::download_gh_cli 0
     - name: Pre-processing cache vars
@@ -2928,7 +2962,11 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 20 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 20 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 20 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 24
+    - name: download artifacts from github actions run
+      run: flowey.exe e 20 flowey_lib_common::download_gh_artifact 1 flowey_core::pipeline::artifact::resolve 25
+    - name: unpack openvmm-test-virtio-win archive
+      run: flowey.exe e 20 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: setting up vmm_tests content dir
       run: flowey.exe e 20 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -3122,8 +3160,6 @@ jobs:
       run: flowey.exe e 21 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (x64)
       run: flowey.exe e 21 flowey_lib_hvlite::download_uefi_mu_msvm 0
-    - name: unpack openvmm-test-virtio-win archive
-      run: flowey.exe e 21 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: create gh cache dir
       run: flowey.exe e 21 flowey_lib_common::download_gh_cli 0
     - name: Pre-processing cache vars
@@ -3153,7 +3189,11 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 21 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 21 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 21 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 24
+    - name: download artifacts from github actions run
+      run: flowey.exe e 21 flowey_lib_common::download_gh_artifact 1 flowey_core::pipeline::artifact::resolve 25
+    - name: unpack openvmm-test-virtio-win archive
+      run: flowey.exe e 21 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: setting up vmm_tests content dir
       run: flowey.exe e 21 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -3346,8 +3386,6 @@ jobs:
       run: flowey.exe e 22 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (x64)
       run: flowey.exe e 22 flowey_lib_hvlite::download_uefi_mu_msvm 0
-    - name: unpack openvmm-test-virtio-win archive
-      run: flowey.exe e 22 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: create gh cache dir
       run: flowey.exe e 22 flowey_lib_common::download_gh_cli 0
     - name: Pre-processing cache vars
@@ -3377,7 +3415,9 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 22 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 22 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 22 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 24
+    - name: unpack openvmm-test-virtio-win archive
+      run: flowey.exe e 22 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: setting up vmm_tests content dir
       run: flowey.exe e 22 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -3570,8 +3610,6 @@ jobs:
       run: flowey.exe e 23 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (x64)
       run: flowey.exe e 23 flowey_lib_hvlite::download_uefi_mu_msvm 0
-    - name: unpack openvmm-test-virtio-win archive
-      run: flowey.exe e 23 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: create gh cache dir
       run: flowey.exe e 23 flowey_lib_common::download_gh_cli 0
     - name: Pre-processing cache vars
@@ -3601,7 +3639,11 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 23 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 23 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 23 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 24
+    - name: download artifacts from github actions run
+      run: flowey.exe e 23 flowey_lib_common::download_gh_artifact 1 flowey_core::pipeline::artifact::resolve 25
+    - name: unpack openvmm-test-virtio-win archive
+      run: flowey.exe e 23 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: setting up vmm_tests content dir
       run: flowey.exe e 23 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -3795,8 +3837,6 @@ jobs:
       run: flowey.exe e 24 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (x64)
       run: flowey.exe e 24 flowey_lib_hvlite::download_uefi_mu_msvm 0
-    - name: unpack openvmm-test-virtio-win archive
-      run: flowey.exe e 24 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: create gh cache dir
       run: flowey.exe e 24 flowey_lib_common::download_gh_cli 0
     - name: Pre-processing cache vars
@@ -3826,7 +3866,9 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 24 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 24 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 24 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 24
+    - name: unpack openvmm-test-virtio-win archive
+      run: flowey.exe e 24 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: setting up vmm_tests content dir
       run: flowey.exe e 24 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -4049,8 +4091,6 @@ jobs:
         flowey e 25 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 1 flowey_core::pipeline::artifact::resolve 16 flowey_core::pipeline::artifact::resolve 14 flowey_core::pipeline::artifact::resolve 13 flowey_core::pipeline::artifact::resolve 12 flowey_core::pipeline::artifact::resolve 8 flowey_core::pipeline::artifact::resolve 9 flowey_core::pipeline::artifact::resolve 4 flowey_core::pipeline::artifact::resolve 10 flowey_core::pipeline::artifact::resolve 5 flowey_core::pipeline::artifact::resolve 11 flowey_core::pipeline::artifact::resolve 7 flowey_core::pipeline::artifact::resolve 3 flowey_core::pipeline::artifact::resolve 15 flowey_core::pipeline::artifact::resolve 2 flowey_core::pipeline::artifact::resolve 0 flowey_core::pipeline::artifact::resolve 1
     - name: unpack openvmm-test-initrd archives
       run: flowey e 25 flowey_lib_hvlite::resolve_openvmm_test_initrd 0
-    - name: unpack openvmm-test-virtio-win archive
-      run: flowey e 25 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: create gh cache dir
       run: flowey e 25 flowey_lib_common::download_gh_cli 0
     - name: Pre-processing cache vars
@@ -4080,7 +4120,9 @@ jobs:
     - name: get action id by commit
       run: flowey e 25 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey e 25 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey e 25 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 17
+    - name: unpack openvmm-test-virtio-win archive
+      run: flowey e 25 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: unpack openvmm-test-linux archives
       run: flowey e 25 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (x64)
@@ -4292,8 +4334,6 @@ jobs:
       run: flowey e 26 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (x64)
       run: flowey e 26 flowey_lib_hvlite::download_uefi_mu_msvm 0
-    - name: unpack openvmm-test-virtio-win archive
-      run: flowey e 26 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: create gh cache dir
       run: flowey e 26 flowey_lib_common::download_gh_cli 0
     - name: Pre-processing cache vars
@@ -4323,7 +4363,9 @@ jobs:
     - name: get action id by commit
       run: flowey e 26 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey e 26 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey e 26 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 10
+    - name: unpack openvmm-test-virtio-win archive
+      run: flowey e 26 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: setting up vmm_tests content dir
       run: flowey e 26 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 2
     - name: setting up vmm_tests env
@@ -4496,21 +4538,21 @@ jobs:
       run: flowey e 27 flowey_lib_common::download_gh_release 0
     - name: Pre-processing cache vars
       run: |-
-        flowey e 27 flowey_lib_common::cache 8
-        flowey v 27 'flowey_lib_common::cache:18:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar8
-        flowey v 27 'flowey_lib_common::cache:17:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar9
-    - id: flowey_lib_common__cache__9
+        flowey e 27 flowey_lib_common::cache 4
+        flowey v 27 'flowey_lib_common::cache:10:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar6
+        flowey v 27 'flowey_lib_common::cache:9:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar7
+    - id: flowey_lib_common__cache__5
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
       with:
-        key: ${{ env.floweyvar8 }}
-        path: ${{ env.floweyvar9 }}
+        key: ${{ env.floweyvar6 }}
+        path: ${{ env.floweyvar7 }}
       name: 'Restore cache: gh-release-download'
     - name: download artifacts from github releases
       run: |-
-        flowey v 27 'flowey_lib_common::cache:20:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source steps.flowey_lib_common__cache__9.outputs.cache-hit <<EOF
-        ${{ steps.flowey_lib_common__cache__9.outputs.cache-hit }}
+        flowey v 27 'flowey_lib_common::cache:12:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source steps.flowey_lib_common__cache__5.outputs.cache-hit <<EOF
+        ${{ steps.flowey_lib_common__cache__5.outputs.cache-hit }}
         EOF
-        flowey e 27 flowey_lib_common::cache 10 flowey_lib_common::download_gh_release 1
+        flowey e 27 flowey_lib_common::cache 6 flowey_lib_common::download_gh_release 1
     - name: extract azcopy from archive
       run: flowey e 27 flowey_lib_common::download_azcopy 0
     - name: calculating required VMM tests disk images
@@ -4528,36 +4570,6 @@ jobs:
       run: flowey e 27 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack openvmm-test-virtio-win archive
       run: flowey e 27 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
-    - name: create gh cache dir
-      run: flowey e 27 flowey_lib_common::download_gh_cli 0
-    - name: Pre-processing cache vars
-      run: |-
-        flowey e 27 flowey_lib_common::cache 4
-        flowey v 27 'flowey_lib_common::cache:10:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar6
-        flowey v 27 'flowey_lib_common::cache:9:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar7
-    - id: flowey_lib_common__cache__5
-      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
-      with:
-        key: ${{ env.floweyvar6 }}
-        path: ${{ env.floweyvar7 }}
-      name: 'Restore cache: gh-cli'
-    - name: installing gh
-      run: |-
-        flowey v 27 'flowey_lib_common::cache:12:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source steps.flowey_lib_common__cache__5.outputs.cache-hit <<EOF
-        ${{ steps.flowey_lib_common__cache__5.outputs.cache-hit }}
-        EOF
-        flowey e 27 flowey_lib_common::cache 6 flowey_lib_common::download_gh_cli 1
-        flowey v 27 'flowey_lib_hvlite::_jobs::cfg_common:0:flowey_core/src/node/github_context.rs' --is-raw-string update --env-source github.token <<EOF
-        ${{ github.token }}
-        EOF
-    - name: setup gh cli
-      run: flowey e 27 flowey_lib_common::use_gh_cli 0
-    - name: get latest commit by branch
-      run: flowey e 27 flowey_lib_common::gh_workflow_id 0
-    - name: get action id by commit
-      run: flowey e 27 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
-    - name: download artifacts from github actions run
-      run: flowey e 27 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
     - name: setting up vmm_tests content dir
       run: flowey e 27 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 2
     - name: setting up vmm_tests env
@@ -4596,10 +4608,8 @@ jobs:
       run: flowey e 27 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 6
     - name: 'validate cache entry: cargo-nextest'
       run: flowey e 27 flowey_lib_common::cache 3
-    - name: 'validate cache entry: gh-cli'
-      run: flowey e 27 flowey_lib_common::cache 7
     - name: 'validate cache entry: gh-release-download'
-      run: flowey e 27 flowey_lib_common::cache 11
+      run: flowey e 27 flowey_lib_common::cache 7
   job28:
     name: run vmm-tests [aarch64-windows]
     runs-on:
@@ -4717,8 +4727,6 @@ jobs:
       run: flowey.exe e 28 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (aarch64)
       run: flowey.exe e 28 flowey_lib_hvlite::download_uefi_mu_msvm 0
-    - name: unpack openvmm-test-virtio-win archive
-      run: flowey.exe e 28 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: create gh cache dir
       run: flowey.exe e 28 flowey_lib_common::download_gh_cli 0
     - name: Pre-processing cache vars
@@ -4748,7 +4756,9 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 28 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 28 flowey_lib_common::download_gh_artifact 0 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 28 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 11
+    - name: unpack openvmm-test-virtio-win archive
+      run: flowey.exe e 28 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: setting up vmm_tests content dir
       run: flowey.exe e 28 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env

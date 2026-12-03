@@ -139,6 +139,11 @@ impl FileDisk {
         if ((sector << self.sector_shift) + buffers.len() as u64) > self.metadata.disk_size {
             return Err(DiskError::IllegalBlock);
         }
+        // The handle may be writable even when the disk is read-only, so the
+        // disk has to enforce its own flag.
+        if self.metadata.read_only {
+            return Err(DiskError::ReadOnly);
+        }
         let mut buffer = vec![0; buffers.len()];
         let file = self.file.clone();
         buffers.reader().read(&mut buffer)?;
@@ -217,10 +222,21 @@ impl DiskIo for FileDisk {
 
     async fn unmap(
         &self,
-        _sector: u64,
-        _count: u64,
+        sector: u64,
+        count: u64,
         _block_level_only: bool,
     ) -> Result<(), DiskError> {
+        // Range first, then read-only, as in `write`. The unmap itself is
+        // ignored, but a read-only disk never reports one as done.
+        if sector
+            .checked_add(count)
+            .is_none_or(|end| end > self.sector_count())
+        {
+            return Err(DiskError::IllegalBlock);
+        }
+        if self.metadata.read_only {
+            return Err(DiskError::ReadOnly);
+        }
         Ok(())
     }
 
@@ -234,9 +250,11 @@ mod tests {
     use super::FileDisk;
     use disk_backend::Disk;
     use disk_backend::DiskError;
+    use disk_backend::DiskIo;
     use guestmem::GuestMemory;
     use pal_async::async_test;
     use scsi_buffers::OwnedRequestBuffers;
+    use test_with_tracing::test;
 
     const SECTOR_SIZE: usize = 512;
     const DISK_SIZE: u64 = 1024 * 1024;
@@ -274,6 +292,88 @@ mod tests {
         storage_tests::sector_range::test_disk_sector_range_conformance(&file_disk()).await;
     }
 
+    /// Returns a file whose first sector holds `0xab`, and a read-only disk
+    /// over a writable handle to it. The handle is writable on purpose: the
+    /// operating system would refuse a write through a read-only handle, and
+    /// the disk must refuse it on its own.
+    async fn read_only_disk_over_writable_file() -> (std::fs::File, FileDisk) {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(DISK_SIZE).unwrap();
+        let writable = FileDisk::open(file.try_clone().unwrap(), false).unwrap();
+        let mem = GuestMemory::allocate(SECTOR_SIZE);
+        mem.write_at(0, &[0xab; SECTOR_SIZE]).unwrap();
+        writable
+            .write(
+                &OwnedRequestBuffers::linear(0, SECTOR_SIZE, false).buffer(&mem),
+                0,
+                false,
+            )
+            .await
+            .unwrap();
+        let disk = FileDisk::open(file.try_clone().unwrap(), true).unwrap();
+        (file, disk)
+    }
+
+    #[async_test]
+    async fn read_only_refuses_writes() {
+        let (_file, disk) = read_only_disk_over_writable_file().await;
+        let mem = GuestMemory::allocate(SECTOR_SIZE);
+        mem.write_at(0, &[0xcd; SECTOR_SIZE]).unwrap();
+        let buffers = OwnedRequestBuffers::linear(0, SECTOR_SIZE, false);
+
+        let r = disk.write_vectored(&buffers.buffer(&mem), 0, false).await;
+        assert!(matches!(r, Err(DiskError::ReadOnly)), "{r:?}");
+
+        // An out-of-range write still fails with IllegalBlock.
+        let r = disk
+            .write_vectored(&buffers.buffer(&mem), disk.sector_count(), false)
+            .await;
+        assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+
+        disk.read(
+            &OwnedRequestBuffers::linear(0, SECTOR_SIZE, true).buffer(&mem),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut contents = [0; SECTOR_SIZE];
+        mem.read_at(0, &mut contents).unwrap();
+        assert_eq!(contents, [0xab; SECTOR_SIZE]);
+    }
+
+    #[async_test]
+    async fn read_only_refuses_unmap() {
+        let (_file, disk) = read_only_disk_over_writable_file().await;
+
+        let r = disk.unmap(0, 1, false).await;
+        assert!(matches!(r, Err(DiskError::ReadOnly)), "{r:?}");
+
+        let r = disk.unmap(disk.sector_count(), 1, false).await;
+        assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+    }
+
+    /// `Disk::unmap` answers an ignored unmap itself, so a caller that holds
+    /// the backend directly is the only one that reaches this range check.
+    #[async_test]
+    async fn unmap_checks_the_range() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(DISK_SIZE).unwrap();
+        let disk = FileDisk::open(file, false).unwrap();
+
+        disk.unmap(0, 1, false).await.unwrap();
+        let r = disk.unmap(disk.sector_count(), 1, false).await;
+        assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+        let r = disk.unmap(1, u64::MAX, false).await;
+        assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+    }
+
+    #[async_test]
+    async fn read_only_sector_range_conformance() {
+        let (_file, disk) = read_only_disk_over_writable_file().await;
+        storage_tests::sector_range::test_disk_sector_range_conformance(&Disk::new(disk).unwrap())
+            .await;
+    }
+
     /// The range check here is in byte units, computing `sector << sector_shift`.
     /// A left shift discards high bits without panicking, so a large enough
     /// sector wraps to a small byte offset and passes the check.
@@ -309,5 +409,85 @@ mod tests {
         mem.read_at(0, &mut buf).unwrap();
         assert_ne!(buf, [0xcd; SECTOR_SIZE], "read returned sector 0");
         assert!(matches!(r, Err(DiskError::IllegalBlock)), "{r:?}");
+    }
+
+    #[async_test]
+    async fn truncated_file_read_does_not_copy_padding() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(DISK_SIZE).unwrap();
+        let control = file.try_clone().unwrap();
+        let disk = Disk::new(FileDisk::open(file, false).unwrap()).unwrap();
+        control.set_len(0).unwrap();
+        let memory = GuestMemory::allocate(SECTOR_SIZE);
+        memory.write_at(0, &[0x73; SECTOR_SIZE]).unwrap();
+        let range = OwnedRequestBuffers::linear(0, SECTOR_SIZE, true);
+        let result = disk.read_vectored(&range.buffer(&memory), 0).await;
+        assert!(matches!(
+            result,
+            Err(DiskError::Io(ref err)) if err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        let mut actual = [0; SECTOR_SIZE];
+        memory.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, [0x73; SECTOR_SIZE]);
+    }
+
+    #[async_test]
+    async fn large_copy_only_file_roundtrip() {
+        let size = 2 * 1024 * 1024;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(size as u64).unwrap();
+        let disk = Disk::new(FileDisk::open(file, false).unwrap()).unwrap();
+        let memory = GuestMemory::new(
+            "non-lockable-test-memory",
+            guestmem::NonLockable(guestmem::AlignedHeapMemory::new(size)),
+        );
+        let expected = vec![0x5a; size];
+        memory.write_at(0, &expected).unwrap();
+        disk.write_vectored(
+            &OwnedRequestBuffers::linear(0, size, false).buffer(&memory),
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        memory.fill_at(0, 0, size).unwrap();
+        disk.read_vectored(
+            &OwnedRequestBuffers::linear(0, size, true).buffer(&memory),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut actual = vec![0; size];
+        memory.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[async_test]
+    async fn copy_only_file_roundtrip_with_explicit_flush() {
+        let disk = file_disk();
+        assert!(!disk.is_fua_respected());
+        let memory = GuestMemory::new(
+            "non-lockable-test-memory",
+            guestmem::NonLockable(guestmem::AlignedHeapMemory::new(SECTOR_SIZE)),
+        );
+        memory.write_at(0, &[0x42; SECTOR_SIZE]).unwrap();
+        disk.write_vectored(
+            &OwnedRequestBuffers::linear(0, SECTOR_SIZE, false).buffer(&memory),
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        disk.sync_cache().await.unwrap();
+        memory.fill_at(0, 0, SECTOR_SIZE).unwrap();
+        disk.read_vectored(
+            &OwnedRequestBuffers::linear(0, SECTOR_SIZE, true).buffer(&memory),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut actual = [0; SECTOR_SIZE];
+        memory.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, [0x42; SECTOR_SIZE]);
     }
 }

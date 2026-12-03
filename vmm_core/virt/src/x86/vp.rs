@@ -26,11 +26,9 @@ use inspect::Inspect;
 use mesh_protobuf::Protobuf;
 use std::fmt::Debug;
 use vm_topology::processor::x86::X86VpInfo;
+use x86defs::Cr0;
+use x86defs::Efer;
 use x86defs::RFlags;
-use x86defs::X64_CR0_CD;
-use x86defs::X64_CR0_ET;
-use x86defs::X64_CR0_NW;
-use x86defs::X64_EFER_NXE;
 use x86defs::X86X_MSR_DEFAULT_PAT;
 use x86defs::apic::APIC_BASE_PAGE;
 use x86defs::apic::ApicBase;
@@ -38,12 +36,9 @@ use x86defs::apic::ApicVersion;
 use x86defs::xsave::DEFAULT_MXCSR;
 use x86defs::xsave::Fxsave;
 use x86defs::xsave::INIT_FCW;
-use x86defs::xsave::XCOMP_COMPRESSED;
-use x86defs::xsave::XFEATURE_SSE;
-use x86defs::xsave::XFEATURE_X87;
-use x86defs::xsave::XFEATURE_YMM;
 use x86defs::xsave::XSAVE_LEGACY_LEN;
 use x86defs::xsave::XSAVE_VARIABLE_OFFSET;
+use x86defs::xsave::XsaveFeatures;
 use x86defs::xsave::XsaveHeader;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
@@ -319,7 +314,7 @@ impl StateElement<X86PartitionCapabilities, X86VpInfo> for Registers {
             base: 0,
             limit: 0xffff,
         };
-        let efer = if caps.nxe_forced_on { X64_EFER_NXE } else { 0 };
+        let efer = Efer::new().with_nxe(caps.nxe_forced_on).into_bits();
         Self {
             rax: 0,
             rcx: 0,
@@ -349,7 +344,11 @@ impl StateElement<X86PartitionCapabilities, X86VpInfo> for Registers {
             ldtr,
             gdtr,
             idtr: gdtr,
-            cr0: X64_CR0_ET | X64_CR0_CD | X64_CR0_NW,
+            cr0: Cr0::new()
+                .with_et(true)
+                .with_cd(true)
+                .with_nw(true)
+                .into_bits(),
             cr2: 0,
             cr3: 0,
             cr4: 0,
@@ -715,22 +714,25 @@ impl Xsave {
         // Clear SSE state if it's not actually set to anything interesting.
         // This normalizes behavior between mshv (which always sets SSE in
         // xstate_bv) and KVM (which does not).
-        if header.xstate_bv & XFEATURE_SSE != 0 {
+        if XsaveFeatures::from(header.xstate_bv).sse() {
             if fxsave.xmm.iter().eq(std::iter::repeat_n(&[0; 16], 16))
                 && fxsave.mxcsr == DEFAULT_MXCSR
             {
-                header.xstate_bv &= !XFEATURE_SSE;
+                header.xstate_bv = XsaveFeatures::from(header.xstate_bv)
+                    .with_sse(false)
+                    .into_bits();
             }
         } else {
             fxsave.xmm.fill(Default::default());
         }
 
-        if header.xstate_bv & (XFEATURE_SSE | XFEATURE_YMM) == 0 {
+        let xstate_bv = XsaveFeatures::from(header.xstate_bv);
+        if !xstate_bv.sse() && !xstate_bv.ymm() {
             fxsave.mxcsr = 0;
         }
 
         // Clear init FPU state as well.
-        if header.xstate_bv & XFEATURE_X87 != 0 {
+        if XsaveFeatures::from(header.xstate_bv).x87() {
             if fxsave.fcw == INIT_FCW
                 && fxsave.fsw == 0
                 && fxsave.ftw == 0
@@ -740,7 +742,9 @@ impl Xsave {
                 && fxsave.st == [[0; 16]; 8]
             {
                 fxsave.fcw = 0;
-                header.xstate_bv &= !XFEATURE_X87;
+                header.xstate_bv = XsaveFeatures::from(header.xstate_bv)
+                    .with_x87(false)
+                    .into_bits();
             }
         } else {
             fxsave.fcw = 0;
@@ -798,7 +802,9 @@ impl Xsave {
             Ref::<_, XsaveHeader>::from_prefix(&mut this.data.as_mut_bytes()[XSAVE_LEGACY_LEN..])
                 .unwrap();
 
-        header.xcomp_bv = caps.xsave.features | caps.xsave.supervisor_features | XCOMP_COMPRESSED;
+        header.xcomp_bv = XsaveFeatures::from(caps.xsave.features | caps.xsave.supervisor_features)
+            .with_compacted(true)
+            .into_bits();
         let mut cur = 0;
         for (i, feature) in caps.xsave.variable_features(header.xcomp_bv) {
             let offset = feature.offset as usize;
@@ -857,10 +863,11 @@ impl Xsave {
     pub fn fxsave(&self) -> Fxsave {
         let mut fxsave = Fxsave::read_from_prefix(self.data.as_bytes()).unwrap().0; // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
         let header = self.xsave_header();
-        if header.xstate_bv & XFEATURE_X87 == 0 {
+        let xstate_bv = XsaveFeatures::from(header.xstate_bv);
+        if !xstate_bv.x87() {
             fxsave.fcw = INIT_FCW;
         }
-        if header.xstate_bv & (XFEATURE_SSE | XFEATURE_YMM) == 0 {
+        if !xstate_bv.sse() && !xstate_bv.ymm() {
             fxsave.mxcsr = DEFAULT_MXCSR;
         }
         fxsave
@@ -947,7 +954,9 @@ impl StateElement<X86PartitionCapabilities, X86VpInfo> for Xsave {
             .0 = XsaveHeader {
             // TODO: zerocopy: ref-from-prefix: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
             xstate_bv: 0,
-            xcomp_bv: XCOMP_COMPRESSED | caps.xsave.features | caps.xsave.supervisor_features,
+            xcomp_bv: XsaveFeatures::from(caps.xsave.features | caps.xsave.supervisor_features)
+                .with_compacted(true)
+                .into_bits(),
             reserved: [0; 6],
         };
         Self::from_compact(&data, caps)
@@ -2042,7 +2051,7 @@ pub fn x86_init<T: AccessVpState>(access: &mut T, vp_info: &X86VpInfo) -> Result
     // Reset core register and debug register state, but preserve a few bits of cr0.
     let cr0 = access.registers()?.cr0;
     let mut regs = Registers::at_reset(access.caps(), vp_info);
-    let cr0_mask = X64_CR0_NW | X64_CR0_CD;
+    let cr0_mask = Cr0::new().with_nw(true).with_cd(true).into_bits();
     regs.cr0 = (cr0 & cr0_mask) | (regs.cr0 & !cr0_mask);
     access.set_registers(&regs)?;
     access.set_debug_regs(&StateElement::at_reset(access.caps(), vp_info))?;
@@ -2416,7 +2425,13 @@ mod tests {
             len: B_LEN as u32,
             align: true,
         };
-        let features = XFEATURE_X87 | XFEATURE_SSE | XFEATURE_YMM | FEATURE_A | FEATURE_B;
+        let features = XsaveFeatures::new()
+            .with_x87(true)
+            .with_sse(true)
+            .with_ymm(true)
+            .into_bits()
+            | FEATURE_A
+            | FEATURE_B;
         let mut xsave = crate::x86::XsaveCapabilities {
             features,
             supervisor_features,
@@ -2425,8 +2440,11 @@ mod tests {
             feature_info,
         };
         xsave.standard_len = xsave.standard_len_for(features);
-        xsave.compact_len =
-            xsave.compact_len_for(features | supervisor_features | XCOMP_COMPRESSED);
+        xsave.compact_len = xsave.compact_len_for(
+            XsaveFeatures::from(features | supervisor_features)
+                .with_compacted(true)
+                .into_bits(),
+        );
         X86PartitionCapabilities {
             vendor: x86defs::cpuid::Vendor::INTEL,
             hv1: false,
@@ -2495,7 +2513,13 @@ mod tests {
     #[test]
     fn xsave_round_trips_between_standard_and_compact() {
         let caps = xsave_caps(false, 0);
-        let xstate_bv = XFEATURE_X87 | XFEATURE_SSE | XFEATURE_YMM | FEATURE_A | FEATURE_B;
+        let xstate_bv = XsaveFeatures::new()
+            .with_x87(true)
+            .with_sse(true)
+            .with_ymm(true)
+            .into_bits()
+            | FEATURE_A
+            | FEATURE_B;
         let mut standard = xsave_buffer(
             caps.xsave.standard_len as usize,
             &active_fxsave(),
@@ -2516,7 +2540,9 @@ mod tests {
         assert_eq!(header_of(compact).xstate_bv, xstate_bv);
         assert_eq!(
             header_of(compact).xcomp_bv,
-            caps.xsave.features | XCOMP_COMPRESSED
+            XsaveFeatures::from(caps.xsave.features)
+                .with_compacted(true)
+                .into_bits()
         );
         assert!(
             compact[XSAVE_VARIABLE_OFFSET..][..YMM_LEN]
@@ -2542,7 +2568,7 @@ mod tests {
         let mut standard = xsave_buffer(
             caps.xsave.standard_len as usize,
             &active_fxsave(),
-            XFEATURE_X87 | XFEATURE_SSE | FEATURE_B,
+            XsaveFeatures::LEGACY.into_bits() | FEATURE_B,
             0,
         );
         standard[YMM_OFFSET..][..YMM_LEN].fill(0xee);
@@ -2577,7 +2603,9 @@ mod tests {
             caps.xsave.compact_len as usize,
             &active_fxsave(),
             0,
-            caps.xsave.features | XCOMP_COMPRESSED,
+            XsaveFeatures::from(caps.xsave.features)
+                .with_compacted(true)
+                .into_bits(),
         );
 
         let fxsave = Xsave::from_compact(&compact, &caps).fxsave();
@@ -2601,7 +2629,9 @@ mod tests {
     #[test]
     fn xsave_normalizes_equivalent_init_states() {
         let caps = xsave_caps(false, 0);
-        let xcomp_bv = caps.xsave.features | XCOMP_COMPRESSED;
+        let xcomp_bv = XsaveFeatures::from(caps.xsave.features)
+            .with_compacted(true)
+            .into_bits();
         let len = caps.xsave.compact_len as usize;
 
         let mut init = Fxsave::new_zeroed();
@@ -2609,7 +2639,7 @@ mod tests {
         init.mxcsr = DEFAULT_MXCSR;
         init.mxcsr_mask = 0xffff;
         init.unused = [0xaa; 48];
-        let mshv_style = xsave_buffer(len, &init, XFEATURE_X87 | XFEATURE_SSE, xcomp_bv);
+        let mshv_style = xsave_buffer(len, &init, XsaveFeatures::LEGACY.into_bits(), xcomp_bv);
         let kvm_style = xsave_buffer(len, &Fxsave::new_zeroed(), 0, xcomp_bv);
 
         assert!(
@@ -2620,10 +2650,10 @@ mod tests {
         let mut active = init;
         active.xmm[3] = [0x77; 16];
         let active = Xsave::from_compact(
-            &xsave_buffer(len, &active, XFEATURE_X87 | XFEATURE_SSE, xcomp_bv),
+            &xsave_buffer(len, &active, XsaveFeatures::LEGACY.into_bits(), xcomp_bv),
             &caps,
         );
-        assert_ne!(header_of(active.compact()).xstate_bv & XFEATURE_SSE, 0);
+        assert!(XsaveFeatures::from(header_of(active.compact()).xstate_bv).sse());
         assert_eq!(active.fxsave().xmm[3], [0x77; 16]);
     }
 
@@ -2641,16 +2671,23 @@ mod tests {
             let compact = xsave_buffer(
                 caps.xsave.compact_len as usize,
                 &Fxsave::new_zeroed(),
-                XFEATURE_YMM,
-                caps.xsave.features | supervisor | XCOMP_COMPRESSED,
+                XsaveFeatures::new().with_ymm(true).into_bits(),
+                XsaveFeatures::from(caps.xsave.features | supervisor)
+                    .with_compacted(true)
+                    .into_bits(),
             );
 
             let xstate_bv = header_of(Xsave::from_compact(&compact, &caps).compact()).xstate_bv;
 
             let expected = if broken {
-                XFEATURE_YMM | 0x1c00
+                XsaveFeatures::new()
+                    .with_ymm(true)
+                    .with_pasid(true)
+                    .with_cet_u(true)
+                    .with_cet_s(true)
+                    .into_bits()
             } else {
-                XFEATURE_YMM
+                XsaveFeatures::new().with_ymm(true).into_bits()
             };
             assert_eq!(xstate_bv, expected, "broken: {broken}");
         }
@@ -2713,7 +2750,10 @@ mod tests {
         assert_eq!(regs.efer, 0);
 
         caps.nxe_forced_on = true;
-        assert_eq!(Registers::at_reset(&caps, &vp(0, 0)).efer, X64_EFER_NXE);
+        assert_eq!(
+            Registers::at_reset(&caps, &vp(0, 0)).efer,
+            Efer::new().with_nxe(true).into_bits()
+        );
 
         let initial = crate::x86::X86InitialRegs::at_reset(&caps, &vp(0, 0));
         assert_eq!(initial.registers, Registers::at_reset(&caps, &vp(0, 0)));
@@ -3116,7 +3156,11 @@ mod tests {
         let mut caps = crate::x86::tests::basic_caps();
         caps.tsc_deadline = true;
         let mut registers = Registers::at_reset(&caps, vp_info);
-        registers.cr0 = x86defs::X64_CR0_PE | x86defs::X64_CR0_PG | X64_CR0_ET;
+        registers.cr0 = Cr0::new()
+            .with_pe(true)
+            .with_pg(true)
+            .with_et(true)
+            .into_bits();
         registers.rip = 0xffff_8000_0000_1000;
         let mut apic = Apic::at_reset(&caps, vp_info);
         apic.apic_base = 0xfed0_0900;
@@ -3150,7 +3194,7 @@ mod tests {
         x86_init(&mut ap, &ap_info).unwrap();
 
         let mut expected = Registers::at_reset(&ap.caps, &ap_info);
-        expected.cr0 = X64_CR0_ET;
+        expected.cr0 = Cr0::new().with_et(true).into_bits();
         assert_eq!(ap.registers, expected);
         assert_eq!(ap.debug_regs, DebugRegisters::at_reset(&ap.caps, &ap_info));
         assert_eq!(ap.apic.apic_base, 0xfed0_0900);

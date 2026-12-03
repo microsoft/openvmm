@@ -2261,8 +2261,7 @@ unsafe fn set_immediate_exit(rdata: *mut kvm_run) {
     // atomic store to carefully write without requiring a mutable
     // reference.
     unsafe {
-        (*(std::ptr::addr_of!((*rdata).immediate_exit).cast::<AtomicU8>()))
-            .store(1, Ordering::Relaxed);
+        (*(&raw const (*rdata).immediate_exit).cast::<AtomicU8>()).store(1, Ordering::Relaxed);
     }
 }
 

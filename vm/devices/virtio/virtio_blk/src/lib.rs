@@ -106,6 +106,13 @@ struct BlkWorker {
 struct BlkQueueState {
     queue: VirtioQueue,
     memory: GuestMemory,
+    write_cache_policy: WriteCachePolicy,
+}
+
+#[derive(Clone, Copy, Inspect)]
+enum WriteCachePolicy {
+    WriteBack,
+    WriteThrough,
 }
 
 #[derive(Inspect, Default)]
@@ -219,9 +226,18 @@ impl AsyncRun<BlkQueueState> for BlkWorker {
                         let disk = self.disk.clone();
                         let mem = state.memory.clone();
                         let read_only = self.read_only;
+                        let write_cache_policy = state.write_cache_policy;
                         let serial = self.serial;
                         self.ios.push(Box::pin(async move {
-                            process_request(&disk, &mem, read_only, serial, work).await
+                            process_request(
+                                &disk,
+                                &mem,
+                                read_only,
+                                write_cache_policy,
+                                serial,
+                                work,
+                            )
+                            .await
                         }));
                     }
                     Event::NewWork(Err(err)) => {
@@ -319,8 +335,7 @@ impl VirtioBlkDevice {
                 // Optimal (max) I/O size in logical blocks. 0 = no hint.
                 opt_io_size: 0,
             },
-            // We don't advertise CONFIG_WCE; set writeback=1 to indicate
-            // writeback cache semantics (driver should use FLUSH).
+            // CONFIG_WCE is not advertised, so FLUSH negotiation sets the cache mode.
             writeback: 1,
             unused0: 0,
             num_queues: options.queue_count,
@@ -343,7 +358,7 @@ impl VirtioBlkDevice {
         let supports_discard = disk.unmap_behavior() != disk_backend::UnmapBehavior::Ignored;
 
         let workers = (0..options.queue_count)
-            .map(|_| QueueWorker {
+            .map(|index| QueueWorker {
                 worker: TaskControl::new(BlkWorker {
                     disk: disk.clone(),
                     read_only,
@@ -352,7 +367,10 @@ impl VirtioBlkDevice {
                     stats: WorkerStats::default(),
                     ios: FuturesUnordered::new(),
                 }),
-                driver: driver_source.simple(),
+                driver: driver_source
+                    .builder()
+                    .target_vp(u32::from(index))
+                    .build(format!("virtio-blk-{index}")),
             })
             .collect();
 
@@ -382,28 +400,22 @@ fn parse_serial(serial: String) -> anyhow::Result<[u8; VIRTIO_BLK_ID_BYTES]> {
 
 impl VirtioDevice for VirtioBlkDevice {
     fn traits(&self) -> DeviceTraits {
-        let mut features = VIRTIO_BLK_F_SEG_MAX
-            | VIRTIO_BLK_F_BLK_SIZE
-            | VIRTIO_BLK_F_FLUSH
-            | VIRTIO_BLK_F_TOPOLOGY;
-
-        if self.read_only {
-            features |= VIRTIO_BLK_F_RO;
-        }
-        if self.config.num_queues > 1 {
-            features |= VIRTIO_BLK_F_MQ;
-        }
-        if self.supports_discard {
-            features |= VIRTIO_BLK_F_DISCARD;
-            // FUTURE: investigate adding VIRTIO_BLK_F_WRITE_ZEROES support
-            // by adding an explicit write_zeroes operation to the DiskIo
-            // backend trait, rather than emulating it with bounce-buffer writes.
-        }
+        // FUTURE: investigate adding VIRTIO_BLK_F_WRITE_ZEROES support
+        // by adding an explicit write_zeroes operation to the DiskIo
+        // backend trait, rather than emulating it with bounce-buffer writes.
+        let features = BlkFeatures::new()
+            .with_seg_max(true)
+            .with_blk_size(true)
+            .with_flush(true)
+            .with_topology(true)
+            .with_ro(self.read_only)
+            .with_mq(self.config.num_queues > 1)
+            .with_discard(self.supports_discard);
 
         DeviceTraits {
             device_id: virtio::spec::VirtioDeviceType::BLK,
             device_features: VirtioDeviceFeatures::new()
-                .with_device_specific_low(features)
+                .with_device_specific_low(features.into_bits())
                 .with_ring_event_idx(true)
                 .with_ring_indirect_desc(true)
                 .with_ring_packed(true),
@@ -448,7 +460,7 @@ impl VirtioDevice for VirtioBlkDevice {
         initial_state: Option<QueueState>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            idx == 0 || features.device_specific_low() & VIRTIO_BLK_F_MQ != 0,
+            idx == 0 || BlkFeatures::from(features.device_specific_low()).mq(),
             "virtio-blk multiqueue was not negotiated"
         );
         let worker = self
@@ -478,6 +490,11 @@ impl VirtioDevice for VirtioBlkDevice {
             BlkQueueState {
                 queue,
                 memory: resources.guest_memory,
+                write_cache_policy: if !BlkFeatures::from(features.device_specific_low()).flush() {
+                    WriteCachePolicy::WriteThrough
+                } else {
+                    WriteCachePolicy::WriteBack
+                },
             },
         );
         worker.worker.start();
@@ -516,10 +533,11 @@ async fn process_request(
     disk: &Disk,
     mem: &GuestMemory,
     read_only: bool,
+    write_cache_policy: WriteCachePolicy,
     serial: Option<[u8; VIRTIO_BLK_ID_BYTES]>,
     work: VirtioQueueCallbackWork,
 ) -> IoCompletion {
-    match process_request_inner(disk, mem, read_only, serial, &work).await {
+    match process_request_inner(disk, mem, read_only, write_cache_policy, serial, &work).await {
         Ok((bytes_written, stat, bounced)) => {
             if let Err(err) = write_status_byte(mem, &work, VIRTIO_BLK_S_OK) {
                 tracelimit::error_ratelimited!(
@@ -557,6 +575,7 @@ async fn process_request_inner(
     disk: &Disk,
     mem: &GuestMemory,
     read_only: bool,
+    write_cache_policy: WriteCachePolicy,
     serial: Option<[u8; VIRTIO_BLK_ID_BYTES]>,
     work: &VirtioQueueCallbackWork,
 ) -> Result<(u32, IoStat, bool), u8> {
@@ -587,7 +606,12 @@ async fn process_request_inner(
                 return Err(VIRTIO_BLK_S_IOERR);
             }
             let disk_sector = virtio_to_disk_sector(header.sector, sector_shift, sector_mask)?;
-            let (bytes, bounced) = do_io(disk, mem, work, disk_sector, false).await?;
+            let (bytes, bounced) = match write_cache_policy {
+                WriteCachePolicy::WriteBack => do_io(disk, mem, work, disk_sector, false).await?,
+                WriteCachePolicy::WriteThrough => {
+                    do_write_through(disk, mem, work, disk_sector).await?
+                }
+            };
             Ok((bytes, IoStat::Write, bounced))
         }
         VIRTIO_BLK_T_FLUSH => {
@@ -730,6 +754,43 @@ async fn do_io(
     start_disk_sector: u64,
     is_read: bool,
 ) -> Result<(u32, bool), u8> {
+    let operation = if is_read {
+        IoOperation::Read
+    } else {
+        IoOperation::Write(WriteCachePolicy::WriteBack)
+    };
+    do_io_with(disk, mem, work, start_disk_sector, operation).await
+}
+
+async fn do_write_through(
+    disk: &Disk,
+    mem: &GuestMemory,
+    work: &VirtioQueueCallbackWork,
+    start_disk_sector: u64,
+) -> Result<(u32, bool), u8> {
+    do_io_with(
+        disk,
+        mem,
+        work,
+        start_disk_sector,
+        IoOperation::Write(WriteCachePolicy::WriteThrough),
+    )
+    .await
+}
+
+enum IoOperation {
+    Read,
+    Write(WriteCachePolicy),
+}
+
+async fn do_io_with(
+    disk: &Disk,
+    mem: &GuestMemory,
+    work: &VirtioQueueCallbackWork,
+    start_disk_sector: u64,
+    operation: IoOperation,
+) -> Result<(u32, bool), u8> {
+    let is_read = matches!(operation, IoOperation::Read);
     let writable = is_read;
     let total_payload = work.get_payload_length(writable);
     let skip_bytes: u64 = if !is_read {
@@ -797,14 +858,21 @@ async fn do_io(
         PagedRange::new(io_range.offset, io_range.len, &io_range.gpns).ok_or(VIRTIO_BLK_S_IOERR)?;
     let buffers = RequestBuffers::new(effective_mem, range, is_read);
 
-    if is_read {
-        disk.read_vectored(&buffers, start_disk_sector)
+    match operation {
+        IoOperation::Read => disk
+            .read_vectored(&buffers, start_disk_sector)
             .await
-            .map_err(|_| VIRTIO_BLK_S_IOERR)?;
-    } else {
-        disk.write_vectored(&buffers, start_disk_sector, false)
-            .await
-            .map_err(|_| VIRTIO_BLK_S_IOERR)?;
+            .map_err(|_| VIRTIO_BLK_S_IOERR)?,
+        IoOperation::Write(write_cache_policy) => {
+            let write_through = matches!(write_cache_policy, WriteCachePolicy::WriteThrough);
+            let fua = write_through && disk.is_fua_respected();
+            disk.write_vectored(&buffers, start_disk_sector, fua)
+                .await
+                .map_err(|_| VIRTIO_BLK_S_IOERR)?;
+            if write_through && !fua {
+                disk.sync_cache().await.map_err(|_| VIRTIO_BLK_S_IOERR)?;
+            }
+        }
     }
 
     if bounced && is_read {
@@ -831,6 +899,7 @@ fn write_status_byte(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     // ---- copy_regions tests ----
 

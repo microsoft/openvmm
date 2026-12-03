@@ -17,7 +17,7 @@ async fn livedump_core() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let (dump_read, dump_write) = pal::unix::pipe::pair()?;
+    let (dump_read, dump_write) = std::io::pipe()?;
 
     // Spawn underhill-crash to forward the crash dump to the host.
     // Give it what arguments we can, but as this is a live dump they're not quite as relevant.
