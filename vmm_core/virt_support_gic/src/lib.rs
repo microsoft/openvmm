@@ -768,6 +768,10 @@ mod gicr {
         /// Makes SGI or PPI `intid` pending, returning whether it was not
         /// already pending.
         pub fn raise(&self, intid: u32) -> bool {
+            if intid >= 32 {
+                tracelimit::warn_ratelimited!(intid, "ignoring out-of-range SGI or PPI");
+                return false;
+            }
             let mask = 1 << intid;
             self.pending.fetch_or(mask, Ordering::Relaxed) & mask == 0
         }
@@ -1537,5 +1541,16 @@ mod tests {
 
         set_sysreg(&distributor, vp1, SystemReg::ICC_DIR_EL1, 40);
         assert_eq!(ack(&distributor, vp0, true), 40);
+    }
+
+    #[test]
+    fn raise_ignores_out_of_range_intids() {
+        let (distributor, mut gicrs) = distributor(1);
+        let gicr = &mut gicrs[0];
+        gicr.raise(32);
+        gicr.raise(255);
+        assert!(!distributor.raise_ppi(vm_topology::processor::VpIndex::new(0), 64));
+        assert!(!gicr.is_pending_or_active(0));
+        assert!(!irq_pending(&distributor, gicr));
     }
 }
