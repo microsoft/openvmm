@@ -10,7 +10,7 @@ use virt::Partition;
 use virt::Processor;
 use virt::vp;
 use virt::vp::AccessVpState as _;
-use x86defs::X64_EFER_SVME;
+use x86defs::Efer;
 
 const RAX: u64 = 0x1234_5678;
 
@@ -33,7 +33,7 @@ fn refuses_restored_efer_svme_without_svm(
     // The refused restore changes no register, RAX included.
     let crafted = vp::Registers {
         rax: RAX,
-        efer: before.efer | X64_EFER_SVME,
+        efer: before.efer | Efer::new().with_svme(true).into_bits(),
         ..before
     };
     anyhow::ensure!(
