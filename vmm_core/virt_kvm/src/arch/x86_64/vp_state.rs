@@ -177,7 +177,7 @@ fn check_restored_efer(efer: u64, cpuid: &CpuidLeafSet) -> Result<(), KvmError> 
     // The lookup that KVM does for the guest CPUID's SVM: the first entry for
     // the function whose index is not significant or is 0.
     let ecx = cpuid.result(CpuidFunction::ExtendedVersionAndFeatures.0, 0, &[0; 4])[2];
-    if efer & x86defs::X64_EFER_SVME != 0 && !ExtendedVersionAndFeaturesEcx::from(ecx).svm() {
+    if x86defs::Efer::from(efer).svme() && !ExtendedVersionAndFeaturesEcx::from(ecx).svm() {
         return Err(KvmError::InvalidState(
             "EFER.SVME is set, but the guest CPUID has no SVM",
         ));
@@ -1051,11 +1051,7 @@ mod tests {
     use virt::x86::vp::MpState;
     use virt::x86::vp::PendingEvent;
     use virt::x86::vp::PendingInterruption;
-    use x86defs::X64_EFER_LMA;
-    use x86defs::X64_EFER_LME;
-    use x86defs::X64_EFER_NXE;
-    use x86defs::X64_EFER_SCE;
-    use x86defs::X64_EFER_SVME;
+    use x86defs::Efer;
     use x86defs::apic::DeliveryMode;
     use x86defs::apic::Lvt;
     use x86defs::apic::TimerMode;
@@ -1065,6 +1061,8 @@ mod tests {
     const MASKED: u32 = 1 << 16;
     /// CPUID 0x8000_0001 ECX bit 2.
     const SVM: u32 = 1 << 2;
+    /// EFER.SVME.
+    const X64_EFER_SVME: u64 = Efer::new().with_svme(true).into_bits();
 
     /// Returns CPUID function 0x8000_0001 with `ecx`, which holds SVM.
     fn extended_features(ecx: u32) -> CpuidLeaf {
@@ -1073,7 +1071,12 @@ mod tests {
 
     #[test]
     fn efer_svme_needs_svm_in_the_guest_cpuid() {
-        const LONG_MODE: u64 = X64_EFER_SCE | X64_EFER_LME | X64_EFER_LMA | X64_EFER_NXE;
+        const LONG_MODE: u64 = Efer::new()
+            .with_sce(true)
+            .with_lme(true)
+            .with_lma(true)
+            .with_nxe(true)
+            .into_bits();
 
         // KVM finds SVM in the first entry for the function whose index is not
         // significant or is 0.

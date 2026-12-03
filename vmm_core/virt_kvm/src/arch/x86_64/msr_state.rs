@@ -181,7 +181,7 @@ const VM_CR_SVMDIS: u64 = 1 << 4;
 /// only after it has set `SVMDIS` and `LOCK`, which it then keeps for the life
 /// of the vCPU.
 fn check_restorable_vm_cr(vm_cr: u64, efer: u64) -> Result<(), KvmError> {
-    if vm_cr & VM_CR_SVMDIS != 0 && efer & x86defs::X64_EFER_SVME != 0 {
+    if vm_cr & VM_CR_SVMDIS != 0 && x86defs::Efer::from(efer).svme() {
         return Err(KvmError::InvalidState(
             "a VM_CR that sets SVMDIS while EFER.SVME is set",
         ));
@@ -462,15 +462,16 @@ mod tests {
 
     #[test]
     fn a_restore_refuses_svmdis_while_efer_enables_svm() {
-        let svme = x86defs::X64_EFER_SVME;
+        let svme = x86defs::Efer::new().with_svme(true).into_bits();
+        let lme = x86defs::Efer::new().with_lme(true).into_bits();
         // SVMDIS, with or without LOCK, while EFER.SVME is clear, and any
         // other bits while it is set.
         check_restorable_vm_cr(0x10, 0).unwrap();
-        check_restorable_vm_cr(0x18, x86defs::X64_EFER_LME).unwrap();
+        check_restorable_vm_cr(0x18, lme).unwrap();
         check_restorable_vm_cr(0x0f, svme).unwrap();
         // SVMDIS while EFER.SVME is set, which no guest can hold.
         assert!(check_restorable_vm_cr(0x10, svme).is_err());
-        assert!(check_restorable_vm_cr(0x18, svme | x86defs::X64_EFER_LME).is_err());
+        assert!(check_restorable_vm_cr(0x18, svme | lme).is_err());
     }
 }
 

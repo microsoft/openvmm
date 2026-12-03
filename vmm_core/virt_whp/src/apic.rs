@@ -428,7 +428,7 @@ impl WhpProcessor<'_> {
         // The VP idles in the `rdmsr` of the idle MSR, whose index it still holds.
         let wrong_msr = mp_state == vp::MpState::Idle && rcx as u32 != hvdef::HV_X64_MSR_GUEST_IDLE;
         let start = rip.checked_sub(instruction.len() as u64).filter(|&start| {
-            let long_mode = efer & x86defs::X64_EFER_LMA != 0
+            let long_mode = x86defs::Efer::from(efer).lma()
                 && x86defs::SegmentAttributes::from(cs.Attributes).long();
             !interrupted
                 && !wrong_msr

@@ -45,11 +45,14 @@ use virt::x86::XsaveCapabilities;
 use virt::x86::vp::Xsave;
 use virt::x86::vp::XsaveError;
 use x86defs::xsave::Fxsave;
-use x86defs::xsave::X86X_XSAVE_LEGACY_FEATURES;
-use x86defs::xsave::XFEATURE_SSE;
-use x86defs::xsave::XFEATURE_X87;
-use x86defs::xsave::XFEATURE_YMM;
 use x86defs::xsave::XSAVE_LEGACY_LEN;
+use x86defs::xsave::XsaveFeatures;
+
+/// The x87, SSE, and AVX state components, and the legacy ones, x87 and SSE.
+const XFEATURE_X87: u64 = XsaveFeatures::new().with_x87(true).into_bits();
+const XFEATURE_SSE: u64 = XsaveFeatures::new().with_sse(true).into_bits();
+const XFEATURE_YMM: u64 = XsaveFeatures::new().with_ymm(true).into_bits();
+const X86X_XSAVE_LEGACY_FEATURES: u64 = XsaveFeatures::LEGACY.into_bits();
 
 /// The index of XSTATE_BV, the first word of the XSAVE header, among the 64-bit
 /// words of an area. The header follows the legacy area.
@@ -253,7 +256,11 @@ mod tests {
     use vm_topology::processor::x86::X86Topology;
     use x86defs::xsave::DEFAULT_MXCSR;
     use x86defs::xsave::INIT_FCW;
-    use x86defs::xsave::XCOMP_COMPRESSED;
+
+    /// The XCOMP_BV bit that marks a compacted XSAVE area.
+    const XCOMP_COMPRESSED: u64 = x86defs::xsave::XsaveFeatures::new()
+        .with_compacted(true)
+        .into_bits();
 
     const X87: u64 = 1 << 0;
     const SSE: u64 = 1 << 1;
@@ -939,7 +946,11 @@ mod kvm_tests {
     use x86defs::cpuid::CpuidFunction;
     use x86defs::xsave::DEFAULT_MXCSR;
     use x86defs::xsave::INIT_FCW;
-    use x86defs::xsave::XCOMP_COMPRESSED;
+
+    /// The XCOMP_BV bit that marks a compacted XSAVE area.
+    const XCOMP_COMPRESSED: u64 = x86defs::xsave::XsaveFeatures::new()
+        .with_compacted(true)
+        .into_bits();
 
     /// What KVM does with an area of one component, when it restores it alone.
     #[derive(Debug, PartialEq, Eq)]

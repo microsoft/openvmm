@@ -11,9 +11,13 @@ use virt::Processor;
 use virt::vp::AccessVpState as _;
 use virt::x86::vp::Xsave;
 use x86defs::xsave::X86X_XSAVE_LEGACY_FEATURES;
-use x86defs::xsave::XCOMP_COMPRESSED;
 use x86defs::xsave::XSAVE_LEGACY_LEN;
 use x86defs::xsave::XSAVE_VARIABLE_OFFSET;
+
+/// The XCOMP_BV bit that marks a compacted XSAVE area.
+const XCOMP_COMPRESSED: u64 = x86defs::xsave::XsaveFeatures::new()
+    .with_compacted(true)
+    .into_bits();
 
 /// The index, among the 64-bit words of an XSAVE area, of XSTATE_BV, the first
 /// word of the header, which XCOMP_BV follows.

@@ -2876,6 +2876,9 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    /// The XCOMP_BV bit that marks a compacted XSAVE area.
+    const XCOMP_COMPRESSED: u64 = XsaveFeatures::new().with_compacted(true).into_bits();
+
     /// Converts `state` to register values in `names()` order.
     fn values_of<T: HvRegisterState<HvX64RegisterName, N>, const N: usize>(
         state: &T,

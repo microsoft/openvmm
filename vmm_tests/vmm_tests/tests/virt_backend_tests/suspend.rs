@@ -337,13 +337,18 @@ fn start_guest(processor: &mut impl Processor, mode: Mode) -> anyhow::Result<()>
                 selector: 8,
                 attributes: 0xa09b,
             },
-            cr0: x86defs::X64_CR0_PG
-                | x86defs::X64_CR0_NE
-                | x86defs::X64_CR0_ET
-                | x86defs::X64_CR0_PE,
+            cr0: x86defs::Cr0::new()
+                .with_pg(true)
+                .with_ne(true)
+                .with_et(true)
+                .with_pe(true)
+                .into_bits(),
             cr3: 0,
-            cr4: x86defs::X64_CR4_PAE,
-            efer: x86defs::X64_EFER_LME | x86defs::X64_EFER_LMA,
+            cr4: x86defs::Cr4::new().with_pae(true).into_bits(),
+            efer: x86defs::Efer::new()
+                .with_lme(true)
+                .with_lma(true)
+                .into_bits(),
             rip: CODE.into(),
             rsp: STACK,
             ..registers
