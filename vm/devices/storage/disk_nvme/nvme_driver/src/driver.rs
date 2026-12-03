@@ -755,6 +755,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             .await?
         {
             Ok(s) => {
+                assert!(!self.fused_keepalive_device || s.allow_lazy_restore != Some(true));
                 let _e = span.entered();
                 tracing::info!(
                     namespaces = self
@@ -1049,6 +1050,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
         //
         // Interrupt vector 0 is shared between Admin queue and I/O queue #1.
         let allow_lazy_restore = saved_state.worker_data.allow_lazy_restore.unwrap_or(false);
+        assert!(!fused_keepalive_device || !allow_lazy_restore);
         tracing::info!(allow_lazy_restore, ?pci_id, "io queue restore strategy");
 
         let mut max_seen_qid = 1;
@@ -1979,7 +1981,7 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             io,
             qsize: worker_state.qsize,
             max_io_queues: worker_state.max_io_queues,
-            allow_lazy_restore: Some(true),
+            allow_lazy_restore: Some(false),
         })
     }
 }
