@@ -1,6 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Unit tests for FDT construction and parsing.
+//!
+//! This module provides shared fixtures and wire-format helpers. Child modules
+//! in tests/ group builder, parser, and malformed-input tests. Existing inline
+//! tests were moved into these groups to keep the expanded suite organized.
+//!
+//! These remain crate-local unit tests, not separate integration tests.
+
 extern crate std;
 
 use crate::builder::Builder;

@@ -472,6 +472,19 @@ fn cpu_tree_matches_exact_wire_bytes_without_overwriting_guard() {
     assert_eq!(&buffer.as_bytes()[len..], &[GUARD_BYTE; GUARD_SIZE]);
 }
 
+// Test: Serialize sibling CPU nodes into a buffer with extra writable capacity.
+// Expected: The returned size excludes the untouched sentinel tail.
+#[test]
+fn cpu_tree_in_oversized_buffer_preserves_unused_capacity() {
+    let mut buffer = [0u32; CPU_BUFFER_WORDS];
+    buffer.as_mut_bytes()[EXPECTED_CPU_TREE_SIZE..].fill(GUARD_BYTE);
+    let len = build_cpu_tree(buffer.as_mut_bytes(), &CPU_NODES, CPU_A_ID);
+    assert_eq!(len, EXPECTED_CPU_TREE_SIZE);
+    let parser = Parser::new(&buffer.as_bytes()[..len]).unwrap();
+    assert_eq!(parser.total_size, len);
+    assert_eq!(&buffer.as_bytes()[len..], &[GUARD_BYTE; GUARD_SIZE]);
+}
+
 // Test: Parse siblings sharing the same "reg" property name.
 // Expected: Child order and each child's distinct CPU ID are preserved.
 #[test]
@@ -503,6 +516,7 @@ fn sibling_cpu_nodes_keep_distinct_values() {
 fn rebuilding_cpu_tree_preserves_guard_and_removes_stale_child() {
     let (mut buffer, len) = cpu_tree_buffer();
     buffer.as_mut_bytes()[..len].fill(0);
+    buffer.as_mut_bytes()[EXPECTED_REBUILT_TREE_SIZE..len].fill(GUARD_BYTE);
     let rebuilt_cpu_id = 7;
     let new_len = build_cpu_tree(
         &mut buffer.as_mut_bytes()[..len],
@@ -520,5 +534,9 @@ fn rebuilding_cpu_tree_preserves_guard_and_removes_stale_child() {
     let property = first.find_property("reg").unwrap().unwrap();
     assert_eq!(property.read_u32(0).unwrap(), rebuilt_cpu_id);
     assert!(children.next().is_none());
+    assert_eq!(
+        &buffer.as_bytes()[new_len..len],
+        &[GUARD_BYTE; EXPECTED_CPU_TREE_SIZE - EXPECTED_REBUILT_TREE_SIZE]
+    );
     assert_eq!(&buffer.as_bytes()[len..], &[GUARD_BYTE; GUARD_SIZE]);
 }
