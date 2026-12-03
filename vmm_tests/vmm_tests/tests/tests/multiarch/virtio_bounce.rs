@@ -130,8 +130,19 @@ async fn virtio_net_forced_bounce(
                                     ports: Vec::new(),
                                     internal_dns: true,
                                     recv: None,
+                                    static_ipv4: None,
+                                    static_ipv6: None,
+                                    allow_host_local_access: None,
+                                    map_gateway_to_host_loopback: None,
+                                    gateway_loopback_proxy_port: None,
+                                    private_network_ingress: None,
+                                    host_loopback_ingress: false,
                                 }
                                 .into_resource(),
+                                egress_policy: None,
+                                save_restore: false,
+                                static_ipv4: None,
+                                effective_features: None,
                             }
                             .into_resource(),
                         )

@@ -591,8 +591,14 @@ while :; do sleep 1; done
                 .path()
                 .join(format!("restore-{restore_index}-ready.sock")),
         )?;
-        let (mut child, client, _stderr_task) =
-            launch_openvmm(&driver, &params, &openvmm, &rpc_path, &pidfile_path).await?;
+        let (mut child, client, _stderr_task) = launch_openvmm(
+            &driver,
+            params.log_source,
+            &openvmm,
+            &rpc_path,
+            &pidfile_path,
+        )
+        .await?;
         client
             .call()
             .start(
@@ -1067,7 +1073,7 @@ async fn restore_over_rpc(
     let pidfile_path = dir.join(format!("{name}.pid"));
     let portb_path = dir.join(format!("{name}-portb.sock"));
     let (mut child, client, _stderr_task) =
-        launch_openvmm(driver, params, openvmm, &rpc_path, &pidfile_path).await?;
+        launch_openvmm(driver, params.log_source, openvmm, &rpc_path, &pidfile_path).await?;
     client
         .call()
         .start(vmservice::Vm::CreateVm, request(&portb_path))
@@ -1530,7 +1536,7 @@ async fn create_cold_boot(
     let rpc_path = dir.join(format!("{name}-rpc.sock"));
     let pidfile_path = dir.join(format!("{name}.pid"));
     let (child, client, stderr_task) =
-        launch_openvmm(driver, params, openvmm, &rpc_path, &pidfile_path).await?;
+        launch_openvmm(driver, params.log_source, openvmm, &rpc_path, &pidfile_path).await?;
     let mut portb_path = dir.join(format!("{name}-portb.sock"));
     if let Err(status) = client
         .call()

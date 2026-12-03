@@ -146,6 +146,7 @@ async fn virtio_blk_file<A>(
                     ..Default::default()
                 }),
                 log_id: String::new(),
+                microvm_snapshot: None,
             },
         )
         .await

@@ -2526,6 +2526,7 @@ mod tests {
                 arch: None,
             },
             hypervisor: Default::default(),
+            disable_guest_memory_locking: false,
             chipset: BaseChipsetManifest::empty(),
             vmbus: None,
             vtl2_vmbus: None,

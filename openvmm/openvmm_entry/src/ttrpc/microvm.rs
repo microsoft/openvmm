@@ -823,6 +823,7 @@ pub(super) async fn create(
             distances: Vec::new(),
         },
         chipset: chipset.chipset,
+        disable_guest_memory_locking: opt.force_guest_memory_bounce,
         processor_topology: ProcessorTopologyConfig {
             proc_count: opt.processors,
             vps_per_socket: None,
