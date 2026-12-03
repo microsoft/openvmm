@@ -131,17 +131,13 @@ pub fn read_control_capability(mut file: File) -> io::Result<[u8; 32]> {
                 "control authentication input is not a one-way pipe",
             ));
         }
-        // SAFETY: `file` owns its descriptor, and F_GETFL and F_SETFL only
-        // read and change its status flags.
-        unsafe {
-            use std::os::fd::AsRawFd;
+        {
+            use nix::fcntl::FcntlArg;
+            use nix::fcntl::OFlag;
+            use nix::fcntl::fcntl;
 
-            let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
-            if flags < 0
-                || libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            let flags = OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL)?);
+            fcntl(&file, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
         }
     }
     #[cfg(windows)]
