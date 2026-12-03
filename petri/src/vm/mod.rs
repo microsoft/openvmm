@@ -1215,12 +1215,18 @@ impl<T: PetriVmmBackend> PetriVmBuilder<T> {
             );
         }
 
-        if self.boot_device_type.requires_uefi_vpci_boot() {
+        if self.boot_device_type.requires_vpci_boot() {
             self.config
                 .firmware
                 .uefi_config_mut()
-                .expect("UEFI vPCI boot support requires UEFI firmware")
+                .expect("vpci boot requires uefi")
                 .enable_vpci_boot = true;
+        } else if self.boot_device_type.requires_uefi_vpci_boot() {
+            // UEFI also boots NVMe from emulated PCIe through its vPCI boot
+            // support, which a boot without UEFI, such as Linux direct, lacks.
+            if let Some(uefi) = self.config.firmware.uefi_config_mut() {
+                uefi.enable_vpci_boot = true;
+            }
         }
 
         let builder = if let Some(boot_drive) = self.config.firmware.boot_drive(
@@ -3470,7 +3476,7 @@ impl BootDeviceType {
         )
     }
 
-    /// Whether UEFI must enable its vPCI boot support.
+    /// Whether UEFI, when it boots the VM, must enable its vPCI boot support.
     ///
     /// The firmware also uses this flag to enable NVMe boot from emulated PCIe.
     fn requires_uefi_vpci_boot(&self) -> bool {
