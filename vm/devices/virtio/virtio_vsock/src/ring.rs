@@ -42,24 +42,19 @@ impl RingBuffer {
     /// logical concatenation of `bufs`.
     ///
     /// All bytes from `offset` to the end of the slices are written.
+    /// Offsets beyond the end write nothing. The slice containing `offset`
+    /// may be advanced in place.
     ///
     /// # Panics
     ///
     /// Panics if the number of bytes to write exceeds `self.available()`.
-    pub fn write(&mut self, bufs: &[IoSlice<'_>], offset: usize) {
-        let mut skip = offset;
+    pub fn write(&mut self, mut bufs: &mut [IoSlice<'_>], offset: usize) {
+        let len = bufs.iter().map(|buf| buf.len()).sum::<usize>();
+        IoSlice::advance_slices(&mut bufs, offset.min(len));
         let mut tail = (self.head + self.len) % self.buf.len();
         let mut written = 0;
 
-        for slice in bufs {
-            let slice: &[u8] = slice;
-            if skip >= slice.len() {
-                skip -= slice.len();
-                continue;
-            }
-            let chunk = &slice[skip..];
-            skip = 0;
-
+        for chunk in bufs {
             assert!(
                 chunk.len() <= self.available() - written,
                 "write of {} bytes exceeds available space of {}",
@@ -109,10 +104,11 @@ impl RingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     /// Helper: write a single byte slice with no offset.
     fn write_bytes(ring: &mut RingBuffer, data: &[u8]) {
-        ring.write(&[IoSlice::new(data)], 0);
+        ring.write(&mut [IoSlice::new(data)], 0);
     }
 
     #[test]
@@ -169,7 +165,7 @@ mod tests {
         let mut ring = RingBuffer::new(16);
         let a = b"hello";
         let b = b" world";
-        ring.write(&[IoSlice::new(a), IoSlice::new(b)], 0);
+        ring.write(&mut [IoSlice::new(a), IoSlice::new(b)], 0);
         assert_eq!(ring.len(), 11);
 
         let buf = read_to_vec(&mut ring);
@@ -182,7 +178,7 @@ mod tests {
         // "hello world" with offset 6 => "world"
         let a = b"hello ";
         let b = b"world";
-        ring.write(&[IoSlice::new(a), IoSlice::new(b)], 6);
+        ring.write(&mut [IoSlice::new(a), IoSlice::new(b)], 6);
         assert_eq!(ring.len(), 5);
 
         let buf = read_to_vec(&mut ring);
@@ -196,7 +192,10 @@ mod tests {
         let s1 = b"ab";
         let s2 = b"cdef";
         let s3 = b"gh";
-        ring.write(&[IoSlice::new(s1), IoSlice::new(s2), IoSlice::new(s3)], 3);
+        ring.write(
+            &mut [IoSlice::new(s1), IoSlice::new(s2), IoSlice::new(s3)],
+            3,
+        );
         assert_eq!(ring.len(), 5);
 
         let buf = read_to_vec(&mut ring);
@@ -206,8 +205,44 @@ mod tests {
     #[test]
     fn write_with_offset_equal_to_total_writes_nothing() {
         let mut ring = RingBuffer::new(8);
-        ring.write(&[IoSlice::new(b"abc")], 3);
+        ring.write(&mut [IoSlice::new(b"abc")], 3);
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn write_with_offset_and_empty_slices_wraps_around() {
+        let mut ring = RingBuffer::new(8);
+        write_bytes(&mut ring, b"012345");
+        assert_eq!(read_to_vec(&mut ring), b"012345");
+
+        ring.write(
+            &mut [
+                IoSlice::new(b""),
+                IoSlice::new(b"ab"),
+                IoSlice::new(b""),
+                IoSlice::new(b"cdef"),
+                IoSlice::new(b"gh"),
+                IoSlice::new(b""),
+            ],
+            3,
+        );
+        assert_eq!(ring.len(), 5);
+        assert_eq!(read_to_vec(&mut ring), b"defgh");
+    }
+
+    #[test]
+    fn write_with_offset_beyond_total_preserves_buffer() {
+        for offset in [4, usize::MAX] {
+            let mut ring = RingBuffer::new(8);
+            write_bytes(&mut ring, b"keep");
+            ring.write(
+                &mut [IoSlice::new(b""), IoSlice::new(b"abc"), IoSlice::new(b"")],
+                offset,
+            );
+            ring.write(&mut [], offset);
+            assert_eq!(ring.len(), 4);
+            assert_eq!(read_to_vec(&mut ring), b"keep");
+        }
     }
 
     #[test]

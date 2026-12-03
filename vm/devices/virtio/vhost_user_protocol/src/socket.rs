@@ -95,8 +95,8 @@ impl VhostUserSocket {
         fds: &[impl AsFd],
     ) -> Result<(), SocketError> {
         let hdr_bytes = header.as_bytes();
-        let iov = [IoSlice::new(hdr_bytes), IoSlice::new(payload)];
-        self.send_with_fds(&iov, fds).await
+        let mut iov = [IoSlice::new(hdr_bytes), IoSlice::new(payload)];
+        self.send_with_fds(&mut iov, fds).await
     }
 
     /// Receive exactly `buf.len()` bytes, collecting any fds from the first recvmsg.
@@ -179,8 +179,8 @@ impl VhostUserSocket {
     /// Low-level async send with optional fds.
     async fn send_with_fds(
         &self,
-        iov: &[IoSlice<'_>],
-        fds: &[impl AsFd],
+        mut iov: &mut [IoSlice<'_>],
+        mut fds: &[impl AsFd],
     ) -> Result<(), SocketError> {
         assert!(
             fds.len() <= VHOST_USER_MAX_FDS,
@@ -188,48 +188,117 @@ impl VhostUserSocket {
             fds.len(),
             VHOST_USER_MAX_FDS
         );
-        let mut sent = 0;
-        let total: usize = iov.iter().map(|s| s.len()).sum();
-
         // Send all data. Fds are only attached to the first sendmsg, since
         // SCM_RIGHTS delivers them alongside the first byte of the message.
-        while sent < total {
-            let remaining_iov = build_remaining_iov(iov, sent);
-            let attach_fds = sent == 0;
-
+        while !iov.is_empty() {
             let n = poll_fn(|cx| {
                 self.socket
                     .lock()
                     .poll_io(cx, InterestSlot::Write, PollEvents::OUT, |socket| {
-                        if attach_fds {
-                            unix_socket::send_with_fds(
-                                socket.get().as_fd(),
-                                &remaining_iov,
-                                fds.iter().map(|f| f.as_fd()),
-                            )
-                        } else {
-                            unix_socket::send_with_fds(socket.get().as_fd(), &remaining_iov, [])
-                        }
+                        unix_socket::send_with_fds(
+                            socket.get().as_fd(),
+                            iov,
+                            fds.iter().map(|f| f.as_fd()),
+                        )
                     })
             })
             .await?;
-            sent += n;
+            IoSlice::advance_slices(&mut iov, n);
+            fds = &[];
         }
         Ok(())
     }
 }
 
-/// Build IoSlice entries for the remaining unsent bytes.
-fn build_remaining_iov<'a>(original: &'a [IoSlice<'a>], skip: usize) -> Vec<IoSlice<'a>> {
-    let mut remaining = skip;
-    let mut result = Vec::new();
-    for slice in original {
-        if remaining >= slice.len() {
-            remaining -= slice.len();
-        } else {
-            result.push(IoSlice::new(&slice[remaining..]));
-            remaining = 0;
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::VHOST_USER_FLAG_VERSION;
+    use crate::protocol::VhostUserRequestCode;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use pal_async::task::Spawn;
+    use std::future::Future;
+    use std::io::Read;
+    use std::io::Write;
+    use std::pin::pin;
+    use std::task::Poll;
+    use test_with_tracing::test;
+
+    #[async_test]
+    async fn test_send_empty_payload(driver: DefaultDriver) {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let sender = VhostUserSocket::new(PolledSocket::new(&driver, sender).unwrap());
+        let receiver = VhostUserSocket::new(PolledSocket::new(&driver, receiver).unwrap());
+        let header = VhostUserMsgHeader {
+            request: VhostUserRequestCode::GET_FEATURES.0,
+            flags: VHOST_USER_FLAG_VERSION,
+            size: 0,
+        };
+        let fds: [OwnedFd; 0] = [];
+        sender.send_message(&header, &[], &fds).await.unwrap();
+
+        let mut control = ScmReceiver::new(VHOST_USER_MAX_FDS);
+        let (received, payload, fds) = receiver.recv_message(&mut control).await.unwrap();
+        assert_eq!(received.as_bytes(), header.as_bytes());
+        assert!(payload.is_empty());
+        assert!(fds.is_empty());
     }
-    result
+
+    #[async_test]
+    async fn test_send_partial_payload_with_fd(driver: DefaultDriver) {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let socket = socket2::SockRef::from(&sender);
+        socket.set_send_buffer_size(4096).unwrap();
+        let payload: Vec<u8> = (0..socket.send_buffer_size().unwrap() * 4)
+            .map(|i| i as u8)
+            .collect();
+        let sender = VhostUserSocket::new(PolledSocket::new(&driver, sender).unwrap());
+        let mut receiver = PolledSocket::new(&driver, receiver).unwrap();
+        let (fd, mut peer) = UnixStream::pair().unwrap();
+        let fds = [fd];
+        let header = VhostUserMsgHeader {
+            request: VhostUserRequestCode::SET_CONFIG.0,
+            flags: VHOST_USER_FLAG_VERSION,
+            size: payload.len() as u32,
+        };
+        let mut send = pin!(sender.send_message(&header, &payload, &fds));
+        assert!(
+            poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+
+        let len = header.as_bytes().len() + payload.len();
+        let receive = driver.spawn("receive", async move {
+            let mut data = vec![0; len];
+            let mut control = ScmReceiver::new(VHOST_USER_MAX_FDS);
+            let mut fds = Vec::new();
+            let mut read = 0;
+            while read < data.len() {
+                let n = poll_fn(|cx| {
+                    receiver.poll_io(cx, InterestSlot::Read, PollEvents::IN, |receiver| {
+                        control.recv(receiver.get().as_fd(), &mut data[read..])
+                    })
+                })
+                .await
+                .unwrap();
+                assert_ne!(n, 0);
+                fds.extend(control.drain());
+                read += n;
+            }
+            (data, fds)
+        });
+
+        send.await.unwrap();
+        let (data, mut fds) = receive.await;
+        assert_eq!(&data[..header.as_bytes().len()], header.as_bytes());
+        assert_eq!(&data[header.as_bytes().len()..], payload);
+        assert_eq!(fds.len(), 1);
+        peer.write_all(b"fd").unwrap();
+        let mut received = UnixStream::from(fds.pop().unwrap());
+        let mut bytes = [0; 2];
+        received.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"fd");
+    }
 }

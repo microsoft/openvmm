@@ -368,8 +368,8 @@ impl VsockWorker {
                 // No payload, so handle the packet immediately.
                 state
                     .connections
-                    .handle_guest_tx(&self.driver, VsockPacket::new(header, &[]))
-            } else if let Some(locked) = lock_payload_data(
+                    .handle_guest_tx(&self.driver, VsockPacket::new(header, &mut []))
+            } else if let Some(mut locked) = lock_payload_data(
                 &state.memory,
                 &work.payload,
                 rw_len as u64,
@@ -378,9 +378,10 @@ impl VsockWorker {
                 LockedIoSlice::new(),
             )? {
                 // We can read the payload directly from guest memory.
-                state
-                    .connections
-                    .handle_guest_tx(&self.driver, VsockPacket::new(header, &locked.get().0))
+                state.connections.handle_guest_tx(
+                    &self.driver,
+                    VsockPacket::new(header, &mut locked.get_mut().0),
+                )
             } else {
                 // Use a temp bounce buffer if the payload couldn't be locked.
                 let mut temp_buf = vec![0u8; rw_len as usize];
@@ -395,7 +396,7 @@ impl VsockWorker {
                 }
                 state.connections.handle_guest_tx(
                     &self.driver,
-                    VsockPacket::new(header, &[IoSlice::new(&temp_buf)]),
+                    VsockPacket::new(header, &mut [IoSlice::new(&temp_buf)]),
                 )
             }
         };
