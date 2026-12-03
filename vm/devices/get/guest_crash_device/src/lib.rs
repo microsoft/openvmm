@@ -82,6 +82,8 @@ impl<M: RingMem + Unpin> GuestCrashPipe<M> {
     }
 }
 
+#[derive(Inspect)]
+#[inspect(skip)]
 enum ProtocolState {
     Init,
     DumpRequested {
@@ -102,12 +104,6 @@ enum DumpState {
         file: File,
         payload: Option<(u64, u32)>,
     },
-}
-
-impl Inspect for ProtocolState {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.ignore(); // TODO
-    }
 }
 
 impl GuestCrashDevice {
