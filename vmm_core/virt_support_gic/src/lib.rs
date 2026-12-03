@@ -42,8 +42,6 @@ mod gicd {
         #[inspect(iter_by_index)]
         active: Vec<u32>,
         #[inspect(iter_by_index)]
-        group: Vec<u32>,
-        #[inspect(iter_by_index)]
         enable: Vec<u32>,
         #[inspect(iter_by_index)]
         cfg: Vec<u32>,
@@ -62,7 +60,6 @@ mod gicd {
                 state: Mutex::new(DistributorState {
                     pending: vec![0; n],
                     active: vec![0; n],
-                    group: vec![0; n],
                     enable: vec![0; n],
                     cfg: vec![0; n * 2],
                     priority: vec![0; n * 8],
@@ -234,12 +231,7 @@ mod gicd {
                     state.enable_grp1 = ctlr.enable_grp1();
                 }
                 r if GicdRegister::IGROUPR.contains(&r.0) => {
-                    let n = (r.0 & 0x7f) / 4;
-                    if n != 0 {
-                        if let Some(group) = self.state.lock().group.get_mut(n as usize) {
-                            *group = value;
-                        }
-                    }
+                    // Secure-only register: RAZ/WI from the Non-secure view.
                 }
                 r if GicdRegister::ISENABLER.contains(&r.0) => {
                     let n = (r.0 & 0x7f) / 4;
@@ -304,6 +296,7 @@ mod gicd {
                 }
                 GicdRegister::TYPER => GicdTyper::new()
                     .with_it_lines_number(31)
+                    .with_security_extn(true)
                     .with_id_bits(5)
                     .into(),
                 GicdRegister::IIDR => 0,
@@ -313,18 +306,12 @@ mod gicd {
                     GicdCtlr::new()
                         .with_enable_grp0(state.enable_grp0)
                         .with_enable_grp1(state.enable_grp1)
-                        .with_ds(true)
                         .with_are(true)
                         .into()
                 }
                 r if GicdRegister::IGROUPR.contains(&r.0) => {
-                    let n = (r.0 & 0x7f) / 4;
-                    self.state
-                        .lock()
-                        .group
-                        .get(n as usize)
-                        .copied()
-                        .unwrap_or(0)
+                    // Secure-only register: RAZ/WI from the Non-secure view.
+                    0
                 }
                 r if GicdRegister::ICENABLER.contains(&r.0)
                     || GicdRegister::ISENABLER.contains(&r.0) =>
@@ -535,8 +522,6 @@ mod gicr {
         #[inspect(hex)]
         active: u32,
         #[inspect(hex)]
-        group: u32,
-        #[inspect(hex)]
         enable: u32,
         #[inspect(hex)]
         ppi_cfg: u32,
@@ -705,7 +690,8 @@ mod gicr {
 
         fn sgi_read32(&self, address: GicrSgiRegister) -> Option<u32> {
             let v = match address {
-                GicrSgiRegister::IGROUPR0 => self.mutable.lock().group,
+                // Secure-only register: RAZ/WI from the Non-secure view.
+                GicrSgiRegister::IGROUPR0 => 0,
                 GicrSgiRegister::ICACTIVER0 | GicrSgiRegister::ISACTIVER0 => {
                     self.mutable.lock().active
                 }
@@ -732,7 +718,7 @@ mod gicr {
 
         fn sgi_write32(&self, address: GicrSgiRegister, data: u32) -> bool {
             match address {
-                GicrSgiRegister::IGROUPR0 => self.mutable.lock().group = data,
+                GicrSgiRegister::IGROUPR0 => {}
                 GicrSgiRegister::ISACTIVER0 => self.mutable.lock().active |= data,
                 GicrSgiRegister::ICACTIVER0 => self.mutable.lock().active &= !data,
                 GicrSgiRegister::ISENABLER0 => self.mutable.lock().enable |= data,
@@ -760,7 +746,6 @@ mod gicr {
                 last,
                 mutable: Mutex::new(SharedMutState {
                     active: 0,
-                    group: 0,
                     enable: 0,
                     ppi_cfg: 0,
                     priority: [0; 8],
@@ -786,7 +771,7 @@ mod gicr {
                 return false;
             }
             let state = self.shared.mutable.lock();
-            (pending & !state.active & state.enable & state.group) != 0
+            (pending & !state.active & state.enable) != 0
         }
 
         pub fn is_pending_or_active(&self, intid: u32) -> bool {
@@ -910,6 +895,36 @@ mod tests {
                 assert_eq!(distributor.ack(&mut redistributor, true), 1023);
             }
         }
+    }
+
+    #[test]
+    fn non_secure_view_keeps_interrupts_in_group1() {
+        let (distributor, redistributor) = spi(39, true);
+        let mut word = [0u8; 4];
+
+        // Two Security states, seen from the Non-secure side.
+        assert!(distributor.read(u64::from(GicdRegister::TYPER.0), &mut word));
+        assert!(aarch64defs::gic::GicdTyper::from(u32::from_le_bytes(word)).security_extn());
+        assert!(distributor.read(u64::from(GicdRegister::CTLR.0), &mut word));
+        assert!(!aarch64defs::gic::GicdCtlr::from(u32::from_le_bytes(word)).ds());
+
+        // The group registers are RAZ/WI, and interrupts stay in Group 1, so an
+        // SGI is delivered without the guest configuring its group.
+        let gicd_igroupr1 = u64::from(GicdRegister::IGROUPR.start) + 4;
+        assert!(distributor.write(gicd_igroupr1, &0u32.to_le_bytes()));
+        assert!(distributor.read(gicd_igroupr1, &mut word));
+        assert_eq!(word, [0; 4]);
+        let sgi_base = 0x20000 + 0x10000;
+        let igroupr0 = sgi_base + u64::from(aarch64defs::gic::GicrSgiRegister::IGROUPR0.0);
+        assert!(distributor.write(igroupr0, &0u32.to_le_bytes()));
+        assert!(distributor.read(igroupr0, &mut word));
+        assert_eq!(word, [0; 4]);
+
+        let isenabler0 = sgi_base + u64::from(aarch64defs::gic::GicrSgiRegister::ISENABLER0.0);
+        assert!(distributor.write(isenabler0, &(1u32 << 2).to_le_bytes()));
+        let mut redistributor = redistributor;
+        redistributor.raise(2);
+        assert!(distributor.irq_pending(&redistributor));
     }
 
     #[test]
