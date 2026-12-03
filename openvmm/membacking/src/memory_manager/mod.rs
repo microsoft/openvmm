@@ -4,6 +4,8 @@
 //! OpenVMM's memory manager.
 
 mod device_memory;
+#[cfg(target_os = "linux")]
+mod prefault;
 
 pub use device_memory::DeviceMemoryMapper;
 
@@ -76,6 +78,9 @@ struct RamBacking {
     ranges: Vec<MemoryRange>,
     /// Prefetch pages at build time.
     prefetch: bool,
+    /// Keep explicit HugeTLB mappings intact when prefaulting.
+    #[cfg(target_os = "linux")]
+    hugetlb: bool,
     /// THP is enabled for this backing.
     transparent_hugepages: bool,
     /// Host NUMA node for this backing. `None` means OS default placement.
@@ -551,6 +556,8 @@ impl GuestMemoryBuilder {
                     file_mapping_mode: FileMappingMode::Shared,
                     ranges: req.ranges,
                     prefetch: req.prefetch,
+                    #[cfg(target_os = "linux")]
+                    hugetlb: false,
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
                 });
@@ -611,6 +618,8 @@ impl GuestMemoryBuilder {
                 // force it on for hugepage-backed RAM. (Linux hugetlb faults the
                 // whole large page on first touch, so this is not needed there.)
                 prefetch: req.prefetch || (cfg!(windows) && req.hugepages),
+                #[cfg(target_os = "linux")]
+                hugetlb: req.hugepages,
                 // Transparent huge pages are advisory and best-effort; they
                 // apply to shmem (memfd) mappings on Linux. Explicit hugetlb
                 // backings are already huge, so suppress THP there.
@@ -651,6 +660,8 @@ impl GuestMemoryBuilder {
 
         // Build RAM regions from each backing's ranges.
         let mut ram_regions = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut prefault_regions = Vec::new();
         for backing in &backings {
             let mut file_offset = 0u64;
             for range in &backing.ranges {
@@ -734,20 +745,18 @@ impl GuestMemoryBuilder {
                             error,
                         })?;
 
-                    // Populate the primary mapping once, not when secondary mappers replay it.
                     #[cfg(target_os = "linux")]
-                    if backing.prefetch {
-                        va_mapper.populate_write(*sub_range).map_err(|error| {
-                            MemoryBuildError::RamPrefault {
-                                backing: match (&backing.mappable, backing.file_mapping_mode) {
-                                    (None, _) => "anonymous",
-                                    (Some(_), FileMappingMode::Shared) => "shared",
-                                    (Some(_), FileMappingMode::CopyOnWrite) => "copy-on-write",
-                                },
-                                range: *sub_range,
-                                error,
-                            }
-                        })?;
+                    if backing.prefetch && !sub_range.is_empty() {
+                        prefault_regions.push(prefault::Region {
+                            range: *sub_range,
+                            node: backing.host_numa_node,
+                            hugetlb: backing.hugetlb,
+                            backing: match (&backing.mappable, backing.file_mapping_mode) {
+                                (None, _) => "anonymous",
+                                (Some(_), FileMappingMode::Shared) => "shared",
+                                (Some(_), FileMappingMode::CopyOnWrite) => "copy-on-write",
+                            },
+                        });
                     }
 
                     ram_regions.push(RamRegion {
@@ -758,6 +767,10 @@ impl GuestMemoryBuilder {
                 }
             }
         }
+
+        // All primary mappings and their memory policies must exist before first touch.
+        #[cfg(target_os = "linux")]
+        prefault::populate(prefault_regions, |range| va_mapper.populate_write(range))?;
 
         let gm = GuestMemoryManager {
             guest_ram: backings,

@@ -36,6 +36,18 @@ impl CpuSet {
         self.0.len() * 8
     }
 
+    /// Retains only CPUs that are also in `other`.
+    pub fn intersect_with(&mut self, other: &Self) {
+        for (word, allowed) in self.0.iter_mut().zip(&other.0) {
+            *word &= allowed;
+        }
+    }
+
+    /// Number of logical CPUs in the set.
+    pub fn count(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
     /// Gets a pointer for use with syscalls.
     pub fn as_ptr(&self) -> *const libc::cpu_set_t {
         self.0.as_ptr().cast()
@@ -158,7 +170,7 @@ pub fn num_procs() -> u32 {
         // accordingly.
         let mut set = CpuSet::new();
         get_current_thread_affinity(&mut set).unwrap();
-        set.0.iter().map(|x| x.count_ones()).sum()
+        set.count() as u32
     })
 }
 
@@ -216,5 +228,18 @@ mod tests {
         assert_eq!(set.is_set(4), false);
         assert_eq!(set.is_set(5), true);
         assert_eq!(set.is_set(6), false);
+    }
+
+    #[test]
+    fn restrict_node_to_allowed_cpus() {
+        let mut allowed = super::CpuSet::new();
+        allowed.set_mask_list("1,3-4").unwrap();
+        let mut node = super::CpuSet::new();
+        node.set_mask_list("0-2").unwrap();
+        node.intersect_with(&allowed);
+        assert_eq!(node.count(), 1);
+        assert!(node.is_set(1));
+        node.intersect_with(&super::CpuSet::new());
+        assert_eq!(node.count(), 0);
     }
 }

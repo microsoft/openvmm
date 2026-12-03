@@ -60,6 +60,17 @@ Prefetch is off by default.
   pin pages, select the page size, or install the hypervisor's second-stage
   page tables.
 
+  Initial RAM ranges share one prefault worker budget based on available host
+  parallelism, not the guest vCPU count. A range can use at most one worker
+  per full 4 GiB, or one worker if it is smaller. Small ranges can share a
+  worker when the budget is limited. Each worker prefaults its contiguous slice
+  of a RAM range in one call; separate mappings are never combined. For a
+  backing bound to a host NUMA node,
+  workers use CPUs on that node within the caller's allowed CPU set. If none
+  are local, the caller prefaults it without changing its memory policy.
+  Explicit HugeTLB mappings are prefaulted serially. Workers finish setup
+  before starting together, and all finish before the guest runs.
+
   With `file=<PATH>` on disk, prefetch allocates space for the entire shared
   guest RAM mapping, including holes in a sparse file. This checks at VM
   creation that the filesystem can supply the space. It also marks every
