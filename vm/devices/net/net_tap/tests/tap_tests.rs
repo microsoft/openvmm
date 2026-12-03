@@ -673,6 +673,26 @@ mod tap_tests {
             assert_eq!(u16::from_be_bytes([got[18], got[19]]), 20 + 8000);
         }
 
+        // IPv4 total length and header checksum, zeroed as NDIS leaves them on a segmentation
+        // send whose driver asks for no IPv4 header checksum and leaves both version flags
+        // clear. Segmentation alone has the header repaired.
+        let mut frame = ip_frame(false, TCP, 20, 8000);
+        frame[16..18].fill(0);
+        frame[24..26].fill(0);
+        let meta = TxMetadata {
+            flags: TxFlags::new()
+                .with_offload_tcp_checksum(true)
+                .with_offload_tcp_segmentation(true),
+            l3_len: 20,
+            l4_len: 20,
+            max_segment_size: 1000,
+            ..Default::default()
+        };
+        for got in tx_each_inline_tag_shape(queue, &mut pool, &mem, &host, &frame, &meta) {
+            assert_eq!(u16::from_be_bytes([got[16], got[17]]), 20 + 20 + 8000);
+            assert_eq!(fold_checksum(sum_words(&got[14..34])), 0xffff, "valid");
+        }
+
         // The pseudo-header seed of a segmentation send, from a length-less one.
         let frame = ip_frame(false, TCP, 20, 8000);
         let meta = TxMetadata {
@@ -688,8 +708,11 @@ mod tap_tests {
         let seed = fold_checksum(sum_words(&frame[26..34]) + u32::from(TCP) + 20 + 8000);
         for got in tx_each_inline_tag_shape(queue, &mut pool, &mem, &host, &frame, &meta) {
             assert_eq!(u16::from_be_bytes([got[50], got[51]]), seed);
-            // No IPv6 fixup reaches an IPv4 header.
-            assert_eq!(got[14..34], frame[14..34]);
+            // The IPv4 header gains a valid checksum and keeps every other field: no IPv6 fixup
+            // reaches it.
+            assert_eq!(got[14..24], frame[14..24]);
+            assert_eq!(got[26..34], frame[26..34]);
+            assert_eq!(fold_checksum(sum_words(&got[14..34])), 0xffff, "valid");
         }
 
         // Behind the tags is no IP: the fixups change nothing, whatever the flags claim. Only

@@ -457,9 +457,9 @@ fn ip_header(packet: &[u8]) -> Option<IpHeader> {
 /// valid range per RFC 791) and bounded by the packet length.
 ///
 /// The virtio net header has no way to request IPv4 header checksum offload,
-/// and in bridged configurations the kernel does not recompute it. When
-/// netvsp (Windows/NDIS guests) sets `offload_ip_header_checksum`, we must
-/// compute it in software before handing the frame to TAP.
+/// and in bridged configurations the kernel does not recompute it. When a
+/// frontend sets `offload_ip_header_checksum`, or sends a segmentation frame,
+/// we must compute it in software before handing the frame to TAP.
 fn fixup_ipv4_header_checksum(packet: &mut [u8], l2_len: usize) {
     // Need at least the minimum IPv4 header to read IHL.
     if packet.len() < l2_len + 20 {
@@ -738,10 +738,12 @@ fn prepare_tx_frame(packet: &mut [u8], meta: &TxMetadata) -> VirtioNetHdr {
     if let Some(IpHeader { offset, version }) = ip {
         match version {
             // The virtio net header cannot request IPv4 header checksum offload, so compute it
-            // here. This also covers NDIS LSO frames, where the guest zeroes the checksum: the
+            // here. Do it for every segmentation frame too, whether or not the checksum was
+            // asked for: NDIS LSO guests zero the total length and checksum, and a driver that
+            // lays a tag into the frame may set neither the checksum bit nor a version bit. The
             // host validates the IPv4 header when the frame enters its IP stack or a
-            // br_netfilter bridge, before segmentation, and drops it if the checksum is wrong.
-            IpVersion::V4 if meta.flags.offload_ip_header_checksum() => {
+            // br_netfilter bridge, before segmentation, and drops it if the header is wrong.
+            IpVersion::V4 if meta.flags.offload_ip_header_checksum() || segmentation => {
                 fixup_ipv4_header_checksum(packet, offset);
             }
             // NDIS LSO guests zero the IPv6 payload length too, and the host's IPv6 input
@@ -1118,24 +1120,29 @@ mod tests {
         }
     }
 
+    /// The IPv4 header is repaired for segmentation whether or not its checksum was asked for.
     #[test]
     fn prepare_tx_frame_fixes_tagged_ipv4_segmentation() {
-        let mut frame = tagged_tcp_frame(ETH_P_IP, &ipv4_header());
-        let meta = tso_meta(TxFlags::new().with_offload_ip_header_checksum(true));
-        let hdr = prepare_tx_frame(&mut frame, &meta);
-        assert_eq!(hdr.gso_type.protocol(), VirtioNetHdrGsoProtocol::TCPV4);
-        let ip = &frame[18..38];
-        assert_eq!(ip[2..4], 140u16.to_be_bytes());
-        let mut sum: u32 = ip
-            .chunks(2)
-            .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
-            .sum();
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
+        for flags in [
+            TxFlags::new().with_offload_ip_header_checksum(true),
+            TxFlags::new(),
+        ] {
+            let mut frame = tagged_tcp_frame(ETH_P_IP, &ipv4_header());
+            let hdr = prepare_tx_frame(&mut frame, &tso_meta(flags));
+            assert_eq!(hdr.gso_type.protocol(), VirtioNetHdrGsoProtocol::TCPV4);
+            let ip = &frame[18..38];
+            assert_eq!(ip[2..4], 140u16.to_be_bytes());
+            let mut sum: u32 = ip
+                .chunks(2)
+                .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+                .sum();
+            while sum >> 16 != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            assert_eq!(sum, 0xffff);
+            // 0x0a00 + 0x0001 + 0x0a00 + 0x0002 + protocol 6 + TCP length 120.
+            assert_eq!(frame[54..56], 0x1481u16.to_be_bytes());
         }
-        assert_eq!(sum, 0xffff);
-        // 0x0a00 + 0x0001 + 0x0a00 + 0x0002 + protocol 6 + TCP length 120.
-        assert_eq!(frame[54..56], 0x1481u16.to_be_bytes());
     }
 
     #[test]
