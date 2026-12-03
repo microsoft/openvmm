@@ -53,8 +53,10 @@ use std::ops::Range;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
@@ -209,7 +211,8 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
                 .vps_arch()
                 .map(|vp_info| HvfVpInner {
                     needs_yield: NeedsYield::new(),
-                    vcpu: (!0).into(),
+                    vcpu: RwLock::new(!0),
+                    in_vcpu_run: false.into(),
                     message_queues: hv1_emulator::message_queues::MessageQueues::new(),
                     waker: Default::default(),
                     vp_info,
@@ -298,7 +301,15 @@ impl virt::Partition for HvfPartition {
     fn request_yield(&self, vp_index: VpIndex) {
         let vp = &self.inner.vps[vp_index.index() as usize];
         if vp.needs_yield.request_yield() {
-            vp.cancel_run();
+            // Pairs with the fence before `hv_vcpu_run`: either the VP observes
+            // the yield request before calling it, or this observes
+            // `in_vcpu_run` and forces an exit. Per `hv_vcpu.h`, an exit
+            // requested before `hv_vcpu_run` makes that call return without
+            // entering the guest, so the exit is never lost.
+            fence(Ordering::SeqCst);
+            if vp.in_vcpu_run.load(Ordering::Relaxed) {
+                vp.cancel_run();
+            }
         }
     }
 }
@@ -553,8 +564,12 @@ struct HvfVpInner {
     #[inspect(skip)]
     needs_yield: NeedsYield,
     vp_info: Aarch64VpInfo,
+    /// The HVF vCPU ID, or `!0` while there is no vCPU. Forcing an exit holds
+    /// this for read so that the vCPU cannot be destroyed concurrently.
     #[inspect(skip)]
-    vcpu: AtomicU64,
+    vcpu: RwLock<u64>,
+    /// Set from just before `hv_vcpu_run` until it returns.
+    in_vcpu_run: AtomicBool,
     message_queues: hv1_emulator::message_queues::MessageQueues,
     #[inspect(skip)]
     waker: RwLock<Option<Waker>>,
@@ -568,17 +583,22 @@ struct CpuOnState {
 }
 
 impl HvfVpInner {
+    /// Forces the vCPU to exit `hv_vcpu_run`, or to return from its next run
+    /// immediately if it is not running.
     fn cancel_run(&self) {
-        let vcpu: u64 = self.vcpu.load(Ordering::SeqCst);
-        if vcpu != !0 {
-            // SAFETY: `&vcpu` points to a list of vcpu IDs of length 1.
-            if let Err(err) = unsafe { abi::hv_vcpus_exit(&vcpu, 1) }.chk() {
+        let vcpu = self.vcpu.read();
+        if *vcpu != !0 {
+            // SAFETY: `vcpu` points to one HVF vCPU ID, which the read lock
+            // keeps from being destroyed.
+            if let Err(err) = unsafe { abi::hv_vcpus_exit(&*vcpu, 1) }.chk() {
                 tracelimit::error_ratelimited!(?err, "failed to force HVF vCPU exit");
             }
         }
     }
 
     fn wake(&self) {
+        // Before the VP's first poll there is no waker, but then the VP has not
+        // run yet and will observe the new state when it does.
         if let Some(waker) = &*self.waker.read() {
             waker.wake_by_ref();
         }
@@ -694,7 +714,7 @@ impl BindProcessor for HvfProcessorBinder {
         vcpu.set_sys_reg(abi::HvSysReg::MPIDR_EL1, inner.vp_info.mpidr.into())?;
 
         // Store the vcpu index in the partition.
-        inner.vcpu.store(vcpu.vcpu, Ordering::Relaxed);
+        *inner.vcpu.write() = vcpu.vcpu;
 
         let mut vp = HvfProcessor {
             partition: &self.partition,
@@ -1122,7 +1142,8 @@ impl HvfProcessor<'_> {
 impl Drop for HvfProcessor<'_> {
     fn drop(&mut self) {
         let waker = self.inner.waker.write().take();
-        self.inner.vcpu.store(!0, Ordering::SeqCst);
+        // Wait out any in-flight `cancel_run` before the vCPU is destroyed.
+        *self.inner.vcpu.write() = !0;
         drop(waker);
     }
 }
@@ -1284,10 +1305,20 @@ impl<'p> Processor for HvfProcessor<'p> {
                 }
             }
 
+            // Pairs with the fence in `request_yield`: either this observes a
+            // yield request, or the requester observes `in_vcpu_run` and forces
+            // `hv_vcpu_run` to exit.
+            self.inner.in_vcpu_run.store(true, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            if self.inner.needs_yield.is_yield_requested() {
+                self.inner.in_vcpu_run.store(false, Ordering::Relaxed);
+                continue;
+            }
+
             // SAFETY: we are not concurrently accessing `exit`.
-            unsafe { abi::hv_vcpu_run(self.vcpu.vcpu) }
-                .chk()
-                .map_err(|err| dev.fatal_error(err.into()))?;
+            let result = unsafe { abi::hv_vcpu_run(self.vcpu.vcpu) }.chk();
+            self.inner.in_vcpu_run.store(false, Ordering::Release);
+            result.map_err(|err| dev.fatal_error(err.into()))?;
 
             match self.vcpu.exit.reason {
                 abi::HvExitReason::CANCELED => {
