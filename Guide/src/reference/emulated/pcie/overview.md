@@ -142,11 +142,12 @@ a GICv3 ITS or a GICv2m MSI frame, depending on the platform:
 The v2m pool is shared by endpoints and PCIe root ports. Windows drivers can
 reserve every advertised MSI-X entry: a 64-entry endpoint plus one root-port
 MSI needs at least 65 SPIs, or Windows reports Code 12 (insufficient resources).
-When constructing a VM programmatically, size `GicMsiConfig::V2m.spi_count`
-for the complete topology rather than only the endpoint's active queues.
+Size the pool for the complete topology rather than only the endpoint's
+active queues: with `--gic-msi v2m:<count>` on the command line, or
+`GicMsiConfig::V2m.spi_count` when constructing a VM programmatically.
 
 The MSI controller can be overridden with the `--gic-msi`
-CLI option (`auto`, `its`, or `v2m`).
+CLI option (`auto`, `its`, `v2m`, or `v2m:<count>`).
 
 ### Implementation notes
 

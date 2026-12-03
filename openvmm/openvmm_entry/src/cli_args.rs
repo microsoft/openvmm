@@ -685,7 +685,11 @@ options:
     #[clap(long, default_value = "auto", value_parser = parse_x2apic)]
     pub x2apic: X2ApicConfig,
 
-    /// configure PCIe MSI controller for aarch64 (auto | its | v2m)
+    /// configure PCIe MSI controller for aarch64 (auto | its | v2m[:<count>])
+    ///
+    /// `v2m:<count>` reserves `<count>` SPIs for GICv2m MSIs instead of the
+    /// default 64. Windows drivers can reserve every MSI-X entry a device
+    /// advertises, so size the pool for all PCIe devices and root ports.
     #[cfg(guest_arch = "aarch64")]
     #[clap(long, default_value = "auto")]
     pub gic_msi: GicMsiCli,
@@ -3373,7 +3377,7 @@ pub enum Vtl0LateMapPolicyCli {
 }
 
 /// PCIe MSI controller selection for aarch64.
-#[derive(Debug, Copy, Clone, Default, ValueEnum)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub enum GicMsiCli {
     /// Use ITS when available, fall back to GICv2m.
     #[default]
@@ -3381,7 +3385,35 @@ pub enum GicMsiCli {
     /// Force GICv3 ITS (LPI-based MSIs).
     Its,
     /// Force GICv2m (SPI-based MSIs).
-    V2m,
+    V2m {
+        /// The number of SPIs to reserve for MSIs, or `None` for the
+        /// platform default.
+        spi_count: Option<u32>,
+    },
+}
+
+impl FromStr for GicMsiCli {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let r = match s {
+            "auto" => Self::Auto,
+            "its" => Self::Its,
+            "v2m" => Self::V2m { spi_count: None },
+            _ => {
+                let count = s
+                    .strip_prefix("v2m:")
+                    .ok_or("expected auto, its, v2m, or v2m:<count>")?;
+                let spi_count = count
+                    .parse::<std::num::NonZeroU32>()
+                    .map_err(|_| format!("invalid GICv2m SPI count: {count:?}"))?;
+                Self::V2m {
+                    spi_count: Some(spi_count.get()),
+                }
+            }
+        };
+        Ok(r)
+    }
 }
 
 #[derive(Debug, Copy, Clone, ValueEnum)]
@@ -4318,6 +4350,26 @@ mod tests {
                     | (ProvisionCondition::OnFailure, ProvisionCondition::OnFailure)
                     | (ProvisionCondition::Single, ProvisionCondition::Single)
             ));
+        }
+    }
+
+    #[test]
+    fn test_parse_gic_msi() {
+        for (arg, expected) in [
+            ("auto", GicMsiCli::Auto),
+            ("its", GicMsiCli::Its),
+            ("v2m", GicMsiCli::V2m { spi_count: None }),
+            (
+                "v2m:128",
+                GicMsiCli::V2m {
+                    spi_count: Some(128),
+                },
+            ),
+        ] {
+            assert_eq!(arg.parse::<GicMsiCli>().unwrap(), expected, "{arg}");
+        }
+        for arg in ["", "v2m:", "v2m:0", "v2m:-1", "v2m:x", "its:4", "v2m128"] {
+            assert!(arg.parse::<GicMsiCli>().is_err(), "{arg}");
         }
     }
 
