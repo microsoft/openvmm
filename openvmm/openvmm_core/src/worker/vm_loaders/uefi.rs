@@ -7,10 +7,6 @@ use hvdef::HV_PAGE_SIZE;
 use loader::importer::Register;
 use loader::uefi::IMAGE_SIZE;
 use loader::uefi::config;
-use loader::uefi::firmware_version::INTERFACE_MAXIMUM_MAJOR;
-use loader::uefi::firmware_version::INTERFACE_MINIMUM_MAJOR;
-use loader::uefi::firmware_version::INTERFACE_MINIMUM_MINOR;
-use loader::uefi::firmware_version::interface_is_compatible;
 use openvmm_defs::config::UefiConsoleMode;
 use std::io::Read;
 use std::io::Seek;
@@ -27,22 +23,12 @@ pub enum Error {
     Firmware(#[source] std::io::Error),
     #[error("uefi loader error")]
     Loader(#[source] loader::uefi::Error),
-    #[error("invalid UEFI firmware version information")]
-    FirmwareVersion(#[source] loader::uefi::firmware_version::Error),
-    #[error(
-        "incompatible UEFI firmware interface version {actual_major}.{actual_minor}; expected major {minimum_major} through {maximum_major}, minor {minimum_minor} or newer"
-    )]
-    IncompatibleFirmwareVersion {
-        actual_major: u16,
-        actual_minor: u16,
-        minimum_major: u16,
-        maximum_major: u16,
-        minimum_minor: u16,
-    },
     #[error("failed to build PCIe ACPI tables")]
     PcieAcpi(#[source] vmm_core::acpi_builder::PcieAcpiBuildError),
     #[error("SMBIOS field `{0}` cannot be configured on UEFI boot")]
     UnsupportedSmbiosField(&'static str),
+    #[error("invalid UEFI firmware version information")]
+    FirmwareVersion(#[source] loader::uefi::firmware_version::Error),
     #[cfg(guest_arch = "aarch64")]
     #[error("UEFI boot with GICv2 is not supported")]
     GicV2NotSupported,
@@ -142,77 +128,6 @@ fn check_timer_interface(image: &[u8]) -> Result<(), Error> {
     }
 }
 
-fn check_firmware_version(image: &[u8], force: bool) -> Result<(), Error> {
-    let version = match loader::uefi::firmware_version::find_in_firmware_image(image) {
-        Ok(Some(version)) => version,
-        Ok(None) => {
-            tracing::warn!("UEFI firmware does not contain version information");
-            return Ok(());
-        }
-        Err(error) if force => {
-            tracing::warn!(
-                error = &error as &dyn std::error::Error,
-                "UEFI firmware version information is invalid; continuing because force_firmware_version is set"
-            );
-            return Ok(());
-        }
-        Err(error) => return Err(Error::FirmwareVersion(error)),
-    };
-
-    tracing::info!(
-        release = version.base_version,
-        interface = format_args!(
-            "{}.{}",
-            version.interface_version_major, version.interface_version_minor
-        ),
-        commit = format_args!(
-            "{}{}",
-            version.git_commit,
-            if version.flags & uefi_specs::hyperv::firmware_version::FLAG_DIRTY != 0 {
-                "-dirty"
-            } else {
-                ""
-            },
-        ),
-        official = version.flags & uefi_specs::hyperv::firmware_version::FLAG_OFFICIAL != 0,
-        "mu_msvm UEFI firmware version",
-    );
-    tracing::debug!(
-        struct_version = version.struct_version,
-        header_size = version.header_size,
-        flags = version.flags,
-        "UEFI firmware version record"
-    );
-
-    if !interface_is_compatible(
-        version.interface_version_major,
-        version.interface_version_minor,
-    ) {
-        if force {
-            tracing::warn!(
-                actual_interface = format_args!(
-                    "{}.{}",
-                    version.interface_version_major, version.interface_version_minor
-                ),
-                required_interface = format_args!(
-                    "major {}..={}, minor {}+",
-                    INTERFACE_MINIMUM_MAJOR, INTERFACE_MAXIMUM_MAJOR, INTERFACE_MINIMUM_MINOR
-                ),
-                "UEFI firmware interface is incompatible; continuing because force_firmware_version is set"
-            );
-        } else {
-            return Err(Error::IncompatibleFirmwareVersion {
-                actual_major: version.interface_version_major,
-                actual_minor: version.interface_version_minor,
-                minimum_major: INTERFACE_MINIMUM_MAJOR,
-                maximum_major: INTERFACE_MAXIMUM_MAJOR,
-                minimum_minor: INTERFACE_MINIMUM_MINOR,
-            });
-        }
-    }
-    Ok(())
-}
-
 /// All inputs needed by [`load_uefi`].
 pub struct LoadUefiParams<'a> {
     pub firmware: &'a std::fs::File,
@@ -261,7 +176,6 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         loaded_image.as_slice()
     };
 
-    check_firmware_version(image, settings.force_firmware_version)?;
     if timer.is_some() {
         check_timer_interface(image)?;
     }
@@ -415,6 +329,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         image,
         loader::uefi::ConfigType::ConfigBlob(cfg),
         settings.hv,
+        settings.force_firmware_version,
     )
     .map_err(Error::Loader)?;
 
@@ -583,7 +498,6 @@ mod tests {
     fn timer_profile_requires_an_advertised_interface() {
         for interface in [None, Some((1, 0)), Some((2, 0)), Some((3, 1))] {
             let image = firmware_image(interface);
-            assert!(check_firmware_version(&image, true).is_ok());
             assert!(matches!(
                 check_timer_interface(&image),
                 Err(Error::TimerInterface)
@@ -727,64 +641,5 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.complete().len() > baseline);
-    }
-
-    #[test]
-    fn firmware_version_validation_policy() {
-        assert!(check_firmware_version(&firmware_image(Some((1, 0))), false).is_ok());
-        assert!(check_firmware_version(&firmware_image(Some((2, 0))), false).is_ok());
-        assert!(check_firmware_version(&firmware_image(Some((2, 1))), false).is_ok());
-
-        let incompatible = firmware_image(Some((3, 0)));
-        assert!(matches!(
-            check_firmware_version(&incompatible, false),
-            Err(Error::IncompatibleFirmwareVersion {
-                actual_major: 3,
-                actual_minor: 0,
-                minimum_major: 1,
-                maximum_major: 2,
-                minimum_minor: 0,
-            })
-        ));
-        assert!(check_firmware_version(&incompatible, true).is_ok());
-
-        let mut malformed = firmware_image(Some((1, 0)));
-        let signature_offset = FIRMWARE_VOLUME_OFFSET
-            + size_of::<firmware_volume::FirmwareVolumeHeader>().next_multiple_of(8)
-            + size_of::<firmware_volume::FfsFileHeader>()
-            + size_of::<firmware_volume::CommonSectionHeader>();
-        malformed[signature_offset] = 0;
-        assert!(matches!(
-            check_firmware_version(&malformed, false),
-            Err(Error::FirmwareVersion(
-                loader::uefi::firmware_version::Error::InvalidSignature
-            ))
-        ));
-        assert!(check_firmware_version(&malformed, true).is_ok());
-
-        let missing = firmware_image(None);
-        assert!(check_firmware_version(&missing, false).is_ok());
-        assert!(check_firmware_version(&missing, true).is_ok());
-    }
-
-    #[test]
-    #[cfg(guest_arch = "aarch64")]
-    fn firmware_version_validation_in_split_layout() {
-        for (interface, compatible) in [(None, true), (Some((1, 0)), true), (Some((3, 0)), false)] {
-            let mut image = firmware_image(None);
-            image.resize(0x200000, 0xff);
-            image[0x1000 + 32..0x1000 + 40].copy_from_slice(&0x1ff000_u64.to_le_bytes());
-            image.extend_from_slice(&firmware_image(interface)[0x1000..]);
-            let result = check_firmware_version(&image, false);
-            if compatible {
-                assert!(result.is_ok(), "{result:?}");
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(Error::IncompatibleFirmwareVersion { .. })
-                ));
-            }
-            assert!(check_firmware_version(&image, true).is_ok());
-        }
     }
 }
