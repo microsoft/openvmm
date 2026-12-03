@@ -3,6 +3,7 @@
 
 use crate::AsyncFile;
 use crate::AsyncFileExt;
+use crate::cache::PageKey;
 use crate::create::{self, CreateParams};
 use crate::error::VhdxIoError;
 use crate::error::VhdxIoErrorInner;
@@ -15,6 +16,7 @@ use crate::io::ReadRange;
 use crate::io::WriteRange;
 use crate::open::VhdxFile;
 use crate::region;
+use crate::sector_bitmap::SBM_TAG;
 use crate::tests::support::InMemoryFile;
 use crate::tests::support::IoInterceptor;
 use guid::Guid;
@@ -1541,8 +1543,8 @@ async fn verify_block_pattern<F: AsyncFile>(
     }
 }
 
-/// Read one sector-bitmap bit from the file. The caller must flush first;
-/// bitmap updates live in the cache until then.
+/// Read one sector-bitmap bit through the cache. Flushing makes the WAL
+/// durable but does not wait for bitmap pages to reach their final offsets.
 async fn sector_bit_set<F: AsyncFile>(vhdx: &VhdxFile<F>, virtual_offset: u64) -> bool {
     let sector = virtual_offset / vhdx.logical_sector_size() as u64;
     let chunk = (sector / format::SECTORS_PER_CHUNK) as u32;
@@ -1553,12 +1555,17 @@ async fn sector_bit_set<F: AsyncFile>(vhdx: &VhdxFile<F>, virtual_offset: u64) -
         BatEntryState::FullyPresent,
         "sector bitmap for chunk {chunk} is not allocated"
     );
-    let mut byte = [0u8; 1];
-    vhdx.file
-        .read_at(sbm.file_offset() + bit / 8, &mut byte)
+    let byte_offset = bit / 8;
+    let page = vhdx
+        .cache
+        .acquire_read(PageKey {
+            tag: SBM_TAG,
+            offset: sbm.file_offset()
+                + (byte_offset / format::CACHE_PAGE_SIZE) * format::CACHE_PAGE_SIZE,
+        })
         .await
         .unwrap();
-    byte[0] & (1 << (bit % 8)) != 0
+    page[(byte_offset % format::CACHE_PAGE_SIZE) as usize] & (1 << (bit % 8)) != 0
 }
 
 #[async_test]
@@ -2812,7 +2819,7 @@ async fn partial_allocation_clears_stale_sector_bitmap(driver: DefaultDriver) {
     vhdx.flush().await.unwrap();
     assert!(
         sector_bit_set(&vhdx, 0).await,
-        "setup failed: written sector bit was not durable"
+        "setup failed: written sector bit was not set"
     );
     vhdx.trim(TrimRequest::new(
         TrimMode::MakeTransparent,
