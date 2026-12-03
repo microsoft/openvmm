@@ -26,6 +26,7 @@ use crate::worker::memory_layout::ResolvedIommuRanges;
 use crate::worker::memory_layout::ResolvedPcieRootComplexRanges;
 use crate::worker::memory_layout::resolve_memory_layout;
 use crate::worker::rom::RomBuilder;
+use crate::worker::virtio_mmio::VirtioMmioResource;
 use acpi::dsdt;
 use anyhow::Context;
 use chipset_device::io::IoResult;
@@ -459,7 +460,7 @@ pub(crate) struct InitializedVm {
     cfg: Manifest,
     mem_layout: MemoryLayout,
     resolved_pcie_root_complex_ranges: Vec<ResolvedPcieRootComplexRanges>,
-    virtio_mmio_region: MemoryRange,
+    virtio_mmio_devices: Vec<VirtioMmioResource>,
     chipset_mmio: ChipsetMmioRanges,
     vtl2_framebuffer_gpa_base: Option<u64>,
     resolved_iommu: ResolvedIommu,
@@ -571,6 +572,7 @@ fn build_aarch64_topology(
     config: &ProcessorTopologyConfig,
     platform_info: &virt::PlatformInfo,
     smmu_count: usize,
+    virtio_mmio_count: u32,
 ) -> anyhow::Result<Aarch64TopologyResult> {
     use openvmm_defs::config::GicMsiConfig;
     use vm_topology::processor::aarch64::Aarch64PlatformConfig;
@@ -678,6 +680,7 @@ fn build_aarch64_topology(
         gic_nr_irqs,
         v2m_spi_count,
         smmu_count,
+        virtio_mmio_count,
     })?;
 
     // Build the GIC MSI controller from resolved SPIs.
@@ -908,10 +911,7 @@ struct LoadedVmInner {
     chipset_cfg: BaseChipsetManifest,
     chipset_capabilities: VmChipsetCapabilities,
     dt_uarts: Vec<UartId>,
-    #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
-    virtio_mmio_region: MemoryRange,
-    #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
-    virtio_mmio_irq: u32,
+    virtio_mmio_devices: Vec<VirtioMmioResource>,
     /// Resolved chipset MMIO ranges.
     chipset_mmio: ChipsetMmioRanges,
     /// ((device, function), interrupt)
@@ -1179,6 +1179,16 @@ impl InitializedVm {
             None
         };
 
+        let virtio_mmio_count = cfg
+            .virtio_devices
+            .iter()
+            .filter(|(bus, _)| matches!(bus, VirtioBus::Mmio))
+            .count();
+        anyhow::ensure!(
+            virtio_mmio_count <= 4096,
+            "at most 4096 virtio-MMIO devices can be enumerated in ACPI"
+        );
+
         cfg_select! {
             guest_arch = "aarch64" => {
                 let (mut processor_topology, spi_layout) = {
@@ -1191,6 +1201,7 @@ impl InitializedVm {
                         &cfg.processor_topology,
                         &platform_info,
                         smmu_count,
+                        virtio_mmio_count as u32,
                     )?;
                     (result.processor_topology, result.spi_layout)
                 };
@@ -1282,12 +1293,6 @@ impl InitializedVm {
             None
         };
 
-        let virtio_mmio_count = cfg
-            .virtio_devices
-            .iter()
-            .filter(|(bus, _)| matches!(bus, VirtioBus::Mmio))
-            .count();
-
         // On aarch64 Linux direct boot, start RAM at 1 GiB to avoid the low GPA
         // region (128 MiB–129 MiB) that iommufd reserves for the host MSI
         // doorbell in IOVA space. Without this gap, iommufd identity-mapped DMA
@@ -1330,6 +1335,24 @@ impl InitializedVm {
         let mem_layout = resolved_layout.memory_layout;
         let resolved_pcie_root_complex_ranges = resolved_layout.pcie_root_complex_ranges;
         let virtio_mmio_region = resolved_layout.virtio_mmio_region;
+        let virtio_mmio_devices = (0..virtio_mmio_count)
+            .map(|index| {
+                let gsi = cfg_select! {
+                    guest_arch = "aarch64" => {
+                        spi_layout.virtio_mmio_spi_base.expect("virtio-MMIO SPIs allocated")
+                            + index as u32
+                    },
+                    guest_arch = "x86_64" => {
+                        // Avoid an ISA interrupt when the PIC is absent.
+                        if cfg.chipset_capabilities.with_pic { 5 } else { 17 }
+                    },
+                };
+                VirtioMmioResource {
+                    base: virtio_mmio_region.start() + index as u64 * HV_PAGE_SIZE,
+                    gsi,
+                }
+            })
+            .collect::<Vec<_>>();
         let chipset_mmio = resolved_layout.chipset_mmio;
 
         // Combine the IOMMU RC configs with the MMIO ranges from the layout
@@ -1590,7 +1613,7 @@ impl InitializedVm {
             cfg,
             mem_layout,
             resolved_pcie_root_complex_ranges,
-            virtio_mmio_region,
+            virtio_mmio_devices,
             chipset_mmio,
             vtl2_framebuffer_gpa_base: resolved_layout.vtl2_framebuffer_gpa_base,
             resolved_iommu,
@@ -1621,7 +1644,7 @@ impl InitializedVm {
             cfg,
             mem_layout,
             resolved_pcie_root_complex_ranges,
-            virtio_mmio_region,
+            virtio_mmio_devices,
             chipset_mmio,
             vtl2_framebuffer_gpa_base,
             resolved_iommu,
@@ -3039,20 +3062,7 @@ impl InitializedVm {
         // by the memory layout allocator; each slot is a 4 KiB Mmio32
         // allocation indexed by the order of VirtioBus::Mmio devices.
         let mut pci_device_number = 10;
-        let mut virtio_mmio_index = 0;
-
-        // Avoid an ISA interrupt to avoid conflicts and to avoid needing to
-        // configure the line as level-triggered in the MADT (necessary for
-        // Linux when the PIC is missing).
-        let virtio_mmio_irq = {
-            const VIRTIO_MMIO_IOAPIC_IRQ: u32 = 17;
-            const VIRTIO_MMIO_PIC_IRQ: u32 = 5;
-            if cfg.chipset_capabilities.with_pic {
-                VIRTIO_MMIO_PIC_IRQ
-            } else {
-                VIRTIO_MMIO_IOAPIC_IRQ
-            }
-        };
+        let mut virtio_mmio_resources = virtio_mmio_devices.iter();
         for (bus, device) in cfg.virtio_devices.into_iter() {
             let id = device.id().to_string();
             let device = resolver
@@ -3065,8 +3075,10 @@ impl InitializedVm {
                 .await?;
             match bus {
                 VirtioBus::Mmio => {
-                    let mmio_start = virtio_mmio_region.start() + virtio_mmio_index as u64 * 0x1000;
-                    virtio_mmio_index += 1;
+                    let resources = virtio_mmio_resources
+                        .next()
+                        .expect("virtio-MMIO resources allocated");
+                    let mmio_start = resources.base;
                     let id = format!("{id}-{mmio_start}");
                     let gm = gm.clone();
                     chipset_builder.arc_mutex_device(id).try_add(|services| {
@@ -3074,7 +3086,7 @@ impl InitializedVm {
                             device.0,
                             &driver_source.simple(),
                             gm,
-                            services.new_line(IRQ_LINE_SET, "interrupt", virtio_mmio_irq),
+                            services.new_line(IRQ_LINE_SET, "interrupt", resources.irq_line()),
                             partition.clone().into_doorbell_registration(Vtl::Vtl0),
                             mmio_start,
                             0x1000,
@@ -3216,8 +3228,7 @@ impl InitializedVm {
                 dt_uarts,
                 firmware_event_send: cfg.firmware_event_send,
                 load_mode: cfg.load_mode,
-                virtio_mmio_region,
-                virtio_mmio_irq,
+                virtio_mmio_devices,
                 chipset_mmio,
                 pci_legacy_interrupts,
                 igvm_file,
@@ -3434,8 +3445,7 @@ impl LoadedVmInner {
                                 enable_serial,
                                 self.vmbus_server.is_some(),
                                 &self.chipset_mmio,
-                                self.virtio_mmio_region,
-                                self.virtio_mmio_irq,
+                                &self.virtio_mmio_devices,
                                 &self.pci_legacy_interrupts,
                             )
                         });
@@ -3481,6 +3491,7 @@ impl LoadedVmInner {
                                 self.vmbus_server.is_some(),
                                 &self.chipset_mmio,
                                 self.hypervisor_cfg.with_hv,
+                                &self.virtio_mmio_devices,
                             )
                         })
                     })
@@ -3497,6 +3508,7 @@ impl LoadedVmInner {
                     &self.pcie_host_bridges,
                     &smmu_configs,
                     &self.chipset_mmio,
+                    &self.virtio_mmio_devices,
                     build_acpi,
                 )?
             }
@@ -3535,9 +3547,8 @@ impl LoadedVmInner {
                     acpi_builder.build_ivrs(),
                     // DMAR (Intel VT-d)
                     acpi_builder.build_dmar(),
-                    // UEFI supplies its own DSDT, which lacks our power button.
-                    // Linux direct boot adds the button to its generated DSDT.
-                    build_ssdt(&self.chipset_capabilities),
+                    // UEFI supplies its own DSDT; supplement it with our devices.
+                    build_ssdt(&self.chipset_capabilities, &self.virtio_mmio_devices),
                 ];
                 let acpi_tables: Vec<_> =
                     acpi_tables.iter().flatten().map(|t| t.as_ref()).collect();
@@ -4478,12 +4489,21 @@ impl LoadedVm {
     }
 }
 
-fn build_ssdt(capabilities: &VmChipsetCapabilities) -> Option<Vec<u8>> {
-    capabilities.acpi_power_button_gsi.map(|gsi| {
-        let mut ssdt = acpi::ssdt::Ssdt::new();
+fn build_ssdt(
+    capabilities: &VmChipsetCapabilities,
+    virtio_mmio_devices: &[VirtioMmioResource],
+) -> Option<Vec<u8>> {
+    if capabilities.acpi_power_button_gsi.is_none() && virtio_mmio_devices.is_empty() {
+        return None;
+    }
+    let mut ssdt = acpi::ssdt::Ssdt::new();
+    if let Some(gsi) = capabilities.acpi_power_button_gsi {
         ssdt.add_power_button(gsi, ACPI_POWER_BUTTON_MMIO_BASE);
-        ssdt.to_bytes()
-    })
+    }
+    for (index, resources) in virtio_mmio_devices.iter().enumerate() {
+        ssdt.add_object(&resources.acpi_device(index));
+    }
+    Some(ssdt.to_bytes())
 }
 
 #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
@@ -4494,8 +4514,7 @@ fn add_devices_to_dsdt_x64(
     serial_uarts: bool,
     with_vmbus: bool,
     chipset_mmio: &ChipsetMmioRanges,
-    virtio_mmio_region: MemoryRange,
-    virtio_mmio_irq: u32,
+    virtio_mmio_devices: &[VirtioMmioResource],
     pci_legacy_interrupts: &[((u8, Option<u8>), u32)], // ((device, function), interrupt)
 ) {
     dsdt.add_apic();
@@ -4518,20 +4537,8 @@ fn add_devices_to_dsdt_x64(
         }
     }
 
-    // Virtio-mmio devices are allocated as a contiguous region by the memory
-    // layout resolver. Each 4 KiB slot is a separate device.
-    for i in 0..virtio_mmio_region.page_count_4k() {
-        let slot_base = virtio_mmio_region.start() + i * HV_PAGE_SIZE;
-        let mut device = dsdt::Device::new(format!("\\_SB.VI{i:02}").as_bytes());
-        device.add_object(&dsdt::NamedString::new(b"_HID", b"LNRO0005"));
-        device.add_object(&dsdt::NamedInteger::new(b"_UID", i));
-        let mut crs = dsdt::CurrentResourceSettings::new();
-        crs.add_resource(&dsdt::QwordMemory::new(slot_base, HV_PAGE_SIZE));
-        let mut intr = dsdt::Interrupt::new(virtio_mmio_irq);
-        intr.is_edge_triggered = false;
-        crs.add_resource(&intr);
-        device.add_object(&crs);
-        dsdt.add_object(&device);
+    for (index, resources) in virtio_mmio_devices.iter().enumerate() {
+        dsdt.add_object(&resources.acpi_device(index));
     }
 
     // The chipset MMIO module or PCI bus describes the chipset low/high
@@ -4561,9 +4568,13 @@ fn add_devices_to_dsdt_arm64(
     with_vmbus: bool,
     chipset_mmio: &ChipsetMmioRanges,
     with_hv: bool,
+    virtio_mmio_devices: &[VirtioMmioResource],
 ) {
     if let Some(gsi) = capabilities.acpi_power_button_gsi {
         dsdt.add_power_button(gsi, ACPI_POWER_BUTTON_MMIO_BASE);
+    }
+    for (index, resources) in virtio_mmio_devices.iter().enumerate() {
+        dsdt.add_object(&resources.acpi_device(index));
     }
     // VMBus GIC INTID (PPI 2 = INTID 16 + 2 = 18), matching the DT path.
     const VMBUS_INTID: u32 = openvmm_defs::config::DEFAULT_VMBUS_PPI;
@@ -4623,9 +4634,76 @@ fn linux_arm64_console(dt_uarts: &[UartId], enable_serial: bool) -> Option<UartI
 }
 
 #[cfg(test)]
-mod uart_tests {
+mod firmware_tests {
     use super::*;
+    use acpi::dsdt::AmlObject;
     use test_with_tracing::test;
+
+    fn capabilities() -> VmChipsetCapabilities {
+        VmChipsetCapabilities {
+            with_ioapic: false,
+            with_pic: false,
+            with_pit: false,
+            with_generic_isa_dma: false,
+            with_psp: false,
+            with_guest_watchdog: false,
+            acpi_power_button_gsi: None,
+            with_i440bx_host_pci_bridge: false,
+            dt_com_ports: [false; 4],
+            dt_pl011_uarts: false,
+        }
+    }
+
+    #[test]
+    fn virtio_mmio_acpi_enumeration() {
+        let mut capabilities = capabilities();
+        let chipset_mmio = ChipsetMmioRanges {
+            low: MemoryRange::EMPTY,
+            high: MemoryRange::EMPTY,
+            vtl2: MemoryRange::EMPTY,
+        };
+        let devices = [
+            VirtioMmioResource {
+                base: 0xe000_0000,
+                gsi: 988,
+            },
+            VirtioMmioResource {
+                base: 0xe000_1000,
+                gsi: 989,
+            },
+        ];
+        assert!(build_ssdt(&capabilities, &[]).is_none());
+        for power_button in [None, Some(40)] {
+            capabilities.acpi_power_button_gsi = power_button;
+            let ssdt = build_ssdt(&capabilities, &devices).unwrap();
+            assert_eq!(&ssdt[..4], b"SSDT");
+            assert_eq!(ssdt.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
+
+            let mut dsdt = dsdt::Dsdt::new();
+            cfg_select! {
+                guest_arch = "aarch64" => add_devices_to_dsdt_arm64(
+                    &mut dsdt, &capabilities, false, false, &chipset_mmio, false, &devices,
+                ),
+                guest_arch = "x86_64" => add_devices_to_dsdt_x64(
+                    &mut dsdt, &BaseChipsetManifest::empty(), &capabilities,
+                    false, false, &chipset_mmio, &devices, &[],
+                ),
+            }
+            let dsdt = dsdt.to_bytes();
+            for (index, resources) in devices.iter().enumerate() {
+                let expected = resources.acpi_device(index).to_bytes();
+                for table in [&ssdt, &dsdt] {
+                    assert_eq!(
+                        table
+                            .windows(expected.len())
+                            .filter(|bytes| *bytes == expected)
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn native_arm_console_requires_opt_in() {
