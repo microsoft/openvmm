@@ -78,8 +78,7 @@ pub const MMIO_REGION_SIZE: u64 = 0x4000;
 
 /// PCI config space offset of the IOMMU capability block.
 ///
-/// Capabilities start at 0x40 and the IOMMU capability is the first (only)
-/// capability registered.
+/// Capabilities start at 0x40 and the IOMMU capability is registered first.
 pub const PCI_CAP_OFFSET: u16 = 0x40;
 
 /// PCI capability ID for AMD IOMMU (§3.2).
@@ -101,7 +100,9 @@ const AMD_IOMMU_CAP_ID: CapabilityId = CapabilityId(spec::registers::CAP_ID);
 ///   (65536 MMIO writes = ~20s boot). The driver also enables GA_EN and uses
 ///   128-bit GA-format IRTEs, which the emulator handles in
 ///   `lookup_irte_inner`.
-pub const ADVERTISED_EXT_FEAT: u64 = 0x0000_0000_0000_00C4;
+/// - Bit 46: `MsiCapMmioSup` — MSI capability fields are accessible through
+///   the MMIO shadows defined in §3.4.8.
+pub const ADVERTISED_EXT_FEAT: u64 = 0x0000_4000_0000_00C4;
 
 /// Physical address size (in bits) supported by this emulator.
 pub const PA_SIZE: u8 = 48;
@@ -198,6 +199,7 @@ pub struct AmdIommuConfig {
 pub struct AmdIommuDevice {
     /// PCI config space emulator with IOMMU capability block.
     cfg_space: ConfigSpaceType0Emulator,
+    msi_capability_offset: u16,
 
     /// Fixed MMIO base address.
     mmio_base: u64,
@@ -1097,6 +1099,19 @@ impl AmdIommuDevice {
             vec![],            // No extended capabilities
             DeviceBars::new(), // No BARs — MMIO is via capability, not BAR
         );
+        let mut iommu_header = 0;
+        assert!(matches!(
+            cfg_space.read_byte_enabled(
+                PCI_CAP_OFFSET,
+                ByteEnabledDwordRead::with_all_bytes_enabled(&mut iommu_header),
+            ),
+            IoResult::Ok
+        ));
+        let msi_capability_offset = ((iommu_header >> 8) & 0xff) as u16;
+        assert_ne!(
+            msi_capability_offset, 0,
+            "IOMMU MSI capability must follow its hardware capability"
+        );
 
         let static_regions = [(
             "amd-iommu-mmio",
@@ -1105,6 +1120,7 @@ impl AmdIommuDevice {
 
         Self {
             cfg_space,
+            msi_capability_offset,
             mmio_base,
             static_regions,
             pci_bdf: config.pci_bdf,
@@ -1130,6 +1146,43 @@ impl AmdIommuDevice {
     pub fn iommu_ctrl(&self) -> IommuCtrl {
         let state = self.shared.state.read();
         IommuCtrl::from_bits(state.iommu_ctrl)
+    }
+
+    /// Read a DWORD from the MSI capability shadows (§3.4.8).
+    fn read_msi_shadow(&self, offset: u64, value: &mut u32) -> IoResult {
+        match offset {
+            0x150 => {
+                let result = self.cfg_space.read_byte_enabled(
+                    PCI_CAP_OFFSET + 16,
+                    ByteEnabledDwordRead::with_all_bytes_enabled(value),
+                );
+                *value &= 0xf800_001f;
+                result
+            }
+            0x154 | 0x16c => {
+                *value = 0;
+                IoResult::Ok
+            }
+            0x158..0x168 => {
+                let result = self.cfg_space.read_byte_enabled(
+                    self.msi_capability_offset + (offset - 0x158) as u16,
+                    ByteEnabledDwordRead::with_all_bytes_enabled(value),
+                );
+                *value &= match offset {
+                    0x158 => 0x00ff_00ff,
+                    0x15c => !3,
+                    0x164 => 0xffff,
+                    _ => u32::MAX,
+                };
+                result
+            }
+            0x168 => {
+                // Fixed, enabled MSI mapping capability (§3.4.8).
+                *value = 0xa803_0008;
+                IoResult::Ok
+            }
+            _ => IoResult::Err(IoError::InvalidRegister),
+        }
     }
 
     /// Read a 64-bit MMIO register.
@@ -1707,8 +1760,25 @@ impl PciConfigSpace for AmdIommuDevice {
 impl MmioIntercept for AmdIommuDevice {
     fn mmio_read(&mut self, addr: u64, data: &mut [u8]) -> IoResult {
         let offset = addr - self.mmio_base;
+        if (0x150..0x170).contains(&offset) {
+            if !matches!(data.len(), 4 | 8) || offset + data.len() as u64 > 0x170 {
+                return IoResult::Err(IoError::InvalidAccessSize);
+            }
+            if !offset.is_multiple_of(data.len() as u64) {
+                return IoResult::Err(IoError::UnalignedAccess);
+            }
+            for (index, bytes) in data.chunks_exact_mut(4).enumerate() {
+                let mut value = 0;
+                match self.read_msi_shadow(offset + index as u64 * 4, &mut value) {
+                    IoResult::Ok => {}
+                    result => return result,
+                }
+                bytes.copy_from_slice(&value.to_le_bytes());
+            }
+            return IoResult::Ok;
+        }
 
-        // All IOMMU MMIO registers are 64-bit, but guests may access them
+        // The remaining MMIO registers are 64-bit, but guests may access them
         // as 32-bit halves (lower then upper DWORD).
         match data.len() {
             8 => {
@@ -1737,6 +1807,43 @@ impl MmioIntercept for AmdIommuDevice {
 
     fn mmio_write(&mut self, addr: u64, data: &[u8]) -> IoResult {
         let offset = addr - self.mmio_base;
+        if (0x150..0x170).contains(&offset) {
+            if !matches!(data.len(), 4 | 8) || offset + data.len() as u64 > 0x170 {
+                return IoResult::Err(IoError::InvalidAccessSize);
+            }
+            if !offset.is_multiple_of(data.len() as u64) {
+                return IoResult::Err(IoError::UnalignedAccess);
+            }
+            let mut words = [0; 2];
+            for (word, bytes) in words.iter_mut().zip(data.chunks_exact(4)) {
+                *word = u32::from_le_bytes(bytes.try_into().unwrap());
+            }
+            let count = data.len() / 4;
+            // Program the address before enabling MSI so queued interrupts
+            // use the new destination.
+            let reverse = offset == 0x158 && count == 2 && words[0] & (1 << 16) != 0;
+            for position in 0..count {
+                let index = if reverse {
+                    count - 1 - position
+                } else {
+                    position
+                };
+                let address = offset + index as u64 * 4;
+                if (0x158..0x168).contains(&address) {
+                    if address == 0x15c {
+                        words[index] &= !3;
+                    }
+                    match self.cfg_space.write_byte_enabled(
+                        self.msi_capability_offset + (address - 0x158) as u16,
+                        ByteEnabledDwordWrite::with_all_bytes_enabled(words[index]),
+                    ) {
+                        IoResult::Ok => {}
+                        result => return result,
+                    }
+                }
+            }
+            return IoResult::Ok;
+        }
 
         match data.len() {
             8 => {
@@ -2885,6 +2992,106 @@ mod tests {
             .expect("MSI should have been delivered");
         assert_eq!(msi.0, 0xFEE0_0000, "MSI address should match");
         assert_eq!(msi.1, 0x41, "MSI data should match");
+    }
+
+    #[test]
+    fn msi_shadow_registers_share_state_with_the_pci_capability() {
+        let mut dev = create_test_device();
+        let capability = ((pci_read(&mut dev, PCI_CAP_OFFSET) >> 8) & 0xff) as u16;
+        let header = pci_read(&mut dev, capability);
+        mmio_write32(&mut dev, 0x15c, 0xfee0_0000);
+        mmio_write32(&mut dev, 0x160, 0);
+        mmio_write32(&mut dev, 0x164, 0xffff_0041);
+        mmio_write32(&mut dev, 0x158, header | (1 << 16));
+        assert_eq!(pci_read(&mut dev, capability), header | (1 << 16));
+        assert_eq!(pci_read(&mut dev, capability + 4), 0xfee0_0000);
+        assert_eq!(pci_read(&mut dev, capability + 8), 0);
+        assert_eq!(pci_read(&mut dev, capability + 12), 0x41);
+        assert!(matches!(
+            dev.pci_cfg_write(
+                capability + 12,
+                ByteEnabledDwordWrite::with_all_bytes_enabled(0x42),
+            ),
+            IoResult::Ok
+        ));
+        assert_eq!(mmio_read64(&mut dev, 0x160), 0x42u64 << 32);
+        mmio_write32(&mut dev, 0x158, 0);
+        assert_eq!(pci_read(&mut dev, capability), header);
+    }
+
+    #[test]
+    fn completion_wait_delivers_msi_programmed_through_mmio_shadows() {
+        let guest_memory = GuestMemory::allocate(0x10000);
+        let msi_conn = pci_core::msi::MsiConnection::new();
+        let controller = pci_core::test_helpers::TestPciInterruptController::new();
+        msi_conn.connect(controller.signal_msi());
+        let mut dev = AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target());
+        let capability = ((pci_read(&mut dev, PCI_CAP_OFFSET) >> 8) & 0xff) as u16;
+        let header = pci_read(&mut dev, capability);
+        mmio_write64(&mut dev, 0x160, 0x41u64 << 32);
+        setup_iommu_enabled(&mut dev);
+        write_cmd(&dev, 0, &completion_wait_interrupt());
+        poke_tail(&mut dev, 1);
+        assert!(controller.get_next_interrupt().is_none());
+        mmio_write64(
+            &mut dev,
+            0x158,
+            (0xfee0_0000u64 << 32) | u64::from(header | (1 << 16)),
+        );
+        assert_eq!(controller.get_next_interrupt(), Some((0xfee0_0000, 0x41)));
+        assert!(controller.get_next_interrupt().is_none());
+        assert!(
+            IommuStatus::from_bits(mmio_read64(&mut dev, MmioRegister::IOMMU_STATUS.0 as u64))
+                .com_wait_int()
+        );
+    }
+
+    #[test]
+    fn msi_shadow_reserved_fields_and_read_only_registers() {
+        let mut dev = create_test_device();
+        assert!(
+            ExtFeat::from_bits(mmio_read64(&mut dev, MmioRegister::EXT_FEAT.0 as u64))
+                .msi_cap_mmio_sup()
+        );
+        let vectors = pci_read(&mut dev, PCI_CAP_OFFSET + 16) & 0xf800_001f;
+        mmio_write64(&mut dev, 0x150, u64::MAX);
+        assert_eq!(mmio_read64(&mut dev, 0x150), u64::from(vectors));
+        mmio_write64(&mut dev, 0x168, u64::MAX);
+        assert_eq!(mmio_read64(&mut dev, 0x168), 0xa803_0008);
+        mmio_write32(&mut dev, 0x158, !(1 << 16));
+        assert_eq!(mmio_read32(&mut dev, 0x158), 0x0080_0005);
+        mmio_write32(&mut dev, 0x15c, 0xfee0_0003);
+        assert_eq!(mmio_read32(&mut dev, 0x15c), 0xfee0_0000);
+    }
+
+    #[test]
+    fn msi_shadow_rejects_malformed_accesses_without_mutation() {
+        let mut dev = create_test_device();
+        mmio_write32(&mut dev, 0x15c, 0xfee0_0000);
+        for (offset, size) in [(0x158, 0), (0x158, 1), (0x158, 2), (0x158, 16), (0x16c, 8)] {
+            let mut data = vec![0xff; size];
+            assert!(matches!(
+                dev.mmio_read(TEST_MMIO_BASE + offset, &mut data),
+                IoResult::Err(IoError::InvalidAccessSize)
+            ));
+            assert!(matches!(
+                dev.mmio_write(TEST_MMIO_BASE + offset, &data),
+                IoResult::Err(IoError::InvalidAccessSize)
+            ));
+        }
+        for (offset, size) in [(0x159, 4), (0x15c, 8)] {
+            let mut data = vec![0xff; size];
+            assert!(matches!(
+                dev.mmio_read(TEST_MMIO_BASE + offset, &mut data),
+                IoResult::Err(IoError::UnalignedAccess)
+            ));
+            assert!(matches!(
+                dev.mmio_write(TEST_MMIO_BASE + offset, &data),
+                IoResult::Err(IoError::UnalignedAccess)
+            ));
+        }
+        assert_eq!(mmio_read32(&mut dev, 0x158), 0x0080_0005);
+        assert_eq!(mmio_read32(&mut dev, 0x15c), 0xfee0_0000);
     }
 
     #[test]
