@@ -717,7 +717,8 @@ async fn multiqueue_uses_one_dedicated_thread_per_queue(driver: DefaultDriver) {
         },
     )
     .unwrap();
-    let features = VirtioDeviceFeatures::new().with_device_specific_low(VIRTIO_BLK_F_MQ);
+    let features = VirtioDeviceFeatures::new()
+        .with_device_specific_low(BlkFeatures::new().with_mq(true).into_bits());
     let mut queues: Vec<_> = (0..4)
         .map(|_| TestHarness::new(&driver, disk.clone(), false))
         .collect();
