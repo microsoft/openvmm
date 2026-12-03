@@ -2355,8 +2355,6 @@ mod tests {
     }
 
     const LEVEL_VECTOR: u8 = 0x52;
-    const LVT_MASKED: u32 = 1 << 16;
-    const LVT_PERIODIC: u32 = 1 << 17;
 
     fn vp(vp_index: u32, apic_id: u32) -> X86VpInfo {
         X86VpInfo {
@@ -2592,14 +2590,14 @@ mod tests {
         for reg in lvts {
             assert_eq!(
                 read_reg(&mut apic, &mut client, reg),
-                0x40 | LVT_MASKED,
+                u32::from(Lvt::new().with_vector(0x40).with_masked(true)),
                 "{reg:?}"
             );
         }
         write_reg(&mut apic, &mut client, ApicRegister::LVT_ERROR, 0x41);
         assert_eq!(
             read_reg(&mut apic, &mut client, ApicRegister::LVT_ERROR),
-            0x41 | LVT_MASKED
+            u32::from(Lvt::new().with_vector(0x41).with_masked(true))
         );
         assert_eq!(fixed_msi(&set, 0, 0x60, false), [] as [u32; 0]);
     }
@@ -2847,7 +2845,10 @@ mod tests {
             &mut target,
             &mut client,
             ApicRegister::LVT_LINT1,
-            0x400 | LVT_MASKED,
+            Lvt::new()
+                .with_delivery_mode(DeliveryMode::NMI.0)
+                .with_masked(true)
+                .into(),
         );
         set.lint(VpIndex::new(1), 1, |_| panic!("masked lint woke a VP"));
         assert!(!target.flush().nmi);
@@ -2908,7 +2909,7 @@ mod tests {
         assert_eq!(read_reg(&mut apic, &mut client, ApicRegister::LDR), 0);
         assert_eq!(
             read_reg(&mut apic, &mut client, ApicRegister::LVT_TIMER),
-            LVT_MASKED
+            u32::from(Lvt::new().with_masked(true))
         );
 
         let set = LocalApicSet::builder().x2apic_capable(true).build();
@@ -3090,7 +3091,10 @@ mod tests {
             &mut apic,
             &mut client,
             ApicRegister::LVT_TIMER,
-            0x71 | LVT_PERIODIC,
+            Lvt::new()
+                .with_vector(0x71)
+                .with_timer_mode(TimerMode::PERIODIC.0)
+                .into(),
         );
         write_reg(&mut apic, &mut client, ApicRegister::TIMER_DCR, 0);
         write_reg(&mut apic, &mut client, ApicRegister::TIMER_ICR, 100);
@@ -3119,7 +3123,7 @@ mod tests {
             &mut apic,
             &mut client,
             ApicRegister::LVT_TIMER,
-            0x72 | LVT_MASKED,
+            Lvt::new().with_vector(0x72).with_masked(true).into(),
         );
         write_reg(&mut apic, &mut client, ApicRegister::TIMER_ICR, 10);
         client.now_100ns = 200;
@@ -3141,7 +3145,13 @@ mod tests {
         for (reg, value) in [
             (ApicRegister::DFR, 0x0fff_ffff),
             (ApicRegister::LDR, 0x0500_0000),
-            (ApicRegister::LVT_TIMER, 0x40 | LVT_PERIODIC),
+            (
+                ApicRegister::LVT_TIMER,
+                Lvt::new()
+                    .with_vector(0x40)
+                    .with_timer_mode(TimerMode::PERIODIC.0)
+                    .into(),
+            ),
             (ApicRegister::LVT_LINT0, 0x700),
             (ApicRegister::TIMER_DCR, 0x3),
             (ApicRegister::TIMER_ICR, 500),
@@ -3193,7 +3203,7 @@ mod tests {
         );
         assert_eq!(
             read_reg(&mut restored, &mut client, ApicRegister::LVT_LINT0),
-            LVT_MASKED
+            u32::from(Lvt::new().with_masked(true))
         );
         assert_eq!(pending(&mut restored, &mut client), None);
     }

@@ -25,6 +25,21 @@ cfg_select! {
 
 pub const VM_WORKER: WorkerId<VmWorkerParameters> = WorkerId::new("VmWorker");
 
+/// How the VM worker sources guest RAM.
+#[derive(MeshPayload)]
+pub enum GuestRamSource {
+    /// Map this file-backed object as guest RAM. Used for CreateVM with a
+    /// backing file, and for restoring a snapshot in place.
+    MapShared(SharedMemoryFd),
+    /// Map this file-backed object as guest RAM privately copy-on-write, so
+    /// the guest's writes stay in the VM worker's process and never reach the
+    /// file. Used for restoring a snapshot without modifying it.
+    ///
+    /// Pages that the guest hasn't written are read from the file, so the
+    /// file must not change while the VM runs.
+    MapPrivate(SharedMemoryFd),
+}
+
 /// Launch parameters for the VM worker.
 #[derive(MeshPayload)]
 pub struct VmWorkerParameters {
@@ -34,9 +49,9 @@ pub struct VmWorkerParameters {
     pub cfg: Config,
     /// The saved state.
     pub saved_state: Option<ProtobufMessage>,
-    /// File-backed guest RAM handle. When set, guest memory uses this
-    /// fd/handle instead of allocating anonymous memory.
-    pub shared_memory: Option<SharedMemoryFd>,
+    /// How guest RAM is sourced. When `None`, fresh memory is allocated
+    /// according to `cfg`.
+    pub guest_ram: Option<GuestRamSource>,
     /// The VM RPC channel.
     pub rpc: mesh::Receiver<VmRpc>,
     /// The notification channel.

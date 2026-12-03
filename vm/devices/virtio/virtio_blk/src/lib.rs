@@ -397,28 +397,22 @@ fn parse_serial(serial: String) -> anyhow::Result<[u8; VIRTIO_BLK_ID_BYTES]> {
 
 impl VirtioDevice for VirtioBlkDevice {
     fn traits(&self) -> DeviceTraits {
-        let mut features = VIRTIO_BLK_F_SEG_MAX
-            | VIRTIO_BLK_F_BLK_SIZE
-            | VIRTIO_BLK_F_FLUSH
-            | VIRTIO_BLK_F_TOPOLOGY;
-
-        if self.read_only {
-            features |= VIRTIO_BLK_F_RO;
-        }
-        if self.config.num_queues > 1 {
-            features |= VIRTIO_BLK_F_MQ;
-        }
-        if self.supports_discard {
-            features |= VIRTIO_BLK_F_DISCARD;
-            // FUTURE: investigate adding VIRTIO_BLK_F_WRITE_ZEROES support
-            // by adding an explicit write_zeroes operation to the DiskIo
-            // backend trait, rather than emulating it with bounce-buffer writes.
-        }
+        // FUTURE: investigate adding VIRTIO_BLK_F_WRITE_ZEROES support
+        // by adding an explicit write_zeroes operation to the DiskIo
+        // backend trait, rather than emulating it with bounce-buffer writes.
+        let features = BlkFeatures::new()
+            .with_seg_max(true)
+            .with_blk_size(true)
+            .with_flush(true)
+            .with_topology(true)
+            .with_ro(self.read_only)
+            .with_mq(self.config.num_queues > 1)
+            .with_discard(self.supports_discard);
 
         DeviceTraits {
             device_id: virtio::spec::VirtioDeviceType::BLK,
             device_features: VirtioDeviceFeatures::new()
-                .with_device_specific_low(features)
+                .with_device_specific_low(features.into_bits())
                 .with_ring_event_idx(true)
                 .with_ring_indirect_desc(true)
                 .with_ring_packed(true),
@@ -463,7 +457,7 @@ impl VirtioDevice for VirtioBlkDevice {
         initial_state: Option<QueueState>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            idx == 0 || features.device_specific_low() & VIRTIO_BLK_F_MQ != 0,
+            idx == 0 || BlkFeatures::from(features.device_specific_low()).mq(),
             "virtio-blk multiqueue was not negotiated"
         );
         let worker = self
@@ -493,7 +487,7 @@ impl VirtioDevice for VirtioBlkDevice {
             BlkQueueState {
                 queue,
                 memory: resources.guest_memory,
-                write_cache_policy: if features.device_specific_low() & VIRTIO_BLK_F_FLUSH == 0 {
+                write_cache_policy: if !BlkFeatures::from(features.device_specific_low()).flush() {
                     WriteCachePolicy::WriteThrough
                 } else {
                     WriteCachePolicy::WriteBack
