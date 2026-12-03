@@ -70,26 +70,18 @@ pub fn blit_text(
                 .read_plain(text_start as u64 + cell as u64 * 8)
                 .expect("BUGBUG");
 
-            let mut text_data = u16::from_be_bytes(text_data);
+            let mut text_cell = spec::TextCell::from(u16::from_be_bytes(text_data));
             if text_state.blinking_enabled {
-                if text_state.blinking_state && text_data & spec::CGA_CHARACTER_BLINKING_MASK != 0 {
-                    text_data = (text_data & !spec::CGA_CHARACTER_FOREGROUND_COLOR_MASK)
-                        | ((text_data
-                            & spec::CGA_CHARACTER_BACKGROUND_COLOR_MASK
-                            & !spec::CGA_CHARACTER_BLINKING_MASK)
-                            >> 4);
+                if text_state.blinking_state && text_cell.blink() {
+                    text_cell.set_foreground(text_cell.background());
                 }
-                text_data &= 0xff7f;
+                text_cell.set_blink(false);
             }
+            let text_data = text_cell.into_bits();
 
-            if old_color
-                != (text_data
-                    & (spec::CGA_CHARACTER_BACKGROUND_COLOR_MASK
-                        | spec::CGA_CHARACTER_FOREGROUND_COLOR_MASK))
-            {
-                old_color = text_data
-                    & (spec::CGA_CHARACTER_BACKGROUND_COLOR_MASK
-                        | spec::CGA_CHARACTER_FOREGROUND_COLOR_MASK);
+            let color = text_cell.with_character(0).into_bits();
+            if old_color != color {
+                old_color = color;
 
                 let fore_color = text_data as usize & 15;
                 let back_color = (text_data >> 4) as usize & 15;
