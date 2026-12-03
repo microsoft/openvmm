@@ -9,7 +9,6 @@
 use core::str::FromStr;
 use thiserror::Error;
 use zerocopy::FromBytes;
-use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
@@ -86,7 +85,7 @@ impl Guid {
     /// feature on `no_std` targets that do not provide a random source.
     #[cfg(feature = "getrandom")]
     pub fn new_random() -> Self {
-        let mut guid = Guid::new_zeroed();
+        let mut guid = Guid::default();
         getrandom::fill(guid.as_mut_bytes()).expect("rng failure");
 
         guid.data3 = guid.data3 & 0xfff | 0x4000;
