@@ -13,6 +13,7 @@ use super::task::defer_config_read;
 use super::task::defer_config_write;
 use crate::DynVirtioDevice;
 use crate::MAX_QUEUE_SIZE;
+use crate::device::DeviceConfigReadContext;
 use crate::spec::VirtioDeviceType;
 use crate::spec::pci::VIRTIO_PCI_COMMON_CFG_SIZE;
 use crate::spec::pci::VIRTIO_PCI_DEVICE_ID_BASE;
@@ -482,6 +483,13 @@ impl VirtioPciDevice {
         }
     }
 
+    fn config_read_context(&self) -> DeviceConfigReadContext {
+        DeviceConfigReadContext {
+            features: self.core.driver_feature,
+            shared_memory_address: self.pci.config_space.bar_address(4),
+        }
+    }
+
     /// Write a transport register as a u32.
     fn write_u32_local(&mut self, offset: u16, val: u32) {
         assert!(offset & 3 == 0);
@@ -683,6 +691,7 @@ impl VirtioPciDevice {
                 &self.core.device_sender,
                 dev_offset,
                 len as u8,
+                self.config_read_context(),
                 ConfigReadCompletion::LeftAlignedDword,
             );
         }
@@ -1028,6 +1037,7 @@ impl MmioIntercept for VirtioPciDevice {
                 &self.core.device_sender,
                 offset - BAR0_DEVICE_CFG_OFFSET,
                 data.len() as u8,
+                self.config_read_context(),
                 ConfigReadCompletion::Exact,
             );
         }

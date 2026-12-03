@@ -6,6 +6,9 @@
 
 pub mod resolver;
 
+#[cfg(test)]
+mod tests;
+
 use anyhow::Context;
 use futures::StreamExt;
 use guestmem::GuestMemory;
@@ -24,6 +27,7 @@ use virtio::QueueResources;
 use virtio::VirtioDevice;
 use virtio::VirtioQueue;
 use virtio::VirtioQueueCallbackWork;
+use virtio::device::DeviceConfigReadContext;
 use virtio::queue::QueueState;
 use virtio::spec::VirtioDeviceFeatures;
 use vmcore::vm_task::VmTaskDriver;
@@ -127,8 +131,7 @@ struct PmemConfig {
     size: u64,
 }
 
-/// The device reports its memory range via the shared memory capability rather
-/// than via device configuration space.
+/// The driver can discover the memory range via the shared memory capability.
 const VIRTIO_PMEM_F_SHMEM_REGION: u32 = 0;
 
 /// Shared memory region ID used by virtio-pmem for its memory range.
@@ -152,10 +155,36 @@ impl VirtioDevice for Device {
         }
     }
 
-    async fn read_registers_u32(&mut self, _offset: u16) -> u32 {
-        // The PmemConfig type is not used--instead, the memory region is
-        // reported via the shared memory capability.
-        0
+    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
+        self.read_registers_u32_with_context(
+            offset,
+            DeviceConfigReadContext {
+                features: VirtioDeviceFeatures::new(),
+                shared_memory_address: None,
+            },
+        )
+        .await
+    }
+
+    async fn read_registers_u32_with_context(
+        &mut self,
+        offset: u16,
+        context: DeviceConfigReadContext,
+    ) -> u32 {
+        if context.features.device_specific_low() & (1 << VIRTIO_PMEM_F_SHMEM_REGION) != 0 {
+            return 0;
+        }
+
+        let Some(start) = context.shared_memory_address else {
+            return 0;
+        };
+        match offset {
+            0x00 => start as u32,
+            0x04 => (start >> 32) as u32,
+            0x08 => self.len as u32,
+            0x0c => (self.len as u64 >> 32) as u32,
+            _ => 0,
+        }
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
