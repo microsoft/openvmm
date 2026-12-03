@@ -194,7 +194,8 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
                         + aarch64defs::GIC_REDISTRIBUTOR_SIZE
                             * self.config.processor_topology.vp_count() as u64,
             ),
-            256,
+            // The SPIs follow the 32 SGIs and PPIs.
+            self.config.processor_topology.gic_nr_irqs() - 32,
         );
         let gicrs = self
             .config
