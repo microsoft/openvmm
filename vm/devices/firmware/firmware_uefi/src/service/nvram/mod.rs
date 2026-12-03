@@ -136,7 +136,7 @@ pub enum NvramSetupError {
     ),
     #[error("could not inject UEFI var '{0}': {1:?}")]
     InjectUefiVar(String, EfiStatus, #[source] Option<NvramError>),
-    #[error("UEFI variable name is not valid UCS-2")]
+    #[error("UEFI variable name contains a NUL")]
     UefiVarNotUcs2,
 }
 
@@ -240,7 +240,9 @@ impl NvramServices {
             .into_uefi_vars();
 
         for (name, _) in &final_vars.non_signature_vars {
-            if name.chars().any(|ch| ch == '\0' || u32::from(ch) > 0xffff) {
+            // Match EDK II's opaque 16-bit names: UTF-16 surrogate pairs are
+            // intentionally allowed, but embedded NULs silently truncate names.
+            if name.contains('\0') {
                 return Err(NvramSetupError::UefiVarNotUcs2);
             }
         }
@@ -783,7 +785,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn injected_variable_names_reject_nuls_and_non_ucs2() {
+    async fn injected_variable_names_reject_nuls() {
         use hcl_compat_uefi_nvram_storage::HclCompatNvram;
         use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackend;
         use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackendError;
@@ -804,13 +806,7 @@ mod tests {
             }
         }
 
-        for name in [
-            "\0TestVar",
-            "Test\0Var",
-            "TestVar\0",
-            "Test\u{10000}",
-            "Test\u{10ffff}",
-        ] {
+        for name in ["\0TestVar", "Test\0Var", "TestVar\0", "Test\u{10000}\0Var"] {
             let storage = TestStorage::default();
             let mut nvram = nvram_services(HclCompatNvram::new(storage.clone(), None));
             let mut vars = vars_with_name("ValidVar");
@@ -833,8 +829,14 @@ mod tests {
     }
 
     #[async_test]
-    async fn injected_variable_names_preserve_valid_ucs2() {
-        for name in ["TestVar", "Test\u{e9}\u{d7ff}\u{e000}\u{ffff}"] {
+    async fn injected_variable_names_preserve_valid_utf16() {
+        for name in [
+            "TestVar",
+            "Test\u{e9}\u{d7ff}\u{e000}\u{ffff}",
+            "Test\u{10000}",
+            "Test\u{1f600}Var",
+            "Test\u{10ffff}",
+        ] {
             let mut nvram = nvram_services(InMemoryNvram::new());
             let base_vars = vars_with_name(name).into();
             nvram
