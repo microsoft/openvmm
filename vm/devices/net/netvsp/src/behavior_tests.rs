@@ -649,11 +649,13 @@ async fn assert_adapter_geometry(channel: &mut TestNicChannel<'_>) {
         (Oid::OID_GEN_CURRENT_PACKET_FILTER, 0),
         (
             Oid::OID_GEN_MAC_OPTIONS,
-            rndisprot::MAC_OPTION_COPY_LOOKAHEAD_DATA
-                | rndisprot::MAC_OPTION_TRANSFERS_NOT_PEND
-                | rndisprot::MAC_OPTION_NO_LOOPBACK
-                | rndisprot::MAC_OPTION_8021P_PRIORITY
-                | rndisprot::MAC_OPTION_8021Q_VLAN,
+            rndisprot::MacOptions::new()
+                .with_copy_lookahead_data(true)
+                .with_transfers_not_pend(true)
+                .with_no_loopback(true)
+                .with_priority_8021p(true)
+                .with_vlan_8021q(true)
+                .into_bits(),
         ),
         (
             Oid::OID_GEN_MEDIA_CONNECT_STATUS,
@@ -850,13 +852,12 @@ async fn assert_rss_capabilities(channel: &mut TestNicChannel<'_>) {
     );
     assert_eq!(rss.header.revision, 2);
     assert_eq!(rss.header.size as usize, data.len());
-    for capability in [
-        rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
-        rndisprot::NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV4,
-        rndisprot::NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV6,
-    ] {
-        assert_ne!(rss.capabilities_flags & capability, 0);
-    }
+    assert_ne!(
+        rss.capabilities_flags.hash_function() & rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
+        0
+    );
+    assert!(rss.capabilities_flags.hash_type_tcp_ipv4());
+    assert!(rss.capabilities_flags.hash_type_tcp_ipv6());
     assert!(rss.number_of_receive_queues > 0);
     assert!(rss.number_of_indirection_table_entries > 0);
 }
@@ -1845,11 +1846,11 @@ async fn invalid_mtus_use_default_guest_frame_size(driver: DefaultDriver) {
 
 /// Helper: change the guest's packet filter through an RNDIS OID update.
 /// Require success before receive tests observe the new filter's effects.
-async fn set_packet_filter(channel: &mut TestNicChannel<'_>, filter: u32) {
+async fn set_packet_filter(channel: &mut TestNicChannel<'_>, filter: rndisprot::NdisPacketFilter) {
     assert_set_status(
         channel,
         Oid::OID_GEN_CURRENT_PACKET_FILTER,
-        &filter.to_le_bytes(),
+        &filter.into_bits().to_le_bytes(),
         rndisprot::STATUS_SUCCESS,
     )
     .await;
@@ -1901,7 +1902,7 @@ async fn truncated_packet_filters_preserve_receive_delivery(driver: DefaultDrive
     }
 
     for filter in [
-        rndisprot::NDIS_PACKET_TYPE_NONE,
+        rndisprot::NdisPacketFilter::new(),
         rndisprot::NPROTO_PACKET_FILTER,
     ] {
         set_packet_filter(&mut channel, filter).await;

@@ -4248,6 +4248,8 @@ dependencies = [
 name = "ipmi_protocol"
 version = "0.0.0"
 dependencies = [
+ "bitfield-struct 0.11.0",
+ "open_enum",
  "static_assertions",
  "zerocopy",
 ]
@@ -4989,6 +4991,7 @@ name = "minimal_rt"
 version = "0.0.0"
 dependencies = [
  "arrayvec",
+ "bitfield-struct 0.11.0",
  "hvdef",
  "memory_range",
  "minimal_rt_build",
@@ -9470,6 +9473,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bitfield-struct 0.11.0",
  "framebuffer",
  "futures",
  "guestmem",
@@ -10042,6 +10046,7 @@ dependencies = [
 name = "vga"
 version = "0.0.0"
 dependencies = [
+ "bitfield-struct 0.11.0",
  "chipset_device",
  "framebuffer",
  "guestmem",

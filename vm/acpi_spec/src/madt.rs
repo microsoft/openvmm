@@ -30,7 +30,12 @@ impl Table for Madt {
     const SIGNATURE: [u8; 4] = *b"APIC";
 }
 
-pub const MADT_PCAT_COMPAT: u32 = 1 << 0;
+#[bitfield(u32)]
+pub struct MadtFlags {
+    pub pcat_compat: bool,
+    #[bits(31)]
+    _reserved: u32,
+}
 
 open_enum! {
     #[derive(IntoBytes, Immutable, KnownLayout, FromBytes, Unaligned)]
@@ -78,8 +83,13 @@ impl MadtApic {
     }
 }
 
-pub const MADT_APIC_ENABLED: u32 = 1 << 0;
-pub const MADT_APIC_ONLINE_CAPABLE: u32 = 1 << 1;
+#[bitfield(u32)]
+pub struct MadtApicFlags {
+    pub enabled: bool,
+    pub online_capable: bool,
+    #[bits(30)]
+    _reserved: u32,
+}
 
 #[repr(C, packed)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, IntoBytes, Immutable, KnownLayout, FromBytes)]
@@ -253,7 +263,12 @@ pub struct MadtGicMsiFrame {
 
 const_assert_eq!(size_of::<MadtGicMsiFrame>(), 24);
 
-pub const GIC_MSI_FRAME_FLAGS_SPI_SELECT: u32 = 1 << 0;
+#[bitfield(u32)]
+pub struct MadtGicMsiFrameFlags {
+    pub spi_select: bool,
+    #[bits(31)]
+    _reserved: u32,
+}
 
 impl MadtGicMsiFrame {
     pub fn new(gic_msi_frame_id: u32, base_address: u64, spi_base: u16, spi_count: u16) -> Self {
@@ -263,7 +278,9 @@ impl MadtGicMsiFrame {
             reserved: 0,
             gic_msi_frame_id,
             base_address,
-            flags: GIC_MSI_FRAME_FLAGS_SPI_SELECT,
+            flags: MadtGicMsiFrameFlags::new()
+                .with_spi_select(true)
+                .into_bits(),
             spi_count,
             spi_base,
         }
@@ -381,14 +398,14 @@ impl<'a> MadtParser<'a> {
         for entry in self.entries() {
             let (uid, apic_id) = match entry.map_err(ParseApicIdError::Parser)? {
                 MadtEntry::Apic(apic) => {
-                    if apic.flags & MADT_APIC_ENABLED == MADT_APIC_ENABLED {
+                    if MadtApicFlags::from(apic.flags).enabled() {
                         (apic.acpi_processor_uid as u32, apic.apic_id as u32)
                     } else {
                         continue;
                     }
                 }
                 MadtEntry::X2Apic(x2apic) => {
-                    if x2apic.flags & MADT_APIC_ENABLED == MADT_APIC_ENABLED {
+                    if MadtApicFlags::from(x2apic.flags).enabled() {
                         (x2apic.acpi_processor_uid, x2apic.x2_apic_id)
                     } else {
                         continue;
