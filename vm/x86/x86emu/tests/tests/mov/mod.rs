@@ -136,7 +136,7 @@ fn mov_alignment_check() {
             rflags.set_alignment_check(true);
             cpu.set_rflags(rflags);
 
-            let am = cpu.cr0() | x86defs::X64_CR0_AM;
+            let am = x86defs::Cr0::from(cpu.cr0()).with_am(true).into_bits();
             cpu.set_cr0(am);
 
             let mut um = cpu.segment(Segment::SS);
@@ -165,7 +165,7 @@ fn mov_alignment_check_fail() {
             rflags.set_alignment_check(true);
             cpu.set_rflags(rflags);
 
-            let am = cpu.cr0() | x86defs::X64_CR0_AM;
+            let am = x86defs::Cr0::from(cpu.cr0()).with_am(true).into_bits();
             cpu.set_cr0(am);
 
             let mut um = cpu.segment(Segment::SS);

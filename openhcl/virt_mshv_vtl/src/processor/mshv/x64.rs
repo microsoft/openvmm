@@ -69,8 +69,7 @@ use virt_support_x86emu::emulate::EmulatorSupport;
 use x86defs::RFlags;
 use x86defs::SegmentRegister;
 use x86defs::xsave::Fxsave;
-use x86defs::xsave::XFEATURE_SSE;
-use x86defs::xsave::XFEATURE_X87;
+use x86defs::xsave::XsaveFeatures;
 use x86defs::xsave::XsaveHeader;
 use zerocopy::FromZeros;
 use zerocopy::Immutable;
@@ -233,15 +232,16 @@ impl BackingPrivate for HypervisorBackedX86 {
                 vp = this.vp_index().index(),
                 "sending deferred INIT to set startup suspend"
             );
-            this.partition.request_msi(
+            this.partition.request_apic_interrupt(
                 GuestVtl::Vtl0,
-                virt::irqcon::MsiRequest::new_x86(
-                    virt::irqcon::DeliveryMode::INIT,
-                    this.inner.vp_info.apic_id,
-                    false,
-                    0,
-                    true,
-                ),
+                virt::irqcon::ApicInterrupt {
+                    delivery_mode: virt::irqcon::DeliveryMode::INIT,
+                    destination: this.inner.vp_info.apic_id,
+                    logical: false,
+                    vector: 0,
+                    level_triggered: true,
+                    asserted: true,
+                },
             );
         }
     }
@@ -1566,7 +1566,7 @@ impl AccessVpState for UhVpStateAccess<'_, '_, HypervisorBackedX86> {
         let state = XsaveStandard {
             fxsave: self.vp.runner.cpu_context().fx_state.clone(),
             xsave_header: XsaveHeader {
-                xstate_bv: XFEATURE_X87 | XFEATURE_SSE,
+                xstate_bv: XsaveFeatures::LEGACY.into_bits(),
                 ..FromZeros::new_zeroed()
             },
         };

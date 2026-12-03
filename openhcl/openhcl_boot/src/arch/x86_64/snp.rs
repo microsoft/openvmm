@@ -14,6 +14,8 @@ use x86defs::X64_PAGE_SIZE;
 use x86defs::X86X_AMD_MSR_GHCB;
 use x86defs::snp::GhcbInfo;
 use x86defs::snp::GhcbMsr;
+use x86defs::snp::GhcbPageStateChangeData;
+use x86defs::snp::GhcbPageStateOperation;
 
 #[cfg(feature = "cvm_boot_log")]
 use {
@@ -119,7 +121,13 @@ mod ghcb_page_mapping {
         pub const fn canonicalize(&self) -> VirtAddr4Level {
             // If PML4 is greater than 255, make it upper-half canonical
             // by sign extending the PML4 index.
-            Self::from_bits((self.into_bits().wrapping_shl(16) as i64).wrapping_shr(16) as u64)
+            Self::from_bits(
+                self.into_bits()
+                    .wrapping_shl(16)
+                    .cast_signed()
+                    .wrapping_shr(16)
+                    .cast_unsigned(),
+            )
         }
     }
 
@@ -492,11 +500,15 @@ impl Ghcb {
 
     pub fn change_page_visibility(range: MemoryRange, host_visible: bool) {
         for page_number in range.start_4k_gpn()..range.end_4k_gpn() {
-            let extra_data = if host_visible {
-                x86defs::snp::GHCB_DATA_PAGE_STATE_SHARED
+            let operation = if host_visible {
+                GhcbPageStateOperation::SHARED
             } else {
-                x86defs::snp::GHCB_DATA_PAGE_STATE_PRIVATE
+                GhcbPageStateOperation::PRIVATE
             };
+            let extra_data = GhcbPageStateChangeData::new()
+                .with_operation(operation)
+                .into_bits()
+                .into();
 
             let resp = Self::ghcb_call(GhcbCall {
                 info: GhcbInfo::PAGE_STATE_CHANGE,
@@ -553,7 +565,10 @@ impl Ghcb {
         // Issue VMG exit to request the hypervisor to update the page state to host visible in RMP.
         let resp = Ghcb::ghcb_call(GhcbCall {
             info: GhcbInfo::PAGE_STATE_CHANGE,
-            extra_data: x86defs::snp::GHCB_DATA_PAGE_STATE_SHARED,
+            extra_data: GhcbPageStateChangeData::new()
+                .with_operation(GhcbPageStateOperation::SHARED)
+                .into_bits()
+                .into(),
             page_number,
         });
         assert!(resp.into_bits() == GhcbInfo::PAGE_STATE_UPDATED.0);
@@ -658,7 +673,10 @@ impl Ghcb {
         // Issue VMG exit to request the hypervisor to update the page state to private in RMP.
         let resp = Ghcb::ghcb_call(GhcbCall {
             info: GhcbInfo::PAGE_STATE_CHANGE,
-            extra_data: x86defs::snp::GHCB_DATA_PAGE_STATE_PRIVATE,
+            extra_data: GhcbPageStateChangeData::new()
+                .with_operation(GhcbPageStateOperation::PRIVATE)
+                .into_bits()
+                .into(),
             page_number,
         });
         assert!(resp.into_bits() == GhcbInfo::PAGE_STATE_UPDATED.0);

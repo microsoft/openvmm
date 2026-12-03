@@ -379,8 +379,12 @@ impl KvmPartitionInner {
             let sregs = kvm_vp.get_sregs()?;
 
             let xcr0 = kvm_vp.get_xcr0()?;
-            if xcr0 & x86defs::xsave::XFEATURE_X87 == 0 {
-                kvm_vp.set_xcr0(xcr0 | x86defs::xsave::XFEATURE_X87)?;
+            if !x86defs::xsave::XsaveFeatures::from(xcr0).x87() {
+                kvm_vp.set_xcr0(
+                    x86defs::xsave::XsaveFeatures::from(xcr0)
+                        .with_x87(true)
+                        .into_bits(),
+                )?;
             }
 
             if vp_info.base.vp_index.is_bsp() {
@@ -563,7 +567,7 @@ fn snp_igvm_vmsa_xsave(vmsa: &x86defs::snp::SevVmsa) -> [u8; 4096] {
     xsave[16..24].copy_from_slice(&vmsa.x87dp.to_le_bytes());
     xsave[24..28].copy_from_slice(&vmsa.mxcsr.to_le_bytes());
 
-    let xstate_bv = vmsa.xcr0 & (x86defs::xsave::XFEATURE_X87 | x86defs::xsave::XFEATURE_SSE);
+    let xstate_bv = vmsa.xcr0 & x86defs::xsave::XsaveFeatures::LEGACY.into_bits();
     let header = x86defs::xsave::XSAVE_LEGACY_LEN;
     xsave[header..header + size_of::<u64>()].copy_from_slice(&xstate_bv.to_le_bytes());
     xsave
@@ -609,7 +613,7 @@ fn set_snp_igvm_vmsa_state(
     sregs.cr3 = vmsa.cr3;
     sregs.cr4 = vmsa.cr4;
     sregs.cr8 = 0;
-    sregs.efer = vmsa.efer & !x86defs::X64_EFER_SVME;
+    sregs.efer = x86defs::Efer::from(vmsa.efer).with_svme(false).into_bits();
     sregs.interrupt_bitmap = [0; 4];
 
     kvm_vp.set_regs(&regs)?;
@@ -638,10 +642,13 @@ fn validate_snp_bsp_register_state(
     regs: &kvm::kvm_regs,
     sregs: &kvm::kvm_sregs,
 ) -> Result<(), SnpError> {
-    const REQUIRED_CR0: u64 = x86defs::X64_CR0_PE | x86defs::X64_CR0_PG;
-    const REQUIRED_CR4: u64 = x86defs::X64_CR4_PAE;
-    const REQUIRED_EFER: u64 =
-        x86defs::X64_EFER_LME | x86defs::X64_EFER_LMA | x86defs::X64_EFER_NXE;
+    const REQUIRED_CR0: u64 = x86defs::Cr0::new().with_pe(true).with_pg(true).into_bits();
+    const REQUIRED_CR4: u64 = x86defs::Cr4::new().with_pae(true).into_bits();
+    const REQUIRED_EFER: u64 = x86defs::Efer::new()
+        .with_lme(true)
+        .with_lma(true)
+        .with_nxe(true)
+        .into_bits();
 
     if sregs.cr0 & REQUIRED_CR0 != REQUIRED_CR0 {
         return Err(SnpError::InvalidBspState("CR0"));
@@ -669,7 +676,7 @@ fn validate_snp_bsp_register_state(
         cr3 = sregs.cr3,
         cr4 = sregs.cr4,
         efer = sregs.efer,
-        vmsa_efer = sregs.efer | x86defs::X64_EFER_SVME,
+        vmsa_efer = x86defs::Efer::from(sregs.efer).with_svme(true).into_bits(),
         cs_selector = sregs.cs.selector,
         cs_base = sregs.cs.base,
         cs_limit = sregs.cs.limit,
@@ -782,13 +789,22 @@ mod tests {
 
     fn valid_vmsa_page_at_rip(features: x86defs::snp::SevFeatures, rip: u64) -> Box<[u8; 4096]> {
         let mut vmsa = x86defs::snp::SevVmsa::new_zeroed();
-        vmsa.efer = x86defs::X64_EFER_SVME
-            | x86defs::X64_EFER_LME
-            | x86defs::X64_EFER_LMA
-            | x86defs::X64_EFER_NXE;
-        vmsa.cr4 = x86defs::X64_CR4_MCE | x86defs::X64_CR4_PAE;
+        vmsa.efer = x86defs::Efer::new()
+            .with_svme(true)
+            .with_lme(true)
+            .with_lma(true)
+            .with_nxe(true)
+            .into_bits();
+        vmsa.cr4 = x86defs::Cr4::new()
+            .with_mce(true)
+            .with_pae(true)
+            .into_bits();
         vmsa.cr3 = (1 << 51) | 0x1000;
-        vmsa.cr0 = x86defs::X64_CR0_ET | x86defs::X64_CR0_PE | x86defs::X64_CR0_PG;
+        vmsa.cr0 = x86defs::Cr0::new()
+            .with_et(true)
+            .with_pe(true)
+            .with_pg(true)
+            .into_bits();
         vmsa.dr7 = 0x400;
         vmsa.dr6 = 0xffff_0ff0;
         vmsa.rflags = 2;
@@ -935,7 +951,7 @@ mod tests {
     #[test]
     fn writes_supported_vmsa_xsave_state() {
         let mut vmsa = x86defs::snp::SevVmsa::new_zeroed();
-        vmsa.xcr0 = x86defs::xsave::XFEATURE_X87 | x86defs::xsave::XFEATURE_SSE;
+        vmsa.xcr0 = x86defs::xsave::XsaveFeatures::LEGACY.into_bits();
         vmsa.x87_fcw = 0x123;
         vmsa.x87_fsw = 0x456;
         vmsa.x87_op = 0x789;

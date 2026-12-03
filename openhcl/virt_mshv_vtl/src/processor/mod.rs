@@ -647,7 +647,7 @@ impl<T: Backing> UhProcessor<'_, T> {
                 debug_regs.dr3,
             ];
 
-            if debug_regs.dr6 & x86defs::DR6_SINGLE_STEP != 0 {
+            if x86defs::Dr6::from(debug_regs.dr6).bs() {
                 return Err(VpHaltReason::SingleStep);
             }
 

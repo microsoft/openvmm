@@ -445,11 +445,10 @@ impl MadtIter<'_> {
         // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
         while let Ok((header, _)) = MadtEntryHeader::read_from_prefix(self.entries) {
             // TODO: zerocopy: ok (https://github.com/microsoft/openvmm/issues/759)
-            if self.entries.len() < header.length as usize {
-                return Err(ParserError);
-            }
-            let (buf, rest) = self.entries.split_at(header.length as usize);
-            self.entries = rest;
+            let buf = self
+                .entries
+                .split_off(..header.length as usize)
+                .ok_or(ParserError)?;
             let entry = match header.typ {
                 MadtType::APIC => {
                     MadtEntry::Apic(FromBytes::read_from_prefix(buf).map_err(|_| ParserError)?.0)
@@ -476,17 +475,14 @@ impl Iterator for MadtIter<'_> {
 }
 
 // TODO: could check-in binary files and do `include_bytes!()`
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod test {
     use super::*;
-    #[cfg(feature = "alloc")]
     use alloc::vec;
-    #[cfg(feature = "alloc")]
     use alloc::vec::Vec;
 
     // test sparse madt with not sequential processors enabled
     #[test]
-    #[cfg(feature = "alloc")]
     fn sparse_madt() {
         const DATA: &[u8] = &[
             65, 80, 73, 67, 194, 0, 0, 0, 5, 195, 72, 86, 76, 73, 84, 69, 72, 86, 76, 73, 84, 69,
@@ -570,7 +566,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "alloc")]
     fn madt_50_vps() {
         const DATA: &[u8] = &[
             0x41, 0x50, 0x49, 0x43, 0xd8, 0x01, 0x00, 0x00, 0x04, 0x06, 0x56, 0x52, 0x54, 0x55,
@@ -674,7 +669,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "alloc")]
     fn madt_256() {
         const DATA: &[u8] = &[
             0x41, 0x50, 0x49, 0x43, 0x50, 0x08, 0x00, 0x00, 0x04, 0x14, 0x56, 0x52, 0x54, 0x55,
