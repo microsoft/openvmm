@@ -59,9 +59,18 @@ complete.
 
 `RestoreVM` creates a VM from a snapshot directory and a compatible
 `VMConfig`. Device configuration is not stored in the snapshot and must be
-supplied by the caller. `memory.bin` is used directly as mutable guest memory,
-so `MemoryConfig.backing_file_path` must not be set, and a snapshot can be
-restored only once. If `expected_snapshot_id` is provided, the restore fails
+supplied by the caller. `MemoryConfig.backing_file_path` must not be set.
+`MemoryConfig.source` selects how `memory.bin` is used:
+
+* `SNAPSHOT_MEMORY_POPULATION_SHARED_IN_PLACE` (the default): `memory.bin` is
+  used directly as mutable guest memory, so a snapshot can be restored only
+  once.
+* `SNAPSHOT_MEMORY_POPULATION_COPY_ON_WRITE`: `memory.bin` is mapped
+  copy-on-write, so guest writes stay private and the snapshot can be
+  restored any number of times. `memory.bin` must not change while the VM
+  runs, and the VM can't be saved with `SaveVM`.
+
+If `expected_snapshot_id` is provided, the restore fails
 unless it matches the snapshot ID in `manifest.bin`. An empty value is treated
 as not provided, so the ID isn't checked. The restored snapshot's
 ID is returned in `RestoreVMResponse.snapshot_id`. Set `resume` to start the
