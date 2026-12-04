@@ -3227,6 +3227,7 @@ impl LoadedVmInner {
                     memory_protections: enable_memory_protections,
                     frontpage: !disable_frontpage,
                     tpm: tpm_version.is_some(),
+                    tpm_large_buffers: tpm_version.is_some_and(|v| v >= TpmVersion::V185),
                     battery: enable_battery,
                     guest_watchdog: self.chipset_capabilities.with_guest_watchdog,
                     vpci_boot: enable_vpci_boot,

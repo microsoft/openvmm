@@ -37,6 +37,7 @@ pub struct UefiLoadSettings {
     pub memory_protections: bool,
     pub frontpage: bool,
     pub tpm: bool,
+    pub tpm_large_buffers: bool,
     pub guest_watchdog: bool,
     pub vpci_boot: bool,
     pub serial: bool,
@@ -126,6 +127,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         .with_tpm_enabled(settings.tpm)
         .with_measure_additional_pcrs(settings.tpm)
         .with_tpm_locality_regs_enabled(settings.tpm)
+        .with_tpm_large_buffers_enabled(settings.tpm_large_buffers)
         .with_watchdog_enabled(settings.guest_watchdog)
         // OpenVMM pre-sets the MTRRs; tell the firmware
         .with_mtrrs_initialized_at_load(true)
