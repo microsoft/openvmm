@@ -4,6 +4,8 @@
 //! This implements OpenVMM's memory manager.
 //!
 //! Externally, this is managed by the [`GuestMemoryManager`] object.
+//! The optional `write-observation` feature enables local write tracking and
+//! forwards that feature to guestmem. It is disabled by default.
 //!
 //! Internally, guest memory is made up of a set of _regions_, each of which has
 //! a fixed length and can be dynamically mapped and unmapped into guest
@@ -93,6 +95,7 @@ pub type RemoteProcess = sys::RemoteProcess;
 pub use mapping_manager::FileMappingMode;
 
 /// Unsupported configurations for local, eagerly mapped write observation.
+#[cfg(feature = "write-observation")]
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryObservationError {
     /// Alias addresses are not translated into canonical observed addresses.

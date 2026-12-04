@@ -2,6 +2,10 @@
 // Licensed under the MIT License.
 
 //! Interfaces to read and write guest memory.
+//!
+//! The optional `write-observation` feature enables registered-page write
+//! notifications independently of the `bitmap` permission-checking feature.
+//! It is disabled by default.
 
 // UNSAFETY: This crate's whole purpose is manual memory mapping and management.
 #![expect(unsafe_code)]
@@ -9,11 +13,16 @@
 
 pub mod cached;
 pub mod ranges;
+#[cfg(feature = "write-observation")]
 mod write_tracker;
 
+#[cfg(feature = "write-observation")]
 pub use write_tracker::WriteObserver;
+#[cfg(feature = "write-observation")]
 pub use write_tracker::WriteRegistration;
+#[cfg(feature = "write-observation")]
 pub use write_tracker::WriteTracker;
+#[cfg(feature = "write-observation")]
 pub use write_tracker::WriteTrackerError;
 
 use guestmem_core::ranges::PagedRange;
@@ -484,6 +493,7 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// handles. This descriptor must remain stable; it cannot enable tracking
     /// retroactively for pointers already exposed by an unobserved view.
     /// Addresses are relative to this backing, with translation in the tracker.
+    #[cfg(feature = "write-observation")]
     fn write_tracker(&self) -> Option<WriteTracker> {
         None
     }
@@ -871,6 +881,7 @@ pub struct BitmapInfo {
 
 // SAFETY: passing through guarantees from `T`.
 unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
+    #[cfg(feature = "write-observation")]
     fn write_tracker(&self) -> Option<WriteTracker> {
         self.as_ref().write_tracker()
     }
@@ -1001,6 +1012,7 @@ unsafe impl GuestMemoryAccess for sparse_mmap::SparseMapping {
 /// Default guest memory range type, enforcing access boundaries.
 struct GuestMemoryAccessRange {
     base: Arc<GuestMemoryInner>,
+    #[cfg(feature = "write-observation")]
     write_tracker: Option<WriteTracker>,
     offset: u64,
     len: u64,
@@ -1040,6 +1052,7 @@ impl GuestMemoryAccessRange {
 
 // SAFETY: `mapping()` is guaranteed to be valid for the lifetime of the object.
 unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
+    #[cfg(feature = "write-observation")]
     fn write_tracker(&self) -> Option<WriteTracker> {
         self.write_tracker.clone()
     }
@@ -1100,6 +1113,7 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
             self.base.debug_name.clone(),
             GuestMemoryAccessRange {
                 base: self.base.clone(),
+                #[cfg(feature = "write-observation")]
                 write_tracker: self
                     .write_tracker
                     .as_ref()
@@ -1209,17 +1223,19 @@ fn create_memory_subrange(
     len: u64,
     _allow_preemptive_locking: bool,
 ) -> Result<GuestMemory, GuestMemoryBackingError> {
-    let (memory_region, offset_in_region, region) = base.region(offset, len)?;
-    let write_tracker = memory_region
+    let (_memory_region, _offset_in_region, region) = base.region(offset, len)?;
+    #[cfg(feature = "write-observation")]
+    let write_tracker = _memory_region
         .write_tracker
         .as_ref()
-        .map(|tracker| tracker.with_offset(offset_in_region))
+        .map(|tracker| tracker.with_offset(_offset_in_region))
         .transpose()
         .map_err(|err| GuestMemoryBackingError::other(offset, err))?;
     Ok(GuestMemory::new(
         base.debug_name.clone(),
         GuestMemoryAccessRange {
             base,
+            #[cfg(feature = "write-observation")]
             write_tracker,
             offset,
             len,
@@ -1388,11 +1404,11 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 /// A wrapper around a `GuestMemoryAccess` that provides methods for safely
 /// reading and writing guest memory.
 ///
-/// Backings with a [`WriteTracker`] notify after nonempty mediated write
-/// attempts intersecting registered pages, including failures that may have
-/// modified memory. Such views and their subranges disallow page locks, sharing,
-/// and raw mapping/IOVA exposure,
-/// since stores through those interfaces would bypass observation.
+/// With `write-observation`, backings with a `WriteTracker` notify after
+/// nonempty mediated write attempts intersecting registered pages, including
+/// failures that may have modified memory. Such views and their subranges
+/// disallow page locks, sharing, and raw mapping/IOVA exposure, since stores
+/// through those interfaces would bypass observation.
 // NOTE: this type uses `inspect(skip)`, as it end up being a dependency of
 // _many_ objects, and littering the inspect graph with references to the same
 // node would be silly.
@@ -1410,6 +1426,7 @@ struct GuestMemoryInner<T: ?Sized = dyn DynGuestMemoryAccess> {
     /// Cached backing capabilities for hot zero-copy paths.
     supports_kernel_lock: bool,
     supports_user_lock: bool,
+    #[cfg(feature = "write-observation")]
     observed: bool,
     imp: T,
 }
@@ -1425,6 +1442,7 @@ impl<T: ?Sized> Debug for GuestMemoryInner<T> {
 
 #[derive(Debug, Clone, Default)]
 struct MemoryRegion {
+    #[cfg(feature = "write-observation")]
     write_tracker: Option<WriteTracker>,
     mapping: Option<SendPtrU8>,
     cache: Option<cached::CacheBacking>,
@@ -1478,8 +1496,10 @@ impl MemoryRegion {
             let bitmap_start = bitmap_info.map_or(0, |bi| bi.bit_offset);
             (bitmaps, bitmap_start)
         };
+        #[cfg(feature = "write-observation")]
         let write_tracker = imp.write_tracker();
         Self {
+            #[cfg(feature = "write-observation")]
             write_tracker,
             mapping: imp.mapping().map(SendPtrU8),
             cache: imp.cache_backing(),
@@ -1617,7 +1637,10 @@ impl GuestMemory {
 
     fn new_inner(debug_name: Arc<str>, imp: impl GuestMemoryAccess, allocated: bool) -> Self {
         let regions = vec![MemoryRegion::new(&imp)];
+        #[cfg(feature = "write-observation")]
         let observed = regions[0].write_tracker.is_some();
+        #[cfg(not(feature = "write-observation"))]
+        let observed = false;
         let supports_kernel_lock = !observed && imp.supports_kernel_lock();
         let supports_user_lock = !observed && imp.supports_user_lock();
         Self {
@@ -1633,6 +1656,7 @@ impl GuestMemory {
                 allocated,
                 supports_kernel_lock,
                 supports_user_lock,
+                #[cfg(feature = "write-observation")]
                 observed,
             }),
         }
@@ -1704,7 +1728,10 @@ impl GuestMemory {
         };
 
         imps.resize_with(region_count, || None);
+        #[cfg(feature = "write-observation")]
         let observed = regions.iter().any(|region| region.write_tracker.is_some());
+        #[cfg(not(feature = "write-observation"))]
+        let observed = false;
         let supports_kernel_lock = !observed
             && imps
                 .iter()
@@ -1725,6 +1752,7 @@ impl GuestMemory {
             allocated: false,
             supports_kernel_lock,
             supports_user_lock,
+            #[cfg(feature = "write-observation")]
             observed,
         };
 
@@ -1752,7 +1780,11 @@ impl GuestMemory {
     /// Returns `Err(self)` if there are other references to this memory (via
     /// `clone()`).
     pub fn into_inner_buf(self) -> Result<AlignedHeapMemory, Self> {
-        if !self.inner.allocated || self.inner.observed {
+        if !self.inner.allocated {
+            return Err(self);
+        }
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
             return Err(self);
         }
         // FUTURE: consider using `Any` and `Arc::downcast` once trait upcasting is stable.
@@ -1767,7 +1799,11 @@ impl GuestMemory {
     /// If this memory was created via [`GuestMemory::allocate`], returns a slice to
     /// the allocated buffer.
     pub fn inner_buf(&self) -> Option<&[AtomicU8]> {
-        if !self.inner.allocated || self.inner.observed {
+        if !self.inner.allocated {
+            return None;
+        }
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
             return None;
         }
         // FUTURE: consider using `<dyn Any>::downcast` once trait upcasting is stable.
@@ -1780,7 +1816,11 @@ impl GuestMemory {
     /// no other references to it, returns a mutable slice to the backing
     /// buffer.
     pub fn inner_buf_mut(&mut self) -> Option<&mut [u8]> {
-        if !self.inner.allocated || self.inner.observed {
+        if !self.inner.allocated {
+            return None;
+        }
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
             return None;
         }
         let inner = Arc::get_mut(&mut self.inner)?;
@@ -1827,6 +1867,7 @@ impl GuestMemory {
         self.with_op(Some((offset, len)), GuestMemoryOperation::Subrange, || {
             let allow_preemptive_locking = allow_preemptive_locking && self.supports_kernel_lock();
             // A custom view could lock or expose memory without observation.
+            #[cfg(feature = "write-observation")]
             if self.inner.observed {
                 return create_memory_subrange(self.inner.clone(), offset, len, false);
             }
@@ -1857,7 +1898,11 @@ impl GuestMemory {
     /// Returns `None` if there is more than one region or if the memory is not
     /// mapped, usermode locking is unsupported, or external writes are observed.
     pub fn full_mapping(&self) -> Option<(*mut u8, usize)> {
-        if !self.inner.supports_user_lock || self.inner.observed {
+        if !self.inner.supports_user_lock {
+            return None;
+        }
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
             return None;
         }
         if let [region] = self.inner.regions.as_slice() {
@@ -1876,6 +1921,7 @@ impl GuestMemory {
     /// Gets the IO address for DMAing to `gpa` from a user-mode driver not
     /// going through an IOMMU.
     pub fn iova(&self, gpa: u64) -> Option<u64> {
+        #[cfg(feature = "write-observation")]
         if self.inner.observed {
             return None;
         }
@@ -1886,6 +1932,7 @@ impl GuestMemory {
     /// Returns a sharing object if this memory supports
     /// file-based sharing. See [`GuestMemorySharing`].
     pub fn sharing(&self) -> Option<GuestMemorySharing> {
+        #[cfg(feature = "write-observation")]
         if self.inner.observed {
             return None;
         }
@@ -1969,8 +2016,9 @@ impl GuestMemory {
         mut f: impl FnMut(&mut P, *mut u8) -> Result<T, trycopy::MemoryError>,
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
-        let op = |scope: Option<&cached::AccessScope>| {
+        let op = |#[cfg(feature = "write-observation")] scope: Option<&cached::AccessScope>| {
             let (region, offset, _) = self.inner.region(gpa, len as u64)?;
+            #[cfg(feature = "write-observation")]
             let _attempt = if self.inner.observed && access_type == AccessType::Write && len != 0 {
                 region
                     .write_tracker
@@ -2024,18 +2072,22 @@ impl GuestMemory {
                 }
             }
         };
-        // Observation also requires RCU without bitmaps, through the callback.
-        #[cfg(feature = "bitmap")]
+        #[cfg(feature = "write-observation")]
         {
-            cached::with_access(|scope| op(Some(scope)))
-        }
-        #[cfg(not(feature = "bitmap"))]
-        {
-            if self.inner.observed {
+            // Observation also requires RCU without permission bitmaps.
+            if cfg!(feature = "bitmap") || self.inner.observed {
                 cached::with_access(|scope| op(Some(scope)))
             } else {
                 op(None)
             }
+        }
+        #[cfg(all(feature = "bitmap", not(feature = "write-observation")))]
+        {
+            rcu().run(op)
+        }
+        #[cfg(not(any(feature = "bitmap", feature = "write-observation")))]
+        {
+            op()
         }
     }
 

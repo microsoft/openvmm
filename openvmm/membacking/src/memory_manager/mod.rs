@@ -7,6 +7,7 @@ mod device_memory;
 
 pub use device_memory::DeviceMemoryMapper;
 
+#[cfg(feature = "write-observation")]
 use crate::MemoryObservationError;
 use crate::RemoteProcess;
 use crate::mapping_manager::FileMappingMode;
@@ -93,6 +94,7 @@ struct RamRegion {
 #[derive(Error, Debug)]
 pub enum PartitionAttachError {
     /// The attachment would permit writes outside the observer.
+    #[cfg(feature = "write-observation")]
     #[error(transparent)]
     WriteObservation(#[from] MemoryObservationError),
     /// Failure to allocate a VA mapper.
@@ -107,6 +109,7 @@ pub enum PartitionAttachError {
 #[derive(Error, Debug)]
 pub enum MemoryBuildError {
     /// The configuration cannot provide complete local write observation.
+    #[cfg(feature = "write-observation")]
     #[error(transparent)]
     WriteObservation(#[from] MemoryObservationError),
     /// RAM too large.
@@ -392,6 +395,7 @@ pub struct GuestMemoryBuilder {
     supports_memory_fault_resolution: bool,
     backing_requests: Vec<RamBackingRequest>,
     supports_locking: bool,
+    #[cfg(feature = "write-observation")]
     write_tracker: Option<guestmem::WriteTracker>,
 }
 
@@ -405,6 +409,7 @@ impl GuestMemoryBuilder {
             supports_memory_fault_resolution: false,
             backing_requests: Vec::new(),
             supports_locking: true,
+            #[cfg(feature = "write-observation")]
             write_tracker: None,
         }
     }
@@ -459,6 +464,7 @@ impl GuestMemoryBuilder {
     /// backing export, raw guest-memory access and page locking are disabled.
     /// Mesh clients retain this restriction, not the callback: a client in
     /// another process fails instead of creating an unobserved mapper.
+    #[cfg(feature = "write-observation")]
     pub fn write_tracker(mut self, tracker: Option<guestmem::WriteTracker>) -> Self {
         self.write_tracker = tracker;
         self
@@ -486,6 +492,7 @@ impl GuestMemoryBuilder {
     pub async fn build(self, max_addr: u64) -> Result<GuestMemoryManager, MemoryBuildError> {
         let backing_requests = self.backing_requests;
 
+        #[cfg(feature = "write-observation")]
         if self.write_tracker.is_some() {
             if self.vtl0_alias_map.is_some() {
                 return Err(MemoryObservationError::AliasMap.into());
@@ -665,19 +672,15 @@ impl GuestMemoryBuilder {
             supports_memory_fault_resolution: self.supports_memory_fault_resolution,
             supports_locking: self.supports_locking,
         };
-        let (mapping_manager, va_mapper) = match self.write_tracker {
-            Some(tracker) => {
-                MappingManager::new_with_write_tracker(
-                    &spawner,
-                    max_addr,
-                    max_hugepage_size,
-                    config,
-                    Some(tracker),
-                )
-                .await
-            }
-            None => MappingManager::new(&spawner, max_addr, max_hugepage_size, config).await,
-        }
+        let (mapping_manager, va_mapper) = MappingManager::new(
+            &spawner,
+            max_addr,
+            max_hugepage_size,
+            config,
+            #[cfg(feature = "write-observation")]
+            self.write_tracker,
+        )
+        .await
         .map_err(MemoryBuildError::VaMapper)?;
 
         let region_manager = RegionManager::new(&spawner, mapping_manager.client().clone());
@@ -859,6 +862,7 @@ impl GuestMemoryManager {
     pub fn device_memory_mapper(&self) -> DeviceMemoryMapper {
         DeviceMemoryMapper::new(
             self.region_manager.client().clone(),
+            #[cfg(feature = "write-observation")]
             self.mapping_manager.client().is_observed(),
         )
     }
@@ -896,7 +900,11 @@ impl GuestMemoryManager {
     /// copy-on-write configurations cannot be restarted. Observed backing is
     /// never exported, since the handle would allow unobserved writes.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
-        if !self.va_mapper.supports_locking() || self.mapping_manager.client().is_observed() {
+        if !self.va_mapper.supports_locking() {
+            return None;
+        }
+        #[cfg(feature = "write-observation")]
+        if self.mapping_manager.client().is_observed() {
             return None;
         }
         // Require exactly one backing, and it must be file-backed.
@@ -938,6 +946,7 @@ impl GuestMemoryManager {
         host_access: Option<Arc<dyn virt::PartitionHostAccess>>,
         supports_device_memory: bool,
     ) -> Result<(), PartitionAttachError> {
+        #[cfg(feature = "write-observation")]
         if self.mapping_manager.client().is_observed() && host_access.is_some() {
             return Err(MemoryObservationError::HostAccess.into());
         }
@@ -1074,27 +1083,35 @@ impl RamVisibilityControl {
 mod tests {
     use super::*;
     use guestmem::AccessType;
+    #[cfg(feature = "write-observation")]
     use guestmem::MemoryMapper;
+    #[cfg(feature = "write-observation")]
     use guestmem::WriteObserver;
+    #[cfg(feature = "write-observation")]
     use guestmem::WriteTracker;
     use pal_async::async_test;
+    #[cfg(feature = "write-observation")]
     use parking_lot::Mutex;
     use std::error::Error as _;
     use std::io::Read;
     use std::io::Seek;
     use std::io::Write;
+    #[cfg(feature = "write-observation")]
     use std::ops::Range;
     use test_with_tracing::test;
 
+    #[cfg(feature = "write-observation")]
     #[derive(Default)]
     struct ObservedWrites(Mutex<Vec<Range<u64>>>);
 
+    #[cfg(feature = "write-observation")]
     impl WriteObserver for ObservedWrites {
         fn notify_write(&self, range: Range<u64>) {
             self.0.lock().push(range);
         }
     }
 
+    #[cfg(feature = "write-observation")]
     #[async_test]
     async fn test_observed_views_and_mapping_changes() {
         let page = SparseMapping::page_size() as u64;
@@ -1167,6 +1184,7 @@ mod tests {
         assert_eq!(bytes, [1, 2]);
     }
 
+    #[cfg(feature = "write-observation")]
     #[async_test]
     async fn test_observed_client_writes_do_not_wait_for_registration() {
         use std::sync::mpsc;
@@ -1201,6 +1219,7 @@ mod tests {
         assert_eq!(*observer.0.lock(), [0..1]);
     }
 
+    #[cfg(feature = "write-observation")]
     #[async_test]
     async fn test_observed_builder_rejects_untracked_modes() {
         let tracker = WriteTracker::new(Arc::new(ObservedWrites::default()));
