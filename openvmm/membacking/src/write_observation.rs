@@ -1,6 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Optional write-observation state behind a feature-independent mapping interface.
+//!
+//! This helper keeps tracker feature gates out of ordinary construction and
+//! mapping paths. Without `write-observation`, it is empty and notifications are
+//! no-ops; public tracker configuration remains feature-gated.
+//!
+//! Mapping changes notify in canonical GPA coordinates after the change and
+//! outside mapping-index locks, since callbacks may inspect local mappings.
+
 use memory_range::MemoryRange;
 
 #[derive(Debug, Default)]

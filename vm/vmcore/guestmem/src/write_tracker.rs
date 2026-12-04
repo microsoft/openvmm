@@ -1,6 +1,21 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Page-granular filtering and RCU publication for guest-memory write observation.
+//!
+//! [`WriteTracker`] filters write attempts through a sparse bitmap before calling
+//! [`WriteObserver`]. The bitmap records observation interest, not access
+//! permissions or dirty state; observers own their invalidation targets.
+//!
+//! Mediated writers mutate memory first, then check interest and notify before
+//! completing, all within one guest-memory RCU scope. Registration publishes
+//! page interest and the observer's target, then waits for a grace period before
+//! callers may read bytes and validate the observation. This closes publication
+//! races without a registration lock on the write path; it does not exclude
+//! concurrent writes or provide an atomic snapshot.
+//!
+//! This module is enabled by the optional `write-observation` feature.
+
 use crate::cached::AccessScope;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -199,13 +214,25 @@ impl WriteTracker {
     /// instead keep both the memory operation and callback in one RCU scope.
     pub fn notify_write(&self, address: u64, len: usize) -> Result<(), WriteTrackerError> {
         if len != 0 {
+            self.validate_end(
+                address
+                    .checked_add(len as u64)
+                    .ok_or(WriteTrackerError::AddressOverflow)?,
+            )?;
             crate::cached::with_access(|scope| {
-                self.scoped(scope).begin_write(address, len)?.finish();
-                Ok(())
-            })
-        } else {
-            Ok(())
+                self.scoped(scope).begin_write(address, len).finish();
+            });
         }
+        Ok(())
+    }
+
+    /// Validates a backing-relative exclusive end in the observer's address space.
+    #[inline]
+    pub(crate) fn validate_end(&self, end: u64) -> Result<(), WriteTrackerError> {
+        self.offset
+            .checked_add(end)
+            .ok_or(WriteTrackerError::AddressOverflow)?;
+        Ok(())
     }
 
     #[inline]
@@ -224,24 +251,15 @@ pub(crate) struct ScopedWriteTracker<'a> {
 }
 
 impl<'a> ScopedWriteTracker<'a> {
+    /// The nonempty, non-wrapping range must be covered by an earlier
+    /// `validate_end` call, either for this write or its enclosing cached range.
     #[inline]
-    pub(crate) fn begin_write(
-        self,
-        address: u64,
-        len: usize,
-    ) -> Result<WriteAttempt<'a>, WriteTrackerError> {
-        let start = self
-            .tracker
-            .offset
-            .checked_add(address)
-            .ok_or(WriteTrackerError::AddressOverflow)?;
-        let end = start
-            .checked_add(len as u64)
-            .ok_or(WriteTrackerError::AddressOverflow)?;
-        Ok(WriteAttempt {
+    pub(crate) fn begin_write(self, address: u64, len: usize) -> WriteAttempt<'a> {
+        let start = self.tracker.offset + address;
+        WriteAttempt {
             tracker: Some(self),
-            range: start..end,
-        })
+            range: start..start + len as u64,
+        }
     }
 
     #[inline]
@@ -321,11 +339,9 @@ impl Bitmap {
             .map(|chunk| chunk.words.as_ref())
     }
 
+    /// The range must be nonempty and non-wrapping.
     #[inline]
     fn intersects(&self, range: Range<u64>) -> bool {
-        if range.is_empty() {
-            return false;
-        }
         let first = range.start / crate::PAGE_SIZE64;
         let last = (range.end - 1) / crate::PAGE_SIZE64;
         if first == last {

@@ -721,6 +721,7 @@ fn translated_overflow_is_rejected_without_writing_or_notifying() {
     let _registration = tracker.register(0..2, |registration| registration).unwrap();
     assert!(tracker.with_offset(3).is_err());
     assert!(tracker.notify_write(1, 2).is_err());
+    assert!(tracker.notify_write(u64::MAX, 1).is_err());
     tracker.notify_write(u64::MAX, 0).unwrap();
     let backing = Arc::new(AlignedHeapMemory::new(4096));
     let gm = GuestMemory::new(
@@ -733,13 +734,59 @@ fn translated_overflow_is_rejected_without_writing_or_notifying() {
     assert!(gm.write_at(1, &[1, 2]).is_err());
     let mut cached = gm.cache_range(0, 16);
     crate::cached::with_access(|scope| {
-        assert!(cached.access(scope).write_at(1, &[1, 2]).is_err());
-        assert!(cached.access(scope).write_plain(1, &1u16).is_err());
-        cached.access(scope).write_at(0, &[]).unwrap();
+        let access = cached.access(scope);
+        assert!(access.write_at(1, &[1, 2]).is_err());
+        assert!(access.write_plain(1, &1u16).is_err());
+        access.write_at(15, &[]).unwrap();
+        access.write_plain(15, &[0u8; 0]).unwrap();
     });
     assert!(gm.subrange(3, 1, false).is_err());
     assert_eq!(backing[1].load(Ordering::Relaxed), 0);
     assert!(recorder.0.lock().is_empty());
+
+    crate::cached::with_access(|scope| {
+        let access = cached.access(scope);
+        access.write_at(0, &[7, 8]).unwrap();
+        access.write_plain(1, &9u8).unwrap();
+        assert_eq!(access.read_plain::<u16>(0).unwrap().to_ne_bytes(), [7, 9]);
+    });
+    assert_eq!(
+        *recorder.0.lock(),
+        [u64::MAX - 2..u64::MAX, u64::MAX - 1..u64::MAX]
+    );
+}
+
+#[test]
+fn cached_observer_range_can_end_at_the_address_space_limit() {
+    let recorder = Arc::new(Recorder::default());
+    let tracker = WriteTracker::new(recorder.clone())
+        .with_offset(u64::MAX - 16)
+        .unwrap();
+    let _registration = tracker
+        .register(0..16, |registration| registration)
+        .unwrap();
+    let gm = GuestMemory::new(
+        "cached-observer-limit",
+        Observed {
+            backing: AlignedHeapMemory::new(4096),
+            tracker,
+        },
+    );
+    let mut cached = gm.cache_range(4, 12);
+    crate::cached::with_access(|scope| {
+        let access = cached.access(scope);
+        access.write_at(0, &[1, 2]).unwrap();
+        access.write_plain(10, &[3u8, 4]).unwrap();
+        assert!(access.write_plain(12, &5u8).is_err());
+        access.write_at(12, &[]).unwrap();
+        access.write_plain(12, &[0u8; 0]).unwrap();
+    });
+    assert_eq!(gm.read_plain::<[u8; 2]>(4).unwrap(), [1, 2]);
+    assert_eq!(gm.read_plain::<[u8; 2]>(14).unwrap(), [3, 4]);
+    assert_eq!(
+        *recorder.0.lock(),
+        [u64::MAX - 12..u64::MAX - 10, u64::MAX - 2..u64::MAX]
+    );
 }
 
 #[test]

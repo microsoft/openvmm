@@ -2029,10 +2029,14 @@ impl GuestMemory {
             let (region, offset, _) = self.inner.region(gpa, len as u64)?;
             #[cfg(feature = "write-observation")]
             let attempt = match region.write_tracker.as_ref().filter(|_| WRITE && len != 0) {
-                Some(tracker) => tracker
-                    .scoped(scope.expect("observed writes have an RCU scope"))
-                    .begin_write(offset, len)
-                    .map_err(|err| err.into_backing_error(gpa))?,
+                Some(tracker) => {
+                    tracker
+                        .validate_end(offset + len as u64)
+                        .map_err(|err| err.into_backing_error(gpa))?;
+                    tracker
+                        .scoped(scope.expect("observed writes have an RCU scope"))
+                        .begin_write(offset, len)
+                }
                 None => write_tracker::WriteAttempt::unobserved(),
             };
             let result = (|| {
