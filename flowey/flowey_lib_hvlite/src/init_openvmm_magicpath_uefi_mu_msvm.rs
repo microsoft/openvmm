@@ -70,7 +70,7 @@ impl FlowNode for Node {
                             "hyperv.uefi.mscoreuefi.AARCH64.RELEASE/MsvmAARCH64/RELEASE_CLANGPDB/FV"
                         }
                         CommonArch::X86_64 => {
-                            "hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV"
+                            "hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_CLANGPDB/FV"
                         }
                     });
                     let dst = dst_folder.join("MSVM.fd");
