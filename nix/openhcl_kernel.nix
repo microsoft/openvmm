@@ -1,7 +1,7 @@
 { system, stdenv, fetchzip, targetArch ? null, is_dev ? false, is_cvm ? false }:
 
 let
-  version = if is_dev then "deprecated" else "6.18.64.1";
+  version = if is_dev then "deprecated" else "6.18.64.2";
   # Allow explicit override of architecture, otherwise derive from host system
   # Note: targetArch uses "x86_64"/"aarch64", but URLs use "x64"/"arm64"
   arch = if targetArch == "x86_64" then "x64"
@@ -18,11 +18,11 @@ let
   hashes = {
     hcl-main = {
       std = {
-        x64 = "sha256-rjqxjjWUkhJOBTPaOHLrhRSPZskl1rPprVX0/U4dfcg=";
-        arm64 = "sha256-ZDBIaWcGhSaQxKCRCBtqhGEZK/uCZZer9wZNC8VRYvg=";
+        x64 = "sha256-9ySrJ8acURmFmb3xMkaUb6Y4b2+DuHnMqwYRTIuXcnw=";
+        arm64 = "sha256-czACYfffz/cLXWUBkd9wgWip3GHriZWUkZOV6icwuY4=";
       };
       cvm = {
-        x64 = "sha256-lgm+S3A/8zrf6otusJrNaAav/DpktnErL8PhvHfxgo8=";
+        x64 = "sha256-CvsHGfT70JYGYI9tFca79NZ1WsEUy5ZkGlRf5keUk9A=";
         arm64 = throw "openhcl-kernel: cvm arm64 variant not available";
       };
     };
