@@ -90,6 +90,7 @@ tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fs-err.workspace = true
+seccompiler.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
