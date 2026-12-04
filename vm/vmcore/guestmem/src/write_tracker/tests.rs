@@ -16,6 +16,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::time::Duration;
 use test_with_tracing::test;
 
 #[derive(Default)]
@@ -232,7 +233,7 @@ unsafe impl GuestMemoryAccess for Fallback {
 }
 
 #[test]
-fn fallback_unwind_notifies_and_releases_gate() {
+fn fallback_unwind_notifies_and_completes_rcu_scope() {
     let recorder = Arc::new(Recorder::default());
     let tracker = WriteTracker::new(recorder.clone());
     let mut backing = Fallback::new(true);
@@ -248,7 +249,7 @@ fn fallback_unwind_notifies_and_releases_gate() {
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gm.write_at(10, &[3; 5])));
     assert!(result.is_err());
-    tracker.synchronize(|| {
+    tracker.register(|| {
         assert_eq!(backing.bytes[10].load(Ordering::Relaxed), 3);
         assert_eq!(backing.bytes[11].load(Ordering::Relaxed), 3);
         assert_eq!(backing.bytes[12].load(Ordering::Relaxed), 0);
@@ -307,8 +308,16 @@ fn mapped_multi_region_nested_unaligned_clones() {
     let subrange = gm.subrange(8193, 100, true).unwrap();
     let nested = subrange.subrange(7, 50, true).unwrap();
     nested.clone().write_plain(3, &17u8).unwrap();
+    let mut cached = nested.cache_range(0, 20);
+    crate::cached::with_access(|scope| {
+        cached.access(scope).write_at(4, &[1, 2]).unwrap();
+        cached.access(scope).write_plain(6, &3u16).unwrap();
+    });
     assert_eq!(gm.read_plain::<u8>(8192 + 11).unwrap(), 17);
-    assert_eq!(*recorder.0.lock(), [9002..9004, 9011..9012]);
+    assert_eq!(
+        *recorder.0.lock(),
+        [9002..9004, 9011..9012, 9012..9014, 9014..9016]
+    );
 }
 
 #[test]
@@ -383,13 +392,19 @@ fn translated_overflow_is_rejected_without_writing_or_notifying() {
         },
     );
     assert!(gm.write_at(1, &[1, 2]).is_err());
+    let mut cached = gm.cache_range(0, 16);
+    crate::cached::with_access(|scope| {
+        assert!(cached.access(scope).write_at(1, &[1, 2]).is_err());
+        assert!(cached.access(scope).write_plain(1, &1u16).is_err());
+        cached.access(scope).write_at(0, &[]).unwrap();
+    });
     assert!(gm.subrange(3, 1, false).is_err());
     assert_eq!(backing[1].load(Ordering::Relaxed), 0);
     assert!(recorder.0.lock().is_empty());
 }
 
 #[test]
-fn synchronize_waits_for_write_and_callback() {
+fn registration_publishes_before_waiting_for_write_and_callback() {
     struct PausedObserver {
         entered: mpsc::SyncSender<()>,
         release: Mutex<mpsc::Receiver<()>>,
@@ -424,27 +439,36 @@ fn synchronize_waits_for_write_and_callback() {
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| gm.write_at(0, &[1]).unwrap());
         writing.recv().unwrap();
-        assert!(tracker.inner.gate.try_write().is_none());
-        let (started, registering) = mpsc::sync_channel(0);
+        let (published, publication) = mpsc::sync_channel(0);
+        let (done, completion) = mpsc::channel();
         let registration_tracker = &tracker;
         let registration_observer = &observer;
         let registration = scope.spawn(move || {
-            started.send(()).unwrap();
-            registration_tracker
-                .synchronize(|| assert!(registration_observer.completed.load(Ordering::SeqCst)));
+            registration_tracker.register(|| published.send(()).unwrap());
+            assert!(registration_observer.completed.load(Ordering::SeqCst));
+            done.send(()).unwrap();
         });
-        registering.recv().unwrap();
+        publication.recv().unwrap();
+        let waited_for_write = matches!(
+            completion.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         release_write.send(()).unwrap();
         callback.recv().unwrap();
-        assert!(tracker.inner.gate.try_write().is_none());
+        let waited_for_callback = matches!(
+            completion.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         release_callback.send(()).unwrap();
         registration.join().unwrap();
         writer.join().unwrap();
+        assert!(waited_for_write);
+        assert!(waited_for_callback);
     });
 }
 
 #[test]
-fn racing_writer_invalidates_registration() {
+fn writers_do_not_wait_for_registration_and_can_invalidate_it() {
     struct Validity(AtomicBool);
     impl WriteObserver for Validity {
         fn notify_write(&self, _: Range<u64>) {
@@ -461,20 +485,82 @@ fn racing_writer_invalidates_registration() {
         },
     );
     std::thread::scope(|scope| {
-        let (started, writing) = mpsc::sync_channel(0);
-        let writer = tracker.synchronize(|| {
+        let (done, completed) = mpsc::channel();
+        let (writer, wrote_during_publication) = tracker.register(|| {
+            validity.0.store(true, Ordering::SeqCst);
             let gm = &gm;
             let writer = scope.spawn(move || {
-                started.send(()).unwrap();
                 gm.write_at(0, &[1]).unwrap();
+                done.send(()).unwrap();
             });
-            writing.recv().unwrap();
-            validity.0.store(true, Ordering::SeqCst);
-            assert_eq!(gm.read_plain::<u8>(0).unwrap(), 0);
-            writer
+            let completed = completed.recv_timeout(Duration::from_secs(5)).is_ok();
+            (writer, completed)
         });
         writer.join().unwrap();
+        assert!(wrote_during_publication);
     });
     assert!(!validity.0.load(Ordering::SeqCst));
     assert_eq!(gm.read_plain::<u8>(0).unwrap(), 1);
+}
+
+#[test]
+fn cached_scope_keeps_post_write_invalidation_inside_registration_grace_period() {
+    struct Validity(AtomicBool);
+    impl WriteObserver for Validity {
+        fn notify_write(&self, _: Range<u64>) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let validity = Arc::new(Validity(AtomicBool::new(false)));
+    let tracker = WriteTracker::new(validity.clone());
+    let gm = GuestMemory::new(
+        "cached-registration",
+        Observed {
+            backing: AlignedHeapMemory::new(4096),
+            tracker: tracker.clone(),
+        },
+    );
+    let (entered, reader) = mpsc::sync_channel(0);
+    let (write, writing) = mpsc::sync_channel(0);
+    let (written, notification) = mpsc::sync_channel(0);
+    let (release, released) = mpsc::sync_channel(0);
+    std::thread::scope(|scope| {
+        let memory = &gm;
+        let writer = scope.spawn(move || {
+            let mut cached = memory.cache_range(0, 16);
+            crate::cached::with_access(|scope| {
+                let access = cached.access(scope);
+                entered.send(()).unwrap();
+                writing.recv().unwrap();
+                access.write_plain(0, &42u64).unwrap();
+                written.send(()).unwrap();
+                released.recv().unwrap();
+            });
+        });
+        reader.recv().unwrap();
+        let (published, publication) = mpsc::sync_channel(0);
+        let (done, completion) = mpsc::channel();
+        let registration_tracker = &tracker;
+        let registration_validity = &validity;
+        let registration = scope.spawn(move || {
+            registration_tracker.register(|| {
+                registration_validity.0.store(true, Ordering::SeqCst);
+                published.send(()).unwrap();
+            });
+            done.send(()).unwrap();
+        });
+        publication.recv().unwrap();
+        write.send(()).unwrap();
+        notification.recv().unwrap();
+        let waited_for_scope = matches!(
+            completion.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        registration.join().unwrap();
+        assert!(waited_for_scope);
+    });
+    assert!(!validity.0.load(Ordering::SeqCst));
+    assert_eq!(gm.read_plain::<u64>(0).unwrap(), 42);
 }

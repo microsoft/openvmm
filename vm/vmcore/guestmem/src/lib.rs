@@ -1477,17 +1477,10 @@ impl MemoryRegion {
             (bitmaps, bitmap_start)
         };
         let write_tracker = imp.write_tracker();
-        // Cached pointer writes bypass observation, so tracked regions must
-        // use the ordinary GuestMemory access paths.
-        let cache = if write_tracker.is_none() {
-            imp.cache_backing()
-        } else {
-            None
-        };
         Self {
             write_tracker,
             mapping: imp.mapping().map(SendPtrU8),
-            cache,
+            cache: imp.cache_backing(),
             #[cfg(feature = "bitmap")]
             bitmaps,
             #[cfg(feature = "bitmap")]
@@ -1973,20 +1966,20 @@ impl GuestMemory {
         mut f: impl FnMut(&mut P, *mut u8) -> Result<T, trycopy::MemoryError>,
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
-        let attempt = if self.inner.observed && access_type == AccessType::Write && len != 0 {
-            let (region, offset, _) = self.inner.region(gpa, len as u64)?;
-            region
-                .write_tracker
-                .as_ref()
-                .map(|tracker| tracker.begin_write(offset, len))
-                .transpose()
-                .map_err(|err| {
-                    GuestMemoryBackingError::new(GuestMemoryErrorKind::OutOfRange, gpa, err)
-                })?
-        } else {
-            None
-        };
         let op = || {
+            let _attempt = if self.inner.observed && access_type == AccessType::Write && len != 0 {
+                let (region, offset, _) = self.inner.region(gpa, len as u64)?;
+                region
+                    .write_tracker
+                    .as_ref()
+                    .map(|tracker| tracker.begin_write(offset, len))
+                    .transpose()
+                    .map_err(|err| {
+                        GuestMemoryBackingError::new(GuestMemoryErrorKind::OutOfRange, gpa, err)
+                    })?
+            } else {
+                None
+            };
             let Some(mapping) = self.mapping_range(access_type, gpa, len)? else {
                 return fallback(&mut param);
             };
@@ -2022,15 +2015,19 @@ impl GuestMemory {
                 }
             }
         };
-        // If the `bitmap` feature is enabled, run the function in an RCU
-        // critical section. This will allow callers to flush concurrent
-        // accesses after bitmap updates.
+        // Observation also requires RCU without bitmaps, through the callback.
         #[cfg(feature = "bitmap")]
-        let result = rcu().run(op);
+        {
+            rcu().run(op)
+        }
         #[cfg(not(feature = "bitmap"))]
-        let result = op();
-        drop(attempt);
-        result
+        {
+            if self.inner.observed {
+                rcu().run(op)
+            } else {
+                op()
+            }
+        }
     }
 
     /// # Safety

@@ -901,8 +901,7 @@ pub struct NoMapping(MemoryRange);
 
 impl MapperInner {
     fn notify_mapping_change(&self, range: MemoryRange) {
-        // Never acquire the tracker gate while holding the mapping-index lock:
-        // synchronized code capture can read that index on an access fault.
+        // Callbacks may inspect local mappings; keep them outside the index lock.
         if let Some(tracker) = &self.write_tracker {
             tracker
                 .notify_write(range.start(), range.len() as usize)

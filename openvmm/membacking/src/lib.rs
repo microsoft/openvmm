@@ -98,7 +98,7 @@ pub enum MemoryObservationError {
     /// Alias addresses are not translated into canonical observed addresses.
     #[error("write observation does not support VTL0 alias mappings")]
     AliasMap,
-    /// Fault-driven mapping work can deadlock a synchronized capture.
+    /// Fault-driven mapping work can wait for this write's RCU reader.
     #[error("write observation does not support memory fault resolution")]
     FaultResolution,
     /// Existing backing may have writers outside the observer.

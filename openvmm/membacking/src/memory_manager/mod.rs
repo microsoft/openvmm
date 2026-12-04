@@ -1165,7 +1165,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn test_observed_client_views_share_registration_gate() {
+    async fn test_observed_client_writes_do_not_wait_for_registration() {
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -1181,25 +1181,18 @@ mod tests {
         let first = mgr.client().guest_memory().await.unwrap();
         let second = mgr.client().guest_memory().await.unwrap();
         observer.0.lock().clear();
-        let (started_send, started_recv) = mpsc::channel();
         let (done_send, done_recv) = mpsc::channel();
-        let writer = tracker.synchronize(|| {
+        let (writer, wrote_during_publication) = tracker.register(|| {
             let writer = std::thread::spawn(move || {
-                started_send.send(()).unwrap();
                 second.write_at(0, &[42]).unwrap();
                 done_send.send(()).unwrap();
             });
-            started_recv.recv().unwrap();
-            assert!(matches!(
-                done_recv.recv_timeout(Duration::from_millis(100)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ));
-            first.read_at(0, &mut [0]).unwrap();
-            assert!(observer.0.lock().is_empty());
-            writer
+            let completed = done_recv.recv_timeout(Duration::from_secs(5)).is_ok();
+            (writer, completed)
         });
-        done_recv.recv_timeout(Duration::from_secs(5)).unwrap();
         writer.join().unwrap();
+        assert!(wrote_during_publication);
+        assert_eq!(first.read_plain::<u8>(0).unwrap(), 42);
         assert_eq!(*observer.0.lock(), [0..1]);
     }
 
