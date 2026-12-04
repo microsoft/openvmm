@@ -168,15 +168,25 @@ struct StagingDirectory {
 
 impl StagingDirectory {
     fn create(parent: &Path, destination: &Path) -> anyhow::Result<Self> {
+        // The staging directory's name starts with at most this many bytes of
+        // the destination's name, so that it stays within the 255-byte limit
+        // of common file systems even when the destination's name reaches it.
+        const NAME_PREFIX_LIMIT: usize = 64;
+
         let destination_name = destination
             .file_name()
             .context("snapshot destination must name a directory")?
             .to_string_lossy();
+        let mut prefix_length = destination_name.len().min(NAME_PREFIX_LIMIT);
+        while !destination_name.is_char_boundary(prefix_length) {
+            prefix_length -= 1;
+        }
+        let name_prefix = &destination_name[..prefix_length];
         let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
 
         for attempt in 0..100_u32 {
             let path = parent.join(format!(
-                ".{destination_name}.staging-{}-{sequence}-{attempt}",
+                ".{name_prefix}.staging-{}-{sequence}-{attempt}",
                 std::process::id()
             ));
             match create_private_directory(&path) {
@@ -373,6 +383,20 @@ mod tests {
         assert!(!error.is_committed());
         assert!(!staging_path.exists());
         assert!(std::fs::read_dir(&snap_dir).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn write_snapshot_accepts_long_destination_names() {
+        let dir = tempfile::tempdir().unwrap();
+        // A valid name, which a staging directory that embedded it whole would
+        // push past the 255-byte name limit.
+        let snap_dir = dir.path().join("s".repeat(250));
+        let mem_path = dir.path().join("memory.bin");
+        std::fs::write(&mem_path, vec![0_u8; 1024]).unwrap();
+
+        write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap();
+
+        assert!(snap_dir.join(MEMORY_FILE_NAME).exists());
     }
 
     #[test]
