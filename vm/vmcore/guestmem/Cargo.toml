@@ -13,6 +13,7 @@ bitmap = []
 guestmem_core.workspace = true
 inspect.workspace = true
 pal_event.workspace = true
+parking_lot.workspace = true
 sparse_mmap.workspace = true
 minircu.workspace = true
 trycopy.workspace = true
@@ -26,7 +27,6 @@ harness = false
 
 [dev-dependencies]
 criterion.workspace = true
-parking_lot.workspace = true
 test_with_tracing.workspace = true
 
 [lints]

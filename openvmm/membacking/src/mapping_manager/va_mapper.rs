@@ -57,6 +57,7 @@ use super::manager::MappingError;
 use super::manager::MappingParams;
 use super::manager::MappingRequest;
 use super::manager::MemoryPolicy;
+use crate::MemoryObservationError;
 use crate::RemoteProcess;
 use futures::FutureExt;
 use futures::executor::block_on;
@@ -67,6 +68,7 @@ use guestmem::GuestMemoryErrorKind;
 use guestmem::GuestMemorySharing;
 use guestmem::PageFaultAction;
 use guestmem::PageFaultError;
+use guestmem::WriteTracker;
 use guestmem::cached::AccessScope;
 use guestmem::cached::CacheBacking;
 use guestmem::cached::CacheInvalidation;
@@ -240,6 +242,7 @@ impl Inspect for VaMapper {
 #[derive(Debug)]
 struct MapperInner {
     mapping: SparseMapping,
+    write_tracker: Option<WriteTracker>,
     /// Waiters for lazy mapping requests. `None` after the mapper task exits.
     waiters: Mutex<Option<Vec<MapWaiter>>>,
     /// Index of active mappings recorded as they are established, keyed by GPA.
@@ -450,6 +453,7 @@ impl MapperTask {
                         .mapping
                         .unmap(pending.range.start() as usize, pending.range.len() as usize)
                         .expect("invalidate request should be valid");
+                    self.inner.notify_mapping_change(pending.range);
                     pending.rpc.complete(());
                     continue;
                 }
@@ -493,7 +497,7 @@ impl MapperTask {
                             ));
                         }
                         tracing::debug!(range = %params.range, "eager mapping received");
-                        self.map(params)
+                        self.map_and_notify(params)
                     });
                 }
                 MapperRequest::MapLazy(params) => {
@@ -503,7 +507,7 @@ impl MapperTask {
                         self.wake_waiters(range, None);
                         continue;
                     }
-                    match self.map(params) {
+                    match self.map_and_notify(params) {
                         Ok(()) => self.wake_waiters(range, Some(writable)),
                         Err(e) => {
                             tracing::error!(
@@ -545,9 +549,20 @@ impl MapperTask {
             .mapping
             .unmap(0, self.inner.mapping.len())
             .expect("mapper shutdown range should be valid");
+        self.inner
+            .notify_mapping_change(MemoryRange::new(0..self.inner.mapping.len() as u64));
         if let Some(pending) = pending {
             pending.rpc.complete(());
         }
+    }
+
+    fn map_and_notify(&self, params: MappingParams) -> Result<(), MappingError> {
+        let range = params.range;
+        let result = self.map(params);
+        // Even a failed operation may have replaced backing (for example if
+        // applying NUMA policy failed after mmap succeeded).
+        self.inner.notify_mapping_change(range);
+        result
     }
 
     /// Establishes a mapping in the VA space, dispatching on how it is backed.
@@ -869,6 +884,8 @@ impl MapperTask {
 
 #[derive(Debug, Error)]
 pub enum VaMapperError {
+    #[error(transparent)]
+    WriteObservation(#[from] MemoryObservationError),
     #[error("failed to communicate with the memory manager")]
     MemoryManagerGone(#[source] RpcError),
     #[error("failed to register mapper")]
@@ -883,6 +900,16 @@ pub enum VaMapperError {
 pub struct NoMapping(MemoryRange);
 
 impl MapperInner {
+    fn notify_mapping_change(&self, range: MemoryRange) {
+        // Never acquire the tracker gate while holding the mapping-index lock:
+        // synchronized code capture can read that index on an access fault.
+        if let Some(tracker) = &self.write_tracker {
+            tracker
+                .notify_write(range.start(), range.len() as usize)
+                .expect("mapper ranges fit in the canonical guest address space");
+        }
+    }
+
     /// Request that the mapping manager send mappings for the given range.
     ///
     /// Registers a waiter, sends a fault request (fire-and-forget), and
@@ -974,12 +1001,23 @@ impl VaMapper {
         remote_process: Option<RemoteProcess>,
         minimum_alignment: Option<usize>,
         config: VaMapperConfig,
+        write_tracker: Option<WriteTracker>,
     ) -> Result<Self, VaMapperError> {
         let VaMapperConfig {
             eager,
             role,
             supports_locking,
         } = config;
+        if write_tracker.is_some()
+            && (!eager
+                || remote_process.is_some()
+                || role
+                    != (MapperRole::Primary {
+                        supports_memory_fault_resolution: false,
+                    }))
+        {
+            return Err(MemoryObservationError::SecondaryMapper.into());
+        }
         // Soft large pages apply only to the primary mapper, and only when the
         // partition resolves faults; `supports_memory_fault_resolution` rides on
         // the `Primary` variant.
@@ -1015,6 +1053,7 @@ impl VaMapper {
 
         let inner = Arc::new(MapperInner {
             mapping,
+            write_tracker,
             waiters: Mutex::new(Some(Vec::new())),
             mappings: mapping_state::MappingState::default(),
             eager: AtomicBool::new(eager),
@@ -1125,6 +1164,10 @@ unsafe impl GuestMemoryAccess for VaMapper {
 
     fn supports_user_lock(&self) -> bool {
         self.inner.supports_locking
+    }
+
+    fn write_tracker(&self) -> Option<WriteTracker> {
+        self.inner.write_tracker.clone()
     }
 
     fn mapping(&self) -> Option<NonNull<u8>> {
@@ -1272,7 +1315,7 @@ unsafe impl GuestMemoryAccess for VaMapper {
     }
 
     fn sharing(&self) -> Option<GuestMemorySharing> {
-        if !self.inner.supports_locking {
+        if !self.inner.supports_locking || self.inner.write_tracker.is_some() {
             return None;
         }
         // Private memory cannot be shared to a remote DMA process: anonymous
@@ -1436,6 +1479,7 @@ mod tests {
         let mapper = Arc::new(VaMapper {
             inner: Arc::new(MapperInner {
                 mapping,
+                write_tracker: None,
                 waiters: Mutex::new(Some(Vec::new())),
                 mappings: mapping_state::MappingState::default(),
                 eager: AtomicBool::new(true),
