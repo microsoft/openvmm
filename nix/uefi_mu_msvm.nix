@@ -8,13 +8,13 @@ let
          else if system == "aarch64-linux" then "AARCH64-CLANGPDB"
          else "X64-CLANGPDB";
   hash = {
-    "AARCH64-CLANGPDB" = "sha256-SOuUMedQbeX5EV84u8R/37kNlrvsDNb/4p0Rb/vzcdw=";
-    "X64-CLANGPDB" = "sha256-EWNuqQxh83LiAV3yFwN/9BGvptgLv1UV2jD6ckwOarE=";
+    "AARCH64-CLANGPDB" = "sha256-2RJdBTkF2kUEGANoaTWQHwRckNsEbZVURTN737XMhXc=";
+    "X64-CLANGPDB" = "sha256-Z0IX8ZeLsN/YdVyvkBqdJiFns2JParkV81oyoLc+CV8=";
   }.${archToolchain};
 
 in stdenv.mkDerivation rec {
   pname = "uefi-mu-msvm-${archToolchain}";
-  version = "26.0.56";
+  version = "26.0.61";
 
   src = fetchzip {
     url =
