@@ -107,12 +107,13 @@ vmgstool.exe uefi-nvram dump --filepath path\to\guest.vmgs `
 ### Read DLL File to Write IGVMfile to VMGS
 
 VmgsTool can extract an IGVM from a resource DLL and write it to VMGS file ID 8
-(`GUEST_FIRMWARE`). Select one of `NONCONFIDENTIAL`, `SNP`, `TDX`,
-`SNP_NO_HCL`, `TDX_NO_HCL`, or `OPENHCL`:
+(`GUEST_FIRMWARE`). Use `OPENHCL` for an OpenHCL DLL with the IGVM at resource
+ID 1, including when booting an SNP VM. For a legacy HCL DLL, select the
+matching resource: `NONCONFIDENTIAL`, `SNP`, `TDX`, `SNP_NO_HCL`, or `TDX_NO_HCL`.
 
 ```powershell
 vmgstool.exe copy-igvmfile --filepath path\to\guest.vmgs `
-    --datapath path\to\vmfirmwareigvm.dll --resource-code SNP
+    --datapath path\to\vmfirmwareigvm.dll --resource-code OPENHCL
 ```
 
 ### Delete Boot Variables to Recover a VM that Fails to Boot
