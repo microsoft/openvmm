@@ -136,6 +136,63 @@ async fn save_restore_preserves_partial_queue_lifecycle(driver: DefaultDriver) {
     .unwrap();
 }
 
+/// The validator accepts the queue sizes that the transport accepts from the
+/// guest, which it bounds only by `MAX_QUEUE_SIZE`, not by the NIC's queue
+/// size: queues that the guest makes ready before DRIVER_OK, with any size up
+/// to that bound, even 0, and a queue that runs with a size above the NIC's.
+#[async_test]
+async fn save_restore_accepts_the_queue_sizes_that_the_transport_accepts(driver: DefaultDriver) {
+    let features = VirtioDeviceFeatures::new().with_bank(0, 1 << 5);
+    let queues = |size, rx_state| {
+        [
+            DeviceQueueState {
+                params: QueueParams {
+                    size,
+                    enable: true,
+                    desc_addr: RX_DESC_ADDR,
+                    avail_addr: RX_AVAIL_ADDR,
+                    used_addr: RX_USED_ADDR,
+                },
+                queue_state: rx_state,
+            },
+            DeviceQueueState {
+                params: QueueParams {
+                    size,
+                    enable: rx_state.is_none(),
+                    desc_addr: TX_DESC_ADDR,
+                    avail_addr: TX_AVAIL_ADDR,
+                    used_addr: TX_USED_ADDR,
+                },
+                queue_state: None,
+            },
+        ]
+    };
+
+    let mut unstarted = TestHarness::new_save_restore(&driver);
+    let unstarted_state = unstarted.device.save_device().unwrap().unwrap();
+    for size in [0, virtio::MAX_QUEUE_SIZE] {
+        unstarted.device.device_state_validator()(
+            Some(&unstarted_state),
+            &features,
+            &queues(size, None),
+            &unstarted.mem,
+        )
+        .unwrap();
+    }
+
+    let mut half_open = TestHarness::new_save_restore(&driver);
+    half_open.start_rx_queue(&features).await;
+    let rx_state = half_open.device.stop_queue(0).await.unwrap();
+    let half_open_state = half_open.device.save_device().unwrap().unwrap();
+    half_open.device.device_state_validator()(
+        Some(&half_open_state),
+        &features,
+        &queues(virtio::DEFAULT_QUEUE_SIZE * 2, Some(rx_state)),
+        &half_open.mem,
+    )
+    .unwrap();
+}
+
 #[async_test]
 async fn inactive_transport_restore_applies_net_private_state(driver: DefaultDriver) {
     let source_harness = TestHarness::new_save_restore(&driver);

@@ -470,6 +470,8 @@ fn validate_saved_state(
                 "virtio-net queue lifecycle does not match transport state",
             ));
         }
+        // The transport checks the queue sizes, which it accepts from the guest
+        // up to `MAX_QUEUE_SIZE` whatever the NIC's queue size.
         for queue in queues {
             if !queue.params.enable && queue.queue_state.is_some() {
                 return Err(invalid_saved_state(
@@ -478,11 +480,6 @@ fn validate_saved_state(
             }
             if !queue.params.enable {
                 continue;
-            }
-            if queue.params.size == 0 || queue.params.size > 256 {
-                return Err(invalid_saved_state(
-                    "virtio-net restored queue size is out of range",
-                ));
             }
             if queue
                 .queue_state
