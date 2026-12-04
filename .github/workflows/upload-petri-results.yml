@@ -69,7 +69,7 @@ jobs:
             # Get the associated PR number. Work around GitHub Actions often not
             # populating the `pull_requests` array. See
             # <https://github.com/orgs/community/discussions/25220>.
-            pr=$(gh pr view --repo "${repo}" -- "${SOURCE_BRANCH}" --json number --jq .number)
+            pr=$(gh pr view --repo "${repo}" --json number --jq .number -- "${SOURCE_BRANCH}")
             echo "source_pr=$pr" >> "$GITHUB_OUTPUT"
           else
             echo "source_pr=" >> "$GITHUB_OUTPUT"
