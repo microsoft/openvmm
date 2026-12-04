@@ -921,10 +921,8 @@ pub(crate) async fn run_repl(
                         dir.to_string_lossy().into_owned(),
                     )
                     .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| Ok(r?))
                 {
-                    Ok(snapshot_id) => {
+                    Ok(Ok(snapshot_id)) => {
                         snapshot_saved = true;
                         tracing::info!(
                             dir = %dir.display(),
@@ -934,8 +932,21 @@ pub(crate) async fn run_repl(
                              Use 'shutdown' to exit."
                         );
                     }
+                    Ok(Err(err)) => {
+                        // A save that failed after publishing its snapshot
+                        // leaves the VM paused beside it, as a successful save
+                        // does.
+                        snapshot_saved |= err.published;
+                        eprintln!(
+                            "error: save-snapshot failed: {:#}",
+                            anyhow::Error::from(err.error)
+                        );
+                    }
                     Err(err) => {
-                        eprintln!("error: save-snapshot failed: {err:#}");
+                        eprintln!(
+                            "error: save-snapshot failed: {:#}",
+                            anyhow::Error::from(err)
+                        );
                     }
                 }
             }
