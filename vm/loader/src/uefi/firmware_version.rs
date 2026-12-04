@@ -12,10 +12,7 @@ use zerocopy::FromBytes;
 const FILE_ALIGNMENT: usize = 8;
 const SECTION_ALIGNMENT: usize = 4;
 const ERASED_BYTE: u8 = 0xff;
-const FIRST_FIRMWARE_VOLUME_OFFSET: usize = cfg_select! {
-    guest_arch = "x86_64" => 0,
-    guest_arch = "aarch64" => 0x1000,
-};
+const AARCH64_FIRST_FIRMWARE_VOLUME_OFFSET: usize = 0x1000;
 
 /// A parsed view of an MSVM firmware version record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,40 +179,52 @@ fn find_in_firmware_volume(fv: &[u8]) -> Result<Option<MsvmFirmwareVersion<'_>>,
     parse_record(record).map(Some)
 }
 
-/// Finds and parses the version record in a firmware image.
+/// Finds and parses the version record in a firmware image for the guest
+/// architecture.
 ///
 /// `Ok(None)` means the dedicated version FFS file is not present.
 pub fn find_in_firmware_image(image: &[u8]) -> Result<Option<MsvmFirmwareVersion<'_>>, Error> {
-    let fv = image
-        .get(FIRST_FIRMWARE_VOLUME_OFFSET..)
-        .ok_or(Error::VolumeHeader)?;
     cfg_select! {
-        guest_arch = "x86_64" => find_in_firmware_volume(fv),
-        guest_arch = "aarch64" => {{
-            // Locate the record before interpreting its interface version. Older
-            // images have separate PEI/DXE volumes; newer ones combine them.
-            let mut volumes = fv;
-            loop {
-                let header = firmware_volume::FirmwareVolumeHeader::read_from_prefix(volumes)
-                    .map_err(|_| Error::VolumeHeader)?
-                    .0;
-                let length = usize::try_from(header.fv_length)
-                    .ok()
-                    .filter(|&length| {
-                        length >= size_of::<firmware_volume::FirmwareVolumeHeader>()
-                            && length <= volumes.len()
-                    })
-                    .ok_or(Error::VolumeHeader)?;
-                let (fv, remaining) = volumes.split_at(length);
-                if let Some(version) = find_in_firmware_volume(fv)? {
-                    return Ok(Some(version));
-                }
-                if remaining.is_empty() {
-                    return Ok(None);
-                }
-                volumes = remaining;
-            }
-        }}
+        guest_arch = "x86_64" => find_in_x86_64_image(image),
+        guest_arch = "aarch64" => find_in_aarch64_image(image),
+    }
+}
+
+/// Finds and parses the version record in an x86_64 firmware image.
+///
+/// `Ok(None)` means the dedicated version FFS file is not present.
+pub fn find_in_x86_64_image(image: &[u8]) -> Result<Option<MsvmFirmwareVersion<'_>>, Error> {
+    find_in_firmware_volume(image)
+}
+
+/// Finds and parses the version record in an aarch64 firmware image.
+///
+/// `Ok(None)` means the dedicated version FFS file is not present.
+pub fn find_in_aarch64_image(image: &[u8]) -> Result<Option<MsvmFirmwareVersion<'_>>, Error> {
+    // Locate the record before interpreting its interface version. Older
+    // images have separate PEI/DXE volumes; newer ones combine them.
+    let mut volumes = image
+        .get(AARCH64_FIRST_FIRMWARE_VOLUME_OFFSET..)
+        .ok_or(Error::VolumeHeader)?;
+    loop {
+        let header = firmware_volume::FirmwareVolumeHeader::read_from_prefix(volumes)
+            .map_err(|_| Error::VolumeHeader)?
+            .0;
+        let length = usize::try_from(header.fv_length)
+            .ok()
+            .filter(|&length| {
+                length >= size_of::<firmware_volume::FirmwareVolumeHeader>()
+                    && length <= volumes.len()
+            })
+            .ok_or(Error::VolumeHeader)?;
+        let (fv, remaining) = volumes.split_at(length);
+        if let Some(version) = find_in_firmware_volume(fv)? {
+            return Ok(Some(version));
+        }
+        if remaining.is_empty() {
+            return Ok(None);
+        }
+        volumes = remaining;
     }
 }
 
@@ -224,6 +233,11 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
     use zerocopy::IntoBytes;
+
+    const FIRST_FIRMWARE_VOLUME_OFFSET: usize = cfg_select! {
+        guest_arch = "x86_64" => 0,
+        guest_arch = "aarch64" => AARCH64_FIRST_FIRMWARE_VOLUME_OFFSET,
+    };
 
     fn size24(value: usize) -> [u8; 3] {
         let value = (value as u32).to_le_bytes();
@@ -344,6 +358,28 @@ mod tests {
             find_in_firmware_image(&self::image(true, None)).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn parses_both_architecture_layouts_on_any_target() {
+        let x86_64 = volume(0x600000, Some((1, 0)));
+        let version = find_in_x86_64_image(&x86_64).unwrap().unwrap();
+        assert_eq!(version.interface_version_major, 1);
+
+        let mut combined = vec![0; AARCH64_FIRST_FIRMWARE_VOLUME_OFFSET];
+        combined.extend(volume(0x600000, Some((2, 0))));
+        let version = find_in_aarch64_image(&combined).unwrap().unwrap();
+        assert_eq!(version.interface_version_major, 2);
+
+        let mut split = vec![0; AARCH64_FIRST_FIRMWARE_VOLUME_OFFSET];
+        split.extend(volume(0x1ff000, None));
+        split.extend(volume(0x600000, Some((1, 0))));
+        let version = find_in_aarch64_image(&split).unwrap().unwrap();
+        assert_eq!(version.interface_version_major, 1);
+
+        // Each layout is only valid for its own architecture.
+        assert_eq!(find_in_x86_64_image(&combined), Err(Error::VolumeHeader));
+        assert_eq!(find_in_aarch64_image(&x86_64), Err(Error::VolumeHeader));
     }
 
     #[test]
