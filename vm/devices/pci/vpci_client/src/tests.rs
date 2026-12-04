@@ -118,10 +118,16 @@ async fn test_negotiate_version(driver: DefaultDriver) {
         .await
     });
 
-    let (_client, devices) =
+    let (client, devices) =
         super::VpciClient::connect(&driver, guest, Box::new(BusWrapper(bus)), mesh::channel().0)
             .await
             .unwrap();
+
+    // The emulated host accepts the newest version the client asks for.
+    assert_eq!(
+        client.protocol_version(),
+        vpci_protocol::ProtocolVersion::RB
+    );
 
     let (device, _removed) = devices
         .into_iter()
@@ -131,6 +137,7 @@ async fn test_negotiate_version(driver: DefaultDriver) {
             Arc::new(TdispNoopResourceValidator::new()),
             IsolationType::None,
             Vtl::Vtl0,
+            false,
         )
         .await
         .unwrap();
@@ -202,6 +209,7 @@ async fn test_tdisp_interface_get_device_interface_info(driver: DefaultDriver) {
             Arc::new(TdispNoopResourceValidator::new()),
             IsolationType::None,
             Vtl::Vtl0,
+            false,
         )
         .await
         .unwrap();

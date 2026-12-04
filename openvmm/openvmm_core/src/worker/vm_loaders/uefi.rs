@@ -169,6 +169,7 @@ pub struct LoadUefiParams<'a> {
     pub processor_topology: &'a ProcessorTopology,
     pub mem_layout: &'a MemoryLayout,
     pub pcie_host_bridges: &'a [PcieHostBridge],
+    pub pcie_hotplug_slot: Option<acpi::ssdt::PcieHotplugSlot>,
     pub settings: UefiLoadSettings,
     pub chipset_mmio: &'a ChipsetMmioRanges,
     pub acpi_tables: &'a [&'a [u8]],
@@ -182,6 +183,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         processor_topology,
         mem_layout,
         pcie_host_bridges,
+        pcie_hotplug_slot,
         ref settings,
         chipset_mmio,
         acpi_tables,
@@ -306,8 +308,11 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     }
 
     if !pcie_host_bridges.is_empty() {
-        let pcie_tables = vmm_core::acpi_builder::build_pcie_acpi_tables(pcie_host_bridges)
-            .map_err(Error::PcieAcpi)?;
+        let pcie_tables = vmm_core::acpi_builder::build_pcie_acpi_tables_with_hotplug(
+            pcie_host_bridges,
+            pcie_hotplug_slot,
+        )
+        .map_err(Error::PcieAcpi)?;
         cfg.add_raw(config::BlobStructureType::AcpiTable, &pcie_tables.ssdt);
         if let Some(cedt) = pcie_tables.cedt {
             cfg.add_raw(config::BlobStructureType::AcpiTable, &cedt);
@@ -430,20 +435,18 @@ mod tests {
     use uefi_specs::hyperv::firmware_version;
     use uefi_specs::uefi::firmware_volume;
 
+    const FIRMWARE_VOLUME_OFFSET: usize = cfg_select! {
+        guest_arch = "x86_64" => 0,
+        guest_arch = "aarch64" => 0x1000,
+    };
+
     fn size24(value: usize) -> [u8; 3] {
         let value = (value as u32).to_le_bytes();
         [value[0], value[1], value[2]]
     }
 
     fn firmware_image(interface: Option<(u16, u16)>) -> Vec<u8> {
-        let mut image = vec![
-            0;
-            if cfg!(guest_arch = "aarch64") {
-                0x1000
-            } else {
-                0
-            }
-        ];
+        let mut image = vec![0; FIRMWARE_VOLUME_OFFSET];
         let mut fv = vec![0xff; 0x1000];
         let fv_length = fv.len() as u64;
         fv[32..40].copy_from_slice(&fv_length.to_le_bytes());
@@ -583,12 +586,8 @@ mod tests {
         assert!(check_firmware_version(&incompatible, true).is_ok());
 
         let mut malformed = firmware_image(Some((1, 0)));
-        let signature_offset = if cfg!(guest_arch = "aarch64") {
-            0x1000
-        } else {
-            0
-        } + size_of::<firmware_volume::FirmwareVolumeHeader>()
-            .next_multiple_of(8)
+        let signature_offset = FIRMWARE_VOLUME_OFFSET
+            + size_of::<firmware_volume::FirmwareVolumeHeader>().next_multiple_of(8)
             + size_of::<firmware_volume::FfsFileHeader>()
             + size_of::<firmware_volume::CommonSectionHeader>();
         malformed[signature_offset] = 0;

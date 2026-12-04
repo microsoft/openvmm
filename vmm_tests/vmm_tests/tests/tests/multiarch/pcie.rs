@@ -14,6 +14,7 @@ use petri_artifacts_vmm_test::artifacts::virtio_win::VIRTIO_WINDOWS_DRIVERS;
 use pipette_client::PipetteClient;
 use std::fmt;
 use std::time::Duration;
+use vm_resource::IntoResource;
 use vmm_test_macros::openvmm_test;
 use vmm_test_macros::vmm_test_with;
 
@@ -419,6 +420,127 @@ async fn pcie_hotplug(
     Ok(())
 }
 
+#[vmm_test_with(
+    openvmm,
+    configs(
+        linux_direct_x64,
+        linux_direct_aarch64,
+        uefi_x64(vhd(ubuntu_2404_server_x64)),
+        uefi_aarch64(vhd(ubuntu_2404_server_aarch64)),
+    )
+)]
+async fn pcie_acpi_eject(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    use disk_backend_resources::LayeredDiskHandle;
+    use disk_backend_resources::layer::RamDiskLayerHandle;
+    use virtio_resources::VirtioPciDeviceHandle;
+    use virtio_resources::blk::VirtioBlkHandle;
+
+    const PORT: &str = "s0rc0rp0";
+    let os_flavor = config.os_flavor();
+    let (mut vm, agent) = config
+        .modify_backend(|b| {
+            b.with_pcie_root_topology(1, 1, 1)
+                .with_pcie_acpi_hotplug_port(PORT)
+        })
+        .run()
+        .await?;
+    let sh = agent.unix_shell();
+    let kernel_config = cmd!(
+        sh,
+        "sh -c 'if test -r /proc/config.gz; then zcat /proc/config.gz; else cat /boot/config-$(uname -r); fi'"
+    )
+    .read()
+    .await
+    .context("reading guest kernel config")?;
+    if !kernel_config
+        .lines()
+        .any(|line| line == "CONFIG_HOTPLUG_PCI_ACPI=y")
+    {
+        tracing::warn!("skipping ACPI PCI eject: guest kernel lacks CONFIG_HOTPLUG_PCI_ACPI=y");
+        agent.power_off().await?;
+        vm.wait_for_clean_teardown().await?;
+        return Ok(());
+    }
+
+    let root_port_count = |devices: &[ParsedPciDevice]| {
+        devices
+            .iter()
+            .filter(|d| d.vendor_id == 0x1414 && d.device_id == 0xc030 && d.class_code == 0x060400)
+            .count()
+    };
+    let initial = parse_guest_pci_devices(os_flavor, &agent).await?;
+    assert_eq!(root_port_count(&initial), 1);
+    cmd!(sh, "test ! -e /dev/vda").run().await?;
+
+    let mut timer = PolledTimer::new(&driver);
+    for marker in ["acpi_eject_first", "acpi_eject_second"] {
+        let disk = LayeredDiskHandle::single_layer(RamDiskLayerHandle {
+            len: Some(8 * 1024 * 1024),
+            sector_size: None,
+        })
+        .into_resource();
+        let endpoint = VirtioPciDeviceHandle(
+            VirtioBlkHandle {
+                disk,
+                read_only: false,
+                serial: None,
+                options: Default::default(),
+            }
+            .into_resource(),
+        )
+        .into_resource();
+        vm.add_pcie_device(PORT.into(), endpoint).await?;
+
+        for _ in 0..60 {
+            if cmd!(sh, "test -b /dev/vda").run().await.is_ok() {
+                break;
+            }
+            timer.sleep(Duration::from_millis(250)).await;
+        }
+        cmd!(sh, "test -b /dev/vda")
+            .run()
+            .await
+            .context("virtio-blk did not appear after ACPI Bus Check")?;
+        let attached = parse_guest_pci_devices(os_flavor, &agent).await?;
+        assert_eq!(attached.len(), initial.len() + 1);
+        assert!(attached.iter().any(|d| d.vendor_id == 0x1af4));
+        cmd!(
+            sh,
+            "sh -c 'printf \"%s\" \"$1\" | dd of=/dev/vda bs=512 count=1 oflag=direct conv=sync,fsync' sh {marker}"
+        )
+        .run()
+        .await?;
+        let len = marker.len().to_string();
+        let read = cmd!(
+            sh,
+            "sh -c 'dd if=/dev/vda bs=512 count=1 iflag=direct | head -c \"$1\"' sh {len}"
+        )
+        .read()
+        .await?;
+        assert_eq!(read, marker);
+
+        let error = vm.remove_pcie_device(PORT.into()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("use orderly eject"));
+        cmd!(sh, "test -b /dev/vda").run().await?;
+
+        vm.backend()
+            .eject_pcie_device(PORT.into(), Duration::from_secs(15))
+            .await?;
+        cmd!(sh, "test ! -e /dev/vda").run().await?;
+        let remaining = parse_guest_pci_devices(os_flavor, &agent).await?;
+        assert_eq!(remaining.len(), initial.len());
+        assert_eq!(root_port_count(&remaining), 1);
+    }
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
 /// Verify PCIe root complex state survives a save/restore cycle.
 ///
 /// This test:
@@ -426,10 +548,11 @@ async fn pcie_hotplug(
 /// 2. Enumerates PCI devices visible to the guest
 /// 3. Pulses save/restore (pause → save → restore → resume)
 /// 4. Re-enumerates PCI devices and verifies they match
-#[openvmm_test(unstable(
-    reason = "PCIe save/restore test is flaky on linux-direct in CI; root cause unknown",
-    linux_direct_x64
-))]
+#[vmm_test_with(
+    openvmm,
+    unstable(on = mshv, reason = "PCIe save/restore test times out on MSHV in CI; root cause unknown"),
+    configs(linux_direct_x64)
+)]
 async fn pcie_save_restore(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
     let os_flavor = config.os_flavor();
     let (mut vm, agent) = config
@@ -1462,23 +1585,94 @@ async fn boot_no_vmbus_windows(config: PetriVmBuilder<OpenVmmPetriBackend>) -> a
     Ok(())
 }
 
+async fn verify_consomme_dhcp_windows(
+    sh: &pipette_client::shell::WindowsShell<'_>,
+    driver: &DefaultDriver,
+) -> anyhow::Result<()> {
+    // Wait for the NIC to get a DHCP address from consomme.
+    // Consomme assigns 10.0.0.2 to the client.
+    let mut timer = PolledTimer::new(driver);
+    let mut found = false;
+    for attempt in 0..30 {
+        let ipconfig = cmd!(sh, "ipconfig").read().await?;
+        if ipconfig.contains("10.0.0.2") {
+            tracing::info!(attempt, "NIC got DHCP address");
+            found = true;
+            break;
+        }
+        tracing::debug!(attempt, "waiting for DHCP address...");
+        timer.sleep(Duration::from_secs(2)).await;
+    }
+    assert!(found, "NIC did not get a DHCP address (expected 10.0.0.2)");
+
+    // Verify we can ping the gateway. The first ping immediately after the NIC
+    // gets its DHCP lease can time out while the guest network stack finishes
+    // coming up (e.g. resolving the gateway's ARP entry), so retry until we get
+    // a reply. `ping` exits non-zero when a request times out, so ignore the
+    // status and inspect the output instead of failing the command outright.
+    let mut pinged = false;
+    for attempt in 0..5 {
+        let ping_output = cmd!(sh, "ping -n 1 10.0.0.1")
+            .ignore_status()
+            .read()
+            .await?;
+        if ping_output.contains("Reply from 10.0.0.1") {
+            tracing::info!(attempt, %ping_output, "ping output");
+            pinged = true;
+            break;
+        }
+        tracing::debug!(attempt, %ping_output, "waiting for gateway to respond to ping...");
+        timer.sleep(Duration::from_secs(2)).await;
+    }
+    assert!(
+        pinged,
+        "ping to consomme gateway failed (no reply from 10.0.0.1)"
+    );
+
+    Ok(())
+}
+
 /// Boot Windows with a virtio-net NIC on PCIe, install the NetKVM driver
 /// online via pipette, and verify the NIC gets a DHCP address from consomme.
 ///
 /// This validates that our virtio-net emulation works with the upstream
 /// virtio-win NetKVM driver on Windows.
-#[openvmm_test(uefi_x64(vhd(windows_datacenter_core_2022_x64))[VIRTIO_WINDOWS_DRIVERS])]
+#[openvmm_test(
+    uefi_x64(vhd(windows_datacenter_core_2022_x64))[VIRTIO_WINDOWS_DRIVERS],
+    uefi_aarch64(vhd(windows_11_enterprise_aarch64))[VIRTIO_WINDOWS_DRIVERS]
+)]
 async fn virtio_net_windows(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
     (virtio_win,): (petri::ResolvedArtifact<VIRTIO_WINDOWS_DRIVERS>,),
     driver: DefaultDriver,
 ) -> anyhow::Result<()> {
-    let driver_dir = virtio_win.get().join("NetKVM/2k22/amd64");
+    use openvmm_defs::config::{Aarch64TopologyConfig, ArchTopologyConfig, GicMsiConfig};
+    use petri_artifacts_common::tags::MachineArch;
+
+    let arm64 = config.arch() == MachineArch::Aarch64;
+    let (driver_subdir, segment, port) = if arm64 {
+        ("NetKVM/w11/ARM64", 1, "s1rc0rp0")
+    } else {
+        ("NetKVM/2k22/amd64", 0, "s0rc0rp0")
+    };
+    let driver_dir = virtio_win.get().join(driver_subdir);
 
     let (vm, agent) = config
-        .modify_backend(|b| {
-            b.with_pcie_root_topology(1, 1, 1)
-                .with_virtio_nic("s0rc0rp0", PCIE_NIC_MAC_ADDRESSES[0])
+        .modify_backend(move |b| {
+            b.with_pcie_root_topology_at(segment, 1, 1, 1)
+                .with_virtio_nic(port, PCIE_NIC_MAC_ADDRESSES[0])
+                .with_custom_config(move |c| {
+                    if arm64 {
+                        // Windows reserves all 64 NIC MSI-X entries; the root port needs one more SPI.
+                        c.processor_topology.arch =
+                            Some(ArchTopologyConfig::Aarch64(Aarch64TopologyConfig {
+                                gic_msi: GicMsiConfig::V2m {
+                                    spi_count: Some(65),
+                                },
+                                ..Default::default()
+                            }));
+                    }
+                })
         })
         .run()
         .await?;
@@ -1512,48 +1706,137 @@ async fn virtio_net_windows(
         .await?;
     tracing::info!(%output, "pnputil output");
 
-    // Wait for the NIC to get a DHCP address from consomme.
-    // Consomme assigns 10.0.0.2 to the client.
-    let mut timer = PolledTimer::new(&driver);
-    let mut found = false;
-    for attempt in 0..30 {
-        let ipconfig = cmd!(sh, "ipconfig").read().await?;
-        if ipconfig.contains("10.0.0.2") {
-            tracing::info!(attempt, "virtio-net NIC got DHCP address");
-            found = true;
-            break;
-        }
-        tracing::debug!(attempt, "waiting for DHCP address...");
-        timer.sleep(Duration::from_secs(2)).await;
-    }
+    verify_consomme_dhcp_windows(&sh, &driver).await?;
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
+/// Boot Windows with a virtio-net NIC on PCIe, enable kernel network debugging
+/// (KDNET) over that NIC via `bcdedit`, reboot, and verify that the Microsoft
+/// Kernel Debug Network Adapter appears and can send and receive packets.
+///
+/// When KDNET binds a NIC, the physical device is claimed by the in-box virtio
+/// KDNET transport before the OS driver loads, and `kdnic.sys` exposes a shared
+/// "Microsoft Kernel Debug Network Adapter" to the OS so that normal networking
+/// continues to work alongside the debugger. This validates that our virtio-net
+/// emulation works with the Windows in-box KDNET virtio transport. WinDbg
+/// connectivity itself is intentionally not exercised.
+///
+/// Uses Windows Server 2025: the `FORCEHVTONOTSHAREDEBUGDEVICE` load option that
+/// steers KDNET onto the PCI device (rather than the Hyper-V synthetic debug
+/// NIC) was added to winload in mid-2021, right at the Server 2022 (20348) fork
+/// boundary, and is not reliably present there.
+#[vmm_test_with(
+    openvmm,
+    requires(windows_partition_reset),
+    configs(uefi_x64(vhd(windows_datacenter_core_2025_x64)))
+)]
+async fn virtio_net_kdnet_windows(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    let (mut vm, agent) = config
+        .modify_backend(|b| {
+            b.with_pcie_root_topology(1, 1, 1)
+                .with_virtio_nic("s0rc0rp0", PCIE_NIC_MAC_ADDRESSES[0])
+        })
+        .run()
+        .await?;
+
+    let sh = agent.windows_shell();
+
+    // The virtio-net device should be present on the PCI bus even
+    // though no OS driver is installed for it.
+    let devs = parse_guest_pci_devices(OsFlavor::Windows, &agent).await?;
+    tracing::info!(?devs, "guest PCI devices");
     assert!(
-        found,
-        "virtio-net NIC did not get a DHCP address (expected 10.0.0.2)"
+        devs.iter()
+            .any(|d| d.vendor_id == 0x1af4 && d.device_id == 0x1041),
+        "virtio-net device (VEN_1AF4 DEV_1041) not found on PCI bus"
     );
 
-    // Verify we can ping the gateway. The first ping immediately after the NIC
-    // gets its DHCP lease can time out while the guest network stack finishes
-    // coming up (e.g. resolving the gateway's ARP entry), so retry until we get
-    // a reply. `ping` exits non-zero when a request times out, so ignore the
-    // status and inspect the output instead of failing the command outright.
-    let mut pinged = false;
-    for attempt in 0..5 {
-        let ping_output = cmd!(sh, "ping -n 1 10.0.0.1")
-            .ignore_status()
-            .read()
-            .await?;
-        if ping_output.contains("Reply from 10.0.0.1") {
-            tracing::info!(attempt, %ping_output, "ping output");
-            pinged = true;
-            break;
-        }
-        tracing::debug!(attempt, %ping_output, "waiting for gateway to respond to ping...");
-        timer.sleep(Duration::from_secs(2)).await;
-    }
-    assert!(
-        pinged,
-        "ping to consomme gateway failed (no reply from 10.0.0.1)"
+    // Determine the virtio-net device's PCI bus/device/function so KDNET's
+    // `busparams` can point at it. The `cmd!` macro treats `{`/`}` as
+    // interpolation, so the PowerShell (which needs braces) is written to a
+    // script file in the guest and executed from there.
+    const BUSPARAMS_SCRIPT: &str = concat!(
+        "$ErrorActionPreference = 'Stop'\r\n",
+        "$d = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'PCI\\VEN_1AF4&DEV_1041*' } | Select-Object -First 1\r\n",
+        "if ($null -eq $d) { throw 'virtio-net device not found' }\r\n",
+        "$bus  = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_BusNumber').Data\r\n",
+        "$addr = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Address').Data\r\n",
+        "Write-Output ('{0}.{1}.{2}' -f $bus, ($addr -shr 16), ($addr -band 0xffff))\r\n",
     );
+    let script_path = "C:/get_kdnet_busparams.ps1";
+    agent
+        .write_file(
+            script_path,
+            futures::io::Cursor::new(BUSPARAMS_SCRIPT.as_bytes().to_vec()),
+        )
+        .await
+        .context("failed to write busparams script")?;
+
+    let busparams = cmd!(
+        sh,
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File {script_path}"
+    )
+    .read()
+    .await?;
+    let busparams = busparams.trim();
+    tracing::info!(busparams, "virtio-net KDNET busparams");
+
+    // Enable KDNET over the virtio-net device. The debugger host IP is set to
+    // the consomme gateway (10.0.0.1); no debugger is actually connected.
+    cmd!(
+        sh,
+        "bcdedit.exe /dbgsettings net hostip:10.0.0.1 port:50000 key:1.2.3.4 busparams:{busparams}"
+    )
+    .run()
+    .await?;
+    cmd!(sh, "bcdedit.exe /debug on").run().await?;
+
+    // OpenVMM exposes Hyper-V enlightenments, so by default the Windows boot
+    // loader routes network kernel debugging to the synthetic VMBus debug NIC
+    // and ignores `busparams` entirely (see BlBdInitializeDeviceDescriptorEx:
+    // when a hypervisor is detected it overrides the debug device to
+    // PCI_VID_MSHV_SYNTH_NET and marks it Configured). The
+    // `FORCEHVTONOTSHAREDEBUGDEVICE` load option sets ForceNonShared, which
+    // skips that override and forces KDNET to use the PCI device named by
+    // `busparams` — i.e. our virtio-net NIC. Without a bcd id, `/set` targets
+    // the current OS boot entry.
+    cmd!(
+        sh,
+        "bcdedit.exe /set loadoptions FORCEHVTONOTSHAREDEBUGDEVICE"
+    )
+    .run()
+    .await?;
+
+    // Reboot so KDNET binds the NIC on the next boot, then reconnect to pipette
+    // (which runs over VMBus, independent of the virtio NIC).
+    agent.reboot().await?;
+    let agent = vm.wait_for_reset().await?;
+    let sh = agent.windows_shell();
+
+    // Confirm KDNET is configured for NET debugging.
+    let dbgsettings = cmd!(sh, "bcdedit.exe /dbgsettings").read().await?;
+    tracing::info!(%dbgsettings, "bcdedit dbgsettings after reboot");
+    assert!(
+        dbgsettings.to_lowercase().contains("net"),
+        "expected NET debug type in dbgsettings: {dbgsettings}"
+    );
+
+    // Verify that DHCP eventually completes and gets connectivity.
+    verify_consomme_dhcp_windows(&sh, &driver).await?;
+
+    // The Microsoft Kernel Debug Network Adapter (kdnic) should now be present
+    // and, once DHCP completes, obtain the consomme client address (10.0.0.2).
+    // `ipconfig /all` reports both the adapter description and its address.
+    let ipconfig = cmd!(sh, "ipconfig /all").read().await?;
+    assert!(ipconfig.contains("Kernel Debug Network Adapter"));
+    assert!(ipconfig.contains("10.0.0.2"));
 
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;

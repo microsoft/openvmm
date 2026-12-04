@@ -31,16 +31,12 @@ pub enum ChipsetBuilderError {
 #[error("detected one or more errors during vmotherboard init:")]
 pub struct FinalChipsetBuilderError(#[source] pub ErrorList);
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
+#[error("{err}")]
 pub struct ErrorList {
     err: ChipsetBuilderError,
+    #[source]
     next: Option<Box<Self>>,
-}
-
-impl std::fmt::Display for ErrorList {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.err)
-    }
 }
 
 impl ErrorList {
@@ -66,11 +62,5 @@ impl ErrorListExt for Option<ErrorList> {
             Some(existing) => Box::new(existing).chain(err),
             None => ErrorList::new(err),
         })
-    }
-}
-
-impl std::error::Error for ErrorList {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.next.as_ref().map(|x| x as _)
     }
 }

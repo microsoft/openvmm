@@ -147,7 +147,7 @@ struct InterruptInner<T: ?Sized = dyn InterruptTarget> {
 
 impl Debug for InterruptInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("InterruptInner")
+        f.debug_struct("InterruptInner").finish_non_exhaustive()
     }
 }
 

@@ -536,7 +536,7 @@ fn rejects_incomplete_fallback_read_plan() {
     assert_eq!(request_output, [0xa5; 512]);
 }
 
-/// Checks sector sizes, rejected writes, and successful read-only flush/unmap calls.
+/// Checks sector sizes, rejected writes and unmaps, and a successful read-only flush.
 #[async_test]
 async fn read_only_protocol_behavior() {
     // Open a two-sector disk through the public disk interface.
@@ -567,9 +567,12 @@ async fn read_only_protocol_behavior() {
         .await;
     assert!(matches!(result, Err(DiskError::ReadOnly)));
 
-    // Flush and unmap are accepted as no-ops on this read-only backend.
+    // Flush is accepted as a no-op; unmap is refused like a write.
     disk.sync_cache().await.unwrap();
-    disk.unmap(0, 1, false).await.unwrap();
+    assert!(matches!(
+        disk.unmap(0, 1, false).await,
+        Err(DiskError::ReadOnly)
+    ));
 }
 
 /// Runs the shared disk range checks, including zero-length and out-of-bounds reads.
@@ -717,6 +720,42 @@ async fn failed_read_returns_buffer_to_cache() {
     );
     assert_eq!(disk.read_buffer.lock().as_ptr(), pointer);
     assert_eq!(disk.read_buffer.lock().len(), 512);
+}
+
+#[cfg(target_os = "linux")]
+#[async_test]
+async fn copy_only_reads_with_native_driver(driver: pal_async::DefaultDriver) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut expected = [0x5a; 1024];
+    expected[512..].fill(0xa5);
+    std::fs::write(directory.path().join("source.bin"), expected).unwrap();
+
+    for extents in [
+        "RW 2 FLAT \"source.bin\" 0",
+        "RW 1 FLAT \"source.bin\" 0\nRW 1 FLAT \"source.bin\" 1",
+    ] {
+        let path = write_descriptor(&directory, &descriptor("twoGbMaxExtentFlat", extents));
+        let backend = FlatVmdkDisk::new(
+            open_flat_vmdk(&path, true).unwrap(),
+            Some(Box::new(driver.clone())),
+        )
+        .unwrap();
+        assert!(backend.driver.is_some());
+        let memory = GuestMemory::new(
+            "non-lockable-test-memory",
+            guestmem::NonLockable(guestmem::AlignedHeapMemory::new(expected.len())),
+        );
+        backend
+            .read_vectored(
+                &OwnedRequestBuffers::linear(0, expected.len(), true).buffer(&memory),
+                0,
+            )
+            .await
+            .unwrap();
+        let mut actual = [0; 1024];
+        memory.read_at(0, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[cfg(target_os = "linux")]

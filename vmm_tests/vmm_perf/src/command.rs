@@ -270,16 +270,23 @@ fn log_process_output(
         if bytes_read == 0 {
             return Ok(());
         }
-        while matches!(line.last(), Some(b'\n' | b'\r')) {
-            line.pop();
-        }
+        while line.pop_if(|byte| matches!(*byte, b'\n' | b'\r')).is_some() {}
         let line = String::from_utf8_lossy(&line).into_owned();
-        tracing::debug!(
-            configuration = config_name,
-            stream = stream_name,
-            line = %line,
-            "VirtualClient output"
-        );
+        if stream_name == "stderr" {
+            tracing::warn!(
+                configuration = config_name,
+                stream = stream_name,
+                line = %line,
+                "VirtualClient output"
+            );
+        } else {
+            tracing::info!(
+                configuration = config_name,
+                stream = stream_name,
+                line = %line,
+                "VirtualClient output"
+            );
+        }
         let mut log_file = log_file.lock();
         writeln!(log_file, "[{stream_name}] {line}")
             .with_context(|| format!("failed to write VMM.Perf {stream_name} console output"))?;
@@ -305,11 +312,7 @@ mod tests {
             .expect("test profile is valid");
         let invocation = VirtualClientCommandBuilder::new(
             runtime_dir,
-            &runtime_dir.join(if cfg!(target_os = "windows") {
-                "VirtualClient.exe"
-            } else {
-                "VirtualClient"
-            }),
+            &runtime_dir.join(crate::runtime::virtual_client_name()),
         )
         .profile(profile.clone())
         .iterations(1)

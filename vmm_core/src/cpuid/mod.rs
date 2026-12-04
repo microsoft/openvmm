@@ -3,14 +3,19 @@
 
 //! VM CPUID support.
 
+use hvdef::HV_CPUID_FUNCTION_MS_HV_HARDWARE_FEATURES;
 use hvdef::VIRTUALIZATION_STACK_CPUID_INTERFACE;
 use hvdef::VIRTUALIZATION_STACK_CPUID_PROPERTIES;
 use hvdef::VIRTUALIZATION_STACK_CPUID_VENDOR;
-use hvdef::VS1_PARTITION_PROPERTIES_EAX_CONFIDENTIAL_VMBUS_AVAILABLE;
-use hvdef::VS1_PARTITION_PROPERTIES_EAX_EXTENDED_IOAPIC_RTE;
-use hvdef::VS1_PARTITION_PROPERTIES_EAX_IS_PORTABLE;
+use hvdef::Vs1PartitionPropertiesEax;
 use virt::CpuidLeaf;
 use x86defs::cpuid::CpuidFunction;
+
+// Hypervisor-managed DMA and interrupt remapping claims in EAX.
+const HYPERV_HARDWARE_FEATURES_IOMMU_IN_USE_MASK: u32 = hvdef::HvHardwareFeatures::new()
+    .with_dma_remapping_in_use(true)
+    .with_interrupt_remapping_in_use(true)
+    .into_bits() as u32;
 
 /// Returns CPUID leaves for Hyper-V-style VMs.
 ///
@@ -47,17 +52,11 @@ pub fn hyperv_cpuid_leaves(
         CpuidLeaf::new(
             VIRTUALIZATION_STACK_CPUID_PROPERTIES,
             [
-                VS1_PARTITION_PROPERTIES_EAX_IS_PORTABLE
-                    | if extended_ioapic_rte {
-                        VS1_PARTITION_PROPERTIES_EAX_EXTENDED_IOAPIC_RTE
-                    } else {
-                        0
-                    }
-                    | if confidential_vmbus {
-                        VS1_PARTITION_PROPERTIES_EAX_CONFIDENTIAL_VMBUS_AVAILABLE
-                    } else {
-                        0
-                    },
+                Vs1PartitionPropertiesEax::new()
+                    .with_is_portable(true)
+                    .with_extended_ioapic_rte(extended_ioapic_rte)
+                    .with_confidential_vmbus_available(confidential_vmbus)
+                    .into_bits(),
                 0,
                 0,
                 0,
@@ -65,4 +64,32 @@ pub fn hyperv_cpuid_leaves(
         ),
     ]
     .into_iter()
+}
+
+/// Returns a CPUID override indicating that the guest, not the hypervisor,
+/// manages DMA and interrupt remapping.
+pub fn hyperv_guest_managed_iommu_leaf() -> CpuidLeaf {
+    CpuidLeaf::new(HV_CPUID_FUNCTION_MS_HV_HARDWARE_FEATURES, [0; 4]).masked([
+        HYPERV_HARDWARE_FEATURES_IOMMU_IN_USE_MASK,
+        0,
+        0,
+        0,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_managed_iommu_leaf_clears_only_iommu_bits() {
+        let leaf = hyperv_guest_managed_iommu_leaf();
+        let mut result = [u32::MAX; 4];
+
+        leaf.apply(&mut result);
+
+        assert_eq!(leaf.function, HV_CPUID_FUNCTION_MS_HV_HARDWARE_FEATURES);
+        assert_eq!(leaf.mask, [0x30, 0, 0, 0]);
+        assert_eq!(result, [!0x30, u32::MAX, u32::MAX, u32::MAX]);
+    }
 }

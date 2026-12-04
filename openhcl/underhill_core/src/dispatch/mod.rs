@@ -197,7 +197,6 @@ pub(crate) struct LoadedVm {
     pub runtime_params: crate::loader::vtl2_config::RuntimeParameters,
 
     /// Per-VM measured product policy.
-    #[cfg(feature = "product_policy")]
     pub measured_product_policy: product_policy::MeasuredProductPolicy,
 
     pub _input_distributor: SpawnedUnit<InputDistributor>,
@@ -365,6 +364,7 @@ impl LoadedVm {
                             req.respond().field("dps", &self.device_platform_settings);
                         });
                         resp.field("runtime_params", &self.runtime_params);
+                        resp.field("measured_product_policy", &self.measured_product_policy);
                         resp.field("get", &self.get_client);
                         resp.field("vmgs", self.vmgs.as_ref().map(|x| &x.0));
                         resp.field("network", &self.network_settings);
@@ -584,6 +584,15 @@ impl LoadedVm {
                 }
             }
         };
+
+        self.stop().await;
+        if let Err(err) = self.emuplat_servicing.flush().await {
+            tracing::error!(
+                CVM_ALLOWED,
+                error = &err as &dyn std::error::Error,
+                "failed to flush emulation platform before teardown"
+            );
+        }
 
         // Drain resealing before tearing down any storage transport. Removing
         // the unit closes its request stream; in-flight I/O finishes first.
@@ -952,7 +961,11 @@ impl LoadedVm {
         // Save the emulation platform state prior to any network settings so that
         // it can capture any relevant state from the network devices that may be
         // needed for a successful restore.
-        let emuplat = (self.emuplat_servicing.save()).context("emuplat save failed")?;
+        let emuplat = self
+            .emuplat_servicing
+            .save()
+            .await
+            .context("emuplat save failed")?;
 
         // For servicing without MANA keepalive, preserve the synthetic NIC state
         // units and unload MANA to exclude its allocations from the DMA snapshot.

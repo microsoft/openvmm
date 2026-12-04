@@ -10,6 +10,7 @@ use super::task::defer_config_read;
 use super::task::defer_config_write;
 use crate::DynVirtioDevice;
 use crate::MAX_QUEUE_SIZE;
+use crate::device::DeviceConfigReadContext;
 use crate::spec::VIRTIO_MMIO_INTERRUPT_STATUS_CONFIG_CHANGE;
 use crate::spec::VIRTIO_MMIO_INTERRUPT_STATUS_USED_BUFFER;
 use crate::spec::mmio::VirtioMmioRegister;
@@ -28,7 +29,6 @@ use inspect::Inspect;
 use inspect::InspectMut;
 use pal_async::task::Spawn;
 use parking_lot::Mutex;
-use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
@@ -102,12 +102,6 @@ pub struct VirtioMmioDevice {
     core: VirtioTransportCore,
     #[inspect(flatten)]
     mmio: MmioTransport,
-}
-
-impl fmt::Debug for VirtioMmioDevice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VirtioMmioDevice").finish()
-    }
 }
 
 impl VirtioMmioDevice {
@@ -472,6 +466,10 @@ impl MmioIntercept for VirtioMmioDevice {
                 &self.core.device_sender,
                 offset - VirtioMmioRegister::CONFIG.0,
                 data.len() as u8,
+                DeviceConfigReadContext {
+                    features: self.core.driver_feature,
+                    shared_memory_address: None,
+                },
                 ConfigReadCompletion::Exact,
             );
         }
