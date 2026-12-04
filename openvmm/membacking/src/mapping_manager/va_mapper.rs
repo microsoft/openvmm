@@ -68,10 +68,11 @@ use guestmem::GuestMemorySharing;
 use guestmem::PageFaultAction;
 use guestmem::PageFaultError;
 use guestmem::cached::AccessScope;
-use guestmem::cached::CacheBacking;
 use guestmem::cached::CacheInvalidation;
 use guestmem::cached::CacheMapping;
 use guestmem::cached::CachePermissions;
+use guestmem::cached::CacheRegistration;
+use guestmem::cached::RegisteredRange;
 use inspect::Inspect;
 use inspect_counters::SharedCounter;
 use memory_range::MemoryRange;
@@ -288,7 +289,6 @@ impl std::fmt::Debug for HostAccess {
 }
 
 mod mapping_state {
-    use super::CacheBacking;
     use super::CacheInvalidation;
     use super::HostAccess;
     use super::MappingProps;
@@ -314,8 +314,8 @@ mod mapping_state {
             self.mappings.read()
         }
 
-        pub(super) fn cache_backing(&self) -> CacheBacking {
-            CacheBacking::dynamic(self.invalidation.clone())
+        pub(super) fn cache_invalidation(&self) -> Arc<CacheInvalidation> {
+            self.invalidation.clone()
         }
 
         pub(super) fn host_access(&self) -> Option<&HostAccess> {
@@ -1116,6 +1116,63 @@ impl VaMapper {
     }
 }
 
+struct VaMapperRange {
+    inner: Arc<MapperInner>,
+}
+
+impl RegisteredRange for VaMapperRange {
+    fn refresh(&mut self, _scope: &AccessScope, address: u64, len: usize) -> Option<CacheMapping> {
+        self.inner.cache_mapping(address, len)
+    }
+}
+
+impl MapperInner {
+    fn cache_mapping(&self, address: u64, len: usize) -> Option<CacheMapping> {
+        if self.mappings.host_access().is_some() {
+            return None;
+        }
+        let end = address
+            .checked_add(len as u64)
+            .filter(|&end| end <= self.mapping.len() as u64)?;
+        let mut cursor = address;
+        let mut writable = true;
+        let mappings = self.mappings.read();
+        while cursor < end {
+            let (_, mapping_end, props) = mappings.get_entry(&cursor)?;
+            // Deferred-protect/host-access mappings retain ordinary fault handling.
+            if props.soft_lp.is_some() {
+                return None;
+            }
+            writable &= props.writable;
+            cursor = end.min(*mapping_end + 1);
+        }
+        Some(CacheMapping::new(
+            NonNull::new(
+                self.mapping
+                    .as_ptr()
+                    .cast::<u8>()
+                    .wrapping_add(address as usize),
+            )?,
+            CachePermissions {
+                read: true,
+                write: writable,
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+impl VaMapper {
+    pub(super) fn refresh_cache(
+        &self,
+        _scope: &AccessScope,
+        address: u64,
+        len: usize,
+    ) -> Option<CacheMapping> {
+        self.inner.cache_mapping(address, len)
+    }
+}
+
 /// SAFETY: the underlying VA mapping is guaranteed to be valid for the lifetime
 /// of this object.
 unsafe impl GuestMemoryAccess for VaMapper {
@@ -1141,48 +1198,18 @@ unsafe impl GuestMemoryAccess for VaMapper {
         self.inner.mapping.len() as u64
     }
 
-    fn cache_backing(&self) -> Option<CacheBacking> {
-        Some(self.inner.mappings.cache_backing())
-    }
-
-    fn refresh_cache(
-        &self,
-        _scope: &AccessScope,
-        address: u64,
-        len: usize,
-    ) -> Option<CacheMapping> {
-        if self.inner.mappings.host_access().is_some() {
+    fn register_cache_range(&self, address: u64, len: usize) -> Option<CacheRegistration> {
+        if address.checked_add(len as u64)? > self.max_address() {
             return None;
         }
-        let end = address
-            .checked_add(len as u64)
-            .filter(|&end| end <= self.inner.mapping.len() as u64)?;
-        let mut cursor = address;
-        let mut writable = true;
-        let mappings = self.inner.mappings.read();
-        while cursor < end {
-            let (_, mapping_end, props) = mappings.get_entry(&cursor)?;
-            // Deferred-protect/host-access mappings retain fault resolution
-            // until their permission transitions participate in this protocol.
-            if props.soft_lp.is_some() {
-                return None;
-            }
-            writable &= props.writable;
-            cursor = end.min(*mapping_end + 1);
-        }
-        Some(CacheMapping::new(
-            NonNull::new(
-                self.inner
-                    .mapping
-                    .as_ptr()
-                    .cast::<u8>()
-                    .wrapping_add(address as usize),
-            )?,
-            CachePermissions {
-                read: true,
-                write: writable,
+        CacheRegistration::new(
+            self.inner.mappings.cache_invalidation(),
+            address,
+            len,
+            VaMapperRange {
+                inner: self.inner.clone(),
             },
-        ))
+        )
     }
 
     fn page_fault(
