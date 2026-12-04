@@ -638,6 +638,8 @@ jobs:
         echo "$AgentTempDirNormal/publish_artifacts/x64-linux-openvmm_vhost" | flowey v 11 'artifact_publish_from_x64-linux-openvmm_vhost' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-linux-snp-linux-direct-igvm"
         echo "$AgentTempDirNormal/publish_artifacts/x64-linux-snp-linux-direct-igvm" | flowey v 11 'artifact_publish_from_x64-linux-snp-linux-direct-igvm' --is-raw-string update
+        mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-linux-tpm_guest_tests"
+        echo "$AgentTempDirNormal/publish_artifacts/x64-linux-tpm_guest_tests" | flowey v 11 'artifact_publish_from_x64-linux-tpm_guest_tests' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-linux-vmm-tests-archive"
         echo "$AgentTempDirNormal/publish_artifacts/x64-linux-vmm-tests-archive" | flowey v 11 'artifact_publish_from_x64-linux-vmm-tests-archive' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-mshv-boot-artifacts"
@@ -711,11 +713,11 @@ jobs:
     - name: unpack openvmm-deps archive
       run: flowey e 11 flowey_lib_hvlite::resolve_openvmm_deps 0
     - name: extract X86_64 sysroot.tar.gz
-      run: flowey e 11 flowey_lib_hvlite::init_openvmm_magicpath_openhcl_sysroot 0 flowey_lib_hvlite::init_cross_build 7
+      run: flowey e 11 flowey_lib_hvlite::init_openvmm_magicpath_openhcl_sysroot 0 flowey_lib_hvlite::init_cross_build 8
     - name: cargo build openvmm_vhost
       run: flowey e 11 flowey_lib_common::run_cargo_build 5 flowey_lib_hvlite::run_cargo_build 9
     - name: split debug symbols
-      run: flowey e 11 flowey_lib_hvlite::run_split_debug_info 3 flowey_lib_hvlite::run_cargo_build 10 flowey_lib_hvlite::build_openvmm_vhost 1 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 9
+      run: flowey e 11 flowey_lib_hvlite::run_split_debug_info 3 flowey_lib_hvlite::run_cargo_build 10 flowey_lib_hvlite::build_openvmm_vhost 1 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 10
     - name: cargo build prep_steps
       run: flowey e 11 flowey_lib_common::run_cargo_build 7 flowey_lib_hvlite::run_cargo_build 13
     - name: split debug symbols
@@ -744,19 +746,23 @@ jobs:
     - name: installing cargo-nextest
       run: flowey e 11 flowey_lib_common::install_cargo_nextest 0 flowey_lib_hvlite::init_cross_build 1
     - name: build + archive 'vmm_tests' nextests
-      run: flowey e 11 flowey_lib_common::run_cargo_nextest_archive 0 flowey_lib_hvlite::build_nextest_vmm_tests 0 flowey_core::pipeline::artifact::publish 4 flowey_lib_hvlite::init_cross_build 6
+      run: flowey e 11 flowey_lib_common::run_cargo_nextest_archive 0 flowey_lib_hvlite::build_nextest_vmm_tests 0 flowey_core::pipeline::artifact::publish 4 flowey_lib_hvlite::init_cross_build 5
+    - name: cargo build tpm_guest_tests
+      run: flowey e 11 flowey_lib_common::run_cargo_build 9 flowey_lib_hvlite::run_cargo_build 18
+    - name: split debug symbols
+      run: flowey e 11 flowey_lib_hvlite::run_split_debug_info 7 flowey_lib_hvlite::run_cargo_build 19 flowey_lib_hvlite::build_tpm_guest_tests 0 flowey_core::pipeline::artifact::publish 5 flowey_lib_hvlite::init_cross_build 7
     - name: cargo build openvmm
       run: flowey e 11 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 5
     - name: split debug symbols
-      run: flowey e 11 flowey_lib_hvlite::run_split_debug_info 1 flowey_lib_hvlite::run_cargo_build 6 flowey_lib_hvlite::build_openvmm 1 flowey_core::pipeline::artifact::publish 5 flowey_lib_hvlite::init_cross_build 5
+      run: flowey e 11 flowey_lib_hvlite::run_split_debug_info 1 flowey_lib_hvlite::run_cargo_build 6 flowey_lib_hvlite::build_openvmm 1 flowey_core::pipeline::artifact::publish 6 flowey_lib_hvlite::init_cross_build 6
     - name: build + archive 'vmm_tests' nextests
-      run: flowey e 11 flowey_lib_common::run_cargo_nextest_archive 1 flowey_lib_hvlite::build_nextest_vmm_tests 1 flowey_core::pipeline::artifact::publish 6 flowey_lib_hvlite::init_cross_build 0 flowey_lib_hvlite::run_cargo_build 15 flowey_lib_hvlite::run_cargo_build 16
+      run: flowey e 11 flowey_lib_common::run_cargo_nextest_archive 1 flowey_lib_hvlite::build_nextest_vmm_tests 1 flowey_core::pipeline::artifact::publish 7 flowey_lib_hvlite::init_cross_build 0 flowey_lib_hvlite::run_cargo_build 15 flowey_lib_hvlite::run_cargo_build 16
     - name: cargo build snp_bootshim
       run: flowey e 11 flowey_lib_common::run_cargo_build 8 flowey_lib_hvlite::run_cargo_build 17 flowey_lib_hvlite::build_snp_bootshim 0
     - name: unpack openvmm-test-linux archives
       run: flowey e 11 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack openvmm-test-initrd archives
-      run: flowey e 11 flowey_lib_hvlite::resolve_openvmm_test_initrd 0 flowey_lib_hvlite::init_cross_build 8
+      run: flowey e 11 flowey_lib_hvlite::resolve_openvmm_test_initrd 0 flowey_lib_hvlite::init_cross_build 9
     - name: cargo build pipette
       run: flowey e 11 flowey_lib_common::run_cargo_build 6 flowey_lib_hvlite::run_cargo_build 11
     - name: split debug symbols
@@ -768,11 +774,11 @@ jobs:
     - name: split debug symbols
       run: flowey e 11 flowey_lib_hvlite::run_split_debug_info 5 flowey_lib_hvlite::run_cargo_build 1 flowey_lib_hvlite::build_igvmfilegen 0 flowey_lib_hvlite::build_snp_linux_direct_igvm 0 flowey_lib_hvlite::build_snp_linux_direct_igvm 2
     - name: building igvm file
-      run: flowey e 11 flowey_lib_hvlite::run_igvmfilegen 0 flowey_lib_hvlite::build_snp_linux_direct_igvm 4 flowey_core::pipeline::artifact::publish 7 flowey_lib_hvlite::init_cross_build 10
+      run: flowey e 11 flowey_lib_hvlite::run_igvmfilegen 0 flowey_lib_hvlite::build_snp_linux_direct_igvm 4 flowey_core::pipeline::artifact::publish 8 flowey_lib_hvlite::init_cross_build 11
     - name: cargo build mshv_host_boot
-      run: flowey e 11 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 2 flowey_lib_hvlite::build_mshv_host_boot 0 flowey_core::pipeline::artifact::publish 8
+      run: flowey e 11 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 2 flowey_lib_hvlite::build_mshv_host_boot 0 flowey_core::pipeline::artifact::publish 9
     - name: resolve mshv boot payloads
-      run: flowey e 11 flowey_lib_hvlite::resolve_mshv_boot_artifacts 0 flowey_core::pipeline::artifact::publish 9
+      run: flowey e 11 flowey_lib_hvlite::resolve_mshv_boot_artifacts 0 flowey_core::pipeline::artifact::publish 10
     - name: 'validate cache entry: cargo-nextest'
       run: flowey e 11 flowey_lib_common::cache 3
     - name: 'validate cache entry: gh-release-download'
@@ -818,6 +824,12 @@ jobs:
       with:
         name: x64-linux-snp-linux-direct-igvm
         path: ${{ runner.temp }}/publish_artifacts/x64-linux-snp-linux-direct-igvm/
+        include-hidden-files: true
+    - name: 🌼📦 Publish x64-linux-tpm_guest_tests
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: x64-linux-tpm_guest_tests
+        path: ${{ runner.temp }}/publish_artifacts/x64-linux-tpm_guest_tests/
         include-hidden-files: true
     - name: 🌼📦 Publish x64-linux-vmm-tests-archive
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -5103,8 +5115,6 @@ jobs:
         cat <<'EOF' | flowey.exe v 3 'verbose' update
         ${{ inputs.verbose != '' && inputs.verbose || 'false' }}
         EOF
-        mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-windows-pipette"
-        echo "${{ runner.temp }}\\publish_artifacts\\aarch64-windows-pipette" | flowey.exe v 3 'artifact_publish_from_aarch64-windows-pipette' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-windows-pipette"
         echo "${{ runner.temp }}\\publish_artifacts\\x64-windows-pipette" | flowey.exe v 3 'artifact_publish_from_x64-windows-pipette' --is-raw-string update
     - name: add default cargo home to path
@@ -5160,17 +5170,9 @@ jobs:
     - name: symlink protoc
       run: flowey.exe e 3 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0 flowey_lib_hvlite::init_cross_build 0
     - name: cargo build pipette
-      run: flowey.exe e 3 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 0 flowey_lib_hvlite::build_pipette 0 flowey_core::pipeline::artifact::publish 0 flowey_lib_hvlite::init_cross_build 1
-    - name: cargo build pipette
-      run: flowey.exe e 3 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 1 flowey_lib_hvlite::build_pipette 1 flowey_core::pipeline::artifact::publish 1
+      run: flowey.exe e 3 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 0 flowey_lib_hvlite::build_pipette 0 flowey_core::pipeline::artifact::publish 0
     - name: 'validate cache entry: gh-release-download'
       run: flowey.exe e 3 flowey_lib_common::cache 3
-    - name: 🌼📦 Publish aarch64-windows-pipette
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: aarch64-windows-pipette
-        path: ${{ runner.temp }}/publish_artifacts/aarch64-windows-pipette/
-        include-hidden-files: true
     - name: 🌼📦 Publish x64-windows-pipette
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
@@ -5189,9 +5191,9 @@ jobs:
       id-token: write
     needs:
     - job13
-    - job3
     - job4
     - job6
+    - job9
     if: github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'needs-patina') && github.event.pull_request.draft == false)
     defaults:
       run:
@@ -5651,22 +5653,14 @@ jobs:
         cat <<'EOF' | flowey v 4 'verbose' update
         ${{ inputs.verbose != '' && inputs.verbose || 'false' }}
         EOF
-        mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-guest_test_uefi"
-        echo "$AgentTempDirNormal/publish_artifacts/aarch64-guest_test_uefi" | flowey v 4 'artifact_publish_from_aarch64-guest_test_uefi' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-pipette"
         echo "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-pipette" | flowey v 4 'artifact_publish_from_aarch64-linux-musl-pipette' --is-raw-string update
-        mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-tmk_vmm"
-        echo "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-tmk_vmm" | flowey v 4 'artifact_publish_from_aarch64-linux-musl-tmk_vmm' --is-raw-string update
-        mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-tmks"
-        echo "$AgentTempDirNormal/publish_artifacts/aarch64-tmks" | flowey v 4 'artifact_publish_from_aarch64-tmks' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-guest_test_uefi"
         echo "$AgentTempDirNormal/publish_artifacts/x64-guest_test_uefi" | flowey v 4 'artifact_publish_from_x64-guest_test_uefi' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-linux-musl-pipette"
         echo "$AgentTempDirNormal/publish_artifacts/x64-linux-musl-pipette" | flowey v 4 'artifact_publish_from_x64-linux-musl-pipette' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-linux-musl-tmk_vmm"
         echo "$AgentTempDirNormal/publish_artifacts/x64-linux-musl-tmk_vmm" | flowey v 4 'artifact_publish_from_x64-linux-musl-tmk_vmm' --is-raw-string update
-        mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-linux-tpm_guest_tests"
-        echo "$AgentTempDirNormal/publish_artifacts/x64-linux-tpm_guest_tests" | flowey v 4 'artifact_publish_from_x64-linux-tpm_guest_tests' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/x64-tmks"
         echo "$AgentTempDirNormal/publish_artifacts/x64-tmks" | flowey v 4 'artifact_publish_from_x64-tmks' --is-raw-string update
     - name: add default cargo home to path
@@ -5724,74 +5718,40 @@ jobs:
     - name: unpack protoc
       run: flowey e 4 flowey_lib_common::resolve_protoc 0 flowey_lib_hvlite::cfg_openvmm_magicpath 0
     - name: symlink protoc
-      run: flowey e 4 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0 flowey_lib_hvlite::init_cross_build 8
-    - name: cargo build guest_test_uefi
-      run: flowey e 4 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 1
-    - name: build guest_test_uefi.img
-      run: flowey e 4 flowey_lib_hvlite::build_guest_test_uefi 0 flowey_core::pipeline::artifact::publish 5 flowey_lib_hvlite::init_cross_build 4 flowey_lib_hvlite::run_cargo_build 10 flowey_lib_hvlite::run_cargo_build 11
-    - name: cargo build simple_tmk
-      run: flowey e 4 flowey_lib_common::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 12
-    - name: split debug symbols
-      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 4 flowey_lib_hvlite::run_cargo_build 13 flowey_lib_hvlite::build_tmks 0 flowey_core::pipeline::artifact::publish 6
+      run: flowey e 4 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0
     - name: unpack openvmm-deps archive
       run: flowey e 4 flowey_lib_hvlite::resolve_openvmm_deps 0
-    - name: extract X86_64 sysroot.tar.gz
-      run: flowey e 4 flowey_lib_hvlite::init_openvmm_magicpath_openhcl_sysroot 0 flowey_lib_hvlite::init_cross_build 6
+    - name: extract Aarch64 sysroot.tar.gz
+      run: flowey e 4 flowey_lib_hvlite::init_openvmm_magicpath_openhcl_sysroot 1 flowey_lib_hvlite::init_cross_build 0
     - name: cargo build pipette
-      run: flowey e 4 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 4
+      run: flowey e 4 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 1
     - name: split debug symbols
-      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 3 flowey_lib_hvlite::run_cargo_build 5 flowey_lib_hvlite::build_pipette 1 flowey_core::pipeline::artifact::publish 7 flowey_lib_hvlite::init_cross_build 7
-    - name: cargo build tmk_vmm
-      run: flowey e 4 flowey_lib_common::run_cargo_build 7 flowey_lib_hvlite::run_cargo_build 16
+      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 0 flowey_lib_hvlite::run_cargo_build 2 flowey_lib_hvlite::build_pipette 0 flowey_core::pipeline::artifact::publish 0
+    - name: extract X86_64 sysroot.tar.gz
+      run: flowey e 4 flowey_lib_hvlite::init_openvmm_magicpath_openhcl_sysroot 0 flowey_lib_hvlite::init_cross_build 2
+    - name: cargo build pipette
+      run: flowey e 4 flowey_lib_common::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 3
     - name: split debug symbols
-      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 5 flowey_lib_hvlite::run_cargo_build 17 flowey_lib_hvlite::build_tmk_vmm 1 flowey_core::pipeline::artifact::publish 8 flowey_lib_hvlite::init_cross_build 5
-    - name: cargo build tpm_guest_tests
-      run: flowey e 4 flowey_lib_common::run_cargo_build 8 flowey_lib_hvlite::run_cargo_build 18
-    - name: split debug symbols
-      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 6 flowey_lib_hvlite::run_cargo_build 19 flowey_lib_hvlite::build_tpm_guest_tests 0 flowey_core::pipeline::artifact::publish 0 flowey_lib_hvlite::init_cross_build 3
+      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 1 flowey_lib_hvlite::run_cargo_build 4 flowey_lib_hvlite::build_pipette 1 flowey_core::pipeline::artifact::publish 1 flowey_lib_hvlite::init_cross_build 4
     - name: cargo build guest_test_uefi
       run: flowey e 4 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 0
     - name: build guest_test_uefi.img
-      run: flowey e 4 flowey_lib_hvlite::build_guest_test_uefi 1 flowey_core::pipeline::artifact::publish 1 flowey_lib_hvlite::init_cross_build 0 flowey_lib_hvlite::run_cargo_build 6 flowey_lib_hvlite::run_cargo_build 7
+      run: flowey e 4 flowey_lib_hvlite::build_guest_test_uefi 0 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 1 flowey_lib_hvlite::run_cargo_build 5 flowey_lib_hvlite::run_cargo_build 6
     - name: cargo build simple_tmk
-      run: flowey e 4 flowey_lib_common::run_cargo_build 5 flowey_lib_hvlite::run_cargo_build 8
+      run: flowey e 4 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 7
     - name: split debug symbols
-      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 1 flowey_lib_hvlite::run_cargo_build 9 flowey_lib_hvlite::build_tmks 1 flowey_core::pipeline::artifact::publish 2
-    - name: extract Aarch64 sysroot.tar.gz
-      run: flowey e 4 flowey_lib_hvlite::init_openvmm_magicpath_openhcl_sysroot 1 flowey_lib_hvlite::init_cross_build 2
-    - name: cargo build pipette
-      run: flowey e 4 flowey_lib_common::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 2
-    - name: split debug symbols
-      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 0 flowey_lib_hvlite::run_cargo_build 3 flowey_lib_hvlite::build_pipette 0 flowey_core::pipeline::artifact::publish 3 flowey_lib_hvlite::init_cross_build 1
+      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 2 flowey_lib_hvlite::run_cargo_build 8 flowey_lib_hvlite::build_tmks 0 flowey_core::pipeline::artifact::publish 3 flowey_lib_hvlite::init_cross_build 3
     - name: cargo build tmk_vmm
-      run: flowey e 4 flowey_lib_common::run_cargo_build 6 flowey_lib_hvlite::run_cargo_build 14
+      run: flowey e 4 flowey_lib_common::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 9
     - name: split debug symbols
-      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 2 flowey_lib_hvlite::run_cargo_build 15 flowey_lib_hvlite::build_tmk_vmm 0 flowey_core::pipeline::artifact::publish 4
+      run: flowey e 4 flowey_lib_hvlite::run_split_debug_info 3 flowey_lib_hvlite::run_cargo_build 10 flowey_lib_hvlite::build_tmk_vmm 0 flowey_core::pipeline::artifact::publish 4
     - name: 'validate cache entry: gh-release-download'
       run: flowey e 4 flowey_lib_common::cache 3
-    - name: 🌼📦 Publish aarch64-guest_test_uefi
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: aarch64-guest_test_uefi
-        path: ${{ runner.temp }}/publish_artifacts/aarch64-guest_test_uefi/
-        include-hidden-files: true
     - name: 🌼📦 Publish aarch64-linux-musl-pipette
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: aarch64-linux-musl-pipette
         path: ${{ runner.temp }}/publish_artifacts/aarch64-linux-musl-pipette/
-        include-hidden-files: true
-    - name: 🌼📦 Publish aarch64-linux-musl-tmk_vmm
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: aarch64-linux-musl-tmk_vmm
-        path: ${{ runner.temp }}/publish_artifacts/aarch64-linux-musl-tmk_vmm/
-        include-hidden-files: true
-    - name: 🌼📦 Publish aarch64-tmks
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: aarch64-tmks
-        path: ${{ runner.temp }}/publish_artifacts/aarch64-tmks/
         include-hidden-files: true
     - name: 🌼📦 Publish x64-guest_test_uefi
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -5810,12 +5770,6 @@ jobs:
       with:
         name: x64-linux-musl-tmk_vmm
         path: ${{ runner.temp }}/publish_artifacts/x64-linux-musl-tmk_vmm/
-        include-hidden-files: true
-    - name: 🌼📦 Publish x64-linux-tpm_guest_tests
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: x64-linux-tpm_guest_tests
-        path: ${{ runner.temp }}/publish_artifacts/x64-linux-tpm_guest_tests/
         include-hidden-files: true
     - name: 🌼📦 Publish x64-tmks
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -5950,21 +5904,21 @@ jobs:
     - name: symlink protoc
       run: flowey.exe e 5 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0 flowey_lib_hvlite::init_cross_build 4
     - name: cargo build hypestv
-      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 0 flowey_lib_hvlite::build_hypestv 0 flowey_core::pipeline::artifact::publish 0 flowey_lib_hvlite::init_cross_build 3
+      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 0 flowey_lib_hvlite::build_hypestv 0 flowey_core::pipeline::artifact::publish 4 flowey_lib_hvlite::init_cross_build 3
     - name: cargo build vmgs_lib
-      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 6 flowey_lib_hvlite::run_cargo_build 10 flowey_lib_hvlite::build_and_test_vmgs_lib 0 flowey_lib_hvlite::build_and_test_vmgs_lib 1 flowey_core::pipeline::artifact::publish 1 flowey_lib_hvlite::init_cross_build 6
+      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 6 flowey_lib_hvlite::run_cargo_build 10 flowey_lib_hvlite::build_and_test_vmgs_lib 0 flowey_lib_hvlite::build_and_test_vmgs_lib 1 flowey_core::pipeline::artifact::publish 5 flowey_lib_hvlite::init_cross_build 6
     - name: cargo build igvmfilegen
-      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 1 flowey_lib_hvlite::build_igvmfilegen 0 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 7
+      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 1 flowey_lib_hvlite::build_igvmfilegen 0 flowey_core::pipeline::artifact::publish 6 flowey_lib_hvlite::init_cross_build 7
     - name: cargo build ohcldiag-dev
-      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 2 flowey_lib_hvlite::build_ohcldiag_dev 0 flowey_core::pipeline::artifact::publish 3 flowey_lib_hvlite::init_cross_build 5
+      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 2 flowey_lib_hvlite::build_ohcldiag_dev 0 flowey_core::pipeline::artifact::publish 7 flowey_lib_hvlite::init_cross_build 5
     - name: cargo build vmm_perf
-      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 7 flowey_lib_hvlite::run_cargo_build 11 flowey_lib_hvlite::build_vmm_perf 0 flowey_core::pipeline::artifact::publish 4 flowey_lib_hvlite::init_cross_build 0
+      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 7 flowey_lib_hvlite::run_cargo_build 11 flowey_lib_hvlite::build_vmm_perf 0 flowey_core::pipeline::artifact::publish 0 flowey_lib_hvlite::init_cross_build 0
     - name: cargo build prep_steps
-      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 3 flowey_lib_hvlite::build_prep_steps 0 flowey_core::pipeline::artifact::publish 5 flowey_lib_hvlite::init_cross_build 2 flowey_lib_hvlite::run_cargo_build 7 flowey_lib_hvlite::run_cargo_build 8
+      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 3 flowey_lib_hvlite::build_prep_steps 0 flowey_core::pipeline::artifact::publish 1 flowey_lib_hvlite::init_cross_build 2 flowey_lib_hvlite::run_cargo_build 7 flowey_lib_hvlite::run_cargo_build 8
     - name: cargo build tpm_guest_tests
-      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 5 flowey_lib_hvlite::run_cargo_build 9 flowey_lib_hvlite::build_tpm_guest_tests 0 flowey_core::pipeline::artifact::publish 6 flowey_lib_hvlite::init_cross_build 1 flowey_lib_hvlite::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 5
+      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 5 flowey_lib_hvlite::run_cargo_build 9 flowey_lib_hvlite::build_tpm_guest_tests 0 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 1 flowey_lib_hvlite::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 5
     - name: cargo build test_igvm_agent_rpc_server
-      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 6 flowey_lib_hvlite::build_test_igvm_agent_rpc_server 0 flowey_core::pipeline::artifact::publish 7
+      run: flowey.exe e 5 flowey_lib_common::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 6 flowey_lib_hvlite::build_test_igvm_agent_rpc_server 0 flowey_core::pipeline::artifact::publish 3
     - name: 'validate cache entry: gh-release-download'
       run: flowey.exe e 5 flowey_lib_common::cache 3
     - name: 🌼📦 Publish aarch64-windows-hypestv
@@ -6075,6 +6029,8 @@ jobs:
         EOF
         mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-windows-openvmm"
         echo "${{ runner.temp }}\\publish_artifacts\\aarch64-windows-openvmm" | flowey.exe v 6 'artifact_publish_from_aarch64-windows-openvmm' --is-raw-string update
+        mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-windows-pipette"
+        echo "${{ runner.temp }}\\publish_artifacts\\aarch64-windows-pipette" | flowey.exe v 6 'artifact_publish_from_aarch64-windows-pipette' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-windows-tmk_vmm"
         echo "${{ runner.temp }}\\publish_artifacts\\aarch64-windows-tmk_vmm" | flowey.exe v 6 'artifact_publish_from_aarch64-windows-tmk_vmm' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-windows-vmgstool"
@@ -6134,15 +6090,15 @@ jobs:
     - name: unpack protoc
       run: flowey.exe e 6 flowey_lib_common::resolve_protoc 0 flowey_lib_hvlite::cfg_openvmm_magicpath 0
     - name: symlink protoc
-      run: flowey.exe e 6 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0 flowey_lib_hvlite::init_cross_build 2
+      run: flowey.exe e 6 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0 flowey_lib_hvlite::init_cross_build 3
     - name: cargo build openvmm
-      run: flowey.exe e 6 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 0 flowey_lib_hvlite::build_openvmm 0 flowey_core::pipeline::artifact::publish 0 flowey_lib_hvlite::init_cross_build 3
+      run: flowey.exe e 6 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 0 flowey_lib_hvlite::build_openvmm 0 flowey_core::pipeline::artifact::publish 0 flowey_lib_hvlite::init_cross_build 5
     - name: cargo build tmk_vmm
-      run: flowey.exe e 6 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 1 flowey_lib_hvlite::build_tmk_vmm 0 flowey_core::pipeline::artifact::publish 1 flowey_lib_hvlite::init_cross_build 1
+      run: flowey.exe e 6 flowey_lib_common::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 2 flowey_lib_hvlite::build_tmk_vmm 0 flowey_core::pipeline::artifact::publish 1 flowey_lib_hvlite::init_cross_build 2
     - name: cargo build vmgstool
-      run: flowey.exe e 6 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 3 flowey_lib_hvlite::build_vmgstool 0 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 4
+      run: flowey.exe e 6 flowey_lib_common::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 4 flowey_lib_hvlite::build_vmgstool 0 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 1
     - name: cargo build vmgstool
-      run: flowey.exe e 6 flowey_lib_common::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 2 flowey_lib_hvlite::build_vmgstool 1 flowey_core::pipeline::artifact::publish 3
+      run: flowey.exe e 6 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 3 flowey_lib_hvlite::build_vmgstool 1 flowey_core::pipeline::artifact::publish 3
     - name: create cargo-nextest cache dir
       run: flowey.exe e 6 flowey_lib_common::download_cargo_nextest 0 flowey_lib_common::download_cargo_nextest 1
     - name: Pre-processing cache vars
@@ -6167,7 +6123,9 @@ jobs:
     - name: installing cargo-nextest
       run: flowey.exe e 6 flowey_lib_common::install_cargo_nextest 0 flowey_lib_hvlite::init_cross_build 0
     - name: build + archive 'vmm_tests' nextests
-      run: flowey.exe e 6 flowey_lib_common::run_cargo_nextest_archive 0 flowey_lib_hvlite::build_nextest_vmm_tests 0 flowey_core::pipeline::artifact::publish 4
+      run: flowey.exe e 6 flowey_lib_common::run_cargo_nextest_archive 0 flowey_lib_hvlite::build_nextest_vmm_tests 0 flowey_core::pipeline::artifact::publish 4 flowey_lib_hvlite::init_cross_build 4
+    - name: cargo build pipette
+      run: flowey.exe e 6 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 1 flowey_lib_hvlite::build_pipette 0 flowey_core::pipeline::artifact::publish 5
     - name: 'validate cache entry: cargo-nextest'
       run: flowey.exe e 6 flowey_lib_common::cache 3
     - name: 'validate cache entry: gh-release-download'
@@ -6177,6 +6135,12 @@ jobs:
       with:
         name: aarch64-windows-openvmm
         path: ${{ runner.temp }}/publish_artifacts/aarch64-windows-openvmm/
+        include-hidden-files: true
+    - name: 🌼📦 Publish aarch64-windows-pipette
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: aarch64-windows-pipette
+        path: ${{ runner.temp }}/publish_artifacts/aarch64-windows-pipette/
         include-hidden-files: true
     - name: 🌼📦 Publish aarch64-windows-tmk_vmm
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -6651,20 +6615,22 @@ jobs:
         cat <<'EOF' | flowey v 9 'verbose' update
         ${{ inputs.verbose != '' && inputs.verbose || 'false' }}
         EOF
+        mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-guest_test_uefi"
+        echo "$AgentTempDirNormal/publish_artifacts/aarch64-guest_test_uefi" | flowey v 9 'artifact_publish_from_aarch64-guest_test_uefi' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-openvmm"
         echo "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-openvmm" | flowey v 9 'artifact_publish_from_aarch64-linux-musl-openvmm' --is-raw-string update
+        mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-tmk_vmm"
+        echo "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-tmk_vmm" | flowey v 9 'artifact_publish_from_aarch64-linux-musl-tmk_vmm' --is-raw-string update
         mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-vmm-tests-archive"
         echo "$AgentTempDirNormal/publish_artifacts/aarch64-linux-musl-vmm-tests-archive" | flowey v 9 'artifact_publish_from_aarch64-linux-musl-vmm-tests-archive' --is-raw-string update
+        mkdir -p "$AgentTempDirNormal/publish_artifacts/aarch64-tmks"
+        echo "$AgentTempDirNormal/publish_artifacts/aarch64-tmks" | flowey v 9 'artifact_publish_from_aarch64-tmks' --is-raw-string update
     - name: add default cargo home to path
       run: flowey e 9 flowey_lib_common::install_rust 0
     - name: install Rust
       run: flowey e 9 flowey_lib_common::install_rust 1
     - name: detect active toolchain
       run: flowey e 9 flowey_lib_common::install_rust 2 flowey_lib_common::cfg_cargo_common_flags 0
-    - name: checking if packages need to be installed
-      run: flowey e 9 flowey_lib_common::install_dist_pkg 0
-    - name: installing packages
-      run: flowey e 9 flowey_lib_common::install_dist_pkg 1
     - name: check if openvmm needs to be cloned
       run: |-
         flowey e 9 flowey_lib_common::git_checkout 0
@@ -6707,18 +6673,34 @@ jobs:
         ${{ steps.flowey_lib_common__cache__5.outputs.cache-hit }}
         EOF
         flowey e 9 flowey_lib_common::cache 6 flowey_lib_common::download_gh_release 1
+    - name: checking if packages need to be installed
+      run: flowey e 9 flowey_lib_common::install_dist_pkg 0
+    - name: installing packages
+      run: flowey e 9 flowey_lib_common::install_dist_pkg 1
     - name: unpack protoc
       run: flowey e 9 flowey_lib_common::resolve_protoc 0 flowey_lib_hvlite::cfg_openvmm_magicpath 0
     - name: symlink protoc
-      run: flowey e 9 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0
+      run: flowey e 9 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0 flowey_lib_hvlite::init_cross_build 4
+    - name: cargo build guest_test_uefi
+      run: flowey e 9 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 0
+    - name: build guest_test_uefi.img
+      run: flowey e 9 flowey_lib_hvlite::build_guest_test_uefi 0 flowey_core::pipeline::artifact::publish 0 flowey_lib_hvlite::init_cross_build 0 flowey_lib_hvlite::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 4
+    - name: cargo build simple_tmk
+      run: flowey e 9 flowey_lib_common::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 5
+    - name: split debug symbols
+      run: flowey e 9 flowey_lib_hvlite::run_split_debug_info 0 flowey_lib_hvlite::run_cargo_build 6 flowey_lib_hvlite::build_tmks 0 flowey_core::pipeline::artifact::publish 1
     - name: unpack openvmm-deps archive
       run: flowey e 9 flowey_lib_hvlite::resolve_openvmm_deps 0
     - name: extract Aarch64 sysroot.tar.gz
-      run: flowey e 9 flowey_lib_hvlite::init_openvmm_magicpath_openhcl_sysroot 0 flowey_lib_hvlite::init_cross_build 1
-    - name: cargo build openvmm
-      run: flowey e 9 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 0
+      run: flowey e 9 flowey_lib_hvlite::init_openvmm_magicpath_openhcl_sysroot 0 flowey_lib_hvlite::init_cross_build 2
+    - name: cargo build tmk_vmm
+      run: flowey e 9 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 7
     - name: split debug symbols
-      run: flowey e 9 flowey_lib_hvlite::run_split_debug_info 0 flowey_lib_hvlite::run_cargo_build 1 flowey_lib_hvlite::build_openvmm 0 flowey_core::pipeline::artifact::publish 0
+      run: flowey e 9 flowey_lib_hvlite::run_split_debug_info 1 flowey_lib_hvlite::run_cargo_build 8 flowey_lib_hvlite::build_tmk_vmm 0 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 3
+    - name: cargo build openvmm
+      run: flowey e 9 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 1
+    - name: split debug symbols
+      run: flowey e 9 flowey_lib_hvlite::run_split_debug_info 2 flowey_lib_hvlite::run_cargo_build 2 flowey_lib_hvlite::build_openvmm 0 flowey_core::pipeline::artifact::publish 3
     - name: create cargo-nextest cache dir
       run: flowey e 9 flowey_lib_common::download_cargo_nextest 0 flowey_lib_common::download_cargo_nextest 1
     - name: Pre-processing cache vars
@@ -6741,22 +6723,40 @@ jobs:
     - name: report $CARGO_HOME
       run: flowey e 9 flowey_lib_common::install_rust 3
     - name: installing cargo-nextest
-      run: flowey e 9 flowey_lib_common::install_cargo_nextest 0 flowey_lib_hvlite::init_cross_build 0
+      run: flowey e 9 flowey_lib_common::install_cargo_nextest 0 flowey_lib_hvlite::init_cross_build 1
     - name: build + archive 'vmm_tests' nextests
-      run: flowey e 9 flowey_lib_common::run_cargo_nextest_archive 0 flowey_lib_hvlite::build_nextest_vmm_tests 0 flowey_core::pipeline::artifact::publish 1
+      run: flowey e 9 flowey_lib_common::run_cargo_nextest_archive 0 flowey_lib_hvlite::build_nextest_vmm_tests 0 flowey_core::pipeline::artifact::publish 4
     - name: 'validate cache entry: cargo-nextest'
       run: flowey e 9 flowey_lib_common::cache 3
     - name: 'validate cache entry: gh-release-download'
       run: flowey e 9 flowey_lib_common::cache 7
+    - name: 🌼📦 Publish aarch64-guest_test_uefi
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: aarch64-guest_test_uefi
+        path: ${{ runner.temp }}/publish_artifacts/aarch64-guest_test_uefi/
+        include-hidden-files: true
     - name: 🌼📦 Publish aarch64-linux-musl-openvmm
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: aarch64-linux-musl-openvmm
         path: ${{ runner.temp }}/publish_artifacts/aarch64-linux-musl-openvmm/
         include-hidden-files: true
+    - name: 🌼📦 Publish aarch64-linux-musl-tmk_vmm
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: aarch64-linux-musl-tmk_vmm
+        path: ${{ runner.temp }}/publish_artifacts/aarch64-linux-musl-tmk_vmm/
+        include-hidden-files: true
     - name: 🌼📦 Publish aarch64-linux-musl-vmm-tests-archive
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: aarch64-linux-musl-vmm-tests-archive
         path: ${{ runner.temp }}/publish_artifacts/aarch64-linux-musl-vmm-tests-archive/
+        include-hidden-files: true
+    - name: 🌼📦 Publish aarch64-tmks
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: aarch64-tmks
+        path: ${{ runner.temp }}/publish_artifacts/aarch64-tmks/
         include-hidden-files: true

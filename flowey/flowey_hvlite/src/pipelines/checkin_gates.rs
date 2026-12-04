@@ -48,6 +48,9 @@ const HUGETLB_2MB_OVERCOMMIT_PAGES: u64 = 4096;
 
 // Build job label categories. Every artifact published by a `FOR_VMM_TESTS`
 // or `SHARED_VMM_TESTS` job must be consumed by at least one VMM test job.
+// Every artifact published by a `SHARED_VMM_TESTS` job must be consumed by VMM
+// tests for more than one target; artifacts needed by only one target belong in
+// a `FOR_VMM_TESTS` job so that other test jobs don't wait on them.
 const FOR_VMM_TESTS: &str = "(for VMM tests)";
 const SHARED_VMM_TESTS: &str = "(shared VMM tests)";
 const NOT_FOR_VMM_TESTS: &str = "(not for VMM tests)";
@@ -419,17 +422,25 @@ impl IntoPipeline for CheckinGatesCli {
             )
             .gh_set_pool(gh_pools::default_windows().0)
             .ado_set_pool(ado_pools::default_windows());
+        let mut aarch64_windows_pipette = None;
         for (arch, pub_pipette_windows) in shared_win_pipette_artifacts {
-            shared_win_job = shared_win_job.publish(pub_pipette_windows, |pipette| {
-                flowey_lib_hvlite::build_pipette::Request {
-                    target: CommonTriple::Common {
-                        arch,
-                        platform: CommonPlatform::WindowsMsvc,
-                    },
-                    profile: CommonProfile::from_release(release),
-                    pipette,
+            let build_pipette = move |pipette| flowey_lib_hvlite::build_pipette::Request {
+                target: CommonTriple::Common {
+                    arch,
+                    platform: CommonPlatform::WindowsMsvc,
+                },
+                profile: CommonProfile::from_release(release),
+                pipette,
+            };
+            // Only ARM64 Windows tests use the ARM64 Windows pipette.
+            match arch {
+                CommonArch::X86_64 => {
+                    shared_win_job = shared_win_job.publish(pub_pipette_windows, build_pipette)
                 }
-            });
+                CommonArch::Aarch64 => {
+                    aarch64_windows_pipette = Some((pub_pipette_windows, build_pipette))
+                }
+            }
         }
         all_jobs.push(shared_win_job.finish());
 
@@ -504,7 +515,8 @@ impl IntoPipeline for CheckinGatesCli {
             ));
         }
 
-        let mut auxiliary_linux_tpm_guest_tests = None;
+        let mut linux_tpm_guest_tests = BTreeMap::new();
+        let mut aarch64_guest_artifacts = None;
         let mut shared_linux_job = pipeline
             .new_job(
                 FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
@@ -522,54 +534,67 @@ impl IntoPipeline for CheckinGatesCli {
             pub_tmks,
         ) in shared_linux_artifacts
         {
-            shared_linux_job = shared_linux_job
-                .publish(pub_guest_test_uefi, |guest_test_uefi| {
-                    flowey_lib_hvlite::build_guest_test_uefi::Request {
+            shared_linux_job = shared_linux_job.publish(pub_pipette_linux_musl, |pipette| {
+                flowey_lib_hvlite::build_pipette::Request {
+                    target: CommonTriple::Common {
                         arch,
-                        profile: CommonProfile::from_release(release),
-                        guest_test_uefi,
-                    }
-                })
-                .publish(pub_tmks, |tmks| flowey_lib_hvlite::build_tmks::Request {
+                        platform: CommonPlatform::LinuxMusl,
+                    },
+                    profile: CommonProfile::from_release(release),
+                    pipette,
+                }
+            });
+
+            let build_guest_test_uefi =
+                move |guest_test_uefi| flowey_lib_hvlite::build_guest_test_uefi::Request {
                     arch,
                     profile: CommonProfile::from_release(release),
-                    tmks,
-                })
-                .publish(pub_pipette_linux_musl, |pipette| {
-                    flowey_lib_hvlite::build_pipette::Request {
-                        target: CommonTriple::Common {
-                            arch,
-                            platform: CommonPlatform::LinuxMusl,
-                        },
-                        profile: CommonProfile::from_release(release),
-                        pipette,
-                    }
-                })
-                .publish(pub_tmk_vmm, |tmk_vmm| {
-                    flowey_lib_hvlite::build_tmk_vmm::Request {
-                        target: CommonTriple::Common {
-                            arch,
-                            platform: CommonPlatform::LinuxMusl,
-                        },
-                        profile: CommonProfile::from_release(release),
-                        tmk_vmm,
-                    }
-                });
-            if arch == CommonArch::X86_64 {
-                shared_linux_job =
-                    shared_linux_job.publish(pub_tpm_guest_tests, |tpm_guest_tests| {
-                        flowey_lib_hvlite::build_tpm_guest_tests::Request {
-                            target: CommonTriple::Common {
-                                arch,
-                                platform: CommonPlatform::LinuxGnu,
-                            },
-                            profile: CommonProfile::from_release(release),
-                            tpm_guest_tests,
-                        }
-                    });
-            } else {
-                auxiliary_linux_tpm_guest_tests = Some(pub_tpm_guest_tests);
+                    guest_test_uefi,
+                };
+            let build_tmks = move |tmks| flowey_lib_hvlite::build_tmks::Request {
+                arch,
+                profile: CommonProfile::from_release(release),
+                tmks,
+            };
+            let build_tmk_vmm = move |tmk_vmm| flowey_lib_hvlite::build_tmk_vmm::Request {
+                target: CommonTriple::Common {
+                    arch,
+                    platform: CommonPlatform::LinuxMusl,
+                },
+                profile: CommonProfile::from_release(release),
+                tmk_vmm,
+            };
+            // Only ARM64 Windows tests use the ARM64 guest test artifacts.
+            match arch {
+                CommonArch::X86_64 => {
+                    shared_linux_job = shared_linux_job
+                        .publish(pub_guest_test_uefi, build_guest_test_uefi)
+                        .publish(pub_tmks, build_tmks)
+                        .publish(pub_tmk_vmm, build_tmk_vmm);
+                }
+                CommonArch::Aarch64 => {
+                    aarch64_guest_artifacts = Some((
+                        (pub_guest_test_uefi, build_guest_test_uefi),
+                        (pub_tmks, build_tmks),
+                        (pub_tmk_vmm, build_tmk_vmm),
+                    ));
+                }
             }
+
+            // Linux TPM guest tests are only used by x64 Windows tests.
+            linux_tpm_guest_tests.insert(
+                arch,
+                (pub_tpm_guest_tests, move |tpm_guest_tests| {
+                    flowey_lib_hvlite::build_tpm_guest_tests::Request {
+                        target: CommonTriple::Common {
+                            arch,
+                            platform: CommonPlatform::LinuxGnu,
+                        },
+                        profile: CommonProfile::from_release(release),
+                        tpm_guest_tests,
+                    }
+                }),
+            );
         }
 
         all_jobs.push(shared_linux_job.finish());
@@ -854,6 +879,10 @@ impl IntoPipeline for CheckinGatesCli {
                         build_test_igvm_agent_rpc_server,
                     );
             }
+            if arch == CommonArch::Aarch64 {
+                let (pub_pipette, build_pipette) = aarch64_windows_pipette.take().unwrap();
+                job = job.publish(pub_pipette, build_pipette);
+            }
             all_jobs.push(job.finish());
         }
 
@@ -980,6 +1009,7 @@ impl IntoPipeline for CheckinGatesCli {
                 pub_prep_steps_musl,
                 pub_vmm_tests_archive,
             ));
+            let mut tpm_guest_tests = linux_tpm_guest_tests.remove(&arch);
             let build_openvmm = |openvmm| flowey_lib_hvlite::build_openvmm::Request {
                 params: flowey_lib_hvlite::build_openvmm::OpenvmmBuildParams {
                     target: CommonTriple::Common {
@@ -1058,6 +1088,18 @@ impl IntoPipeline for CheckinGatesCli {
                     .publish(pub_openvmm_vhost_musl, build_openvmm_vhost_musl)
                     .publish(pub_prep_steps_musl, build_prep_steps_musl)
                     .publish(pub_vmm_tests_archive, build_vmm_tests_archive);
+                let (pub_tpm_guest_tests, build_tpm_guest_tests) = tpm_guest_tests.take().unwrap();
+                job = job.publish(pub_tpm_guest_tests, build_tpm_guest_tests);
+            } else {
+                let (
+                    (pub_guest_test_uefi, build_guest_test_uefi),
+                    (pub_tmks, build_tmks),
+                    (pub_tmk_vmm, build_tmk_vmm),
+                ) = aarch64_guest_artifacts.take().unwrap();
+                job = job
+                    .publish(pub_guest_test_uefi, build_guest_test_uefi)
+                    .publish(pub_tmks, build_tmks)
+                    .publish(pub_tmk_vmm, build_tmk_vmm);
             }
 
             let job = job
@@ -1223,18 +1265,8 @@ impl IntoPipeline for CheckinGatesCli {
                     }
                 });
             }
-            if arch == CommonArch::Aarch64 {
-                job = job.publish(
-                    auxiliary_linux_tpm_guest_tests.take().unwrap(),
-                    |tpm_guest_tests| flowey_lib_hvlite::build_tpm_guest_tests::Request {
-                        target: CommonTriple::Common {
-                            arch,
-                            platform: CommonPlatform::LinuxGnu,
-                        },
-                        profile: CommonProfile::from_release(release),
-                        tpm_guest_tests,
-                    },
-                );
+            if let Some((pub_tpm_guest_tests, build_tpm_guest_tests)) = tpm_guest_tests {
+                job = job.publish(pub_tpm_guest_tests, build_tpm_guest_tests);
             }
             all_jobs.push(job.finish());
         }
@@ -2311,69 +2343,83 @@ mod tests {
     use flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive;
     use test_with_tracing::test;
 
-    fn check_vmm_test_artifact_consumers(config: PipelineConfig) {
-        let pipeline = CheckinGatesCli {
-            config,
-            local_run_args: None,
-        }
-        .into_pipeline(PipelineBackendHint::Github)
-        .unwrap();
-        let pipeline = PipelineFinalized::from_pipeline(pipeline);
+    #[test]
+    fn vmm_test_build_artifacts_are_placed_correctly() {
         let test_node = NodeHandle::from_type::<consume_and_test_nextest_vmm_tests_archive::Node>();
-        let test_jobs: BTreeSet<_> = pipeline
-            .jobs
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, job)| job.root_nodes.contains_key(&test_node).then_some(idx))
-            .collect();
-        assert!(!test_jobs.is_empty(), "pipeline has no VMM test jobs");
+        let mut violations = Vec::new();
+        for (name, config) in [
+            ("pr", PipelineConfig::Pr),
+            ("pr-release", PipelineConfig::PrRelease),
+            ("ci", PipelineConfig::Ci),
+            ("patina-nightly", PipelineConfig::PatinaNightly),
+        ] {
+            let pipeline = CheckinGatesCli {
+                config,
+                local_run_args: None,
+            }
+            .into_pipeline(PipelineBackendHint::Github)
+            .unwrap();
+            let pipeline = PipelineFinalized::from_pipeline(pipeline);
 
-        let mut unused = Vec::new();
-        for category in [FOR_VMM_TESTS, SHARED_VMM_TESTS] {
-            let mut build_jobs = 0;
-            for (idx, job) in pipeline.jobs.iter().enumerate() {
-                if !job.label.contains(category) {
-                    continue;
-                }
-                build_jobs += 1;
-                let artifacts: Vec<_> = pipeline
-                    .artifacts
+            // VMM test job index -> the target it tests.
+            let test_targets: BTreeMap<_, _> = pipeline
+                .jobs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, job)| {
+                    let requests = job.root_nodes.get(&test_node)?;
+                    let params: consume_and_test_nextest_vmm_tests_archive::Params =
+                        serde_json::from_slice(&requests[0]).unwrap();
+                    Some((idx, params.target.to_string()))
+                })
+                .collect();
+            assert!(!test_targets.is_empty(), "{name}: no VMM test jobs");
+
+            for category in [FOR_VMM_TESTS, SHARED_VMM_TESTS] {
+                let jobs: Vec<_> = pipeline
+                    .jobs
                     .iter()
-                    .filter(|artifact| artifact.published_by_job == Some(idx))
+                    .enumerate()
+                    .filter(|(_, job)| job.label.contains(category))
                     .collect();
-                assert!(!artifacts.is_empty(), "{} publishes nothing", job.label);
-                for artifact in artifacts {
-                    if artifact.used_by_jobs.is_disjoint(&test_jobs) {
-                        unused.push(format!("{} from {}", artifact.name, job.label));
+                assert!(!jobs.is_empty(), "{name}: no {category} jobs");
+                for (idx, job) in jobs {
+                    let artifacts: Vec<_> = pipeline
+                        .artifacts
+                        .iter()
+                        .filter(|artifact| artifact.published_by_job == Some(idx))
+                        .collect();
+                    assert!(
+                        !artifacts.is_empty(),
+                        "{name}: {} publishes nothing",
+                        job.label
+                    );
+                    for artifact in artifacts {
+                        let targets: BTreeSet<_> = artifact
+                            .used_by_jobs
+                            .iter()
+                            .filter_map(|idx| test_targets.get(idx))
+                            .collect();
+                        if targets.is_empty() {
+                            violations.push(format!(
+                                "{name}: {} from {} is not used by any VMM test",
+                                artifact.name, job.label
+                            ));
+                        } else if category == SHARED_VMM_TESTS && targets.len() < 2 {
+                            violations.push(format!(
+                                "{name}: {} from {} is only used by VMM tests for {targets:?}; \
+                                 move it to a {FOR_VMM_TESTS} job",
+                                artifact.name, job.label
+                            ));
+                        }
                     }
                 }
             }
-            assert!(build_jobs > 0, "pipeline has no {category} jobs");
         }
         assert!(
-            unused.is_empty(),
-            "artifacts without a VMM test consumer:\n{}",
-            unused.join("\n")
+            violations.is_empty(),
+            "misplaced VMM test artifacts:\n{}",
+            violations.join("\n")
         );
-    }
-
-    #[test]
-    fn pr_vmm_test_artifacts_are_used() {
-        check_vmm_test_artifact_consumers(PipelineConfig::Pr);
-    }
-
-    #[test]
-    fn pr_release_vmm_test_artifacts_are_used() {
-        check_vmm_test_artifact_consumers(PipelineConfig::PrRelease);
-    }
-
-    #[test]
-    fn ci_vmm_test_artifacts_are_used() {
-        check_vmm_test_artifact_consumers(PipelineConfig::Ci);
-    }
-
-    #[test]
-    fn patina_nightly_vmm_test_artifacts_are_used() {
-        check_vmm_test_artifact_consumers(PipelineConfig::PatinaNightly);
     }
 }
