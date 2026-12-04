@@ -5,6 +5,7 @@
 //! and of the `destroy` that follows each `init`.
 
 use super::harness::dispatch_request;
+use super::harness::dispatch_request_failing_reply;
 use super::harness::make_request;
 use super::*;
 use crate::session::saved_state::SessionInfoState;
@@ -128,29 +129,6 @@ impl Fuse for OfferDependentFs {
     }
 }
 
-/// A sender that cannot send a reply, as a virtio-fs reply fails when the
-/// client's buffers cannot hold it, and that counts the replies that the
-/// session tries to send.
-#[derive(Default)]
-struct FailingSender {
-    attempts: usize,
-}
-
-impl ReplySender for FailingSender {
-    fn send(&mut self, _bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
-        self.attempts += 1;
-        Err(io::ErrorKind::WriteZero.into())
-    }
-}
-
-/// Sends `request` to `session` through a sender that cannot send the reply,
-/// and checks that the session tries to send exactly one reply.
-fn dispatch_request_failing_reply(session: &Session, request: &[u8]) {
-    let mut sender = FailingSender::default();
-    session.dispatch(Request::new(request).unwrap(), &mut sender, None);
-    assert_eq!(sender.attempts, 1);
-}
-
 /// The `FUSE_INIT` that the tests send first, whose reply cannot be sent,
 /// which offers asynchronous direct I/O and extended flags.
 fn first_init_request() -> Vec<u8> {
@@ -169,7 +147,7 @@ fn first_init_request() -> Vec<u8> {
 #[test]
 fn init_whose_reply_fails_leaves_no_negotiation() {
     let session = Session::new(OfferDependentFs::default());
-    dispatch_request_failing_reply(&session, &first_init_request());
+    dispatch_request_failing_reply(&session, &first_init_request(), io::ErrorKind::WriteZero);
     assert!(!session.is_initialized());
     assert_eq!(session.save_state(), SessionState::default());
 }
@@ -184,7 +162,7 @@ fn init_after_a_failed_reply_negotiates_afresh() {
     let fs = OfferDependentFs::default();
     let received = Arc::clone(&fs.received);
     let session = Session::new(fs);
-    dispatch_request_failing_reply(&session, &first_init_request());
+    dispatch_request_failing_reply(&session, &first_init_request(), io::ErrorKind::WriteZero);
     let (header, reply) = dispatch_request(&session, &retry);
 
     let fresh_fs = OfferDependentFs::default();
@@ -346,7 +324,7 @@ fn init_whose_reply_fails_is_destroyed_before_a_retry() {
     let (session, calls) = recording_session(0);
 
     let request = make_init_request(7, 39, 131072, FUSE_ASYNC_READ, 0);
-    dispatch_request_failing_reply(&session, &request);
+    dispatch_request_failing_reply(&session, &request, io::ErrorKind::WriteZero);
     assert!(!session.is_initialized());
     assert_eq!(*calls.lock(), ["init", "destroy"]);
 
