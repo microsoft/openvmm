@@ -5,7 +5,6 @@
 //! [`GuestMemoryManager`](super::GuestMemoryManager).
 
 use super::DEVICE_PRIORITY;
-#[cfg(feature = "write-observation")]
 use crate::MemoryObservationError;
 use crate::mapping_manager::Mappable;
 use crate::mapping_manager::MappingBacking;
@@ -27,18 +26,13 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct DeviceMemoryMapper {
     region_manager: RegionManagerClient,
-    #[cfg(feature = "write-observation")]
     observed: bool,
 }
 
 impl DeviceMemoryMapper {
-    pub(super) fn new(
-        region_manager: RegionManagerClient,
-        #[cfg(feature = "write-observation")] observed: bool,
-    ) -> Self {
+    pub(super) fn new(region_manager: RegionManagerClient, observed: bool) -> Self {
         Self {
             region_manager,
-            #[cfg(feature = "write-observation")]
             observed,
         }
     }
@@ -50,7 +44,6 @@ impl MemoryMapper for DeviceMemoryMapper {
         len: usize,
         debug_name: String,
     ) -> io::Result<(Box<dyn MappableGuestMemory>, Arc<dyn MappedMemoryRegion>)> {
-        #[cfg(feature = "write-observation")]
         if self.observed {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

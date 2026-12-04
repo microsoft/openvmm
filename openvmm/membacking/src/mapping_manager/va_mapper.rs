@@ -57,9 +57,9 @@ use super::manager::MappingError;
 use super::manager::MappingParams;
 use super::manager::MappingRequest;
 use super::manager::MemoryPolicy;
-#[cfg(feature = "write-observation")]
 use crate::MemoryObservationError;
 use crate::RemoteProcess;
+use crate::write_observation::WriteObservation;
 use futures::FutureExt;
 use futures::executor::block_on;
 use futures::future::LocalBoxFuture;
@@ -69,8 +69,6 @@ use guestmem::GuestMemoryErrorKind;
 use guestmem::GuestMemorySharing;
 use guestmem::PageFaultAction;
 use guestmem::PageFaultError;
-#[cfg(feature = "write-observation")]
-use guestmem::WriteTracker;
 use guestmem::cached::AccessScope;
 use guestmem::cached::CacheBacking;
 use guestmem::cached::CacheInvalidation;
@@ -244,8 +242,7 @@ impl Inspect for VaMapper {
 #[derive(Debug)]
 struct MapperInner {
     mapping: SparseMapping,
-    #[cfg(feature = "write-observation")]
-    write_tracker: Option<WriteTracker>,
+    observation: WriteObservation,
     /// Waiters for lazy mapping requests. `None` after the mapper task exits.
     waiters: Mutex<Option<Vec<MapWaiter>>>,
     /// Index of active mappings recorded as they are established, keyed by GPA.
@@ -456,8 +453,7 @@ impl MapperTask {
                         .mapping
                         .unmap(pending.range.start() as usize, pending.range.len() as usize)
                         .expect("invalidate request should be valid");
-                    #[cfg(feature = "write-observation")]
-                    self.inner.notify_mapping_change(pending.range);
+                    self.inner.observation.notify_mapping_change(pending.range);
                     pending.rpc.complete(());
                     continue;
                 }
@@ -553,8 +549,8 @@ impl MapperTask {
             .mapping
             .unmap(0, self.inner.mapping.len())
             .expect("mapper shutdown range should be valid");
-        #[cfg(feature = "write-observation")]
         self.inner
+            .observation
             .notify_mapping_change(MemoryRange::new(0..self.inner.mapping.len() as u64));
         if let Some(pending) = pending {
             pending.rpc.complete(());
@@ -562,13 +558,11 @@ impl MapperTask {
     }
 
     fn map_and_notify(&self, params: MappingParams) -> Result<(), MappingError> {
-        #[cfg(feature = "write-observation")]
         let range = params.range;
         let result = self.map(params);
         // Even a failed operation may have replaced backing (for example if
         // applying NUMA policy failed after mmap succeeded).
-        #[cfg(feature = "write-observation")]
-        self.inner.notify_mapping_change(range);
+        self.inner.observation.notify_mapping_change(range);
         result
     }
 
@@ -891,7 +885,6 @@ impl MapperTask {
 
 #[derive(Debug, Error)]
 pub enum VaMapperError {
-    #[cfg(feature = "write-observation")]
     #[error(transparent)]
     WriteObservation(#[from] MemoryObservationError),
     #[error("failed to communicate with the memory manager")]
@@ -908,16 +901,6 @@ pub enum VaMapperError {
 pub struct NoMapping(MemoryRange);
 
 impl MapperInner {
-    #[cfg(feature = "write-observation")]
-    fn notify_mapping_change(&self, range: MemoryRange) {
-        // Callbacks may inspect local mappings; keep them outside the index lock.
-        if let Some(tracker) = &self.write_tracker {
-            tracker
-                .notify_write(range.start(), range.len() as usize)
-                .expect("mapper ranges fit in the canonical guest address space");
-        }
-    }
-
     /// Request that the mapping manager send mappings for the given range.
     ///
     /// Registers a waiter, sends a fault request (fire-and-forget), and
@@ -1009,15 +992,14 @@ impl VaMapper {
         remote_process: Option<RemoteProcess>,
         minimum_alignment: Option<usize>,
         config: VaMapperConfig,
-        #[cfg(feature = "write-observation")] write_tracker: Option<WriteTracker>,
+        observation: WriteObservation,
     ) -> Result<Self, VaMapperError> {
         let VaMapperConfig {
             eager,
             role,
             supports_locking,
         } = config;
-        #[cfg(feature = "write-observation")]
-        if write_tracker.is_some()
+        if observation.is_observed()
             && (!eager
                 || remote_process.is_some()
                 || role
@@ -1062,8 +1044,7 @@ impl VaMapper {
 
         let inner = Arc::new(MapperInner {
             mapping,
-            #[cfg(feature = "write-observation")]
-            write_tracker,
+            observation,
             waiters: Mutex::new(Some(Vec::new())),
             mappings: mapping_state::MappingState::default(),
             eager: AtomicBool::new(eager),
@@ -1177,8 +1158,8 @@ unsafe impl GuestMemoryAccess for VaMapper {
     }
 
     #[cfg(feature = "write-observation")]
-    fn write_tracker(&self) -> Option<WriteTracker> {
-        self.inner.write_tracker.clone()
+    fn write_tracker(&self) -> Option<guestmem::WriteTracker> {
+        self.inner.observation.tracker()
     }
 
     fn mapping(&self) -> Option<NonNull<u8>> {
@@ -1329,8 +1310,7 @@ unsafe impl GuestMemoryAccess for VaMapper {
         if !self.inner.supports_locking {
             return None;
         }
-        #[cfg(feature = "write-observation")]
-        if self.inner.write_tracker.is_some() {
+        if self.inner.observation.is_observed() {
             return None;
         }
         // Private memory cannot be shared to a remote DMA process: anonymous
@@ -1494,8 +1474,7 @@ mod tests {
         let mapper = Arc::new(VaMapper {
             inner: Arc::new(MapperInner {
                 mapping,
-                #[cfg(feature = "write-observation")]
-                write_tracker: None,
+                observation: WriteObservation::default(),
                 waiters: Mutex::new(Some(Vec::new())),
                 mappings: mapping_state::MappingState::default(),
                 eager: AtomicBool::new(true),

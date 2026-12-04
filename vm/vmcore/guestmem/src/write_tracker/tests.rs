@@ -467,6 +467,39 @@ fn observed_reads_do_not_enter_a_write_observation_scope() {
     assert!(recorder.0.lock().is_empty());
 }
 
+#[test]
+fn unobserved_writes_enter_an_observation_scope() {
+    struct WriteBacking;
+
+    // SAFETY: this backing only accepts checked writes through its fallback.
+    unsafe impl GuestMemoryAccess for WriteBacking {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            None
+        }
+
+        fn max_address(&self) -> u64 {
+            8
+        }
+
+        unsafe fn write_fallback(
+            &self,
+            _address: u64,
+            _src: *const u8,
+            _len: usize,
+        ) -> Result<(), GuestMemoryBackingError> {
+            assert!(
+                std::panic::catch_unwind(|| crate::rcu().synchronize_blocking()).is_err(),
+                "ordinary writes must run under RCU even without a tracker"
+            );
+            Ok(())
+        }
+    }
+
+    let gm = GuestMemory::new("unobserved-write-scope", WriteBacking);
+    gm.write_plain(0, &42u64).unwrap();
+    gm.write_at(0, &[42; 8]).unwrap();
+}
+
 struct Fallback {
     bytes: AlignedHeapMemory,
     fail: bool,

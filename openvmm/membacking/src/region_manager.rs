@@ -419,7 +419,6 @@ impl RegionManagerTask {
         target: Arc<dyn DmaTarget>,
         needs_fd: bool,
     ) -> anyhow::Result<DmaMapperId> {
-        #[cfg(feature = "write-observation")]
         if self.inner.mapping_manager.is_observed() {
             return Err(crate::MemoryObservationError::Dma.into());
         }
@@ -1431,7 +1430,9 @@ mod tests {
                 supports_memory_fault_resolution: false,
                 supports_locking: true,
             },
-            Some(guestmem::WriteTracker::new(Arc::new(Observer))),
+            crate::write_observation::WriteObservation::new(Some(guestmem::WriteTracker::new(
+                Arc::new(Observer),
+            ))),
         )
         .await
         .unwrap();

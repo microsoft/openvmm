@@ -412,6 +412,10 @@ impl<T: ProvideShareableRegions> DynProvideShareableRegions for T {
 /// or `write_fallback`. This allows an implementation to have a fast path using
 /// the mapping, and a slow path using the fallback functions.
 ///
+/// Fault handlers and access fallbacks may run under [`rcu()`] and must not
+/// wait for that domain's grace period. With `write-observation`, ordinary
+/// writes enter RCU even for backings without a tracker.
+///
 /// # Safety
 ///
 /// The implementor must follow the contract for each method.
@@ -1607,7 +1611,7 @@ pub enum MultiRegionError {
     BackingTooLarge { backing_size: u64, region_size: u64 },
 }
 
-/// The RCU domain for cached and bitmap-checked memory access.
+/// The RCU domain for cached, bitmap-checked, and write-observation access.
 /// Backings must synchronize this domain before retiring mappings admitted
 /// through those paths. See [`GuestMemoryAccess`] for the backing contract.
 ///
@@ -2075,7 +2079,7 @@ impl GuestMemory {
         #[cfg(feature = "write-observation")]
         {
             // Observation also requires RCU without permission bitmaps.
-            if cfg!(feature = "bitmap") || WRITE && self.inner.observed {
+            if cfg!(feature = "bitmap") || WRITE {
                 cached::with_access(|scope| op(Some(scope)))
             } else {
                 op(None)

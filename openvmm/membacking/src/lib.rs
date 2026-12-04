@@ -70,6 +70,7 @@ mod mapping_manager;
 mod memory_manager;
 mod partition_mapper;
 mod region_manager;
+mod write_observation;
 
 mod sys {
     cfg_select! {
@@ -95,7 +96,6 @@ pub type RemoteProcess = sys::RemoteProcess;
 pub use mapping_manager::FileMappingMode;
 
 /// Unsupported configurations for local, eagerly mapped write observation.
-#[cfg(feature = "write-observation")]
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryObservationError {
     /// Alias addresses are not translated into canonical observed addresses.
