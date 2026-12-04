@@ -1079,7 +1079,7 @@ fn replaced_regular_file_does_not_wait_for_fifo_peer() {
     let fs = VirtioFs::new(tmp.path(), None).unwrap();
     let root = fs.get_inode(FUSE_ROOT_ID).unwrap();
     let (inode, _) = root.lookup_child("file".as_ref()).unwrap();
-    let inode = std::sync::Arc::new(inode);
+    let inode = Arc::new(inode);
 
     std::fs::remove_file(tmp.path().join("file")).unwrap();
     root.volume
