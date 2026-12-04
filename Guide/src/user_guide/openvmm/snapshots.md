@@ -59,9 +59,10 @@ save-snapshot path/to/snapshot-dir
 OpenVMM writes and flushes `manifest.bin`, `state.bin`, and a copy of guest
 RAM in `memory.bin` in a uniquely named sibling staging directory, and then
 atomically renames the completed directory to the specified path. The
-destination must not already exist, so existing data is never overwritten, and
-the save fails rather than replace a directory that appears at the destination
-while it runs, even an empty one. The rename is the commit point: if saving
+destination must not already exist, so existing data is never overwritten, but
+its parent directory must, since OpenVMM doesn't create missing directories;
+the save checks both before it pauses the VM. It also fails rather than replace
+a directory that appears at the destination while it runs, even an empty one. The rename is the commit point: if saving
 fails before it, nothing is published at the destination. If only flushing the
 destination's parent directory fails after it, the save fails, but the snapshot
 is published, and the VM stays paused as after a successful save.

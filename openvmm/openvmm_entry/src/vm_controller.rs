@@ -491,12 +491,12 @@ impl VmController {
             .as_ref()
             .context("save-snapshot requires --memory-backing-file")?;
 
-        // Reject an existing destination before touching the VM, so a rejected
-        // save leaves the VM running. This check is best-effort: the
-        // destination could still be created before the snapshot is written.
-        // `write_snapshot` publishes the snapshot with a rename that never
-        // replaces an existing path, so in that case the save just fails later,
-        // with the VM paused.
+        // Reject an existing destination, or a missing parent, before touching
+        // the VM, so a rejected save leaves the VM running. This check is
+        // best-effort: the destination could still be created before the
+        // snapshot is written. `write_snapshot` publishes the snapshot with a
+        // rename that never replaces an existing path, so in that case the
+        // save just fails later, with the VM paused.
         openvmm_helpers::snapshot::check_snapshot_destination(dir)?;
 
         // Pause the VM.

@@ -55,7 +55,9 @@ the handle backing guest RAM doesn't depend on the path.
 destination, and then renames it to the destination in one operation that never
 replaces an existing path. The rename is the commit point. A failure before the
 commit removes the staging directory and leaves the destination absent. The
-destination must not already exist. Staging and publication go through the
+destination must not already exist, but its parent must, and
+`check_snapshot_destination()` checks both, so that callers can reject a
+destination before they pause the VM. Staging and publication go through the
 path of the destination's parent, so, as during a restore, nothing else may
 rename or replace that parent, or a directory or symbolic link above it, while
 a save is in progress. Whoever can do so could also replace the snapshot once
