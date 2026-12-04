@@ -14,12 +14,15 @@ impl LoadedVm {
     /// Dumps VM state (VP registers + memory) to a `.vmrs` file.
     ///
     /// Pauses the VM if running, collects VP state and streams memory,
-    /// then restores the prior running state.
+    /// then restores the prior running state. If the VM cannot run again, that
+    /// failure is returned instead of the dump's result.
     pub(super) async fn dump_state(&mut self, file: File) -> anyhow::Result<()> {
         let was_running = self.pause().await;
         let result = self.dump_state_inner(file).await;
         if was_running {
-            self.resume().await;
+            self.resume()
+                .await
+                .context("failed to resume VM after dump")?;
         }
         result
     }

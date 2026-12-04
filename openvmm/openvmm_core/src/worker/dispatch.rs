@@ -391,7 +391,9 @@ impl Worker for VmWorker {
             LOADED_VM.store(&vm);
 
             if running {
-                vm.resume().await;
+                vm.resume()
+                    .await
+                    .context("failed to resume VM after restart")?;
             }
             Ok(Self {
                 vm,
@@ -3832,18 +3834,13 @@ impl LoadedVmInner {
 
 impl LoadedVm {
     #[tracing::instrument(name = "resume_vm", target = "openvmm::perf", skip_all)]
-    async fn resume(&mut self) -> bool {
+    async fn resume(&mut self) -> anyhow::Result<bool> {
         if self.running {
-            return false;
+            return Ok(false);
         }
-        // Resume cannot report a failure to its callers, so treat a unit that
-        // fails to start like any other unrecoverable state unit failure.
-        self.state_units
-            .start()
-            .await
-            .expect("state units failed to start");
+        self.state_units.start().await?;
         self.running = true;
-        true
+        Ok(true)
     }
 
     async fn pause(&mut self) -> bool {
@@ -4068,7 +4065,18 @@ impl LoadedVm {
                         rpc.handle(async |()| self.inner.partition_unit.clear_halt().await)
                             .await
                     }
-                    VmRpc::Resume(rpc) => rpc.handle(async |()| self.resume().await).await,
+                    VmRpc::Resume(rpc) => match self.resume().await {
+                        Ok(resumed) => rpc.complete(Ok(resumed)),
+                        Err(error) => {
+                            rpc.complete(Err(RemoteError::new(
+                                error.context("failed to resume VM"),
+                            )));
+                            // The failed start left state units that can never
+                            // start again. Tear the VM down, as after a failed
+                            // restart.
+                            break;
+                        }
+                    },
                     VmRpc::Pause(rpc) => rpc.handle(async |()| self.pause().await).await,
                     VmRpc::Save(rpc) => {
                         rpc.handle_failable(async |()| self.save().await.map(ProtobufMessage::new))
@@ -4168,11 +4176,19 @@ impl LoadedVm {
                             self.save_reset_restore().await?;
 
                             if paused {
-                                self.resume().await;
+                                self.resume()
+                                    .await
+                                    .context("failed to resume VM after save and restore")?;
                             }
                             Ok(())
                         })
-                        .await
+                        .await;
+                        // State units that run while the VM is paused were left
+                        // by a failed resume, and can never start again. Tear
+                        // the VM down, as after a failed reset.
+                        if !self.running && self.state_units.is_running() {
+                            break;
+                        }
                     }
                     VmRpc::StartReloadIgvm(rpc) => {
                         rpc.handle_failable_sync(|file| self.start_reload_igvm(&file))
@@ -4482,7 +4498,13 @@ impl LoadedVm {
                     }
                     VmRpc::DumpState(rpc) => {
                         rpc.handle_failable(async |file| self.dump_state(file).await)
-                            .await
+                            .await;
+                        // State units that run while the VM is paused were left
+                        // by a failed resume, and can never start again. Tear
+                        // the VM down, as after a failed reset.
+                        if !self.running && self.state_units.is_running() {
+                            break;
+                        }
                     }
                 },
                 Event::Halt(Err(_)) => break,
@@ -4732,7 +4754,9 @@ impl LoadedVm {
         }
 
         if resume {
-            self.resume().await;
+            self.resume()
+                .await
+                .context("failed to resume VM after reset")?;
         }
         Ok(())
     }
