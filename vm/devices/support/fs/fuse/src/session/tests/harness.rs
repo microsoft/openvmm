@@ -88,3 +88,27 @@ pub(super) fn dispatch_request(session: &Session, request: &[u8]) -> (fuse_out_h
     );
     (header, body.to_vec())
 }
+
+/// Dispatches a request through a sender that fails, checking that the
+/// session does not try to send a second reply.
+pub(super) fn dispatch_request_failing_reply(
+    session: &Session,
+    request: &[u8],
+    kind: io::ErrorKind,
+) {
+    struct FailingSender {
+        kind: io::ErrorKind,
+        attempts: usize,
+    }
+
+    impl ReplySender for FailingSender {
+        fn send(&mut self, _bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
+            self.attempts += 1;
+            Err(self.kind.into())
+        }
+    }
+
+    let mut sender = FailingSender { kind, attempts: 0 };
+    session.dispatch(Request::new(request).unwrap(), &mut sender, None);
+    assert_eq!(sender.attempts, 1);
+}
