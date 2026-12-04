@@ -1,6 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Tests for FDT builder validation and buffer-capacity boundaries.
+//!
+//! Covers memory-reservation validation, string-table limits, and space
+//! required for node-name padding and the final token.
+
 use super::*;
 use crate::ReserveEntry;
 use crate::builder::BubbleSortValidator;

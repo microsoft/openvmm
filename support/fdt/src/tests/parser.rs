@@ -1,6 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Tests for valid FDT parsing and builder/parser round trips.
+//!
+//! Covers metadata, property values, tree traversal, NOP padding, and shared
+//! string-table suffixes. Also checks exact wire encoding and buffer reuse
+//! without overwriting unused capacity.
+
 use super::*;
 use crate::builder::StringId;
 use crate::parser::Node;

@@ -1,6 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Tests for rejecting malformed FDT blobs and invalid property reads.
+//!
+//! Uses hand-built wire data to exercise header and block boundaries, structure
+//! tokens, string encodings, and short integer payloads. Checks that failures
+//! return errors with the expected context.
+
 use super::*;
 use test_with_tracing::test;
 
