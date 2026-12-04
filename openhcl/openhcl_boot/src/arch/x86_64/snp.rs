@@ -64,9 +64,11 @@ pub enum AcceptGpaStatus {
     Retry,
 }
 
-#[expect(dead_code)] // Printed via Debug in the error case.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AcceptGpaError {
+    #[error(
+        "memory security violation: error code {error_code:#x}, carry flag {carry_flag}, page number {page_number:#x}, large page {large_page}, validate {validate}"
+    )]
     MemorySecurityViolation {
         error_code: u32,
         carry_flag: u32,
@@ -74,6 +76,7 @@ pub enum AcceptGpaError {
         large_page: bool,
         validate: bool,
     },
+    #[error("unknown memory acceptance error")]
     Unknown,
 }
 
