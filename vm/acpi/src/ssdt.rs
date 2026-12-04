@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 pub use crate::aml::*;
+use alloc::borrow::ToOwned;
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use memory_range::MemoryRange;
@@ -72,6 +74,8 @@ pub struct PcieHostBridgeEntry {
 /// Resolved ACPI hotplug slot behind a PCIe root port.
 #[derive(Clone, Copy, Debug)]
 pub struct PcieHotplugSlot {
+    /// Zero based slot index across all host bridges.
+    pub index: u32,
     pub bridge_index: u32,
     pub port_devfn: u8,
     pub gsi: u32,
@@ -153,15 +157,24 @@ impl Ssdt {
     }
 
     fn add_pcie_hotplug_ged(&mut self, bridge_name: &[u8], slot: PcieHotplugSlot) -> Device {
+        let (port_name, ged_path) = if slot.index == 0 {
+            ("RP00".to_owned(), "\\_SB.PHPE".to_owned())
+        } else {
+            (
+                format!("R{:03X}", slot.index),
+                format!("\\_SB.H{:03X}", slot.index),
+            )
+        };
         let mut port_path = b"\\".to_vec();
         port_path.extend_from_slice(bridge_name);
-        port_path.extend_from_slice(b".RP00");
+        port_path.push(b'.');
+        port_path.extend_from_slice(port_name.as_bytes());
         let mut slot_path = port_path.clone();
         slot_path.extend_from_slice(b".SL00");
 
         let mut ged = crate::power_button::generic_event_device(
-            b"\\_SB.PHPE",
-            1,
+            ged_path.as_bytes(),
+            u64::from(slot.index) + 1,
             slot.gsi,
             slot.mmio_base,
             PcieHotplugSlot::REGISTER_LEN,
@@ -206,10 +219,10 @@ impl Ssdt {
 
         let mut endpoint = Device::new(b"SL00");
         endpoint.add_object(&NamedInteger::new(b"_ADR", 0));
-        endpoint.add_object(&NamedInteger::new(b"_SUN", 1));
+        endpoint.add_object(&NamedInteger::new(b"_SUN", u64::from(slot.index) + 1));
         let mut status = Method::new(b"_STA");
         status.add_operation(&ReturnOp {
-            result: encode_name(b"\\_SB.PHPE.STAT"),
+            result: encode_name(format!("{ged_path}.STAT").as_bytes()),
         });
         endpoint.add_object(&status);
         let mut eject = Method::new(b"_EJ0");
@@ -223,13 +236,13 @@ impl Ssdt {
             .to_bytes(),
             body: StoreOp {
                 source: encode_integer(1),
-                destination: encode_name(b"\\_SB.PHPE.EJCT"),
+                destination: encode_name(format!("{ged_path}.EJCT").as_bytes()),
             }
             .to_bytes(),
         });
         endpoint.add_object(&eject);
 
-        let mut port = Device::new(b"RP00");
+        let mut port = Device::new(port_name.as_bytes());
         let devfn = u64::from(slot.port_devfn);
         port.add_object(&NamedInteger::new(
             b"_ADR",
@@ -259,14 +272,14 @@ impl Ssdt {
     /// }
     /// ```
     pub fn add_pcie(&mut self, entry: PcieHostBridgeEntry) {
-        self.add_pcie_with_hotplug_slot(entry, None);
+        self.add_pcie_with_hotplug_slots(entry, &[]);
     }
 
-    /// Add a root complex and optionally describe one ACPI hotplug slot.
-    pub fn add_pcie_with_hotplug_slot(
+    /// Add a root complex and describe its ACPI hotplug slots.
+    pub fn add_pcie_with_hotplug_slots(
         &mut self,
         entry: PcieHostBridgeEntry,
-        slot: Option<PcieHotplugSlot>,
+        slots: &[PcieHotplugSlot],
     ) {
         let PcieHostBridgeEntry {
             index,
@@ -282,8 +295,10 @@ impl Ssdt {
         } = entry;
         let bridge_name = encode_pcie_name(index);
         let mut pcie = Device::new(&bridge_name);
-        if let Some(slot) = slot {
+        let mut has_hotplug = false;
+        for &slot in slots.iter().filter(|slot| slot.bridge_index == index) {
             pcie.add_object(&self.add_pcie_hotplug_ged(&bridge_name, slot));
+            has_hotplug = true;
         }
         if cxl {
             // As recommended by the CXL specification, describe CXL host bridges with _HID "ACPI0016"
@@ -429,7 +444,7 @@ impl Ssdt {
             destination: b"STS0".to_vec(),
         };
         let mut grant_control = store_zero.to_bytes();
-        if slot.is_some() {
+        if has_hotplug {
             // Mask native hotplug ownership (PCI Firmware Specification 4.5.1).
             CreateDWordFieldOp {
                 source_buffer: encode_arg(3),
@@ -669,6 +684,7 @@ mod tests {
     #[test]
     fn pcie_osc_masks_native_hotplug_only_with_acpi_slot() {
         let slot = PcieHotplugSlot {
+            index: 0,
             bridge_index: 0,
             port_devfn: 8,
             gsi: 18,
@@ -680,9 +696,9 @@ mod tests {
             right: Buffer(uuid.as_bytes()).to_bytes(),
         }
         .to_bytes();
-        for slot in [Some(slot), None] {
+        for slots in [&[slot][..], &[]] {
             let mut ssdt = Ssdt::new();
-            ssdt.add_pcie_with_hotplug_slot(test_pcie_entry(None), slot);
+            ssdt.add_pcie_with_hotplug_slots(test_pcie_entry(None), slots);
             let bytes = ssdt.to_bytes();
             let branch = bytes
                 .windows(predicate.len())
@@ -691,7 +707,7 @@ mod tests {
             let body = &bytes[branch + predicate.len()..];
             assert_eq!(&body[..6], b"\x70\x00STS0");
             let body = &body[6..];
-            if slot.is_some() {
+            if !slots.is_empty() {
                 // PCI Firmware Specification 4.5.1: control DWORD at offset 8,
                 // native hotplug at bit 0, and capabilities masked at status bit 4.
                 let expected = [

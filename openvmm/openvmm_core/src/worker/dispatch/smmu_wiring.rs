@@ -303,7 +303,7 @@ mod tests {
             v2m_spi_count: None,
             smmu_count: 2,
             virtio_mmio_count: 0,
-            pcie_hotplug: false,
+            acpi_hotplug_port_count: 0,
         })
         .unwrap();
         let resolved = resolve_smmu_resources(&root_complexes, &ranges, &spi_layout, None);

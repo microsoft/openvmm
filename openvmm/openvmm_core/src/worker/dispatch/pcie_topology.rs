@@ -49,10 +49,10 @@ pub(super) fn build_port_definition(port_cfg: &PciePortConfig) -> GenericPciePor
     }
 }
 
-pub(super) fn has_acpi_hotplug_port(
+pub(super) fn acpi_hotplug_port_count(
     root_complexes: &[PcieRootComplexConfig],
     switches: &[PcieSwitchConfig],
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<u32> {
     anyhow::ensure!(
         !switches
             .iter()
@@ -60,16 +60,12 @@ pub(super) fn has_acpi_hotplug_port(
             .any(|p| p.acpi_hotplug),
         "ACPI PCIe hotplug is only supported on root ports"
     );
-    let mut ports = root_complexes
+    Ok(root_complexes
         .iter()
         .flat_map(|rc| &rc.ports)
-        .filter(|port| port.acpi_hotplug);
-    let enabled = ports.next().is_some();
-    anyhow::ensure!(
-        ports.next().is_none(),
-        "only one ACPI PCIe hotplug root port is supported per VM"
-    );
-    Ok(enabled)
+        .filter(|port| port.acpi_hotplug)
+        .count()
+        .try_into()?)
 }
 
 /// Validates that the configured PCIe root complexes form a consistent
@@ -176,18 +172,10 @@ mod tests {
             acpi_hotplug: false,
             ..acpi_port("rp0")
         });
-        assert!(!has_acpi_hotplug_port(&rcs, &[]).unwrap());
+        assert_eq!(acpi_hotplug_port_count(&rcs, &[]).unwrap(), 0);
 
         rcs[1].ports.push(acpi_port("rp1"));
-        assert!(has_acpi_hotplug_port(&rcs, &[]).unwrap());
-    }
-
-    #[test]
-    fn rejects_acpi_root_ports_on_multiple_bridges() {
-        let mut rcs = [rc("rc0", 0, 0, 4), rc("rc1", 0, 5, 9)];
-        rcs[0].ports.push(acpi_port("rp0"));
-        rcs[1].ports.push(acpi_port("rp1"));
-        assert!(has_acpi_hotplug_port(&rcs, &[]).is_err());
+        assert_eq!(acpi_hotplug_port_count(&rcs, &[]).unwrap(), 1);
     }
 
     #[test]
@@ -197,6 +185,6 @@ mod tests {
             parent_port: "rp0".into(),
             ports: vec![acpi_port("downstream0")],
         }];
-        assert!(has_acpi_hotplug_port(&[rc("rc0", 0, 0, 4)], &switches).is_err());
+        assert!(acpi_hotplug_port_count(&[rc("rc0", 0, 0, 4)], &switches).is_err());
     }
 }
