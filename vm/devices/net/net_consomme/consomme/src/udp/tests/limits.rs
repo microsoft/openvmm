@@ -20,7 +20,7 @@ fn create_consomme_with_flow_limits(timeout: Duration, flow_limits: FlowLimits) 
 fn insert_socketless_flows(consomme: &mut Consomme, count: usize) {
     for port in (10000..).take(count) {
         consomme.udp.connections.insert(
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), port)),
+            UdpFlow::Outbound(SocketAddr::from(([10, 0, 0, 2], port))),
             UdpConnection {
                 socket_state: UdpSocketState {
                     socket: None,
@@ -52,7 +52,7 @@ async fn test_udp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
     for port in [10001, 10002] {
         access
             .get_or_insert(
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), port)),
+                UdpFlow::Outbound(SocketAddr::from(([10, 0, 0, 2], port))),
                 None,
             )
             .unwrap();
@@ -60,7 +60,7 @@ async fn test_udp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
     assert_eq!(access.udp_connection_count(), 2);
 
     let rejected = access.get_or_insert(
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 10003)),
+        UdpFlow::Outbound(SocketAddr::from(([10, 0, 0, 2], 10003))),
         None,
     );
     assert!(matches!(rejected, Err(DropReason::UdpConnectionLimit)));
@@ -79,7 +79,7 @@ async fn test_udp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
 
     access
         .get_or_insert(
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 10003)),
+            UdpFlow::Outbound(SocketAddr::from(([10, 0, 0, 2], 10003))),
             None,
         )
         .unwrap();
@@ -89,7 +89,7 @@ async fn test_udp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
 #[pal_async::async_test]
 async fn test_udp_unbounded_flow_limit_admits_beyond_default(driver: DefaultDriver) {
     let driver = Arc::new(driver);
-    let new_flow = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 20000));
+    let new_flow = UdpFlow::Outbound(SocketAddr::from(([10, 0, 0, 2], 20000)));
 
     let mut unbounded =
         create_consomme_with_flow_limits(Duration::from_secs(30), FlowLimits::UNBOUNDED);
