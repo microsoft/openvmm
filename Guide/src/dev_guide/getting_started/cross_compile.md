@@ -322,7 +322,7 @@ cargo run --target x86_64-pc-windows-msvc -- \
   --vmbus-scsi id=scsi0 \
   --disk "memdiff:file:$(wslpath -w /mnt/c/vhds/server25.vhdx),on=scsi0" \
   --uefi \
-  --uefi-firmware "$(wslpath -w .packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd)" \
+  --uefi-firmware "$(wslpath -w .packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_CLANGPDB/FV/MSVM.fd)" \
   --gfx -p 6 -m 8GB
 ```
 
