@@ -64,10 +64,45 @@ impl CachePermissions {
 }
 
 /// A prepared translation, usable only after generation and bitmap validation.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct CacheMapping {
     pub pointer: NonNull<u8>,
     pub permissions: CachePermissions,
+    owner: Option<MappingOwner>,
+}
+
+#[derive(Clone)]
+struct MappingOwner {
+    _owner: Arc<dyn Send + Sync>,
+}
+
+impl std::fmt::Debug for MappingOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MappingOwner").finish_non_exhaustive()
+    }
+}
+
+impl CacheMapping {
+    /// Describes a translation whose lifetime is managed by its backing.
+    pub fn new(pointer: NonNull<u8>, permissions: CachePermissions) -> Self {
+        Self {
+            pointer,
+            permissions,
+            owner: None,
+        }
+    }
+
+    /// Retains ownership with the translation until it is replaced or dropped.
+    ///
+    /// Backings can use this to pin a mapping independently of RCU. The owner
+    /// must keep the permitted bytes accessible while it is alive, and its
+    /// destructor must not wait for the caller's RCU grace period.
+    pub fn with_owner(mut self, owner: impl Send + Sync + 'static) -> Self {
+        self.owner = Some(MappingOwner {
+            _owner: Arc::new(owner),
+        });
+        self
+    }
 }
 
 /// Stable cache capability captured when a GuestMemory backing is installed.
@@ -81,10 +116,11 @@ pub struct CacheBacking {
     fixed: Option<FixedCacheMapping>,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 struct FixedCacheMapping {
     pointer: SendPtrU8,
     permissions: CachePermissions,
+    owner: Option<MappingOwner>,
 }
 
 impl CacheBacking {
@@ -97,6 +133,7 @@ impl CacheBacking {
             fixed: Some(FixedCacheMapping {
                 pointer: SendPtrU8(mapping.pointer),
                 permissions: mapping.permissions,
+                owner: mapping.owner,
             }),
         }
     }
@@ -200,13 +237,15 @@ pub fn with_access<R>(f: impl FnOnce(&AccessScope) -> R) -> R {
 
 /// A persistent bounded range with a lazily replaced translation.
 ///
-/// This object does not hold a read-side critical section or lock guest pages.
+/// This object does not hold a read-side critical section. Its backing may
+/// retain a mapping pin with the cached translation.
 /// Each [`access`](Self::access) validates its generation once for the resulting
 /// view. Ranges that cannot use a direct translation retain ordinary per-access
 /// handling, including ranges spanning GuestMemory regions or inaccessible memory.
 #[derive(Debug, inspect::Inspect)]
 #[inspect(skip)]
 pub struct CachedRange {
+    owner: Option<MappingOwner>,
     memory: GuestMemory,
     gpa: u64,
     len: usize,
@@ -244,6 +283,7 @@ impl GuestMemory {
             trycopy::initialize_try_copy();
         }
         CachedRange {
+            owner: None,
             memory: self.clone(),
             gpa,
             len,
@@ -282,6 +322,9 @@ impl CachedRange {
 
     #[cold]
     fn refresh(&mut self, scope: &AccessScope, generation: u64) {
+        // No view can borrow this range while its old pin is replaced.
+        self.mapping = None;
+        self.owner = None;
         let backing = self
             .backing
             .as_ref()
@@ -300,11 +343,12 @@ impl CachedRange {
                     .is_ok()
             }
         };
-        let mapping = if let Some(fixed) = cache.fixed {
+        let mapping = if let Some(fixed) = &cache.fixed {
             Some(CacheMapping {
                 // SAFETY: the installed capability covers this validated region range.
                 pointer: unsafe { fixed.pointer.0.add(backing.offset as usize) },
                 permissions: fixed.permissions,
+                owner: fixed.owner.clone(),
             })
         } else {
             self.memory
@@ -312,9 +356,9 @@ impl CachedRange {
                 .imp
                 .refresh_cache(scope, backing.region, backing.offset, self.len)
         };
-        self.mapping = mapping.map(|mapping| SendPtrU8(mapping.pointer));
+        self.mapping = mapping.as_ref().map(|mapping| SendPtrU8(mapping.pointer));
         let mut state = generation;
-        if let Some(mapping) = mapping {
+        if let Some(mapping) = &mapping {
             if mapping.permissions.read && permits(AccessType::Read) {
                 state |= READ;
             }
@@ -329,6 +373,11 @@ impl CachedRange {
             self.mapping = None;
             state = 0;
         }
+        self.owner = if state != 0 {
+            mapping.and_then(|mapping| mapping.owner)
+        } else {
+            None
+        };
         self.state = state;
     }
 }
@@ -462,6 +511,124 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use test_with_tracing::test;
 
+    struct OwnedAllocation {
+        _memory: AlignedHeapMemory,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for OwnedAllocation {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct OwnedMemory {
+        invalidation: Arc<CacheInvalidation>,
+        drops: Arc<AtomicUsize>,
+        pins: AtomicUsize,
+        race: AtomicBool,
+    }
+
+    // SAFETY: each translation owns its allocation, and views borrow that owner.
+    unsafe impl GuestMemoryAccess for OwnedMemory {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            None
+        }
+
+        fn max_address(&self) -> u64 {
+            crate::PAGE_SIZE64
+        }
+
+        fn cache_backing(&self) -> Option<CacheBacking> {
+            Some(CacheBacking::dynamic(self.invalidation.clone()))
+        }
+
+        fn refresh_cache(
+            &self,
+            _scope: &AccessScope,
+            address: u64,
+            len: usize,
+        ) -> Option<CacheMapping> {
+            if address.checked_add(len as u64)? > self.max_address() {
+                return None;
+            }
+            assert_eq!(
+                self.drops.load(Ordering::Relaxed),
+                self.pins.fetch_add(1, Ordering::Relaxed),
+                "replacing a translation must not require a second pin slot"
+            );
+            let memory = AlignedHeapMemory::new(crate::PAGE_SIZE);
+            // SAFETY: the range was checked against the owned allocation.
+            let pointer = unsafe { memory.mapping()?.add(address as usize) };
+            if self.race.swap(false, Ordering::Relaxed) {
+                self.invalidation.invalidate();
+            }
+            Some(
+                CacheMapping::new(pointer, CachePermissions::READ_WRITE).with_owner(
+                    OwnedAllocation {
+                        _memory: memory,
+                        drops: self.drops.clone(),
+                    },
+                ),
+            )
+        }
+    }
+
+    #[test]
+    fn translation_owner_survives_scopes_until_replacement_or_range_drop() {
+        let invalidation = Arc::new(CacheInvalidation::default());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let memory = GuestMemory::new(
+            "owned-mapping",
+            OwnedMemory {
+                invalidation: invalidation.clone(),
+                drops: drops.clone(),
+                pins: AtomicUsize::new(0),
+                race: AtomicBool::new(false),
+            },
+        );
+        let mut range = memory.cache_range(64, 16);
+        with_access(|scope| {
+            let access = range.access(scope);
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+            access.write_plain(0, &41u64).unwrap();
+        });
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        with_access(|scope| {
+            assert_eq!(range.access(scope).read_plain::<u64>(0).unwrap(), 41);
+            invalidation.invalidate();
+            let replacement = range.access(scope);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert_eq!(replacement.read_plain::<u64>(0).unwrap(), 0);
+            drop(range);
+            assert_eq!(drops.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    #[test]
+    fn raced_admission_releases_its_translation_owner() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let memory = GuestMemory::new(
+            "raced-owned-mapping",
+            OwnedMemory {
+                invalidation: Arc::new(CacheInvalidation::default()),
+                drops: drops.clone(),
+                pins: AtomicUsize::new(0),
+                race: AtomicBool::new(true),
+            },
+        );
+        let mut range = memory.cache_range(0, 16);
+        with_access(|scope| {
+            let access = range.access(scope);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert!(access.read_plain::<u64>(0).is_err());
+            range.access(scope).write_plain(0, &42u64).unwrap();
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+        });
+        drop(range);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+    }
+
     struct MovingMemory {
         memories: [GuestMemory; 2],
         pointers: [SendPtrU8; 2],
@@ -520,10 +687,7 @@ mod tests {
             let active = self.active.load(Ordering::Acquire);
             // SAFETY: bounds were checked and both allocations remain owned.
             let pointer = unsafe { self.pointers[active].0.add(address as usize) };
-            Some(CacheMapping {
-                pointer,
-                permissions: CachePermissions::READ_WRITE,
-            })
+            Some(CacheMapping::new(pointer, CachePermissions::READ_WRITE))
         }
     }
 
@@ -639,10 +803,10 @@ mod tests {
                 } else {
                     self.pointer.0.as_ptr()
                 };
-                Some(CacheMapping {
-                    pointer: NonNull::new(pointer.wrapping_add(address as usize))?,
+                Some(CacheMapping::new(
+                    NonNull::new(pointer.wrapping_add(address as usize))?,
                     permissions,
-                })
+                ))
             }
             unsafe fn read_fallback(
                 &self,
@@ -990,10 +1154,7 @@ mod tests {
             fn cache_backing(&self) -> Option<CacheBacking> {
                 Some(CacheBacking::mapped(
                     self.invalidation.clone(),
-                    CacheMapping {
-                        pointer: self.mapping()?,
-                        permissions: CachePermissions::READ_WRITE,
-                    },
+                    CacheMapping::new(self.mapping()?, CachePermissions::READ_WRITE),
                 ))
             }
             fn access_bitmap(&self) -> Option<BitmapInfo> {

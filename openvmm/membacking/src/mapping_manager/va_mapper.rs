@@ -1170,19 +1170,19 @@ unsafe impl GuestMemoryAccess for VaMapper {
             writable &= props.writable;
             cursor = end.min(*mapping_end + 1);
         }
-        Some(CacheMapping {
-            pointer: NonNull::new(
+        Some(CacheMapping::new(
+            NonNull::new(
                 self.inner
                     .mapping
                     .as_ptr()
                     .cast::<u8>()
                     .wrapping_add(address as usize),
             )?,
-            permissions: CachePermissions {
+            CachePermissions {
                 read: true,
                 write: writable,
             },
-        })
+        ))
     }
 
     fn page_fault(

@@ -192,10 +192,7 @@ unsafe impl GuestMemoryAccess for AlignedHeapMemory {
     fn cache_backing(&self) -> Option<cached::CacheBacking> {
         Some(cached::CacheBacking::mapped(
             self.cache_invalidation.clone(),
-            cached::CacheMapping {
-                pointer: self.mapping()?,
-                permissions: cached::CachePermissions::READ_WRITE,
-            },
+            cached::CacheMapping::new(self.mapping()?, cached::CachePermissions::READ_WRITE),
         ))
     }
 }
@@ -432,6 +429,11 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// RCU scope ends. Unexpected cached-access faults are returned as errors,
     /// without retrying through ordinary GuestMemory access.
     ///
+    /// Translations can alternatively retain a pin with
+    /// [`cached::CacheMapping::with_owner`]. Each cached view borrows that owner,
+    /// so the pin can be released when its translation is replaced or dropped,
+    /// without waiting for unrelated readers in the enclosing RCU scope.
+    ///
     fn cache_backing(&self) -> Option<cached::CacheBacking> {
         None
     }
@@ -447,7 +449,8 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     ///
     /// The pointer may change after invalidation and need not belong to a full
     /// linear `mapping()`. Permitted bytes must remain accessible until readers
-    /// drain. This must not wait for the caller's grace period. Return `None`
+    /// drain, or be pinned by an owner retained with the translation. This must
+    /// not wait for the caller's grace period. Return `None`
     /// when a contiguous direct translation is unavailable or not ready;
     /// ordinary access can resolve faults before a later refresh.
     ///
