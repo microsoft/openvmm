@@ -420,7 +420,7 @@ impl PipeExt for File {
     ) -> io::Result<()> {
         let mut input = FILE_PIPE_EVENT_SELECT_BUFFER {
             event_types,
-            event_handle: event.as_handle().as_raw_handle() as usize as u64,
+            event_handle: event.as_handle().as_raw_handle().addr() as u64,
         };
         unsafe {
             chk_status(control.fs_control(

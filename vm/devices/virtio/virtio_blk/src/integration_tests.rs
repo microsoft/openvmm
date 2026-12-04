@@ -1649,7 +1649,7 @@ impl IoProbe {
             assert!(memory.supports_user_lock());
             assert!(buffers.lock(is_read).is_ok());
             let (base, _) = memory.full_mapping().unwrap();
-            assert_ne!(base as usize, self.guest_base.load(Ordering::SeqCst));
+            assert_ne!(base.addr(), self.guest_base.load(Ordering::SeqCst));
         }
     }
 }
@@ -1969,7 +1969,7 @@ async fn large_scattered_request_still_succeeds(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver, disk, false);
     harness.mem = GuestMemory::allocate(4 * 1024 * 1024);
     probe.guest_base.store(
-        harness.mem.full_mapping().unwrap().0 as usize,
+        harness.mem.full_mapping().unwrap().0.addr(),
         Ordering::SeqCst,
     );
     init_avail_ring(&harness.mem, AVAIL_ADDR);

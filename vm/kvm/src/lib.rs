@@ -17,8 +17,8 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::unix::prelude::*;
 use std::sync::Once;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use thiserror::Error;
 
@@ -1858,7 +1858,7 @@ impl<'a> VpRunner<'a> {
 
             // Swap the kvm_run structure pointer in so the signal handler can set
             // immediate_exit if the signal arrives just before the kvm_run ioctl.
-            match r.swap(vp.run_data.ptr as usize, Ordering::Relaxed) {
+            match r.swap(vp.run_data.ptr, Ordering::Relaxed) {
                 NO_KVM_RUN => {}
                 CANCEL_KVM_RUN => {
                     // A cancel request signal arrived before the swap. Set
@@ -1873,7 +1873,7 @@ impl<'a> VpRunner<'a> {
                     // will also use `set_immediate_exit`.
                     unsafe { set_immediate_exit(vp.run_data.ptr) };
                 }
-                state => unreachable!("unexpected state {:#x}", state),
+                state => unreachable!("unexpected state {state:p}"),
             }
 
             // SAFETY: Calling IOCTL as documented, with no special requirements.
@@ -2224,7 +2224,7 @@ pub fn init() {
                     _ => {
                         // SAFETY: other concurrent accesses to the structure are via
                         // `set_immediate_exit` or via atomic accesses in the kernel.
-                        unsafe { set_immediate_exit(rdata as *mut kvm_run) };
+                        unsafe { set_immediate_exit(rdata) };
                     }
                 }
             })
@@ -2243,11 +2243,11 @@ pub fn init() {
     });
 }
 
-const NO_KVM_RUN: usize = 0;
-const CANCEL_KVM_RUN: usize = 1;
+const NO_KVM_RUN: *mut kvm_run = std::ptr::null_mut();
+const CANCEL_KVM_RUN: *mut kvm_run = std::ptr::without_provenance_mut(1);
 
 thread_local! {
-    static CURRENT_KVM_RUN: AtomicUsize = const { AtomicUsize::new(NO_KVM_RUN) };
+    static CURRENT_KVM_RUN: AtomicPtr<kvm_run> = const { AtomicPtr::new(NO_KVM_RUN) };
 }
 
 /// Sets `rdata.immediate_exit` to 1 without constructing a mutable reference.

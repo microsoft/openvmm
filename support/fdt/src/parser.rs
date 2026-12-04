@@ -140,7 +140,7 @@ impl<'a> Parser<'a> {
 
     /// Create a new instance of a FDT parser.
     pub fn new(buf: &'a [u8]) -> Result<Self, Error<'a>> {
-        if !(buf.as_ptr() as usize).is_multiple_of(size_of::<u32>()) {
+        if !buf.as_ptr().addr().is_multiple_of(size_of::<u32>()) {
             return Err(Error(ErrorKind::BufferAlignment));
         }
 
