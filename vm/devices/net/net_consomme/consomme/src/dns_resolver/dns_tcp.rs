@@ -332,8 +332,7 @@ impl DnsTcpHandler {
     /// Clears `response_buf` when fully drained so it can be reused for the next
     /// incoming request.
     fn drain_tx(&mut self, bufs: &mut [IoSliceMut<'_>]) -> usize {
-        let mut remaining = &self.response_buf[self.tx_offset..];
-        let written = remaining
+        let written = (&self.response_buf[self.tx_offset..])
             .read_vectored(bufs)
             .expect("reading from a slice cannot fail");
         self.tx_offset += written;

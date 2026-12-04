@@ -214,7 +214,7 @@ impl Connection {
     /// Handle RW packets from the guest.
     fn handle_guest_data(
         &mut self,
-        data: &mut [IoSlice<'_>],
+        data: &[IoSlice<'_>],
         data_len: usize,
     ) -> anyhow::Result<Option<WriteReadyItem>> {
         if self.state != ConnectionState::Connected {
@@ -762,7 +762,7 @@ impl ConnectionManager {
     pub fn handle_guest_tx(
         &mut self,
         driver: &VmTaskDriver,
-        packet: VsockPacket<'_, '_>,
+        packet: VsockPacket<'_>,
     ) -> PendingFutures {
         match self.handle_guest_tx_inner(driver, packet) {
             Ok(pending) => pending,
@@ -780,7 +780,7 @@ impl ConnectionManager {
     fn handle_guest_tx_inner(
         &mut self,
         driver: &VmTaskDriver,
-        packet: VsockPacket<'_, '_>,
+        packet: VsockPacket<'_>,
     ) -> Result<PendingFutures, SendResetError> {
         let key = ConnectionKey::from_tx_packet(&packet.header);
 
@@ -810,7 +810,7 @@ impl ConnectionManager {
                 PendingFutures::NONE
             }
             Operation::SHUTDOWN => self.handle_shutdown_packet(key, &packet.header)?,
-            Operation::RW => self.handle_rw_packet(packet, key)?,
+            Operation::RW => self.handle_rw_packet(&packet, key)?,
             Operation::CREDIT_UPDATE => self
                 .get_connection_mut(&key)?
                 .handle_credit_update(&packet.header),
@@ -833,7 +833,7 @@ impl ConnectionManager {
     /// Handles a RW packet from the guest.
     fn handle_rw_packet(
         &mut self,
-        packet: VsockPacket<'_, '_>,
+        packet: &VsockPacket<'_>,
         key: ConnectionKey,
     ) -> Result<PendingFutures, SendResetError> {
         let conn = self.get_connection_mut(&key)?;
@@ -1321,7 +1321,7 @@ mod tests {
         let (mut conn, mut peer) = connected(&driver, TX_BUF_SIZE);
         let data = b"data";
         assert!(
-            conn.handle_guest_data(&mut [IoSlice::new(data)], data.len())
+            conn.handle_guest_data(&[IoSlice::new(data)], data.len())
                 .unwrap()
                 .is_none()
         );

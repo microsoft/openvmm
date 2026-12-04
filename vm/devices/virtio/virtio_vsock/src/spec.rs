@@ -79,13 +79,13 @@ impl VsockHeader {
 
 pub const VSOCK_HEADER_SIZE: usize = size_of::<VsockHeader>();
 
-pub struct VsockPacket<'a, 'data> {
+pub struct VsockPacket<'a> {
     pub header: VsockHeader,
-    pub data: &'a mut [IoSlice<'data>],
+    pub data: &'a [IoSlice<'a>],
 }
 
-impl<'a, 'data> VsockPacket<'a, 'data> {
-    pub fn new(header: VsockHeader, data: &'a mut [IoSlice<'data>]) -> Self {
+impl<'a> VsockPacket<'a> {
+    pub fn new(header: VsockHeader, data: &'a [IoSlice<'a>]) -> Self {
         Self { header, data }
     }
 }
