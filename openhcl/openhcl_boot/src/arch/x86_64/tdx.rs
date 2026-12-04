@@ -69,7 +69,7 @@ pub fn uninitialize_hypercalls(io: TdxHypercallPage) {
 }
 
 /// Perform a tdcall instruction with the specified inputs.
-fn tdcall(input: TdcallInput) -> TdcallOutput {
+fn tdcall(input: &TdcallInput) -> TdcallOutput {
     let rax: u64;
     let rcx;
     let rdx;
@@ -115,7 +115,7 @@ fn tdcall(input: TdcallInput) -> TdcallOutput {
 pub struct TdcallInstruction;
 
 impl Tdcall for TdcallInstruction {
-    fn tdcall(&mut self, input: TdcallInput) -> TdcallOutput {
+    fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput {
         tdcall(input)
     }
 }
