@@ -134,7 +134,7 @@ mod tests {
     const OTHER_ID: guid::Guid = guid::guid!("7b2a8c1e-5f4d-4e3a-9b6c-0d1e2f3a4b5c");
 
     /// Helper: build a test manifest with sensible defaults.
-    fn test_manifest() -> SnapshotManifest {
+    pub(super) fn test_manifest() -> SnapshotManifest {
         SnapshotManifest {
             version: MANIFEST_VERSION,
             created_at: Timestamp {

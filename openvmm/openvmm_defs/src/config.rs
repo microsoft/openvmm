@@ -39,6 +39,9 @@ pub struct Config {
     pub pcie_generic_initiators: Vec<PcieGenericInitiatorConfig>,
     pub vpci_devices: Vec<VpciDeviceConfig>,
     pub numa: NumaTopology,
+    /// Disable persistent guest-memory locking while keeping CPU copies available.
+    /// Host-owned I/O buffers are not restricted.
+    pub disable_guest_memory_locking: bool,
     pub processor_topology: ProcessorTopologyConfig,
     pub hypervisor: HypervisorConfig,
     pub chipset: BaseChipsetManifest,
@@ -75,10 +78,9 @@ pub struct Config {
 
 pub const DEFAULT_GIC_DISTRIBUTOR_BASE: u64 = 0xFFFF_0000;
 // The KVM in-kernel vGICv3 requires the distributor and redistributor bases be 64KiB aligned.
-pub const DEFAULT_GIC_REDISTRIBUTORS_BASE: u64 = if cfg!(target_os = "linux") {
-    0xEFFF_0000
-} else {
-    0xEFFE_E000
+pub const DEFAULT_GIC_REDISTRIBUTORS_BASE: u64 = cfg_select! {
+    target_os = "linux" => 0xEFFF_0000,
+    _ => 0xEFFE_E000,
 };
 
 /// Base address of the guest-visible GIC v2m MSI frame (exposed via the MADT
@@ -303,7 +305,7 @@ pub struct PciePortConfig {
     /// error. Honored for both root-complex root ports and switch downstream
     /// ports.
     pub devfn: Option<u8>,
-    /// Enables PCIe hotplug capabilities for this port.
+    /// Advertises native PCIe slot hotplug capability.
     pub hotplug: bool,
     /// Optional ACS capability bitmask to expose on this port.
     pub acs_capabilities_supported: Option<u16>,
@@ -314,6 +316,9 @@ pub struct PciePortConfig {
     pub cxl: bool,
     /// Enables PASID support for functions downstream of this port.
     pub pasid: bool,
+    /// Routes hotplug through ACPI even if the port advertises native PCIe
+    /// hotplug capability. Only one root port per VM may use ACPI hotplug.
+    pub acpi_hotplug: bool,
 }
 
 #[derive(Debug, MeshPayload)]

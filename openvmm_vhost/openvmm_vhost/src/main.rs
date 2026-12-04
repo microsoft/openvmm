@@ -93,7 +93,7 @@ mod linux {
 
         let cli = Cli::parse();
 
-        DefaultPool::run_with(|driver: pal_async::DefaultDriver| async move {
+        DefaultPool::run_with(async move |driver: pal_async::DefaultDriver| {
             let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
             let resolver = ResourceResolver::new();
 
@@ -109,6 +109,7 @@ mod linux {
                         disk: Resource::new(FileDiskHandle(file)),
                         read_only: *read_only,
                         serial: None,
+                        options: Default::default(),
                     };
 
                     let resolved = resolver

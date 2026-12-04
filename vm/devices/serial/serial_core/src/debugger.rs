@@ -518,6 +518,8 @@ mod tests {
         state: Arc<Mutex<MockState>>,
     }
 
+    #[derive(InspectMut)]
+    #[inspect(skip)]
     struct MockSerialIo {
         state: Arc<Mutex<MockState>>,
     }
@@ -587,12 +589,6 @@ mod tests {
                 state.wake_waiter(&mut wakes);
             }
             wakes.wake();
-        }
-    }
-
-    impl InspectMut for MockSerialIo {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
         }
     }
 

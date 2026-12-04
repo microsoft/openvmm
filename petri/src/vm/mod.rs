@@ -249,26 +249,62 @@ const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl<T: PetriVmmBackend> Debug for PetriVmBuilder<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PetriVmBuilder")
-            .field("backend", &self.backend)
-            .field("config", &self.config)
-            .field("modify_vmm_config", &self.modify_vmm_config.is_some())
-            .field("resources", &self.resources)
-            .field("guest_quirks", &self.guest_quirks)
-            .field("vmm_quirks", &self.vmm_quirks)
-            .field("expected_boot_event", &self.expected_boot_event)
-            .field("override_expect_reset", &self.override_expect_reset)
-            .field("agent_image", &self.agent_image)
-            .field("openhcl_agent_image", &self.openhcl_agent_image)
-            .field("boot_device_type", &self.boot_device_type)
-            .field("pcie_boot_port", &self.pcie_boot_port)
-            .field("minimal_mode", &self.minimal_mode)
-            .field("enable_serial", &self.enable_serial)
-            .field("use_virtio_console", &self.use_virtio_console)
-            .field("enable_screenshots", &self.enable_screenshots)
-            .field("use_virtio_vsock", &self.use_virtio_vsock)
-            .field("no_vmbus", &self.no_vmbus)
-            .field("no_hv", &self.no_hv)
+        let Self {
+            backend,
+            config,
+            modify_vmm_config,
+            resources,
+            guest_quirks,
+            vmm_quirks,
+            expected_boot_event,
+            override_expect_reset,
+            agent_image,
+            openhcl_agent_image,
+            boot_device_type,
+            pcie_boot_port,
+            minimal_mode,
+            pipette_binary,
+            enable_serial,
+            use_virtio_console,
+            enable_screenshots,
+            use_virtio_vsock,
+            #[cfg(target_os = "linux")]
+            vhost_vsock_guest_cid,
+            no_vmbus,
+            no_hv,
+            capture_inspect_on_failure,
+            watchdog_timeout,
+            external_pipette,
+            nested_test,
+        } = self;
+
+        let mut s = f.debug_struct("PetriVmBuilder");
+        s.field("backend", backend)
+            .field("config", config)
+            .field("modify_vmm_config", modify_vmm_config)
+            .field("resources", resources)
+            .field("guest_quirks", guest_quirks)
+            .field("vmm_quirks", vmm_quirks)
+            .field("expected_boot_event", expected_boot_event)
+            .field("override_expect_reset", override_expect_reset)
+            .field("agent_image", agent_image)
+            .field("openhcl_agent_image", openhcl_agent_image)
+            .field("boot_device_type", boot_device_type)
+            .field("pcie_boot_port", pcie_boot_port)
+            .field("minimal_mode", minimal_mode)
+            .field("pipette_binary", pipette_binary)
+            .field("enable_serial", enable_serial)
+            .field("use_virtio_console", use_virtio_console)
+            .field("enable_screenshots", enable_screenshots)
+            .field("use_virtio_vsock", use_virtio_vsock);
+        #[cfg(target_os = "linux")]
+        s.field("vhost_vsock_guest_cid", vhost_vsock_guest_cid);
+        s.field("no_vmbus", no_vmbus)
+            .field("no_hv", no_hv)
+            .field("capture_inspect_on_failure", capture_inspect_on_failure)
+            .field("watchdog_timeout", watchdog_timeout)
+            .field("external_pipette", external_pipette)
+            .field("nested_test", nested_test)
             .finish()
     }
 }
@@ -2699,7 +2735,24 @@ impl<T: PetriVmmBackend> PetriVm<T> {
         client: &PipetteClient,
         env: BTreeMap<String, String>,
     ) -> anyhow::Result<()> {
+        self.run_nested_test_with_suffix(client, env, "").await
+    }
+
+    /// Run the nested test with separate results for each invocation.
+    ///
+    /// Use a unique suffix when running the same nested test more than once.
+    pub async fn run_nested_test_with_suffix(
+        &self,
+        client: &PipetteClient,
+        env: BTreeMap<String, String>,
+        suffix: &str,
+    ) -> anyhow::Result<()> {
         let nested_test = self.nested_test.as_ref().context("no nested test")?;
+        let results_dir = if self.guest_shares.contains_key(NESTED_CONTENT_TAG) {
+            NESTED_RESULTS_DIR.to_owned()
+        } else {
+            format!("{NESTED_RESULTS_DIR}{suffix}")
+        };
 
         let test_binary_path =
             if let Some(test_content_dir) = self.guest_shares.get(NESTED_CONTENT_TAG) {
@@ -2730,7 +2783,7 @@ impl<T: PetriVmmBackend> PetriVm<T> {
             )
             .env(
                 TEST_OUTPUT_PATH,
-                self.agent_disk_path(&[NESTED_TEST_CONTENT_DIR.into(), NESTED_RESULTS_DIR.into()]),
+                self.agent_disk_path(&[NESTED_TEST_CONTENT_DIR.into(), results_dir.clone()]),
             )
             .stdout(crate::pipette::process::Stdio::piped())
             .stderr(crate::pipette::process::Stdio::piped());
@@ -2740,7 +2793,9 @@ impl<T: PetriVmmBackend> PetriVm<T> {
         }
 
         if self.guest_shares.contains_key(NESTED_CONTENT_TAG) {
-            cmd.env(PETRI_NESTED_TEST_PARENT, &self.name);
+            // Keep shared results under the normal results directory so the
+            // host collects them, but give each invocation its own test name.
+            cmd.env(PETRI_NESTED_TEST_PARENT, format!("{}{suffix}", self.name));
         }
 
         if let Ok(v) = std::env::var(PETRI_REMOTE_ARTIFACTS) {
@@ -2755,7 +2810,9 @@ impl<T: PetriVmmBackend> PetriVm<T> {
             .spawn(
                 "log_nested",
                 crate::log_task(
-                    self.resources.log_source.log_file("stdout")?,
+                    self.resources
+                        .log_source
+                        .log_file(&format!("stdout{suffix}"))?,
                     child.stdout.take().unwrap(),
                     "nested stdout",
                 ),
@@ -2768,7 +2825,7 @@ impl<T: PetriVmmBackend> PetriVm<T> {
         if !self.guest_shares.contains_key(NESTED_CONTENT_TAG) {
             let test_results_dir = self.agent_disk_path(&[
                 NESTED_TEST_CONTENT_DIR.into(),
-                NESTED_RESULTS_DIR.into(),
+                results_dir,
                 nested_test.test_name.replace("::", "__"),
             ]);
 
@@ -2779,7 +2836,7 @@ impl<T: PetriVmmBackend> PetriVm<T> {
                 let mut output = self
                     .resources
                     .log_source
-                    .create_attachment_no_prefix(&file)?;
+                    .create_attachment_no_prefix(&format!("{suffix}{file}"))?;
                 output.write_all(&data)?;
             }
         }
@@ -4268,7 +4325,7 @@ pub struct ModifyFn<T>(pub Box<dyn FnOnce(T) -> T + Send>);
 
 impl<T> Debug for ModifyFn<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "_")
+        f.debug_tuple("ModifyFn").finish_non_exhaustive()
     }
 }
 
@@ -4376,8 +4433,8 @@ pub(crate) fn petri_disk_cache_dir() -> String {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{home}/Library/Caches/petri");
+        if let Some(home) = std::env::home_dir() {
+            return home.join("Library/Caches/petri").display().to_string();
         }
     }
 
@@ -4392,8 +4449,8 @@ pub(crate) fn petri_disk_cache_dir() -> String {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         return format!("{xdg}/petri");
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return format!("{home}/.cache/petri");
+    if let Some(home) = std::env::home_dir() {
+        return home.join(".cache/petri").display().to_string();
     }
 
     ".cache/petri".to_string()
@@ -4425,6 +4482,7 @@ impl NestedTestDeps {
 }
 
 /// All the information needed to locate and run a particular Nextest test
+#[derive(Debug)]
 pub struct ResolvedNestedTestDeps {
     /// Extracted test binary
     pub test_binary: TempPath,

@@ -105,6 +105,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vmcore",
+ "x86defs",
  "zerocopy",
 ]
 
@@ -1162,6 +1163,7 @@ dependencies = [
  "signature",
  "symcrypt",
  "thiserror 2.0.16",
+ "widestring",
  "windows 0.62.0",
  "windows-result 0.4.0",
  "x509-cert",
@@ -1410,10 +1412,13 @@ dependencies = [
  "guid",
  "inspect",
  "inspect_proto",
+ "mesh",
  "mesh_rpc",
  "pal_async",
  "powershell_builder",
  "socket2",
+ "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "unix_socket",
  "vmsocket",
@@ -1455,7 +1460,9 @@ dependencies = [
  "profiler_worker",
  "safe_intrinsics",
  "socket2",
+ "tempfile",
  "term",
+ "test_with_tracing",
  "tracing",
  "underhill_confidentiality",
  "unix_socket",
@@ -1646,6 +1653,7 @@ dependencies = [
  "scsi_buffers",
  "storage_tests",
  "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "vm_resource",
 ]
@@ -1798,6 +1806,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.16",
  "vm_resource",
+ "widestring",
  "windows-sys 0.61.0",
  "zerocopy",
 ]
@@ -2266,7 +2275,6 @@ dependencies = [
  "vmcore",
  "vmm_core",
  "watchdog_core",
- "wchar",
  "zerocopy",
 ]
 
@@ -3484,7 +3492,6 @@ dependencies = [
  "ucs2 0.0.0",
  "uefi_nvram_storage",
  "vmcore",
- "wchar",
  "zerocopy",
 ]
 
@@ -3756,6 +3763,7 @@ dependencies = [
  "static_assertions",
  "tempfile",
  "virt",
+ "widestring",
  "zerocopy",
 ]
 
@@ -3784,6 +3792,7 @@ dependencies = [
  "vmbus_channel",
  "vmbus_ring",
  "vmcore",
+ "widestring",
  "zerocopy",
 ]
 
@@ -3858,6 +3867,7 @@ dependencies = [
  "serde",
  "serde_helpers",
  "serde_json",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -4025,10 +4035,10 @@ dependencies = [
  "serde",
  "serde_json",
  "test_with_tracing",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "underhill_confidentiality",
- "vm_topology",
  "x86defs",
  "zerocopy",
 ]
@@ -4042,7 +4052,9 @@ dependencies = [
  "product_policy",
  "serde",
  "serde_json",
+ "test_with_tracing",
  "thiserror 2.0.16",
+ "toml_edit",
 ]
 
 [[package]]
@@ -4212,6 +4224,7 @@ dependencies = [
  "parking_lot",
  "pci_core",
  "thiserror 2.0.16",
+ "vmcore",
 ]
 
 [[package]]
@@ -4226,6 +4239,7 @@ dependencies = [
  "ipmi_protocol",
  "local_clock",
  "mesh",
+ "pal_async",
  "parking_lot",
  "test_with_tracing",
  "thiserror 2.0.16",
@@ -4238,6 +4252,8 @@ dependencies = [
 name = "ipmi_protocol"
 version = "0.0.0"
 dependencies = [
+ "bitfield-struct 0.11.0",
+ "open_enum",
  "static_assertions",
  "zerocopy",
 ]
@@ -4338,6 +4354,7 @@ dependencies = [
 name = "kmsg"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "thiserror 2.0.16",
 ]
 
@@ -4649,6 +4666,7 @@ name = "make_imc_hive"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "widestring",
  "windows-sys 0.61.0",
 ]
 
@@ -4719,6 +4737,8 @@ dependencies = [
  "range_map_vec",
  "slab",
  "sparse_mmap",
+ "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "virt",
@@ -4848,6 +4868,7 @@ dependencies = [
  "mesh_remote",
  "pal",
  "pal_async",
+ "sandbox",
  "slab",
  "tempfile",
  "test_with_tracing",
@@ -4974,6 +4995,7 @@ name = "minimal_rt"
 version = "0.0.0"
 dependencies = [
  "arrayvec",
+ "bitfield-struct 0.11.0",
  "hvdef",
  "memory_range",
  "minimal_rt_build",
@@ -5300,7 +5322,6 @@ dependencies = [
  "event-listener",
  "futures",
  "futures-concurrency",
- "getrandom 0.4.2",
  "guestmem",
  "guid",
  "hvdef",
@@ -5326,6 +5347,7 @@ dependencies = [
  "vmbus_core",
  "vmbus_ring",
  "vmcore",
+ "widestring",
  "zerocopy",
 ]
 
@@ -5468,6 +5490,7 @@ dependencies = [
  "scsi_buffers",
  "slab",
  "task_control",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -5810,6 +5833,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "futures",
+ "guid",
  "hcl",
  "hvdef",
  "inspect",
@@ -6039,7 +6063,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crypto",
  "embed-resource",
@@ -6072,7 +6096,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm_build_info"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "test_with_tracing",
 ]
@@ -6106,6 +6130,7 @@ dependencies = [
  "framebuffer",
  "futures",
  "futures-concurrency",
+ "gdma_resources",
  "generation_id",
  "get_resources",
  "getrandom 0.4.2",
@@ -6128,6 +6153,7 @@ dependencies = [
  "mesh",
  "mesh_worker",
  "missing_dev",
+ "nvme_resources",
  "openvmm_defs",
  "openvmm_pcat_locator",
  "pal",
@@ -6229,6 +6255,7 @@ dependencies = [
  "dirs",
  "disk_backend_resources",
  "disk_crypt_resources",
+ "disk_vhdmp",
  "firmware_uefi_resources",
  "floppy_resources",
  "framebuffer",
@@ -6389,6 +6416,7 @@ dependencies = [
  "fs-err",
  "hypervisor_resources",
  "test_with_tracing",
+ "virt_kvm",
  "virt_mshv",
  "virt_whp",
  "vm_resource",
@@ -6564,20 +6592,17 @@ dependencies = [
 name = "pal"
 version = "0.0.0"
 dependencies = [
- "caps",
  "fs-err",
  "getrandom 0.4.2",
  "headervec",
- "landlock",
  "libc",
  "ntapi",
  "pal_event",
- "seccompiler",
+ "sandbox",
  "socket2",
  "tempfile",
  "test_with_tracing",
  "thiserror 2.0.16",
- "tracing",
  "widestring",
  "winapi",
  "windows 0.62.0",
@@ -6766,6 +6791,7 @@ dependencies = [
  "open_enum",
  "pal_event",
  "parking_lot",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -6917,7 +6943,6 @@ dependencies = [
  "openvmm_helpers",
  "openvmm_hypervisors",
  "openvmm_pcat_locator",
- "pal",
  "pal_async",
  "parking_lot",
  "petri_artifact_resolver_openvmm_known_paths",
@@ -7073,7 +7098,6 @@ dependencies = [
  "libc",
  "mesh",
  "mesh_remote",
- "pal",
  "pal_async",
  "parking_lot",
  "pipette_protocol",
@@ -7707,6 +7731,7 @@ version = "0.0.0"
 name = "safeatomic"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "zerocopy",
 ]
 
@@ -7717,6 +7742,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandbox"
+version = "0.0.0"
+dependencies = [
+ "caps",
+ "fs-err",
+ "landlock",
+ "libc",
+ "seccompiler",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracing",
 ]
 
 [[package]]
@@ -8186,6 +8225,7 @@ dependencies = [
  "pal_async",
  "parking_lot",
  "sidecar_defs",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "zerocopy",
@@ -8330,12 +8370,15 @@ dependencies = [
  "acpi_spec",
  "arrayvec",
  "fdt",
+ "guid",
  "loader_defs",
  "memory_range",
  "minimal_rt",
  "minimal_rt_build",
+ "parking_lot",
  "test_with_tracing",
  "thiserror 2.0.16",
+ "uefi_specs",
  "x86defs",
  "zerocopy",
 ]
@@ -8662,15 +8705,19 @@ dependencies = [
  "inspect",
  "pal_async",
  "parking_lot",
+ "test_with_tracing",
 ]
 
 [[package]]
 name = "tdcall"
 version = "0.0.0"
 dependencies = [
+ "cvm_tracing",
  "hvdef",
  "memory_range",
+ "test_with_tracing",
  "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
  "x86defs",
 ]
@@ -8694,8 +8741,16 @@ name = "tdisp_lstoraccel"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "disklayer_ram",
+ "mesh_protobuf",
  "nvme_spec",
+ "pal_async",
  "tdisp",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "vmcore",
+ "vmgs",
+ "vmgs_broker",
  "zerocopy",
 ]
 
@@ -8706,6 +8761,7 @@ dependencies = [
  "inspect",
  "prost",
  "prost-build",
+ "test_with_tracing",
  "thiserror 2.0.16",
 ]
 
@@ -8795,6 +8851,7 @@ dependencies = [
  "test_with_tracing",
  "tracing",
  "tracing-subscriber",
+ "widestring",
  "windows-sys 0.61.0",
 ]
 
@@ -9379,7 +9436,6 @@ dependencies = [
  "ucs2 0.0.0",
  "uefi_specs",
  "vmcore",
- "wchar",
  "zerocopy",
 ]
 
@@ -9393,7 +9449,7 @@ dependencies = [
  "open_enum",
  "static_assertions",
  "ucs2 0.0.0",
- "wchar",
+ "widestring",
  "zerocopy",
 ]
 
@@ -9425,6 +9481,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bitfield-struct 0.11.0",
  "framebuffer",
  "futures",
  "guestmem",
@@ -9599,7 +9656,6 @@ dependencies = [
  "pal_async",
  "pal_uring",
  "parking_lot",
- "pci_core",
  "product_policy",
  "profiler_worker",
  "safe_intrinsics",
@@ -9685,11 +9741,15 @@ dependencies = [
  "guid",
  "libc",
  "pal_async",
+ "tempfile",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "tracing-subscriber",
  "underhill_confidentiality",
  "vmbus_async",
+ "vmbus_channel",
+ "vmbus_ring",
  "vmbus_user_channel",
  "zerocopy",
 ]
@@ -9753,6 +9813,7 @@ dependencies = [
  "pal_async",
  "parking_lot",
  "sparse_mmap",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -9993,6 +10054,7 @@ dependencies = [
 name = "vga"
 version = "0.0.0"
 dependencies = [
+ "bitfield-struct 0.11.0",
  "chipset_device",
  "framebuffer",
  "guestmem",
@@ -10002,7 +10064,9 @@ dependencies = [
  "pal_async",
  "parking_lot",
  "pci_core",
+ "sparse_mmap",
  "task_control",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "video_core",
@@ -10047,6 +10111,7 @@ dependencies = [
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
+ "widestring",
  "windows 0.62.0",
  "zerocopy",
 ]
@@ -10137,6 +10202,7 @@ dependencies = [
  "inspect",
  "memory_range",
  "mesh_protobuf",
+ "pal_async",
  "pal_event",
  "parking_lot",
  "pci_core",
@@ -10273,10 +10339,10 @@ dependencies = [
  "pal_async",
  "pal_uring",
  "parking_lot",
- "pci_core",
  "safe_intrinsics",
  "safeatomic",
  "sidecar_client",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10317,6 +10383,7 @@ dependencies = [
  "hvdef",
  "inspect",
  "inspect_counters",
+ "pal_async",
  "parking_lot",
  "test_with_tracing",
  "thiserror 2.0.16",
@@ -10351,6 +10418,7 @@ dependencies = [
  "hvdef",
  "iced-x86",
  "pal_async",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10444,8 +10512,10 @@ dependencies = [
  "guestmem",
  "inspect",
  "inspect_counters",
+ "mesh",
  "pal_async",
  "pal_event",
+ "parking_lot",
  "pci_core",
  "scsi_buffers",
  "task_control",
@@ -10540,13 +10610,16 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blocking",
- "fs-err",
+ "chipset_device",
  "futures",
  "guestmem",
  "inspect",
  "pal_async",
+ "pci_core",
  "sparse_mmap",
  "task_control",
+ "tempfile",
+ "test_with_tracing",
  "tracing",
  "virtio",
  "virtio_resources",
@@ -10954,6 +11027,7 @@ dependencies = [
  "guestmem_core",
  "inspect",
  "safeatomic",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -11108,6 +11182,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "vm_resource",
+ "x86defs",
  "zerocopy",
 ]
 
@@ -11341,7 +11416,6 @@ name = "vmm_test_igvm_agent"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "pal",
  "tracing",
 ]
 
@@ -11367,6 +11441,7 @@ dependencies = [
  "disk_backend",
  "disk_backend_resources",
  "disk_vhd1",
+ "disk_vhdmp",
  "disk_vmdk",
  "fs-err",
  "futures",
@@ -11420,6 +11495,7 @@ dependencies = [
  "vmgs_resources",
  "vmm_test_igvm_agent",
  "vmm_test_macros",
+ "windows-sys 0.61.0",
  "x509-cert",
  "x86defs",
  "zerocopy",
@@ -11450,12 +11526,14 @@ dependencies = [
  "ide",
  "inspect",
  "inspect_counters",
+ "memory_range",
  "mesh",
  "missing_dev",
  "pal_async",
  "parking_lot",
  "paste",
  "pci_bus",
+ "pci_core",
  "pcie",
  "range_map_vec",
  "state_unit",
@@ -11894,26 +11972,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wchar"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8be48fe4c433c0d4aa71bb8759c5f7b1da6dacb1b99998566ebe16503f6a59c"
-dependencies = [
- "wchar-impl",
-]
-
-[[package]]
-name = "wchar-impl"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "075c93156fed21f9dab57af5e81604d0fdb67432c919a8c1f78bb979f06a3d25"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "web-time"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11953,6 +12011,7 @@ dependencies = [
  "criterion",
  "guid",
  "pal",
+ "widestring",
  "windows-sys 0.61.0",
 ]
 
@@ -12574,6 +12633,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "iced-x86",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
  "x86defs",
