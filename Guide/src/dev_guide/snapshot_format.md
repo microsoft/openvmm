@@ -33,21 +33,30 @@ default values, forward/backward compatibility) apply.
 `memory.bin` is an independent copy of the file-backed guest RAM, so resuming
 or reusing the source VM cannot modify a published snapshot. Clone support is
 used when available, with allocated-range or zero-scan copying as a fallback on
-Linux; Windows uses a dense copy. The copy reads through an already-open handle
-rather than reopening the backing file's path, so replacing the source path
-cannot substitute different bytes.
+Linux; Windows uses a dense copy.
+
+`write_snapshot()` opens the backing file's path once and copies through that
+handle, so it copies whatever file the path names when the save starts.
+OpenVMM's save, which both the REPL's `save-snapshot` and the ttrpc `SaveVM`
+use, passes it the configured memory backing file, so that file must not be
+moved or replaced while the VM runs. `write_snapshot_from_memory_file()`
+instead copies from a handle that its caller supplies, so a caller that passes
+the handle backing guest RAM doesn't depend on the path.
 
 ## Publication
 
 `write_snapshot()` writes and flushes `state.bin`, `memory.bin`, and
 `manifest.bin` in a uniquely named, private staging directory next to the
-destination, flushes the staging directory, and then renames it to the
-destination in one operation that never replaces an existing path. The rename
-is the commit point; the parent directory is flushed afterwards. A failure
-before the commit removes the staging directory and leaves the destination
-absent. A failure to flush the parent directory after the commit is reported as
-`SnapshotWriteError::Committed`, since the snapshot is already published. The
+destination, and then renames it to the destination in one operation that never
+replaces an existing path. The rename is the commit point. A failure before the
+commit removes the staging directory and leaves the destination absent. The
 destination must not already exist.
+
+On Unix, the staging directory is flushed before the rename and the parent
+directory after it. A failure to flush the parent directory after the commit is
+reported as `SnapshotWriteError::Committed`, since the snapshot is already
+published. Windows has no directory flush: the files are flushed, but the file
+system decides when the rename becomes durable.
 
 ## Restore
 

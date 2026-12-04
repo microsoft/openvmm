@@ -3446,6 +3446,7 @@ fn build_vhost_user_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm_controller::SaveSnapshotError;
     use test_with_tracing::test;
     #[cfg(target_os = "linux")]
     use vfio_assigned_device_resources::BarAddressConfig;
@@ -3735,6 +3736,66 @@ mod tests {
                 };
                 let (response, ()) = futures::join!(response, worker);
                 assert!(response.unwrap().result.is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn save_vm_failure_refuses_resume_and_save_only_once_published() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir().unwrap();
+            for published in [false, true] {
+                let mut service = service(driver.clone(), None);
+                let (worker_send, mut worker_recv) = mesh::channel();
+                Arc::get_mut(service.vm.as_mut().unwrap())
+                    .unwrap()
+                    .worker_rpc = worker_send;
+                let (controller_send, mut controller_recv) = mesh::channel();
+                service.vm_controller = Some(controller_send);
+                service.memory_backing_file = Some(dir.path().join("memory.bin"));
+                let request = |name: &str| vmservice::SaveVmRequest {
+                    destination_dir: dir
+                        .path()
+                        .join(format!("{name}-{published}"))
+                        .to_str()
+                        .unwrap()
+                        .into(),
+                };
+
+                let (result, ()) = futures::join!(service.save_vm(request("first")), async {
+                    let Some(VmControllerRpc::SaveSnapshot(rpc)) = controller_recv.next().await
+                    else {
+                        panic!("expected a save request");
+                    };
+                    rpc.complete(Err(SaveSnapshotError {
+                        published,
+                        error: RemoteError::new(anyhow!("flush failed")),
+                    }));
+                });
+                assert!(format!("{:#}", result.unwrap_err()).contains("flush failed"));
+                assert!(matches!(service.lifecycle, VmLifecycle::Paused));
+
+                // A refused request fails on its first poll. An allowed one has
+                // sent its RPC by then and waits for the worker or controller.
+                let resume = service.resume_vm().now_or_never();
+                let save = service.save_vm(request("second")).now_or_never();
+                if published {
+                    let error = resume.expect("ResumeVM was not refused").unwrap_err();
+                    assert!(format!("{error:#}").contains("cannot resume a VM after SaveVM"));
+                    let status = grpc_error(save.expect("SaveVM was not refused").unwrap_err());
+                    assert_eq!(status.code, Code::FailedPrecondition as i32);
+                    assert!(status.message.contains("VM already saved"));
+                    assert!(futures::poll!(worker_recv.next()).is_pending());
+                    assert!(futures::poll!(controller_recv.next()).is_pending());
+                } else {
+                    assert!(resume.is_none() && save.is_none());
+                    assert!(matches!(worker_recv.next().await, Some(VmRpc::Resume(_))));
+                    let Some(VmControllerRpc::SaveSnapshot(rpc)) = controller_recv.next().await
+                    else {
+                        panic!("expected a save request");
+                    };
+                    assert_eq!(rpc.input(), &request("second").destination_dir);
+                }
             }
         });
     }
