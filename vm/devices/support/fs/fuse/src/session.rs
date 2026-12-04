@@ -208,7 +208,7 @@ impl Session {
             }
             FuseOperation::Open { arg } => {
                 let out = self.fs.open(&request, arg.flags)?;
-                self.send_release_if_interrupted(&request, sender, out.fh, arg.flags, out, false)?;
+                self.send_open_reply(&request, sender, out.fh, arg.flags, out, false)?;
             }
             FuseOperation::Read { arg } => {
                 let out = self.fs.read(&request, arg)?;
@@ -278,7 +278,7 @@ impl Session {
             }
             FuseOperation::OpenDir { arg } => {
                 let out = self.fs.open_dir(&request, arg.flags)?;
-                self.send_release_if_interrupted(&request, sender, out.fh, arg.flags, out, true)?;
+                self.send_open_reply(&request, sender, out.fh, arg.flags, out, true)?;
             }
             FuseOperation::ReadDir { arg } => {
                 let out = self.fs.read_dir(&request, arg)?;
@@ -310,14 +310,7 @@ impl Session {
             }
             FuseOperation::Create { arg, name } => {
                 let out = self.fs.create(&request, name, arg)?;
-                self.send_release_if_interrupted(
-                    &request,
-                    sender,
-                    out.open.fh,
-                    arg.flags,
-                    out,
-                    false,
-                )?;
+                self.send_open_reply(&request, sender, out.open.fh, arg.flags, out, false)?;
             }
             FuseOperation::Interrupt { arg: _ } => {
                 // Interrupt is potentially complicated, and none of the sample file systems seem
@@ -534,10 +527,8 @@ impl Session {
         Ok(())
     }
 
-    /// Send a reply and call the release method if the reply was interrupted.
-    fn send_release_if_interrupted<
-        TArg: zerocopy::IntoBytes + std::fmt::Debug + Immutable + KnownLayout,
-    >(
+    /// Send an open reply. Until delivery succeeds, the session owns the handle.
+    fn send_open_reply<TArg: zerocopy::IntoBytes + std::fmt::Debug + Immutable + KnownLayout>(
         &self,
         request: &Request,
         sender: &mut impl ReplySender,
@@ -545,29 +536,28 @@ impl Session {
         flags: u32,
         arg: TArg,
         dir: bool,
-    ) -> lx::Result<()> {
-        if let Err(e) = sender.send_arg(request.unique(), arg) {
-            // ENOENT means the request was interrupted, and the kernel will not call
-            // release, so do it now.
-            if e.kind() == io::ErrorKind::NotFound {
-                let arg = fuse_release_in {
-                    fh,
-                    flags,
-                    release_flags: 0,
-                    lock_owner: 0,
-                };
-
-                if dir {
-                    self.fs.release_dir(request, &arg)?;
-                } else {
-                    self.fs.release(request, &arg)?;
-                }
+    ) -> io::Result<()> {
+        sender.send_arg(request.unique(), arg).inspect_err(|_| {
+            let release = fuse_release_in {
+                fh,
+                flags,
+                release_flags: 0,
+                lock_owner: 0,
+            };
+            let result = if dir {
+                self.fs.release_dir(request, &release)
             } else {
-                return Err(e.into());
+                self.fs.release(request, &release)
+            };
+            if let Err(err) = result {
+                tracelimit::error_ratelimited!(
+                    unique = request.unique(),
+                    fh,
+                    error = &err as &dyn std::error::Error,
+                    "Failed to release undelivered handle",
+                );
             }
-        }
-
-        Ok(())
+        })
     }
 
     /// Send a reply, validating it doesn't exceed the requested size.
@@ -691,6 +681,7 @@ mod tests {
     mod harness;
     mod ioctl;
     mod max_size;
+    mod open_reply;
     mod reply_len;
     mod saved_state;
     mod write_out;
