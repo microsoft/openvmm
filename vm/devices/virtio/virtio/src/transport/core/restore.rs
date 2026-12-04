@@ -8,6 +8,11 @@
 //! private state before it changes any transport state, and
 //! `restore_device_state()` then restores the private state into the stopped
 //! device task and waits for the result.
+//!
+//! Restore accepts the queue settings that the running transport accepts from
+//! the guest, and DRIVER_OK checks the queues that it starts as restore checks
+//! those of a DRIVER_OK device, so the saved state of a device restores
+//! whatever its guest wrote.
 
 use super::QueueData;
 use super::VirtioTransportCore;
@@ -131,7 +136,8 @@ impl VirtioTransportCore {
     }
 
     /// Resets the device task when the guest resets a device that is not
-    /// DRIVER_OK, which resets the private state that a restore gave it.
+    /// DRIVER_OK, or when DRIVER_OK fails before any queue starts, which resets
+    /// the private state that a restore gave it.
     pub(super) fn reset_inactive_device(&self) {
         if !self.device_status.driver_ok() {
             self.device_sender
@@ -139,13 +145,45 @@ impl VirtioTransportCore {
         }
     }
 
+    /// Validates the rings and progress of the enabled queues as a restore
+    /// validates those of a DRIVER_OK device. DRIVER_OK refuses queues that
+    /// fail, so that a running device never holds queues that its saved state
+    /// could not restore.
+    pub(super) fn validate_enabled_queues(&self) -> anyhow::Result<()> {
+        let mut ring_ranges = Vec::new();
+        for (index, qd) in self.queues.iter().enumerate() {
+            if !qd.params.enable {
+                continue;
+            }
+            let queue = CommonQueueState {
+                size: qd.params.size,
+                enable: true,
+                desc_addr: qd.params.desc_addr,
+                avail_addr: qd.params.avail_addr,
+                used_addr: qd.params.used_addr,
+                queue_state: qd.saved_state,
+            };
+            validate_restored_queue(
+                index,
+                &queue,
+                self.driver_feature,
+                &self.guest_memory,
+                &mut ring_ranges,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Validates restored state before `restore_common()` applies it.
     ///
     /// This is stricter than `saved_state::validate_restore()`, which
     /// `restore_common()` runs afterwards: there must be exactly two feature
-    /// banks, queue sizes are bounded by each queue's device size, enabled
-    /// rings must be valid in guest memory, and the device must accept its
-    /// private state.
+    /// banks, the rings of the enabled queues of a DRIVER_OK device must be
+    /// valid in guest memory, and the device must accept its private state.
+    /// Restore accepts the queue settings that the running transport accepts:
+    /// queue sizes up to `MAX_QUEUE_SIZE`, which the transport does not bound
+    /// by each queue's device size, and any rings of a device that is not
+    /// DRIVER_OK, which uses its rings only once DRIVER_OK checks them.
     pub(super) fn validate_restored_state(
         &self,
         common: &CommonSavedState,
@@ -163,53 +201,43 @@ impl VirtioTransportCore {
                 .into(),
             ));
         }
-        // Check the feature banks and the queue count. The queue sizes are
-        // checked below, against each queue's device size.
+        // Check the feature banks, the queue count, and the queue sizes.
         crate::transport::saved_state::validate_restore(
             common,
             &self.device_feature,
-            std::iter::empty(),
+            queue_items
+                .iter()
+                .enumerate()
+                .map(|(i, (q, _))| (i, q.size)),
             self.queues.len(),
             saved_queue_count,
             crate::MAX_QUEUE_SIZE,
         )?;
-        for (i, (q, _)) in queue_items.iter().enumerate() {
-            let max = self.queues[i].initial_size;
-            if q.size > max {
-                return Err(RestoreError::InvalidSavedState(
-                    RestoreValidationError::QueueSizeTooLarge {
-                        index: i,
-                        size: q.size,
-                        max,
-                    }
-                    .into(),
-                ));
-            }
-        }
 
         let mut restored_features = VirtioDeviceFeatures::new();
         for (index, &bank) in common.driver_feature_banks.iter().enumerate() {
             restored_features.set_bank(index, bank);
         }
-        let mut ring_ranges = Vec::new();
-        for (index, (queue, _)) in queue_items.iter().enumerate() {
-            if !queue.enable {
-                continue;
+        if VirtioDeviceStatus::from(common.device_status).driver_ok() {
+            let mut ring_ranges = Vec::new();
+            for (index, (queue, _)) in queue_items.iter().enumerate() {
+                if !queue.enable {
+                    continue;
+                }
+                if queue.queue_state.is_none() {
+                    return Err(RestoreError::InvalidSavedState(anyhow::anyhow!(
+                        "queue {index}: enabled DRIVER_OK queue is missing progress state"
+                    )));
+                }
+                validate_restored_queue(
+                    index,
+                    queue,
+                    restored_features,
+                    &self.guest_memory,
+                    &mut ring_ranges,
+                )
+                .map_err(RestoreError::InvalidSavedState)?;
             }
-            if VirtioDeviceStatus::from(common.device_status).driver_ok()
-                && queue.queue_state.is_none()
-            {
-                return Err(RestoreError::InvalidSavedState(anyhow::anyhow!(
-                    "queue {index}: enabled DRIVER_OK queue is missing progress state"
-                )));
-            }
-            validate_restored_queue(
-                index,
-                queue,
-                restored_features,
-                &self.guest_memory,
-                &mut ring_ranges,
-            )?;
         }
         let device_queues = queue_items
             .iter()
@@ -237,22 +265,20 @@ impl VirtioTransportCore {
 enum RestoreValidationError {
     #[error("saved state has {saved} feature banks, expected {expected}")]
     FeatureBankCountMismatch { saved: usize, expected: usize },
-    #[error("queue {index}: saved size {size} exceeds device maximum {max}")]
-    QueueSizeTooLarge { index: usize, size: u16, max: u16 },
 }
 
-/// Validates the layout and progress of an enabled restored queue. Its rings
-/// must not overlap previous_ranges, to which they are added.
+/// Validates the layout and progress of an enabled queue, which a restore
+/// requires of the queues of a DRIVER_OK device and DRIVER_OK of the queues
+/// that it starts. Its rings must not overlap previous_ranges, to which they
+/// are added.
 pub(crate) fn validate_restored_queue(
     index: usize,
     queue: &CommonQueueState,
     features: VirtioDeviceFeatures,
     guest_memory: &GuestMemory,
     previous_ranges: &mut Vec<(usize, &'static str, std::ops::Range<u64>)>,
-) -> Result<(), RestoreError> {
-    let invalid = |message: String| {
-        RestoreError::InvalidSavedState(anyhow::anyhow!("queue {index}: {message}"))
-    };
+) -> anyhow::Result<()> {
+    let invalid = |message: String| anyhow::anyhow!("queue {index}: {message}");
     if queue.size == 0 || (!features.ring_packed() && !queue.size.is_power_of_two()) {
         return Err(invalid(format!(
             "invalid {} ring size {}",

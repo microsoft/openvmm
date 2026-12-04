@@ -3563,7 +3563,7 @@ async fn verify_enable_failure_mmio_does_not_set_driver_ok(_driver: DefaultDrive
             },
         }),
         &_driver,
-        GuestMemory::empty(),
+        GuestMemory::new("test", test_mem),
         interrupt,
         Some(doorbell_registration),
         0,
@@ -3583,6 +3583,10 @@ async fn verify_enable_failure_mmio_does_not_set_driver_ok(_driver: DefaultDrive
     // Set up one queue
     dev.write_u32(48, 0); // queue select
     dev.write_u32(56, 16); // queue size
+    for (low, address) in [128, 144, 160].into_iter().zip(test_queue_rings(0)) {
+        dev.write_u32(low, address as u32);
+        dev.write_u32(low + 4, (address >> 32) as u32);
+    }
     dev.write_u32(68, 1); // queue enable
 
     // Attempt DRIVER_OK — enable() will fail
@@ -3616,7 +3620,7 @@ async fn verify_enable_failure_pci_does_not_set_driver_ok(_driver: DefaultDriver
             },
         }),
         &_driver,
-        GuestMemory::empty(),
+        GuestMemory::new("test", test_mem),
         PciInterruptModel::Msix(&msi_conn.target()),
         Some(doorbell_registration),
         &mut ExternallyManagedMmioIntercepts,
@@ -3697,6 +3701,15 @@ async fn verify_enable_failure_pci_does_not_set_driver_ok(_driver: DefaultDriver
     dev.mmio_write(msix_addr + 12, &0u32.to_le_bytes()).unwrap();
     dev.mmio_write(bar_address1 + 26, &msix_vector.to_le_bytes())
         .unwrap();
+    for (low, address) in [32, 40, 48].into_iter().zip(test_queue_rings(0)) {
+        dev.mmio_write(bar_address1 + low, &(address as u32).to_le_bytes())
+            .unwrap();
+        dev.mmio_write(
+            bar_address1 + low + 4,
+            &((address >> 32) as u32).to_le_bytes(),
+        )
+        .unwrap();
+    }
     // Enable queue
     dev.mmio_write(bar_address1 + 28, &1u16.to_le_bytes())
         .unwrap();
@@ -4406,6 +4419,13 @@ async fn yield_and_poll(transport: &mut impl TestTransport) {
     transport.poll_once();
 }
 
+/// Distinct, aligned rings in guest RAM for queue `index`, for any queue size
+/// up to `MAX_QUEUE_SIZE`, which DRIVER_OK accepts as a restore does.
+fn test_queue_rings(index: u16) -> [u64; 3] {
+    let base = 0x100000 * (u64::from(index) + 1);
+    [base, base + 0x10000, base + 0x20000]
+}
+
 struct MmioTestTransport {
     dev: VirtioMmioDevice,
 }
@@ -4413,12 +4433,13 @@ struct MmioTestTransport {
 impl MmioTestTransport {
     fn new(device: Box<dyn DynVirtioDevice>, driver: &DefaultDriver, num_queues: u16) -> Self {
         let test_mem = VirtioTestMemoryAccess::new();
+        let mem = GuestMemory::new("test", test_mem.clone());
         let doorbell_registration: Arc<dyn DoorbellRegistration> = test_mem;
         let interrupt = LineInterrupt::detached();
         let mut dev = VirtioMmioDevice::new(
             device,
             driver,
-            GuestMemory::empty(),
+            mem,
             interrupt,
             Some(doorbell_registration),
             0,
@@ -4439,6 +4460,10 @@ impl MmioTestTransport {
         for i in 0..num_queues {
             dev.write_u32(48, i as u32); // queue select
             dev.write_u32(56, 16); // queue size
+            for (low, address) in [128, 144, 160].into_iter().zip(test_queue_rings(i)) {
+                dev.write_u32(low, address as u32);
+                dev.write_u32(low + 4, (address >> 32) as u32);
+            }
             dev.write_u32(68, 1); // queue enable
         }
 
@@ -4495,13 +4520,14 @@ struct PciTestTransport {
 impl PciTestTransport {
     fn new(device: Box<dyn DynVirtioDevice>, driver: &DefaultDriver, num_queues: u16) -> Self {
         let test_mem = VirtioTestMemoryAccess::new();
+        let mem = GuestMemory::new("test", test_mem.clone());
         let doorbell_registration: Arc<dyn DoorbellRegistration> = test_mem;
         let msi_conn = MsiConnection::new();
 
         let mut dev = VirtioPciDevice::new(
             device,
             driver,
-            GuestMemory::empty(),
+            mem,
             PciInterruptModel::Msix(&msi_conn.target()),
             Some(doorbell_registration),
             &mut ExternallyManagedMmioIntercepts,
@@ -4584,6 +4610,15 @@ impl PciTestTransport {
             dev.mmio_write(msix_addr + 12, &0u32.to_le_bytes()).unwrap();
             dev.mmio_write(bar_address + 26, &msix_vector.to_le_bytes())
                 .unwrap();
+            for (low, address) in [32, 40, 48].into_iter().zip(test_queue_rings(i)) {
+                dev.mmio_write(bar_address + low, &(address as u32).to_le_bytes())
+                    .unwrap();
+                dev.mmio_write(
+                    bar_address + low + 4,
+                    &((address >> 32) as u32).to_le_bytes(),
+                )
+                .unwrap();
+            }
             dev.mmio_write(bar_address + 28, &1u16.to_le_bytes())
                 .unwrap();
         }

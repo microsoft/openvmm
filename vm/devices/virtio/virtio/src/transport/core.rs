@@ -434,6 +434,20 @@ impl VirtioTransportCore {
         }
 
         if !self.device_status.driver_ok() && new_status.driver_ok() {
+            // A restore refuses the rings of a DRIVER_OK device that are not
+            // valid, so DRIVER_OK refuses them too, as it does a ring that the
+            // device memory refuses: the device resets, and holds only
+            // DEVICE_NEEDS_RESET.
+            if let Err(err) = self.validate_enabled_queues() {
+                tracelimit::warn_ratelimited!(
+                    error = &*err as &dyn std::error::Error,
+                    "virtio device refused invalid queues at DRIVER_OK, marking it as needing reset"
+                );
+                self.reset_inactive_device();
+                self.reset_status(ops);
+                self.mark_needs_reset(ops);
+                return;
+            }
             self.install_doorbells(ops);
 
             let features = self.driver_feature;

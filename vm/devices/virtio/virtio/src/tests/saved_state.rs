@@ -4,7 +4,9 @@
 //! Tests for device-private saved state and restore: private-state round trips,
 //! restore validation, the restore of private state into the stopped device,
 //! and the start, reset, and removal that follow it. Also tests that ordinary
-//! stops and starts, which restore nothing, keep queue progress.
+//! stops and starts, which restore nothing, keep queue progress, and that the
+//! saved state of the queue setups that the running transport accepts from a
+//! guest restores.
 
 use super::*;
 use std::sync::atomic::AtomicBool;
@@ -1100,4 +1102,292 @@ async fn pci_restore_rejects_invalid_private_state(driver: DefaultDriver) {
     let mut destination = PciTestTransport::new(Box::new(destination_device), &driver, 0);
     assert!(destination.dev.restore(saved).await.is_err());
     assert_eq!(probe.restore_count.load(Ordering::Relaxed), 0);
+}
+
+/// The transport registers through which a guest sets up its queues.
+trait GuestQueueRegisters {
+    fn write_status(&mut self, status: u32);
+    fn read_status(&mut self) -> u32;
+    fn select_queue(&mut self, index: u16);
+    fn write_queue_size(&mut self, size: u16);
+    fn read_queue_size(&mut self) -> u16;
+    /// Writes the addresses of the selected queue's descriptor, available,
+    /// and used rings.
+    fn write_queue_rings(&mut self, rings: [u64; 3]);
+    fn write_queue_ready(&mut self);
+    fn read_queue_ready(&mut self) -> bool;
+}
+
+impl GuestQueueRegisters for VirtioMmioDevice {
+    fn write_status(&mut self, status: u32) {
+        self.write_u32(112, status);
+    }
+
+    fn read_status(&mut self) -> u32 {
+        self.read_u32(112)
+    }
+
+    fn select_queue(&mut self, index: u16) {
+        self.write_u32(48, index.into());
+    }
+
+    fn write_queue_size(&mut self, size: u16) {
+        self.write_u32(56, size.into());
+    }
+
+    fn read_queue_size(&mut self) -> u16 {
+        self.read_u32(56) as u16
+    }
+
+    fn write_queue_rings(&mut self, rings: [u64; 3]) {
+        for (low, address) in [128, 144, 160].into_iter().zip(rings) {
+            self.write_u32(low, address as u32);
+            self.write_u32(low + 4, (address >> 32) as u32);
+        }
+    }
+
+    fn write_queue_ready(&mut self) {
+        self.write_u32(68, 1);
+    }
+
+    fn read_queue_ready(&mut self) -> bool {
+        self.read_u32(68) != 0
+    }
+}
+
+impl GuestQueueRegisters for VirtioPciDevice {
+    fn write_status(&mut self, status: u32) {
+        // The status shares its dword with the queue select, which the write
+        // keeps.
+        let current = self.read_u32(20);
+        self.write_u32(20, (current & !0xff) | status);
+    }
+
+    fn read_status(&mut self) -> u32 {
+        self.read_u32(20) & 0xff
+    }
+
+    fn select_queue(&mut self, index: u16) {
+        let current = self.read_u32(20);
+        self.write_u32(20, (u32::from(index) << 16) | (current & 0xff));
+    }
+
+    fn write_queue_size(&mut self, size: u16) {
+        self.write_u32(24, size.into());
+    }
+
+    fn read_queue_size(&mut self) -> u16 {
+        self.read_u32(24) as u16
+    }
+
+    fn write_queue_rings(&mut self, rings: [u64; 3]) {
+        for (low, address) in [32, 40, 48].into_iter().zip(rings) {
+            self.write_u32(low, address as u32);
+            self.write_u32(low + 4, (address >> 32) as u32);
+        }
+    }
+
+    fn write_queue_ready(&mut self) {
+        self.write_u32(28, 1);
+    }
+
+    fn read_queue_ready(&mut self) -> bool {
+        self.read_u32(28) & 0xffff != 0
+    }
+}
+
+/// Creates a PCI transport for a private-state test device.
+fn new_private_pci(
+    driver: &DefaultDriver,
+    test_mem: &Arc<VirtioTestMemoryAccess>,
+    device: PrivateStateTestDevice,
+) -> VirtioPciDevice {
+    VirtioPciTestDevice::new_with_device(driver, test_mem, Box::new(device)).pci_device
+}
+
+/// Restores `saved` into `transport`, failing with the error and its sources.
+async fn restore_or_panic<T: vmcore::save_restore::AsyncSaveRestore>(
+    transport: &mut T,
+    saved: T::SavedState,
+) {
+    if let Err(error) = transport.restore(saved).await {
+        panic!("restore failed: {}", error_chain(&error));
+    }
+}
+
+/// Acknowledges the device and accepts its features, as a guest does before it
+/// sets up the queues.
+fn accept_features(transport: &mut impl GuestQueueRegisters) {
+    transport.write_status(VIRTIO_ACKNOWLEDGE);
+    transport.write_status(VIRTIO_DRIVER);
+    transport.write_status(VIRTIO_FEATURES_OK);
+}
+
+/// A guest runs queue 0 with a size above the device's queue size, which it
+/// reads as `QueueNumMax` (MMIO) or as the initial `queue_size` (PCI), and
+/// which the transport does not enforce. The saved state restores, and the
+/// queue starts again with the guest's size.
+async fn verify_queue_above_device_size_restores<T>(
+    new_transport: impl Fn(PrivateStateTestDevice) -> T,
+) where
+    T: GuestQueueRegisters
+        + vmcore::save_restore::AsyncSaveRestore
+        + ChangeDeviceState
+        + PollDevice,
+{
+    let size = crate::DEFAULT_QUEUE_SIZE * 2;
+    let (device, probe) = PrivateStateTestDevice::new(0, 1, false);
+    let mut source = new_transport(device);
+    accept_features(&mut source);
+    source.select_queue(0);
+    assert_eq!(source.read_queue_size(), crate::DEFAULT_QUEUE_SIZE);
+    source.write_queue_size(size);
+    source.write_queue_rings(test_queue_rings(0));
+    source.write_queue_ready();
+    source.write_status(VIRTIO_DRIVER_OK);
+    yield_and_poll_device(&mut source).await;
+    assert_ne!(source.read_status() & VIRTIO_DRIVER_OK, 0);
+    assert_eq!(probe.start_count.load(Ordering::Relaxed), 1);
+    source.stop().await;
+    let saved = source.save().await.unwrap();
+
+    let (device, probe) = PrivateStateTestDevice::new(0, 1, false);
+    let mut destination = new_transport(device);
+    restore_or_panic(&mut destination, saved).await;
+    assert_eq!(destination.read_queue_size(), size);
+    destination.start();
+    destination.confirm_start().await.unwrap();
+    assert_eq!(probe.start_count.load(Ordering::Relaxed), 1);
+    destination.stop().await;
+}
+
+/// A guest makes queue 0 ready before it writes the queue's rings, which the
+/// device uses only once the guest sets DRIVER_OK. The saved state restores,
+/// and the guest finishes the setup on the restored device, which starts the
+/// queue.
+async fn verify_queue_ready_before_rings_restores<T>(
+    new_transport: impl Fn(PrivateStateTestDevice) -> T,
+) where
+    T: GuestQueueRegisters
+        + vmcore::save_restore::AsyncSaveRestore
+        + ChangeDeviceState
+        + PollDevice,
+{
+    let (device, _) = PrivateStateTestDevice::new(0, 1, false);
+    let mut source = new_transport(device);
+    accept_features(&mut source);
+    source.select_queue(0);
+    source.write_queue_ready();
+    source.stop().await;
+    let saved = source.save().await.unwrap();
+
+    let (device, probe) = PrivateStateTestDevice::new(0, 1, false);
+    let mut destination = new_transport(device);
+    restore_or_panic(&mut destination, saved).await;
+    assert!(destination.read_queue_ready());
+    destination.start();
+    destination.confirm_start().await.unwrap();
+    destination.write_queue_rings(test_queue_rings(0));
+    destination.write_status(VIRTIO_DRIVER_OK);
+    yield_and_poll_device(&mut destination).await;
+    assert_ne!(destination.read_status() & VIRTIO_DRIVER_OK, 0);
+    assert_eq!(probe.start_count.load(Ordering::Relaxed), 1);
+    destination.stop().await;
+}
+
+/// A guest sets DRIVER_OK with overlapping rings, which a restore refuses.
+/// DRIVER_OK fails as for a ring that the device memory refuses: the device
+/// resets, starts no queue, and holds only DEVICE_NEEDS_RESET, so it never runs
+/// rings that its saved state could not restore. The saved state restores.
+async fn verify_driver_ok_refuses_overlapping_rings<T>(
+    new_transport: impl Fn(PrivateStateTestDevice) -> T,
+) where
+    T: GuestQueueRegisters
+        + vmcore::save_restore::AsyncSaveRestore
+        + ChangeDeviceState
+        + PollDevice,
+{
+    // The size and the rings of each queue that the guest sets up.
+    let layouts: [&[(u16, [u64; 3])]; 2] = [
+        // The three rings of a queue at one address.
+        &[(4, [0x10000; 3])],
+        // The descriptor ring of queue 1 overlaps the used ring of queue 0.
+        &[
+            (4, [0x10000, 0x11000, 0x12000]),
+            (4, [0x12000, 0x13000, 0x14000]),
+        ],
+    ];
+    for layout in layouts {
+        let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
+        let mut source = new_transport(device);
+        accept_features(&mut source);
+        for (index, &(size, rings)) in (0..).zip(layout) {
+            source.select_queue(index);
+            source.write_queue_size(size);
+            source.write_queue_rings(rings);
+            source.write_queue_ready();
+        }
+        source.write_status(VIRTIO_DRIVER_OK);
+        yield_and_poll_device(&mut source).await;
+        source.stop().await;
+        let saved = source.save().await.unwrap();
+
+        let (device, _) = PrivateStateTestDevice::new(0, 2, false);
+        let mut destination = new_transport(device);
+        restore_or_panic(&mut destination, saved).await;
+        assert_eq!(source.read_status(), VIRTIO_DEVICE_NEEDS_RESET);
+        assert_eq!(probe.start_count.load(Ordering::Relaxed), 0);
+        assert_eq!(probe.reset_count.load(Ordering::Relaxed), 1);
+        assert_eq!(destination.read_status(), VIRTIO_DEVICE_NEEDS_RESET);
+    }
+}
+
+#[async_test]
+async fn mmio_restores_queue_above_device_size(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    verify_queue_above_device_size_restores(|device| {
+        new_private_mmio(&driver, GuestMemory::new("test", test_mem.clone()), device)
+    })
+    .await;
+}
+
+#[async_test]
+async fn pci_restores_queue_above_device_size(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    verify_queue_above_device_size_restores(|device| new_private_pci(&driver, &test_mem, device))
+        .await;
+}
+
+#[async_test]
+async fn mmio_restores_queue_ready_before_rings(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    verify_queue_ready_before_rings_restores(|device| {
+        new_private_mmio(&driver, GuestMemory::new("test", test_mem.clone()), device)
+    })
+    .await;
+}
+
+#[async_test]
+async fn pci_restores_queue_ready_before_rings(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    verify_queue_ready_before_rings_restores(|device| new_private_pci(&driver, &test_mem, device))
+        .await;
+}
+
+#[async_test]
+async fn mmio_driver_ok_refuses_overlapping_rings(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    verify_driver_ok_refuses_overlapping_rings(|device| {
+        new_private_mmio(&driver, GuestMemory::new("test", test_mem.clone()), device)
+    })
+    .await;
+}
+
+#[async_test]
+async fn pci_driver_ok_refuses_overlapping_rings(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    verify_driver_ok_refuses_overlapping_rings(|device| {
+        new_private_pci(&driver, &test_mem, device)
+    })
+    .await;
 }
