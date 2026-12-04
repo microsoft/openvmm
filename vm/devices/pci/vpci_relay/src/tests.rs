@@ -106,8 +106,8 @@ impl PciConfigSpace for TestHostDevice {
         cfg.writes.push((offset, value.extract()));
         let current = cfg.registers.get(&offset).copied().unwrap_or(0);
         if offset == HeaderType00::BAR0.0 {
-            // BAR0 is a 32-bit memory BAR whose low address bits read back as
-            // zero, which is how the client's size probe learns its size.
+            // BAR0 is a 32-bit memory BAR. Its low address bits always read as
+            // zero, which tells the client how big the BAR is.
             cfg.registers
                 .insert(offset, value.merge(current) & !(BAR0_SIZE - 1));
         } else if !(HeaderType00::BAR0.0..HeaderType00::BAR5.0 + 4).contains(&offset) {
@@ -578,11 +578,10 @@ async fn downlevel_host_never_sees_tdisp_commands(driver: DefaultDriver) {
     assert_eq!(t.device.tdisp().tdi_state().await, TdispTdiState::Unlocked);
 }
 
-/// Ensures that with unattested devices allowed, a device on a host that only
-/// negotiates VPCI protocol `VB` and implements no TDISP still goes through the
-/// TDISP flow: probing marks it TDISP capable, and enabling MMIO with a BAR
-/// placed brings the TDI to Run and unblocks DMA. The host would reject any
-/// TDISP command, so neither step may need one.
+/// With unattested devices allowed, a device on an old host without TDISP
+/// still goes through the TDISP flow. The probe marks it TDISP capable, and
+/// enabling MMIO moves it to Run and unblocks DMA. The host rejects TDISP
+/// commands, so this fails if either step sends one.
 #[async_test]
 async fn unattested_device_on_downlevel_host_unblocks_dma(driver: DefaultDriver) {
     let t = connect_relay_with(
