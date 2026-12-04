@@ -26,7 +26,10 @@ where
 
     let command_range = Tpm::get_command_buffer_range();
     let response_range = Tpm::get_response_buffer_range();
-    log::warn!("TPM CMD buffer from vTPM Device: 0x{:x}", command_range.start);
+    log::warn!(
+        "TPM CMD buffer from vTPM Device: 0x{:x}",
+        command_range.start
+    );
 
     // SAFETY: UEFI provides valid, non-overlapping shared command and response buffers.
     let tpm_command = unsafe {
