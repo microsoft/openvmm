@@ -927,6 +927,7 @@ impl Consomme {
     /// acceptable.
     pub fn clear_local_addr_map(&mut self) {
         self.state.local_addr_map.clear();
+        self.udp.clear_mapped_peers();
     }
 
     /// Adds a static DNS record that will be returned directly
