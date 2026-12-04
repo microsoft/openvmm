@@ -559,6 +559,15 @@ impl MapperTask {
 
     fn map_and_notify(&self, params: MappingParams) -> Result<(), MappingError> {
         let range = params.range;
+        if range.end() > self.inner.mapping.len() as u64 {
+            return Err(MappingError::new(
+                range,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "mapping range exceeds VA reservation",
+                ),
+            ));
+        }
         let result = self.map(params);
         // Even a failed operation may have replaced backing (for example if
         // applying NUMA policy failed after mmap succeeded).

@@ -1119,6 +1119,73 @@ mod tests {
         }
 
         #[pal_async::async_test]
+        async fn test_observed_mapper_rejects_mapping_outside_reservation(spawn: impl Spawn) {
+            #[derive(Default)]
+            struct Observer(parking_lot::Mutex<Vec<std::ops::Range<u64>>>);
+            impl guestmem::WriteObserver for Observer {
+                fn notify_write(&self, range: std::ops::Range<u64>) {
+                    self.0.lock().push(range);
+                }
+            }
+            let page = sparse_mmap::SparseMapping::page_size() as u64;
+            let offset = u64::MAX - page;
+            let observer = Arc::new(Observer::default());
+            let tracker = WriteTracker::new(observer.clone());
+            let _registration = tracker
+                .register(offset..u64::MAX, |registration| registration)
+                .unwrap();
+            let (manager, primary) = MappingManager::new(
+                &spawn,
+                page,
+                None,
+                MappingManagerConfig {
+                    supports_memory_fault_resolution: false,
+                    supports_locking: false,
+                },
+                WriteObservation::new(Some(tracker.with_offset(offset).unwrap())),
+            )
+            .await
+            .unwrap();
+            let mappable: Mappable =
+                sparse_mmap::alloc_shared_memory(page as usize, "observed-test")
+                    .unwrap()
+                    .into();
+            let params = MappingParams {
+                range: MemoryRange::new(0..page),
+                backing: MappingBacking::File {
+                    mappable,
+                    file_offset: 0,
+                },
+                writable: true,
+                mapping_type: MappingType::Ram,
+                policy: MemoryPolicy::none(),
+            };
+            for range in [
+                MemoryRange::new(page..2 * page),
+                MemoryRange::new(0..2 * page),
+            ] {
+                assert!(
+                    manager
+                        .client()
+                        .add_mapping(MappingParams {
+                            range,
+                            ..params.clone()
+                        })
+                        .await
+                        .is_err()
+                );
+                assert!(observer.0.lock().is_empty());
+            }
+            manager.client().add_mapping(params).await.unwrap();
+            assert_eq!(*observer.0.lock(), [offset..u64::MAX]);
+            observer.0.lock().clear();
+            let memory = guestmem::GuestMemory::new("observed-test", primary);
+            memory.write_plain(page - 1, &42u8).unwrap();
+            assert_eq!(memory.read_plain::<u8>(page - 1).unwrap(), 42);
+            assert_eq!(*observer.0.lock(), [u64::MAX - 1..u64::MAX]);
+        }
+
+        #[pal_async::async_test]
         async fn test_observed_backing_replacement_invalidates_before_ack(spawn: impl Spawn) {
             #[derive(Default)]
             struct Observer(parking_lot::Mutex<Vec<std::ops::Range<u64>>>);
