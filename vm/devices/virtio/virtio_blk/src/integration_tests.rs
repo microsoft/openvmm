@@ -1856,7 +1856,7 @@ async fn backend_error_completes_and_allows_further_io(driver: DefaultDriver) {
         let mut harness = TestHarness::with_memory(&driver, disk, false, memory);
         harness.enable().await;
         let data = harness.post_read_request(0, 128, 512);
-        assert_eq!(harness.wait_for_used().await.1, 1);
+        assert_eq!(harness.wait_for_used().await.1, 0);
         assert_eq!(harness.read_status(data + 512), VIRTIO_BLK_S_IOERR);
         assert_eq!(probe.read_ops.load(Ordering::SeqCst), 1);
         let data = harness.post_read_request(3, 0, 512);
@@ -2264,7 +2264,8 @@ async fn misaligned_read_write_never_reach_backend(driver: DefaultDriver) {
             } else {
                 harness.post_write_request(0, sector, &vec![0xAB; len as usize])
             };
-            assert_eq!(harness.wait_for_used().await, (0, 1));
+            let expected_len = if is_read { 0 } else { 1 };
+            assert_eq!(harness.wait_for_used().await, (0, expected_len));
             assert_eq!(harness.read_status(status_gpa), VIRTIO_BLK_S_IOERR);
             assert!(state.lock().calls.is_empty());
         }
@@ -2333,7 +2334,11 @@ async fn backend_errors_translate_to_ioerr(driver: DefaultDriver) {
                 ),
                 _ => unreachable!(),
             };
-            assert_eq!(harness.wait_for_used().await, (0, 1));
+            let expected_len = match request_type {
+                VIRTIO_BLK_T_IN => 0,
+                _ => 1,
+            };
+            assert_eq!(harness.wait_for_used().await, (0, expected_len));
             assert_eq!(
                 harness.read_status(status_gpa),
                 VIRTIO_BLK_S_IOERR,
@@ -2634,7 +2639,7 @@ async fn out_of_range_request_fails(driver: DefaultDriver) {
 
     // Aligned virtio sector 128 maps to backend sector 16, just past capacity.
     let data_gpa = harness.post_read_request(3, 128, 4096);
-    assert_eq!(harness.wait_for_used().await, (3, 1));
+    assert_eq!(harness.wait_for_used().await, (3, 0));
     assert_eq!(
         harness.read_status(data_gpa + 4096),
         VIRTIO_BLK_S_IOERR,
