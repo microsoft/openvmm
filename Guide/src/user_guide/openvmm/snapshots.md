@@ -30,7 +30,9 @@ file on disk rather than held in anonymous memory.
 OpenVMM copies the memory backing file into `memory.bin`, using file cloning
 when the filesystem supports it, so the backing file and the snapshot directory
 can be on different filesystems. Keep the backing file outside the snapshot
-directory: the snapshot directory must not exist before the save.
+directory: the snapshot directory must not exist before the save. The save
+copies whatever file is at the backing file's path, so don't move or replace
+that file while the VM runs.
 ```
 
 ## Saving a snapshot
