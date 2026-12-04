@@ -992,11 +992,11 @@ mod tests {
         );
         let mut config = input(&[4 * GB], None);
         config.virtio_mmio_count = 1;
-        config.acpi_hotplug_port_count = 1;
+        config.acpi_hotplug_port_count = 2;
         let result = resolve_memory_layout(config).unwrap();
         let range = result.pcie_hotplug_mmio.unwrap();
 
-        assert_eq!(range.len(), PAGE_SIZE);
+        assert_eq!(range.len(), 2 * PAGE_SIZE);
         assert!(range.end() <= 4 * GB);
         assert!(!range.overlaps(&result.chipset_mmio.low));
         assert!(!range.overlaps(&result.virtio_mmio_region));

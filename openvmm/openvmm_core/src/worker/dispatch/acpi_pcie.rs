@@ -297,8 +297,14 @@ mod tests {
     #[cfg(guest_arch = "x86_64")]
     #[test]
     fn ioapic_gsi_avoids_the_power_button() {
-        assert_eq!(ioapic_gsis(None).next(), Some(18));
-        assert_eq!(ioapic_gsis(Some(18)).next(), Some(19));
+        assert_eq!(
+            ioapic_gsis(None).collect::<Vec<_>>(),
+            [18, 19, 20, 21, 22, 23]
+        );
+        assert_eq!(
+            ioapic_gsis(Some(20)).collect::<Vec<_>>(),
+            [18, 19, 21, 22, 23]
+        );
     }
 
     #[test]
@@ -454,7 +460,8 @@ mod tests {
         assert_eq!(data, [0xff; 4]);
         assert!(caller.as_mut().now_or_never().is_none());
 
-        let (_, response) = cleanup.recv().await.unwrap();
+        let (index, response) = cleanup.recv().await.unwrap();
+        assert_eq!(index, slot.index);
         let response = response.unwrap();
         unit.remove().await;
         drop(region);

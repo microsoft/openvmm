@@ -179,6 +179,15 @@ mod tests {
     }
 
     #[test]
+    fn counts_acpi_root_ports_across_bridges() {
+        let mut rcs = [rc("rc0", 0, 0, 4), rc("rc1", 0, 5, 9)];
+        rcs[0].ports.push(acpi_port("rp0"));
+        rcs[1].ports.push(acpi_port("rp1"));
+        rcs[1].ports.push(acpi_port("rp2"));
+        assert_eq!(acpi_hotplug_port_count(&rcs, &[]).unwrap(), 3);
+    }
+
+    #[test]
     fn rejects_acpi_switch_ports() {
         let switches = [PcieSwitchConfig {
             name: "switch0".into(),
