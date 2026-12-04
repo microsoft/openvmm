@@ -292,11 +292,19 @@ fn firmware_interface_is_compatible(major: u16, minor: u16) -> bool {
             .is_some()
 }
 
-/// Validates the image's firmware version record. A missing record only
-/// warns; `allow_incompatible` turns a malformed record or an unsupported
-/// interface version into a warning too.
-fn check_firmware_version(image: &[u8], allow_incompatible: bool) -> Result<(), Error> {
-    let version = match firmware_version::find_in_firmware_image(image) {
+/// Validates the image's firmware version record, located with `find` for the
+/// image's architecture. A missing record only warns; `allow_incompatible`
+/// turns a malformed record or an unsupported interface version into a
+/// warning too.
+fn check_firmware_version(
+    image: &[u8],
+    find: fn(
+        &[u8],
+    )
+        -> Result<Option<firmware_version::MsvmFirmwareVersion<'_>>, firmware_version::Error>,
+    allow_incompatible: bool,
+) -> Result<(), Error> {
+    let version = match find(image) {
         Ok(Some(version)) => version,
         Ok(None) => {
             tracing::warn!("UEFI firmware does not contain version information");
@@ -462,6 +470,7 @@ pub mod x86_64 {
     use crate::importer::StartupMemoryType;
     use crate::importer::X86Register;
     use crate::uefi::SEC_FIRMWARE_VOLUME_OFFSET;
+    use crate::uefi::firmware_version::find_in_x86_64_image;
     use crate::uefi::get_sec_entry_point_offset;
     use hvdef::HV_PAGE_SIZE;
     use page_table::IdentityMapSize;
@@ -487,7 +496,7 @@ pub mod x86_64 {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
-        super::check_firmware_version(image, false)?;
+        super::check_firmware_version(image, find_in_x86_64_image, false)?;
         let entry_offset = get_sec_entry_point_offset(image).ok_or(Error::NoSecEntryPoint)?;
         Ok(super::ImageLayout {
             base_gpa: IMAGE_GPA_BASE,
@@ -515,7 +524,7 @@ pub mod x86_64 {
             return Err(Error::InvalidImageSize);
         }
 
-        super::check_firmware_version(image, allow_incompatible_firmware)?;
+        super::check_firmware_version(image, find_in_x86_64_image, allow_incompatible_firmware)?;
 
         let sec_entry_point = get_sec_entry_point_offset(image).ok_or(Error::NoSecEntryPoint)?;
 
@@ -980,6 +989,7 @@ pub mod aarch64 {
     use super::ConfigType;
     use super::Error;
     use super::LoadInfo;
+    use super::firmware_version::find_in_aarch64_image;
     use crate::importer::Aarch64Register;
     use crate::importer::BootPageAcceptance;
     use crate::importer::ImageLoad;
@@ -996,7 +1006,7 @@ pub mod aarch64 {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
-        super::check_firmware_version(image, false)?;
+        super::check_firmware_version(image, find_in_aarch64_image, false)?;
         Ok(super::ImageLayout {
             base_gpa: 0,
             // TODO: report the 0x1000 entry offset once OpenHCL accepts a non-zero offset on aarch64.
@@ -1021,7 +1031,7 @@ pub mod aarch64 {
             return Err(Error::InvalidImageSize);
         }
 
-        super::check_firmware_version(image, allow_incompatible_firmware)?;
+        super::check_firmware_version(image, find_in_aarch64_image, allow_incompatible_firmware)?;
 
         const BYTES_2MB: u64 = 0x200000;
 
@@ -1304,12 +1314,19 @@ pub mod aarch64 {
 mod tests {
     use super::Error;
     use super::SEC_FIRMWARE_VOLUME_OFFSET;
-    use super::check_firmware_version;
     use super::firmware_interface_is_compatible;
     use super::get_sec_entry_point_offset;
     use test_with_tracing::test;
     use uefi_specs::hyperv::firmware_version;
     use uefi_specs::uefi::firmware_volume;
+
+    fn check_firmware_version(image: &[u8], allow_incompatible: bool) -> Result<(), Error> {
+        super::check_firmware_version(
+            image,
+            super::firmware_version::find_in_firmware_image,
+            allow_incompatible,
+        )
+    }
     use zerocopy::IntoBytes;
 
     const IMAGE_SIZE: usize = 0x600000;
