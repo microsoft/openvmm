@@ -390,10 +390,11 @@ impl Worker for VmWorker {
 
             LOADED_VM.store(&vm);
 
-            if running {
-                vm.resume()
-                    .await
-                    .context("failed to resume VM after restart")?;
+            if running && let Err(err) = vm.resume().await {
+                // Tear the VM down, as `run` does, instead of dropping it: the
+                // failed start can leave state units running.
+                vm.teardown().await;
+                return Err(err.context("failed to resume VM after restart"));
             }
             Ok(Self {
                 vm,
@@ -3382,17 +3383,27 @@ impl InitializedVm {
             },
         };
 
-        if let Some(saved_state) = saved_state {
-            this.restore(saved_state)
-                .await
-                .context("loadedvm restore failed")?;
-        } else {
-            // Assign PCI bus numbers/BARs before building firmware so that the
-            // ACPI tables (specifically the SRAT generic-initiator entries) can
-            // read the assigned secondary bus numbers from the root ports'
-            // bridge registers.
-            this.assign_pci_resources().await?;
-            this.inner.load_firmware(false).await?;
+        let result = async {
+            if let Some(saved_state) = saved_state {
+                this.restore(saved_state)
+                    .await
+                    .context("loadedvm restore failed")
+            } else {
+                // Assign PCI bus numbers/BARs before building firmware so that
+                // the ACPI tables (specifically the SRAT generic-initiator
+                // entries) can read the assigned secondary bus numbers from the
+                // root ports' bridge registers.
+                this.assign_pci_resources().await?;
+                this.inner.load_firmware(false).await
+            }
+        }
+        .await;
+        if let Err(err) = result {
+            // Tear the VM down, as `run` does, instead of dropping it: a failed
+            // start, as in the PCI resource assignment, can leave state units
+            // running.
+            this.teardown().await;
+            return Err(err);
         }
 
         Ok(this)
@@ -4521,13 +4532,18 @@ impl LoadedVm {
         }
 
         device_removal.drain().await;
+        self.teardown().await;
+    }
+
+    /// Tears the VM down: stops the state units, then tears down the devices,
+    /// the partition, and VMBus.
+    async fn teardown(mut self) {
         // Stop the state units whenever they run, not only when the VM does: a
         // failed start, as in a reset, can leave units running while the VM is
         // paused, and a unit whose start is uncertain may not answer its stop.
         if self.state_units.is_running() {
             self.state_units.stop_for_teardown().await;
         }
-        self.running = false;
         self.teardown_chipset_devices().await;
         self.inner.partition_unit.teardown().await;
         if let Some(vmbus) = self.inner.vmbus_server {
