@@ -12,6 +12,7 @@ pub mod ranges;
 mod write_tracker;
 
 pub use write_tracker::WriteObserver;
+pub use write_tracker::WriteRegistration;
 pub use write_tracker::WriteTracker;
 pub use write_tracker::WriteTrackerError;
 
@@ -1387,9 +1388,10 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 /// A wrapper around a `GuestMemoryAccess` that provides methods for safely
 /// reading and writing guest memory.
 ///
-/// Backings with a [`WriteTracker`] notify after every nonempty mediated write
-/// attempt, including failures that may have modified memory. Such views and
-/// their subranges disallow page locks, sharing, and raw mapping/IOVA exposure,
+/// Backings with a [`WriteTracker`] notify after nonempty mediated write
+/// attempts intersecting registered pages, including failures that may have
+/// modified memory. Such views and their subranges disallow page locks, sharing,
+/// and raw mapping/IOVA exposure,
 /// since stores through those interfaces would bypass observation.
 // NOTE: this type uses `inspect(skip)`, as it end up being a dependency of
 // _many_ objects, and littering the inspect graph with references to the same
@@ -1966,13 +1968,19 @@ impl GuestMemory {
         mut f: impl FnMut(&mut P, *mut u8) -> Result<T, trycopy::MemoryError>,
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
-        let op = || {
+        let op = |scope: Option<&cached::AccessScope>| {
             let _attempt = if self.inner.observed && access_type == AccessType::Write && len != 0 {
                 let (region, offset, _) = self.inner.region(gpa, len as u64)?;
                 region
                     .write_tracker
                     .as_ref()
-                    .map(|tracker| tracker.begin_write(offset, len))
+                    .map(|tracker| {
+                        tracker.begin_write(
+                            scope.expect("observed writes have an RCU scope"),
+                            offset,
+                            len,
+                        )
+                    })
                     .transpose()
                     .map_err(|err| {
                         GuestMemoryBackingError::new(GuestMemoryErrorKind::OutOfRange, gpa, err)
@@ -2018,14 +2026,14 @@ impl GuestMemory {
         // Observation also requires RCU without bitmaps, through the callback.
         #[cfg(feature = "bitmap")]
         {
-            rcu().run(op)
+            cached::with_access(|scope| op(Some(scope)))
         }
         #[cfg(not(feature = "bitmap"))]
         {
             if self.inner.observed {
-                rcu().run(op)
+                cached::with_access(|scope| op(Some(scope)))
             } else {
-                op()
+                op(None)
             }
         }
     }

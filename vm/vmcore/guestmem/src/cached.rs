@@ -282,7 +282,7 @@ impl CachedRange {
                     .as_ref()
                     .map(|tracker| (tracker, backing.offset))
             }),
-            _scope: PhantomData,
+            scope,
         }
     }
 
@@ -351,7 +351,7 @@ pub struct CachedAccess<'a> {
     read_mapping: Option<NonNull<u8>>,
     write_mapping: Option<NonNull<u8>>,
     write_observation: Option<(&'a crate::WriteTracker, u64)>,
-    _scope: PhantomData<&'a AccessScope>,
+    scope: &'a AccessScope,
 }
 
 impl CachedAccess<'_> {
@@ -365,8 +365,8 @@ impl CachedAccess<'_> {
             .filter(|_| len != 0)
             .map(|(tracker, base)| {
                 base.checked_add(offset as u64)
-                    .ok_or(crate::WriteTrackerError)
-                    .and_then(|address| tracker.begin_write(address, len))
+                    .ok_or(crate::WriteTrackerError::AddressOverflow)
+                    .and_then(|address| tracker.begin_write(self.scope, address, len))
             })
             .transpose()
             .map_err(|err| {
@@ -582,8 +582,11 @@ mod tests {
             memory: backing.memories[0].clone(),
             writes: Default::default(),
         });
-        Arc::get_mut(&mut backing).unwrap().write_tracker =
-            Some(crate::WriteTracker::new(observer.clone()));
+        let tracker = crate::WriteTracker::new(observer.clone());
+        let _registration = tracker
+            .register(0..16, |registration| registration)
+            .unwrap();
+        Arc::get_mut(&mut backing).unwrap().write_tracker = Some(tracker);
         // MovingMemory has no ordinary mapping or write fallback.
         let memory = GuestMemory::new("observed-dynamic-cache", backing);
         let mut cache = memory.cache_range(0, 16);

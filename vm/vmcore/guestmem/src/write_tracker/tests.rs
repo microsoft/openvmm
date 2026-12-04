@@ -28,6 +28,260 @@ impl WriteObserver for Recorder {
     }
 }
 
+fn recorded_tracker(observer: Arc<dyn WriteObserver>) -> (WriteTracker, WriteRegistration) {
+    let tracker = WriteTracker::new(observer);
+    let registration = tracker
+        .register(0..0x20000, |registration| registration)
+        .unwrap();
+    (tracker, registration)
+}
+
+#[test]
+fn unwatched_writes_skip_callbacks_in_ordinary_and_existing_cached_views() {
+    let recorder = Arc::new(Recorder::default());
+    let tracker = WriteTracker::new(recorder.clone());
+    let gm = GuestMemory::new(
+        "bitmap-filter",
+        Observed {
+            backing: AlignedHeapMemory::new(8192),
+            tracker: tracker.clone(),
+        },
+    );
+    let mut cached = gm.cache_range(0, 8192);
+    gm.fill_at(0, 1, 8192).unwrap();
+    crate::cached::with_access(|scope| {
+        cached.access(scope).write_plain(0, &42u64).unwrap();
+    });
+    assert!(recorder.0.lock().is_empty());
+
+    let registration = tracker.register(4096..8192, |watch| watch).unwrap();
+    gm.write_at(4095, &[2]).unwrap();
+    crate::cached::with_access(|scope| {
+        let access = cached.access(scope);
+        access.write_plain(8, &43u64).unwrap();
+        assert!(recorder.0.lock().is_empty());
+        access.write_at(4095, &[3, 4]).unwrap();
+        assert_eq!(*recorder.0.lock(), [4095..4097]);
+        recorder.0.lock().clear();
+        drop(registration);
+        access.write_plain(4096, &44u64).unwrap();
+    });
+    gm.write_at(4096, &[5]).unwrap();
+    assert!(recorder.0.lock().is_empty());
+    assert_eq!(gm.read_plain::<u8>(4096).unwrap(), 5);
+}
+
+#[test]
+fn unwatched_writes_do_not_lock_bitmap_administration() {
+    let recorder = Arc::new(Recorder::default());
+    let tracker = WriteTracker::new(recorder.clone());
+    let _registration = tracker.register(4096..8192, |watch| watch).unwrap();
+    let gm = GuestMemory::new(
+        "unwatched-no-lock",
+        Observed {
+            backing: AlignedHeapMemory::new(8192),
+            tracker: tracker.clone(),
+        },
+    );
+    let state = tracker.inner.state.lock();
+    let (completed, completion) = mpsc::sync_channel(0);
+    let writer = std::thread::spawn(move || {
+        gm.write_at(0, &[1]).unwrap();
+        let mut cached = gm.cache_range(0, 4096);
+        crate::cached::with_access(|scope| {
+            cached.access(scope).write_plain(8, &42u64).unwrap();
+        });
+        completed.send(()).unwrap();
+    });
+    let result = completion.recv_timeout(Duration::from_secs(2));
+    drop(state);
+    // Let a regressed writer finish before reporting its timeout.
+    drop(completion);
+    if result.is_err() {
+        let _ = writer.join();
+        panic!("unwatched writes waited for bitmap administration: {result:?}");
+    }
+    writer.join().unwrap();
+    assert!(recorder.0.lock().is_empty());
+}
+
+#[test]
+fn bitmap_masks_word_chunk_and_sparse_high_address_boundaries() {
+    let recorder = Arc::new(Recorder::default());
+    let tracker = WriteTracker::new(recorder.clone());
+    let page_size = crate::PAGE_SIZE64;
+    let pages = [1, 63, 64, PAGES_PER_CHUNK - 1, PAGES_PER_CHUNK];
+    let mut registrations = Vec::new();
+    for page in pages {
+        registrations.push(
+            tracker
+                .register(page * page_size..page * page_size + 1, |watch| watch)
+                .unwrap(),
+        );
+    }
+    registrations.push(
+        tracker
+            .register(u64::MAX - 1..u64::MAX, |watch| watch)
+            .unwrap(),
+    );
+    for page in [
+        0,
+        1,
+        2,
+        62,
+        63,
+        64,
+        65,
+        PAGES_PER_CHUNK - 2,
+        PAGES_PER_CHUNK - 1,
+        PAGES_PER_CHUNK,
+        PAGES_PER_CHUNK + 1,
+    ] {
+        tracker.notify_write(page * page_size, 1).unwrap();
+        let expected = if pages.contains(&page) {
+            vec![page * page_size..page * page_size + 1]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(*recorder.0.lock(), expected, "page {page}");
+        recorder.0.lock().clear();
+    }
+    drop(registrations.remove(3));
+    // The first chunk now has no set bit in this span; the next chunk does.
+    let start = 65 * page_size;
+    let end = (PAGES_PER_CHUNK + 1) * page_size;
+    tracker.notify_write(start, (end - start) as usize).unwrap();
+    tracker.notify_write(u64::MAX - 1, 1).unwrap();
+    assert_eq!(*recorder.0.lock(), [start..end, u64::MAX - 1..u64::MAX]);
+    drop(registrations);
+    recorder.0.lock().clear();
+    tracker.notify_write(start, (end - start) as usize).unwrap();
+    tracker.notify_write(u64::MAX - 1, 1).unwrap();
+    assert!(recorder.0.lock().is_empty());
+}
+
+#[test]
+fn overlapping_registrations_keep_interest_until_the_last_owner_is_removed() {
+    let recorder = Arc::new(Recorder::default());
+    let tracker = WriteTracker::new(recorder.clone());
+    let first = tracker.register(1..4097, |watch| watch).unwrap();
+    let second = tracker.register(4096..8192, |watch| watch).unwrap();
+    drop(first);
+    tracker.notify_write(0, 1).unwrap();
+    assert!(recorder.0.lock().is_empty());
+    tracker.notify_write(8191, 1).unwrap();
+    assert_eq!(*recorder.0.lock(), [8191..8192]);
+    drop(second);
+    recorder.0.lock().clear();
+    tracker.notify_write(4096, 4096).unwrap();
+    assert!(recorder.0.lock().is_empty());
+}
+
+#[test]
+fn observer_can_retire_its_registration_without_a_cycle_or_more_callbacks() {
+    #[derive(Default)]
+    struct Observer {
+        registration: Mutex<Option<WriteRegistration>>,
+        invalidated: AtomicBool,
+    }
+    impl WriteObserver for Observer {
+        fn notify_write(&self, _: Range<u64>) {
+            assert!(!self.invalidated.swap(true, Ordering::SeqCst));
+            self.registration.lock().take();
+        }
+    }
+    let observer = Arc::new(Observer::default());
+    let tracker = WriteTracker::new(observer.clone());
+    let inner = Arc::downgrade(&tracker.inner);
+    tracker
+        .register(0..4096, |registration| {
+            *observer.registration.lock() = Some(registration);
+        })
+        .unwrap();
+    tracker.notify_write(0, 1).unwrap();
+    assert!(observer.invalidated.load(Ordering::SeqCst));
+    tracker.notify_write(0, 1).unwrap();
+    drop(tracker);
+    assert!(inner.upgrade().is_none());
+}
+
+#[test]
+fn bitmap_directory_replacement_waits_for_existing_rcu_readers() {
+    let tracker = WriteTracker::new(Arc::new(Recorder::default()));
+    let _first = tracker.register(0..1, |watch| watch).unwrap();
+    let old = Arc::downgrade(&tracker.inner.state.lock().current);
+    let (published, publication) = mpsc::sync_channel(0);
+    let registration = crate::cached::with_access(|scope| {
+        let directory = tracker.inner.bitmap(scope);
+        let other = tracker.clone();
+        let registration = std::thread::spawn(move || {
+            let page = PAGES_PER_CHUNK * crate::PAGE_SIZE64;
+            other
+                .register(page..page + 1, |watch| {
+                    published.send(()).unwrap();
+                    watch
+                })
+                .unwrap()
+        });
+        publication.recv().unwrap();
+        assert!(old.upgrade().is_some());
+        assert!(directory.intersects(0..1));
+        registration
+    });
+    let _second = registration.join().unwrap();
+    assert!(old.upgrade().is_none());
+}
+
+#[test]
+fn failed_publication_retains_old_directories_until_a_successful_grace_period() {
+    let tracker = WriteTracker::new(Arc::new(Recorder::default()));
+    let old = Arc::downgrade(&tracker.inner.state.lock().current);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = tracker.register(0..1, |_watch| panic!("publication failed"));
+    }));
+    assert!(failed.is_err());
+    assert!(old.upgrade().is_some());
+    assert!(tracker.inner.state.lock().counts.is_empty());
+    let _watch = tracker.register(0..1, |watch| watch).unwrap();
+    assert!(old.upgrade().is_none());
+}
+
+#[test]
+fn invalid_nested_registration_does_not_reclaim_an_active_readers_directory() {
+    let tracker = WriteTracker::new(Arc::new(Recorder::default()));
+    let old = Arc::downgrade(&tracker.inner.state.lock().current);
+    crate::cached::with_access(|scope| {
+        let directory = tracker.inner.bitmap(scope);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracker.register(0..1, |watch| watch)
+        }));
+        assert!(failed.is_err());
+        assert!(old.upgrade().is_some());
+        assert!(!directory.intersects(0..1));
+    });
+    let _watch = tracker.register(0..1, |watch| watch).unwrap();
+    assert!(old.upgrade().is_none());
+}
+
+#[test]
+fn invalid_registration_does_not_publish_or_change_interest() {
+    let tracker = WriteTracker::new(Arc::new(Recorder::default()));
+    for (start, end) in [(0, 0), (2, 1)] {
+        assert!(matches!(
+            tracker.register(start..end, |_| panic!("invalid range published")),
+            Err(WriteTrackerError::InvalidRange)
+        ));
+    }
+    assert!(matches!(
+        tracker
+            .with_offset(u64::MAX - 1)
+            .unwrap()
+            .register(0..2, |_| panic!("overflow published")),
+        Err(WriteTrackerError::AddressOverflow)
+    ));
+    assert!(tracker.inner.state.lock().counts.is_empty());
+}
+
 struct Observed<T> {
     backing: T,
     tracker: WriteTracker,
@@ -111,11 +365,12 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Observed<T> {
 #[test]
 fn cached_views_preserve_write_observation() {
     let recorder = Arc::new(Recorder::default());
+    let (tracker, _registration) = recorded_tracker(recorder.clone());
     let gm = GuestMemory::new(
         "observed-cache",
         Observed {
             backing: AlignedHeapMemory::new(4096),
-            tracker: WriteTracker::new(recorder.clone()),
+            tracker,
         },
     );
     let subrange = gm.subrange(64, 32, true).unwrap();
@@ -132,11 +387,12 @@ fn cached_views_preserve_write_observation() {
 #[test]
 fn mapped_writes_and_nonwriting_accesses() {
     let recorder = Arc::new(Recorder::default());
+    let (tracker, _registration) = recorded_tracker(recorder.clone());
     let gm = GuestMemory::new(
         "observed",
         Observed {
             backing: AlignedHeapMemory::new(4096),
-            tracker: WriteTracker::new(recorder.clone()),
+            tracker,
         },
     );
     gm.write_at(1, &[1, 2, 3]).unwrap();
@@ -235,7 +491,7 @@ unsafe impl GuestMemoryAccess for Fallback {
 #[test]
 fn fallback_unwind_notifies_and_completes_rcu_scope() {
     let recorder = Arc::new(Recorder::default());
-    let tracker = WriteTracker::new(recorder.clone());
+    let (tracker, _registration) = recorded_tracker(recorder.clone());
     let mut backing = Fallback::new(true);
     backing.panic_after_write = true;
     let backing = Arc::new(backing);
@@ -249,18 +505,17 @@ fn fallback_unwind_notifies_and_completes_rcu_scope() {
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gm.write_at(10, &[3; 5])));
     assert!(result.is_err());
-    tracker.register(|| {
-        assert_eq!(backing.bytes[10].load(Ordering::Relaxed), 3);
-        assert_eq!(backing.bytes[11].load(Ordering::Relaxed), 3);
-        assert_eq!(backing.bytes[12].load(Ordering::Relaxed), 0);
-        assert_eq!(*recorder.0.lock(), [10..15]);
-    });
+    crate::rcu().synchronize_blocking();
+    assert_eq!(backing.bytes[10].load(Ordering::Relaxed), 3);
+    assert_eq!(backing.bytes[11].load(Ordering::Relaxed), 3);
+    assert_eq!(backing.bytes[12].load(Ordering::Relaxed), 0);
+    assert_eq!(*recorder.0.lock(), [10..15]);
 }
 
 #[test]
 fn fallback_partial_errors_and_multi_region_translation() {
     let recorder = Arc::new(Recorder::default());
-    let tracker = WriteTracker::new(recorder.clone());
+    let (tracker, _registration) = recorded_tracker(recorder.clone());
     let backing = Arc::new(Fallback::new(true));
     let gm = GuestMemory::new_multi_region(
         "fallback-multi",
@@ -291,7 +546,7 @@ fn fallback_partial_errors_and_multi_region_translation() {
 #[test]
 fn mapped_multi_region_nested_unaligned_clones() {
     let recorder = Arc::new(Recorder::default());
-    let tracker = WriteTracker::new(recorder.clone());
+    let (tracker, _registration) = recorded_tracker(recorder.clone());
     let gm = GuestMemory::new_multi_region(
         "mapped-multi",
         8192,
@@ -323,13 +578,14 @@ fn mapped_multi_region_nested_unaligned_clones() {
 #[test]
 fn partial_mapped_fault_notifies_before_error_returns() {
     let recorder = Arc::new(Recorder::default());
+    let (tracker, _registration) = recorded_tracker(recorder.clone());
     let mapping = Arc::new(SparseMapping::new(8192).unwrap());
     mapping.alloc(0, 4096).unwrap();
     let gm = GuestMemory::new(
         "prefix-fault",
         Observed {
             backing: mapping.clone(),
-            tracker: WriteTracker::new(recorder.clone()),
+            tracker,
         },
     );
     assert!(gm.write_at(4096 - 64, &[0x5a; 128]).is_err());
@@ -380,6 +636,7 @@ fn translated_overflow_is_rejected_without_writing_or_notifying() {
     let tracker = WriteTracker::new(recorder.clone())
         .with_offset(u64::MAX - 2)
         .unwrap();
+    let _registration = tracker.register(0..2, |registration| registration).unwrap();
     assert!(tracker.with_offset(3).is_err());
     assert!(tracker.notify_write(1, 2).is_err());
     tracker.notify_write(u64::MAX, 0).unwrap();
@@ -444,7 +701,12 @@ fn registration_publishes_before_waiting_for_write_and_callback() {
         let registration_tracker = &tracker;
         let registration_observer = &observer;
         let registration = scope.spawn(move || {
-            registration_tracker.register(|| published.send(()).unwrap());
+            let _watch = registration_tracker
+                .register(0..4096, |watch| {
+                    published.send(()).unwrap();
+                    watch
+                })
+                .unwrap();
             assert!(registration_observer.completed.load(Ordering::SeqCst));
             done.send(()).unwrap();
         });
@@ -486,16 +748,18 @@ fn writers_do_not_wait_for_registration_and_can_invalidate_it() {
     );
     std::thread::scope(|scope| {
         let (done, completed) = mpsc::channel();
-        let (writer, wrote_during_publication) = tracker.register(|| {
-            validity.0.store(true, Ordering::SeqCst);
-            let gm = &gm;
-            let writer = scope.spawn(move || {
-                gm.write_at(0, &[1]).unwrap();
-                done.send(()).unwrap();
-            });
-            let completed = completed.recv_timeout(Duration::from_secs(5)).is_ok();
-            (writer, completed)
-        });
+        let (_registration, writer, wrote_during_publication) = tracker
+            .register(0..4096, |registration| {
+                validity.0.store(true, Ordering::SeqCst);
+                let gm = &gm;
+                let writer = scope.spawn(move || {
+                    gm.write_at(0, &[1]).unwrap();
+                    done.send(()).unwrap();
+                });
+                let completed = completed.recv_timeout(Duration::from_secs(5)).is_ok();
+                (registration, writer, completed)
+            })
+            .unwrap();
         writer.join().unwrap();
         assert!(wrote_during_publication);
     });
@@ -543,10 +807,13 @@ fn cached_scope_keeps_post_write_invalidation_inside_registration_grace_period()
         let registration_tracker = &tracker;
         let registration_validity = &validity;
         let registration = scope.spawn(move || {
-            registration_tracker.register(|| {
-                registration_validity.0.store(true, Ordering::SeqCst);
-                published.send(()).unwrap();
-            });
+            let _watch = registration_tracker
+                .register(0..4096, |watch| {
+                    registration_validity.0.store(true, Ordering::SeqCst);
+                    published.send(()).unwrap();
+                    watch
+                })
+                .unwrap();
             done.send(()).unwrap();
         });
         publication.recv().unwrap();

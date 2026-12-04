@@ -450,7 +450,7 @@ impl GuestMemoryBuilder {
         self
     }
 
-    /// Observes writes through every guest-memory view of this backing.
+    /// Enables registered-page observation through every guest-memory view.
     ///
     /// Observation is local-only and eager: the original cached mapper must
     /// remain alive. Clones and subranges preserve canonical GPA observation;
@@ -1101,6 +1101,9 @@ mod tests {
         let range = MemoryRange::new(0..4 * page);
         let observer = Arc::new(ObservedWrites::default());
         let tracker = WriteTracker::new(observer.clone());
+        let _registration = tracker
+            .register(Range::from(range), |registration| registration)
+            .unwrap();
         let mgr = GuestMemoryBuilder::new()
             .write_tracker(Some(tracker))
             .add_backing(RamBackingRequest::new(vec![range]))
@@ -1182,14 +1185,16 @@ mod tests {
         let second = mgr.client().guest_memory().await.unwrap();
         observer.0.lock().clear();
         let (done_send, done_recv) = mpsc::channel();
-        let (writer, wrote_during_publication) = tracker.register(|| {
-            let writer = std::thread::spawn(move || {
-                second.write_at(0, &[42]).unwrap();
-                done_send.send(()).unwrap();
-            });
-            let completed = done_recv.recv_timeout(Duration::from_secs(5)).is_ok();
-            (writer, completed)
-        });
+        let (_registration, writer, wrote_during_publication) = tracker
+            .register(0..page, |registration| {
+                let writer = std::thread::spawn(move || {
+                    second.write_at(0, &[42]).unwrap();
+                    done_send.send(()).unwrap();
+                });
+                let completed = done_recv.recv_timeout(Duration::from_secs(5)).is_ok();
+                (registration, writer, completed)
+            })
+            .unwrap();
         writer.join().unwrap();
         assert!(wrote_during_publication);
         assert_eq!(first.read_plain::<u8>(0).unwrap(), 42);

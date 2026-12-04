@@ -1080,6 +1080,10 @@ mod tests {
         let page = sparse_mmap::SparseMapping::page_size() as u64;
         let range = MemoryRange::new(page..2 * page);
         let observer = Arc::new(Observer::default());
+        let tracker = WriteTracker::new(observer.clone());
+        let _registration = tracker
+            .register(std::ops::Range::from(range), |registration| registration)
+            .unwrap();
         let (manager, primary) = MappingManager::new_with_write_tracker(
             &spawn,
             range.end(),
@@ -1088,7 +1092,7 @@ mod tests {
                 supports_memory_fault_resolution: false,
                 supports_locking: true,
             },
-            Some(WriteTracker::new(observer.clone())),
+            Some(tracker),
         )
         .await
         .unwrap();

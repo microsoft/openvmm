@@ -1,8 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::cached::AccessScope;
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::Weak;
+use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use thiserror::Error;
 
 /// Observes completed external write attempts, including attempts that fail
@@ -10,8 +17,8 @@ use thiserror::Error;
 /// written prefix.
 ///
 /// Callbacks run inside the guest-memory RCU domain, before the writer returns.
-/// They should cheaply ignore unwatched ranges and invalidate matching
-/// observations. They must not reenter writes or registration, perform remote
+/// They are called only when an attempted write intersects a registered 4 KiB
+/// page. They must not reenter writes or registration, perform remote
 /// transport, or block on work waiting for this RCU reader. Callbacks must not
 /// panic, including when invoked while a backing operation is unwinding.
 pub trait WriteObserver: Send + Sync {
@@ -21,6 +28,8 @@ pub trait WriteObserver: Send + Sync {
 
 struct Inner {
     observer: Arc<dyn WriteObserver>,
+    bitmap: AtomicPtr<Bitmap>,
+    state: Mutex<BitmapState>,
 }
 
 /// External-write observation and an address-space translation.
@@ -28,7 +37,9 @@ struct Inner {
 /// Mediated writes and their callbacks run in the guest-memory RCU domain,
 /// without acquiring a registration lock. [`Self::register`] publishes an
 /// invalidation target and waits for a grace period before returning it.
-/// Observers own watch granularity, range filtering, and validity tokens.
+/// A sparse, RCU-protected bitmap filters unwatched pages before any observer
+/// call. Observers own validity tokens and retain a [`WriteRegistration`] until
+/// the corresponding observations have been invalidated.
 ///
 /// RCU can span backing fault handling. Callbacks, registration, and backing
 /// fault handlers must not form wait cycles. Initial integrations should use
@@ -47,25 +58,71 @@ impl std::fmt::Debug for WriteTracker {
     }
 }
 
-/// The translated write range cannot be represented.
+/// An invalid write-observation address or registration range.
 #[derive(Debug, Error)]
-#[error("write observer address overflow")]
-pub struct WriteTrackerError;
+pub enum WriteTrackerError {
+    /// An offset or exclusive end cannot be represented.
+    #[error("write observer address overflow")]
+    AddressOverflow,
+    /// A registration must cover a nonempty, ordered range.
+    #[error("write watch range must be nonempty and ordered")]
+    InvalidRange,
+}
+
+/// Keeps the intersecting 4 KiB pages eligible for write notifications.
+///
+/// Store this with the observer's published invalidation target. Drop it only
+/// after that target has been invalidated or removed. Overlapping registrations
+/// remain independently active; dropping the last one clears the page's bit.
+#[must_use = "retain the registration until its observations are invalidated"]
+pub struct WriteRegistration {
+    inner: Weak<Inner>,
+    pages: Range<u64>,
+}
+
+impl Drop for WriteRegistration {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            let mut state = inner.state.lock();
+            for page in self.pages.clone() {
+                let count = state.counts.get_mut(&page).expect("live registration");
+                *count -= 1;
+                if *count == 0 {
+                    state.counts.remove(&page);
+                    state
+                        .current
+                        .word(page)
+                        .fetch_and(!(1 << (page % u64::BITS as u64)), Ordering::Release);
+                }
+            }
+        }
+    }
+}
 
 impl WriteTracker {
-    /// Creates a tracker for an observer's address space.
+    /// Creates a tracker for an observer's address space, initially unwatched.
     pub fn new(observer: Arc<dyn WriteObserver>) -> Self {
+        let state = BitmapState::default();
+        let bitmap = AtomicPtr::new(Arc::as_ptr(&state.current).cast_mut());
         Self {
-            inner: Arc::new(Inner { observer }),
+            inner: Arc::new(Inner {
+                observer,
+                bitmap,
+                state: Mutex::new(state),
+            }),
             offset: 0,
         }
     }
 
-    /// Publishes an invalidation target, then waits for a write grace period.
+    /// Registers pages, publishes their target, then waits for a grace period.
     ///
-    /// `publish` must make the target visible to write callbacks before
-    /// returning, without holding locks needed by those callbacks across this
-    /// call. Do not expose the observation for use until this method returns.
+    /// `range` is relative to this descriptor. Every intersecting 4 KiB page is
+    /// registered, but callbacks still report the conservative write range.
+    ///
+    /// `publish` must retain the supplied registration with its invalidation
+    /// target and make that target visible to callbacks before returning.
+    /// Do not hold locks needed by callbacks across this call or expose the
+    /// observation for use until this method returns.
     /// The observer must also synchronize publication with its callback's
     /// lookup; the grace period does not make an unsynchronized registry safe.
     ///
@@ -75,19 +132,50 @@ impl WriteTracker {
     /// writes or capture an atomic snapshot: read bytes only after registration
     /// and validate the observation after reading.
     ///
-    /// Must not be called inside a guest-memory RCU scope, including a write
+    /// # Panics
+    ///
+    /// Panics if called inside a guest-memory RCU scope, including a write
     /// callback or [`crate::cached::with_access`].
-    pub fn register<T>(&self, publish: impl FnOnce() -> T) -> T {
-        let observation = publish();
+    pub fn register<T>(
+        &self,
+        range: Range<u64>,
+        publish: impl FnOnce(WriteRegistration) -> T,
+    ) -> Result<T, WriteTrackerError> {
+        if range.is_empty() {
+            return Err(WriteTrackerError::InvalidRange);
+        }
+        let start = self
+            .offset
+            .checked_add(range.start)
+            .ok_or(WriteTrackerError::AddressOverflow)?;
+        let end = self
+            .offset
+            .checked_add(range.end)
+            .ok_or(WriteTrackerError::AddressOverflow)?;
+        let pages = start / crate::PAGE_SIZE64..(end - 1) / crate::PAGE_SIZE64 + 1;
+        self.inner.state.lock().watch(&pages, &self.inner.bitmap);
+        let registration = WriteRegistration {
+            inner: Arc::downgrade(&self.inner),
+            pages,
+        };
+        let observation = publish(registration);
+        let mut retired = RetiredBitmaps {
+            inner: &self.inner,
+            bitmaps: std::mem::take(&mut self.inner.state.lock().retired),
+        };
         crate::rcu().synchronize_blocking();
-        observation
+        retired.bitmaps.clear();
+        Ok(observation)
     }
 
     /// Creates a descriptor whose address zero is `offset` in this descriptor.
     pub fn with_offset(&self, offset: u64) -> Result<Self, WriteTrackerError> {
         Ok(Self {
             inner: self.inner.clone(),
-            offset: self.offset.checked_add(offset).ok_or(WriteTrackerError)?,
+            offset: self
+                .offset
+                .checked_add(offset)
+                .ok_or(WriteTrackerError::AddressOverflow)?,
         })
     }
 
@@ -103,22 +191,32 @@ impl WriteTracker {
     /// instead keep both the memory operation and callback in one RCU scope.
     pub fn notify_write(&self, address: u64, len: usize) -> Result<(), WriteTrackerError> {
         if len != 0 {
-            let attempt = self.begin_write(address, len)?;
-            crate::rcu().run(|| drop(attempt));
+            crate::cached::with_access(|scope| {
+                drop(self.begin_write(scope, address, len)?);
+                Ok(())
+            })
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 
-    pub(crate) fn begin_write(
-        &self,
+    pub(crate) fn begin_write<'a>(
+        &'a self,
+        scope: &'a AccessScope,
         address: u64,
         len: usize,
-    ) -> Result<WriteAttempt<'_>, WriteTrackerError> {
-        let start = self.offset.checked_add(address).ok_or(WriteTrackerError)?;
-        let end = start.checked_add(len as u64).ok_or(WriteTrackerError)?;
+    ) -> Result<WriteAttempt<'a>, WriteTrackerError> {
+        let start = self
+            .offset
+            .checked_add(address)
+            .ok_or(WriteTrackerError::AddressOverflow)?;
+        let end = start
+            .checked_add(len as u64)
+            .ok_or(WriteTrackerError::AddressOverflow)?;
         Ok(WriteAttempt {
             tracker: self,
             range: start..end,
+            scope,
         })
     }
 }
@@ -126,12 +224,152 @@ impl WriteTracker {
 pub(crate) struct WriteAttempt<'a> {
     tracker: &'a WriteTracker,
     range: Range<u64>,
+    scope: &'a AccessScope,
 }
 
 impl Drop for WriteAttempt<'_> {
+    #[inline]
     fn drop(&mut self) {
-        // The caller keeps this attempt inside its RCU scope, even on unwind.
-        self.tracker.inner.observer.notify_write(self.range.clone());
+        if self
+            .tracker
+            .inner
+            .bitmap(self.scope)
+            .intersects(self.range.clone())
+        {
+            self.tracker.inner.observer.notify_write(self.range.clone());
+        }
+    }
+}
+
+// Each lazily allocated 512-byte chunk covers 16 MiB of guest addresses.
+const WORDS_PER_CHUNK: usize = 64;
+const PAGES_PER_CHUNK: u64 = WORDS_PER_CHUNK as u64 * u64::BITS as u64;
+
+#[derive(Clone)]
+struct BitmapChunk {
+    index: u64,
+    words: Arc<[AtomicU64; WORDS_PER_CHUNK]>,
+}
+
+#[derive(Default)]
+struct Bitmap {
+    chunks: Vec<BitmapChunk>,
+}
+
+impl Bitmap {
+    fn word(&self, page: u64) -> &AtomicU64 {
+        let index = self
+            .chunks
+            .binary_search_by_key(&(page / PAGES_PER_CHUNK), |chunk| chunk.index)
+            .expect("registered bitmap chunk");
+        &self.chunks[index].words[((page % PAGES_PER_CHUNK) / u64::BITS as u64) as usize]
+    }
+
+    #[inline]
+    fn intersects(&self, range: Range<u64>) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        let first = range.start / crate::PAGE_SIZE64;
+        let last = (range.end - 1) / crate::PAGE_SIZE64;
+        let start = self
+            .chunks
+            .partition_point(|chunk| chunk.index < first / PAGES_PER_CHUNK);
+        for chunk in &self.chunks[start..] {
+            if chunk.index > last / PAGES_PER_CHUNK {
+                break;
+            }
+            let base = chunk.index * PAGES_PER_CHUNK;
+            let lo = first.max(base) - base;
+            let hi = last.min(base + PAGES_PER_CHUNK - 1) - base;
+            for word in lo / u64::BITS as u64..=hi / u64::BITS as u64 {
+                let left = if word == lo / u64::BITS as u64 {
+                    lo % u64::BITS as u64
+                } else {
+                    0
+                };
+                let right = if word == hi / u64::BITS as u64 {
+                    hi % u64::BITS as u64
+                } else {
+                    u64::BITS as u64 - 1
+                };
+                let mask = (u64::MAX << left) & (u64::MAX >> (u64::BITS as u64 - 1 - right));
+                if chunk.words[word as usize].load(Ordering::Acquire) & mask != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct BitmapState {
+    current: Arc<Bitmap>,
+    retired: Vec<Arc<Bitmap>>,
+    counts: BTreeMap<u64, usize>,
+}
+
+impl BitmapState {
+    fn watch(&mut self, pages: &Range<u64>, bitmap: &AtomicPtr<Bitmap>) {
+        let mut replacement = None;
+        for index in pages.start / PAGES_PER_CHUNK..=(pages.end - 1) / PAGES_PER_CHUNK {
+            if self
+                .current
+                .chunks
+                .binary_search_by_key(&index, |c| c.index)
+                .is_err()
+            {
+                let chunks = replacement.get_or_insert_with(|| self.current.chunks.clone());
+                let slot = chunks.partition_point(|chunk| chunk.index < index);
+                chunks.insert(
+                    slot,
+                    BitmapChunk {
+                        index,
+                        words: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+                    },
+                );
+            }
+        }
+        if let Some(chunks) = replacement {
+            let next = Arc::new(Bitmap { chunks });
+            bitmap.store(Arc::as_ptr(&next).cast_mut(), Ordering::Release);
+            self.retired
+                .push(std::mem::replace(&mut self.current, next));
+        }
+        for page in pages.clone() {
+            let count = self.counts.entry(page).or_default();
+            *count = count
+                .checked_add(1)
+                .expect("live registrations fit in usize");
+            self.current
+                .word(page)
+                .fetch_or(1 << (page % u64::BITS as u64), Ordering::Release);
+        }
+    }
+}
+
+impl Inner {
+    #[inline]
+    fn bitmap<'a>(&'a self, _scope: &'a AccessScope) -> &'a Bitmap {
+        // SAFETY: scope proves this thread is in the guest-memory RCU domain.
+        // Published directories remain owned until a subsequent grace period.
+        unsafe { &*self.bitmap.load(Ordering::Acquire) }
+    }
+}
+
+struct RetiredBitmaps<'a> {
+    inner: &'a Inner,
+    bitmaps: Vec<Arc<Bitmap>>,
+}
+
+impl Drop for RetiredBitmaps<'_> {
+    fn drop(&mut self) {
+        // A panic before the grace period completes must not free old readers'
+        // directories. A later successful registration can reclaim them.
+        if !self.bitmaps.is_empty() {
+            self.inner.state.lock().retired.append(&mut self.bitmaps);
+        }
     }
 }
 
