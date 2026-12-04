@@ -1053,6 +1053,8 @@ pub mod options {
         pub with_psp: bool,
         /// Whether the VM exposes the Hyper-V guest watchdog device.
         pub with_guest_watchdog: bool,
+        /// Whether the VM exposes the standalone VM Generation ID device.
+        pub with_generation_id: bool,
         /// Global system interrupt (GSI) for the ACPI power button, if present.
         pub acpi_power_button_gsi: Option<u32>,
         /// Whether the VM exposes an i440BX Host-PCI Bridge (Gen1 legacy PCI bus).

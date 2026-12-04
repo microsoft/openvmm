@@ -234,19 +234,28 @@ pub mod generation_id {
     use vm_resource::ResourceId;
     use vm_resource::kind::ChipsetDeviceHandleKind;
 
-    /// Guest physical address of the generation ID page for x86 Linux direct
-    /// boot, in the x86 architectural reserved zone `[0xfe00_0000, 4 GiB)`.
+    /// Guest physical address of the generation ID page for Linux direct
+    /// boot, in the architectural reserved zone of both x86_64
+    /// (`[0xfe00_0000, 4 GiB)`) and AArch64 (`[0xef00_0000, 4 GiB)`).
     /// Saved VMs depend on it (the guest's DSDT and `vmgenid` driver keep it),
     /// so it must not change.
-    pub const X86_DIRECT_BOOT_GENERATION_ID_GPA: u32 = 0xfed3_e000;
+    pub const DIRECT_BOOT_GENERATION_ID_GPA: u32 = 0xfed3_e000;
 
     /// Size of the page that backs the generation ID buffer.
     pub const GENERATION_ID_PAGE_SIZE: u32 = 0x1000;
 
+    /// The x86_64 ACPI GPE0 bit used to notify the guest of a generation ID
+    /// change, matching Hyper-V's UEFI firmware.
+    pub const GENERATION_ID_GPE0_BIT_X64: u32 = 0;
+
+    /// The AArch64 GIC SPI index (INTID 35) used to notify the guest of a
+    /// generation ID change, matching Hyper-V's UEFI firmware.
+    pub const GENERATION_ID_SPI_AARCH64: u32 = 3;
+
     // Keep the page in the reserved zone and clear of the other fixed-address
     // platform devices in it.
     const _: () = {
-        const START: u64 = X86_DIRECT_BOOT_GENERATION_ID_GPA as u64;
+        const START: u64 = DIRECT_BOOT_GENERATION_ID_GPA as u64;
         const END: u64 = START + GENERATION_ID_PAGE_SIZE as u64;
         const fn overlaps(base: u64, len: u64) -> bool {
             START < base + len && base < END
@@ -259,7 +268,17 @@ pub mod generation_id {
         assert!(!overlaps(0xfed3_f000, 0x1000)); // battery
         assert!(!overlaps(0xfed4_0000, 0x5000)); // TPM
         assert!(!overlaps(0xfee0_0000, 0x10_0000)); // LAPIC
+        assert!(!overlaps(0xffff_0000, 0x1_0000)); // AArch64 GIC distributor
     };
+
+    /// How the standalone generation ID device notifies the guest.
+    #[derive(MeshPayload)]
+    pub enum GenerationIdNotify {
+        /// An ACPI GPE0 bit (x86_64).
+        Gpe0(u32),
+        /// A line in the platform's IRQ line set (a GIC SPI index on AArch64).
+        Irq(u32),
+    }
 
     /// A handle to a standalone VM Generation ID device.
     #[derive(MeshPayload)]
@@ -268,6 +287,8 @@ pub mod generation_id {
         pub initial_generation_id: [u8; 16],
         /// Channel to receive host-requested generation ID updates.
         pub generation_id_recv: mesh::Receiver<[u8; 16]>,
+        /// The interrupt used to notify the guest of a new generation ID.
+        pub notify: GenerationIdNotify,
     }
 
     impl ResourceId<ChipsetDeviceHandleKind> for GenerationIdDeviceHandle {

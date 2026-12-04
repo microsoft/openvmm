@@ -479,7 +479,7 @@ impl Dsdt {
 
     /// Add a VM Generation ID device (Microsoft "Virtual Machine Generation
     /// ID" specification) whose 16-byte ID lives in a `len`-byte buffer at
-    /// `gpa`, plus the x86 GPE0 handler that notifies it:
+    /// `gpa`, plus the handler that notifies it:
     /// ```text
     /// Device(\_SB.GENC)
     /// {
@@ -489,15 +489,31 @@ impl Dsdt {
     ///     Name(_CRS, ResourceTemplate() { Memory32Fixed(ReadOnly, <gpa>, <len>) })
     ///     Method(ADDR, 0) { Return(Package(2) { <gpa>, 0 }) }
     /// }
+    ///
+    /// // GenerationIdNotification::Gpe0(xx)
     /// Scope(\_GPE)
     /// {
-    ///     Method(_Exx) { Notify(\_SB.GENC, 0x80) } // xx = gpe0_bit
+    ///     Method(_Exx) { Notify(\_SB.GENC, 0x80) }
+    /// }
+    ///
+    /// // GenerationIdNotification::Ged(gsi)
+    /// Device(\_SB.GNED)
+    /// {
+    ///     Name(_HID, "ACPI0013")
+    ///     Name(_UID, 2)
+    ///     Name(_CRS, ResourceTemplate()
+    ///     {
+    ///         Interrupt(ResourceConsumer, Edge, ActiveHigh, Exclusive) { <gsi> }
+    ///     })
+    ///     Method(_EVT, 1) { Notify(\_SB.GENC, 0x80) }
     /// }
     /// ```
     /// `VM_Gen_Counter` is the compatible ID required by the specification;
     /// Linux binds its `vmgenid` driver via `VMGENCTR` and finds the buffer via
-    /// `ADDR`. `_CRS` makes the guest reserve the buffer's range.
-    pub fn add_generation_id(&mut self, gpa: u32, len: u32, gpe0_bit: u8) {
+    /// `ADDR`. `_CRS` makes the guest reserve the buffer's range. The device
+    /// pulses its interrupt without a status register, so the GED interrupt
+    /// must be edge-triggered.
+    pub fn add_generation_id(&mut self, gpa: u32, len: u32, notify: GenerationIdNotification) {
         let mut genc = Device::new(b"\\_SB.GENC");
         genc.add_object(&NamedString::new(b"_HID", b"MSFT1002"));
         let cids: [&[u8]; 2] = [b"VM_Gen_Counter", b"VMGENCTR"];
@@ -528,21 +544,51 @@ impl Dsdt {
         genc.add_object(&addr);
         self.add_object(&genc);
 
-        let hex = b"0123456789ABCDEF";
-        let mut gpe_method = Method::new(&[
-            b'_',
-            b'E',
-            hex[(gpe0_bit >> 4) as usize],
-            hex[(gpe0_bit & 0xf) as usize],
-        ]);
-        gpe_method.add_operation(&NotifyOp {
+        let notify_genc = NotifyOp {
             object: encode_name(b"\\_SB.GENC"),
             value: encode_integer(0x80),
-        });
-        let mut gpe = Scope::new(b"\\_GPE");
-        gpe.add_object(&gpe_method);
-        self.add_object(&gpe);
+        };
+        match notify {
+            GenerationIdNotification::Gpe0(gpe0_bit) => {
+                let hex = b"0123456789ABCDEF";
+                let mut gpe_method = Method::new(&[
+                    b'_',
+                    b'E',
+                    hex[(gpe0_bit >> 4) as usize],
+                    hex[(gpe0_bit & 0xf) as usize],
+                ]);
+                gpe_method.add_operation(&notify_genc);
+                let mut gpe = Scope::new(b"\\_GPE");
+                gpe.add_object(&gpe_method);
+                self.add_object(&gpe);
+            }
+            GenerationIdNotification::Ged(gsi) => {
+                let mut ged = Device::new(b"\\_SB.GNED");
+                ged.add_object(&NamedString::new(b"_HID", b"ACPI0013"));
+                ged.add_object(&NamedInteger::new(b"_UID", 2));
+                let mut interrupt = Interrupt::new(gsi);
+                interrupt.is_edge_triggered = true;
+                let mut crs = CurrentResourceSettings::new();
+                crs.add_resource(&interrupt);
+                ged.add_object(&crs);
+                let mut event = Method::new(b"_EVT");
+                event.set_arg_count(1);
+                event.add_operation(&notify_genc);
+                ged.add_object(&event);
+                self.add_object(&ged);
+            }
+        }
     }
+}
+
+/// How the guest is notified of a VM Generation ID change; see
+/// [`Dsdt::add_generation_id`].
+pub enum GenerationIdNotification {
+    /// An x86 GPE0 bit, handled by `\_GPE._Exx`.
+    Gpe0(u8),
+    /// An edge-triggered, active-high interrupt (GSIV), handled by a Generic
+    /// Event Device.
+    Ged(u32),
 }
 
 #[cfg(test)]
@@ -610,7 +656,7 @@ mod tests {
     #[test]
     fn verify_generation_id() {
         let mut dsdt = Dsdt::new();
-        dsdt.add_generation_id(0xfed3_e000, 0x1000, 0);
+        dsdt.add_generation_id(0xfed3_e000, 0x1000, GenerationIdNotification::Gpe0(0));
         let bytes = dsdt.to_bytes();
         verify_header(&bytes);
         let body = &bytes[36..];
@@ -645,6 +691,29 @@ mod tests {
             0x80, // Notify(\_SB.GENC, 0x80)
         ];
         assert!(body.ends_with(&gpe));
+    }
+
+    #[test]
+    fn verify_generation_id_ged() {
+        let mut dsdt = Dsdt::new();
+        dsdt.add_generation_id(0xfed3_e000, 0x1000, GenerationIdNotification::Ged(35));
+        let bytes = dsdt.to_bytes();
+        verify_header(&bytes);
+        let body = &bytes[36..];
+
+        let hid = b"\x08_HID\x0dACPI0013\x00";
+        assert!(body.windows(hid.len()).any(|w| w == hid));
+        let ged = [
+            0x08, b'_', b'U', b'I', b'D', 0x0a, 0x02, // Name(_UID, 2)
+            0x08, b'_', b'C', b'R', b'S', 0x11, 0x0e, 0x0a, 0x0b, // Name(_CRS, Buffer(11)
+            0x89, 0x06, 0x00, 0x03, 0x01, 0x23, 0x00, 0x00, 0x00, // Interrupt(Edge) {35}
+            0x79, 0x00, // EndTag
+            0x14, 0x13, b'_', b'E', b'V', b'T', 0x01, // Method(_EVT, 1)
+            0x86, b'\\', 0x2e, b'_', b'S', b'B', b'_', b'G', b'E', b'N', b'C', 0x0a,
+            0x80, // Notify(\_SB.GENC, 0x80)
+        ];
+        assert!(body.ends_with(&ged));
+        assert!(!body.windows(4).any(|w| w == b"_GPE"));
     }
 
     #[test]

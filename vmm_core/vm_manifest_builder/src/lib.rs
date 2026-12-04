@@ -23,7 +23,10 @@ use chipset_resources::acpi_power_button::PowerButtonRpc;
 use chipset_resources::battery::BatteryDeviceHandleAArch64;
 use chipset_resources::battery::BatteryDeviceHandleX64;
 use chipset_resources::battery::HostBatteryUpdate;
+use chipset_resources::generation_id::GENERATION_ID_GPE0_BIT_X64;
+use chipset_resources::generation_id::GENERATION_ID_SPI_AARCH64;
 use chipset_resources::generation_id::GenerationIdDeviceHandle;
+use chipset_resources::generation_id::GenerationIdNotify;
 use chipset_resources::hyperv_guest_watchdog::DEFAULT_WDAT_PORT_BASE;
 use chipset_resources::hyperv_guest_watchdog::HyperVGuestWatchdogDeviceHandle;
 use chipset_resources::i440bx_host_pci_bridge::I440BX_HOST_PCI_BRIDGE_BDF;
@@ -377,7 +380,7 @@ impl VmManifestBuilder {
     ///
     /// - [`BaseChipsetType::HypervGen2Uefi`]: connects the channel to the UEFI
     ///   helper device, which hosts the generation ID.
-    /// - x86_64 [`BaseChipsetType::UnenlightenedLinuxDirect`] and
+    /// - [`BaseChipsetType::UnenlightenedLinuxDirect`] and
     ///   [`BaseChipsetType::HyperVGen2LinuxDirect`]: adds a standalone
     ///   generation ID device, whose buffer the platform maps and describes in
     ///   the ACPI tables.
@@ -505,6 +508,7 @@ impl VmManifestBuilder {
                 with_generic_isa_dma: false,
                 with_psp: false,
                 with_guest_watchdog: false,
+                with_generation_id: false,
                 acpi_power_button_gsi: None,
                 with_i440bx_host_pci_bridge: false,
                 dt_com_ports: [false; 4],
@@ -608,8 +612,8 @@ impl VmManifestBuilder {
                 if self.guest_watchdog {
                     result.attach_guest_watchdog();
                 }
-                if is_x86 && let Some(recv) = self.generation_id_recv {
-                    result.attach_generation_id(recv);
+                if let Some(recv) = self.generation_id_recv {
+                    result.attach_generation_id(self.arch, recv);
                 }
             }
             BaseChipsetType::EnlightenedLinuxDirect => {
@@ -711,8 +715,8 @@ impl VmManifestBuilder {
                         uefi.generation_id_recv = recv;
                     }
                     result.attach_uefi(uefi);
-                } else if is_x86 && let Some(recv) = self.generation_id_recv {
-                    result.attach_generation_id(recv);
+                } else if let Some(recv) = self.generation_id_recv {
+                    result.attach_generation_id(self.arch, recv);
                 }
             }
             BaseChipsetType::HclHost => {
@@ -866,17 +870,27 @@ impl VmChipsetResult {
         self
     }
 
-    fn attach_generation_id(&mut self, generation_id_recv: mesh::Receiver<[u8; 16]>) -> &mut Self {
+    fn attach_generation_id(
+        &mut self,
+        arch: MachineArch,
+        generation_id_recv: mesh::Receiver<[u8; 16]>,
+    ) -> &mut Self {
         let mut initial_generation_id = [0; 16];
         getrandom::fill(&mut initial_generation_id).expect("rng failure");
+        let notify = match arch {
+            MachineArch::X86_64 => GenerationIdNotify::Gpe0(GENERATION_ID_GPE0_BIT_X64),
+            MachineArch::Aarch64 => GenerationIdNotify::Irq(GENERATION_ID_SPI_AARCH64),
+        };
         self.chipset_devices.push(ChipsetDeviceHandle {
             name: "generation_id".to_owned(),
             resource: GenerationIdDeviceHandle {
                 initial_generation_id,
                 generation_id_recv,
+                notify,
             }
             .into_resource(),
         });
+        self.capabilities.with_generation_id = true;
         self
     }
 
@@ -1417,7 +1431,7 @@ mod tests {
     }
 
     #[test]
-    fn generation_id_attaches_standalone_device_only_for_x86_direct_boot() {
+    fn generation_id_attaches_standalone_device_only_for_direct_boot() {
         let count = |builder: VmManifestBuilder| {
             builder
                 .with_generation_id(mesh::channel().1)
@@ -1431,7 +1445,7 @@ mod tests {
         let direct = |arch| VmManifestBuilder::new(BaseChipsetType::HyperVGen2LinuxDirect, arch);
 
         assert_eq!(count(direct(MachineArch::X86_64)), 1);
-        assert_eq!(count(direct(MachineArch::Aarch64)), 0);
+        assert_eq!(count(direct(MachineArch::Aarch64)), 1);
         // UEFI hosts the generation ID in the UEFI device instead.
         assert_eq!(count(uefi_builder(MachineArch::X86_64)), 0);
     }

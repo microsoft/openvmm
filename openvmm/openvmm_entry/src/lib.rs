@@ -1416,8 +1416,9 @@ async fn vm_config_from_command_line(
 
     // The VM worker sends a new generation ID on this channel when the VM is
     // created from a snapshot. IGVM guests build their own platform
-    // description, so they are excluded.
-    let generation_id_send = if opt.igvm.is_none() {
+    // description, and device-tree Linux has no description of the device, so
+    // they are excluded.
+    let generation_id_send = if opt.igvm.is_none() && !opt.device_tree {
         let (send, recv) = mesh::channel();
         chipset = chipset.with_generation_id(recv);
         Some(send)

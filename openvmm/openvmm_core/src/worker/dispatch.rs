@@ -39,9 +39,8 @@ use chipset_device_resources::IRQ_LINE_SET;
 use chipset_resources::LEGACY_CHIPSET_PCI_BUS_NAME;
 use chipset_resources::acpi_power_button::ACPI_POWER_BUTTON_MMIO_BASE;
 use chipset_resources::cmos_rtc_time_source::SystemTimeClockHandle;
+use chipset_resources::generation_id::DIRECT_BOOT_GENERATION_ID_GPA;
 use chipset_resources::generation_id::GENERATION_ID_PAGE_SIZE;
-use chipset_resources::generation_id::GenerationIdDeviceHandle;
-use chipset_resources::generation_id::X86_DIRECT_BOOT_GENERATION_ID_GPA;
 use cxl_spec::CXL_COMPONENT_REGISTERS_SIZE_BYTES;
 use debug_ptr::DebugPtr;
 use disk_backend::Disk;
@@ -133,7 +132,6 @@ use vm_loader::InitialLoad;
 use vm_loader::initial_regs::initial_regs;
 use vm_resource::IntoResource;
 use vm_resource::Resource;
-use vm_resource::ResourceId;
 use vm_resource::ResourceResolver;
 use vm_resource::kind::DiskHandleKind;
 use vm_resource::kind::KeyboardInputHandleKind;
@@ -945,9 +943,6 @@ struct LoadedVmInner {
     /// ((device, function), interrupt)
     #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
     pci_legacy_interrupts: Vec<((u8, Option<u8>), u32)>,
-    /// GPA of the standalone generation ID buffer, if that device is present.
-    #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
-    generation_id_gpa: Option<u32>,
     _generation_id_page: Option<GenerationIdPage>,
     firmware_event_send: Option<mesh::Sender<get_resources::ged::FirmwareEvent>>,
 
@@ -2180,16 +2175,13 @@ impl InitializedVm {
             }
         };
 
-        // The standalone generation ID device (x86 Linux direct boot) has no
+        // The standalone generation ID device (Linux direct boot) has no
         // firmware to provide its buffer, so map a dedicated host page for it
         // and describe it in the DSDT.
-        let generation_id_gpa = cfg
-            .chipset_devices
-            .iter()
-            .any(|dev| dev.resource.id() == GenerationIdDeviceHandle::ID)
-            .then_some(X86_DIRECT_BOOT_GENERATION_ID_GPA);
-        let generation_id_page = generation_id_gpa
-            .map(|gpa| map_generation_id_page(&mapper, gpa))
+        let generation_id_page = cfg
+            .chipset_capabilities
+            .with_generation_id
+            .then(|| map_generation_id_page(&mapper, DIRECT_BOOT_GENERATION_ID_GPA))
             .transpose()?;
         if let Some(page) = &generation_id_page {
             resolver.add_resolver(generation_id::resolver::GenerationIdResolver::new(
@@ -3391,7 +3383,6 @@ impl InitializedVm {
                 virtio_mmio_devices,
                 chipset_mmio,
                 pci_legacy_interrupts,
-                generation_id_gpa,
                 _generation_id_page: generation_id_page,
                 igvm_file,
                 next_igvm_file: None,
@@ -3612,7 +3603,6 @@ impl LoadedVmInner {
                                     &self.chipset_mmio,
                                     &self.virtio_mmio_devices,
                                     &self.pci_legacy_interrupts,
-                                    self.generation_id_gpa,
                                 )
                             });
 
@@ -4769,7 +4759,6 @@ fn add_devices_to_dsdt_x64(
     chipset_mmio: &ChipsetMmioRanges,
     virtio_mmio_devices: &[VirtioMmioResource],
     pci_legacy_interrupts: &[((u8, Option<u8>), u32)], // ((device, function), interrupt)
-    generation_id_gpa: Option<u32>,
 ) {
     dsdt.add_apic();
     if let Some(gsi) = capabilities.acpi_power_button_gsi {
@@ -4813,11 +4802,13 @@ fn add_devices_to_dsdt_x64(
     }
     dsdt.add_rtc();
 
-    if let Some(gpa) = generation_id_gpa {
+    if capabilities.with_generation_id {
         dsdt.add_generation_id(
-            gpa,
+            DIRECT_BOOT_GENERATION_ID_GPA,
             GENERATION_ID_PAGE_SIZE,
-            generation_id::resolver::GPE0_LINE_GENERATION_ID as u8,
+            dsdt::GenerationIdNotification::Gpe0(
+                chipset_resources::generation_id::GENERATION_ID_GPE0_BIT_X64 as u8,
+            ),
         );
     }
 }
@@ -4879,6 +4870,15 @@ fn add_devices_to_dsdt_arm64(
     }
     for (index, resources) in virtio_mmio_devices.iter().enumerate() {
         dsdt.add_object(&resources.acpi_device(index));
+    }
+    if capabilities.with_generation_id {
+        dsdt.add_generation_id(
+            DIRECT_BOOT_GENERATION_ID_GPA,
+            GENERATION_ID_PAGE_SIZE,
+            dsdt::GenerationIdNotification::Ged(
+                32 + chipset_resources::generation_id::GENERATION_ID_SPI_AARCH64,
+            ),
+        );
     }
     // VMBus GIC INTID (PPI 2 = INTID 16 + 2 = 18), matching the DT path.
     const VMBUS_INTID: u32 = openvmm_defs::config::DEFAULT_VMBUS_PPI;
@@ -4951,6 +4951,7 @@ mod firmware_tests {
             with_generic_isa_dma: false,
             with_psp: false,
             with_guest_watchdog: false,
+            with_generation_id: false,
             acpi_power_button_gsi: None,
             with_i440bx_host_pci_bridge: false,
             dt_com_ports: [false; 4],
@@ -4990,7 +4991,7 @@ mod firmware_tests {
                 ),
                 guest_arch = "x86_64" => add_devices_to_dsdt_x64(
                     &mut dsdt, &BaseChipsetManifest::empty(), &capabilities,
-                    false, false, &chipset_mmio, &devices, &[], None,
+                    false, false, &chipset_mmio, &devices, &[],
                 ),
             }
             let dsdt = dsdt.to_bytes();
@@ -5031,6 +5032,7 @@ mod firmware_tests {
             with_generic_isa_dma: false,
             with_psp: false,
             with_guest_watchdog: false,
+            with_generation_id: false,
             acpi_power_button_gsi: None,
             with_i440bx_host_pci_bridge: false,
             dt_com_ports: [true, true, false, true],

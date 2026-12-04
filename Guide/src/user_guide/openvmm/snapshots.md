@@ -111,12 +111,13 @@ random numbers until its next periodic reseed. To prevent this, a VM created
 with `--restore-snapshot` starts a new *VM generation*: OpenVMM installs a new
 VM Generation ID and notifies the guest, and the guest's `vmgenid` driver
 reseeds the kernel RNG immediately. UEFI guests get the VM Generation ID
-device from the firmware; x86_64 Linux direct-boot guests get it from OpenVMM.
+device from the firmware; Linux direct-boot guests that use ACPI get it from
+OpenVMM.
 
 This protection has limits:
 
 - It is not provided for IGVM (including OpenHCL), PCAT, isolated (e.g. SNP)
-  direct-boot, or ARM64 direct-boot VMs.
+  direct-boot, or ARM64 `--device-tree` direct-boot VMs.
 - The guest must have an active VM Generation ID driver (Linux 5.18+ with
   `CONFIG_VMGENID`).
 - For direct boot, the snapshot must have been saved by a version of OpenVMM

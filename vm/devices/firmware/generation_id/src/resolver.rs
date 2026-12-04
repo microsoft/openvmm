@@ -6,16 +6,14 @@
 use crate::GenerationIdRuntimeDeps;
 use crate::device::GenerationIdDevice;
 use chipset_device_resources::GPE0_LINE_SET;
+use chipset_device_resources::IRQ_LINE_SET;
 use chipset_device_resources::ResolveChipsetDeviceHandleParams;
 use chipset_device_resources::ResolvedChipsetDevice;
 use chipset_resources::generation_id::GenerationIdDeviceHandle;
+use chipset_resources::generation_id::GenerationIdNotify;
 use guestmem::GuestMemory;
 use vm_resource::ResolveResource;
 use vm_resource::kind::ChipsetDeviceHandleKind;
-
-/// The ACPI GPE0 bit used to notify the guest of a generation ID change. This
-/// must match the `\_GPE._Exx` method in the DSDT.
-pub const GPE0_LINE_GENERATION_ID: u32 = 0;
 
 /// A resolver for standalone generation ID devices. The platform registers it
 /// with the host view of the buffer it maps into the guest.
@@ -43,12 +41,13 @@ impl ResolveResource<ChipsetDeviceHandleKind, GenerationIdDeviceHandle> for Gene
         let GenerationIdDeviceHandle {
             initial_generation_id,
             generation_id_recv,
+            notify,
         } = resource;
 
-        let notify_interrupt =
-            input
-                .configure
-                .new_line(GPE0_LINE_SET, "genid", GPE0_LINE_GENERATION_ID);
+        let notify_interrupt = match notify {
+            GenerationIdNotify::Gpe0(bit) => input.configure.new_line(GPE0_LINE_SET, "genid", bit),
+            GenerationIdNotify::Irq(line) => input.configure.new_line(IRQ_LINE_SET, "genid", line),
+        };
         // Publish a new ID (e.g. after a snapshot restore) before guest code
         // runs.
         input.configure.start_before_processors();
