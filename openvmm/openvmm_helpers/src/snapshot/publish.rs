@@ -350,6 +350,37 @@ mod tests {
         assert_eq!(std::fs::read(snap_dir.join("sentinel")).unwrap(), b"keep");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_snapshot_follows_a_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mem_path = dir.path().join("memory.bin");
+        std::fs::write(&mem_path, vec![0xa5_u8; 1024]).unwrap();
+
+        write_snapshot(&link.join("snap"), &test_manifest(), b"state", &mem_path).unwrap();
+        assert_eq!(
+            std::fs::read(target.join("snap").join(MEMORY_FILE_NAME)).unwrap(),
+            vec![0xa5_u8; 1024]
+        );
+
+        // The destination itself is still checked without following a link.
+        let missing = dir.path().join("missing");
+        std::os::unix::fs::symlink(&missing, target.join("dangling")).unwrap();
+        let err = write_snapshot(
+            &link.join("dangling"),
+            &test_manifest(),
+            b"state",
+            &mem_path,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert!(!missing.exists());
+    }
+
     #[test]
     fn publish_does_not_replace_destination_created_after_staging() {
         let dir = tempfile::tempdir().unwrap();
