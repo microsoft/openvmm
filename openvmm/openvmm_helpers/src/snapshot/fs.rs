@@ -42,8 +42,10 @@ pub(super) fn ensure_path_absent(path: &Path, description: &str) -> anyhow::Resu
     Ok(())
 }
 
+/// Checks that `path` is a directory, following a symbolic link there, as the
+/// path's other components are followed.
 pub(super) fn validate_directory(path: &Path, description: &str) -> anyhow::Result<()> {
-    let metadata = fs_err::symlink_metadata(path)
+    let metadata = fs_err::metadata(path)
         .with_context(|| format!("failed to inspect {description} {}", path.display()))?;
     anyhow::ensure!(
         metadata.file_type().is_dir(),
