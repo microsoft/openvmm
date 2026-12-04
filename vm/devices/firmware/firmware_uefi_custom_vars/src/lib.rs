@@ -137,7 +137,7 @@ pub struct X509Cert(pub Vec<u8>);
 
 impl std::fmt::Debug for X509Cert {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("X509Cert").field(&"[..]").finish()
+        f.debug_tuple("X509Cert").finish_non_exhaustive()
     }
 }
 
@@ -147,7 +147,9 @@ pub struct Sha256Digest(pub [u8; 32]);
 impl std::fmt::Debug for Sha256Digest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Sha256Digest")
-            .field(&self.0.map(|b| format!("{:02x?}", b)).join(""))
+            .field(&std::fmt::from_fn(|f| {
+                self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+            }))
             .finish()
     }
 }

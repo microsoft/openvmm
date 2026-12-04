@@ -61,7 +61,8 @@
 //! - The **cache** accumulates dirty 4 KiB metadata pages (BAT entries,
 //!   sector bitmap bits). On commit, pages are sent to the log task.
 //! - The **log task** writes WAL entries to the circular log region and
-//!   publishes `logged_lsn`.
+//!   publishes `logged_lsn`. It queues batches until their WAL is durable
+//!   before dispatching them to the apply task.
 //! - The **apply task** writes logged pages to their final file offsets
 //!   and publishes `applied_lsn`.
 //! - A permit semaphore limits in-flight pages for backpressure. A flush
@@ -115,10 +116,13 @@ pub(crate) mod space;
 pub(crate) mod trim;
 
 pub use create::CreateParams;
+pub use create::DiskType;
+pub use create::VhdxParent;
 pub use create::create;
 pub use error::CreateError;
 pub use error::InvalidFormatReason;
 pub use error::OpenError;
+pub use error::OpenErrorKind;
 pub use error::VhdxIoError;
 pub use error::VhdxIoErrorKind;
 pub use io::ReadIoGuard;
@@ -128,6 +132,7 @@ pub use io::WriteRange;
 pub use locator::LocatorKeyValue;
 pub use locator::ParentLocator;
 pub use locator::ParentPaths;
+pub use locator::VhdxParentError;
 pub use open::VhdxBuilder;
 pub use open::VhdxFile;
 pub use trim::TrimMode;
@@ -151,6 +156,13 @@ mod tests;
 /// This trait is **not** dyn-compatible due to `impl Future` return types.
 /// When dynamic dispatch is needed (e.g. `disk_backend` integration),
 /// create a separate dyn-compatible wrapper trait with a blanket impl.
+///
+/// # Cancellation
+///
+/// File I/O futures are not required to be cancellation-safe. Callers must
+/// drive submitted I/O to completion rather than dropping its future;
+/// a backend may abort the process if an in-flight operation is dropped.
+/// Cancel at boundaries where no file I/O is outstanding instead.
 pub trait AsyncFile: Send + Sync {
     /// Buffer type for owned I/O operations.
     ///

@@ -14,7 +14,7 @@ use vm_resource::ResourceResolver;
 use vm_resource::declare_static_async_resolver;
 use vm_resource::kind::VirtioDeviceHandle;
 
-/// Resolver for virtio-pmem devices.
+/// Resolver for virtio-net devices.
 pub struct VirtioNetResolver;
 
 declare_static_async_resolver! {
@@ -37,6 +37,7 @@ impl AsyncResolveResource<VirtioDeviceHandle, VirtioNetHandle> for VirtioNetReso
         if let Some(max_queues) = resource.max_queues {
             builder = builder.max_queues(max_queues);
         }
+        builder = builder.enable_rx_gso(resource.enable_rx_gso);
 
         let endpoint = resolver
             .resolve(

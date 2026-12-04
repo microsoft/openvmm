@@ -11,6 +11,8 @@ use crate::socket::PolledSocket;
 use crate::task::Spawn;
 use crate::task::with_current_task_metadata;
 use crate::timer::Instant;
+use crate::timer::PolledTimer;
+use crate::wait::PolledWait;
 use futures::AsyncReadExt;
 use futures::AsyncWriteExt;
 use futures::FutureExt;
@@ -24,7 +26,10 @@ use std::os::unix::prelude::*;
 #[cfg(windows)]
 use std::os::windows::prelude::*;
 use std::sync::Arc;
+use std::task::Context;
 use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 use std::time::Duration;
 use unix_socket::UnixListener;
 use unix_socket::UnixStream;
@@ -134,12 +139,11 @@ async fn pend_once() {
 /// Runs wait-related tests.
 pub async fn wait_tests(driver: impl Driver) {
     let event = Event::new();
-    #[cfg(windows)]
-    let mut poller = driver
-        .new_dyn_wait(event.as_handle().as_raw_handle())
-        .unwrap();
-    #[cfg(unix)]
-    let mut poller = driver.new_dyn_wait(event.as_fd().as_raw_fd(), 8).unwrap();
+    let mut poller = cfg_select! {
+        windows => driver.new_dyn_wait(event.as_handle().as_raw_handle()),
+        unix => driver.new_dyn_wait(event.as_fd().as_raw_fd(), 8),
+    }
+    .unwrap();
     let mut op = poll_fn(|cx| poller.poll_wait(cx));
     assert!(futures::poll!(&mut op).is_pending());
     pend_once().await;
@@ -147,8 +151,10 @@ pub async fn wait_tests(driver: impl Driver) {
     op.await.unwrap();
     assert!(poll_fn(|cx| poller.poll_wait(cx)).now_or_never().is_none());
     event.signal();
-    // Kick off a poll.
-    assert!(poll_fn(|cx| poller.poll_wait(cx)).now_or_never().is_none());
+    // The signal may already have completed the wait.
+    if let Some(result) = poll_fn(|cx| poller.poll_wait(cx)).now_or_never() {
+        result.unwrap();
+    }
     // Pend so that the poll completes internally.
     pend_once().await;
     // Cancel. For some executors, the signal will be present.
@@ -159,6 +165,162 @@ pub async fn wait_tests(driver: impl Driver) {
     }
     pend_once().await;
     assert!(poll_fn(|cx| poller.poll_wait(cx)).now_or_never().is_none());
+    let _ = poll_fn(|cx| poller.poll_cancel_wait(cx)).await;
+    drop(poller);
+
+    let mut poller = PolledWait::new(&driver, event.clone()).unwrap();
+    assert_eq!(
+        poll_fn(|cx| poller.poll_cancel_wait(cx)).now_or_never(),
+        Some(false)
+    );
+    event.signal();
+    assert!(!poll_fn(|cx| poller.poll_cancel_wait(cx)).await);
+    assert!(event.try_wait(), "idle cancellation consumed a signal");
+    assert!(poll_fn(|cx| poller.poll_wait(cx)).now_or_never().is_none());
+    assert!(!poll_fn(|cx| poller.poll_cancel_wait(cx)).await);
+    assert_eq!(
+        poll_fn(|cx| poller.poll_cancel_wait(cx)).now_or_never(),
+        Some(false)
+    );
+    event.signal();
+    // Let the executor wait on other IO while this wait is cancelled.
+    PolledTimer::new(&driver)
+        .sleep(Duration::from_millis(1))
+        .await;
+    assert!(event.try_wait(), "cancelled wait consumed a new signal");
+    event.signal();
+    poller.wait().await.unwrap();
+
+    // Cancellation must account for a signal exactly once, including when
+    // completion races cancellation and replaces the original wait's waker.
+    for _ in 0..64 {
+        assert!(
+            poller
+                .poll_wait(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        event.signal();
+        let consumed = poll_fn(|cx| poller.poll_cancel_wait(cx)).await;
+        assert_ne!(consumed, event.try_wait());
+        assert!(!event.try_wait());
+        assert_eq!(
+            poll_fn(|cx| poller.poll_cancel_wait(cx)).now_or_never(),
+            Some(false)
+        );
+        event.signal();
+        poller.wait().await.unwrap();
+    }
+
+    struct SignalOnWake(Event);
+
+    impl Wake for SignalOnWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.signal();
+        }
+    }
+
+    // Observe completion without polling the original wait, so cancellation
+    // also exercises the already-completed state.
+    let wake_event = Event::new();
+    let waker = Waker::from(Arc::new(SignalOnWake(wake_event.clone())));
+    assert!(
+        poller
+            .poll_wait(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    event.signal();
+    PolledWait::new(&driver, wake_event)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let consumed = poll_fn(|cx| poller.poll_cancel_wait(cx)).await;
+    #[cfg(windows)]
+    assert!(consumed);
+    assert_ne!(consumed, event.try_wait());
+    assert_eq!(
+        poll_fn(|cx| poller.poll_cancel_wait(cx)).now_or_never(),
+        Some(false)
+    );
+    event.signal();
+    poller.wait().await.unwrap();
+    drop(poller);
+
+    for _ in 0..16 {
+        let mut poller = PolledWait::new(&driver, event.clone()).unwrap();
+        assert!(poll_fn(|cx| poller.poll_wait(cx)).now_or_never().is_none());
+        assert!(!poll_fn(|cx| poller.poll_cancel_wait(cx)).await);
+        drop(poller);
+        event.signal();
+        assert!(event.try_wait());
+    }
+    wait_waker_drop_tests(&driver).await;
+}
+
+async fn wait_waker_drop_tests(driver: &impl Driver) {
+    struct ResourceWaker<T> {
+        resource: Option<T>,
+        dropped: Event,
+    }
+
+    impl<T> Drop for ResourceWaker<T> {
+        fn drop(&mut self) {
+            drop(self.resource.take());
+            self.dropped.signal();
+        }
+    }
+
+    #[expect(clippy::manual_noop_waker)]
+    impl<T: Send + Sync> Wake for ResourceWaker<T> {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    async fn check<T: Send + Sync + 'static>(
+        driver: &impl Driver,
+        resource: T,
+        cancel_first: bool,
+    ) {
+        let dropped = Event::new();
+        let mut wait = PolledWait::new(driver, Event::new()).unwrap();
+        let resource_waker = Arc::new(ResourceWaker {
+            resource: Some(resource),
+            dropped: dropped.clone(),
+        });
+        let weak = Arc::downgrade(&resource_waker);
+        let waker = Waker::from(resource_waker);
+        assert!(
+            wait.poll_wait(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+        if cancel_first {
+            assert!(!poll_fn(|cx| wait.poll_cancel_wait(cx)).await);
+        }
+        drop(wait);
+        // A backend may retain the registration until asynchronous cleanup.
+        PolledWait::new(driver, dropped)
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(weak.upgrade().is_none());
+    }
+
+    for cancel_first in [false, true] {
+        check(driver, PolledTimer::new(driver), cancel_first).await;
+
+        let mut nested_wait = PolledWait::new(driver, Event::new()).unwrap();
+        assert!(
+            nested_wait
+                .poll_wait(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        check(driver, nested_wait, cancel_first).await;
+    }
 }
 
 /// Runs socket-related tests.
@@ -423,6 +585,7 @@ pub mod io_uring_tests {
     use crate::driver::Driver;
     use io_uring::opcode;
     use io_uring::types;
+    use std::os::fd::AsRawFd;
     use std::task::Poll;
 
     /// Runs all io-uring tests.
@@ -524,8 +687,7 @@ pub mod io_uring_tests {
 
         std::thread::scope(|s| {
             s.spawn(|| {
-                let waker = futures::task::noop_waker();
-                let mut cx = std::task::Context::from_waker(&waker);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 // Poll once to queue the SQE via the remote path.
                 let _ = fut.lock().as_mut().unwrap().as_mut().poll(&mut cx);
             });
@@ -548,8 +710,7 @@ pub mod io_uring_tests {
         std::thread::scope(|s| {
             for _ in 0..num_threads {
                 s.spawn(|| {
-                    let waker = futures::task::noop_waker();
-                    let mut cx = std::task::Context::from_waker(&waker);
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                     for _ in 0..count_per_thread {
                         let sqe = opcode::Nop::new().build();
                         // SAFETY: NOP references no memory.
@@ -635,16 +796,12 @@ pub mod io_uring_tests {
     /// Submit a write + read via io-uring to a pipe, verifying the
     /// data round-trips correctly.
     async fn uring_pipe_round_trip(uring: &dyn Driver) {
-        let mut fds = [0i32; 2];
-        // SAFETY: pipe2 with valid args.
-        let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-        assert_eq!(ret, 0);
-        let [read_fd, write_fd] = fds;
+        let (read_pipe, write_pipe) = std::io::pipe().unwrap();
 
         // Write "hello" via io-uring.
         let write_buf = b"hello";
         let write_sqe = opcode::Write::new(
-            types::Fd(write_fd),
+            types::Fd(write_pipe.as_raw_fd()),
             write_buf.as_ptr(),
             write_buf.len() as u32,
         )
@@ -657,7 +814,7 @@ pub mod io_uring_tests {
         // Read back via io-uring.
         let mut read_buf = [0u8; 5];
         let read_sqe = opcode::Read::new(
-            types::Fd(read_fd),
+            types::Fd(read_pipe.as_raw_fd()),
             read_buf.as_mut_ptr(),
             read_buf.len() as u32,
         )
@@ -667,12 +824,6 @@ pub mod io_uring_tests {
         let result = unsafe { uring.io_uring_submit(read_sqe) }.await.unwrap();
         assert_eq!(result, 5);
         assert_eq!(&read_buf, b"hello");
-
-        // SAFETY: closing valid fds.
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
     }
 }
 

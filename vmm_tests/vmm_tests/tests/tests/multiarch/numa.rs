@@ -335,6 +335,7 @@ async fn pcie_device_numa_affinity(
                     segment: 0,
                     start_bus: 0,
                     end_bus: 255,
+                    legacy_pci_config_io: false,
                     low_mmio: PcieMmioRangeConfig::Dynamic {
                         size: 64 * 1024 * 1024,
                     },
@@ -346,6 +347,7 @@ async fn pcie_device_numa_affinity(
                         name: "rp0".to_string(),
                         devfn: None,
                         hotplug: false,
+                        acpi_hotplug: false,
                         acs_capabilities_supported: None,
                         cxl: false,
                         pasid: false,

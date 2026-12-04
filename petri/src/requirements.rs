@@ -29,24 +29,23 @@ pub enum Vendor {
 impl Vendor {
     /// Detect the vendor of the host CPU the test is running on.
     pub fn host() -> Self {
-        // xtask-fmt allow-target-arch cpu-intrinsic
-        #[cfg(target_arch = "x86_64")]
-        {
-            let result =
-                safe_intrinsics::cpuid(x86defs::cpuid::CpuidFunction::VendorAndMaxFunction.0, 0);
-            let vendor =
-                x86defs::cpuid::Vendor::from_ebx_ecx_edx(result.ebx, result.ecx, result.edx);
-            if vendor.is_amd_compatible() {
-                Vendor::Amd
-            } else {
-                assert!(vendor.is_intel_compatible());
-                Vendor::Intel
+        cfg_select! {
+            // xtask-fmt allow-target-arch cpu-intrinsic
+            target_arch = "x86_64" => {
+                let result = safe_intrinsics::cpuid(
+                    x86defs::cpuid::CpuidFunction::VendorAndMaxFunction.0,
+                    0,
+                );
+                let vendor =
+                    x86defs::cpuid::Vendor::from_ebx_ecx_edx(result.ebx, result.ecx, result.edx);
+                if vendor.is_amd_compatible() {
+                    Vendor::Amd
+                } else {
+                    assert!(vendor.is_intel_compatible());
+                    Vendor::Intel
+                }
             }
-        }
-        // xtask-fmt allow-target-arch cpu-intrinsic
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            Vendor::Arm
+            _ => Vendor::Arm,
         }
     }
 }
@@ -69,6 +68,8 @@ pub enum VmmType {
     OpenVmm,
     /// Microsoft Hyper-V.
     HyperV,
+    /// QEMU.
+    Qemu,
 }
 
 /// Hypervisor backends that OpenVMM can use.
@@ -84,7 +85,8 @@ pub enum OpenVmmHypervisor {
     Hvf,
 }
 
-/// Information about the VM host, retrieved via PowerShell on Windows.
+/// Information about the VM host. On Windows, petri reads it with the
+/// `Get-VMHost` PowerShell cmdlet. On Linux, petri probes MSHV for SNP support.
 #[derive(Debug, Clone)]
 pub struct VmHostInfo {
     /// VBS support status
@@ -98,25 +100,24 @@ pub struct VmHostInfo {
 /// Platform-specific host context extending the base HostContext
 #[derive(Debug, Clone)]
 pub struct HostContext {
-    /// VmHost information retrieved via PowerShell
+    /// VM host information, if petri can get it on this host
     pub vm_host_info: Option<VmHostInfo>,
     /// CPU vendor
     pub vendor: Vendor,
     /// Execution environment
     pub execution_environment: ExecutionEnvironment,
-    /// Whether the host hypervisor supports software VPCI device emulation
-    pub vpci_supported: bool,
     /// Hypervisor backend that OpenVMM will select on this host.
     pub openvmm_hypervisor: Option<OpenVmmHypervisor>,
+    /// Whether the selected OpenVMM backend supports nested partition reset.
+    pub nested_reset_supported: bool,
 }
 
 impl HostContext {
     /// Create a new host context by querying host information
     pub async fn new() -> Self {
-        let is_nested = {
+        let is_nested = cfg_select! {
             // xtask-fmt allow-target-arch cpu-intrinsic
-            #[cfg(target_arch = "x86_64")]
-            {
+            target_arch = "x86_64" => {{
                 let result = safe_intrinsics::cpuid(
                     hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
                     0,
@@ -128,58 +129,61 @@ impl HostContext {
                         | (result.edx as u128) << 96,
                 )
                 .nested()
-            }
-            // xtask-fmt allow-target-arch cpu-intrinsic
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                false
-            }
+            }}
+            _ => false,
         };
 
         let vendor = Vendor::host();
 
-        let vm_host_info = {
-            #[cfg(windows)]
-            {
-                crate::vm::hyperv::powershell::run_get_vm_host()
-                    .await
-                    .ok()
-                    .map(|info| VmHostInfo {
-                        vbs_supported: info.guest_isolation_types.contains(
-                            &crate::vm::hyperv::powershell::HyperVGuestStateIsolationType::Vbs,
-                        ),
-                        snp_status: info.snp_status,
-                        tdx_status: info.tdx_status,
-                    })
+        let openvmm_hypervisor = cfg_select! {
+            target_os = "linux" => {
+                if fs_err::File::open("/dev/mshv").is_ok() {
+                    Some(OpenVmmHypervisor::Mshv)
+                } else if fs_err::File::options()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/kvm")
+                    .is_ok()
+                {
+                    Some(OpenVmmHypervisor::Kvm)
+                } else {
+                    None
+                }
             }
-            #[cfg(not(windows))]
-            {
-                None
-            }
+            windows => Some(OpenVmmHypervisor::Whp),
+            target_os = "macos" => Some(OpenVmmHypervisor::Hvf),
+            _ => None,
         };
 
-        // VPCI support: only Windows (virt_whp and Hyper-V) supports it for now.
-        let vpci_supported = cfg!(windows);
+        let nested_reset_supported = match openvmm_hypervisor {
+            Some(OpenVmmHypervisor::Kvm) => openvmm_hypervisors::kvm_nested_state_available(),
+            Some(OpenVmmHypervisor::Mshv) => openvmm_hypervisors::mshv_partition_scrub_available(),
+            Some(OpenVmmHypervisor::Whp) => openvmm_hypervisors::whp_nested_reset_available(),
+            _ => false,
+        };
 
-        let openvmm_hypervisor = if cfg!(target_os = "linux") {
-            if fs_err::File::open("/dev/mshv").is_ok() {
-                Some(OpenVmmHypervisor::Mshv)
-            } else if fs_err::File::options()
-                .read(true)
-                .write(true)
-                .open("/dev/kvm")
-                .is_ok()
-            {
-                Some(OpenVmmHypervisor::Kvm)
-            } else {
-                None
+        let vm_host_info = cfg_select! {
+            windows => crate::vm::hyperv::powershell::run_get_vm_host()
+                .await
+                .ok()
+                .map(|info| VmHostInfo {
+                    vbs_supported: info.guest_isolation_types.contains(
+                        &crate::vm::hyperv::powershell::HyperVGuestStateIsolationType::Vbs,
+                    ),
+                    snp_status: info.snp_status,
+                    tdx_status: info.tdx_status,
+                }),
+            _ => {
+                // MSHV has no SNP capability query, so probe by creating a
+                // temporary SNP partition. Only AMD hosts can support SNP.
+                (vendor == Vendor::Amd && openvmm_hypervisor == Some(OpenVmmHypervisor::Mshv)).then(
+                    || VmHostInfo {
+                        vbs_supported: false,
+                        snp_status: openvmm_hypervisors::mshv_snp_available(),
+                        tdx_status: false,
+                    },
+                )
             }
-        } else if cfg!(windows) {
-            Some(OpenVmmHypervisor::Whp)
-        } else if cfg!(target_os = "macos") {
-            Some(OpenVmmHypervisor::Hvf)
-        } else {
-            None
         };
 
         Self {
@@ -190,8 +194,8 @@ impl HostContext {
             } else {
                 ExecutionEnvironment::Baremetal
             },
-            vpci_supported,
             openvmm_hypervisor,
+            nested_reset_supported,
         }
     }
 }
@@ -202,6 +206,18 @@ pub enum TestRequirement {
     ExecutionEnvironment(ExecutionEnvironment),
     /// Vendor requirement.
     Vendor(Vendor),
+    /// Hypervisor backend that OpenVMM must select on the host.
+    OpenVmmHypervisor(OpenVmmHypervisor),
+    /// A host capability probe evaluated only during runtime host filtering.
+    ///
+    /// Combine this with a backend requirement using [`Self::and`] to avoid
+    /// probing backends that are not available on the host.
+    ///
+    /// The probe runs synchronously before test execution, including when
+    /// listing tests for nextest. Artifact enumeration does not evaluate it.
+    /// Callers should cache expensive probes and report probe errors from the
+    /// test body rather than treating errors as unsupported capabilities.
+    HostCapability(fn() -> bool),
     /// Isolation requirement.
     Isolation(IsolationType),
     /// Requires a named capability advertised by the execution environment or
@@ -252,6 +268,10 @@ impl TestRequirement {
         match self {
             TestRequirement::ExecutionEnvironment(env) => context.execution_environment == *env,
             TestRequirement::Vendor(vendor) => context.vendor == *vendor,
+            TestRequirement::OpenVmmHypervisor(hypervisor) => {
+                context.openvmm_hypervisor == Some(*hypervisor)
+            }
+            TestRequirement::HostCapability(probe) => probe(),
             TestRequirement::Isolation(isolation_type) => {
                 if let Some(vm_host_info) = &context.vm_host_info {
                     match isolation_type {
@@ -291,7 +311,16 @@ pub fn is_known_capability(name: &str) -> bool {
 fn available_capabilities(context: &HostContext, vmm: VmmType) -> BTreeSet<&'static str> {
     let mut capabilities = BTreeSet::new();
 
-    if context.vpci_supported {
+    // Software VPCI devices are supported by Hyper-V and by the OpenVMM
+    // backends that implement virtual device creation.
+    if matches!(
+        (vmm, context.openvmm_hypervisor),
+        (VmmType::HyperV, _)
+            | (
+                VmmType::OpenVmm,
+                Some(OpenVmmHypervisor::Whp | OpenVmmHypervisor::Mshv)
+            )
+    ) {
         capabilities.insert(capabilities::VPCI);
     }
 
@@ -305,6 +334,33 @@ fn available_capabilities(context: &HostContext, vmm: VmmType) -> BTreeSet<&'sta
         (VmmType::OpenVmm, Some(OpenVmmHypervisor::Mshv))
     ) {
         capabilities.insert(capabilities::WINDOWS_PARTITION_RESET);
+    }
+
+    // Nested virtualization is supported by the x86 OpenVMM backends and QEMU.
+    if matches!(
+        (vmm, context.openvmm_hypervisor),
+        (
+            VmmType::OpenVmm,
+            Some(OpenVmmHypervisor::Kvm | OpenVmmHypervisor::Whp | OpenVmmHypervisor::Mshv)
+        ) | (VmmType::Qemu, _)
+    ) {
+        capabilities.insert(capabilities::NESTED_VIRT);
+    }
+
+    // virt_mshv does not support another level of nested virtualization, so
+    // an mshv root partition can only be booted on the other x86 backends.
+    if matches!(
+        (vmm, context.openvmm_hypervisor),
+        (
+            VmmType::OpenVmm,
+            Some(OpenVmmHypervisor::Kvm | OpenVmmHypervisor::Whp)
+        )
+    ) {
+        capabilities.insert(capabilities::NESTED_MSHV);
+    }
+
+    if vmm == VmmType::OpenVmm && context.nested_reset_supported {
+        capabilities.insert(capabilities::NESTED_RESET);
     }
 
     match std::env::var("PETRI_CAPABILITIES") {
@@ -360,8 +416,8 @@ mod tests {
             vm_host_info: None,
             vendor: Vendor::Intel,
             execution_environment: ExecutionEnvironment::Baremetal,
-            vpci_supported: false,
             openvmm_hypervisor: Some(openvmm_hypervisor),
+            nested_reset_supported: false,
         }
     }
 
@@ -376,5 +432,59 @@ mod tests {
         assert!(!requirement(VmmType::OpenVmm).is_satisfied(&mshv));
         assert!(requirement(VmmType::HyperV).is_satisfied(&mshv));
         assert!(requirement(VmmType::OpenVmm).is_satisfied(&host_context(OpenVmmHypervisor::Kvm)));
+    }
+
+    #[test]
+    fn nested_virt_capability_matches_the_selected_backend() {
+        let requirement = TestRequirement::RequiresCapability {
+            name: capabilities::NESTED_VIRT,
+            vmm: VmmType::OpenVmm,
+        };
+
+        assert!(requirement.is_satisfied(&host_context(OpenVmmHypervisor::Mshv)));
+        assert!(!requirement.is_satisfied(&host_context(OpenVmmHypervisor::Hvf)));
+    }
+
+    #[test]
+    fn nested_mshv_capability_excludes_the_mshv_backend() {
+        let requirement = |vmm| TestRequirement::RequiresCapability {
+            name: capabilities::NESTED_MSHV,
+            vmm,
+        };
+
+        assert!(requirement(VmmType::OpenVmm).is_satisfied(&host_context(OpenVmmHypervisor::Kvm)));
+        assert!(requirement(VmmType::OpenVmm).is_satisfied(&host_context(OpenVmmHypervisor::Whp)));
+        assert!(
+            !requirement(VmmType::OpenVmm).is_satisfied(&host_context(OpenVmmHypervisor::Mshv))
+        );
+        assert!(!requirement(VmmType::OpenVmm).is_satisfied(&host_context(OpenVmmHypervisor::Hvf)));
+        assert!(!requirement(VmmType::Qemu).is_satisfied(&host_context(OpenVmmHypervisor::Kvm)));
+    }
+
+    #[test]
+    fn openvmm_hypervisor_requirement_matches_the_selected_backend() {
+        let requirement = TestRequirement::OpenVmmHypervisor(OpenVmmHypervisor::Mshv);
+        assert!(requirement.is_satisfied(&host_context(OpenVmmHypervisor::Mshv)));
+        assert!(!requirement.is_satisfied(&host_context(OpenVmmHypervisor::Kvm)));
+        assert!(!requirement.is_satisfied(&host_context(OpenVmmHypervisor::Whp)));
+        let mut without_hypervisor = host_context(OpenVmmHypervisor::Mshv);
+        without_hypervisor.openvmm_hypervisor = None;
+        assert!(!requirement.is_satisfied(&without_hypervisor));
+    }
+
+    #[test]
+    fn capability_probes_are_short_circuited_by_backend_requirements() {
+        let requirement = TestRequirement::OpenVmmHypervisor(OpenVmmHypervisor::Kvm).and(
+            TestRequirement::HostCapability(|| panic!("unavailable backend must not be probed")),
+        );
+        assert!(!requirement.is_satisfied(&host_context(OpenVmmHypervisor::Mshv)));
+        assert!(
+            !TestRequirement::HostCapability(|| false)
+                .is_satisfied(&host_context(OpenVmmHypervisor::Kvm))
+        );
+        assert!(
+            TestRequirement::HostCapability(|| true)
+                .is_satisfied(&host_context(OpenVmmHypervisor::Kvm))
+        );
     }
 }

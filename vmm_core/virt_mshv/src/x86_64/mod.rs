@@ -19,6 +19,7 @@ use crate::MshvVpRunner;
 use crate::VcpuFdExt;
 use crate::common_synthetic_features;
 use crate::create_vm_with_retry;
+use crate::handle_invalid_vp_register_exit;
 
 use guestmem::DoorbellRegistration;
 use guestmem::GuestMemory;
@@ -38,7 +39,6 @@ use mshv_ioctls::InterruptRequest;
 use mshv_ioctls::VcpuFd;
 use pal::unix::pthread::Pthread;
 use parking_lot::Mutex;
-use pci_core::msi::SignalMsi;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use virt::Hv1;
@@ -49,7 +49,7 @@ use virt::ProtoPartitionConfig;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
-use virt::irqcon::MsiRequest;
+use virt::irqcon::ApicInterrupt;
 use virt::state::StateElement as _;
 use virt::x86::apic_software_device::ApicSoftwareDevice;
 use virt::x86::apic_software_device::ApicSoftwareDevices;
@@ -69,14 +69,31 @@ use zerocopy::IntoBytes;
 
 mod snp;
 
+pub(crate) use snp::MshvSnpConfig;
 pub(super) use snp::SnpError;
 pub(crate) use snp::SnpLaunchState;
 pub(crate) use snp::SnpPartitionState;
 pub(crate) use snp::SnpVpState;
-pub(crate) use snp::acquire_snp_host_access;
+use snp::prepare_snp_config;
 use snp::snp_cpuid_overrides;
 use snp::snp_hv_cpuid_overrides;
+use snp::snp_sev_features;
 use snp::snp_start_vp_vmsa_gpa;
+
+// TODO: Matches upcoming kernel header changes to specify SNP interrupt
+// injection type. Update this to use new mshv bindings once that crate is
+// updated.
+const MSHV_PT_SNP_INJECTION_POLICY_SHIFT: u32 = 6;
+const MSHV_PT_SNP_RESTRICTED_INJECTION: u64 = 0;
+const MSHV_PT_SNP_NORMAL_INJECTION: u64 = 1;
+
+pub(crate) enum MshvProtoPartitionIsolation {
+    None,
+    Snp {
+        config: Option<Box<MshvSnpConfig>>,
+        disable_cpuid_offload: bool,
+    },
+}
 
 impl virt::Hypervisor for LinuxMshv {
     type ProtoPartition<'a> = MshvProtoPartition<'a>;
@@ -91,20 +108,29 @@ impl virt::Hypervisor for LinuxMshv {
         &mut self,
         config: ProtoPartitionConfig<'a>,
     ) -> Result<MshvProtoPartition<'a>, Self::Error> {
+        let igvm_snp_config = match &config.isolation {
+            virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::Igvm(snp_config)) => {
+                Some(snp_config.as_ref())
+            }
+            _ => None,
+        };
         let isolation = config.isolation.isolation_type();
         validate_snp_cpuid_offload_config(isolation, self.snp_disable_cpuid_offload)?;
-        let snp = match isolation {
-            virt::IsolationType::None => false,
-            virt::IsolationType::Snp => true,
-            _ => return Err(ErrorInner::IsolationNotSupported.into()),
-        };
+        validate_nested_virt_config(config.nested_virt, config.hv_config.as_ref())?;
+        let snp = isolation == virt::IsolationType::Snp;
         let x2apic = matches!(
             config.processor_topology.apic_mode(),
             vm_topology::processor::x86::ApicMode::X2ApicSupported
                 | vm_topology::processor::x86::ApicMode::X2ApicEnabled
         );
-        let create_args =
-            partition_create_args(snp, x2apic, config.processor_topology.smt_enabled());
+        let create_args = partition_create_args(
+            &config.isolation,
+            PartitionCreateOptions {
+                x2apic,
+                smt: config.processor_topology.smt_enabled(),
+                nested: config.nested_virt,
+            },
+        )?;
 
         let vmfd = create_vm_with_retry(&self.mshv, &create_args)?;
 
@@ -112,19 +138,24 @@ impl virt::Hypervisor for LinuxMshv {
         // guest interface is configured. SNP partitions require the smaller
         // early-property feature set accepted by the hypervisor.
         if config.hv_config.is_some() || snp {
-            let synthetic_features = if snp {
-                snp_synthetic_features()
+            let synthetic_features_mask = if snp {
+                u64::from(snp_synthetic_features())
+            } else if config.nested_virt {
+                // Limit the mask to features L0 reports as assignable.
+                self.mshv.make_default_synthetic_features_mask()
             } else {
-                common_synthetic_features()
-                    .with_access_partition_reference_tsc(true)
-                    .with_access_guest_idle_reg(true)
-                    .with_access_frequency_regs(true)
-                    .with_enable_extended_gva_ranges_for_flush_virtual_address_list(true)
+                u64::from(
+                    common_synthetic_features()
+                        .with_access_partition_reference_tsc(true)
+                        .with_access_guest_idle_reg(true)
+                        .with_access_frequency_regs(true)
+                        .with_enable_extended_gva_ranges_for_flush_virtual_address_list(true),
+                )
             };
 
             vmfd.set_partition_property(
                 HvPartitionPropertyCode::SyntheticProcFeatures.0,
-                u64::from(synthetic_features),
+                synthetic_features_mask,
             )
             .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
         }
@@ -132,12 +163,28 @@ impl virt::Hypervisor for LinuxMshv {
         vmfd.initialize()
             .map_err(|e| ErrorInner::CreateVMInitFailed(e.into()))?;
 
+        // Guest hypervisors probe architectural MSRs that L0 may not virtualize.
+        if config.nested_virt {
+            vmfd.set_partition_property(
+                HvPartitionPropertyCode::UnimplementedMsrAction.0,
+                mshv_bindings::hv_unimplemented_msr_action_HV_UNIMPLEMENTED_MSR_ACTION_IGNORE_WRITE_READ_ZERO
+                    as u64,
+            )
+            .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
+        }
+
         if snp {
-            let snp_policy = mshv_bindings::snp::get_default_snp_guest_policy();
+            let snp_policy = igvm_snp_config.as_ref().map_or_else(
+                || {
+                    let policy = mshv_bindings::snp::get_default_snp_guest_policy();
+                    // SAFETY: This generated C union contains a valid u64 view.
+                    unsafe { policy.as_uint64 }
+                },
+                |config| config.policy,
+            );
             let vmgexit_offloads = snp_vmgexit_offloads(self.snp_disable_cpuid_offload);
-            // SAFETY: These generated C unions always contain a valid u64 view.
-            let (snp_policy, vmgexit_offloads) =
-                unsafe { (snp_policy.as_uint64, vmgexit_offloads.as_uint64) };
+            // SAFETY: This generated C union contains a valid u64 view.
+            let vmgexit_offloads = unsafe { vmgexit_offloads.as_uint64 };
 
             for (code, value) in [
                 (HvPartitionPropertyCode::IsolationPolicy, snp_policy),
@@ -150,12 +197,14 @@ impl virt::Hypervisor for LinuxMshv {
                     mshv_bindings::hv_unimplemented_msr_action_HV_UNIMPLEMENTED_MSR_ACTION_IGNORE_WRITE_READ_ZERO
                         as u64,
                 ),
-                (HvPartitionPropertyCode::TimeFreeze, 1),
             ] {
                 vmfd.set_partition_property(code.0, value)
                     .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
             }
         }
+
+        vmfd.set_partition_property(HvPartitionPropertyCode::TimeFreeze.0, 1)
+            .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
 
         // Tell the hypervisor how many VPs are in each socket.
         vmfd.set_partition_property(
@@ -164,27 +213,80 @@ impl virt::Hypervisor for LinuxMshv {
         )
         .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
 
-        Ok(MshvProtoPartition::new(config, vmfd)?
-            .with_snp_cpuid_offload_disabled(self.snp_disable_cpuid_offload))
+        let snp_config = if let Some(snp_config) = igvm_snp_config {
+            let physical_address_width =
+                vmfd.get_partition_property(HvPartitionPropertyCode::PhysicalAddressWidth.0)
+                    .map_err(|e| ErrorInner::GetPartitionProperty(e.into()))? as u8;
+            Some(Box::new(prepare_snp_config(
+                snp_config,
+                physical_address_width,
+            )?))
+        } else {
+            None
+        };
+
+        let isolation = if snp {
+            MshvProtoPartitionIsolation::Snp {
+                config: snp_config,
+                disable_cpuid_offload: self.snp_disable_cpuid_offload,
+            }
+        } else {
+            MshvProtoPartitionIsolation::None
+        };
+        let mut proto = MshvProtoPartition::new(config, vmfd)?;
+        proto.isolation = isolation;
+        Ok(proto)
+    }
+
+    fn recognizes_nested_virt(&self) -> bool {
+        true
     }
 }
 
-fn partition_create_args(
-    snp: bool,
+#[derive(Default)]
+struct PartitionCreateOptions {
     x2apic: bool,
     smt: bool,
-) -> mshv_bindings::mshv_create_partition_v2 {
+    nested: bool,
+}
+
+fn partition_create_args(
+    isolation: &virt::ProtoPartitionIsolation,
+    options: PartitionCreateOptions,
+) -> Result<mshv_bindings::mshv_create_partition_v2, Error> {
+    let restricted_injection = match isolation {
+        virt::ProtoPartitionIsolation::None => None,
+        virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::DirectBoot {
+            restricted_injection,
+        }) => Some(*restricted_injection),
+        virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::Igvm(config)) => {
+            Some(snp_sev_features(config)?.restrict_injection())
+        }
+        _ => return Err(ErrorInner::IsolationNotSupported.into()),
+    };
+    let snp = restricted_injection.is_some();
     let mut pt_flags =
         1 << mshv_bindings::MSHV_PT_BIT_LAPIC | 1 << mshv_bindings::MSHV_PT_BIT_GPA_SUPER_PAGES;
 
-    if snp || x2apic {
+    if snp || options.x2apic {
         pt_flags |= 1 << mshv_bindings::MSHV_PT_BIT_X2APIC;
     }
-    if smt {
+    if options.smt {
         pt_flags |= 1 << mshv_bindings::MSHV_PT_BIT_SMT_ENABLED_GUEST;
     }
+    if let Some(restricted_injection) = restricted_injection {
+        let injection_policy = if restricted_injection {
+            MSHV_PT_SNP_RESTRICTED_INJECTION
+        } else {
+            MSHV_PT_SNP_NORMAL_INJECTION
+        };
+        pt_flags |= injection_policy << MSHV_PT_SNP_INJECTION_POLICY_SHIFT;
+    }
+    if options.nested {
+        pt_flags |= 1 << mshv_bindings::MSHV_PT_BIT_NESTED_VIRTUALIZATION;
+    }
 
-    mshv_bindings::mshv_create_partition_v2 {
+    Ok(mshv_bindings::mshv_create_partition_v2 {
         pt_flags: pt_flags | 1 << mshv_bindings::MSHV_PT_BIT_CPU_AND_XSAVE_FEATURES,
         pt_isolation: if snp {
             mshv_bindings::MSHV_PT_ISOLATION_SNP as u64
@@ -198,7 +300,7 @@ fn partition_create_args(
         ],
         pt_disabled_xsave: !u64::from(supported_xsave_features()),
         ..Default::default()
-    }
+    })
 }
 
 fn snp_synthetic_features() -> hvdef::HvPartitionSyntheticProcessorFeatures {
@@ -208,13 +310,13 @@ fn snp_synthetic_features() -> hvdef::HvPartitionSyntheticProcessorFeatures {
         .with_access_partition_reference_counter(true)
         .with_access_synic_regs(true)
         .with_access_synthetic_timer_regs(true)
-        // HACK: Do not advertise AccessPartitionReferenceTsc to the ACI SNP
-        // kernel yet. Physical Hyper-V and Cloud Hypervisor both advertise
+        // HACK: Do not advertise AccessPartitionReferenceTsc to SNP guests yet.
+        // Physical Hyper-V and Cloud Hypervisor both advertise
         // it, relying on the hypervisor/MSHV rather than userspace to service
         // HV_X64_MSR_REFERENCE_TSC and its page. OpenVMM launch-imports GPA
-        // 0x3402000 normally; the ACI kernel then shares it as its retained
+        // 0x3402000 normally; the guest kernel then shares it as its retained
         // Hyper-V `tsc_pg`. MSHV accepts the initial import but later reports
-        // that GPA as unaccepted when device I/O begins. Keeping ACI on the
+        // that GPA as unaccepted when device I/O begins. Keeping the guest on the
         // reference counter MSR makes virtio-blk write/readback work.
         // Re-enable this after tracing and fixing MSHV's SNP PSC/host-access
         // handling for the shared reference-TSC page.
@@ -261,6 +363,16 @@ fn validate_snp_cpuid_offload_config(
             "snp_disable_cpuid_offload requires SNP isolation",
         )
         .into());
+    }
+    Ok(())
+}
+
+fn validate_nested_virt_config(
+    nested_virt: bool,
+    hv_config: Option<&virt::HvConfig>,
+) -> Result<(), Error> {
+    if nested_virt && hv_config.is_none() {
+        return Err(ErrorInner::InvalidConfiguration("nested_virt requires hv_config").into());
     }
     Ok(())
 }
@@ -339,6 +451,7 @@ impl MshvProtoPartition<'_> {
             cet_ss: false,
             sgx: false,
             tsc_aux: false,
+            tsc_deadline: false,
             vtom: None,
             physical_address_width: self
                 .vmfd
@@ -350,7 +463,7 @@ impl MshvProtoPartition<'_> {
             xsaves_state_bv_broken: false,
             dr6_tsx_broken: false,
             nxe_forced_on: false,
-            nested_virt: false,
+            nested_virt: self.config.nested_virt,
         })
     }
 
@@ -370,13 +483,36 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         self.max_physical_address_size()
     }
 
+    fn supports_guest_memory_locking(&self) -> bool {
+        matches!(self.isolation, MshvProtoPartitionIsolation::None)
+    }
+
     fn build(
         self,
         config: PartitionConfig<'_>,
     ) -> Result<(Self::Partition, Vec<Self::ProcessorBinder>), Self::Error> {
-        let isolation = self.config.isolation.isolation_type();
+        validate_guest_memory_locking(self.supports_guest_memory_locking(), config.guest_memory)?;
+        let snp_config = match &self.isolation {
+            MshvProtoPartitionIsolation::None => None,
+            MshvProtoPartitionIsolation::Snp { config, .. } => config.as_deref(),
+        };
+        if let Some(snp_config) = snp_config {
+            // The IGVM VMSA has separate stable userspace backing. It cannot
+            // overlap the normal RAM mapping because that would register two
+            // different host mappings for the same GPA with MSHV.
+            let vmsa_range =
+                MemoryRange::new(snp_config.vmsa_gpa..snp_config.vmsa_gpa + hvdef::HV_PAGE_SIZE);
+            if config
+                .mem_layout
+                .ram()
+                .iter()
+                .any(|range| range.range.overlaps(&vmsa_range))
+            {
+                return Err(ErrorInner::SnpVmsaOverlapsRam.into());
+            }
+        }
         let mut cpuid = config.cpuid.to_vec();
-        if isolation == virt::IsolationType::Snp {
+        if matches!(&self.isolation, MshvProtoPartitionIsolation::Snp { .. }) {
             let expose_hypervisor = self.config.hv_config.is_some();
             cpuid.extend(snp_cpuid_overrides(expose_hypervisor));
             if expose_hypervisor {
@@ -420,7 +556,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             let mut args = mshv_bindings::mshv_root_hvcall {
                 code: hvdef::HypercallCode::HvCallRegisterInterceptResult.0,
                 in_sz: size_of_val(&input) as u16,
-                in_ptr: std::ptr::addr_of!(input) as u64,
+                in_ptr: (&raw const input) as u64,
                 ..Default::default()
             };
             self.vmfd
@@ -461,6 +597,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                 self.config.isolation.isolation_type(),
                 caps.hv1_reference_tsc_page,
             );
+            caps.nested_virt = self.config.nested_virt;
             caps.xsaves_state_bv_broken = true;
             caps.can_freeze_time = true;
             caps
@@ -473,14 +610,16 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             .map(|vp| vp.apic_id)
             .collect();
 
-        let isolation = match self.config.isolation.isolation_type() {
-            virt::IsolationType::None => MshvIsolationState::None,
-            virt::IsolationType::Snp => {
-                MshvIsolationState::Snp(SnpPartitionState::new(self.snp_disable_cpuid_offload))
-            }
-            _ => return Err(ErrorInner::IsolationNotSupported.into()),
+        let isolation = match self.isolation {
+            MshvProtoPartitionIsolation::None => MshvIsolationState::None,
+            MshvProtoPartitionIsolation::Snp {
+                config,
+                disable_cpuid_offload,
+            } => MshvIsolationState::Snp(SnpPartitionState::with_config(
+                disable_cpuid_offload,
+                config,
+            )),
         };
-        let time_frozen = isolation.is_isolated();
         let inner = Arc::new(MshvPartitionInner {
             vmfd: self.vmfd,
             bsp_vcpufd: self.bsp,
@@ -496,9 +635,10 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             synic_ports: Default::default(),
             software_devices: ApicSoftwareDevices::new(apic_id_map),
             isolation,
-            // SNP partition creation set TimeFreeze=1 before this object was built.
-            time_frozen: Mutex::new(time_frozen),
+            time_frozen: Mutex::new(true),
+            reset_with_scrub: false.into(),
         });
+        inner.add_snp_vmsa_mapping()?;
 
         let partition = MshvPartition {
             synic_ports: Arc::new(virt::synic::SynicPorts::new(inner.clone())),
@@ -521,9 +661,28 @@ impl ProtoPartition for MshvProtoPartition<'_> {
     }
 }
 
+fn validate_guest_memory_locking(
+    supports_locking: bool,
+    guest_memory: &GuestMemory,
+) -> Result<(), Error> {
+    if !supports_locking
+        && (guest_memory.supports_kernel_lock() || guest_memory.supports_user_lock())
+    {
+        return Err(ErrorInner::InvalidConfiguration(
+            "MSHV requires non-lockable guest memory for this mode",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl virt::Partition for MshvPartition {
     fn initial_vp_state_source(&self) -> virt::InitialVpStateSource {
         self.inner.isolation.initial_vp_state_source()
+    }
+
+    fn supports_time_control(&self) -> Option<&dyn virt::PartitionTimeControl> {
+        Some(self)
     }
 
     fn supports_initial_page_acceptance(
@@ -549,14 +708,6 @@ impl virt::Partition for MshvPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
-        self.inner.request_msi(request)
-    }
-
-    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        Some(self.inner.clone())
-    }
-
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         Some(Arc::new(crate::irqfd::MshvIrqFd::new(self.inner.clone())))
     }
@@ -577,6 +728,14 @@ impl virt::Partition for MshvPartition {
 }
 
 impl virt::X86Partition for MshvPartition {
+    fn request_apic_interrupt(&self, _vtl: Vtl, request: ApicInterrupt) {
+        self.inner.request_apic_interrupt(request)
+    }
+
+    fn as_signal_apic(&self, _vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        self.inner.clone()
+    }
+
     fn ioapic_routing(&self) -> Arc<dyn virt::irqcon::IoApicRouting> {
         self.inner.clone()
     }
@@ -592,22 +751,20 @@ impl virt::X86Partition for MshvPartition {
     }
 }
 
-impl virt::ResetPartition for MshvPartition {
-    type Error = Error;
-
-    fn reset(&self) -> Result<(), Error> {
+impl MshvPartition {
+    pub(super) fn reset_arch_state(&self, scrubbed: bool) -> Result<(), Error> {
         use virt::x86::vm::AccessVmState;
 
-        for irq in 0..virt::irqcon::IRQ_LINES as u8 {
-            self.inner.irq_routes.set_irq_route(irq, None);
-        }
-
-        self.inner.freeze_time()?;
-
         let bsp_vp_info = &self.inner.vps[0].vp_info;
-        self.access_state(Vtl::Vtl0)
-            .reset_all(bsp_vp_info)
-            .map_err(|e| ErrorInner::ResetState(Box::new(e)))?;
+        if scrubbed {
+            if cfg!(debug_assertions) {
+                self.access_state(Vtl::Vtl0).check_reset_all(bsp_vp_info);
+            }
+        } else {
+            self.access_state(Vtl::Vtl0)
+                .reset_all(bsp_vp_info)
+                .map_err(|e| ErrorInner::ResetState(Box::new(e)))?;
+        }
 
         Ok(())
     }
@@ -628,6 +785,9 @@ impl Hv1 for MshvPartition {
     }
 
     fn synic(&self) -> anyhow::Result<Arc<dyn vmcore::synic::SynicPortAccess>> {
+        if self.inner.caps.nested_virt {
+            anyhow::bail!("synic ports are not supported with nested virtualization on MSHV");
+        }
         Ok(self.synic_ports.clone())
     }
 }
@@ -643,13 +803,13 @@ impl virt::DeviceBuilder for MshvPartition {
 }
 
 impl MshvPartitionInner {
-    fn request_msi(&self, request: MsiRequest) {
-        let (address, data) = request.as_x86();
-        let control = request.hv_x86_interrupt_control();
+    fn request_apic_interrupt(&self, request: ApicInterrupt) {
+        let interrupt = request;
+        let control = virt::irqcon::hv_interrupt_control(interrupt);
         let mshv_req = InterruptRequest {
             interrupt_type: control.interrupt_type().0,
-            apic_id: address.virt_destination().into(),
-            vector: data.vector().into(),
+            apic_id: interrupt.destination.into(),
+            vector: interrupt.vector.into(),
             level_triggered: control.x86_level_triggered(),
             logical_destination_mode: control.x86_logical_destination_mode(),
             long_mode: false,
@@ -657,8 +817,7 @@ impl MshvPartitionInner {
 
         if let Err(err) = self.vmfd.request_virtual_interrupt(&mshv_req) {
             tracelimit::warn_ratelimited!(
-                address = request.address,
-                data = request.data,
+                ?request,
                 error = &err as &dyn std::error::Error,
                 "failed to request msi"
             );
@@ -666,20 +825,20 @@ impl MshvPartitionInner {
     }
 }
 
-impl SignalMsi for MshvPartitionInner {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.request_msi(MsiRequest { address, data });
+impl vmcore::apic::SignalApicInterrupt for MshvPartitionInner {
+    fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+        self.request_apic_interrupt(request);
     }
 }
 
 impl virt::irqcon::IoApicRouting for MshvPartitionInner {
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+    fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
         self.irq_routes.set_irq_route(irq, request)
     }
 
     fn assert_irq(&self, irq: u8) {
         self.irq_routes
-            .assert_irq(irq, |request| self.request_msi(request))
+            .assert_irq(irq, |request| self.request_apic_interrupt(request))
     }
 }
 
@@ -745,27 +904,7 @@ impl virt::BindProcessor for MshvProcessorBinder {
         };
 
         if this.partition.isolation.snp().is_none() {
-            // Set the APIC state.
-            let apic_base =
-                virt::vp::Apic::at_reset(&this.partition.caps, &this.inner.vp_info).apic_base;
-
-            let regs = &[
-                HvRegisterAssoc::from((
-                    HvX64RegisterName::InitialApicId,
-                    u64::from(inner.vp_info.apic_id),
-                )),
-                HvRegisterAssoc::from((HvX64RegisterName::ApicBase, apic_base)),
-                HvRegisterAssoc::from((
-                    HvX64RegisterName::ApicId,
-                    u64::from(inner.vp_info.apic_id),
-                )),
-            ];
-
-            let reg_count = if this.partition.caps.x2apic { 2 } else { 3 };
-
-            vcpufd
-                .set_hvdef_regs(&regs[..reg_count])
-                .map_err(ErrorInner::Register)?;
+            this.finish_reset()?;
         }
 
         Ok(this)
@@ -773,6 +912,45 @@ impl virt::BindProcessor for MshvProcessorBinder {
 }
 
 impl MshvProcessor<'_> {
+    fn reset_apic(&self) -> Result<(), Error> {
+        let apic_base =
+            virt::vp::Apic::at_reset(&self.partition.caps, &self.inner.vp_info).apic_base;
+        let regs = &[
+            HvRegisterAssoc::from((
+                HvX64RegisterName::InitialApicId,
+                u64::from(self.inner.vp_info.apic_id),
+            )),
+            HvRegisterAssoc::from((HvX64RegisterName::ApicBase, apic_base)),
+            HvRegisterAssoc::from((
+                HvX64RegisterName::ApicId,
+                u64::from(self.inner.vp_info.apic_id),
+            )),
+        ];
+        let reg_count = if self.partition.caps.x2apic { 2 } else { 3 };
+        self.runner
+            .vcpufd
+            .set_hvdef_regs(&regs[..reg_count])
+            .map_err(ErrorInner::Register)?;
+        Ok(())
+    }
+
+    pub(super) fn finish_reset(&self) -> Result<(), Error> {
+        // Like WHP, fix up architectural CS and TSC at creation and after scrub.
+        let registers = virt::vp::Registers::at_reset(&self.partition.caps, &self.inner.vp_info);
+        let tsc = virt::vp::Tsc::at_reset(&self.partition.caps, &self.inner.vp_info);
+        self.runner
+            .vcpufd
+            .set_hvdef_regs(&[
+                HvRegisterAssoc::from((
+                    HvX64RegisterName::Cs,
+                    hvdef::HvX64SegmentRegister::from(registers.cs),
+                )),
+                HvRegisterAssoc::from((HvX64RegisterName::Tsc, tsc.value)),
+            ])
+            .map_err(ErrorInner::Register)?;
+        self.reset_apic()
+    }
+
     async fn emulate(
         &mut self,
         message: &HvMessage,
@@ -806,6 +984,9 @@ impl MshvProcessor<'_> {
         }
 
         match exit.header.typ {
+            HvMessageType::HvMessageTypeInvalidVpRegisterValue => {
+                return Err(handle_invalid_vp_register_exit(self.vpindex, exit, dev));
+            }
             HvMessageType::HvMessageTypeUnrecoverableException => {
                 return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
             }
@@ -953,6 +1134,10 @@ impl EmulatorSupport for MshvEmulationState<'_> {
         self.reg_page.cr0
     }
 
+    fn cr4(&mut self) -> u64 {
+        self.reg_page.cr4
+    }
+
     fn rflags(&mut self) -> RFlags {
         RFlags::from(self.reg_page.rflags)
     }
@@ -1068,7 +1253,52 @@ impl EmulatorSupport for MshvEmulationState<'_> {
         gva: u64,
         mode: TranslateMode,
     ) -> Result<EmuTranslateResult, EmuTranslateError> {
-        emulate_translate_gva(self, gva, mode)
+        if self.partition.caps.nested_virt {
+            let mut flags =
+                hvdef::hypercall::TranslateGvaControlFlagsX64::new().with_set_page_table_bits(true);
+            match mode {
+                TranslateMode::Read => flags.set_validate_read(true),
+                TranslateMode::Write => {
+                    flags.set_validate_read(true);
+                    flags.set_validate_write(true);
+                }
+                TranslateMode::Execute => flags.set_validate_execute(true),
+            }
+
+            match self.vcpufd.translate_gva(gva, flags.into()) {
+                Ok((gpa, result)) => {
+                    // SAFETY: The kernel initialized the u64 view of this union.
+                    let result =
+                        hvdef::hypercall::TranslateGvaResult::from(unsafe { result.as_uint64 });
+                    let code = hvdef::hypercall::TranslateGvaResultCode(result.result_code());
+                    if code == hvdef::hypercall::TranslateGvaResultCode::SUCCESS {
+                        Ok(EmuTranslateResult {
+                            gpa,
+                            overlay_page: Some(result.overlay_page()),
+                        })
+                    } else {
+                        // TODO: Use HvCallTranslateVirtualAddressEx when Kernel supports it
+                        Err(EmuTranslateError {
+                            code,
+                            event_info: None,
+                        })
+                    }
+                }
+                Err(err) => {
+                    tracelimit::error_ratelimited!(
+                        error = &err as &dyn std::error::Error,
+                        gva,
+                        "failed to translate nested guest virtual address"
+                    );
+                    Err(EmuTranslateError {
+                        code: hvdef::hypercall::TranslateGvaResultCode::INTERCEPT,
+                        event_info: None,
+                    })
+                }
+            }
+        } else {
+            emulate_translate_gva(self, gva, mode)
+        }
     }
 
     fn inject_pending_event(&mut self, event_info: hvdef::HvX64PendingEvent) {
@@ -1188,9 +1418,50 @@ impl MshvHypercallHandler<'_> {
             hv1_hypercall::HvPostMessage,
             hv1_hypercall::HvSignalEvent,
             hv1_hypercall::HvRetargetDeviceInterrupt,
+            hv1_hypercall::HvGetVpIndexFromApicId,
             hv1_hypercall::HvX64StartVirtualProcessor,
         ],
     );
+}
+
+impl hv1_hypercall::GetVpIndexFromApicId for MshvHypercallHandler<'_> {
+    fn get_vp_index_from_apic_id(
+        &mut self,
+        partition_id: u64,
+        target_vtl: Vtl,
+        apic_ids: &[u32],
+        vp_indices: &mut [u32],
+    ) -> hv1_hypercall::HvRepResult {
+        get_vp_indices_from_apic_ids(partition_id, target_vtl, apic_ids, vp_indices, |apic_id| {
+            self.partition
+                .vps
+                .iter()
+                .find(|vp| vp.vp_info.apic_id == apic_id)
+                .map(|vp| vp.vp_info.base.vp_index)
+        })
+    }
+}
+
+fn get_vp_indices_from_apic_ids(
+    partition_id: u64,
+    target_vtl: Vtl,
+    apic_ids: &[u32],
+    vp_indices: &mut [u32],
+    mut lookup: impl FnMut(u32) -> Option<VpIndex>,
+) -> hv1_hypercall::HvRepResult {
+    if partition_id != hvdef::HV_PARTITION_ID_SELF {
+        return Err((hvdef::HvError::InvalidPartitionId, 0));
+    }
+    if target_vtl != Vtl::Vtl0 {
+        return Err((hvdef::HvError::InvalidParameter, 0));
+    }
+
+    for (i, (&apic_id, vp_index)) in apic_ids.iter().zip(vp_indices).enumerate() {
+        *vp_index = lookup(apic_id)
+            .ok_or((hvdef::HvError::InvalidParameter, i))?
+            .index();
+    }
+    Ok(())
 }
 
 impl hv1_hypercall::StartVirtualProcessor<hvdef::hypercall::InitialVpContextX64>
@@ -1434,6 +1705,64 @@ mod tests {
     use test_with_tracing::test;
 
     #[test]
+    fn device_memory_support_depends_on_isolation() {
+        let snp = MshvIsolationState::Snp(SnpPartitionState::new(false));
+        assert!(!snp.supports_device_memory());
+        assert!(MshvIsolationState::None.supports_device_memory());
+    }
+
+    #[test]
+    fn non_lockable_mode_rejects_either_locking_capability() {
+        struct Backing {
+            memory: guestmem::AlignedHeapMemory,
+            kernel_lockable: bool,
+            user_lockable: bool,
+        }
+
+        // SAFETY: the owned allocation keeps the mapping alive and stable.
+        unsafe impl guestmem::GuestMemoryAccess for Backing {
+            fn mapping(&self) -> Option<std::ptr::NonNull<u8>> {
+                self.memory.mapping()
+            }
+
+            fn max_address(&self) -> u64 {
+                self.memory.max_address()
+            }
+
+            fn supports_kernel_lock(&self) -> bool {
+                self.kernel_lockable
+            }
+
+            fn supports_user_lock(&self) -> bool {
+                self.user_lockable
+            }
+        }
+
+        for kernel_lockable in [false, true] {
+            for user_lockable in [false, true] {
+                let memory = GuestMemory::new(
+                    "capabilities",
+                    Backing {
+                        memory: guestmem::AlignedHeapMemory::new(hvdef::HV_PAGE_SIZE as usize),
+                        kernel_lockable,
+                        user_lockable,
+                    },
+                );
+                let result = validate_guest_memory_locking(false, &memory);
+                if kernel_lockable || user_lockable {
+                    assert!(matches!(
+                        result.unwrap_err().0,
+                        ErrorInner::InvalidConfiguration(_)
+                    ));
+                } else {
+                    result.unwrap();
+                }
+                validate_guest_memory_locking(true, &memory).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn can_disable_snp_cpuid_offloads() {
         let enabled = snp_vmgexit_offloads(false);
         let disabled = snp_vmgexit_offloads(true);
@@ -1467,6 +1796,25 @@ mod tests {
     }
 
     #[test]
+    fn nested_virtualization_requires_hv_config() {
+        validate_nested_virt_config(false, None).unwrap();
+        validate_nested_virt_config(
+            true,
+            Some(&virt::HvConfig {
+                allow_device_assignment: false,
+                vtl2: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_nested_virt_config(true, None)
+                .unwrap_err()
+                .to_string(),
+            "invalid MSHV configuration: nested_virt requires hv_config"
+        );
+    }
+
+    #[test]
     fn snp_does_not_report_reference_tsc_page_support() {
         assert!(!hv1_reference_tsc_page_supported(
             true,
@@ -1491,8 +1839,72 @@ mod tests {
     }
 
     #[test]
+    fn apic_id_lookup_uses_vp_indices_and_reports_partial_completion() {
+        let lookup = |apic_id| match apic_id {
+            8 => Some(VpIndex::new(0)),
+            12 => Some(VpIndex::new(1)),
+            _ => None,
+        };
+        let mut output = [u32::MAX; 3];
+        get_vp_indices_from_apic_ids(
+            hvdef::HV_PARTITION_ID_SELF,
+            Vtl::Vtl0,
+            &[12, 8, 12],
+            &mut output,
+            lookup,
+        )
+        .unwrap();
+        assert_eq!(output, [1, 0, 1]);
+
+        output.fill(u32::MAX);
+        assert_eq!(
+            get_vp_indices_from_apic_ids(
+                hvdef::HV_PARTITION_ID_SELF,
+                Vtl::Vtl0,
+                &[8, 9, 12],
+                &mut output,
+                lookup,
+            ),
+            Err((hvdef::HvError::InvalidParameter, 1)),
+        );
+        assert_eq!(output, [0, u32::MAX, u32::MAX]);
+    }
+
+    #[test]
+    fn apic_id_lookup_rejects_other_partitions_and_vtls() {
+        for (partition_id, vtl, error) in [
+            (0, Vtl::Vtl0, hvdef::HvError::InvalidPartitionId),
+            (
+                hvdef::HV_PARTITION_ID_SELF,
+                Vtl::Vtl1,
+                hvdef::HvError::InvalidParameter,
+            ),
+            (
+                hvdef::HV_PARTITION_ID_SELF,
+                Vtl::Vtl2,
+                hvdef::HvError::InvalidParameter,
+            ),
+        ] {
+            let mut output = [u32::MAX];
+            assert_eq!(
+                get_vp_indices_from_apic_ids(partition_id, vtl, &[0], &mut output, |_| {
+                    panic!("invalid target must not perform a lookup")
+                }),
+                Err((error, 0)),
+            );
+            assert_eq!(output, [u32::MAX]);
+        }
+    }
+
+    #[test]
     fn snp_partition_creation_uses_isolation_flags() {
-        let args = partition_create_args(true, false, false);
+        let args = partition_create_args(
+            &virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::DirectBoot {
+                restricted_injection: true,
+            }),
+            Default::default(),
+        )
+        .unwrap();
         let pt_isolation = args.pt_isolation;
         let pt_num_cpu_fbanks = args.pt_num_cpu_fbanks;
         let pt_cpu_fbanks = args.pt_cpu_fbanks;
@@ -1505,6 +1917,7 @@ mod tests {
             0
         );
         assert_ne!(args.pt_flags & 1 << mshv_bindings::MSHV_PT_BIT_X2APIC, 0);
+        assert_eq!(args.pt_flags & (3 << MSHV_PT_SNP_INJECTION_POLICY_SHIFT), 0);
         assert_ne!(
             args.pt_flags & 1 << mshv_bindings::MSHV_PT_BIT_CPU_AND_XSAVE_FEATURES,
             0
@@ -1525,7 +1938,14 @@ mod tests {
 
     #[test]
     fn ordinary_partition_creation_keeps_feature_banks() {
-        let args = partition_create_args(false, false, true);
+        let args = partition_create_args(
+            &virt::ProtoPartitionIsolation::None,
+            PartitionCreateOptions {
+                smt: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let pt_isolation = args.pt_isolation;
         let pt_num_cpu_fbanks = args.pt_num_cpu_fbanks;
 
@@ -1539,6 +1959,11 @@ mod tests {
             0
         );
         assert_eq!(args.pt_flags & 1 << mshv_bindings::MSHV_PT_BIT_X2APIC, 0);
+        assert_eq!(args.pt_flags & (3 << MSHV_PT_SNP_INJECTION_POLICY_SHIFT), 0);
+        assert_eq!(
+            args.pt_flags & 1 << mshv_bindings::MSHV_PT_BIT_NESTED_VIRTUALIZATION,
+            0
+        );
         assert_ne!(
             args.pt_flags & 1 << mshv_bindings::MSHV_PT_BIT_GPA_SUPER_PAGES,
             0
@@ -1546,6 +1971,23 @@ mod tests {
         assert_eq!(
             pt_num_cpu_fbanks,
             mshv_bindings::MSHV_NUM_CPU_FEATURES_BANKS as u16
+        );
+    }
+
+    #[test]
+    fn nested_partition_creation_sets_nested_virtualization_flag() {
+        let args = partition_create_args(
+            &virt::ProtoPartitionIsolation::None,
+            PartitionCreateOptions {
+                nested: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_ne!(
+            args.pt_flags & 1 << mshv_bindings::MSHV_PT_BIT_NESTED_VIRTUALIZATION,
+            0
         );
     }
 }

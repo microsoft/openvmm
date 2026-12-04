@@ -155,8 +155,9 @@ impl WqeHeader {
         (self.data_len() + 8 + WQE_ALIGNMENT - 1) & !(WQE_ALIGNMENT - 1)
     }
 
+    /// The number of bytes after the header, through the end of the SGL.
     pub fn data_len(&self) -> usize {
-        self.oob_len() + self.sgl_len()
+        self.sgl_offset() + self.sgl_len()
     }
 
     pub fn oob_len(&self) -> usize {
@@ -458,12 +459,26 @@ pub struct HwcRxOobFlags {
     pub src_vfid: u8,
 }
 
-pub const DRIVER_CAP_FLAG_1_HWC_TIMEOUT_RECONFIG: u64 = 0x08;
-pub const DRIVER_CAP_FLAG_1_VARIABLE_INDIRECTION_TABLE_SUPPORT: u64 = 0x20;
-pub const DRIVER_CAP_FLAG_1_HW_VPORT_LINK_AWARE: u64 = 0x40;
-pub const DRIVER_CAP_FLAG_1_SELF_RESET_ON_EQE_NOTIFICATION: u64 = 0x4000;
-pub const DRIVER_CAP_FLAG_1_VTL2_REVOKE_SUB_ON_RESET_EQE: u64 = 0x10000;
-pub const DRIVER_CAP_FLAG_1_VTL2_SELECTIVE_REVOKE_SUB_ON_RESET_EQE: u64 = 0x8000000;
+#[bitfield(u64)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct GdmaDriverCapFlags1 {
+    #[bits(3)]
+    _reserved0: u8,
+    pub hwc_timeout_reconfig: bool,
+    _reserved1: bool,
+    pub variable_indirection_table_support: bool,
+    pub hw_vport_link_aware: bool,
+    #[bits(7)]
+    _reserved2: u8,
+    pub self_reset_on_eqe_notification: bool,
+    _reserved3: bool,
+    pub vtl2_revoke_sub_on_reset_eqe: bool,
+    #[bits(10)]
+    _reserved4: u16,
+    pub vtl2_selective_revoke_sub_on_reset_eqe: bool,
+    #[bits(36)]
+    _reserved5: u64,
+}
 
 pub const OS_TYPE_OHCL: u32 = 0x60;
 
@@ -472,7 +487,7 @@ pub const OS_TYPE_OHCL: u32 = 0x60;
 pub struct GdmaVerifyVerReq {
     pub protocol_ver_min: u64,
     pub protocol_ver_max: u64,
-    pub gd_drv_cap_flags1: u64,
+    pub gd_drv_cap_flags1: GdmaDriverCapFlags1,
     pub gd_drv_cap_flags2: u64,
     pub gd_drv_cap_flags3: u64,
     pub gd_drv_cap_flags4: u64,
@@ -490,14 +505,24 @@ pub struct GdmaVerifyVerReq {
     pub os_ver_str4: [u8; 128],
 }
 
-pub const GDMA_PF_CAP_FLAG_1_QUERY_HWC_TIMEOUT: u64 = 0x08;
-pub const GDMA_PF_CAP_FLAG_1_EQE_REQUEST_VF_SELF_RESET: u64 = 0x80;
+#[bitfield(u64)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct GdmaPfCapFlags1 {
+    #[bits(3)]
+    _reserved0: u8,
+    pub query_hwc_timeout: bool,
+    #[bits(3)]
+    _reserved1: u8,
+    pub eqe_request_vf_self_reset: bool,
+    #[bits(56)]
+    _reserved2: u64,
+}
 
 #[repr(C)]
 #[derive(Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct GdmaVerifyVerResp {
     pub gdma_protocol_ver: u64,
-    pub pf_cap_flags1: u64,
+    pub pf_cap_flags1: GdmaPfCapFlags1,
     pub pf_cap_flags2: u64,
     pub pf_cap_flags3: u64,
     pub pf_cap_flags4: u64,
@@ -618,4 +643,58 @@ pub struct GdmaChangeMsixVectorIndexForEq {
 pub struct GdmaGenerateResetEventReq {
     pub queue_index: u32,
     pub data: EqeVfReset,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OOB_SIZES: [(u8, usize); 3] =
+        [(CLIENT_OOB_8, 8), (CLIENT_OOB_24, 24), (CLIENT_OOB_32, 32)];
+
+    fn header(oob: u8, num_sge: u8) -> WqeHeader {
+        WqeHeader {
+            reserved: [0; 3],
+            last_vbytes: 0,
+            params: WqeParams::new()
+                .with_inline_client_oob_size(oob)
+                .with_num_sgl_entries(num_sge),
+        }
+    }
+
+    /// The offset of the end of the SGL from the start of the WQE, as a
+    /// producer lays it out: the SGL starts at the first `Sge` boundary after
+    /// the header and the inline OOB.
+    fn sgl_end(oob_len: usize, num_sge: u8) -> usize {
+        (size_of::<WqeHeader>() + oob_len).next_multiple_of(size_of::<Sge>())
+            + num_sge as usize * size_of::<Sge>()
+    }
+
+    #[test]
+    fn data_len_reaches_the_end_of_the_sgl() {
+        for (oob, oob_len) in OOB_SIZES {
+            for num_sge in 1..=8 {
+                let h = header(oob, num_sge);
+                assert_eq!(
+                    size_of::<WqeHeader>() + h.data_len(),
+                    sgl_end(oob_len, num_sge),
+                    "{oob_len}-byte oob, {num_sge} sges"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn total_len_matches_the_producer_stride() {
+        for (oob, oob_len) in OOB_SIZES {
+            for num_sge in 1..=8 {
+                let h = header(oob, num_sge);
+                assert_eq!(
+                    h.total_len(),
+                    sgl_end(oob_len, num_sge).next_multiple_of(WQE_ALIGNMENT),
+                    "{oob_len}-byte oob, {num_sge} sges"
+                );
+            }
+        }
+    }
 }

@@ -7,7 +7,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-guestmem.workspace = true
+guestmem_core.workspace = true
 
 inspect.workspace = true
 safeatomic.workspace = true
@@ -16,6 +16,7 @@ thiserror.workspace = true
 zerocopy.workspace = true
 [dev-dependencies]
 criterion = { workspace = true, features = ["rayon", "cargo_bench_support"] }
+test_with_tracing.workspace = true
 
 [[bench]]
 name = "ring"

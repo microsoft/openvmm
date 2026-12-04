@@ -9,6 +9,28 @@
 //!
 //! Unlike the AMD IOMMU (which is a PCI device), VT-d is a pure MMIO platform
 //! device discovered via the ACPI DMAR table. It has no PCI config space.
+//!
+//! Legacy and scalable second-stage translation support 39/48-bit addresses,
+//! 4KB/2MB/1GB pages, and pass-through. ECAP advertises SMTS, SSTS, SMPWCS,
+//! SSADS and RPS together. Scalable requests use the context's implied RID_PASID;
+//! explicitly PASID-tagged requests, first-stage/nested translation, ATS, PRI,
+//! and supervisor requests are not supported.
+//!
+//! Tracking is optional per PASID entry: SSADE-enabled second-stage walks
+//! atomically set accessed flags and, for accepted writes, the leaf dirty flag
+//! before the DMA operation, even if that operation subsequently fails
+//! (§§3.7.2, 9.8). Updates require PWSNP=1; a required non-snooping update faults
+//! with reason 0x7c, and a failed atomic update faults with 0x7d (§7.1.3).
+//! Legacy translation and pass-through never update A/D flags.
+//!
+//! Walks are uncached, so cleared A/D flags can be set again immediately. This
+//! is an implementation property, not a portable software guarantee: software
+//! must use the invalidation protocol in §6.5.3.3. The state lock drains walks
+//! and DMA operations against invalidation, not guest page-table writes.
+//! Unsynchronized clearing does not provide a race-free dirty snapshot. There
+//! is no migration bitmap API. Interrupt remapping supports MSI and IOAPIC
+//! routes; queued invalidation uses 128/256-bit descriptors in legacy mode and
+//! 256-bit descriptors in scalable mode.
 
 #![forbid(unsafe_code)]
 
@@ -19,10 +41,17 @@ use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
 use chipset_device::mmio::MmioIntercept;
 use guestmem::GuestMemory;
+use guestmem::GuestMemoryError;
 use inspect::InspectMut;
 use parking_lot::RwLock;
+use parking_lot::RwLockWriteGuard;
 use pci_core::msi::SignalMsi;
 use spec::invalidation::DescriptorType;
+use spec::invalidation::DescriptorWidth;
+use spec::invalidation::InvalidationDescriptor256;
+use spec::invalidation::InvalidationError;
+use spec::invalidation::InvalidationWaitDw0Dw1;
+use spec::invalidation::InvalidationWaitDw2Dw3;
 use spec::irte::Irte;
 use spec::irte::IrteLo;
 use spec::irte::SourceValidationType;
@@ -47,14 +76,26 @@ use spec::registers::IrtaReg;
 use spec::registers::MmioRegister as Reg;
 use spec::registers::NumDomains;
 use spec::registers::RtaddrReg;
+use spec::registers::TranslationTableMode;
 use spec::registers::VersionReg;
 use spec::root_context::AddressWidth;
 use spec::root_context::ContextEntry;
 use spec::root_context::RootEntry;
 use spec::root_context::TranslationType;
+use spec::scalable::PasidDirectoryEntry;
+use spec::scalable::PasidTableEntry;
+use spec::scalable::PasidTranslationType;
+use spec::scalable::ScalableContextEntry;
+use spec::scalable::ScalableRootEntry;
+use spec::scalable::ScalableValidationError;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use vmcore::msi::MsiMessage;
 use zerocopy::FromBytes;
+use zerocopy::FromZeros;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
+use zerocopy::KnownLayout;
 
 /// MMIO region size (4KB).
 pub const MMIO_REGION_SIZE: u64 = spec::registers::MMIO_REGION_SIZE;
@@ -63,14 +104,25 @@ pub const MMIO_REGION_SIZE: u64 = spec::registers::MMIO_REGION_SIZE;
 // Hardcoded Capability Values (1B.3)
 // =============================================================================
 
-/// VT-d version 1.0 (major=1, minor=0).
+/// Value returned by the VT-d version register (major = 1, minor = 0).
 const VER_VALUE: u32 = VersionReg::new().with_max(1).with_min(0).into_bits();
 
 /// Maximum guest address width in bits.
 const MGAW_BITS: u8 = 48;
 
+/// Host width advertised by OpenVMM's IntelVtdDmarConfig, independently of
+/// second-stage input MGAW/AGAW. SlPte can encode up to 52 address bits.
+const HAW_BITS: u8 = 48;
+const HOST_ADDRESS_MASK: u64 = (1 << HAW_BITS) - 1;
+
+/// Bounds the entire walk, including all CAS-conflict restarts (at most 64 PTEs).
+const MAX_AD_WALK_ATTEMPTS: usize = 16;
+
 /// SAGAW bitmask: supported address widths (39-bit + 48-bit).
 const SAGAW_MASK: u8 = (1 << AddressWidth::AW_39BIT.0) | (1 << AddressWidth::AW_48BIT.0);
+
+/// Largest advertised AGAW, which bounds DMA fault information (§11.4.7.6).
+const MAX_AGAW_BITS: u32 = 30 + 9 * SAGAW_MASK.ilog2();
 
 /// Number of fault recording registers.
 const NUM_FAULT_RECORDS: u8 = 1;
@@ -101,6 +153,11 @@ const ECAP_VALUE: u64 = EcapReg::new()
     .with_eim(true)
     .with_pt(true)
     .with_sc(true)
+    .with_smts(true)
+    .with_ssts(true)
+    .with_smpwcs(true)
+    .with_ssads(true)
+    .with_rps(true)
     .with_iro(Reg::IVA.0 / 16)
     .with_mhmv(15) // max IM field in interrupt cache invalidation (4-bit max)
     .into_bits();
@@ -171,6 +228,8 @@ struct VtdState {
     iqh: IqhReg,
     /// Invalidation Queue Tail.
     iqt: IqtReg,
+    /// Whether the last consumed descriptor was an invalidation wait.
+    invalidation_queue_last_wait: bool,
     /// Invalidation Completion Status Register (IWC bit).
     ics: IcsReg,
     /// Invalidation Event Control Register.
@@ -218,6 +277,7 @@ impl VtdState {
             iqa: IqaReg::new(),
             iqh: IqhReg::new(),
             iqt: IqtReg::new(),
+            invalidation_queue_last_wait: false,
             ics: IcsReg::new(),
             iedata: 0,
             ieaddr: 0,
@@ -228,9 +288,151 @@ impl VtdState {
     }
 }
 
+/// Validated queue geometry. Offsets are bytes, not descriptor indices.
+struct InvalidationQueue {
+    base: u64,
+    size: u64,
+    width: DescriptorWidth,
+    head: u64,
+    pending: u64,
+}
+
+impl InvalidationQueue {
+    fn new(state: &VtdState, ecap: EcapReg) -> Result<Self, InvalidationError> {
+        let iqa = state.iqa;
+        let width = DescriptorWidth::checked(
+            iqa.dw(),
+            TranslationTableMode(state.latched_rtaddr.ttm()),
+            ecap,
+        )?;
+        let base = iqa.queue_base_address();
+        let size = iqa.queue_size_bytes();
+        // Check the last byte, allowing a queue ending exactly at u64::MAX.
+        if iqa.into_bits() & 0x7f8 != 0 || base.checked_add(size - 1).is_none() {
+            return Err(InvalidationError::QueueAddress);
+        }
+        let head = state.iqh.into_bits();
+        let tail = state.iqt.into_bits();
+        let stride = width.bytes() as u64;
+        if head >= size || !head.is_multiple_of(stride) {
+            return Err(InvalidationError::QueueHead(head));
+        }
+        if tail >= size || !tail.is_multiple_of(stride) {
+            return Err(InvalidationError::QueueTail(tail));
+        }
+        Ok(Self {
+            base,
+            size,
+            width,
+            head,
+            pending: (tail + size - head) % size / stride,
+        })
+    }
+}
+
 // =============================================================================
 // Shared IOMMU State
 // =============================================================================
+
+/// Original, untagged DMA request and the fault policy accumulated during lookup.
+#[derive(Debug, Clone, Copy)]
+struct TranslationContext {
+    source_id: u16,
+    iova: u64,
+    mode: TranslationTableMode,
+    fpd: bool,
+}
+
+impl TranslationContext {
+    fn ad_fault(self, error: SecondStageAdError) -> VtdFault {
+        VtdFault::AdUpdate {
+            source_id: self.source_id,
+            iova: self.iova,
+            fpd: self.fpd,
+            error,
+        }
+    }
+
+    fn reason(self, legacy: FaultReason, scalable: FaultReason) -> FaultReason {
+        if self.mode == TranslationTableMode::LEGACY {
+            legacy
+        } else {
+            scalable
+        }
+    }
+
+    fn fault(self, reason: FaultReason) -> VtdFault {
+        let Self {
+            source_id,
+            iova,
+            fpd,
+            ..
+        } = self;
+        match reason {
+            FaultReason::ROOT_NOT_PRESENT => VtdFault::RootNotPresent { source_id, iova },
+            FaultReason::CONTEXT_NOT_PRESENT => VtdFault::ContextNotPresent {
+                source_id,
+                iova,
+                fpd,
+            },
+            FaultReason::INVALID_CONTEXT_ENTRY => VtdFault::InvalidContextEntry {
+                source_id,
+                iova,
+                fpd,
+            },
+            FaultReason::ADDRESS_BEYOND_MGAW => VtdFault::AddressBeyondMgaw {
+                source_id,
+                iova,
+                fpd,
+            },
+            FaultReason::WRITE_ACCESS_DENIED | FaultReason::READ_ACCESS_DENIED => {
+                VtdFault::AccessDenied {
+                    source_id,
+                    iova,
+                    fpd,
+                    write: reason == FaultReason::WRITE_ACCESS_DENIED,
+                }
+            }
+            FaultReason::ROOT_ENTRY_ACCESS_ERROR => {
+                VtdFault::RootEntryAccessError { source_id, iova }
+            }
+            FaultReason::CONTEXT_ENTRY_ACCESS_ERROR => {
+                VtdFault::ContextEntryAccessError { source_id, iova }
+            }
+            FaultReason::SL_PTE_ACCESS_ERROR => VtdFault::PageTableAccessError {
+                source_id,
+                iova,
+                fpd,
+            },
+            _ => VtdFault::Dma {
+                source_id,
+                iova,
+                reason,
+                fpd,
+            },
+        }
+    }
+}
+
+/// Validated lookup result; pass-through has no paging/A-D configuration.
+#[derive(Debug)]
+enum TranslationDescriptor {
+    PassThrough {
+        context: TranslationContext,
+        domain_id: u16,
+    },
+    SecondStage(SecondStageTranslation),
+}
+
+#[derive(Debug)]
+struct SecondStageTranslation {
+    context: TranslationContext,
+    root: u64,
+    levels: u8,
+    domain_id: u16,
+    ssade: bool,
+    pwsnp: bool,
+}
 
 /// Shared VT-d IOMMU state accessible by per-device wrappers.
 ///
@@ -282,7 +484,10 @@ impl VtdSharedState {
     }
 
     /// Create a per-device MSI remapping wrapper.
-    pub fn wrap_signal_msi(self: &Arc<Self>, inner: Arc<dyn SignalMsi>) -> Arc<VtdSignalMsi> {
+    pub fn wrap_signal_msi(
+        self: &Arc<Self>,
+        inner: Arc<dyn vmcore::apic::SignalApicInterrupt>,
+    ) -> Arc<VtdSignalMsi> {
         Arc::new(VtdSignalMsi {
             shared: self.clone(),
             inner,
@@ -324,7 +529,7 @@ impl VtdSharedState {
     /// Record a translation fault in the Fault Recording Register.
     ///
     /// Must be called under a **write lock** on `self.state`.
-    /// If FPD is set, the fault is silently suppressed.
+    /// `fpd` must already account for the fault's qualification (Table 26).
     fn record_fault_locked(
         &self,
         state: &mut VtdState,
@@ -348,7 +553,7 @@ impl VtdSharedState {
         }
 
         // Write fault recording register.
-        let frcd_lo = FrcdLo::new().with_fi(fault_addr >> 12);
+        let frcd_lo = FrcdLo::new().with_fi((fault_addr & ((1 << MAX_AGAW_BITS) - 1)) >> 12);
         let frcd_hi = FrcdHi::new()
             .with_sid(source_id)
             .with_fr(fault_reason.0)
@@ -375,6 +580,7 @@ impl VtdSharedState {
 
     /// Translate an IOVA to a GPA while holding the read lock.
     ///
+    /// Production callers use ECAP_VALUE; tests also exercise reduced profiles.
     /// Returns `Ok(gpa)` on success or `Err(VtdFault)` on failure.
     fn translate_locked(
         &self,
@@ -383,171 +589,405 @@ impl VtdSharedState {
         devfn: u8,
         iova: u64,
         write: bool,
+        ecap: EcapReg,
     ) -> Result<u64, VtdFault> {
-        let gsts = state.gsts;
-        if !gsts.tes() {
-            // Translation disabled — identity mapping.
+        if !state.gsts.tes() {
             return Ok(iova);
         }
 
-        // Check IOVA against MGAW.
-        if iova >= (1u64 << MGAW_BITS) {
-            return Err(VtdFault::AddressBeyondMgaw {
-                source_id: bdf(bus, devfn),
-                iova,
-            });
-        }
-
-        // Root entry lookup.
-        let root_table_addr = state.latched_rtaddr.root_table_address();
-        let root_entry = self.lookup_root_entry(root_table_addr, bus)?;
-        let source_id = bdf(bus, devfn);
-
-        // Context entry lookup.
-        let context_table_ptr = root_entry.lo.context_table_address();
-        let context_entry = self.lookup_context_entry(context_table_ptr, devfn, source_id)?;
-
-        let fpd = context_entry.lo.fpd();
-        let tt = TranslationType(context_entry.lo.tt());
-        let aw = AddressWidth(context_entry.hi.aw());
-
-        match tt {
-            TranslationType::UNTRANSLATED_ONLY | TranslationType::ALL => {
-                let levels = aw.levels().ok_or(VtdFault::InvalidContextEntry {
-                    source_id,
-                    iova,
-                    fpd,
-                })?;
-                let pt_root = context_entry.lo.page_table_address();
-                self.walk_sl_page_table(pt_root, iova, levels, write, source_id, fpd)
+        let context = TranslationContext {
+            source_id: bdf(bus, devfn),
+            iova,
+            mode: TranslationTableMode(state.latched_rtaddr.ttm()),
+            fpd: false,
+        };
+        let root = state.latched_rtaddr.root_table_address();
+        let translation = match context.mode {
+            TranslationTableMode::LEGACY => self.resolve_legacy(root, context, ecap)?,
+            TranslationTableMode::SCALABLE if ecap.smts() => {
+                self.resolve_scalable(root, context, ecap)?
             }
-            TranslationType::PASS_THROUGH => Ok(iova),
-            _ => Err(VtdFault::InvalidContextEntry {
-                source_id,
-                iova,
-                fpd,
-            }),
+            _ => return Err(context.fault(FaultReason::INVALID_ROOT_TABLE_MODE)),
+        };
+        match translation {
+            TranslationDescriptor::PassThrough { context, domain_id } => {
+                tracing::trace!(domain_id, "vtd: pass-through DMA");
+                if iova > HOST_ADDRESS_MASK {
+                    return Err(context.fault(context.reason(
+                        FaultReason::ADDRESS_BEYOND_MGAW,
+                        FaultReason::SCALABLE_ADDRESS_BEYOND_HAW,
+                    )));
+                }
+                Self::check_dma_output(context, iova)
+            }
+            TranslationDescriptor::SecondStage(translation) => {
+                self.walk_sl_page_table(&translation, write, ecap)
+            }
         }
     }
 
-    /// Look up a root entry by bus number.
-    fn lookup_root_entry(&self, root_table_addr: u64, bus: u8) -> Result<RootEntry, VtdFault> {
-        let entry_addr = root_table_addr + (bus as u64) * 16;
-        let entry: RootEntry = self.guest_memory.read_plain(entry_addr).map_err(|_| {
-            VtdFault::RootEntryAccessError {
-                source_id: (bus as u16) << 8,
-                iova: 0,
+    fn resolve_legacy(
+        &self,
+        root: u64,
+        mut context: TranslationContext,
+        ecap: EcapReg,
+    ) -> Result<TranslationDescriptor, VtdFault> {
+        let entry: RootEntry = self.read_translation_entry(
+            root,
+            u64::from(context.source_id >> 8),
+            context,
+            FaultReason::ROOT_ENTRY_ACCESS_ERROR,
+        )?;
+        if !entry.lo.p() {
+            return Err(context.fault(FaultReason::ROOT_NOT_PRESENT));
+        }
+        if entry.lo.into_bits() & (0xffe | !HOST_ADDRESS_MASK) != 0 || entry.hi != 0 {
+            return Err(context.fault(FaultReason::ROOT_ENTRY_RESERVED_BIT));
+        }
+        let entry: ContextEntry = self.read_translation_entry(
+            entry.lo.context_table_address(),
+            u64::from(context.source_id & 0xff),
+            context,
+            FaultReason::CONTEXT_ENTRY_ACCESS_ERROR,
+        )?;
+        context.fpd = entry.lo.fpd();
+        if !entry.lo.p() {
+            return Err(context.fault(FaultReason::CONTEXT_NOT_PRESENT));
+        }
+        // Context bits 70:67 are ignored, not reserved (§9.3).
+        if entry.lo.into_bits() & 0xff0 != 0 || entry.hi.into_bits() & 0xffff_ffff_ff00_0080 != 0 {
+            return Err(context.fault(FaultReason::CONTEXT_ENTRY_RESERVED_BIT));
+        }
+        let aw = AddressWidth(entry.hi.aw());
+        let domain_id = entry.hi.did();
+        match TranslationType(entry.lo.tt()) {
+            TranslationType::PASS_THROUGH if ecap.pt() => {
+                // §9.3 requires the largest supported AW. For compatibility,
+                // tolerate any supported AW, but not invalid encodings.
+                // Identity addresses still use HAW (§3.9), not paging AGAW.
+                if Self::supported_levels(aw).is_none() {
+                    return Err(context.fault(FaultReason::INVALID_CONTEXT_ENTRY));
+                }
+                Ok(TranslationDescriptor::PassThrough { context, domain_id })
             }
+            TranslationType::UNTRANSLATED_ONLY | TranslationType::ALL => {
+                if entry.lo.page_table_address() > HOST_ADDRESS_MASK {
+                    return Err(context.fault(FaultReason::CONTEXT_ENTRY_RESERVED_BIT));
+                }
+                let levels = Self::supported_levels(aw)
+                    .ok_or_else(|| context.fault(FaultReason::INVALID_CONTEXT_ENTRY))?;
+                Ok(TranslationDescriptor::SecondStage(SecondStageTranslation {
+                    context,
+                    root: entry.lo.page_table_address(),
+                    levels,
+                    domain_id,
+                    ssade: false,
+                    pwsnp: ecap.c(),
+                }))
+            }
+            _ => Err(context.fault(FaultReason::INVALID_CONTEXT_ENTRY)),
+        }
+    }
+
+    /// Resolve an untagged RID through the scalable tables (§§3.4.3, 9.2, 9.4-9.6).
+    fn resolve_scalable(
+        &self,
+        root: u64,
+        mut context: TranslationContext,
+        ecap: EcapReg,
+    ) -> Result<TranslationDescriptor, VtdFault> {
+        let devfn = context.source_id as u8;
+        let entry: ScalableRootEntry = self.read_translation_entry(
+            root,
+            u64::from(context.source_id >> 8),
+            context,
+            FaultReason::SCALABLE_ROOT_ACCESS_ERROR,
+        )?;
+        let half = entry.half(devfn);
+        half.validate(HAW_BITS).map_err(|error| {
+            context.fault(match error {
+                ScalableValidationError::NotPresent => FaultReason::SCALABLE_ROOT_NOT_PRESENT,
+                _ => FaultReason::SCALABLE_ROOT_RESERVED_BIT,
+            })
         })?;
 
-        if !entry.lo.p() {
-            return Err(VtdFault::RootNotPresent {
-                source_id: (bus as u16) << 8,
-                iova: 0,
-            });
+        let entry: ScalableContextEntry = self.read_translation_entry(
+            half.context_table_address(),
+            ScalableContextEntry::table_index(devfn) as u64,
+            context,
+            FaultReason::SCALABLE_CONTEXT_ACCESS_ERROR,
+        )?;
+        context.fpd |= entry.lo.fpd();
+        // Apply capability-dependent reserved-zero rules before profile validation,
+        // but ignore all fields except FPD when P=0 (§9.4).
+        if entry.lo.p() && !ecap.rps() && entry.hi.rid_pasid() != 0 {
+            return Err(context.fault(FaultReason::SCALABLE_CONTEXT_RESERVED_BIT));
         }
+        entry.validate(HAW_BITS).map_err(|error| {
+            context.fault(match error {
+                ScalableValidationError::NotPresent => FaultReason::SCALABLE_CONTEXT_NOT_PRESENT,
+                ScalableValidationError::PasidOutOfRange { .. } => {
+                    FaultReason::SCALABLE_INVALID_CONTEXT
+                }
+                _ => FaultReason::SCALABLE_CONTEXT_RESERVED_BIT,
+            })
+        })?;
+        let (directory_index, table_index) = entry
+            .pasid_indices(entry.hi.rid_pasid())
+            .map_err(|_| context.fault(FaultReason::SCALABLE_INVALID_CONTEXT))?;
 
-        Ok(entry)
+        let entry: PasidDirectoryEntry = self.read_translation_entry(
+            entry.directory_address(),
+            u64::from(directory_index),
+            context,
+            FaultReason::PASID_DIRECTORY_ACCESS_ERROR,
+        )?;
+        context.fpd |= entry.fpd();
+        entry.validate(HAW_BITS).map_err(|error| {
+            context.fault(match error {
+                ScalableValidationError::NotPresent => FaultReason::PASID_DIRECTORY_NOT_PRESENT,
+                _ => FaultReason::PASID_DIRECTORY_RESERVED_BIT,
+            })
+        })?;
+
+        let entry: PasidTableEntry = self.read_translation_entry(
+            entry.table_address(),
+            u64::from(table_index),
+            context,
+            FaultReason::PASID_TABLE_ACCESS_ERROR,
+        )?;
+        context.fpd |= entry.lo.fpd();
+        // Capability-dependent reserved fields must not reach PGTT/AW validation;
+        // not-present entries still ignore everything except FPD (§9.6).
+        if entry.lo.p()
+            && ((!ecap.ssts()
+                && (entry.lo.aw() != 0 || entry.lo.ssptptr() != 0 || entry.lo.ssade()))
+                || (!ecap.ssads() && entry.lo.ssade())
+                || (!ecap.smpwcs() && entry.hi.pwsnp())
+                || (!ecap.sc() && entry.hi.pgsnp()))
+        {
+            return Err(context.fault(FaultReason::PASID_TABLE_RESERVED_BIT));
+        }
+        entry.validate(HAW_BITS).map_err(|error| {
+            context.fault(match error {
+                ScalableValidationError::NotPresent => FaultReason::PASID_TABLE_NOT_PRESENT,
+                ScalableValidationError::UnsupportedTranslationType(_)
+                | ScalableValidationError::UnsupportedAddressWidth(_) => {
+                    FaultReason::PASID_TABLE_INVALID_ENTRY
+                }
+                _ => FaultReason::PASID_TABLE_RESERVED_BIT,
+            })
+        })?;
+        let domain_id = entry.hi.did();
+        match PasidTranslationType(entry.lo.pgtt()) {
+            PasidTranslationType::PASS_THROUGH if ecap.pt() => {
+                Ok(TranslationDescriptor::PassThrough { context, domain_id })
+            }
+            PasidTranslationType::SECOND_STAGE if ecap.ssts() => {
+                let levels = Self::supported_levels(AddressWidth(entry.lo.aw()))
+                    .ok_or_else(|| context.fault(FaultReason::PASID_TABLE_INVALID_ENTRY))?;
+                Ok(TranslationDescriptor::SecondStage(SecondStageTranslation {
+                    context,
+                    root: entry.page_table_address(),
+                    levels,
+                    domain_id,
+                    ssade: entry.lo.ssade(),
+                    pwsnp: entry.hi.pwsnp(),
+                }))
+            }
+            _ => Err(context.fault(FaultReason::PASID_TABLE_INVALID_ENTRY)),
+        }
     }
 
-    /// Look up a context entry by devfn.
-    fn lookup_context_entry(
+    fn supported_levels(aw: AddressWidth) -> Option<u8> {
+        match aw {
+            AddressWidth::AW_39BIT => Some(3),
+            AddressWidth::AW_48BIT => Some(4),
+            _ => None,
+        }
+    }
+
+    fn read_translation_entry<T: FromBytes + KnownLayout + Immutable>(
         &self,
-        context_table_ptr: u64,
-        devfn: u8,
-        source_id: u16,
-    ) -> Result<ContextEntry, VtdFault> {
-        let entry_addr = context_table_ptr + (devfn as u64) * 16;
-        let entry: ContextEntry = self
-            .guest_memory
-            .read_plain(entry_addr)
-            .map_err(|_| VtdFault::ContextEntryAccessError { source_id, iova: 0 })?;
-
-        if !entry.lo.p() {
-            return Err(VtdFault::ContextNotPresent { source_id, iova: 0 });
-        }
-
-        Ok(entry)
+        base: u64,
+        index: u64,
+        context: TranslationContext,
+        reason: FaultReason,
+    ) -> Result<T, VtdFault> {
+        let address = Self::translation_entry_address::<T>(base, index)
+            .ok_or_else(|| context.fault(reason))?;
+        self.guest_memory
+            .read_plain(address)
+            .map_err(|_| context.fault(reason))
     }
 
-    /// Walk second-level page tables to translate an IOVA to a GPA.
+    fn translation_entry_address<T>(base: u64, index: u64) -> Option<u64> {
+        let size = size_of::<T>() as u64;
+        index
+            .checked_mul(size)
+            .and_then(|offset| base.checked_add(offset))
+            .filter(|address| {
+                address
+                    .checked_add(size - 1)
+                    .is_some_and(|end| end <= HOST_ADDRESS_MASK)
+            })
+    }
+
+    fn check_dma_output(context: TranslationContext, gpa: u64) -> Result<u64, VtdFault> {
+        if gpa & !0xf_ffff == 0xfee0_0000 {
+            return Err(context.fault(context.reason(
+                FaultReason::OUTPUT_ADDR_IN_INTR_RANGE,
+                FaultReason::SCALABLE_OUTPUT_ADDR_IN_INTR_RANGE,
+            )));
+        }
+        Ok(gpa)
+    }
+
+    /// Shared second-stage walk (§§3.7, 3.7.1, 3.7.2, 9.8).
     fn walk_sl_page_table(
         &self,
-        pt_root: u64,
-        iova: u64,
-        levels: u8,
+        translation: &SecondStageTranslation,
         write: bool,
-        source_id: u16,
-        fpd: bool,
+        ecap: EcapReg,
     ) -> Result<u64, VtdFault> {
-        let mut table_addr = pt_root;
-        let mut can_read = true;
-        let mut can_write = true;
-
-        for level in (1..=levels).rev() {
-            let index = SlPte::iova_index(iova, level);
-            let pte_addr = table_addr + (index as u64) * 8;
-
-            let pte: SlPte = self.guest_memory.read_plain(pte_addr).map_err(|_| {
-                VtdFault::PageTableAccessError {
-                    source_id,
-                    iova,
-                    fpd,
-                }
-            })?;
-
-            if !pte.is_present() {
-                // R=W=0: fault reason depends on access type (§7.1.3).
-                // Write → 0x05 (write denied), Read → 0x06 (read denied).
-                return Err(VtdFault::AccessDenied {
-                    source_id,
-                    iova,
-                    fpd,
-                    write,
-                });
-            }
-
-            // AND-accumulate permissions across levels (§3.7.1).
-            can_read &= pte.r();
-            can_write &= pte.w();
-
-            // Large page check at level 2 (2MB) and level 3 (1GB).
-            if pte.ps() && (level == 2 || level == 3) {
-                if (write && !can_write) || (!write && !can_read) {
-                    return Err(VtdFault::AccessDenied {
-                        source_id,
-                        iova,
-                        fpd,
-                        write,
-                    });
-                }
-                return Ok(pte.large_page_gpa(iova, level));
-            }
-
-            if level == 1 {
-                // Leaf entry (4KB page).
-                if (write && !can_write) || (!write && !can_read) {
-                    return Err(VtdFault::AccessDenied {
-                        source_id,
-                        iova,
-                        fpd,
-                        write,
-                    });
-                }
-                return Ok(pte.phys_address() | (iova & 0xFFF));
-            }
-
-            // Non-leaf: follow to next level.
-            table_addr = pte.phys_address();
-        }
-
-        // Should not reach here if levels >= 1.
-        Err(VtdFault::AccessDenied {
-            source_id,
-            iova,
-            fpd,
-            write,
+        self.walk_sl_page_table_with_cas(translation, write, ecap, |address, current, new| {
+            self.guest_memory
+                .compare_exchange::<u64>(address, current.to_le(), new.to_le())
+                .map(|result| result.is_ok())
         })
+    }
+
+    /// The callable operates on decoded little-endian words and reports whether
+    /// the CAS succeeded. A conflict always requires a fresh, validated walk.
+    fn walk_sl_page_table_with_cas(
+        &self,
+        translation: &SecondStageTranslation,
+        write: bool,
+        ecap: EcapReg,
+        mut compare_exchange: impl FnMut(u64, u64, u64) -> Result<bool, GuestMemoryError>,
+    ) -> Result<u64, VtdFault> {
+        let &SecondStageTranslation {
+            context,
+            root,
+            levels,
+            domain_id,
+            ssade,
+            pwsnp,
+        } = translation;
+        tracing::trace!(domain_id, ssade, pwsnp, "vtd: second-stage DMA");
+        if !matches!(levels, 3 | 4) {
+            return Err(context.fault(context.reason(
+                FaultReason::INVALID_CONTEXT_ENTRY,
+                FaultReason::PASID_TABLE_INVALID_ENTRY,
+            )));
+        }
+        let iova = context.iova;
+        if iova >> MGAW_BITS.min(12 + 9 * levels) != 0 {
+            return Err(context.fault(context.reason(
+                FaultReason::ADDRESS_BEYOND_MGAW,
+                FaultReason::SCALABLE_ADDRESS_BEYOND_AGAW,
+            )));
+        }
+        let track_ad = ssade && context.mode == TranslationTableMode::SCALABLE;
+
+        'walk: for _ in 0..MAX_AD_WALK_ATTEMPTS {
+            let mut table_addr = root;
+            let mut can_read = true;
+            let mut can_write = true;
+            for level in (1..=levels).rev() {
+                // Table 26 distinguishes SSPTPTR access (LCT.4.3/SSS.4) from
+                // access through a preceding paging entry's ADDR (LSS.1/SSS.1).
+                let reason = if level == levels {
+                    context.reason(
+                        FaultReason::INVALID_CONTEXT_ENTRY,
+                        FaultReason::SCALABLE_SL_ROOT_ACCESS_ERROR,
+                    )
+                } else {
+                    context.reason(
+                        FaultReason::SL_PTE_ACCESS_ERROR,
+                        FaultReason::SCALABLE_SL_PTE_ACCESS_ERROR,
+                    )
+                };
+                let address = Self::translation_entry_address::<u64>(
+                    table_addr,
+                    SlPte::iova_index(iova, level) as u64,
+                )
+                .ok_or_else(|| context.fault(reason))?;
+                let raw = self
+                    .guest_memory
+                    .read_plain::<u64>(address)
+                    .map(u64::from_le)
+                    .map_err(|_| context.fault(reason))?;
+                let pte = SlPte::from(raw);
+                can_read &= pte.r();
+                can_write &= pte.w();
+                let denied = context.reason(
+                    if write {
+                        FaultReason::WRITE_ACCESS_DENIED
+                    } else {
+                        FaultReason::READ_ACCESS_DENIED
+                    },
+                    if write {
+                        FaultReason::SCALABLE_WRITE_ACCESS_DENIED
+                    } else {
+                        FaultReason::SCALABLE_READ_ACCESS_DENIED
+                    },
+                );
+                if !pte.is_present() || (!can_read && !can_write) {
+                    return Err(context
+                        .fault(context.reason(denied, FaultReason::SCALABLE_SL_PTE_NOT_PRESENT)));
+                }
+
+                let leaf = level == 1 || (pte.ps() && matches!(level, 2 | 3));
+                let offset_mask = SlPte::page_size_at_level(level) - 1;
+                let reserved = (1 << 62)
+                    | (((1u64 << 52) - 1) & !HOST_ADDRESS_MASK)
+                    | if !leaf || !ecap.sc() { 1 << 11 } else { 0 }
+                    | if level == 4 { 1 << 7 } else { 0 }
+                    | if leaf { offset_mask & !0xfff } else { 0 };
+                if raw & reserved != 0 {
+                    return Err(context.fault(context.reason(
+                        FaultReason::SL_PTE_RESERVED_BIT,
+                        FaultReason::SCALABLE_SL_PTE_RESERVED_BIT,
+                    )));
+                }
+                let output = if leaf {
+                    if (write && !can_write) || (!write && !can_read) {
+                        return Err(context.fault(denied));
+                    }
+                    Some(Self::check_dma_output(
+                        context,
+                        pte.phys_address() | (iova & offset_mask),
+                    )?)
+                } else {
+                    None
+                };
+                // Only validated entries acquire A; D additionally requires an
+                // accepted write translation, including the output-range check.
+                let updated = pte
+                    .with_a(true)
+                    .with_d(pte.d() || (leaf && write))
+                    .into_bits();
+                if track_ad && updated != raw {
+                    if !ecap.smpwcs() || !pwsnp {
+                        return Err(context.ad_fault(SecondStageAdError::NonSnooping));
+                    }
+                    if !compare_exchange(address, raw, updated)
+                        .map_err(|error| context.ad_fault(SecondStageAdError::Memory(error)))?
+                    {
+                        // Restart permissions and geometry from the root, even
+                        // for A/D-only conflicts. Never OR into a stale mapping.
+                        // The attempt budget is shared across every level.
+                        continue 'walk;
+                    }
+                }
+                if let Some(gpa) = output {
+                    return Ok(gpa);
+                }
+                table_addr = pte.phys_address();
+            }
+        }
+        Err(context.ad_fault(SecondStageAdError::RetryExhausted))
     }
 
     // =========================================================================
@@ -561,13 +1001,13 @@ impl VtdSharedState {
         &self,
         state: &VtdState,
         source_id: u16,
-        address: u64,
-        data: u32,
-    ) -> Result<(u64, u32), VtdFault> {
+        message: MsiMessage,
+    ) -> Result<iommu_common::InterruptRemapOutcome, VtdFault> {
+        let MsiMessage { address, data } = message;
         let gsts = state.gsts;
         if !gsts.ires() {
             // IR disabled — pass through.
-            return Ok((address, data));
+            return Ok(iommu_common::InterruptRemapOutcome::PassThrough);
         }
 
         // Check for compatibility-format MSI (bit 4 of address = 0).
@@ -606,11 +1046,9 @@ impl VtdSharedState {
             });
         }
 
-        // Construct remapped MSI address and data.
+        // Resolve the APIC destination without encoding it as a guest MSI.
         let eime = irta.eime();
-        let (new_address, new_data) = Self::construct_remapped_msi(irte_lo, eime);
-
-        Ok((new_address, new_data))
+        Ok(Self::construct_remapped_msi(irte_lo, eime))
     }
 
     /// Handle compatibility-format MSI when IR is enabled.
@@ -618,9 +1056,9 @@ impl VtdSharedState {
         &self,
         state: &VtdState,
         source_id: u16,
-        address: u64,
-        data: u32,
-    ) -> Result<(u64, u32), VtdFault> {
+        _address: u64,
+        _data: u32,
+    ) -> Result<iommu_common::InterruptRemapOutcome, VtdFault> {
         let irta = state.latched_irta;
         let gsts = state.gsts;
 
@@ -631,7 +1069,7 @@ impl VtdSharedState {
 
         // CFIS=1 → pass through.
         if gsts.cfis() {
-            return Ok((address, data));
+            return Ok(iommu_common::InterruptRemapOutcome::PassThrough);
         }
 
         // CFIS=0 → block.
@@ -740,8 +1178,8 @@ impl VtdSharedState {
         }
     }
 
-    /// Construct remapped MSI address and data from an IRTE.
-    fn construct_remapped_msi(irte_lo: IrteLo, eime: bool) -> (u64, u32) {
+    /// Resolve APIC delivery fields from an IRTE.
+    fn construct_remapped_msi(irte_lo: IrteLo, eime: bool) -> iommu_common::InterruptRemapOutcome {
         let dst = if eime {
             // x2APIC: full 32-bit destination.
             irte_lo.dst()
@@ -750,24 +1188,34 @@ impl VtdSharedState {
             irte_lo.xapic_destination() as u32
         };
 
-        let new_address = x86defs::msi::MsiAddress::new()
-            .with_address(x86defs::msi::MSI_ADDRESS)
-            .with_virt_destination(dst as u16)
-            .with_destination_mode_logical(irte_lo.dm())
-            .with_redirection_hint(irte_lo.rh());
-
-        let new_data = x86defs::msi::MsiData::new()
-            .with_vector(irte_lo.vector())
-            .with_delivery_mode(irte_lo.dlm())
-            .with_trigger_mode_level(irte_lo.tm());
-
-        (new_address.into_bits() as u64, new_data.into_bits())
+        iommu_common::InterruptRemapOutcome::Remapped(vmcore::apic::ApicInterrupt {
+            destination: dst,
+            logical: irte_lo.dm(),
+            delivery_mode: x86defs::apic::DeliveryMode(irte_lo.dlm()),
+            vector: irte_lo.vector(),
+            level_triggered: irte_lo.tm(),
+            asserted: false,
+        })
     }
 }
 
 // =============================================================================
 // VtdFault — IOMMU-specific translation/remapping error
 // =============================================================================
+
+/// Failure to atomically mark a second-stage paging entry (§7.1.3, SSS.5/6).
+#[derive(Debug, thiserror::Error)]
+pub enum SecondStageAdError {
+    /// A required update cannot be performed without page-walk snooping.
+    #[error("second-stage A/D update requires page-walk snooping")]
+    NonSnooping,
+    /// Guest memory rejected the atomic access.
+    #[error("second-stage A/D atomic memory access failed")]
+    Memory(#[source] GuestMemoryError),
+    /// Conflicting page-table changes exhausted the per-translation budget.
+    #[error("second-stage A/D walk retry budget exhausted")]
+    RetryExhausted,
+}
 
 /// VT-d translation or interrupt remapping fault.
 ///
@@ -776,11 +1224,32 @@ impl VtdSharedState {
 #[derive(Debug, thiserror::Error)]
 #[expect(missing_docs)]
 pub enum VtdFault {
+    #[error("{error} (source_id={source_id:#06x}, iova={iova:#x})")]
+    AdUpdate {
+        source_id: u16,
+        iova: u64,
+        fpd: bool,
+        #[source]
+        error: SecondStageAdError,
+    },
+
+    #[error("DMA fault {reason:?} (source_id={source_id:#06x}, iova={iova:#x})")]
+    Dma {
+        source_id: u16,
+        iova: u64,
+        reason: FaultReason,
+        fpd: bool,
+    },
+
     #[error("root entry not present (source_id={source_id:#06x})")]
     RootNotPresent { source_id: u16, iova: u64 },
 
     #[error("context entry not present (source_id={source_id:#06x})")]
-    ContextNotPresent { source_id: u16, iova: u64 },
+    ContextNotPresent {
+        source_id: u16,
+        iova: u64,
+        fpd: bool,
+    },
 
     #[error("invalid context entry (source_id={source_id:#06x}, iova={iova:#x})")]
     InvalidContextEntry {
@@ -790,7 +1259,11 @@ pub enum VtdFault {
     },
 
     #[error("IOVA beyond MGAW (source_id={source_id:#06x}, iova={iova:#x})")]
-    AddressBeyondMgaw { source_id: u16, iova: u64 },
+    AddressBeyondMgaw {
+        source_id: u16,
+        iova: u64,
+        fpd: bool,
+    },
 
     #[error("{} access denied (source_id={source_id:#06x}, iova={iova:#x})", if *write { "write" } else { "read" })]
     AccessDenied {
@@ -848,6 +1321,13 @@ impl VtdFault {
     /// Get the fault reason code for this fault.
     fn fault_reason(&self) -> FaultReason {
         match self {
+            Self::AdUpdate { error, .. } => match error {
+                SecondStageAdError::NonSnooping => FaultReason::SL_AD_UPDATE_NON_SNOOP,
+                SecondStageAdError::Memory(_) | SecondStageAdError::RetryExhausted => {
+                    FaultReason::SL_AD_UPDATE_FAILED
+                }
+            },
+            Self::Dma { reason, .. } => *reason,
             Self::RootNotPresent { .. } => FaultReason::ROOT_NOT_PRESENT,
             Self::ContextNotPresent { .. } => FaultReason::CONTEXT_NOT_PRESENT,
             Self::InvalidContextEntry { .. } => FaultReason::INVALID_CONTEXT_ENTRY,
@@ -869,7 +1349,9 @@ impl VtdFault {
     /// Get the source ID from this fault.
     fn source_id(&self) -> u16 {
         match self {
-            Self::RootNotPresent { source_id, .. }
+            Self::AdUpdate { source_id, .. }
+            | Self::Dma { source_id, .. }
+            | Self::RootNotPresent { source_id, .. }
             | Self::ContextNotPresent { source_id, .. }
             | Self::InvalidContextEntry { source_id, .. }
             | Self::AddressBeyondMgaw { source_id, .. }
@@ -889,7 +1371,9 @@ impl VtdFault {
     /// Get the faulting address (IOVA for DMA, 0 for IR faults).
     fn fault_address(&self) -> u64 {
         match self {
-            Self::RootNotPresent { iova, .. }
+            Self::AdUpdate { iova, .. }
+            | Self::Dma { iova, .. }
+            | Self::RootNotPresent { iova, .. }
             | Self::ContextNotPresent { iova, .. }
             | Self::InvalidContextEntry { iova, .. }
             | Self::AddressBeyondMgaw { iova, .. }
@@ -910,7 +1394,24 @@ impl VtdFault {
     /// Whether fault processing is disabled for this fault.
     fn fpd(&self) -> bool {
         match self {
-            Self::InvalidContextEntry { fpd, .. }
+            // Table 26: lookup access errors are unqualified even after a
+            // parent FPD has been observed. Page-walk faults are qualified.
+            Self::Dma { reason, fpd, .. } => {
+                *fpd && !matches!(
+                    *reason,
+                    FaultReason::INVALID_ROOT_TABLE_MODE
+                        | FaultReason::SCALABLE_ROOT_ACCESS_ERROR
+                        | FaultReason::SCALABLE_ROOT_NOT_PRESENT
+                        | FaultReason::SCALABLE_ROOT_RESERVED_BIT
+                        | FaultReason::SCALABLE_CONTEXT_ACCESS_ERROR
+                        | FaultReason::PASID_DIRECTORY_ACCESS_ERROR
+                        | FaultReason::PASID_TABLE_ACCESS_ERROR
+                )
+            }
+            Self::AdUpdate { fpd, .. }
+            | Self::ContextNotPresent { fpd, .. }
+            | Self::AddressBeyondMgaw { fpd, .. }
+            | Self::InvalidContextEntry { fpd, .. }
             | Self::AccessDenied { fpd, .. }
             | Self::PageTableAccessError { fpd, .. }
             | Self::IrteNotPresent { fpd, .. }
@@ -918,8 +1419,6 @@ impl VtdFault {
             | Self::SourceValidationFailed { fpd, .. } => *fpd,
             // Faults without FPD context are always recorded.
             Self::RootNotPresent { .. }
-            | Self::ContextNotPresent { .. }
-            | Self::AddressBeyondMgaw { .. }
             | Self::RootEntryAccessError { .. }
             | Self::ContextEntryAccessError { .. }
             | Self::IrteAccessError { .. }
@@ -981,15 +1480,42 @@ impl iommu_common::IommuTranslator for VtdTranslator {
         write: bool,
         op: impl FnOnce(u64) -> R,
     ) -> Result<R, iommu_common::TranslationFault<VtdFault>> {
+        self.translate_with_capabilities(rid, iova, write, EcapReg::from(ECAP_VALUE), op)
+    }
+}
+
+impl VtdTranslator {
+    fn translate_with_capabilities<R>(
+        &self,
+        rid: u16,
+        iova: u64,
+        write: bool,
+        ecap: EcapReg,
+        op: impl FnOnce(u64) -> R,
+    ) -> Result<R, iommu_common::TranslationFault<VtdFault>> {
         let bus = (rid >> 8) as u8;
         let devfn = rid as u8;
+        self.translate_with(
+            iova,
+            write,
+            |state| {
+                self.shared
+                    .translate_locked(state, bus, devfn, iova, write, ecap)
+            },
+            op,
+        )
+    }
 
-        // Hold the read lock across translate + op for TOCTOU safety.
+    fn translate_with<R>(
+        &self,
+        iova: u64,
+        write: bool,
+        translate: impl FnOnce(&VtdState) -> Result<u64, VtdFault>,
+        op: impl FnOnce(u64) -> R,
+    ) -> Result<R, iommu_common::TranslationFault<VtdFault>> {
+        // Serialize translate + op against invalidation, not guest PTE writes.
         let state = self.shared.state.read();
-        let gpa = match self
-            .shared
-            .translate_locked(&state, bus, devfn, iova, write)
-        {
+        let gpa = match translate(&state) {
             Ok(gpa) => gpa,
             Err(fault) => {
                 // Drop the read lock before acquiring write lock for fault recording.
@@ -1011,11 +1537,11 @@ impl iommu_common::IommuTranslator for VtdTranslator {
 
 /// MSI remapping wrapper for Intel VT-d interrupt remapping.
 ///
-/// Wraps an inner `SignalMsi` and intercepts MSI writes to remap them
+/// Wraps a resolved APIC target and intercepts MSI writes to remap them
 /// through the Interrupt Remapping Table.
 pub struct VtdSignalMsi {
     shared: Arc<VtdSharedState>,
-    inner: Arc<dyn SignalMsi>,
+    inner: Arc<dyn vmcore::apic::SignalApicInterrupt>,
 }
 
 impl SignalMsi for VtdSignalMsi {
@@ -1026,15 +1552,15 @@ impl SignalMsi for VtdSignalMsi {
             return;
         };
         let source_id = device_id as u16;
+        let message = MsiMessage { address, data };
 
         let state = self.shared.state.read();
-        match self
-            .shared
-            .remap_msi_locked(&state, source_id, address, data)
-        {
-            Ok((new_address, new_data)) => {
+        match self.shared.remap_msi_locked(&state, source_id, message) {
+            Ok(outcome) => {
                 drop(state);
-                self.inner.signal_msi(devid, new_address, new_data);
+                if let Some(interrupt) = outcome.resolve(message) {
+                    self.inner.signal_apic_interrupt(interrupt);
+                }
             }
             Err(fault) => {
                 drop(state);
@@ -1053,9 +1579,13 @@ impl SignalMsi for VtdSignalMsi {
 }
 
 impl iommu_common::InterruptRemapper for VtdSharedState {
-    fn remap_msi(&self, device_id: u16, address: u64, data: u32) -> Option<(u64, u32)> {
+    fn remap_msi(
+        &self,
+        device_id: u16,
+        message: MsiMessage,
+    ) -> Option<iommu_common::InterruptRemapOutcome> {
         let state = self.state.read();
-        match self.remap_msi_locked(&state, device_id, address, data) {
+        match self.remap_msi_locked(&state, device_id, message) {
             Ok(result) => Some(result),
             Err(fault) => {
                 drop(state);
@@ -1066,8 +1596,8 @@ impl iommu_common::InterruptRemapper for VtdSharedState {
                 // lookup and records faults at delivery time.
                 tracelimit::warn_ratelimited!(
                     device_id,
-                    address,
-                    data,
+                    address = message.address,
+                    data = message.data,
                     error = &fault as &dyn std::error::Error,
                     "vtd: interrupt remapping fault on registered-route delivery, dropping interrupt"
                 );
@@ -1211,6 +1741,15 @@ impl IntelVtdDevice {
         fsts.into_bits()
     }
 
+    /// Cancel an undelivered fault interrupt once all sources are serviced
+    /// (§§7.3 and 11.4.7.2). Residual status must not re-latch a delivered event.
+    fn reconcile_fault_interrupt(&self, state: &mut VtdState) {
+        let fsts = FstsReg::from(self.read_fsts(state));
+        if !fsts.ppf() && !fsts.pfo() && !fsts.iqe() && !fsts.ice() && !fsts.ite() {
+            state.fectl.set_ip(false);
+        }
+    }
+
     // =========================================================================
     // MMIO Register Write (DWORD granularity)
     // =========================================================================
@@ -1218,13 +1757,12 @@ impl IntelVtdDevice {
     /// Write a 32-bit value at a DWORD-aligned MMIO offset.
     ///
     /// Acquires the write lock, performs the register write, and releases it.
-    /// 64-bit MMIO writes call this twice (once per DWORD) — this is safe
-    /// because every 64-bit VT-d register either has its trigger bit in one
-    /// specific DWORD, or is a config register latched by a separate GCMD
-    /// write. No register requires atomic writes across both DWORDs.
-    fn write_register_dword(&self, offset: u16, value: u32) {
+    /// 64-bit MMIO writes other than IQT call this twice. Command registers
+    /// trigger on one DWORD and configuration registers are separately latched.
+    /// IQT is handled atomically so an invalid upper half cannot be overlooked.
+    fn write_register_dword(&mut self, offset: u16, value: u32) {
         let mut state = self.shared.state.write();
-        let mut retranslate_interrupts = false;
+        let mut process_queue = false;
         tracing::trace!(offset, value, "vtd mmio_write_dword");
 
         /// Merge a DWORD write into the lo or hi half of a 64-bit value.
@@ -1249,7 +1787,10 @@ impl IntelVtdDevice {
             | Reg::FRCD_DW1
             | Reg::FRCD_DW2 => {}
 
-            Reg::GCMD => self.process_gcmd(&mut state, value),
+            Reg::GCMD => {
+                self.process_gcmd(&mut state, value);
+                process_queue = true;
+            }
 
             Reg::RTADDR => {
                 state.rtaddr = RtaddrReg::from(write_lo(state.rtaddr.into_bits(), value));
@@ -1283,6 +1824,8 @@ impl IntelVtdDevice {
                     fsts.set_ite(false);
                 }
                 state.fsts = fsts;
+                self.reconcile_fault_interrupt(&mut state);
+                process_queue = write_val.iqe() || write_val.ite();
             }
 
             Reg::FECTL => {
@@ -1300,14 +1843,12 @@ impl IntelVtdDevice {
             Reg::FEUADDR => state.feuaddr = value,
 
             Reg::IQT => {
-                // Trigger queue processing on lo DWORD write.
-                let full = write_lo(state.iqt.into_bits(), value);
-                let iqt = IqtReg::from(full);
-                state.iqt = IqtReg::new().with_qt(iqt.qt());
-                retranslate_interrupts = self.process_invalidation_queue(&mut state);
+                state.iqt = IqtReg::from(write_lo(state.iqt.into_bits(), value));
+                process_queue = true;
             }
             Reg::IQT_HI => {
                 state.iqt = IqtReg::from(write_hi(state.iqt.into_bits(), value));
+                process_queue = true;
             }
 
             Reg::IQA => {
@@ -1330,6 +1871,7 @@ impl IntelVtdDevice {
                 let mut ics = state.ics;
                 if write_val.iwc() {
                     ics.set_iwc(false);
+                    state.iectl.set_ip(false);
                 }
                 state.ics = ics;
             }
@@ -1379,6 +1921,7 @@ impl IntelVtdDevice {
                 // F bit (bit 31 of this DWORD = bit 63 of FRCD_HI) is RW1C.
                 if (value >> 31) & 1 != 0 {
                     state.frcd_hi = state.frcd_hi.with_f(false);
+                    self.reconcile_fault_interrupt(&mut state);
                 }
             }
 
@@ -1386,8 +1929,8 @@ impl IntelVtdDevice {
         }
 
         drop(state);
-        if retranslate_interrupts {
-            self.shared.retranslate_interrupts.invalidate(None);
+        if process_queue {
+            self.process_invalidation_queue();
         }
     }
 
@@ -1438,14 +1981,30 @@ impl IntelVtdDevice {
                 gsts.set_qies(true);
                 // Reset head on enable.
                 state.iqh = IqhReg::new();
+                state.invalidation_queue_last_wait = false;
             } else {
-                // Disable QI — reject if TE or IRE is still enabled.
-                if gsts.tes() || gsts.ires() {
+                // VT-d 6.5.2 requires a drained queue ending in a wait, not TE/IRE off.
+                if state.iqh.head_offset() != state.iqt.tail_offset()
+                    || !state.invalidation_queue_last_wait
+                    || state.fsts.iqe()
+                {
                     tracelimit::warn_ratelimited!(
-                        "vtd: cannot disable QIE while TE or IRE is enabled"
+                        head = state.iqh.head_offset(),
+                        tail = state.iqt.tail_offset(),
+                        last_wait = state.invalidation_queue_last_wait,
+                        iqe = state.fsts.iqe(),
+                        "vtd: cannot disable QIE before invalidation queue is quiescent"
                     );
                 } else {
+                    tracelimit::info_ratelimited!(
+                        te = gsts.tes(),
+                        ire = gsts.ires(),
+                        head = state.iqh.head_offset(),
+                        tail = state.iqt.tail_offset(),
+                        "vtd: disabling QIE after completed invalidation wait"
+                    );
                     gsts.set_qies(false);
+                    state.iqh = IqhReg::new();
                 }
             }
         }
@@ -1527,106 +2086,117 @@ impl IntelVtdDevice {
 
     /// Process the invalidation queue.
     ///
-    /// Consumes descriptors from head to tail. Called when the guest writes
-    /// IQT.
-    fn process_invalidation_queue(&self, state: &mut VtdState) -> bool {
-        let gsts = state.gsts;
-        if !gsts.qies() {
-            return false;
+    /// Queue execution is serialized by exclusive access to the device. The
+    /// state lock is also a DMA drain point: translators hold it across the
+    /// translation and the entire memory operation.
+    fn process_invalidation_queue(&mut self) {
+        let cap = CapReg::from(CAP_VALUE);
+        let ecap = EcapReg::from(ECAP_VALUE);
+        let mut state = self.shared.state.write();
+        if !state.gsts.qies() || state.fsts.iqe() || state.fsts.ite() {
+            return;
         }
-
-        // Check for IQE — don't process if error is outstanding.
-        let fsts = state.fsts;
-        if fsts.iqe() {
-            return false;
-        }
-
-        let iqa = state.iqa;
-
-        // Validate DW=0 (128-bit descriptors only).
-        if iqa.dw() {
-            tracelimit::warn_ratelimited!("vtd: IQA.DW=1 (256-bit descriptors) not supported");
-            let mut fsts = state.fsts;
-            fsts.set_iqe(true);
-            state.fsts = fsts;
-            return false;
-        }
-
-        let queue_base = iqa.queue_base_address();
-        let queue_size = iqa.queue_size_bytes();
-        let head = state.iqh.head_offset();
-        let tail = state.iqt.tail_offset();
-
-        let mut current_head = head;
-        let mut retranslate_interrupts = false;
-
-        while current_head != tail {
-            let entry_addr = queue_base + current_head;
-
-            // Read 16-byte descriptor from guest memory.
-            let descriptor: [u8; 16] = match self.shared.guest_memory.read_plain(entry_addr) {
-                Ok(d) => d,
-                Err(e) => {
-                    tracelimit::warn_ratelimited!(
-                        error = &e as &dyn std::error::Error,
-                        addr = entry_addr,
-                        "vtd: failed to read invalidation queue descriptor"
-                    );
-                    let mut fsts = state.fsts;
-                    fsts.set_iqe(true);
-                    state.fsts = fsts;
-                    break;
-                }
-            };
-
-            let desc = spec::invalidation::InvalidationDescriptor::read_from_bytes(&descriptor)
-                .expect("descriptor is 16 bytes");
-
-            match desc.descriptor_type() {
-                DescriptorType::CONTEXT_CACHE_INVALIDATE => {} // no-op
-                DescriptorType::IOTLB_INVALIDATE => {}         // no-op
-                DescriptorType::DEVICE_TLB_INVALIDATE => {
-                    tracelimit::warn_ratelimited!(
-                        "vtd: unsupported DEVICE_TLB_INVALIDATE descriptor"
-                    );
+        let mut queue = match InvalidationQueue::new(&state, ecap) {
+            Ok(queue) => queue,
+            Err(err) => {
+                tracelimit::warn_ratelimited!(
+                    error = &err as &dyn std::error::Error,
+                    "vtd: invalid queue"
+                );
+                self.invalidation_queue_error(&mut state);
+                return;
+            }
+        };
+        let mode = TranslationTableMode(state.latched_rtaddr.ttm());
+        // Both offsets have been checked against the size and stride. Bound
+        // the work explicitly rather than chasing an unchecked guest tail.
+        for _ in 0..queue.pending {
+            let entry_addr = queue.base + queue.head;
+            let mut desc = InvalidationDescriptor256::new_zeroed();
+            if let Err(err) = self
+                .shared
+                .guest_memory
+                .read_at(entry_addr, &mut desc.as_mut_bytes()[..queue.width.bytes()])
+            {
+                tracelimit::warn_ratelimited!(
+                    error = &err as &dyn std::error::Error,
+                    addr = entry_addr,
+                    "vtd: failed to read invalidation queue descriptor"
+                );
+                self.invalidation_queue_error(&mut state);
+                break;
+            }
+            if let Err(err) = desc.validate(queue.width, mode, cap, ecap) {
+                tracelimit::warn_ratelimited!(
+                    error = &err as &dyn std::error::Error,
+                    addr = entry_addr,
+                    "vtd: invalid invalidation descriptor"
+                );
+                self.invalidation_queue_error(&mut state);
+                break;
+            }
+            match desc.lower.descriptor_type() {
+                DescriptorType::CONTEXT_CACHE_INVALIDATE
+                | DescriptorType::IOTLB_INVALIDATE
+                | DescriptorType::PASID_CACHE_INVALIDATE
+                | DescriptorType::PASID_IOTLB_INVALIDATE => {
+                    // No translation caches. Acquiring the exclusive state
+                    // lock drains all earlier DMA reads and writes.
                 }
                 DescriptorType::INTERRUPT_ENTRY_CACHE_INVALIDATE => {
-                    let desc = spec::invalidation::parse_interrupt_cache_invalidate(&desc);
+                    let desc = spec::invalidation::parse_interrupt_cache_invalidate(&desc.lower);
                     tracing::trace!(
                         granularity = desc.granularity(),
                         im = desc.im(),
                         iidx = desc.iidx(),
                         "vtd: interrupt entry cache invalidate"
                     );
-                    retranslate_interrupts = true;
+                    // Callbacks may read translation state or record faults.
+                    // Finish them before advancing to a wait, without holding
+                    // the state lock they may reacquire. &mut self prevents a
+                    // second MMIO writer/queue executor from overtaking us.
+                    RwLockWriteGuard::unlocked(&mut state, || {
+                        self.shared.retranslate_interrupts.invalidate(None);
+                    });
                 }
                 DescriptorType::INVALIDATION_WAIT => {
-                    self.process_invalidation_wait(state, &descriptor);
+                    let (lo, hi) = spec::invalidation::parse_invalidation_wait(&desc.lower);
+                    if !self.process_invalidation_wait(&mut state, lo, hi) {
+                        break;
+                    }
                 }
                 dt => {
                     tracelimit::warn_ratelimited!(?dt, "vtd: unknown invalidation descriptor type");
-                    let mut fsts = state.fsts;
-                    fsts.set_iqe(true);
-                    state.fsts = fsts;
+                    self.invalidation_queue_error(&mut state);
                     break;
                 }
             }
 
-            // Advance head with wrap-around.
-            current_head = (current_head + 16) % queue_size;
-        }
+            state.invalidation_queue_last_wait =
+                desc.lower.descriptor_type() == DescriptorType::INVALIDATION_WAIT;
 
-        // Update head register.
-        state.iqh = IqhReg::new().with_qh((current_head >> 4) as u32);
-        retranslate_interrupts
+            // Advance head with wrap-around.
+            queue.head = (queue.head + queue.width.bytes() as u64) % queue.size;
+            state.iqh = IqhReg::from(queue.head);
+        }
+    }
+
+    fn invalidation_queue_error(&self, state: &mut VtdState) {
+        state.fsts.set_iqe(true);
+        if state.fectl.im() {
+            state.fectl.set_ip(true);
+        } else {
+            self.shared.deliver_fault_interrupt(state);
+        }
     }
 
     /// Process an INVALIDATION_WAIT descriptor (type 0x05).
-    fn process_invalidation_wait(&self, state: &mut VtdState, descriptor: &[u8; 16]) {
-        let desc = spec::invalidation::InvalidationDescriptor::read_from_bytes(descriptor)
-            .expect("descriptor is 16 bytes");
-        let (lo, hi) = spec::invalidation::parse_invalidation_wait(&desc);
-
+    fn process_invalidation_wait(
+        &self,
+        state: &mut VtdState,
+        lo: InvalidationWaitDw0Dw1,
+        hi: InvalidationWaitDw2Dw3,
+    ) -> bool {
         if lo.sw() {
             let status_address = hi.status_address();
 
@@ -1640,10 +2210,13 @@ impl IntelVtdDevice {
                     addr = status_address,
                     "vtd: failed to write invalidation wait status"
                 );
+                // Do not manufacture a completion when its status write failed.
+                self.invalidation_queue_error(state);
+                return false;
             }
         }
 
-        if lo.iflag() {
+        if lo.iflag() && !state.ics.iwc() {
             // Set IWC in ICS.
             let mut ics = state.ics;
             ics.set_iwc(true);
@@ -1658,6 +2231,9 @@ impl IntelVtdDevice {
                 state.iectl = state.iectl.with_ip(true);
             }
         }
+        // Sequential execution is stronger than FN=0 requires, and satisfies
+        // FN=1 without letting later descriptors pass this completion.
+        true
     }
 }
 
@@ -1714,8 +2290,14 @@ impl MmioIntercept for IntelVtdDevice {
         match data.len() {
             8 => {
                 let val = u64::from_le_bytes(data.try_into().unwrap());
-                self.write_register_dword(offset as u16, val as u32);
-                self.write_register_dword((offset + 4) as u16, (val >> 32) as u32);
+                if offset == u64::from(Reg::IQT.0) {
+                    // Validate the complete tail before fetching anything.
+                    self.shared.state.write().iqt = IqtReg::from(val);
+                    self.process_invalidation_queue();
+                } else {
+                    self.write_register_dword(offset as u16, val as u32);
+                    self.write_register_dword((offset + 4) as u16, (val >> 32) as u32);
+                }
             }
             4 => {
                 let val = u32::from_le_bytes(data.try_into().unwrap());
@@ -1786,6 +2368,12 @@ impl InspectMut for IntelVtdDevice {
             .field("translation_enabled", gsts.tes())
             .field("ir_enabled", gsts.ires())
             .field("qi_enabled", gsts.qies())
+            .field("fault_status", self.read_fsts(&state))
+            .field("translation_table_mode", state.latched_rtaddr.ttm())
+            .field(
+                "queue_descriptor_bits",
+                if state.iqa.dw() { 256u16 } else { 128 },
+            )
             .hex("root_table_addr", state.latched_rtaddr.root_table_address())
             .hex("irt_addr", state.latched_irta.irt_base_address())
             .field("state", &*state);
@@ -1798,10 +2386,16 @@ impl InspectMut for IntelVtdDevice {
 
 #[cfg(test)]
 mod tests {
+    mod accessed_dirty;
+    mod queued_invalidation;
+    mod scalable_fixture;
+    mod scalable_translation;
+
     use super::*;
     use guestmem::GuestMemory;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
+    use test_with_tracing::test;
 
     const TEST_MMIO_BASE: u64 = 0xFED9_0000;
 
@@ -1863,6 +2457,25 @@ mod tests {
     }
 
     #[test]
+    fn test_inspect_reports_latched_mode_not_pending_rtaddr() {
+        let mut dev = create_test_device();
+        let mode = |dev: &mut IntelVtdDevice| {
+            inspect::inspect("translation_table_mode", dev)
+                .results()
+                .to_string()
+        };
+        assert_eq!(mode(&mut dev), "0");
+        write64(&mut dev, 0x020, 0x1000 | (1 << 10));
+        assert_eq!(mode(&mut dev), "0");
+        write32(&mut dev, 0x018, 1 << 30);
+        assert_eq!(mode(&mut dev), "1");
+        write64(&mut dev, 0x020, 0x2000);
+        assert_eq!(mode(&mut dev), "1");
+        write32(&mut dev, 0x018, 1 << 30);
+        assert_eq!(mode(&mut dev), "0");
+    }
+
+    #[test]
     fn test_cap_register() {
         let mut dev = create_test_device();
         let cap = read64(&mut dev, 0x008);
@@ -1889,6 +2502,19 @@ mod tests {
         assert!(ecap_reg.eim());
         assert_eq!(ecap_reg.iro(), 0x10); // 0x100
         assert_eq!(ecap_reg.mhmv(), 0xF);
+        assert!(ecap_reg.smts());
+        assert!(ecap_reg.ssts());
+        assert!(ecap_reg.ssads());
+        assert!(ecap_reg.smpwcs());
+        assert!(ecap_reg.rps());
+        assert!(!ecap_reg.flts());
+        assert!(!ecap_reg.eafs());
+        assert!(!ecap_reg.nest());
+        assert!(!ecap_reg.pasid());
+        assert!(!ecap_reg.dt());
+        assert!(!ecap_reg.prs());
+        assert!(!ecap_reg.srs());
+        assert_eq!(ecap, 0x0003_6800_00f0_10db);
     }
 
     #[test]
@@ -1976,20 +2602,114 @@ mod tests {
 
     #[test]
     fn test_qie_enable_disable() {
-        let mut dev = create_test_device();
+        for (te, ire) in [(true, true), (true, false), (false, true), (false, false)] {
+            let gm = GuestMemory::allocate(0x4000);
+            let (mut dev, _) = IntelVtdDevice::new(
+                gm.clone(),
+                IntelVtdConfig {
+                    mmio_base: TEST_MMIO_BASE,
+                },
+                Arc::new(TestSignalMsi),
+            );
+            write64(&mut dev, 0x090, 0x1000);
+            let enabled = GcmdReg::new().with_qie(true).with_te(te).with_ire(ire);
+            write32(
+                &mut dev,
+                0x018,
+                enabled.with_srtp(true).with_sirtp(true).into_bits(),
+            );
+            assert!(GstsReg::from(read32(&mut dev, 0x01C)).qies());
 
-        // Write IQA.
-        write64(&mut dev, 0x090, 0x3000_0000u64);
+            let wait = spec::invalidation::InvalidationDescriptor {
+                dw0: DescriptorType::INVALIDATION_WAIT.0 as u32,
+                dw1: 0,
+                dw2: 0,
+                dw3: 0,
+            };
+            gm.write_at(0x1000, wait.as_bytes()).unwrap();
+            write64(&mut dev, 0x088, IqtReg::new().with_qt(1).into_bits());
+            assert_eq!(IqhReg::from(read64(&mut dev, 0x080)).head_offset(), 16);
+            write32(&mut dev, 0x018, enabled.with_qie(false).into_bits());
+            let gsts = GstsReg::from(read32(&mut dev, 0x01C));
+            assert!(!gsts.qies(), "QI disable rejected with TE={te}, IRE={ire}");
+            assert_eq!(gsts.tes(), te);
+            assert_eq!(gsts.ires(), ire);
+            assert_eq!(read64(&mut dev, 0x080), 0);
+        }
+    }
 
-        // Enable QIE.
-        write32(&mut dev, 0x018, GcmdReg::new().with_qie(true).into_bits());
-        let gsts = GstsReg::from(read32(&mut dev, 0x01C));
-        assert!(gsts.qies());
+    #[test]
+    fn test_qie_disable_requires_quiescent_queue() {
+        let gm = GuestMemory::allocate(0x4000);
+        let (mut dev, _) = IntelVtdDevice::new(
+            gm.clone(),
+            IntelVtdConfig {
+                mmio_base: TEST_MMIO_BASE,
+            },
+            Arc::new(TestSignalMsi),
+        );
+        write64(&mut dev, 0x090, 0x1000);
+        let enabled = GcmdReg::new().with_qie(true).into_bits();
+        write32(&mut dev, 0x018, enabled);
+        write32(&mut dev, 0x018, 0);
+        assert!(GstsReg::from(read32(&mut dev, 0x01C)).qies());
 
-        // Disable QIE (no TE or IRE active).
-        write32(&mut dev, 0x018, GcmdReg::new().with_qie(false).into_bits());
-        let gsts = GstsReg::from(read32(&mut dev, 0x01C));
-        assert!(!gsts.qies());
+        for (index, kind) in [
+            DescriptorType::INVALIDATION_WAIT,
+            DescriptorType::IOTLB_INVALIDATE,
+            DescriptorType::INVALIDATION_WAIT,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let descriptor = spec::invalidation::InvalidationDescriptor {
+                dw0: kind.0 as u32
+                    | if kind == DescriptorType::IOTLB_INVALIDATE {
+                        1 << 4
+                    } else {
+                        0
+                    },
+                dw1: 0,
+                dw2: 0,
+                dw3: 0,
+            };
+            gm.write_at(0x1000 + index as u64 * 16, descriptor.as_bytes())
+                .unwrap();
+        }
+        write64(&mut dev, 0x088, IqtReg::new().with_qt(2).into_bits());
+        assert_eq!(IqhReg::from(read64(&mut dev, 0x080)).head_offset(), 32);
+        assert!(!FstsReg::from(read32(&mut dev, 0x034)).iqe());
+        write32(&mut dev, 0x018, 0);
+        assert!(GstsReg::from(read32(&mut dev, 0x01C)).qies());
+
+        write64(&mut dev, 0x088, IqtReg::new().with_qt(3).into_bits());
+        for (head, iqe) in [(2, false), (3, true)] {
+            {
+                let mut state = dev.shared.state.write();
+                state.iqh = IqhReg::new().with_qh(head);
+                state.fsts.set_iqe(iqe);
+            }
+            write32(&mut dev, 0x018, 0);
+            assert!(GstsReg::from(read32(&mut dev, 0x01C)).qies());
+        }
+        {
+            let mut state = dev.shared.state.write();
+            state.fsts.set_iqe(false);
+        }
+        write32(&mut dev, 0x018, 0);
+        assert!(!GstsReg::from(read32(&mut dev, 0x01C)).qies());
+        assert_eq!(read64(&mut dev, 0x080), 0);
+
+        // Empty the queue before enabling so replay or a queue error cannot
+        // mask a failure to reset completion tracking.
+        write64(&mut dev, 0x088, 0);
+        write32(&mut dev, 0x018, enabled);
+        assert_eq!(read64(&mut dev, 0x080), 0);
+        assert_eq!(read64(&mut dev, 0x088), 0);
+        assert!(!FstsReg::from(read32(&mut dev, 0x034)).iqe());
+        write32(&mut dev, 0x018, 0);
+        assert!(GstsReg::from(read32(&mut dev, 0x01C)).qies());
+        assert!(!FstsReg::from(read32(&mut dev, 0x034)).iqe());
     }
 
     #[test]
@@ -2290,7 +3010,7 @@ mod tests {
         let (_dev, shared) = create_test_device_with_translation();
         let state = shared.state.read();
         let gpa = shared
-            .translate_locked(&state, 0, 0, 0x0000, false)
+            .translate_locked(&state, 0, 0, 0x0000, false, EcapReg::from(ECAP_VALUE))
             .unwrap();
         assert_eq!(gpa, TARGET_GPA);
     }
@@ -2301,7 +3021,7 @@ mod tests {
         let state = shared.state.read();
         // IOVA 0x123 → TARGET_GPA + 0x123
         let gpa = shared
-            .translate_locked(&state, 0, 0, 0x0123, false)
+            .translate_locked(&state, 0, 0, 0x0123, false, EcapReg::from(ECAP_VALUE))
             .unwrap();
         assert_eq!(gpa, TARGET_GPA + 0x123);
     }
@@ -2316,7 +3036,7 @@ mod tests {
         }
         let state = shared.state.read();
         let gpa = shared
-            .translate_locked(&state, 0, 0, 0xDEAD_BEEF, false)
+            .translate_locked(&state, 0, 0, 0xDEAD_BEEF, false, EcapReg::from(ECAP_VALUE))
             .unwrap();
         assert_eq!(gpa, 0xDEAD_BEEF);
     }
@@ -2385,7 +3105,7 @@ mod tests {
 
         let state = shared.state.read();
         let gpa = shared
-            .translate_locked(&state, 0, 0, 0x0000, false)
+            .translate_locked(&state, 0, 0, 0x0000, false, EcapReg::from(ECAP_VALUE))
             .unwrap();
         assert_eq!(gpa, TARGET_GPA);
     }
@@ -2456,7 +3176,7 @@ mod tests {
         let state = shared.state.read();
         // IOVA 0x1234 within the 2MB page → GPA 0x201234.
         let gpa = shared
-            .translate_locked(&state, 0, 0, 0x1234, false)
+            .translate_locked(&state, 0, 0, 0x1234, false, EcapReg::from(ECAP_VALUE))
             .unwrap();
         assert_eq!(gpa, 0x20_1234);
     }
@@ -2503,7 +3223,7 @@ mod tests {
 
         let state = shared.state.read();
         let gpa = shared
-            .translate_locked(&state, 0, 0, 0xABCD_0000, false)
+            .translate_locked(&state, 0, 0, 0xABCD_0000, false, EcapReg::from(ECAP_VALUE))
             .unwrap();
         assert_eq!(gpa, 0xABCD_0000);
     }
@@ -2536,7 +3256,7 @@ mod tests {
 
         let state = shared.state.read();
         let err = shared
-            .translate_locked(&state, 0, 0, 0x1000, false)
+            .translate_locked(&state, 0, 0, 0x1000, false, EcapReg::from(ECAP_VALUE))
             .unwrap_err();
         assert!(matches!(err, VtdFault::RootNotPresent { .. }));
     }
@@ -2578,7 +3298,7 @@ mod tests {
 
         let state = shared.state.read();
         let err = shared
-            .translate_locked(&state, 0, 0, 0x1000, false)
+            .translate_locked(&state, 0, 0, 0x1000, false, EcapReg::from(ECAP_VALUE))
             .unwrap_err();
         assert!(matches!(err, VtdFault::ContextNotPresent { .. }));
     }
@@ -2596,7 +3316,7 @@ mod tests {
 
         let state = shared.state.read();
         let err = shared
-            .translate_locked(&state, 0, 0, 0x1000, false)
+            .translate_locked(&state, 0, 0, 0x1000, false, EcapReg::from(ECAP_VALUE))
             .unwrap_err();
         // Non-present PTE (R=W=0) on a read → AccessDenied with write=false (fault 0x06).
         assert!(matches!(err, VtdFault::AccessDenied { write: false, .. }));
@@ -2616,12 +3336,12 @@ mod tests {
         let state = shared.state.read();
         // Read should succeed.
         let gpa = shared
-            .translate_locked(&state, 0, 0, 0x0000, false)
+            .translate_locked(&state, 0, 0, 0x0000, false, EcapReg::from(ECAP_VALUE))
             .unwrap();
         assert_eq!(gpa, 0); // PTE address field is 0
         // Write should fail.
         let err = shared
-            .translate_locked(&state, 0, 0, 0x0000, true)
+            .translate_locked(&state, 0, 0, 0x0000, true, EcapReg::from(ECAP_VALUE))
             .unwrap_err();
         assert!(matches!(err, VtdFault::AccessDenied { write: true, .. }));
     }
@@ -2643,7 +3363,7 @@ mod tests {
 
         let state = shared.state.read();
         let err = shared
-            .translate_locked(&state, 0, 0, 0x0000, true)
+            .translate_locked(&state, 0, 0, 0x0000, true, EcapReg::from(ECAP_VALUE))
             .unwrap_err();
         assert!(matches!(err, VtdFault::AccessDenied { write: true, .. }));
     }
@@ -2692,7 +3412,7 @@ mod tests {
         // Translation should fail (PTE not present in zeroed memory).
         let state = shared.state.read();
         let err = shared
-            .translate_locked(&state, 0, 0, 0x0000, false)
+            .translate_locked(&state, 0, 0, 0x0000, false, EcapReg::from(ECAP_VALUE))
             .unwrap_err();
         assert!(err.fpd()); // FPD should be true
 
@@ -2798,12 +3518,21 @@ mod tests {
         let addr = 0xFEE0_0010u64;
         let data = 0u32;
         let state = shared.state.read();
-        let (new_addr, new_data) = shared.remap_msi_locked(&state, 0x0000, addr, data).unwrap();
-
-        // Expected: addr = 0xFEE03000 (DST=3 in bits 19:12).
-        assert_eq!(new_addr & 0xFFF0_0000, 0xFEE0_0000);
-        assert_eq!((new_addr >> 12) & 0xFF, 3); // APIC ID = 3
-        assert_eq!(new_data & 0xFF, 0x42); // Vector = 0x42
+        let iommu_common::InterruptRemapOutcome::Remapped(interrupt) = shared
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: addr,
+                    data,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected remapping");
+        };
+        assert_eq!(interrupt.destination, 3);
+        assert_eq!(interrupt.vector, 0x42);
     }
 
     #[test]
@@ -2821,27 +3550,39 @@ mod tests {
         // Enable IR with EIME=1 (x2APIC mode).
         setup_ir_state(&shared, true);
 
-        // Write IRTE with destination APIC ID = 300 (> 255).
-        let apic_id: u32 = 300;
-        let irte = Irte {
-            lo: IrteLo::new()
-                .with_p(true)
-                .with_vector(0x50)
-                .with_dst(apic_id)
-                .with_dlm(0)
-                .with_dm(false),
-            hi: IrteHi::new().with_svt(0),
-        };
-        gm.write_at(IRT_BASE_ADDR, irte.as_bytes()).unwrap();
+        for apic_id in [0xff, 0x100, 0x7fff, 0x8000, 0x1234_5678, u32::MAX] {
+            for logical in [false, true] {
+                let irte = Irte {
+                    lo: IrteLo::new()
+                        .with_p(true)
+                        .with_vector(0x50)
+                        .with_dst(apic_id)
+                        .with_dlm(0)
+                        .with_dm(logical),
+                    hi: IrteHi::new().with_svt(0),
+                };
+                gm.write_at(IRT_BASE_ADDR, irte.as_bytes()).unwrap();
 
-        let addr = 0xFEE0_0010u64;
-        let state = shared.state.read();
-        let (new_addr, new_data) = shared.remap_msi_locked(&state, 0x0000, addr, 0).unwrap();
-
-        // Verify the destination is preserved via virt_destination encoding.
-        let msi_addr = x86defs::msi::MsiAddress::from(new_addr as u32);
-        assert_eq!(msi_addr.virt_destination(), apic_id as u16);
-        assert_eq!(new_data & 0xFF, 0x50);
+                let addr = 0xFEE0_0010u64;
+                let state = shared.state.read();
+                let request = shared
+                    .remap_msi_locked(
+                        &state,
+                        0x0000,
+                        MsiMessage {
+                            address: addr,
+                            data: 0,
+                        },
+                    )
+                    .unwrap();
+                let iommu_common::InterruptRemapOutcome::Remapped(interrupt) = request else {
+                    panic!("remapped interrupt must not be re-encoded as an MSI");
+                };
+                assert_eq!(interrupt.destination, apic_id);
+                assert_eq!(interrupt.logical, logical);
+                assert_eq!(interrupt.vector, 0x50);
+            }
+        }
     }
 
     #[test]
@@ -2857,11 +3598,17 @@ mod tests {
         );
         // IR not enabled — pass through.
         let state = shared.state.read();
-        let (a, d) = shared
-            .remap_msi_locked(&state, 0, 0xFEE0_1234, 0x42)
+        let request = shared
+            .remap_msi_locked(
+                &state,
+                0,
+                MsiMessage {
+                    address: 0xFEE0_1234,
+                    data: 0x42,
+                },
+            )
             .unwrap();
-        assert_eq!(a, 0xFEE0_1234);
-        assert_eq!(d, 0x42);
+        assert_eq!(request, iommu_common::InterruptRemapOutcome::PassThrough);
     }
 
     #[test]
@@ -2878,8 +3625,15 @@ mod tests {
 
         let compat_addr = 0xFEE0_0000u64;
         assert_eq!(
-            iommu_common::InterruptRemapper::remap_msi(&*shared, 0x00A0, compat_addr, 0x31),
-            Some((compat_addr, 0x31))
+            iommu_common::InterruptRemapper::remap_msi(
+                &*shared,
+                0x00A0,
+                MsiMessage {
+                    address: compat_addr,
+                    data: 0x31,
+                },
+            ),
+            Some(iommu_common::InterruptRemapOutcome::PassThrough)
         );
 
         setup_ir_state(&shared, false);
@@ -2894,10 +3648,17 @@ mod tests {
         };
         gm.write_at(IRT_BASE_ADDR, irte.as_bytes()).unwrap();
 
-        let (new_addr, new_data) =
-            iommu_common::InterruptRemapper::remap_msi(&*shared, 0x00A0, 0xFEE0_0010, 0).unwrap();
-        assert_eq!((new_addr >> 12) & 0xFF, 2);
-        assert_eq!(new_data & 0xFF, 0x45);
+        let request = iommu_common::InterruptRemapper::resolve_msi(
+            &*shared,
+            0x00A0,
+            MsiMessage {
+                address: 0xFEE0_0010,
+                data: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(request.destination, 2);
+        assert_eq!(request.vector, 0x45);
     }
 
     #[test]
@@ -2918,7 +3679,14 @@ mod tests {
         let addr = 0xFEE0_0010u64;
         let state = shared.state.read();
         let err = shared
-            .remap_msi_locked(&state, 0x0000, addr, 0)
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: addr,
+                    data: 0,
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, VtdFault::IrteNotPresent { .. }));
     }
@@ -2945,7 +3713,14 @@ mod tests {
 
         let state = shared.state.read();
         let err = shared
-            .remap_msi_locked(&state, 0x0000, 0xFEE0_0010, 0)
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: 0xFEE0_0010,
+                    data: 0,
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, VtdFault::IrteReservedField { .. }));
     }
@@ -3012,7 +3787,14 @@ mod tests {
         let addr = 0xFEE0_0000u64; // bit 4 = 0
         let state = shared.state.read();
         let err = shared
-            .remap_msi_locked(&state, 0x0000, addr, 0)
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: addr,
+                    data: 0,
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, VtdFault::CompatibilityFormatBlocked { .. }));
     }
@@ -3041,9 +3823,17 @@ mod tests {
 
         let addr = 0xFEE0_0000u64; // bit 4 = 0
         let state = shared.state.read();
-        let (a, d) = shared.remap_msi_locked(&state, 0x0000, addr, 0x42).unwrap();
-        assert_eq!(a, addr);
-        assert_eq!(d, 0x42);
+        let request = shared
+            .remap_msi_locked(
+                &state,
+                0x0000,
+                MsiMessage {
+                    address: addr,
+                    data: 0x42,
+                },
+            )
+            .unwrap();
+        assert_eq!(request, iommu_common::InterruptRemapOutcome::PassThrough);
     }
 
     #[test]
@@ -3076,11 +3866,29 @@ mod tests {
         let state = shared.state.read();
 
         // Matching SID should succeed.
-        assert!(shared.remap_msi_locked(&state, 0x0100, addr, 0).is_ok());
+        assert!(
+            shared
+                .remap_msi_locked(
+                    &state,
+                    0x0100,
+                    MsiMessage {
+                        address: addr,
+                        data: 0
+                    }
+                )
+                .is_ok()
+        );
 
         // Non-matching SID should fail.
         let err = shared
-            .remap_msi_locked(&state, 0x0200, addr, 0)
+            .remap_msi_locked(
+                &state,
+                0x0200,
+                MsiMessage {
+                    address: addr,
+                    data: 0,
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, VtdFault::SourceValidationFailed { .. }));
     }
@@ -3115,6 +3923,53 @@ mod tests {
     }
 
     #[test]
+    fn test_frcd_raw_mmio_reason_position() {
+        let mut dev = create_test_device();
+        for reason in 0..=u8::MAX {
+            for is_read in [false, true] {
+                {
+                    let mut state = dev.shared.state.write();
+                    dev.shared.record_fault_locked(
+                        &mut state,
+                        0xabcd,
+                        FaultReason(reason),
+                        0x1234_5678_abcd,
+                        is_read,
+                        false,
+                    );
+                }
+                // §11.4.7.6: FR is full-register bits 103:96, hence the
+                // low byte of DWORD 3, not bits 23:16 of that DWORD.
+                let dw3 = 0x8000_0000 | ((is_read as u32) << 30) | u32::from(reason);
+                assert_eq!(read32(&mut dev, 0x120), 0x5678_a000);
+                assert_eq!(read32(&mut dev, 0x124), 0x1234);
+                assert_eq!(read32(&mut dev, 0x128), 0xabcd);
+                assert_eq!(read32(&mut dev, 0x12c), dw3);
+                assert_eq!(read64(&mut dev, 0x128), (u64::from(dw3) << 32) | 0xabcd);
+                // RW1C clears F without changing the reason or request metadata.
+                write32(&mut dev, 0x12c, 1 << 31);
+                assert_eq!(read32(&mut dev, 0x12c), dw3 & !(1 << 31));
+            }
+        }
+    }
+
+    #[test]
+    fn test_iqa_raw_mmio_layout() {
+        let mut dev = create_test_device();
+        for qs in 0..=7 {
+            for dw in [0, 1] {
+                let raw = 0x1234_5678_9000 | (dw << 11) | qs;
+                write64(&mut dev, 0x090, raw);
+                assert_eq!(read64(&mut dev, 0x090), raw);
+                let state = dev.shared.state.read();
+                assert_eq!(state.iqa.dw(), dw != 0);
+                assert_eq!(state.iqa.qs(), qs as u8);
+                assert_eq!(state.iqa.queue_size_bytes(), 4096 << qs);
+            }
+        }
+    }
+
+    #[test]
     fn test_record_fault_overflow() {
         let gm = GuestMemory::allocate(0x40_0000);
         let signal_msi = Arc::new(TestSignalMsi);
@@ -3137,6 +3992,7 @@ mod tests {
         let fault2 = VtdFault::ContextNotPresent {
             source_id: 0x0200,
             iova: 0x2000,
+            fpd: false,
         };
         fault2.record(&shared, false);
 
@@ -3171,17 +4027,18 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         struct RecordingMsi {
-            last_addr: AtomicU64,
+            last_destination: AtomicU64,
         }
-        impl SignalMsi for RecordingMsi {
-            fn signal_msi(&self, _devid: Option<u32>, address: u64, _data: u32) {
-                self.last_addr.store(address, Ordering::SeqCst);
+        impl vmcore::apic::SignalApicInterrupt for RecordingMsi {
+            fn signal_apic_interrupt(&self, interrupt: vmcore::apic::ApicInterrupt) {
+                self.last_destination
+                    .store(interrupt.destination.into(), Ordering::SeqCst);
             }
         }
 
         let gm = GuestMemory::allocate(0x40_0000);
         let inner_msi = Arc::new(RecordingMsi {
-            last_addr: AtomicU64::new(0),
+            last_destination: AtomicU64::new(0),
         });
         let signal_msi = Arc::new(TestSignalMsi);
 
@@ -3196,7 +4053,7 @@ mod tests {
         // No IR enabled → pass-through.
         let wrapper = shared.wrap_signal_msi(inner_msi.clone());
         wrapper.signal_msi(Some(0x0100), 0xFEE0_1234, 0x42);
-        assert_eq!(inner_msi.last_addr.load(Ordering::SeqCst), 0xFEE0_1234);
+        assert_eq!(inner_msi.last_destination.load(Ordering::SeqCst), 0x1101);
     }
 
     #[test]
@@ -3206,8 +4063,8 @@ mod tests {
         struct CountingMsi {
             count: AtomicU32,
         }
-        impl SignalMsi for CountingMsi {
-            fn signal_msi(&self, _devid: Option<u32>, _address: u64, _data: u32) {
+        impl vmcore::apic::SignalApicInterrupt for CountingMsi {
+            fn signal_apic_interrupt(&self, _interrupt: vmcore::apic::ApicInterrupt) {
                 self.count.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -3283,27 +4140,39 @@ mod tests {
     /// 16. Access unmapped IOVA, verify fault recording.
     #[test]
     fn test_end_to_end_linux_init_sequence() {
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        for (scalable, dw) in [(false, false), (false, true), (true, true)] {
+            linux_init_sequence(scalable, dw);
+        }
+    }
+
+    fn linux_init_sequence(scalable: bool, dw: bool) {
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicU32, Ordering};
 
         // -- Recording MSI sink to verify interrupt delivery --
         struct RecordingMsi {
-            last_addr: AtomicU64,
-            last_data: AtomicU32,
+            last: Mutex<Option<vmcore::apic::ApicInterrupt>>,
             count: AtomicU32,
         }
         impl RecordingMsi {
             fn new() -> Self {
                 Self {
-                    last_addr: AtomicU64::new(0),
-                    last_data: AtomicU32::new(0),
+                    last: Mutex::new(None),
                     count: AtomicU32::new(0),
                 }
             }
         }
         impl SignalMsi for RecordingMsi {
             fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-                self.last_addr.store(address, Ordering::SeqCst);
-                self.last_data.store(data, Ordering::SeqCst);
+                if let Some(interrupt) = (MsiMessage { address, data }).decode_x86() {
+                    vmcore::apic::SignalApicInterrupt::signal_apic_interrupt(self, interrupt);
+                }
+            }
+        }
+
+        impl vmcore::apic::SignalApicInterrupt for RecordingMsi {
+            fn signal_apic_interrupt(&self, request: vmcore::apic::ApicInterrupt) {
+                *self.last.lock() = Some(request);
                 self.count.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -3333,6 +4202,7 @@ mod tests {
         assert_eq!(cap_reg.nfr(), 0); // 1 fault record
 
         let ecap = read64(&mut dev, 0x010);
+        assert_eq!(ecap, 0x0003_6800_00f0_10db);
         let ecap_reg = EcapReg::from(ecap);
         assert!(ecap_reg.qi()); // Queued invalidation
         assert!(ecap_reg.ir()); // Interrupt remapping
@@ -3377,6 +4247,33 @@ mod tests {
             context_entry.as_bytes(),
         )
         .unwrap();
+        if scalable {
+            // RID_PASID=65 resolves directory entry 1 and PASID-table entry 1.
+            let directory = 0x16_0000u64;
+            let pasid_table = 0x17_0000u64;
+            for (address, words) in [
+                (E2E_CONTEXT_TABLE, vec![directory | 1, 65, 0, 0]),
+                (directory + 8, vec![pasid_table | 1]),
+                (
+                    pasid_table + 64,
+                    vec![
+                        E2E_PT_L4 | 1 | (2 << 2) | (2 << 6) | (1 << 9),
+                        1 | (1 << 23),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                ),
+            ] {
+                for (index, word) in words.into_iter().enumerate() {
+                    gm.write_at(address + index as u64 * 8, &word.to_le_bytes())
+                        .unwrap();
+                }
+            }
+        }
 
         // Build 4-level page tables: L4 → L3 → L2 → L1 → TARGET_GPA.
         let pte_l4 = SlPte::new()
@@ -3408,8 +4305,9 @@ mod tests {
             .unwrap();
 
         // Write RTADDR register.
-        write64(&mut dev, 0x020, E2E_ROOT_TABLE);
-        assert_eq!(read64(&mut dev, 0x020), E2E_ROOT_TABLE);
+        let rtaddr = E2E_ROOT_TABLE | (u64::from(scalable) << 10);
+        write64(&mut dev, 0x020, rtaddr);
+        assert_eq!(read64(&mut dev, 0x020), rtaddr);
 
         // GCMD: SRTP (set root table pointer).
         write32(&mut dev, 0x018, GcmdReg::new().with_srtp(true).into_bits());
@@ -3417,29 +4315,35 @@ mod tests {
         assert!(gsts.rtps(), "RTPS must be set after SRTP");
 
         // =====================================================================
-        // Step 5: Register-based invalidation (pre-QI, like Linux early init)
+        // Step 5: Register-based invalidation (legacy only)
         // =====================================================================
 
-        // Context-cache invalidation: global.
-        let ccmd = CcmdReg::new().with_icc(true).with_cirg(1); // global
-        write64(&mut dev, 0x028, ccmd.into_bits());
-        let ccmd_result = CcmdReg::from(read64(&mut dev, 0x028));
-        assert!(!ccmd_result.icc(), "ICC must be cleared after invalidation");
-        assert_eq!(ccmd_result.caig(), 1, "CAIG must echo CIRG");
+        if !scalable {
+            // Context-cache invalidation: global.
+            let ccmd = CcmdReg::new().with_icc(true).with_cirg(1); // global
+            write64(&mut dev, 0x028, ccmd.into_bits());
+            let ccmd_result = CcmdReg::from(read64(&mut dev, 0x028));
+            assert!(!ccmd_result.icc(), "ICC must be cleared after invalidation");
+            assert_eq!(ccmd_result.caig(), 1, "CAIG must echo CIRG");
 
-        // IOTLB invalidation: global.
-        let iotlb_val = IotlbReg::new().with_ivt(true).with_iirg(1).into_bits();
-        write64(&mut dev, Reg::IOTLB.0, iotlb_val);
-        let iotlb_result = IotlbReg::from(read64(&mut dev, Reg::IOTLB.0));
-        assert!(!iotlb_result.ivt(), "IVT must be cleared");
-        assert_eq!(iotlb_result.iaig(), 1, "IAIG must echo IIRG");
+            // IOTLB invalidation: global.
+            let iotlb_val = IotlbReg::new().with_ivt(true).with_iirg(1).into_bits();
+            write64(&mut dev, Reg::IOTLB.0, iotlb_val);
+            let iotlb_result = IotlbReg::from(read64(&mut dev, Reg::IOTLB.0));
+            assert!(!iotlb_result.ivt(), "IVT must be cleared");
+            assert_eq!(iotlb_result.iaig(), 1, "IAIG must echo IIRG");
+        }
 
         // =====================================================================
         // Step 6–7: Enable queued invalidation
         // =====================================================================
 
-        // Write IQA: base address, QS=0 (256 entries, 4096 bytes).
-        let iqa = IqaReg::new().with_qs(0).with_iqa(E2E_IQ_BASE >> 12);
+        // QS=0: 4KB, with 256 narrow or 128 wide descriptors.
+        let stride = if dw { 32 } else { 16 };
+        let iqa = IqaReg::new()
+            .with_qs(0)
+            .with_dw(dw)
+            .with_iqa(E2E_IQ_BASE >> 12);
         write64(&mut dev, 0x090, iqa.into_bits());
         assert_eq!(read64(&mut dev, 0x090), iqa.into_bits());
 
@@ -3490,7 +4394,7 @@ mod tests {
             dw2: 0,
             dw3: 0,
         };
-        gm.write_at(E2E_IQ_BASE + 16, desc1.as_bytes()).unwrap();
+        gm.write_at(E2E_IQ_BASE + stride, desc1.as_bytes()).unwrap();
 
         // Descriptor 2: invalidation-wait with status write (type=0x05).
         let iw_lo = InvalidationWaitDw0Dw1::new()
@@ -3504,20 +4408,19 @@ mod tests {
             dw2: iw_hi.into_bits() as u32,
             dw3: (iw_hi.into_bits() >> 32) as u32,
         };
-        gm.write_at(E2E_IQ_BASE + 32, desc2.as_bytes()).unwrap();
+        gm.write_at(E2E_IQ_BASE + 2 * stride, desc2.as_bytes())
+            .unwrap();
 
         // Clear status location.
         gm.write_at(E2E_IQ_STATUS, &0u32.to_le_bytes()).unwrap();
 
-        // Write IQT: 3 descriptors × 16 bytes = 48 bytes → tail offset 48.
-        let iqt = IqtReg::new().with_qt(3); // 3 * 16 = 48 byte offset
-        write64(&mut dev, 0x088, iqt.into_bits());
+        write64(&mut dev, 0x088, 3 * stride);
 
         // Verify head advanced to tail.
         let iqh = IqhReg::from(read64(&mut dev, 0x080));
         assert_eq!(
             iqh.head_offset(),
-            48,
+            3 * stride,
             "IQH must advance to tail after processing"
         );
 
@@ -3539,10 +4442,17 @@ mod tests {
             E2E_TEST_RID,
             0x0000,
             false, // read
-            |gpa| gpa,
+            |gpa| {
+                assert_eq!(gm.read_plain::<[u8; 2]>(gpa).unwrap(), [0, 0]);
+                gpa
+            },
         )
         .unwrap();
         assert_eq!(gpa, E2E_TARGET_GPA, "IOVA 0x0 must map to target GPA");
+        assert_eq!(
+            u64::from_le(gm.read_plain::<u64>(E2E_PT_L1).unwrap()),
+            pte_l1.into_bits() | if scalable { 1 << 8 } else { 0 },
+        );
 
         // Translate IOVA 0x0 with write.
         let gpa = iommu_common::IommuTranslator::translate(
@@ -3550,10 +4460,35 @@ mod tests {
             E2E_TEST_RID,
             0x0000,
             true, // write
-            |gpa| gpa,
+            |gpa| {
+                gm.write_at(gpa, &[0x5a, 0xa5]).unwrap();
+                gpa
+            },
         )
         .unwrap();
         assert_eq!(gpa, E2E_TARGET_GPA, "IOVA 0x0 write must map to target GPA");
+        let payload =
+            iommu_common::IommuTranslator::translate(&translator, E2E_TEST_RID, 0, false, |gpa| {
+                gm.read_plain::<[u8; 2]>(gpa).unwrap()
+            })
+            .unwrap();
+        assert_eq!(payload, [0x5a, 0xa5]);
+        for (address, original, leaf) in [
+            (E2E_PT_L4, pte_l4, false),
+            (E2E_PT_L3, pte_l3, false),
+            (E2E_PT_L2, pte_l2, false),
+            (E2E_PT_L1, pte_l1, true),
+        ] {
+            assert_eq!(
+                u64::from_le(gm.read_plain::<u64>(address).unwrap()),
+                original.into_bits()
+                    | if scalable {
+                        (1 << 8) | if leaf { 1 << 9 } else { 0 }
+                    } else {
+                        0
+                    },
+            );
+        }
 
         // Translate with page offset.
         let gpa = iommu_common::IommuTranslator::translate(
@@ -3639,20 +4574,9 @@ mod tests {
             1,
             "Remapped MSI must be delivered"
         );
-        let delivered_addr = inner_msi.last_addr.load(Ordering::SeqCst);
-        let delivered_data = inner_msi.last_data.load(Ordering::SeqCst);
-        // Destination should be APIC ID 5 in bits 19:12.
-        assert_eq!(
-            (delivered_addr >> 12) & 0xFF,
-            5,
-            "Remapped MSI dest must be APIC ID 5"
-        );
-        // Vector should be 0x42.
-        assert_eq!(
-            delivered_data & 0xFF,
-            0x42,
-            "Remapped MSI vector must be 0x42"
-        );
+        let interrupt = inner_msi.last.lock().unwrap();
+        assert_eq!(interrupt.destination, 5);
+        assert_eq!(interrupt.vector, 0x42);
 
         // =====================================================================
         // Step 16: Fault recording — unmapped IOVA

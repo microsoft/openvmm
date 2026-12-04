@@ -24,7 +24,7 @@ jobs:
       - name: Install Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- --default-toolchain=1.95.0 -y
+            | sh -s -- --default-toolchain=1.97.1 -y
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       # Install cargo-nextest so the agent can run unit tests.
@@ -38,4 +38,4 @@ jobs:
       # flowey pipeline. This compiles flowey_hvlite first, then downloads
       # protoc, sysroots, firmware, and test kernels.
       - name: Restore packages
-        run: cargo xflowey restore-packages --no-compat-igvm
+        run: cargo xflowey restore-packages

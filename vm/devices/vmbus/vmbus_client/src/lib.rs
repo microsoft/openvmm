@@ -44,6 +44,7 @@ use std::task::Poll;
 use thiserror::Error;
 use vmbus_async::async_dgram::AsyncRecv;
 use vmbus_async::async_dgram::AsyncRecvExt;
+use vmbus_channel::TaggedStream;
 use vmbus_channel::bus::GpadlRequest;
 use vmbus_channel::bus::ModifyRequest;
 use vmbus_channel::bus::OfferKey;
@@ -51,7 +52,6 @@ use vmbus_channel::bus::OpenData;
 use vmbus_channel::gpadl::GpadlId;
 use vmbus_core::HvsockConnectRequest;
 use vmbus_core::OutgoingMessage;
-use vmbus_core::TaggedStream;
 use vmbus_core::VersionInfo;
 use vmbus_core::protocol;
 use vmbus_core::protocol::ChannelId;
@@ -2093,7 +2093,7 @@ mod tests {
                 // allow for reproducible tests.
                 let mut b = [0];
                 getrandom::fill(&mut b).unwrap();
-                if b[0] % 4 == 0 {
+                if b[0].is_multiple_of(4) {
                     self.deadline =
                         Some(pal_async::timer::Instant::now() + Duration::from_millis(10));
                 } else {

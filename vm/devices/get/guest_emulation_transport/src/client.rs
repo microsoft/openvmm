@@ -273,7 +273,7 @@ impl GuestEmulationTransportClient {
                 battery_enabled: json.v1.enable_battery,
                 processor_idle_enabled: json.v1.enable_processor_idle,
                 tpm_enabled: json.v1.enable_tpm,
-                tpm_version: json.v2.r#static.tpm_version,
+                ipmi_enabled: json.v1.enable_ipmi,
                 com1_enabled: json.v1.com1.enable_port,
                 com1_debugger_mode: json.v1.com1.debugger_mode,
                 com1_vmbus_redirector: json.v1.com1.enable_vmbus_redirector,
@@ -408,7 +408,11 @@ impl GuestEmulationTransportClient {
             .notify(msg::Msg::SetDebugInterruptCallback(callback.into()));
     }
 
-    /// Set the the callback to handle PostLiveMigrationNotification.
+    /// Enqueue registration of the callback for PostLiveMigrationNotification.
+    ///
+    /// Notifications received before registration is processed are coalesced
+    /// and delivered once when the callback is installed. The callback runs on
+    /// the GET loop and must not block.
     pub fn set_post_live_migration_callback(&mut self, callback: Box<dyn Fn() + Send + Sync>) {
         self.control
             .notify(msg::Msg::SetPostLiveMigrationCallback(callback.into()));
@@ -479,6 +483,13 @@ impl GuestEmulationTransportClient {
     /// shutdown prior to having processed all outstanding requests.
     pub fn event_log(&self, event_log_id: crate::api::EventLogId) {
         self.control.notify(msg::Msg::EventLog(event_log_id.into()));
+    }
+
+    /// Forwards a completed IPMI System Event Log record to the host.
+    ///
+    /// This function is non-blocking and does not wait for a host response.
+    pub fn ipmi_sel(&self, record_id: u16, record: ipmi_protocol::SelRecord) {
+        self.control.notify(msg::Msg::IpmiSel { record_id, record });
     }
 
     /// This async method will only resolve after all outstanding event logs

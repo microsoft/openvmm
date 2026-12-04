@@ -79,7 +79,7 @@ impl VmTime {
     /// be after `c`.
     pub fn is_before(self, t: Self) -> bool {
         let delta = self.0.wrapping_sub(t.0);
-        (delta as i64) < 0
+        delta.cast_signed() < 0
     }
 
     /// Returns whether `self` is after `t`.
@@ -87,14 +87,14 @@ impl VmTime {
     /// See the comment about transitivity in [`Self::is_before`].
     pub fn is_after(self, t: Self) -> bool {
         let delta = self.0.wrapping_sub(t.0);
-        (delta as i64) > 0
+        delta.cast_signed() > 0
     }
 
     /// Returns the time between `self` and `t`, returning `None` if `self` is
     /// before `t`.
     pub fn checked_sub(self, t: Self) -> Option<Duration> {
         let delta = self.0.wrapping_sub(t.0);
-        if (delta as i64) >= 0 {
+        if delta.cast_signed() >= 0 {
             Some(duration_from_100ns(delta))
         } else {
             None
@@ -113,8 +113,7 @@ impl VmTime {
 }
 
 fn duration_from_100ns(n: u64) -> Duration {
-    const NUM_100NS_IN_SEC: u64 = 10 * 1000 * 1000;
-    Duration::new(n / NUM_100NS_IN_SEC, (n % NUM_100NS_IN_SEC) as u32 * 100)
+    Duration::from_nanos_u128(u128::from(n) * 100)
 }
 
 #[derive(Inspect)]
@@ -320,7 +319,7 @@ impl TimerState {
                 }
                 None => {
                     // Set the timer far out in the future.
-                    let deadline = Instant::now() + Duration::from_secs(86400);
+                    let deadline = Instant::now() + Duration::from_hours(24);
                     tracing::trace!(?deadline, "polling with long timeout");
                     Some(deadline)
                 }
@@ -558,7 +557,10 @@ impl VmTimeSourceBuilder {
             let state = Arc::get_mut(&mut state).unwrap().get_mut();
             match time {
                 TimeState::Stopped(vmtime) => state.reset(vmtime),
-                TimeState::Started(timestamp) => state.start(timestamp),
+                TimeState::Started(timestamp) => {
+                    state.reset(timestamp.vmtime);
+                    state.start(timestamp);
+                }
             }
         }
         let mut keeper = SecondaryKeeper {
@@ -973,6 +975,15 @@ mod tests {
     use pal_async::timer::PolledTimer;
     use std::future::poll_fn;
     use std::time::Duration;
+    use test_with_tracing::test;
+
+    #[test]
+    fn test_duration_from_100ns() {
+        for n in [0, 1, 9_999_999, 10_000_000, u64::MAX] {
+            let duration = super::duration_from_100ns(n);
+            assert_eq!(duration.as_nanos(), u128::from(n) * 100);
+        }
+    }
 
     #[async_test]
     async fn test_vmtime(driver: DefaultDriver) {
@@ -1027,6 +1038,28 @@ mod tests {
             _ = poll_fn(|cx| access.poll_timeout(cx)).fuse() => panic!("unexpected wait completion"),
         }
         keeper.stop().await;
+    }
+
+    #[async_test]
+    async fn test_late_vmtime_source_after_restart(driver: DefaultDriver) {
+        let uptime = VmTime::from_100ns(10_000_000);
+        let mut keeper = VmTimeKeeper::new(&driver, uptime);
+        let source = keeper.builder().build(&driver).await.unwrap();
+        let access = source.access("initial");
+        for _ in 0..2 {
+            keeper.start().await;
+            let before = access.now();
+            let late_source = source.builder().build(&driver).await.unwrap();
+            let late_access = late_source.access("late");
+            let now = late_access.now();
+            assert!(!now.is_before(before));
+            assert!(!access.now().is_before(now));
+            let deadline = now.wrapping_add(Duration::from_secs(60));
+            assert_eq!(late_access.host_time(deadline), access.host_time(deadline));
+
+            keeper.stop().await;
+            assert_eq!(late_access.now(), access.now());
+        }
     }
 
     #[async_test]

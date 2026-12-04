@@ -128,9 +128,7 @@ impl<'a> WhpProcessor<'a> {
         // Update the assist page with the switch reason.
         if let Some(base_gpa) = self.state.vtls[Vtl::Vtl2].vp_assist_page() {
             match self.vp.partition.gm.write_plain(
-                base_gpa
-                    + offset_of!(hvdef::HvVpAssistPage, vtl_control) as u64
-                    + offset_of!(hvdef::HvVpVtlControl, entry_reason) as u64,
+                base_gpa + offset_of!(hvdef::HvVpAssistPage, vtl_control.entry_reason) as u64,
                 &reason,
             ) {
                 Ok(()) => {}
@@ -307,11 +305,9 @@ impl<'a> WhpProcessor<'a> {
                             if let Some(next_ref_time) = next_ref_time {
                                 // Convert from reference timer basis to vmtime basis via
                                 // difference of programmed timer and current reference time.
-                                const NUM_100NS_IN_SEC: u64 = 10 * 1000 * 1000;
                                 let ref_diff = next_ref_time.saturating_sub(ref_time_now);
-                                let ref_duration = std::time::Duration::new(
-                                    ref_diff / NUM_100NS_IN_SEC,
-                                    (ref_diff % NUM_100NS_IN_SEC) as u32 * 100,
+                                let ref_duration = std::time::Duration::from_nanos_u128(
+                                    u128::from(ref_diff) * 100,
                                 );
                                 let timeout = self.state.vmtime.now().wrapping_add(ref_duration);
                                 self.state.vmtime.set_timeout_if_before(timeout);
@@ -641,9 +637,9 @@ mod x86 {
                 .with_cpl(
                     x86defs::SegmentAttributes::from(ss.Attributes).descriptor_privilege_level(),
                 )
-                .with_cr0_pe(cr0 & x86defs::X64_CR0_PE != 0)
-                .with_cr0_am(cr0 & x86defs::X64_CR0_AM != 0)
-                .with_efer_lma(efer & x86defs::X64_EFER_LMA != 0)
+                .with_cr0_pe(x86defs::Cr0::from(cr0).pe())
+                .with_cr0_am(x86defs::Cr0::from(cr0).am())
+                .with_efer_lma(x86defs::Efer::from(efer).lma())
                 .with_interruption_pending(pending_interruption.interruption_pending())
                 .with_interrupt_shadow(interrupt_state.interrupt_shadow());
 
@@ -1113,13 +1109,9 @@ mod x86 {
                             match self.vp.partition.isolation {
                                 virt::IsolationType::None => {}
                                 virt::IsolationType::Vbs => {
-                                    // Eax report paravisor present if VTL2 enabled.
-                                    // TODO: Should Underhill be handling this?
-                                    if self.vp.partition.vtl2.is_some()
-                                        && self.state.active_vtl != Vtl::Vtl2
-                                    {
-                                        default[0] |= 1;
-                                    }
+                                    // Paravisor-present selects GHCB/TDVMCALL interfaces,
+                                    // which VBS does not implement. Match Hyper-V.
+                                    default[0] &= !1;
 
                                     // Ebx report vbs isolated type.
                                     default[1] |= 1;
@@ -1327,6 +1319,9 @@ mod x86 {
                     | x86defs::X86X_AMD_MSR_HW_CFG
                     | x86defs::X86X_AMD_MSR_IGNNE
                     | x86defs::X86X_AMD_MSR_NB_CFG
+                    // Discarded for the same reason the reads return zero; see
+                    // the read path.
+                    | x86defs::X86X_AMD_MSR_LS_CFG..=x86defs::X86X_AMD_MSR_EX_CFG
                         if self.vp.partition.caps.vendor.is_amd_compatible() =>
                     {
                         Ok(())
@@ -1417,6 +1412,18 @@ mod x86 {
                     | x86defs::X86X_AMD_MSR_IGNNE
                     | x86defs::X86X_AMD_MSR_NB_CFG
                     | x86defs::X86X_AMD_MSR_OSVW_ID_LENGTH..=x86defs::X86X_AMD_MSR_OSVW_ID_STATUS
+                    // The implementation-specific unit configuration registers,
+                    // LS_CFG through EX_CFG. These hold chicken bits that a
+                    // guest cannot act on, so like the AMD configuration MSRs
+                    // above they read as zero rather than faulting.
+                    //
+                    // Windows accesses EX_CFG (0xc001102c) while initializing
+                    // the processor on family 17h. Returning MsrError::Unknown
+                    // injects a #GP on a kernel system thread, which bugchecks
+                    // the guest with SYSTEM_THREAD_EXCEPTION_NOT_HANDLED before
+                    // it finishes booting. KVM ignores the same MSR for the
+                    // same reason; see MSR_F15H_EX_CFG in msr-index.h.
+                    | x86defs::X86X_AMD_MSR_LS_CFG..=x86defs::X86X_AMD_MSR_EX_CFG
                         if self.vp.partition.caps.vendor.is_amd_compatible() =>
                     {
                         Ok(0)
@@ -1658,7 +1665,6 @@ mod x86 {
         /// https://docs.microsoft.com/en-us/virtualization/hyper-v-on-windows/tlfs/vsm#virtual-processor-state-isolation
         ///
         /// TODO: Not not the full list, but cribbed from what previous Microsoft HCL versions used.
-        #[cfg(guest_arch = "x86_64")]
         pub(super) const VTL_SHARED_REGISTERS: &'static [whp::abi::WHV_REGISTER_NAME] = &[
             whp::abi::WHV_REGISTER_NAME(whp::Register64::MsrMtrrDefType as u32),
             whp::abi::WHV_REGISTER_NAME(whp::Register64::MsrMtrrPhysBase0 as u32),
@@ -1763,6 +1769,9 @@ mod aarch64 {
         pub(crate) fn flush_apic(&mut self, _vtl: Vtl) {}
 
         fn get_x(&self, n: u8) -> u64 {
+            if n >= 31 {
+                return 0; // XZR
+            }
             let mut value = [Default::default()];
             self.current_whp()
                 .get_registers(
@@ -1776,6 +1785,9 @@ mod aarch64 {
         }
 
         fn set_x(&self, n: u8, v: u64) {
+            if n >= 31 {
+                return;
+            }
             let value = [whp::abi::WHV_REGISTER_VALUE(v.into())];
             self.current_whp()
                 .set_registers(
@@ -1824,7 +1836,6 @@ mod aarch64 {
             Ok(())
         }
 
-        #[cfg(guest_arch = "aarch64")]
         fn handle_sint_deliverable(&mut self, message: &hvdef::HvArm64SynicSintDeliverableMessage) {
             tracing::trace!(sints = message.deliverable_sints, "sints deliverable");
             self.sints_deliverable(self.state.active_vtl, message.deliverable_sints);
@@ -1869,7 +1880,7 @@ mod aarch64 {
                         let mut data = u64::from_ne_bytes(data);
                         if sign_extend {
                             let shift = 64 - len * 8;
-                            data = ((data as i64) << shift >> shift) as u64;
+                            data = ((data.cast_signed() << shift) >> shift).cast_unsigned();
                             if !iss.sf() {
                                 data &= 0xffffffff;
                             }

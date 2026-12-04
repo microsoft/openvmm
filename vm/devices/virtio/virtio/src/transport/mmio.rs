@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use super::StalledIo;
+use super::core::QueueDoorbell;
 use super::core::TransportOps;
 use super::core::VirtioTransportCore;
 use super::task::ConfigReadCompletion;
@@ -9,6 +10,7 @@ use super::task::defer_config_read;
 use super::task::defer_config_write;
 use crate::DynVirtioDevice;
 use crate::MAX_QUEUE_SIZE;
+use crate::device::DeviceConfigReadContext;
 use crate::spec::VIRTIO_MMIO_INTERRUPT_STATUS_CONFIG_CHANGE;
 use crate::spec::VIRTIO_MMIO_INTERRUPT_STATUS_USED_BUFFER;
 use crate::spec::mmio::VirtioMmioRegister;
@@ -27,7 +29,6 @@ use inspect::Inspect;
 use inspect::InspectMut;
 use pal_async::task::Spawn;
 use parking_lot::Mutex;
-use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
@@ -83,10 +84,14 @@ impl TransportOps for MmioTransport {
         self.interrupt_state.lock().update(false, !0);
     }
 
-    fn doorbell_region(&mut self) -> Option<(u64, u32)> {
+    fn queue_doorbell(&mut self, index: u16) -> Option<QueueDoorbell> {
         let base = (*self.fixed_mmio_region.1.start() & !0xfff)
             + VirtioMmioRegister::QUEUE_NOTIFY.0 as u64;
-        Some((base, 4))
+        Some(QueueDoorbell {
+            address: base,
+            value: Some(index.into()),
+            length: Some(4),
+        })
     }
 }
 
@@ -97,12 +102,6 @@ pub struct VirtioMmioDevice {
     core: VirtioTransportCore,
     #[inspect(flatten)]
     mmio: MmioTransport,
-}
-
-impl fmt::Debug for VirtioMmioDevice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VirtioMmioDevice").finish()
-    }
 }
 
 impl VirtioMmioDevice {
@@ -366,6 +365,10 @@ impl ChangeDeviceState for VirtioMmioDevice {
     async fn reset(&mut self) {
         self.core.reset(&mut self.mmio).await;
     }
+
+    async fn teardown(self) {
+        self.core.teardown().await;
+    }
 }
 
 impl PollDevice for VirtioMmioDevice {
@@ -463,6 +466,10 @@ impl MmioIntercept for VirtioMmioDevice {
                 &self.core.device_sender,
                 offset - VirtioMmioRegister::CONFIG.0,
                 data.len() as u8,
+                DeviceConfigReadContext {
+                    features: self.core.driver_feature,
+                    shared_memory_address: None,
+                },
                 ConfigReadCompletion::Exact,
             );
         }

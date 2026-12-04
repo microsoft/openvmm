@@ -4,18 +4,23 @@
 //! UEFI specific loader definitions and implementation.
 
 pub mod config;
+pub mod firmware_version;
 
-#[cfg(guest_arch = "aarch64")]
-use aarch64 as arch;
-#[cfg(guest_arch = "x86_64")]
-use x86_64 as arch;
+cfg_select! {
+    guest_arch = "aarch64" => {
+        use aarch64 as arch;
+    }
+    guest_arch = "x86_64" => {
+        use x86_64 as arch;
+    }
+}
 
 pub use arch::CONFIG_BLOB_GPA_BASE;
 pub use arch::IMAGE_SIZE;
 pub use arch::load;
 
-use guid::Guid;
 use thiserror::Error;
+use uefi_specs::uefi::firmware_volume;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
@@ -36,14 +41,9 @@ const fn signature_16(v: &[u8; 2]) -> u16 {
     v[0] as u16 | (v[1] as u16) << 8
 }
 
-const fn signature_32(v: &[u8; 4]) -> u32 {
-    v[0] as u32 | (v[1] as u32) << 8 | (v[2] as u32) << 16 | (v[3] as u32) << 24
-}
-
 const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D; // MZ
 const IMAGE_NT_SIGNATURE: u32 = 0x00004550; // PE00
 const TE_IMAGE_HEADER_SIGNATURE: u16 = signature_16(b"VZ");
-const EFI_FVH_SIGNATURE: u32 = signature_32(b"_FVH");
 
 #[repr(C)]
 #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
@@ -177,53 +177,17 @@ fn pe_get_entry_point_offset(pe32_data: &[u8]) -> Option<u32> {
     }
 }
 
-#[repr(C)]
-#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
-struct EFI_FIRMWARE_VOLUME_HEADER {
-    zero_vector: [u8; 16],
-    file_system_guid: Guid,
-    fv_length: u64,
-    signature: u32,
-    attributes: u32,
-    header_length: u16,
-    checksum: u16,
-    ext_header_offset: u16,
-    reserved: u8,
-    revision: u8,
-}
-
-#[repr(C)]
-#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
-struct EFI_FFS_FILE_HEADER {
-    name: Guid,
-    integrity_check: u16,
-    typ: u8,
-    attributes: u8,
-    size: [u8; 3],
-    state: u8,
-}
-
-const EFI_FV_FILETYPE_SECURITY_CORE: u8 = 3;
-
-#[repr(C)]
-#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
-struct EFI_COMMON_SECTION_HEADER {
-    size: [u8; 3],
-    typ: u8,
-}
-
-const EFI_SECTION_PE32: u8 = 0x10;
-
 /// Get the SEC entry point offset from the firmware base.
 fn get_sec_entry_point_offset(image: &[u8]) -> Option<u64> {
     // Skip to SEC volume start.
     let mut image_offset = SEC_FIRMWARE_VOLUME_OFFSET;
 
     // Expect a firmware volume header for SEC volume.
-    let fvh = EFI_FIRMWARE_VOLUME_HEADER::read_from_prefix(&image[image_offset as usize..])
-        .ok()?
-        .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-    if fvh.signature != EFI_FVH_SIGNATURE {
+    let fvh =
+        firmware_volume::FirmwareVolumeHeader::read_from_prefix(&image[image_offset as usize..])
+            .ok()?
+            .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+    if fvh.signature != firmware_volume::FV_SIGNATURE {
         return None;
     }
 
@@ -239,10 +203,10 @@ fn get_sec_entry_point_offset(image: &[u8]) -> Option<u64> {
             image_offset += new_volume_offset - volume_offset;
             volume_offset = new_volume_offset;
         }
-        let fh = EFI_FFS_FILE_HEADER::read_from_prefix(&image[image_offset as usize..])
+        let fh = firmware_volume::FfsFileHeader::read_from_prefix(&image[image_offset as usize..])
             .ok()?
             .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-        if fh.typ == EFI_FV_FILETYPE_SECURITY_CORE {
+        if fh.file_type == firmware_volume::FILETYPE_SECURITY_CORE {
             sec_core_file_header = Some(fh);
             break;
         }
@@ -256,8 +220,8 @@ fn get_sec_entry_point_offset(image: &[u8]) -> Option<u64> {
     let sec_core_file_size = expand_3byte_integer(sec_core_file_header.size);
 
     // Move past the firmware file header.
-    image_offset += size_of::<EFI_FFS_FILE_HEADER>() as u64;
-    volume_offset += size_of::<EFI_FFS_FILE_HEADER>() as u64;
+    image_offset += size_of::<firmware_volume::FfsFileHeader>() as u64;
+    volume_offset += size_of::<firmware_volume::FfsFileHeader>() as u64;
 
     // Loop through the firmware file sections looking for PE section.
     let mut file_offset = volume_offset;
@@ -271,14 +235,16 @@ fn get_sec_entry_point_offset(image: &[u8]) -> Option<u64> {
             file_offset += new_file_offset - file_offset;
         }
 
-        let sh = EFI_COMMON_SECTION_HEADER::read_from_prefix(&image[image_offset as usize..])
-            .ok()?
-            .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-        if sh.typ == EFI_SECTION_PE32 {
+        let sh =
+            firmware_volume::CommonSectionHeader::read_from_prefix(&image[image_offset as usize..])
+                .ok()?
+                .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+        if sh.section_type == firmware_volume::SECTION_PE32 {
             let pe_offset = pe_get_entry_point_offset(
-                &image[image_offset as usize + size_of::<EFI_COMMON_SECTION_HEADER>()..],
+                &image[image_offset as usize + size_of::<firmware_volume::CommonSectionHeader>()..],
             )?;
-            image_offset += size_of::<EFI_COMMON_SECTION_HEADER>() as u64 + pe_offset as u64;
+            image_offset +=
+                size_of::<firmware_volume::CommonSectionHeader>() as u64 + pe_offset as u64;
             break;
         }
         image_offset += expand_3byte_integer(sh.size);
@@ -563,7 +529,12 @@ pub mod x86_64 {
 
         // Set CR0
         import_reg(X86Register::Cr0(
-            x86defs::X64_CR0_PG | x86defs::X64_CR0_NE | x86defs::X64_CR0_MP | x86defs::X64_CR0_PE,
+            x86defs::Cr0::new()
+                .with_pg(true)
+                .with_ne(true)
+                .with_mp(true)
+                .with_pe(true)
+                .into_bits(),
         ))?;
 
         // Set CR3 to point to page table which starts right after the image.
@@ -571,15 +542,21 @@ pub mod x86_64 {
 
         // Set CR4
         import_reg(X86Register::Cr4(
-            x86defs::X64_CR4_PAE
-                | x86defs::X64_CR4_MCE
-                | x86defs::X64_CR4_FXSR
-                | x86defs::X64_CR4_XMMEXCPT,
+            x86defs::Cr4::new()
+                .with_pae(true)
+                .with_mce(true)
+                .with_fxsr(true)
+                .with_xmmexcpt(true)
+                .into_bits(),
         ))?;
 
         // Set EFER to LME, LMA, and NXE for 64 bit mode.
         import_reg(X86Register::Efer(
-            x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME | x86defs::X64_EFER_NXE,
+            x86defs::Efer::new()
+                .with_lma(true)
+                .with_lme(true)
+                .with_nxe(true)
+                .into_bits(),
         ))?;
 
         // Set PAT
@@ -875,6 +852,10 @@ pub mod aarch64 {
     use crate::importer::BootPageAcceptance;
     use crate::importer::ImageLoad;
     use aarch64defs::Cpsr64;
+    use aarch64defs::Pte;
+    use aarch64defs::SctlrEl1;
+    use aarch64defs::TranslationControlEl1;
+    use aarch64defs::TranslationGranule0;
     use hvdef::HV_PAGE_SIZE;
 
     use zerocopy::IntoBytes;
@@ -999,46 +980,32 @@ pub mod aarch64 {
         ))?;
 
         // System control register.
-        const ARM64_SCTLR_M: u64 = 0x00000001;
-        const ARM64_SCTLR_C: u64 = 0x00000004;
-        const ARM64_SCTLR_RES1_11: u64 = 0x00000800;
-        const ARM64_SCTLR_I: u64 = 0x00001000;
-        const ARM64_SCTLR_RES1_20: u64 = 0x00100000;
-        const ARM64_SCTLR_RES1_22: u64 = 0x00400000;
-        const ARM64_SCTLR_RES1_23: u64 = 0x00800000;
-        const ARM64_SCTLR_RES1_28: u64 = 0x10000000;
-        const ARM64_SCTLR_RES1_29: u64 = 0x20000000;
-
         import_reg(Aarch64Register::SctlrEl1(
-            ARM64_SCTLR_M
-                | ARM64_SCTLR_C
-                | ARM64_SCTLR_I
-                | ARM64_SCTLR_RES1_11
-                | ARM64_SCTLR_RES1_20
-                | ARM64_SCTLR_RES1_22
-                | ARM64_SCTLR_RES1_23
-                | ARM64_SCTLR_RES1_28
-                | ARM64_SCTLR_RES1_29,
+            SctlrEl1::new()
+                .with_m(true)
+                .with_c(true)
+                .with_i(true)
+                // Reserved flags, must be set
+                .with_eos(true)
+                .with_tscxt(true)
+                .with_eis(true)
+                .with_span(true)
+                .with_n_tlsmd(true)
+                .with_lsmaoe(true)
+                .into(),
         ))?;
 
         // Translation control register.
-
-        const ARM64_TCR_IRGN0_WBWA: u64 = 0x0000000000000100;
-        const ARM64_TCR_ORGN0_WBWA: u64 = 0x0000000000000400;
-        const ARM64_TCR_SH0_INNER_SHARED: u64 = 0x0000000000003000;
-        const ARM64_TCR_TG0_4K: u64 = 0x0000000000000000;
-        const ARM64_TCR_EPD1: u64 = 0x0000000000800000;
-        const ARM64_TCR_T0SZ_SHIFT: u32 = 0;
-        const ARM64_TCR_T1SZ_SHIFT: u32 = 16;
-
         import_reg(Aarch64Register::TcrEl1(
-            ARM64_TCR_EPD1
-                | ARM64_TCR_TG0_4K
-                | ARM64_TCR_SH0_INNER_SHARED
-                | ARM64_TCR_ORGN0_WBWA
-                | ARM64_TCR_IRGN0_WBWA
-                | (16 << ARM64_TCR_T0SZ_SHIFT)
-                | (16 << ARM64_TCR_T1SZ_SHIFT),
+            TranslationControlEl1::new()
+                .with_t0sz(16)
+                .with_irgn0(1)
+                .with_orgn0(1)
+                .with_sh0(3)
+                .with_tg0(TranslationGranule0::TG_4KB)
+                .with_t1sz(16)
+                .with_epd1(1)
+                .into(),
         ))?;
 
         Ok(LoadInfo {
@@ -1048,35 +1015,33 @@ pub mod aarch64 {
         })
     }
 
-    const PTE_VALID: u64 = 1 << 0;
-    const PTE_NOT_LARGE: u64 = 1 << 1;
-    const PTE_MAIR_WB: u64 = 0 << 2;
-    const PTE_MAIR_UC: u64 = 1 << 2;
-    const PTE_SHARABILITY_INNER: u64 = 3 << 8;
-    const PTE_ACCESSED: u64 = 1 << 10;
-    const PTE_USER_NX: u64 = 1 << 54;
+    const MAIR_INDEX_WB: u64 = 0;
+    const MAIR_INDEX_UC: u64 = 1;
+    const SHAREABILITY_INNER: u64 = 3;
 
     fn large_leaf_entry(normal: bool, address: u64) -> u64 {
-        address
-            | PTE_VALID
-            | PTE_ACCESSED
-            | PTE_SHARABILITY_INNER
-            | PTE_USER_NX
-            | if normal { PTE_MAIR_WB } else { PTE_MAIR_UC }
+        Pte::new()
+            .with_valid(true)
+            .with_access_flag(true)
+            .with_shareability(SHAREABILITY_INNER)
+            .with_user_no_execute(true)
+            .with_attribute_index(if normal { MAIR_INDEX_WB } else { MAIR_INDEX_UC })
+            .with_pfn(address >> 12)
+            .into()
     }
 
     fn non_leaf_entry(address: u64) -> u64 {
-        address | PTE_VALID | PTE_NOT_LARGE
+        Pte::new()
+            .with_valid(true)
+            .with_not_large_page(true)
+            .with_pfn(address >> 12)
+            .into()
     }
 
     fn leaf_entry(normal: bool, address: u64) -> u64 {
-        address
-            | PTE_VALID
-            | PTE_ACCESSED
-            | PTE_NOT_LARGE
-            | PTE_SHARABILITY_INNER
-            | PTE_USER_NX
-            | if normal { PTE_MAIR_WB } else { PTE_MAIR_UC }
+        Pte::from(large_leaf_entry(normal, address))
+            .with_not_large_page(true)
+            .into()
     }
 
     fn table_index(va: u64, level: u32) -> usize {
@@ -1127,7 +1092,7 @@ pub mod aarch64 {
 
             // Try to use a 1 GB page (level 1 block entry) if possible.
             let level1_index = table_index(va, 1);
-            if level1[level1_index] & PTE_VALID == 0
+            if !Pte::from(level1[level1_index]).valid()
                 && ((va & (VA_1GB - 1)) == 0)
                 && (end_va - va >= VA_1GB)
             {
@@ -1140,7 +1105,7 @@ pub mod aarch64 {
             // Allocate and link level 2 translation table (PD) if it does not yet
             // exist.
             //
-            if level1[level1_index] & PTE_VALID == 0 {
+            if !Pte::from(level1[level1_index]).valid() {
                 level1[level1_index] = non_leaf_entry(address + PT_SIZE * 2);
             }
 
@@ -1148,7 +1113,7 @@ pub mod aarch64 {
             // Try to use a 2 MB page (level 2 block entry) if possible.
             //
             let level2_index = table_index(va, 2);
-            if level2[level2_index] & PTE_VALID == 0
+            if !Pte::from(level2[level2_index]).valid()
                 && ((va & (VA_2MB - 1)) == 0)
                 && (end_va - va >= VA_2MB)
             {
@@ -1161,7 +1126,7 @@ pub mod aarch64 {
             // Allocate and link level 1 translation table (PT) if it does not yet
             // exist.
             //
-            if level2[level2_index] & PTE_VALID == 0 {
+            if !Pte::from(level2[level2_index]).valid() {
                 level2[level2_index] = non_leaf_entry(address + PT_SIZE * 3);
             }
 

@@ -100,6 +100,11 @@ impl VirtioVsockDevice {
         base_path: PathBuf,
         listener: UnixListener,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (3..u64::from(u32::MAX)).contains(&guest_cid),
+            "virtio-vsock guest CID must be between 3 and {}",
+            u32::MAX - 1
+        );
         let driver = driver_source.simple();
         let listener = PolledSocket::new(&driver, listener)
             .context("failed to create polled socket for vsock relay listener")?;
@@ -473,8 +478,10 @@ impl AsyncRun<VsockWorkerState> for VsockWorker {
         stop: &mut StopTask<'_>,
         state: &mut VsockWorkerState,
     ) -> Result<(), task_control::Cancelled> {
+        let check = stop.check_handle()?;
         stop.until_stopped(async {
             loop {
+                check.check()?;
                 let peeked = match state.rx_queue.try_peek() {
                     Ok(p) => p,
                     Err(err) => {
@@ -482,7 +489,7 @@ impl AsyncRun<VsockWorkerState> for VsockWorker {
                             error = &err as &dyn std::error::Error,
                             "error peeking virtio rx queue"
                         );
-                        return;
+                        return Ok(());
                     }
                 };
 
@@ -513,7 +520,7 @@ impl AsyncRun<VsockWorkerState> for VsockWorker {
                                     error = &err as &dyn std::error::Error,
                                     "error reading from virtio tx queue, stopping worker"
                                 );
-                                return;
+                                return Ok(());
                             }
                         }
                     }
@@ -550,7 +557,7 @@ impl AsyncRun<VsockWorkerState> for VsockWorker {
                 };
             }
         })
-        .await
+        .await?
     }
 }
 
@@ -564,7 +571,8 @@ impl LockedIoSlice<'_> {
     }
 }
 
-impl<'a> LockedRange<'a> for LockedIoSlice<'a> {
+// SAFETY: the private slices are used only while their owning lock guard is held.
+unsafe impl<'a> LockedRange<'a> for LockedIoSlice<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
         // SAFETY: Treating AtomicU8 as u8 for vectored IO. The lifetime annotations ensure the
         // sub_range lives long enough for the IoSlice.
@@ -583,7 +591,8 @@ impl LockedIoSliceMut<'_> {
     }
 }
 
-impl<'a> LockedRange<'a> for LockedIoSliceMut<'a> {
+// SAFETY: the private slices are used only while their owning lock guard is held.
+unsafe impl<'a> LockedRange<'a> for LockedIoSliceMut<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
         // SAFETY: Treating AtomicU8 as mut u8 for vectored IO. The lifetime annotations ensure the
         // sub_range lives long enough for the IoSliceMut. Treating the memory as mutable should be
@@ -608,7 +617,7 @@ fn lock_payload_data<'a, T: LockedRange<'a>>(
     writable: bool,
     locked_range: T,
 ) -> anyhow::Result<Option<LockedRangeImpl<'a, T>>> {
-    if !mem.supports_locking() {
+    if !mem.supports_kernel_lock() {
         // Memory behind an emulated IOMMU has no stable host mapping to lock,
         // so fall back to a bounce buffer via read_at/write_at.
         return Ok(None);
@@ -637,4 +646,98 @@ fn lock_payload_data<'a, T: LockedRange<'a>>(
     };
 
     Ok(locked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    pub(super) struct NonLockableMemory(pub(super) GuestMemory);
+
+    // SAFETY: The backing owns the fully allocated heap mapping for its lifetime.
+    unsafe impl guestmem::GuestMemoryAccess for NonLockableMemory {
+        fn mapping(&self) -> Option<std::ptr::NonNull<u8>> {
+            std::ptr::NonNull::new(self.0.full_mapping().unwrap().0)
+        }
+
+        fn max_address(&self) -> u64 {
+            self.0.full_mapping().unwrap().1 as u64
+        }
+
+        fn supports_kernel_lock(&self) -> bool {
+            false
+        }
+
+        fn supports_user_lock(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn nonlockable_backing_uses_bounce_for_direct_compatible_payload() {
+        let memory = GuestMemory::allocate(3 * guestmem::PAGE_SIZE);
+        let payload = [
+            VirtioQueuePayload {
+                address: 0,
+                length: VSOCK_HEADER_SIZE as u32,
+                writeable: false,
+            },
+            VirtioQueuePayload {
+                address: guestmem::PAGE_SIZE as u64,
+                length: guestmem::PAGE_SIZE as u32,
+                writeable: false,
+            },
+        ];
+        assert!(
+            lock_payload_data(
+                &memory,
+                &payload,
+                guestmem::PAGE_SIZE as u64,
+                true,
+                false,
+                LockedIoSlice::new(),
+            )
+            .unwrap()
+            .is_some()
+        );
+        let memory = GuestMemory::new("nonlockable vsock test", NonLockableMemory(memory));
+        assert!(!memory.supports_kernel_lock());
+        assert!(
+            lock_payload_data(
+                &memory,
+                &payload,
+                guestmem::PAGE_SIZE as u64,
+                true,
+                false,
+                LockedIoSlice::new(),
+            )
+            .unwrap()
+            .is_none()
+        );
+        let payload = [
+            VirtioQueuePayload {
+                address: 0,
+                length: VSOCK_HEADER_SIZE as u32,
+                writeable: true,
+            },
+            VirtioQueuePayload {
+                address: guestmem::PAGE_SIZE as u64,
+                length: guestmem::PAGE_SIZE as u32,
+                writeable: true,
+            },
+        ];
+        assert!(
+            lock_payload_data(
+                &memory,
+                &payload,
+                guestmem::PAGE_SIZE as u64,
+                false,
+                true,
+                LockedIoSliceMut::new(),
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
 }

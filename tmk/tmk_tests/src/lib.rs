@@ -70,11 +70,16 @@ fn host_tmks_core(
     (tmk_vmm, tmk): (ResolvedArtifact, ResolvedArtifact),
 ) -> anyhow::Result<()> {
     let (_, driver) = DefaultPool::spawn_on_thread("pool");
-    let (stdout, stdout_write) = pal_async::pipe::PolledPipe::pair(&driver)?;
+    let (stdout, stdout_write) = std::io::pipe()?;
+    let stdout = pal_async::pipe::PolledPipe::new(&driver, stdout)?;
     driver
         .spawn(
             "log",
-            petri::log_task(params.logger.log_file("tmk_vmm")?, stdout, "tmk_vmm stdout"),
+            petri::log_task(
+                params.log_source.log_file("tmk_vmm")?,
+                stdout,
+                "tmk_vmm stdout",
+            ),
         )
         .detach();
 
@@ -86,7 +91,7 @@ fn host_tmks_core(
     let output = cmd
         .arg("--tmk")
         .arg(tmk)
-        .stdout(stdout_write.into_inner())
+        .stdout(stdout_write)
         .stderr(std::process::Stdio::piped())
         .output()
         .context("failed to launch tmk_vmm")?;
@@ -204,7 +209,7 @@ fn resolve_openhcl_tmks<T: PetriVmmBackend>(
         petri::Firmware::OpenhclUefi {
             guest: petri::UefiGuest::None,
             isolation: None,
-            igvm_path,
+            igvm_firmware: petri::IgvmFirmwareSource::File(igvm_path),
             uefi_config: Default::default(),
             openhcl_config: Default::default(),
         },
@@ -219,7 +224,7 @@ async fn openvmm_openhcl_tmks(
     driver: DefaultDriver,
     artifacts: OpenhclTmkArtifacts<OpenVmmPetriBackend>,
 ) -> anyhow::Result<()> {
-    let logger = params.logger.clone();
+    let logger = params.log_source.clone();
     let mut vm = petri::PetriVmBuilder::new(params, artifacts.vm, &driver)?
         .with_openhcl_command_line(OPENHCL_COMMAND_LINE)
         .with_expect_no_boot_event()
@@ -256,7 +261,7 @@ mod hyperv {
         driver: DefaultDriver,
         artifacts: OpenhclTmkArtifacts<HyperVPetriBackend>,
     ) -> anyhow::Result<()> {
-        let logger = params.logger.clone();
+        let logger = params.log_source.clone();
         let mut vm = petri::PetriVmBuilder::new(params, artifacts.vm, &driver)?
             .with_openhcl_command_line(OPENHCL_COMMAND_LINE)
             .with_expect_no_boot_event()

@@ -159,7 +159,8 @@ impl<T: 'static + VmbusDevice + ?Sized> StateUnit for &'_ ChannelUnit<T> {
 
 /// A type wrapping a [`ChannelHandle`] and implementing [`StateUnit`].
 #[must_use]
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
 pub struct SimpleChannelUnit<T: SimpleVmbusDevice>(SimpleDeviceHandle<T>);
 
 /// Offers a simple vmbus device, creates a unit for it, and adds it to `state_units`.
@@ -195,12 +196,6 @@ impl<T: SimpleVmbusDevice> SimpleChannelUnit<T> {
     /// Revokes the channel and returns it.
     pub async fn revoke(self) -> T {
         self.0.revoke().await.unwrap()
-    }
-}
-
-impl<T: SimpleVmbusDevice> Inspect for SimpleChannelUnit<T> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.0.inspect(req);
     }
 }
 

@@ -114,15 +114,6 @@ impl From<InternalError> for Error {
     }
 }
 
-/// Implement Debug by calling Display.
-struct DebugFromDisplay<T>(T);
-
-impl<T: fmt::Display> fmt::Debug for DebugFromDisplay<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
 impl fmt::Display for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -133,8 +124,8 @@ impl fmt::Display for Node {
                 let mut map = f.debug_map();
                 for entry in children {
                     map.entry(
-                        &DebugFromDisplay(&entry.name),
-                        &DebugFromDisplay(&entry.node),
+                        &fmt::from_fn(|f| fmt::Display::fmt(&entry.name, f)),
+                        &fmt::from_fn(|f| fmt::Display::fmt(&entry.node, f)),
                     );
                 }
                 map.finish()
@@ -519,10 +510,13 @@ impl InternalNode {
                     // Poll each child, even if a previous one returned pending,
                     // in order to collect as many results as possible. This is
                     // important in case the resolve operation is timed out.
-                    if !children
-                        .iter_mut()
-                        .all(|entry| entry.node.poll_resolve(cx).is_ready())
-                    {
+                    let mut all_ready = true;
+                    for entry in children.iter_mut() {
+                        if entry.node.poll_resolve(cx).is_pending() {
+                            all_ready = false;
+                        }
+                    }
+                    if !all_ready {
                         break Poll::Pending;
                     }
                     // Remember that this node is resolved to avoid recursing

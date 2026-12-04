@@ -13,7 +13,6 @@ use tpm_protocol::TPM_NV_INDEX_AIK_CERT;
 use tpm_protocol::TPM_NV_INDEX_ATTESTATION_REPORT;
 use tpm_protocol::TPM_NV_INDEX_MITIGATED;
 use tpm_protocol::TPM_RSA_SRK_HANDLE;
-use tpm_protocol::tpm20proto::AlgId;
 use tpm_protocol::tpm20proto::AlgIdEnum;
 use tpm_protocol::tpm20proto::CommandCodeEnum;
 use tpm_protocol::tpm20proto::ReservedHandle;
@@ -30,9 +29,12 @@ use tpm_protocol::tpm20proto::protocol::Tpm2bPublic;
 use tpm_protocol::tpm20proto::protocol::TpmsRsaParams;
 use tpm_protocol::tpm20proto::protocol::TpmtPublic;
 use tpm_protocol::tpm20proto::protocol::TpmtRsaScheme;
+use tpm_protocol::tpm20proto::protocol::TpmtSensitive;
 use tpm_protocol::tpm20proto::protocol::TpmtSymDefObject;
 use zerocopy::FromZeros;
-use zerocopy::IntoBytes;
+
+mod hash_sequences;
+mod mixed_operations;
 
 impl TpmEngine for TestTpmPlatform {
     fn execute_command(
@@ -372,6 +374,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: false,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -415,6 +418,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: false,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -476,6 +480,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: false,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -548,6 +553,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: false,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -609,6 +615,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: true,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -692,6 +699,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: true,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -722,6 +730,7 @@ fn test_read_write_guest_attestation_indices() {
             support_attestation_report: true,
             mitigate_legacy_akcert: false,
             create_if_missing: true,
+            recovered: false,
         },
     );
     assert!(result.is_ok());
@@ -952,6 +961,7 @@ fn test_with_pre_provisioned_state() {
             support_attestation_report: false,
             mitigate_legacy_akcert: false,
             create_if_missing: true,
+            recovered: false,
         },
     );
     assert!(result.is_ok());
@@ -1623,31 +1633,7 @@ fn test_clear() {
         panic!()
     }
 }
-struct TpmtSensitive {
-    /// TPMI_ALG_PUBLIC
-    sensitive_type: AlgId,
-    /// `TPM2B_AUTH`
-    auth_value: Tpm2bBuffer,
-    /// `TPM2B_DIGEST`
-    seed_value: Tpm2bBuffer,
-    /// `TPM2B_PRIVATE_KEY_RSA`
-    sensitive: Tpm2bBuffer,
-}
-
-impl TpmtSensitive {
-    fn serialize(&self) -> Vec<u8> {
-        let mut buffer = Vec::new();
-
-        buffer.extend_from_slice(self.sensitive_type.as_bytes());
-        buffer.extend_from_slice(&self.auth_value.serialize());
-        buffer.extend_from_slice(&self.seed_value.serialize());
-        buffer.extend_from_slice(&self.sensitive.serialize());
-
-        buffer
-    }
-}
-
-fn generate_rsa() -> (TpmtPublic, Tpm2bBuffer) {
+pub(super) fn generate_rsa() -> (TpmtPublic, Tpm2bBuffer) {
     // Using hard-coded value to avoid OpenSSL dependency
     // RSA-2k public modulus
     const N: [u8; 256] = [
@@ -1728,7 +1714,7 @@ fn generate_rsa() -> (TpmtPublic, Tpm2bBuffer) {
     (rsa_public, rsa_private)
 }
 
-fn rsa_srk_template() -> Result<TpmtPublic, TpmHelperUtilityError> {
+pub(super) fn rsa_srk_template() -> Result<TpmtPublic, TpmHelperUtilityError> {
     let symmetric = TpmtSymDefObject::new(
         AlgIdEnum::AES.into(),
         Some(128),
@@ -1843,6 +1829,7 @@ fn test_restore_owner_defined() {
             support_attestation_report: true,
             mitigate_legacy_akcert: false,
             create_if_missing: true,
+            recovered: true,
         },
     );
     assert!(result.is_ok());
@@ -1871,6 +1858,7 @@ fn test_restore_owner_defined() {
             support_attestation_report: true,
             mitigate_legacy_akcert: true,
             create_if_missing: true,
+            recovered: true,
         },
     );
     assert!(result.is_ok());
@@ -1881,4 +1869,120 @@ fn test_restore_owner_defined() {
         .expect("AKCert NV index present");
     let nv_bits = TpmaNvBits::from(result.nv_public.nv_public.attributes.0.get());
     assert!(!nv_bits.nv_platformcreate());
+}
+
+#[test]
+fn test_oversized_platform_ak_cert_index() {
+    // The index is re-created at `TPM_DEFAULT_AKCERT_SIZE`, so an existing
+    // larger index is only reachable on backends whose maximum exceeds it.
+    if (test_tpm::MAX_NV_INDEX_SIZE as usize) <= TPM_DEFAULT_AKCERT_SIZE {
+        return;
+    }
+
+    let oversized_size = test_tpm::MAX_NV_INDEX_SIZE;
+
+    let mut tpm_engine_helper = create_tpm_engine_helper();
+    restart_tpm_engine(&mut tpm_engine_helper, false, true);
+
+    let result = tpm_engine_helper.nv_define_space(
+        TPM20_RH_PLATFORM,
+        AUTH_VALUE,
+        TPM_NV_INDEX_AIK_CERT,
+        oversized_size,
+    );
+    assert!(result.is_ok(), "{result:?}");
+
+    let ak_cert_input = vec![7u8; oversized_size as usize];
+    let result =
+        tpm_engine_helper.write_to_nv_index(AUTH_VALUE, TPM_NV_INDEX_AIK_CERT, &ak_cert_input);
+    assert!(result.is_ok(), "{result:?}");
+
+    let result = tpm_engine_helper.allocate_guest_attestation_nv_indices(
+        AUTH_VALUE,
+        AllocateNvIndicesParams {
+            preserve_ak_cert: true,
+            support_attestation_report: true,
+            mitigate_legacy_akcert: false,
+            create_if_missing: true,
+            recovered: false,
+        },
+    );
+    assert!(result.is_ok(), "{result:?}");
+
+    // The AK cert index is re-created at the default size and the previous cert
+    // is dropped because it no longer fits.
+    let result = tpm_engine_helper
+        .find_nv_index(TPM_NV_INDEX_AIK_CERT)
+        .expect("find_nv_index should succeed")
+        .expect("AKCert NV index present");
+    assert_eq!(
+        result.nv_public.nv_public.data_size.get() as usize,
+        TPM_DEFAULT_AKCERT_SIZE
+    );
+
+    let mut ak_cert_output = [0u8; TPM_DEFAULT_AKCERT_SIZE];
+    let result = tpm_engine_helper.read_from_nv_index(TPM_NV_INDEX_AIK_CERT, &mut ak_cert_output);
+    assert!(matches!(result.unwrap(), NvIndexState::Uninitialized));
+
+    // The attestation report index is still allocated.
+    let mut attestation_report_output = [0u8; MAX_ATTESTATION_INDEX_SIZE as usize];
+    let result = tpm_engine_helper.read_from_nv_index(
+        TPM_NV_INDEX_ATTESTATION_REPORT,
+        &mut attestation_report_output,
+    );
+    assert!(matches!(result.unwrap(), NvIndexState::Uninitialized));
+}
+
+#[test]
+fn test_hash_sequence_start_sha1_multiple_objects() {
+    use tpm_protocol::tpm20proto::SessionTagEnum;
+    use tpm_protocol::tpm20proto::protocol::common::CmdHeader;
+    use tpm_protocol::tpm20proto::protocol::common::ReplyHeader;
+    use zerocopy::FromBytes;
+    use zerocopy::IntoBytes;
+
+    let mut tpm = create_tpm_engine_helper();
+    tpm.initialize_tpm_engine().unwrap();
+
+    let header = CmdHeader::new::<[u8; 14]>(
+        SessionTagEnum::NoSessions.into(),
+        CommandCodeEnum::HashSequenceStart.into(),
+    );
+    let mut command = [
+        header.as_bytes(),
+        &0u16.to_be_bytes(), // Empty sequence authorization.
+        &(AlgIdEnum::SHA as u16).to_be_bytes(),
+    ]
+    .concat();
+    let mut response = [0u8; 4096];
+    let mut handles = Vec::new();
+
+    // Keep the sequences live: flushing each immediately would only exercise
+    // the first object's hash-state alignment.
+    for slot in 0..3 {
+        let response_size = tpm
+            .tpm_engine
+            .execute_command(&mut command, &mut response)
+            .unwrap();
+        let (header, payload) = ReplyHeader::read_from_prefix(&response[..response_size]).unwrap();
+        assert!(
+            header
+                .base_validation(SessionTagEnum::NoSessions.into(), 14)
+                .unwrap(),
+            "SHA-1 HashSequenceStart failed for slot {slot}: {header:?}"
+        );
+        assert_eq!(
+            response_size, 14,
+            "unexpected response size for slot {slot}"
+        );
+        assert_eq!(header.size.get(), 14);
+
+        let handle = ReservedHandle::read_from_bytes(payload).unwrap();
+        assert_eq!(handle, ReservedHandle::new(0x80, slot));
+        handles.push(handle);
+    }
+
+    for handle in handles {
+        tpm.flush_context(handle).unwrap();
+    }
 }

@@ -17,7 +17,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use virt::irqcon::IRQ_LINES;
 use virt::irqcon::IoApicRouting;
-use virt::irqcon::MsiRequest;
+use vmcore::msi::MsiMessage;
 
 /// Bitmask with a bit set for every valid IRQ line.
 const ALL_IRQS: u32 = (1 << IRQ_LINES) - 1;
@@ -51,7 +51,7 @@ pub(super) struct IoapicIommuSelection {
 /// (via the resolver) while it is still in passthrough mode, and
 /// [`connect_remapper`](Self::connect_remapper) wires in the IOMMU later, once
 /// it exists. The two roles share the same [`Inner`], but callers only see the
-/// control handle and the `dyn IoApicRouting` target. Cached routes are
+/// control handle and the guest-facing raw-MSI routing target. Cached routes are
 /// (re)translated lazily, at their next delivery, after the remapper connects
 /// and on each [`retranslate`](RetranslateInterrupts::retranslate).
 pub struct IoApicRoutingConnection {
@@ -89,10 +89,7 @@ struct IoApicRoutingState {
 #[derive(Copy, Clone, Default)]
 struct Route {
     /// Raw (pre-remapping) MSI request from the IOAPIC.
-    raw: Option<MsiRequest>,
-    /// Last translated route programmed into `hv_routing`. Used to skip
-    /// redundant `set_irq_route` calls.
-    programmed: Option<MsiRequest>,
+    raw: Option<MsiMessage>,
 }
 
 struct RemapState {
@@ -119,7 +116,7 @@ impl IoApicRoutingConnection {
     }
 
     /// The routing interface handed to the IOAPIC device via the resolver.
-    pub fn target(&self) -> Arc<dyn IoApicRouting> {
+    pub fn target(&self) -> Arc<dyn chipset_resources::ioapic::IoApicRouting> {
         self.inner.clone()
     }
 
@@ -147,27 +144,22 @@ impl IoApicRoutingConnection {
 
 impl IoApicRoutingInner {
     /// Translate the cached raw route for `irq` through the remapper (if any)
-    /// and program it into `hv_routing`, skipping the call if unchanged.
+    /// and program it into `hv_routing`.
     ///
     /// This is the delivery-time translation: the remapper's IRTE lookup
     /// (which may record a fault) runs here, so callers must only invoke it
     /// when the interrupt is actually being delivered. Must be called with
     /// `state` held; clears the route's dirty bit.
-    fn set_route(&self, state: &mut IoApicRoutingState, irq: u8) {
-        let route = &mut state.routes[irq as usize];
+    fn set_route(&self, state: &IoApicRoutingState, irq: u8) {
+        let route = &state.routes[irq as usize];
         let translated = match &state.remap {
-            Some(remap) => route.raw.and_then(|r| {
-                remap
-                    .remapper
-                    .remap_msi(remap.rid, r.address, r.data)
-                    .map(|(address, data)| MsiRequest { address, data })
-            }),
-            None => route.raw,
+            Some(remap) => route
+                .raw
+                .and_then(|message| remap.remapper.resolve_msi(remap.rid, message)),
+            None => route.raw.and_then(MsiMessage::decode_x86),
         };
-        if route.programmed != translated {
-            route.programmed = translated;
-            self.hv_routing.set_irq_route(irq, translated);
-        }
+        // Reset may have cleared the backend route even if the MSI is unchanged.
+        self.hv_routing.set_irq_route(irq, translated);
         self.clear_dirty(1 << irq);
     }
 
@@ -190,27 +182,28 @@ impl IoApicRoutingInner {
     }
 }
 
-impl IoApicRouting for IoApicRoutingInner {
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+impl chipset_resources::ioapic::IoApicRouting for IoApicRoutingInner {
+    fn set_route(&self, irq: u8, request: Option<(u64, u32)>) {
         // Hold the lock across the update to serialize with retranslate().
         let mut state = self.state.lock();
-        state.routes[irq as usize].raw = request;
+        state.routes[irq as usize].raw =
+            request.map(|(address, data)| MsiMessage { address, data });
         if state.remap.is_some() {
             // Remapping mode: defer translation until the interrupt is actually
             // delivered to avoid spurious faults for routes that never fire.
             self.mark_dirty(1 << irq);
         } else {
             // Passthrough mode: no IOMMU, so program the route directly.
-            self.set_route(&mut state, irq);
+            self.set_route(&state, irq);
         }
     }
 
-    fn assert_irq(&self, irq: u8) {
+    fn assert(&self, irq: u8) {
         if self.dirty.load(Ordering::Relaxed) & (1 << irq) != 0 {
-            let mut state = self.state.lock();
+            let state = self.state.lock();
             // Re-check under the lock: another thread may have translated it.
             if self.dirty.load(Ordering::Relaxed) & (1 << irq) != 0 {
-                self.set_route(&mut state, irq);
+                self.set_route(&state, irq);
             }
         }
         self.hv_routing.assert_irq(irq);
@@ -240,38 +233,56 @@ impl RetranslateInterrupts for IoApicRoutingInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iommu_common::InterruptRemapOutcome;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
+    use test_with_tracing::test;
+    use virt::irqcon::IrqRoutes;
+    use vmcore::apic::ApicInterrupt;
 
     #[derive(Default)]
     struct RecordingIoApicRouting {
-        routes: Mutex<Vec<(u8, Option<MsiRequest>)>>,
+        routes: IrqRoutes,
+        route_updates: Mutex<Vec<(u8, Option<ApicInterrupt>)>>,
+        deliveries: Mutex<Vec<(u8, ApicInterrupt)>>,
     }
 
     impl RecordingIoApicRouting {
-        fn last_route(&self, irq: u8) -> Option<MsiRequest> {
-            self.routes
+        fn last_route(&self, irq: u8) -> Option<ApicInterrupt> {
+            self.route_updates
                 .lock()
                 .iter()
                 .rev()
                 .find(|(route_irq, _)| *route_irq == irq)
                 .and_then(|(_, request)| *request)
         }
+
+        fn reset_routes(&self) {
+            // MSHV clears the backend table without notifying the wrapper.
+            for irq in 0..IRQ_LINES as u8 {
+                self.routes.set_irq_route(irq, None);
+            }
+        }
     }
 
     impl IoApicRouting for RecordingIoApicRouting {
-        fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
-            self.routes.lock().push((irq, request));
+        fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
+            self.routes.set_irq_route(irq, request);
+            self.route_updates.lock().push((irq, request));
         }
 
-        fn assert_irq(&self, _irq: u8) {}
+        fn assert_irq(&self, irq: u8) {
+            self.routes
+                .assert_irq(irq, |request| self.deliveries.lock().push((irq, request)));
+        }
     }
 
     struct TestRemapper {
         data_delta: AtomicU32,
         /// When set, `remap_msi` returns `None` (an interrupt-remapping fault).
         fault: AtomicBool,
+        pass_through: AtomicBool,
         routes: iommu_common::RetranslateInterruptsList,
         seen_device_ids: Mutex<Vec<u16>>,
     }
@@ -281,6 +292,7 @@ mod tests {
             Self {
                 data_delta: AtomicU32::new(data_delta),
                 fault: AtomicBool::new(false),
+                pass_through: AtomicBool::new(false),
                 routes: iommu_common::RetranslateInterruptsList::new(),
                 seen_device_ids: Mutex::new(Vec::new()),
             }
@@ -288,15 +300,22 @@ mod tests {
     }
 
     impl InterruptRemapper for TestRemapper {
-        fn remap_msi(&self, device_id: u16, address: u64, data: u32) -> Option<(u64, u32)> {
+        fn remap_msi(&self, device_id: u16, message: MsiMessage) -> Option<InterruptRemapOutcome> {
             self.seen_device_ids.lock().push(device_id);
             if self.fault.load(Ordering::SeqCst) {
                 return None;
             }
-            Some((
-                address + 0x1000,
-                data + self.data_delta.load(Ordering::SeqCst),
-            ))
+            if self.pass_through.load(Ordering::SeqCst) {
+                return Some(InterruptRemapOutcome::PassThrough);
+            }
+            Some(InterruptRemapOutcome::Remapped(ApicInterrupt {
+                delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+                destination: 0x1234_8000,
+                logical: true,
+                vector: (message.data + self.data_delta.load(Ordering::SeqCst)) as u8,
+                level_triggered: false,
+                asserted: false,
+            }))
         }
 
         fn register_route(&self, route: &Arc<dyn RetranslateInterrupts>) {
@@ -309,31 +328,64 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_remapper_decodes_before_backend_delivery() {
+        let hv_routing = Arc::new(RecordingIoApicRouting::default());
+        let connection = IoApicRoutingConnection::new(hv_routing.clone());
+        let remapper = Arc::new(TestRemapper::new(1));
+        remapper.pass_through.store(true, Ordering::SeqCst);
+        connection.connect_remapper(0x00A0, remapper.clone());
+        let target = connection.target();
+        let address = x86defs::msi::MsiAddress::new()
+            .with_address(x86defs::msi::MSI_ADDRESS)
+            .with_virt_destination(0x7fff)
+            .with_destination_mode_logical(true)
+            .into_bits();
+        let request = ApicInterrupt {
+            destination: 0x7fff,
+            logical: true,
+            vector: 0x71,
+            delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+            level_triggered: true,
+            asserted: true,
+        };
+        target.set_route(4, Some((address.into(), 0xc071)));
+        target.assert(4);
+        remapper.routes.invalidate(None);
+        target.assert(4);
+        assert_eq!(*hv_routing.deliveries.lock(), [(4, request), (4, request)]);
+        assert_eq!(*remapper.seen_device_ids.lock(), [0x00A0, 0x00A0]);
+    }
+
+    #[test]
     fn ioapic_routes_are_remapped_and_retranslated() {
         let hv_routing = Arc::new(RecordingIoApicRouting::default());
         let connection = IoApicRoutingConnection::new(hv_routing.clone());
         let target = connection.target();
-        let raw = MsiRequest {
+        let raw = MsiMessage {
             address: 0xFEE0_0000,
             data: 0x20,
         };
 
         // Passthrough mode: the route is programmed directly.
-        target.set_irq_route(4, Some(raw));
-        assert_eq!(hv_routing.last_route(4), Some(raw));
+        target.set_route(4, Some((raw.address, raw.data)));
+        assert_eq!(hv_routing.last_route(4), raw.decode_x86());
 
         // Connecting the remapper defers translation to the next delivery.
         let remapper = Arc::new(TestRemapper::new(1));
         connection.connect_remapper(0x00A0, remapper.clone());
-        assert_eq!(hv_routing.last_route(4), Some(raw));
+        assert_eq!(hv_routing.last_route(4), raw.decode_x86());
 
         // Delivery triggers translation.
-        target.assert_irq(4);
+        target.assert(4);
         assert_eq!(
             hv_routing.last_route(4),
-            Some(MsiRequest {
-                address: raw.address + 0x1000,
-                data: raw.data + 1,
+            Some(ApicInterrupt {
+                delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+                destination: 0x1234_8000,
+                logical: true,
+                vector: 0x20 + 1,
+                level_triggered: false,
+                asserted: false
             })
         );
 
@@ -342,19 +394,27 @@ mod tests {
         remapper.routes.invalidate(None);
         assert_eq!(
             hv_routing.last_route(4),
-            Some(MsiRequest {
-                address: raw.address + 0x1000,
-                data: raw.data + 1,
+            Some(ApicInterrupt {
+                delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+                destination: 0x1234_8000,
+                logical: true,
+                vector: 0x20 + 1,
+                level_triggered: false,
+                asserted: false
             })
         );
 
         // Delivery re-translates against the updated table.
-        target.assert_irq(4);
+        target.assert(4);
         assert_eq!(
             hv_routing.last_route(4),
-            Some(MsiRequest {
-                address: raw.address + 0x1000,
-                data: raw.data + 2,
+            Some(ApicInterrupt {
+                delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+                destination: 0x1234_8000,
+                logical: true,
+                vector: 0x20 + 2,
+                level_triggered: false,
+                asserted: false
             })
         );
         assert!(
@@ -367,6 +427,107 @@ mod tests {
     }
 
     #[test]
+    fn same_remapped_route_is_delivered_after_backend_reset() {
+        let hv_routing = Arc::new(RecordingIoApicRouting::default());
+        let connection = IoApicRoutingConnection::new(hv_routing.clone());
+        let target = connection.target();
+        let remapper = Arc::new(TestRemapper::new(1));
+        connection.connect_remapper(0x00A0, remapper.clone());
+        let raw = MsiMessage {
+            address: 0xFEE0_0000,
+            data: 0x20,
+        };
+        let remapped = ApicInterrupt {
+            delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+            destination: 0x1234_8000,
+            logical: true,
+            vector: 0x20 + 1,
+            level_triggered: false,
+            asserted: false,
+        };
+
+        target.set_route(4, Some((raw.address, raw.data)));
+        target.assert(4);
+        assert_eq!(*hv_routing.deliveries.lock(), [(4, remapped)]);
+
+        for delivery_count in 2..=3 {
+            hv_routing.reset_routes();
+            target.set_route(4, Some((raw.address, raw.data)));
+            assert_eq!(remapper.seen_device_ids.lock().len(), delivery_count - 1);
+
+            target.assert(4);
+            assert_eq!(
+                *hv_routing.deliveries.lock(),
+                vec![(4, remapped); delivery_count]
+            );
+        }
+    }
+
+    #[test]
+    fn invalidation_restores_unchanged_route_after_backend_reset() {
+        let hv_routing = Arc::new(RecordingIoApicRouting::default());
+        let connection = IoApicRoutingConnection::new(hv_routing.clone());
+        let target = connection.target();
+        let remapper = Arc::new(TestRemapper::new(1));
+        connection.connect_remapper(0x00A0, remapper.clone());
+        let raw = MsiMessage {
+            address: 0xFEE0_0000,
+            data: 0x20,
+        };
+        let remapped = ApicInterrupt {
+            delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+            destination: 0x1234_8000,
+            logical: true,
+            vector: 0x20 + 1,
+            level_triggered: false,
+            asserted: false,
+        };
+
+        target.set_route(4, Some((raw.address, raw.data)));
+        target.assert(4);
+        assert_eq!(*hv_routing.deliveries.lock(), [(4, remapped)]);
+
+        hv_routing.reset_routes();
+        remapper.routes.invalidate(None);
+        assert_eq!(remapper.seen_device_ids.lock().len(), 1);
+
+        target.assert(4);
+        assert_eq!(
+            *hv_routing.deliveries.lock(),
+            [(4, remapped), (4, remapped)]
+        );
+    }
+
+    #[test]
+    fn same_passthrough_route_is_delivered_after_backend_reset() {
+        let hv_routing = Arc::new(RecordingIoApicRouting::default());
+        let connection = IoApicRoutingConnection::new(hv_routing.clone());
+        let target = connection.target();
+        let raw = MsiMessage {
+            address: 0xFEE0_0000,
+            data: 0x20,
+        };
+
+        target.set_route(4, Some((raw.address, raw.data)));
+        target.assert(4);
+        assert_eq!(
+            *hv_routing.deliveries.lock(),
+            [(4, raw.decode_x86().unwrap())]
+        );
+
+        hv_routing.reset_routes();
+        target.set_route(4, Some((raw.address, raw.data)));
+        target.assert(4);
+        assert_eq!(
+            *hv_routing.deliveries.lock(),
+            [
+                (4, raw.decode_x86().unwrap()),
+                (4, raw.decode_x86().unwrap())
+            ]
+        );
+    }
+
+    #[test]
     fn translation_is_deferred_until_delivery() {
         let hv_routing = Arc::new(RecordingIoApicRouting::default());
         let connection = IoApicRoutingConnection::new(hv_routing.clone());
@@ -375,13 +536,7 @@ mod tests {
         connection.connect_remapper(0x00A0, remapper.clone());
 
         // Programming a route must not translate it: no interrupt has fired.
-        target.set_irq_route(
-            4,
-            Some(MsiRequest {
-                address: 0xFEE0_0000,
-                data: 0x20,
-            }),
-        );
+        target.set_route(4, Some((0xFEE0_0000, 0x20)));
         assert!(remapper.seen_device_ids.lock().is_empty());
 
         // Neither must an invalidation.
@@ -389,7 +544,7 @@ mod tests {
         assert!(remapper.seen_device_ids.lock().is_empty());
 
         // Only actual delivery triggers the IRTE lookup.
-        target.assert_irq(4);
+        target.assert(4);
         assert_eq!(remapper.seen_device_ids.lock().len(), 1);
     }
 
@@ -399,25 +554,34 @@ mod tests {
         let connection = IoApicRoutingConnection::new(hv_routing.clone());
         let target = connection.target();
         let remapper = Arc::new(TestRemapper::new(1));
-        remapper.fault.store(true, Ordering::SeqCst);
         connection.connect_remapper(0x00A0, remapper.clone());
+        let raw = MsiMessage {
+            address: 0xFEE0_0000,
+            data: 0x20,
+        };
+        let remapped = ApicInterrupt {
+            delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+            destination: 0x1234_8000,
+            logical: true,
+            vector: 0x20 + 1,
+            level_triggered: false,
+            asserted: false,
+        };
 
-        // Program an unmasked route whose lookup will fault. Because it is
-        // never delivered, the remapper must not be consulted — this is what
-        // keeps a never-firing entry from recording a spurious remapping fault.
-        target.set_irq_route(
-            4,
-            Some(MsiRequest {
-                address: 0xFEE0_0000,
-                data: 0x20,
-            }),
-        );
-        assert!(remapper.seen_device_ids.lock().is_empty());
+        target.set_route(4, Some((raw.address, raw.data)));
+        target.assert(4);
+        assert_eq!(*hv_routing.deliveries.lock(), [(4, remapped)]);
 
-        // On delivery the lookup runs and, faulting, masks the hv route.
-        target.assert_irq(4);
+        hv_routing.reset_routes();
+        remapper.fault.store(true, Ordering::SeqCst);
+        target.set_route(4, Some((raw.address, raw.data)));
         assert_eq!(remapper.seen_device_ids.lock().len(), 1);
+
+        // A fault on the new boot must not replay the previous boot's MSI.
+        target.assert(4);
+        assert_eq!(remapper.seen_device_ids.lock().len(), 2);
         assert_eq!(hv_routing.last_route(4), None);
+        assert_eq!(*hv_routing.deliveries.lock(), [(4, remapped)]);
     }
 
     #[test]
@@ -427,12 +591,28 @@ mod tests {
         let target = connection.target();
         let remapper = Arc::new(TestRemapper::new(1));
         connection.connect_remapper(0x00A0, remapper.clone());
+        let raw = MsiMessage {
+            address: 0xFEE0_0000,
+            data: 0x20,
+        };
+        let remapped = ApicInterrupt {
+            delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+            destination: 0x1234_8000,
+            logical: true,
+            vector: 0x20 + 1,
+            level_triggered: false,
+            asserted: false,
+        };
 
-        // A masked (None) route must never invoke the remapper, even on
-        // delivery.
-        target.set_irq_route(4, None);
-        target.assert_irq(4);
-        assert!(remapper.seen_device_ids.lock().is_empty());
+        target.set_route(4, Some((raw.address, raw.data)));
+        target.assert(4);
+        assert_eq!(*hv_routing.deliveries.lock(), [(4, remapped)]);
+
+        hv_routing.reset_routes();
+        target.set_route(4, None);
+        target.assert(4);
+        assert_eq!(remapper.seen_device_ids.lock().len(), 1);
+        assert_eq!(*hv_routing.deliveries.lock(), [(4, remapped)]);
     }
 
     #[test]
@@ -442,28 +622,22 @@ mod tests {
         let target = connection.target();
         let remapper = Arc::new(TestRemapper::new(1));
         connection.connect_remapper(0x00A0, remapper.clone());
-        target.set_irq_route(
-            4,
-            Some(MsiRequest {
-                address: 0xFEE0_0000,
-                data: 0x20,
-            }),
-        );
+        target.set_route(4, Some((0xFEE0_0000, 0x20)));
 
         // First delivery translates once.
-        target.assert_irq(4);
+        target.assert(4);
         assert_eq!(remapper.seen_device_ids.lock().len(), 1);
 
         // Further deliveries without an invalidation reuse the cached route.
-        target.assert_irq(4);
-        target.assert_irq(4);
+        target.assert(4);
+        target.assert(4);
         assert_eq!(remapper.seen_device_ids.lock().len(), 1);
 
         // An invalidation forces exactly one re-translation on the next
         // delivery, not on every delivery after it.
         remapper.routes.invalidate(None);
-        target.assert_irq(4);
-        target.assert_irq(4);
+        target.assert(4);
+        target.assert(4);
         assert_eq!(remapper.seen_device_ids.lock().len(), 2);
     }
 
@@ -475,36 +649,44 @@ mod tests {
         let remapper = Arc::new(TestRemapper::new(1));
         connection.connect_remapper(0x00A0, remapper.clone());
 
-        let raw4 = MsiRequest {
+        let raw4 = MsiMessage {
             address: 0xFEE0_0000,
             data: 0x20,
         };
-        let raw7 = MsiRequest {
+        let raw7 = MsiMessage {
             address: 0xFEE0_0000,
             data: 0x21,
         };
-        target.set_irq_route(4, Some(raw4));
-        target.set_irq_route(7, Some(raw7));
+        target.set_route(4, Some((raw4.address, raw4.data)));
+        target.set_route(7, Some((raw7.address, raw7.data)));
 
         // Delivering IRQ 4 translates only IRQ 4; IRQ 7 stays deferred.
-        target.assert_irq(4);
+        target.assert(4);
         assert_eq!(
             hv_routing.last_route(4),
-            Some(MsiRequest {
-                address: raw4.address + 0x1000,
-                data: raw4.data + 1,
+            Some(ApicInterrupt {
+                delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+                destination: 0x1234_8000,
+                logical: true,
+                vector: 0x21,
+                level_triggered: false,
+                asserted: false
             })
         );
         assert_eq!(hv_routing.last_route(7), None);
         assert_eq!(remapper.seen_device_ids.lock().len(), 1);
 
         // Delivering IRQ 7 translates it independently.
-        target.assert_irq(7);
+        target.assert(7);
         assert_eq!(
             hv_routing.last_route(7),
-            Some(MsiRequest {
-                address: raw7.address + 0x1000,
-                data: raw7.data + 1,
+            Some(ApicInterrupt {
+                delivery_mode: virt::irqcon::DeliveryMode::FIXED,
+                destination: 0x1234_8000,
+                logical: true,
+                vector: 0x22,
+                level_triggered: false,
+                asserted: false
             })
         );
         assert_eq!(remapper.seen_device_ids.lock().len(), 2);

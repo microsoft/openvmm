@@ -194,10 +194,10 @@ impl ScmReceiver {
         }
 
         // On Linux, atomically set O_CLOEXEC on incoming descriptors.
-        #[cfg(target_os = "linux")]
-        let flags = libc::MSG_CMSG_CLOEXEC;
-        #[cfg(not(target_os = "linux"))]
-        let flags = 0;
+        let flags = cfg_select! {
+            target_os = "linux" => libc::MSG_CMSG_CLOEXEC,
+            _ => 0,
+        };
 
         // SAFETY: calling `recvmsg` with valid, initialized buffers.
         let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut hdr, flags) };
@@ -221,11 +221,9 @@ impl ScmReceiver {
                     // header (plus any alignment padding before the data). The
                     // kernel always reports a `cmsg_len` at least as large as
                     // that offset, so this subtraction never underflows; use
-                    // `checked_sub` to fail loudly rather than silently if that
+                    // `strict_sub` to fail loudly rather than silently if that
                     // assumption is ever violated.
-                    let data_len = (c.cmsg_len as usize)
-                        .checked_sub(data as usize - cmsg as usize)
-                        .unwrap();
+                    let data_len = (c.cmsg_len as usize).strict_sub(data as usize - cmsg as usize);
                     self.fd_offset = data as usize - self.control.as_ptr() as usize;
                     self.fd_count = data_len / size_of::<RawFd>();
                     break;
@@ -242,12 +240,16 @@ impl ScmReceiver {
 
             // If ancillary data was truncated the kernel discarded the
             // descriptors that did not fit; the ones we did get are useless
-            // without the full set, so close them and fail.
+            // without the full set, so close them and fail. Besides a control
+            // buffer too small for the sender's descriptors, this happens when
+            // installing them would exceed this process's RLIMIT_NOFILE
+            // (unix(7)).
             if hdr.msg_flags & libc::MSG_CTRUNC != 0 {
                 self.clear();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "control message truncated: sender sent too many file descriptors",
+                    "control message truncated: sender sent too many file descriptors, \
+                     or receiving them would exceed the open file limit (RLIMIT_NOFILE)",
                 ));
             }
         }
@@ -389,15 +391,6 @@ mod tests {
         socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap()
     }
 
-    /// Create a pipe via libc, returning (read_fd, write_fd).
-    fn pipe() -> (OwnedFd, OwnedFd) {
-        let mut fds = [0; 2];
-        // SAFETY: calling pipe with a valid buffer.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        // SAFETY: pipe returns two new owned fds.
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
-    }
-
     #[test]
     fn data_only() {
         let (a, b) = socketpair();
@@ -418,10 +411,11 @@ mod tests {
 
         // Two pipes whose read ends we transfer; write test data so we can
         // verify the received read ends work.
-        let (r1, w1) = pipe();
-        let (r2, w2) = pipe();
-        std::fs::File::from(w1).write_all(b"pipe1").unwrap();
-        std::fs::File::from(w2).write_all(b"pipe2").unwrap();
+        let (r1, mut w1) = io::pipe().unwrap();
+        let (r2, mut w2) = io::pipe().unwrap();
+        w1.write_all(b"pipe1").unwrap();
+        w2.write_all(b"pipe2").unwrap();
+        drop((w1, w2));
 
         send_with_fds(
             a.as_fd(),
@@ -464,7 +458,7 @@ mod tests {
         // All of a message's fds arrive with the first read; the caller drains
         // them into its own collection before the next read.
         let (a, b) = socketpair();
-        let (r1, _w1) = pipe();
+        let (r1, _w1) = io::pipe().unwrap();
         send_with_fds(a.as_fd(), &[IoSlice::new(b"AABB")], [r1.as_fd()]).unwrap();
         drop(r1);
 
@@ -490,7 +484,7 @@ mod tests {
         // If the caller forgets to consume the fds, the next `recv` closes them
         // rather than silently retaining them.
         let (a, b) = socketpair();
-        let (r1, _w1) = pipe();
+        let (r1, _w1) = io::pipe().unwrap();
         send_with_fds(a.as_fd(), &[IoSlice::new(b"AABB")], [r1.as_fd()]).unwrap();
         drop(r1);
 
@@ -510,9 +504,9 @@ mod tests {
     #[test]
     fn ctrunc_cleans_up_fds() {
         let (a, b) = socketpair();
-        let (r1, _w1) = pipe();
-        let (r2, _w2) = pipe();
-        let (r3, _w3) = pipe();
+        let (r1, _w1) = io::pipe().unwrap();
+        let (r2, _w2) = io::pipe().unwrap();
+        let (r3, _w3) = io::pipe().unwrap();
 
         // The receiver has room for only two descriptors; send three.
         send_with_fds(

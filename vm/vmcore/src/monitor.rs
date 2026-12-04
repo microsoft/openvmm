@@ -100,7 +100,7 @@ impl MonitorPage {
 
     /// Sets the GPA of the monitor page currently in use.
     pub fn set_gpa(&self, gpa: Option<u64>) -> Option<u64> {
-        assert!(gpa.is_none_or(|gpa| gpa % HV_PAGE_SIZE == 0));
+        assert!(gpa.is_none_or(|gpa| gpa.is_multiple_of(HV_PAGE_SIZE)));
         let old = self
             .gpa
             .swap(gpa.unwrap_or(INVALID_MONITOR_GPA), Ordering::Relaxed);
@@ -172,8 +172,7 @@ impl MonitorPage {
         page.as_mut_bytes()[offset..offset + bytes.len()].copy_from_slice(bytes);
         for (group_index, group) in page.trigger_group.iter().enumerate() {
             let mut value = group.pending;
-            while value != 0 {
-                let index = value.trailing_zeros();
+            while let Some(index) = value.lowest_one() {
                 value &= !(1 << index);
                 let monitor_id = group_index * 32 + (index as usize);
                 if let Some(connection_id) = &self.monitors.get(MonitorId(monitor_id as u8)) {

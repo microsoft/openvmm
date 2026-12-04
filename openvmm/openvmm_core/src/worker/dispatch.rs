@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+mod acpi_pcie;
 mod amd_iommu_wiring;
+mod device_removal;
 mod dump;
 mod ecam_config_access;
 mod intel_vtd_wiring;
@@ -10,6 +12,11 @@ mod pcie_topology;
 mod pcie_wiring;
 mod smmu_wiring;
 
+use self::device_removal::DeviceRemovalState;
+use self::device_removal::VPCI_EJECT_GRACE_PERIOD;
+use self::device_removal::VpciEjectResult;
+use self::device_removal::can_run_during_device_removal;
+use self::device_removal::wait_for_vpci_eject;
 use crate::emuplat;
 use crate::partition::BindHvliteVp;
 use crate::partition::HvlitePartition;
@@ -20,9 +27,9 @@ use crate::worker::memory_layout::ResolvedIommuRanges;
 use crate::worker::memory_layout::ResolvedPcieRootComplexRanges;
 use crate::worker::memory_layout::resolve_memory_layout;
 use crate::worker::rom::RomBuilder;
+use crate::worker::virtio_mmio::VirtioMmioResource;
 use acpi::dsdt;
 use anyhow::Context;
-use cfg_if::cfg_if;
 use chipset_device::io::IoResult;
 use chipset_device::pci::ByteEnabledDwordRead;
 use chipset_device::pci::ByteEnabledDwordWrite;
@@ -30,8 +37,9 @@ use chipset_device::pci::PciConfigAccessType;
 use chipset_device::pci::PciConfigAddress;
 use chipset_device_resources::IRQ_LINE_SET;
 use chipset_resources::LEGACY_CHIPSET_PCI_BUS_NAME;
+use chipset_resources::acpi_power_button::ACPI_POWER_BUTTON_MMIO_BASE;
 use chipset_resources::cmos_rtc_time_source::SystemTimeClockHandle;
-use cxl_spec::spec::CXL_COMPONENT_REGISTERS_SIZE_BYTES;
+use cxl_spec::CXL_COMPONENT_REGISTERS_SIZE_BYTES;
 use debug_ptr::DebugPtr;
 use disk_backend::Disk;
 use disk_backend::resolve::ResolveDiskParameters;
@@ -50,8 +58,10 @@ use ide_resources::IdeDeviceConfig;
 use igvm::IgvmFile;
 use input_core::InputData;
 use input_core::MultiplexedInputHandle;
+use membacking::FileMappingMode;
 use membacking::GuestMemoryBuilder;
 use membacking::GuestMemoryManager;
+use membacking::Mappable;
 use membacking::SharedMemoryBacking;
 use memory_range::MemoryRange;
 use mesh::MeshPayload;
@@ -76,6 +86,7 @@ use openvmm_defs::config::PcieRootComplexConfig;
 use openvmm_defs::config::PcieSwitchConfig;
 use openvmm_defs::config::PmuGsivConfig;
 use openvmm_defs::config::ProcessorTopologyConfig;
+use openvmm_defs::config::UartId;
 use openvmm_defs::config::VirtioBus;
 use openvmm_defs::config::VmbusConfig;
 use openvmm_defs::config::VpciDeviceConfig;
@@ -85,6 +96,7 @@ use openvmm_defs::config::X2ApicConfig;
 use openvmm_defs::config::X86TopologyConfig;
 use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_pcat_locator::RomFileLocation;
@@ -93,7 +105,6 @@ use pal_async::DefaultPool;
 use pal_async::local::block_with_io;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
-use pal_async::timer::PolledTimer;
 use pci_core::PciInterruptPin;
 use pcie::root::GenericPcieRootComplex;
 use pcie::switch::GenericPcieSwitch;
@@ -103,12 +114,12 @@ use serial_16550_resources::ComPort;
 use state_unit::SavedStateUnit;
 use state_unit::SpawnedUnit;
 use state_unit::StateUnits;
+use std::collections::VecDeque;
 use std::fs::File;
-use std::future::Future;
 use std::sync::Arc;
 use std::thread;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use tpm_resources::TpmVersion;
 use virt::ProtoPartition;
 use virt::VpIndex;
 use virtio::PciInterruptModel;
@@ -179,23 +190,6 @@ use watchdog_core::resources::StaticWatchdogPlatformResolver;
 const PM_BASE: u16 = 0x400;
 #[cfg(guest_arch = "x86_64")]
 const SYSTEM_IRQ_ACPI: u32 = 9;
-const VPCI_EJECT_GRACE_PERIOD: Duration = Duration::from_secs(5);
-
-enum VpciEjectResult {
-    Complete(anyhow::Result<()>),
-    TimedOut,
-}
-
-async fn wait_for_vpci_eject(
-    driver: &(impl pal_async::driver::Driver + ?Sized),
-    eject: impl Future<Output = anyhow::Result<()>>,
-    grace_period: Duration,
-) -> VpciEjectResult {
-    let eject = eject.map(VpciEjectResult::Complete);
-    let mut timer = PolledTimer::new(driver);
-    let timeout = timer.sleep(grace_period).map(|_| VpciEjectResult::TimedOut);
-    (eject, timeout).race().await
-}
 
 /// Creates a thread to run low-performance devices on.
 pub fn new_device_thread() -> (JoinHandle<()>, DefaultDriver) {
@@ -216,6 +210,7 @@ impl Manifest {
             vpci_devices: config.vpci_devices,
             hypervisor: config.hypervisor,
             numa: config.numa,
+            disable_guest_memory_locking: config.disable_guest_memory_locking,
             processor_topology: config.processor_topology,
             chipset: config.chipset,
             #[cfg(windows)]
@@ -259,6 +254,7 @@ pub struct Manifest {
     pcie_generic_initiators: Vec<openvmm_defs::config::PcieGenericInitiatorConfig>,
     vpci_devices: Vec<VpciDeviceConfig>,
     numa: NumaTopology,
+    disable_guest_memory_locking: bool,
     processor_topology: ProcessorTopologyConfig,
     hypervisor: HypervisorConfig,
     chipset: BaseChipsetManifest,
@@ -345,15 +341,11 @@ impl Worker for VmWorker {
         let hypervisor = block_on(ResourceResolver::new().resolve(parameters.hypervisor, ()))
             .context("failed to resolve hypervisor backend")?;
 
-        let shared_memory = parameters
-            .shared_memory
-            .map(|fd| SharedMemoryBacking::from_mappable(fd.into()));
-
         let vm = block_on(InitializedVm::new(
             VmTaskDriverSource::new(ThreadDriverBackend::new(device_driver)),
             hypervisor.0,
             manifest,
-            shared_memory,
+            parameters.guest_ram,
         ))?;
         let saved_state = parameters
             .saved_state
@@ -391,7 +383,7 @@ impl Worker for VmWorker {
             VmTaskDriverSource::new(ThreadDriverBackend::new(device_driver)),
             hypervisor.0,
             manifest,
-            shared_memory,
+            shared_memory.map(|smb| GuestRamSource::MapShared(smb.into_mappable().into())),
         ))?;
         pal_async::local::block_on(async {
             let mut vm = vm.load(Some(saved_state), notify).await?;
@@ -468,10 +460,13 @@ pub(crate) struct InitializedVm {
     cfg: Manifest,
     mem_layout: MemoryLayout,
     resolved_pcie_root_complex_ranges: Vec<ResolvedPcieRootComplexRanges>,
-    virtio_mmio_region: MemoryRange,
+    virtio_mmio_devices: Vec<VirtioMmioResource>,
+    pcie_hotplug_mmio: Option<MemoryRange>,
     chipset_mmio: ChipsetMmioRanges,
     vtl2_framebuffer_gpa_base: Option<u64>,
     resolved_iommu: ResolvedIommu,
+    #[cfg(guest_arch = "aarch64")]
+    acpi_pcie_hotplug_intid: Option<u32>,
     processor_topology: ProcessorTopology,
     igvm_file: Option<IgvmFile>,
     driver_source: VmTaskDriverSource,
@@ -580,6 +575,8 @@ fn build_aarch64_topology(
     config: &ProcessorTopologyConfig,
     platform_info: &virt::PlatformInfo,
     smmu_count: usize,
+    virtio_mmio_count: u32,
+    pcie_hotplug: bool,
 ) -> anyhow::Result<Aarch64TopologyResult> {
     use openvmm_defs::config::GicMsiConfig;
     use vm_topology::processor::aarch64::Aarch64PlatformConfig;
@@ -687,7 +684,15 @@ fn build_aarch64_topology(
         gic_nr_irqs,
         v2m_spi_count,
         smmu_count,
+        virtio_mmio_count,
+        pcie_hotplug,
     })?;
+    anyhow::ensure!(
+        !spi_layout
+            .pcie_hotplug_intid
+            .is_some_and(|intid| pmu_gsiv == Some(intid)),
+        "ACPI PCIe hotplug and the PMU cannot share a GIC interrupt"
+    );
 
     // Build the GIC MSI controller from resolved SPIs.
     let gic_msi = if let Some(count) = v2m_spi_count {
@@ -741,10 +746,107 @@ fn resolve_device_assignment_msi_iova_range(
     }
 }
 
-#[cfg(all(test, guest_arch = "aarch64"))]
+fn resolve_proto_partition_isolation(
+    isolation: virt::IsolationType,
+    load_mode: &LoadMode,
+    igvm_file: Option<&IgvmFile>,
+) -> anyhow::Result<virt::ProtoPartitionIsolation> {
+    Ok(match isolation {
+        virt::IsolationType::None => virt::ProtoPartitionIsolation::None,
+        virt::IsolationType::Vbs => virt::ProtoPartitionIsolation::Vbs,
+        virt::IsolationType::Tdx => virt::ProtoPartitionIsolation::Tdx,
+        virt::IsolationType::Cca => virt::ProtoPartitionIsolation::Cca,
+        virt::IsolationType::Snp => {
+            let config = match load_mode {
+                LoadMode::Linux {
+                    isolation:
+                        openvmm_defs::config::LinuxIsolationConfig::Snp {
+                            restricted_injection,
+                        },
+                    ..
+                } => virt::SnpPartitionConfig::DirectBoot {
+                    restricted_injection: *restricted_injection,
+                },
+                LoadMode::Igvm { .. } => virt::SnpPartitionConfig::Igvm(Box::new(
+                    super::vm_loaders::igvm::snp_isolation_config(
+                        igvm_file.context("missing parsed SNP IGVM file")?,
+                    )
+                    .context("reading IGVM SNP configuration failed")?,
+                )),
+                _ => anyhow::bail!(
+                    "SNP isolation requires SNP Linux direct-boot configuration or an IGVM"
+                ),
+            };
+            virt::ProtoPartitionIsolation::Snp(config)
+        }
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
+    fn linux_load_mode(isolation: openvmm_defs::config::LinuxIsolationConfig) -> LoadMode {
+        LoadMode::Linux {
+            kernel: File::open(std::env::current_exe().unwrap()).unwrap(),
+            initrd: None,
+            cmdline: String::new(),
+            enable_serial: false,
+            isolation,
+            boot_mode: openvmm_defs::config::LinuxDirectBootMode::Acpi,
+            smbios: Box::default(),
+        }
+    }
+
+    #[test]
+    fn direct_boot_injection_is_available_before_partition_creation() {
+        for restricted_injection in [false, true] {
+            let load_mode = linux_load_mode(openvmm_defs::config::LinuxIsolationConfig::Snp {
+                restricted_injection,
+            });
+            assert_eq!(
+                resolve_proto_partition_isolation(virt::IsolationType::Snp, &load_mode, None)
+                    .unwrap(),
+                virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::DirectBoot {
+                    restricted_injection,
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn snp_requires_explicit_boot_configuration() {
+        for load_mode in [
+            LoadMode::None,
+            linux_load_mode(openvmm_defs::config::LinuxIsolationConfig::None),
+        ] {
+            assert!(
+                resolve_proto_partition_isolation(virt::IsolationType::Snp, &load_mode, None)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn non_snp_partition_isolation_does_not_require_snp_configuration() {
+        for (isolation, expected) in [
+            (
+                virt::IsolationType::None,
+                virt::ProtoPartitionIsolation::None,
+            ),
+            (virt::IsolationType::Vbs, virt::ProtoPartitionIsolation::Vbs),
+            (virt::IsolationType::Tdx, virt::ProtoPartitionIsolation::Tdx),
+            (virt::IsolationType::Cca, virt::ProtoPartitionIsolation::Cca),
+        ] {
+            assert_eq!(
+                resolve_proto_partition_isolation(isolation, &LoadMode::None, None).unwrap(),
+                expected,
+            );
+        }
+    }
+
+    #[cfg(guest_arch = "aarch64")]
     #[test]
     fn fixed_device_assignment_msi_iova_range_is_preserved() {
         let range = MemoryRange::new(0x0800_0000..0x0810_0000);
@@ -754,6 +856,7 @@ mod tests {
         );
     }
 
+    #[cfg(guest_arch = "aarch64")]
     #[test]
     fn configurable_device_assignment_msi_iova_range_uses_openvmm_default() {
         assert_eq!(
@@ -762,6 +865,7 @@ mod tests {
         );
     }
 
+    #[cfg(guest_arch = "aarch64")]
     #[test]
     fn unsupported_device_assignment_msi_iova_has_no_range() {
         assert_eq!(
@@ -808,6 +912,7 @@ struct LoadedVmInner {
     mem_layout: MemoryLayout,
     processor_topology: ProcessorTopology,
     hypervisor_cfg: HypervisorConfig,
+    disable_guest_memory_locking: bool,
     vmbus_redirect: bool,
     vmbus_devices: Vec<SpawnedUnit<ChannelUnit<dyn VmbusDevice>>>,
 
@@ -816,10 +921,8 @@ struct LoadedVmInner {
 
     chipset_cfg: BaseChipsetManifest,
     chipset_capabilities: VmChipsetCapabilities,
-    #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
-    virtio_mmio_region: MemoryRange,
-    #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
-    virtio_mmio_irq: u32,
+    dt_uarts: Vec<UartId>,
+    virtio_mmio_devices: Vec<VirtioMmioResource>,
     /// Resolved chipset MMIO ranges.
     chipset_mmio: ChipsetMmioRanges,
     /// ((device, function), interrupt)
@@ -854,6 +957,7 @@ struct LoadedVmInner {
     ioapic_iommu_rid: Option<u16>,
     pcie_host_bridges: Vec<PcieHostBridge>,
     pcie_root_complexes: Vec<Arc<closeable_mutex::CloseableMutex<GenericPcieRootComplex>>>,
+    acpi_pcie_hotplug: Option<acpi_pcie::AcpiPcieHotplug>,
     /// Sources for SRAT generic-initiator entries, one per
     /// [`PcieGenericInitiatorConfig`](openvmm_defs::config::PcieGenericInitiatorConfig).
     /// Each holds the port's live bus-range handle, read at ACPI-build time
@@ -1001,9 +1105,9 @@ impl InitializedVm {
         driver_source: VmTaskDriverSource,
         create_vm: crate::hypervisor_backend::CreateVmFn,
         cfg: Manifest,
-        shared_memory: Option<SharedMemoryBacking>,
+        guest_ram: Option<GuestRamSource>,
     ) -> anyhow::Result<Self> {
-        create_vm(driver_source, cfg, shared_memory).await
+        create_vm(driver_source, cfg, guest_ram).await
     }
 
     /// Creates and initializes a VM with the given hypervisor backend.
@@ -1017,12 +1121,14 @@ impl InitializedVm {
         #[cfg_attr(not(guest_arch = "aarch64"), expect(unused_variables))]
         platform_info: virt::PlatformInfo,
         cfg: Manifest,
-        shared_memory: Option<SharedMemoryBacking>,
+        guest_ram: Option<GuestRamSource>,
     ) -> anyhow::Result<Self>
     where
         H: virt::Hypervisor<Partition = P>,
         P: 'static + HvlitePartition,
     {
+        let has_acpi_hotplug_port =
+            pcie_topology::has_acpi_hotplug_port(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
         let node_mem_sizes: Vec<u64> = cfg
             .numa
             .nodes
@@ -1042,6 +1148,10 @@ impl InitializedVm {
             .with_isolation
             .map(Into::into)
             .unwrap_or(virt::IsolationType::None);
+        let snp_host_data = match cfg.hypervisor.with_isolation {
+            Some(openvmm_defs::config::IsolationType::Snp { host_data }) => host_data,
+            _ => None,
+        };
         // Pre-parse the IGVM file early so the backend can consume opaque
         // isolation metadata before it creates memory regions or VPs.
         let igvm_file = if let LoadMode::Igvm { file, .. } = &cfg.load_mode {
@@ -1054,26 +1164,22 @@ impl InitializedVm {
         } else {
             None
         };
-        let proto_partition_isolation = match partition_isolation {
-            virt::IsolationType::Snp => virt::ProtoPartitionIsolation::Snp(
-                igvm_file
-                    .as_ref()
-                    .map(super::vm_loaders::igvm::snp_isolation_config)
-                    .transpose()
-                    .context("reading IGVM SNP configuration failed")?
-                    .map(Box::new),
-            ),
-            isolation => isolation.into(),
-        };
+        let mut proto_partition_isolation = resolve_proto_partition_isolation(
+            partition_isolation,
+            &cfg.load_mode,
+            igvm_file.as_ref(),
+        )?;
+        if let virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::Igvm(config)) =
+            &mut proto_partition_isolation
+        {
+            config.host_data = snp_host_data;
+        }
 
         let hv_config = if cfg.hypervisor.with_hv {
-            cfg_if::cfg_if! {
-                if #[cfg(all(windows, feature = "virt_whp"))] {
-                    let allow_device_assignment = !cfg.vpci_resources.is_empty();
-                } else {
-                    let allow_device_assignment = false;
-                }
-            }
+            let allow_device_assignment = cfg_select! {
+                all(windows, feature = "virt_whp") => !cfg.vpci_resources.is_empty(),
+                _ => false,
+            };
 
             Some(virt::HvConfig {
                 allow_device_assignment,
@@ -1087,22 +1193,41 @@ impl InitializedVm {
             None
         };
 
-        #[cfg(guest_arch = "aarch64")]
-        let (mut processor_topology, spi_layout) = {
-            let smmu_count = cfg
-                .pcie_root_complexes
-                .iter()
-                .filter(|rc| matches!(rc.iommu, Some(PcieIommuConfig::Smmu { .. })))
-                .count();
-            let result =
-                build_aarch64_topology(&cfg.processor_topology, &platform_info, smmu_count)?;
-            (result.processor_topology, result.spi_layout)
-        };
-        #[cfg(not(guest_arch = "aarch64"))]
-        let mut processor_topology = {
-            let result = build_x86_topology(&cfg.processor_topology)?;
-            result.processor_topology
-        };
+        let virtio_mmio_count = cfg
+            .virtio_devices
+            .iter()
+            .filter(|(bus, _)| matches!(bus, VirtioBus::Mmio))
+            .count();
+        anyhow::ensure!(
+            virtio_mmio_count <= 4096,
+            "at most 4096 virtio-MMIO devices can be enumerated in ACPI"
+        );
+
+        cfg_select! {
+            guest_arch = "aarch64" => {
+                let (mut processor_topology, spi_layout) = {
+                    let smmu_count = cfg
+                        .pcie_root_complexes
+                        .iter()
+                        .filter(|rc| matches!(rc.iommu, Some(PcieIommuConfig::Smmu { .. })))
+                        .count();
+                    let result = build_aarch64_topology(
+                        &cfg.processor_topology,
+                        &platform_info,
+                        smmu_count,
+                        virtio_mmio_count as u32,
+                        has_acpi_hotplug_port,
+                    )?;
+                    (result.processor_topology, result.spi_layout)
+                };
+            }
+            guest_arch = "x86_64" => {
+                let mut processor_topology = {
+                    let result = build_x86_topology(&cfg.processor_topology)?;
+                    result.processor_topology
+                };
+            }
+        }
 
         // Validate NUMA topology and resolve VP-to-vnode assignments.
         let vp_to_vnode = super::numa::resolve_numa_vp_assignment(
@@ -1183,12 +1308,6 @@ impl InitializedVm {
             None
         };
 
-        let virtio_mmio_count = cfg
-            .virtio_devices
-            .iter()
-            .filter(|(bus, _)| matches!(bus, VirtioBus::Mmio))
-            .count();
-
         // On aarch64 Linux direct boot, start RAM at 1 GiB to avoid the low GPA
         // region (128 MiB–129 MiB) that iommufd reserves for the host MSI
         // doorbell in IOVA space. Without this gap, iommufd identity-mapped DMA
@@ -1221,6 +1340,7 @@ impl InitializedVm {
             layout: cfg.layout.clone(),
             pcie_root_complexes: &cfg.pcie_root_complexes,
             virtio_mmio_count,
+            pcie_hotplug: has_acpi_hotplug_port,
             pcie_ecam_below_4gb: cfg.pcie_ecam_below_4gb,
             vtl2_layout,
             ram_start_address,
@@ -1231,31 +1351,50 @@ impl InitializedVm {
         let mem_layout = resolved_layout.memory_layout;
         let resolved_pcie_root_complex_ranges = resolved_layout.pcie_root_complex_ranges;
         let virtio_mmio_region = resolved_layout.virtio_mmio_region;
+        let virtio_mmio_devices = (0..virtio_mmio_count)
+            .map(|index| {
+                let gsi = cfg_select! {
+                    guest_arch = "aarch64" => {
+                        spi_layout.virtio_mmio_spi_base.expect("virtio-MMIO SPIs allocated")
+                            + index as u32
+                    },
+                    guest_arch = "x86_64" => {
+                        // Avoid an ISA interrupt when the PIC is absent.
+                        if cfg.chipset_capabilities.with_pic { 5 } else { 17 }
+                    },
+                };
+                VirtioMmioResource {
+                    base: virtio_mmio_region.start() + index as u64 * HV_PAGE_SIZE,
+                    gsi,
+                }
+            })
+            .collect::<Vec<_>>();
         let chipset_mmio = resolved_layout.chipset_mmio;
 
         // Combine the IOMMU RC configs with the MMIO ranges from the layout
         // engine into the resolved per-instance resources. A VM has at most one
         // IOMMU type, so this produces a single `ResolvedIommu`.
-        #[cfg(guest_arch = "x86_64")]
-        let resolved_iommu = match &resolved_layout.iommu_ranges {
-            ResolvedIommuRanges::AmdVi(ranges) => ResolvedIommu::AmdVi(
-                amd_iommu_wiring::resolve_iommu_resources(&cfg.pcie_root_complexes, ranges),
-            ),
-            ResolvedIommuRanges::IntelVtd(ranges) => ResolvedIommu::IntelVtd(
-                intel_vtd_wiring::resolve_vtd_resources(&cfg.pcie_root_complexes, ranges)?,
-            ),
-            _ => ResolvedIommu::None,
-        };
-        #[cfg(guest_arch = "aarch64")]
-        let resolved_iommu = match &resolved_layout.iommu_ranges {
-            ResolvedIommuRanges::Smmu(ranges) => {
-                ResolvedIommu::Smmu(smmu_wiring::resolve_smmu_resources(
-                    ranges,
-                    &spi_layout,
-                    device_assignment_msi_iova_range,
-                ))
-            }
-            _ => ResolvedIommu::None,
+        let resolved_iommu = cfg_select! {
+            guest_arch = "x86_64" => match &resolved_layout.iommu_ranges {
+                ResolvedIommuRanges::AmdVi(ranges) => ResolvedIommu::AmdVi(
+                    amd_iommu_wiring::resolve_iommu_resources(&cfg.pcie_root_complexes, ranges),
+                ),
+                ResolvedIommuRanges::IntelVtd(ranges) => ResolvedIommu::IntelVtd(
+                    intel_vtd_wiring::resolve_vtd_resources(&cfg.pcie_root_complexes, ranges)?,
+                ),
+                _ => ResolvedIommu::None,
+            },
+            guest_arch = "aarch64" => match &resolved_layout.iommu_ranges {
+                ResolvedIommuRanges::Smmu(ranges) => {
+                    ResolvedIommu::Smmu(smmu_wiring::resolve_smmu_resources(
+                        &cfg.pcie_root_complexes,
+                        ranges,
+                        &spi_layout,
+                        device_assignment_msi_iova_range,
+                    ))
+                }
+                _ => ResolvedIommu::None,
+            },
         };
 
         // Place the alias map at the end of the address space. Newer versions
@@ -1267,7 +1406,10 @@ impl InitializedVm {
                 .then_some(1 << (physical_address_size - 1))
         });
 
-        if cfg.hypervisor.with_isolation == Some(openvmm_defs::config::IsolationType::Snp) {
+        if matches!(
+            cfg.hypervisor.with_isolation,
+            Some(openvmm_defs::config::IsolationType::Snp { .. })
+        ) {
             if !matches!(
                 cfg.load_mode,
                 LoadMode::Linux { .. } | LoadMode::Igvm { .. }
@@ -1275,9 +1417,6 @@ impl InitializedVm {
                 anyhow::bail!(
                     "KVM SNP guest_memfd currently only supports direct Linux or IGVM load mode"
                 );
-            }
-            if cfg.hypervisor.with_hv {
-                anyhow::bail!("KVM SNP guest_memfd does not support Hyper-V enlightenments");
             }
             if cfg.hypervisor.with_vtl2.is_some() {
                 anyhow::bail!("KVM SNP guest_memfd does not support VTL2");
@@ -1302,7 +1441,7 @@ impl InitializedVm {
                 Some(
                     VmgsResource::Disk(_)
                         | VmgsResource::ReprovisionOnFailure(_)
-                        | VmgsResource::Reprovision(_)
+                        | VmgsResource::ReprovisionSingle(_)
                 )
             ) {
                 anyhow::bail!("KVM SNP guest_memfd does not support VMGS disks");
@@ -1331,22 +1470,27 @@ impl InitializedVm {
             ranges_by_node[first_mem_node].push(vtl2_range);
         }
 
-        // For restore, an existing mappable can only be applied to
-        // single-node configurations.
+        // A guest RAM source can only be applied to single-node
+        // configurations.
         let nodes_with_ranges = ranges_by_node.iter().filter(|r| !r.is_empty()).count();
-        let mut existing_mappable = if let Some(smb) = shared_memory {
-            if nodes_with_ranges > 1 {
-                anyhow::bail!(
-                    "shared memory restore not supported with {nodes_with_ranges} memory nodes"
-                );
+        if guest_ram.is_some() && nodes_with_ranges > 1 {
+            anyhow::bail!("guest RAM source not supported with {nodes_with_ranges} memory nodes");
+        }
+        let mut existing_mappable = match guest_ram {
+            None => None,
+            Some(GuestRamSource::MapShared(fd)) => {
+                Some((Mappable::from(fd), FileMappingMode::Shared))
             }
-            Some(smb.into_mappable())
-        } else {
-            None
+            Some(GuestRamSource::MapPrivate(fd)) => {
+                Some((Mappable::from(fd), FileMappingMode::CopyOnWrite))
+            }
         };
 
         let mut memory_builder = GuestMemoryBuilder::new();
         memory_builder = memory_builder
+            .supports_locking(
+                !cfg.disable_guest_memory_locking && proto.supports_guest_memory_locking(),
+            )
             .vtl0_alias_map(vtl0_alias_map)
             .supports_memory_fault_resolution(supports_memory_fault_resolution)
             .x86_legacy_support(
@@ -1377,8 +1521,10 @@ impl InitializedVm {
             if mem.hugepages {
                 backing = backing.hugepages(mem.hugepage_size);
             }
-            if let Some(mappable) = existing_mappable.take() {
-                backing = backing.existing_mappable(mappable);
+            if let Some((mappable, file_mapping_mode)) = existing_mappable.take() {
+                backing = backing
+                    .existing_mappable(mappable)
+                    .file_mapping_mode(file_mapping_mode);
             }
 
             memory_builder = memory_builder.add_backing(backing);
@@ -1389,20 +1535,19 @@ impl InitializedVm {
             memory_builder = memory_builder.pin_mappings(true);
         }
 
-        cfg_if! {
-            if #[cfg(windows)] {
-                let vtl2_memory_process = if cfg.hypervisor.with_vtl2.is_some() {
+        let vtl2_memory_process = cfg_select! {
+            windows => {
+                if cfg.hypervisor.with_vtl2.is_some() {
                     // VTL2 needs a separate memory hosting process.
                     let process = pal::windows::process::empty_process()
                         .context("could not launch a memory process for VTL2")?;
                     Some(Box::new(process) as _)
                 } else {
                     None
-                };
-            } else {
-                let vtl2_memory_process = None;
+                }
             }
-        }
+            _ => None,
+        };
 
         let max_addr = mem_layout
             .end_of_layout()
@@ -1429,6 +1574,14 @@ impl InitializedVm {
                 extended_ioapic_rte,
                 confidential_vmbus,
             ));
+            #[cfg(guest_arch = "x86_64")]
+            if cfg
+                .pcie_root_complexes
+                .iter()
+                .any(|rc| matches!(rc.iommu, Some(PcieIommuConfig::IntelVtd)))
+            {
+                cpuid.push(vmm_core::cpuid::hyperv_guest_managed_iommu_leaf());
+            }
         }
 
         let (partition, vps) = proto
@@ -1452,6 +1605,7 @@ impl InitializedVm {
                 &partition.memory_mapper(Vtl::Vtl0),
                 None,
                 partition.host_access(),
+                partition.supports_device_memory(),
             )
             .await
             .context("failed to attach memory to the partition")?;
@@ -1463,6 +1617,7 @@ impl InitializedVm {
                     &partition.memory_mapper(Vtl::Vtl2),
                     vtl2_memory_process,
                     None,
+                    partition.supports_device_memory(),
                 )
                 .await
                 .context("failed to attach memory to VTL2")?;
@@ -1478,10 +1633,13 @@ impl InitializedVm {
             cfg,
             mem_layout,
             resolved_pcie_root_complex_ranges,
-            virtio_mmio_region,
+            virtio_mmio_devices,
+            pcie_hotplug_mmio: resolved_layout.pcie_hotplug_mmio,
             chipset_mmio,
             vtl2_framebuffer_gpa_base: resolved_layout.vtl2_framebuffer_gpa_base,
             resolved_iommu,
+            #[cfg(guest_arch = "aarch64")]
+            acpi_pcie_hotplug_intid: spi_layout.pcie_hotplug_intid,
             processor_topology,
             igvm_file,
             driver_source,
@@ -1509,10 +1667,13 @@ impl InitializedVm {
             cfg,
             mem_layout,
             resolved_pcie_root_complex_ranges,
-            virtio_mmio_region,
+            virtio_mmio_devices,
+            pcie_hotplug_mmio,
             chipset_mmio,
             vtl2_framebuffer_gpa_base,
             resolved_iommu,
+            #[cfg(guest_arch = "aarch64")]
+            acpi_pcie_hotplug_intid,
             processor_topology,
             igvm_file,
             driver_source,
@@ -1556,7 +1717,7 @@ impl InitializedVm {
                 .await
                 .context("failed to open vmgs file")?,
             ),
-            Some(VmgsResource::Reprovision(disk)) => Some(
+            Some(VmgsResource::ReprovisionSingle(disk)) => Some(
                 vmgs::Vmgs::request_format(
                     open_simple_disk(&resolver, disk.disk, false, &driver_source).await?,
                     None,
@@ -2003,7 +2164,7 @@ impl InitializedVm {
             device_interfaces: base_chipset_device_interfaces,
         } = BaseChipsetBuilder::new(
             BaseChipsetFoundation {
-                is_restoring: false,
+                is_restoring: saved_state.is_some(),
                 untrusted_dma_memory: gm.clone(),
                 // There is no access to encrypted memory on the host, so this
                 // may be misleading. Presumably in any confidential VM
@@ -2044,27 +2205,31 @@ impl InitializedVm {
                 })?;
         }
 
-        // Add the GIC.
-        #[cfg(guest_arch = "aarch64")]
-        chipset_builder.add_external_line_target(
-            IRQ_LINE_SET,
-            0..=vmm_core::emuplat::gic::SPI_RANGE.end() - vmm_core::emuplat::gic::SPI_RANGE.start(),
-            *vmm_core::emuplat::gic::SPI_RANGE.start(),
-            "gic",
-            Arc::new(vmm_core::emuplat::gic::GicInterruptTarget::new(
-                partition.clone().control_gic(Vtl::Vtl0),
-            )),
-        );
-
-        // Add the x86 BSP's LINTs for the PIC to use.
-        #[cfg(guest_arch = "x86_64")]
-        chipset_builder.add_external_line_target(
-            chipset_device_resources::BSP_LINT_LINE_SET,
-            0..=1,
-            0,
-            "bsp",
-            partition.clone().into_lint_target(Vtl::Vtl0),
-        );
+        cfg_select! {
+            guest_arch = "x86_64" => {
+                // Add the x86 BSP's LINTs for the PIC to use.
+                chipset_builder.add_external_line_target(
+                    chipset_device_resources::BSP_LINT_LINE_SET,
+                    0..=1,
+                    0,
+                    "bsp",
+                    partition.clone().into_lint_target(Vtl::Vtl0),
+                );
+            }
+            guest_arch = "aarch64" => {
+                // Add the GIC.
+                chipset_builder.add_external_line_target(
+                    IRQ_LINE_SET,
+                    0..=vmm_core::emuplat::gic::SPI_RANGE.end()
+                        - vmm_core::emuplat::gic::SPI_RANGE.start(),
+                    *vmm_core::emuplat::gic::SPI_RANGE.start(),
+                    "gic",
+                    Arc::new(vmm_core::emuplat::gic::GicInterruptTarget::new(
+                        partition.clone().control_gic(Vtl::Vtl0),
+                    )),
+                );
+            }
+        }
 
         if let Some(framebuffer) = base_chipset_device_interfaces.framebuffer_local_control {
             resolver.add_resolver(framebuffer);
@@ -2113,6 +2278,43 @@ impl InitializedVm {
         }
         let mut deferred_msi_conns: Vec<DeferredMsiConn> = Vec::new();
 
+        let acpi_pcie_interrupt = if pcie_hotplug_mmio.is_some() {
+            anyhow::ensure!(
+                matches!(
+                    cfg.load_mode,
+                    LoadMode::Linux {
+                        boot_mode: openvmm_defs::config::LinuxDirectBootMode::Acpi,
+                        ..
+                    } | LoadMode::Uefi { .. }
+                ),
+                "ACPI PCIe hotplug requires ACPI Linux direct boot or UEFI boot"
+            );
+            #[cfg(guest_arch = "x86_64")]
+            let (line, gsi) = {
+                anyhow::ensure!(
+                    cfg.chipset_capabilities.with_ioapic,
+                    "ACPI PCIe hotplug requires an IOAPIC on x86"
+                );
+                let gsi =
+                    acpi_pcie::select_ioapic_gsi(cfg.chipset_capabilities.acpi_power_button_gsi)
+                        .context("no IOAPIC interrupt available for ACPI PCIe hotplug")?;
+                (gsi, gsi)
+            };
+            #[cfg(guest_arch = "aarch64")]
+            let (line, gsi) = {
+                let intid = acpi_pcie_hotplug_intid
+                    .context("missing SPI assignment for ACPI PCIe hotplug")?;
+                (intid - *vmm_core::emuplat::gic::SPI_RANGE.start(), intid)
+            };
+            anyhow::ensure!(
+                cfg.chipset_capabilities.acpi_power_button_gsi != Some(gsi),
+                "ACPI PCIe hotplug and the ACPI power button cannot share interrupt {gsi}"
+            );
+            Some((line, gsi))
+        } else {
+            None
+        };
+        let mut acpi_pcie_hotplug = None;
         let (mut pcie_host_bridges, pcie_root_complexes) = {
             pcie_topology::validate_pcie_root_complexes(&cfg.pcie_root_complexes)?;
             let mut pcie_host_bridges = Vec::new();
@@ -2174,63 +2376,68 @@ impl InitializedVm {
                 // When the AMD IOMMU is enabled for this root complex,
                 // reserve device 0 for the IOMMU RCiEP and start root
                 // ports at device 1.
-                #[cfg(guest_arch = "x86_64")]
-                let rc_iommu = rc.iommu.as_ref();
-                #[cfg(guest_arch = "x86_64")]
-                let root_port_start_device: u8 = if matches!(rc_iommu, Some(PcieIommuConfig::AmdVi))
-                {
-                    1
-                } else {
-                    0
-                };
-                #[cfg(not(guest_arch = "x86_64"))]
-                let root_port_start_device: u8 = 0;
+                let (root_port_start_device, reserved_device_numbers): (u8, u32) = cfg_select! {
+                    guest_arch = "x86_64" => {{
+                        let rc_iommu = rc.iommu.as_ref();
+                        let root_port_start_device =
+                            if matches!(rc_iommu, Some(PcieIommuConfig::AmdVi)) {
+                                1
+                            } else {
+                                0
+                            };
 
-                // On the segment-0 root complex covered by an x86 IOMMU, the
-                // phantom southbridge IOAPIC occupies a fixed devfn whose
-                // device number must not be assigned to a root port. The
-                // IOAPIC RID is on bus 0, so only reserve the device number on
-                // the root complex whose bus range includes bus 0; reserving
-                // it on other segment-0 root complexes would wrongly reject
-                // otherwise-valid port counts. Reserve that device number so
-                // that an overly large port count is rejected rather than
-                // silently shadowing the IOAPIC entry.
-                #[cfg(guest_arch = "x86_64")]
-                let reserved_device_numbers: u32 = if rc.segment == 0
-                    && rc.start_bus == 0
-                    && matches!(
-                        rc_iommu,
-                        Some(PcieIommuConfig::AmdVi | PcieIommuConfig::IntelVtd)
-                    ) {
-                    1u32 << (ioapic_iommu_wiring::IOAPIC_PHANTOM_DEVFN >> 3)
-                } else {
-                    0
+                        // On the segment-0 root complex covered by an x86 IOMMU, the
+                        // phantom southbridge IOAPIC occupies a fixed devfn whose
+                        // device number must not be assigned to a root port. The
+                        // IOAPIC RID is on bus 0, so only reserve the device number on
+                        // the root complex whose bus range includes bus 0; reserving
+                        // it on other segment-0 root complexes would wrongly reject
+                        // otherwise-valid port counts. Reserve that device number so
+                        // that an overly large port count is rejected rather than
+                        // silently shadowing the IOAPIC entry.
+                        let reserved_device_numbers = if rc.segment == 0
+                            && rc.start_bus == 0
+                            && matches!(
+                                rc_iommu,
+                                Some(PcieIommuConfig::AmdVi | PcieIommuConfig::IntelVtd)
+                            ) {
+                            1u32 << (ioapic_iommu_wiring::IOAPIC_PHANTOM_DEVFN >> 3)
+                        } else {
+                            0
+                        };
+
+                        (root_port_start_device, reserved_device_numbers)
+                    }}
+                    _ => (0, 0),
                 };
-                #[cfg(not(guest_arch = "x86_64"))]
-                let reserved_device_numbers: u32 = 0;
 
                 let root_complex =
                     chipset_builder
                         .arc_mutex_device(device_name)
                         .try_add(|services| {
+                            let mut register_mmio = services.register_mmio();
+                            let mut register_pio = services.register_pio();
                             let root_port_definitions = rc
                                 .ports
                                 .iter()
                                 .map(pcie_topology::build_port_definition)
                                 .collect();
-                            GenericPcieRootComplex::builder(
-                                &mut services.register_mmio(),
+                            let builder = GenericPcieRootComplex::builder(
+                                &mut register_mmio,
+                                &mut register_pio,
                                 rc.start_bus..=rc.end_bus,
                                 ranges.ecam_range,
-                            )
-                            .root_ports(
-                                root_port_definitions,
-                                &msi_conn.msi_target(rc_bus_range, 0),
-                            )
-                            .first_port_device_number(root_port_start_device)
-                            .reserved_device_numbers(reserved_device_numbers)
-                            .chbcr_range(chbcr_range)
-                            .build()
+                            );
+                            builder
+                                .root_ports(
+                                    root_port_definitions,
+                                    &msi_conn.msi_target(rc_bus_range, 0),
+                                )
+                                .legacy_pci_config_io(rc.legacy_pci_config_io)
+                                .first_port_device_number(root_port_start_device)
+                                .reserved_device_numbers(reserved_device_numbers)
+                                .chbcr_range(chbcr_range)
+                                .build()
                         })?;
 
                 // Defer MSI wiring to after IOMMU setup so that
@@ -2275,6 +2482,65 @@ impl InitializedVm {
                         || matches!(&cfg.load_mode, LoadMode::Uefi { .. }),
                 });
 
+                if let Some(port) = rc.ports.iter().find(|port| port.acpi_hotplug) {
+                    let port = &port.name;
+                    let (line, gsi) =
+                        acpi_pcie_interrupt.context("missing ACPI PCIe hotplug interrupt")?;
+                    anyhow::ensure!(
+                        !cfg.pcie_devices.iter().any(|dev| &dev.port_name == port),
+                        "ACPI PCIe hotplug port '{port}' must be empty at boot"
+                    );
+                    anyhow::ensure!(
+                        rc.cxl.is_none()
+                            && !rc
+                                .ports
+                                .iter()
+                                .any(|other| other.cxl || (other.hotplug && &other.name != port)),
+                        "ACPI PCIe hotplug requires a unique port on a non-CXL host bridge without other native hotplug ports"
+                    );
+                    anyhow::ensure!(
+                        !cfg.pcie_switches.iter().any(|switch| {
+                            rc.ports.iter().any(|port| port.name == switch.parent_port)
+                        }),
+                        "ACPI PCIe hotplug does not support switches on its host bridge"
+                    );
+                    let port_devfn = root_complex
+                        .lock()
+                        .downstream_ports()
+                        .iter()
+                        .find(|p| p.name.as_ref() == port)
+                        .context("missing ACPI PCIe root port")?
+                        .devfn;
+                    let slot = acpi::ssdt::PcieHotplugSlot {
+                        bridge_index: rc.index,
+                        port_devfn,
+                        gsi,
+                        mmio_base: u32::try_from(
+                            pcie_hotplug_mmio
+                                .context("missing MMIO assignment for ACPI PCIe hotplug")?
+                                .start(),
+                        )
+                        .context("ACPI PCIe hotplug MMIO address is above 4 GiB")?,
+                    };
+                    let (send, ejected) = mesh::channel();
+                    let device =
+                        chipset_builder
+                            .arc_mutex_device("acpi-pcie-hotplug")
+                            .add(|services| {
+                                acpi_pcie::AcpiPcieEventDevice::new(
+                                    root_complex.clone(),
+                                    slot,
+                                    services.new_line(IRQ_LINE_SET, "interrupt", line),
+                                    send,
+                                )
+                            })?;
+                    acpi_pcie_hotplug = Some(acpi_pcie::AcpiPcieHotplug {
+                        port: port.clone(),
+                        slot,
+                        device,
+                        ejected,
+                    });
+                }
                 pcie_root_complexes.push(root_complex.clone());
 
                 let bus_id = vmotherboard::BusId::new(&rc.name);
@@ -2423,8 +2689,10 @@ impl InitializedVm {
         // Register the VFIO resolver, which spawns a container manager task
         // internally to share containers across assigned devices.
         #[cfg(target_os = "linux")]
-        let (vfio_inspect, vfio_cdev_inspect) = {
-            let dma_mapper_client = memory_manager.dma_mapper_client();
+        let (vfio_inspect, vfio_cdev_inspect) = 'vfio: {
+            let Some(dma_mapper_client) = memory_manager.dma_mapper_client() else {
+                break 'vfio (None, None);
+            };
             let vfio_resolver = vfio_assigned_device::resolver::VfioDeviceResolver::new(
                 driver_source.builder().build("vfio-container-mgr"),
                 dma_mapper_client.clone(),
@@ -2458,87 +2726,68 @@ impl InitializedVm {
             (Some(handle), Some(cdev_handle))
         };
 
-        // Instantiate SMMU devices and build port-level lookup maps.
-        // When active, PCIe devices on the covered root complexes get
-        // translating GuestMemory and SignalMsi wrappers that route DMA
-        // and MSI writes through the emulated SMMUv3.
-        #[cfg(guest_arch = "aarch64")]
-        let smmu_devices = {
-            let acpi_available = match &cfg.load_mode {
-                LoadMode::Linux {
-                    boot_mode: openvmm_defs::config::LinuxDirectBootMode::DeviceTree,
-                    ..
-                } => false,
-                LoadMode::Linux {
-                    boot_mode: openvmm_defs::config::LinuxDirectBootMode::Acpi,
-                    ..
+        // Instantiate the configured IOMMU devices and collapse the results
+        // into the type-keyed enum.
+        let iommu_devices = cfg_select! {
+            guest_arch = "x86_64" => match &resolved_iommu {
+                // Instantiate an AMD IOMMU on each root complex listed in
+                // --amd-iommu. Each IOMMU is an RCiEP at device 0, function 0 on
+                // its root complex's start bus with a distinct MMIO base address.
+                // Per-device wrappers are created in the PCIe device loop below.
+                ResolvedIommu::AmdVi(resolved) => {
+                    IommuDevices::AmdVi(amd_iommu_wiring::setup_amd_iommu(
+                        resolved,
+                        &pcie_host_bridges,
+                        &chipset_builder,
+                        partition.as_ref(),
+                        &gm,
+                    )?)
                 }
-                | LoadMode::Uefi { .. }
-                | LoadMode::Pcat { .. }
-                | LoadMode::Igvm { .. }
-                | LoadMode::None => true,
-            };
-            match &resolved_iommu {
-                ResolvedIommu::Smmu(resolved) => smmu_wiring::setup_smmu(
-                    &cfg.pcie_root_complexes,
-                    resolved,
-                    &mut pcie_host_bridges,
-                    &chipset_builder,
-                    &gm,
-                    acpi_available,
-                )?,
-                _ => smmu_wiring::SmmuDevicesResult::default(),
-            }
-        };
-
-        // Instantiate an AMD IOMMU on each root complex listed in
-        // --amd-iommu. Each IOMMU is an RCiEP at device 0, function 0 on
-        // its root complex's start bus with a distinct MMIO base address.
-        // Per-device wrappers are created in the PCIe device loop below.
-        #[cfg(guest_arch = "x86_64")]
-        let amd_devices = {
-            let resolved: &[amd_iommu_wiring::ResolvedIommuResources] = match &resolved_iommu {
-                ResolvedIommu::AmdVi(resources) => resources,
-                _ => &[],
-            };
-            amd_iommu_wiring::setup_amd_iommu(
-                resolved,
-                &pcie_host_bridges,
-                &chipset_builder,
-                partition.as_ref(),
-                &gm,
-            )?
-        };
-
-        // Instantiate an Intel VT-d unit on each root complex listed in
-        // --intel-vtd. Each unit is a pure MMIO platform device (no PCI
-        // config space), discovered by the guest via the DMAR ACPI table.
-        #[cfg(guest_arch = "x86_64")]
-        let vtd_devices = {
-            let resolved: &[intel_vtd_wiring::ResolvedVtdResources] = match &resolved_iommu {
-                ResolvedIommu::IntelVtd(resources) => resources,
-                _ => &[],
-            };
-            intel_vtd_wiring::setup_intel_vtd(
-                resolved,
-                &pcie_host_bridges,
-                &chipset_builder,
-                partition.as_ref(),
-                &gm,
-            )?
-        };
-
-        // Collapse the IOMMU setup results into the type-keyed enum.
-        #[cfg(guest_arch = "x86_64")]
-        let iommu_devices = match resolved_iommu {
-            ResolvedIommu::AmdVi(_) => IommuDevices::AmdVi(amd_devices),
-            ResolvedIommu::IntelVtd(_) => IommuDevices::IntelVtd(vtd_devices),
-            ResolvedIommu::None => IommuDevices::None,
-        };
-        #[cfg(guest_arch = "aarch64")]
-        let iommu_devices = match resolved_iommu {
-            ResolvedIommu::Smmu(_) => IommuDevices::Smmu(smmu_devices),
-            ResolvedIommu::None => IommuDevices::None,
+                // Instantiate an Intel VT-d unit on each root complex listed in
+                // --intel-vtd. Each unit is a pure MMIO platform device (no PCI
+                // config space), discovered by the guest via the DMAR ACPI table.
+                ResolvedIommu::IntelVtd(resolved) => {
+                    IommuDevices::IntelVtd(intel_vtd_wiring::setup_intel_vtd(
+                        resolved,
+                        &pcie_host_bridges,
+                        &chipset_builder,
+                        partition.as_ref(),
+                        &gm,
+                    )?)
+                }
+                ResolvedIommu::None => IommuDevices::None,
+            },
+            guest_arch = "aarch64" => match &resolved_iommu {
+                // Instantiate SMMU devices and build port-level lookup maps.
+                // When active, PCIe devices on the covered root complexes get
+                // translating GuestMemory and SignalMsi wrappers that route DMA
+                // and MSI writes through the emulated SMMUv3.
+                ResolvedIommu::Smmu(resolved) => {
+                    let acpi_available = match &cfg.load_mode {
+                        LoadMode::Linux {
+                            boot_mode: openvmm_defs::config::LinuxDirectBootMode::DeviceTree,
+                            ..
+                        } => false,
+                        LoadMode::Linux {
+                            boot_mode: openvmm_defs::config::LinuxDirectBootMode::Acpi,
+                            ..
+                        }
+                        | LoadMode::Uefi { .. }
+                        | LoadMode::Pcat { .. }
+                        | LoadMode::Igvm { .. }
+                        | LoadMode::None => true,
+                    };
+                    IommuDevices::Smmu(smmu_wiring::setup_smmu(
+                        &cfg.pcie_root_complexes,
+                        resolved,
+                        &mut pcie_host_bridges,
+                        &chipset_builder,
+                        &gm,
+                        acpi_available,
+                    )?)
+                }
+                ResolvedIommu::None => IommuDevices::None,
+            },
         };
 
         // Set up IOAPIC routing. When an x86 IOMMU covers the southbridge
@@ -2548,16 +2797,17 @@ impl InitializedVm {
         // commands trigger retranslation. The RID and the remapper come from
         // the same IOMMU, so ACPI discovery and runtime remapping agree.
         #[cfg(guest_arch = "x86_64")]
-        let ioapic_iommu = match &iommu_devices {
-            IommuDevices::AmdVi(devices) => devices.ioapic_iommu.as_ref(),
-            IommuDevices::IntelVtd(devices) => devices.ioapic_iommu.as_ref(),
-            IommuDevices::None => None,
+        let ioapic_iommu_rid: Option<u16> = {
+            let ioapic_iommu = match &iommu_devices {
+                IommuDevices::AmdVi(devices) => devices.ioapic_iommu.as_ref(),
+                IommuDevices::IntelVtd(devices) => devices.ioapic_iommu.as_ref(),
+                IommuDevices::None => None,
+            };
+            ioapic_iommu.map(|sel| {
+                ioapic_routing.connect_remapper(sel.ioapic_rid, sel.remapper.clone());
+                sel.ioapic_rid
+            })
         };
-        #[cfg(guest_arch = "x86_64")]
-        let ioapic_iommu_rid: Option<u16> = ioapic_iommu.map(|sel| {
-            ioapic_routing.connect_remapper(sel.ioapic_rid, sel.remapper.clone());
-            sel.ioapic_rid
-        });
 
         // Wire deferred root complex and switch MSI connections now that
         // IOMMU setup is complete. On x86_64, this applies IOMMU
@@ -2794,6 +3044,10 @@ impl InitializedVm {
                 kernel_vmnics.push(nic);
             }
 
+            anyhow::ensure!(
+                cfg.vpci_devices.is_empty() || partition.supports_virtual_devices(),
+                "partition does not support VPCI devices"
+            );
             if partition.supports_virtual_devices() {
                 for dev_cfg in cfg.vpci_devices {
                     let vmbus = match dev_cfg.vtl {
@@ -2841,10 +3095,7 @@ impl InitializedVm {
                                 },
                                 device_id,
                             )?;
-                            Ok((
-                                hv_device.clone().target(),
-                                hv_device.clone().interrupt_mapper(),
-                            ))
+                            Ok((hv_device.clone(), hv_device.interrupt_mapper()))
                         },
                     )
                     .await?;
@@ -2859,7 +3110,7 @@ impl InitializedVm {
                         .as_ref();
 
                     // TODO: abstract this behind the trait object properly.
-                    let pd = partition.as_any();
+                    let pd = &*partition as &dyn std::any::Any;
                     let p = pd.downcast_ref::<virt_whp::WhpPartition>().unwrap();
                     let (vpci_bus_name, device_name, instance_id, device_id) =
                         make_ids("assigned-device", None);
@@ -2933,20 +3184,7 @@ impl InitializedVm {
         // by the memory layout allocator; each slot is a 4 KiB Mmio32
         // allocation indexed by the order of VirtioBus::Mmio devices.
         let mut pci_device_number = 10;
-        let mut virtio_mmio_index = 0;
-
-        // Avoid an ISA interrupt to avoid conflicts and to avoid needing to
-        // configure the line as level-triggered in the MADT (necessary for
-        // Linux when the PIC is missing).
-        let virtio_mmio_irq = {
-            const VIRTIO_MMIO_IOAPIC_IRQ: u32 = 17;
-            const VIRTIO_MMIO_PIC_IRQ: u32 = 5;
-            if cfg.chipset_capabilities.with_pic {
-                VIRTIO_MMIO_PIC_IRQ
-            } else {
-                VIRTIO_MMIO_IOAPIC_IRQ
-            }
-        };
+        let mut virtio_mmio_resources = virtio_mmio_devices.iter();
         for (bus, device) in cfg.virtio_devices.into_iter() {
             let id = device.id().to_string();
             let device = resolver
@@ -2959,8 +3197,10 @@ impl InitializedVm {
                 .await?;
             match bus {
                 VirtioBus::Mmio => {
-                    let mmio_start = virtio_mmio_region.start() + virtio_mmio_index as u64 * 0x1000;
-                    virtio_mmio_index += 1;
+                    let resources = virtio_mmio_resources
+                        .next()
+                        .expect("virtio-MMIO resources allocated");
+                    let mmio_start = resources.base;
                     let id = format!("{id}-{mmio_start}");
                     let gm = gm.clone();
                     chipset_builder.arc_mutex_device(id).try_add(|services| {
@@ -2968,7 +3208,7 @@ impl InitializedVm {
                             device.0,
                             &driver_source.simple(),
                             gm,
-                            services.new_line(IRQ_LINE_SET, "interrupt", virtio_mmio_irq),
+                            services.new_line(IRQ_LINE_SET, "interrupt", resources.irq_line()),
                             partition.clone().into_doorbell_registration(Vtl::Vtl0),
                             mmio_start,
                             0x1000,
@@ -3075,6 +3315,7 @@ impl InitializedVm {
         ))
         .await?;
 
+        let dt_uarts = dt_uarts(&cfg.chipset_capabilities);
         let mut this = LoadedVm {
             state_units,
             running: false,
@@ -3092,6 +3333,7 @@ impl InitializedVm {
                 vmbus_server,
                 vtl2_vmbus_server,
                 hypervisor_cfg: cfg.hypervisor,
+                disable_guest_memory_locking: cfg.disable_guest_memory_locking,
                 numa_cfg: cfg.numa,
                 mem_layout,
                 processor_topology,
@@ -3105,10 +3347,10 @@ impl InitializedVm {
                 vmbus_devices,
                 chipset_cfg: cfg.chipset,
                 chipset_capabilities: cfg.chipset_capabilities,
+                dt_uarts,
                 firmware_event_send: cfg.firmware_event_send,
                 load_mode: cfg.load_mode,
-                virtio_mmio_region,
-                virtio_mmio_irq,
+                virtio_mmio_devices,
                 chipset_mmio,
                 pci_legacy_interrupts,
                 igvm_file,
@@ -3127,6 +3369,7 @@ impl InitializedVm {
                 ioapic_iommu_rid,
                 pcie_host_bridges,
                 pcie_root_complexes,
+                acpi_pcie_hotplug,
                 generic_initiator_sources,
                 pcie_hotplug_devices: Vec::new(),
                 dynamic_vpci_devices: Vec::new(),
@@ -3168,6 +3411,11 @@ impl LoadedVmInner {
     }
 
     async fn load_firmware(&mut self, vtl2_only: bool) -> anyhow::Result<()> {
+        #[cfg(guest_arch = "aarch64")]
+        let smmu_configs = match &self.iommu_devices {
+            IommuDevices::Smmu(devices) => devices.firmware_configs(),
+            IommuDevices::None => Vec::new(),
+        };
         let cache_topology = if cfg!(guest_arch = "aarch64") {
             Some(
                 cache_topology::CacheTopology::from_host()
@@ -3202,48 +3450,45 @@ impl LoadedVmInner {
             pcie_host_bridges: &self.pcie_host_bridges,
             slit_info: slit_info.as_ref(),
             generic_initiators: &generic_initiators,
-            #[cfg(guest_arch = "x86_64")]
-            arch: vmm_core::acpi_builder::AcpiArchConfig::X86 {
-                with_ioapic: self.chipset_capabilities.with_ioapic,
-                with_psp: self.chipset_cfg.with_generic_psp,
-                with_pic: self.chipset_capabilities.with_pic,
-                with_pit: self.chipset_capabilities.with_pit,
-                pm_base: PM_BASE,
-                acpi_irq: SYSTEM_IRQ_ACPI,
-                iommu: match &self.iommu_devices {
-                    IommuDevices::AmdVi(devices) => {
-                        Some(vmm_core::acpi_builder::X86IommuAcpiConfig::AmdVi(
-                            vmm_core::acpi_builder::AmdIommuIvrsConfig {
-                                pa_size: amd_iommu::PA_SIZE,
-                                va_size: amd_iommu::VA_SIZE,
-                                iommus: devices.acpi_configs.clone(),
-                                ioapic_rid: self.ioapic_iommu_rid,
-                            },
-                        ))
-                    }
-                    IommuDevices::IntelVtd(devices) => {
-                        Some(vmm_core::acpi_builder::X86IommuAcpiConfig::IntelVtd(
-                            vmm_core::acpi_builder::IntelVtdDmarConfig {
-                                host_address_width: 48,
-                                units: devices.acpi_configs.clone(),
-                                ioapic_rid: self.ioapic_iommu_rid,
-                            },
-                        ))
-                    }
-                    IommuDevices::None => None,
+            arch: cfg_select! {
+                guest_arch = "x86_64" => vmm_core::acpi_builder::AcpiArchConfig::X86 {
+                    with_ioapic: self.chipset_capabilities.with_ioapic,
+                    with_psp: self.chipset_cfg.with_generic_psp,
+                    with_pic: self.chipset_capabilities.with_pic,
+                    with_pit: self.chipset_capabilities.with_pit,
+                    pm_base: PM_BASE,
+                    acpi_irq: SYSTEM_IRQ_ACPI,
+                    iommu: match &self.iommu_devices {
+                        IommuDevices::AmdVi(devices) => {
+                            Some(vmm_core::acpi_builder::X86IommuAcpiConfig::AmdVi(
+                                vmm_core::acpi_builder::AmdIommuIvrsConfig {
+                                    pa_size: amd_iommu::PA_SIZE,
+                                    va_size: amd_iommu::VA_SIZE,
+                                    iommus: devices.acpi_configs.clone(),
+                                    ioapic_rid: self.ioapic_iommu_rid,
+                                },
+                            ))
+                        }
+                        IommuDevices::IntelVtd(devices) => {
+                            Some(vmm_core::acpi_builder::X86IommuAcpiConfig::IntelVtd(
+                                vmm_core::acpi_builder::IntelVtdDmarConfig {
+                                    host_address_width: 48,
+                                    units: devices.acpi_configs.clone(),
+                                    ioapic_rid: self.ioapic_iommu_rid,
+                                },
+                            ))
+                        }
+                        IommuDevices::None => None,
+                    },
                 },
-            },
-            #[cfg(guest_arch = "aarch64")]
-            arch: vmm_core::acpi_builder::AcpiArchConfig::Aarch64 {
-                hypervisor_vendor_identity: if self.hypervisor_cfg.with_hv {
-                    u64::from_le_bytes(*b"MsHyperV")
-                } else {
-                    0
-                },
-                virt_timer_ppi: self.processor_topology.virt_timer_ppi(),
-                smmu: match &self.iommu_devices {
-                    IommuDevices::Smmu(devices) => devices.configs.clone(),
-                    IommuDevices::None => Vec::new(),
+                guest_arch = "aarch64" => vmm_core::acpi_builder::AcpiArchConfig::Aarch64 {
+                    hypervisor_vendor_identity: if self.hypervisor_cfg.with_hv {
+                        u64::from_le_bytes(*b"MsHyperV")
+                    } else {
+                        0
+                    },
+                    virt_timer_ppi: self.processor_topology.virt_timer_ppi(),
+                    smmu: smmu_configs.clone(),
                 },
             },
         };
@@ -3279,7 +3524,7 @@ impl LoadedVmInner {
                         openvmm_defs::config::LinuxIsolationConfig::Snp {
                             restricted_injection,
                         },
-                        Some(openvmm_defs::config::IsolationType::Snp),
+                        Some(openvmm_defs::config::IsolationType::Snp { .. }),
                     ) => super::vm_loaders::linux::KernelIsolationConfig::Snp(
                         super::vm_loaders::linux::SnpKernelConfig {
                             c_bit: self
@@ -3292,7 +3537,7 @@ impl LoadedVmInner {
                     ),
                     (
                         openvmm_defs::config::LinuxIsolationConfig::None,
-                        Some(openvmm_defs::config::IsolationType::Snp),
+                        Some(openvmm_defs::config::IsolationType::Snp { .. }),
                     ) => anyhow::bail!("SNP partition requires SNP Linux loader configuration"),
                     (openvmm_defs::config::LinuxIsolationConfig::Snp { .. }, _) => {
                         anyhow::bail!("SNP Linux loader configuration requires SNP isolation")
@@ -3315,19 +3560,20 @@ impl LoadedVmInner {
                     self.partition.caps(),
                     &self.processor_topology.vp_arch(VpIndex::BSP),
                     |gpa| {
-                        let tables = acpi_builder.build_acpi_tables(gpa, |dsdt| {
-                            add_devices_to_dsdt_x64(
-                                dsdt,
-                                &self.chipset_cfg,
-                                &self.chipset_capabilities,
-                                enable_serial,
-                                self.vmbus_server.is_some(),
-                                &self.chipset_mmio,
-                                self.virtio_mmio_region,
-                                self.virtio_mmio_irq,
-                                &self.pci_legacy_interrupts,
-                            )
-                        });
+                        let slot = self.acpi_pcie_hotplug.as_ref().map(|hotplug| hotplug.slot);
+                        let tables =
+                            acpi_builder.build_acpi_tables_with_pcie_hotplug(gpa, slot, |dsdt| {
+                                add_devices_to_dsdt_x64(
+                                    dsdt,
+                                    &self.chipset_cfg,
+                                    &self.chipset_capabilities,
+                                    enable_serial,
+                                    self.vmbus_server.is_some(),
+                                    &self.chipset_mmio,
+                                    &self.virtio_mmio_devices,
+                                    &self.pci_legacy_interrupts,
+                                )
+                            });
 
                         loader::linux::AcpiTables {
                             rsdp: tables.rsdp,
@@ -3362,13 +3608,16 @@ impl LoadedVmInner {
 
                 let build_acpi = if boot_mode == LinuxDirectBootMode::Acpi {
                     Some(|rsdp_gpa: u64| {
-                        acpi_builder.build_acpi_tables(rsdp_gpa, |dsdt| {
+                        let slot = self.acpi_pcie_hotplug.as_ref().map(|hotplug| hotplug.slot);
+                        acpi_builder.build_acpi_tables_with_pcie_hotplug(rsdp_gpa, slot, |dsdt| {
                             add_devices_to_dsdt_arm64(
                                 dsdt,
+                                &self.chipset_capabilities,
                                 enable_serial,
                                 self.vmbus_server.is_some(),
                                 &self.chipset_mmio,
                                 self.hypervisor_cfg.with_hv,
+                                &self.virtio_mmio_devices,
                             )
                         })
                     })
@@ -3376,19 +3625,16 @@ impl LoadedVmInner {
                     None
                 };
 
-                let smmu_configs: &[vmm_core::acpi_builder::AcpiSmmuConfig] =
-                    match &self.iommu_devices {
-                        IommuDevices::Smmu(devices) => &devices.configs,
-                        IommuDevices::None => &[],
-                    };
                 super::vm_loaders::linux::load_linux_arm64(
                     &kernel_config,
                     &self.gm,
-                    enable_serial,
+                    &self.dt_uarts,
+                    linux_arm64_console(&self.dt_uarts, enable_serial),
                     &self.processor_topology,
                     &self.pcie_host_bridges,
-                    smmu_configs,
+                    &smmu_configs,
                     &self.chipset_mmio,
+                    &self.virtio_mmio_devices,
                     build_acpi,
                 )?
             }
@@ -3397,7 +3643,7 @@ impl LoadedVmInner {
                 enable_debugging,
                 enable_memory_protections,
                 disable_frontpage,
-                enable_tpm,
+                tpm_version,
                 enable_battery,
                 enable_serial,
                 enable_vpci_boot,
@@ -3408,6 +3654,7 @@ impl LoadedVmInner {
                 force_dma_bounce,
                 enable_hv,
                 hibernation_enabled,
+                force_firmware_version,
             } => {
                 let acpi_tables = [
                     // MADT
@@ -3426,6 +3673,8 @@ impl LoadedVmInner {
                     acpi_builder.build_ivrs(),
                     // DMAR (Intel VT-d)
                     acpi_builder.build_dmar(),
+                    // UEFI supplies its own DSDT; supplement it with our devices.
+                    build_ssdt(&self.chipset_capabilities, &self.virtio_mmio_devices),
                 ];
                 let acpi_tables: Vec<_> =
                     acpi_tables.iter().flatten().map(|t| t.as_ref()).collect();
@@ -3434,7 +3683,7 @@ impl LoadedVmInner {
                     debugging: enable_debugging,
                     memory_protections: enable_memory_protections,
                     frontpage: !disable_frontpage,
-                    tpm: enable_tpm,
+                    tpm: tpm_version.is_some(),
                     battery: enable_battery,
                     guest_watchdog: self.chipset_capabilities.with_guest_watchdog,
                     vpci_boot: enable_vpci_boot,
@@ -3446,6 +3695,8 @@ impl LoadedVmInner {
                     force_dma_bounce,
                     hv: enable_hv,
                     hibernation: hibernation_enabled,
+                    disable_sha1_pcr: tpm_version.is_some_and(|v| v >= TpmVersion::V185),
+                    force_firmware_version,
                 };
                 let regs =
                     super::vm_loaders::uefi::load_uefi(&super::vm_loaders::uefi::LoadUefiParams {
@@ -3454,6 +3705,10 @@ impl LoadedVmInner {
                         processor_topology: &self.processor_topology,
                         mem_layout: &self.mem_layout,
                         pcie_host_bridges: &self.pcie_host_bridges,
+                        pcie_hotplug_slot: self
+                            .acpi_pcie_hotplug
+                            .as_ref()
+                            .map(|hotplug| hotplug.slot),
                         settings: load_settings,
                         chipset_mmio: &self.chipset_mmio,
                         acpi_tables: &acpi_tables,
@@ -3478,6 +3733,7 @@ impl LoadedVmInner {
                 ref cmdline,
                 vtl2_base_address,
                 com_serial,
+                personality,
             } => {
                 let madt = acpi_builder.build_madt();
                 let srat = acpi_builder.build_srat();
@@ -3508,9 +3764,12 @@ impl LoadedVmInner {
                     vtl2_framebuffer_gpa_base: self.vtl2_framebuffer_gpa_base,
                     vtl2_only,
                     with_vmbus_redirect: self.vmbus_redirect,
-                    com_serial,
+                    dt_uarts: &self.dt_uarts,
+                    console: com_serial,
                     entropy: Some(&entropy),
                     chipset_mmio: self.chipset_mmio,
+                    pcie_host_bridges: &self.pcie_host_bridges,
+                    personality,
                 };
                 super::vm_loaders::igvm::load_igvm(params)?
             }
@@ -3572,6 +3831,7 @@ impl LoadedVmInner {
 }
 
 impl LoadedVm {
+    #[tracing::instrument(name = "resume_vm", target = "openvmm::perf", skip_all)]
     async fn resume(&mut self) -> bool {
         if self.running {
             return false;
@@ -3616,7 +3876,8 @@ impl LoadedVm {
         // partition unit.
         let stop_guard = self.inner.partition_unit.temporarily_stop_vps().await;
 
-        // Start state units so device config space is accessible.
+        // Start state units so device config space is accessible. This also
+        // freezes SMMU capabilities before firmware reads them.
         self.state_units.start().await;
 
         let result = ecam_config_access::assign_pci_resources_for_root_complexes(
@@ -3643,6 +3904,8 @@ impl LoadedVm {
             WorkerRpc(Result<WorkerRpc<RestartState>, mesh::RecvError>),
             VmRpc(Result<VmRpc, mesh::RecvError>),
             Halt(Result<HaltReason, mesh::RecvError>),
+            DeviceRemoved,
+            AcpiPcieEjected(Option<acpi_pcie::EjectResponse>),
         }
 
         // Start a task to handle state unit inspections by filtering the worker
@@ -3664,16 +3927,69 @@ impl LoadedVm {
             }
         });
         let mut worker_rpc = worker_rpc_recv;
+        let mut device_removal = DeviceRemovalState::default();
+        let mut deferred = VecDeque::new();
 
         loop {
-            let event: Event = {
+            let queued = if !device_removal.is_pending() {
+                deferred.pop_front()
+            } else {
+                None
+            };
+            let event: Event = if let Some(event) = queued {
+                event
+            } else {
                 let a = rpc_recv.recv().map(Event::VmRpc);
                 let b = worker_rpc.recv().map(Event::WorkerRpc);
                 let c = self.inner.halt_recv.recv().map(Event::Halt);
-                (a, b, c).race().await
+                let d = device_removal.wait().map(|()| Event::DeviceRemoved);
+                let e = async {
+                    if let Some(hotplug) = &mut self.inner.acpi_pcie_hotplug {
+                        match hotplug.ejected.recv().await {
+                            Ok(response) => return Event::AcpiPcieEjected(response),
+                            Err(error) => tracing::error!(%error, "ACPI PCIe eject channel closed"),
+                        }
+                    }
+                    std::future::pending().await
+                };
+                (a, b, c, d, e).race().await
             };
 
+            let wait_for_removal = match &event {
+                Event::WorkerRpc(Ok(WorkerRpc::Restart(_))) => true,
+                Event::AcpiPcieEjected(_) => true,
+                Event::VmRpc(Ok(rpc)) => !can_run_during_device_removal(rpc),
+                _ => false,
+            };
+            if device_removal.is_pending() && wait_for_removal {
+                deferred.push_back(event);
+                continue;
+            }
+
             match event {
+                Event::DeviceRemoved => {}
+                Event::AcpiPcieEjected(response) => {
+                    let port = &self.inner.acpi_pcie_hotplug.as_ref()
+                        .expect("eject event requires an ACPI PCIe slot").port;
+                    if let Some(index) = self.inner.pcie_hotplug_devices.iter()
+                        .position(|(name, _, _)| name == port)
+                    {
+                        let (_, unit, device) = self.inner.pcie_hotplug_devices.remove(index);
+                        device_removal.start(driver, async move {
+                            unit.remove().await;
+                            drop(device);
+                            if let Some(response) = response {
+                                response.complete(Ok(()));
+                            }
+                        });
+                    } else {
+                        let error = anyhow::anyhow!("ACPI PCIe eject on '{port}' has no tracked device");
+                        tracing::error!(%error);
+                        if let Some(response) = response {
+                            response.complete(Err(RemoteError::new(error)));
+                        }
+                    }
+                }
                 Event::WorkerRpc(Err(_)) => break,
                 Event::WorkerRpc(Ok(message)) => match message {
                     WorkerRpc::Stop => break,
@@ -3683,7 +3999,9 @@ impl LoadedVm {
                         let r = async {
                             let shared_memory = self.inner.memory_manager.shared_memory_backing();
                             if shared_memory.is_none() {
-                                anyhow::bail!("restart is not supported with --private-memory");
+                                anyhow::bail!(
+                                    "restart requires a single exportable file-backed memory backing"
+                                );
                             }
                             if self.running {
                                 self.state_units.stop().await;
@@ -3710,7 +4028,8 @@ impl LoadedVm {
                         }
                     }
                     WorkerRpc::Inspect(deferred) => deferred.respond(|resp| {
-                        resp.field("memory", &self.inner.memory_manager)
+                        resp.field("device_removal_pending", device_removal.is_pending())
+                            .field("memory", &self.inner.memory_manager)
                             .field("memory_layout", &self.inner.mem_layout)
                             .field("resolver", &self.inner.resolver)
                             .field("vmgs", &self.inner.vmgs_client_inspect_handle);
@@ -3744,17 +4063,15 @@ impl LoadedVm {
                             //
                             // AARCH64-TODO: is there an equivalent?
                             #[cfg(guest_arch = "x86_64")]
-                            self.inner.partition.request_msi(
+                            self.inner.partition.request_apic_interrupt(
                                 Vtl::Vtl0,
-                                virt::irqcon::MsiRequest::new_x86(
+                                virt::irqcon::ApicInterrupt::new(
                                     virt::irqcon::DeliveryMode::NMI,
                                     self.inner
                                         .processor_topology
                                         .vp_arch(VpIndex::new(vpindex))
                                         .apic_id,
-                                    false,
                                     0,
-                                    false,
                                 ),
                             );
                         }
@@ -3796,11 +4113,32 @@ impl LoadedVm {
                             ))));
                         }
                     }
+                    VmRpc::AddHvsockListener(rpc) => {
+                        rpc.handle_failable_sync(|(vtl, service_id, listener)| {
+                            self.hvsock_relay_mut(vtl)
+                                .context("hvsock is not available")?
+                                .add_service_listener(service_id, listener)
+                        })
+                    }
+                    VmRpc::RemoveHvsockListener(rpc) => {
+                        rpc.handle(async |(vtl, service_id)| {
+                            let relay = self
+                                .hvsock_relay_mut(vtl)
+                                .context("hvsock is not available")
+                                .map_err(RemoteError::new)?;
+                            relay
+                                .remove_service_listener(service_id)
+                                .await
+                                .map_err(RemoteError::new)
+                        })
+                        .await
+                    }
                     VmRpc::PulseSaveRestore(rpc) => {
                         rpc.handle(async |()| {
                             if !self.inner.partition.supports_reset() {
                                 return Err(PulseSaveRestoreError::ResetNotSupported);
                             }
+                            self.ensure_acpi_pcie_slot_idle_for_save()?;
                             let paused = self.pause().await;
                             self.save_reset_restore().await?;
 
@@ -3845,21 +4183,25 @@ impl LoadedVm {
                     }
                     VmRpc::AddPcieDevice(rpc) => {
                         rpc.handle_failable(async |(port_name, resource)| {
-                            // Find the root complex and its index for the named port.
-                            let (rc_idx, rc) = self.inner.pcie_root_complexes.iter()
+                            let acpi_slot = self.inner.acpi_pcie_hotplug.as_ref()
+                                .filter(|slot| slot.port == port_name);
+                            if acpi_slot.is_some() {
+                                anyhow::ensure!(
+                                    !self.inner.pcie_hotplug_devices.iter().any(|(name, _, _)| name == &port_name),
+                                    "ACPI PCIe slot '{port_name}' is occupied or awaiting cleanup"
+                                );
+                                acpi_pcie::validate_endpoint(resource.id())?;
+                            }
+                            let (rc_idx, rc, bus_range) = self.inner.pcie_root_complexes.iter()
                                 .enumerate()
-                                .find(|(_, rc)| {
-                                    rc.lock().downstream_ports().iter().any(|p| p.name.as_ref() == port_name.as_str())
+                                .find_map(|(idx, rc)| {
+                                    rc.lock()
+                                        .downstream_ports()
+                                        .into_iter()
+                                        .find(|port| port.name.as_ref() == port_name)
+                                        .map(|port| (idx, rc, port.bus_range))
                                 })
                                 .ok_or_else(|| anyhow::anyhow!("port '{}' not found in any root complex", port_name))?;
-
-                            // Get the bus_range from the port's config space emulator.
-                            let bus_range = rc.lock()
-                                .downstream_ports()
-                                .into_iter()
-                                .find(|p| p.name.as_ref() == port_name.as_str())
-                                .expect("port was just found above")
-                                .bus_range;
 
                             let segment = self.inner.pcie_host_bridges[rc_idx].segment;
                             let msi_conn = pci_core::msi::MsiConnection::new();
@@ -3884,11 +4226,8 @@ impl LoadedVm {
                                 },
                             );
 
-                            let (unit, device) = self.inner.chipset_devices.add_dyn_device(
-                                &self.inner.driver_source,
-                                &self.state_units,
-                                format!("pcie-hotplug:{}", port_name),
-                                async |register_mmio| {
+                            let mapper = self.inner.memory_manager.device_memory_mapper();
+                            let resolve = async |register_mmio: &mut (dyn chipset_device::mmio::RegisterMmioIntercept + Send)| {
                                     self.inner.resolver
                                         .resolve(
                                             resource,
@@ -3896,15 +4235,31 @@ impl LoadedVm {
                                                 dma_target: &pcie_ctx.dma_target,
                                                 register_mmio,
                                                 driver_source: &self.inner.driver_source,
-                                                doorbell_registration: self.inner.partition.clone().into_doorbell_registration(Vtl::Vtl0),
-                                                shared_mem_mapper: None,
+                                                // ACPI eject can only revoke intercepted MMIO.
+                                                doorbell_registration: if acpi_slot.is_none() {
+                                                    self.inner.partition.clone().into_doorbell_registration(Vtl::Vtl0)
+                                                } else {
+                                                    None
+                                                },
+                                                shared_mem_mapper: acpi_slot.is_none().then_some(&mapper),
                                             },
                                         )
                                         .await
                                         .map(|r| r.0)
                                         .map_err(|e| anyhow::anyhow!(e))
-                                },
-                            ).await?;
+                            };
+                            let name = format!("pcie-hotplug:{port_name}");
+                            let (unit, device, revoker) = if acpi_slot.is_some() {
+                                let (unit, device, revoker) = self.inner.chipset_devices.add_dyn_device_with_revocable_mmio(
+                                    &self.inner.driver_source, &self.state_units, name, resolve,
+                                ).await?;
+                                (unit, device, Some(revoker))
+                            } else {
+                                let (unit, device) = self.inner.chipset_devices.add_dyn_device(
+                                    &self.inner.driver_source, &self.state_units, name, resolve,
+                                ).await?;
+                                (unit, device, None)
+                            };
 
                             // Connect the signal_msi and irqfd (possibly
                             // ITS-wrapped and/or SMMU-wrapped).
@@ -3917,29 +4272,45 @@ impl LoadedVm {
 
                             self.inner.pcie_hotplug_devices.push((port_name.clone(), unit, device));
 
-                            // Start the device unit before firing the hotplug
-                            // MSI. The guest may begin probing config space
-                            // immediately after receiving the interrupt, so
-                            // the device must be ready first.
                             self.state_units.start_stopped_units().await;
 
-                            // Now attach the device and notify the guest.
-                            if let Err(e) = rc.lock().hotplug_add_device(
-                                &port_name,
-                                "hotplug-device",
-                                bus_device,
-                            ) {
+                            let result = if let Some((slot, revoker)) = acpi_slot.zip(revoker) {
+                                slot.device.lock().attach(bus_device, revoker)
+                            } else {
+                                rc.lock().hotplug_add_device(&port_name, "hotplug-device", bus_device)
+                            };
+                            if let Err(e) = result {
                                 // Clean up the device unit on failure
                                 let (_, unit, _) = self.inner.pcie_hotplug_devices.pop().unwrap();
-                                unit.remove().await;
+                                device_removal.start(driver, unit.remove());
                                 return Err(e);
                             }
                             anyhow::Ok(())
                         })
                         .await
                     }
+                    VmRpc::EjectPcieDevice(rpc) => {
+                        let ((port, timeout), response) = rpc.split();
+                        let result = (|| {
+                            anyhow::ensure!(self.running, "VM must be running for ACPI PCIe eject");
+                            self.inner.acpi_pcie_hotplug.as_ref()
+                                .filter(|slot| slot.port == port)
+                                .context("port is not managed by ACPI PCIe hotplug")
+                        })();
+                        match result {
+                            Ok(slot) => slot.device.lock().request_eject(
+                                self.inner.driver_source.simple(), timeout, response,
+                            ),
+                            Err(error) => response.complete(Err(RemoteError::new(error))),
+                        }
+                    }
                     VmRpc::RemovePcieDevice(rpc) => {
-                        rpc.handle_failable(async |port_name: String| {
+                        let (port_name, response) = rpc.split();
+                        let device = (|| {
+                            anyhow::ensure!(
+                                !self.inner.acpi_pcie_hotplug.as_ref().is_some_and(|slot| slot.port == port_name),
+                                "use orderly eject for the ACPI PCIe port"
+                            );
                             // Only allow removing dynamically hot-added devices.
                             // Statically-attached devices don't have a tracked unit
                             // and removing them would leave their state unit/MMIO
@@ -3961,12 +4332,17 @@ impl LoadedVm {
                             rc.lock().hotplug_remove_device(&port_name)?;
 
                             // Remove and stop the device unit
-                            let (_, unit, _device) = self.inner.pcie_hotplug_devices.remove(idx);
-                            unit.remove().await;
-
-                            anyhow::Ok(())
-                        })
-                        .await
+                            let (_, unit, device) = self.inner.pcie_hotplug_devices.remove(idx);
+                            anyhow::Ok((unit, device))
+                        })();
+                        match device {
+                            Ok((unit, device)) => device_removal.start(driver, async move {
+                                unit.remove().await;
+                                drop(device);
+                                response.complete(Ok(()));
+                            }),
+                            Err(error) => response.complete(Err(RemoteError::new(error))),
+                        }
                     }
                     VmRpc::AddVpciDevice(rpc) => {
                         rpc.handle_failable(async |(instance_id, resource)| {
@@ -3988,6 +4364,7 @@ impl LoadedVm {
                                 .vmbus_server
                                 .as_ref()
                                 .context("VTL0 VMBus is not available")?;
+                            let mapper = self.inner.memory_manager.device_memory_mapper();
                             let device = vmm_core::device_builder::build_dynamic_vpci_device(
                                 vmm_core::device_builder::PciDeviceResolveContext {
                                     driver_source: &self.inner.driver_source,
@@ -3998,7 +4375,7 @@ impl LoadedVm {
                                         .partition
                                         .clone()
                                         .into_doorbell_registration(Vtl::Vtl0),
-                                    shared_mem_mapper: None,
+                                    shared_mem_mapper: Some(&mapper),
                                 },
                                 vmbus.control(),
                                 &self.inner.chipset_devices,
@@ -4014,10 +4391,7 @@ impl LoadedVm {
                                         .inner
                                         .partition
                                         .new_virtual_device(Vtl::Vtl0, device_id)?;
-                                    Ok((
-                                        hv_device.clone().target(),
-                                        hv_device.interrupt_mapper(),
-                                    ))
+                                    Ok((hv_device.clone(), hv_device.interrupt_mapper()))
                                 },
                             )
                             .await?;
@@ -4033,22 +4407,23 @@ impl LoadedVm {
                         .await
                     }
                     VmRpc::RemoveVpciDevice(rpc) => {
-                        rpc.handle_failable(async |instance_id: guid::Guid| {
-                            let index = self
-                                .inner
-                                .dynamic_vpci_devices
-                                .iter()
-                                .position(|entry| entry.instance_id == instance_id)
-                                .with_context(|| {
-                                    format!(
-                                        "no dynamically added VPCI device with instance ID '{instance_id}'"
-                                    )
-                                })?;
-                            if self.running {
-                                let driver = self.inner.driver_source.simple();
+                        let (instance_id, response) = rpc.split();
+                        let Some(index) = self.inner.dynamic_vpci_devices.iter()
+                            .position(|entry| entry.instance_id == instance_id)
+                        else {
+                            response.complete(Err(RemoteError::new(anyhow::anyhow!(
+                                "no dynamically added VPCI device with instance ID '{instance_id}'"
+                            ))));
+                            continue;
+                        };
+                        let entry = self.inner.dynamic_vpci_devices.remove(index);
+                        let running = self.running;
+                        let device_driver = self.inner.driver_source.simple();
+                        device_removal.start(driver, async move {
+                            if running {
                                 let eject_result = wait_for_vpci_eject(
-                                    &driver,
-                                    self.inner.dynamic_vpci_devices[index].device.eject(),
+                                    &device_driver,
+                                    entry.device.eject(),
                                     VPCI_EJECT_GRACE_PERIOD,
                                 )
                                 .await;
@@ -4068,11 +4443,9 @@ impl LoadedVm {
                                     ),
                                 }
                             }
-                            let entry = self.inner.dynamic_vpci_devices.remove(index);
                             entry.device.remove().await;
-                            anyhow::Ok(())
-                        })
-                        .await
+                            response.complete(Ok(()));
+                        });
                     }
                     VmRpc::DumpState(rpc) => {
                         rpc.handle_failable(async |file| self.dump_state(file).await)
@@ -4086,13 +4459,24 @@ impl LoadedVm {
             }
         }
 
-        while let Some(entry) = self.inner.dynamic_vpci_devices.pop() {
-            entry.device.remove().await;
-        }
+        device_removal.drain().await;
+        self.pause().await;
+        self.teardown_chipset_devices().await;
         self.inner.partition_unit.teardown().await;
         if let Some(vmbus) = self.inner.vmbus_server {
             vmbus.remove().await.shutdown().await;
         }
+    }
+
+    async fn teardown_chipset_devices(&mut self) {
+        while let Some((_, unit, device)) = self.inner.pcie_hotplug_devices.pop() {
+            unit.remove().await;
+            drop(device);
+        }
+        while let Some(entry) = self.inner.dynamic_vpci_devices.pop() {
+            entry.device.remove().await;
+        }
+        self.inner.chipset_devices.teardown().await;
     }
 
     fn start_reload_igvm(&mut self, file: &File) -> anyhow::Result<()> {
@@ -4179,10 +4563,33 @@ impl LoadedVm {
         }
     }
 
+    fn hvsock_relay_mut(&mut self, vtl: DeviceVtl) -> Option<&mut HvsockRelay> {
+        match vtl {
+            DeviceVtl::Vtl0 => self.inner.vtl0_hvsock_relay.as_mut(),
+            DeviceVtl::Vtl1 => None,
+            DeviceVtl::Vtl2 => self.inner.vtl2_hvsock_relay.as_mut(),
+        }
+    }
+
+    fn ensure_acpi_pcie_slot_idle_for_save(&self) -> anyhow::Result<()> {
+        if let Some(hotplug) = &self.inner.acpi_pcie_hotplug {
+            anyhow::ensure!(
+                !self
+                    .inner
+                    .pcie_hotplug_devices
+                    .iter()
+                    .any(|(port, _, _)| port == &hotplug.port),
+                "cannot save while the ACPI PCIe slot is occupied or awaiting eject cleanup"
+            );
+        }
+        Ok(())
+    }
+
     /// Saves the VM's processor, partition, and device state.
     ///
     /// TODO: virtio & vmbus unsupported.
     async fn save(&mut self) -> anyhow::Result<SavedState> {
+        self.ensure_acpi_pcie_slot_idle_for_save()?;
         Ok(SavedState {
             units: self.state_units.save().await?,
         })
@@ -4209,6 +4616,7 @@ impl LoadedVm {
         shared_memory: Option<SharedMemoryBacking>,
         saved_state: SavedState,
     ) -> RestartState {
+        self.teardown_chipset_devices().await;
         let notify = self.inner.partition_unit.teardown().await;
         let input = self.inner.input_distributor.remove().await.into_inner();
 
@@ -4227,6 +4635,7 @@ impl LoadedVm {
             pcie_generic_initiators: vec![], // TODO
             vpci_devices: vec![],            // TODO
             numa: self.inner.numa_cfg,
+            disable_guest_memory_locking: self.inner.disable_guest_memory_locking,
             processor_topology: self.inner.processor_topology.to_config(),
             chipset: self.inner.chipset_cfg,
             vmbus: None,      // TODO
@@ -4269,6 +4678,7 @@ impl LoadedVm {
     }
 
     async fn reset(&mut self, reload_firmware: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(self.inner.partition.supports_reset(), "reset not supported");
         let resume = self.pause().await;
 
         self.state_units.reset().await?;
@@ -4290,6 +4700,23 @@ impl LoadedVm {
     }
 }
 
+fn build_ssdt(
+    capabilities: &VmChipsetCapabilities,
+    virtio_mmio_devices: &[VirtioMmioResource],
+) -> Option<Vec<u8>> {
+    if capabilities.acpi_power_button_gsi.is_none() && virtio_mmio_devices.is_empty() {
+        return None;
+    }
+    let mut ssdt = acpi::ssdt::Ssdt::new();
+    if let Some(gsi) = capabilities.acpi_power_button_gsi {
+        ssdt.add_power_button(gsi, ACPI_POWER_BUTTON_MMIO_BASE);
+    }
+    for (index, resources) in virtio_mmio_devices.iter().enumerate() {
+        ssdt.add_object(&resources.acpi_device(index));
+    }
+    Some(ssdt.to_bytes())
+}
+
 #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
 fn add_devices_to_dsdt_x64(
     dsdt: &mut dsdt::Dsdt,
@@ -4298,11 +4725,13 @@ fn add_devices_to_dsdt_x64(
     serial_uarts: bool,
     with_vmbus: bool,
     chipset_mmio: &ChipsetMmioRanges,
-    virtio_mmio_region: MemoryRange,
-    virtio_mmio_irq: u32,
+    virtio_mmio_devices: &[VirtioMmioResource],
     pci_legacy_interrupts: &[((u8, Option<u8>), u32)], // ((device, function), interrupt)
 ) {
     dsdt.add_apic();
+    if let Some(gsi) = capabilities.acpi_power_button_gsi {
+        dsdt.add_power_button(gsi, ACPI_POWER_BUTTON_MMIO_BASE);
+    }
 
     // Any serial port configured means all are enabled.
     if serial_uarts {
@@ -4319,20 +4748,8 @@ fn add_devices_to_dsdt_x64(
         }
     }
 
-    // Virtio-mmio devices are allocated as a contiguous region by the memory
-    // layout resolver. Each 4 KiB slot is a separate device.
-    for i in 0..virtio_mmio_region.page_count_4k() {
-        let slot_base = virtio_mmio_region.start() + i * HV_PAGE_SIZE;
-        let mut device = dsdt::Device::new(format!("\\_SB.VI{i:02}").as_bytes());
-        device.add_object(&dsdt::NamedString::new(b"_HID", b"LNRO0005"));
-        device.add_object(&dsdt::NamedInteger::new(b"_UID", i));
-        let mut crs = dsdt::CurrentResourceSettings::new();
-        crs.add_resource(&dsdt::QwordMemory::new(slot_base, HV_PAGE_SIZE));
-        let mut intr = dsdt::Interrupt::new(virtio_mmio_irq);
-        intr.is_edge_triggered = false;
-        crs.add_resource(&intr);
-        device.add_object(&crs);
-        dsdt.add_object(&device);
+    for (index, resources) in virtio_mmio_devices.iter().enumerate() {
+        dsdt.add_object(&resources.acpi_device(index));
     }
 
     // The chipset MMIO module or PCI bus describes the chipset low/high
@@ -4357,20 +4774,29 @@ fn add_devices_to_dsdt_x64(
 #[cfg(guest_arch = "aarch64")]
 fn add_devices_to_dsdt_arm64(
     dsdt: &mut dsdt::Dsdt,
+    capabilities: &VmChipsetCapabilities,
     enable_serial: bool,
     with_vmbus: bool,
     chipset_mmio: &ChipsetMmioRanges,
     with_hv: bool,
+    virtio_mmio_devices: &[VirtioMmioResource],
 ) {
+    if let Some(gsi) = capabilities.acpi_power_button_gsi {
+        dsdt.add_power_button(gsi, ACPI_POWER_BUTTON_MMIO_BASE);
+    }
+    for (index, resources) in virtio_mmio_devices.iter().enumerate() {
+        dsdt.add_object(&resources.acpi_device(index));
+    }
     // VMBus GIC INTID (PPI 2 = INTID 16 + 2 = 18), matching the DT path.
     const VMBUS_INTID: u32 = openvmm_defs::config::DEFAULT_VMBUS_PPI;
-    // SBSA UART MMIO bases and sizes.
-    const PL011_SERIAL0_BASE: u64 = 0xEFFEC000;
-    const PL011_SERIAL1_BASE: u64 = 0xEFFEB000;
-    const PL011_SERIAL_SIZE: u64 = 0x1000;
+    use serial_pl011_resources::PL011_SERIAL_SIZE;
+    use serial_pl011_resources::PL011_SERIAL0_BASE;
+    use serial_pl011_resources::PL011_SERIAL0_SPI;
+    use serial_pl011_resources::PL011_SERIAL1_BASE;
+    use serial_pl011_resources::PL011_SERIAL1_SPI;
     // UART GSIVs (SPI 1 = INTID 33, SPI 2 = INTID 34).
-    const PL011_SERIAL0_GSIV: u32 = 33;
-    const PL011_SERIAL1_GSIV: u32 = 34;
+    const PL011_SERIAL0_GSIV: u32 = 32 + PL011_SERIAL0_SPI;
+    const PL011_SERIAL1_GSIV: u32 = 32 + PL011_SERIAL1_SPI;
 
     if with_hv {
         dsdt.add_mmio_module(chipset_mmio.low, chipset_mmio.high);
@@ -4398,6 +4824,136 @@ fn add_devices_to_dsdt_arm64(
             PL011_SERIAL_SIZE,
             PL011_SERIAL1_GSIV,
         );
+    }
+}
+
+/// Returns the UARTs that the device tree describes.
+fn dt_uarts(capabilities: &VmChipsetCapabilities) -> Vec<UartId> {
+    let ports = [ComPort::Com1, ComPort::Com2, ComPort::Com3, ComPort::Com4];
+    let mut uarts = std::iter::zip(ports, capabilities.dt_com_ports)
+        .filter_map(|(port, described)| described.then_some(UartId::Com(port)))
+        .collect::<Vec<_>>();
+    if capabilities.dt_pl011_uarts {
+        uarts.extend([UartId::Pl0110, UartId::Pl0111]);
+    }
+    uarts
+}
+
+#[cfg(any(guest_arch = "aarch64", test))]
+fn linux_arm64_console(dt_uarts: &[UartId], enable_serial: bool) -> Option<UartId> {
+    (enable_serial && dt_uarts.contains(&UartId::Pl0110)).then_some(UartId::Pl0110)
+}
+
+#[cfg(test)]
+mod firmware_tests {
+    use super::*;
+    use acpi::dsdt::AmlObject;
+    use test_with_tracing::test;
+
+    fn capabilities() -> VmChipsetCapabilities {
+        VmChipsetCapabilities {
+            with_ioapic: false,
+            with_pic: false,
+            with_pit: false,
+            with_generic_isa_dma: false,
+            with_psp: false,
+            with_guest_watchdog: false,
+            acpi_power_button_gsi: None,
+            with_i440bx_host_pci_bridge: false,
+            dt_com_ports: [false; 4],
+            dt_pl011_uarts: false,
+        }
+    }
+
+    #[test]
+    fn virtio_mmio_acpi_enumeration() {
+        let mut capabilities = capabilities();
+        let chipset_mmio = ChipsetMmioRanges {
+            low: MemoryRange::EMPTY,
+            high: MemoryRange::EMPTY,
+            vtl2: MemoryRange::EMPTY,
+        };
+        let devices = [
+            VirtioMmioResource {
+                base: 0xe000_0000,
+                gsi: 988,
+            },
+            VirtioMmioResource {
+                base: 0xe000_1000,
+                gsi: 989,
+            },
+        ];
+        assert!(build_ssdt(&capabilities, &[]).is_none());
+        for power_button in [None, Some(40)] {
+            capabilities.acpi_power_button_gsi = power_button;
+            let ssdt = build_ssdt(&capabilities, &devices).unwrap();
+            assert_eq!(&ssdt[..4], b"SSDT");
+            assert_eq!(ssdt.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
+
+            let mut dsdt = dsdt::Dsdt::new();
+            cfg_select! {
+                guest_arch = "aarch64" => add_devices_to_dsdt_arm64(
+                    &mut dsdt, &capabilities, false, false, &chipset_mmio, false, &devices,
+                ),
+                guest_arch = "x86_64" => add_devices_to_dsdt_x64(
+                    &mut dsdt, &BaseChipsetManifest::empty(), &capabilities,
+                    false, false, &chipset_mmio, &devices, &[],
+                ),
+            }
+            let dsdt = dsdt.to_bytes();
+            for (index, resources) in devices.iter().enumerate() {
+                let expected = resources.acpi_device(index).to_bytes();
+                for table in [&ssdt, &dsdt] {
+                    assert_eq!(
+                        table
+                            .windows(expected.len())
+                            .filter(|bytes| *bytes == expected)
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_arm_console_requires_opt_in() {
+        let dt_uarts = [UartId::Pl0110, UartId::Pl0111];
+        assert_eq!(linux_arm64_console(&dt_uarts, false), None);
+        assert_eq!(linux_arm64_console(&dt_uarts, true), Some(UartId::Pl0110));
+    }
+
+    #[test]
+    fn native_arm_console_requires_first_uart() {
+        assert_eq!(linux_arm64_console(&[], true), None);
+        assert_eq!(linux_arm64_console(&[UartId::Pl0111], true), None);
+    }
+
+    #[test]
+    fn dt_uarts_follow_capabilities() {
+        let mut capabilities = VmChipsetCapabilities {
+            with_ioapic: false,
+            with_pic: false,
+            with_pit: false,
+            with_generic_isa_dma: false,
+            with_psp: false,
+            with_guest_watchdog: false,
+            acpi_power_button_gsi: None,
+            with_i440bx_host_pci_bridge: false,
+            dt_com_ports: [true, true, false, true],
+            dt_pl011_uarts: false,
+        };
+        assert_eq!(
+            dt_uarts(&capabilities),
+            [
+                UartId::Com(ComPort::Com1),
+                UartId::Com(ComPort::Com2),
+                UartId::Com(ComPort::Com4),
+            ]
+        );
+        capabilities.dt_com_ports = [false; 4];
+        capabilities.dt_pl011_uarts = true;
+        assert_eq!(dt_uarts(&capabilities), [UartId::Pl0110, UartId::Pl0111]);
     }
 }
 
@@ -4453,7 +5009,7 @@ impl pci_bus::GenericPciBusDevice for WeakMutexPciBusDevice {
         Some(
             self.0
                 .upgrade()?
-                .lock()
+                .lock_if_open()?
                 .supports_pci()?
                 .pci_cfg_read(offset, value),
         )
@@ -4463,7 +5019,7 @@ impl pci_bus::GenericPciBusDevice for WeakMutexPciBusDevice {
         Some(
             self.0
                 .upgrade()?
-                .lock()
+                .lock_if_open()?
                 .supports_pci()?
                 .pci_cfg_write(offset, value),
         )
@@ -4478,7 +5034,7 @@ impl pci_bus::GenericPciBusDevice for WeakMutexPciBusDevice {
         Some(
             self.0
                 .upgrade()?
-                .lock()
+                .lock_if_open()?
                 .supports_pci()?
                 .pci_cfg_read_with_routing(access_type, address, value),
         )
@@ -4493,7 +5049,7 @@ impl pci_bus::GenericPciBusDevice for WeakMutexPciBusDevice {
         Some(
             self.0
                 .upgrade()?
-                .lock()
+                .lock_if_open()?
                 .supports_pci()?
                 .pci_cfg_write_with_routing(access_type, address, value),
         )

@@ -18,6 +18,7 @@ use pal::windows::pipe::Disposition;
 use pal::windows::pipe::FILE_PIPE_DISCONNECTED;
 use pal::windows::pipe::FILE_PIPE_READ_READY;
 use pal::windows::pipe::FILE_PIPE_WRITE_READY;
+use pal::windows::pipe::PipeEventControl;
 use pal::windows::pipe::PipeExt;
 use pal::windows::pipe::PipeMode;
 use pal::windows::pipe::new_named_pipe;
@@ -54,31 +55,27 @@ pub struct PolledPipe {
     wakers: MultiWaker<SLOT_COUNT>,
     file: File,
     _event: Event,
+    event_control: PipeEventControl,
     message_mode: bool,
     out_buffer_size: u32,
     events: u32,
 }
 
 impl PolledPipe {
-    /// Configures a pipe file for polled use.
+    /// Configures a pipe for polled use.
     ///
-    /// Due to platform limitations, this will fail for unidirectional pipes on
-    /// older versions of Windows and on unbuffered pipes.
-    pub fn new(driver: &(impl ?Sized + Driver), file: File) -> io::Result<Self> {
+    /// Due to platform limitations, this will fail on unbuffered pipes and on
+    /// versions of Windows older than Windows 11 or Windows Server 2022.
+    pub fn new(driver: &(impl ?Sized + Driver), file: impl Into<OwnedHandle>) -> io::Result<Self> {
+        let file = File::from(file.into());
         let message_mode = file.get_pipe_state()? & PIPE_READMODE_MESSAGE != 0;
         Self::new_internal(driver, file, message_mode)
     }
 
     /// Creates a connected pair of polled pipes, returning (read pipe, write pipe).
     pub fn pair(driver: &(impl ?Sized + Driver)) -> io::Result<(Self, Self)> {
-        let (a, b) = Self::file_pair()?;
-        Ok((Self::new(driver, a)?, Self::new(driver, b)?))
-    }
-
-    /// Creates a connected pair of pipes (read pipe, write pipe) suitable for
-    /// passing to [`Self::new`].
-    pub fn file_pair() -> io::Result<(File, File)> {
-        pal::windows::pipe::bidirectional_pair(false)
+        let (read, write) = io::pipe()?;
+        Ok((Self::new(driver, read)?, Self::new(driver, write)?))
     }
 
     /// Returns the inner pipe file.
@@ -104,6 +101,7 @@ impl PolledPipe {
 
         let event = Event::new();
         let wait = driver.new_dyn_wait(event.as_handle().as_raw_handle())?;
+        let mut event_control = PipeEventControl::new();
 
         let mut mode = PIPE_NOWAIT;
         if message_mode {
@@ -111,16 +109,17 @@ impl PolledPipe {
         }
         file.set_pipe_mode(mode)?;
 
+        let mut events = FILE_PIPE_READ_READY | FILE_PIPE_WRITE_READY;
         match file.set_pipe_select_event(
             &event,
             FILE_PIPE_READ_READY | FILE_PIPE_WRITE_READY | FILE_PIPE_DISCONNECTED,
+            &mut event_control,
         ) {
             Ok(()) => {}
             Err(err) if err.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED as i32) => {
-                // The event could not be registered since the pipe has already
-                // disconnected. This is fine to ignore since the event state
-                // starts as read+write ready, and reads and writes will both
-                // return failures.
+                // The peer closed before registration, so no event will
+                // signal closure.
+                events |= FILE_PIPE_DISCONNECTED;
             }
             Err(err) => return Err(err),
         }
@@ -130,19 +129,16 @@ impl PolledPipe {
             wait,
             wakers: MultiWaker::new(),
             _event: event,
+            event_control,
             message_mode,
             out_buffer_size,
-            events: FILE_PIPE_READ_READY | FILE_PIPE_WRITE_READY,
+            events,
         })
     }
 
     /// Polls the pipe for entering the closing state, where the client has
     /// closed its handle.
     pub fn poll_closing(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.events & FILE_PIPE_DISCONNECTED != 0 {
-            // Make sure the pipe is still disconnected.
-            self.refresh_events()?;
-        }
         while self.events & FILE_PIPE_DISCONNECTED == 0 {
             ready!(
                 self.wakers
@@ -167,7 +163,22 @@ impl PolledPipe {
     /// Refreshes the current event state from the pipe.
     fn refresh_events(&mut self) -> io::Result<()> {
         // Capture the current event state.
-        self.events = self.file.get_pipe_select_events()?;
+        let events = self.file.get_pipe_select_events(&mut self.event_control);
+        self.update_events(events)
+    }
+
+    fn update_events(&mut self, events: io::Result<u32>) -> io::Result<()> {
+        match events {
+            Ok(events) => self.events = events,
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED as i32) => {
+                // The query can fail instead of reporting
+                // FILE_PIPE_DISCONNECTED once the server has disconnected the
+                // pipe. Treat it as disconnected so that reads report EOF and
+                // poll_closing completes.
+                self.events = FILE_PIPE_DISCONNECTED;
+            }
+            Err(err) => return Err(err),
+        }
         Ok(())
     }
 }
@@ -410,6 +421,9 @@ impl Future for ListeningPipe {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let inner = this.inner.as_mut().expect("polled after completion");
+        if inner.sync_success {
+            return Poll::Ready(Ok(this.inner.take().unwrap().file));
+        }
         ready!(inner.event.poll_wait(cx))?;
         let (status, _) = inner.overlapped.io_status().expect("io should be complete");
         chk_status(status)?;
@@ -419,6 +433,8 @@ impl Future for ListeningPipe {
 
 #[cfg(test)]
 mod tests {
+    mod reconnect;
+
     use super::PolledPipe;
     use crate::DefaultDriver;
     use crate::sys::pipe::NamedPipeServer;
@@ -468,5 +484,36 @@ mod tests {
         let mut p1 = PolledPipe::new(&driver, p1).unwrap();
         let mut b = [0];
         assert_eq!(p1.read(&mut b).await.unwrap(), 0);
+    }
+
+    #[async_test]
+    async fn unidirectional_write_end_waits_for_space(driver: DefaultDriver) {
+        const LEN: usize = 1 << 20;
+        let (mut read, write) = std::io::pipe().unwrap();
+        let mut write = PolledPipe::new(&driver, write).unwrap();
+        // Delay reading so the writer fills the pipe and has to wait.
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut read, &mut data).unwrap();
+            data
+        });
+        write.write_all(&vec![0xcc; LEN]).await.unwrap();
+        drop(write);
+        assert_eq!(reader.join().unwrap(), vec![0xcc; LEN]);
+    }
+
+    #[async_test]
+    async fn unidirectional_write_end_reader_closed(driver: DefaultDriver) {
+        let (read, write) = std::io::pipe().unwrap();
+        let mut write = PolledPipe::new(&driver, write).unwrap();
+        // Close the reader while the writer is waiting for space.
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(read);
+        });
+        let err = write.write_all(&vec![0xcc; 1 << 20]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        reader.join().unwrap();
     }
 }

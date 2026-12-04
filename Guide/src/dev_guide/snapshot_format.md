@@ -36,20 +36,25 @@ default values, forward/backward compatibility) apply.
 ```admonish note
 The hard-link approach means the memory backing file and snapshot directory
 must reside on the same filesystem. If they are on different filesystems,
-`write_snapshot` returns an error with a suggestion to place the backing
-file inside the snapshot directory.
+`write_snapshot` returns an error.
 ```
 
-### Same-file detection
+The snapshot directory must not exist before the save, so the memory backing
+file can't be placed inside it.
 
-If the user passes `--memory file=<snapshot_dir>/memory.bin`, the source and
-target of the hard link are the same file. The code detects this by
-canonicalizing both paths and comparing them. When they match, the hard-link
-step is skipped.
+## Restore
+
+Restore reads `manifest.bin` and `state.bin` and opens `memory.bin`, once
+each, and maps that opened `memory.bin` as guest RAM after checking that it
+has the length that the manifest records. Restore doesn't detect other changes
+to the snapshot, so nothing else may modify or replace its files while a
+restore is in progress.
 
 ## Code references
 
 - Manifest type and I/O: `openvmm/openvmm_helpers/src/snapshot.rs`
+- Restore-side file access: `OpenedSnapshot` in
+  `openvmm/openvmm_helpers/src/snapshot/restore.rs`
 - Restore entry point: `prepare_snapshot_restore()` in
   `openvmm/openvmm_entry/src/lib.rs`
 - File-backed memory: `SharedMemoryFd` type alias in
@@ -111,7 +116,8 @@ Key unsupported categories:
 - **VGA / GDMA** — marked `todo!()` (will panic on save).
 - **Virtio devices** — the `VirtioDevice` trait defaults
   `supports_save_restore()` to `false`. Only `virtio-blk`,
-  `virtio-net`, `virtio-pmem`, and `virtio-rng` override it to `true`.
+  `virtio-net`, `virtio-pmem`, `virtio-rng`, and `virtio-rtc` override it to
+  `true`.
   Devices with host-side session state (`virtio-9p`, `virtiofs`,
   `virtio-console`) intentionally leave it `false`.
 - **Some VMBus devices** — `GuestCrashDevice`, `GuestEmulationDevice`,

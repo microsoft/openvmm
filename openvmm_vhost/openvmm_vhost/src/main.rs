@@ -4,9 +4,15 @@
 //! openvmm_vhost: a vhost-user backend binary that hosts OpenVMM virtio
 //! devices over a Unix domain socket.
 //!
-//! This is primarily a test vehicle at this time, but it could be extended to
-//! support all OpenVMM virtio devices for use in production scenarios in the
-//! future.
+//! The process resolves an OpenVMM virtio device, accepts one vhost-user
+//! frontend connection, maps the frontend's shared guest memory, and services
+//! its virtqueues until the connection closes. The current CLI exposes a file
+//! as a virtio-blk device; OpenVMM connects to it with its `--vhost-user`
+//! option.
+//!
+//! This is primarily a test vehicle rather than a production daemon. Start it
+//! as `openvmm_vhost --socket <path> blk --disk <image>` before launching the
+//! frontend VMM.
 //!
 //! This binary is Linux-only (vhost-user requires Unix domain sockets with
 //! SCM_RIGHTS fd passing).
@@ -87,7 +93,7 @@ mod linux {
 
         let cli = Cli::parse();
 
-        DefaultPool::run_with(|driver: pal_async::DefaultDriver| async move {
+        DefaultPool::run_with(async move |driver: pal_async::DefaultDriver| {
             let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
             let resolver = ResourceResolver::new();
 
@@ -102,6 +108,8 @@ mod linux {
                     let virtio_handle = VirtioBlkHandle {
                         disk: Resource::new(FileDiskHandle(file)),
                         read_only: *read_only,
+                        serial: None,
+                        options: Default::default(),
                     };
 
                     let resolved = resolver

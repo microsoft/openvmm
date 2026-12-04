@@ -16,7 +16,6 @@ pub use spec_services::NvramResult;
 pub use spec_services::NvramServicesExt;
 pub use spec_services::NvramSpecServices;
 
-use crate::UefiDevice;
 use cvm_tracing::CVM_ALLOWED;
 use cvm_tracing::CVM_CONFIDENTIAL;
 use firmware_uefi_custom_vars::BaseTemplate;
@@ -25,6 +24,7 @@ use firmware_uefi_custom_vars::FinalVars;
 use firmware_uefi_custom_vars::Signature;
 use firmware_uefi_custom_vars::UefiVarsDeltaJson;
 use firmware_uefi_resources::platform::VsmConfig;
+use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
 use guid::Guid;
 use inspect::Inspect;
@@ -49,12 +49,21 @@ use uefi_specs::uefi::signing::WIN_CERTIFICATE_UEFI_GUID;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
-#[cfg(feature = "fuzzing")]
-pub mod spec_services;
-#[cfg(not(feature = "fuzzing"))]
-mod spec_services;
+cfg_select! {
+    feature = "fuzzing" => {
+        pub mod spec_services;
+    }
+    _ => {
+        mod spec_services;
+    }
+}
 
 const WIN_CERT_REVISION_2_0: u16 = 0x0200;
+const MAX_NVRAM_COMMAND_BUFFER_SIZE: u32 = 4 * 1024 * 1024;
+
+fn nvram_command_buffer_len(len: u32) -> Option<usize> {
+    (len <= MAX_NVRAM_COMMAND_BUFFER_SIZE).then_some(len as usize)
+}
 
 /// A Secure Boot signature's type, owner, and payload used for set comparison.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -703,12 +712,12 @@ mod tests {
     use firmware_uefi_custom_vars::ApplyDeltaError;
     use pal_async::async_test;
     use ucs2::Ucs2LeSlice;
+    use ucs2::Ucs2LeVec;
     use uefi_nvram_specvars::signature_list::SignatureData;
     use uefi_nvram_specvars::signature_list::SignatureList;
     use uefi_nvram_storage::EFI_TIME;
     use uefi_nvram_storage::NvramStorage;
     use uefi_nvram_storage::in_memory::InMemoryNvram;
-    use wchar::wchz;
 
     const TEST_SIGNATURE_OWNER: Guid = guid::guid!("00000000-0000-0000-0000-000000000001");
 
@@ -743,11 +752,154 @@ mod tests {
         }
     }
 
-    fn nvram_services(storage: InMemoryNvram) -> NvramServices {
+    fn nvram_services(storage: impl VmmNvramStorage + 'static) -> NvramServices {
         let storage: Box<dyn VmmNvramStorage> = Box::new(storage);
         NvramServices {
             vsm_config: None,
             services: NvramSpecServices::new(storage),
+        }
+    }
+
+    #[async_test]
+    async fn full_nvram_guest_writes_return_out_of_resources() {
+        use hcl_compat_uefi_nvram_storage::HclCompatNvram;
+        use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackend;
+        use hcl_compat_uefi_nvram_storage::storage_backend::StorageBackendError;
+        use uefi_specs::hyperv::nvram::NvramCommand;
+        use uefi_specs::hyperv::nvram::NvramCommandDescriptor;
+        use uefi_specs::hyperv::nvram::NvramVariableCommand;
+        use uefi_specs::uefi::nvram::EfiVariableAttributes;
+
+        #[derive(Default)]
+        struct TestStorage(Option<Vec<u8>>);
+
+        #[async_trait::async_trait]
+        impl StorageBackend for TestStorage {
+            async fn persist(&mut self, data: Vec<u8>) -> Result<(), StorageBackendError> {
+                self.0 = Some(data);
+                Ok(())
+            }
+
+            async fn restore(&mut self) -> Result<Option<Vec<u8>>, StorageBackendError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        async fn set_variable(
+            nvram: &mut NvramServices,
+            gm: &GuestMemory,
+            vendor: Guid,
+            attributes: u32,
+            data: &[u8],
+        ) -> EfiStatus {
+            let name: &[u8] = &Ucs2LeVec::from("var").into_inner();
+            gm.write_at(0x2000, name).unwrap();
+            gm.write_at(0x3000, data).unwrap();
+            gm.write_plain(
+                0x1000,
+                &NvramCommandDescriptor {
+                    command: NvramCommand::SET_VARIABLE,
+                    status: EfiStatus::DEVICE_ERROR.into(),
+                },
+            )
+            .unwrap();
+            gm.write_plain(
+                0x1000 + size_of::<NvramCommandDescriptor>() as u64,
+                &NvramVariableCommand {
+                    attributes,
+                    name_address: 0x2000.into(),
+                    name_bytes: name.len() as u32,
+                    vendor_guid: vendor,
+                    data_address: 0x3000.into(),
+                    data_bytes: data.len() as u32,
+                },
+            )
+            .unwrap();
+            nvram.handle_command(gm, 0x1000).await;
+            EfiStatus::from(
+                gm.read_plain::<NvramCommandDescriptor>(0x1000)
+                    .unwrap()
+                    .status,
+            )
+        }
+
+        let gm = GuestMemory::allocate(64 * 1024);
+        let mut nvram = nvram_services(HclCompatNvram::new(TestStorage::default(), None));
+        let vendors: [Guid; 4] = std::array::from_fn(|_| Guid::new_random());
+        let attributes = EfiVariableAttributes::new()
+            .with_non_volatile(true)
+            .with_bootservice_access(true)
+            .with_runtime_access(true);
+        let data = vec![0x5a; 32 * 1024 - 48 - Ucs2LeVec::from("var").as_bytes().len()];
+        nvram.services.prepare_for_boot();
+
+        for &vendor in &vendors {
+            assert_eq!(
+                set_variable(&mut nvram, &gm, vendor, attributes.into(), &data).await,
+                EfiStatus::SUCCESS
+            );
+        }
+
+        for runtime in [false, true] {
+            if runtime {
+                nvram.services.exit_boot_services();
+            }
+            assert_eq!(
+                set_variable(&mut nvram, &gm, Guid::new_random(), attributes.into(), &[1],).await,
+                EfiStatus::OUT_OF_RESOURCES
+            );
+            assert_eq!(
+                set_variable(
+                    &mut nvram,
+                    &gm,
+                    vendors[0],
+                    attributes.into(),
+                    &vec![1; data.len() + 1],
+                )
+                .await,
+                EfiStatus::OUT_OF_RESOURCES
+            );
+            assert_eq!(
+                set_variable(
+                    &mut nvram,
+                    &gm,
+                    vendors[0],
+                    attributes.with_append_write(true).into(),
+                    &[1],
+                )
+                .await,
+                EfiStatus::OUT_OF_RESOURCES
+            );
+            assert_eq!(
+                set_variable(
+                    &mut nvram,
+                    &gm,
+                    vendors[0],
+                    attributes.into(),
+                    &vec![1; 32 * 1024 + 1],
+                )
+                .await,
+                EfiStatus::INVALID_PARAMETER
+            );
+            assert_eq!(
+                set_variable(
+                    &mut nvram,
+                    &gm,
+                    vendors[0],
+                    attributes.with_append_write(true).into(),
+                    &vec![1; 32 * 1024 - data.len() + 1],
+                )
+                .await,
+                EfiStatus::INVALID_PARAMETER
+            );
+            let name: &Ucs2LeSlice = &Ucs2LeVec::from("var");
+            let (stored_attributes, stored_data) = nvram
+                .services
+                .get_variable_ucs2(vendors[0], name)
+                .await
+                .unwrap();
+            assert_eq!(stored_attributes, u32::from(attributes));
+            assert_eq!(stored_data, data);
         }
     }
 
@@ -790,6 +942,169 @@ mod tests {
             message.len() <= GET_TRACE_MESSAGE_MAX_BYTES,
             "Secure Boot variable report is {} bytes: {message}",
             message.len()
+        );
+    }
+
+    #[test]
+    fn nvram_command_buffer_size_is_bounded() {
+        assert_eq!(
+            nvram_command_buffer_len(MAX_NVRAM_COMMAND_BUFFER_SIZE),
+            Some(MAX_NVRAM_COMMAND_BUFFER_SIZE as usize)
+        );
+        assert_eq!(
+            nvram_command_buffer_len(MAX_NVRAM_COMMAND_BUFFER_SIZE + 1),
+            None
+        );
+        assert_eq!(nvram_command_buffer_len(u32::MAX), None);
+    }
+
+    /// Guest-controlled NVRAM lengths must be rejected before the host allocates.
+    ///
+    /// `data_bytes == u32::MAX` used to execute `vec![0; command.data_bytes as usize]`
+    /// (~4 GiB) and only then try to read guest memory. A missing check either OOMs
+    /// or reports [`EfiStatus::DEVICE_ERROR`] after that read fails. The length gate
+    /// returns [`EfiStatus::INVALID_PARAMETER`] without allocating.
+    #[async_test]
+    async fn oversized_guest_nvram_buffers_are_rejected() {
+        use std::mem::size_of;
+        use uefi_specs::hyperv::nvram::NvramCommand;
+        use uefi_specs::hyperv::nvram::NvramCommandDescriptor;
+        use uefi_specs::hyperv::nvram::NvramDebugStringCommand;
+        use uefi_specs::hyperv::nvram::NvramVariableCommand;
+        use uefi_specs::uefi::nvram::EfiVariableAttributes;
+        use zerocopy::Immutable;
+        use zerocopy::IntoBytes;
+        use zerocopy::KnownLayout;
+
+        let gm = GuestMemory::allocate(64 * 1024);
+        let mut nvram = nvram_services(InMemoryNvram::new());
+
+        async fn issue(
+            nvram: &mut NvramServices,
+            gm: &GuestMemory,
+            command: NvramCommand,
+            cmd: &(impl IntoBytes + Immutable + KnownLayout),
+        ) -> EfiStatus {
+            let desc_addr = 0x1000;
+            gm.write_plain(
+                desc_addr,
+                &NvramCommandDescriptor {
+                    command,
+                    // Sentinel: a missing write-back must not look like success.
+                    status: EfiStatus::DEVICE_ERROR.into(),
+                },
+            )
+            .unwrap();
+            gm.write_plain(desc_addr + size_of::<NvramCommandDescriptor>() as u64, cmd)
+                .unwrap();
+            nvram.handle_command(gm, desc_addr).await;
+            EfiStatus::from(
+                gm.read_plain::<NvramCommandDescriptor>(desc_addr)
+                    .unwrap()
+                    .status,
+            )
+        }
+
+        let oversized_set = NvramVariableCommand {
+            attributes: 0,
+            name_address: 0.into(),
+            name_bytes: 0,
+            vendor_guid: Guid::default(),
+            data_address: 0x2000.into(),
+            data_bytes: u32::MAX,
+        };
+        assert_eq!(
+            issue(&mut nvram, &gm, NvramCommand::SET_VARIABLE, &oversized_set).await,
+            EfiStatus::INVALID_PARAMETER
+        );
+
+        let mut just_over_cap = oversized_set;
+        just_over_cap.data_bytes = MAX_NVRAM_COMMAND_BUFFER_SIZE + 1;
+        assert_eq!(
+            issue(&mut nvram, &gm, NvramCommand::SET_VARIABLE, &just_over_cap).await,
+            EfiStatus::INVALID_PARAMETER
+        );
+
+        let oversized_data_with_unreadable_name = NvramVariableCommand {
+            attributes: 0,
+            name_address: 0x1_0000.into(),
+            name_bytes: 2,
+            vendor_guid: Guid::default(),
+            data_address: 0x2000.into(),
+            data_bytes: u32::MAX,
+        };
+        assert_eq!(
+            issue(
+                &mut nvram,
+                &gm,
+                NvramCommand::SET_VARIABLE,
+                &oversized_data_with_unreadable_name
+            )
+            .await,
+            EfiStatus::INVALID_PARAMETER
+        );
+
+        let oversized_name = NvramVariableCommand {
+            attributes: 0,
+            name_address: 0x2000.into(),
+            name_bytes: u32::MAX,
+            vendor_guid: Guid::default(),
+            data_address: 0.into(),
+            data_bytes: 0,
+        };
+        assert_eq!(
+            issue(&mut nvram, &gm, NvramCommand::GET_VARIABLE, &oversized_name).await,
+            EfiStatus::INVALID_PARAMETER
+        );
+        assert_eq!(
+            issue(
+                &mut nvram,
+                &gm,
+                NvramCommand::GET_NEXT_VARIABLE_NAME,
+                &oversized_name
+            )
+            .await,
+            EfiStatus::INVALID_PARAMETER
+        );
+
+        assert_eq!(
+            issue(
+                &mut nvram,
+                &gm,
+                NvramCommand::DEBUG_STRING,
+                &NvramDebugStringCommand {
+                    padding: 0,
+                    address: 0x2000.into(),
+                    len: u32::MAX,
+                },
+            )
+            .await,
+            EfiStatus::INVALID_PARAMETER
+        );
+
+        // A legal request still passes the gate and is stored.
+        let name = Ucs2LeVec::from("TestVar");
+        let name_addr = 0x2000;
+        let data_addr = 0x2200;
+        let data = b"test";
+        gm.write_at(name_addr, name.as_bytes()).unwrap();
+        gm.write_at(data_addr, data).unwrap();
+        assert_eq!(
+            issue(
+                &mut nvram,
+                &gm,
+                NvramCommand::SET_VARIABLE,
+                &NvramVariableCommand {
+                    attributes: EfiVariableAttributes::DEFAULT_ATTRIBUTES.into(),
+                    name_address: name_addr.into(),
+                    name_bytes: name.as_bytes().len().try_into().unwrap(),
+                    vendor_guid: Guid::default(),
+                    data_address: data_addr.into(),
+                    data_bytes: data.len().try_into().unwrap(),
+                },
+            )
+            .await,
+            EfiStatus::SUCCESS
         );
     }
 
@@ -879,7 +1194,7 @@ mod tests {
     #[async_test]
     async fn invalid_templates_are_ignored_after_first_boot_without_secure_boot() {
         let mut storage = InMemoryNvram::new();
-        let name = Ucs2LeSlice::from_slice_with_nul(wchz!(u16, "existing").as_bytes()).unwrap();
+        let name: &Ucs2LeSlice = &Ucs2LeVec::from("existing");
         storage
             .set_variable(name, Guid::default(), 0, vec![1], EFI_TIME::default())
             .await
@@ -900,7 +1215,7 @@ mod tests {
     #[async_test]
     async fn invalid_base_template_is_ignored_after_first_boot_with_secure_boot() {
         let mut storage = InMemoryNvram::new();
-        let name = Ucs2LeSlice::from_slice_with_nul(wchz!(u16, "existing").as_bytes()).unwrap();
+        let name: &Ucs2LeSlice = &Ucs2LeVec::from("existing");
         storage
             .set_variable(name, Guid::default(), 0, vec![1], EFI_TIME::default())
             .await
@@ -1016,11 +1331,13 @@ mod tests {
     }
 }
 
-impl UefiDevice {
-    pub(crate) async fn nvram_handle_command(&mut self, desc_addr: u64) {
+impl NvramServices {
+    /// Runs the Hyper-V NVRAM command whose descriptor is at `desc_addr` and writes
+    /// its status back into the descriptor.
+    pub(crate) async fn handle_command(&mut self, gm: &GuestMemory, desc_addr: u64) {
         use uefi_specs::hyperv::nvram::NvramCommandDescriptor;
 
-        let mut desc: NvramCommandDescriptor = match self.gm.read_plain(desc_addr) {
+        let mut desc: NvramCommandDescriptor = match gm.read_plain(desc_addr) {
             Ok(desc) => desc,
             Err(err) => {
                 tracelimit::warn_ratelimited!(
@@ -1031,7 +1348,7 @@ impl UefiDevice {
             }
         };
 
-        let status = match self.handle_nvram_command_inner(desc_addr, desc).await {
+        let status = match self.handle_command_inner(gm, desc_addr, desc).await {
             Ok(status) => status,
             Err(err) => {
                 tracelimit::warn_ratelimited!(
@@ -1045,7 +1362,7 @@ impl UefiDevice {
         // write back status into guest memory
         desc.status = status.into();
 
-        if let Err(err) = self.gm.write_plain(desc_addr, &desc) {
+        if let Err(err) = gm.write_plain(desc_addr, &desc) {
             tracelimit::warn_ratelimited!(
                 error = &err as &dyn std::error::Error,
                 "Could not write NvramCommandDescriptor into guest memory",
@@ -1053,8 +1370,9 @@ impl UefiDevice {
         }
     }
 
-    async fn handle_nvram_command_inner(
+    async fn handle_command_inner(
         &mut self,
+        gm: &GuestMemory,
         desc_addr: u64,
         desc: uefi_specs::hyperv::nvram::NvramCommandDescriptor,
     ) -> Result<EfiStatus, GuestMemoryError> {
@@ -1065,20 +1383,20 @@ impl UefiDevice {
 
         let (status, err) = match desc.command {
             NvramCommand::GET_VARIABLE => {
-                let mut command: NvramVariableCommand = self.gm.read_plain(command_addr)?;
+                let mut command: NvramVariableCommand = gm.read_plain(command_addr)?;
 
                 let name = if command.name_address.get() != 0 {
-                    let mut buf = vec![0; command.name_bytes as usize];
-                    self.gm
-                        .read_at(command.name_address.into(), buf.as_mut_slice())?;
+                    let Some(name_len) = nvram_command_buffer_len(command.name_bytes) else {
+                        return Ok(EfiStatus::INVALID_PARAMETER);
+                    };
+                    let mut buf = vec![0; name_len];
+                    gm.read_at(command.name_address.into(), buf.as_mut_slice())?;
                     Some(buf)
                 } else {
                     None
                 };
 
                 let NvramResult(data, status, err) = self
-                    .service
-                    .nvram
                     .services
                     .uefi_get_variable(
                         name.as_deref(),
@@ -1090,41 +1408,43 @@ impl UefiDevice {
                     .await;
 
                 // writeback updated command struct
-                self.gm.write_plain(command_addr, &command)?;
+                gm.write_plain(command_addr, &command)?;
 
                 // write any data to provided guest memory location
                 // (bounds checking is performed within `nvram.get_variable`)
                 if let Some(data) = data {
-                    self.gm
-                        .write_at(command.data_address.get(), data.as_bytes())?;
+                    gm.write_at(command.data_address.get(), data.as_bytes())?;
                 }
 
                 (status, err)
             }
             NvramCommand::SET_VARIABLE => {
-                let command: NvramVariableCommand = self.gm.read_plain(command_addr)?;
+                let command: NvramVariableCommand = gm.read_plain(command_addr)?;
+
+                let Some(name_len) = nvram_command_buffer_len(command.name_bytes) else {
+                    return Ok(EfiStatus::INVALID_PARAMETER);
+                };
+                let Some(data_len) = nvram_command_buffer_len(command.data_bytes) else {
+                    return Ok(EfiStatus::INVALID_PARAMETER);
+                };
 
                 let name = if command.name_address.get() != 0 {
-                    let mut buf = vec![0; command.name_bytes as usize];
-                    self.gm
-                        .read_at(command.name_address.into(), buf.as_mut_slice())?;
+                    let mut buf = vec![0; name_len];
+                    gm.read_at(command.name_address.into(), buf.as_mut_slice())?;
                     Some(buf)
                 } else {
                     None
                 };
 
                 let data = if command.data_address.get() != 0 {
-                    let mut buf = vec![0; command.data_bytes as usize];
-                    self.gm
-                        .read_at(command.data_address.into(), buf.as_mut_slice())?;
+                    let mut buf = vec![0; data_len];
+                    gm.read_at(command.data_address.into(), buf.as_mut_slice())?;
                     Some(buf)
                 } else {
                     None
                 };
 
                 let NvramResult((), status, err) = self
-                    .service
-                    .nvram
                     .services
                     .uefi_set_variable(
                         name.as_deref(),
@@ -1138,13 +1458,15 @@ impl UefiDevice {
                 (status, err)
             }
             NvramCommand::GET_FIRST_VARIABLE_NAME | NvramCommand::GET_NEXT_VARIABLE_NAME => {
-                let mut command: NvramVariableCommand = self.gm.read_plain(command_addr)?;
+                let mut command: NvramVariableCommand = gm.read_plain(command_addr)?;
 
                 let name = if desc.command == NvramCommand::GET_NEXT_VARIABLE_NAME {
                     if command.name_address.get() != 0 {
-                        let mut buf = vec![0; command.name_bytes as usize];
-                        self.gm
-                            .read_at(command.name_address.into(), buf.as_mut_slice())?;
+                        let Some(name_len) = nvram_command_buffer_len(command.name_bytes) else {
+                            return Ok(EfiStatus::INVALID_PARAMETER);
+                        };
+                        let mut buf = vec![0; name_len];
+                        gm.read_at(command.name_address.into(), buf.as_mut_slice())?;
                         Some(buf)
                     } else {
                         None
@@ -1159,8 +1481,6 @@ impl UefiDevice {
                 };
 
                 let NvramResult(data, status, err) = self
-                    .service
-                    .nvram
                     .services
                     .uefi_get_next_variable(
                         &mut command.name_bytes,
@@ -1174,37 +1494,38 @@ impl UefiDevice {
                 if let Some((name, vendor)) = data {
                     command.vendor_guid = vendor;
 
-                    self.gm
-                        .write_at(command.name_address.get(), name.as_bytes())?;
+                    gm.write_at(command.name_address.get(), name.as_bytes())?;
                 }
 
                 // writeback updated command struct
-                self.gm.write_at(command_addr, command.as_bytes())?;
+                gm.write_at(command_addr, command.as_bytes())?;
 
                 (status, err)
             }
             NvramCommand::QUERY_INFO => (EfiStatus::UNSUPPORTED, None),
             NvramCommand::SIGNAL_RUNTIME => {
                 use uefi_specs::hyperv::nvram::NvramSignalRuntimeCommand;
-                let command: NvramSignalRuntimeCommand = self.gm.read_plain(command_addr)?;
+                let command: NvramSignalRuntimeCommand = gm.read_plain(command_addr)?;
 
                 if !command.flags.vsm_aware() {
-                    if let Some(vsm) = &self.service.nvram.vsm_config {
+                    if let Some(vsm) = &self.vsm_config {
                         tracelimit::info_ratelimited!("Revoking guest vsm");
                         vsm.revoke_guest_vsm()
                     }
                 }
-                self.service.nvram.services.exit_boot_services();
+                self.services.exit_boot_services();
 
                 (EfiStatus::SUCCESS, None)
             }
             NvramCommand::DEBUG_STRING => {
                 let command: uefi_specs::hyperv::nvram::NvramDebugStringCommand =
-                    self.gm.read_plain(command_addr)?;
+                    gm.read_plain(command_addr)?;
 
-                let mut data = vec![0u16; command.len as usize / 2];
-                self.gm
-                    .read_at(command.address.into(), data.as_mut_bytes())?;
+                let Some(data_len) = nvram_command_buffer_len(command.len) else {
+                    return Ok(EfiStatus::INVALID_PARAMETER);
+                };
+                let mut data = vec![0u16; data_len / 2];
+                gm.read_at(command.address.into(), data.as_mut_bytes())?;
 
                 tracing::trace!(
                     target: "uefi-nvram-guest-debug",

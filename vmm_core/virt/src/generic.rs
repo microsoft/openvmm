@@ -10,9 +10,9 @@ pub use vm_topology::processor::VpIndex;
 use crate::CpuidLeaf;
 use crate::PartitionCapabilities;
 use crate::io::CpuIo;
+use crate::irqcon::ApicInterrupt;
 use crate::irqcon::ControlGic;
 use crate::irqcon::IoApicRouting;
-use crate::irqcon::MsiRequest;
 use crate::irqfd::IrqFd;
 use crate::x86::DebugState;
 use crate::x86::HardwareBreakpoint;
@@ -274,9 +274,11 @@ pub struct SnpIdBlock {
     pub author_public_key: x86defs::snp::SnpIdBlockPublicKey,
 }
 
-/// Backend-neutral SNP launch configuration extracted from an IGVM file.
+/// Backend-neutral SNP launch configuration combining IGVM metadata and host parameters.
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub struct SnpConfig {
+    /// Optional host-provided data included in SNP launch finish.
+    pub host_data: Option<[u8; 32]>,
     /// The SNP guest policy.
     pub policy: u64,
     /// The highest VTL requested by the selected IGVM platform.
@@ -291,6 +293,18 @@ pub struct SnpConfig {
     pub id_block: Option<SnpIdBlock>,
 }
 
+/// SNP boot configuration needed before a backend creates a partition.
+#[derive(Eq, PartialEq, Debug, Clone)]
+pub enum SnpPartitionConfig {
+    /// A loader-generated Linux direct-boot VMSA.
+    DirectBoot {
+        /// Enables restricted interrupt injection in the partition and VMSA.
+        restricted_injection: bool,
+    },
+    /// Launch configuration extracted from an IGVM file.
+    Igvm(Box<SnpConfig>),
+}
+
 /// Isolation configuration needed before a backend creates a partition.
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub enum ProtoPartitionIsolation {
@@ -298,8 +312,8 @@ pub enum ProtoPartitionIsolation {
     None,
     /// Hypervisor-based isolation.
     Vbs,
-    /// AMD SEV-SNP, optionally with launch configuration from an IGVM file.
-    Snp(Option<Box<SnpConfig>>),
+    /// AMD SEV-SNP with explicit boot configuration.
+    Snp(SnpPartitionConfig),
     /// Intel Trust Domain Extensions.
     Tdx,
     /// Arm Confidential Compute Architecture.
@@ -321,18 +335,6 @@ impl ProtoPartitionIsolation {
     /// Returns whether the partition is isolated.
     pub fn is_isolated(&self) -> bool {
         self.isolation_type().is_isolated()
-    }
-}
-
-impl From<IsolationType> for ProtoPartitionIsolation {
-    fn from(value: IsolationType) -> Self {
-        match value {
-            IsolationType::None => Self::None,
-            IsolationType::Vbs => Self::Vbs,
-            IsolationType::Snp => Self::Snp(None),
-            IsolationType::Tdx => Self::Tdx,
-            IsolationType::Cca => Self::Cca,
-        }
     }
 }
 
@@ -439,6 +441,14 @@ pub trait ProtoPartition {
         false
     }
 
+    /// Whether this backend and isolation mode permit guest-memory locking.
+    ///
+    /// Select this before constructing any guest-memory views. Guest page
+    /// visibility changes do not change this capability.
+    fn supports_guest_memory_locking(&self) -> bool {
+        true
+    }
+
     /// Constructs the full partition.
     fn build(
         self,
@@ -537,6 +547,13 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
     /// Returns a trait object to reset the partition, if supported.
     fn supports_reset(&self) -> Option<&dyn ResetPartition<Error = <Self as Hv1>::Error>>;
 
+    /// Returns an interface to control partition time, if supported.
+    ///
+    /// Partitions exposing this interface start with time frozen.
+    fn supports_time_control(&self) -> Option<&dyn PartitionTimeControl> {
+        None
+    }
+
     /// Returns a trait object to reset VTL state, if supported.
     fn supports_vtl_scrub(&self) -> Option<&dyn ScrubVtl<Error = <Self as Hv1>::Error>> {
         None
@@ -550,24 +567,6 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
         minimum_vtl: Vtl,
     ) -> Option<Arc<dyn DoorbellRegistration>> {
         let _ = minimum_vtl;
-        None
-    }
-
-    /// Requests an MSI for the specified VTL.
-    ///
-    /// On x86, the MSI format is the architectural APIC format.
-    ///
-    /// On ARM64, the MSI format is currently not defined, since we only support
-    /// Hyper-V-style VMs (which use synthetic MSIs via VPCI). In the future, we
-    /// may want to support either or both SPI- and ITS+LPI-based MSIs.
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest);
-
-    /// Returns an MSI interrupt target for this partition, which can be used to
-    /// create MSI interrupts.
-    ///
-    /// Not all partitions support this.
-    fn as_signal_msi(&self, vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        let _ = vtl;
         None
     }
 
@@ -592,6 +591,12 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
 
 /// X86-specific partition methods.
 pub trait X86Partition: Partition {
+    /// Delivers a resolved APIC interrupt to the specified VTL.
+    fn request_apic_interrupt(&self, vtl: Vtl, interrupt: ApicInterrupt);
+
+    /// Returns the resolved APIC interrupt target for the specified VTL.
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt>;
+
     /// Gets the IO-APIC routing control for VTL0.
     fn ioapic_routing(&self) -> Arc<dyn IoApicRouting>;
 
@@ -601,6 +606,12 @@ pub trait X86Partition: Partition {
 
 /// ARM64-specific partition methods.
 pub trait Aarch64Partition: Partition {
+    /// Returns a native MSI interrupt target, if supported.
+    fn as_signal_msi(&self, vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
+        let _ = vtl;
+        None
+    }
+
     /// Returns an interface for accessing the GIC interrupt controller for `vtl`.
     fn control_gic(&self, vtl: Vtl) -> Arc<dyn ControlGic>;
 }
@@ -618,6 +629,35 @@ pub trait AcceptInitialPages {
     fn accept_initial_pages(&self, pages: &[InitialPageImport]) -> Result<(), Self::Error>;
 }
 
+/// Controls the passage of partition time independently of VP execution.
+///
+/// This controls backend time, not the software device clock in
+/// [`vmcore::vmtime`]. Stopping VPs alone does not freeze time. A full VM stop
+/// must freeze time after stopping all VPs, and resume must thaw time before
+/// running any VP. Temporary VP stops need not freeze time.
+///
+/// State access while frozen must observe frozen time, and restoring time
+/// must not thaw it. Implementations may provide this behavior in software.
+/// These transitions are infallible lifecycle operations; a backend must
+/// treat an unexpected failure as fatal rather than return with unknown time
+/// state.
+pub trait PartitionTimeControl {
+    /// Freezes partition time until [`Self::thaw_time`] is called.
+    ///
+    /// The caller must ensure that all VPs are stopped. Violating this
+    /// precondition has backend-specific behavior; implementations need not
+    /// check it. This is a no-op if time is already frozen.
+    fn freeze_time(&self);
+
+    /// Resumes partition time, including any time state replaced by reset or
+    /// VTL scrub.
+    ///
+    /// The caller must ensure that all VPs are stopped. Violating this
+    /// precondition has backend-specific behavior; implementations need not
+    /// check it. This is a no-op for time that is already running.
+    fn thaw_time(&self);
+}
+
 /// Extension trait for resetting the partition.
 pub trait ResetPartition {
     type Error: std::error::Error;
@@ -626,6 +666,8 @@ pub trait ResetPartition {
     /// state.
     ///
     /// The caller must ensure that no VPs are running when this is called.
+    /// If the partition supports [`PartitionTimeControl`], time must be frozen
+    /// and remains frozen after reset.
     ///
     /// This resets partition-level (VM-wide) state. After this completes,
     /// the caller dispatches [`Processor::reset`] to each VP's thread to
@@ -645,6 +687,8 @@ pub trait ScrubVtl {
     /// and restarting a higher VTL without touching the lower VTL.
     ///
     /// The caller must ensure that no VPs are running when this is called.
+    /// A scrub may freeze the target VTL's time. After restoring its VP state,
+    /// call [`PartitionTimeControl::thaw_time`] before resuming execution.
     ///
     /// This scrubs partition-level state. After this completes, the caller
     /// dispatches [`Processor::scrub`] to each VP's thread to scrub per-VP
@@ -897,6 +941,14 @@ impl From<VpStopped> for VpHaltReason {
 }
 
 pub trait PartitionMemoryMapper {
+    /// Whether this partition supports device-backed memory mappings.
+    ///
+    /// This capability is fixed for the partition's lifetime and independent
+    /// of guest-memory locking support.
+    fn supports_device_memory(&self) -> bool {
+        true
+    }
+
     /// Returns a memory mapper for the partition backing `vtl`.
     fn memory_mapper(&self, vtl: Vtl) -> Arc<dyn PartitionMemoryMap>;
 
@@ -958,4 +1010,155 @@ pub trait EmulatorMonitorSupport {
     /// if it is.
     #[must_use]
     fn check_read(&self, gpa: u64, bytes: &mut [u8]) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Context;
+    use std::task::Wake;
+    use test_with_tracing::test;
+
+    /// A waker that counts how many times it has been woken.
+    #[derive(Default)]
+    struct CountWakes(AtomicUsize);
+
+    impl Wake for CountWakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl CountWakes {
+        fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    // Test: Classify every isolation type, convert each to the hypervisor's
+    //       isolation type and back, and convert an unknown hypervisor value.
+    // Expected: Only None is unisolated; SNP, TDX, and CCA are hardware
+    //       isolated but VBS isn't; every type round-trips; the unknown value
+    //       is rejected.
+    #[test]
+    fn isolation_types_classify_and_round_trip() {
+        let all = [
+            IsolationType::None,
+            IsolationType::Vbs,
+            IsolationType::Snp,
+            IsolationType::Tdx,
+            IsolationType::Cca,
+        ];
+        assert_eq!(
+            all.map(|t| t.is_isolated()),
+            [false, true, true, true, true]
+        );
+        assert_eq!(
+            all.map(|t| t.is_hardware_isolated()),
+            [false, false, true, true, true]
+        );
+        for t in all {
+            assert_eq!(IsolationType::from_hv(t.to_hv()).unwrap(), t);
+        }
+        assert!(IsolationType::from_hv(hvdef::HvPartitionIsolationType(0x7f)).is_err());
+    }
+
+    // Test: Classify each partition isolation configuration and each initial
+    //       page import type.
+    // Expected: Each configuration maps to its isolation type (SNP regardless
+    //       of its boot configuration) and only None is unisolated; only
+    //       shared imports are visible to the host.
+    #[test]
+    fn isolation_config_and_page_imports_classify() {
+        let snp = ProtoPartitionIsolation::Snp(SnpPartitionConfig::DirectBoot {
+            restricted_injection: false,
+        });
+        let configs = [
+            (ProtoPartitionIsolation::None, IsolationType::None),
+            (ProtoPartitionIsolation::Vbs, IsolationType::Vbs),
+            (snp, IsolationType::Snp),
+            (ProtoPartitionIsolation::Tdx, IsolationType::Tdx),
+            (ProtoPartitionIsolation::Cca, IsolationType::Cca),
+        ];
+        for (config, expected) in configs {
+            assert_eq!(config.isolation_type(), expected);
+            assert_eq!(config.is_isolated(), expected != IsolationType::None);
+        }
+
+        for import in [
+            InitialPageImportType::Normal,
+            InitialPageImportType::NormalUnmeasured,
+            InitialPageImportType::VpContext,
+            InitialPageImportType::Secrets,
+            InitialPageImportType::Cpuid,
+            InitialPageImportType::CpuidExtendedState,
+        ] {
+            assert_eq!(import.page_visibility(), PageVisibility::Exclusive);
+        }
+        assert_eq!(
+            InitialPageImportType::Shared.page_visibility(),
+            PageVisibility::Shared
+        );
+    }
+
+    // Test: Run a future that's already complete under a stop checker, then
+    //       a future that never completes, and request a stop while it waits.
+    // Expected: The complete future's result is returned; the waiting one
+    //       stays pending until the stop, which wakes it, and then fails with
+    //       a stop error. check() and is_stopping() report the stop.
+    #[test]
+    fn stop_request_wakes_and_ends_waiting_vp() {
+        let source = StopVpSource::new();
+        let mut stop = source.checker();
+        let wakes = Arc::new(CountWakes::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let done = pin!(stop.until_stop(async { 5 })).as_mut().poll(&mut cx);
+        assert!(matches!(done, Poll::Ready(Ok(5))));
+        assert!(stop.check().is_ok() && !source.is_stopping());
+
+        let mut waiting = Box::pin(stop.until_stop(std::future::pending::<()>()));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.count(), 0);
+
+        source.stop();
+        assert_eq!(wakes.count(), 1);
+        assert!(matches!(
+            waiting.as_mut().poll(&mut cx),
+            Poll::Ready(Err(VpStopped(())))
+        ));
+        drop(waiting);
+        assert!(stop.check().is_err() && source.is_stopping());
+        assert!(matches!(
+            VpHaltReason::from(stop.check().unwrap_err()),
+            VpHaltReason::Stop(_)
+        ));
+    }
+
+    // Test: Request a yield twice, wait for it, and request again; also wait
+    //       when no yield was requested.
+    // Expected: Only the first request needs a signal; waiting yields once
+    //       (waking itself so it runs again) and then completes; after that a
+    //       new request needs a signal again. Without a request, waiting
+    //       completes immediately.
+    #[test]
+    fn yield_request_yields_once() {
+        let needs_yield = NeedsYield::new();
+        let wakes = Arc::new(CountWakes::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(pin!(needs_yield.maybe_yield()).poll(&mut cx).is_ready());
+
+        assert!(needs_yield.request_yield());
+        assert!(!needs_yield.request_yield());
+        let mut yielding = pin!(needs_yield.maybe_yield());
+        assert!(yielding.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.count(), 1);
+        assert!(yielding.as_mut().poll(&mut cx).is_ready());
+
+        assert!(needs_yield.request_yield());
+    }
 }

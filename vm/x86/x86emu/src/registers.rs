@@ -104,12 +104,14 @@ impl From<Gp> for RegisterIndex {
 }
 
 pub(crate) fn bitness(cr0: u64, efer: u64, cs: SegmentRegister) -> Bitness {
-    if cr0 & x86defs::X64_CR0_PE != 0 {
-        if efer & x86defs::X64_EFER_LMA != 0 {
+    if x86defs::Cr0::from(cr0).pe() {
+        if x86defs::Efer::from(efer).lma() {
             if cs.attributes.long() {
                 Bitness::Bit64
-            } else {
+            } else if cs.attributes.default() {
                 Bitness::Bit32
+            } else {
+                Bitness::Bit16
             }
         } else {
             if cs.attributes.default() {

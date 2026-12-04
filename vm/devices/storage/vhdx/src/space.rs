@@ -809,6 +809,13 @@ impl FreeSpaceInner {
             trimmed_found += 1;
             let mapping = bat.get_block_mapping(block_number as u32);
 
+            // Abort restores the anchor before dropping TFP. Do not steal it
+            // before the original mapping has also been restored.
+            if mapping.transitioning_to_fully_present() {
+                hint = block_number + 1;
+                continue;
+            }
+
             // Block must be soft-anchored: unmapped/undefined state with non-zero file_megabyte.
             let state = mapping.bat_state();
             let is_unmapped = state == BatEntryState::Unmapped
@@ -989,21 +996,18 @@ impl DeferredReleases {
     /// promotion to the FreeSpaceTracker.
     pub fn drain_committed(&self, up_to_gen: u64) -> Vec<(u32, u64, u32, bool)> {
         let mut inner = self.inner.lock();
-        let mut drained = Vec::new();
-        inner.entries.retain(|&block, entry| {
-            if entry.committed_gen.is_some_and(|g| g <= up_to_gen) {
-                drained.push((
+        inner
+            .entries
+            .extract_if(|_, entry| entry.committed_gen.is_some_and(|g| g <= up_to_gen))
+            .map(|(block, entry)| {
+                (
                     block,
                     entry.release.file_offset,
                     entry.release.size,
                     entry.release.anchor,
-                ));
-                false // remove from map
-            } else {
-                true // keep
-            }
-        });
-        drained
+                )
+            })
+            .collect()
     }
 }
 
@@ -1202,6 +1206,38 @@ mod tests {
     use super::*;
     use crate::bat::BlockMapping;
     use crate::format::BatEntryState;
+
+    #[test]
+    fn deferred_releases_drain_committed_generations() {
+        let releases = DeferredReleases::new();
+        assert!(releases.drain_committed(u64::MAX).is_empty());
+
+        releases.insert(1, MB1, MB1 as u32, false);
+        releases.insert(2, 2 * MB1, 2 * MB1 as u32, true);
+        let first_gen = releases.stamp_uncommitted();
+        releases.insert(3, 4 * MB1, MB1 as u32, true);
+        let second_gen = releases.stamp_uncommitted();
+        releases.insert(4, 5 * MB1, MB1 as u32, false);
+
+        assert!(releases.drain_committed(first_gen - 1).is_empty());
+        let mut drained = releases.drain_committed(first_gen);
+        drained.sort_unstable();
+        assert_eq!(
+            drained,
+            vec![
+                (1, MB1, MB1 as u32, false),
+                (2, 2 * MB1, 2 * MB1 as u32, true)
+            ]
+        );
+        assert!(releases.drain_committed(first_gen).is_empty());
+        assert_eq!(
+            releases.drain_committed(second_gen + 1),
+            vec![(3, 4 * MB1, MB1 as u32, true)]
+        );
+        assert!(releases.drain_committed(u64::MAX).is_empty());
+        assert_eq!(releases.remove(4), Some(5 * MB1));
+        assert_eq!(releases.remove(4), None);
+    }
 
     // -- Bitmap unit tests --
 
@@ -1523,6 +1559,37 @@ mod tests {
         let inner = tracker.inner.lock();
         assert!(!inner.trimmed_blocks.bitmap.check_bit(5));
         assert_eq!(inner.trimmed_blocks.num_trimmed_blocks, 0);
+    }
+
+    #[test]
+    fn unanchor_skips_transitioning_block() {
+        let (tracker, _eof) = make_test_tracker(20, 2);
+        let bat = make_test_bat_with_anchored_block(2, 6, 16);
+        let original = bat.get_block_mapping(2);
+        bat.set_block_mapping(2, original.with_transitioning_to_fully_present(true));
+        bat.set_block_mapping(
+            3,
+            BlockMapping::new()
+                .with_bat_state(BatEntryState::Unmapped)
+                .with_file_megabyte(8),
+        );
+        tracker
+            .mark_trimmed_block(2, 6 * MB1, 2 * MB1 as u32)
+            .unwrap();
+        tracker
+            .mark_trimmed_block(3, 8 * MB1, 2 * MB1 as u32)
+            .unwrap();
+
+        assert_eq!(
+            tracker.find_and_unanchor_in_memory(&bat),
+            Some((8 * MB1, 3))
+        );
+        assert_eq!(tracker.find_and_unanchor_in_memory(&bat), None);
+        bat.set_block_mapping(2, original);
+        assert_eq!(
+            tracker.find_and_unanchor_in_memory(&bat),
+            Some((6 * MB1, 2))
+        );
     }
 
     #[test]
