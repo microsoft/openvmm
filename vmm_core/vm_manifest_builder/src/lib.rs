@@ -23,6 +23,10 @@ use chipset_resources::acpi_power_button::PowerButtonRpc;
 use chipset_resources::battery::BatteryDeviceHandleAArch64;
 use chipset_resources::battery::BatteryDeviceHandleX64;
 use chipset_resources::battery::HostBatteryUpdate;
+use chipset_resources::generation_id::GENERATION_ID_GPE0_BIT_X64;
+use chipset_resources::generation_id::GENERATION_ID_SPI_AARCH64;
+use chipset_resources::generation_id::GenerationIdDeviceHandle;
+use chipset_resources::generation_id::GenerationIdNotify;
 use chipset_resources::hyperv_guest_watchdog::DEFAULT_WDAT_PORT_BASE;
 use chipset_resources::hyperv_guest_watchdog::HyperVGuestWatchdogDeviceHandle;
 use chipset_resources::i440bx_host_pci_bridge::I440BX_HOST_PCI_BRIDGE_BDF;
@@ -95,6 +99,7 @@ pub struct VmManifestBuilder {
     uefi: Option<UefiManifest>,
     debugcon: Option<(Resource<SerialBackendHandle>, u16)>,
     vmbus: bool,
+    generation_id_recv: Option<mesh::Receiver<[u8; 16]>>,
 }
 
 /// Configuration for the Hyper-V UEFI helper device.
@@ -305,6 +310,7 @@ impl VmManifestBuilder {
             uefi: None,
             debugcon: None,
             vmbus,
+            generation_id_recv: None,
         }
     }
 
@@ -365,6 +371,22 @@ impl VmManifestBuilder {
     /// Enable the battery device.
     pub fn with_battery(mut self, battery_status_recv: mesh::Receiver<HostBatteryUpdate>) -> Self {
         self.battery_status_recv = Some(battery_status_recv);
+        self
+    }
+
+    /// Enable the VM Generation ID device, which receives new generation IDs
+    /// (e.g. when the VM is created from a snapshot) on `generation_id_recv`
+    /// and notifies the guest, which reseeds its RNG.
+    ///
+    /// - [`BaseChipsetType::HypervGen2Uefi`]: connects the channel to the UEFI
+    ///   helper device, which hosts the generation ID.
+    /// - [`BaseChipsetType::UnenlightenedLinuxDirect`] and
+    ///   [`BaseChipsetType::HyperVGen2LinuxDirect`]: adds a standalone
+    ///   generation ID device, whose buffer the platform maps and describes in
+    ///   the ACPI tables.
+    /// - Otherwise: ignored.
+    pub fn with_generation_id(mut self, generation_id_recv: mesh::Receiver<[u8; 16]>) -> Self {
+        self.generation_id_recv = Some(generation_id_recv);
         self
     }
 
@@ -486,6 +508,7 @@ impl VmManifestBuilder {
                 with_generic_isa_dma: false,
                 with_psp: false,
                 with_guest_watchdog: false,
+                with_generation_id: false,
                 acpi_power_button_gsi: None,
                 with_i440bx_host_pci_bridge: false,
                 dt_com_ports: [false; 4],
@@ -589,6 +612,9 @@ impl VmManifestBuilder {
                 if self.guest_watchdog {
                     result.attach_guest_watchdog();
                 }
+                if let Some(recv) = self.generation_id_recv {
+                    result.attach_generation_id(self.arch, recv);
+                }
             }
             BaseChipsetType::EnlightenedLinuxDirect => {
                 result.chipset = BaseChipsetManifest {
@@ -682,10 +708,15 @@ impl VmManifestBuilder {
                     if self.ipmi_kcs {
                         result.attach_ipmi_kcs(self.arch);
                     }
-                    result.attach_uefi(
-                        self.uefi
-                            .expect("must have called .with_uefi to enable uefi"),
-                    );
+                    let mut uefi = self
+                        .uefi
+                        .expect("must have called .with_uefi to enable uefi");
+                    if let Some(recv) = self.generation_id_recv {
+                        uefi.generation_id_recv = recv;
+                    }
+                    result.attach_uefi(uefi);
+                } else if let Some(recv) = self.generation_id_recv {
+                    result.attach_generation_id(self.arch, recv);
                 }
             }
             BaseChipsetType::HclHost => {
@@ -836,6 +867,30 @@ impl VmChipsetResult {
             pci_bus_name: LEGACY_CHIPSET_PCI_BUS_NAME.to_string(),
             bdf: PIIX4_PCI_ISA_BRIDGE_BDF,
         });
+        self
+    }
+
+    fn attach_generation_id(
+        &mut self,
+        arch: MachineArch,
+        generation_id_recv: mesh::Receiver<[u8; 16]>,
+    ) -> &mut Self {
+        let mut initial_generation_id = [0; 16];
+        getrandom::fill(&mut initial_generation_id).expect("rng failure");
+        let notify = match arch {
+            MachineArch::X86_64 => GenerationIdNotify::Gpe0(GENERATION_ID_GPE0_BIT_X64),
+            MachineArch::Aarch64 => GenerationIdNotify::Irq(GENERATION_ID_SPI_AARCH64),
+        };
+        self.chipset_devices.push(ChipsetDeviceHandle {
+            name: "generation_id".to_owned(),
+            resource: GenerationIdDeviceHandle {
+                initial_generation_id,
+                generation_id_recv,
+                notify,
+            }
+            .into_resource(),
+        });
+        self.capabilities.with_generation_id = true;
         self
     }
 
@@ -1373,6 +1428,26 @@ mod tests {
     fn ipmi_kcs_rejects_non_uefi_boot() {
         let _ = VmManifestBuilder::new(BaseChipsetType::HyperVGen2LinuxDirect, MachineArch::X86_64)
             .with_ipmi_kcs();
+    }
+
+    #[test]
+    fn generation_id_attaches_standalone_device_only_for_direct_boot() {
+        let count = |builder: VmManifestBuilder| {
+            builder
+                .with_generation_id(mesh::channel().1)
+                .build()
+                .unwrap()
+                .chipset_devices
+                .iter()
+                .filter(|device| device.resource.id() == "generation_id")
+                .count()
+        };
+        let direct = |arch| VmManifestBuilder::new(BaseChipsetType::HyperVGen2LinuxDirect, arch);
+
+        assert_eq!(count(direct(MachineArch::X86_64)), 1);
+        assert_eq!(count(direct(MachineArch::Aarch64)), 1);
+        // UEFI hosts the generation ID in the UEFI device instead.
+        assert_eq!(count(uefi_builder(MachineArch::X86_64)), 0);
     }
 
     #[test]
