@@ -36,6 +36,7 @@ use cli_args::EndpointConfigCli;
 use cli_args::IgvmPersonalityCli;
 use cli_args::NicConfigCli;
 use cli_args::ProvisionCondition;
+use cli_args::RestoreKindCli;
 use cli_args::SerialConfigCli;
 use cli_args::TpmVersionCli;
 use cli_args::UefiConsoleModeCli;
@@ -3075,9 +3076,16 @@ async fn run_control_inner(
     let vm_worker = {
         let vm_host = mesh.make_host("vm", opt.log_file.clone()).await?;
 
-        let (shared_memory, saved_state) = if let Some(snapshot_dir) = &opt.restore_snapshot {
-            let (fd, state_msg) = prepare_snapshot_restore(snapshot_dir, &opt)?;
-            (Some(fd), Some(state_msg))
+        let (shared_memory, restore) = if let Some(restore) = &opt.restore {
+            let (fd, saved_state) = prepare_snapshot_restore(&restore.path, &opt)?;
+            let kind = match restore.kind {
+                RestoreKindCli::SameVm => openvmm_defs::worker::RestoreKind::SameVm,
+                RestoreKindCli::Clone => openvmm_defs::worker::RestoreKind::Clone,
+            };
+            (
+                Some(fd),
+                Some(openvmm_defs::worker::RestoreParameters { saved_state, kind }),
+            )
         } else {
             let shared_memory = opt
                 .memory_backing_file()
@@ -3094,7 +3102,7 @@ async fn run_control_inner(
         let params = VmWorkerParameters {
             hypervisor,
             cfg: vm_config,
-            saved_state,
+            restore,
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
@@ -3105,7 +3113,7 @@ async fn run_control_inner(
             .context("failed to launch vm worker")?
     };
 
-    if opt.restore_snapshot.is_some() {
+    if opt.restore.is_some() {
         tracing::info!("restoring VM from snapshot");
     }
 
@@ -3316,7 +3324,7 @@ mod tests {
     use vm_resource::ResourceId;
 
     /// The same boot flags give the same ACPI power button with and without
-    /// `--restore-snapshot`.
+    /// `--restore`.
     #[test]
     fn restore_builds_the_acpi_power_button_of_its_boot_command_line() {
         DefaultPool::run_with(async |driver| {
@@ -3330,7 +3338,10 @@ mod tests {
             let initrd = file("initrd");
             let uefi = format!("--uefi=firmware={}", file("firmware"));
             // The config build does not read the snapshot directory.
-            let snapshot = temp_dir.path().join("snapshot");
+            let restore_options = format!(
+                "path={},kind=same-vm",
+                temp_dir.path().join("snapshot").display()
+            );
             let linux = ["--kernel", kernel.as_str(), "--initrd", initrd.as_str()];
 
             for (boot, has_button) in [
@@ -3342,7 +3353,7 @@ mod tests {
                     let mut args = vec!["openvmm", "--single-process"];
                     args.extend(&boot);
                     if restore {
-                        args.extend(["--restore-snapshot", snapshot.to_str().unwrap()]);
+                        args.extend(["--restore", restore_options.as_str()]);
                     }
                     let opt = Options::try_parse_from(&args).unwrap();
                     let mesh = VmmMesh::new(&driver, true).unwrap();
