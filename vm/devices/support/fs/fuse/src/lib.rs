@@ -194,6 +194,8 @@ pub trait Fuse {
 
     /// Closes an open file.
     ///
+    /// The session also calls this when it cannot deliver an `open` or `create` reply.
+    ///
     /// If not implemented, this call will succeed. Won't be called if `open`
     /// returned `ENOSYS` (the default).
     fn release(&self, _request: &Request, _arg: &fuse_release_in) -> lx::Result<()> {
@@ -281,6 +283,8 @@ pub trait Fuse {
     }
 
     /// Closes a directory.
+    ///
+    /// The session also calls this when it cannot deliver an `open_dir` reply.
     ///
     /// If not implemented, this call will succeed. Won't be called if `opendir`
     /// returned ENOSYS (the default).
