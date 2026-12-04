@@ -175,27 +175,42 @@ struct StagingDirectory {
 
 impl StagingDirectory {
     fn create(parent: &Path, destination: &Path) -> anyhow::Result<Self> {
+        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        Self::create_with_sequence(parent, destination, sequence)
+    }
+
+    fn create_with_sequence(
+        parent: &Path,
+        destination: &Path,
+        sequence: u64,
+    ) -> anyhow::Result<Self> {
         // The staging directory's name starts with at most this many bytes of
         // the destination's name, so that it stays within the 255-byte limit
         // of common file systems even when the destination's name reaches it.
         const NAME_PREFIX_LIMIT: usize = 64;
 
-        let destination_name = destination
+        let destination_file_name = destination
             .file_name()
-            .context("snapshot destination must name a directory")?
-            .to_string_lossy();
+            .context("snapshot destination must name a directory")?;
+        let destination_name = destination_file_name.to_string_lossy();
         let mut prefix_length = destination_name.len().min(NAME_PREFIX_LIMIT);
         while !destination_name.is_char_boundary(prefix_length) {
             prefix_length -= 1;
         }
         let name_prefix = &destination_name[..prefix_length];
-        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
 
         for attempt in 0..100_u32 {
-            let path = parent.join(format!(
+            let name = format!(
                 ".{name_prefix}.staging-{}-{sequence}-{attempt}",
                 std::process::id()
-            ));
+            );
+            // A destination can be named like one of its own staging
+            // directories. Staging there would expose the snapshot before its
+            // publication, which would then fail and delete it.
+            if std::ffi::OsStr::new(&name) == destination_file_name {
+                continue;
+            }
+            let path = parent.join(name);
             match create_private_directory(&path) {
                 Ok(()) => {
                     return Ok(Self { path: Some(path) });
@@ -458,6 +473,22 @@ mod tests {
         write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap();
 
         assert!(snap_dir.join(MEMORY_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn staging_directory_is_never_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first staging directory for this destination would have the
+        // destination's own name.
+        let destination = dir.path().join(format!(
+            "{}.staging-{}-7-0",
+            ".".repeat(65),
+            std::process::id()
+        ));
+
+        let staging = StagingDirectory::create_with_sequence(dir.path(), &destination, 7).unwrap();
+        assert_ne!(staging.path(), destination);
+        assert!(!destination.exists());
     }
 
     #[test]
