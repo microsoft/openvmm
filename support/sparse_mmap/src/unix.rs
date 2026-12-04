@@ -515,6 +515,25 @@ pub fn alloc_shared_memory(size: usize, name: &str) -> io::Result<OwnedFd> {
     Ok(fd.into())
 }
 
+/// Discards shared file backing while retaining every mapped view.
+#[cfg(target_os = "linux")]
+pub fn discard_shared_memory(file: impl AsFd, offset: u64, len: u64) -> io::Result<()> {
+    let offset = libc::off_t::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let len = libc::off_t::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
+    offset.checked_add(len).ok_or(io::ErrorKind::InvalidInput)?;
+    // SAFETY: fallocate does not access userspace pointers and borrows the fd.
+    unsafe {
+        libc::fallocate(
+            file.as_fd().as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset,
+            len,
+        )
+        .syscall_result()?;
+    }
+    Ok(())
+}
+
 /// Allocates a hugetlb mappable shared memory object of `size` bytes.
 ///
 /// If `hugepage_size` is specified, it is encoded in the memfd flags using
