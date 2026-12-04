@@ -10,6 +10,7 @@ use super::MANIFEST_VERSION;
 use super::SnapshotManifest;
 use super::file::MANIFEST_FILE;
 use super::file::STATE_FILE;
+use super::fs::RenamedDirectory;
 use super::fs::copy_exact;
 use super::fs::create_private_directory;
 use super::fs::ensure_path_absent;
@@ -115,17 +116,18 @@ fn write_snapshot_with_memory_publication(
     memory_file: &std::fs::File,
 ) -> Result<(), SnapshotWriteError> {
     let mut staging = stage_snapshot(dir, manifest, saved_state_bytes, memory_file)?;
-    if let Err(error) =
-        ensure_path_absent(dir, "snapshot destination").and_then(|()| staging.publish(dir))
-    {
-        return Err(staging.rollback(error));
-    }
+    let renamed =
+        match ensure_path_absent(dir, "snapshot destination").and_then(|()| staging.publish(dir)) {
+            Ok(renamed) => renamed,
+            Err(error) => return Err(staging.rollback(error)),
+        };
 
-    let parent = snapshot_parent(dir);
-    sync_directory(parent).map_err(|error| SnapshotWriteError::Committed {
-        path: dir.to_owned(),
-        error,
-    })?;
+    renamed
+        .sync()
+        .map_err(|error| SnapshotWriteError::Committed {
+            path: dir.to_owned(),
+            error,
+        })?;
     Ok(())
 }
 
@@ -223,9 +225,9 @@ impl StagingDirectory {
         self.path.as_deref().expect("staging path is present")
     }
 
-    fn publish(&mut self, destination: &Path) -> anyhow::Result<()> {
+    fn publish(&mut self, destination: &Path) -> anyhow::Result<RenamedDirectory> {
         let staging_path = self.path();
-        rename_no_replace(staging_path, destination).with_context(|| {
+        let renamed = rename_no_replace(staging_path, destination).with_context(|| {
             format!(
                 "failed to publish snapshot {} to {}",
                 staging_path.display(),
@@ -233,7 +235,7 @@ impl StagingDirectory {
             )
         })?;
         self.path = None;
-        Ok(())
+        Ok(renamed)
     }
 
     fn rollback(mut self, error: anyhow::Error) -> SnapshotWriteError {
@@ -428,6 +430,29 @@ mod staging_tests {
         assert!(!error.is_committed());
         assert!(!staging_path.exists());
         assert!(std::fs::read_dir(&snap_dir).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_flushes_the_directory_that_it_renamed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let snap_dir = parent.join("snap");
+        let memory_path = dir.path().join("memory.bin");
+        std::fs::write(&memory_path, vec![0x5a_u8; 1024]).unwrap();
+        let memory_file = std::fs::File::open(&memory_path).unwrap();
+        let mut staging =
+            stage_snapshot(&snap_dir, &test_manifest(), b"state", &memory_file).unwrap();
+        let renamed = staging.publish(&snap_dir).unwrap();
+
+        // Another process moves the parent away between the rename and its
+        // flush, so that the parent's path no longer leads to it.
+        let moved = dir.path().join("moved");
+        std::fs::rename(&parent, &moved).unwrap();
+
+        renamed.sync().unwrap();
+        assert!(moved.join("snap").join(MANIFEST_FILE.name).exists());
     }
 
     #[test]
