@@ -1,136 +1,427 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Writing VM snapshots to a directory.
+//! Snapshot publication. Artifacts are written and flushed in a private
+//! staging directory next to the destination, which is then renamed into
+//! place in one operation; failures roll back and clean up the staging
+//! directory.
 
+use super::MANIFEST_VERSION;
 use super::SnapshotManifest;
+use super::fs::copy_exact;
+use super::fs::create_private_directory;
+use super::fs::ensure_path_absent;
+use super::fs::open_regular_file;
+use super::fs::path_exists;
+use super::fs::rename_no_replace;
+use super::fs::snapshot_parent;
+use super::fs::sync_directory;
+use super::fs::validate_directory;
+use super::fs::write_bytes;
 use anyhow::Context;
-use std::io;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+const MANIFEST_FILE_NAME: &str = "manifest.bin";
+const STATE_FILE_NAME: &str = "state.bin";
+const MEMORY_FILE_NAME: &str = "memory.bin";
+
+static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Checks that `dir` can receive a new snapshot. The destination must not
 /// exist yet, so existing data is never overwritten or deleted.
 pub fn check_snapshot_destination(dir: &Path) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(_) => anyhow::bail!("snapshot destination {} already exists", dir.display()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err)
             .with_context(|| format!("failed to access snapshot destination {}", dir.display())),
     }
 }
 
-/// Removes the files and directory created by a partially written snapshot
-/// unless disarmed.
-struct SnapshotCleanup {
-    files: Vec<PathBuf>,
-    dir: Option<PathBuf>,
+/// Error publishing a snapshot.
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotWriteError {
+    /// Nothing was published at the final destination.
+    #[error(transparent)]
+    BeforeCommit(#[from] anyhow::Error),
+    /// The directory rename committed, but its parent could not be flushed.
+    #[error("snapshot committed to {path:?}, but flushing its parent directory failed: {error:#}")]
+    Committed {
+        /// Final committed snapshot path.
+        path: PathBuf,
+        /// Parent-directory flush failure.
+        #[source]
+        error: anyhow::Error,
+    },
 }
 
-impl SnapshotCleanup {
-    fn disarm(mut self) {
-        self.files.clear();
-        self.dir = None;
+impl SnapshotWriteError {
+    /// Returns whether the final snapshot directory has been published.
+    pub fn is_committed(&self) -> bool {
+        matches!(self, Self::Committed { .. })
     }
-}
-
-impl Drop for SnapshotCleanup {
-    fn drop(&mut self) {
-        // Remove in reverse creation order so the manifest, if present, goes
-        // first and a partially cleaned directory never looks complete.
-        for file in self.files.iter().rev() {
-            if let Err(err) = std::fs::remove_file(file) {
-                if err.kind() != io::ErrorKind::NotFound {
-                    tracing::warn!(
-                        path = %file.display(),
-                        error = &err as &dyn std::error::Error,
-                        "failed to clean up partial snapshot file"
-                    );
-                }
-            }
-        }
-        if let Some(dir) = &self.dir {
-            // Only removes the directory if it is empty.
-            let _ = std::fs::remove_dir(dir);
-        }
-    }
-}
-
-/// Creates `path`, which must not exist, writes `data` to it and flushes it to
-/// disk. Registers `path` for cleanup once the file has been created.
-fn write_synced(cleanup: &mut SnapshotCleanup, path: &Path, data: &[u8]) -> anyhow::Result<()> {
-    let mut file = fs_err::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    cleanup.files.push(path.to_owned());
-    file.write_all(data)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 /// Write a snapshot to the given directory.
 ///
-/// The directory must not exist; it is created by this call, along with any
-/// missing parent directories. The snapshot consists of:
+/// The final directory must not already exist. The snapshot consists of:
 /// - `manifest.bin` — protobuf-encoded [`SnapshotManifest`]
 /// - `state.bin` — raw device saved-state bytes
-/// - `memory.bin` — hard link to the memory backing file
+/// - `memory.bin` — private copy of the memory backing file
 ///
-/// `state.bin` and `memory.bin` are written first and `manifest.bin` last,
-/// each flushed to disk, so the presence of `manifest.bin` indicates that the
-/// snapshot was written completely. On failure, the directory and the files
-/// created by this call are removed.
+/// The files are written and flushed in a unique sibling staging directory.
+/// The completed staging directory is then renamed to `dir` in one operation.
 pub fn write_snapshot(
     dir: &Path,
     manifest: &SnapshotManifest,
     saved_state_bytes: &[u8],
     memory_file_path: &Path,
-) -> anyhow::Result<()> {
-    check_snapshot_destination(dir)?;
-    if let Some(parent) = dir.parent() {
-        fs_err::create_dir_all(parent)?;
+) -> Result<(), SnapshotWriteError> {
+    let memory_file = open_regular_file(memory_file_path, "memory backing file")?;
+    write_snapshot_from_memory_file(dir, manifest, saved_state_bytes, &memory_file)
+}
+
+/// Writes a snapshot from the exact open file handle backing guest RAM.
+///
+/// Capture callers should prefer this over [`write_snapshot`] so replacing the
+/// backing pathname cannot substitute different bytes after VM construction.
+pub fn write_snapshot_from_memory_file(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory_file: &std::fs::File,
+) -> Result<(), SnapshotWriteError> {
+    write_snapshot_with_memory_publication(dir, manifest, saved_state_bytes, memory_file)
+}
+
+fn write_snapshot_with_memory_publication(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory_file: &std::fs::File,
+) -> Result<(), SnapshotWriteError> {
+    let mut staging = stage_snapshot(dir, manifest, saved_state_bytes, memory_file)?;
+    if let Err(error) =
+        ensure_path_absent(dir, "snapshot destination").and_then(|()| staging.publish(dir))
+    {
+        return Err(staging.rollback(error));
     }
-    // Creating the directory claims the destination, so a concurrent save to
-    // the same destination fails here.
-    fs_err::create_dir(dir)?;
-    let mut cleanup = SnapshotCleanup {
-        files: Vec::new(),
-        dir: Some(dir.to_owned()),
-    };
 
-    // Write device state.
-    write_synced(&mut cleanup, &dir.join("state.bin"), saved_state_bytes)
-        .context("failed to write state.bin")?;
+    let parent = snapshot_parent(dir);
+    sync_directory(parent).map_err(|error| SnapshotWriteError::Committed {
+        path: dir.to_owned(),
+        error,
+    })?;
+    Ok(())
+}
 
-    // Hard-link memory.bin to the backing file.
-    let memory_bin_path = dir.join("memory.bin");
-    let canonical_source = fs_err::canonicalize(memory_file_path)?;
-    if let Err(err) = std::fs::hard_link(&canonical_source, &memory_bin_path) {
-        if err.kind() == io::ErrorKind::CrossesDevices {
-            anyhow::bail!(
-                "memory backing file ({}) must be on the same filesystem as the snapshot \
-                 directory ({})",
-                memory_file_path.display(),
-                dir.display(),
+fn stage_snapshot(
+    dir: &Path,
+    manifest: &SnapshotManifest,
+    saved_state_bytes: &[u8],
+    memory_file: &std::fs::File,
+) -> Result<StagingDirectory, SnapshotWriteError> {
+    if manifest.version != MANIFEST_VERSION {
+        return Err(anyhow::anyhow!(
+            "snapshot manifest version {} is not supported for writing (expected {})",
+            manifest.version,
+            MANIFEST_VERSION,
+        )
+        .into());
+    }
+
+    let parent = snapshot_parent(dir);
+    validate_directory(parent, "snapshot parent directory")?;
+    ensure_path_absent(dir, "snapshot destination")?;
+
+    let staging = StagingDirectory::create(parent, dir)?;
+    let state_path = staging.path().join(STATE_FILE_NAME);
+    let memory_path = staging.path().join(MEMORY_FILE_NAME);
+    let manifest_path = staging.path().join(MANIFEST_FILE_NAME);
+
+    let result = (|| -> anyhow::Result<()> {
+        write_bytes(&state_path, saved_state_bytes, "saved state")?;
+        copy_exact(
+            memory_file,
+            &memory_path,
+            manifest.memory_size_bytes,
+            "memory backing file",
+            "snapshot memory",
+        )?;
+        let manifest_bytes = mesh::payload::encode(manifest.clone());
+        write_bytes(&manifest_path, &manifest_bytes, "snapshot manifest")?;
+        sync_directory(staging.path())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(staging),
+        Err(error) => Err(staging.rollback(error)),
+    }
+}
+
+struct StagingDirectory {
+    path: Option<PathBuf>,
+}
+
+impl StagingDirectory {
+    fn create(parent: &Path, destination: &Path) -> anyhow::Result<Self> {
+        let destination_name = destination
+            .file_name()
+            .context("snapshot destination must name a directory")?
+            .to_string_lossy();
+        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+
+        for attempt in 0..100_u32 {
+            let path = parent.join(format!(
+                ".{destination_name}.staging-{}-{sequence}-{attempt}",
+                std::process::id()
+            ));
+            match create_private_directory(&path) {
+                Ok(()) => {
+                    return Ok(Self { path: Some(path) });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to create staging directory {}", path.display())
+                    });
+                }
+            }
+        }
+
+        anyhow::bail!(
+            "failed to allocate a unique snapshot staging directory in {}",
+            parent.display()
+        )
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("staging path is present")
+    }
+
+    fn publish(&mut self, destination: &Path) -> anyhow::Result<()> {
+        let staging_path = self.path();
+        rename_no_replace(staging_path, destination).with_context(|| {
+            format!(
+                "failed to publish snapshot {} to {}",
+                staging_path.display(),
+                destination.display()
+            )
+        })?;
+        self.path = None;
+        Ok(())
+    }
+
+    fn rollback(mut self, error: anyhow::Error) -> SnapshotWriteError {
+        if let Err(cleanup_error) = self.remove_staging_directory() {
+            tracing::warn!(
+                error = cleanup_error.as_ref() as &dyn std::error::Error,
+                "failed to remove independent snapshot staging artifacts"
             );
         }
-        return Err(err).with_context(|| {
-            format!(
-                "failed to hard-link {} -> {}",
-                canonical_source.display(),
-                memory_bin_path.display()
-            )
-        });
+        SnapshotWriteError::BeforeCommit(error)
     }
-    cleanup.files.push(memory_bin_path);
 
-    // Write the manifest last.
-    let manifest_bytes = mesh::payload::encode(manifest.clone());
-    write_synced(&mut cleanup, &dir.join("manifest.bin"), &manifest_bytes)
-        .context("failed to write manifest.bin")?;
+    fn remove_staging_directory(&mut self) -> anyhow::Result<()> {
+        let Some(path) = self.path.as_ref() else {
+            return Ok(());
+        };
+        let parent = snapshot_parent(path).to_owned();
+        match fs_err::remove_dir_all(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to remove staging directory {}", path.display())
+                });
+            }
+        }
+        anyhow::ensure!(
+            !path_exists(path)?,
+            "snapshot staging directory still exists after removal: {}",
+            path.display()
+        );
+        sync_directory(&parent).context("failed to flush snapshot staging cleanup")?;
+        self.path = None;
+        Ok(())
+    }
+}
 
-    cleanup.disarm();
-    Ok(())
+impl Drop for StagingDirectory {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            if let Err(error) = fs_err::remove_dir_all(path) {
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    path = %path.display(),
+                    "failed to remove dropped snapshot staging directory"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::test_manifest;
+    use super::*;
+    use test_with_tracing::test;
+
+    #[test]
+    fn write_snapshot_rejects_missing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("a").join("b").join("c");
+
+        let mem_path = dir.path().join("memory.bin");
+        std::fs::write(&mem_path, vec![0_u8; 1024]).unwrap();
+
+        let err = write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap_err();
+        assert!(!err.is_committed());
+        assert!(err.to_string().contains("snapshot parent directory"));
+        assert!(!snap_dir.exists());
+    }
+
+    #[test]
+    fn write_snapshot_copies_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let mem_path = dir.path().join("memory.bin");
+        std::fs::write(&mem_path, b"SAMEFILE").unwrap();
+
+        let mut manifest = test_manifest();
+        manifest.memory_size_bytes = 8;
+        write_snapshot(&snap_dir, &manifest, b"state", &mem_path).unwrap();
+        std::fs::write(&mem_path, b"MODIFIED").unwrap();
+
+        assert_eq!(
+            std::fs::read(snap_dir.join(MEMORY_FILE_NAME)).unwrap(),
+            b"SAMEFILE"
+        );
+    }
+
+    #[test]
+    fn exact_memory_handle_survives_path_replacement_before_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let mem_path = dir.path().join("memory.bin");
+        let moved_path = dir.path().join("mapped-memory.bin");
+        std::fs::write(&mem_path, vec![0x5a_u8; 1024]).unwrap();
+        let memory_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&mem_path)
+            .unwrap();
+        std::fs::rename(&mem_path, &moved_path).unwrap();
+        std::fs::write(&mem_path, vec![0xa5_u8; 1024]).unwrap();
+
+        write_snapshot_from_memory_file(&snap_dir, &test_manifest(), b"state", &memory_file)
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(snap_dir.join(MEMORY_FILE_NAME)).unwrap(),
+            vec![0x5a_u8; 1024]
+        );
+    }
+
+    #[test]
+    fn write_snapshot_rejects_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        std::fs::create_dir(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("sentinel"), b"keep").unwrap();
+        let mem_path = dir.path().join("memory.bin");
+        std::fs::write(&mem_path, vec![0_u8; 1024]).unwrap();
+
+        let err = write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+        assert_eq!(std::fs::read(snap_dir.join("sentinel")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn publish_does_not_replace_destination_created_after_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let mut staging = StagingDirectory::create(dir.path(), &snap_dir).unwrap();
+        std::fs::create_dir(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("sentinel"), b"keep").unwrap();
+
+        assert!(staging.publish(&snap_dir).is_err());
+        assert_eq!(std::fs::read(snap_dir.join("sentinel")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn publish_does_not_replace_empty_destination_created_after_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let memory_path = dir.path().join("memory.bin");
+        std::fs::write(&memory_path, vec![0x5a_u8; 1024]).unwrap();
+        let memory_file = std::fs::File::open(&memory_path).unwrap();
+        let mut staging =
+            stage_snapshot(&snap_dir, &test_manifest(), b"state", &memory_file).unwrap();
+        let staging_path = staging.path().to_owned();
+
+        // Another process creates the destination, empty, after the
+        // publisher's last check that it is absent. A plain rename would
+        // replace it with the snapshot.
+        std::fs::create_dir(&snap_dir).unwrap();
+        let publish_error = staging.publish(&snap_dir).unwrap_err();
+        let error = staging.rollback(publish_error);
+
+        assert!(!error.is_committed());
+        assert!(!staging_path.exists());
+        assert!(std::fs::read_dir(&snap_dir).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn snapshots_are_published_under_long_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // Exceed the legacy Win32 limits of directory and file paths.
+        let mut parent = dir.path().to_owned();
+        while parent.as_os_str().len() <= 320 {
+            parent.push("long-snapshot-path-component");
+        }
+        std::fs::create_dir_all(&parent).unwrap();
+        let memory_path = parent.join("memory-source.bin");
+        std::fs::write(&memory_path, vec![0xa5_u8; 1024]).unwrap();
+        let snap_dir = parent.join("snap");
+
+        write_snapshot(&snap_dir, &test_manifest(), b"state", &memory_path).unwrap();
+
+        assert_eq!(
+            std::fs::read(snap_dir.join(MEMORY_FILE_NAME)).unwrap(),
+            vec![0xa5_u8; 1024]
+        );
+        assert_eq!(
+            std::fs::read(snap_dir.join(STATE_FILE_NAME)).unwrap(),
+            b"state"
+        );
+        let mut entries: Vec<_> = std::fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["memory-source.bin", "snap"]);
+    }
+
+    #[test]
+    fn write_snapshot_rejects_oversized_memory_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let mem_path = dir.path().join("memory.bin");
+        std::fs::write(&mem_path, vec![0_u8; 1025]).unwrap();
+
+        let err = write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap_err();
+        assert!(err.to_string().contains("doesn't match manifest"));
+        assert!(!snap_dir.exists());
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("staging")
+        }));
+    }
 }
