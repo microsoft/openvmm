@@ -682,6 +682,77 @@ mod tests {
     }
 
     #[test]
+    fn pcie_hotplug_slots_use_distinct_event_devices() {
+        let slots = [
+            PcieHotplugSlot {
+                index: 0,
+                bridge_index: 0,
+                port_devfn: 8,
+                gsi: 18,
+                mmio_base: 0xfed8_1000,
+            },
+            PcieHotplugSlot {
+                index: 1,
+                bridge_index: 0,
+                port_devfn: 16,
+                gsi: 19,
+                mmio_base: 0xfed8_2000,
+            },
+            PcieHotplugSlot {
+                index: 2,
+                bridge_index: 1,
+                port_devfn: 8,
+                gsi: 20,
+                mmio_base: 0xfed8_3000,
+            },
+        ];
+        let mut ssdt = Ssdt::new();
+        ssdt.add_pcie_with_hotplug_slots(test_pcie_entry(None), &slots);
+        let bytes = ssdt.to_bytes();
+        for (port, slot, register) in [
+            (
+                &b"\\PCI0.RP00"[..],
+                &b"\\PCI0.RP00.SL00"[..],
+                &b"\\_SB.PHPE.EJCT"[..],
+            ),
+            (b"\\PCI0.R001", b"\\PCI0.R001.SL00", b"\\_SB.H001.EJCT"),
+        ] {
+            for (path, value) in [(port, 0), (slot, 3)] {
+                assert!(contains_bytes(
+                    &bytes,
+                    &NotifyOp {
+                        object: encode_name(path),
+                        value: encode_integer(value),
+                    }
+                    .to_bytes(),
+                ));
+            }
+            assert!(contains_bytes(
+                &bytes,
+                &StoreOp {
+                    source: encode_integer(1),
+                    destination: encode_name(register),
+                }
+                .to_bytes(),
+            ));
+        }
+        assert!(!contains_bytes(&bytes, b"H002"));
+
+        let mut ssdt = Ssdt::new();
+        ssdt.add_pcie_with_hotplug_slots(
+            PcieHostBridgeEntry {
+                index: 1,
+                ..test_pcie_entry(None)
+            },
+            &slots,
+        );
+        let bytes = ssdt.to_bytes();
+        assert!(contains_bytes(&bytes, &encode_name(b"\\PCI1.R002.SL00"),));
+        assert!(!contains_bytes(&bytes, b"PHPE"));
+        assert!(!contains_bytes(&bytes, b"H001"));
+    }
+
+    #[test]
     fn pcie_osc_masks_native_hotplug_only_with_acpi_slot() {
         let slot = PcieHotplugSlot {
             index: 0,

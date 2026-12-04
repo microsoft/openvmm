@@ -152,7 +152,7 @@ mod tests {
             v2m_spi_count: Some(64),
             smmu_count: 2,
             virtio_mmio_count: 2,
-            acpi_hotplug_port_count: 1,
+            acpi_hotplug_port_count: 2,
         })
         .unwrap();
 
@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(result.smmu[1].evtq_intid, 925);
         assert_eq!(result.smmu[1].gerr_intid, 924);
         assert_eq!(result.virtio_mmio_spi_base, Some(922));
-        assert_eq!(result.pcie_hotplug_intids, [921]);
+        assert_eq!(result.pcie_hotplug_intids, [921, 920]);
     }
 
     #[test]
