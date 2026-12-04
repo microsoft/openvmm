@@ -65,7 +65,7 @@ pub struct ManaQueryDeviceCfgReq {
 }
 
 #[repr(C)]
-#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+#[derive(Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct ManaQueryDeviceCfgResp {
     pub pf_cap_flags1: BasicNicDriverFlags,
     pub pf_cap_flags2: u64,
@@ -79,23 +79,6 @@ pub struct ManaQueryDeviceCfgResp {
     pub adapter_mtu: u16,
     pub reserved2: u16,
     pub adapter_link_speed_mbps: u32,
-}
-
-impl std::fmt::Debug for ManaQueryDeviceCfgResp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ManaQueryDeviceCfgResp")
-            .field("pf_cap_flags1", &self.pf_cap_flags1)
-            .field("pf_cap_flags2", &self.pf_cap_flags2)
-            .field("pf_cap_flags3", &self.pf_cap_flags3)
-            .field("pf_cap_flags4", &self.pf_cap_flags4)
-            .field("max_num_vports", &self.max_num_vports)
-            .field("reserved", &self.reserved)
-            .field("max_num_eqs", &self.max_num_eqs)
-            .field("adapter_mtu", &self.adapter_mtu)
-            .field("reserved2", &self.reserved2)
-            .field("adapter_link_speed_mbps", &self.adapter_link_speed_mbps)
-            .finish()
-    }
 }
 
 impl ManaQueryDeviceCfgResp {

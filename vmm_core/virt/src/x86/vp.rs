@@ -987,7 +987,7 @@ impl Debug for Apic {
         f.debug_struct("Apic")
             .field("apic_base", &format_args!("{:#x}", apic_base))
             .field("registers", &format_args!("{:#x?}", registers))
-            .field("registers", &format_args!("{:#x?}", auto_eoi))
+            .field("auto_eoi", &format_args!("{:#x?}", auto_eoi))
             .finish()
     }
 }

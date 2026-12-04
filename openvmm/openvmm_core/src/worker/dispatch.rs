@@ -4678,6 +4678,7 @@ impl LoadedVm {
     }
 
     async fn reset(&mut self, reload_firmware: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(self.inner.partition.supports_reset(), "reset not supported");
         let resume = self.pause().await;
 
         self.state_units.reset().await?;

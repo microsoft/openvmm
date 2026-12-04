@@ -529,7 +529,7 @@ impl RetranslateInterruptsList {
         };
 
         for route in routes {
-            if device_id.is_none() || device_id == Some(route.device_id()) {
+            if device_id.is_none_or(|device_id| device_id == route.device_id()) {
                 route.retranslate();
             }
         }

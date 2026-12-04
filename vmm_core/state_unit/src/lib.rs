@@ -987,15 +987,6 @@ pub struct SpawnedUnit<T> {
     task: Task<T>,
 }
 
-impl<T> Debug for SpawnedUnit<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpawnedUnit")
-            .field("handle", &self.handle)
-            .field("task", &self.task)
-            .finish()
-    }
-}
-
 impl<T> SpawnedUnit<T> {
     /// Removes the unit and returns it.
     pub async fn remove(self) -> T {

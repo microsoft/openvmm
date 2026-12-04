@@ -22,7 +22,6 @@ use hvdef::HV_REFERENCE_TSC_SEQUENCE_INVALID;
 use hvdef::HvError;
 use hvdef::HvMapGpaFlags;
 use hvdef::HvRegisterVpAssistPage;
-use hvdef::HvVpVtlControl;
 use hvdef::HvVtlEntryReason;
 use hvdef::Vtl;
 use inspect::Inspect;
@@ -435,29 +434,25 @@ impl ProcessorVtlHv {
 
     /// Get the register values to restore on vtl return
     pub fn return_registers(&self) -> [u64; 2] {
-        let offset =
-            offset_of!(hvdef::HvVpAssistPage, vtl_control) + offset_of!(HvVpVtlControl, registers);
+        let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control.registers);
         self.vp_assist_page[offset..offset + 16].atomic_read_obj()
     }
 
     /// Set the reason for the vtl return into the vp assist page
     pub fn set_return_reason(&mut self, reason: HvVtlEntryReason) {
-        let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control)
-            + offset_of!(HvVpVtlControl, entry_reason);
+        let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control.entry_reason);
         self.vp_assist_page[offset..offset + 4].atomic_write_obj(&reason);
     }
 
     /// Gets whether VINA is currently asserted.
     pub fn vina_asserted(&self) -> bool {
-        let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control)
-            + offset_of!(HvVpVtlControl, vina_status);
+        let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control.vina_status);
         self.vp_assist_page[offset].load(Ordering::Relaxed) != 0
     }
 
     /// Sets whether VINA is currently asserted.
     pub fn set_vina_asserted(&mut self, value: bool) {
-        let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control)
-            + offset_of!(HvVpVtlControl, vina_status);
+        let offset = offset_of!(hvdef::HvVpAssistPage, vtl_control.vina_status);
         self.vp_assist_page[offset].store(value as u8, Ordering::Relaxed);
     }
 }

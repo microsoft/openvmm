@@ -29,7 +29,6 @@ use inspect::Inspect;
 use inspect::InspectMut;
 use pal_async::task::Spawn;
 use parking_lot::Mutex;
-use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
@@ -103,12 +102,6 @@ pub struct VirtioMmioDevice {
     core: VirtioTransportCore,
     #[inspect(flatten)]
     mmio: MmioTransport,
-}
-
-impl fmt::Debug for VirtioMmioDevice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VirtioMmioDevice").finish()
-    }
 }
 
 impl VirtioMmioDevice {
