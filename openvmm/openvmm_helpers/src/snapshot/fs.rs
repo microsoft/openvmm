@@ -77,7 +77,13 @@ pub(super) fn create_private_directory(path: &Path) -> std::io::Result<()> {
 /// unless something exists at `destination`, which it leaves as it is. A plain
 /// rename would replace an empty directory that another process created there
 /// after publication last checked that the destination was absent.
-pub(super) fn rename_no_replace(source: &Path, destination: &Path) -> anyhow::Result<()> {
+///
+/// Returns the directory that the rename changed, to flush once the rename is
+/// committed.
+pub(super) fn rename_no_replace(
+    source: &Path,
+    destination: &Path,
+) -> anyhow::Result<RenamedDirectory> {
     let parent = snapshot_parent(destination);
     anyhow::ensure!(
         snapshot_parent(source) == parent,
@@ -103,10 +109,42 @@ pub(super) fn rename_no_replace(source: &Path, destination: &Path) -> anyhow::Re
             &directory,
             Path::new(destination_name),
         )?;
+        Ok(RenamedDirectory {
+            directory,
+            path: parent.to_owned(),
+        })
     }
     #[cfg(windows)]
-    pal::windows::fs::rename_no_replace(source, destination)?;
-    Ok(())
+    {
+        pal::windows::fs::rename_no_replace(source, destination)?;
+        Ok(RenamedDirectory {})
+    }
+}
+
+/// The directory that [`rename_no_replace`] changed.
+#[derive(Debug)]
+#[must_use]
+pub(super) struct RenamedDirectory {
+    #[cfg(unix)]
+    directory: std::fs::File,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+impl RenamedDirectory {
+    /// Flushes the rename. On Unix, this flushes the directory through the
+    /// handle that the rename used, which still refers to that directory if
+    /// its path has since come to name another one. Windows has no directory
+    /// flush (see [`sync_directory`]).
+    pub(super) fn sync(self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        return self
+            .directory
+            .sync_all()
+            .with_context(|| format!("failed to flush directory {}", self.path.display()));
+        #[cfg(not(unix))]
+        return Ok(());
+    }
 }
 
 fn create_file(path: &Path, description: &str) -> anyhow::Result<std::fs::File> {

@@ -52,11 +52,12 @@ replaces an existing path. The rename is the commit point. A failure before the
 commit removes the staging directory and leaves the destination absent. The
 destination must not already exist.
 
-On Unix, the staging directory is flushed before the rename and the parent
-directory after it. A failure to flush the parent directory after the commit is
-reported as `SnapshotWriteError::Committed`, since the snapshot is already
-published. Windows has no directory flush: the files are flushed, but the file
-system decides when the rename becomes durable.
+On Unix, the staging directory is flushed before the rename, and the parent
+directory after it, through the handle that the rename used. A failure to flush
+the parent directory after the commit is reported as
+`SnapshotWriteError::Committed`, since the snapshot is already published.
+Windows has no directory flush: the files are flushed, but the file system
+decides when the rename becomes durable.
 
 ## Restore
 
