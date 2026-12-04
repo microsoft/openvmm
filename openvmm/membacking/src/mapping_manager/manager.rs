@@ -115,7 +115,6 @@ impl MappingManager {
         spawn
             .spawn("mapping_manager", {
                 let mut task = MappingManagerTask::new(fault_recv);
-                task.observed = observed;
                 async move {
                     task.run(&mut req_recv).await;
                 }
@@ -344,8 +343,6 @@ pub enum MappingRequest {
 
 #[derive(InspectMut)]
 struct MappingManagerTask {
-    observed: bool,
-    primary_registered: bool,
     #[inspect(with = "inspect_mappings")]
     mappings: Vec<Mapping>,
     #[inspect(skip)]
@@ -583,8 +580,6 @@ pub enum MapperRequest {
 impl MappingManagerTask {
     fn new(fault_recv: mesh::Receiver<(MapperId, MemoryRange)>) -> Self {
         Self {
-            observed: false,
-            primary_registered: false,
             mappers: Mappers {
                 mappers: Slab::new(),
             },
@@ -671,14 +666,6 @@ impl MappingManagerTask {
         req_send: mesh::Sender<MapperRequest>,
         eager: bool,
     ) -> Result<MapperId, MappingError> {
-        // Older remote clients can lose their observation marker.
-        // Enforce the single original mapper at its owner as well.
-        if self.observed && self.primary_registered {
-            return Err(MappingError::new(
-                MemoryRange::EMPTY,
-                std::io::Error::other(MemoryObservationError::SecondaryMapper),
-            ));
-        }
         let id = self.mappers.mappers.insert(MapperComm { req_send, eager });
         let mapper_id = MapperId(id);
         tracing::debug!(?id, eager, "adding mapper");
@@ -717,7 +704,6 @@ impl MappingManagerTask {
             }
         }
 
-        self.primary_registered = true;
         Ok(mapper_id)
     }
 
@@ -1036,15 +1022,6 @@ mod tests {
         ));
     }
 
-    #[pal_async::async_test]
-    async fn test_observed_owner_rejects_replacement_after_primary_removal() {
-        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1);
-        task.observed = true;
-        let primary = task.add_mapper(mesh::channel().0, false).await.unwrap();
-        task.remove_mapper(primary);
-        assert!(task.add_mapper(mesh::channel().0, false).await.is_err());
-    }
-
     #[cfg(feature = "write-observation")]
     mod observation {
         use super::*;
@@ -1052,49 +1029,42 @@ mod tests {
         use test_with_tracing::test;
 
         #[pal_async::async_test]
-        async fn test_observed_owner_rejects_client_without_observation_marker(spawn: impl Spawn) {
-            #[derive(MeshPayload)]
-            struct ClientWithoutObservation {
-                req_send: mesh::Sender<MappingRequest>,
-                id: ObjectId,
-                max_addr: u64,
-                minimum_va_alignment: Option<usize>,
-                supports_locking: bool,
-                fault_send: mesh::Sender<(MapperId, MemoryRange)>,
-            }
+        async fn test_observed_mapper_rejects_translated_reservation_overflow() {
             struct Observer;
             impl guestmem::WriteObserver for Observer {
                 fn notify_write(&self, _: std::ops::Range<u64>) {}
             }
-            let (manager, _primary) = MappingManager::new(
-                &spawn,
-                0x10000,
-                None,
-                MappingManagerConfig {
-                    supports_memory_fault_resolution: false,
-                    supports_locking: true,
-                },
-                WriteObservation::new(Some(WriteTracker::new(Arc::new(Observer)))),
-            )
-            .await
-            .unwrap();
-            let disabled_client: ClientWithoutObservation =
-                mesh::payload::SerializedMessage::from_message(manager.client().clone())
-                    .into_message()
+            let page = sparse_mmap::SparseMapping::page_size() as u64;
+            for (len, offset) in [(page, u64::MAX - page + 1), (2 * page, u64::MAX - page)] {
+                let tracker = WriteTracker::new(Arc::new(Observer))
+                    .with_offset(offset)
                     .unwrap();
-            let mut client: MappingManagerClient =
-                mesh::payload::SerializedMessage::from_message(disabled_client)
-                    .into_message()
-                    .unwrap();
-            assert!(!client.observed);
-            // Force a cache miss, as a client in another process would experience.
-            client.id = ObjectId::new();
-            assert!(matches!(
-                client.new_mapper(true).await,
-                Err(VaMapperError::Registration(_))
-            ));
+                let req_send = mesh::mpsc_channel().0;
+                let fault_send = mesh::mpsc_channel().0;
+                let result = VaMapper::new(
+                    req_send,
+                    fault_send,
+                    len,
+                    None,
+                    None,
+                    VaMapperConfig {
+                        eager: true,
+                        role: MapperRole::Primary {
+                            supports_memory_fault_resolution: false,
+                        },
+                        supports_locking: false,
+                    },
+                    WriteObservation::new(Some(tracker)),
+                )
+                .await;
+                assert!(matches!(
+                    result,
+                    Err(VaMapperError::WriteObservation(
+                        MemoryObservationError::AddressOverflow
+                    ))
+                ));
+            }
         }
-
         #[pal_async::async_test]
         async fn test_observed_mapper_client_stays_local_after_serialization(spawn: impl Spawn) {
             struct Observer;

@@ -10,6 +10,7 @@
 //! Mapping changes notify in canonical GPA coordinates after the change and
 //! outside mapping-index locks, since callbacks may inspect local mappings.
 
+use crate::MemoryObservationError;
 use memory_range::MemoryRange;
 
 #[derive(Debug, Default)]
@@ -32,6 +33,15 @@ impl WriteObservation {
         self.tracker.is_some()
     }
 
+    pub(crate) fn validate_size(&self, len: u64) -> Result<(), MemoryObservationError> {
+        if let Some(tracker) = &self.tracker {
+            tracker
+                .with_offset(len)
+                .map_err(|_| MemoryObservationError::AddressOverflow)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn notify_mapping_change(&self, range: MemoryRange) {
         // Callbacks may inspect local mappings; call outside the index lock.
         if let Some(tracker) = &self.tracker {
@@ -46,6 +56,10 @@ impl WriteObservation {
 impl WriteObservation {
     pub(crate) fn is_observed(&self) -> bool {
         false
+    }
+
+    pub(crate) fn validate_size(&self, _len: u64) -> Result<(), MemoryObservationError> {
+        Ok(())
     }
 
     pub(crate) fn notify_mapping_change(&self, _range: MemoryRange) {}

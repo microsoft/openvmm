@@ -1037,6 +1037,8 @@ impl VaMapper {
         }
         .map_err(VaMapperError::Reserve)?;
 
+        observation.validate_size(mapping.len() as u64)?;
+
         // Name the VA reservation so it's identifiable in /proc/{pid}/smaps.
         mapping.set_name(0, mapping.len(), "guest-memory");
 

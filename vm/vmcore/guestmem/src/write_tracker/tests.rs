@@ -363,6 +363,37 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Observed<T> {
 }
 
 #[test]
+fn non_lockable_adapter_preserves_observation() {
+    let recorder = Arc::new(Recorder::default());
+    let (tracker, _registration) = recorded_tracker(recorder.clone());
+    let gm = GuestMemory::new(
+        "non-lockable-observed",
+        crate::NonLockable(Observed {
+            backing: AlignedHeapMemory::new(4096),
+            tracker: tracker.with_offset(0x1000).unwrap(),
+        }),
+    );
+    gm.write_at(4, &[1, 2]).unwrap();
+    let mut cached = gm.cache_range(0, 128);
+    crate::cached::with_access(|scope| {
+        cached.access(scope).write_plain(8, &3u8).unwrap();
+    });
+    let subrange = gm.subrange(64, 32, false).unwrap();
+    subrange.write_plain(2, &4u8).unwrap();
+    assert_eq!(
+        *recorder.0.lock(),
+        [0x1004..0x1006, 0x1008..0x1009, 0x1042..0x1043]
+    );
+    for view in [&gm, &subrange] {
+        assert!(view.sharing().is_none());
+        assert!(view.iova(0).is_none());
+        assert!(view.full_mapping().is_none());
+        assert!(!view.supports_kernel_lock());
+        assert!(!view.supports_user_lock());
+    }
+}
+
+#[test]
 fn cached_views_preserve_write_observation() {
     let recorder = Arc::new(Recorder::default());
     let (tracker, _registration) = recorded_tracker(recorder.clone());

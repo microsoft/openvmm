@@ -227,6 +227,11 @@ pub struct NonLockable<T>(pub T);
 // SAFETY: the owned backing keeps its mapping and bitmaps alive. Accesses are
 // forwarded unchanged, while default subranges retain this adapter.
 unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for NonLockable<T> {
+    #[cfg(feature = "write-observation")]
+    fn write_tracker(&self) -> Option<WriteTracker> {
+        self.0.write_tracker()
+    }
+
     fn mapping(&self) -> Option<NonNull<u8>> {
         self.0.mapping()
     }

@@ -1207,6 +1207,41 @@ mod tests {
         }
 
         #[async_test]
+        async fn test_observed_builder_validates_full_translated_reservation() {
+            let page = SparseMapping::page_size() as u64;
+            for (len, offset) in [(page, u64::MAX - page + 1), (2 * page, u64::MAX - page)] {
+                let tracker = WriteTracker::new(Arc::new(ObservedWrites::default()))
+                    .with_offset(offset)
+                    .unwrap();
+                let error = GuestMemoryBuilder::new()
+                    .write_tracker(Some(tracker))
+                    .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..page)]))
+                    .build(len)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    MemoryBuildError::VaMapper(VaMapperError::WriteObservation(
+                        MemoryObservationError::AddressOverflow
+                    ))
+                ));
+            }
+
+            let tracker = WriteTracker::new(Arc::new(ObservedWrites::default()))
+                .with_offset(u64::MAX - 2 * page)
+                .unwrap();
+            let manager = GuestMemoryBuilder::new()
+                .write_tracker(Some(tracker))
+                .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..page)]))
+                .build(2 * page)
+                .await
+                .unwrap();
+            let memory = manager.client().guest_memory().await.unwrap();
+            memory.write_plain(0, &42u8).unwrap();
+            assert_eq!(memory.read_plain::<u8>(0).unwrap(), 42);
+        }
+
+        #[async_test]
         async fn test_observed_builder_rejects_untracked_modes() {
             let tracker = WriteTracker::new(Arc::new(ObservedWrites::default()));
             for (alias, faults, expected) in [(true, false, "alias"), (false, true, "fault")] {
