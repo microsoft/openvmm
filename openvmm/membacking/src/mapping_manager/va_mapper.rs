@@ -1082,6 +1082,14 @@ impl VaMapper {
         self.inner.mapping.as_ptr().cast()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn populate_write(&self, range: MemoryRange) -> std::io::Result<()> {
+        let offset =
+            usize::try_from(range.start()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let len = usize::try_from(range.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        self.inner.mapping.populate_write(offset, len)
+    }
+
     /// Installs the callback used to recover eager-mapper faults caused by
     /// missing host permission.
     ///

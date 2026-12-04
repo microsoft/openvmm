@@ -4728,6 +4728,7 @@ dependencies = [
  "inspect_counters",
  "memory_range",
  "mesh",
+ "pal",
  "pal_async",
  "parking_lot",
  "range_map_vec",

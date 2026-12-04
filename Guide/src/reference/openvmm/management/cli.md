@@ -38,7 +38,9 @@ describes the source definitions.
   * `shared[=on|off]` - use shared file-backed guest RAM. The default is
     `on`; `off` uses private anonymous memory.
   * `prefetch[=on|off]` - pre-populate guest RAM mappings up front.
-    Only has an effect under WHP; a no-op on KVM/mshv.
+    On Linux this faults in writable host backing before the guest runs; VM
+    creation fails if the host cannot populate it. On WHP it requests
+    population of the partition's guest-physical ranges.
   * `thp[=on|off]` - mark guest RAM (shared or private) as Transparent Huge
     Page eligible. Linux-only, best-effort, and on by default; pass `thp=off` to
     opt out.

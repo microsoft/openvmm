@@ -376,14 +376,25 @@ impl SparseMapping {
     /// the advice but does not guarantee that huge pages will be allocated.
     #[cfg(target_os = "linux")]
     pub fn madvise_hugepage(&self, offset: usize, len: usize) -> Result<(), Error> {
-        let _ = self.validate_offset_len(offset, len)?;
+        self.madvise(offset, len, libc::MADV_HUGEPAGE)
+    }
+
+    /// Faults in writable backing for the range without changing its contents.
+    #[cfg(target_os = "linux")]
+    pub fn populate_write(&self, offset: usize, len: usize) -> Result<(), Error> {
+        self.madvise(offset, len, libc::MADV_POPULATE_WRITE)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn madvise(&self, offset: usize, len: usize, advice: libc::c_int) -> Result<(), Error> {
+        self.validate_offset_len(offset, len)?;
         if len == 0 {
             return Ok(());
         }
         // SAFETY: the address and length have been validated above.
         unsafe {
             let addr = self.address.add(offset);
-            if libc::madvise(addr, len, libc::MADV_HUGEPAGE) < 0 {
+            if libc::madvise(addr, len, advice) < 0 {
                 return Err(Error::last_os_error());
             }
         }
