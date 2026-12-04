@@ -357,13 +357,42 @@ fn copy_nonzero_data(
             read != 0,
             "snapshot source changed while it was being copied"
         );
-        if buffer[..read].iter().any(|byte| *byte != 0) {
-            write_file_all_at(destination, &buffer[..read], cursor)
-                .context("failed to write snapshot destination")?;
-        }
+        write_nonzero_blocks(destination, &buffer[..read], cursor)
+            .context("failed to write snapshot destination")?;
         cursor = cursor
             .checked_add(read as u64)
             .context("snapshot copy offset overflowed u64")?;
+    }
+    Ok(())
+}
+
+/// Writes the blocks of `data` that hold a nonzero byte to `destination` at
+/// `offset` and after, coalescing adjacent ones, so that the destination keeps
+/// a hole wherever the source reads as zeros, however large the reads are.
+#[cfg(not(windows))]
+fn write_nonzero_blocks(
+    destination: &std::fs::File,
+    data: &[u8],
+    offset: u64,
+) -> std::io::Result<()> {
+    const BLOCK_SIZE: usize = 4096;
+
+    let mut run_start = None;
+    let mut position = 0;
+    for block in data.chunks(BLOCK_SIZE) {
+        let nonzero = block.iter().any(|byte| *byte != 0);
+        match (nonzero, run_start) {
+            (true, None) => run_start = Some(position),
+            (false, Some(start)) => {
+                write_file_all_at(destination, &data[start..position], offset + start as u64)?;
+                run_start = None;
+            }
+            _ => {}
+        }
+        position += block.len();
+    }
+    if let Some(start) = run_start {
+        write_file_all_at(destination, &data[start..], offset + start as u64)?;
     }
     Ok(())
 }
@@ -467,6 +496,13 @@ pub(super) fn allocated_file_bytes(file: &std::fs::File, _length: u64) -> anyhow
     Ok(file.metadata()?.len())
 }
 
+/// Opens `path` for reading, and refuses it unless it is a regular file.
+///
+/// The open does not follow a final symbolic link, or on Windows a reparse
+/// point, and on Unix it does not block: a read-only open of a FIFO without a
+/// writer, or of some devices, would otherwise wait for another process before
+/// the type of the opened file could be checked. Reads of a regular file ignore
+/// `O_NONBLOCK`.
 pub(super) fn open_regular_file(path: &Path, description: &str) -> anyhow::Result<std::fs::File> {
     open_regular_file_impl(path, description)
 }
@@ -477,7 +513,7 @@ fn open_regular_file_impl(path: &Path, description: &str) -> anyhow::Result<std:
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -613,5 +649,74 @@ mod tests {
                 "{fallback}"
             );
         }
+    }
+
+    #[test]
+    fn zero_scan_copies_leave_zero_blocks_as_holes() {
+        const MEMORY_SIZE: u64 = 16 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("source.bin");
+        let source = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&source_path)
+            .unwrap();
+        source.set_len(MEMORY_SIZE).unwrap();
+        // One nonzero page in each MiB, which a copy that wrote every read
+        // holding a nonzero byte would make dense.
+        for mib in 0..MEMORY_SIZE / MIB {
+            write_file_all_at(&source, &[0x5a; 4096], mib * MIB + 8192).unwrap();
+        }
+        source.sync_all().unwrap();
+
+        let destination_path = dir.path().join("destination.bin");
+        let destination = create_file(&destination_path, "destination").unwrap();
+        size_empty_file(&destination, MEMORY_SIZE, "destination").unwrap();
+        copy_nonzero_data(&source, &destination, 0, MEMORY_SIZE).unwrap();
+        destination.sync_all().unwrap();
+
+        let allocated = allocated_file_bytes(&destination, MEMORY_SIZE).unwrap();
+        assert!(
+            allocated <= MEMORY_SIZE / 16,
+            "the copy allocated {allocated} bytes for 64 KiB of nonzero data",
+        );
+        assert!(
+            std::fs::read(&destination_path).unwrap() == std::fs::read(&source_path).unwrap(),
+            "the copy differs from its source"
+        );
+    }
+
+    #[test]
+    fn opening_a_fifo_refuses_it_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("memory.bin");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn({
+            let fifo = fifo.clone();
+            move || {
+                let result = open_regular_file(&fifo, "memory backing file").map(drop);
+                sender.send(result).unwrap();
+            }
+        });
+        let result = match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(result) => result,
+            Err(_) => {
+                // Give the waiting open a writer, so that the test fails rather
+                // than hangs.
+                let _writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+                opener.join().unwrap();
+                panic!("opening the FIFO waited for a writer");
+            }
+        };
+        opener.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("is not a regular file"),
+            "{error:#}"
+        );
     }
 }
