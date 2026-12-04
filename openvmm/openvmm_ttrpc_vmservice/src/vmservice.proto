@@ -1182,8 +1182,8 @@ message VirtioFs {
     string mount_options = 3;
     // Host-specific virtio-fs options. Omit on non-Windows hosts.
     WindowsOptions windows_options = 4;
-    // Number of request queues, each served by its own worker thread. Clamped
-    // to the range the device supports. Absent => device default.
+    // Number of request queues, each served by its own worker thread.
+    // Absent => device default.
     optional uint32 num_queues = 5;
 
     message WindowsOptions {

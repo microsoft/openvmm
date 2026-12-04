@@ -827,8 +827,7 @@ The openhcl personality requires explicit --hv --vtl2."#
     /// Prefix with `pcie_port=<port_name>:` to expose the device over
     /// emulated PCIe at the specified port. The `num_queues=<count>` option
     /// sets the number of request queues, each served by its own worker
-    /// thread, clamped to the range the device supports; other options are
-    /// passed to the file system.
+    /// thread; other options are passed to the file system.
     #[clap(long, value_name = "[pcie_port=PORT:]tag,root_path,[options]")]
     pub virtio_fs: Vec<FsArgsWithOptions>,
 
