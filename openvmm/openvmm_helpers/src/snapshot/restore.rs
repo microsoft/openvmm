@@ -142,7 +142,15 @@ mod tests {
     #[test]
     fn memory_length_must_match_the_manifest() {
         let dir = tempfile::tempdir().unwrap();
-        let snap_dir = write_test_snapshot_with_memory(dir.path(), b"state", &[0; 1023]);
+        // Publication refuses RAM of the wrong length, so shorten memory.bin
+        // after the snapshot is published.
+        let snap_dir = write_test_snapshot(dir.path(), b"state", 0);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(snap_dir.join(MEMORY_FILE_NAME))
+            .unwrap()
+            .set_len(1023)
+            .unwrap();
 
         let snapshot = OpenedSnapshot::open(&snap_dir).unwrap();
         let err = snapshot.duplicate_memory_file().unwrap_err();

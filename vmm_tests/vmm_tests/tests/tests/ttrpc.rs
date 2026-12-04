@@ -1652,8 +1652,8 @@ async fn test_ttrpc_interface(
                     .await
                     .unwrap_err();
 
-                // A second save is rejected, even to a new directory, because
-                // both snapshots would share the VM's memory backing file.
+                // A second save is rejected, even to a new directory, because a
+                // saved VM stays paused until it is torn down.
                 let second_snapshot_path = tempdir.path().join(format!("snapshot-second-{i}"));
                 let err = client
                     .call()
