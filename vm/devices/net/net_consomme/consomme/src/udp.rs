@@ -415,8 +415,6 @@ impl UdpListener {
         let peer = self.peers.get_mut(guest_addr)?;
         let now = Instant::now();
         if !peer.is_active(now, timeout) {
-            self.guest_addr_by_host.remove(&peer.host_addr);
-            self.peers.remove(guest_addr);
             return None;
         }
         peer.last_activity = now;
@@ -1425,26 +1423,21 @@ mod tests {
         });
         let udp = &mut access.inner.udp;
         let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
-        let mut admit = |key, now| {
-            let mut slots = udp.reclaim_peer_slots(now);
+        let mut slots = udp.reclaim_peer_slots(Instant::now());
+        let mut admit = |key| {
             udp.listeners
                 .get_mut(&key)
                 .unwrap()
                 .record_peer(peer, peer, None, &mut slots)
         };
-        let now = Instant::now();
-        assert_eq!(admit(first, now), Some(peer));
-        assert_eq!(admit(second, now), None);
-        assert_eq!(admit(first, now), Some(peer));
-        assert_eq!(
-            admit(second, Instant::now() + timeout + Duration::from_secs(1)),
-            Some(peer)
-        );
+        assert_eq!(admit(first), Some(peer));
+        assert_eq!(admit(second), None);
+        assert_eq!(admit(first), Some(peer));
 
-        let listener = udp.listeners.get_mut(&second).unwrap();
-        listener.peers.get_mut(&peer).unwrap().last_activity =
-            now - timeout - Duration::from_secs(1);
+        let listener = udp.listeners.get_mut(&first).unwrap();
+        listener.peers.get_mut(&peer).unwrap().last_activity -= timeout + Duration::from_secs(1);
         assert!(listener.reply_addr(&peer, timeout).is_none());
+        assert_eq!(udp.reclaim_peer_slots(Instant::now()), 1);
     }
 
     #[pal_async::async_test]
