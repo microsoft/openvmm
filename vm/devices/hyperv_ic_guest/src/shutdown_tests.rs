@@ -73,7 +73,7 @@ async fn shutdown_text_is_preserved_or_rejected(driver: DefaultDriver) {
                 async {
                     if let Some(expected) = expected {
                         let (params, completion) = notifications.next().await.unwrap().split();
-                        assert_eq!(String::from(&params.message), expected);
+                        assert_eq!(params.message, expected);
                         assert!(params.force);
                         assert!(matches!(params.shutdown_type, ShutdownType::Reboot));
                         completion.complete(ShutdownResult::Ok);

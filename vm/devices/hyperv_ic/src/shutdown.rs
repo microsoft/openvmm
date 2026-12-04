@@ -19,6 +19,7 @@ use hyperv_ic_protocol::shutdown::SHUTDOWN_VERSION_3_2;
 use hyperv_ic_resources::shutdown::ShutdownParams;
 use hyperv_ic_resources::shutdown::ShutdownResult;
 use hyperv_ic_resources::shutdown::ShutdownRpc;
+use hyperv_ic_resources::shutdown::ShutdownText;
 use hyperv_ic_resources::shutdown::ShutdownType;
 use inspect::Inspect;
 use inspect::InspectMut;
@@ -211,21 +212,16 @@ impl<M: RingMem + Unpin> ShutdownChannel<M> {
                         return Ok(());
                     }
 
+                    let Ok(message) = ShutdownText::new(&params.message) else {
+                        if let Some(send) = self.pending_shutdown.take() {
+                            send.complete(ShutdownResult::Failed(Status::INVALID_ARGUMENT.0));
+                        }
+                        *state = ReadyState::Ready;
+                        return Ok(());
+                    };
                     let mut text = [0; 2048];
-                    #[cfg(target_endian = "little")]
-                    {
-                        let bytes = params.message.as_utf16().as_bytes();
-                        text[..bytes.len()].copy_from_slice(bytes);
-                    }
-                    #[cfg(target_endian = "big")]
-                    for (bytes, unit) in text
-                        .as_chunks_mut::<2>()
-                        .0
-                        .iter_mut()
-                        .zip(params.message.as_utf16())
-                    {
-                        bytes.copy_from_slice(&unit.to_le_bytes());
-                    }
+                    let bytes = message.as_utf16().as_bytes();
+                    text[..bytes.len()].copy_from_slice(bytes);
                     let mut flags =
                         hyperv_ic_protocol::shutdown::ShutdownFlags::new().with_force(params.force);
                     match params.shutdown_type {
@@ -337,7 +333,6 @@ mod save_restore {
 
     pub mod state {
         use hyperv_ic_protocol;
-        use hyperv_ic_resources::shutdown::ShutdownText;
         use mesh::payload::Protobuf;
         use vmcore::save_restore::SavedStateRoot;
 
@@ -376,7 +371,7 @@ mod save_restore {
             #[mesh(2)]
             pub force: bool,
             #[mesh(3)]
-            pub message: ShutdownText,
+            pub message: String,
         }
 
         impl From<&hyperv_ic_resources::shutdown::ShutdownParams> for ShutdownParams {
@@ -485,6 +480,9 @@ mod save_restore {
             saved_state: state::SavedState,
             channel: RawAsyncChannel<GpadlRingMem>,
         ) -> Result<Self::Runner, ChannelOpenError> {
+            if let Some(request) = &saved_state.shutdown_request {
+                ShutdownText::new(&request.message)?;
+            }
             let state = if let Some((framework, message)) = saved_state.version {
                 let state = if let Some(request) = saved_state.shutdown_request {
                     ReadyState::SendShutdown(request.into())
@@ -522,7 +520,6 @@ mod tests {
     use hyperv_ic_protocol::Header;
     use hyperv_ic_protocol::HeaderFlags;
     use hyperv_ic_protocol::MessageType;
-    use hyperv_ic_resources::shutdown::ShutdownText;
     use mesh::rpc::RpcSend;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
@@ -602,6 +599,29 @@ mod tests {
             task.insert(&worker_driver, "shutdown", ());
             assert!(task.start());
 
+            for message in [
+                "a".repeat(1024),
+                "\u{1f600}".repeat(512),
+                "\0text".into(),
+                "before\0after".into(),
+                "text\0".into(),
+            ] {
+                let pending = send.call(
+                    ShutdownRpc::Shutdown,
+                    ShutdownParams {
+                        shutdown_type: ShutdownType::PowerOff,
+                        force: false,
+                        message,
+                    },
+                );
+                assert_eq!(
+                    with_timeout(&driver, pending).await.unwrap(),
+                    ShutdownResult::Failed(Status::INVALID_ARGUMENT.0)
+                );
+                let mut buffer = [0; hyperv_ic_protocol::MAX_MESSAGE_SIZE];
+                assert!(guest.recv(&mut buffer).now_or_never().is_none());
+            }
+
             for force in [false, true] {
                 let text = if force {
                     String::new()
@@ -620,7 +640,7 @@ mod tests {
                         ShutdownParams {
                             shutdown_type,
                             force,
-                            message: ShutdownText::new(&text).unwrap(),
+                            message: text.clone(),
                         },
                     );
                     let mut buffer = [0; hyperv_ic_protocol::MAX_MESSAGE_SIZE];
@@ -712,7 +732,7 @@ mod tests {
                 ShutdownParams {
                     shutdown_type: ShutdownType::PowerOff,
                     force: false,
-                    message: ShutdownText::default(),
+                    message: String::new(),
                 },
             );
             let mut buffer = [0; hyperv_ic_protocol::MAX_MESSAGE_SIZE];
@@ -865,7 +885,7 @@ mod tests {
                 ShutdownParams {
                     shutdown_type: ShutdownType::PowerOff,
                     force: false,
-                    message: ShutdownText::default(),
+                    message: String::new(),
                 },
             );
             let mut buffer = [0; hyperv_ic_protocol::MAX_MESSAGE_SIZE];
@@ -884,7 +904,7 @@ mod tests {
                         ShutdownParams {
                             shutdown_type: ShutdownType::Reboot,
                             force: true,
-                            message: ShutdownText::default(),
+                            message: String::new(),
                         },
                     ),
                 )
@@ -931,7 +951,7 @@ mod tests {
                 ShutdownParams {
                     shutdown_type: ShutdownType::PowerOff,
                     force: false,
-                    message: ShutdownText::default(),
+                    message: String::new(),
                 },
             );
             assert!(task.start());
@@ -1039,7 +1059,7 @@ mod tests {
                 *state = ReadyState::SendShutdown(ShutdownParams {
                     shutdown_type: ShutdownType::PowerOff,
                     force: false,
-                    message: ShutdownText::default(),
+                    message: String::new(),
                 });
                 with_timeout(&driver, restored.process_state_machine(&mut Vec::new()))
                     .await
@@ -1114,19 +1134,23 @@ mod tests {
             force: true,
         });
         let decoded: save_restore::state::ShutdownParams = mesh::payload::decode(&legacy).unwrap();
-        assert_eq!(decoded.message, ShutdownText::default());
+        assert!(decoded.message.is_empty());
         assert!(decoded.force);
-        for message in [String::new(), "maintenance \u{1f680}".to_owned()] {
+        for message in [
+            String::new(),
+            "maintenance \u{1f680}".to_owned(),
+            format!("{}a", "\u{1f600}".repeat(511)),
+        ] {
             let params = ShutdownParams {
                 shutdown_type: ShutdownType::Reboot,
                 force: true,
-                message: ShutdownText::new(&message).unwrap(),
+                message: message.clone(),
             };
             let saved = save_restore::state::ShutdownParams::from(&params);
             let saved: save_restore::state::ShutdownParams =
                 mesh::payload::decode(&mesh::payload::encode(saved)).unwrap();
             let restored = ShutdownParams::from(saved);
-            assert_eq!(String::from(&restored.message), message);
+            assert_eq!(restored.message, message);
             assert!(restored.force);
             assert!(matches!(restored.shutdown_type, ShutdownType::Reboot));
             let (_send, recv) = mesh::channel();
@@ -1153,7 +1177,7 @@ mod tests {
                     state: ReadyState::SendShutdown(params),
                     ..
                 } => {
-                    assert_eq!(String::from(&params.message), message);
+                    assert_eq!(params.message, message);
                 }
                 _ => panic!("unsent shutdown was not restored"),
             }
@@ -1171,15 +1195,41 @@ mod tests {
             #[mesh(3)]
             message: String,
         }
-        for message in ["a".repeat(1024), "before\0after".to_owned()] {
+        for message in [
+            "a".repeat(1024),
+            "\u{1f600}".repeat(512),
+            "\0text".into(),
+            "before\0after".into(),
+            "text\0".into(),
+        ] {
             let encoded = mesh::payload::encode(PreviousSavedParams {
                 shutdown_type: save_restore::state::ShutdownType::PowerOff,
                 force: false,
                 message,
             });
-            assert!(
-                mesh::payload::decode::<save_restore::state::ShutdownParams>(&encoded).is_err()
+            let request: save_restore::state::ShutdownParams =
+                mesh::payload::decode(&encoded).unwrap();
+            assert_eq!(mesh::payload::encode(request.clone()), encoded);
+            let (_send, recv) = mesh::channel();
+            let mut ic = ShutdownIc::new(recv);
+            let (host, _guest) = save_restore_channels();
+            let result = ic.restore_open(
+                save_restore::state::SavedState {
+                    version: Some((
+                        hyperv_ic_protocol::FRAMEWORK_VERSION_3.into(),
+                        SHUTDOWN_VERSION_3.into(),
+                    )),
+                    shutdown_request: Some(request),
+                    waiting_on_version: false,
+                    waiting_on_shutdown_response: false,
+                    transaction_id: 0,
+                },
+                host,
             );
+            let Err(error) = result else {
+                panic!("invalid shutdown text was restored");
+            };
+            assert!(error.is::<hyperv_ic_resources::shutdown::ShutdownTextError>());
         }
     }
 
@@ -1289,7 +1339,7 @@ mod tests {
             ShutdownParams {
                 shutdown_type: ShutdownType::PowerOff,
                 force: false,
-                message: ShutdownText::default(),
+                message: String::new(),
             },
         );
         let mut buffer = [0; hyperv_ic_protocol::MAX_MESSAGE_SIZE];

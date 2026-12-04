@@ -46,8 +46,9 @@ pub struct ShutdownParams {
     pub shutdown_type: ShutdownType,
     /// Whether to force a shutdown.
     pub force: bool,
-    /// Guest-visible text, limited to 1023 UTF-16 code units without embedded NULs.
-    pub message: ShutdownText,
+    /// Guest-visible text. The IC rejects embedded NULs or more than 1023 UTF-16
+    /// code units.
+    pub message: String,
 }
 
 /// Well-formed guest-visible UTF-16 text that fits the shutdown protocol buffer.
@@ -117,54 +118,6 @@ pub enum ShutdownTextError {
     InvalidUtf16(#[from] widestring::error::Utf16Error),
 }
 
-mod text_encoding {
-    use super::ShutdownText;
-    use mesh::payload::encoding::StringField;
-    use mesh::payload::inplace::InplaceOption;
-    use mesh::payload::protobuf::{FieldReader, FieldSizer, FieldWriter};
-    use mesh::payload::protofile::{DescribeField, FieldType};
-    use mesh::payload::{DefaultEncoding, Error, FieldDecode, FieldEncode};
-
-    pub struct ShutdownTextEncoding;
-
-    impl DefaultEncoding for ShutdownText {
-        type Encoding = ShutdownTextEncoding;
-    }
-
-    impl DescribeField<ShutdownText> for ShutdownTextEncoding {
-        const FIELD_TYPE: FieldType<'static> = <StringField as DescribeField<String>>::FIELD_TYPE;
-    }
-
-    impl<Resource> FieldEncode<ShutdownText, Resource> for ShutdownTextEncoding {
-        fn write_field(text: ShutdownText, writer: FieldWriter<'_, '_, Resource>) {
-            StringField::write_field(String::from(&text), writer);
-        }
-
-        fn compute_field_size(text: &mut ShutdownText, sizer: FieldSizer<'_>) {
-            <StringField as FieldEncode<String, Resource>>::compute_field_size(
-                &mut String::from(&*text),
-                sizer,
-            );
-        }
-    }
-
-    impl<'a, Resource> FieldDecode<'a, ShutdownText, Resource> for ShutdownTextEncoding {
-        fn read_field(
-            text: &mut InplaceOption<'_, ShutdownText>,
-            reader: FieldReader<'a, '_, Resource>,
-        ) -> mesh::payload::Result<()> {
-            let value = std::str::from_utf8(reader.bytes()?).map_err(Error::new)?;
-            text.set(ShutdownText::new(value).map_err(Error::new)?);
-            Ok(())
-        }
-
-        fn default_field(text: &mut InplaceOption<'_, ShutdownText>) -> mesh::payload::Result<()> {
-            text.set(ShutdownText::default());
-            Ok(())
-        }
-    }
-}
-
 /// The shutdown type.
 #[derive(Debug, MeshPayload)]
 pub enum ShutdownType {
@@ -192,7 +145,6 @@ pub enum ShutdownResult {
 #[cfg(test)]
 mod tests {
     use super::{ShutdownParams, ShutdownText, ShutdownTextError, ShutdownType};
-    use mesh::payload::Protobuf;
     use test_with_tracing::test;
 
     #[test]
@@ -256,49 +208,6 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_text_serialization() {
-        #[derive(Protobuf)]
-        struct LegacyText {
-            #[mesh(1)]
-            message: String,
-        }
-        #[derive(Protobuf)]
-        struct Text {
-            #[mesh(1)]
-            message: ShutdownText,
-        }
-        for value in [
-            String::new(),
-            "text".into(),
-            format!("{}a", "\u{1f600}".repeat(511)),
-        ] {
-            let legacy = mesh::payload::encode(LegacyText {
-                message: value.clone(),
-            });
-            let text: Text = mesh::payload::decode(&legacy).unwrap();
-            assert_eq!(String::from(&text.message), value);
-            let encoded = mesh::payload::encode(text);
-            assert_eq!(encoded, legacy);
-            let decoded: LegacyText = mesh::payload::decode(&encoded).unwrap();
-            assert_eq!(decoded.message, value);
-        }
-        assert_eq!(
-            mesh::payload::decode::<Text>(&[]).unwrap().message,
-            ShutdownText::default()
-        );
-        for value in [
-            "a".repeat(1024),
-            "\u{1f600}".repeat(512),
-            "a\0b".into(),
-            "a\0".into(),
-        ] {
-            let encoded = mesh::payload::encode(LegacyText { message: value });
-            assert!(mesh::payload::decode::<Text>(&encoded).is_err());
-        }
-        assert!(mesh::payload::decode::<Text>(&[0x0a, 1, 0xff]).is_err());
-    }
-
-    #[test]
     fn shutdown_params_serialization() {
         #[derive(mesh::MeshPayload)]
         struct PreviousParams {
@@ -306,25 +215,35 @@ mod tests {
             force: bool,
             message: String,
         }
-        let message = "maintenance \u{1f680}";
-        let (data, resources) = mesh::Message::new(PreviousParams {
-            shutdown_type: ShutdownType::Reboot,
-            force: true,
-            message: message.into(),
-        })
-        .serialize();
-        assert!(resources.is_empty());
-        let params: ShutdownParams = mesh::Message::serialized(&data, resources).parse().unwrap();
-        assert!(matches!(params.shutdown_type, ShutdownType::Reboot));
-        assert!(params.force);
-        assert_eq!(String::from(&params.message), message);
-        assert_eq!(mesh::Message::new(params).serialize().0, data);
-        let (data, resources) = mesh::Message::new(PreviousParams {
+        for message in [
+            String::new(),
+            "maintenance \u{1f680}".into(),
+            format!("{}a", "\u{1f600}".repeat(511)),
+            "a".repeat(1024),
+            "\u{1f600}".repeat(512),
+            "invalid\0text".into(),
+        ] {
+            let (data, resources) = mesh::Message::new(PreviousParams {
+                shutdown_type: ShutdownType::Reboot,
+                force: true,
+                message: message.clone(),
+            })
+            .serialize();
+            assert!(resources.is_empty());
+            let params: ShutdownParams =
+                mesh::Message::serialized(&data, resources).parse().unwrap();
+            assert!(matches!(params.shutdown_type, ShutdownType::Reboot));
+            assert!(params.force);
+            assert_eq!(params.message, message);
+            assert_eq!(mesh::Message::new(params).serialize().0, data);
+        }
+        let (mut data, resources) = mesh::Message::new(PreviousParams {
             shutdown_type: ShutdownType::PowerOff,
             force: false,
-            message: "invalid\0text".into(),
+            message: String::new(),
         })
         .serialize();
+        data.to_mut().extend_from_slice(&[0x1a, 1, 0xff]);
         assert!(
             mesh::Message::serialized(&data, resources)
                 .parse::<ShutdownParams>()
