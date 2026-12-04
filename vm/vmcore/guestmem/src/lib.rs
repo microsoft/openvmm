@@ -1910,17 +1910,18 @@ impl GuestMemory {
         self.inner.supports_user_lock
     }
 
-    /// Gets a pointer to the VA range for `gpa..gpa+len`.
+    /// Gets a pointer to a previously resolved VA range.
     ///
-    /// Returns `Ok(None)` if there is no mapping. Returns `Err(_)` if the
-    /// memory is out of range.
+    /// `region` and `offset` must come from resolving `gpa..gpa+len` with
+    /// `GuestMemoryInner::region`. Returns `Ok(None)` if there is no mapping.
     fn mapping_range(
         &self,
+        region: &MemoryRegion,
+        offset: u64,
         access_type: AccessType,
         gpa: u64,
         len: usize,
     ) -> Result<Option<*mut u8>, GuestMemoryBackingError> {
-        let (region, offset, _) = self.inner.region(gpa, len as u64)?;
         if let Some(SendPtrU8(ptr)) = region.mapping {
             loop {
                 // SAFETY: offset + len is checked by `region()` to be inside the VA range.
@@ -1969,8 +1970,8 @@ impl GuestMemory {
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
         let op = |scope: Option<&cached::AccessScope>| {
+            let (region, offset, _) = self.inner.region(gpa, len as u64)?;
             let _attempt = if self.inner.observed && access_type == AccessType::Write && len != 0 {
-                let (region, offset, _) = self.inner.region(gpa, len as u64)?;
                 region
                     .write_tracker
                     .as_ref()
@@ -1988,7 +1989,7 @@ impl GuestMemory {
             } else {
                 None
             };
-            let Some(mapping) = self.mapping_range(access_type, gpa, len)? else {
+            let Some(mapping) = self.mapping_range(region, offset, access_type, gpa, len)? else {
                 return fallback(&mut param);
             };
 
@@ -2487,8 +2488,9 @@ impl GuestMemory {
     ///
     /// Panics if the requested buffer is out of range.
     fn dangerous_access_pre_locked_memory(&self, gpa: u64, len: usize) -> &[AtomicU8] {
+        let (region, offset, _) = self.inner.region(gpa, len as u64).unwrap();
         let addr = self
-            .mapping_range(AccessType::Write, gpa, len)
+            .mapping_range(region, offset, AccessType::Write, gpa, len)
             .unwrap()
             .unwrap();
         // SAFETY: addr..addr+len is checked above to be a valid VA range. It's
