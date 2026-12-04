@@ -3863,6 +3863,7 @@ dependencies = [
  "serde",
  "serde_helpers",
  "serde_json",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -4247,6 +4248,8 @@ dependencies = [
 name = "ipmi_protocol"
 version = "0.0.0"
 dependencies = [
+ "bitfield-struct 0.11.0",
+ "open_enum",
  "static_assertions",
  "zerocopy",
 ]
@@ -4988,6 +4991,7 @@ name = "minimal_rt"
 version = "0.0.0"
 dependencies = [
  "arrayvec",
+ "bitfield-struct 0.11.0",
  "hvdef",
  "memory_range",
  "minimal_rt_build",
@@ -5314,7 +5318,6 @@ dependencies = [
  "event-listener",
  "futures",
  "futures-concurrency",
- "getrandom 0.4.2",
  "guestmem",
  "guid",
  "hvdef",
@@ -5483,6 +5486,7 @@ dependencies = [
  "scsi_buffers",
  "slab",
  "task_control",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -6055,7 +6059,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crypto",
  "embed-resource",
@@ -6088,7 +6092,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm_build_info"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "test_with_tracing",
 ]
@@ -6122,6 +6126,7 @@ dependencies = [
  "framebuffer",
  "futures",
  "futures-concurrency",
+ "gdma_resources",
  "get_resources",
  "getrandom 0.4.2",
  "guestmem",
@@ -6143,6 +6148,7 @@ dependencies = [
  "mesh",
  "mesh_worker",
  "missing_dev",
+ "nvme_resources",
  "openvmm_defs",
  "openvmm_pcat_locator",
  "pal",
@@ -8751,6 +8757,7 @@ dependencies = [
  "inspect",
  "prost",
  "prost-build",
+ "test_with_tracing",
  "thiserror 2.0.16",
 ]
 
@@ -9470,6 +9477,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bitfield-struct 0.11.0",
  "framebuffer",
  "futures",
  "guestmem",
@@ -10042,6 +10050,7 @@ dependencies = [
 name = "vga"
 version = "0.0.0"
 dependencies = [
+ "bitfield-struct 0.11.0",
  "chipset_device",
  "framebuffer",
  "guestmem",
@@ -10597,12 +10606,16 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blocking",
+ "chipset_device",
  "futures",
  "guestmem",
  "inspect",
  "pal_async",
+ "pci_core",
  "sparse_mmap",
  "task_control",
+ "tempfile",
+ "test_with_tracing",
  "tracing",
  "virtio",
  "virtio_resources",
@@ -11011,6 +11024,7 @@ dependencies = [
  "guestmem_core",
  "inspect",
  "safeatomic",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]

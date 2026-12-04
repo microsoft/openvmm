@@ -634,10 +634,22 @@ impl NodeDefinition {
             ldtr: FromZeros::new_zeroed(),
             idtr,
             gdtr,
-            efer: x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME | x86defs::X64_EFER_NXE,
-            cr0: x86defs::X64_CR0_PG | x86defs::X64_CR0_PE | x86defs::X64_CR0_NE,
+            efer: x86defs::Efer::new()
+                .with_lma(true)
+                .with_lme(true)
+                .with_nxe(true)
+                .into_bits(),
+            cr0: x86defs::Cr0::new()
+                .with_pg(true)
+                .with_pe(true)
+                .with_ne(true)
+                .into_bits(),
             cr3: pml4_pa,
-            cr4: x86defs::X64_CR4_PAE | x86defs::X64_CR4_MCE | x86defs::X64_CR4_FXSR,
+            cr4: x86defs::Cr4::new()
+                .with_pae(true)
+                .with_mce(true)
+                .with_fxsr(true)
+                .into_bits(),
             msr_cr_pat: x86defs::X86X_MSR_DEFAULT_PAT,
         };
 

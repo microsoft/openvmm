@@ -9,6 +9,7 @@
 use super::saved_state::VirtioRestoreError;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
+use crate::device::DeviceConfigReadContext;
 use crate::queue::QueueState;
 use crate::spec::VirtioDeviceFeatures;
 use chipset_device::io::IoResult;
@@ -48,6 +49,7 @@ pub enum DeviceCommand {
     ReadConfig {
         offset: u16,
         len: u8,
+        context: DeviceConfigReadContext,
         completion: ConfigReadCompletion,
         deferred: DeferredRead,
     },
@@ -354,6 +356,7 @@ impl DeviceTask {
             DeviceCommand::ReadConfig {
                 offset,
                 len,
+                context,
                 completion,
                 deferred,
             } => {
@@ -361,7 +364,10 @@ impl DeviceTask {
                 let end = offset as usize + len as usize;
                 let mut buf = [0u8; 12];
                 for word_off in (start_word as usize..end).step_by(4) {
-                    let val = self.device.read_registers_u32(word_off as u16).await;
+                    let val = self
+                        .device
+                        .read_registers_u32_with_context(word_off as u16, context)
+                        .await;
                     let i = word_off - start_word as usize;
                     buf[i..i + 4].copy_from_slice(&val.to_ne_bytes());
                 }
@@ -451,12 +457,14 @@ pub fn defer_config_read(
     sender: &mesh::Sender<DeviceCommand>,
     offset: u16,
     len: u8,
+    context: DeviceConfigReadContext,
     completion: ConfigReadCompletion,
 ) -> IoResult {
     let (deferred, token) = defer_read();
     sender.send(DeviceCommand::ReadConfig {
         offset,
         len,
+        context,
         completion,
         deferred,
     });

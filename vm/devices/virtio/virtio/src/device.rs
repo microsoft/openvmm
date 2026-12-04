@@ -18,6 +18,15 @@ use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
 
+/// Transport state relevant to device configuration reads.
+#[derive(Clone, Copy)]
+pub struct DeviceConfigReadContext {
+    /// Features selected by the driver.
+    pub features: VirtioDeviceFeatures,
+    /// Current guest physical base of the shared memory region, if mapped.
+    pub shared_memory_address: Option<u64>,
+}
+
 /// Per-queue virtio device trait. Ergonomic async fn — not object-safe.
 ///
 /// Devices implement this trait. The blanket impl converts any
@@ -48,6 +57,17 @@ pub trait VirtioDevice: InspectMut + Send {
 
     /// Read device-specific config registers.
     fn read_registers_u32(&mut self, offset: u16) -> impl Future<Output = u32> + Send;
+
+    /// Read config registers that depend on current transport state.
+    ///
+    /// Defaults to [`Self::read_registers_u32`] for transport-independent config.
+    fn read_registers_u32_with_context(
+        &mut self,
+        offset: u16,
+        _context: DeviceConfigReadContext,
+    ) -> impl Future<Output = u32> + Send {
+        self.read_registers_u32(offset)
+    }
 
     /// Write device-specific config registers.
     fn write_registers_u32(&mut self, offset: u16, val: u32) -> impl Future<Output = ()> + Send;
@@ -204,6 +224,13 @@ pub trait DynVirtioDevice: InspectMut + Send {
     fn read_registers_u32(&mut self, offset: u16)
     -> Pin<Box<dyn Future<Output = u32> + Send + '_>>;
 
+    /// Read config registers with current transport state.
+    fn read_registers_u32_with_context(
+        &mut self,
+        offset: u16,
+        context: DeviceConfigReadContext,
+    ) -> Pin<Box<dyn Future<Output = u32> + Send + '_>>;
+
     /// Write device-specific config registers.
     fn write_registers_u32(
         &mut self,
@@ -284,6 +311,16 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
         offset: u16,
     ) -> Pin<Box<dyn Future<Output = u32> + Send + '_>> {
         Box::pin(VirtioDevice::read_registers_u32(self, offset))
+    }
+
+    fn read_registers_u32_with_context(
+        &mut self,
+        offset: u16,
+        context: DeviceConfigReadContext,
+    ) -> Pin<Box<dyn Future<Output = u32> + Send + '_>> {
+        Box::pin(VirtioDevice::read_registers_u32_with_context(
+            self, offset, context,
+        ))
     }
 
     fn write_registers_u32(

@@ -500,12 +500,10 @@ impl std::fmt::Debug for ErasedArtifactHandle {
         // generate an artifact_id_str based on the artifact's crate + module
         // path. To avoid collisions, the mod is named `TYPE_NAME__ty`, but to
         // make it easier to parse output, we strip the `__ty`.
-        write!(
-            f,
-            "{}",
+        f.pad(
             self.artifact_id_str
                 .strip_suffix("__ty")
-                .unwrap_or(self.artifact_id_str)
+                .unwrap_or(self.artifact_id_str),
         )
     }
 }

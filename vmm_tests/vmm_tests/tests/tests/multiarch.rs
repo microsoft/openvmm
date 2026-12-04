@@ -71,6 +71,8 @@ mod tpm;
 mod tpm138;
 /// Tests that explicitly force owned virtio I/O staging.
 mod virtio_bounce;
+/// Virtio-MMIO firmware discovery and interrupt delivery.
+mod virtio_mmio;
 /// Tests for VLAN (802.1Q) support on virtual NICs.
 mod vlan;
 /// Tests of vmbus relay functionality.
