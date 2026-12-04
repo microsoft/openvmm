@@ -189,10 +189,10 @@ impl StagingDirectory {
         // of common file systems even when the destination's name reaches it.
         const NAME_PREFIX_LIMIT: usize = 64;
 
-        let destination_file_name = destination
+        let destination_name = destination
             .file_name()
-            .context("snapshot destination must name a directory")?;
-        let destination_name = destination_file_name.to_string_lossy();
+            .context("snapshot destination must name a directory")?
+            .to_string_lossy();
         let mut prefix_length = destination_name.len().min(NAME_PREFIX_LIMIT);
         while !destination_name.is_char_boundary(prefix_length) {
             prefix_length -= 1;
@@ -200,21 +200,12 @@ impl StagingDirectory {
         let name_prefix = &destination_name[..prefix_length];
 
         for attempt in 0..100_u32 {
-            let name = format!(
+            let path = parent.join(format!(
                 ".{name_prefix}.staging-{}-{sequence}-{attempt}",
                 std::process::id()
-            );
-            // A destination can be named like one of its own staging
-            // directories. Staging there would expose the snapshot before its
-            // publication, which would then fail and delete it.
-            if std::ffi::OsStr::new(&name) == destination_file_name {
-                continue;
-            }
-            let path = parent.join(name);
+            ));
             match create_private_directory(&path) {
-                Ok(()) => {
-                    return Ok(Self { path: Some(path) });
-                }
+                Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
                     return Err(err).with_context(|| {
@@ -222,6 +213,18 @@ impl StagingDirectory {
                     });
                 }
             }
+            // A staging name can name the destination: it can be the
+            // destination's own name, or, on a file system that ignores case
+            // or normalizes names, or through a Windows short name, another
+            // name for it. Staging there would expose the snapshot before its
+            // publication, which would then fail and delete it. The
+            // destination was absent, so if it now exists, either this
+            // directory is the destination, or another process created it.
+            if !path_exists(destination)? {
+                return Ok(Self { path: Some(path) });
+            }
+            fs_err::remove_dir(&path)?;
+            ensure_path_absent(destination, "snapshot destination")?;
         }
 
         anyhow::bail!(
@@ -478,17 +481,39 @@ mod tests {
     #[test]
     fn staging_directory_is_never_the_destination() {
         let dir = tempfile::tempdir().unwrap();
-        // The first staging directory for this destination would have the
-        // destination's own name.
-        let destination = dir.path().join(format!(
-            "{}.staging-{}-7-0",
-            ".".repeat(65),
-            std::process::id()
-        ));
+        // The first staging directory for these destinations would have the
+        // destination's own name, or, on a file system that ignores case,
+        // another name for it.
+        for suffix in ["staging", "STAGING"] {
+            let destination = dir.path().join(format!(
+                "{}.{suffix}-{}-7-0",
+                ".".repeat(65),
+                std::process::id()
+            ));
 
-        let staging = StagingDirectory::create_with_sequence(dir.path(), &destination, 7).unwrap();
-        assert_ne!(staging.path(), destination);
-        assert!(!destination.exists());
+            let staging =
+                StagingDirectory::create_with_sequence(dir.path(), &destination, 7).unwrap();
+            assert!(staging.path().exists());
+            assert!(!destination.exists(), "staged at {}", destination.display());
+        }
+    }
+
+    #[test]
+    fn staging_leaves_a_destination_that_another_process_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("snap");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("sentinel"), b"keep").unwrap();
+
+        let err = StagingDirectory::create(dir.path(), &destination)
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("already exists"), "{err:#}");
+        assert_eq!(
+            std::fs::read(destination.join("sentinel")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
