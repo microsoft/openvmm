@@ -2814,7 +2814,7 @@ mod tests {
                     result.unwrap();
                 }
 
-                let mut response = [0; TPM_PAGE_SIZE];
+                let mut response = vec![0; tpm.tpm_engine_helper.reply_buffer.len()];
                 tpm.rt
                     .mem
                     .read_at(tpm.control_area.response_pa, &mut response)
@@ -3085,7 +3085,9 @@ mod tests {
         use tpm_protocol::tpm20proto::protocol::TpmCommand;
 
         for (version, buffer_size) in [(TpmVersion::V138, 4096), (TpmVersion::V185, 8192)] {
-            let mut tpm = new_test_tpm(version, None, None).await.unwrap();
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
             assert_eq!(tpm.command_buffer.len(), buffer_size);
             assert_eq!(tpm.tpm_engine_helper.reply_buffer.len(), buffer_size);
             assert!(tpm.command_buffer.iter().all(|&byte| byte == 0));
