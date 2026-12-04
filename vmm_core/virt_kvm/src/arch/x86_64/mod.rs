@@ -425,12 +425,16 @@ impl virt::Hypervisor for Kvm {
             }
         };
 
-        let vm = match isolation {
-            virt::IsolationType::None => self.kvm.new_vm(kvm::VmType::Default)?,
+        let (vm, memory_backing_mode) = match isolation {
+            virt::IsolationType::None => (
+                self.kvm.new_vm(kvm::VmType::Default)?,
+                KvmMemoryBackingMode::Userspace,
+            ),
             virt::IsolationType::Snp => {
                 let vm = self.kvm.new_vm(kvm::VmType::Snp)?;
+                crate::memory::check_private_memory_extensions(&vm)?;
                 vm.enable_hypercall_exits(1 << kvm::KVM_HC_MAP_GPA_RANGE_UAPI)?;
-                vm
+                (vm, KvmMemoryBackingMode::GuestMemfd)
             }
             virt::IsolationType::Vbs | virt::IsolationType::Tdx | virt::IsolationType::Cca => {
                 unreachable!()
@@ -449,6 +453,7 @@ impl virt::Hypervisor for Kvm {
 
         Ok(KvmProtoPartition {
             vm,
+            memory_backing_mode,
             sev,
             snp_config,
             config,
@@ -462,6 +467,7 @@ impl virt::Hypervisor for Kvm {
 /// A prototype partition.
 pub struct KvmProtoPartition<'a> {
     vm: kvm::Partition,
+    memory_backing_mode: KvmMemoryBackingMode,
     sev: Option<std::fs::File>,
     snp_config: Option<crate::snp::KvmSnpConfig>,
     config: ProtoPartitionConfig<'a>,
@@ -472,6 +478,18 @@ pub struct KvmProtoPartition<'a> {
     supported_mce_cap: u64,
 }
 
+impl virt::RamAllocator for KvmProtoPartition<'_> {
+    type Error = KvmError;
+
+    fn allocate_ram(&mut self, size: u64) -> Result<Arc<OwnedFd>, Self::Error> {
+        let file = self.vm.create_guest_memfd(
+            size,
+            kvm::GUEST_MEMFD_FLAG_MMAP_UAPI | kvm::GUEST_MEMFD_FLAG_INIT_SHARED_UAPI,
+        )?;
+        Ok(Arc::new(file.into()))
+    }
+}
+
 impl ProtoPartition for KvmProtoPartition<'_> {
     type Partition = KvmPartition;
     type Error = KvmError;
@@ -479,6 +497,14 @@ impl ProtoPartition for KvmProtoPartition<'_> {
 
     fn max_physical_address_size(&self) -> u8 {
         max_physical_address_size_from_cpuid(&|eax, ecx| self.cpuid.result(eax, ecx, &[0; 4]))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ram_allocator(&mut self) -> Option<&mut dyn virt::RamAllocator<Error = Self::Error>> {
+        match self.memory_backing_mode {
+            KvmMemoryBackingMode::Userspace => None,
+            KvmMemoryBackingMode::GuestMemfd => Some(self),
+        }
     }
 
     fn build(
@@ -560,22 +586,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
 
         gsi_routing.update_routes(&self.vm);
 
-        let ram_ranges: Vec<_> = config
-            .mem_layout
-            .ram()
-            .iter()
-            .map(|range| range.range)
-            .chain(config.mem_layout.vtl2_range())
-            .collect();
-        let memory_backing_mode = match self.config.isolation.isolation_type() {
-            virt::IsolationType::None => KvmMemoryBackingMode::Userspace,
-            virt::IsolationType::Snp => {
-                KvmMemoryBackingMode::guest_memfd(&self.vm, ram_ranges.iter().copied(), true)?
-            }
-            virt::IsolationType::Vbs | virt::IsolationType::Tdx | virt::IsolationType::Cca => {
-                unreachable!()
-            }
-        };
+        let memory_backing_mode = self.memory_backing_mode;
 
         let partition = Arc::new(KvmPartitionInner {
             kvm: self.vm,
@@ -584,7 +595,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             snp_launch_state: Mutex::new(SnpLaunchState::NotStarted),
             memory: Default::default(),
             memory_backing_mode,
-            ram_ranges,
+            ram_ranges: crate::ram_ranges(config.mem_layout),
             hv1_enabled: self.config.hv_config.is_some(),
             gm: config.guest_memory.clone(),
             bsp_cpuid: kvm_cpuid_entries(
@@ -1817,6 +1828,10 @@ impl<'p> Processor for KvmProcessor<'p> {
                                         map_attributes,
                                         "handled KVM_HC_MAP_GPA_RANGE"
                                     );
+                                }
+                                Err(err @ crate::memory::MemoryError::Conversion { .. }) => {
+                                    return Err(dev
+                                        .fatal_error(KvmRunVpError::MemoryConversion(err).into()));
                                 }
                                 Err(err) => {
                                     tracelimit::error_ratelimited!(

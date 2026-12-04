@@ -408,6 +408,17 @@ impl RegionManagerTask {
                         region.params.mapping_type,
                     )
                     .await?;
+                for mapping in &region.mappings {
+                    let mut params = region.map_params.unwrap();
+                    params.writable &= mapping.params.writable;
+                    partition
+                        .map_backing(
+                            range_within(region.params.range, mapping.params.range_in_region),
+                            &mapping.params.backing,
+                            params,
+                        )
+                        .await?;
+                }
             }
         }
         self.inner.partitions.push(partition);
@@ -583,7 +594,7 @@ impl RegionManagerTask {
         let priority = region.params.priority;
         self.inner
             .validate_region(range, region.params.mapping_type)?;
-        if region.map_params == Some(map_params) {
+        if region.map_params == Some(map_params) && region.is_active {
             return Ok(());
         }
 
@@ -713,6 +724,24 @@ impl RegionManagerTask {
                     return Err(e);
                 }
             }
+
+            let mut map_params = region.map_params.unwrap();
+            map_params.writable = writable;
+            for (index, partition) in self.inner.partitions.iter().enumerate() {
+                if let Err(err) = partition
+                    .map_backing(range, &params.backing, map_params)
+                    .await
+                {
+                    for partition in &mut self.inner.partitions[..index] {
+                        partition.unmap_backing(range);
+                    }
+                    for mapper in &self.inner.dma_mappers {
+                        mapper.unmap_dma(range);
+                    }
+                    self.inner.mapping_manager.remove_mappings(range).await;
+                    return Err(err.into());
+                }
+            }
         }
 
         region.mappings.push(RegionMapping { params });
@@ -743,6 +772,9 @@ impl RegionManagerTask {
             // the VA mappings are torn down (same ordering as disable_region).
             for &removed in &removed_ranges {
                 let removed = range_within(region_range, removed);
+                for partition in &mut self.inner.partitions {
+                    partition.unmap_backing(removed);
+                }
                 for dma_mapper in &self.inner.dma_mappers {
                     dma_mapper.unmap_dma(removed);
                 }
@@ -753,9 +785,8 @@ impl RegionManagerTask {
                 .remove_mappings(range_within(region_range, range_in_region))
                 .await;
 
-            // Currently there is no need to tell the partitions about the
-            // removed mappings; they will find out when the underlying VA is
-            // invalidated by the kernel.
+            // VA-only partitions observe backing removal through kernel
+            // invalidations; backing-aware partitions were unmapped above.
         }
     }
 }
@@ -849,14 +880,39 @@ impl RegionManagerTaskInner {
         }
 
         // Map the region into the partitions.
-        // TODO: Recover mapping failures by unwinding partition, DMA, and
-        // backing changes and restoring region selection, or stop the VM if
-        // recovery cannot restore safe state.
-        for partition in &mut self.partitions {
-            partition
-                .map_region(region.params.range, map_params, region.params.mapping_type)
-                .await
-                .expect("cannot recover from failed mapping");
+        // TODO: Restore region selection after unwinding failed mappings, or
+        // stop the VM if recovery cannot restore safe state.
+        let result = async {
+            for partition in &self.partitions {
+                partition
+                    .map_region(region.params.range, map_params, region.params.mapping_type)
+                    .await?;
+                for mapping in &region.mappings {
+                    let mut params = map_params;
+                    params.writable &= mapping.params.writable;
+                    partition
+                        .map_backing(
+                            range_within(region.params.range, mapping.params.range_in_region),
+                            &mapping.params.backing,
+                            params,
+                        )
+                        .await?;
+                }
+            }
+            Ok::<_, crate::partition_mapper::PartitionMapperError>(())
+        }
+        .await;
+        if let Err(err) = result {
+            for partition in &mut self.partitions {
+                partition.unmap_region(region.params.range);
+            }
+            for mapper in &self.dma_mappers {
+                mapper.unmap_dma(region.params.range);
+            }
+            self.mapping_manager
+                .remove_mappings(region.params.range)
+                .await;
+            return Err(err.into());
         }
 
         region.is_active = true;
@@ -1587,6 +1643,356 @@ mod tests {
                 )
                 .await
                 .unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod partition_backing {
+        use super::*;
+        use crate::partition_mapper::PartitionMapper;
+        use std::os::fd::OwnedFd;
+        use test_with_tracing::test;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Region(MemoryRange),
+            Backing {
+                range: MemoryRange,
+                file: Option<usize>,
+                offset: u64,
+                writable: bool,
+            },
+            Unmap(MemoryRange),
+        }
+
+        #[derive(Default)]
+        struct RecordingPartition {
+            events: Mutex<Vec<Event>>,
+            fail_at: Mutex<Option<MemoryRange>>,
+            mode: Mode,
+        }
+
+        #[derive(Default)]
+        enum Mode {
+            Region,
+            #[default]
+            Backing,
+        }
+
+        impl RecordingPartition {
+            fn take_events(&self) -> Vec<Event> {
+                std::mem::take(&mut self.events.lock())
+            }
+        }
+
+        impl PartitionMemoryMap for RecordingPartition {
+            fn backing_mapper(&self) -> Option<&dyn virt::PartitionBackingMapper> {
+                matches!(self.mode, Mode::Backing).then_some(self)
+            }
+
+            unsafe fn map_range(
+                &self,
+                _data: *mut u8,
+                size: usize,
+                addr: u64,
+                _writable: bool,
+                _exec: bool,
+            ) -> anyhow::Result<()> {
+                self.events
+                    .lock()
+                    .push(Event::Region(MemoryRange::new(addr..addr + size as u64)));
+                Ok(())
+            }
+
+            fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
+                self.events
+                    .lock()
+                    .push(Event::Unmap(MemoryRange::new(addr..addr + size)));
+                Ok(())
+            }
+        }
+
+        impl virt::PartitionBackingMapper for RecordingPartition {
+            unsafe fn map_backing(
+                &self,
+                mapping: virt::PartitionBackingMapping<'_>,
+            ) -> anyhow::Result<()> {
+                anyhow::ensure!(
+                    *self.fail_at.lock() != Some(mapping.range),
+                    "injected mapping failure"
+                );
+                self.events.lock().push(Event::Backing {
+                    range: mapping.range,
+                    file: Some(Arc::as_ptr(mapping.file) as usize),
+                    offset: mapping.file_offset,
+                    writable: mapping.writable,
+                });
+                Ok(())
+            }
+        }
+
+        fn backing_event(
+            range: Range<u64>,
+            file: Option<&Arc<OwnedFd>>,
+            offset: u64,
+            writable: bool,
+        ) -> Event {
+            Event::Backing {
+                range: MemoryRange::new(range),
+                file: file.map(|file| Arc::as_ptr(file) as usize),
+                offset,
+                writable,
+            }
+        }
+
+        async fn attach(
+            t: &mut DmaTestTask,
+            partition: &Arc<RecordingPartition>,
+        ) -> anyhow::Result<()> {
+            let mapper = t.task.inner.mapping_manager.new_mapper(true).await?;
+            let partition: Arc<dyn PartitionMemoryMap> = partition.clone();
+            t.task
+                .add_partition(PartitionMapper::new(
+                    &partition,
+                    mapper,
+                    0,
+                    PartitionMapperOptions {
+                        pin_mappings: false,
+                        supports_device_memory: true,
+                    },
+                ))
+                .await?;
+            Ok(())
+        }
+
+        async fn add_hypervisor_mapping(t: &mut DmaTestTask, region: RegionId, range: Range<u64>) {
+            t.task
+                .add_mapping(
+                    region,
+                    RegionMappingParams {
+                        range_in_region: MemoryRange::new(range),
+                        backing: MappingBacking::Hypervisor {
+                            mappable: t.mappable.clone(),
+                            file_offset: 0,
+                        },
+                        writable: true,
+                        policy: MemoryPolicy::none(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        #[async_test]
+        async fn replay_preserves_files_offsets_permissions_and_holes(spawn: impl Spawn) {
+            let mut t = DmaTestTask::new(&spawn);
+            let region = t.add_region(0x10000..0x20000).await;
+            add_hypervisor_mapping(&mut t, region, 0..0x2000).await;
+            let other = test_mappable();
+            t.task
+                .add_mapping(
+                    region,
+                    RegionMappingParams {
+                        range_in_region: MemoryRange::new(0x8000..0xa000),
+                        backing: MappingBacking::Hypervisor {
+                            mappable: other.clone(),
+                            file_offset: 0x3000,
+                        },
+                        writable: false,
+                        policy: MemoryPolicy::none(),
+                    },
+                )
+                .await
+                .unwrap();
+            let partition = Arc::new(RecordingPartition::default());
+            *partition.fail_at.lock() = Some(MemoryRange::new(0x18000..0x1a000));
+            assert!(attach(&mut t, &partition).await.is_err());
+            assert!(t.task.inner.partitions.is_empty());
+            assert_eq!(
+                partition.take_events(),
+                vec![
+                    backing_event(0x10000..0x12000, Some(&t.mappable.inner_arc()), 0, true),
+                    Event::Unmap(MemoryRange::new(0..0x200000)),
+                ]
+            );
+            *partition.fail_at.lock() = None;
+            attach(&mut t, &partition).await.unwrap();
+            assert_eq!(
+                partition.take_events(),
+                vec![
+                    backing_event(0x10000..0x12000, Some(&t.mappable.inner_arc()), 0, true),
+                    backing_event(0x18000..0x1a000, Some(&other.inner_arc()), 0x3000, false),
+                ]
+            );
+            let legacy = Arc::new(RecordingPartition {
+                mode: Mode::Region,
+                ..Default::default()
+            });
+            assert!(attach(&mut t, &legacy).await.is_err());
+            assert_eq!(
+                legacy.take_events(),
+                vec![
+                    Event::Region(MemoryRange::new(0x10000..0x20000)),
+                    Event::Unmap(MemoryRange::new(0..0x200000)),
+                ]
+            );
+            t.task
+                .remove_mappings(region, MemoryRange::new(0x8000..0xa000))
+                .await;
+            assert!(legacy.take_events().is_empty());
+            assert_eq!(
+                partition.take_events(),
+                vec![Event::Unmap(MemoryRange::new(0x18000..0x1a000))]
+            );
+            t.task
+                .remove_mappings(region, MemoryRange::new(0..0x2000))
+                .await;
+            partition.take_events();
+            attach(&mut t, &legacy).await.unwrap();
+            assert_eq!(
+                legacy.take_events(),
+                vec![Event::Region(MemoryRange::new(0x10000..0x20000))]
+            );
+            t.add_mapping(region, 0..0x2000).await;
+            t.add_private_mapping(region, 0x8000..0xa000).await;
+            assert!(legacy.take_events().is_empty());
+            assert_eq!(
+                partition.take_events(),
+                vec![
+                    Event::Region(MemoryRange::new(0x10000..0x12000)),
+                    Event::Region(MemoryRange::new(0x18000..0x1a000)),
+                ]
+            );
+        }
+
+        #[async_test]
+        async fn live_backings_unmap_before_removal_and_replay_on_enable(spawn: impl Spawn) {
+            let mut t = DmaTestTask::new(&spawn);
+            let partition = Arc::new(RecordingPartition::default());
+            attach(&mut t, &partition).await.unwrap();
+            let region = t.add_region(0..0x10000).await;
+            assert!(partition.take_events().is_empty());
+            add_hypervisor_mapping(&mut t, region, 0x1000..0x3000).await;
+            t.add_private_mapping(region, 0x8000..0xa000).await;
+            assert_eq!(
+                partition.take_events(),
+                vec![
+                    backing_event(0x1000..0x3000, Some(&t.mappable.inner_arc()), 0, true),
+                    Event::Region(MemoryRange::new(0x8000..0xa000)),
+                ]
+            );
+            t.task
+                .remove_mappings(region, MemoryRange::new(0x8000..0xa000))
+                .await;
+            assert_eq!(
+                partition.take_events(),
+                vec![Event::Unmap(MemoryRange::new(0x8000..0xa000))]
+            );
+            t.task.unmap_region(region, false).await;
+            assert_eq!(
+                partition.take_events(),
+                vec![Event::Unmap(MemoryRange::new(0..0x10000))]
+            );
+            t.task
+                .map_region(
+                    region,
+                    MapParams {
+                        writable: false,
+                        executable: true,
+                        prefetch: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                partition.take_events(),
+                vec![backing_event(
+                    0x1000..0x3000,
+                    Some(&t.mappable.inner_arc()),
+                    0,
+                    false
+                ),]
+            );
+        }
+
+        #[async_test]
+        async fn live_failure_rolls_back_earlier_partitions_and_host_mapping(spawn: impl Spawn) {
+            let mut t = DmaTestTask::new(&spawn);
+            let first = Arc::new(RecordingPartition::default());
+            let second = Arc::new(RecordingPartition::default());
+            attach(&mut t, &first).await.unwrap();
+            attach(&mut t, &second).await.unwrap();
+            let region = t.add_region(0..0x10000).await;
+            *second.fail_at.lock() = Some(MemoryRange::new(0x2000..0x4000));
+            let result = t
+                .task
+                .add_mapping(
+                    region,
+                    RegionMappingParams {
+                        range_in_region: MemoryRange::new(0x2000..0x4000),
+                        backing: MappingBacking::Hypervisor {
+                            mappable: t.mappable.clone(),
+                            file_offset: 0,
+                        },
+                        writable: true,
+                        policy: MemoryPolicy::none(),
+                    },
+                )
+                .await;
+            assert!(result.is_err());
+            assert_eq!(
+                first.take_events(),
+                vec![
+                    backing_event(0x2000..0x4000, Some(&t.mappable.inner_arc()), 0, true),
+                    Event::Unmap(MemoryRange::new(0x2000..0x4000)),
+                ]
+            );
+            assert!(second.take_events().is_empty());
+            *second.fail_at.lock() = None;
+            add_hypervisor_mapping(&mut t, region, 0x2000..0x4000).await;
+            assert_eq!(
+                second.take_events(),
+                vec![backing_event(
+                    0x2000..0x4000,
+                    Some(&t.mappable.inner_arc()),
+                    0,
+                    true
+                ),]
+            );
+        }
+
+        #[async_test]
+        async fn enable_failure_unmaps_partial_registration_and_can_retry(spawn: impl Spawn) {
+            let mut t = DmaTestTask::new(&spawn);
+            let region = t.add_region(0..0x10000).await;
+            add_hypervisor_mapping(&mut t, region, 0..0x2000).await;
+            add_hypervisor_mapping(&mut t, region, 0x4000..0x6000).await;
+            t.task.unmap_region(region, false).await;
+            let partition = Arc::new(RecordingPartition::default());
+            attach(&mut t, &partition).await.unwrap();
+            *partition.fail_at.lock() = Some(MemoryRange::new(0x4000..0x6000));
+            let params = MapParams {
+                writable: true,
+                executable: true,
+                prefetch: false,
+            };
+            assert!(t.task.map_region(region, params).await.is_err());
+            assert_eq!(
+                partition.take_events(),
+                vec![
+                    backing_event(0..0x2000, Some(&t.mappable.inner_arc()), 0, true),
+                    Event::Unmap(MemoryRange::new(0..0x10000)),
+                ]
+            );
+            *partition.fail_at.lock() = None;
+            t.task.map_region(region, params).await.unwrap();
+            assert_eq!(
+                partition.take_events(),
+                vec![
+                    backing_event(0..0x2000, Some(&t.mappable.inner_arc()), 0, true),
+                    backing_event(0x4000..0x6000, Some(&t.mappable.inner_arc()), 0, true),
+                ]
+            );
         }
     }
 

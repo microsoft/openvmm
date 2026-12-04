@@ -845,13 +845,7 @@ impl virt::ProtoPartition for KvmProtoPartition<'_> {
             kvm: self.vm,
             memory: Default::default(),
             memory_backing_mode: KvmMemoryBackingMode::Userspace,
-            ram_ranges: config
-                .mem_layout
-                .ram()
-                .iter()
-                .map(|range| range.range)
-                .chain(config.mem_layout.vtl2_range())
-                .collect(),
+            ram_ranges: crate::ram_ranges(config.mem_layout),
             hv1_enabled: self.config.hv_config.is_some(),
             gm: config.guest_memory.clone(),
             vps: self

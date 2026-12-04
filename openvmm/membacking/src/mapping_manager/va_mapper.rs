@@ -602,6 +602,10 @@ impl MapperTask {
             MappingBacking::File {
                 mappable,
                 file_offset,
+            }
+            | MappingBacking::Hypervisor {
+                mappable,
+                file_offset,
             } => {
                 self.map_file(
                     &params,

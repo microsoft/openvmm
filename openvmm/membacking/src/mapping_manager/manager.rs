@@ -388,6 +388,14 @@ pub enum MappingBacking {
         /// The file offset into `mappable`.
         file_offset: u64,
     },
+    /// File returned by the hypervisor's RAM allocator. Partition registration
+    /// must pass this file and offset back to that backend.
+    Hypervisor {
+        /// The backend-allocated memory object.
+        mappable: Mappable,
+        /// Offset into the memory object.
+        file_offset: u64,
+    },
     /// Backed by private anonymous memory committed directly by the mapping
     /// manager. There is no backing fd, so the memory cannot be shared with
     /// other processes or programmed into DMA targets that require an fd; it is
@@ -417,7 +425,9 @@ impl MappingBacking {
     /// whose written pages exist only in one mapper's address space.
     pub fn mappable(&self) -> Option<&Mappable> {
         match self {
-            MappingBacking::File { mappable, .. } => Some(mappable),
+            MappingBacking::File { mappable, .. } | MappingBacking::Hypervisor { mappable, .. } => {
+                Some(mappable)
+            }
             MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => None,
         }
     }
@@ -426,7 +436,8 @@ impl MappingBacking {
     /// object, or 0 if there is none.
     pub fn file_offset(&self) -> u64 {
         match self {
-            MappingBacking::File { file_offset, .. } => *file_offset,
+            MappingBacking::File { file_offset, .. }
+            | MappingBacking::Hypervisor { file_offset, .. } => *file_offset,
             MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => 0,
         }
     }

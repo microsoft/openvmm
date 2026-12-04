@@ -768,3 +768,16 @@ pub struct ExtendedSevFeaturesEbx {
     pub number_of_vmpls: u8,
     _reserved: u16,
 }
+
+/// Selected features from CPUID.80000021:EAX.
+#[bitfield(u32)]
+pub struct ExtendedFeatures2Eax {
+    #[bits(9)]
+    _other1: u16,
+    pub no_smm_ctl_msr: bool,
+    #[bits(7)]
+    _other2: u8,
+    pub gp_on_user_cpuid: bool,
+    #[bits(14)]
+    _other3: u16,
+}

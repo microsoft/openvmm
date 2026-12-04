@@ -3,6 +3,10 @@
 
 mod partition_memory_map;
 
+#[cfg(target_os = "linux")]
+pub use partition_memory_map::PartitionBackingMapper;
+#[cfg(target_os = "linux")]
+pub use partition_memory_map::PartitionBackingMapping;
 pub use partition_memory_map::PartitionHostAccess;
 pub use partition_memory_map::PartitionMemoryMap;
 pub use vm_topology::processor::VpIndex;
@@ -408,6 +412,20 @@ pub trait ResolveMemoryFault: Send + Sync {
     ) -> Result<MemoryRange, GuestMemoryBackingError>;
 }
 
+/// Allocates backend-owned RAM before host mappings are created.
+///
+/// Allocation returns a file or an error; failures must not select another
+/// allocator. Guest addresses and offsets are assigned when mapping the file.
+/// Register returned files through [`PartitionBackingMapper`].
+#[cfg(target_os = "linux")]
+pub trait RamAllocator: Send {
+    /// The backend's allocation error.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Allocates a shared, host-mappable file of `size` bytes.
+    fn allocate_ram(&mut self, size: u64) -> Result<Arc<std::os::fd::OwnedFd>, Self::Error>;
+}
+
 /// Trait for a prototype partition, one that is partially created but still
 /// needs final configuration.
 ///
@@ -447,6 +465,15 @@ pub trait ProtoPartition {
     /// visibility changes do not change this capability.
     fn supports_guest_memory_locking(&self) -> bool {
         true
+    }
+
+    /// Returns the allocator required for this partition's RAM, if any.
+    ///
+    /// Borrow it only while building memory, before consuming this prototype.
+    /// `None` leaves allocation to the memory builder.
+    #[cfg(target_os = "linux")]
+    fn ram_allocator(&mut self) -> Option<&mut dyn RamAllocator<Error = Self::Error>> {
+        None
     }
 
     /// Constructs the full partition.

@@ -3,8 +3,9 @@
 
 //! SEV-SNP launch support for KVM partitions.
 //!
-//! The loader writes initial private page contents into the userspace side of
-//! guestmemfd-backed slots. This module translates the loader's import types
+//! The loader writes initial contents through shared guestmemfd mappings.
+//! After all host access is complete, RAM becomes private in place. This module
+//! translates the loader's import types
 //! into SNP launch updates, constructs the firmware CPUID page from the BSP's
 //! effective KVM CPUID table, validates the initial BSP state, and finalizes
 //! the launch context. Runtime shared/private transitions are handled by the
@@ -14,7 +15,8 @@ use crate::KvmError;
 use crate::KvmPartition;
 use crate::KvmPartitionInner;
 use crate::memory::MemoryError;
-use crate::memory::private_memory_range_from_slots;
+use guestmem::GuestMemory;
+use memory_range::MemoryRange;
 use std::os::fd::AsFd;
 use thiserror::Error;
 use virt::InitialPageImportType;
@@ -39,6 +41,8 @@ pub enum SnpError {
     InvalidVmsa(#[source] virt::x86::snp::SnpVmsaError),
     #[error("failed to access SNP VMSA memory")]
     VmsaMemory(#[source] guestmem::GuestMemoryError),
+    #[error("failed to write SNP CPUID memory")]
+    CpuidMemory(#[source] guestmem::GuestMemoryError),
     #[error("invalid SNP launch range")]
     InvalidLaunchRange,
     #[error("too many CPUID entries for SNP launch page: {0}")]
@@ -197,6 +201,8 @@ impl KvmPartitionInner {
         pages: &[virt::InitialPageImport],
     ) -> Result<(), SnpError> {
         let sev = self.sev.as_ref().ok_or(SnpError::IsolationNotSupported)?;
+        let private_ranges =
+            initial_private_ranges(&self.ram_ranges, pages, self.snp_config.is_some())?;
         if let Some(config) = &self.snp_config {
             validate_vp_context_imports(pages, &config.generic)?;
         } else {
@@ -216,9 +222,9 @@ impl KvmPartitionInner {
         self.kvm
             .sev_snp_launch_start(sev.as_fd(), &mut launch_start)?;
 
+        let mut launch_pages = Vec::new();
         for page in pages {
             if page.import_type == InitialPageImportType::Shared {
-                self.set_initial_shared_memory(page.range)?;
                 continue;
             }
             if self.snp_config.is_some() && page.import_type == InitialPageImportType::VpContext {
@@ -229,14 +235,6 @@ impl KvmPartitionInner {
 
             let kvm_page_type = crate::arch::snp::snp_launch_page_type(page.import_type)?;
 
-            // Each import may cover a coalesced range, so this lock is taken
-            // once per import rather than once per 4-KiB page. Keep it scoped
-            // around the lookup because shared-range handling also takes it.
-            let private_range = {
-                let memory = self.memory.lock();
-                private_memory_range_from_slots(page.range, &memory.ranges)
-                    .map_err(map_snp_private_range_error)?
-            };
             if page.import_type == InitialPageImportType::Cpuid {
                 tracing::debug!(
                     gpa = page.range.start(),
@@ -248,14 +246,18 @@ impl KvmPartitionInner {
                     .snp_config
                     .as_ref()
                     .map_or((1, 0), |config| (config.bsp.vmsa.xcr0, config.bsp.vmsa.xss));
-                write_snp_cpuid_page(
-                    private_range.hva,
-                    page.range.len(),
-                    &self.bsp_cpuid,
-                    xcr0,
-                    xss,
-                )?;
+                write_snp_cpuid_page(&self.gm, page.range, &self.bsp_cpuid, xcr0, xss)?;
             }
+            launch_pages.push((page, kvm_page_type));
+        }
+        self.prepare_snp_vmsa_register_state()?;
+
+        // No host memory access is allowed after this point. Include unimported
+        // RAM: KVM assigns its private pages lazily when the guest accesses them.
+        for range in private_ranges {
+            self.set_guest_memfd_attributes(range, true)?;
+        }
+        for (page, kvm_page_type) in launch_pages {
             let gpa = page.range.start();
             tracing::trace!(
                 gpa,
@@ -268,12 +270,11 @@ impl KvmPartitionInner {
             self.kvm.sev_snp_launch_update(
                 sev.as_fd(),
                 gpa / hvdef::HV_PAGE_SIZE,
-                private_range.hva as u64,
+                0,
                 page.range.len(),
                 kvm_page_type,
             )?;
         }
-        self.prepare_snp_vmsa_register_state()?;
         tracing::debug!("KVM_SEV_SNP_LAUNCH_FINISH");
         let mut finish = kvm::kvm_sev_snp_launch_finish {
             host_data: self
@@ -394,6 +395,62 @@ impl KvmPartitionInner {
 
         Ok(())
     }
+}
+
+/// Selects all RAM that must become private before SNP launch updates.
+///
+/// RAM is collected from a validated layout in sorted, nonoverlapping order.
+/// Only explicitly shared imports remain host-accessible. Unpopulated RAM
+/// must also be private so KVM can allocate it lazily for the guest.
+///
+/// IGVM VP-context markers are excluded when `skip_vp_context` is set: KVM
+/// creates and measures VMSAs from vCPU state, not those marked RAM pages.
+/// Validate every remaining import before changing any memory visibility.
+fn initial_private_ranges(
+    ram: &[MemoryRange],
+    pages: &[virt::InitialPageImport],
+    skip_vp_context: bool,
+) -> Result<Vec<MemoryRange>, SnpError> {
+    let mut imports = pages
+        .iter()
+        .filter(|page| !(skip_vp_context && page.import_type == InitialPageImportType::VpContext))
+        .collect::<Vec<_>>();
+    imports.sort_by_key(|page| page.range.start());
+    validate_initial_imports(ram, &imports)?;
+
+    // Shared holes remain host-accessible; everything else, including RAM
+    // absent from the loader's imports, uses the private guestmemfd state.
+    let shared = imports
+        .iter()
+        .filter(|page| page.import_type == InitialPageImportType::Shared)
+        .map(|page| page.range);
+    Ok(memory_range::subtract_ranges(ram.iter().copied(), shared).collect())
+}
+
+/// Rejects malformed loader imports after sorting them by GPA, independently
+/// of the trusted RAM layout invariants.
+fn validate_initial_imports(
+    ram: &[MemoryRange],
+    imports: &[&virt::InitialPageImport],
+) -> Result<(), SnpError> {
+    if imports
+        .windows(2)
+        .any(|pair| pair[0].range.overlaps(&pair[1].range))
+    {
+        return Err(SnpError::InvalidLaunchRange);
+    }
+    for page in imports {
+        if page.range.is_empty()
+            || !page.range.start().is_multiple_of(hvdef::HV_PAGE_SIZE)
+            || !page.range.len().is_multiple_of(hvdef::HV_PAGE_SIZE)
+            || memory_range::subtract_ranges([page.range], ram.iter().copied())
+                .next()
+                .is_some()
+        {
+            return Err(SnpError::InvalidLaunchRange);
+        }
+    }
+    Ok(())
 }
 
 /// Verifies that loader-generated VP-context markers match the contexts
@@ -700,13 +757,13 @@ const SNP_CPUID_FN_SIZE: usize = 48;
 /// omitted so the fixed 64-entry firmware limit is applied to the serialized
 /// table rather than the unsanitized KVM table.
 fn write_snp_cpuid_page(
-    page: *mut u8,
-    page_len: u64,
+    memory: &GuestMemory,
+    range: MemoryRange,
     cpuid: &[kvm::kvm_cpuid_entry2],
     initial_xcr0: u64,
     initial_xss: u64,
 ) -> Result<(), SnpError> {
-    if page_len < (SNP_CPUID_TABLE_HEADER_SIZE + SNP_CPUID_COUNT_MAX * SNP_CPUID_FN_SIZE) as u64 {
+    if range.len() < hvdef::HV_PAGE_SIZE {
         return Err(SnpError::InvalidLaunchRange);
     }
 
@@ -722,8 +779,7 @@ fn write_snp_cpuid_page(
         return Err(SnpError::TooManyCpuidEntries(cpuid.len()));
     }
 
-    let page = unsafe { std::slice::from_raw_parts_mut(page, page_len as usize) };
-    page.fill(0);
+    let mut page = [0; hvdef::HV_PAGE_SIZE as usize];
     page[..4].copy_from_slice(&(cpuid.len() as u32).to_le_bytes());
 
     for (index, cpuid) in cpuid.iter().copied().enumerate() {
@@ -748,10 +804,22 @@ fn write_snp_cpuid_page(
         entry[36..40].copy_from_slice(&cpuid.edx.to_le_bytes());
     }
 
-    Ok(())
+    // Zero the entire import, including extra pages beyond the CPUID table.
+    // Finish these host writes before privatizing RAM.
+    memory
+        .fill_at(range.start(), 0, range.len() as usize)
+        .map_err(SnpError::CpuidMemory)?;
+    memory
+        .write_at(range.start(), &page)
+        .map_err(SnpError::CpuidMemory)
 }
 
-/// Removes KVM-synthetic CPUID bits that SNP firmware validates against hardware.
+/// Filters the copied CPUID entries used to build the SNP launch page.
+///
+/// KVM can advertise software-emulated features even when the host CPU lacks
+/// them. SNP firmware validates this page against physical CPU support, not
+/// KVM's emulation. Clearing these bits neither enables emulation nor changes
+/// the CPUID table configured on KVM's vCPUs.
 fn sanitize_snp_cpuid_entry(entry: &mut kvm::kvm_cpuid_entry2) {
     match (entry.function, entry.index) {
         // SNP firmware validates the CPUID page against hardware-supported
@@ -762,21 +830,15 @@ fn sanitize_snp_cpuid_entry(entry: &mut kvm::kvm_cpuid_entry2) {
             entry.edx = 0;
         }
         (0x80000008, _) => entry.ebx &= !0x02000000,
-        (0x80000021, _) => {
-            entry.eax &= !0x200;
+        (function, _) if function == x86defs::cpuid::CpuidFunction::ExtendedFeatures2.0 => {
+            // Do not claim KVM-emulated features in the firmware-validated page.
+            entry.eax = x86defs::cpuid::ExtendedFeatures2Eax::from(entry.eax)
+                .with_no_smm_ctl_msr(false)
+                .with_gp_on_user_cpuid(false)
+                .into();
             entry.ecx = 0;
         }
         _ => {}
-    }
-}
-
-/// Converts a generic private-slot lookup failure into the SNP launch error.
-fn map_snp_private_range_error(err: MemoryError) -> SnpError {
-    match err {
-        MemoryError::InvalidPrivateMemoryRange | MemoryError::InvalidMapGpaRange => {
-            SnpError::InvalidLaunchRange
-        }
-        err => SnpError::Memory(err),
     }
 }
 
@@ -853,9 +915,92 @@ mod tests {
 
     fn page_import(gpa: u64, import_type: InitialPageImportType) -> virt::InitialPageImport {
         virt::InitialPageImport {
-            range: memory_range::MemoryRange::new(gpa..gpa + hvdef::HV_PAGE_SIZE),
+            range: MemoryRange::new(gpa..gpa + hvdef::HV_PAGE_SIZE),
             import_type,
             tag: "test",
+        }
+    }
+
+    #[test]
+    fn initial_private_ram_excludes_only_explicit_shared_imports() {
+        use memory_range::MemoryRange;
+        let ram = [
+            MemoryRange::new(0..0x8000),
+            MemoryRange::new(0x10_000..0x14_000),
+        ];
+        let pages = [
+            page_import(0x11_000, InitialPageImportType::Shared),
+            page_import(0x2000, InitialPageImportType::Cpuid),
+            page_import(KVM_SNP_VMSA_GPA, InitialPageImportType::VpContext),
+            page_import(0x1000, InitialPageImportType::Shared),
+        ];
+        assert_eq!(
+            initial_private_ranges(&ram, &pages, true).unwrap(),
+            [
+                MemoryRange::new(0..0x1000),
+                MemoryRange::new(0x2000..0x8000),
+                MemoryRange::new(0x10_000..0x11_000),
+                MemoryRange::new(0x12_000..0x14_000),
+            ],
+        );
+        assert!(initial_private_ranges(&ram, &pages, false).is_err());
+        assert_eq!(initial_private_ranges(&ram, &[], false).unwrap(), ram);
+    }
+
+    #[test]
+    fn initial_private_ram_rejects_conflicting_or_outside_imports() {
+        use memory_range::MemoryRange;
+        let ram = [MemoryRange::new(0..0x4000)];
+        for pages in [
+            vec![
+                page_import(0x1000, InitialPageImportType::Shared),
+                page_import(0x1000, InitialPageImportType::Normal),
+            ],
+            vec![page_import(0x4000, InitialPageImportType::Shared)],
+            vec![virt::InitialPageImport {
+                range: MemoryRange::new(0x1000..0x1000),
+                import_type: InitialPageImportType::Shared,
+                tag: "empty",
+            }],
+        ] {
+            assert!(matches!(
+                initial_private_ranges(&ram, &pages, false),
+                Err(SnpError::InvalidLaunchRange),
+            ));
+        }
+    }
+
+    #[test]
+    fn initial_private_ram_uses_validated_optional_vtl2_ranges() {
+        use memory_range::MemoryRange;
+        use vm_topology::memory::MemoryLayout;
+        use vm_topology::memory::MemoryRangeWithNode;
+
+        let ram = MemoryRange::new(0..0x4000);
+        for vtl2 in [
+            MemoryRange::new(0x8000..0x8000),
+            MemoryRange::new(0x8000..0xa000),
+        ] {
+            let layout = MemoryLayout::new_from_resolved_ranges(
+                vec![MemoryRangeWithNode {
+                    range: ram,
+                    vnode: 0,
+                }],
+                vec![],
+                vec![],
+                vec![],
+                Some(vtl2),
+            )
+            .unwrap();
+            let expected = if vtl2.is_empty() {
+                vec![ram]
+            } else {
+                vec![ram, vtl2]
+            };
+            assert_eq!(
+                initial_private_ranges(&crate::ram_ranges(&layout), &[], false).unwrap(),
+                expected
+            );
         }
     }
 
@@ -1038,7 +1183,11 @@ mod tests {
 
     #[test]
     fn write_snp_cpuid_page_writes_linux_table_and_xsave_inputs() {
-        let mut page = vec![0xff; hvdef::HV_PAGE_SIZE as usize];
+        let memory = GuestMemory::allocate(hvdef::HV_PAGE_SIZE as usize);
+        memory
+            .fill_at(0, 0xff, hvdef::HV_PAGE_SIZE as usize)
+            .unwrap();
+        let range = MemoryRange::new(0..hvdef::HV_PAGE_SIZE);
         let cpuid = [
             kvm::kvm_cpuid_entry2 {
                 function: 1,
@@ -1060,7 +1209,9 @@ mod tests {
             },
         ];
 
-        write_snp_cpuid_page(page.as_mut_ptr(), page.len() as u64, &cpuid, 1, 0).unwrap();
+        write_snp_cpuid_page(&memory, range, &cpuid, 1, 0).unwrap();
+        let mut page = vec![0; hvdef::HV_PAGE_SIZE as usize];
+        memory.read_at(0, &mut page).unwrap();
 
         assert_eq!(u32::from_le_bytes(page[0..4].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(page[16..20].try_into().unwrap()), 1);
@@ -1082,8 +1233,32 @@ mod tests {
     }
 
     #[test]
+    fn write_snp_cpuid_page_strips_emulated_amd_cpuid_faulting() {
+        let memory = GuestMemory::allocate(hvdef::HV_PAGE_SIZE as usize);
+        let range = MemoryRange::new(0..hvdef::HV_PAGE_SIZE);
+        let cpuid = [kvm::kvm_cpuid_entry2 {
+            function: 0x8000_0021,
+            eax: 0x1802_0245,
+            ..Default::default()
+        }];
+
+        write_snp_cpuid_page(&memory, range, &cpuid, 1, 0).unwrap();
+        let mut page = vec![0; hvdef::HV_PAGE_SIZE as usize];
+        memory.read_at(0, &mut page).unwrap();
+
+        let page = x86defs::snp::HvPspCpuidPage::read_from_bytes(&page).unwrap();
+        assert_eq!(page.count, 1);
+        assert_eq!(page.cpuid_leaf_info[0].eax_in, 0x8000_0021);
+        assert_eq!(page.cpuid_leaf_info[0].eax_out, 0x1800_0045);
+    }
+
+    #[test]
     fn write_snp_cpuid_page_sparsifies_after_sanitizing() {
-        let mut page = vec![0xff; hvdef::HV_PAGE_SIZE as usize];
+        let memory = GuestMemory::allocate(hvdef::HV_PAGE_SIZE as usize);
+        memory
+            .fill_at(0, 0xff, hvdef::HV_PAGE_SIZE as usize)
+            .unwrap();
+        let range = MemoryRange::new(0..hvdef::HV_PAGE_SIZE);
         let cpuid = [
             kvm::kvm_cpuid_entry2 {
                 function: 1,
@@ -1101,7 +1276,9 @@ mod tests {
             },
         ];
 
-        write_snp_cpuid_page(page.as_mut_ptr(), page.len() as u64, &cpuid, 1, 0).unwrap();
+        write_snp_cpuid_page(&memory, range, &cpuid, 1, 0).unwrap();
+        let mut page = vec![0; hvdef::HV_PAGE_SIZE as usize];
+        memory.read_at(0, &mut page).unwrap();
 
         assert_eq!(u32::from_le_bytes(page[0..4].try_into().unwrap()), 1);
         assert_eq!(
@@ -1112,7 +1289,11 @@ mod tests {
 
     #[test]
     fn write_snp_cpuid_page_enforces_limit_after_sparsifying() {
-        let mut page = vec![0xff; hvdef::HV_PAGE_SIZE as usize];
+        let memory = GuestMemory::allocate(hvdef::HV_PAGE_SIZE as usize);
+        memory
+            .fill_at(0, 0xff, hvdef::HV_PAGE_SIZE as usize)
+            .unwrap();
+        let range = MemoryRange::new(0..hvdef::HV_PAGE_SIZE);
         let mut cpuid = (0..SNP_CPUID_COUNT_MAX as u32)
             .map(|function| kvm::kvm_cpuid_entry2 {
                 function,
@@ -1125,16 +1306,65 @@ mod tests {
             ..Default::default()
         });
 
-        write_snp_cpuid_page(page.as_mut_ptr(), page.len() as u64, &cpuid, 1, 0).unwrap();
+        write_snp_cpuid_page(&memory, range, &cpuid, 1, 0).unwrap();
+        let mut page = vec![0; hvdef::HV_PAGE_SIZE as usize];
+        memory.read_at(0, &mut page).unwrap();
         assert_eq!(
             u32::from_le_bytes(page[0..4].try_into().unwrap()),
             SNP_CPUID_COUNT_MAX as u32
         );
 
         cpuid.last_mut().unwrap().eax = 1;
+        memory
+            .fill_at(0, 0xa5, hvdef::HV_PAGE_SIZE as usize)
+            .unwrap();
         assert!(matches!(
-            write_snp_cpuid_page(page.as_mut_ptr(), page.len() as u64, &cpuid, 1, 0),
+            write_snp_cpuid_page(&memory, range, &cpuid, 1, 0),
             Err(SnpError::TooManyCpuidEntries(count)) if count == SNP_CPUID_COUNT_MAX + 1
+        ));
+        assert_eq!(memory.read_plain::<u32>(0).unwrap(), 0xa5a5_a5a5);
+    }
+
+    #[test]
+    fn write_snp_cpuid_page_zeroes_only_the_imported_range() {
+        let size = hvdef::HV_PAGE_SIZE as usize;
+        let memory = GuestMemory::allocate(4 * size);
+        memory.fill_at(0, 0xa5, 4 * size).unwrap();
+        let range = MemoryRange::new(hvdef::HV_PAGE_SIZE..3 * hvdef::HV_PAGE_SIZE);
+        let cpuid = [kvm::kvm_cpuid_entry2 {
+            function: 1,
+            eax: 0x42,
+            ..Default::default()
+        }];
+        write_snp_cpuid_page(&memory, range, &cpuid, 1, 0).unwrap();
+        let mut page = vec![0; 4 * size];
+        memory.read_at(0, &mut page).unwrap();
+        assert_eq!(memory.read_plain::<u32>(range.start()).unwrap(), 1);
+        assert!(page[..size].iter().all(|&byte| byte == 0xa5));
+        assert!(
+            page[size + SNP_CPUID_TABLE_HEADER_SIZE + SNP_CPUID_FN_SIZE..3 * size]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        assert!(page[3 * size..].iter().all(|&byte| byte == 0xa5));
+    }
+
+    #[test]
+    fn write_snp_cpuid_page_rejects_empty_or_inaccessible_imports() {
+        let memory = GuestMemory::allocate(hvdef::HV_PAGE_SIZE as usize);
+        assert!(matches!(
+            write_snp_cpuid_page(&memory, MemoryRange::EMPTY, &[], 1, 0),
+            Err(SnpError::InvalidLaunchRange),
+        ));
+        assert!(matches!(
+            write_snp_cpuid_page(
+                &memory,
+                MemoryRange::new(hvdef::HV_PAGE_SIZE..2 * hvdef::HV_PAGE_SIZE),
+                &[],
+                1,
+                0
+            ),
+            Err(SnpError::CpuidMemory(_)),
         ));
     }
 }

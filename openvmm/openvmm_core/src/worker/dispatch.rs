@@ -1263,7 +1263,8 @@ impl InitializedVm {
         let device_assignment_msi_iova_range =
             resolve_device_assignment_msi_iova_range(platform_info.device_assignment_msi_iova);
 
-        let proto = hypervisor
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+        let mut proto = hypervisor
             .new_partition(virt::ProtoPartitionConfig {
                 processor_topology: &processor_topology,
                 hv_config,
@@ -1526,7 +1527,6 @@ impl InitializedVm {
                     .existing_mappable(mappable)
                     .file_mapping_mode(file_mapping_mode);
             }
-
             memory_builder = memory_builder.add_backing(backing);
         }
 
@@ -1553,10 +1553,10 @@ impl InitializedVm {
             .end_of_layout()
             .max(mem_layout.vtl2_range().map_or(0, |r| r.end()));
 
-        let mut memory_manager = memory_builder
-            .build(max_addr)
-            .await
-            .context("failed to build guest memory")?;
+        let mut memory_manager = cfg_select! {
+            target_os = "linux" => memory_builder.build_with_allocator(max_addr, proto.ram_allocator()).await,
+            _ => memory_builder.build(max_addr).await,
+        }.context("failed to build guest memory")?;
 
         let gm = memory_manager
             .client()

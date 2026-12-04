@@ -37,12 +37,54 @@ use std::sync::Arc;
 use thiserror::Error;
 use virt::state::StateError;
 
+/// Retains the validated layout's RAM projection for SNP launch, not mapping
+/// policy. An empty optional VTL2 range has no memory to import.
+fn ram_ranges(layout: &vm_topology::memory::MemoryLayout) -> Vec<MemoryRange> {
+    layout
+        .ram()
+        .iter()
+        .map(|range| range.range)
+        .chain(layout.vtl2_range())
+        .filter(|range| !range.is_empty())
+        .collect()
+}
+
 /// Returns whether KVM is available on this machine.
 pub fn is_available() -> Result<bool, KvmError> {
     match std::fs::metadata("/dev/kvm") {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(KvmError::AvailableCheck(err)),
+    }
+}
+
+/// Returns whether KVM can create an SNP VM with in-place guestmemfd support.
+///
+/// Creates a temporary VM to check VM-specific capabilities, but does not
+/// initialize SNP or create vCPUs. Success checks prerequisites, not whether
+/// SNP initialization or guest launch will succeed.
+#[cfg(guest_arch = "x86_64")]
+pub fn is_snp_available() -> bool {
+    let probe = || -> anyhow::Result<bool> {
+        let kvm = kvm::Kvm::new().context("open KVM for SNP probe")?;
+        if !kvm.is_snp_supported()? {
+            return Ok(false);
+        }
+        let _sev = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/sev")
+            .context("open SEV device for SNP probe")?;
+        let vm = kvm.new_vm(kvm::VmType::Snp)?;
+        memory::check_private_memory_extensions(&vm)?;
+        Ok(true)
+    };
+    match probe() {
+        Ok(supported) => supported,
+        Err(err) => {
+            tracing::debug!(error = &*err, "KVM SNP capability probe failed");
+            false
+        }
     }
 }
 
@@ -204,6 +246,9 @@ enum KvmRunVpError {
     #[cfg(guest_arch = "x86_64")]
     #[error("unhandled KVM hypercall: nr={nr:#x}, flags={flags:#x}")]
     UnhandledHypercall { nr: u64, flags: u64 },
+    #[cfg(guest_arch = "x86_64")]
+    #[error("guest_memfd conversion failed")]
+    MemoryConversion(#[source] MemoryError),
     #[cfg(guest_arch = "x86_64")]
     #[error(
         "SEV guest requested termination: ghcb_msr={ghcb_msr:#x} reason_set={reason_set:#x} reason={reason:#x}"

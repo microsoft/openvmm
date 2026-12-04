@@ -102,6 +102,29 @@ pub fn whp_nested_reset_available() -> bool {
     }
 }
 
+/// Returns whether KVM supports the prerequisites for in-place SNP guests.
+/// See `virt_kvm::is_snp_available` for the temporary uninitialized VM probe.
+pub fn kvm_snp_available() -> bool {
+    #[cfg(all(
+        target_os = "linux",
+        feature = "virt_kvm",
+        guest_is_native,
+        guest_arch = "x86_64"
+    ))]
+    {
+        virt_kvm::is_snp_available()
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        feature = "virt_kvm",
+        guest_is_native,
+        guest_arch = "x86_64"
+    )))]
+    {
+        false
+    }
+}
+
 #[expect(clippy::allow_attributes, reason = "lots of conditions")]
 #[allow(dead_code)]
 pub(crate) fn parse_bool_param(key: &str, val: &str) -> anyhow::Result<bool> {
