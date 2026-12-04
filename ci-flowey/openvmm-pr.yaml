@@ -91,10 +91,10 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 0 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 0 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 0 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 0 'verbose' update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 0 flowey_lib_common::git_checkout 0
@@ -111,11 +111,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 0 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 0 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 0 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 0 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -146,11 +146,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 0 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 0 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 0 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 0 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 0 flowey_lib_common::install_dist_pkg 0
@@ -229,10 +229,10 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 21 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 21 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 21 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 21 'verbose' update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 21 flowey_lib_common::git_checkout 0
@@ -249,11 +249,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 21 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 21 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 21 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 21 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -305,10 +305,10 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 16 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 16 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 16 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 16 'verbose' update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 16 flowey_lib_common::cfg_cargo_common_flags 0 flowey_lib_common::download_cargo_nextest 0 flowey_lib_common::download_cargo_nextest 1
@@ -327,11 +327,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 16 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 16 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 16 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 16 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: $(FLOWEY_BIN) e 16 flowey_lib_common::install_rust 0
@@ -360,11 +360,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 16 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 16 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 16 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 16 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -387,11 +387,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 16 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 16 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 16 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 16 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 16 flowey_lib_common::install_dist_pkg 0
@@ -587,10 +587,10 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 15 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 15 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 15 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 15 'verbose' update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 15 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 15 flowey_lib_common::install_rust 1
@@ -619,11 +619,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 15 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 15 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 15 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 15 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -646,11 +646,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 15 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 15 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 15 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 15 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: |-
@@ -695,11 +695,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 15 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 15 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 15 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 15 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: $(FLOWEY_BIN) e 15 flowey_lib_common::install_rust 3
@@ -872,10 +872,10 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 14 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 14 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 14 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 14 'verbose' update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 14 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 14 flowey_lib_common::install_rust 1
@@ -900,11 +900,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 14 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 14 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 14 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 14 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::cfg_openvmm_magicpath 0
@@ -925,11 +925,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 14 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 14 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 14 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 14 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 14 flowey_lib_hvlite::init_openvmm_magicpath_symcrypt_windows 0
@@ -974,11 +974,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 14 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 14 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 14 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 14 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: $(FLOWEY_BIN) e 14 flowey_lib_common::install_rust 3
@@ -1098,9 +1098,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 13 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 13 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 13 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 13 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-mi-secure-openhcl-igvm"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-mi-secure-openhcl-igvm" | $FLOWEY_BIN v 13 'artifact_publish_from_x64-mi-secure-openhcl-igvm' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-mi-secure-openhcl-igvm-cvm"
@@ -1116,6 +1114,8 @@ jobs:
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-vmfirmwareigvm-cvm-mi-secure"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-vmfirmwareigvm-cvm-mi-secure" | $FLOWEY_BIN v 13 'artifact_publish_from_x64-vmfirmwareigvm-cvm-mi-secure' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 13 flowey_lib_common::git_checkout 0
@@ -1132,11 +1132,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 13 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 13 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 13 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 13 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::build_openhcl_igvm_from_recipe 3
@@ -1165,11 +1165,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 13 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 13 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 13 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 13 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 13 flowey_lib_hvlite::resolve_openvmm_deps 0
@@ -1332,9 +1332,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 12 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 12 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 12 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 12 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-openhcl-igvm"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-openhcl-igvm" | $FLOWEY_BIN v 12 'artifact_publish_from_x64-openhcl-igvm' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-openhcl-igvm-cvm"
@@ -1354,6 +1352,8 @@ jobs:
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-vmfirmwareigvm-cvm"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-vmfirmwareigvm-cvm" | $FLOWEY_BIN v 12 'artifact_publish_from_x64-vmfirmwareigvm-cvm' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 12 flowey_lib_common::git_checkout 0
@@ -1370,11 +1370,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 12 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 12 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 12 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 12 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::build_openhcl_igvm_from_recipe 3
@@ -1403,11 +1403,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 12 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 12 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 12 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 12 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 12 flowey_lib_hvlite::resolve_openvmm_deps 0
@@ -1588,14 +1588,14 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 11 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 11 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 11 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 11 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-openhcl-igvm"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-openhcl-igvm" | $FLOWEY_BIN v 11 'artifact_publish_from_aarch64-openhcl-igvm' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-openhcl-igvm-extras"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-openhcl-igvm-extras" | $FLOWEY_BIN v 11 'artifact_publish_from_aarch64-openhcl-igvm-extras' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 11 flowey_lib_common::git_checkout 0
@@ -1612,11 +1612,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 11 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 11 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 11 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 11 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::build_openhcl_igvm_from_recipe 3
@@ -1645,11 +1645,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 11 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 11 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 11 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 11 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 11 flowey_lib_hvlite::resolve_openvmm_deps 0
@@ -1747,9 +1747,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 10 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 10 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 10 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 10 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-linux-igvmfilegen"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-linux-igvmfilegen" | $FLOWEY_BIN v 10 'artifact_publish_from_x64-linux-igvmfilegen' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-linux-musl-openvmm"
@@ -1785,6 +1783,8 @@ jobs:
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-mshv-host-boot"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-mshv-host-boot" | $FLOWEY_BIN v 10 'artifact_publish_from_x64-mshv-host-boot' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 10 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 10 flowey_lib_common::install_rust 1
@@ -1813,11 +1813,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 10 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 10 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 10 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 10 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -1840,11 +1840,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 10 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 10 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 10 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 10 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: |-
@@ -1959,11 +1959,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 10 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 10 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 10 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 10 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: $(FLOWEY_BIN) e 10 flowey_lib_common::install_rust 3
@@ -2126,9 +2126,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 9 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 9 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 9 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 9 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-linux-igvmfilegen"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-linux-igvmfilegen" | $FLOWEY_BIN v 9 'artifact_publish_from_aarch64-linux-igvmfilegen' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-linux-musl-openvmm"
@@ -2158,6 +2156,8 @@ jobs:
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-linux-vmm-tests-archive"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-linux-vmm-tests-archive" | $FLOWEY_BIN v 9 'artifact_publish_from_aarch64-linux-vmm-tests-archive' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 9 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 9 flowey_lib_common::install_rust 1
@@ -2186,11 +2186,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 9 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 9 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 9 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 9 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -2213,11 +2213,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 9 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 9 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 9 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 9 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: |-
@@ -2328,11 +2328,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 9 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 9 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 9 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 9 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: $(FLOWEY_BIN) e 9 flowey_lib_common::install_rust 3
@@ -2480,9 +2480,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 8 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 8 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 8 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 8 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-windows-openvmm"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-windows-openvmm" | $FLOWEY_BIN v 8 'artifact_publish_from_x64-windows-openvmm' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-windows-prep_steps"
@@ -2500,6 +2498,8 @@ jobs:
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-windows-vmm-tests-archive"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-windows-vmm-tests-archive" | $FLOWEY_BIN v 8 'artifact_publish_from_x64-windows-vmm-tests-archive' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 8 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 8 flowey_lib_common::install_rust 1
@@ -2524,11 +2524,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 8 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 8 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 8 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 8 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -2551,11 +2551,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 8 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 8 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 8 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 8 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: |-
@@ -2612,11 +2612,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 8 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 8 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 8 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 8 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: $(FLOWEY_BIN) e 8 flowey_lib_common::install_rust 3
@@ -2731,9 +2731,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 7 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 7 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 7 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 7 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-windows-hypestv"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-windows-hypestv" | $FLOWEY_BIN v 7 'artifact_publish_from_x64-windows-hypestv' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-windows-igvmfilegen"
@@ -2745,6 +2743,8 @@ jobs:
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-windows-vmm-perf-runner"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-windows-vmm-perf-runner" | $FLOWEY_BIN v 7 'artifact_publish_from_x64-windows-vmm-perf-runner' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 7 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 7 flowey_lib_common::install_rust 1
@@ -2769,11 +2769,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 7 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 7 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 7 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 7 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -2796,11 +2796,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 7 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 7 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 7 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 7 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: |-
@@ -2921,9 +2921,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 6 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 6 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 6 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 6 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-windows-openvmm"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-windows-openvmm" | $FLOWEY_BIN v 6 'artifact_publish_from_aarch64-windows-openvmm' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-windows-prep_steps"
@@ -2941,6 +2939,8 @@ jobs:
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-windows-vmm-tests-archive"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-windows-vmm-tests-archive" | $FLOWEY_BIN v 6 'artifact_publish_from_aarch64-windows-vmm-tests-archive' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 6 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 6 flowey_lib_common::install_rust 1
@@ -2965,11 +2965,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 6 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 6 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 6 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 6 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -2992,11 +2992,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 6 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 6 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 6 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 6 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: |-
@@ -3053,11 +3053,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 6 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 6 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 6 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 6 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: $(FLOWEY_BIN) e 6 flowey_lib_common::install_rust 3
@@ -3167,9 +3167,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 5 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 5 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 5 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 5 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-windows-hypestv"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-windows-hypestv" | $FLOWEY_BIN v 5 'artifact_publish_from_aarch64-windows-hypestv' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-windows-igvmfilegen"
@@ -3181,6 +3179,8 @@ jobs:
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-windows-vmm-perf-runner"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-windows-vmm-perf-runner" | $FLOWEY_BIN v 5 'artifact_publish_from_aarch64-windows-vmm-perf-runner' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 5 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 5 flowey_lib_common::install_rust 1
@@ -3205,11 +3205,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 5 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 5 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 5 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 5 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -3232,11 +3232,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 5 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 5 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 5 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 5 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: |-
@@ -3317,9 +3317,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 4 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 4 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 4 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 4 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-guest_test_uefi"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-guest_test_uefi" | $FLOWEY_BIN v 4 'artifact_publish_from_aarch64-guest_test_uefi' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-linux-musl-pipette"
@@ -3343,6 +3341,8 @@ jobs:
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-tmks"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-tmks" | $FLOWEY_BIN v 4 'artifact_publish_from_x64-tmks' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 4 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 4 flowey_lib_common::install_rust 1
@@ -3367,11 +3367,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 4 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 4 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 4 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 4 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -3394,11 +3394,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 4 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 4 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 4 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 4 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 4 flowey_lib_common::install_dist_pkg 0
@@ -3613,14 +3613,14 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 3 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 3 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 3 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 3 'verbose' update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/aarch64-windows-pipette"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/aarch64-windows-pipette" | $FLOWEY_BIN v 3 'artifact_publish_from_aarch64-windows-pipette' --is-raw-string update
       mkdir -p "$(AgentTempDirNormal)/publish_artifacts/x64-windows-pipette"
       echo "$(FLOWEY_TEMP_DIR)/publish_artifacts/x64-windows-pipette" | $FLOWEY_BIN v 3 'artifact_publish_from_x64-windows-pipette' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 3 flowey_lib_common::install_rust 0
     displayName: add default cargo home to path
   - bash: $(FLOWEY_BIN) e 3 flowey_lib_common::install_rust 1
@@ -3645,11 +3645,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 3 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 3 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 3 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 3 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -3672,11 +3672,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 3 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 3 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 3 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 3 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: |-
@@ -3825,9 +3825,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 20 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 20 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 20 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 20 'verbose' update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/aarch64-linux-musl-openvmm" | $FLOWEY_BIN v 20 'artifact_use_from_aarch64-linux-musl-openvmm' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/aarch64-linux-musl-pipette" | $FLOWEY_BIN v 20 'artifact_use_from_aarch64-linux-musl-pipette' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/aarch64-linux-musl-vmm-tests-archive" | $FLOWEY_BIN v 20 'artifact_use_from_aarch64-linux-musl-vmm-tests-archive' --is-raw-string update
@@ -3846,6 +3844,8 @@ jobs:
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-tmks" | $FLOWEY_BIN v 20 'artifact_use_from_x64-tmks' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-windows-pipette" | $FLOWEY_BIN v 20 'artifact_use_from_x64-windows-pipette' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 20 flowey_lib_common::download_cargo_nextest 0 flowey_lib_common::download_cargo_nextest 1
@@ -3864,11 +3864,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 20 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 20 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 20 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 20 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: |-
@@ -3887,11 +3887,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 20 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 20 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 20 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 20 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
@@ -3916,11 +3916,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 20 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 20 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 20 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 20 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 20 flowey_lib_common::download_azcopy 0
@@ -3930,11 +3930,11 @@ jobs:
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 20 flowey_lib_hvlite::download_openvmm_vmm_tests_artifacts 1 flowey_lib_hvlite::download_openvmm_vmm_tests_artifacts 2
-      $FLOWEY_BIN v 20 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:2:flowey_lib_hvlite/src/_jobs/consume_and_test_nextest_vmm_tests_archive.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 20 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:2:flowey_lib_hvlite/src/_jobs/consume_and_test_nextest_vmm_tests_archive.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 20 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 1 flowey_core::pipeline::artifact::resolve 16 flowey_core::pipeline::artifact::resolve 14 flowey_core::pipeline::artifact::resolve 13 flowey_core::pipeline::artifact::resolve 12 flowey_core::pipeline::artifact::resolve 8 flowey_core::pipeline::artifact::resolve 9 flowey_core::pipeline::artifact::resolve 4 flowey_core::pipeline::artifact::resolve 10 flowey_core::pipeline::artifact::resolve 5 flowey_core::pipeline::artifact::resolve 11 flowey_core::pipeline::artifact::resolve 7 flowey_core::pipeline::artifact::resolve 3 flowey_core::pipeline::artifact::resolve 15 flowey_core::pipeline::artifact::resolve 2 flowey_core::pipeline::artifact::resolve 0 flowey_core::pipeline::artifact::resolve 1
     displayName: downloading VMM test disk images
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: $(FLOWEY_BIN) e 20 flowey_lib_hvlite::resolve_openvmm_test_initrd 0
     displayName: unpack openvmm-test-initrd archives
   - bash: $(FLOWEY_BIN) e 20 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
@@ -4148,9 +4148,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 19 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 19 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 19 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 19 'verbose' update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-guest_test_uefi" | $FLOWEY_BIN v 19 'artifact_use_from_x64-guest_test_uefi' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-linux-musl-openvmm" | $FLOWEY_BIN v 19 'artifact_use_from_x64-linux-musl-openvmm' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-linux-musl-pipette" | $FLOWEY_BIN v 19 'artifact_use_from_x64-linux-musl-pipette' --is-raw-string update
@@ -4176,6 +4174,8 @@ jobs:
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-windows-vmgstool-dev" | $FLOWEY_BIN v 19 'artifact_use_from_x64-windows-vmgstool-dev' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-windows-vmm-tests-archive" | $FLOWEY_BIN v 19 'artifact_use_from_x64-windows-vmm-tests-archive' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 19 flowey_lib_common::download_gh_release 0
     displayName: create gh-release-download cache dir
   - bash: |-
@@ -4192,11 +4192,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 19 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 19 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 19 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 19 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 19 flowey_lib_common::download_azcopy 0
@@ -4210,11 +4210,11 @@ jobs:
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 19 flowey_lib_hvlite::cleanup_leftover_hyperv_vms 0
-      $FLOWEY_BIN v 19 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:3:flowey_lib_hvlite/src/_jobs/consume_and_test_nextest_vmm_tests_archive.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 19 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:3:flowey_lib_hvlite/src/_jobs/consume_and_test_nextest_vmm_tests_archive.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 19 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 1 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 2 flowey_core::pipeline::artifact::resolve 23 flowey_core::pipeline::artifact::resolve 15 flowey_core::pipeline::artifact::resolve 16 flowey_core::pipeline::artifact::resolve 19 flowey_core::pipeline::artifact::resolve 21 flowey_core::pipeline::artifact::resolve 22 flowey_core::pipeline::artifact::resolve 20 flowey_core::pipeline::artifact::resolve 18 flowey_core::pipeline::artifact::resolve 14 flowey_core::pipeline::artifact::resolve 8 flowey_core::pipeline::artifact::resolve 7 flowey_core::pipeline::artifact::resolve 5 flowey_core::pipeline::artifact::resolve 1 flowey_core::pipeline::artifact::resolve 3 flowey_core::pipeline::artifact::resolve 9 flowey_core::pipeline::artifact::resolve 10 flowey_core::pipeline::artifact::resolve 11 flowey_core::pipeline::artifact::resolve 12 flowey_core::pipeline::artifact::resolve 2 flowey_core::pipeline::artifact::resolve 4 flowey_core::pipeline::artifact::resolve 6 flowey_core::pipeline::artifact::resolve 0 flowey_core::pipeline::artifact::resolve 13
     displayName: remove leftover Hyper-V VMs
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: $(FLOWEY_BIN) e 19 flowey_lib_hvlite::resolve_openvmm_test_initrd 0
     displayName: unpack openvmm-test-initrd archives
   - bash: $(FLOWEY_BIN) e 19 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
@@ -4247,11 +4247,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 19 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 19 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 19 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 19 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: |-
@@ -4270,11 +4270,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 19 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 19 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 19 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 19 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 4 flowey_lib_hvlite::run_cargo_nextest_run 0 flowey_lib_hvlite::test_nextest_vmm_tests_archive 0
@@ -4479,9 +4479,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 18 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 18 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 18 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 18 'verbose' update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-guest_test_uefi" | $FLOWEY_BIN v 18 'artifact_use_from_x64-guest_test_uefi' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-linux-musl-openvmm" | $FLOWEY_BIN v 18 'artifact_use_from_x64-linux-musl-openvmm' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-linux-musl-pipette" | $FLOWEY_BIN v 18 'artifact_use_from_x64-linux-musl-pipette' --is-raw-string update
@@ -4507,6 +4505,8 @@ jobs:
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-windows-vmgstool-dev" | $FLOWEY_BIN v 18 'artifact_use_from_x64-windows-vmgstool-dev' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-windows-vmm-tests-archive" | $FLOWEY_BIN v 18 'artifact_use_from_x64-windows-vmm-tests-archive' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 18 flowey_lib_common::download_gh_release 0
     displayName: create gh-release-download cache dir
   - bash: |-
@@ -4523,11 +4523,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 18 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 18 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 18 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 18 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 18 flowey_lib_common::download_azcopy 0
@@ -4541,11 +4541,11 @@ jobs:
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 18 flowey_lib_hvlite::cleanup_leftover_hyperv_vms 0
-      $FLOWEY_BIN v 18 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:3:flowey_lib_hvlite/src/_jobs/consume_and_test_nextest_vmm_tests_archive.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 18 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:3:flowey_lib_hvlite/src/_jobs/consume_and_test_nextest_vmm_tests_archive.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 18 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 1 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 2 flowey_core::pipeline::artifact::resolve 23 flowey_core::pipeline::artifact::resolve 15 flowey_core::pipeline::artifact::resolve 16 flowey_core::pipeline::artifact::resolve 19 flowey_core::pipeline::artifact::resolve 21 flowey_core::pipeline::artifact::resolve 22 flowey_core::pipeline::artifact::resolve 20 flowey_core::pipeline::artifact::resolve 18 flowey_core::pipeline::artifact::resolve 14 flowey_core::pipeline::artifact::resolve 11 flowey_core::pipeline::artifact::resolve 10 flowey_core::pipeline::artifact::resolve 5 flowey_core::pipeline::artifact::resolve 1 flowey_core::pipeline::artifact::resolve 3 flowey_core::pipeline::artifact::resolve 7 flowey_core::pipeline::artifact::resolve 8 flowey_core::pipeline::artifact::resolve 9 flowey_core::pipeline::artifact::resolve 12 flowey_core::pipeline::artifact::resolve 2 flowey_core::pipeline::artifact::resolve 4 flowey_core::pipeline::artifact::resolve 6 flowey_core::pipeline::artifact::resolve 0 flowey_core::pipeline::artifact::resolve 13
     displayName: remove leftover Hyper-V VMs
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: $(FLOWEY_BIN) e 18 flowey_lib_hvlite::resolve_openvmm_test_initrd 0
     displayName: unpack openvmm-test-initrd archives
   - bash: $(FLOWEY_BIN) e 18 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
@@ -4578,11 +4578,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 18 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 18 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 18 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 18 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: |-
@@ -4601,11 +4601,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 18 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 18 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 18 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 18 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 4 flowey_lib_hvlite::run_cargo_nextest_run 0 flowey_lib_hvlite::test_nextest_vmm_tests_archive 0
@@ -4803,9 +4803,7 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 17 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 17 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 17 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 17 'verbose' update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-guest_test_uefi" | $FLOWEY_BIN v 17 'artifact_use_from_x64-guest_test_uefi' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-linux-musl-openvmm" | $FLOWEY_BIN v 17 'artifact_use_from_x64-linux-musl-openvmm' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-linux-musl-pipette" | $FLOWEY_BIN v 17 'artifact_use_from_x64-linux-musl-pipette' --is-raw-string update
@@ -4831,6 +4829,8 @@ jobs:
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-windows-vmgstool-dev" | $FLOWEY_BIN v 17 'artifact_use_from_x64-windows-vmgstool-dev' --is-raw-string update
       echo "$(FLOWEY_TEMP_DIR)/used_artifacts/x64-windows-vmm-tests-archive" | $FLOWEY_BIN v 17 'artifact_use_from_x64-windows-vmm-tests-archive' --is-raw-string update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: $(FLOWEY_BIN) e 17 flowey_lib_common::download_gh_release 0
     displayName: create gh-release-download cache dir
   - bash: |-
@@ -4847,11 +4847,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 17 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 17 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 17 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 17 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 17 flowey_lib_common::download_azcopy 0
@@ -4865,11 +4865,11 @@ jobs:
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 17 flowey_lib_hvlite::cleanup_leftover_hyperv_vms 0
-      $FLOWEY_BIN v 17 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:3:flowey_lib_hvlite/src/_jobs/consume_and_test_nextest_vmm_tests_archive.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 17 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:3:flowey_lib_hvlite/src/_jobs/consume_and_test_nextest_vmm_tests_archive.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 17 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 1 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 2 flowey_core::pipeline::artifact::resolve 5 flowey_core::pipeline::artifact::resolve 1 flowey_core::pipeline::artifact::resolve 3 flowey_core::pipeline::artifact::resolve 9 flowey_core::pipeline::artifact::resolve 10 flowey_core::pipeline::artifact::resolve 11 flowey_core::pipeline::artifact::resolve 12 flowey_core::pipeline::artifact::resolve 2 flowey_core::pipeline::artifact::resolve 4 flowey_core::pipeline::artifact::resolve 6 flowey_core::pipeline::artifact::resolve 0 flowey_core::pipeline::artifact::resolve 13 flowey_core::pipeline::artifact::resolve 23 flowey_core::pipeline::artifact::resolve 15 flowey_core::pipeline::artifact::resolve 16 flowey_core::pipeline::artifact::resolve 19 flowey_core::pipeline::artifact::resolve 21 flowey_core::pipeline::artifact::resolve 22 flowey_core::pipeline::artifact::resolve 20 flowey_core::pipeline::artifact::resolve 18 flowey_core::pipeline::artifact::resolve 14 flowey_core::pipeline::artifact::resolve 8 flowey_core::pipeline::artifact::resolve 7
     displayName: remove leftover Hyper-V VMs
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: $(FLOWEY_BIN) e 17 flowey_lib_hvlite::resolve_openvmm_test_initrd 0
     displayName: unpack openvmm-test-initrd archives
   - bash: $(FLOWEY_BIN) e 17 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
@@ -4902,11 +4902,11 @@ jobs:
     displayName: 'Restore cache: cargo-nextest'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 17 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 17 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 17 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 17 flowey_lib_common::download_cargo_nextest 2
     displayName: downloading cargo-nextest
   - bash: |-
@@ -4925,11 +4925,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 17 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 17 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 17 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 17 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 4 flowey_lib_hvlite::run_cargo_nextest_run 0 flowey_lib_hvlite::test_nextest_vmm_tests_archive 0
@@ -5008,10 +5008,10 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 2 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 2 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 2 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 2 'verbose' update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 2 flowey_lib_common::git_checkout 0
@@ -5028,11 +5028,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 2 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 2 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 2 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 2 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -5055,11 +5055,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 2 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 2 'flowey_lib_common::cache:11:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 2 flowey_lib_common::cache 6
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 2 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: $(FLOWEY_BIN) e 2 flowey_lib_common::install_dist_pkg 0
@@ -5092,11 +5092,11 @@ jobs:
     displayName: 'Restore cache: cargo-hack'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 2 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 2 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 2 flowey_lib_common::cache 2 flowey_lib_common::cfg_persistent_dir_cargo_install 0
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 2 flowey_lib_common::install_rust 2
     displayName: detect active toolchain
   - bash: $(FLOWEY_BIN) e 2 flowey_lib_common::install_rust 3
@@ -5178,10 +5178,10 @@ jobs:
       echo '"debug"' | $FLOWEY_BIN v 1 'FLOWEY_LOG' update
       echo "$(FLOWEY_TEMP_DIR)/work" | $FLOWEY_BIN v 1 '_internal_WORKING_DIR' --is-raw-string update
 
-      cat <<'EOF' | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 1 'verbose' update
-      ${{ parameters.verbose }}
-      EOF
+      printf '%s' "$FLOWEY_PARAM_0" | tr '[:upper:]' '[:lower:]' | $FLOWEY_BIN v 1 'verbose' update
     displayName: 🌼🛫 Initialize job
+    env:
+      FLOWEY_PARAM_0: ${{ parameters.verbose }}
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 1 flowey_lib_common::git_checkout 0
@@ -5198,11 +5198,11 @@ jobs:
     condition: and(eq(variables['FLOWEY_CONDITION'], true), succeeded(), not(canceled()))
   - bash: |-
       set -e
-      $FLOWEY_BIN v 1 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace <<'EOF'
-      $(Pipeline.Workspace)
-      EOF
+      $FLOWEY_BIN v 1 'flowey_lib_common::git_checkout:4:flowey_lib_common/src/git_checkout.rs' --is-raw-string update --env-source Pipeline.Workspace --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 1 flowey_lib_common::git_checkout 3
     displayName: report cloned repo directories
+    env:
+      FLOWEY_ADO_VAR_0: $(Pipeline.Workspace)
   - bash: |-
       set -e
       $(FLOWEY_BIN) e 1 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0
@@ -5233,11 +5233,11 @@ jobs:
     displayName: 'Restore cache: gh-release-download'
   - bash: |-
       set -e
-      $FLOWEY_BIN v 1 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR <<'EOF'
-      $(FLOWEY_CACHE_HITVAR)
-      EOF
+      $FLOWEY_BIN v 1 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source FLOWEY_CACHE_HITVAR --from-env FLOWEY_ADO_VAR_0
       $(FLOWEY_BIN) e 1 flowey_lib_common::cache 2
     displayName: map ADO hitvar to flowey
+    env:
+      FLOWEY_ADO_VAR_0: $(FLOWEY_CACHE_HITVAR)
   - bash: $(FLOWEY_BIN) e 1 flowey_lib_common::download_gh_release 1
     displayName: download artifacts from github releases
   - bash: |-

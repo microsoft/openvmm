@@ -31,6 +31,13 @@ jobs:
       VMMPERF_STORAGE_ACCOUNT: vmmperfmetricssa
       VMMPERF_STORAGE_CONTAINER: allmetrics
       VMMPERF_METRICS_PREFIX: openvmm-petri
+      # If the PR is from a fork, prefix it with `<owner-login>:`.
+      SOURCE_BRANCH: |-
+        ${{
+          (github.event.workflow_run.head_repository.owner.login != github.event.workflow_run.repository.owner.login)
+            && format('{0}:{1}', github.event.workflow_run.head_repository.owner.login, github.event.workflow_run.head_branch)
+            || github.event.workflow_run.head_branch
+        }}
 
     steps:
       - name: Free Disk Space (Ubuntu)
@@ -56,15 +63,16 @@ jobs:
           subscription-id: ${{ secrets.OPENVMM_SUBSCRIPTION_ID }}
 
       - name: Download matching artifacts
+        id: download
         run: |
           if [ "$event" = "pull_request" ]; then
             # Get the associated PR number. Work around GitHub Actions often not
             # populating the `pull_requests` array. See
             # <https://github.com/orgs/community/discussions/25220>.
-            pr=$(gh pr view --repo "${repo}" "${head_branch}" --json number --jq .number)
-            echo "SOURCE_PR=$pr" >> "$GITHUB_ENV"
+            pr=$(gh pr view --repo "${repo}" -- "${SOURCE_BRANCH}" --json number --jq .number)
+            echo "source_pr=$pr" >> "$GITHUB_OUTPUT"
           else
-            echo "SOURCE_PR=" >> "$GITHUB_ENV"
+            echo "source_pr=" >> "$GITHUB_OUTPUT"
           fi
           mkdir -p results
           gh run \
@@ -76,21 +84,13 @@ jobs:
           PASS_COUNT=$(find results -name petri.passed | wc -l)
           FAIL_UNSTABLE_COUNT=$(find results -name petri.failed_unstable | wc -l)
           FAIL_COUNT=$((test_count - PASS_COUNT))
-          echo "FAIL_COUNT=$FAIL_COUNT" >> "$GITHUB_ENV"
-          echo "PASS_COUNT=$PASS_COUNT" >> "$GITHUB_ENV"
-          echo "FAIL_UNSTABLE_COUNT=$FAIL_UNSTABLE_COUNT" >> "$GITHUB_ENV"
-          echo "SOURCE_BRANCH=$head_branch" >> "$GITHUB_ENV"
+          echo "fail_count=$FAIL_COUNT" >> "$GITHUB_OUTPUT"
+          echo "pass_count=$PASS_COUNT" >> "$GITHUB_OUTPUT"
+          echo "fail_unstable_count=$FAIL_UNSTABLE_COUNT" >> "$GITHUB_OUTPUT"
         env:
           event: ${{ github.event.workflow_run.event }}
           repo: ${{ github.event.workflow_run.repository.full_name }}
           run_id: ${{ github.event.workflow_run.id }}
-          # If the PR is from a fork, prefix it with `<owner-login>:`.
-          head_branch: |-
-            ${{
-              (github.event.workflow_run.head_repository.owner.login != github.event.workflow_run.repository.owner.login)
-                && format('{0}:{1}', github.event.workflow_run.head_repository.owner.login, github.event.workflow_run.head_branch)
-                || github.event.workflow_run.head_branch
-            }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload to Azure Blob Storage
@@ -123,6 +123,9 @@ jobs:
           run_id: ${{ github.event.workflow_run.id }}
           run_attempt: ${{ github.event.workflow_run.run_attempt }}
           run_created_at: ${{ github.event.workflow_run.created_at }}
+          FAIL_COUNT: ${{ steps.download.outputs.fail_count }}
+          PASS_COUNT: ${{ steps.download.outputs.pass_count }}
+          SOURCE_PR: ${{ steps.download.outputs.source_pr }}
 
       - name: Upload VMM.Perf results to Azure Blob Storage
         continue-on-error: true
@@ -192,9 +195,10 @@ jobs:
             --auth-mode login
         env:
           run_id: ${{ github.event.workflow_run.id }}
+          SOURCE_PR: ${{ steps.download.outputs.source_pr }}
 
       - name: Report failing tests
-        if: ${{ env.SOURCE_PR && env.FAIL_COUNT > 0 }}
+        if: ${{ steps.download.outputs.source_pr != '' && fromJSON(steps.download.outputs.fail_count) > 0 }}
         run: |
           gh pr comment \
             -R "$repo" \
@@ -205,3 +209,6 @@ jobs:
           repo: ${{ github.event.workflow_run.repository.full_name }}
           run_id: ${{ github.event.workflow_run.id }}
           run_attempt: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_PR: ${{ steps.download.outputs.source_pr }}
+          FAIL_COUNT: ${{ steps.download.outputs.fail_count }}
+          FAIL_UNSTABLE_COUNT: ${{ steps.download.outputs.fail_unstable_count }}
