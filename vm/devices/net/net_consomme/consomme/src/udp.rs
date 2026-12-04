@@ -53,14 +53,14 @@ use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::net::SocketAddrV6;
 use std::net::UdpSocket;
+use std::sync::Arc;
+use std::sync::Weak;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
 use crate::DNS_PORT;
-
-const UDP_LISTENER_PEER_LIMIT: usize = 1024;
 
 #[cfg(unix)]
 use crate::unix as platform;
@@ -79,6 +79,14 @@ impl Udp {
             connections: HashMap::new(),
             listeners: HashMap::new(),
             timeout,
+        }
+    }
+
+    pub(super) fn clear_mapped_peers(&mut self) {
+        for listener in self.listeners.values_mut() {
+            listener
+                .peers
+                .retain(|guest_addr, peer| guest_addr.ip() == peer.host_addr.ip());
         }
     }
 }
@@ -105,8 +113,25 @@ struct UdpListener {
     host_addr: SocketAddr,
     /// The guest port to forward received packets to.
     guest_port: u16,
+    /// Maps the peer address shown to the guest back to the actual sender.
     #[inspect(with = "|x| x.len()")]
-    peers: HashMap<SocketAddr, Instant>,
+    peers: HashMap<SocketAddr, UdpListenerPeer>,
+}
+
+struct UdpListenerPeer {
+    host_addr: SocketAddr,
+    proxy_socket: Option<Weak<UdpSocket>>,
+    last_activity: Instant,
+}
+
+impl UdpListenerPeer {
+    fn is_active(&self, now: Instant, timeout: Duration) -> bool {
+        now.duration_since(self.last_activity) <= timeout
+            && self
+                .proxy_socket
+                .as_ref()
+                .is_none_or(|socket| socket.strong_count() != 0)
+    }
 }
 
 #[derive(InspectMut)]
@@ -125,7 +150,7 @@ struct UdpConnection {
 #[derive(Inspect)]
 struct UdpSocketState {
     #[inspect(skip)]
-    socket: Option<PolledSocket<UdpSocket>>,
+    socket: Option<PolledSocket<Arc<UdpSocket>>>,
     stats: Stats,
     gso_size: Option<u16>,
 }
@@ -141,7 +166,7 @@ struct Stats {
 impl UdpSocketState {
     fn new(socket: PolledSocket<UdpSocket>) -> Self {
         Self {
-            socket: Some(socket),
+            socket: Some(socket.convert()),
             stats: Default::default(),
             gso_size: None,
         }
@@ -183,6 +208,7 @@ impl UdpConnection {
         dst_addr: &SocketAddr,
         state: &mut ConsommeState,
         client: &mut impl Client,
+        listeners: &HashMap<PortForwardKey, UdpListener>,
     ) -> bool {
         if self.recycle {
             return false;
@@ -214,7 +240,14 @@ impl UdpConnection {
                         .recv_from(&mut eth.payload_mut()[header_offset..])
                 },
             ) {
-                Poll::Ready(Ok((n, src_addr))) => {
+                Poll::Ready(Ok((n, mut src_addr))) => {
+                    if state.params.is_local_address(&src_addr)
+                        && let Some(listener) = listeners
+                            .values()
+                            .find(|listener| listener.matches_host_addr(src_addr))
+                    {
+                        src_addr.set_port(listener.guest_port);
+                    }
                     let ft = match ConsommeState::translate_remote_address(
                         &state.params,
                         &mut state.local_addr_map,
@@ -260,38 +293,38 @@ impl UdpConnection {
 }
 
 impl UdpListener {
-    fn record_peer(peers: &mut HashMap<SocketAddr, Instant>, peer_addr: SocketAddr) {
-        let now = Instant::now();
-        if let Some(last_activity) = peers.get_mut(&peer_addr) {
-            *last_activity = now;
-            return;
-        }
-
-        if peers.len() >= UDP_LISTENER_PEER_LIMIT {
-            if let Some(oldest) = peers
-                .iter()
-                .min_by_key(|(_, last_activity)| *last_activity)
-                .map(|(peer_addr, _)| *peer_addr)
-            {
-                peers.remove(&oldest);
-            }
-        }
-        peers.insert(peer_addr, now);
+    fn matches_host_addr(&self, addr: SocketAddr) -> bool {
+        let bound = self.host_addr;
+        bound.is_ipv4() == addr.is_ipv4()
+            && bound.port() == addr.port()
+            && (bound.ip().is_unspecified() || bound.ip() == addr.ip())
     }
 
-    fn send_to_peer(
+    fn record_peer(
         &mut self,
-        peer_addr: &SocketAddr,
-        dst_addr: &SocketAddr,
-        payload: &[u8],
-        gso_size: Option<u16>,
-    ) -> Option<Result<(), DropReason>> {
-        let last_activity = self.peers.get_mut(peer_addr)?;
-        let result = self.socket_state.send_to(payload, dst_addr, gso_size);
-        if result.is_ok() {
-            *last_activity = Instant::now();
+        guest_addr: SocketAddr,
+        host_addr: SocketAddr,
+        proxy_socket: Option<Weak<UdpSocket>>,
+    ) {
+        self.peers.insert(
+            guest_addr,
+            UdpListenerPeer {
+                host_addr,
+                proxy_socket,
+                last_activity: Instant::now(),
+            },
+        );
+    }
+
+    fn reply_addr(&mut self, guest_addr: &SocketAddr, timeout: Duration) -> Option<SocketAddr> {
+        let peer = self.peers.get_mut(guest_addr)?;
+        let now = Instant::now();
+        if !peer.is_active(now, timeout) {
+            self.peers.remove(guest_addr);
+            return None;
         }
-        Some(result)
+        peer.last_activity = now;
+        Some(peer.host_addr)
     }
 
     fn poll_listener(
@@ -301,11 +334,8 @@ impl UdpListener {
         client: &mut impl Client,
         connections: &HashMap<SocketAddr, UdpConnection>,
     ) {
-        let Some(socket) = self.socket_state.socket.as_mut() else {
-            return;
-        };
         let mut eth = EthernetFrame::new_unchecked(&mut state.buffer);
-        loop {
+        while let Some(socket) = self.socket_state.socket.as_mut() {
             if client.rx_mtu() == 0 {
                 break;
             }
@@ -319,13 +349,19 @@ impl UdpListener {
                     .get()
                     .recv_from(&mut eth.payload_mut()[header_offset..])
             }) {
-                Poll::Ready(Ok((n, mut other_addr))) => {
+                Poll::Ready(Ok((n, other_addr))) => {
                     // Check if this connection originated from the same guest in order to adjust
                     // the port in the crafted packet to match the guest value.
+                    let mut guest_peer = other_addr;
+                    let mut proxy_socket = None;
                     if state.params.is_local_address(&other_addr) {
                         for (guest_addr, connection) in connections.iter() {
-                            if other_addr.port() == connection.host_port {
-                                other_addr.set_port(guest_addr.port());
+                            if guest_addr.is_ipv4() == other_addr.is_ipv4()
+                                && other_addr.port() == connection.host_port
+                                && let Some(socket) = &connection.socket_state.socket
+                            {
+                                guest_peer.set_port(guest_addr.port());
+                                proxy_socket = Some(Arc::downgrade(socket.get()));
                                 break;
                             }
                         }
@@ -333,12 +369,12 @@ impl UdpListener {
                     let Some(ft) = ConsommeState::translate_remote_address(
                         &state.params,
                         &mut state.local_addr_map,
-                        &other_addr,
+                        &guest_peer,
                         self.guest_port,
                     ) else {
                         continue;
                     };
-                    Self::record_peer(&mut self.peers, other_addr);
+                    self.record_peer(ft.src, other_addr, proxy_socket);
                     tracing::trace!(
                         ?other_addr,
                         guest_port = self.guest_port,
@@ -391,13 +427,19 @@ impl<T: Client> Access<'_, T> {
                 return false;
             }
 
-            conn.poll_conn(cx, dst_addr, &mut self.inner.state, self.client)
+            conn.poll_conn(
+                cx,
+                dst_addr,
+                &mut self.inner.state,
+                self.client,
+                &self.inner.udp.listeners,
+            )
         });
 
         for listener in self.inner.udp.listeners.values_mut() {
             listener
                 .peers
-                .retain(|_, last_activity| now.duration_since(*last_activity) <= timeout);
+                .retain(|_, peer| peer.is_active(now, timeout));
             listener.poll_listener(
                 cx,
                 &mut self.inner.state,
@@ -538,28 +580,24 @@ impl<T: Client> Access<'_, T> {
             }
         };
 
-        // Resolve virtual mapped addresses back to the real host address.
+        // A listener reply goes to the socket that sent the request, even if its port
+        // differs from the one presented to the guest. Only new flows need translation.
+        let src_key = PortForwardKey::from_socket_addr(guest_addr, guest_addr.port());
+        if let Some(listener) = self.inner.udp.listeners.get_mut(&src_key)
+            && let Some(peer) = listener.reply_addr(&dst_sock_addr, self.inner.udp.timeout)
+        {
+            return listener
+                .socket_state
+                .send_to(udp_packet.payload(), &peer, checksum.gso);
+        }
+
         let mut dst_sock_addr = self.inner.state.resolve_destination(&dst_sock_addr);
-        let peer_addr = dst_sock_addr;
         if self.inner.state.params.is_local_address(&dst_sock_addr) {
             // This packet is destined for a local address. If the port matches a listener,
             // translate it so that the connection loops back to the expected destination.
             let key = PortForwardKey::from_socket_addr(dst_sock_addr, dst_sock_addr.port());
             if let Some(listener) = self.inner.udp.listeners.get(&key) {
                 dst_sock_addr.set_port(listener.host_addr.port());
-            }
-        }
-
-        // Preserve the published source port when replying to a listener peer.
-        let src_key = PortForwardKey::from_socket_addr(guest_addr, guest_addr.port());
-        if let Some(listener) = self.inner.udp.listeners.get_mut(&src_key) {
-            if let Some(result) = listener.send_to_peer(
-                &peer_addr,
-                &dst_sock_addr,
-                udp_packet.payload(),
-                checksum.gso,
-            ) {
-                return result;
             }
         }
 
@@ -891,8 +929,8 @@ mod tests {
     use crate::IpVersion;
     use crate::PortForwardKey;
     use pal_async::DefaultDriver;
-    use parking_lot::Mutex;
     use smoltcp::wire::Ipv4Address;
+    use std::collections::VecDeque;
     use std::io::ErrorKind;
     use std::net::Ipv6Addr;
     use std::net::SocketAddrV6;
@@ -901,7 +939,7 @@ mod tests {
     /// Mock test client that captures received packets
     struct TestClient {
         driver: Arc<DefaultDriver>,
-        received_packets: Arc<Mutex<Vec<Vec<u8>>>>,
+        received_packets: VecDeque<Vec<u8>>,
         rx_mtu: usize,
     }
 
@@ -909,7 +947,7 @@ mod tests {
         fn new(driver: Arc<DefaultDriver>) -> Self {
             Self {
                 driver,
-                received_packets: Arc::new(Mutex::new(Vec::new())),
+                received_packets: VecDeque::new(),
                 rx_mtu: 1514, // Standard Ethernet MTU
             }
         }
@@ -921,7 +959,7 @@ mod tests {
         }
 
         fn recv(&mut self, data: &[u8], _checksum: &ChecksumState) {
-            self.received_packets.lock().push(data.to_vec());
+            self.received_packets.push_back(data.to_vec());
         }
 
         fn rx_mtu(&mut self) -> usize {
@@ -936,21 +974,75 @@ mod tests {
         Consomme::new(params)
     }
 
-    async fn recv_udp(driver: &DefaultDriver, socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
-        socket.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut buffer = [0; 64];
-        loop {
-            match socket.recv_from(&mut buffer) {
-                Ok((n, addr)) => return (buffer[..n].to_vec(), addr),
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-                Err(err) => panic!("failed to receive UDP packet: {err}"),
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for packet");
-            pal_async::timer::PolledTimer::new(driver)
-                .sleep(Duration::from_millis(10))
-                .await;
+    async fn wait_for_udp<R>(driver: &DefaultDriver, receive: impl Future<Output = R>) -> R {
+        let mut timer = pal_async::timer::PolledTimer::new(driver);
+        match futures::future::select(
+            std::pin::pin!(receive),
+            std::pin::pin!(timer.sleep(Duration::from_secs(5))),
+        )
+        .await
+        {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(_) => panic!("timed out waiting for UDP packet"),
         }
+    }
+
+    async fn recv_udp(driver: &DefaultDriver, socket: UdpSocket) -> (Vec<u8>, SocketAddr) {
+        let mut socket = PolledSocket::new(driver, socket).unwrap();
+        let mut buffer = [0; 64];
+        let receive = std::future::poll_fn(|cx| {
+            socket.poll_io(cx, InterestSlot::Read, PollEvents::IN, |socket| {
+                socket.get().recv_from(&mut buffer)
+            })
+        });
+        let (size, addr) = wait_for_udp(driver, receive).await.unwrap();
+        (buffer[..size].to_vec(), addr)
+    }
+
+    fn send_guest_udp(
+        access: &mut Access<'_, TestClient>,
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        payload: &[u8],
+    ) {
+        let headers = ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN;
+        let mut buffer = vec![0; headers + payload.len()];
+        buffer[headers..].copy_from_slice(payload);
+        let params = &access.inner.state.params;
+        build_udp_packet(
+            &mut EthernetFrame::new_unchecked(&mut buffer[..]),
+            (*src.ip()).into(),
+            (*dst.ip()).into(),
+            src.port(),
+            dst.port(),
+            payload.len(),
+            params.client_mac,
+            params.gateway_mac,
+        );
+        access.send(&buffer, &ChecksumState::NONE).unwrap();
+    }
+
+    async fn recv_guest_udp(
+        driver: &DefaultDriver,
+        access: &mut Access<'_, TestClient>,
+    ) -> (SocketAddrV4, SocketAddrV4, Vec<u8>) {
+        let receive = std::future::poll_fn(|cx| {
+            access.poll(cx);
+            access
+                .client
+                .received_packets
+                .pop_front()
+                .map_or(Poll::Pending, Poll::Ready)
+        });
+        let packet = wait_for_udp(driver, receive).await;
+        let eth = EthernetFrame::new_checked(&packet[..]).unwrap();
+        let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        (
+            SocketAddrV4::new(ip.src_addr(), udp.src_port()),
+            SocketAddrV4::new(ip.dst_addr(), udp.dst_port()),
+            udp.payload().to_vec(),
+        )
     }
 
     #[pal_async::async_test]
@@ -1023,7 +1115,6 @@ mod tests {
         let host_addr: SocketAddr = socket.local_addr().unwrap().as_socket().unwrap();
 
         let guest_port = 5555;
-        let packets = client.received_packets.clone();
         let mut access = consomme.access(&mut client);
         access
             .bind_udp_port(socket, guest_port)
@@ -1042,39 +1133,8 @@ mod tests {
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.send_to(b"hello", host_addr).unwrap();
 
-        // Poll until the forwarded packet arrives (the first poll registers
-        // interest, subsequent polls receive the data).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            std::future::poll_fn(|cx| {
-                access.poll(cx);
-                Poll::Ready(())
-            })
-            .await;
-
-            if !packets.lock().is_empty() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for forwarded UDP packet"
-            );
-            pal_async::timer::PolledTimer::new(&*driver)
-                .sleep(Duration::from_millis(10))
-                .await;
-        }
-
-        // Verify the packet targets the guest IP and the correct guest port.
-        let packets = packets.lock();
-        let pkt = &packets[0];
-        let eth = EthernetFrame::new_unchecked(pkt.as_slice());
-        let ipv4 = Ipv4Packet::new_unchecked(eth.payload());
-        let udp = UdpPacket::new_unchecked(ipv4.payload());
-        assert_eq!(
-            udp.dst_port(),
-            guest_port,
-            "forwarded packet should target the guest port"
-        );
+        let (_, destination, _) = recv_guest_udp(&driver, &mut access).await;
+        assert_eq!(destination.port(), guest_port);
     }
 
     #[pal_async::async_test]
@@ -1082,208 +1142,61 @@ mod tests {
         let driver = Arc::new(driver);
         let mut consomme = create_consomme_with_timeout(Duration::from_secs(30));
         let mut client = TestClient::new(driver.clone());
-
-        let guest_mac = consomme.params_mut().client_mac;
-        let gateway_mac = consomme.params_mut().gateway_mac;
-        let guest_ip: Ipv4Address = consomme.params_mut().client_ip;
-
-        // Bind a listener socket on an ephemeral host port for `guest_port`.
-        let listener_socket =
-            Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
-        listener_socket
-            .bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
-            .unwrap();
-        let host_addr: SocketAddr = listener_socket.local_addr().unwrap().as_socket().unwrap();
-        let guest_port = 7777;
-
-        // A host client socket that will receive the guest's reply.
-        let host_client = UdpSocket::bind("127.0.0.1:0").unwrap();
-
-        let packets = client.received_packets.clone();
         let mut access = consomme.access(&mut client);
-        access
-            .bind_udp_port(listener_socket, guest_port)
-            .expect("bind should succeed");
 
-        host_client.send_to(b"request", host_addr).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            std::future::poll_fn(|cx| {
-                access.poll(cx);
-                Poll::Ready(())
-            })
-            .await;
-            if !packets.lock().is_empty() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for request");
-            pal_async::timer::PolledTimer::new(&*driver)
-                .sleep(Duration::from_millis(10))
-                .await;
-        }
+        let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let published = listener.local_addr().unwrap();
+        let host_client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        host_client.connect(published).unwrap();
+        let unrelated = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
 
-        let request = packets.lock()[0].clone();
-        let request = EthernetFrame::new_unchecked(request.as_slice());
-        let request = Ipv4Packet::new_unchecked(request.payload());
-        let target_ip = request.src_addr();
-        let request = UdpPacket::new_unchecked(request.payload());
-        let client_port = request.src_port();
-        let payload = b"reply";
-        let mut buffer =
-            vec![0u8; ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN + payload.len()];
-        buffer[ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN..].copy_from_slice(payload);
-        let mut eth_frame = EthernetFrame::new_unchecked(&mut buffer[..]);
-        let packet_len = build_udp_packet(
-            &mut eth_frame,
-            IpAddress::Ipv4(guest_ip),
-            IpAddress::Ipv4(target_ip),
-            guest_port,
-            client_port,
-            payload.len(),
-            guest_mac,
-            gateway_mac,
-        );
-
-        let _ = access.send(&buffer[..packet_len], &ChecksumState::NONE);
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        access.poll(&mut cx);
-
-        // The reply must reuse the listener; no per-connection socket should be created.
-        assert_eq!(
-            access.udp_connection_count(),
-            0,
-            "reply should not create a new UDP connection"
-        );
-
-        // The host client must receive the reply from the published host port.
-        let (received, src) = recv_udp(&driver, &host_client).await;
-        assert_eq!(received, payload);
-        assert_eq!(
-            src.port(),
-            host_addr.port(),
-            "reply source port must match the published host port"
-        );
-
-        // Unrelated outbound traffic must use a routable connection socket.
-        let remote_ip = Ipv4Address::new(192, 0, 2, 1);
-        let mut eth_frame = EthernetFrame::new_unchecked(&mut buffer[..]);
-        let packet_len = build_udp_packet(
-            &mut eth_frame,
-            IpAddress::Ipv4(guest_ip),
-            IpAddress::Ipv4(remote_ip),
-            guest_port,
-            client_port,
-            payload.len(),
-            guest_mac,
-            gateway_mac,
-        );
-        let _ = access.send(&buffer[..packet_len], &ChecksumState::NONE);
-        assert_eq!(
-            access.udp_connection_count(),
-            1,
-            "unrelated traffic should create a UDP connection"
-        );
-    }
-
-    #[pal_async::async_test]
-    async fn test_udp_remote_reply_source_port(driver: DefaultDriver) {
-        let driver = Arc::new(driver);
-        let mut consomme = create_consomme_with_timeout(Duration::from_secs(30));
-        let mut client = TestClient::new(driver.clone());
-        let guest_mac = consomme.params_mut().client_mac;
-        let gateway_mac = consomme.params_mut().gateway_mac;
-        let guest_ip: Ipv4Address = consomme.params_mut().client_ip;
-        let guest_port = 7778;
-
-        let listener_socket =
-            Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
-        listener_socket
-            .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())
-            .unwrap();
-        let host_port = listener_socket
-            .local_addr()
-            .unwrap()
-            .as_socket()
-            .unwrap()
-            .port();
-
-        let remote_client = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-        let remote_addr = SocketAddrV4::new(
-            Ipv4Addr::UNSPECIFIED,
-            remote_client.local_addr().unwrap().port(),
-        )
-        .into();
-        let mut access = consomme.access(&mut client);
-        access
-            .bind_udp_port(listener_socket, guest_port)
-            .expect("bind should succeed");
-        let listener = access
-            .inner
-            .udp
-            .listeners
-            .get_mut(&PortForwardKey::new(IpVersion::Ipv4, guest_port))
-            .unwrap();
-        UdpListener::record_peer(&mut listener.peers, remote_addr);
-
-        let payload = b"reply";
-        let mut buffer =
-            vec![0u8; ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN + payload.len()];
-        buffer[ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN..].copy_from_slice(payload);
-        let mut eth_frame = EthernetFrame::new_unchecked(&mut buffer[..]);
-        let packet_len = build_udp_packet(
-            &mut eth_frame,
-            IpAddress::Ipv4(guest_ip),
-            IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED),
-            guest_port,
-            remote_addr.port(),
-            payload.len(),
-            guest_mac,
-            gateway_mac,
-        );
-
-        access
-            .send(&buffer[..packet_len], &ChecksumState::NONE)
-            .unwrap();
+        // A reply to this client must not follow the guest-port mapping back to the listener itself.
+        let guest_port = host_client.local_addr().unwrap().port();
+        access.bind_udp_port(listener.into(), guest_port).unwrap();
+        host_client.send(b"request").unwrap();
+        let (peer, service, request) = recv_guest_udp(&driver, &mut access).await;
+        assert_eq!(request, b"request");
+        assert_eq!(service.port(), guest_port);
+        send_guest_udp(&mut access, service, peer, b"reply");
+        let (received, src) = recv_udp(&driver, host_client).await;
+        assert_eq!(received, b"reply");
+        assert_eq!(src, published);
         assert_eq!(access.udp_connection_count(), 0);
 
-        let (received, src) = recv_udp(&driver, &remote_client).await;
-        assert_eq!(received, payload);
-        assert_eq!(src.port(), host_port);
+        // Unrelated outbound traffic must use a routable connection socket.
+        let dst = SocketAddrV4::new(*peer.ip(), unrelated.local_addr().unwrap().port());
+        send_guest_udp(&mut access, service, dst, b"outbound");
+        let (received, src) = recv_udp(&driver, unrelated).await;
+        assert_eq!(received, b"outbound");
+        assert_ne!(src.port(), published.port());
     }
 
     #[pal_async::async_test]
-    async fn test_udp_listener_peer_limit(driver: DefaultDriver) {
-        let mut consomme = create_consomme_with_timeout(Duration::from_secs(30));
+    async fn test_udp_listener_peers_expire_when_idle(driver: DefaultDriver) {
+        let timeout = Duration::from_secs(30);
+        let mut consomme = create_consomme_with_timeout(timeout);
         let mut client = TestClient::new(Arc::new(driver));
         let guest_port = 7779;
-        let listener_socket =
-            Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
-        listener_socket
-            .bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
-            .unwrap();
-
+        let key = PortForwardKey::new(IpVersion::Ipv4, guest_port);
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut access = consomme.access(&mut client);
-        access
-            .bind_udp_port(listener_socket, guest_port)
-            .expect("bind should succeed");
-        let listener = access
-            .inner
-            .udp
-            .listeners
-            .get_mut(&PortForwardKey::new(IpVersion::Ipv4, guest_port))
-            .unwrap();
+        access.bind_udp_port(socket.into(), guest_port).unwrap();
+        let listener = access.inner.udp.listeners.get_mut(&key).unwrap();
 
-        for port in 1..=UDP_LISTENER_PEER_LIMIT + 1 {
-            UdpListener::record_peer(
-                &mut listener.peers,
-                SocketAddrV4::new(Ipv4Addr::LOCALHOST, port as u16).into(),
-            );
-        }
+        let active = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let idle = SocketAddr::from((Ipv4Addr::LOCALHOST, 2));
+        listener.record_peer(active, active, None);
+        listener.record_peer(idle, idle, None);
+        let idle_since = Instant::now() - timeout - Duration::from_secs(1);
+        listener.peers.get_mut(&idle).unwrap().last_activity = idle_since;
 
-        assert_eq!(listener.peers.len(), UDP_LISTENER_PEER_LIMIT);
-        assert!(listener.peers.contains_key(
-            &SocketAddrV4::new(Ipv4Addr::LOCALHOST, (UDP_LISTENER_PEER_LIMIT + 1) as u16).into()
-        ));
+        access.poll_udp(&mut Context::from_waker(std::task::Waker::noop()));
+        let listener = access.inner.udp.listeners.get_mut(&key).unwrap();
+        assert!(!listener.peers.contains_key(&idle));
+        assert_eq!(listener.reply_addr(&active, timeout), Some(active));
+
+        listener.peers.get_mut(&active).unwrap().last_activity = idle_since;
+        assert!(listener.reply_addr(&active, timeout).is_none());
     }
 
     #[pal_async::async_test]
@@ -1386,7 +1299,6 @@ mod tests {
         let host_addr: SocketAddr = socket.local_addr().unwrap().as_socket().unwrap();
 
         let guest_port = 5556;
-        let packets = client.received_packets.clone();
         let mut access = consomme.access(&mut client);
         access
             .bind_udp_port(socket, guest_port)
@@ -1396,184 +1308,99 @@ mod tests {
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.send_to(b"hello", host_addr).unwrap();
 
-        // Poll until the forwarded packet arrives.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            std::future::poll_fn(|cx| {
-                access.poll(cx);
-                Poll::Ready(())
-            })
-            .await;
+        let (peer, destination, _) = recv_guest_udp(&driver, &mut access).await;
+        assert_eq!(*destination.ip(), client_ip);
+        assert!(!peer.ip().is_loopback());
+        assert_ne!(*peer.ip(), client_ip);
 
-            if !packets.lock().is_empty() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for forwarded UDP packet"
-            );
-            pal_async::timer::PolledTimer::new(&*driver)
-                .sleep(Duration::from_millis(10))
-                .await;
-        }
+        let alias = SocketAddr::V4(peer);
+        let key = PortForwardKey::new(IpVersion::Ipv4, guest_port);
+        let listener = access.inner.udp.listeners.get_mut(&key).unwrap();
+        assert!(listener.peers.contains_key(&alias));
+        let direct_peer = SocketAddr::from(([192, 0, 2, 1], peer.port()));
+        listener.record_peer(direct_peer, direct_peer, None);
 
-        // Verify the source IP is NOT loopback and NOT the guest's own IP.
-        let packets = packets.lock();
-        let pkt = &packets[0];
-        let eth = EthernetFrame::new_unchecked(pkt.as_slice());
-        let ipv4 = Ipv4Packet::new_unchecked(eth.payload());
-        let src_ip = ipv4.src_addr();
-        let dst_ip = ipv4.dst_addr();
-
-        // Destination should be the guest.
-        assert_eq!(dst_ip, client_ip);
-        // Source must not be loopback — the guest would route replies to its
-        // own loopback interface instead of back through the virtual NIC.
+        access.get_mut().clear_local_addr_map();
+        let peers = &access.inner.udp.listeners[&key].peers;
         assert!(
-            !src_ip.is_loopback(),
-            "forwarded UDP source IP should not be loopback, got {src_ip}"
+            !peers.contains_key(&alias),
+            "route survived its address mapping"
         );
-        // Source must not be the guest's own IP either.
-        assert_ne!(
-            src_ip, client_ip,
-            "forwarded UDP source IP should not be the guest's own IP"
-        );
+        assert!(peers.contains_key(&direct_peer));
     }
 
-    /// Test that the UDP loopback port remapping works end-to-end:
-    /// when the guest sends a UDP packet to localhost on a listener port,
-    /// consomme routes it through the host listener, and the returned packet
-    /// has the guest's original source port (not the proxy ephemeral port).
     #[pal_async::async_test]
     async fn test_udp_loopback_port_remap(driver: DefaultDriver) {
         let driver = Arc::new(driver);
-        let mut consomme = create_consomme_with_timeout(Duration::from_secs(30));
-        let mut client = TestClient::new(driver.clone());
-
-        let guest_mac = consomme.params_mut().client_mac;
-        let gateway_mac = consomme.params_mut().gateway_mac;
-        let guest_ip: Ipv4Address = consomme.params_mut().client_ip;
-        let dst_ip: IpAddress = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
-        let listener_guest_port = 7070u16;
-        let guest_src_port = 44444u16;
-
-        // Bind a UDP listener on an ephemeral host port, mapped to guest port 7070.
-        let socket = Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
-        socket
-            .bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
-            .unwrap();
-
-        let packets = client.received_packets.clone();
-        let mut access = consomme.access(&mut client);
-        access
-            .bind_udp_port(socket, listener_guest_port)
-            .expect("bind should succeed");
-
-        // Guest sends a UDP packet to 127.0.0.1 on the listener port.
-        // This simulates the guest trying to send to a host service that is
-        // also forwarded back to the guest (loopback through consomme).
-        let payload = b"loopback_test";
-        let total_len = ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN + payload.len();
-        let mut buffer = vec![0u8; total_len];
-        // Place the payload at the correct offset.
-        buffer[ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN..].copy_from_slice(payload);
-
-        let mut eth_frame = EthernetFrame::new_unchecked(&mut buffer[..]);
-        let packet_len = build_udp_packet(
-            &mut eth_frame,
-            IpAddress::Ipv4(guest_ip),
-            dst_ip,
-            guest_src_port,
-            listener_guest_port,
-            payload.len(),
-            guest_mac,
-            gateway_mac,
-        );
-
-        let _ = access.send(&buffer[..packet_len], &ChecksumState::NONE);
-
-        // Poll until the loopback packet arrives back at the guest.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            std::future::poll_fn(|cx| {
-                access.poll(cx);
-                Poll::Ready(())
-            })
-            .await;
-
-            let has_packet = packets.lock().iter().any(|p| {
-                if p.len() < ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN {
-                    return false;
-                }
-                let eth = EthernetFrame::new_unchecked(p.as_slice());
-                if eth.ethertype() != EthernetProtocol::Ipv4 {
-                    return false;
-                }
-                let ipv4 = Ipv4Packet::new_unchecked(eth.payload());
-                if ipv4.next_header() != IpProtocol::Udp {
-                    return false;
-                }
-                let udp = UdpPacket::new_unchecked(ipv4.payload());
-                udp.dst_port() == listener_guest_port
-            });
-            if has_packet {
-                break;
+        for (loopback_adapter, publish_client) in [(true, false), (true, true), (false, false)] {
+            let mut consomme = create_consomme_with_timeout(Duration::from_secs(30));
+            if loopback_adapter {
+                consomme.params_mut().client_ip = Ipv4Addr::LOCALHOST;
             }
+            let guest_ip = consomme.params_mut().client_ip;
+            let mut client = TestClient::new(driver.clone());
+            let mut access = consomme.access(&mut client);
+
+            let host_guard = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let guest_client = SocketAddrV4::new(guest_ip, host_guard.local_addr().unwrap().port());
+            let bind_ip = if loopback_adapter {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                Ipv4Addr::LOCALHOST
+            };
+            let listener = UdpSocket::bind((bind_ip, 0)).unwrap();
+            let server_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let server = SocketAddrV4::new(Ipv4Addr::LOCALHOST, server_port);
+            access
+                .bind_udp_port(listener.into(), server.port())
+                .unwrap();
+            if publish_client {
+                access
+                    .bind_udp_port(host_guard.into(), guest_client.port())
+                    .unwrap();
+            }
+
+            send_guest_udp(&mut access, guest_client, server, b"request");
+            let (peer, service, request) = recv_guest_udp(&driver, &mut access).await;
+            assert_eq!(request, b"request");
+            assert_eq!(service, SocketAddrV4::new(guest_ip, server.port()));
+            assert_eq!(peer.port(), guest_client.port());
+            if loopback_adapter {
+                assert_eq!(peer.ip(), &Ipv4Addr::LOCALHOST);
+            } else {
+                assert!(!peer.ip().is_loopback());
+                assert_ne!(peer.ip(), &guest_ip);
+            }
+
+            send_guest_udp(&mut access, service, peer, b"reply");
+            let (source, destination, reply) = recv_guest_udp(&driver, &mut access).await;
+            assert_eq!(destination, guest_client);
+            assert_eq!(source.port(), server.port());
+            if loopback_adapter {
+                assert_eq!(source, server);
+            }
+            assert_eq!(reply, b"reply");
+
+            let connection = access
+                .inner
+                .udp
+                .connections
+                .get_mut(&guest_client.into())
+                .unwrap();
+            connection.recycle = true;
+            access.poll_udp(&mut Context::from_waker(std::task::Waker::noop()));
+            assert_eq!(access.udp_connection_count(), 0);
+            let key = PortForwardKey::new(IpVersion::Ipv4, service.port());
             assert!(
-                Instant::now() < deadline,
-                "timed out waiting for loopback UDP packet to be forwarded back to guest"
+                !access.inner.udp.listeners[&key]
+                    .peers
+                    .contains_key(&peer.into()),
+                "the listener must forget the retired proxy"
             );
-            pal_async::timer::PolledTimer::new(&*driver)
-                .sleep(Duration::from_millis(10))
-                .await;
         }
-
-        // Find the packet forwarded to the guest on the listener port.
-        let packets = packets.lock();
-        let loopback_pkt = packets
-            .iter()
-            .find(|p| {
-                if p.len() < ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN {
-                    return false;
-                }
-                let eth = EthernetFrame::new_unchecked(p.as_slice());
-                if eth.ethertype() != EthernetProtocol::Ipv4 {
-                    return false;
-                }
-                let ipv4 = Ipv4Packet::new_unchecked(eth.payload());
-                if ipv4.next_header() != IpProtocol::Udp {
-                    return false;
-                }
-                let udp = UdpPacket::new_unchecked(ipv4.payload());
-                udp.dst_port() == listener_guest_port
-            })
-            .expect("should have received a loopback UDP packet");
-
-        let eth = EthernetFrame::new_unchecked(loopback_pkt.as_slice());
-        let ipv4 = Ipv4Packet::new_unchecked(eth.payload());
-        let udp = UdpPacket::new_unchecked(ipv4.payload());
-        let src_ip = ipv4.src_addr();
-
-        // The source port should be the guest's original source port (remapped
-        // from the proxy's ephemeral host port back to the guest port).
-        assert_eq!(
-            udp.src_port(),
-            guest_src_port,
-            "loopback UDP source port should be the guest's original source port \
-             ({guest_src_port}), not a proxy ephemeral port; got {}",
-            udp.src_port()
-        );
-        // Destination port should be the listener's guest port.
-        assert_eq!(udp.dst_port(), listener_guest_port);
-        // Source IP should not be loopback.
-        assert!(
-            !src_ip.is_loopback(),
-            "loopback UDP source IP should not be 127.x.x.x, got {src_ip}"
-        );
-        // Source IP should not be the guest's own IP.
-        assert_ne!(
-            src_ip, guest_ip,
-            "loopback UDP source IP should not be the guest's own IP"
-        );
     }
 }
