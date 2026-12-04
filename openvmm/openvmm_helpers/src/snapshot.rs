@@ -279,6 +279,17 @@ mod tests {
     }
 
     #[test]
+    fn check_snapshot_destination_requires_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        check_snapshot_destination(&dir.path().join("snap")).unwrap();
+        let err = check_snapshot_destination(&dir.path().join("missing").join("snap")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("snapshot parent directory"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
     fn read_snapshot_missing_file() {
         let dir = tempfile::tempdir().unwrap();
         // No files written — read should fail.

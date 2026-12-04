@@ -32,14 +32,19 @@ const MEMORY_FILE_NAME: &str = "memory.bin";
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Checks that `dir` can receive a new snapshot. The destination must not
-/// exist yet, so existing data is never overwritten or deleted.
+/// exist yet, so existing data is never overwritten or deleted, but its parent
+/// must be a directory, in which the snapshot is staged.
 pub fn check_snapshot_destination(dir: &Path) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(_) => anyhow::bail!("snapshot destination {} already exists", dir.display()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err)
-            .with_context(|| format!("failed to access snapshot destination {}", dir.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to access snapshot destination {}", dir.display())
+            });
+        }
     }
+    validate_directory(snapshot_parent(dir), "snapshot parent directory")
 }
 
 /// Error publishing a snapshot.

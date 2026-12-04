@@ -3800,6 +3800,37 @@ mod tests {
         });
     }
 
+    #[test]
+    fn save_vm_rejects_a_missing_parent_before_pausing() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut service = service(driver, None);
+            let (controller_send, mut controller_recv) = mesh::channel();
+            service.vm_controller = Some(controller_send);
+            service.memory_backing_file = Some(dir.path().join("memory.bin"));
+            let request = vmservice::SaveVmRequest {
+                destination_dir: dir
+                    .path()
+                    .join("missing")
+                    .join("snap")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            };
+
+            let error = service
+                .save_vm(request)
+                .now_or_never()
+                .expect("SaveVM waited for the controller")
+                .unwrap_err();
+            let status = grpc_error(error);
+            assert_eq!(status.code, Code::FailedPrecondition as i32);
+            assert!(status.message.contains("snapshot parent directory"));
+            assert!(matches!(service.lifecycle, VmLifecycle::Running));
+            assert!(futures::poll!(controller_recv.next()).is_pending());
+        });
+    }
+
     fn acpi_shutdown_request() -> vmservice::ShutdownVmRequest {
         vmservice::ShutdownVmRequest {
             mechanism: vmservice::shutdown_vm_request::Mechanism::Acpi as i32,

@@ -949,6 +949,8 @@ message CreateVMRequest {
 }
 
 message SaveVMRequest {
+    // The snapshot directory to create. It must not exist yet, but its parent
+    // must.
     string destination_dir = 1;
 }
 

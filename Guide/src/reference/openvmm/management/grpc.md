@@ -48,7 +48,9 @@ before their implementation is connected end to end.
 ## Snapshots (SaveVM and RestoreVM)
 
 `SaveVM` is a compound operation that pauses the VM and writes `manifest.bin`,
-`state.bin`, and `memory.bin` to the requested directory. The VM must use the
+`state.bin`, and `memory.bin` to the requested directory. That directory must
+not exist yet, but its parent must; `SaveVM` checks both before it pauses the
+VM. The VM must use the
 `MemoryConfig.backing_file_path` setting, which the save copies into
 `memory.bin`. After a successful save the VM stays paused and `ResumeVM` is
 refused, so tear the VM down. Each save
