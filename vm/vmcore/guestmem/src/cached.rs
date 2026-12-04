@@ -281,11 +281,8 @@ impl CachedRange {
                 self.memory.inner.regions[backing.region]
                     .write_tracker
                     .as_ref()
-                    .map(|tracker| (tracker, backing.offset))
+                    .map(|tracker| (tracker.scoped(scope), backing.offset))
             }),
-            #[cfg(feature = "write-observation")]
-            scope,
-            #[cfg(not(feature = "write-observation"))]
             _scope: PhantomData,
         }
     }
@@ -355,36 +352,42 @@ pub struct CachedAccess<'a> {
     read_mapping: Option<NonNull<u8>>,
     write_mapping: Option<NonNull<u8>>,
     #[cfg(feature = "write-observation")]
-    write_observation: Option<(&'a crate::WriteTracker, u64)>,
-    #[cfg(feature = "write-observation")]
-    scope: &'a AccessScope,
-    #[cfg(not(feature = "write-observation"))]
+    write_observation: Option<(crate::write_tracker::ScopedWriteTracker<'a>, u64)>,
     _scope: PhantomData<&'a AccessScope>,
 }
 
 impl CachedAccess<'_> {
     #[cfg(feature = "write-observation")]
+    #[inline]
     fn write_attempt(
         &self,
         gpa: u64,
         offset: usize,
         len: usize,
-    ) -> Result<Option<crate::write_tracker::WriteAttempt<'_>>, GuestMemoryError> {
-        self.write_observation
-            .filter(|_| len != 0)
-            .map(|(tracker, base)| {
-                base.checked_add(offset as u64)
-                    .ok_or(crate::WriteTrackerError::AddressOverflow)
-                    .and_then(|address| tracker.begin_write(self.scope, address, len))
-            })
-            .transpose()
-            .map_err(|err| {
-                self.memory.wrap_err(
-                    Some((gpa, len as u64)),
-                    GuestMemoryOperation::Write,
-                    GuestMemoryBackingError::new(GuestMemoryErrorKind::OutOfRange, gpa, err),
-                )
-            })
+    ) -> Result<crate::write_tracker::WriteAttempt<'_>, GuestMemoryError> {
+        match self.write_observation.filter(|_| len != 0) {
+            Some((tracker, base)) => base
+                .checked_add(offset as u64)
+                .ok_or(crate::WriteTrackerError::AddressOverflow)
+                .and_then(|address| tracker.begin_write(address, len))
+                .map_err(|err| self.observation_error(gpa, len, err)),
+            None => Ok(crate::write_tracker::WriteAttempt::unobserved()),
+        }
+    }
+
+    #[cfg(feature = "write-observation")]
+    #[cold]
+    fn observation_error(
+        &self,
+        gpa: u64,
+        len: usize,
+        err: crate::WriteTrackerError,
+    ) -> GuestMemoryError {
+        self.memory.wrap_err(
+            Some((gpa, len as u64)),
+            GuestMemoryOperation::Write,
+            err.into_backing_error(gpa),
+        )
     }
 
     #[inline]
@@ -439,12 +442,15 @@ impl CachedAccess<'_> {
         let (gpa, offset) = self.range(offset, size_of::<T>(), GuestMemoryOperation::Write)?;
         if let Some(mapping) = self.write_mapping {
             #[cfg(feature = "write-observation")]
-            let _attempt = self.write_attempt(gpa, offset, size_of::<T>())?;
+            let attempt = self.write_attempt(gpa, offset, size_of::<T>())?;
             // SAFETY: the range is checked and the scoped pointer was admitted.
-            unsafe { trycopy::try_write_volatile(mapping.as_ptr().add(offset).cast::<T>(), value) }
-                .map_err(|fault| {
-                    self.fault(gpa, size_of::<T>(), GuestMemoryOperation::Write, fault)
-                })
+            let result = unsafe {
+                trycopy::try_write_volatile(mapping.as_ptr().add(offset).cast::<T>(), value)
+            }
+            .map_err(|fault| self.fault(gpa, size_of::<T>(), GuestMemoryOperation::Write, fault));
+            #[cfg(feature = "write-observation")]
+            attempt.finish();
+            result
         } else {
             self.memory.write_plain(gpa, value)
         }
@@ -471,10 +477,14 @@ impl CachedAccess<'_> {
         let (gpa, offset) = self.range(offset, len, GuestMemoryOperation::Write)?;
         if let Some(mapping) = self.write_mapping {
             #[cfg(feature = "write-observation")]
-            let _attempt = self.write_attempt(gpa, offset, len)?;
+            let attempt = self.write_attempt(gpa, offset, len)?;
             // SAFETY: both buffers cover src.len() bytes.
-            unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) }
-                .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault))
+            let result =
+                unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) }
+                    .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault));
+            #[cfg(feature = "write-observation")]
+            attempt.finish();
+            result
         } else {
             self.memory.write_at(gpa, src)
         }

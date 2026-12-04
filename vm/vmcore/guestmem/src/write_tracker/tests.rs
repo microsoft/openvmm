@@ -212,7 +212,7 @@ fn bitmap_directory_replacement_waits_for_existing_rcu_readers() {
     let old = Arc::downgrade(&tracker.inner.state.lock().current);
     let (published, publication) = mpsc::sync_channel(0);
     let registration = crate::cached::with_access(|scope| {
-        let directory = tracker.inner.bitmap(scope);
+        let directory = tracker.scoped(scope).bitmap();
         let other = tracker.clone();
         let registration = std::thread::spawn(move || {
             let page = PAGES_PER_CHUNK * crate::PAGE_SIZE64;
@@ -251,7 +251,7 @@ fn invalid_nested_registration_does_not_reclaim_an_active_readers_directory() {
     let tracker = WriteTracker::new(Arc::new(Recorder::default()));
     let old = Arc::downgrade(&tracker.inner.state.lock().current);
     crate::cached::with_access(|scope| {
-        let directory = tracker.inner.bitmap(scope);
+        let directory = tracker.scoped(scope).bitmap();
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tracker.register(0..1, |watch| watch)
         }));
@@ -415,6 +415,55 @@ fn mapped_writes_and_nonwriting_accesses() {
     gm.write_plain(0, &[0u8; 0]).unwrap();
     assert!(gm.write_at(u64::MAX, &[0, 1]).is_err());
     assert!(gm.write_at(4095, &[0, 1]).is_err());
+    assert!(recorder.0.lock().is_empty());
+}
+
+#[cfg(not(feature = "bitmap"))]
+#[test]
+fn observed_reads_do_not_enter_a_write_observation_scope() {
+    struct ReadBacking(WriteTracker);
+
+    // SAFETY: this backing only supplies checked read fallbacks, with no mapping.
+    unsafe impl GuestMemoryAccess for ReadBacking {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            None
+        }
+
+        fn max_address(&self) -> u64 {
+            8
+        }
+
+        fn write_tracker(&self) -> Option<WriteTracker> {
+            Some(self.0.clone())
+        }
+
+        unsafe fn read_fallback(
+            &self,
+            _address: u64,
+            dest: *mut u8,
+            len: usize,
+        ) -> Result<(), GuestMemoryBackingError> {
+            // This panics if observation has unnecessarily entered RCU.
+            crate::rcu().synchronize_blocking();
+            // SAFETY: the caller provides a writable buffer of len bytes.
+            unsafe { dest.write_bytes(42, len) };
+            Ok(())
+        }
+    }
+
+    let recorder = Arc::new(Recorder::default());
+    let gm = GuestMemory::new(
+        "read-without-observation-scope",
+        ReadBacking(WriteTracker::new(recorder.clone())),
+    );
+    assert_eq!(
+        gm.read_plain::<u64>(0).unwrap(),
+        u64::from_ne_bytes([42; 8])
+    );
+    let mut bytes = [0; 8];
+    gm.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [42; 8]);
+    gm.probe_gpa_readable(0).unwrap();
     assert!(recorder.0.lock().is_empty());
 }
 

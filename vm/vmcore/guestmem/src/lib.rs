@@ -1835,6 +1835,7 @@ impl GuestMemory {
         GuestMemory::new("empty", Empty)
     }
 
+    #[cold]
     fn wrap_err(
         &self,
         gpa_len: Option<(u64, u64)>,
@@ -2007,9 +2008,8 @@ impl GuestMemory {
     /// If there is no mapping for the memory, or if the fault handler requests
     /// it, call `fallback` instead. `fallback` will not be called unless `gpa`
     /// and `len` are in range.
-    fn run_on_mapping<T, P>(
+    fn run_on_mapping<const WRITE: bool, T, P>(
         &self,
-        access_type: AccessType,
         gpa: u64,
         len: usize,
         mut param: P,
@@ -2017,65 +2017,65 @@ impl GuestMemory {
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
         let op = |#[cfg(feature = "write-observation")] scope: Option<&cached::AccessScope>| {
+            let access_type = if WRITE {
+                AccessType::Write
+            } else {
+                AccessType::Read
+            };
             let (region, offset, _) = self.inner.region(gpa, len as u64)?;
             #[cfg(feature = "write-observation")]
-            let _attempt = if self.inner.observed && access_type == AccessType::Write && len != 0 {
-                region
-                    .write_tracker
-                    .as_ref()
-                    .map(|tracker| {
-                        tracker.begin_write(
-                            scope.expect("observed writes have an RCU scope"),
-                            offset,
-                            len,
-                        )
-                    })
-                    .transpose()
-                    .map_err(|err| {
-                        GuestMemoryBackingError::new(GuestMemoryErrorKind::OutOfRange, gpa, err)
-                    })?
-            } else {
-                None
+            let attempt = match region.write_tracker.as_ref().filter(|_| WRITE && len != 0) {
+                Some(tracker) => tracker
+                    .scoped(scope.expect("observed writes have an RCU scope"))
+                    .begin_write(offset, len)
+                    .map_err(|err| err.into_backing_error(gpa))?,
+                None => write_tracker::WriteAttempt::unobserved(),
             };
-            let Some(mapping) = self.mapping_range(region, offset, access_type, gpa, len)? else {
-                return fallback(&mut param);
-            };
+            let result = (|| {
+                let Some(mapping) = self.mapping_range(region, offset, access_type, gpa, len)?
+                else {
+                    return fallback(&mut param);
+                };
 
-            // Try until the fault fails to resolve.
-            loop {
-                match f(&mut param, mapping) {
-                    Ok(t) => return Ok(t),
-                    Err(fault) => match fault.kind() {
-                        trycopy::MemoryErrorKind::UnalignedAtomicAccess
-                        | trycopy::MemoryErrorKind::UnsupportedAtomicAccess => {
-                            return Err(GuestMemoryBackingError::other(gpa, fault));
-                        }
-                        trycopy::MemoryErrorKind::AccessViolation => {
-                            match self.inner.imp.page_fault(
-                                gpa + fault.offset() as u64,
-                                len - fault.offset(),
-                                access_type == AccessType::Write,
-                                false,
-                            ) {
-                                PageFaultAction::Fail(err) => {
-                                    return Err(GuestMemoryBackingError::new(
-                                        err.kind,
-                                        gpa + fault.offset() as u64,
-                                        err.err,
-                                    ));
-                                }
-                                PageFaultAction::Retry => {}
-                                PageFaultAction::Fallback => return fallback(&mut param),
+                // Try until the fault fails to resolve.
+                loop {
+                    match f(&mut param, mapping) {
+                        Ok(t) => return Ok(t),
+                        Err(fault) => match fault.kind() {
+                            trycopy::MemoryErrorKind::UnalignedAtomicAccess
+                            | trycopy::MemoryErrorKind::UnsupportedAtomicAccess => {
+                                return Err(GuestMemoryBackingError::other(gpa, fault));
                             }
-                        }
-                    },
+                            trycopy::MemoryErrorKind::AccessViolation => {
+                                match self.inner.imp.page_fault(
+                                    gpa + fault.offset() as u64,
+                                    len - fault.offset(),
+                                    WRITE,
+                                    false,
+                                ) {
+                                    PageFaultAction::Fail(err) => {
+                                        return Err(GuestMemoryBackingError::new(
+                                            err.kind,
+                                            gpa + fault.offset() as u64,
+                                            err.err,
+                                        ));
+                                    }
+                                    PageFaultAction::Retry => {}
+                                    PageFaultAction::Fallback => return fallback(&mut param),
+                                }
+                            }
+                        },
+                    }
                 }
-            }
+            })();
+            #[cfg(feature = "write-observation")]
+            attempt.finish();
+            result
         };
         #[cfg(feature = "write-observation")]
         {
             // Observation also requires RCU without permission bitmaps.
-            if cfg!(feature = "bitmap") || self.inner.observed {
+            if cfg!(feature = "bitmap") || WRITE && self.inner.observed {
                 cached::with_access(|scope| op(Some(scope)))
             } else {
                 op(None)
@@ -2103,8 +2103,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        self.run_on_mapping(
-            AccessType::Write,
+        self.run_on_mapping::<true, _, _>(
             gpa,
             len,
             (),
@@ -2159,8 +2158,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        self.run_on_mapping(
-            AccessType::Write,
+        self.run_on_mapping::<true, _, _>(
             gpa,
             len,
             (),
@@ -2185,8 +2183,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        self.run_on_mapping(
-            AccessType::Read,
+        self.run_on_mapping::<false, _, _>(
             gpa,
             len,
             (),
@@ -2247,8 +2244,7 @@ impl GuestMemory {
         // Note that this is const, so the match below will compile out.
         let len = size_of::<T>();
         self.with_op(Some((gpa, len as u64)), GuestMemoryOperation::Write, || {
-            self.run_on_mapping(
-                AccessType::Write,
+            self.run_on_mapping::<true, _, _>(
                 gpa,
                 len,
                 (),
@@ -2293,8 +2289,7 @@ impl GuestMemory {
             GuestMemoryOperation::CompareExchange,
             || {
                 // Assume that if write is allowed, then read is allowed.
-                self.run_on_mapping(
-                    AccessType::Write,
+                self.run_on_mapping::<true, _, _>(
                     gpa,
                     len,
                     (),
@@ -2345,8 +2340,7 @@ impl GuestMemory {
         gpa: u64,
     ) -> Result<T, GuestMemoryBackingError> {
         let len = size_of::<T>();
-        self.run_on_mapping(
-            AccessType::Read,
+        self.run_on_mapping::<false, _, _>(
             gpa,
             len,
             (),
@@ -2427,8 +2421,7 @@ impl GuestMemory {
     /// [`GuestMemory::supports_kernel_lock`]. A non-mapping backing therefore fails
     /// with a clear error rather than silently taking an unsupported path.
     fn probe_mapped_page_writable(&self, gpa: u64) -> Result<(), GuestMemoryBackingError> {
-        self.run_on_mapping(
-            AccessType::Write,
+        self.run_on_mapping::<true, _, _>(
             gpa,
             1,
             (),

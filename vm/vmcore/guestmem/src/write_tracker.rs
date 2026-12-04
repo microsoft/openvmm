@@ -4,6 +4,7 @@
 use crate::cached::AccessScope;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -67,6 +68,13 @@ pub enum WriteTrackerError {
     /// A registration must cover a nonempty, ordered range.
     #[error("write watch range must be nonempty and ordered")]
     InvalidRange,
+}
+
+impl WriteTrackerError {
+    #[cold]
+    pub(crate) fn into_backing_error(self, address: u64) -> crate::GuestMemoryBackingError {
+        crate::GuestMemoryBackingError::new(crate::GuestMemoryErrorKind::OutOfRange, address, self)
+    }
 }
 
 /// Keeps the intersecting 4 KiB pages eligible for write notifications.
@@ -192,7 +200,7 @@ impl WriteTracker {
     pub fn notify_write(&self, address: u64, len: usize) -> Result<(), WriteTrackerError> {
         if len != 0 {
             crate::cached::with_access(|scope| {
-                drop(self.begin_write(scope, address, len)?);
+                self.scoped(scope).begin_write(address, len)?.finish();
                 Ok(())
             })
         } else {
@@ -200,13 +208,30 @@ impl WriteTracker {
         }
     }
 
-    pub(crate) fn begin_write<'a>(
-        &'a self,
-        scope: &'a AccessScope,
+    #[inline]
+    pub(crate) fn scoped<'a>(&'a self, _scope: &'a AccessScope) -> ScopedWriteTracker<'a> {
+        ScopedWriteTracker {
+            tracker: self,
+            _scope: PhantomData,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScopedWriteTracker<'a> {
+    tracker: &'a WriteTracker,
+    _scope: PhantomData<&'a AccessScope>,
+}
+
+impl<'a> ScopedWriteTracker<'a> {
+    #[inline]
+    pub(crate) fn begin_write(
+        self,
         address: u64,
         len: usize,
     ) -> Result<WriteAttempt<'a>, WriteTrackerError> {
         let start = self
+            .tracker
             .offset
             .checked_add(address)
             .ok_or(WriteTrackerError::AddressOverflow)?;
@@ -214,30 +239,53 @@ impl WriteTracker {
             .checked_add(len as u64)
             .ok_or(WriteTrackerError::AddressOverflow)?;
         Ok(WriteAttempt {
-            tracker: self,
+            tracker: Some(self),
             range: start..end,
-            scope,
         })
+    }
+
+    #[inline]
+    fn bitmap(self) -> &'a Bitmap {
+        // SAFETY: this capability borrows the RCU scope and cannot cross threads.
+        // Published directories remain owned until a subsequent grace period.
+        unsafe { &*self.tracker.inner.bitmap.load(Ordering::Acquire) }
     }
 }
 
 pub(crate) struct WriteAttempt<'a> {
-    tracker: &'a WriteTracker,
+    tracker: Option<ScopedWriteTracker<'a>>,
     range: Range<u64>,
-    scope: &'a AccessScope,
+}
+
+impl WriteAttempt<'_> {
+    #[inline]
+    pub(crate) fn unobserved() -> Self {
+        Self {
+            tracker: None,
+            range: 0..0,
+        }
+    }
+
+    // Complete explicitly so the normal path does not go through drop glue.
+    #[inline(always)]
+    pub(crate) fn finish(self) {
+        std::mem::ManuallyDrop::new(self).notify();
+    }
+
+    #[inline(always)]
+    fn notify(&self) {
+        if let Some(tracker) = self.tracker
+            && tracker.bitmap().intersects(self.range.clone())
+        {
+            tracker.tracker.inner.notify_interested(self.range.clone());
+        }
+    }
 }
 
 impl Drop for WriteAttempt<'_> {
-    #[inline]
+    #[cold]
     fn drop(&mut self) {
-        if self
-            .tracker
-            .inner
-            .bitmap(self.scope)
-            .intersects(self.range.clone())
-        {
-            self.tracker.inner.observer.notify_write(self.range.clone());
-        }
+        self.notify();
     }
 }
 
@@ -258,11 +306,19 @@ struct Bitmap {
 
 impl Bitmap {
     fn word(&self, page: u64) -> &AtomicU64 {
-        let index = self
-            .chunks
-            .binary_search_by_key(&(page / PAGES_PER_CHUNK), |chunk| chunk.index)
-            .expect("registered bitmap chunk");
-        &self.chunks[index].words[((page % PAGES_PER_CHUNK) / u64::BITS as u64) as usize]
+        &self
+            .words(page / PAGES_PER_CHUNK)
+            .expect("registered bitmap chunk")
+            [((page % PAGES_PER_CHUNK) / u64::BITS as u64) as usize]
+    }
+
+    #[inline(never)]
+    fn words(&self, index: u64) -> Option<&[AtomicU64; WORDS_PER_CHUNK]> {
+        let slot = self.chunks.partition_point(|chunk| chunk.index < index);
+        self.chunks
+            .get(slot)
+            .filter(|chunk| chunk.index == index)
+            .map(|chunk| chunk.words.as_ref())
     }
 
     #[inline]
@@ -272,6 +328,19 @@ impl Bitmap {
         }
         let first = range.start / crate::PAGE_SIZE64;
         let last = (range.end - 1) / crate::PAGE_SIZE64;
+        if first == last {
+            return self.words(first / PAGES_PER_CHUNK).is_some_and(|words| {
+                words[((first / u64::BITS as u64) % WORDS_PER_CHUNK as u64) as usize]
+                    .load(Ordering::Acquire)
+                    & (1 << (first % u64::BITS as u64))
+                    != 0
+            });
+        }
+        self.intersects_pages(first, last)
+    }
+
+    #[inline(never)]
+    fn intersects_pages(&self, first: u64, last: u64) -> bool {
         let start = self
             .chunks
             .partition_point(|chunk| chunk.index < first / PAGES_PER_CHUNK);
@@ -350,11 +419,9 @@ impl BitmapState {
 }
 
 impl Inner {
-    #[inline]
-    fn bitmap<'a>(&'a self, _scope: &'a AccessScope) -> &'a Bitmap {
-        // SAFETY: scope proves this thread is in the guest-memory RCU domain.
-        // Published directories remain owned until a subsequent grace period.
-        unsafe { &*self.bitmap.load(Ordering::Acquire) }
+    #[cold]
+    fn notify_interested(&self, range: Range<u64>) {
+        self.observer.notify_write(range);
     }
 }
 
