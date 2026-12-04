@@ -515,14 +515,6 @@ impl VmController {
         // Serialize the ProtobufMessage to bytes for writing to disk.
         let saved_state_bytes = mesh::payload::encode(saved_state_msg);
 
-        // Open for write: Windows FlushFileBuffers requires write access.
-        let memory_file = fs_err::OpenOptions::new()
-            .write(true)
-            .open(memory_file_path)?;
-        memory_file
-            .sync_all()
-            .context("failed to fsync memory backing file")?;
-
         // Build manifest.
         let snapshot_id = Guid::new_random();
         let manifest = openvmm_helpers::snapshot::SnapshotManifest {
@@ -536,13 +528,29 @@ impl VmController {
             snapshot_id,
         };
 
-        // Write snapshot directory.
-        openvmm_helpers::snapshot::write_snapshot(
-            dir,
-            &manifest,
-            &saved_state_bytes,
-            memory_file_path,
-        )?;
+        // Flush guest RAM and write the snapshot, which copies guest RAM, on a
+        // thread pool: that takes time proportional to the size of guest RAM,
+        // and would otherwise block this executor, which can also serve the
+        // management transport.
+        let dir = dir.to_owned();
+        let memory_file_path = memory_file_path.clone();
+        blocking::unblock(move || {
+            // Open for write: Windows FlushFileBuffers requires write access.
+            let memory_file = fs_err::OpenOptions::new()
+                .write(true)
+                .open(&memory_file_path)?;
+            memory_file
+                .sync_all()
+                .context("failed to fsync memory backing file")?;
+            openvmm_helpers::snapshot::write_snapshot(
+                &dir,
+                &manifest,
+                &saved_state_bytes,
+                &memory_file_path,
+            )?;
+            anyhow::Ok(())
+        })
+        .await?;
 
         // VM stays paused. Do NOT resume.
         Ok(snapshot_id)
