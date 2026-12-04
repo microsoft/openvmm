@@ -44,6 +44,11 @@ enum AesKeyWrapErrorInner {
     /// The wrapping key size is not 16, 24, or 32 bytes.
     #[error("invalid wrapping key size {0}, expected 16, 24, or 32 bytes")]
     InvalidKeySize(usize),
+    /// The wrapped payload is shorter than 16 bytes or is not a multiple of 8 bytes.
+    #[error(
+        "invalid wrapped payload size {0}, expected at least 16 bytes and a multiple of 8 bytes"
+    )]
+    InvalidWrappedSize(usize),
     /// A backend cryptographic error occurred.
     #[error("AES key wrap operation failed")]
     Backend(#[source] super::BackendError),
@@ -88,7 +93,14 @@ pub struct AesKeyUnwrapCtx<'a>(sys::AesKeyUnwrapCtxInner<'a>);
 
 impl AesKeyUnwrapCtx<'_> {
     /// Unwraps `wrapped_payload` using AES key unwrap with padding (RFC 5649).
+    ///
+    /// `wrapped_payload` must be at least 16 bytes and a multiple of 8 bytes.
     pub fn unwrap(&mut self, wrapped_payload: &[u8]) -> Result<Vec<u8>, AesKeyWrapError> {
+        if wrapped_payload.len() < 16 || !wrapped_payload.len().is_multiple_of(8) {
+            return Err(AesKeyWrapError(AesKeyWrapErrorInner::InvalidWrappedSize(
+                wrapped_payload.len(),
+            )));
+        }
         self.0.unwrap(wrapped_payload)
     }
 }
@@ -160,5 +172,67 @@ mod tests {
 
         let unwrapped_key = kw.unwrapper().unwrap().unwrap(&AES_WRAPPED_KEY).unwrap();
         assert_eq!(unwrapped_key, KEY);
+    }
+}
+
+#[cfg(test)]
+mod integrity_contract {
+    use super::*;
+    use test_with_tracing::test;
+
+    // Test: Wrap payloads across the single-block and padded multi-block boundary.
+    // Expected: Every permitted KEK size preserves exact payload bytes/length;
+    //       wrong keys and tampering in either end of the wrapper are rejected.
+    #[test]
+    fn padded_key_integrity_and_payload_boundaries() {
+        for key_length in [16, 24, 32] {
+            let key = AesKeyWrap::new(&vec![0x31; key_length]).unwrap();
+            let wrong_key = AesKeyWrap::new(&vec![0x32; key_length]).unwrap();
+            for length in [1_usize, 7, 8, 9, 16, 17, 31] {
+                let payload: Vec<_> = (0..length).map(|i| (i * 17 + 3) as u8).collect();
+                let wrapped = key.wrapper().unwrap().wrap(&payload).unwrap();
+                assert_eq!(wrapped.len(), (length.div_ceil(8) + 1) * 8);
+                assert_eq!(key.unwrapper().unwrap().unwrap(&wrapped).unwrap(), payload);
+                assert!(wrong_key.unwrapper().unwrap().unwrap(&wrapped).is_err());
+                for index in [0, wrapped.len() - 1] {
+                    let mut altered = wrapped.clone();
+                    altered[index] ^= 0x40;
+                    assert!(key.unwrapper().unwrap().unwrap(&altered).is_err());
+                }
+            }
+        }
+        for length in [0, 1, 15, 17, 23, 25, 31, 33] {
+            assert!(AesKeyWrap::new(&vec![0x31; length]).is_err());
+        }
+    }
+
+    // Test: Unwrap an empty RFC5649 representation, which lacks its required AIV.
+    // Expected: An empty wrapper is invalid, not a successfully recovered key.
+    #[test]
+    fn empty_wrapped_key_is_invalid() {
+        for key_length in [16, 24, 32] {
+            let key = AesKeyWrap::new(&vec![0x31; key_length]).unwrap();
+            assert!(key.unwrapper().unwrap().unwrap(&[]).is_err());
+        }
+    }
+
+    // Test: Unwrap payloads that are too short or not a multiple of 8 bytes.
+    // Expected: Each length is rejected for every KEK size, and the same context
+    //       can still unwrap a valid payload after rejecting malformed input.
+    #[test]
+    fn invalid_wrapped_lengths_preserve_context() {
+        for key_length in [16, 24, 32] {
+            let key = AesKeyWrap::new(&vec![0x31; key_length]).unwrap();
+            let payload = [0x42; 9];
+            let wrapped = key.wrapper().unwrap().wrap(&payload).unwrap();
+            let mut unwrapper = key.unwrapper().unwrap();
+            for length in [1, 7, 8, 9, 15, 17, 23, 25, 31, 33] {
+                assert!(
+                    unwrapper.unwrap(&vec![0; length]).is_err(),
+                    "accepted {length} bytes with a {key_length}-byte KEK"
+                );
+            }
+            assert_eq!(unwrapper.unwrap(&wrapped).unwrap(), payload);
+        }
     }
 }

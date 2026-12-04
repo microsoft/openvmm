@@ -221,6 +221,7 @@ mod tests {
     use super::*;
     use crate::rsa::RsaKeyPair;
     use crate::x509::X509SelfSignedOptions;
+    use test_with_tracing::test;
 
     /// The detached content used by the cross-backend verification tests.
     const SIGNED_CONTENT: &[u8] = b"openvmm pkcs7 cross-backend test data";
@@ -356,5 +357,40 @@ mod tests {
         let content = b"wrong-store content";
         let p7 = Pkcs7SignedData::sign(&signer_cert, &signer_key, content).unwrap();
         assert_verify_rejected(p7.verify_uefi(&[other_cert], content));
+    }
+
+    // Test: Repeatedly sign distinct content with independent keys concurrently.
+    // Expected: Signatures verify only their own content, and signing cleanup never crashes.
+    #[test]
+    fn concurrent_signing_survives_helper_cleanup() {
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for worker in 0..8u8 {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    let key = RsaKeyPair::generate(2048).unwrap();
+                    let cert =
+                        X509Certificate::build_self_signed((&key).into(), &Default::default())
+                            .unwrap();
+                    for sequence in 0..16u8 {
+                        let content = [worker, sequence, 0, 0xff];
+                        let signed = Pkcs7SignedData::sign(&cert, &key, &content).unwrap();
+                        assert!(
+                            signed
+                                .verify_uefi(std::slice::from_ref(&cert), &content)
+                                .unwrap()
+                        );
+                        let mut other_content = content;
+                        other_content[0] ^= 1;
+                        assert!(
+                            !signed
+                                .verify_uefi(std::slice::from_ref(&cert), &other_content)
+                                .unwrap()
+                        );
+                    }
+                });
+            }
+        });
     }
 }
