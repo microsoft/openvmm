@@ -129,8 +129,8 @@ pub(super) struct MemoryLayoutInput<'a> {
     /// Number of virtio-mmio device slots to allocate in 32-bit MMIO space.
     /// A single contiguous region of `count * 4 KiB` is allocated.
     pub virtio_mmio_count: usize,
-    /// Whether to allocate a page for the ACPI PCIe event device.
-    pub pcie_hotplug: bool,
+    /// Number of ACPI managed PCIe root ports, each with a dedicated MMIO page.
+    pub acpi_hotplug_port_count: u32,
     /// Place PCIe ECAM below 4 GiB for x86 guests that cannot use high ECAM.
     pub pcie_ecam_below_4gb: bool,
     /// Optional IGVM VTL2 private-memory request. This is allocated after all
@@ -367,11 +367,11 @@ pub(super) fn resolve_memory_layout(
     }
 
     let mut pcie_hotplug_mmio = MemoryRange::EMPTY;
-    if input.pcie_hotplug {
+    if input.acpi_hotplug_port_count != 0 {
         builder.request(
             "acpi-pcie-hotplug",
             &mut pcie_hotplug_mmio,
-            PAGE_SIZE,
+            PAGE_SIZE * u64::from(input.acpi_hotplug_port_count),
             PAGE_SIZE,
             Placement::Mmio32,
         );
@@ -554,7 +554,7 @@ pub(super) fn resolve_memory_layout(
         memory_layout,
         pcie_root_complex_ranges,
         virtio_mmio_region,
-        pcie_hotplug_mmio: input.pcie_hotplug.then_some(pcie_hotplug_mmio),
+        pcie_hotplug_mmio: (input.acpi_hotplug_port_count != 0).then_some(pcie_hotplug_mmio),
         chipset_mmio: ChipsetMmioRanges {
             low: chipset_low_mmio,
             high: chipset_high_mmio,
@@ -652,7 +652,7 @@ mod tests {
             layout: DEFAULT_LAYOUT,
             pcie_root_complexes: &[],
             virtio_mmio_count: 0,
-            pcie_hotplug: false,
+            acpi_hotplug_port_count: 0,
             pcie_ecam_below_4gb: false,
             vtl2_layout,
             ram_start_address: 0,
@@ -991,11 +991,11 @@ mod tests {
         );
         let mut config = input(&[4 * GB], None);
         config.virtio_mmio_count = 1;
-        config.pcie_hotplug = true;
+        config.acpi_hotplug_port_count = 2;
         let result = resolve_memory_layout(config).unwrap();
         let range = result.pcie_hotplug_mmio.unwrap();
 
-        assert_eq!(range.len(), PAGE_SIZE);
+        assert_eq!(range.len(), 2 * PAGE_SIZE);
         assert!(range.end() <= 4 * GB);
         assert!(!range.overlaps(&result.chipset_mmio.low));
         assert!(!range.overlaps(&result.virtio_mmio_region));

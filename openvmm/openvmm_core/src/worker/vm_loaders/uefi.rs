@@ -168,7 +168,7 @@ pub struct LoadUefiParams<'a> {
     pub processor_topology: &'a ProcessorTopology,
     pub mem_layout: &'a MemoryLayout,
     pub pcie_host_bridges: &'a [PcieHostBridge],
-    pub pcie_hotplug_slot: Option<acpi::ssdt::PcieHotplugSlot>,
+    pub pcie_hotplug_slots: &'a [acpi::ssdt::PcieHotplugSlot],
     pub settings: UefiLoadSettings,
     pub chipset_mmio: &'a ChipsetMmioRanges,
     pub acpi_tables: &'a [&'a [u8]],
@@ -182,7 +182,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         processor_topology,
         mem_layout,
         pcie_host_bridges,
-        pcie_hotplug_slot,
+        pcie_hotplug_slots,
         ref settings,
         chipset_mmio,
         acpi_tables,
@@ -308,7 +308,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     if !pcie_host_bridges.is_empty() {
         let pcie_tables = vmm_core::acpi_builder::build_pcie_acpi_tables_with_hotplug(
             pcie_host_bridges,
-            pcie_hotplug_slot,
+            pcie_hotplug_slots,
         )
         .map_err(Error::PcieAcpi)?;
         cfg.add_raw(config::BlobStructureType::AcpiTable, &pcie_tables.ssdt);
