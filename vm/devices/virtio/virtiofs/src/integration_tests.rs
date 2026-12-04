@@ -10,11 +10,21 @@
 use crate::VirtioFs;
 use crate::virtio::VirtioFsDevice;
 use crate::virtio::VirtioFsDeviceOptions;
+use fuse::Fuse;
+use fuse::Request;
 use fuse::protocol::*;
 use guestmem::GuestMemory;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use pal_async::wait::PolledWait;
 use pal_event::Event;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::thread::ThreadId;
+use std::time::Duration;
+use std::time::Instant;
 use test_with_tracing::test;
 use virtio::QueueResources;
 use virtio::VirtioDevice;
@@ -29,6 +39,7 @@ use virtio::test_helpers::write_descriptor;
 use vmcore::interrupt::Interrupt;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
+use vmcore::vm_task::thread::ThreadDriverBackend;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
@@ -104,27 +115,27 @@ impl TestHarness {
     }
 
     async fn enable(&mut self) {
-        let interrupt = Interrupt::from_event(self.interrupt_event.clone());
+        let resources = self.resources();
         self.device
-            .start_queue(
-                0,
-                QueueResources {
-                    params: QueueParams {
-                        size: QUEUE_SIZE,
-                        enable: true,
-                        desc_addr: DESC_ADDR,
-                        avail_addr: AVAIL_ADDR,
-                        used_addr: USED_ADDR,
-                    },
-                    notify: interrupt,
-                    event: self.queue_event.clone(),
-                    guest_memory: self.mem.clone(),
-                },
-                &VirtioDeviceFeatures::new(),
-                None,
-            )
+            .start_queue(0, resources, &VirtioDeviceFeatures::new(), None)
             .await
             .unwrap();
+    }
+
+    /// Returns the resources for a queue backed by this harness's rings.
+    fn resources(&self) -> QueueResources {
+        QueueResources {
+            params: QueueParams {
+                size: QUEUE_SIZE,
+                enable: true,
+                desc_addr: DESC_ADDR,
+                avail_addr: AVAIL_ADDR,
+                used_addr: USED_ADDR,
+            },
+            notify: Interrupt::from_event(self.interrupt_event.clone()),
+            event: self.queue_event.clone(),
+            guest_memory: self.mem.clone(),
+        }
     }
 
     fn alloc_data(&mut self, size: u32) -> u64 {
@@ -547,6 +558,178 @@ async fn init_negotiates_direct_io_allow_mmap(driver: DefaultDriver) {
     );
 }
 
+/// Holds a request until the test opens it. The wait gives up after a timeout
+/// longer than the harness's completion timeout, so that a regression that
+/// runs queues on one thread fails the test instead of hanging it.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Gate {
+    fn open(&self) {
+        *self.open.lock() = true;
+        self.opened.notify_all();
+    }
+
+    fn wait(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut open = self.open.lock();
+        while !*open && !self.opened.wait_until(&mut open, deadline).timed_out() {}
+    }
+}
+
+/// A file system that records the thread serving each getattr, and holds the
+/// getattr for `blocking_node` until the test releases it.
+struct ThreadRecordingFs {
+    threads: Arc<Mutex<Vec<ThreadId>>>,
+    blocking_node: u64,
+    started: Event,
+    release: Arc<Gate>,
+}
+
+impl ThreadRecordingFs {
+    fn new(blocking_node: u64) -> Self {
+        Self {
+            threads: Arc::default(),
+            blocking_node,
+            started: Event::new(),
+            release: Arc::default(),
+        }
+    }
+}
+
+impl Fuse for ThreadRecordingFs {
+    fn get_attr(&self, request: &Request, _flags: u32, _fh: u64) -> lx::Result<fuse_attr_out> {
+        self.threads.lock().push(std::thread::current().id());
+        if request.node_id() == self.blocking_node {
+            self.started.signal();
+            self.release.wait();
+        }
+        Err(lx::Error::EACCES)
+    }
+}
+
+/// Creates a device on the VM's thread-based task backend, with one harness
+/// per queue: the high-priority queue and the default two request queues. The
+/// FUSE session is initialized through the first request queue.
+async fn start_thread_backed_device(
+    driver: &DefaultDriver,
+    fs: ThreadRecordingFs,
+) -> (VirtioFsDevice, Vec<TestHarness>) {
+    let source = VmTaskDriverSource::new(ThreadDriverBackend::new(driver.clone()));
+    let mut device = VirtioFsDevice::new(&source, "testfs", fs, VirtioFsDeviceOptions::default());
+    let mut queues: Vec<_> = (0..3).map(|_| TestHarness::new(driver)).collect();
+    for (index, queue) in queues.iter().enumerate() {
+        device
+            .start_queue(
+                index as u16,
+                queue.resources(),
+                &VirtioDeviceFeatures::new(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    queues[1].fuse_init(0).await;
+    (device, queues)
+}
+
+/// Posts a getattr for `node_id` on `queue`, returning the response buffer.
+fn post_getattr(queue: &mut TestHarness, head_desc: u16, node_id: u64) -> (u64, u64) {
+    let args = fuse_getattr_in::new_zeroed();
+    let resp_size = OUT_HEADER_SIZE + size_of::<fuse_attr_out>() as u32;
+    queue.post_fuse_request(head_desc, FUSE_GETATTR, node_id, args.as_bytes(), resp_size)
+}
+
+/// Waits for the getattr posted by [`post_getattr`] to complete.
+async fn complete_getattr(queue: &mut TestHarness, (unique, resp_gpa): (u64, u64)) {
+    queue.wait_for_used().await;
+    let reply = queue.read_out_header(resp_gpa);
+    assert_eq!(reply.unique, unique);
+    assert_eq!(reply.error, -lx::Error::EACCES.value());
+}
+
+#[async_test]
+async fn each_queue_uses_its_own_thread(driver: DefaultDriver) {
+    let fs = ThreadRecordingFs::new(0);
+    let threads = fs.threads.clone();
+    let (mut device, mut queues) = start_thread_backed_device(&driver, fs).await;
+
+    // The init on queue 1 used descriptors 0 and 1.
+    for (index, queue) in queues.iter_mut().enumerate() {
+        let head_desc = if index == 1 { 2 } else { 0 };
+        let request = post_getattr(queue, head_desc, FUSE_ROOT_ID);
+        complete_getattr(queue, request).await;
+    }
+    let served_by = threads.lock().clone();
+    assert_eq!(served_by.iter().collect::<HashSet<_>>().len(), 3);
+    assert!(!served_by.contains(&std::thread::current().id()));
+
+    // Stopping a queue leaves the others on their own threads, and restarting
+    // it keeps its thread.
+    let saved = device.stop_queue(0).await.unwrap();
+    let request = post_getattr(&mut queues[2], 2, FUSE_ROOT_ID);
+    complete_getattr(&mut queues[2], request).await;
+    assert_eq!(threads.lock().last(), Some(&served_by[2]));
+    device
+        .start_queue(
+            0,
+            queues[0].resources(),
+            &VirtioDeviceFeatures::new(),
+            Some(saved),
+        )
+        .await
+        .unwrap();
+    let request = post_getattr(&mut queues[0], 2, FUSE_ROOT_ID);
+    complete_getattr(&mut queues[0], request).await;
+    assert_eq!(threads.lock().last(), Some(&served_by[0]));
+
+    for index in 0..3 {
+        device.stop_queue(index).await.unwrap();
+    }
+}
+
+#[async_test]
+async fn queues_complete_independently(driver: DefaultDriver) {
+    const BLOCKING_NODE: u64 = 2;
+    let fs = ThreadRecordingFs::new(BLOCKING_NODE);
+    let (threads, started, release) = (fs.threads.clone(), fs.started.clone(), fs.release.clone());
+    let (mut device, mut queues) = start_thread_backed_device(&driver, fs).await;
+
+    // Hold a request on queue 1, then complete one on queue 2.
+    let blocked = post_getattr(&mut queues[1], 2, BLOCKING_NODE);
+    PolledWait::new(&driver, started)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let request = post_getattr(&mut queues[2], 0, FUSE_ROOT_ID);
+    complete_getattr(&mut queues[2], request).await;
+    assert_eq!(
+        read_used_idx(&queues[1]),
+        1,
+        "the held request completed before it was released"
+    );
+
+    release.open();
+    complete_getattr(&mut queues[1], blocked).await;
+    let served_by = threads.lock().clone();
+    assert_ne!(served_by[0], served_by[1]);
+
+    for index in 0..3 {
+        device.stop_queue(index).await.unwrap();
+    }
+}
+
+/// Returns the used ring index that the device has published for `queue`.
+fn read_used_idx(queue: &TestHarness) -> u16 {
+    let mut idx = [0u8; 2];
+    queue.mem.read_at(USED_ADDR + 2, &mut idx).unwrap();
+    u16::from_le_bytes(idx)
+}
+
 #[test]
 fn child_operations_require_directory_parents() {
     for aggregate in [false, true] {
@@ -663,7 +846,7 @@ fn final_symlinks_are_not_opened_or_created() {
         let (link, _) = root
             .symlink("link".as_ref(), "target".as_ref(), 0, 0)
             .unwrap();
-        for inode in [std::sync::Arc::new(link), std::sync::Arc::new(stale)] {
+        for inode in [Arc::new(link), Arc::new(stale)] {
             for flags in [
                 lx::O_RDONLY,
                 lx::O_WRONLY,
@@ -691,7 +874,7 @@ fn final_symlinks_are_not_opened_or_created() {
             assert_eq!(link.read_link().unwrap(), "target");
         }
         let (file, _) = root.lookup_child("target".as_ref()).unwrap();
-        let file = std::sync::Arc::new(file);
+        let file = Arc::new(file);
         file.open(lx::O_RDONLY).unwrap();
         root.create("new".as_ref(), lx::O_WRONLY, 0o666, 0, 0)
             .unwrap();
@@ -879,10 +1062,10 @@ fn synthetic_root_open_dir_rejects_unsupported_flags() {
         open.flags = flags as u32;
         let mut data = header.as_bytes().to_vec();
         data.extend_from_slice(open.as_bytes());
-        let request = fuse::Request::new(data.as_slice()).unwrap();
+        let request = Request::new(data.as_slice()).unwrap();
 
         assert_eq!(
-            fuse::Fuse::open_dir(&fs, &request, open.flags).unwrap_err(),
+            Fuse::open_dir(&fs, &request, open.flags).unwrap_err(),
             lx::Error::EINVAL
         );
     }
@@ -953,7 +1136,7 @@ fn stale_directory_paths_do_not_follow_native_links() {
             lx::Error::ELOOP
         );
         assert_eq!(
-            std::sync::Arc::new(file).open(lx::O_WRONLY).err().unwrap(),
+            Arc::new(file).open(lx::O_WRONLY).err().unwrap(),
             lx::Error::ELOOP
         );
         let error = root
@@ -977,7 +1160,7 @@ pub(crate) mod user_token {
 
     use super::OUT_HEADER_SIZE;
     use super::TestHarness;
-    use crate::resolver::impersonating_driver_source;
+    use crate::resolver::ImpersonatingDriverSource;
     use crate::virtio::VirtioFsDevice;
     use fuse::Fuse;
     use fuse::Request;
@@ -988,6 +1171,7 @@ pub(crate) mod user_token {
     use pal::windows::security::open_process_token;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use pal_async::task::Spawn;
     use std::io;
     use std::os::windows::io::AsHandle;
     use std::os::windows::io::AsRawHandle;
@@ -1140,8 +1324,9 @@ pub(crate) mod user_token {
             token_id: token_id(&token),
             calls: calls.clone(),
         };
-        let driver_source = impersonating_driver_source("virtiofs-test".into(), token).unwrap();
-        let device = VirtioFsDevice::new(&driver_source, "testfs", fs, Default::default());
+        let source = ImpersonatingDriverSource::new("virtiofs-test".into(), token).unwrap();
+        let device = VirtioFsDevice::new(source.driver_source(), "testfs", fs, Default::default());
+        source.check().unwrap();
         let mut harness = TestHarness::with_device(&driver, device, tempfile::tempdir().unwrap());
         harness.enable().await;
         harness.fuse_init(0).await;
@@ -1163,10 +1348,37 @@ pub(crate) mod user_token {
         );
     }
 
+    #[async_test]
+    async fn targeted_drivers_get_dedicated_impersonating_threads(_driver: DefaultDriver) {
+        let token = restricted_token();
+        let expected = token_id(&token);
+        let source = ImpersonatingDriverSource::new("virtiofs-test".into(), token).unwrap();
+        let mut threads = Vec::new();
+        for index in 0..2 {
+            let driver = source
+                .driver_source()
+                .builder()
+                .target_vp(index)
+                .build(format!("virtiofs-test-{index}"));
+            let (thread, impersonating) = driver
+                .spawn("check-thread", async move {
+                    let impersonating =
+                        thread_token().is_ok_and(|token| token_id(&token) == expected);
+                    (std::thread::current().id(), impersonating)
+                })
+                .await;
+            assert!(impersonating);
+            threads.push(thread);
+        }
+        assert_ne!(threads[0], threads[1]);
+        assert!(!threads.contains(&std::thread::current().id()));
+        source.check().unwrap();
+    }
+
     #[test]
     fn impersonating_driver_source_fails_closed() {
         // A non-token handle makes impersonation fail.
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
-        assert!(impersonating_driver_source("virtiofs-test".into(), file.into()).is_err());
+        assert!(ImpersonatingDriverSource::new("virtiofs-test".into(), file.into()).is_err());
     }
 }

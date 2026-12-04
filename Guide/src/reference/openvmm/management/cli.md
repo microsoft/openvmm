@@ -277,7 +277,9 @@ describes the source definitions.
   You can specify this argument multiple times to create multiple file systems.
 * `--virtio-fs`: Expose a virtio-fs file system. The format is the same as `--virtio-9p`. The
   file system can be mounted in a Linux guest using `mount -t virtiofs tag /mnt/point`.
-  You can specify this argument multiple times to create multiple file systems.
+  You can specify this argument multiple times to create multiple file systems. Append
+  `,num_queues=<count>` to set the number of request queues (default 2), each served
+  by its own worker thread. The count is clamped to the range the device supports.
 * `--virtio-fs-bus <BUS>`: Select the bus for `--virtio-fs` and
   `--virtio-fs-shmem` devices. Accepted values are `auto`, `mmio`, `pci`,
   `pcie:PORT`, and `vpci`. Defaults to `auto`. A `pcie_port` prefix on either

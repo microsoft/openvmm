@@ -3143,6 +3143,7 @@ fn build_virtio_fs(
         root_path,
         mount_options,
         windows_options,
+        num_queues,
     } = config;
     let windows_options = windows_options
         .map(|options| build_virtio_fs_windows_options(options, registry))
@@ -3154,6 +3155,7 @@ fn build_virtio_fs(
             mount_options,
             windows_options,
         },
+        num_request_queues: num_queues,
     })
 }
 
@@ -3586,6 +3588,7 @@ mod tests {
                             shared_mem,
                         }
                     }),
+                    num_queues: None,
                 },
                 &ResourceRegistry::default(),
             )
@@ -3600,6 +3603,23 @@ mod tests {
                 windows_options.map(|options| options.shared_mem),
                 shared_mem,
             );
+        }
+    }
+
+    #[test]
+    fn virtio_fs_request_queue_count() {
+        for num_queues in [None, Some(4)] {
+            let resource = build_virtio_fs(
+                vmservice::VirtioFs {
+                    tag: "tag".into(),
+                    root_path: "root".into(),
+                    num_queues,
+                    ..Default::default()
+                },
+                &ResourceRegistry::default(),
+            )
+            .unwrap();
+            assert_eq!(resource.num_request_queues, num_queues);
         }
     }
 

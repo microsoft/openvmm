@@ -71,7 +71,10 @@ pub struct VirtioFsDeviceOptions {
 #[derive(InspectMut)]
 pub struct VirtioFsDevice {
     task_name: Box<str>,
-    driver: VmTaskDriver,
+    /// The driver for each queue, indexed by queue number. Each queue has its
+    /// own worker, so requests on different queues are served concurrently.
+    #[inspect(iter_by_index)]
+    drivers: Vec<VmTaskDriver>,
     #[inspect(skip)]
     config: VirtioFsDeviceConfig,
     #[inspect(skip)]
@@ -116,9 +119,20 @@ impl VirtioFsDevice {
         let length = std::cmp::min(tag.len(), config.tag.len());
         config.tag[..length].copy_from_slice(&tag.as_bytes()[..length]);
 
+        let task_name = format!("virtiofs-{}", tag);
+        // One worker per queue, counting the high-priority queue.
+        let drivers = (0..1 + num_request_queues)
+            .map(|index| {
+                driver_source
+                    .builder()
+                    .target_vp(index)
+                    .build(format!("{task_name}-{index}"))
+            })
+            .collect();
+
         Self {
-            task_name: format!("virtiofs-{}", tag).into(),
-            driver: driver_source.simple(),
+            task_name: task_name.into(),
+            drivers,
             config,
             fs: Arc::new(fuse::Session::new(fs)),
             workers: Vec::new(),
@@ -187,8 +201,13 @@ impl VirtioDevice for VirtioFsDevice {
             notify_corruption: self.notify_corruption.clone(),
         });
 
-        let queue_event = PolledWait::new(&self.driver, resources.event)
-            .context("failed to create polled wait")?;
+        let driver = self
+            .drivers
+            .get(idx as usize)
+            .context("virtio-fs queue index out of range")?
+            .clone();
+        let queue_event =
+            PolledWait::new(&driver, resources.event).context("failed to create polled wait")?;
         let queue = VirtioQueue::new(
             *features,
             resources.params,
@@ -200,7 +219,7 @@ impl VirtioDevice for VirtioFsDevice {
         .context("failed to create virtio queue")?;
 
         tc.insert(
-            self.driver.clone(),
+            driver,
             &*self.task_name,
             VirtioFsQueue {
                 queue,
