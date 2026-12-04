@@ -42,7 +42,9 @@ use pal_async::socket::PolledSocket;
 use pal_async::wait::PolledWait;
 use smallvec::SmallVec;
 use spec::VsockConfig;
+use spec::VsockEvent;
 use spec::VsockHeader;
+use std::collections::BTreeSet;
 use std::io::IoSlice;
 use std::io::IoSliceMut;
 use std::path::PathBuf;
@@ -61,6 +63,10 @@ use virtio::regions::data_regions;
 use virtio::regions::try_build_gpn_list;
 use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::VirtioDeviceType;
+use vmcore::save_restore::AsyncSaveRestore;
+use vmcore::save_restore::RestoreError;
+use vmcore::save_restore::SaveError;
+use vmcore::save_restore::SavedStateBlob;
 use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromZeros;
@@ -70,6 +76,8 @@ const QUEUE_COUNT: usize = 3;
 const RX_QUEUE_INDEX: usize = 0;
 const TX_QUEUE_INDEX: usize = 1;
 const EVENT_QUEUE_INDEX: usize = 2;
+// Include unfinished handshakes and resets awaiting guest receive buffers.
+const MAX_SAVED_CONNECTIONS: usize = 2 * connections::MAX_ACTIVE_CONNECTIONS;
 
 /// Virtio vsock device.
 #[derive(InspectMut)]
@@ -80,6 +88,8 @@ pub struct VirtioVsockDevice {
     worker: TaskControl<VsockWorker, VsockWorkerState>,
     #[inspect(skip)]
     started_queues: [Option<VirtioQueue>; QUEUE_COUNT],
+    #[inspect(skip)]
+    pending_restore: Option<saved_state::SavedState>,
     #[inspect(skip)]
     base_path: PathBuf,
 }
@@ -111,10 +121,79 @@ impl VirtioVsockDevice {
         Ok(Self {
             guest_cid,
             driver: driver.clone(),
-            worker: TaskControl::new(VsockWorker { driver, listener }),
+            worker: TaskControl::new(VsockWorker {
+                driver,
+                listener,
+                connections: ConnectionManager::new(guest_cid, base_path.clone()),
+                rx_ready: FuturesUnordered::new(),
+                write_ready: FuturesUnordered::new(),
+                pending_resets: BTreeSet::new(),
+                transport_reset: None,
+                failed: false,
+            }),
             started_queues: [const { None }; QUEUE_COUNT],
+            pending_restore: None,
             base_path,
         })
+    }
+
+    fn queues_stopped(&self) -> bool {
+        !self.worker.is_running()
+    }
+
+    fn create_queue(
+        &self,
+        resources: virtio::QueueResources,
+        features: &VirtioDeviceFeatures,
+        initial_state: Option<virtio::queue::QueueState>,
+    ) -> anyhow::Result<VirtioQueue> {
+        // Spec 5.10.3.2: stream support is implied unless NO_IMPLIED_STREAM
+        // was negotiated, including when only SEQPACKET was negotiated.
+        let negotiated_features = VsockFeaturesBank0::from_bits(features.bank(0));
+        if negotiated_features.no_implied_stream() && !negotiated_features.stream() {
+            anyhow::bail!("guest does not support stream sockets");
+        }
+
+        let event = PolledWait::new(&self.driver, resources.event)
+            .context("failed to create queue event")?;
+        VirtioQueue::new(
+            *features,
+            resources.params,
+            resources.guest_memory,
+            resources.notify,
+            event,
+            initial_state,
+        )
+        .context("failed to create virtio queue")
+    }
+
+    fn reset_connections(&mut self) {
+        let worker = self.worker.task_mut();
+        worker.connections = ConnectionManager::new(self.guest_cid, self.base_path.clone());
+        worker.rx_ready = FuturesUnordered::new();
+        worker.write_ready = FuturesUnordered::new();
+        worker.pending_resets.clear();
+        worker.transport_reset = None;
+        worker.failed = false;
+    }
+
+    fn install_restored_state(&mut self, state: saved_state::SavedState) {
+        let worker = self.worker.task_mut();
+        worker.pending_resets = state
+            .connections_to_reset
+            .into_iter()
+            .map(|connection| ConnectionKey {
+                local_port: connection.local_port,
+                peer_port: connection.peer_port,
+            })
+            .collect();
+        worker.transport_reset = Some(match state.pending_event_ack {
+            Some(available_cursor) => TransportReset::AwaitingAck {
+                available_cursor,
+                reset_again: true,
+            },
+            None => TransportReset::Pending,
+        });
     }
 }
 
@@ -159,6 +238,14 @@ impl VirtioDevice for VirtioVsockDevice {
         features: &VirtioDeviceFeatures,
         initial_state: Option<virtio::queue::QueueState>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.pending_restore.is_none(),
+            "virtio-vsock restored metadata must be installed before queue start"
+        );
+        anyhow::ensure!(
+            !self.worker.has_state(),
+            "virtio-vsock worker already started"
+        );
         if self
             .started_queues
             .get(idx as usize)
@@ -168,29 +255,8 @@ impl VirtioDevice for VirtioVsockDevice {
             anyhow::bail!("virtio queue already started");
         }
 
-        // Spec 5.10.3.2: If no feature bit has been negotiated, the device SHOULD act as if
-        // VIRTIO_VSOCK_F_STREAM has been negotiated.
-        //
-        // If VIRTIO_VSOCK_F_SEQPACKET has been negotiated, but not
-        // VIRTIO_VSOCK_F_NO_IMPLIED_STREAM, the device MAY act as if VIRTIO_VSOCK_F_STREAM has also
-        // been negotiated.
-        let negotiated_features = VsockFeaturesBank0::from_bits(features.bank(0));
-        if negotiated_features.no_implied_stream() && !negotiated_features.stream() {
-            anyhow::bail!("guest does not support stream sockets");
-        }
-
-        let queue_event = PolledWait::new(&self.driver, resources.event)
-            .context("failed to create queue event")?;
-
-        let queue = VirtioQueue::new(
-            *features,
-            resources.params,
-            resources.guest_memory.clone(),
-            resources.notify,
-            queue_event,
-            initial_state,
-        )
-        .context("failed to create virtio queue")?;
+        let memory = resources.guest_memory.clone();
+        let queue = self.create_queue(resources, features, initial_state)?;
 
         self.started_queues[idx as usize] = Some(queue);
 
@@ -199,13 +265,16 @@ impl VirtioDevice for VirtioVsockDevice {
             let state = VsockWorkerState {
                 rx_queue: self.started_queues[RX_QUEUE_INDEX].take().unwrap(),
                 tx_queue: self.started_queues[TX_QUEUE_INDEX].take().unwrap().fuse(),
-                _event_queue: self.started_queues[EVENT_QUEUE_INDEX].take().unwrap(),
-                memory: resources.guest_memory.clone(),
-                connections: ConnectionManager::new(self.guest_cid, self.base_path.clone()),
-                rx_ready: FuturesUnordered::new(),
-                write_ready: FuturesUnordered::new(),
+                event_queue: self.started_queues[EVENT_QUEUE_INDEX].take().unwrap(),
+                memory,
             };
 
+            if matches!(
+                self.worker.task().transport_reset,
+                Some(TransportReset::AwaitingAck { .. })
+            ) {
+                state.event_queue.notify_used();
+            }
             self.worker
                 .insert(self.driver.clone(), "virtio-vsock-worker", state);
             self.worker.start();
@@ -216,20 +285,223 @@ impl VirtioDevice for VirtioVsockDevice {
 
     async fn stop_queue(&mut self, idx: u16) -> Option<virtio::queue::QueueState> {
         // Stop the worker task (cancels the run loop via until_stopped).
-        if self.worker.stop().await {
+        self.worker.stop().await;
+        if self.worker.has_state() {
             let state = self.worker.remove();
 
             // Transfer the queues back, so we can return the state as each one is stopped
             // individually.
             self.started_queues[RX_QUEUE_INDEX] = Some(state.rx_queue);
             self.started_queues[TX_QUEUE_INDEX] = Some(state.tx_queue.into_inner());
-            self.started_queues[EVENT_QUEUE_INDEX] = Some(state._event_queue);
+            self.started_queues[EVENT_QUEUE_INDEX] = Some(state.event_queue);
         }
 
         // Remove the queue state (drops VirtioQueue).
         self.started_queues[idx as usize]
             .take()
             .map(|queue| queue.queue_state())
+    }
+
+    async fn pause(&mut self) -> Option<Vec<Option<virtio::queue::QueueState>>> {
+        self.worker.stop().await;
+        Some(if let Some(state) = self.worker.state() {
+            vec![
+                Some(state.rx_queue.queue_state()),
+                Some(state.tx_queue.get_ref().queue_state()),
+                Some(state.event_queue.queue_state()),
+            ]
+        } else {
+            self.started_queues
+                .iter()
+                .map(|queue| queue.as_ref().map(VirtioQueue::queue_state))
+                .collect()
+        })
+    }
+
+    async fn resume(&mut self) {
+        if self.worker.has_state() {
+            self.worker.start();
+        }
+    }
+
+    fn restore_queue(
+        &mut self,
+        idx: u16,
+        resources: virtio::QueueResources,
+        features: &VirtioDeviceFeatures,
+        state: virtio::queue::QueueState,
+    ) -> Result<virtio::queue::QueueState, RestoreError> {
+        let restore = || -> anyhow::Result<virtio::queue::QueueState> {
+            let queue_size = resources.params.size;
+            let queue = self.create_queue(resources, features, Some(state))?;
+            anyhow::ensure!(
+                state.avail_index == state.used_index,
+                "saved vsock queue contains an uncompleted descriptor"
+            );
+            if usize::from(idx) == EVENT_QUEUE_INDEX
+                && features.ring_packed()
+                && let Some(cursor) = self
+                    .pending_restore
+                    .as_ref()
+                    .and_then(|state| state.pending_event_ack)
+            {
+                anyhow::ensure!(
+                    (cursor & 0x7fff) < queue_size,
+                    VsockStateError::EventAckCursor { cursor, queue_size }
+                );
+            }
+            Ok(queue.queue_state())
+        };
+        restore().map_err(RestoreError::InvalidSavedState)
+    }
+
+    async fn finish_restore(&mut self) {
+        let state = self.pending_restore.take();
+        self.reset().await;
+        if let Some(state) = state {
+            self.install_restored_state(state);
+        }
+    }
+
+    async fn reset(&mut self) {
+        self.worker.stop().await;
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
+        self.started_queues = [const { None }; QUEUE_COUNT];
+        self.pending_restore = None;
+        self.reset_connections();
+    }
+
+    fn supports_save_restore(&self) -> bool {
+        true
+    }
+
+    async fn save_device_state(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {
+        AsyncSaveRestore::save(self)
+            .await
+            .map(SavedStateBlob::new)
+            .map(Some)
+    }
+
+    async fn restore_device_state(
+        &mut self,
+        state: Option<SavedStateBlob>,
+    ) -> Result<(), RestoreError> {
+        let state = state
+            .ok_or_else(|| RestoreError::InvalidSavedState(VsockStateError::MissingState.into()))?;
+        AsyncSaveRestore::restore(self, state.parse()?).await
+    }
+}
+
+mod saved_state {
+    use mesh::payload::Protobuf;
+    use vmcore::save_restore::SavedStateRoot;
+
+    #[derive(Clone, Protobuf, SavedStateRoot)]
+    #[mesh(package = "virtio.vsock")]
+    pub struct SavedState {
+        #[mesh(1)]
+        pub guest_cid: u64,
+        /// Unfinished handshakes and pending targeted resets. Older snapshots
+        /// can also contain established connections.
+        #[mesh(2)]
+        pub connections_to_reset: Vec<SavedConnection>,
+        /// Driver event-queue cursor sampled before publishing an unacknowledged reset.
+        /// Packed cursors include the wrap bit; the index must fit the EVENT queue.
+        #[mesh(3)]
+        pub pending_event_ack: Option<u16>,
+    }
+
+    #[derive(Clone, Protobuf)]
+    #[mesh(package = "virtio.vsock")]
+    pub struct SavedConnection {
+        #[mesh(1)]
+        pub local_port: u32,
+        #[mesh(2)]
+        pub peer_port: u32,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum VsockStateError {
+    #[error("virtio-vsock execution must be stopped before saving or restoring")]
+    QueuesActive,
+    #[error("virtio-vsock worker stopped with a queue error")]
+    QueueFailed,
+    #[error("missing virtio-vsock device state")]
+    MissingState,
+    #[error("saved guest CID {saved} does not match configured CID {configured}")]
+    GuestCid { saved: u64, configured: u64 },
+    #[error("invalid packed event acknowledgment cursor {cursor:#x} for queue size {queue_size}")]
+    EventAckCursor { cursor: u16, queue_size: u16 },
+    #[error("too many saved vsock connections: {0} (maximum {MAX_SAVED_CONNECTIONS})")]
+    TooManyConnections(usize),
+}
+
+impl AsyncSaveRestore for VirtioVsockDevice {
+    type SavedState = saved_state::SavedState;
+
+    async fn save(&mut self) -> Result<Self::SavedState, SaveError> {
+        if !self.queues_stopped() {
+            return Err(SaveError::Other(VsockStateError::QueuesActive.into()));
+        }
+        if let Some(state) = &self.pending_restore {
+            return Ok(state.clone());
+        }
+        let worker = self.worker.task();
+        if worker.failed {
+            return Err(SaveError::Other(VsockStateError::QueueFailed.into()));
+        }
+        let connections: BTreeSet<_> = worker
+            .connections
+            .connecting_keys()
+            .chain(worker.pending_resets.iter().copied())
+            .collect();
+        if connections.len() > MAX_SAVED_CONNECTIONS {
+            return Err(SaveError::Other(
+                VsockStateError::TooManyConnections(connections.len()).into(),
+            ));
+        }
+        Ok(saved_state::SavedState {
+            guest_cid: self.guest_cid,
+            connections_to_reset: connections
+                .into_iter()
+                .map(|key| saved_state::SavedConnection {
+                    local_port: key.local_port,
+                    peer_port: key.peer_port,
+                })
+                .collect(),
+            pending_event_ack: match worker.transport_reset {
+                Some(TransportReset::AwaitingAck {
+                    available_cursor, ..
+                }) => Some(available_cursor),
+                _ => None,
+            },
+        })
+    }
+
+    async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+        if !self.queues_stopped() {
+            return Err(RestoreError::Other(VsockStateError::QueuesActive.into()));
+        }
+        self.pending_restore = None;
+        if state.guest_cid != self.guest_cid {
+            return Err(RestoreError::InvalidSavedState(
+                VsockStateError::GuestCid {
+                    saved: state.guest_cid,
+                    configured: self.guest_cid,
+                }
+                .into(),
+            ));
+        }
+        if state.connections_to_reset.len() > MAX_SAVED_CONNECTIONS {
+            return Err(RestoreError::InvalidSavedState(
+                VsockStateError::TooManyConnections(state.connections_to_reset.len()).into(),
+            ));
+        }
+        self.pending_restore = Some(state);
+        Ok(())
     }
 }
 
@@ -242,8 +514,6 @@ pub enum RxReady {
     Connection(ConnectionInstanceId),
     /// A pending connection has data.
     PendingConnection(u64),
-    /// A RST packet should be sent for a connection that was removed or invalid.
-    SendReset(ConnectionKey),
 }
 
 /// A pinned future that resolves to an `RxReady` item.
@@ -257,6 +527,8 @@ type WriteReadyItem = Pin<Box<dyn Future<Output = ConnectionInstanceId> + Send>>
 struct PendingFutures {
     rx_ready: Option<RxReadyItem>,
     write_ready: Option<WriteReadyItem>,
+    reset: Option<ConnectionKey>,
+    accepted_request: Option<ConnectionKey>,
 }
 
 impl PendingFutures {
@@ -264,6 +536,8 @@ impl PendingFutures {
     const NONE: Self = Self {
         rx_ready: None,
         write_ready: None,
+        reset: None,
+        accepted_request: None,
     };
 
     /// Create a new `PendingFutures` with the given RxReady future, and no WriteReady future.
@@ -271,6 +545,8 @@ impl PendingFutures {
         Self {
             rx_ready: future,
             write_ready: None,
+            reset: None,
+            accepted_request: None,
         }
     }
 
@@ -280,6 +556,8 @@ impl PendingFutures {
         Self {
             rx_ready: Some(Box::pin(async move { work })),
             write_ready: None,
+            reset: None,
+            accepted_request: None,
         }
     }
 
@@ -288,52 +566,105 @@ impl PendingFutures {
         Self {
             rx_ready: rx_work.map(|w| -> RxReadyItem { Box::pin(async move { w }) }),
             write_ready: work,
+            reset: None,
+            accepted_request: None,
+        }
+    }
+
+    fn accepted_request(id: ConnectionInstanceId) -> Self {
+        Self {
+            accepted_request: Some(id.key),
+            ..Self::simple_rx(RxReady::Connection(id))
+        }
+    }
+
+    fn reset(key: ConnectionKey) -> Self {
+        Self {
+            reset: Some(key),
+            ..Self::NONE
         }
     }
 }
 
 /// Transient worker state for all three queues.
 struct VsockWorkerState {
-    connections: ConnectionManager,
     rx_queue: VirtioQueue,
     tx_queue: Fuse<VirtioQueue>,
-    // The event queue is not used by this implementation.
-    _event_queue: VirtioQueue,
+    event_queue: VirtioQueue,
     memory: GuestMemory,
-    rx_ready: FuturesUnordered<RxReadyItem>,
-    write_ready: FuturesUnordered<WriteReadyItem>,
 }
 
-impl VsockWorkerState {
+#[derive(Debug, Clone, Copy)]
+enum TransportReset {
+    Pending,
+    AwaitingAck {
+        available_cursor: u16,
+        // A snapshot may contain an event already published by an earlier restore.
+        reset_again: bool,
+    },
+}
+
+/// Connection runtime survives queue stop/start, but is discarded on reset or restore.
+struct VsockWorker {
+    driver: VmTaskDriver,
+    listener: PolledSocket<UnixListener>,
+    connections: ConnectionManager,
+    rx_ready: FuturesUnordered<RxReadyItem>,
+    write_ready: FuturesUnordered<WriteReadyItem>,
+    pending_resets: BTreeSet<ConnectionKey>,
+    transport_reset: Option<TransportReset>,
+    failed: bool,
+}
+
+impl VsockWorker {
     /// Queue pending futures returned from the connection manager to be processed by the worker run
     /// loop.
-    fn queue_pending(&mut self, pending: PendingFutures) {
+    fn queue_pending(&mut self, pending: PendingFutures) -> anyhow::Result<()> {
+        if let Some(key) = pending.accepted_request {
+            // A reset for the previous use of this tuple must not abort its replacement.
+            self.pending_resets.remove(&key);
+        }
+        if let Some(key) = pending.reset {
+            // TX can generate resets even while the guest supplies no RX buffers.
+            anyhow::ensure!(
+                self.pending_resets.len() < MAX_SAVED_CONNECTIONS
+                    || self.pending_resets.contains(&key),
+                "too many pending vsock resets (maximum {MAX_SAVED_CONNECTIONS})"
+            );
+            self.connections.remove(&key);
+            self.pending_resets.insert(key);
+        }
         if let Some(work) = pending.rx_ready {
             self.rx_ready.push(work);
         }
         if let Some(work) = pending.write_ready {
             self.write_ready.push(work);
         }
+        Ok(())
     }
-}
 
-/// The main worker for the virtio-vsock device.
-struct VsockWorker {
-    driver: VmTaskDriver,
-    listener: PolledSocket<UnixListener>,
-}
-
-impl VsockWorker {
     /// Handle a work item from the tx virtqueue (guest -> host).
-    fn handle_guest_tx(&mut self, state: &mut VsockWorkerState, work: VirtioQueueCallbackWork) {
-        if let Err(err) = self.handle_guest_tx_inner(state, &work) {
-            tracelimit::error_ratelimited!(
-                error = err.as_ref() as &dyn std::error::Error,
-                "error handling vsock tx work"
-            );
-        }
-
-        state.tx_queue.get_mut().complete(work, 0);
+    fn handle_guest_tx(
+        &mut self,
+        state: &mut VsockWorkerState,
+        work: VirtioQueueCallbackWork,
+    ) -> anyhow::Result<()> {
+        let pending = match self.handle_guest_tx_inner(state, &work) {
+            Ok(pending) => pending,
+            Err(err) => {
+                tracelimit::error_ratelimited!(
+                    error = err.as_ref() as &dyn std::error::Error,
+                    "error handling vsock tx work"
+                );
+                PendingFutures::NONE
+            }
+        };
+        state
+            .tx_queue
+            .get_mut()
+            .try_complete(work, 0)
+            .context("failed to complete vsock TX descriptor")?;
+        self.queue_pending(pending)
     }
 
     /// Handle a work item from the TX virtqueue (guest -> host).
@@ -341,7 +672,7 @@ impl VsockWorker {
         &mut self,
         state: &mut VsockWorkerState,
         work: &VirtioQueueCallbackWork,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PendingFutures> {
         let mut header = VsockHeader::new_zeroed();
         work.read(&state.memory, header.as_mut_bytes())?;
 
@@ -366,8 +697,7 @@ impl VsockWorker {
         let pending = {
             if rw_len == 0 {
                 // No payload, so handle the packet immediately.
-                state
-                    .connections
+                self.connections
                     .handle_guest_tx(&self.driver, VsockPacket::new(header, &[]))
             } else if let Some(locked) = lock_payload_data(
                 &state.memory,
@@ -378,8 +708,7 @@ impl VsockWorker {
                 LockedIoSlice::new(),
             )? {
                 // We can read the payload directly from guest memory.
-                state
-                    .connections
+                self.connections
                     .handle_guest_tx(&self.driver, VsockPacket::new(header, &locked.get().0))
             } else {
                 // Use a temp bounce buffer if the payload couldn't be locked.
@@ -393,15 +722,14 @@ impl VsockWorker {
                         read_bytes
                     );
                 }
-                state.connections.handle_guest_tx(
+                self.connections.handle_guest_tx(
                     &self.driver,
                     VsockPacket::new(header, &[IoSlice::new(&temp_buf)]),
                 )
             }
         };
 
-        state.queue_pending(pending);
-        Ok(())
+        Ok(pending)
     }
 
     /// Helper to write a packet to the RX queue. Returns the number of bytes
@@ -429,16 +757,18 @@ impl VsockWorker {
     }
 
     /// Try to deliver pending rx packets to the guest via the rx virtqueue.
-    fn handle_host_rx(&mut self, state: &mut VsockWorkerState, rx_ready: RxReady) {
+    fn handle_host_rx(
+        &mut self,
+        state: &mut VsockWorkerState,
+        rx_ready: RxReady,
+    ) -> anyhow::Result<()> {
         // Due to lifetime issues the PeekedWork cannot be passed into this function so get it
         // back here.
-        let peeked_work = state
-            .rx_queue
-            .try_peek()
-            .expect("peek already succeeded before")
-            .expect("queue was already checked to have items");
+        let Some(peeked_work) = state.rx_queue.try_peek()? else {
+            return self.queue_pending(PendingFutures::simple_rx(rx_ready));
+        };
 
-        let (packet, pending) = state.connections.get_rx_packet(
+        let (packet, pending) = self.connections.get_rx_packet(
             &state.memory,
             &self.driver,
             peeked_work.payload(),
@@ -447,27 +777,117 @@ impl VsockWorker {
 
         // If there's a packet to send, write it to the guest.
         if let Some(packet) = packet {
-            let queue_work = peeked_work.consume();
-            let bytes = match Self::write_packet(state, &queue_work, &packet) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    tracelimit::error_ratelimited!(
-                        error = err.as_ref() as &dyn std::error::Error,
-                        "failed to write vsock packet"
-                    );
-
-                    // We can't recover from this. Remove the connection so any future attempts to use
-                    // it will fail.
-                    state
-                        .connections
-                        .remove(&ConnectionKey::from_rx_packet(&packet.header));
-                    0
-                }
-            };
-            state.rx_queue.complete(queue_work, bytes);
+            if packet.header.operation() == Operation::RST {
+                self.queue_pending(PendingFutures::reset(ConnectionKey::from_rx_packet(
+                    &packet.header,
+                )))?;
+            } else {
+                let queue_work = peeked_work.consume();
+                let bytes = match Self::write_packet(state, &queue_work, &packet) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        tracelimit::error_ratelimited!(
+                            error = err.as_ref() as &dyn std::error::Error,
+                            "failed to write vsock packet"
+                        );
+                        self.queue_pending(PendingFutures::reset(ConnectionKey::from_rx_packet(
+                            &packet.header,
+                        )))?;
+                        0
+                    }
+                };
+                state
+                    .rx_queue
+                    .try_complete(queue_work, bytes)
+                    .context("failed to complete vsock RX descriptor")?;
+            }
         }
 
-        state.queue_pending(pending);
+        self.queue_pending(pending)
+    }
+
+    /// Process already-published TX before a queued reset can target a reused tuple.
+    /// The captured cursor and fixed limit keep a refilling guest from extending this pass.
+    fn handle_queued_tx_before_resets(
+        &mut self,
+        state: &mut VsockWorkerState,
+    ) -> anyhow::Result<()> {
+        let cursor = state
+            .tx_queue
+            .get_ref()
+            .driver_avail_state()
+            .context("failed to inspect queued vsock TX")?;
+        for _ in 0..virtio::MAX_QUEUE_SIZE {
+            if self.pending_resets.is_empty()
+                || state.tx_queue.get_ref().queue_state().avail_index == cursor
+            {
+                return Ok(());
+            }
+            let work = state
+                .tx_queue
+                .get_mut()
+                .try_next()
+                .context("failed to read queued vsock TX")?
+                .context("queued vsock TX disappeared before reset delivery")?;
+            self.handle_guest_tx(state, work)?;
+        }
+        anyhow::ensure!(
+            self.pending_resets.is_empty()
+                || state.tx_queue.get_ref().queue_state().avail_index == cursor,
+            "queued vsock TX exceeds the maximum queue size"
+        );
+        Ok(())
+    }
+
+    /// Attempt one reset without waiting for RX buffers or blocking TX progress.
+    /// Returns whether an RX descriptor was consumed, even if its buffer was unusable.
+    fn flush_one_reset(&mut self, state: &mut VsockWorkerState) -> anyhow::Result<bool> {
+        let Some(key) = self.pending_resets.first().copied() else {
+            return Ok(false);
+        };
+        let Some(work) = state.rx_queue.try_peek()? else {
+            return Ok(false);
+        };
+        let work = work.consume();
+        let packet = self.connections.reset_packet(key);
+        let bytes = match Self::write_packet(state, &work, &packet) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracelimit::error_ratelimited!(
+                    error = err.as_ref() as &dyn std::error::Error,
+                    "failed to write vsock reset"
+                );
+                state.rx_queue.try_complete(work, 0)?;
+                return Ok(true);
+            }
+        };
+        state.rx_queue.try_complete(work, bytes)?;
+        self.pending_resets.remove(&key);
+        Ok(true)
+    }
+
+    fn publish_transport_reset(&mut self, state: &mut VsockWorkerState) -> anyhow::Result<()> {
+        let Some(work) = state.event_queue.try_next()? else {
+            return Ok(());
+        };
+        let available_cursor = state.event_queue.driver_avail_state()?;
+        let event = VsockEvent {
+            id: u32::from(spec::Event::TRANSPORT_RESET.0).to_le(),
+        };
+        if let Err(err) = work.write_at_offset(0, &state.memory, event.as_bytes()) {
+            state.event_queue.try_complete(work, 0)?;
+            // Its refill must not be mistaken for acknowledgment of a later reset.
+            return Err(err).context("failed to write vsock transport reset event");
+        }
+        state
+            .event_queue
+            .try_complete(work, size_of::<VsockEvent>() as u32)
+            .context("failed to complete vsock transport reset event")?;
+        self.transport_reset = Some(TransportReset::AwaitingAck {
+            available_cursor,
+            reset_again: false,
+        });
+        Ok(())
     }
 }
 
@@ -482,79 +902,142 @@ impl AsyncRun<VsockWorkerState> for VsockWorker {
         stop.until_stopped(async {
             loop {
                 check.check()?;
-                let peeked = match state.rx_queue.try_peek() {
-                    Ok(p) => p,
-                    Err(err) => {
-                        tracing::error!(
-                            error = &err as &dyn std::error::Error,
-                            "error peeking virtio rx queue"
+                if matches!(self.transport_reset, Some(TransportReset::Pending)) {
+                    if let Err(err) = self.publish_transport_reset(state) {
+                        self.failed = true;
+                        tracelimit::error_ratelimited!(
+                            error = err.as_ref() as &dyn std::error::Error,
+                            "failed to publish vsock transport reset, stopping worker"
                         );
                         return Ok(());
                     }
+                }
+                let transport_reset = self.transport_reset;
+                if transport_reset.is_none() && !self.pending_resets.is_empty() {
+                    if let Err(err) = self.handle_queued_tx_before_resets(state) {
+                        self.failed = true;
+                        tracelimit::error_ratelimited!(
+                            error = err.as_ref() as &dyn std::error::Error,
+                            "failed to process queued TX before vsock resets, stopping worker"
+                        );
+                        return Ok(());
+                    }
+                    check.check()?;
+                }
+                let has_rx_work = if transport_reset.is_some() {
+                    false
+                } else if self.pending_resets.is_empty() {
+                    match state.rx_queue.try_peek() {
+                        Ok(work) => work.is_some(),
+                        Err(err) => {
+                            self.failed = true;
+                            tracelimit::error_ratelimited!(
+                                error = &err as &dyn std::error::Error,
+                                "error peeking virtio rx queue"
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    match self.flush_one_reset(state) {
+                        Ok(true) => continue,
+                        // Retain RX priority without waiting here: TX and host writes
+                        // must still make progress while RX buffers are unavailable.
+                        Ok(false) => false,
+                        Err(err) => {
+                            self.failed = true;
+                            tracelimit::error_ratelimited!(
+                                error = err.as_ref() as &dyn std::error::Error,
+                                "failed to deliver vsock resets, stopping worker"
+                            );
+                            return Ok(());
+                        }
+                    }
                 };
 
-                let has_rx_work = peeked.is_some();
                 let mut rx_ready =
-                    OptionFuture::from(has_rx_work.then(|| state.rx_ready.select_next_some()));
+                    OptionFuture::from(has_rx_work.then(|| self.rx_ready.select_next_some()));
 
-                // This future unfortunately borrows state.rx_queue, which means peeked cannot be
-                // used below.
                 let mut rx_queue_kick = OptionFuture::from(
-                    (!has_rx_work).then(|| poll_fn(|cx| state.rx_queue.poll_kick(cx)).fuse()),
+                    (!has_rx_work && transport_reset.is_none())
+                        .then(|| poll_fn(|cx| state.rx_queue.poll_kick(cx)).fuse()),
                 );
+                let event_cursor = transport_reset.map(|reset| match reset {
+                    TransportReset::Pending => state.event_queue.queue_state().avail_index,
+                    TransportReset::AwaitingAck { available_cursor, .. } => available_cursor,
+                });
+                let mut event_ready = OptionFuture::from(event_cursor.map(|cursor| {
+                    let queue = &mut state.event_queue;
+                    poll_fn(move |cx| queue.poll_driver_avail_changed(cx, cursor)).fuse()
+                }));
 
                 // Wait for work to do from either host or guest.
-                futures::select! {
-                    id = state.write_ready.select_next_some() => {
-                        let pending = state.connections.handle_write_ready(id);
-                        state.queue_pending(pending);
+                let result = futures::select! {
+                    event = event_ready => {
+                        match event.unwrap() {
+                            Ok(()) => {
+                                // Linux refills event buffers after processing the reset.
+                                // RX remains gated until actual producer progress is visible.
+                                if let Some(TransportReset::AwaitingAck { reset_again, .. }) = transport_reset {
+                                    self.transport_reset = reset_again.then_some(TransportReset::Pending);
+                                }
+                                Ok(())
+                            }
+                            Err(err) => Err(err).context("failed to wait for vsock event acknowledgment"),
+                        }
+                    }
+                    id = self.write_ready.select_next_some() => {
+                        let pending = self.connections.handle_write_ready(id);
+                        self.queue_pending(pending)
                     }
                     r = state.tx_queue.select_next_some() => {
                         match r {
                             Ok(work) => self.handle_guest_tx(state, work),
-                            Err(err) => {
-                                // The queue is retired: the rejected chain is
-                                // never consumed, so retrying would fail
-                                // identically forever.
-                                tracing::error!(
-                                    error = &err as &dyn std::error::Error,
-                                    "error reading from virtio tx queue, stopping worker"
-                                );
-                                return Ok(());
-                            }
+                            Err(err) => Err(err).context("failed to read vsock TX queue"),
                         }
                     }
                     r = rx_ready => {
                         let work = r.unwrap();
-                        self.handle_host_rx(state, work);
+                        self.handle_host_rx(state, work)
                     }
                     _ = rx_queue_kick => {
                         // New buffers are available in the rx queue; repeat the loop to peek again.
+                        Ok(())
                     }
                     r = self.listener.accept().fuse() => {
                         match r {
                             Ok((stream, _)) => {
                                 tracing::trace!("host unix socket accepted");
-                                match state.connections.handle_host_connect(&self.driver, stream) {
+                                match self.connections.handle_host_connect(&self.driver, stream) {
                                     Err(err) => {
-                                        tracing::error!(
+                                        tracelimit::error_ratelimited!(
                                             error = err.as_ref() as &dyn std::error::Error,
                                             "error handling Unix socket connect"
                                         );
+                                        Ok(())
                                     }
-                                    Ok((read_work, timeout_work)) => {
-                                        state.queue_pending(read_work);
-                                        state.queue_pending(timeout_work);
-                                    }
+                                    Ok((read_work, timeout_work)) => self.queue_pending(read_work)
+                                        .and_then(|()| self.queue_pending(timeout_work)),
                                 }
                             }
-                            Err(err) => tracing::error!(
-                                error = &err as &dyn std::error::Error,
-                                "error accepting host connections"
-                            ),
+                            Err(err) => {
+                                tracelimit::error_ratelimited!(
+                                    error = &err as &dyn std::error::Error,
+                                    "error accepting host connections"
+                                );
+                                Ok(())
+                            }
                         }
                     }
                 };
+                if let Err(err) = result {
+                    self.failed = true;
+                    tracelimit::error_ratelimited!(
+                        error = err.as_ref() as &dyn std::error::Error,
+                        "vsock worker failed, stopping"
+                    );
+                    return Ok(());
+                }
             }
         })
         .await?

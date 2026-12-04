@@ -213,7 +213,7 @@ impl TransportOps for PciTransport {
 /// Run a virtio device over PCI
 #[derive(InspectMut)]
 pub struct VirtioPciDevice {
-    #[inspect(flatten)]
+    #[inspect(flatten, mut)]
     core: VirtioTransportCore,
     #[inspect(flatten)]
     pci: PciTransport,
@@ -948,7 +948,7 @@ mod saved_state {
 
         async fn save(&mut self) -> Result<Self::SavedState, SaveError> {
             Ok(state::SavedState {
-                common: self.core.save_common()?,
+                common: self.core.save_common().await?,
                 msix_config_vector: self.pci.msix_config_vector,
                 queues: self
                     .core
@@ -966,6 +966,13 @@ mod saved_state {
         }
 
         async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+            self.core.check_restore_allowed()?;
+            // Arm the failure guard before PCI configuration can be modified.
+            self.core
+                .device_task
+                .state_mut()
+                .expect("device state exists")
+                .prepare_restore();
             let saved_queue_count = state.queues.len();
 
             // Restore the PCI config space (BARs, command register, etc.) so
@@ -983,15 +990,17 @@ mod saved_state {
             // interrupt state restored below.
             SaveRestore::restore(&mut self.pci.config_space, state.cfg_space)?;
 
-            self.core.restore_common(
-                &mut self.pci,
-                &state.common,
-                state
-                    .queues
-                    .into_iter()
-                    .map(|sq| (sq.common, sq.msix_vector)),
-                saved_queue_count,
-            )?;
+            self.core
+                .restore_common(
+                    &mut self.pci,
+                    state.common,
+                    state
+                        .queues
+                        .into_iter()
+                        .map(|sq| (sq.common, sq.msix_vector)),
+                    saved_queue_count,
+                )
+                .await?;
 
             // Restore PCI-specific interrupt state.
             *self.pci.interrupt_status.lock() = state.interrupt_status;

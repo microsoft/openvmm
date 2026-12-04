@@ -175,6 +175,8 @@ OpenVMM snapshots:
 | virtio-pmem | Virtio (PCI/MMIO) | Yes |
 | virtio-rng | Virtio (PCI/MMIO) | Yes |
 | virtio-rtc | Virtio (PCI/MMIO) | Yes |
+| virtio-vsock (userspace relay) | Virtio (PCI/MMIO) | Yes; applications reconnect after restore |
+| virtio-vsock (kernel vhost) | Virtio (PCI/MMIO) | **No** |
 | NVMe | PCI | **No** |
 | VGA | PCI | **No** (`todo!()`) |
 | GDMA (MANA network) | PCI | **No** (`todo!()`) |
@@ -188,6 +190,37 @@ OpenVMM snapshots:
 | Guest Emulation Device (GED) | VMBus | **No** |
 | VMBus serial (host) | VMBus | **No** |
 | Vmbfs | VMBus | **No** |
+
+```admonish note title="Virtio-vsock connections"
+After an actual restore, the userspace vsock device sends
+`VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` on its event queue. A conforming guest
+driver closes established connections but keeps listening sockets usable;
+applications must reconnect. The guest CID must still match the saved
+configuration. Ordinary pause/resume, including saving without restoring,
+does not send this event.
+
+Pause retains the queue execution and live connections. Restore validates and
+stages device metadata and reconstructs queue progress while stopped; the old
+runtime is discarded and staged metadata is installed only on activation.
+Saving a restored-but-not-started VM preserves that staged state. Invalid queue
+state is reported during restore, before any worker is started.
+
+The guest driver must finish processing a transport-reset event before
+replenishing event-queue buffers. OpenVMM uses this replenishment as
+confirmation before releasing new RX deliveries; it is not a separate
+virtio acknowledgment packet. This matches the Linux driver's
+handle-then-refill ordering. Other guest drivers must guarantee the same
+ordering.
+
+Host sockets and buffered stream data are not preserved. Individual connection
+errors still use targeted reset packets rather than resetting the transport.
+```
+
+```admonish warning title="Virtio queue progress"
+When a snapshot includes progress for an active virtio queue, its cursors must
+be valid for the negotiated ring layout and queue size. Invalid progress is
+rejected during restore rather than being discovered when queues restart.
+```
 
 ```admonish tip
 If you are unsure whether your VM configuration supports snapshots, try
