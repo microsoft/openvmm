@@ -663,7 +663,7 @@ mod tests {
             "proc-bind-failure" => assert!(matches!(
                 result,
                 Err(Error::ApplyFailed { primitive: "filesystem", source })
-                    if source.raw_os_error() == Some(libc::ENOSYS)
+                    if source.kind() == io::ErrorKind::Unsupported
             )),
             "proc-comm-missing" => assert!(matches!(
                 result,

@@ -219,7 +219,7 @@ impl IoRing {
 
     fn try_submit(&self) {
         if let Err(e) = self.inner.ring.submit() {
-            if e.raw_os_error() == Some(libc::EBUSY) {
+            if e.kind() == io::ErrorKind::ResourceBusy {
                 tracing::trace!("completion queue is full");
             } else {
                 panic!("iouring submit failed: {}", e);
@@ -282,7 +282,7 @@ impl IoRing {
 
         // Attempt to submit all entries
         while_eintr(|| self.inner.ring.submit_and_wait(1)).unwrap_or_else(|e| {
-            assert_eq!(e.raw_os_error(), Some(libc::EBUSY));
+            assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
             tracing::trace!("completion queue is full");
             // Completion queue is full. Wait on the ring fd without submitting any entries,
             // the caller will consume some completion entries and try to submit again.
@@ -496,7 +496,7 @@ mod tests {
         fn new() -> Option<Self> {
             let (ring, completions) = match IoRing::new(8) {
                 Ok(ring) => ring,
-                Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                     println!("Test case skipped (no IO-Uring support)");
                     return None;
                 }

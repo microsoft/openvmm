@@ -281,13 +281,11 @@ impl core::fmt::Display for RleRanges<'_> {
 /// on final mismatch. Per-page expected hashes are checked separately so SNP
 /// can report all corrupt shared pages before any imported page is converted.
 fn diag_record_phase_a(gpa: u64, data: &[u8]) {
-    {
-        let mut running = DIAG_RUNNING_A.0.borrow_mut();
-        if running.is_none() {
-            *running = Some(Sha384::new());
-        }
-        running.as_mut().unwrap().update(data);
-    }
+    DIAG_RUNNING_A
+        .0
+        .borrow_mut()
+        .get_or_insert_default()
+        .update(data);
 
     let mut h = Sha384::new();
     h.update(data);
