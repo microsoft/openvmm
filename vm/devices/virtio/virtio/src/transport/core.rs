@@ -112,8 +112,6 @@ pub(crate) struct VirtioTransportCore {
 pub(super) struct ConfigCursor {
     generation: u32,
     observed: Option<ConfigRevision>,
-    stopped_revision: ConfigRevision,
-    config_observation: Option<Vec<u8>>,
 }
 
 impl ConfigCursor {
@@ -122,11 +120,6 @@ impl ConfigCursor {
             self.generation = self.generation.wrapping_add(1);
             self.observed = Some(revision);
         }
-    }
-
-    pub(super) fn stopped(&mut self, revision: ConfigRevision, observation: Option<Vec<u8>>) {
-        self.stopped_revision = revision;
-        self.config_observation = observation;
     }
 }
 
@@ -173,8 +166,6 @@ impl VirtioTransportCore {
         let initial_revision = device.config_revision();
         let config_cursor = Arc::new(parking_lot::Mutex::new(ConfigCursor {
             observed: Some(initial_revision),
-            stopped_revision: initial_revision,
-            config_observation: device.save_config_observation(),
             ..Default::default()
         }));
 
@@ -544,9 +535,7 @@ impl VirtioTransportCore {
             driver_feature_select: self.driver_feature_select,
             queue_select: self.queue_select,
             config_generation: cursor.generation,
-            config_unobserved: cursor.observed != Some(cursor.stopped_revision),
             config_notify_pending,
-            config_observation: cursor.config_observation.clone(),
         })
     }
 
@@ -618,15 +607,12 @@ impl VirtioTransportCore {
         }
 
         self.device_status = VirtioDeviceStatus::from(common.device_status);
-        let (revision, known_baseline) = self
+        let revision = self
             .device_sender
             .call_failable(
                 DeviceCommand::RestoreConfig,
-                (
-                    (self.device_status.features_ok() || self.device_status.driver_ok())
-                        .then_some(self.driver_feature),
-                    common.config_observation.clone(),
-                ),
+                (self.device_status.features_ok() || self.device_status.driver_ok())
+                    .then_some(self.driver_feature),
             )
             .await
             .map_err(|err| RestoreError::Other(err.into()))?;
@@ -635,11 +621,8 @@ impl VirtioTransportCore {
         {
             let mut cursor = self.config_cursor.lock();
             cursor.generation = common.config_generation;
-            cursor.stopped_revision = revision;
-            cursor.observed = (known_baseline && !common.config_unobserved).then_some(revision);
-            cursor
-                .config_observation
-                .clone_from(&common.config_observation);
+            // Local revision tokens cannot establish continuity across restore.
+            cursor.observed = revision.is_fixed().then_some(revision);
         }
 
         // Verify ephemeral runtime state.

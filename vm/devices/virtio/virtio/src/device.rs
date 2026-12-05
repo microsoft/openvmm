@@ -65,22 +65,11 @@ pub trait VirtioDevice: InspectMut + Send {
     /// Sample the revision of the current configuration without
     /// reading registers. Equal revisions must describe identical configuration
     /// bytes. Devices whose configuration can change must always return a
-    /// versioned token, even before the first change.
+    /// versioned token, even before the first change. Revisions are local to
+    /// this attachment; after restore, the transport advances generation on
+    /// the first versioned config read without requesting a notification.
     fn config_revision(&self) -> ConfigRevision {
         ConfigRevision::FIXED
-    }
-
-    /// Optional comparison baseline for adapters that version externally
-    /// owned config by comparing images. This is not the backend's state.
-    fn save_config_observation(&self) -> Option<Vec<u8>> {
-        None
-    }
-
-    /// Install the source observation after feature restoration. Return false
-    /// if no comparable baseline exists (e.g. a legacy frontend snapshot).
-    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool> {
-        anyhow::ensure!(saved.is_none(), "unexpected saved configuration image");
-        Ok(true)
     }
 
     /// Read a range from one configuration publication and return its revision.
@@ -206,8 +195,6 @@ pub trait DynVirtioDevice: InspectMut + Send {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
     fn set_shared_memory_address(&mut self, address: Option<u64>);
     fn config_revision(&self) -> ConfigRevision;
-    fn save_config_observation(&self) -> Option<Vec<u8>>;
-    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool>;
 
     fn read_config<'a>(
         &'a mut self,
@@ -270,14 +257,6 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
 
     fn config_revision(&self) -> ConfigRevision {
         VirtioDevice::config_revision(self)
-    }
-
-    fn save_config_observation(&self) -> Option<Vec<u8>> {
-        VirtioDevice::save_config_observation(self)
-    }
-
-    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool> {
-        VirtioDevice::restore_config_observation(self, saved)
     }
 
     fn read_config<'a>(

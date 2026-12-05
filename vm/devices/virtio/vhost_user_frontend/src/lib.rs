@@ -750,26 +750,6 @@ impl VirtioDevice for VhostUserFrontend {
     fn supports_save_restore(&self) -> bool {
         true
     }
-
-    fn save_config_observation(&self) -> Option<Vec<u8>> {
-        self.protocol_features
-            .config()
-            .then(|| self.config_image.clone())
-    }
-
-    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool> {
-        let Some(image) = saved else {
-            return Ok(!self.protocol_features.config());
-        };
-        anyhow::ensure!(
-            self.protocol_features.config() && image.len() == self.config_image.len(),
-            "saved vhost-user config image does not match the device aperture"
-        );
-        // This is the last guest-visible image, not state to write to the
-        // backend. The next read compares a fresh GET_CONFIG against it.
-        self.config_image.copy_from_slice(image);
-        Ok(true)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1603,68 +1583,6 @@ mod tests {
     }
 
     #[async_test]
-    async fn config_observation_migrates_between_connections(driver: DefaultDriver) {
-        use virtio::transport::RemoteDeviceControl;
-
-        for (extent, src_value, dst_value, src_patch, dst_patch, changed) in [
-            (4, 17u32, 17u32, 5u8, 5u8, false),
-            (4, 17, 18, 5, 5, true),
-            (0, 0, 0, 5, 6, true),
-        ] {
-            let connect = |value, patch| {
-                let mut device = MockBackendDevice::new();
-                device.traits.device_register_length = extent;
-                device.config.store(value, Ordering::Relaxed);
-                setup_frontend_backend_with_config(
-                    &driver,
-                    device,
-                    VhostUserConfig {
-                        device_id: VirtioDeviceType::BLK,
-                        use_backend_config: true,
-                        queue_sizes: vec![DEFAULT_QUEUE_SIZE],
-                        config_patches: vec![(4, vec![patch])],
-                    },
-                )
-            };
-            let (mut source, _, server) = connect(src_value, src_patch).await;
-            assert_eq!(read_u32(&mut source, 0).await, src_value);
-            let saved = source.save_config_observation().unwrap();
-            drop(source);
-            server.await;
-
-            let (mut dest, _, server) = connect(dst_value, dst_patch).await;
-            let transport = RemoteDeviceControl::new(dest.control.clone());
-            assert!(dest.restore_config_observation(Some(&saved)).unwrap());
-            let baseline = dest.config_revision();
-            let mut bytes = [0; 5];
-            let revision = dest.read_config(0, &mut bytes).await;
-            assert_eq!(revision != baseline, changed);
-            assert_eq!(bytes[..4], dst_value.to_le_bytes());
-            assert_eq!(bytes[4], dst_patch);
-            assert_eq!(dest.read_config(0, &mut bytes).await, revision);
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(transport.poll_request(&mut cx).is_pending());
-            drop(dest);
-            server.await;
-        }
-    }
-
-    #[async_test]
-    async fn config_observation_validates_saved_aperture(driver: DefaultDriver) {
-        let (mut frontend, _, server) = setup_frontend_backend(&driver).await;
-        let saved = frontend.save_config_observation().unwrap();
-        assert!(
-            frontend
-                .restore_config_observation(Some(&saved[1..]))
-                .is_err()
-        );
-        assert_eq!(frontend.save_config_observation().unwrap(), saved);
-        assert!(!frontend.restore_config_observation(None).unwrap());
-        drop(frontend);
-        server.await;
-    }
-
-    #[async_test]
     async fn config_without_backend_requests_checks_every_reply(driver: DefaultDriver) {
         use virtio::transport::{DeviceControlRequest, RemoteDeviceControl};
 
@@ -1891,9 +1809,6 @@ mod tests {
         .unwrap();
         let features = frontend.traits().device_features;
         assert_eq!(features.into_bits(), 1);
-        assert!(frontend.save_config_observation().is_none());
-        assert!(frontend.restore_config_observation(None).unwrap());
-        assert!(frontend.restore_config_observation(Some(&[])).is_err());
         frontend.accept_features(features).await.unwrap();
         frontend.accept_features(features).await.unwrap();
         frontend.reset().await.unwrap();

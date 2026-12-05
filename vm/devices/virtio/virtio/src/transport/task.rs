@@ -38,9 +38,7 @@ pub enum DeviceCommand {
     /// ChangeDeviceState::stop() — stop queues, return states for resume.
     Stop(Rpc<(), Vec<Option<QueueState>>>),
     /// Reinstate negotiated features on the stopped device before sampling its revision.
-    RestoreConfig(
-        FailableRpc<(Option<VirtioDeviceFeatures>, Option<Vec<u8>>), (ConfigRevision, bool)>,
-    ),
+    RestoreConfig(FailableRpc<Option<VirtioDeviceFeatures>, ConfigRevision>),
     SetSharedMemoryAddress(Option<u64>),
     /// ChangeDeviceState::start() — restart queues with saved states.
     Start(FailableRpc<StartParams, ()>),
@@ -297,16 +295,7 @@ pub(super) async fn run_device_task(
                 rpc.handle(async |()| task.reset().await).await;
             }
             DeviceCommand::Stop(rpc) => {
-                rpc.handle(async |()| {
-                    let queues = task.stop().await;
-                    if task.device.supports_save_restore() {
-                        let revision = task.device.config_revision();
-                        let observation = task.device.save_config_observation();
-                        cursor.lock().stopped(revision, observation);
-                    }
-                    queues
-                })
-                .await;
+                rpc.handle(async |()| task.stop().await).await;
             }
             DeviceCommand::Start(rpc) => {
                 // Start is used by ChangeDeviceState::start(), which is
@@ -318,14 +307,11 @@ pub(super) async fn run_device_task(
                     .await;
             }
             DeviceCommand::RestoreConfig(rpc) => {
-                rpc.handle_failable(async |(features, observation)| {
+                rpc.handle_failable(async |features| {
                     if let Some(features) = features {
                         task.device.accept_features(features).await?;
                     }
-                    let known = task
-                        .device
-                        .restore_config_observation(observation.as_deref())?;
-                    anyhow::Ok((task.device.config_revision(), known))
+                    anyhow::Ok(task.device.config_revision())
                 })
                 .await;
             }

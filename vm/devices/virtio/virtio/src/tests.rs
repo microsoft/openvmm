@@ -1374,8 +1374,7 @@ struct TestDevice {
     workers: Vec<TaskControl<TestDeviceTask, TestDeviceQueue>>,
     config: Arc<TestConfig>,
     config_read_pause: Option<mesh::Sender<mesh::rpc::Rpc<(), ()>>>,
-    // When present, reads refresh the cached image from this external backing.
-    external_config: Option<u64>,
+    fixed_config: bool,
     next_reset_fault: Option<ResetFault>,
 }
 
@@ -1403,7 +1402,7 @@ impl TestDevice {
                 control,
             }),
             config_read_pause: None,
-            external_config: None,
+            fixed_config: false,
             next_reset_fault: None,
         }
     }
@@ -1411,20 +1410,11 @@ impl TestDevice {
 
 impl VirtioDevice for TestDevice {
     fn config_revision(&self) -> crate::ConfigRevision {
-        crate::ConfigRevision::new(self.config.snapshot.lock().1)
-    }
-
-    fn save_config_observation(&self) -> Option<Vec<u8>> {
-        self.external_config
-            .map(|_| self.config.snapshot.lock().0.to_le_bytes().to_vec())
-    }
-
-    fn restore_config_observation(&mut self, saved: Option<&[u8]>) -> anyhow::Result<bool> {
-        let Some(saved) = saved else {
-            return Ok(self.external_config.is_none());
-        };
-        self.config.publish(u64::from_le_bytes(saved.try_into()?));
-        Ok(true)
+        if self.fixed_config {
+            crate::ConfigRevision::FIXED
+        } else {
+            crate::ConfigRevision::new(self.config.snapshot.lock().1)
+        }
     }
 
     fn traits(&self) -> DeviceTraits {
@@ -1436,9 +1426,6 @@ impl VirtioDevice for TestDevice {
             !dst.is_empty(),
             "revision sampling must not invoke read_config"
         );
-        if let Some(value) = self.external_config {
-            self.config.publish(value);
-        }
         let (value, revision) = *self.config.snapshot.lock();
         let bytes = value.to_le_bytes();
         for (i, dst) in dst.iter_mut().enumerate() {
@@ -1449,7 +1436,11 @@ impl VirtioDevice for TestDevice {
             use mesh::rpc::RpcSend;
             pause.call(|rpc| rpc, ()).await.unwrap();
         }
-        crate::ConfigRevision::new(revision)
+        if self.fixed_config {
+            crate::ConfigRevision::FIXED
+        } else {
+            crate::ConfigRevision::new(revision)
+        }
     }
 
     async fn write_registers_u32(&mut self, offset: u16, val: u32) {
@@ -1802,42 +1793,49 @@ async fn failed_reset_or_request_during_reset_survives_status_completion(driver:
 }
 
 #[async_test]
-async fn config_read_spanning_restore_compares_saved_image(driver: DefaultDriver) {
+async fn config_read_spanning_restore_invalidates_versioned_config(driver: DefaultDriver) {
     use vmcore::save_restore::AsyncSaveRestore;
 
     let old = 0x0000_0001_ffff_ffffu64;
     let changed = 0x0000_0002_0000_0000u64;
-    let (mut source, _) = mmio_config_test_device(&driver, |d| d.external_config = Some(old));
-    assert_eq!(read_config_u32(&mut source, 0x104).await, 1);
-    let generation = source.read_u32(0xfc);
-    assert_eq!(read_config_u32(&mut source, 0x100).await, u32::MAX);
-    source.stop().await;
+    for (backing, fixed) in [(old, false), (changed, false), (old, true)] {
+        let (mut source, _) = mmio_config_test_device(&driver, |d| {
+            d.config.snapshot.lock().0 = old;
+            d.fixed_config = fixed;
+        });
+        let ready = VIRTIO_ACKNOWLEDGE | VIRTIO_DRIVER | VIRTIO_FEATURES_OK | VIRTIO_DRIVER_OK;
+        write_status(&mut source, 112, &ready.to_le_bytes()).await;
+        let generation = source.read_u32(0xfc);
+        assert_eq!(read_config_u32(&mut source, 0x100).await, u32::MAX);
+        source.stop().await;
+        let saved = source.save().await.unwrap();
 
-    for (backing, cached, legacy) in [(old, 0, false), (changed, changed, false), (old, old, true)]
-    {
-        let mut saved = source.save().await.unwrap();
-        if legacy {
-            saved.common.config_observation = None;
-        }
         let (mut destination, _) = mmio_config_test_device(&driver, |d| {
-            d.config.publish(cached);
-            d.external_config = Some(backing);
+            // Independent devices can have equal revisions but different bytes.
+            d.config.snapshot.lock().0 = backing;
+            d.fixed_config = fixed;
         });
         destination.restore(saved).await.unwrap();
         assert_eq!(destination.read_u32(0xfc), generation);
+        yield_and_poll_device(&mut destination).await;
+        assert_eq!(destination.read_u32(0xfc), generation);
+        assert_eq!(destination.read_u32(96), 0);
 
         // The guest resumes between the low and high halves of a config read.
         assert_eq!(
             read_config_u32(&mut destination, 0x104).await,
             (backing >> 32) as u32
         );
-        let after = generation + u32::from(legacy || backing != old);
+        let after = generation + u32::from(!fixed);
         assert_eq!(destination.read_u32(0xfc), after);
         assert_eq!(
             read_config_u32(&mut destination, 0x100).await,
             backing as u32
         );
         assert_eq!(destination.read_u32(0xfc), after);
+        yield_and_poll_device(&mut destination).await;
+        assert_eq!(destination.read_u32(96), 0);
+        destination.stop().await;
     }
 }
 
@@ -1997,7 +1995,7 @@ async fn restore_replays_only_accepted_features_before_config_reads(driver: Defa
             } else {
                 result.unwrap();
                 assert_eq!(read_config_u32(&mut destination, 0x100).await, config);
-                assert_eq!(destination.read_u32(0xfc), generation);
+                assert_eq!(destination.read_u32(0xfc), generation + 1);
                 destination.reset().await;
                 assert_eq!(read_config_u32(&mut destination, 0x100).await, 0);
             }
@@ -5616,7 +5614,6 @@ async fn pci_save_restore_round_trip(driver: DefaultDriver) {
     assert_eq!(saved.queues.len(), 1);
     assert!(saved.queues[0].common.enable);
     assert_eq!(saved.common.config_generation, generation);
-    assert!(saved.common.config_unobserved);
     assert!(saved.common.config_notify_pending);
     assert_eq!(saved.interrupt_status & 2, 0);
 
@@ -5711,7 +5708,6 @@ async fn mmio_save_restore_round_trip(driver: DefaultDriver) {
     let saved = dev.save().await.expect("save should succeed");
     assert_eq!(saved.queues.len(), 1);
     assert!(saved.queues[0].common.enable);
-    assert!(!saved.common.config_unobserved);
     assert!(!saved.common.config_notify_pending);
 
     let (mut dev2, config2) = make_device();
@@ -5720,12 +5716,12 @@ async fn mmio_save_restore_round_trip(driver: DefaultDriver) {
     assert_ne!(dev2.read_u32(112) & VIRTIO_DEVICE_NEEDS_RESET, 0);
     yield_and_poll_device(&mut dev2).await;
     assert_eq!(dev2.read_u32(96) & 2, 0);
-    // The local revision restarted at zero, but these bytes were already observed.
+    // A restore invalidates versioned config even when the bytes are unchanged.
     assert_eq!(read_config_u32(&mut dev2, 0x100).await, 42);
-    assert_eq!(dev2.read_u32(0xfc), generation);
+    assert_eq!(dev2.read_u32(0xfc), generation + 1);
     config2.publish(43);
     assert_eq!(read_config_u32(&mut dev2, 0x100).await, 43);
-    assert_eq!(dev2.read_u32(0xfc), generation + 1);
+    assert_eq!(dev2.read_u32(0xfc), generation + 2);
     // Verify device is active after restore — read STATUS register.
     assert_ne!(
         dev2.read_u32(VirtioMmioRegister::STATUS.0 as u64) & VIRTIO_DRIVER_OK,
