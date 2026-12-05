@@ -1129,6 +1129,18 @@ const MAX_HOST_TIMER_WAIT: Duration = Duration::from_hours(24);
 /// that was due again right after its timers were rescanned.
 const TIMER_RESCAN_DELAY: Duration = Duration::from_micros(100);
 
+/// Converts a synthetic timer's due time into a bounded host wait. Both times
+/// are reference times in 100 ns units.
+///
+/// A guest can program a due time beyond the range of the host's `Instant`.
+/// Bound each host wait as [`vtimer_wait_duration`] does. The VP rescans its
+/// synthetic timers when the wait ends, so the guest-visible deadline does not
+/// change.
+fn synthetic_timer_wait_duration(now: u64, due: u64) -> Duration {
+    let ref_diff = due.saturating_sub(now);
+    Duration::from_nanos_u128(u128::from(ref_diff) * 100).min(MAX_HOST_TIMER_WAIT)
+}
+
 /// Converts an architected counter comparison into a bounded host wait.
 ///
 /// Arm DDI 0601 (2026-06), `CNTVCT_EL0` and `CNTV_CVAL_EL0`, defines the
@@ -1523,8 +1535,8 @@ impl<'p> Processor for HvfProcessor<'p> {
                     if let Some(next_ref_time) = next_ref_time {
                         // Convert from reference timer basis to vmtime basis via
                         // difference of programmed timer and current reference time.
-                        let ref_diff = next_ref_time.saturating_sub(ref_time_now);
-                        let ref_duration = Duration::from_nanos_u128(u128::from(ref_diff) * 100);
+                        let ref_duration =
+                            synthetic_timer_wait_duration(ref_time_now, next_ref_time);
                         let timeout = self.vmtime.now().wrapping_add(ref_duration);
                         self.vmtime.set_timeout_if_before(timeout);
                     } else {
@@ -2014,6 +2026,26 @@ mod tests {
         assert_eq!(
             vtimer_wait_duration(10, 25, frequency),
             Some(Duration::new(1, 500_000_000))
+        );
+    }
+
+    #[test]
+    fn synthetic_timer_wait_is_bounded() {
+        // A due time in the past is due now.
+        assert_eq!(synthetic_timer_wait_duration(25, 10), Duration::ZERO);
+        assert_eq!(
+            synthetic_timer_wait_duration(10, 25),
+            Duration::from_nanos(1500)
+        );
+        // A wait that the host's `Instant` cannot represent is cut short, to
+        // be computed again when it ends.
+        assert_eq!(
+            synthetic_timer_wait_duration(0, 1 << 62),
+            MAX_HOST_TIMER_WAIT
+        );
+        assert_eq!(
+            synthetic_timer_wait_duration(0, u64::MAX),
+            MAX_HOST_TIMER_WAIT
         );
     }
 
