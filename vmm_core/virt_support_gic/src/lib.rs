@@ -681,6 +681,13 @@ mod gicd {
                         }
                     }
                 }
+                r if GicdRegister::IROUTER.contains(&r.0) => {
+                    // A 32-bit access reaches one half of the register.
+                    let shift = u32::from(r.0 & 4) * 8;
+                    self.update_route(usize::from((r.0 & 0x1fff) / 8), |route| {
+                        route & !(0xffff_ffff << shift) | u64::from(value) << shift
+                    });
+                }
                 _ => return false,
             }
             true
@@ -751,25 +758,38 @@ mod gicd {
                         .copied()
                         .unwrap_or(0)
                 }
+                r if GicdRegister::IROUTER.contains(&r.0) => {
+                    let route = self.route(usize::from((r.0 & 0x1fff) / 8));
+                    (route >> (u32::from(r.0 & 4) * 8)) as u32
+                }
                 _ => return None,
             };
             Some(v)
+        }
+
+        /// Returns the value of `GICD_IROUTER<n>`.
+        fn route(&self, n: usize) -> u64 {
+            self.state.lock().route.get(n).copied().unwrap_or(0)
+        }
+
+        /// Sets `GICD_IROUTER<n>` to `update` of its value, as a write to all
+        /// or half of the register does.
+        fn update_route(&self, n: usize, update: impl FnOnce(u64) -> u64) {
+            let mut state = self.state.lock();
+            if n >= 32 && n < state.target.len() {
+                // Only the affinity fields are kept: 1-of-N routing
+                // (`Interrupt_Routing_Mode`) is RAZ/WI, as in KVM.
+                let route = update(state.route[n]) & u64::from(MpidrEl1::AFFINITY_MASK);
+                state.route[n] = route;
+                state.target[n] = self.route_target(route);
+            }
         }
 
         fn write64(&self, address: GicdRegister, value: u64) -> bool {
             assert!(address.0 & 7 == 0);
             match address {
                 r if GicdRegister::IROUTER.contains(&r.0) => {
-                    let n = ((r.0 & 0x1fff) / 8) as usize;
-                    // Only the affinity fields are kept: 1-of-N routing
-                    // (`Interrupt_Routing_Mode`) is RAZ/WI, as in KVM.
-                    let route = value & u64::from(MpidrEl1::AFFINITY_MASK);
-                    let target = self.route_target(route);
-                    let mut state = self.state.lock();
-                    if n >= 32 && n < state.target.len() {
-                        state.route[n] = route;
-                        state.target[n] = target;
-                    }
+                    self.update_route(usize::from((r.0 & 0x1fff) / 8), |_| value);
                 }
                 _ => return false,
             }
@@ -780,13 +800,7 @@ mod gicd {
             assert!(address.0 & 7 == 0);
             let v = match address {
                 r if GicdRegister::IROUTER.contains(&r.0) => {
-                    let n = (r.0 & 0x1fff) / 8;
-                    self.state
-                        .lock()
-                        .route
-                        .get(n as usize)
-                        .copied()
-                        .unwrap_or(0)
+                    self.route(usize::from((r.0 & 0x1fff) / 8))
                 }
                 _ => return None,
             };
@@ -1865,6 +1879,31 @@ mod tests {
         assert!(mmio_write(&distributor, irouter40, &0x77u64.to_le_bytes()));
         assert_eq!(distributor.set_pending(40, true), Some(0));
         assert_eq!(ack(&distributor, vp0, true), 40);
+    }
+
+    #[test]
+    fn irouter_halves_can_be_accessed_separately() {
+        let (distributor, _gicrs) = distributor(2);
+        enable_spi(&distributor, 40);
+        let irouter40 = u64::from(GicdRegister::IROUTER.start) + 40 * 8;
+
+        // Route SPI 40 to VP 1 through the low half.
+        assert!(mmio_write(&distributor, irouter40, &1u32.to_le_bytes()));
+        assert_eq!(distributor.set_pending(40, true), Some(1));
+        let mut half = [0u8; 4];
+        assert!(distributor.read(irouter40, &mut half));
+        assert_eq!(u32::from_le_bytes(half), 1);
+
+        // Aff3 is in the high half. No VP has this one, so SPI 40 falls
+        // back to VP 0.
+        let mut woken = Vec::new();
+        assert!(distributor.write(irouter40 + 4, &1u32.to_le_bytes(), |vp| woken.push(vp)));
+        assert_eq!(woken, [0]);
+        assert!(distributor.read(irouter40 + 4, &mut half));
+        assert_eq!(u32::from_le_bytes(half), 1);
+        let mut route = [0u8; 8];
+        assert!(distributor.read(irouter40, &mut route));
+        assert_eq!(u64::from_le_bytes(route), 1 << 32 | 1);
     }
 
     #[test]
