@@ -261,8 +261,9 @@ async fn config_fallback_tracks_pci_memory_range(driver: DefaultDriver) {
     let saved = device.save().await.unwrap();
     set_pmem_address(&mut device, PMEM_ADDRESS);
     device.restore(saved).await.unwrap();
-    assert_eq!(read_config(&mut device).await, [relocated, PMEM_SIZE]);
     assert_eq!(generation(&mut device), after);
+    assert_eq!(read_config(&mut device).await, [relocated, PMEM_SIZE]);
+    assert_eq!(generation(&mut device), after.wrapping_add(1));
 }
 
 #[async_test]
@@ -339,8 +340,9 @@ async fn shared_memory_negotiation_and_reset(driver: DefaultDriver) {
     assert_eq!(read_config(&mut device).await, [relocated, PMEM_SIZE]);
     set_pmem_address(&mut device, PMEM_ADDRESS);
     device.restore(saved).await.unwrap();
-    assert_eq!(read_config(&mut device).await, [0, 0]);
     assert_eq!(generation(&mut device), before);
+    assert_eq!(read_config(&mut device).await, [0, 0]);
+    assert_eq!(generation(&mut device), before.wrapping_add(1));
     write_status(&mut device, 0).await;
     assert_eq!(read_config(&mut device).await, [relocated, PMEM_SIZE]);
 }
