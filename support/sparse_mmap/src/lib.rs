@@ -28,6 +28,8 @@ pub use sys::SparseMapping;
 pub use sys::alloc_shared_memory;
 pub use sys::alloc_shared_memory_hugetlb;
 pub use sys::copy_on_write::new_mappable_from_file_copy_on_write;
+#[cfg(target_os = "linux")]
+pub use sys::discard_shared_memory;
 pub use sys::new_mappable_from_file;
 
 use std::mem::MaybeUninit;

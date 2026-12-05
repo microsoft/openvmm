@@ -57,6 +57,22 @@ impl std::os::windows::io::AsHandle for Mappable {
 }
 
 impl Mappable {
+    /// Releases shared backing while retaining mapped views.
+    pub(crate) fn discard(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            sparse_mmap::discard_shared_memory(self, offset, len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "shared backing discard",
+            ))
+        }
+    }
+
     /// Returns a clone of the inner `Arc`, avoiding an OS-level `dup()`.
     pub fn inner_arc(&self) -> Arc<OwnedType> {
         self.0.clone()
