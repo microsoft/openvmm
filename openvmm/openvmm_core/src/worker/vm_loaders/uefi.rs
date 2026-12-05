@@ -283,8 +283,8 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     .add(&flags);
 
     // Emit the SMBIOS configuration: the system UUID (as the VM's `BiosGuid`)
-    // plus any overridden Type 1 strings. Rejects overrides the firmware can't
-    // honor.
+    // plus any overridden Type 1 and Type 4 strings. Rejects overrides the
+    // firmware can't honor.
     add_smbios_blobs(&mut cfg, &settings.smbios)?;
 
     #[cfg(guest_arch = "aarch64")]
@@ -388,6 +388,10 @@ fn add_smbios_blobs(
                 family,
                 uuid,
             },
+        processor:
+            openvmm_defs::config::SmbiosProcessorOverrides {
+                version: processor_version,
+            },
     } = smbios;
 
     // Type 0 (BIOS Information) has no config blobs: the firmware self-describes
@@ -407,7 +411,8 @@ fn add_smbios_blobs(
 
     // Type 1 (System Information): the UUID is always delivered as the VM's
     // `BiosGuid`; the string fields are emitted only when overridden (otherwise
-    // the firmware uses its own default).
+    // the firmware uses its own default). The same goes for the Type 4
+    // (Processor Information) version.
     cfg.add(&config::BiosGuid(*uuid));
     for (structure_type, value) in [
         (BlobStructureType::SmbiosSystemManufacturer, manufacturer),
@@ -416,6 +421,7 @@ fn add_smbios_blobs(
         (BlobStructureType::SmbiosSystemSerialNumber, serial_number),
         (BlobStructureType::SmbiosSystemSkuNumber, sku_number),
         (BlobStructureType::SmbiosSystemFamily, family),
+        (BlobStructureType::SmbiosProcessorVersion, processor_version),
     ] {
         if let Some(value) = value {
             cfg.add_cstring(structure_type, value.as_bytes());
@@ -493,6 +499,7 @@ mod tests {
                 family: Some("Widgets".to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let mut cfg = config::Blob::new();
         add_smbios_blobs(&mut cfg, &smbios).unwrap();
@@ -520,7 +527,7 @@ mod tests {
         ] {
             let smbios = SmbiosConfig {
                 bios,
-                system: SmbiosSystemOverrides::default(),
+                ..Default::default()
             };
             let mut cfg = config::Blob::new();
             assert!(matches!(
@@ -545,6 +552,20 @@ mod tests {
                 system: SmbiosSystemOverrides {
                     manufacturer: Some("Acme".to_string()),
                     ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cfg.complete().len() > baseline);
+
+        // So does a Type 4 processor version override.
+        let mut cfg = config::Blob::new();
+        add_smbios_blobs(
+            &mut cfg,
+            &SmbiosConfig {
+                processor: openvmm_defs::config::SmbiosProcessorOverrides {
+                    version: Some("Contoso CPU".to_string()),
                 },
                 ..Default::default()
             },

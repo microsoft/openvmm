@@ -1342,10 +1342,11 @@ impl<T: RingMem + Unpin> GedChannel<T> {
         state: &mut GuestEmulationDevice,
     ) -> Result<(), Error> {
         // The paravisor GET path only carries the SMBIOS *system* (Type 1)
-        // identity. BIOS (Type 0) overrides have no wire representation and the
-        // paravisor's direct loader builds Type 0 from its own defaults, so
-        // fail closed rather than silently dropping a requested override
-        // (mirrors the UEFI load path's handling).
+        // identity and the processor (Type 4) version. BIOS (Type 0) overrides
+        // have no wire representation and the paravisor's direct loader builds
+        // Type 0 from its own defaults, so fail closed rather than silently
+        // dropping a requested override (mirrors the UEFI load path's
+        // handling).
         let smbios_defs::SmbiosBiosOverrides {
             vendor,
             version,
@@ -1378,6 +1379,9 @@ impl<T: RingMem + Unpin> GedChannel<T> {
             family: system_family,
             uuid: system_uuid,
         } = &state.config.smbios.system;
+        let smbios_defs::SmbiosProcessorOverrides {
+            version: processor_version,
+        } = &state.config.smbios.processor;
 
         let (
             vpci_boot_enabled,
@@ -1494,6 +1498,13 @@ impl<T: RingMem + Unpin> GedChannel<T> {
                     force_dma_bounce_enabled: state.config.force_dma_bounce_enabled,
                 },
                 dynamic: get_protocol::dps_json::HclDevicePlatformSettingsV2Dynamic {
+                    smbios: get_protocol::dps_json::HclDevicePlatformSettingsV2DynamicSmbios {
+                        processor_version: processor_version
+                            .clone()
+                            .unwrap_or_default()
+                            .into_bytes(),
+                        ..Default::default()
+                    },
                     is_servicing_scenario: state.save_restore_buf.is_some(),
                     ..Default::default()
                 },

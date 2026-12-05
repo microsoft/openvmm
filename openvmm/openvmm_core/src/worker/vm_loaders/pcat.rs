@@ -57,6 +57,10 @@ pub fn smbios_constants_from_config(
                 family,
                 uuid,
             },
+        processor:
+            openvmm_defs::config::SmbiosProcessorOverrides {
+                version: processor_version,
+            },
     } = smbios;
 
     // Type 0 (BIOS Information): the PCAT BIOS ROM self-describes the BIOS, so
@@ -91,6 +95,11 @@ pub fn smbios_constants_from_config(
     }
     if family.is_some() {
         return Err(Error::UnsupportedSmbiosField("SMBIOS system family"));
+    }
+
+    // Type 4 (Processor Information): the BIOS ROM builds this itself.
+    if processor_version.is_some() {
+        return Err(Error::UnsupportedSmbiosField("SMBIOS processor version"));
     }
 
     Ok(firmware_pcat::config::SmbiosConstants {

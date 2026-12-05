@@ -6,6 +6,7 @@
 pub use serial_uart_resources::UartId;
 pub use smbios_defs::SmbiosBiosOverrides;
 pub use smbios_defs::SmbiosConfig;
+pub use smbios_defs::SmbiosProcessorOverrides;
 pub use smbios_defs::SmbiosSystemOverrides;
 
 use guid::Guid;

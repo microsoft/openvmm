@@ -107,7 +107,9 @@ The shared `hv1_emulator` accepts an explicit reference-time source. It
 publishes a usable reference-TSC page only when configured for its
 TSC-backed, zero-offset model; otherwise it leaves the sequence invalid.
 A `VmTime`-backed reference counter therefore does not automatically
-provide a direct TSC fast path.
+provide a direct TSC fast path. Backends whose reference counter is a
+scaled processor counter can publish their own page instead, as
+[HVF](#hvf) does.
 
 Architectural counters have their own state. Changing reference time
 does not inherently change x86 `RDTSC`, an Arm counter offset, or a timer
@@ -245,11 +247,12 @@ Guest-visible Hyper-V facilities require the relevant enlightenments.
 | WHP, emulated Hyper-V on x86 | Software `VmTime` | Yes for native WHP time; `VmTime` stops separately. |
 | KVM, x86 | KVM clock, converted from ns to 100 ns | No; stopping software VM time does not freeze KVM time. |
 | KVM, Arm | No Hyper-V reference-time source exposed | No; architectural timers remain KVM-owned. |
-| HVF, Arm | Software `VmTime` | No architectural-counter freeze; software time still stops. |
+| HVF, Arm | Arm virtual counter, scaled to 100 ns | No; the counters and reference time keep running, while software time still stops. |
 
 MSHV and WHP reference-time sources return no correlated UTC timestamp.
 KVM x86 returns one when `KVM_GET_CLOCK` supplies `KVM_CLOCK_REALTIME`.
-HVF and WHP's software source return only the VM-time count.
+HVF returns only its counter-derived count, and WHP's software source only
+the VM-time count.
 
 ### MSHV and WHP
 
@@ -315,11 +318,29 @@ in this backend, and no software pause compensation for the counters.
 
 ### HVF
 
-On macOS/Arm, HVF's synthetic reference counter and software SynIC timers
-use `VmTime`. Architectural counters use a different basis:
-`CNTPCT_EL0` reflects the host counter and `CNTVCT_EL0` reflects
-`mach_absolute_time()` minus HVF's virtual-timer offset. The backend does
-not adjust that offset to remove VM pause duration.
+On macOS/Arm, `CNTPCT_EL0` reflects the host counter and `CNTVCT_EL0`
+reflects `mach_absolute_time()` minus HVF's virtual-timer offset, which
+OpenVMM sets to zero. The backend derives partition reference time from
+the same virtual counter:
+
+```text
+reference_time = high64(CNTVCT_EL0 * scale) + offset
+```
+
+The scale converts `CNTFRQ_EL0` ticks to 100 ns units, and the offset
+starts reference time at zero when the partition is created. Because the
+guest can compute the same value, the backend publishes these constants
+in a reference-TSC page when the guest enables one. They never change, so
+the page's sequence number stays valid, and Windows reads reference time
+without the `HvRegisterTimeRefCount` hypercall. That register, the
+partition `ReferenceTimeSource`, and the software SynIC timers all use this
+clock. To wait for a synthetic-timer deadline, a VP converts the remaining
+reference-time interval into a `VmTime` timeout, as described for
+[OpenHCL](#openhcl-time-inside-a-partition).
+
+The backend has no `PartitionTimeControl`: it does not adjust the
+virtual-timer offset or the reference-time offset to remove VM pause
+duration.
 
 For a VP waiting after WFI, the backend converts the remaining
 architectural virtual-timer interval into a `VmTime` wakeup. It then
