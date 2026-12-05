@@ -614,6 +614,29 @@ mod gicd {
                         }
                     }
                 }
+                r if GicdRegister::ISPENDR.contains(&r.0) => {
+                    let n = (r.0 & 0x7f) / 4;
+                    if n != 0 {
+                        if let Some(pending) = self.state.lock().pending.get_mut(n as usize) {
+                            *pending |= value;
+                        }
+                    }
+                }
+                r if GicdRegister::ICPENDR.contains(&r.0) => {
+                    let n = ((r.0 & 0x7f) / 4) as usize;
+                    let mut state = self.state.lock();
+                    if n != 0 && n < state.pending.len() {
+                        // A level-triggered interrupt stays pending while its
+                        // line is asserted, and the pending state is the only
+                        // record of the line, so only clear edge-triggered
+                        // interrupts.
+                        for intid in intids(n, value) {
+                            if state.is_edge_triggered(intid) {
+                                state.pending[n] &= !(1 << (intid % 32));
+                            }
+                        }
+                    }
+                }
                 r if GicdRegister::ICFGR.contains(&r.0) => {
                     let n = (r.0 & 0xff) / 4;
                     if n >= 2 {
@@ -1308,6 +1331,48 @@ mod tests {
         distributor.set_pending(39, false);
         assert!(!distributor.irq_pending(&gicr));
         assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
+    }
+
+    #[test]
+    fn pending_register_writes_set_and_clear_spis() {
+        let ispendr1 = u64::from(GicdRegister::ISPENDR.start) + 4;
+        let icpendr1 = u64::from(GicdRegister::ICPENDR.start) + 4;
+        let mut pending = [0; 4];
+
+        // Setting an edge-triggered SPI pending wakes its target, as a guest
+        // retriggering an interrupt that fired while it was masked expects.
+        for intid in [40, 63] {
+            let (distributor, mut gicr) = spi(intid, true);
+            let bit = (1u32 << (intid & 31)).to_le_bytes();
+            let mut woken = Vec::new();
+            assert!(distributor.write(ispendr1, &bit, |vp| woken.push(vp)));
+            assert_eq!(woken, [0]);
+            assert!(distributor.read(ispendr1, &mut pending));
+            assert_eq!(pending, bit);
+            assert!(distributor.irq_pending(&gicr));
+
+            assert!(mmio_write(&distributor, icpendr1, &bit));
+            assert!(distributor.read(icpendr1, &mut pending));
+            assert_eq!(pending, [0; 4]);
+            assert!(!distributor.irq_pending(&gicr));
+            assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
+
+            assert!(mmio_write(&distributor, ispendr1, &bit));
+            assert_eq!(ack(&distributor, &mut gicr, true), intid);
+        }
+
+        // A level-triggered SPI stays pending while its line is asserted.
+        let (distributor, mut gicr) = spi(39, false);
+        distributor.set_pending(39, true);
+        assert!(mmio_write(&distributor, icpendr1, &u32::MAX.to_le_bytes()));
+        assert!(distributor.irq_pending(&gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), 39);
+
+        // SGIs and PPIs have their pending registers in the redistributors.
+        let ispendr0 = u64::from(GicdRegister::ISPENDR.start);
+        assert!(mmio_write(&distributor, ispendr0, &u32::MAX.to_le_bytes()));
+        assert!(distributor.read(ispendr0, &mut pending));
+        assert_eq!(pending, [0; 4]);
     }
 
     #[test]
