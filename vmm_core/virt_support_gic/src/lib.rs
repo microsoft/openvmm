@@ -253,12 +253,18 @@ mod gicd {
 
     #[derive(Debug, Inspect)]
     struct DistributorState {
+        /// The pending latch of each SPI: set by an edge on its line or by
+        /// the guest, and cleared when the SPI is acknowledged or by the
+        /// guest.
         #[inspect(iter_by_index)]
-        pending: Vec<u32>,
+        latch: Vec<u32>,
         /// The level of each SPI's interrupt line, as `set_pending` last set
         /// it.
         #[inspect(iter_by_index)]
         line: Vec<u32>,
+        /// The level-triggered SPIs, decoded from `cfg`.
+        #[inspect(iter_by_index)]
+        level: Vec<u32>,
         #[inspect(iter_by_index)]
         active: Vec<u32>,
         #[inspect(iter_by_index)]
@@ -279,23 +285,15 @@ mod gicd {
     }
 
     impl DistributorState {
+        /// Returns the pending SPIs in word `i`: those whose latch is set,
+        /// and the level-triggered ones whose line is asserted.
+        fn pending(&self, i: usize) -> u32 {
+            self.latch[i] | (self.line[i] & self.level[i])
+        }
+
         /// Returns the pending, enabled, inactive SPIs in word `i`.
         fn deliverable(&self, i: usize) -> u32 {
-            self.pending[i] & !self.active[i] & self.enable[i]
-        }
-
-        /// Returns whether SPI `intid` is edge-triggered: `ICFGR` holds two
-        /// bits per interrupt, the upper one set for edge-triggered.
-        fn is_edge_triggered(&self, intid: u32) -> bool {
-            self.cfg[intid as usize / 16] & (2 << (intid % 16 * 2)) != 0
-        }
-
-        /// Returns whether SPI `intid` is level-triggered with its line
-        /// asserted. It is then pending until the line is deasserted, whether
-        /// or not the guest acknowledges it or clears its pending state.
-        fn line_asserted(&self, intid: u32) -> bool {
-            !self.is_edge_triggered(intid)
-                && self.line[intid as usize / 32] & (1 << (intid % 32)) != 0
+            self.pending(i) & !self.active[i] & self.enable[i]
         }
 
         /// Returns the highest-priority pending, enabled, inactive SPI that
@@ -303,7 +301,7 @@ mod gicd {
         fn best_pending(&self, vp: usize) -> Option<(u32, u8)> {
             highest_priority(
                 &self.priority,
-                (1..self.pending.len())
+                (1..self.latch.len())
                     .rev()
                     .flat_map(|i| intids(i, self.deliverable(i)))
                     .filter(|&intid| self.target[intid as usize] as usize == vp),
@@ -323,8 +321,10 @@ mod gicd {
             let n = (32 + max_spis) as usize / 32;
             Self {
                 state: Mutex::new(DistributorState {
-                    pending: vec![0; n],
+                    latch: vec![0; n],
                     line: vec![0; n],
+                    // Interrupts are level-triggered until configured.
+                    level: vec![!0; n],
                     active: vec![0; n],
                     enable: vec![0; n],
                     cfg: vec![0; n * 2],
@@ -364,9 +364,9 @@ mod gicd {
 
         /// Sets the level of SPI `intid`'s interrupt line: asserting it makes
         /// the SPI pending, and deasserting it makes a level-triggered SPI no
-        /// longer pending. Returns the index of the VP to wake, if the SPI
-        /// became deliverable.
-        pub fn set_pending(&self, intid: u32, pending: bool) -> Option<usize> {
+        /// longer pending unless the guest made it so. Returns the index of
+        /// the VP to wake, if the SPI became deliverable.
+        pub fn set_pending(&self, intid: u32, asserted: bool) -> Option<usize> {
             if !(32..=self.max_spi_intid).contains(&intid) {
                 tracelimit::warn_ratelimited!(intid, "ignoring out-of-range SPI");
                 return None;
@@ -374,26 +374,22 @@ mod gicd {
             let mut state = self.state.lock();
             let word = intid as usize / 32;
             let mask = 1 << (intid % 32);
-            if pending {
+            let was_pending = state.pending(word) & mask != 0;
+            if asserted {
                 state.line[word] |= mask;
+                // Each assertion of an edge-triggered SPI is an edge.
+                let edge = mask & !state.level[word];
+                state.latch[word] |= edge;
             } else {
                 state.line[word] &= !mask;
             }
-            if !pending && state.is_edge_triggered(intid) {
-                return None;
-            }
-            let v = &mut state.pending[word];
-            let was_pending = *v & mask != 0;
+            let pending = state.pending(word) & mask != 0;
             if was_pending != pending {
                 tracing::debug!(intid, pending, "set pending");
             }
-            if !pending {
-                *v &= !mask;
-                return None;
-            }
-            *v |= mask;
-            if was_pending {
-                // Its target was notified when it became deliverable.
+            if was_pending || !pending {
+                // The target of an SPI that was already pending was notified
+                // when it became deliverable.
                 return None;
             }
             self.notify_if_deliverable(&state, intid)
@@ -419,7 +415,7 @@ mod gicd {
             let mut vps = Vec::new();
             {
                 let state = self.state.lock();
-                for i in 1..state.pending.len() {
+                for i in 1..state.latch.len() {
                     for intid in intids(i, state.deliverable(i)) {
                         vps.push(self.notify(&state, intid));
                     }
@@ -506,11 +502,10 @@ mod gicd {
                     .expect("SPIs are only selected with the lock held");
                 let word = intid as usize / 32;
                 let mask = 1 << (intid % 32);
-                // An asserted level-triggered SPI stays pending, and so is
-                // signaled again once it is deactivated.
-                if !state.line_asserted(intid) {
-                    state.pending[word] &= !mask;
-                }
+                // The acknowledge takes the latch. An asserted
+                // level-triggered SPI stays pending, and so is signaled again
+                // once it is deactivated.
+                state.latch[word] &= !mask;
                 state.active[word] |= mask;
                 tracing::debug!(intid, "gicd ack");
             }
@@ -640,29 +635,35 @@ mod gicd {
                 r if GicdRegister::ISPENDR.contains(&r.0) => {
                     let n = (r.0 & 0x7f) / 4;
                     if n != 0 {
-                        if let Some(pending) = self.state.lock().pending.get_mut(n as usize) {
-                            *pending |= value;
+                        if let Some(latch) = self.state.lock().latch.get_mut(n as usize) {
+                            *latch |= value;
                         }
                     }
                 }
                 r if GicdRegister::ICPENDR.contains(&r.0) => {
-                    let n = ((r.0 & 0x7f) / 4) as usize;
-                    let mut state = self.state.lock();
-                    if n != 0 && n < state.pending.len() {
-                        for intid in intids(n, value) {
-                            if !state.line_asserted(intid) {
-                                state.pending[n] &= !(1 << (intid % 32));
-                            }
+                    // This clears the latch: a level-triggered SPI whose line
+                    // is asserted stays pending.
+                    let n = (r.0 & 0x7f) / 4;
+                    if n != 0 {
+                        if let Some(latch) = self.state.lock().latch.get_mut(n as usize) {
+                            *latch &= !value;
                         }
                     }
                 }
                 r if GicdRegister::ICFGR.contains(&r.0) => {
-                    let n = (r.0 & 0xff) / 4;
-                    if n >= 2 {
-                        if let Some(cfg) = self.state.lock().cfg.get_mut(n as usize) {
-                            // The low bit of each bit pair is res0.
-                            *cfg = value & 0xaaaaaaaa;
-                        }
+                    let n = usize::from((r.0 & 0xff) / 4);
+                    let mut state = self.state.lock();
+                    if n >= 2 && n < state.cfg.len() {
+                        // The low bit of each bit pair is res0, and the upper
+                        // one is set for edge-triggered.
+                        state.cfg[n] = value & 0xaaaaaaaa;
+                        // Each register configures half of a word of SPIs.
+                        let level = (0..16)
+                            .filter(|bit| value & (2 << (bit * 2)) == 0)
+                            .fold(0, |level, bit| level | (1 << bit));
+                        let shift = n % 2 * 16;
+                        let word = &mut state.level[n / 2];
+                        *word = *word & !(0xffff << shift) | level << shift;
                     }
                 }
                 r if GicdRegister::ISACTIVER.contains(&r.0) => {
@@ -750,13 +751,13 @@ mod gicd {
                 r if GicdRegister::ICPENDR.contains(&r.0)
                     || GicdRegister::ISPENDR.contains(&r.0) =>
                 {
-                    let n = (r.0 & 0x7f) / 4;
-                    self.state
-                        .lock()
-                        .pending
-                        .get(n as usize)
-                        .copied()
-                        .unwrap_or(0)
+                    let n = usize::from((r.0 & 0x7f) / 4);
+                    let state = self.state.lock();
+                    if n < state.latch.len() {
+                        state.pending(n)
+                    } else {
+                        0
+                    }
                 }
                 r if GicdRegister::IROUTER.contains(&r.0) => {
                     let route = self.route(usize::from((r.0 & 0x1fff) / 8));
@@ -1409,6 +1410,20 @@ mod tests {
         assert!(distributor.irq_pending(&gicr));
         assert!(mmio_write(&distributor, icpendr1, &bit));
         assert!(!distributor.irq_pending(&gicr));
+
+        // One that the guest made pending while its line was asserted stays
+        // pending when the line is deasserted, until it is acknowledged.
+        let (distributor, mut gicr) = spi(40, false);
+        distributor.set_pending(40, true);
+        assert!(mmio_write(&distributor, ispendr1, &bit));
+        distributor.set_pending(40, false);
+        assert!(distributor.read(ispendr1, &mut pending));
+        assert_eq!(pending, bit);
+        assert!(distributor.irq_pending(&gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), 40);
+        eoi(&distributor, &mut gicr, 40);
+        assert!(!distributor.irq_pending(&gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
 
         // SGIs and PPIs have their pending registers in the redistributors.
         let ispendr0 = u64::from(GicdRegister::ISPENDR.start);
