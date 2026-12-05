@@ -255,6 +255,10 @@ mod gicd {
     struct DistributorState {
         #[inspect(iter_by_index)]
         pending: Vec<u32>,
+        /// The level of each SPI's interrupt line, as `set_pending` last set
+        /// it.
+        #[inspect(iter_by_index)]
+        line: Vec<u32>,
         #[inspect(iter_by_index)]
         active: Vec<u32>,
         #[inspect(iter_by_index)]
@@ -286,6 +290,14 @@ mod gicd {
             self.cfg[intid as usize / 16] & (2 << (intid % 16 * 2)) != 0
         }
 
+        /// Returns whether SPI `intid` is level-triggered with its line
+        /// asserted. It is then pending until the line is deasserted, whether
+        /// or not the guest acknowledges it or clears its pending state.
+        fn line_asserted(&self, intid: u32) -> bool {
+            !self.is_edge_triggered(intid)
+                && self.line[intid as usize / 32] & (1 << (intid % 32)) != 0
+        }
+
         /// Returns the highest-priority pending, enabled, inactive SPI that
         /// targets VP `vp`.
         fn best_pending(&self, vp: usize) -> Option<(u32, u8)> {
@@ -312,6 +324,7 @@ mod gicd {
             Self {
                 state: Mutex::new(DistributorState {
                     pending: vec![0; n],
+                    line: vec![0; n],
                     active: vec![0; n],
                     enable: vec![0; n],
                     cfg: vec![0; n * 2],
@@ -359,11 +372,17 @@ mod gicd {
                 return None;
             }
             let mut state = self.state.lock();
+            let word = intid as usize / 32;
+            let mask = 1 << (intid % 32);
+            if pending {
+                state.line[word] |= mask;
+            } else {
+                state.line[word] &= !mask;
+            }
             if !pending && state.is_edge_triggered(intid) {
                 return None;
             }
-            let v = &mut state.pending[intid as usize / 32];
-            let mask = 1 << (intid & 31);
+            let v = &mut state.pending[word];
             let was_pending = *v & mask != 0;
             if was_pending != pending {
                 tracing::debug!(intid, pending, "set pending");
@@ -487,7 +506,11 @@ mod gicd {
                     .expect("SPIs are only selected with the lock held");
                 let word = intid as usize / 32;
                 let mask = 1 << (intid % 32);
-                state.pending[word] &= !mask;
+                // An asserted level-triggered SPI stays pending, and so is
+                // signaled again once it is deactivated.
+                if !state.line_asserted(intid) {
+                    state.pending[word] &= !mask;
+                }
                 state.active[word] |= mask;
                 tracing::debug!(intid, "gicd ack");
             }
@@ -626,12 +649,8 @@ mod gicd {
                     let n = ((r.0 & 0x7f) / 4) as usize;
                     let mut state = self.state.lock();
                     if n != 0 && n < state.pending.len() {
-                        // A level-triggered interrupt stays pending while its
-                        // line is asserted, and the pending state is the only
-                        // record of the line, so only clear edge-triggered
-                        // interrupts.
                         for intid in intids(n, value) {
-                            if state.is_edge_triggered(intid) {
+                            if !state.line_asserted(intid) {
                                 state.pending[n] &= !(1 << (intid % 32));
                             }
                         }
@@ -1368,11 +1387,50 @@ mod tests {
         assert!(distributor.irq_pending(&gicr));
         assert_eq!(ack(&distributor, &mut gicr, true), 39);
 
+        // One that the guest made pending can be cleared, as its line is not
+        // asserted.
+        let (distributor, gicr) = spi(40, false);
+        let bit = (1u32 << 8).to_le_bytes();
+        assert!(mmio_write(&distributor, ispendr1, &bit));
+        assert!(distributor.irq_pending(&gicr));
+        assert!(mmio_write(&distributor, icpendr1, &bit));
+        assert!(!distributor.irq_pending(&gicr));
+
         // SGIs and PPIs have their pending registers in the redistributors.
         let ispendr0 = u64::from(GicdRegister::ISPENDR.start);
         assert!(mmio_write(&distributor, ispendr0, &u32::MAX.to_le_bytes()));
         assert!(distributor.read(ispendr0, &mut pending));
         assert_eq!(pending, [0; 4]);
+    }
+
+    #[test]
+    fn asserted_level_triggered_spi_is_signaled_again_after_eoi() {
+        let (distributor, mut gicr) = spi(39, false);
+        assert_eq!(distributor.set_pending(39, true), Some(0));
+        assert_eq!(ack(&distributor, &mut gicr, true), 39);
+        // It is active, so it is not signaled, but it is still pending.
+        assert!(!distributor.irq_pending(&gicr));
+        let mut woken = Vec::new();
+        assert!(
+            distributor.write_sysreg(&mut gicr, SystemReg::ICC_EOIR1_EL1, 39, |vp| woken.push(vp))
+        );
+        assert_eq!(woken, [0]);
+        assert!(distributor.irq_pending(&gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), 39);
+
+        // Once its device deasserts the line, it is gone after the EOI.
+        assert_eq!(distributor.set_pending(39, false), None);
+        eoi(&distributor, &mut gicr, 39);
+        assert!(!distributor.irq_pending(&gicr));
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
+
+        // The acknowledge consumes an edge-triggered SPI, whatever its line
+        // does afterwards.
+        let (distributor, mut gicr) = spi(39, true);
+        distributor.set_pending(39, true);
+        assert_eq!(ack(&distributor, &mut gicr, true), 39);
+        eoi(&distributor, &mut gicr, 39);
+        assert_eq!(ack(&distributor, &mut gicr, true), SPURIOUS_INTID);
     }
 
     #[test]
@@ -1494,13 +1552,15 @@ mod tests {
         enable_spi(&distributor, 32);
         enable_spi(&distributor, 63);
         assert_eq!(ack(&distributor, gicr, true), 63);
+        // Its device deasserts SPI 63 once it is serviced.
+        distributor.set_pending(63, false);
         // Equal-priority SPI 32 cannot preempt active SPI 63 until EOI.
         assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
         eoi(&distributor, gicr, 63);
         assert_eq!(ack(&distributor, gicr, true), 32);
         assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
 
-        // SPI 32 is still active, so a new edge stays pending.
+        // SPI 32 is still active, so it is not acknowledged again.
         distributor.set_pending(32, true);
         assert_eq!(ack(&distributor, gicr, true), SPURIOUS_INTID);
     }
@@ -1798,6 +1858,7 @@ mod tests {
         assert_eq!(ack(&distributor, vp0, true), SPURIOUS_INTID);
         assert!(distributor.irq_pending(vp1));
         assert_eq!(ack(&distributor, vp1, true), 40);
+        distributor.set_pending(40, false);
         eoi(&distributor, vp1, 40);
 
         // An affinity that matches no VP falls back to VP 0.
