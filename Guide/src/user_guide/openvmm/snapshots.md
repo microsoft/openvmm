@@ -68,7 +68,7 @@ Use `shutdown` to exit OpenVMM after saving.
 
 ## Restoring a snapshot
 
-To restore, pass the snapshot directory with `--restore-snapshot`:
+To restore, pass the snapshot directory with `--restore`:
 
 ```bash
 cargo run -- \
@@ -78,10 +78,13 @@ cargo run -- \
   --disk memdiff:file:path/to/disk.vhdx,on=scsi0 \
   --memory size=4096M \
   --processors 4 \
-  --restore-snapshot path/to/snapshot-dir
+  --restore path=path/to/snapshot-dir,kind=same-vm
 ```
 
-`--restore-snapshot` automatically opens `memory.bin` from the snapshot
+`kind` is required: `same-vm` if the restored VM is the VM that was saved, or
+`clone` if it is a new copy (e.g. from a template snapshot).
+
+`--restore` automatically opens `memory.bin` from the snapshot
 directory, so `file=...` should not be specified in `--memory` (the two
 options are mutually exclusive).
 

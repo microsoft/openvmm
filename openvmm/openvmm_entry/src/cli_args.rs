@@ -262,13 +262,13 @@ Examples:
     /// The same boot and device flags used at save time must also be supplied.
     #[clap(
         long,
-        value_name = "DIR",
+        value_name = "path=DIR,kind=same-vm|clone",
         conflicts_with_all = ["deprecated_memory_backing_file", "numa"]
     )]
-    pub restore_snapshot: Option<PathBuf>,
+    pub restore: Option<RestoreCli>,
 
     /// use private anonymous memory for guest RAM
-    #[clap(long = "private-memory", hide = true, conflicts_with_all = ["deprecated_memory_backing_file", "restore_snapshot", "numa"])]
+    #[clap(long = "private-memory", hide = true, conflicts_with_all = ["deprecated_memory_backing_file", "restore", "numa"])]
     pub deprecated_private_memory: bool,
 
     /// enable transparent huge pages for guest RAM (Linux only; deprecated, THP is on by default)
@@ -1564,8 +1564,8 @@ impl Options {
         if self.memory.file.is_some() && self.deprecated_memory_backing_file.is_some() {
             anyhow::bail!("--memory file=... conflicts with --memory-backing-file");
         }
-        if self.memory.file.is_some() && self.restore_snapshot.is_some() {
-            anyhow::bail!("--memory file=... conflicts with --restore-snapshot");
+        if self.memory.file.is_some() && self.restore.is_some() {
+            anyhow::bail!("--memory file=... conflicts with --restore");
         }
         if self.memory.shared == Some(true) && self.deprecated_private_memory {
             anyhow::bail!("--memory shared=on conflicts with --private-memory");
@@ -1588,10 +1588,7 @@ impl Options {
             anyhow::bail!("--snp-restricted-injection requires --hypervisor mshv");
         }
         if self.snp_restricted_injection
-            && (self.uefi.is_some()
-                || self.pcat
-                || self.igvm.is_some()
-                || self.restore_snapshot.is_some())
+            && (self.uefi.is_some() || self.pcat || self.igvm.is_some() || self.restore.is_some())
         {
             anyhow::bail!("--snp-restricted-injection requires Linux direct boot");
         }
@@ -1866,6 +1863,32 @@ impl FromStr for VirtioPmemArgs {
 pub enum SecureBootTemplateCli {
     Windows,
     UefiCa,
+}
+
+/// Options for `--restore`.
+#[derive(Clone, Debug, PartialEq, vmm_cli::KeyValueArgs)]
+pub struct RestoreCli {
+    /// Snapshot directory.
+    pub path: PathBuf,
+    /// Whether the restored VM is the saved VM (`same-vm`) or a new copy of it (`clone`).
+    pub kind: RestoreKindCli,
+}
+
+/// Kind of snapshot restore selected by `--restore kind=...`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RestoreKindCli {
+    /// The VM that was saved, continuing where it left off.
+    SameVm,
+    /// A new copy of the saved VM.
+    Clone,
+}
+
+impl FromStr for RestoreKindCli {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        ValueEnum::from_str(value, false)
+    }
 }
 
 /// TPM reference implementation version selected by `--tpm`.
@@ -6278,13 +6301,29 @@ mod tests {
             "--isolation",
             "snp",
             "--snp-restricted-injection",
-            "--restore-snapshot",
-            "snapshot",
+            "--restore",
+            "path=snapshot,kind=same-vm",
         ])
         .unwrap();
         assert_eq!(
             opt.validate_isolation_options().unwrap_err().to_string(),
             "--snp-restricted-injection requires Linux direct boot"
+        );
+    }
+
+    #[test]
+    fn test_restore_requires_path_and_kind() {
+        assert!(Options::try_parse_from(["openvmm", "--restore", "path=snapshot"]).is_err());
+        assert!(Options::try_parse_from(["openvmm", "--restore", "kind=clone"]).is_err());
+
+        let opt =
+            Options::try_parse_from(["openvmm", "--restore", "path=snapshot,kind=clone"]).unwrap();
+        assert_eq!(
+            opt.restore,
+            Some(RestoreCli {
+                path: "snapshot".into(),
+                kind: RestoreKindCli::Clone,
+            })
         );
     }
 

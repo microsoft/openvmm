@@ -63,9 +63,11 @@ describes the source definitions.
   exports, using copying paths where supported. Intended for testing; defaults
   to off. MSHV SNP applies this restriction automatically. This option does not
   provide kernel memory isolation.
-* `--restore-snapshot <DIR>`: Restore RAM and device state from a snapshot.
-  Pass the same boot and device flags used at save time. Uses
-  `<DIR>/memory.bin` and conflicts with explicit memory backing files.
+* `--restore path=<DIR>,kind=<same-vm|clone>`: Restore RAM and device state
+  from a snapshot. Both options are required. `kind` says whether the restored
+  VM is the saved VM (`same-vm`) or a new copy of it (`clone`). Pass the same
+  boot and device flags used at save time. Uses `<DIR>/memory.bin` and
+  conflicts with explicit memory backing files.
 * `--hv`: Exposes Hyper-V enlightenments. VMBus is enabled by default
   when `--hv` is active; pass `--no-vmbus` to suppress VMBus while keeping
   enlightenments.
