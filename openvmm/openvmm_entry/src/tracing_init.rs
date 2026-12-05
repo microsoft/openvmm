@@ -4,6 +4,7 @@
 use anyhow::Context as _;
 use anyhow::anyhow;
 use std::io::IsTerminal;
+use std::io::Write;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::FilterFn;
 use tracing_subscriber::filter::filter_fn;
@@ -46,6 +47,27 @@ fn exclude_perf_targets() -> FilterFn<fn(&tracing::Metadata<'_>) -> bool> {
     filter_fn(enabled)
 }
 
+/// Writes to stderr, dropping what stderr cannot take.
+///
+/// With `log_internal_errors`, the log layer reports a failed write with
+/// `eprintln!` to the same stderr, whose failure panics, so writing to stderr
+/// directly would abort the process at the next log event once stderr cannot be
+/// written, such as when the disk of `--log-file` is full or the reader of a
+/// pipe exits.
+struct LossyStderr;
+
+impl Write for LossyStderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        Ok(())
+    }
+}
+
 /// Enables tracing output to stderr.
 pub fn enable_tracing() -> anyhow::Result<TracingGuard> {
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
@@ -75,9 +97,9 @@ pub fn enable_tracing() -> anyhow::Result<TracingGuard> {
     let is_terminal = std::io::stderr().is_terminal();
     let writer = if is_terminal {
         // Convert LF to CRLF in logs since the output terminal may be in raw mode.
-        BoxMakeWriter::new(|| tracing_helpers::formatter::CrlfWriter::new(std::io::stderr()))
+        BoxMakeWriter::new(|| tracing_helpers::formatter::CrlfWriter::new(LossyStderr))
     } else {
-        BoxMakeWriter::new(std::io::stderr)
+        BoxMakeWriter::new(|| LossyStderr)
     };
 
     let span_events = if env_bool(std::env::var("OPENVMM_LOG_SPANS")) {
@@ -135,4 +157,85 @@ pub fn enable_tracing() -> anyhow::Result<TracingGuard> {
         #[cfg(feature = "otel")]
         _otel: otel_guard,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    // `enable_tracing` installs the process's global subscriber, so these tests
+    // do not use `test_with_tracing`, and each case runs it in a child process.
+
+    use std::process::Command;
+    use std::process::Stdio;
+
+    const CHILD_ENV: &str = "OPENVMM_TEST_TRACING_CHILD";
+    const EVENT: &str = "tracing_init test event";
+
+    /// Logs an event through `enable_tracing` and reports on stdout whether it
+    /// returned. It does nothing unless a test below runs it.
+    #[test]
+    fn log_event_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        let _guard = super::enable_tracing().unwrap();
+        match std::panic::catch_unwind(|| tracing::info!("{EVENT}")) {
+            Ok(()) => println!("child: logged"),
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("a non-string payload");
+                println!("child: panicked: {message}");
+            }
+        }
+    }
+
+    /// Runs `log_event_child` with `stderr`, checks that its event returned, and
+    /// returns the child's output.
+    fn run_log_event_child(stderr: Stdio) -> std::process::Output {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tracing_init::tests::log_event_child",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env_remove("OPENVMM_LOG")
+            .env_remove("HVLITE_LOG")
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("child: logged"),
+            "child exited with {}:\n{stdout}",
+            output.status
+        );
+        output
+    }
+
+    #[test]
+    fn log_event_reaches_stderr() {
+        let output = run_log_event_child(Stdio::piped());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(EVENT), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn log_event_returns_when_stderr_has_no_reader() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        run_log_event_child(writer.into());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn log_event_returns_when_stderr_is_full() {
+        let full = std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        run_log_event_child(full.into());
+    }
 }
