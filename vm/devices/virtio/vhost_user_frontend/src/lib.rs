@@ -12,13 +12,20 @@
 //! `vhost_user_backend` crate: the server hosts a device, while this
 //! frontend connects to that server and presents it to the VMM as a
 //! standard virtio device.
+//!
+//! Stopping the final protocol vring also drains the backend-request receiver.
+//! Save can then capture notification intent without racing an unread message.
 
 pub mod resolver;
 
 use anyhow::Context as _;
+use futures::FutureExt;
+use futures::StreamExt;
 use guestmem::GuestMemory;
 use guestmem::ShareableRegion;
 use inspect::InspectMut;
+use mesh::rpc::Rpc;
+use mesh::rpc::RpcSend;
 use pal_async::interest::PollEvents;
 use pal_async::socket::PollReadyExt as _;
 use pal_async::socket::PolledSocket;
@@ -26,6 +33,7 @@ use pal_async::task::Spawn as _;
 use pal_async::task::Task;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
+use std::pin::pin;
 use unix_socket::ScmReceiver;
 use unix_socket::UnixStream;
 use vhost_user_protocol::*;
@@ -89,11 +97,30 @@ pub struct VhostUserConfig {
 
 /// Per-queue tracking state.
 struct FrontendQueueState {
-    active: bool,
+    /// The ring may have started, even if later queue setup failed.
+    started: bool,
     /// Saved queue params for reading used ring index during stop.
     params: Option<virtio::queue::QueueParams>,
     /// Keeps the interrupt event proxy task alive (if one was needed).
     _event_proxy: Option<EventProxy>,
+}
+
+enum BackendRequestCommand {
+    Drain(Rpc<(), ()>),
+}
+
+struct BackendRequests {
+    commands: mesh::Sender<BackendRequestCommand>,
+    _task: Task<()>,
+}
+
+impl BackendRequests {
+    async fn drain(&self) -> anyhow::Result<()> {
+        self.commands
+            .call(BackendRequestCommand::Drain, ())
+            .await
+            .context("draining backend requests")
+    }
 }
 
 /// A `VirtioDevice` that proxies to a vhost-user backend.
@@ -101,7 +128,7 @@ struct FrontendQueueState {
 #[inspect(skip)]
 pub struct VhostUserFrontend {
     _hangup_task: Task<()>,
-    _backend_requests: Option<Task<()>>,
+    backend_requests: Option<BackendRequests>,
     control: VirtioDeviceControl,
     driver: VmTaskDriver,
     device_traits: DeviceTraits,
@@ -251,9 +278,11 @@ impl VhostUserFrontend {
             let (local, remote) = UnixStream::pair()?;
             let local = VhostUserSocket::new(PolledSocket::new(&driver, local)?);
             let control = control.clone();
+            let (commands, recv) = mesh::channel();
             let task = driver.spawn("vhost-user-backend-requests", async move {
                 if let Err(error) =
-                    process_backend_requests(local, &control, negotiated_proto.reply_ack()).await
+                    process_backend_requests(local, &control, negotiated_proto.reply_ack(), recv)
+                        .await
                 {
                     tracing::warn!(%error, "vhost-user backend request channel failed");
                     control.request_reset();
@@ -274,7 +303,10 @@ impl VhostUserFrontend {
             if negotiated_proto.reply_ack() {
                 recv_ack(&socket, &mut receiver, code).await?;
             }
-            Some(task)
+            Some(BackendRequests {
+                commands,
+                _task: task,
+            })
         } else {
             None
         };
@@ -312,7 +344,7 @@ impl VhostUserFrontend {
 
         let queues = (0..max_queues)
             .map(|_| FrontendQueueState {
-                active: false,
+                started: false,
                 params: None,
                 _event_proxy: None,
             })
@@ -321,7 +353,7 @@ impl VhostUserFrontend {
         Ok(Self {
             control: control.clone(),
             _hangup_task: hangup_task,
-            _backend_requests: backend_requests,
+            backend_requests,
             driver,
             device_traits,
             protocol_features: negotiated_proto,
@@ -338,6 +370,17 @@ impl VhostUserFrontend {
             queues,
             guest_memory: None,
         })
+    }
+
+    async fn drain_backend_requests(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.queues.iter().any(|q| q.started),
+            "cannot drain backend requests before all vrings stop"
+        );
+        if let Some(requests) = &self.backend_requests {
+            requests.drain().await?;
+        }
+        Ok(())
     }
 }
 
@@ -359,8 +402,8 @@ impl VirtioDevice for VhostUserFrontend {
             return Ok(());
         }
         anyhow::ensure!(
-            !self.queues.iter().any(|q| q.active),
-            "cannot change device features while queues are active"
+            !self.queues.iter().any(|q| q.started),
+            "cannot change device features while vrings may be started"
         );
         let on_wire = negotiated.with_vhost_user_protocol_features(self.backend_protocol_features);
         send_set_u64(
@@ -561,6 +604,8 @@ impl VirtioDevice for VhostUserFrontend {
         .await?;
 
         // SET_VRING_KICK — pass the kick eventfd to the backend
+        // Retain cleanup responsibility even if sending or acknowledging fails.
+        self.queues[idx as usize].started = true;
         send_vring_fd(
             &self.socket,
             &mut self.receiver,
@@ -601,7 +646,6 @@ impl VirtioDevice for VhostUserFrontend {
         .await?;
 
         if let Some(q) = self.queues.get_mut(idx as usize) {
-            q.active = true;
             q.params = Some(resources.params);
             q._event_proxy = event_proxy;
         }
@@ -610,7 +654,7 @@ impl VirtioDevice for VhostUserFrontend {
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
         let q = self.queues.get_mut(idx as usize)?;
-        if !q.active {
+        if !q.started {
             return None;
         }
 
@@ -648,15 +692,13 @@ impl VirtioDevice for VhostUserFrontend {
                 tracelimit::warn_ratelimited!(
                     error = &*e as &dyn std::error::Error,
                     idx,
-                    "GET_VRING_BASE failed during stop_queue; marking queue inactive"
+                    "GET_VRING_BASE failed during stop_queue; vring may still be started"
                 );
                 self.control.request_reset();
-                q.active = false;
-                q.params = None;
-                q._event_proxy = None;
                 return None;
             }
         };
+        q.started = false;
 
         let (avail_index, used_index) = if self.accepted_features.is_some_and(|f| f.ring_packed()) {
             (vring_base as u16, (vring_base >> 16) as u16)
@@ -676,9 +718,18 @@ impl VirtioDevice for VhostUserFrontend {
             (vring_base as u16, used)
         };
 
-        q.active = false;
         q.params = None;
         q._event_proxy = None;
+        if !self.queues.iter().any(|q| q.started)
+            && let Err(error) = self.drain_backend_requests().await
+        {
+            tracelimit::warn_ratelimited!(
+                %error,
+                "backend request drain failed during stop_queue"
+            );
+            self.control.request_reset();
+            return None;
+        }
         Some(QueueState {
             avail_index,
             used_index,
@@ -687,9 +738,9 @@ impl VirtioDevice for VhostUserFrontend {
 
     async fn reset(&mut self) -> anyhow::Result<()> {
         let mut failure = None;
-        // Stop all active queues.
+        // Stop every ring that may have started, including incomplete setup.
         for idx in 0..self.queues.len() {
-            if self.queues[idx].active {
+            if self.queues[idx].started {
                 if let Err(e) = send_vring_state(
                     &self.socket,
                     &mut self.receiver,
@@ -702,14 +753,16 @@ impl VirtioDevice for VhostUserFrontend {
                 {
                     failure.get_or_insert_with(|| e.context(format!("disabling queue {idx}")));
                 }
-                if let Err(e) =
-                    send_get_vring_base(&self.socket, &mut self.receiver, idx as u16).await
-                {
-                    failure.get_or_insert_with(|| e.context(format!("stopping queue {idx}")));
+                match send_get_vring_base(&self.socket, &mut self.receiver, idx as u16).await {
+                    Ok(_) => {
+                        self.queues[idx].started = false;
+                        self.queues[idx].params = None;
+                        self.queues[idx]._event_proxy = None;
+                    }
+                    Err(e) => {
+                        failure.get_or_insert_with(|| e.context(format!("stopping queue {idx}")));
+                    }
                 }
-                self.queues[idx].active = false;
-                self.queues[idx].params = None;
-                self.queues[idx]._event_proxy = None;
             }
         }
         self.accepted_features = None;
@@ -738,7 +791,18 @@ impl VirtioDevice for VhostUserFrontend {
             };
             if let Err(e) = reset.await {
                 failure.get_or_insert_with(|| e.context("RESET_DEVICE failed"));
+            } else {
+                for queue in &mut self.queues {
+                    queue.started = false;
+                    queue.params = None;
+                    queue._event_proxy = None;
+                }
             }
+        }
+        if !self.queues.iter().any(|q| q.started)
+            && let Err(error) = self.drain_backend_requests().await
+        {
+            failure.get_or_insert(error);
         }
         if let Some(e) = failure {
             self.control.request_reset();
@@ -1076,35 +1140,73 @@ async fn process_backend_requests(
     socket: VhostUserSocket,
     control: &VirtioDeviceControl,
     reply_ack: bool,
+    mut commands: mesh::Receiver<BackendRequestCommand>,
 ) -> anyhow::Result<()> {
     let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
     loop {
-        let (header, payload, fds) = socket.recv_message(&mut receiver).await?;
-        anyhow::ensure!(
-            header.flags & !VHOST_USER_FLAG_NEED_REPLY == VHOST_USER_FLAG_VERSION,
-            "invalid backend request flags"
-        );
-        let supported = header.request == VhostUserBackendRequestCode::CONFIG_CHANGE_MSG.0
-            && payload.is_empty()
-            && fds.is_empty();
-        if supported {
-            control.notify_config();
+        // Only select at a frame boundary. Once the first bytes arrive, finish
+        // the frame and its reply before acknowledging a drain.
+        let (message, drain) = {
+            let mut start = pin!(socket.recv_message_start(&mut receiver).fuse());
+            let mut command = pin!(commands.next().fuse());
+            futures::select! {
+                message = start => (Some(message?), None),
+                command = command => {
+                    let Some(BackendRequestCommand::Drain(rpc)) = command else {
+                        return Ok(());
+                    };
+                    (None, Some(rpc))
+                },
+            }
+        };
+        if let Some(message) = message {
+            handle_backend_request(&socket, &mut receiver, message, control, reply_ack).await?;
         }
-        if reply_ack && header.need_reply() {
-            let ack = VhostUserU64Msg {
-                value: u64::from(!supported),
-            };
-            socket
-                .send_message(
-                    &VhostUserMsgHeader::reply(&header, size_of::<VhostUserU64Msg>() as u32),
-                    ack.as_bytes(),
-                    &[] as &[OwnedFd],
-                )
-                .await?;
-        } else {
-            anyhow::ensure!(supported, "unsupported backend request");
+        if let Some(rpc) = drain {
+            // The peer is suspended before this command is sent. A pending
+            // first read consumed nothing; finish any partial frame before
+            // checking for the next message.
+            while let Some(message) = socket.try_recv_message_start(&mut receiver)? {
+                handle_backend_request(&socket, &mut receiver, message, control, reply_ack).await?;
+            }
+            rpc.complete(());
         }
     }
+}
+
+async fn handle_backend_request(
+    socket: &VhostUserSocket,
+    receiver: &mut ScmReceiver,
+    message: IncomingMessage,
+    control: &VirtioDeviceControl,
+    reply_ack: bool,
+) -> anyhow::Result<()> {
+    let (header, payload, fds) = message.complete(socket, receiver).await?;
+    anyhow::ensure!(
+        header.flags & !VHOST_USER_FLAG_NEED_REPLY == VHOST_USER_FLAG_VERSION,
+        "invalid backend request flags"
+    );
+    let supported = header.request == VhostUserBackendRequestCode::CONFIG_CHANGE_MSG.0
+        && payload.is_empty()
+        && fds.is_empty();
+    if supported {
+        control.notify_config();
+    }
+    if reply_ack && header.need_reply() {
+        let ack = VhostUserU64Msg {
+            value: u64::from(!supported),
+        };
+        socket
+            .send_message(
+                &VhostUserMsgHeader::reply(&header, size_of::<VhostUserU64Msg>() as u32),
+                ack.as_bytes(),
+                &[] as &[OwnedFd],
+            )
+            .await?;
+    } else {
+        anyhow::ensure!(supported, "unsupported backend request");
+    }
+    Ok(())
 }
 
 // GET_CONFIG has no size-discovery operation. Probe the largest readable
@@ -1231,6 +1333,9 @@ fn read_used_index(mem: &GuestMemory, params: &virtio::queue::QueueParams) -> u1
 #[expect(unsafe_code)]
 mod tests {
     use super::*;
+    use chipset_device::io::IoResult;
+    use chipset_device::mmio::MmioIntercept;
+    use chipset_device::poll_device::PollDevice;
     use guestmem::GuestMemorySharing;
     use guestmem::ProvideShareableRegions;
     use guestmem::ShareableRegionError;
@@ -1251,10 +1356,15 @@ mod tests {
     use virtio::DeviceTraitsSharedMemory;
     use virtio::QueueResources;
     use virtio::VirtioDevice;
+    use virtio::VirtioMmioDevice;
     use virtio::queue::QueueParams;
     use virtio::queue::QueueState;
     use virtio::spec::VirtioDeviceFeatures;
+    use virtio::spec::mmio::VirtioMmioRegister;
+    use vmcore::device_state::ChangeDeviceState;
     use vmcore::interrupt::Interrupt;
+    use vmcore::line_interrupt::LineInterrupt;
+    use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
 
@@ -1335,6 +1445,7 @@ mod tests {
         accepted: Option<VirtioDeviceFeatures>,
         config: Arc<AtomicU32>,
         reject_next_reset: bool,
+        reject_next_queue_start: bool,
     }
 
     impl MockBackendDevice {
@@ -1351,6 +1462,7 @@ mod tests {
                 accepted: None,
                 config: Arc::default(),
                 reject_next_reset: false,
+                reject_next_queue_start: false,
             }
         }
     }
@@ -1392,6 +1504,10 @@ mod tests {
             features: &VirtioDeviceFeatures,
             _initial_state: Option<QueueState>,
         ) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !std::mem::take(&mut self.reject_next_queue_start),
+                "rejected queue start"
+            );
             assert_eq!(
                 self.accepted.map(|f| f.into_bits()),
                 Some(features.into_bits())
@@ -1732,8 +1848,9 @@ mod tests {
         let backend = VhostUserSocket::new(PolledSocket::new(&driver, backend).unwrap());
         let control = VirtioDeviceControl::new();
         let transport = RemoteDeviceControl::new(control.clone());
+        let (_commands, recv) = mesh::channel();
         let receiver = driver.spawn("backend-requests", async move {
-            process_backend_requests(frontend, &control, true).await
+            process_backend_requests(frontend, &control, true, recv).await
         });
         let mut scm = ScmReceiver::new(VHOST_USER_MAX_FDS);
         for (body, expected_ack) in [(&[0][..], 1), (&[][..], 0)] {
@@ -1764,6 +1881,388 @@ mod tests {
         ));
         drop(backend);
         assert!(receiver.await.is_err());
+    }
+
+    #[async_test]
+    async fn backend_request_drain_finishes_partial_frames(driver: DefaultDriver) {
+        use std::io::Write;
+        use virtio::transport::{DeviceControlRequest, RemoteDeviceControl};
+
+        let (frontend, mut backend) = socket_pair();
+        let frontend = VhostUserSocket::new(PolledSocket::new(&driver, frontend).unwrap());
+        let control = VirtioDeviceControl::new();
+        let transport = RemoteDeviceControl::new(control.clone());
+        let (commands, recv) = mesh::channel();
+        let mut worker = pin!(process_backend_requests(frontend, &control, true, recv));
+        let mut scm = ScmReceiver::new(VHOST_USER_MAX_FDS);
+        let replies =
+            VhostUserSocket::new(PolledSocket::new(&driver, backend.try_clone().unwrap()).unwrap());
+
+        for (payload, with_fd, expected_ack) in [
+            (&[][..], false, 0),
+            (&[][..], true, 1),
+            (&[1][..], false, 1),
+        ] {
+            let header = VhostUserMsgHeader {
+                request: VhostUserBackendRequestCode::CONFIG_CHANGE_MSG.0,
+                flags: VHOST_USER_FLAG_VERSION | VHOST_USER_FLAG_NEED_REPLY,
+                size: payload.len() as u32,
+            };
+            let event = Event::new();
+            let fds = if with_fd {
+                vec![event.as_fd()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                unix_socket::send_with_fds(
+                    backend.as_fd(),
+                    &[std::io::IoSlice::new(&header.as_bytes()[..5])],
+                    fds.into_iter(),
+                )
+                .unwrap(),
+                5,
+            );
+            assert!(worker.as_mut().now_or_never().is_none());
+            let mut drain = std::pin::pin!(commands.call(BackendRequestCommand::Drain, ()));
+            assert!(worker.as_mut().now_or_never().is_none());
+            assert!(drain.as_mut().now_or_never().is_none());
+
+            backend.write_all(&header.as_bytes()[5..]).unwrap();
+            if !payload.is_empty() {
+                // Drain must also wait for a partial payload, not just the header.
+                assert!(worker.as_mut().now_or_never().is_none());
+                assert!(drain.as_mut().now_or_never().is_none());
+                backend.write_all(payload).unwrap();
+            }
+            futures::select! {
+                result = worker.as_mut().fuse() => panic!("receiver exited during drain: {result:?}"),
+                result = drain.fuse() => result.unwrap(),
+            }
+            let (reply, payload, fds) = replies.recv_message(&mut scm).await.unwrap();
+            assert!(reply.is_reply());
+            assert!(fds.is_empty());
+            assert_eq!(
+                VhostUserU64Msg::read_from_bytes(&payload).unwrap().value,
+                expected_ack
+            );
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            if expected_ack == 0 {
+                assert!(matches!(
+                    transport.poll_request(&mut cx),
+                    std::task::Poll::Ready(DeviceControlRequest::NotifyConfig)
+                ));
+            } else {
+                assert!(transport.poll_request(&mut cx).is_pending());
+            }
+        }
+        drop(backend);
+        drop(replies);
+        assert!(worker.await.is_err());
+        assert!(
+            commands
+                .call(BackendRequestCommand::Drain, ())
+                .await
+                .is_err()
+        );
+    }
+
+    async fn delay_backend_request_receiver(
+        frontend: &mut VhostUserFrontend,
+        driver: &DefaultDriver,
+    ) -> (mesh::Receiver<()>, mesh::Sender<()>, VhostUserSocket) {
+        frontend
+            .backend_requests
+            .take()
+            .unwrap()
+            ._task
+            .cancel()
+            .await;
+        let (local, remote) = socket_pair();
+        let requests =
+            VhostUserSocket::new(PolledSocket::new(driver, remote.try_clone().unwrap()).unwrap());
+        frontend
+            .socket
+            .send_message(
+                &VhostUserMsgHeader {
+                    request: VhostUserRequestCode::SET_BACKEND_REQ_FD.0,
+                    flags: request_flags(true),
+                    size: 0,
+                },
+                &[],
+                &[remote],
+            )
+            .await
+            .unwrap();
+        recv_ack(
+            &frontend.socket,
+            &mut frontend.receiver,
+            VhostUserRequestCode::SET_BACKEND_REQ_FD,
+        )
+        .await
+        .unwrap();
+
+        let local = VhostUserSocket::new(PolledSocket::new(driver, local).unwrap());
+        let control = frontend.control.clone();
+        let (commands, mut recv) = mesh::channel();
+        let requeue = commands.clone();
+        let (reached, reached_recv) = mesh::channel();
+        let (release, mut release_recv) = mesh::channel();
+        let task = driver.spawn("delayed-backend-requests", async move {
+            let first = recv.next().await.unwrap();
+            reached.send(());
+            release_recv.next().await.unwrap();
+            requeue.send(first);
+            drop(requeue);
+            process_backend_requests(local, &control, true, recv)
+                .await
+                .unwrap();
+        });
+        frontend.backend_requests = Some(BackendRequests {
+            commands,
+            _task: task,
+        });
+        (reached_recv, release, requests)
+    }
+
+    async fn mmio_write(device: &mut VirtioMmioDevice, register: VirtioMmioRegister, value: u32) {
+        match device.mmio_write(u64::from(register.0), &value.to_le_bytes()) {
+            IoResult::Ok => {}
+            IoResult::Defer(mut token) => {
+                std::future::poll_fn(|cx| {
+                    device.poll_device(cx);
+                    token.poll_write(cx)
+                })
+                .await
+                .unwrap();
+            }
+            result => panic!("unexpected register write: {result:?}"),
+        }
+    }
+
+    fn mmio_read(device: &mut VirtioMmioDevice, register: VirtioMmioRegister) -> u32 {
+        let mut data = [0; 4];
+        device.mmio_read(u64::from(register.0), &mut data).unwrap();
+        u32::from_le_bytes(data)
+    }
+
+    #[async_test]
+    async fn stop_save_waits_for_backend_notifications(driver: DefaultDriver) {
+        let (mut frontend, memory, source_backend) = setup_frontend_backend(&driver).await;
+        let (mut reached, release, requests) =
+            delay_backend_request_receiver(&mut frontend, &driver).await;
+        let control = frontend.control.clone();
+        let mut source = VirtioMmioDevice::new(
+            Box::new(frontend),
+            control,
+            &driver,
+            memory.clone(),
+            LineInterrupt::detached(),
+            None,
+            0,
+            4096,
+        )
+        .unwrap();
+        use VirtioMmioRegister as Register;
+        for (register, value) in [
+            (Register::STATUS, 1),
+            (Register::STATUS, 3),
+            (Register::DRIVER_FEATURES_SEL, 1),
+            (Register::DRIVER_FEATURES, 1),
+            (Register::QUEUE_NUM, 16),
+            (Register::QUEUE_DESC_LOW, 0),
+            (Register::QUEUE_AVAIL_LOW, 0x1000),
+            (Register::QUEUE_USED_LOW, 0x2000),
+            (Register::QUEUE_READY, 1),
+            (Register::QUEUE_SEL, 1),
+            (Register::QUEUE_NUM, 16),
+            (Register::QUEUE_DESC_LOW, 0x3000),
+            (Register::QUEUE_AVAIL_LOW, 0x4000),
+            (Register::QUEUE_USED_LOW, 0x5000),
+            (Register::QUEUE_READY, 1),
+            (Register::STATUS, 11),
+            (Register::STATUS, 15),
+        ] {
+            mmio_write(&mut source, register, value).await;
+        }
+        requests
+            .send_message(
+                &VhostUserMsgHeader {
+                    request: VhostUserBackendRequestCode::CONFIG_CHANGE_MSG.0,
+                    flags: VHOST_USER_FLAG_VERSION,
+                    size: 0,
+                },
+                &[],
+                &[] as &[OwnedFd],
+            )
+            .await
+            .unwrap();
+        {
+            let mut stop = pin!(source.stop().fuse());
+            let mut reached = pin!(reached.next().fuse());
+            futures::select! {
+                () = stop => panic!("stop completed before draining backend notifications"),
+                marker = reached => assert_eq!(marker, Some(())),
+            }
+            assert!(stop.as_mut().now_or_never().is_none());
+            release.send(());
+            stop.await;
+        }
+        let saved = source.save().await.unwrap();
+        assert!(saved.common.config_notify_pending);
+        source.teardown().await;
+        source_backend.await;
+        drop(requests);
+
+        let (frontend, _, destination_backend) = setup_frontend_backend(&driver).await;
+        let control = frontend.control.clone();
+        let mut destination = VirtioMmioDevice::new(
+            Box::new(frontend),
+            control,
+            &driver,
+            memory,
+            LineInterrupt::detached(),
+            None,
+            0,
+            4096,
+        )
+        .unwrap();
+        destination.restore(saved).await.unwrap();
+        destination.start();
+        destination.poll_device(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert_eq!(mmio_read(&mut destination, Register::INTERRUPT_STATUS), 2);
+        mmio_write(&mut destination, Register::INTERRUPT_ACK, 2).await;
+        destination.stop().await;
+        let saved = destination.save().await.unwrap();
+        assert!(!saved.common.config_notify_pending);
+        assert_eq!(saved.interrupt_status, 0);
+        destination.start();
+        destination.stop().await;
+        destination.poll_device(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert_eq!(mmio_read(&mut destination, Register::INTERRUPT_STATUS), 0);
+        destination.reset().await;
+        destination.teardown().await;
+        destination_backend.await;
+    }
+
+    #[async_test]
+    async fn reset_drains_notifications_after_failed_queue_start(driver: DefaultDriver) {
+        use virtio::transport::{DeviceControlRequest, RemoteDeviceControl};
+
+        let mut device = MockBackendDevice::new();
+        device.reject_next_queue_start = true;
+        let (mut frontend, memory, backend) =
+            setup_frontend_backend_with_device(&driver, device).await;
+        let (mut reached, release, requests) =
+            delay_backend_request_receiver(&mut frontend, &driver).await;
+        let transport = RemoteDeviceControl::new(frontend.control.clone());
+        let features = VirtioDeviceFeatures::new();
+        frontend.accept_features(features).await.unwrap();
+        assert!(
+            frontend
+                .start_queue(
+                    0,
+                    dummy_queue_resources(Interrupt::null(), memory.clone()),
+                    &features,
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        assert!(frontend.queues[0].started);
+        assert!(frontend.queues[0].params.is_none());
+        requests
+            .send_message(
+                &VhostUserMsgHeader {
+                    request: VhostUserBackendRequestCode::CONFIG_CHANGE_MSG.0,
+                    flags: VHOST_USER_FLAG_VERSION,
+                    size: 0,
+                },
+                &[],
+                &[] as &[OwnedFd],
+            )
+            .await
+            .unwrap();
+        {
+            let mut reset = pin!(frontend.reset().fuse());
+            let mut reached = pin!(reached.next().fuse());
+            futures::select! {
+                result = reset => panic!("reset completed before receiver drain: {result:?}"),
+                marker = reached => assert_eq!(marker, Some(())),
+            }
+            release.send(());
+            reset.await.unwrap();
+        }
+        assert!(
+            frontend
+                .queues
+                .iter()
+                .all(|q| !q.started && q.params.is_none())
+        );
+        assert!(frontend.accepted_features.is_none());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            transport.poll_request(&mut cx),
+            std::task::Poll::Ready(DeviceControlRequest::NotifyConfig)
+        ));
+        assert!(transport.poll_request(&mut cx).is_pending());
+        frontend.accept_features(features).await.unwrap();
+        frontend
+            .start_queue(
+                0,
+                dummy_queue_resources(Interrupt::null(), memory),
+                &features,
+                None,
+            )
+            .await
+            .unwrap();
+        frontend.stop_queue(0).await.unwrap();
+        assert!(transport.poll_request(&mut cx).is_pending());
+        drop(requests);
+        drop(frontend);
+        backend.await;
+    }
+
+    #[async_test]
+    async fn failed_stop_or_receiver_drain_requires_reset(driver: DefaultDriver) {
+        use virtio::transport::RemoteDeviceControl;
+
+        for disconnect_backend in [false, true] {
+            let (mut frontend, memory, backend) = setup_frontend_backend(&driver).await;
+            let mut backend = Some(backend);
+            let transport = RemoteDeviceControl::new(frontend.control.clone());
+            let features = VirtioDeviceFeatures::new();
+            frontend.accept_features(features).await.unwrap();
+            frontend
+                .start_queue(
+                    0,
+                    dummy_queue_resources(Interrupt::null(), memory),
+                    &features,
+                    None,
+                )
+                .await
+                .unwrap();
+            if disconnect_backend {
+                backend.take().unwrap().cancel().await;
+            } else {
+                let task = std::mem::replace(
+                    &mut frontend.backend_requests.as_mut().unwrap()._task,
+                    driver.spawn("stopped-receiver", async {}),
+                );
+                task.cancel().await;
+            }
+            assert!(frontend.stop_queue(0).await.is_none());
+            assert!(transport.needs_reset());
+            assert_eq!(frontend.queues[0].started, disconnect_backend);
+            assert_eq!(frontend.queues[0].params.is_some(), disconnect_backend);
+            assert!(frontend.reset().await.is_err());
+            assert_eq!(frontend.queues[0].started, disconnect_backend);
+            assert_eq!(frontend.queues[0].params.is_some(), disconnect_backend);
+            drop(frontend);
+            if let Some(backend) = backend {
+                backend.await;
+            }
+        }
     }
 
     #[async_test]
@@ -1975,7 +2474,7 @@ mod tests {
         frontend.reset().await.unwrap();
 
         assert!(frontend.accepted_features.is_none());
-        assert!(!frontend.queues[0].active);
+        assert!(!frontend.queues[0].started);
 
         // Stopping a non-active queue returns None.
         assert!(frontend.stop_queue(0).await.is_none());
