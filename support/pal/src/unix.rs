@@ -95,3 +95,53 @@ pub fn close_stdout() -> io::Result<()> {
     unsafe { libc::dup2(new_stdout.as_raw_fd(), 1) }.syscall_result()?;
     Ok(())
 }
+
+/// Queries a macOS `sysctl` entry by name and returns its raw bytes.
+#[cfg(target_os = "macos")]
+pub fn sysctl_by_name(name: &std::ffi::CStr) -> io::Result<Vec<u8>> {
+    let mut len: libc::size_t = 0;
+    // SAFETY: `name` is a valid NUL-terminated C string; passing null `oldp`
+    // queries the required buffer size into `len`.
+    unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    }
+    .syscall_result()?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `name` is a valid NUL-terminated C string and `buf` is valid for
+    // writes of `len` bytes.
+    unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    }
+    .syscall_result()?;
+    buf.truncate(len);
+    Ok(buf)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn sysctl_by_name_reads_ostype_and_reports_missing_key() {
+        let ostype = sysctl_by_name(c"kern.ostype").unwrap();
+        assert_eq!(ostype, b"Darwin\0");
+
+        let err = sysctl_by_name(c"openvmm.nonexistent.sysctl").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    }
+}

@@ -14,6 +14,7 @@ mod hypercall;
 mod vp_state;
 
 use crate::hypercall::HvfHypercallHandler;
+use crate::hypercall::OverlayPageRegister;
 use aarch64defs::Cpsr64;
 use aarch64defs::DebugFeatures0El1;
 use aarch64defs::ExceptionClass;
@@ -41,6 +42,7 @@ use hvdef::HvMessageType;
 use hvdef::Vtl;
 use inspect::Inspect;
 use inspect::InspectMut;
+use inspect_counters::Counter;
 use memory_range::MemoryRange;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -52,8 +54,10 @@ use std::ops::Range;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
@@ -78,6 +82,8 @@ use vmcore::reference_time::ReferenceTimeSource;
 use vmcore::synic::GuestEventPort;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
+use zerocopy::FromBytes;
+use zerocopy::FromZeros;
 
 const HV_ARM64_HVC_SMCCC_IDENTIFIER: u32 = (1 << 30) | (6 << 24) | 1;
 
@@ -95,6 +101,66 @@ impl From<HvfError> for Error {
             .unwrap_err()
             .into()
     }
+}
+
+/// Returns the number of host CPUs.
+fn host_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Returns the number of host performance cores, or of all host CPUs when the
+/// host does not report performance levels.
+fn host_performance_cores() -> usize {
+    pal::unix::sysctl_by_name(c"hw.perflevel0.physicalcpu")
+        .ok()
+        .and_then(|bytes| u32::read_from_bytes(&bytes).ok())
+        .map(|n| n as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or_else(host_cpus)
+}
+
+/// Refuses more VPs than host performance cores without Hyper-V
+/// enlightenments.
+///
+/// Guests sometimes need every processor at the same time. While loading boot
+/// drivers, for example, Windows replaces each page of their non-paged
+/// sections under an IPI rendezvous (`KeIpiGenericCall` from
+/// `MiWritePteHighLevel`): the initiator calls the rendezvous routine
+/// directly, and every other processor spins in the IPI handler until all have
+/// arrived and the initiator has finished. With enlightenments, the spinning
+/// processors periodically call `HvNotifyLongSpinWait`, which exits to the VMM
+/// and lets the backend back off (see `back_off_contended_spin`). Without
+/// them, they spin in guest code: HVF has no pause-loop exiting, and the
+/// `CNTVCT_EL0` reads in those loops do not trap, so the backend cannot tell
+/// spinning from work.
+///
+/// With more VPs than host performance cores, macOS cannot run every VP at
+/// once: some wait for a core or land on an efficiency core. The spinning VPs
+/// keep their cores busy while a VP that the rendezvous waits for sits
+/// descheduled, so each rendezvous costs about a host scheduling quantum, and
+/// a Windows boot that performs thousands of them stalls.
+///
+/// Heuristics did not make such boots reliable: backing off VPs that stay
+/// inside an interrupt handler, and forcing out VPs that run guest code long
+/// without exiting. As of December 2026, on an M1 Ultra (16 performance
+/// cores), Windows 11 without enlightenments booted with 20 VPs in one of four
+/// tries with them and never with 32. Linux rarely needs every processor at
+/// once and boots in this configuration, but the backend cannot tell which
+/// guest will run, so it refuses the configuration rather than let a guest
+/// stall.
+fn check_unenlightened_vp_count(
+    vp_count: u32,
+    enlightened: bool,
+    performance_cores: usize,
+) -> anyhow::Result<()> {
+    if !enlightened && vp_count as usize > performance_cores {
+        anyhow::bail!(
+            "{vp_count} VPs without Hyper-V enlightenments exceed the host's \
+             {performance_cores} performance cores; enable the enlightenments \
+             or use at most {performance_cores} VPs"
+        );
+    }
+    Ok(())
 }
 
 impl virt::Hypervisor for HvfHypervisor {
@@ -118,6 +184,11 @@ impl virt::Hypervisor for HvfHypervisor {
         if config.isolation.is_isolated() {
             return Err(anyhow::anyhow!("HVF does not support isolated partitions").into());
         }
+        check_unenlightened_vp_count(
+            config.processor_topology.vp_count(),
+            config.hv_config.is_some(),
+            host_performance_cores(),
+        )?;
 
         let mut ipa_bit_length = 0;
         // SAFETY: `ipa_bit_length` is a valid out parameter.
@@ -165,6 +236,10 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
             }
         };
 
+        // Do this before creating the VM: nothing destroys the VM if this
+        // function fails after creating it.
+        let reference_clock = ReferenceClock::new()?;
+
         // SAFETY: no safety requirements. A null configuration selects the
         // default IPA width queried when the prototype partition was created.
         unsafe { abi::hv_vm_create(null_mut()) }.chk()?;
@@ -185,13 +260,18 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
                         + aarch64defs::GIC_REDISTRIBUTOR_SIZE
                             * self.config.processor_topology.vp_count() as u64,
             ),
-            256,
+            // The SPIs follow the 32 SGIs and PPIs.
+            self.config.processor_topology.gic_nr_irqs() - 32,
         );
+        let last_vp = self.config.processor_topology.vp_count() - 1;
         let gicrs = self
             .config
             .processor_topology
             .vps_arch()
-            .map(|vp_info| gicd.add_redistributor(vp_info.mpidr.into(), true))
+            .map(|vp_info| {
+                let last = vp_info.base.vp_index.index() == last_vp;
+                gicd.add_redistributor(vp_info.mpidr.into(), last)
+            })
             .collect::<Vec<_>>();
 
         let inner = Arc::new(HvfPartitionInner {
@@ -202,17 +282,27 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
                 vendor: Vendor::ARM,
             },
             virt_timer_ppi: self.config.processor_topology.virt_timer_ppi(),
+            gic_msi: self.config.processor_topology.gic_msi(),
+            enlightened: self.config.hv_config.is_some(),
+            oversubscribed: self.config.processor_topology.vp_count() as usize > host_cpus(),
+            reference_clock,
             vps: self
                 .config
                 .processor_topology
                 .vps_arch()
                 .map(|vp_info| HvfVpInner {
                     needs_yield: NeedsYield::new(),
-                    vcpu: (!0).into(),
+                    vcpu: RwLock::new(!0),
+                    in_vcpu_run: false.into(),
+                    vcpu_run_exits: 0.into(),
                     message_queues: hv1_emulator::message_queues::MessageQueues::new(),
                     waker: Default::default(),
+                    power: Mutex::new(if vp_info.base.vp_index.is_bsp() {
+                        VpPower::On
+                    } else {
+                        VpPower::Off
+                    }),
                     vp_info,
-                    cpu_on: Default::default(),
                 })
                 .collect(),
             gicd,
@@ -297,12 +387,30 @@ impl virt::Partition for HvfPartition {
     fn request_yield(&self, vp_index: VpIndex) {
         let vp = &self.inner.vps[vp_index.index() as usize];
         if vp.needs_yield.request_yield() {
-            vp.cancel_run();
+            // Pairs with the fence in `enter_guest`: either the VP observes the
+            // yield request before calling `hv_vcpu_run`, or this observes
+            // `in_vcpu_run` and forces an exit. Per `hv_vcpu.h`, an exit
+            // requested before `hv_vcpu_run` makes that call return without
+            // entering the guest, so the exit is never lost.
+            fence(Ordering::SeqCst);
+            vp.force_exit();
         }
     }
 }
 
 impl virt::Aarch64Partition for HvfPartition {
+    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
+        // Deliver MSIs written to the GICv2m frame as edge-triggered SPIs.
+        let vm_topology::processor::aarch64::GicMsiController::V2m(v2m) = &self.inner.gic_msi
+        else {
+            return None;
+        };
+        Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
+            v2m,
+            self.inner.clone(),
+        )))
+    }
+
     fn control_gic(&self, _vtl: Vtl) -> Arc<dyn virt::irqcon::ControlGic> {
         self.inner.clone()
     }
@@ -340,16 +448,74 @@ impl virt::DeviceBuilder for HvfPartition {
 impl GetReferenceTime for HvfPartitionInner {
     fn now(&self) -> ReferenceTimeResult {
         ReferenceTimeResult {
-            ref_time: self.vmtime.now().as_100ns(),
+            ref_time: self.reference_clock.now(),
             system_time: None,
         }
+    }
+}
+
+/// The partition reference time, in 100 ns units.
+///
+/// It is derived from the guest's virtual counter so that the guest can read
+/// it through the reference TSC page without exiting: reference time is
+/// `((CNTVCT_EL0 * scale) >> 64) + offset`. Every vCPU's vtimer offset is set
+/// to zero, so `CNTVCT_EL0` is `mach_absolute_time()`.
+#[derive(Debug, Inspect)]
+struct ReferenceClock {
+    #[inspect(hex)]
+    scale: u64,
+    offset: i64,
+}
+
+impl ReferenceClock {
+    fn new() -> anyhow::Result<Self> {
+        let frequency = counter_frequency()?;
+        let mut clock = Self {
+            scale: Self::scale(frequency).with_context(|| {
+                format!("the {frequency} Hz counter is too slow for reference time")
+            })?,
+            offset: 0,
+        };
+        // Start the reference time at zero.
+        clock.offset = (clock.now() as i64).wrapping_neg();
+        Ok(clock)
+    }
+
+    /// Returns the 64.64 fixed-point factor converting counter ticks to 100 ns
+    /// units.
+    ///
+    /// Returns `None` for a counter that ticks no faster than every 100 ns:
+    /// the reference TSC page holds only the fractional 64 bits of the factor,
+    /// so the factor must be less than one.
+    fn scale(frequency: NonZeroU64) -> Option<u64> {
+        u64::try_from((10_000_000_u128 << 64) / u128::from(frequency.get())).ok()
+    }
+
+    /// Returns the reference TSC page contents, from which the guest computes
+    /// the same reference time as [`Self::now`].
+    fn tsc_page(&self) -> hvdef::HvReferenceTscPage {
+        hvdef::HvReferenceTscPage {
+            // The scale and offset never change, so the sequence never needs
+            // to.
+            tsc_sequence: 1,
+            tsc_scale: self.scale,
+            tsc_offset: self.offset,
+            ..FromZeros::new_zeroed()
+        }
+    }
+
+    fn now(&self) -> u64 {
+        // SAFETY: no requirements.
+        let counter = unsafe { abi::mach_absolute_time() };
+        let scaled = (u128::from(counter) * u128::from(self.scale)) >> 64;
+        (scaled as u64).wrapping_add_signed(self.offset)
     }
 }
 
 impl virt::irqcon::ControlGic for HvfPartitionInner {
     fn set_spi_irq(&self, irq_id: u32, high: bool) {
         if let Some(vp) = self.gicd.set_pending(irq_id, high) {
-            if let Some(vp) = self.vps.get(vp as usize) {
+            if let Some(vp) = self.vps.get(vp) {
                 vp.wake();
             }
         }
@@ -514,6 +680,14 @@ impl AccessVmState for HvfPartitionStateAccess<'_> {
 struct HvfPartitionInner {
     caps: Aarch64PartitionCapabilities,
     virt_timer_ppi: u32,
+    #[inspect(debug)]
+    gic_msi: vm_topology::processor::aarch64::GicMsiController,
+    /// Whether the guest is offered the Hyper-V interface: the hypervisor
+    /// identification call and hypercalls.
+    enlightened: bool,
+    /// Whether there are more VPs than host CPUs.
+    oversubscribed: bool,
+    reference_clock: ReferenceClock,
     #[inspect(skip)]
     vps: Vec<HvfVpInner>,
     gicd: gic::Distributor,
@@ -530,6 +704,10 @@ struct HvfPartitionInner {
 #[derive(Inspect)]
 struct HvfHv1State {
     guest_os_id: AtomicU64,
+    partition_info_page: Mutex<OverlayPageRegister>,
+    reference_tsc_page: Mutex<OverlayPageRegister>,
+    #[inspect(iter_by_index)]
+    guest_crash_p: [AtomicU64; 5],
     synic: GlobalSynic,
 }
 
@@ -537,6 +715,9 @@ impl HvfHv1State {
     fn new(max_vp_count: u32) -> Self {
         Self {
             guest_os_id: 0.into(),
+            partition_info_page: Default::default(),
+            reference_tsc_page: Default::default(),
+            guest_crash_p: Default::default(),
             synic: GlobalSynic::new(max_vp_count),
         }
     }
@@ -547,12 +728,28 @@ struct HvfVpInner {
     #[inspect(skip)]
     needs_yield: NeedsYield,
     vp_info: Aarch64VpInfo,
+    /// The HVF vCPU ID, or `!0` while there is no vCPU. Forcing an exit holds
+    /// this for read so that the vCPU cannot be destroyed concurrently.
     #[inspect(skip)]
-    vcpu: AtomicU64,
+    vcpu: RwLock<u64>,
+    /// Set from just before `hv_vcpu_run` until it returns.
+    in_vcpu_run: AtomicBool,
+    /// Counts returns from `hv_vcpu_run`.
+    vcpu_run_exits: AtomicU64,
     message_queues: hv1_emulator::message_queues::MessageQueues,
     #[inspect(skip)]
     waker: RwLock<Option<Waker>>,
-    cpu_on: Mutex<Option<CpuOnState>>,
+    power: Mutex<VpPower>,
+}
+
+/// A VP's PSCI power state: the BSP starts on, and the others off.
+#[derive(Debug, Inspect)]
+#[inspect(external_tag)]
+enum VpPower {
+    Off,
+    /// A `CPU_ON` request that the VP has not taken yet.
+    OnPending(CpuOnState),
+    On,
 }
 
 #[derive(Debug, Inspect)]
@@ -561,18 +758,73 @@ struct CpuOnState {
     x0: u64,
 }
 
+/// How long to park a VP thread that is spinning on a contended lock or
+/// barrier when the host is oversubscribed. There, `sched_yield` on macOS keeps
+/// spinning threads on XNU's run queue (`TH_RUN`); sleeping briefly lets XNU
+/// schedule preempted lock-holder and IPI-target VPs onto physical cores.
+const CONTENDED_SPIN_BACKOFF: Duration = Duration::from_micros(50);
+
 impl HvfVpInner {
+    /// Forces the vCPU to exit `hv_vcpu_run`, or to return from its next run
+    /// immediately if it is not running.
     fn cancel_run(&self) {
-        let vcpu: u64 = self.vcpu.load(Ordering::SeqCst);
-        if vcpu != !0 {
-            // SAFETY: `&vcpu` points to a list of vcpu IDs of length 1.
-            if let Err(err) = unsafe { abi::hv_vcpus_exit(&vcpu, 1) }.chk() {
+        let vcpu = self.vcpu.read();
+        if *vcpu != !0 {
+            // SAFETY: `vcpu` points to one HVF vCPU ID, which the read lock
+            // keeps from being destroyed.
+            if let Err(err) = unsafe { abi::hv_vcpus_exit(&*vcpu, 1) }.chk() {
                 tracelimit::error_ratelimited!(?err, "failed to force HVF vCPU exit");
             }
         }
     }
 
+    /// Announces that the VP is about to call `hv_vcpu_run`. Returns `false`,
+    /// with nothing announced, if a yield is requested: the VP must then not
+    /// call it.
+    ///
+    /// Pairs with the fence in `request_yield`: either this observes the yield
+    /// request, or the requester observes `in_vcpu_run` and forces
+    /// `hv_vcpu_run` to exit.
+    fn enter_guest(&self) -> bool {
+        self.in_vcpu_run.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        if self.needs_yield.is_yield_requested() {
+            self.in_vcpu_run.store(false, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Records that `hv_vcpu_run` returned.
+    fn exit_guest(&self) {
+        self.vcpu_run_exits.fetch_add(1, Ordering::Release);
+        self.in_vcpu_run.store(false, Ordering::Release);
+    }
+
+    /// Forces the VP out of `hv_vcpu_run` if it is in or about to enter it.
+    /// Returns the VP's exit count from before that, for `wait_for_exit`.
+    fn force_exit(&self) -> Option<u64> {
+        let exits = self.vcpu_run_exits.load(Ordering::Acquire);
+        if !self.in_vcpu_run.load(Ordering::Acquire) {
+            return None;
+        }
+        self.cancel_run();
+        Some(exits)
+    }
+
+    /// Waits until the VP has returned from `hv_vcpu_run` since `force_exit`
+    /// returned `exits`.
+    fn wait_for_exit(&self, exits: u64) {
+        while self.in_vcpu_run.load(Ordering::Acquire)
+            && self.vcpu_run_exits.load(Ordering::Acquire) == exits
+        {
+            std::thread::yield_now();
+        }
+    }
+
     fn wake(&self) {
+        // Before the VP's first poll there is no waker, but then the VP has not
+        // run yet and will observe the new state when it does.
         if let Some(waker) = &*self.waker.read() {
             waker.wake_by_ref();
         }
@@ -647,12 +899,20 @@ impl IdRegisters {
 /// Derives the guest CPU model from HVF's host capability baseline.
 ///
 /// Arm DDI 0601 (2026-06) defines `ID_AA64PFR0_EL1.GIC=0b0001` as the
-/// GICv3/v4 system-register interface. The default HVF VM does not enable EL2,
-/// and this backend does not preserve PMU, SVE, SME, NV, CnP, or EL3 state.
-fn id_register_policy(host: IdRegisters, ipa_range: IntermPhysAddrSize) -> IdRegisters {
+/// GICv3/v4 system-register interface and `ID_AA64PFR0_EL1.EL2=0b0001` as
+/// AArch64 EL2 implemented. An `enlightened` guest sees EL2 implemented, which
+/// Windows's ARM64 HAL checks before accepting `"MsHyperV"` as a hypervisor
+/// and enabling Hyper-V SynIC SGI interrupts; other guests do not. The guest
+/// still enters at EL1 with `ID_AA64MMFR2_EL1.NV=0`, and this backend does
+/// not preserve PMU, SVE, SME, NV, CnP, or EL3 state.
+fn id_register_policy(
+    host: IdRegisters,
+    ipa_range: IntermPhysAddrSize,
+    enlightened: bool,
+) -> IdRegisters {
     let pfr0 = ProcessorFeatures0El1::from(host.pfr0)
         .with_gic(GicCpuInterface::GICV3_OR_GICV4)
-        .with_el2(0)
+        .with_el2(enlightened.into())
         .with_el3(0)
         .with_sve(0);
     let pfr1 = ProcessorFeatures1El1::from(host.pfr1).with_sme(0);
@@ -675,26 +935,36 @@ impl BindProcessor for HvfProcessorBinder {
 
     fn bind(&mut self) -> Result<Self::Processor<'_>, Self::Error> {
         let mut vcpu = HvfVcpu::new()?;
+        // The reference clock takes `CNTVCT_EL0` to be `mach_absolute_time()`.
+        // SAFETY: no requirements.
+        unsafe { abi::hv_vcpu_set_vtimer_offset(vcpu.vcpu, 0) }.chk()?;
 
         let state = self.state.take().unwrap();
         let inner = &self.partition.vps[self.vp_index.index() as usize];
 
-        id_register_policy(IdRegisters::read(&vcpu)?, self.partition.ipa_range)
-            .install(&mut vcpu)?;
+        id_register_policy(
+            IdRegisters::read(&vcpu)?,
+            self.partition.ipa_range,
+            self.partition.enlightened,
+        )
+        .install(&mut vcpu)?;
         // Set the MPIDR.
         vcpu.set_sys_reg(abi::HvSysReg::MPIDR_EL1, inner.vp_info.mpidr.into())?;
 
         // Store the vcpu index in the partition.
-        inner.vcpu.store(vcpu.vcpu, Ordering::Relaxed);
+        *inner.vcpu.write() = vcpu.vcpu;
 
         let mut vp = HvfProcessor {
             partition: &self.partition,
             inner,
             vcpu,
             wfi: false,
-            on: inner.vp_info.base.vp_index.is_bsp(),
+            exits: Default::default(),
             gicr: state.gicr,
             hv1: state.hv1,
+            vp_assist_page: Default::default(),
+            sync_context: 0,
+            synthetic_exception_vector: 0,
             vmtime: state.vmtime,
         };
 
@@ -719,11 +989,14 @@ pub struct HvfProcessor<'a> {
     inner: &'a HvfVpInner,
     gicr: gic::Redistributor,
     hv1: ProcessorSynic,
+    vp_assist_page: OverlayPageRegister,
+    sync_context: u64,
+    synthetic_exception_vector: u64,
     vmtime: VmTimeAccess,
     #[inspect(flatten)]
     vcpu: HvfVcpu,
     wfi: bool,
-    on: bool,
+    exits: ExitStats,
 }
 
 #[derive(Debug, Inspect)]
@@ -852,6 +1125,22 @@ impl Drop for HvfVcpu {
 
 const MAX_HOST_TIMER_WAIT: Duration = Duration::from_hours(24);
 
+/// How long a VP runs guest code before it comes back for a synthetic timer
+/// that was due again right after its timers were rescanned.
+const TIMER_RESCAN_DELAY: Duration = Duration::from_micros(100);
+
+/// Converts a synthetic timer's due time into a bounded host wait. Both times
+/// are reference times in 100 ns units.
+///
+/// A guest can program a due time beyond the range of the host's `Instant`.
+/// Bound each host wait as [`vtimer_wait_duration`] does. The VP rescans its
+/// synthetic timers when the wait ends, so the guest-visible deadline does not
+/// change.
+fn synthetic_timer_wait_duration(now: u64, due: u64) -> Duration {
+    let ref_diff = due.saturating_sub(now);
+    Duration::from_nanos_u128(u128::from(ref_diff) * 100).min(MAX_HOST_TIMER_WAIT)
+}
+
 /// Converts an architected counter comparison into a bounded host wait.
 ///
 /// Arm DDI 0601 (2026-06), `CNTVCT_EL0` and `CNTV_CVAL_EL0`, defines the
@@ -872,17 +1161,9 @@ fn vtimer_wait_duration(counter: u64, compare: u64, frequency: NonZeroU64) -> Op
     )
 }
 
-fn read_cntfrq() -> u64 {
-    let freq: u64;
-    // SAFETY: CNTFRQ_EL0 is unprivileged-readable and has no side effects.
-    unsafe {
-        core::arch::asm!(
-            "mrs {}, cntfrq_el0",
-            out(reg) freq,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    freq
+/// Returns the frequency of the counter that the host and the guest share.
+fn counter_frequency() -> anyhow::Result<NonZeroU64> {
+    NonZeroU64::new(safe_intrinsics::read_cntfrq_el0()).context("CNTFRQ_EL0 reported zero")
 }
 
 /// Decodes `ESR_EL2.ISS.Rt` for a trapped system-register instruction.
@@ -903,7 +1184,79 @@ fn trapped_wfx_is_wfi(iss: u32) -> bool {
     iss & 0b11 == 0
 }
 
+/// Counts returns from `hv_vcpu_run`, by reason.
+#[derive(Debug, Default, Inspect)]
+struct ExitStats {
+    canceled: Counter,
+    mmio: Counter,
+    sysreg: SysregExitStats,
+    hypercall: Counter,
+    get_vp_registers: Counter,
+    get_time_ref_count: Counter,
+    set_vp_registers: Counter,
+    post_message: Counter,
+    signal_event: Counter,
+    long_spin_wait: Counter,
+    sync_context: Counter,
+    smccc: Counter,
+    wfi: Counter,
+    wfe: Counter,
+    vtimer: Counter,
+}
+
+/// Counts trapped system register accesses, splitting out the emulated GIC
+/// CPU interface.
+#[derive(Debug, Default, Inspect)]
+struct SysregExitStats {
+    icc_iar: Counter,
+    icc_eoir: Counter,
+    icc_dir: Counter,
+    icc_pmr: Counter,
+    icc_sgi: Counter,
+    icc_other: Counter,
+    counter: Counter,
+    cycle_counter: Counter,
+    other: Counter,
+}
+
+impl SysregExitStats {
+    fn counter(&mut self, reg: SystemReg) -> &mut Counter {
+        match reg {
+            SystemReg::ICC_IAR0_EL1 | SystemReg::ICC_IAR1_EL1 => &mut self.icc_iar,
+            SystemReg::ICC_EOIR0_EL1 | SystemReg::ICC_EOIR1_EL1 => &mut self.icc_eoir,
+            SystemReg::ICC_DIR_EL1 => &mut self.icc_dir,
+            SystemReg::ICC_PMR_EL1 => &mut self.icc_pmr,
+            SystemReg::ICC_SGI0R_EL1 | SystemReg::ICC_SGI1R_EL1 => &mut self.icc_sgi,
+            SystemReg::ICC_RPR_EL1
+            | SystemReg::ICC_HPPIR0_EL1
+            | SystemReg::ICC_HPPIR1_EL1
+            | SystemReg::ICC_BPR0_EL1
+            | SystemReg::ICC_BPR1_EL1
+            | SystemReg::ICC_CTLR_EL1
+            | SystemReg::ICC_IGRPEN0_EL1
+            | SystemReg::ICC_IGRPEN1_EL1
+            | SystemReg::ICC_AP0R0_EL1
+            | SystemReg::ICC_AP1R0_EL1
+            | SystemReg::ICC_SRE_EL1 => &mut self.icc_other,
+            SystemReg::CNTPCT_EL0 | SystemReg::CNTVCT_EL0 => &mut self.counter,
+            SystemReg::PMCCNTR_EL0 => &mut self.cycle_counter,
+            _ => &mut self.other,
+        }
+    }
+}
+
 impl HvfProcessor<'_> {
+    /// Backs off after the guest reports spinning on a contended lock or
+    /// barrier.
+    ///
+    /// Without oversubscription the lock holder or IPI target is running on
+    /// another host CPU, so return to the guest right away.
+    fn back_off_contended_spin(&self) {
+        if self.partition.oversubscribed {
+            std::thread::sleep(CONTENDED_SPIN_BACKOFF);
+        }
+    }
+
     /// Reflects the physical and virtual Arm system-counter bases.
     ///
     /// Apple's `hv_vcpu.h` defines the virtual count as
@@ -995,7 +1348,7 @@ impl HvfProcessor<'_> {
             .context("failed to read the virtual timer offset")?;
         // SAFETY: no requirements.
         let guest_now = unsafe { abi::mach_absolute_time() }.wrapping_sub(offset);
-        let frequency = NonZeroU64::new(read_cntfrq()).context("CNTFRQ_EL0 reported zero")?;
+        let frequency = counter_frequency()?;
 
         Ok(Some(
             vtimer_wait_duration(guest_now, cval, frequency)
@@ -1054,18 +1407,19 @@ impl HvfProcessor<'_> {
                 if let Some(vp) = self.partition.vps.iter().find(|vp| {
                     u64::from(vp.vp_info.mpidr) & u64::from(MpidrEl1::AFFINITY_MASK) == target_cpu
                 }) {
-                    let mut cpu_on = vp.cpu_on.lock();
-                    if cpu_on.is_some() {
-                        PsciError::ON_PENDING.0
-                    } else {
-                        // TODO check already on
-                        *cpu_on = Some(CpuOnState {
-                            pc: entry_point,
-                            x0: context_id,
-                        });
-                        drop(cpu_on);
-                        vp.wake();
-                        PsciError::SUCCESS.0
+                    let mut power = vp.power.lock();
+                    match *power {
+                        VpPower::On => PsciError::ALREADY_ON.0,
+                        VpPower::OnPending(_) => PsciError::ON_PENDING.0,
+                        VpPower::Off => {
+                            *power = VpPower::OnPending(CpuOnState {
+                                pc: entry_point,
+                                x0: context_id,
+                            });
+                            drop(power);
+                            vp.wake();
+                            PsciError::SUCCESS.0
+                        }
                     }
                 } else {
                     PsciError::INVALID_PARAMETERS.0
@@ -1103,7 +1457,8 @@ impl HvfProcessor<'_> {
 impl Drop for HvfProcessor<'_> {
     fn drop(&mut self) {
         let waker = self.inner.waker.write().take();
-        self.inner.vcpu.store(!0, Ordering::SeqCst);
+        // Wait out any in-flight `cancel_run` before the vCPU is destroyed.
+        *self.inner.vcpu.write() = !0;
         drop(waker);
     }
 }
@@ -1128,12 +1483,21 @@ impl<'p> Processor for HvfProcessor<'p> {
         dev: &impl CpuIo,
     ) -> Result<Infallible, VpHaltReason> {
         let vp_index = self.inner.vp_info.base.vp_index;
+        let partition = self.partition;
+        // Wakes a VP whose interrupts this VP changed. This VP itself rechecks
+        // its interrupts before reentering the guest.
+        let wake_other = move |index: usize| {
+            if index != vp_index.index() as usize {
+                partition.vps[index].wake();
+            }
+        };
         let mut last_waker = None;
         loop {
             self.inner.needs_yield.maybe_yield().await;
 
             poll_fn(|cx| {
-                loop {
+                let mut rescanned_timers = false;
+                'scan: loop {
                     stop.check()?;
 
                     if !last_waker
@@ -1144,25 +1508,24 @@ impl<'p> Processor for HvfProcessor<'p> {
                         self.inner.waker.write().clone_from(&last_waker);
                     }
 
-                    if let Some(cpu_on) = self.inner.cpu_on.lock().take() {
-                        if self.on {
-                            todo!("block this");
-                        } else {
-                            tracing::debug!(x0 = cpu_on.x0, pc = cpu_on.pc, "cpu on");
-                            self.vcpu.set_gp(0, cpu_on.x0);
-                            self.vcpu.set_pc(cpu_on.pc);
-                            self.on = true;
+                    {
+                        let mut power = self.inner.power.lock();
+                        match *power {
+                            VpPower::Off => break Poll::Pending,
+                            VpPower::OnPending(CpuOnState { pc, x0 }) => {
+                                tracing::debug!(x0, pc, "cpu on");
+                                self.vcpu.set_gp(0, x0);
+                                self.vcpu.set_pc(pc);
+                                *power = VpPower::On;
+                            }
+                            VpPower::On => {}
                         }
-                    }
-
-                    if !self.on {
-                        break Poll::Pending;
                     }
 
                     self.hv1
                         .request_sint_readiness(self.inner.message_queues.pending_sints());
 
-                    let ref_time_now = self.vmtime.now().as_100ns();
+                    let ref_time_now = self.partition.reference_clock.now();
                     let (ready_sints, next_ref_time) =
                         self.hv1.scan(ref_time_now, &mut |ppi, _auto_eoi| {
                             tracing::debug!(ppi, "ppi from message");
@@ -1172,10 +1535,12 @@ impl<'p> Processor for HvfProcessor<'p> {
                     if let Some(next_ref_time) = next_ref_time {
                         // Convert from reference timer basis to vmtime basis via
                         // difference of programmed timer and current reference time.
-                        let ref_diff = next_ref_time.saturating_sub(ref_time_now);
-                        let ref_duration = Duration::from_nanos_u128(u128::from(ref_diff) * 100);
+                        let ref_duration =
+                            synthetic_timer_wait_duration(ref_time_now, next_ref_time);
                         let timeout = self.vmtime.now().wrapping_add(ref_duration);
                         self.vmtime.set_timeout_if_before(timeout);
+                    } else {
+                        self.vmtime.cancel_timeout();
                     }
 
                     if ready_sints != 0 {
@@ -1183,17 +1548,23 @@ impl<'p> Processor for HvfProcessor<'p> {
                         continue;
                     }
 
-                    if self.partition.gicd.irq_pending(&self.gicr) {
-                        // SAFETY: no requirements.
-                        unsafe {
-                            abi::hv_vcpu_set_pending_interrupt(
-                                self.vcpu.vcpu,
-                                abi::HvInterruptType::IRQ,
-                                true,
-                            )
-                        }
-                        .chk()
-                        .map_err(|err| dev.fatal_error(err.into()))?;
+                    // HVF keeps an IRQ asserted until `hv_vcpu_run` next
+                    // returns, so set the line on every pass: that withdraws
+                    // an IRQ asserted for an entry that did not happen (a
+                    // yield request, or another pass of this loop) once it is
+                    // no longer deliverable.
+                    let irq_pending = self.partition.gicd.irq_pending(&self.gicr);
+                    // SAFETY: no requirements.
+                    unsafe {
+                        abi::hv_vcpu_set_pending_interrupt(
+                            self.vcpu.vcpu,
+                            abi::HvInterruptType::IRQ,
+                            irq_pending,
+                        )
+                    }
+                    .chk()
+                    .map_err(|err| dev.fatal_error(err.into()))?;
+                    if irq_pending {
                         self.wfi = false;
                     }
 
@@ -1219,6 +1590,24 @@ impl<'p> Processor for HvfProcessor<'p> {
                         return Poll::Pending;
                     }
 
+                    // Rescan once if a synthetic timer expired meanwhile, but no
+                    // more, so that a very short periodic timer cannot keep the
+                    // VP from entering the guest. If the timeout has expired
+                    // again by then, enter the guest anyway and come back
+                    // shortly: `poll_timeout` wakes the VP only for a timeout
+                    // that has not expired yet, and the timer would otherwise
+                    // wait for the VP's next exit.
+                    while next_ref_time.is_some()
+                        && let Poll::Ready(now) = self.vmtime.poll_timeout(cx)
+                    {
+                        if !rescanned_timers {
+                            rescanned_timers = true;
+                            continue 'scan;
+                        }
+                        self.vmtime
+                            .set_timeout(now.wrapping_add(TIMER_RESCAN_DELAY));
+                    }
+
                     break Poll::Ready(Result::<_, VpHaltReason>::Ok(()));
                 }
             })
@@ -1236,13 +1625,18 @@ impl<'p> Processor for HvfProcessor<'p> {
                 }
             }
 
+            if !self.inner.enter_guest() {
+                continue;
+            }
+
             // SAFETY: we are not concurrently accessing `exit`.
-            unsafe { abi::hv_vcpu_run(self.vcpu.vcpu) }
-                .chk()
-                .map_err(|err| dev.fatal_error(err.into()))?;
+            let result = unsafe { abi::hv_vcpu_run(self.vcpu.vcpu) }.chk();
+            self.inner.exit_guest();
+            result.map_err(|err| dev.fatal_error(err.into()))?;
 
             match self.vcpu.exit.reason {
                 abi::HvExitReason::CANCELED => {
+                    self.exits.canceled.increment();
                     continue;
                 }
                 abi::HvExitReason::EXCEPTION => {
@@ -1260,6 +1654,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                     };
                     match ExceptionClass(exception.syndrome.ec()) {
                         ExceptionClass::DATA_ABORT_LOWER => {
+                            self.exits.mmio.increment();
                             let iss = IssDataAbort::from(exception.syndrome.iss());
                             if !iss.isv() {
                                 return Err(dev.fatal_error(
@@ -1291,11 +1686,11 @@ impl<'p> Processor for HvfProcessor<'p> {
                                     _ => unreachable!(),
                                 }
                                 .to_ne_bytes();
-                                if !self
-                                    .partition
-                                    .gicd
-                                    .write(exception.physical_address, &data[..len])
-                                {
+                                if !self.partition.gicd.write(
+                                    exception.physical_address,
+                                    &data[..len],
+                                    wake_other,
+                                ) {
                                     dev.write_mmio(
                                         vp_index,
                                         exception.physical_address,
@@ -1332,6 +1727,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                         ExceptionClass::SYSTEM => {
                             let iss = IssSystem::from(exception.syndrome.iss());
                             let reg = iss.system_reg();
+                            self.exits.sysreg.counter(reg).increment();
                             if iss.direction() {
                                 let value = if let Some(value) =
                                     self.partition.gicd.read_sysreg(&mut self.gicr, reg)
@@ -1359,7 +1755,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                                     &mut self.gicr,
                                     reg,
                                     value,
-                                    |index| self.partition.vps[index].wake(),
+                                    wake_other,
                                 ) {
                                     tracelimit::warn_ratelimited!(
                                         ?reg,
@@ -1373,6 +1769,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                         ec @ (ExceptionClass::HVC | ExceptionClass::SMC) => {
                             // HVC automatically advances pc.
                             let mut advance_pc = ec == ExceptionClass::SMC;
+                            let mut hypercall = false;
                             match exception.syndrome.iss() as u16 {
                                 0 => {
                                     let x0 = self.vcpu.gp(0) as u32;
@@ -1386,7 +1783,9 @@ impl<'p> Processor for HvfProcessor<'p> {
                                                 aarch64defs::smccc::Service::PSCI => {
                                                     self.handle_psci(fc)?
                                                 }
-                                                aarch64defs::smccc::Service::VENDOR_HYP => {
+                                                aarch64defs::smccc::Service::VENDOR_HYP
+                                                    if self.partition.enlightened =>
+                                                {
                                                     self.handle_vendor_hyp(fc);
                                                 }
                                                 _ => break 'handle false,
@@ -1394,8 +1793,10 @@ impl<'p> Processor for HvfProcessor<'p> {
                                         } else {
                                             match x0 {
                                                 HV_ARM64_HVC_SMCCC_IDENTIFIER
-                                                    if ec == ExceptionClass::HVC =>
+                                                    if ec == ExceptionClass::HVC
+                                                        && self.partition.enlightened =>
                                                 {
+                                                    hypercall = true;
                                                     self.hypercall(dev, true);
                                                     advance_pc = false;
                                                 }
@@ -1405,16 +1806,28 @@ impl<'p> Processor for HvfProcessor<'p> {
                                         true
                                     };
                                     if !handled {
-                                        tracing::warn!(x0, ?ec, "ignoring SMCCC HVC/SMC");
+                                        tracelimit::warn_ratelimited!(
+                                            x0,
+                                            ?ec,
+                                            "ignoring SMCCC HVC/SMC"
+                                        );
                                         // Set not supported error.
                                         self.vcpu.set_gp(0, !0);
                                     }
                                 }
-                                1 => self.hypercall(dev, false),
+                                1 if self.partition.enlightened => {
+                                    hypercall = true;
+                                    self.hypercall(dev, false);
+                                }
                                 immed => {
-                                    tracing::warn!(immed, ?ec, "ignoring HVC/SMC");
+                                    tracelimit::warn_ratelimited!(immed, ?ec, "ignoring HVC/SMC");
                                     self.vcpu.set_gp(0, !0);
                                 }
+                            }
+                            if hypercall {
+                                self.exits.hypercall.increment();
+                            } else {
+                                self.exits.smccc.increment();
                             }
                             if advance_pc {
                                 advance(&mut self.vcpu);
@@ -1422,7 +1835,12 @@ impl<'p> Processor for HvfProcessor<'p> {
                         }
                         ExceptionClass::WFI => {
                             if trapped_wfx_is_wfi(exception.syndrome.iss()) {
+                                self.exits.wfi.increment();
                                 self.wfi = true;
+                            } else {
+                                // A trapped WFE indicates a contended spin-wait.
+                                self.exits.wfe.increment();
+                                self.back_off_contended_spin();
                             }
                             advance(&mut self.vcpu);
                         }
@@ -1438,6 +1856,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                     }
                 }
                 abi::HvExitReason::VTIMER_ACTIVATED => {
+                    self.exits.vtimer.increment();
                     self.gicr.raise(self.partition.virt_timer_ppi);
                 }
                 reason => {
@@ -1462,6 +1881,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unenlightened_vps_must_fit_the_performance_cores() {
+        check_unenlightened_vp_count(16, false, 16).unwrap();
+        check_unenlightened_vp_count(32, true, 16).unwrap();
+        let err = check_unenlightened_vp_count(17, false, 16).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "17 VPs without Hyper-V enlightenments exceed the host's 16 performance \
+             cores; enable the enlightenments or use at most 16 VPs"
+        );
+    }
+
+    #[test]
+    fn reference_clock_scales_the_counter_to_100ns_units() {
+        // Apple silicon's 24 MHz counter ticks 5/12 of 100 ns.
+        let scale = ReferenceClock::scale(NonZeroU64::new(24_000_000).unwrap()).unwrap();
+        assert_eq!(scale, 0x6aaa_aaaa_aaaa_aaaa);
+        let ticks_per_second = 24_000_000_u128;
+        assert_eq!((ticks_per_second * u128::from(scale)) >> 64, 9_999_999);
+
+        // A factor of one or more does not fit the 64 fractional bits.
+        assert_eq!(
+            ReferenceClock::scale(NonZeroU64::new(10_000_001).unwrap()),
+            Some(0xffff_fe52_80d9_24c8)
+        );
+        for frequency in [10_000_000, 9_999_999, 1] {
+            assert_eq!(
+                ReferenceClock::scale(NonZeroU64::new(frequency).unwrap()),
+                None,
+                "{frequency}"
+            );
+        }
+
+        let clock = ReferenceClock::new().unwrap();
+        // Bound the elapsed reference time by the host's own measurement
+        // rather than a fixed limit, which a loaded host can overshoot.
+        let start = std::time::Instant::now();
+        let first = clock.now();
+        assert!(first < 10_000_000, "reference time should start near zero");
+        std::thread::sleep(Duration::from_millis(20));
+        let elapsed = clock.now() - first;
+        let host_elapsed = (start.elapsed().as_nanos() / 100) as u64;
+        assert!(
+            (150_000..=host_elapsed + 10_000).contains(&elapsed),
+            "{elapsed} reference time units in {host_elapsed} units of host time"
+        );
+    }
+
+    #[test]
     fn policy_preserves_unowned_fields_and_hides_unvirtualized_features() {
         let host = IdRegisters {
             pfr0: u64::MAX,
@@ -1470,11 +1937,14 @@ mod tests {
             mmfr0: u64::MAX,
             mmfr2: u64::MAX,
         };
-        let guest = id_register_policy(host, IntermPhysAddrSize::IPA_40_BITS_1_TB);
+        let guest = id_register_policy(host, IntermPhysAddrSize::IPA_40_BITS_1_TB, true);
+        // Only enlightened guests see EL2.
+        let unenlightened = id_register_policy(host, IntermPhysAddrSize::IPA_40_BITS_1_TB, false);
+        assert_eq!(ProcessorFeatures0El1::from(unenlightened.pfr0).el2(), 0);
 
         let expected_pfr0 = ProcessorFeatures0El1::from(host.pfr0)
             .with_gic(GicCpuInterface::GICV3_OR_GICV4)
-            .with_el2(0)
+            .with_el2(1)
             .with_el3(0)
             .with_sve(0);
         let expected_pfr1 = ProcessorFeatures1El1::from(host.pfr1).with_sme(0);
@@ -1490,7 +1960,7 @@ mod tests {
         assert_eq!(guest.mmfr2, expected_mmfr2.into());
 
         assert_eq!(expected_pfr0.gic(), GicCpuInterface::GICV3_OR_GICV4);
-        assert_eq!(expected_pfr0.el2(), 0);
+        assert_eq!(expected_pfr0.el2(), 1);
         assert_eq!(expected_pfr0.el3(), 0);
         assert_eq!(expected_pfr0.sve(), 0);
         assert_eq!(expected_pfr1.sme(), 0);
@@ -1514,6 +1984,7 @@ mod tests {
                 mmfr2: 0,
             },
             IntermPhysAddrSize::IPA_48_BITS_256_TB,
+            false,
         );
 
         assert_eq!(
@@ -1555,6 +2026,26 @@ mod tests {
         assert_eq!(
             vtimer_wait_duration(10, 25, frequency),
             Some(Duration::new(1, 500_000_000))
+        );
+    }
+
+    #[test]
+    fn synthetic_timer_wait_is_bounded() {
+        // A due time in the past is due now.
+        assert_eq!(synthetic_timer_wait_duration(25, 10), Duration::ZERO);
+        assert_eq!(
+            synthetic_timer_wait_duration(10, 25),
+            Duration::from_nanos(1500)
+        );
+        // A wait that the host's `Instant` cannot represent is cut short, to
+        // be computed again when it ends.
+        assert_eq!(
+            synthetic_timer_wait_duration(0, 1 << 62),
+            MAX_HOST_TIMER_WAIT
+        );
+        assert_eq!(
+            synthetic_timer_wait_duration(0, u64::MAX),
+            MAX_HOST_TIMER_WAIT
         );
     }
 

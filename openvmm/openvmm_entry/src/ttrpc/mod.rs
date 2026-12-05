@@ -1249,7 +1249,7 @@ impl VmService {
                         // anything it launches would have nowhere to write on a
                         // VM with no graphics adapter.
                         uefi_console_mode: com1_configured.then_some(UefiConsoleMode::Com1),
-                        smbios,
+                        smbios: crate::with_host_smbios_defaults(smbios),
                         enable_vmbus: !req_config.disable_vmbus,
                         enable_hv: !req_config.disable_hv,
                         // Everything below is fixed for now. The proto has no
@@ -2408,6 +2408,8 @@ fn smbios_config_from_proto(
             family: reject_empty("system family", family)?,
             uuid,
         },
+        // The proto has no Type 4 (Processor Information) fields.
+        processor: Default::default(),
     })
 }
 

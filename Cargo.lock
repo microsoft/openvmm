@@ -10227,11 +10227,16 @@ dependencies = [
  "guestmem",
  "hv1_emulator",
  "hv1_hypercall",
+ "hv1_structs",
  "hvdef",
  "inspect",
+ "inspect_counters",
  "memory_range",
  "open_enum",
+ "pal",
  "parking_lot",
+ "pci_core",
+ "safe_intrinsics",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10239,6 +10244,7 @@ dependencies = [
  "virt_support_gic",
  "vm_topology",
  "vmcore",
+ "zerocopy",
 ]
 
 [[package]]
