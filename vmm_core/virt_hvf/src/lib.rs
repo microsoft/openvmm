@@ -292,8 +292,12 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
                     vcpu_run_exits: 0.into(),
                     message_queues: hv1_emulator::message_queues::MessageQueues::new(),
                     waker: Default::default(),
+                    power: Mutex::new(if vp_info.base.vp_index.is_bsp() {
+                        VpPower::On
+                    } else {
+                        VpPower::Off
+                    }),
                     vp_info,
-                    cpu_on: Default::default(),
                 })
                 .collect(),
             gicd,
@@ -727,7 +731,17 @@ struct HvfVpInner {
     message_queues: hv1_emulator::message_queues::MessageQueues,
     #[inspect(skip)]
     waker: RwLock<Option<Waker>>,
-    cpu_on: Mutex<Option<CpuOnState>>,
+    power: Mutex<VpPower>,
+}
+
+/// A VP's PSCI power state: the BSP starts on, and the others off.
+#[derive(Debug, Inspect)]
+#[inspect(external_tag)]
+enum VpPower {
+    Off,
+    /// A `CPU_ON` request that the VP has not taken yet.
+    OnPending(CpuOnState),
+    On,
 }
 
 #[derive(Debug, Inspect)]
@@ -928,7 +942,6 @@ impl BindProcessor for HvfProcessorBinder {
             inner,
             vcpu,
             wfi: false,
-            on: inner.vp_info.base.vp_index.is_bsp(),
             exits: Default::default(),
             gicr: state.gicr,
             hv1: state.hv1,
@@ -966,7 +979,6 @@ pub struct HvfProcessor<'a> {
     #[inspect(flatten)]
     vcpu: HvfVcpu,
     wfi: bool,
-    on: bool,
     exits: ExitStats,
 }
 
@@ -1366,18 +1378,19 @@ impl HvfProcessor<'_> {
                 if let Some(vp) = self.partition.vps.iter().find(|vp| {
                     u64::from(vp.vp_info.mpidr) & u64::from(MpidrEl1::AFFINITY_MASK) == target_cpu
                 }) {
-                    let mut cpu_on = vp.cpu_on.lock();
-                    if cpu_on.is_some() {
-                        PsciError::ON_PENDING.0
-                    } else {
-                        // TODO check already on
-                        *cpu_on = Some(CpuOnState {
-                            pc: entry_point,
-                            x0: context_id,
-                        });
-                        drop(cpu_on);
-                        vp.wake();
-                        PsciError::SUCCESS.0
+                    let mut power = vp.power.lock();
+                    match *power {
+                        VpPower::On => PsciError::ALREADY_ON.0,
+                        VpPower::OnPending(_) => PsciError::ON_PENDING.0,
+                        VpPower::Off => {
+                            *power = VpPower::OnPending(CpuOnState {
+                                pc: entry_point,
+                                x0: context_id,
+                            });
+                            drop(power);
+                            vp.wake();
+                            PsciError::SUCCESS.0
+                        }
                     }
                 } else {
                     PsciError::INVALID_PARAMETERS.0
@@ -1466,19 +1479,18 @@ impl<'p> Processor for HvfProcessor<'p> {
                         self.inner.waker.write().clone_from(&last_waker);
                     }
 
-                    if let Some(cpu_on) = self.inner.cpu_on.lock().take() {
-                        if self.on {
-                            todo!("block this");
-                        } else {
-                            tracing::debug!(x0 = cpu_on.x0, pc = cpu_on.pc, "cpu on");
-                            self.vcpu.set_gp(0, cpu_on.x0);
-                            self.vcpu.set_pc(cpu_on.pc);
-                            self.on = true;
+                    {
+                        let mut power = self.inner.power.lock();
+                        match *power {
+                            VpPower::Off => break Poll::Pending,
+                            VpPower::OnPending(CpuOnState { pc, x0 }) => {
+                                tracing::debug!(x0, pc, "cpu on");
+                                self.vcpu.set_gp(0, x0);
+                                self.vcpu.set_pc(pc);
+                                *power = VpPower::On;
+                            }
+                            VpPower::On => {}
                         }
-                    }
-
-                    if !self.on {
-                        break Poll::Pending;
                     }
 
                     self.hv1
