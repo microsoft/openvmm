@@ -40,6 +40,20 @@ Firmware published before this record was introduced remains usable. OpenVMM
 logs a warning when the dedicated FFS file is absent and continues loading the
 image.
 
+## Unenlightened X64 firmware
+
+Unenlightened X64 UEFI (`--no-hv --no-vmbus`) requires a backend that reports
+both guest-visible TSC and local APIC clock frequencies and an X64 firmware
+image with interface major 2, minor 1 or newer. OpenVMM supplies the clocks
+automatically; there are no manual frequency options. These requirements
+cannot be bypassed with `force_firmware_version`.
+
+The loader supports this configuration, but the current native hypervisor
+backends do not yet report both clocks, so unenlightened X64 UEFI remains
+unavailable on those backends. Hyper-V-enabled boots and CVM/IGVM loading
+are unchanged. AArch64 retains its architectural timers and legacy register
+handoff.
+
 ## Acquiring a copy of `mu_msvm`
 
 The `cargo xflowey restore-packages` script will automatically pull down a

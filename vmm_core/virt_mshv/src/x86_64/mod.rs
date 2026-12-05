@@ -437,6 +437,7 @@ impl MshvProtoPartition<'_> {
                 self.config.isolation.isolation_type(),
                 true,
             ),
+            clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: xsave_states,
                 supervisor_features: 0,

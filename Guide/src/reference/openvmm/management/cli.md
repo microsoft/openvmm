@@ -151,6 +151,10 @@ describes the source definitions.
   * `diagnostics=<default|info|full>`: Select the EFI diagnostics log level.
   * `default_boot_always_attempt`: Attempt the default boot path even if configured boot entries exist and fail.
 
+  Unenlightened X64 UEFI (`--no-hv`) requires backend-reported TSC and local
+  APIC clocks and firmware interface 2.1 or newer within major 2, even with
+  `force_firmware_version`. Current native backends do not report both clocks.
+
   With IGVM `personality=openhcl`, `--uefi` configures the UEFI firmware
   that OpenHCL loads into VTL0. All options except `firmware` and
   `force_firmware_version` are supported in this mode. Those options apply
