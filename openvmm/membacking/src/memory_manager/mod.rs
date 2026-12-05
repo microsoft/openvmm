@@ -4,6 +4,8 @@
 //! OpenVMM's memory manager.
 
 mod device_memory;
+#[cfg(target_os = "linux")]
+mod prefault;
 
 pub use device_memory::DeviceMemoryMapper;
 
@@ -76,6 +78,9 @@ struct RamBacking {
     ranges: Vec<MemoryRange>,
     /// Prefetch pages at build time.
     prefetch: bool,
+    /// Keep explicit HugeTLB mappings intact when prefaulting.
+    #[cfg(target_os = "linux")]
+    hugetlb: bool,
     /// THP is enabled for this backing.
     transparent_hugepages: bool,
     /// Host NUMA node for this backing. `None` means OS default placement.
@@ -143,6 +148,18 @@ pub enum MemoryBuildError {
         /// The error.
         #[source]
         error: mesh::error::RemoteError,
+    },
+    /// Failed to fault in the primary writable host mapping.
+    #[cfg(target_os = "linux")]
+    #[error("failed to prefault {backing} RAM range {range} for write")]
+    RamPrefault {
+        /// The type of RAM backing.
+        backing: &'static str,
+        /// The GPA range that failed.
+        range: MemoryRange,
+        /// The error returned by the host.
+        #[source]
+        error: io::Error,
     },
     /// Memory layout incompatible with VTL0 alias map.
     #[error("not enough guest address space available for the vtl0 alias map")]
@@ -539,6 +556,8 @@ impl GuestMemoryBuilder {
                     file_mapping_mode: FileMappingMode::Shared,
                     ranges: req.ranges,
                     prefetch: req.prefetch,
+                    #[cfg(target_os = "linux")]
+                    hugetlb: false,
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
                 });
@@ -599,6 +618,8 @@ impl GuestMemoryBuilder {
                 // force it on for hugepage-backed RAM. (Linux hugetlb faults the
                 // whole large page on first touch, so this is not needed there.)
                 prefetch: req.prefetch || (cfg!(windows) && req.hugepages),
+                #[cfg(target_os = "linux")]
+                hugetlb: req.hugepages,
                 // Transparent huge pages are advisory and best-effort; they
                 // apply to shmem (memfd) mappings on Linux. Explicit hugetlb
                 // backings are already huge, so suppress THP there.
@@ -639,6 +660,8 @@ impl GuestMemoryBuilder {
 
         // Build RAM regions from each backing's ranges.
         let mut ram_regions = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut prefault_regions = Vec::new();
         for backing in &backings {
             let mut file_offset = 0u64;
             for range in &backing.ranges {
@@ -722,6 +745,20 @@ impl GuestMemoryBuilder {
                             error,
                         })?;
 
+                    #[cfg(target_os = "linux")]
+                    if backing.prefetch && !sub_range.is_empty() {
+                        prefault_regions.push(prefault::Region {
+                            range: *sub_range,
+                            node: backing.host_numa_node,
+                            hugetlb: backing.hugetlb,
+                            backing: match (&backing.mappable, backing.file_mapping_mode) {
+                                (None, _) => "anonymous",
+                                (Some(_), FileMappingMode::Shared) => "shared",
+                                (Some(_), FileMappingMode::CopyOnWrite) => "copy-on-write",
+                            },
+                        });
+                    }
+
                     ram_regions.push(RamRegion {
                         range: *sub_range,
                         handle: region,
@@ -730,6 +767,10 @@ impl GuestMemoryBuilder {
                 }
             }
         }
+
+        // All primary mappings and their memory policies must exist before first touch.
+        #[cfg(target_os = "linux")]
+        prefault::populate(prefault_regions, |range| va_mapper.populate_write(range))?;
 
         let gm = GuestMemoryManager {
             guest_ram: backings,
@@ -1066,6 +1107,72 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn test_prefetch_initial_ram_ranges() {
+        use std::os::unix::fs::FileExt;
+
+        let page = SparseMapping::page_size() as u64;
+        let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+        for private in [true, false] {
+            let manager = GuestMemoryBuilder::new()
+                .add_backing(
+                    RamBackingRequest::new(vec![
+                        MemoryRange::new(0..2 * page),
+                        MemoryRange::new(4 * page..6 * page),
+                    ])
+                    .private_memory(private)
+                    .prefetch(true),
+                )
+                .add_backing(RamBackingRequest::new(vec![MemoryRange::new(
+                    6 * page..7 * page,
+                )]))
+                .build(7 * page)
+                .await
+                .unwrap();
+
+            // Read the page-table state without faulting in the pages under test.
+            let base_page = manager.va_mapper.as_ptr() as u64 / page;
+            for (i, expected) in [true, true, false, false, true, true, false]
+                .into_iter()
+                .enumerate()
+            {
+                let mut entry = [0; 8];
+                pagemap
+                    .read_exact_at(&mut entry, (base_page + i as u64) * 8)
+                    .unwrap();
+                let entry = u64::from_ne_bytes(entry);
+                assert_eq!(entry >> 63 != 0, expected, "page {i} present");
+                if private && expected {
+                    // A read fault could install the shared zero page instead.
+                    assert_ne!(entry & (1 << 56), 0, "page {i} not exclusively mapped");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn test_prefetch_past_backing_eof_fails_build() {
+        let page = SparseMapping::page_size() as u64;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(page).unwrap();
+        let past_eof = MemoryRange::new(2 * page..3 * page);
+        let backing = RamBackingRequest::new(vec![MemoryRange::new(0..page), past_eof])
+            .existing_mappable(
+                sparse_mmap::new_mappable_from_file(&file, true, false)
+                    .unwrap()
+                    .into(),
+            )
+            .prefetch(true);
+        let err = GuestMemoryBuilder::new()
+            .add_backing(backing)
+            .build(past_eof.end())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryBuildError::RamPrefault { range, .. } if range == past_eof));
+    }
+
     /// Guest RAM mapped copy-on-write from a file reads the file's contents,
     /// keeps the guest's writes private, and is never exported.
     #[async_test]
@@ -1078,7 +1185,8 @@ mod tests {
         let mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file).unwrap();
         let backing = RamBackingRequest::new(vec![MemoryRange::new(0..size)])
             .existing_mappable(mappable.into())
-            .file_mapping_mode(FileMappingMode::CopyOnWrite);
+            .file_mapping_mode(FileMappingMode::CopyOnWrite)
+            .prefetch(true);
         let manager = GuestMemoryBuilder::new()
             .add_backing(backing)
             .build(size)
