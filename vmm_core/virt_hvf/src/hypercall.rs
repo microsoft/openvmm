@@ -4,6 +4,7 @@
 //! Hypercall exit handling.
 
 use crate::HvfProcessor;
+use crate::abi;
 use hv1_emulator::pages::OverlayPage;
 use hv1_hypercall::Arm64RegisterState;
 use hv1_hypercall::GetVpRegisters;
@@ -134,6 +135,18 @@ impl OverlayPageRegister {
     }
 }
 
+/// Returns the time the calling VP has run, in 100 ns units.
+///
+/// This is the CPU time that the VP's thread has used: the time the guest ran
+/// and the time spent serving its exits, but not the time the host ran
+/// something else on the VP's core. A guest subtracts it from the time that
+/// has passed to find the time stolen from it.
+fn vp_runtime() -> u64 {
+    // SAFETY: no requirements.
+    let nanoseconds = unsafe { abi::clock_gettime_nsec_np(abi::CLOCK_THREAD_CPUTIME_ID) };
+    nanoseconds / 100
+}
+
 /// Writes `contents` to the reference TSC page.
 ///
 /// A VP may be reading the page. It trusts the scale and offset when it reads
@@ -205,7 +218,7 @@ impl GetVpRegisters for HvfHypercallHandler<'_, '_> {
         for (i, (&name, output)) in registers.iter().zip(output).enumerate() {
             *output = match name.into() {
                 r if is_synic_reg(r) => self.vp.hv1.read_reg(name).map_err(|e| (e, i))?,
-                HvArm64RegisterName::VpRuntime => 0u64.into(),
+                HvArm64RegisterName::VpRuntime => vp_runtime().into(),
                 HvArm64RegisterName::TimeRefCount => {
                     self.vp.exits.get_time_ref_count.increment();
                     self.vp.partition.reference_clock.now().into()
@@ -546,6 +559,25 @@ mod tests {
         assert_eq!(reg.write(0x1001, &gm), Ok(()));
         gm.read_at(0x1000, &mut buf).unwrap();
         assert_eq!(buf, [0x55u8; 64]);
+    }
+
+    #[test]
+    fn vp_runtime_counts_the_threads_cpu_time() {
+        let start = vp_runtime();
+        let wall = std::time::Instant::now();
+        // Use CPU for about 20 ms of this thread's time.
+        while vp_runtime() - start < 200_000 {
+            std::hint::spin_loop();
+        }
+        let ran = vp_runtime() - start;
+        let passed = wall.elapsed().as_nanos() as u64 / 100;
+        // The thread cannot have run for longer than the time that passed.
+        assert!(ran <= passed + 10_000, "ran {ran}, passed {passed}");
+
+        // Sleeping takes time but uses almost no CPU.
+        let start = vp_runtime();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(vp_runtime() - start < 250_000);
     }
 
     #[test]

@@ -168,9 +168,10 @@ backend emulates the Hyper-V interface for Arm64:
   through `HVC #0`, and are dispatched by `hv1_hypercall`:
   `HvGetVpRegisters`, `HvSetVpRegisters`, `HvPostMessage`, `HvSignalEvent`,
   `HvNotifyLongSpinWait`, and `HvSyncContext`.
-- **Synthetic registers** include `VpIndex`, `TimeRefCount`, `ReferenceTsc`,
-  `GuestOsId`, the VP assist and partition info pages, `SyncContext`, the
-  guest crash registers, and the SynIC registers.
+- **Synthetic registers** include `VpIndex`, `VpRuntime` (the CPU time the
+  VP's thread has used), `TimeRefCount`, `ReferenceTsc`, `GuestOsId`, the VP
+  assist and partition info pages, `SyncContext`, the guest crash registers,
+  and the SynIC registers.
 - **SynIC and synthetic timers** come from `hv1_emulator`. SINT vectors are
   delivered as GIC PPIs; VMBus uses them for its messages and events.
 - **Privileges** start from the `hv1_emulator` defaults and add access to
