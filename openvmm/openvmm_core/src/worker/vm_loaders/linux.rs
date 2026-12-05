@@ -111,6 +111,19 @@ fn complete_snp_direct_ram_imports(
     }
 }
 
+/// Rejects the Type 4 (Processor Information) overrides: Linux direct boot
+/// builds no such structure, so they would be silently dropped.
+fn reject_smbios_processor_overrides(
+    processor: &openvmm_defs::config::SmbiosProcessorOverrides,
+) -> Result<(), Error> {
+    // Destructure fully so new fields must be handled here.
+    let openvmm_defs::config::SmbiosProcessorOverrides { version } = processor;
+    if version.is_some() {
+        return Err(Error::UnsupportedSmbiosField("processor version"));
+    }
+    Ok(())
+}
+
 /// Merges the owned SMBIOS override config into the borrowed table view the
 /// builder consumes, substituting the `loader` crate's default strings for any
 /// unset (`None`) override.
@@ -125,14 +138,7 @@ fn smbios_tables_from_config(
         system,
         processor,
     } = config;
-    // No Type 4 (Processor Information) structure is built, so reject an
-    // override rather than silently dropping it.
-    let openvmm_defs::config::SmbiosProcessorOverrides {
-        version: processor_version,
-    } = processor;
-    if processor_version.is_some() {
-        return Err(Error::UnsupportedSmbiosField("processor version"));
-    }
+    reject_smbios_processor_overrides(processor)?;
     let openvmm_defs::config::SmbiosBiosOverrides {
         vendor,
         version: bios_version,
@@ -549,6 +555,10 @@ pub fn load_linux_arm64(
     virtio_mmio_devices: &[VirtioMmioResource],
     build_acpi: Option<impl FnOnce(u64) -> vmm_core::acpi_builder::BuiltAcpiTables>,
 ) -> Result<InitialLoad<Aarch64Register>, Error> {
+    // A device tree boot builds no SMBIOS tables, so check here what building
+    // them would otherwise reject.
+    reject_smbios_processor_overrides(&cfg.smbios.processor)?;
+
     let mut loader = Loader::new(gm.clone(), cfg.mem_layout, hvdef::Vtl::Vtl0);
     let mut kernel_file = cfg.kernel;
 
@@ -649,6 +659,17 @@ pub fn load_linux_arm64(
 mod tests {
     use super::*;
     use test_with_tracing::test;
+
+    #[test]
+    fn rejects_smbios_processor_overrides() {
+        let mut processor = openvmm_defs::config::SmbiosProcessorOverrides::default();
+        assert!(reject_smbios_processor_overrides(&processor).is_ok());
+        processor.version = Some("Contoso CPU".to_string());
+        assert!(matches!(
+            reject_smbios_processor_overrides(&processor),
+            Err(Error::UnsupportedSmbiosField("processor version"))
+        ));
+    }
 
     #[test]
     fn completes_snp_direct_ram_imports() {
