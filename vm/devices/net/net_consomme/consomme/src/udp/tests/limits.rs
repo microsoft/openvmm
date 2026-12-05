@@ -19,19 +19,22 @@ fn create_consomme_with_flow_limits(timeout: Duration, flow_limits: FlowLimits) 
 /// Fills `consomme` with `count` active UDP flows that hold no host socket.
 fn insert_socketless_flows(consomme: &mut Consomme, count: usize) {
     for port in (10000..).take(count) {
-        consomme.udp.connections.insert(
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), port)),
-            UdpConnection {
-                socket: None,
-                host_port: 0,
-                guest_mac: EthernetAddress([0, 0, 0, 0, 0, 1]),
-                stats: Default::default(),
-                recycle: false,
-                last_activity: Instant::now(),
-                gso_size: None,
-            },
+        let guest = guest_addr(port);
+        consomme.udp.outbound.insert(
+            guest,
+            UdpEndpoint::new(
+                None,
+                OutboundRole::new(guest, EthernetAddress([0, 0, 0, 0, 0, 1])),
+            ),
         );
     }
+}
+
+fn guest_addr(port: u16) -> GuestAddr {
+    GuestAddr(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(10, 0, 0, 2),
+        port,
+    )))
 }
 
 #[pal_async::async_test]
@@ -49,18 +52,12 @@ async fn test_udp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
 
     for port in [10001, 10002] {
         access
-            .get_or_insert(
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), port)),
-                None,
-            )
+            .get_or_insert_outbound(guest_addr(port), None)
             .unwrap();
     }
     assert_eq!(access.udp_connection_count(), 2);
 
-    let rejected = access.get_or_insert(
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 10003)),
-        None,
-    );
+    let rejected = access.get_or_insert_outbound(guest_addr(10003), None);
     assert!(matches!(rejected, Err(DropReason::UdpConnectionLimit)));
     assert_eq!(
         access.udp_connection_count(),
@@ -68,18 +65,15 @@ async fn test_udp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
         "a rejected flow must not create a host UDP socket"
     );
 
-    for connection in access.inner.udp.connections.values_mut() {
-        connection.last_activity = Instant::now() - Duration::from_millis(2);
+    for endpoint in access.inner.udp.outbound.values_mut() {
+        endpoint.last_activity = Instant::now() - Duration::from_millis(2);
     }
     let mut cx = Context::from_waker(std::task::Waker::noop());
     access.poll_udp(&mut cx);
     assert_eq!(access.udp_connection_count(), 0);
 
     access
-        .get_or_insert(
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 10003)),
-            None,
-        )
+        .get_or_insert_outbound(guest_addr(10003), None)
         .unwrap();
     assert_eq!(access.udp_connection_count(), 1);
 }
@@ -87,14 +81,14 @@ async fn test_udp_connection_limit_rejects_and_recovers(driver: DefaultDriver) {
 #[pal_async::async_test]
 async fn test_udp_unbounded_flow_limit_admits_beyond_default(driver: DefaultDriver) {
     let driver = Arc::new(driver);
-    let new_flow = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 20000));
+    let new_flow = guest_addr(20000);
 
     let mut unbounded =
         create_consomme_with_flow_limits(Duration::from_secs(30), FlowLimits::UNBOUNDED);
     insert_socketless_flows(&mut unbounded, DEFAULT_MAX_ACTIVE_UDP_FLOWS);
     let mut client = TestClient::new(driver.clone());
     let mut access = unbounded.access(&mut client);
-    access.get_or_insert(new_flow, None).unwrap();
+    access.get_or_insert_outbound(new_flow, None).unwrap();
     assert_eq!(
         access.udp_connection_count(),
         DEFAULT_MAX_ACTIVE_UDP_FLOWS + 1,
@@ -107,7 +101,7 @@ async fn test_udp_unbounded_flow_limit_admits_beyond_default(driver: DefaultDriv
     let mut client = TestClient::new(driver);
     let mut access = bounded.access(&mut client);
     assert!(matches!(
-        access.get_or_insert(new_flow, None),
+        access.get_or_insert_outbound(new_flow, None),
         Err(DropReason::UdpConnectionLimit)
     ));
     assert_eq!(access.udp_connection_count(), DEFAULT_MAX_ACTIVE_UDP_FLOWS);
