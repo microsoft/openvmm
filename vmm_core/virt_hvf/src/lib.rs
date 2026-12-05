@@ -283,6 +283,7 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
             },
             virt_timer_ppi: self.config.processor_topology.virt_timer_ppi(),
             gic_msi: self.config.processor_topology.gic_msi(),
+            enlightened: self.config.hv_config.is_some(),
             oversubscribed: self.config.processor_topology.vp_count() as usize > host_cpus(),
             reference_clock,
             vps: self
@@ -681,6 +682,9 @@ struct HvfPartitionInner {
     virt_timer_ppi: u32,
     #[inspect(debug)]
     gic_msi: vm_topology::processor::aarch64::GicMsiController,
+    /// Whether the guest is offered the Hyper-V interface: the hypervisor
+    /// identification call and hypercalls.
+    enlightened: bool,
     /// Whether there are more VPs than host CPUs.
     oversubscribed: bool,
     reference_clock: ReferenceClock,
@@ -896,14 +900,19 @@ impl IdRegisters {
 ///
 /// Arm DDI 0601 (2026-06) defines `ID_AA64PFR0_EL1.GIC=0b0001` as the
 /// GICv3/v4 system-register interface and `ID_AA64PFR0_EL1.EL2=0b0001` as
-/// AArch64 EL2 implemented (which Windows's ARM64 HAL checks before accepting
-/// `"MsHyperV"` as a hypervisor and enabling Hyper-V SynIC SGI interrupts).
-/// The guest still enters at EL1 with `ID_AA64MMFR2_EL1.NV=0`, and this backend
-/// does not preserve PMU, SVE, SME, NV, CnP, or EL3 state.
-fn id_register_policy(host: IdRegisters, ipa_range: IntermPhysAddrSize) -> IdRegisters {
+/// AArch64 EL2 implemented. An `enlightened` guest sees EL2 implemented, which
+/// Windows's ARM64 HAL checks before accepting `"MsHyperV"` as a hypervisor
+/// and enabling Hyper-V SynIC SGI interrupts; other guests do not. The guest
+/// still enters at EL1 with `ID_AA64MMFR2_EL1.NV=0`, and this backend does
+/// not preserve PMU, SVE, SME, NV, CnP, or EL3 state.
+fn id_register_policy(
+    host: IdRegisters,
+    ipa_range: IntermPhysAddrSize,
+    enlightened: bool,
+) -> IdRegisters {
     let pfr0 = ProcessorFeatures0El1::from(host.pfr0)
         .with_gic(GicCpuInterface::GICV3_OR_GICV4)
-        .with_el2(1)
+        .with_el2(enlightened.into())
         .with_el3(0)
         .with_sve(0);
     let pfr1 = ProcessorFeatures1El1::from(host.pfr1).with_sme(0);
@@ -933,8 +942,12 @@ impl BindProcessor for HvfProcessorBinder {
         let state = self.state.take().unwrap();
         let inner = &self.partition.vps[self.vp_index.index() as usize];
 
-        id_register_policy(IdRegisters::read(&vcpu)?, self.partition.ipa_range)
-            .install(&mut vcpu)?;
+        id_register_policy(
+            IdRegisters::read(&vcpu)?,
+            self.partition.ipa_range,
+            self.partition.enlightened,
+        )
+        .install(&mut vcpu)?;
         // Set the MPIDR.
         vcpu.set_sys_reg(abi::HvSysReg::MPIDR_EL1, inner.vp_info.mpidr.into())?;
 
@@ -1752,7 +1765,9 @@ impl<'p> Processor for HvfProcessor<'p> {
                                                 aarch64defs::smccc::Service::PSCI => {
                                                     self.handle_psci(fc)?
                                                 }
-                                                aarch64defs::smccc::Service::VENDOR_HYP => {
+                                                aarch64defs::smccc::Service::VENDOR_HYP
+                                                    if self.partition.enlightened =>
+                                                {
                                                     self.handle_vendor_hyp(fc);
                                                 }
                                                 _ => break 'handle false,
@@ -1760,7 +1775,8 @@ impl<'p> Processor for HvfProcessor<'p> {
                                         } else {
                                             match x0 {
                                                 HV_ARM64_HVC_SMCCC_IDENTIFIER
-                                                    if ec == ExceptionClass::HVC =>
+                                                    if ec == ExceptionClass::HVC
+                                                        && self.partition.enlightened =>
                                                 {
                                                     hypercall = true;
                                                     self.hypercall(dev, true);
@@ -1772,17 +1788,21 @@ impl<'p> Processor for HvfProcessor<'p> {
                                         true
                                     };
                                     if !handled {
-                                        tracing::warn!(x0, ?ec, "ignoring SMCCC HVC/SMC");
+                                        tracelimit::warn_ratelimited!(
+                                            x0,
+                                            ?ec,
+                                            "ignoring SMCCC HVC/SMC"
+                                        );
                                         // Set not supported error.
                                         self.vcpu.set_gp(0, !0);
                                     }
                                 }
-                                1 => {
+                                1 if self.partition.enlightened => {
                                     hypercall = true;
                                     self.hypercall(dev, false);
                                 }
                                 immed => {
-                                    tracing::warn!(immed, ?ec, "ignoring HVC/SMC");
+                                    tracelimit::warn_ratelimited!(immed, ?ec, "ignoring HVC/SMC");
                                     self.vcpu.set_gp(0, !0);
                                 }
                             }
@@ -1899,7 +1919,10 @@ mod tests {
             mmfr0: u64::MAX,
             mmfr2: u64::MAX,
         };
-        let guest = id_register_policy(host, IntermPhysAddrSize::IPA_40_BITS_1_TB);
+        let guest = id_register_policy(host, IntermPhysAddrSize::IPA_40_BITS_1_TB, true);
+        // Only enlightened guests see EL2.
+        let unenlightened = id_register_policy(host, IntermPhysAddrSize::IPA_40_BITS_1_TB, false);
+        assert_eq!(ProcessorFeatures0El1::from(unenlightened.pfr0).el2(), 0);
 
         let expected_pfr0 = ProcessorFeatures0El1::from(host.pfr0)
             .with_gic(GicCpuInterface::GICV3_OR_GICV4)
@@ -1943,6 +1966,7 @@ mod tests {
                 mmfr2: 0,
             },
             IntermPhysAddrSize::IPA_48_BITS_256_TB,
+            false,
         );
 
         assert_eq!(
