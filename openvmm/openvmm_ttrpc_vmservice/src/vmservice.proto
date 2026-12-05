@@ -37,8 +37,8 @@ service VM {
 
     // RestoreVM creates a VM from a snapshot directory and the supplied device
     // configuration. The service must not already contain a VM. The VM stays
-    // paused unless resume is set. The snapshot's memory.bin is used in place,
-    // so a snapshot can be restored only once.
+    // paused unless resume is set. MemoryConfig.source selects shared-in-place
+    // (the default, which modifies the snapshot) or copy-on-write memory.
     rpc RestoreVM(RestoreVMRequest) returns (RestoreVMResponse);
 
     // ShutdownVM requests a cooperative guest power-state change.
@@ -216,6 +216,29 @@ message MemoryConfig {
     // Optional host file used to back guest memory. SaveVM requires
     // file-backed memory. Must not be set for RestoreVM.
     optional string backing_file_path = 10;
+    // How RestoreVM uses the snapshot's memory. Defaults to shared-in-place.
+    // Must not be set for CreateVM.
+    optional MemorySource source = 11;
+}
+
+message MemorySource {
+    oneof kind {
+        SnapshotMemorySource snapshot = 1;
+    }
+}
+
+message SnapshotMemorySource {
+    SnapshotMemoryPopulation population = 1;
+}
+
+enum SnapshotMemoryPopulation {
+    SNAPSHOT_MEMORY_POPULATION_UNSPECIFIED = 0;
+    // Map the snapshot memory directly as mutable guest RAM.
+    SNAPSHOT_MEMORY_POPULATION_SHARED_IN_PLACE = 1;
+    // Map the snapshot memory copy-on-write, keeping guest writes private.
+    // The snapshot must not change while the VM runs. SaveVM is not supported.
+    SNAPSHOT_MEMORY_POPULATION_COPY_ON_WRITE = 2;
+    // Keep 3 for future eager-copy and 4 for future on-demand population.
 }
 
 message ProcessorConfig {

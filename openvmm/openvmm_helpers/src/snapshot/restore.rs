@@ -29,10 +29,17 @@ impl OpenedSnapshot {
     /// `memory.bin` is opened for reading and writing, since a restore uses it
     /// in place as guest RAM.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
+        Self::open_with_options(dir, fs_err::OpenOptions::new().read(true).write(true))
+    }
+
+    /// Opens a snapshot with read-only memory access for copy-on-write restore.
+    pub fn open_read_only(dir: &Path) -> anyhow::Result<Self> {
+        Self::open_with_options(dir, fs_err::OpenOptions::new().read(true))
+    }
+
+    fn open_with_options(dir: &Path, options: &fs_err::OpenOptions) -> anyhow::Result<Self> {
         let (manifest, state_bytes) = read_snapshot(dir)?;
-        let memory_file = fs_err::OpenOptions::new()
-            .read(true)
-            .write(true)
+        let memory_file = options
             .open(dir.join(MEMORY_FILE_NAME))
             .context("failed to open memory.bin")?
             .into();
@@ -97,6 +104,7 @@ mod tests {
     use super::super::tests::test_manifest;
     use super::*;
     use std::io::Read;
+    use std::io::Write;
     use std::path::PathBuf;
 
     /// Writes a snapshot of the test manifest, the saved state `state`, and a
@@ -137,6 +145,16 @@ mod tests {
             read_all(&snapshot.duplicate_memory_file().unwrap()),
             [0x5a; 1024]
         );
+    }
+
+    #[test]
+    fn read_only_snapshot_memory_rejects_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = write_test_snapshot(dir.path(), b"state", 0x5a);
+        let snapshot = OpenedSnapshot::open_read_only(&snap_dir).unwrap();
+        let mut memory = snapshot.duplicate_memory_file().unwrap();
+        assert!(memory.write_all(&[0xa5]).is_err());
+        assert_eq!(read_all(&memory), [0x5a; 1024]);
     }
 
     #[test]

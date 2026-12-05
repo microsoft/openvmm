@@ -202,7 +202,8 @@ immediately with a clear error if any active device does not support it.
 - After restoring, `memory.bin` in the snapshot directory becomes the live
   guest RAM backing file and will be modified as the VM runs. To restore
   from the same snapshot multiple times, copy the snapshot directory before
-  each restore.
+  each restore, or use the copy-on-write mode of
+  [`RestoreVM`](../../reference/openvmm/management/grpc.md#snapshots-savevm-and-restorevm).
 - VMs using VPCI or PCIe devices do not currently support save/restore
 - OpenHCL-based VMs do not currently support this snapshot mechanism
 - VMs using PCAT firmware do not support save/restore
