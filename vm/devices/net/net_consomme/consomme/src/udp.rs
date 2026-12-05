@@ -3,24 +3,32 @@
 
 //! UDP traffic coordination, gateway interception, and routing across roles.
 //!
+//! [`Udp`] manages two completely independent endpoint tables:
+//! * **Outbound** ([`outbound::OutboundRole`]) — guest-initiated outbound
+//!   traffic to external hosts and unforwarded host services on ephemeral host
+//!   sockets.
+//! * **Inbound forwarded** ([`forwarded::ForwardedRole`]) — host-bound
+//!   forwarded ports (`H -> G`) handling inbound host/remote traffic, in-memory
+//!   same-guest hairpinning, and reply routing from `H`.
+//!
 //! Guest UDP packets are classified in order:
 //! 1. **Gateway services** — DHCP (67), DHCPv6 (547), and internal/static DNS
 //!    (53) are intercepted here and answered without host UDP forwarding
 //!    sockets.
 //! 2. **Replies to a forwarded port's peer** — matched against
 //!    [`forwarded::ForwardedRole`] so replies leave from the bound host port
-//!    `H` (and never self-loop even when a host client's source port equals the
-//!    forwarded guest port `G`).
-//! 3. **Port-remapped local loopback** — guest traffic targeting a local IP on
-//!    forwarded guest port `G` with host bind port `H != G` is routed via
-//!    [`port_remap::PortRemapRole`] so replies restore source port `G`.
+//!    `H` (or deliver directly back to a hairpinned guest socket), and never
+//!    self-loop even when a host client's source port equals `G`.
+//! 3. **Same-guest hairpin to a forwarded port** — guest traffic targeting a
+//!    local address matching a forwarded port (`G` or its host bind port `H`)
+//!    is delivered directly in-memory through [`forwarded::ForwardedRole`]
+//!    without creating a host socket or round-tripping through the host kernel.
 //! 4. **Standard outbound traffic** — all remaining guest traffic (external
-//!    hosts, unforwarded host services, direct sends to host port `H`, and
-//!    unsolicited outbound traffic from guest port `G`) uses
-//!    [`outbound::OutboundRole`].
+//!    hosts, unforwarded host services, and unsolicited outbound traffic from
+//!    guest port `G`) uses [`outbound::OutboundRole`].
 //!
-//! All three socket roles share [`endpoint::UdpEndpoint`] for polled socket
-//! I/O, GSO, driver refresh, and packet framing, and rely on
+//! Both roles share [`endpoint::UdpEndpoint`] for polled socket I/O, GSO,
+//! driver refresh, and packet framing, and rely on
 //! [`endpoint::AddressTranslator`] to handle normal subnet NIC vs. dedicated
 //! loopback NIC IP translation transparently.
 
@@ -52,16 +60,15 @@ use crate::dns_resolver::DnsResponse;
 use crate::limits::FlowProtocol;
 use endpoint::EndpointRole;
 use endpoint::GuestAddr;
-use endpoint::GuestSocketIndex;
+use endpoint::GuestDelivery;
 use endpoint::HostAddr;
 use endpoint::UdpEndpoint;
 use forwarded::ForwardedRole;
+use forwarded::ReplyTarget;
 use inspect::InspectMut;
 use outbound::OutboundRole;
 use pal_async::driver::Driver;
 use pal_async::socket::PolledSocket;
-use port_remap::PortRemapKey;
-use port_remap::PortRemapRole;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::ETHERNET_HEADER_LEN;
 use smoltcp::wire::EthernetAddress;
@@ -95,39 +102,35 @@ use std::time::Instant;
 mod endpoint;
 mod forwarded;
 mod outbound;
-mod port_remap;
 
 use crate::DNS_PORT;
 
 pub(crate) struct Udp {
     outbound: HashMap<GuestAddr, UdpEndpoint<OutboundRole>>,
-    port_remaps: HashMap<PortRemapKey, UdpEndpoint<PortRemapRole>>,
     forwarded: HashMap<PortForwardKey, UdpEndpoint<ForwardedRole>>,
-    guest_sockets: GuestSocketIndex,
     timeout: Duration,
-    /// The limit on the number of active guest-initiated UDP sockets.
+    /// The limit on the number of active guest-initiated outbound UDP sockets.
     max_connections: Option<usize>,
 }
 
-/// How a guest UDP packet should be routed onto a host socket.
+/// How a guest UDP packet should be routed.
 enum TxRoute {
     /// `guest_src` is a forwarded guest port `G` and `guest_dst` is a recorded
-    /// peer of it. Checked before [`TxRoute::PortRemap`] so a host client whose
-    /// source port happens to equal `G` receives its reply instead of
-    /// self-looping.
+    /// peer of it (either a host socket or a hairpinned guest socket). Checked
+    /// before [`TxRoute::Hairpin`] so a host client whose source port happens
+    /// to equal `G` receives its reply instead of hairpinning back into `G`.
     ForwardedReply {
+        forward_key: PortForwardKey,
+        target: ReplyTarget,
+    },
+    /// `host_dst` is a local address targeting a forwarded port (`G` or its
+    /// host bind port `H`), delivered directly in-memory without a host socket
+    /// round-trip.
+    Hairpin {
         forward_key: PortForwardKey,
         host_dst: HostAddr,
     },
-    /// `host_dst` is local and targets a forwarded guest port `G` whose host
-    /// bind port `H` differs (`H != G`), requiring a port-remapped socket so
-    /// replies restore source port `G`.
-    PortRemap {
-        forward_key: PortForwardKey,
-        host_bind: HostAddr,
-    },
-    /// Standard outbound traffic: external hosts, unforwarded local services,
-    /// or direct sends to a forwarded host port `H`.
+    /// Standard outbound traffic: external hosts or unforwarded host services.
     Outbound { host_dst: HostAddr },
 }
 
@@ -135,37 +138,21 @@ impl Udp {
     pub fn new(timeout: Duration, max_connections: Option<usize>) -> Self {
         Self {
             outbound: HashMap::new(),
-            port_remaps: HashMap::new(),
             forwarded: HashMap::new(),
-            guest_sockets: GuestSocketIndex::default(),
             timeout,
             max_connections,
         }
     }
 
-    fn active_flow_count(&self) -> usize {
-        self.outbound.len() + self.port_remaps.len()
-    }
-
-    /// Drops mappings derived from the local address map across all endpoints.
+    /// Drops mappings derived from the local address map across all forwarded
+    /// ports.
     pub(crate) fn on_local_addr_map_cleared(&mut self) {
-        let guest_sockets = &mut self.guest_sockets;
-        self.port_remaps.retain(|_, endpoint| {
-            if endpoint.role().uses_virtual_ip() {
-                if let Some(port) = endpoint.local_port() {
-                    guest_sockets.remove(port);
-                }
-                false
-            } else {
-                true
-            }
-        });
         for endpoint in self.forwarded.values_mut() {
-            endpoint.on_local_addr_map_cleared();
+            endpoint.role_mut().on_local_addr_map_cleared();
         }
     }
 
-    /// Classifies a guest UDP packet into the host socket route it should take.
+    /// Classifies a guest UDP packet into the route it should take.
     fn classify_tx(
         &mut self,
         state: &crate::ConsommeState,
@@ -174,35 +161,52 @@ impl Udp {
         now: Instant,
     ) -> TxRoute {
         // Check source port first: replies from a forwarded guest port `G` to a
-        // recorded peer must leave from its forwarded host port `H`, even if
-        // the peer's port happens to equal `G`.
+        // recorded peer must route back to that peer, even if the peer's port
+        // happens to equal `G`.
         let src_forward_key = PortForwardKey::from_socket_addr(guest_src.0, guest_src.port());
         if let Some(forwarded) = self.forwarded.get_mut(&src_forward_key)
-            && let Some(host_dst) = forwarded.role_mut().resolve_reply(guest_dst, now)
+            && let Some(target) = forwarded.role_mut().resolve_reply(guest_dst, now)
         {
             return TxRoute::ForwardedReply {
                 forward_key: src_forward_key,
+                target,
+            };
+        }
+
+        // Check destination port next: local traffic targeting a forwarded port
+        // (either its guest port `G` or its bound host port `H`) hairpins
+        // directly in-memory.
+        let host_dst = state.host_view(guest_dst);
+        if state.params.is_local_address(&host_dst.0)
+            && let Some(forward_key) = self.find_hairpin_forward(host_dst)
+        {
+            return TxRoute::Hairpin {
+                forward_key,
                 host_dst,
             };
         }
 
-        // Check destination port next: local sends targeting a forwarded guest
-        // port `G` with host bind port `H != G` need a port-remapped socket.
-        let host_dst = state.host_view(guest_dst);
-        if state.params.is_local_address(&host_dst.0) {
-            let dst_forward_key = PortForwardKey::from_socket_addr(host_dst.0, host_dst.port());
-            if let Some(forwarded) = self.forwarded.get(&dst_forward_key) {
-                let host_bind = host_dst.with_port(forwarded.role().bind().port());
-                if host_bind.port() != guest_dst.port() {
-                    return TxRoute::PortRemap {
-                        forward_key: dst_forward_key,
-                        host_bind,
-                    };
-                }
-            }
-        }
-
         TxRoute::Outbound { host_dst }
+    }
+
+    fn find_hairpin_forward(&self, host_dst: HostAddr) -> Option<PortForwardKey> {
+        let matches_bind = |bind: HostAddr| {
+            bind.is_ipv6() == host_dst.is_ipv6()
+                && (bind.ip().is_unspecified() || bind.ip() == host_dst.ip())
+        };
+        let by_guest_key = PortForwardKey::from_socket_addr(host_dst.0, host_dst.port());
+        if let Some(forwarded) = self.forwarded.get(&by_guest_key)
+            && matches_bind(forwarded.role().bind())
+        {
+            return Some(by_guest_key);
+        }
+        self.forwarded
+            .iter()
+            .find(|(_, forwarded)| {
+                let bind = forwarded.role().bind();
+                bind.port() == host_dst.port() && matches_bind(bind)
+            })
+            .map(|(key, _)| *key)
     }
 }
 
@@ -210,15 +214,9 @@ impl InspectMut for Udp {
     fn inspect_mut(&mut self, req: inspect::Request<'_>) {
         let mut resp = req.respond();
         resp.field("max_connections", self.max_connections)
-            .field("active_connections", self.active_flow_count());
+            .field("active_connections", self.outbound.len());
         for (guest, endpoint) in &mut self.outbound {
             resp.field_mut(&guest.to_string(), endpoint);
-        }
-        for (key, endpoint) in &mut self.port_remaps {
-            resp.field_mut(
-                &format!("remap:{}->{}", key.guest_src, key.guest_dst),
-                endpoint,
-            );
         }
         for (key, endpoint) in &mut self.forwarded {
             resp.field_mut(&format!("listener:{key}"), endpoint);
@@ -226,29 +224,9 @@ impl InspectMut for Udp {
     }
 }
 
-fn poll_endpoints<K, R: EndpointRole>(
-    endpoints: &mut HashMap<K, UdpEndpoint<R>>,
-    cx: &mut Context<'_>,
-    now: Instant,
-    timeout: Duration,
-    guest_sockets: &GuestSocketIndex,
-    state: &mut crate::ConsommeState,
-    client: &mut impl Client,
-    removed_ports: &mut Vec<u16>,
-) {
-    endpoints.retain(|_, endpoint| {
-        let keep = endpoint.poll_rx(cx, now, timeout, guest_sockets, state, client);
-        if !keep && let Some(port) = endpoint.local_port() {
-            removed_ports.push(port);
-        }
-        keep
-    });
-}
-
 fn refresh_drivers<K: fmt::Debug, R: EndpointRole>(
     endpoints: &mut HashMap<K, UdpEndpoint<R>>,
     driver: &dyn Driver,
-    removed_ports: &mut Vec<u16>,
 ) {
     endpoints.retain(|key, endpoint| match endpoint.refresh_driver(driver) {
         Ok(()) => true,
@@ -258,9 +236,6 @@ fn refresh_drivers<K: fmt::Debug, R: EndpointRole>(
                 endpoint = ?key,
                 "failed to update driver for udp endpoint"
             );
-            if let Some(port) = endpoint.local_port() {
-                removed_ports.push(port);
-            }
             false
         }
     });
@@ -271,49 +246,13 @@ impl<T: Client> Access<'_, T> {
         let udp = &mut self.inner.udp;
         let timeout = udp.timeout;
         let now = Instant::now();
-        let mut removed_ports = Vec::new();
 
-        // Poll guest-initiated sockets first and remove retired ports from the
-        // index before polling or expiring forwarded ports so a retired socket
-        // cannot be matched on the same tick.
-        poll_endpoints(
-            &mut udp.outbound,
-            cx,
-            now,
-            timeout,
-            &udp.guest_sockets,
-            &mut self.inner.state,
-            self.client,
-            &mut removed_ports,
-        );
-        poll_endpoints(
-            &mut udp.port_remaps,
-            cx,
-            now,
-            timeout,
-            &udp.guest_sockets,
-            &mut self.inner.state,
-            self.client,
-            &mut removed_ports,
-        );
-        for port in removed_ports.drain(..) {
-            udp.guest_sockets.remove(port);
-        }
-
-        poll_endpoints(
-            &mut udp.forwarded,
-            cx,
-            now,
-            timeout,
-            &udp.guest_sockets,
-            &mut self.inner.state,
-            self.client,
-            &mut removed_ports,
-        );
-
-        for endpoint in udp.forwarded.values_mut() {
-            endpoint.expire(now, timeout, &udp.guest_sockets);
-        }
+        udp.outbound.retain(|_, endpoint| {
+            endpoint.poll_rx(cx, now, timeout, &mut self.inner.state, self.client)
+        });
+        udp.forwarded.retain(|_, endpoint| {
+            endpoint.poll_rx(cx, now, timeout, &mut self.inner.state, self.client)
+        });
 
         while let Poll::Ready(Some(response)) = self.inner.dns.poll_udp_response(cx) {
             if let Err(e) = self.send_dns_response(&response) {
@@ -324,14 +263,8 @@ impl<T: Client> Access<'_, T> {
 
     pub(crate) fn refresh_udp_driver(&mut self) {
         let driver = self.client.driver();
-        let udp = &mut self.inner.udp;
-        let mut removed_ports = Vec::new();
-        refresh_drivers(&mut udp.outbound, driver, &mut removed_ports);
-        refresh_drivers(&mut udp.port_remaps, driver, &mut removed_ports);
-        for port in removed_ports.drain(..) {
-            udp.guest_sockets.remove(port);
-        }
-        refresh_drivers(&mut udp.forwarded, driver, &mut removed_ports);
+        refresh_drivers(&mut self.inner.udp.outbound, driver);
+        refresh_drivers(&mut self.inner.udp.forwarded, driver);
     }
 
     pub(crate) fn handle_udp(
@@ -423,12 +356,40 @@ impl<T: Client> Access<'_, T> {
 
         let guest_src = GuestAddr(guest_addr);
         let guest_dst = GuestAddr(dst_sock_addr);
-        let route =
-            self.inner
-                .udp
-                .classify_tx(&self.inner.state, guest_src, guest_dst, Instant::now());
+        let now = Instant::now();
+        let route = self
+            .inner
+            .udp
+            .classify_tx(&self.inner.state, guest_src, guest_dst, now);
         match route {
             TxRoute::ForwardedReply {
+                forward_key,
+                target,
+            } => match target {
+                ReplyTarget::Host(host_dst) => {
+                    let forwarded = self
+                        .inner
+                        .udp
+                        .forwarded
+                        .get_mut(&forward_key)
+                        .expect("classified forwarded port exists");
+                    forwarded.send_to(udp_packet.payload(), host_dst, checksum.gso)
+                }
+                ReplyTarget::GuestHairpin {
+                    client,
+                    client_mac,
+                    reply_src,
+                } => self.deliver_guest_udp(
+                    GuestDelivery {
+                        src: reply_src,
+                        dst: client,
+                        dst_mac: client_mac,
+                    },
+                    udp_packet.payload(),
+                    checksum.gso,
+                ),
+            },
+            TxRoute::Hairpin {
                 forward_key,
                 host_dst,
             } => {
@@ -438,20 +399,18 @@ impl<T: Client> Access<'_, T> {
                     .forwarded
                     .get_mut(&forward_key)
                     .expect("classified forwarded port exists");
-                forwarded.send_to(udp_packet.payload(), host_dst, checksum.gso)
-            }
-            TxRoute::PortRemap {
-                forward_key,
-                host_bind,
-            } => {
-                let endpoint = self.get_or_insert_port_remap(
+                let mut translator = self.inner.state.translator();
+                let Some(delivery) = forwarded.role_mut().hairpin_rx(
                     guest_src,
+                    frame.src_addr,
                     guest_dst,
-                    host_bind,
-                    forward_key,
-                    Some(frame.src_addr),
-                )?;
-                endpoint.send_to(udp_packet.payload(), host_bind, checksum.gso)
+                    host_dst,
+                    now,
+                    &mut translator,
+                ) else {
+                    return Ok(());
+                };
+                self.deliver_guest_udp(delivery, udp_packet.payload(), checksum.gso)
             }
             TxRoute::Outbound { host_dst } => {
                 let endpoint = self.get_or_insert_outbound(guest_src, Some(frame.src_addr))?;
@@ -460,30 +419,60 @@ impl<T: Client> Access<'_, T> {
         }
     }
 
-    fn bind_guest_udp_socket(
-        &self,
-        guest_src: GuestAddr,
-    ) -> Result<(PolledSocket<UdpSocket>, u16), DropReason> {
-        let udp = &self.inner.udp;
-        if let Some(max_connections) =
-            crate::limits::reached(udp.max_connections, udp.active_flow_count())
-        {
-            return Err(crate::limits::reject(
-                FlowProtocol::Udp,
-                max_connections,
-                &guest_src,
-            ));
-        }
-
-        let bind_addr: SocketAddr = match guest_src.0 {
-            SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-            SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+    /// Delivers a UDP payload directly to the guest without a host socket
+    /// round-trip, splitting by `gso_size` if UDP GSO was requested.
+    fn deliver_guest_udp(
+        &mut self,
+        delivery: GuestDelivery,
+        payload: &[u8],
+        gso_size: Option<u16>,
+    ) -> Result<(), DropReason> {
+        let ip_header_len = if delivery.src.is_ipv6() {
+            IPV6_HEADER_LEN
+        } else {
+            IPV4_HEADER_LEN
         };
+        let payload_offset = ETHERNET_HEADER_LEN + ip_header_len + UDP_HEADER_LEN;
+        let gateway_mac = self.inner.state.params.gateway_mac;
+        let rx_checksum = self.client.rx_checksum_supported();
 
-        let socket = UdpSocket::bind(bind_addr).map_err(DropReason::Io)?;
-        let socket = PolledSocket::new(self.client.driver(), socket).map_err(DropReason::Io)?;
-        let host_port = socket.get().local_addr().map_err(DropReason::Io)?.port();
-        Ok((socket, host_port))
+        let segment_len = gso_size
+            .filter(|&size| size > 0)
+            .map_or(payload.len().max(1), usize::from);
+        let mut offset = 0;
+        loop {
+            let end = (offset + segment_len).min(payload.len());
+            let segment = &payload[offset..end];
+            let required_size = payload_offset + segment.len();
+            let rx_mtu = self.client.rx_mtu();
+            if rx_mtu == 0
+                || required_size > rx_mtu
+                || required_size > self.inner.state.buffer.len()
+            {
+                return Err(DropReason::SendBufferFull);
+            }
+
+            let buffer = &mut self.inner.state.buffer;
+            buffer[payload_offset..required_size].copy_from_slice(segment);
+            let mut eth = EthernetFrame::new_unchecked(&mut buffer[..]);
+            let (frame_len, checksum_state) = build_udp_packet(
+                &mut eth,
+                delivery.src.ip().into(),
+                delivery.dst.ip().into(),
+                delivery.src.port(),
+                delivery.dst.port(),
+                segment.len(),
+                gateway_mac,
+                delivery.dst_mac,
+                rx_checksum,
+            );
+            self.client.recv(&buffer[..frame_len], &checksum_state);
+
+            offset = end;
+            if offset >= payload.len() {
+                return Ok(());
+            }
+        }
     }
 
     fn get_or_insert_outbound(
@@ -492,42 +481,33 @@ impl<T: Client> Access<'_, T> {
         guest_mac: Option<EthernetAddress>,
     ) -> Result<&mut UdpEndpoint<OutboundRole>, DropReason> {
         if !self.inner.udp.outbound.contains_key(&guest) {
-            let (socket, host_port) = self.bind_guest_udp_socket(guest)?;
+            let udp = &self.inner.udp;
+            if let Some(max_connections) =
+                crate::limits::reached(udp.max_connections, udp.outbound.len())
+            {
+                return Err(crate::limits::reject(
+                    FlowProtocol::Udp,
+                    max_connections,
+                    &guest,
+                ));
+            }
+
+            let bind_addr: SocketAddr = match guest.0 {
+                SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+                SocketAddr::V6(_) => {
+                    SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+                }
+            };
+
+            let socket = UdpSocket::bind(bind_addr).map_err(DropReason::Io)?;
+            let socket = PolledSocket::new(self.client.driver(), socket).map_err(DropReason::Io)?;
             let mac = guest_mac.unwrap_or(self.inner.state.params.client_mac);
-            self.inner.udp.guest_sockets.insert(host_port, guest);
             self.inner.udp.outbound.insert(
                 guest,
                 UdpEndpoint::new(Some(socket), OutboundRole::new(guest, mac)),
             );
         }
         Ok(self.inner.udp.outbound.get_mut(&guest).unwrap())
-    }
-
-    fn get_or_insert_port_remap(
-        &mut self,
-        guest_src: GuestAddr,
-        guest_dst: GuestAddr,
-        host_bind: HostAddr,
-        forward_key: PortForwardKey,
-        guest_mac: Option<EthernetAddress>,
-    ) -> Result<&mut UdpEndpoint<PortRemapRole>, DropReason> {
-        let key = PortRemapKey {
-            guest_src,
-            guest_dst,
-        };
-        if !self.inner.udp.port_remaps.contains_key(&key) {
-            let (socket, host_port) = self.bind_guest_udp_socket(guest_src)?;
-            let mac = guest_mac.unwrap_or(self.inner.state.params.client_mac);
-            self.inner.udp.guest_sockets.insert(host_port, guest_src);
-            self.inner.udp.port_remaps.insert(
-                key,
-                UdpEndpoint::new(
-                    Some(socket),
-                    PortRemapRole::new(guest_src, guest_dst, host_bind, mac, forward_key),
-                ),
-            );
-        }
-        Ok(self.inner.udp.port_remaps.get_mut(&key).unwrap())
     }
 
     fn handle_gateway_udp(
@@ -585,11 +565,12 @@ impl<T: Client> Access<'_, T> {
         if self.inner.udp.forwarded.contains_key(&key) {
             return Err(BindError::PortAlreadyBound(guest_port));
         }
+        let timeout = self.inner.udp.timeout;
         self.inner.udp.forwarded.insert(
             key,
             UdpEndpoint::new(
                 Some(socket),
-                ForwardedRole::new(HostAddr(host_addr), guest_port),
+                ForwardedRole::new(HostAddr(host_addr), guest_port, timeout),
             ),
         );
         Ok(())
@@ -597,19 +578,13 @@ impl<T: Client> Access<'_, T> {
 
     /// Unbinds from the specified guest port and IP family.
     pub fn unbind_udp_port(&mut self, family: IpVersion, port: u16) -> Result<(), BindError> {
-        let key = PortForwardKey::new(family, port);
-        if self.inner.udp.forwarded.remove(&key).is_some() {
-            let guest_sockets = &mut self.inner.udp.guest_sockets;
-            self.inner.udp.port_remaps.retain(|_, endpoint| {
-                if endpoint.role().forward_key() == key {
-                    if let Some(host_port) = endpoint.local_port() {
-                        guest_sockets.remove(host_port);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
+        if self
+            .inner
+            .udp
+            .forwarded
+            .remove(&PortForwardKey::new(family, port))
+            .is_some()
+        {
             Ok(())
         } else {
             Err(BindError::PortNotBound)
@@ -734,7 +709,7 @@ impl<T: Client> Access<'_, T> {
     #[cfg(test)]
     /// Returns the current number of active UDP connections.
     pub fn udp_connection_count(&self) -> usize {
-        self.inner.udp.active_flow_count()
+        self.inner.udp.outbound.len()
     }
 }
 
@@ -1518,19 +1493,19 @@ mod tests {
             assert_eq!(source, published.into());
             assert_eq!(payload, b"host");
 
-            // Unbinding immediately tears down port-remapped sockets targeting
-            // this forwarded port.
-            assert_eq!(access.inner.udp.port_remaps.len(), 1);
+            // Hairpin traffic creates no outbound host sockets, and unbinding
+            // removes the forwarded port and all of its peers.
+            assert_eq!(access.udp_connection_count(), 0);
             access
                 .unbind_udp_port(IpVersion::Ipv4, service.port())
                 .unwrap();
-            assert!(access.inner.udp.port_remaps.is_empty());
+            assert_eq!(access.udp_connection_count(), 0);
         }
     }
 
     /// Same-guest traffic through a forwarded port keeps the guest's view of
-    /// ports and addresses in both directions, and the peer entries that make
-    /// this work go away when the guest socket retires.
+    /// ports and addresses in both directions without allocating a host socket,
+    /// and its hairpin peer expires after `udp_timeout`.
     #[pal_async::async_test]
     async fn test_udp_loopback_port_remap_replies(driver: DefaultDriver) {
         let driver = Arc::new(driver);
@@ -1583,20 +1558,21 @@ mod tests {
             assert_eq!(reply, b"reply");
 
             let key = PortForwardKey::new(IpVersion::Ipv4, service.port());
-            assert_eq!(access.udp_connection_count(), 1);
-            assert_eq!(access.inner.udp.forwarded[&key].role().peer_count(), 1);
-            for endpoint in access.inner.udp.outbound.values_mut() {
-                endpoint.last_activity = Instant::now() - Duration::from_secs(31);
-            }
-            for endpoint in access.inner.udp.port_remaps.values_mut() {
-                endpoint.last_activity = Instant::now() - Duration::from_secs(31);
-            }
-            access.poll_udp(&mut Context::from_waker(std::task::Waker::noop()));
             assert_eq!(access.udp_connection_count(), 0);
+            assert_eq!(access.inner.udp.forwarded[&key].role().peer_count(), 1);
+            access
+                .inner
+                .udp
+                .forwarded
+                .get_mut(&key)
+                .unwrap()
+                .role_mut()
+                .age_peers(Duration::from_secs(31));
+            access.poll_udp(&mut Context::from_waker(std::task::Waker::noop()));
             assert_eq!(
                 access.inner.udp.forwarded[&key].role().peer_count(),
                 0,
-                "the forwarded endpoint must forget the retired guest socket"
+                "the forwarded endpoint must expire idle hairpin peers"
             );
         }
     }

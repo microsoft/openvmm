@@ -4,18 +4,14 @@
 //! Generic UDP socket endpoint layer and address types.
 //!
 //! Every host UDP socket consomme owns is a [`UdpEndpoint<R>`], parameterized
-//! by an [`EndpointRole`] that defines scenario-specific lifecycle and
-//! address-translation policy:
+//! by one of two independent [`EndpointRole`] implementations:
 //!
-//! * [`super::outbound::OutboundRole`] — standard guest-initiated outbound
-//!   traffic (external hosts, unforwarded host services, direct sends to a
-//!   forwarded host port `H`).
-//! * [`super::port_remap::PortRemapRole`] — guest-initiated traffic targeting
-//!   a local forwarded guest port `G` whose host bind port is `H != G`,
-//!   restoring `G` as the reply source port.
-//! * [`super::forwarded::ForwardedRole`] — host-bound forwarded ports (`H -> G`)
-//!   handling inbound host/remote traffic, same-guest loopback senders, reply
-//!   source-port preservation, and peer port-collision disambiguation.
+//! * [`super::outbound::OutboundRole`] — guest-initiated outbound traffic to
+//!   external hosts and unforwarded host services on ephemeral host sockets.
+//! * [`super::forwarded::ForwardedRole`] — host-bound inbound forwarded ports
+//!   (`H -> G`) handling inbound host/remote traffic, in-memory same-guest
+//!   hairpinning, reply source-port preservation, and peer collision
+//!   disambiguation.
 //!
 //! All shared socket mechanics (polled I/O, GSO, receive drain loop, frame
 //! construction, driver refresh, stats, and `recycle`) live once on
@@ -54,7 +50,6 @@ use smoltcp::wire::EthernetFrame;
 use smoltcp::wire::IPV4_HEADER_LEN;
 use smoltcp::wire::IPV6_HEADER_LEN;
 use smoltcp::wire::UDP_HEADER_LEN;
-use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::io::ErrorKind;
@@ -145,10 +140,6 @@ pub(super) struct AddressTranslator<'a> {
 }
 
 impl AddressTranslator<'_> {
-    pub fn is_local(&self, addr: HostAddr) -> bool {
-        self.params.is_local_address(&addr.0)
-    }
-
     pub fn client_mac(&self) -> EthernetAddress {
         self.params.client_mac
     }
@@ -177,6 +168,14 @@ impl ConsommeState {
         HostAddr(self.resolve_destination(&guest.0))
     }
 
+    /// Creates an [`AddressTranslator`] without borrowing the packet buffer.
+    pub(super) fn translator(&mut self) -> AddressTranslator<'_> {
+        AddressTranslator {
+            params: &self.params,
+            local_addr_map: &mut self.local_addr_map,
+        }
+    }
+
     /// Splits state into the RX packet buffer and an [`AddressTranslator`].
     fn split_for_rx(&mut self) -> (&mut [u8], AddressTranslator<'_>) {
         (
@@ -186,32 +185,6 @@ impl ConsommeState {
                 local_addr_map: &mut self.local_addr_map,
             },
         )
-    }
-}
-
-/// Lookup index from a guest-initiated socket's ephemeral host port to the
-/// guest source address it represents. Used for same-guest loopback port
-/// remapping and retiring forwarded-port peers when a guest socket goes away.
-#[derive(Default)]
-pub(super) struct GuestSocketIndex {
-    by_host_port: HashMap<u16, GuestAddr>,
-}
-
-impl GuestSocketIndex {
-    pub fn insert(&mut self, host_port: u16, guest: GuestAddr) {
-        self.by_host_port.insert(host_port, guest);
-    }
-
-    pub fn remove(&mut self, host_port: u16) {
-        self.by_host_port.remove(&host_port);
-    }
-
-    pub fn guest_for_host_port(&self, host_port: u16) -> Option<GuestAddr> {
-        self.by_host_port.get(&host_port).copied()
-    }
-
-    pub fn contains_host_port(&self, host_port: u16) -> bool {
-        self.by_host_port.contains_key(&host_port)
     }
 }
 
@@ -234,18 +207,15 @@ pub(super) trait EndpointRole: Inspect + fmt::Debug {
         &mut self,
         src: HostAddr,
         now: Instant,
-        guest_sockets: &GuestSocketIndex,
         translator: &mut AddressTranslator<'_>,
     ) -> Option<GuestDelivery>;
 
-    /// Drops expired or orphaned scenario-specific state.
-    fn expire(&mut self, now: Instant, timeout: Duration, guest_sockets: &GuestSocketIndex);
-
-    /// Drops scenario-specific mappings derived from `LocalAddrMap`.
-    fn on_local_addr_map_cleared(&mut self);
+    /// Expires periodic role state before [`UdpEndpoint::poll_rx`] drains the
+    /// endpoint's socket.
+    fn poll_state(&mut self, _now: Instant) {}
 }
 
-#[derive(Inspect, Default)]
+#[derive(Debug, Inspect, Default)]
 struct Stats {
     tx_packets: Counter,
     tx_dropped: Counter,
@@ -257,7 +227,6 @@ struct Stats {
 /// it, parameterized by its scenario [`EndpointRole`].
 pub(super) struct UdpEndpoint<R: EndpointRole> {
     socket: Option<PolledSocket<UdpSocket>>,
-    local_port: Option<u16>,
     role: R,
     stats: Stats,
     recycle: bool,
@@ -278,13 +247,8 @@ impl<R: EndpointRole> InspectMut for UdpEndpoint<R> {
 
 impl<R: EndpointRole> UdpEndpoint<R> {
     pub fn new(socket: Option<PolledSocket<UdpSocket>>, role: R) -> Self {
-        let local_port = socket
-            .as_ref()
-            .and_then(|s| s.get().local_addr().ok())
-            .map(|a| a.port());
         Self {
             socket,
-            local_port,
             role,
             stats: Stats::default(),
             recycle: false,
@@ -293,24 +257,12 @@ impl<R: EndpointRole> UdpEndpoint<R> {
         }
     }
 
-    pub fn local_port(&self) -> Option<u16> {
-        self.local_port
-    }
-
     pub fn role(&self) -> &R {
         &self.role
     }
 
     pub fn role_mut(&mut self) -> &mut R {
         &mut self.role
-    }
-
-    pub fn expire(&mut self, now: Instant, timeout: Duration, guest_sockets: &GuestSocketIndex) {
-        self.role.expire(now, timeout, guest_sockets);
-    }
-
-    pub fn on_local_addr_map_cleared(&mut self) {
-        self.role.on_local_addr_map_cleared();
     }
 
     pub fn refresh_driver(&mut self, driver: &dyn Driver) -> io::Result<()> {
@@ -358,7 +310,6 @@ impl<R: EndpointRole> UdpEndpoint<R> {
         cx: &mut Context<'_>,
         now: Instant,
         timeout: Duration,
-        guest_sockets: &GuestSocketIndex,
         state: &mut ConsommeState,
         client: &mut impl Client,
     ) -> bool {
@@ -369,6 +320,7 @@ impl<R: EndpointRole> UdpEndpoint<R> {
             tracing::debug!(endpoint = ?self.role, "UDP endpoint timed out");
             return false;
         }
+        self.role.poll_state(now);
         let Some(socket) = self.socket.as_mut() else {
             return true;
         };
@@ -408,10 +360,7 @@ impl<R: EndpointRole> UdpEndpoint<R> {
                 Poll::Pending => return true,
             };
 
-            let Some(delivery) =
-                self.role
-                    .translate_rx(HostAddr(src), now, guest_sockets, &mut translator)
-            else {
+            let Some(delivery) = self.role.translate_rx(HostAddr(src), now, &mut translator) else {
                 continue;
             };
 

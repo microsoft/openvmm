@@ -8,8 +8,8 @@
 //! and handles:
 //!
 //! * **External client -> forwarded port `H`**: delivers `1.2.3.4:7000 ->
-//!   10.0.0.2:G`, records the peer in [`ReplyPeers`], and sends guest replies
-//!   back out from host port `H` (not an ephemeral port `E`).
+//!   10.0.0.2:G`, records [`ReplyTarget::Host`] in [`ReplyPeers`], and sends
+//!   guest replies back out from host port `H` (not an ephemeral port `E`).
 //! * **Local host client -> forwarded port `H`**:
 //!   * *Normal subnet NIC*: rewrites `127.0.0.1:7000` to a virtual subnet IP
 //!     (`10.0.0.3:7000`) and sends guest replies out from port `H` back to
@@ -18,21 +18,23 @@
 //!     out from port `H` back to `127.0.0.1:7000`.
 //! * **Host client whose source port equals `G`**: because the peer is recorded
 //!   in [`ReplyPeers`], guest replies from `G` match here first and go to the
-//!   host client from port `H` instead of looping back via port remapping.
-//! * **Same-guest senders arriving on `H`** (via [`super::outbound::OutboundRole`]
-//!   or [`super::port_remap::PortRemapRole`]): recognizes the sender's ephemeral
-//!   host port via [`GuestSocketIndex`], rewrites it back to the guest's source
-//!   port, and retires the peer entry as soon as that guest socket closes so OS
-//!   port reuse cannot hijack replies.
+//!   host client from port `H` instead of hairpinning back into `G`.
+//! * **Same-guest hairpin traffic targeting `G` or `H`** (on either NIC mode):
+//!   handled directly in-memory via [`ForwardedRole::hairpin_rx`], recording
+//!   [`ReplyTarget::GuestHairpin`] so replies return straight to the guest
+//!   client with the exact source address (`G` or `H`) it originally targeted,
+//!   without allocating a host socket or round-tripping through the host
+//!   kernel.
 //! * **Concurrent senders colliding on the same guest-visible `IP:port`** (for
 //!   example a loopback-NIC host client and hairpinned guest sockets sharing
 //!   `127.0.0.1:6000`, or virtual-IP pool exhaustion falling back to the
 //!   gateway IP): disambiguates colliding senders onto unused ports on the same
 //!   IP so every sender's reply returns to that exact sender.
 //!
-//! Forwarded endpoints live until `unbind_udp_port`, survive receive errors,
-//! and do not count toward `flow_limits.udp`. Their [`ReplyPeers`] table is
-//! bounded at [`MAX_PEERS_PER_FORWARDED`] with least-recently-active eviction,
+//! Forwarded endpoints live until removed (`unbind_udp_port`, `recycle`, or
+//! failed driver refresh), survive receive errors, and do not count toward
+//! `flow_limits.udp`. Their [`ReplyPeers`] table is bounded at
+//! [`MAX_PEERS_PER_FORWARDED`] with least-recently-active eviction,
 //! idle-expires entries after `udp_timeout`, and on `clear_local_addr_map`
 //! drops only virtual-IP mapped peers (leaving external and loopback-NIC peers
 //! intact).
@@ -41,10 +43,10 @@ use super::endpoint::AddressTranslator;
 use super::endpoint::EndpointRole;
 use super::endpoint::GuestAddr;
 use super::endpoint::GuestDelivery;
-use super::endpoint::GuestSocketIndex;
 use super::endpoint::GuestView;
 use super::endpoint::HostAddr;
 use inspect::Inspect;
+use smoltcp::wire::EthernetAddress;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -53,29 +55,54 @@ use std::time::Instant;
 /// Maximum number of active peers remembered per forwarded port.
 pub(super) const MAX_PEERS_PER_FORWARDED: usize = 256;
 
-/// Where an inbound datagram on a forwarded port originated.
+/// Identifies a unique sender talking to a forwarded UDP port.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+enum PeerKey {
+    /// An external or local host UDP socket.
+    Host(HostAddr),
+    /// A same-guest socket sending to `reply_src` (`G` or `H`).
+    GuestHairpin {
+        client: GuestAddr,
+        reply_src: GuestAddr,
+    },
+}
+
+/// How a guest reply to a recorded peer should be delivered.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-enum PeerOrigin {
-    /// An ordinary host-side sender (external or local).
-    Host,
-    /// One of this guest's own outbound UDP sockets, identified by its
-    /// ephemeral host port. Dropped as soon as that socket retires.
-    GuestSocket { host_port: u16 },
+pub(super) enum ReplyTarget {
+    /// Transmit out the forwarded host UDP socket to this host peer.
+    Host(HostAddr),
+    /// Deliver directly back into the guest without a host socket round-trip.
+    GuestHairpin {
+        client: GuestAddr,
+        client_mac: EthernetAddress,
+        reply_src: GuestAddr,
+    },
 }
 
 #[derive(Debug)]
 struct PeerEntry {
-    host: HostAddr,
-    origin: PeerOrigin,
+    key: PeerKey,
+    target: ReplyTarget,
+    /// `true` if this entry holds a virtual subnet IP allocated by
+    /// `LocalAddrMap` and must be dropped on `clear_local_addr_map`.
+    uses_virtual_ip: bool,
     last_activity: Instant,
 }
 
+impl PeerEntry {
+    fn is_alive(&self, now: Instant, timeout: Duration) -> bool {
+        now.duration_since(self.last_activity) <= timeout
+    }
+}
+
 /// Bounded, idle-expiring bidirectional table mapping guest-visible peer
-/// addresses to the host addresses that sent to a forwarded port.
+/// addresses to the host or hairpinned guest senders talking to a forwarded
+/// port.
 #[derive(Debug, Default)]
 struct ReplyPeers {
     by_guest: HashMap<GuestAddr, PeerEntry>,
-    by_host: HashMap<HostAddr, GuestAddr>,
+    by_peer: HashMap<PeerKey, GuestAddr>,
 }
 
 impl Inspect for ReplyPeers {
@@ -85,33 +112,59 @@ impl Inspect for ReplyPeers {
 }
 
 impl ReplyPeers {
-    fn guest_for(&mut self, host: HostAddr, now: Instant) -> Option<GuestAddr> {
-        let guest = *self.by_host.get(&host)?;
-        if let Some(entry) = self.by_guest.get_mut(&guest) {
-            entry.last_activity = now;
+    fn guest_for(&mut self, key: PeerKey, now: Instant, timeout: Duration) -> Option<GuestAddr> {
+        let guest = *self.by_peer.get(&key)?;
+        if self
+            .by_guest
+            .get(&guest)
+            .is_some_and(|entry| entry.is_alive(now, timeout))
+        {
+            self.by_guest.get_mut(&guest).unwrap().last_activity = now;
+            Some(guest)
+        } else {
+            self.remove_guest(guest);
+            None
         }
-        Some(guest)
     }
 
-    fn host_for(&mut self, guest: GuestAddr, now: Instant) -> Option<HostAddr> {
-        let entry = self.by_guest.get_mut(&guest)?;
-        entry.last_activity = now;
-        Some(entry.host)
+    fn target_for(
+        &mut self,
+        guest: GuestAddr,
+        now: Instant,
+        timeout: Duration,
+    ) -> Option<ReplyTarget> {
+        if self
+            .by_guest
+            .get(&guest)
+            .is_some_and(|entry| entry.is_alive(now, timeout))
+        {
+            let entry = self.by_guest.get_mut(&guest).unwrap();
+            entry.last_activity = now;
+            Some(entry.target)
+        } else {
+            self.remove_guest(guest);
+            None
+        }
     }
 
-    /// Returns the guest-visible address assigned to `host`, inserting a new
+    /// Returns the guest-visible address assigned to `key`, inserting a new
     /// entry if needed. Prefers `preferred`, but picks an unused port on the
-    /// same IP when another active sender already owns `preferred` so
-    /// concurrent senders can each receive their own replies.
+    /// same IP when another live sender already owns `preferred` so concurrent
+    /// senders can each receive their own replies.
     fn assign(
         &mut self,
         preferred: GuestAddr,
-        host: HostAddr,
-        origin: PeerOrigin,
+        key: PeerKey,
+        target: ReplyTarget,
+        uses_virtual_ip: bool,
         now: Instant,
+        timeout: Duration,
     ) -> GuestAddr {
-        if let Some(existing) = self.guest_for(host, now) {
+        if let Some(existing) = self.guest_for(key, now, timeout) {
             return existing;
+        }
+        if self.by_guest.len() >= MAX_PEERS_PER_FORWARDED {
+            self.expire(now, timeout);
         }
         if self.by_guest.len() >= MAX_PEERS_PER_FORWARDED {
             if let Some(oldest) = self
@@ -123,22 +176,27 @@ impl ReplyPeers {
                 self.remove_guest(oldest);
             }
         }
-        let start = host.port().max(1);
+        let start = preferred.port().max(1);
         let assigned = std::iter::once(preferred)
             .chain(
                 (start..=u16::MAX)
                     .chain(1..start)
                     .map(|port| GuestAddr(SocketAddr::new(preferred.ip(), port))),
             )
-            .find(|addr| !self.by_guest.contains_key(addr))
+            .find(|addr| {
+                self.by_guest
+                    .get(addr)
+                    .is_none_or(|entry| !entry.is_alive(now, timeout))
+            })
             .unwrap_or(preferred);
         self.remove_guest(assigned);
-        self.by_host.insert(host, assigned);
+        self.by_peer.insert(key, assigned);
         self.by_guest.insert(
             assigned,
             PeerEntry {
-                host,
-                origin,
+                key,
+                target,
+                uses_virtual_ip,
                 last_activity: now,
             },
         );
@@ -147,28 +205,20 @@ impl ReplyPeers {
 
     fn remove_guest(&mut self, guest: GuestAddr) {
         if let Some(entry) = self.by_guest.remove(&guest) {
-            self.by_host.remove(&entry.host);
+            self.by_peer.remove(&entry.key);
         }
     }
 
-    fn expire(&mut self, now: Instant, timeout: Duration, guest_sockets: &GuestSocketIndex) {
-        self.by_guest.retain(|_, entry| {
-            now.duration_since(entry.last_activity) <= timeout
-                && match entry.origin {
-                    PeerOrigin::Host => true,
-                    PeerOrigin::GuestSocket { host_port } => {
-                        guest_sockets.contains_host_port(host_port)
-                    }
-                }
-        });
-        self.by_host
+    fn expire(&mut self, now: Instant, timeout: Duration) {
+        self.by_guest
+            .retain(|_, entry| entry.is_alive(now, timeout));
+        self.by_peer
             .retain(|_, guest| self.by_guest.contains_key(guest));
     }
 
     fn retain_unmapped(&mut self) {
-        self.by_guest
-            .retain(|guest, entry| guest.ip() == entry.host.ip());
-        self.by_host
+        self.by_guest.retain(|_, entry| !entry.uses_virtual_ip);
+        self.by_peer
             .retain(|_, guest| self.by_guest.contains_key(guest));
     }
 
@@ -184,14 +234,17 @@ pub(super) struct ForwardedRole {
     #[inspect(display)]
     bind: HostAddr,
     guest_port: u16,
+    #[inspect(skip)]
+    peer_timeout: Duration,
     peers: ReplyPeers,
 }
 
 impl ForwardedRole {
-    pub fn new(bind: HostAddr, guest_port: u16) -> Self {
+    pub fn new(bind: HostAddr, guest_port: u16, peer_timeout: Duration) -> Self {
         Self {
             bind,
             guest_port,
+            peer_timeout,
             peers: ReplyPeers::default(),
         }
     }
@@ -200,15 +253,77 @@ impl ForwardedRole {
         self.bind
     }
 
-    /// Resolves a guest reply destination to a recorded host peer so the reply
-    /// leaves from this forwarded host port.
-    pub fn resolve_reply(&mut self, guest_dst: GuestAddr, now: Instant) -> Option<HostAddr> {
-        self.peers.host_for(guest_dst, now)
+    /// Resolves a guest reply destination to its recorded [`ReplyTarget`].
+    pub fn resolve_reply(&mut self, guest_dst: GuestAddr, now: Instant) -> Option<ReplyTarget> {
+        self.peers.target_for(guest_dst, now, self.peer_timeout)
+    }
+
+    /// Translates an in-memory same-guest hairpin datagram targeting this
+    /// forwarded port and records a [`ReplyTarget::GuestHairpin`] peer entry so
+    /// replies return directly to `guest_src` with the source address (`G` or
+    /// `H`) that `guest_src` originally targeted.
+    pub fn hairpin_rx(
+        &mut self,
+        guest_src: GuestAddr,
+        client_mac: EthernetAddress,
+        guest_dst: GuestAddr,
+        host_dst: HostAddr,
+        now: Instant,
+        translator: &mut AddressTranslator<'_>,
+    ) -> Option<GuestDelivery> {
+        let sender_host = host_dst.with_port(guest_src.port());
+        let (preferred_src, service_dst) = match translator.guest_view(sender_host, self.guest_port)
+        {
+            GuestView::Found { src, dst } => (src, dst),
+            GuestView::NotFound => return None,
+        };
+
+        let reply_src = match translator.guest_view(host_dst, guest_src.port()) {
+            GuestView::Found { src, .. } => src,
+            GuestView::NotFound => guest_dst,
+        };
+
+        let key = PeerKey::GuestHairpin {
+            client: guest_src,
+            reply_src,
+        };
+        let target = ReplyTarget::GuestHairpin {
+            client: guest_src,
+            client_mac,
+            reply_src,
+        };
+        let uses_virtual_ip =
+            preferred_src.ip() != sender_host.ip() || reply_src.ip() != host_dst.ip();
+        let assigned_src = self.peers.assign(
+            preferred_src,
+            key,
+            target,
+            uses_virtual_ip,
+            now,
+            self.peer_timeout,
+        );
+
+        Some(GuestDelivery {
+            src: assigned_src,
+            dst: service_dst,
+            dst_mac: translator.client_mac(),
+        })
+    }
+
+    pub fn on_local_addr_map_cleared(&mut self) {
+        self.peers.retain_unmapped();
     }
 
     #[cfg(test)]
     pub fn peer_count(&self) -> usize {
         self.peers.len()
+    }
+
+    #[cfg(all(unix, test))]
+    pub fn age_peers(&mut self, delta: Duration) {
+        for entry in self.peers.by_guest.values_mut() {
+            entry.last_activity -= delta;
+        }
     }
 }
 
@@ -229,30 +344,21 @@ impl EndpointRole for ForwardedRole {
         &mut self,
         src: HostAddr,
         now: Instant,
-        guest_sockets: &GuestSocketIndex,
         translator: &mut AddressTranslator<'_>,
     ) -> Option<GuestDelivery> {
-        // A sender that is one of the guest's own outbound sockets is shown
-        // with the guest socket's port, so the guest sees the address it sent
-        // from.
-        let (visible, origin) = if translator.is_local(src)
-            && let Some(guest_src) = guest_sockets.guest_for_host_port(src.port())
-        {
-            (
-                src.with_port(guest_src.port()),
-                PeerOrigin::GuestSocket {
-                    host_port: src.port(),
-                },
-            )
-        } else {
-            (src, PeerOrigin::Host)
-        };
-
-        let (preferred_src, guest_dst) = match translator.guest_view(visible, self.guest_port) {
+        let (preferred_src, guest_dst) = match translator.guest_view(src, self.guest_port) {
             GuestView::Found { src, dst } => (src, dst),
             GuestView::NotFound => return None,
         };
-        let guest_src = self.peers.assign(preferred_src, src, origin, now);
+        let uses_virtual_ip = preferred_src.ip() != src.ip();
+        let guest_src = self.peers.assign(
+            preferred_src,
+            PeerKey::Host(src),
+            ReplyTarget::Host(src),
+            uses_virtual_ip,
+            now,
+            self.peer_timeout,
+        );
 
         Some(GuestDelivery {
             src: guest_src,
@@ -261,12 +367,8 @@ impl EndpointRole for ForwardedRole {
         })
     }
 
-    fn expire(&mut self, now: Instant, timeout: Duration, guest_sockets: &GuestSocketIndex) {
-        self.peers.expire(now, timeout, guest_sockets);
-    }
-
-    fn on_local_addr_map_cleared(&mut self) {
-        self.peers.retain_unmapped();
+    fn poll_state(&mut self, now: Instant) {
+        self.peers.expire(now, self.peer_timeout);
     }
 }
 
@@ -274,6 +376,8 @@ impl EndpointRole for ForwardedRole {
 mod tests {
     use super::*;
     use test_with_tracing::test;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
 
     fn guest(ip: [u8; 4], port: u16) -> GuestAddr {
         GuestAddr(SocketAddr::from((ip, port)))
@@ -283,145 +387,95 @@ mod tests {
         HostAddr(SocketAddr::from((ip, port)))
     }
 
+    fn insert_host(peers: &mut ReplyPeers, g: GuestAddr, h: HostAddr, at: Instant) -> GuestAddr {
+        peers.assign(
+            g,
+            PeerKey::Host(h),
+            ReplyTarget::Host(h),
+            g.ip() != h.ip(),
+            at,
+            TIMEOUT,
+        )
+    }
+
     #[test]
     fn assign_evicts_least_recently_active_when_full() {
         let start = Instant::now();
         let mut peers = ReplyPeers::default();
         for i in 0..MAX_PEERS_PER_FORWARDED as u16 {
             let at = start + Duration::from_millis(i.into());
-            peers.assign(
+            insert_host(
+                &mut peers,
                 guest([10, 0, 0, 3], i),
                 host([127, 0, 0, 1], i),
-                PeerOrigin::Host,
                 at,
             );
         }
-        // Using the oldest peer makes the next oldest the eviction candidate.
+        // Touching the oldest entry makes port 1 the eviction candidate.
         let now = start + Duration::from_secs(1);
         assert_eq!(
-            peers.host_for(guest([10, 0, 0, 3], 0), now),
-            Some(host([127, 0, 0, 1], 0))
+            peers.target_for(guest([10, 0, 0, 3], 0), now, TIMEOUT),
+            Some(ReplyTarget::Host(host([127, 0, 0, 1], 0)))
         );
-        peers.assign(
-            guest([10, 0, 0, 3], 1000),
-            host([127, 0, 0, 1], 1000),
-            PeerOrigin::Host,
-            now,
-        );
+        let h1000 = host([127, 0, 0, 1], 1000);
+        insert_host(&mut peers, guest([10, 0, 0, 3], 1000), h1000, now);
 
         assert_eq!(peers.len(), MAX_PEERS_PER_FORWARDED);
-        assert_eq!(
-            peers.host_for(guest([10, 0, 0, 3], 0), now),
-            Some(host([127, 0, 0, 1], 0))
+        assert!(
+            peers
+                .target_for(guest([10, 0, 0, 3], 0), now, TIMEOUT)
+                .is_some()
         );
         assert_eq!(
-            peers.host_for(guest([10, 0, 0, 3], 1000), now),
-            Some(host([127, 0, 0, 1], 1000))
+            peers.target_for(guest([10, 0, 0, 3], 1000), now, TIMEOUT),
+            Some(ReplyTarget::Host(h1000))
         );
-        assert_eq!(peers.host_for(guest([10, 0, 0, 3], 1), now), None);
-        assert_eq!(peers.guest_for(host([127, 0, 0, 1], 1), now), None);
-    }
-
-    #[test]
-    fn assign_disambiguates_colliding_preferred_addresses() {
-        let now = Instant::now();
-        let mut peers = ReplyPeers::default();
-        let first = peers.assign(
-            guest([127, 0, 0, 1], 6000),
-            host([127, 0, 0, 1], 6000),
-            PeerOrigin::Host,
-            now,
-        );
-        let second = peers.assign(
-            guest([127, 0, 0, 1], 6000),
-            host([127, 0, 0, 1], 40001),
-            PeerOrigin::GuestSocket { host_port: 40001 },
-            now,
-        );
-
-        assert_eq!(first, guest([127, 0, 0, 1], 6000));
-        assert_ne!(second, first);
-        assert_eq!(second.ip(), first.ip());
-        assert_eq!(peers.host_for(first, now), Some(host([127, 0, 0, 1], 6000)));
         assert_eq!(
-            peers.host_for(second, now),
-            Some(host([127, 0, 0, 1], 40001))
+            peers.target_for(guest([10, 0, 0, 3], 1), now, TIMEOUT),
+            None
         );
-        assert_eq!(peers.len(), 2);
-    }
-
-    #[test]
-    fn expire_drops_idle_peers_and_peers_of_dead_guest_sockets() {
-        let start = Instant::now();
-        let timeout = Duration::from_secs(10);
-        let mut guest_sockets = GuestSocketIndex::default();
-        guest_sockets.insert(60, guest([10, 0, 0, 2], 60));
-
-        let mut peers = ReplyPeers::default();
-        let g1 = peers.assign(
-            guest([10, 0, 0, 3], 1),
-            host([127, 0, 0, 1], 1),
-            PeerOrigin::Host,
-            start,
+        assert_eq!(
+            peers.guest_for(PeerKey::Host(host([127, 0, 0, 1], 1)), now, TIMEOUT),
+            None
         );
-        let g2 = peers.assign(
-            guest([10, 0, 0, 3], 2),
-            host([127, 0, 0, 1], 2),
-            PeerOrigin::GuestSocket { host_port: 50 },
-            start,
-        );
-        let g3 = peers.assign(
-            guest([10, 0, 0, 3], 3),
-            host([127, 0, 0, 1], 3),
-            PeerOrigin::GuestSocket { host_port: 60 },
-            start,
-        );
-
-        let now = start + Duration::from_secs(1);
-        peers.expire(now, timeout, &guest_sockets);
-        assert_eq!(peers.guest_for(host([127, 0, 0, 1], 1), now), Some(g1));
-        assert_eq!(peers.guest_for(host([127, 0, 0, 1], 2), now), None);
-        assert_eq!(peers.guest_for(host([127, 0, 0, 1], 3), now), Some(g3));
-        assert_eq!(peers.host_for(g2, now), None);
-
-        peers.expire(start + Duration::from_secs(20), timeout, &guest_sockets);
-        assert_eq!(peers.len(), 0);
     }
 
     #[test]
     fn local_addr_map_clear_keeps_external_and_loopback_peers() {
         let now = Instant::now();
-        let mut role = ForwardedRole::new(host([127, 0, 0, 1], 40000), 8080);
+        let mut role = ForwardedRole::new(host([127, 0, 0, 1], 40000), 8080, TIMEOUT);
 
-        // Local host sender translated to a virtual IP -> dropped.
-        let mapped_guest = role.peers.assign(
+        let mapped = insert_host(
+            &mut role.peers,
             guest([10, 0, 0, 3], 1001),
             host([127, 0, 0, 1], 1001),
-            PeerOrigin::Host,
             now,
         );
-        // External host sender (same IP) -> retained.
         let external_host = host([192, 0, 2, 10], 1002);
-        let external_guest = role.peers.assign(
+        let external = insert_host(
+            &mut role.peers,
             guest([192, 0, 2, 10], 1002),
             external_host,
-            PeerOrigin::Host,
             now,
         );
-        // Loopback-adapter sender (same IP) -> retained.
         let loopback_host = host([127, 0, 0, 1], 1003);
-        let loopback_guest = role.peers.assign(
+        let loopback = insert_host(
+            &mut role.peers,
             guest([127, 0, 0, 1], 1003),
             loopback_host,
-            PeerOrigin::Host,
             now,
         );
 
-        assert_eq!(role.peer_count(), 3);
         role.on_local_addr_map_cleared();
         assert_eq!(role.peer_count(), 2);
-        assert_eq!(role.resolve_reply(mapped_guest, now), None);
-        assert_eq!(role.resolve_reply(external_guest, now), Some(external_host));
-        assert_eq!(role.resolve_reply(loopback_guest, now), Some(loopback_host));
+        assert_eq!(role.resolve_reply(mapped, now), None);
+        assert_eq!(
+            role.resolve_reply(external, now),
+            Some(ReplyTarget::Host(external_host))
+        );
+        assert_eq!(
+            role.resolve_reply(loopback, now),
+            Some(ReplyTarget::Host(loopback_host))
+        );
     }
 }

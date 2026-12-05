@@ -4,8 +4,8 @@
 //! Standard guest-initiated outbound UDP socket role (`OutboundRole`).
 //!
 //! Allocates one ephemeral host UDP socket per guest source address (`GuestAddr`)
-//! and handles guest-initiated traffic whose destination port does not need
-//! remapping:
+//! and handles guest-initiated traffic to external hosts and unforwarded host
+//! services:
 //!
 //! * **Guest -> external remote host** (any guest source port, including
 //!   unsolicited outbound packets sent from a forwarded guest port `G`):
@@ -18,19 +18,16 @@
 //! * **Guest -> unforwarded host `localhost` service (dedicated loopback NIC)**:
 //!   `127.0.0.1:6000 -> 127.0.0.1:P` leaves as `127.0.0.1:E -> 127.0.0.1:P`,
 //!   and replies return as `127.0.0.1:P -> 127.0.0.1:6000`.
-//! * **Guest -> forwarded host port `H` directly** (whether `H == G` or
-//!   `H != G`, on either NIC mode): sends directly to `127.0.0.1:H` so replies
-//!   from the forwarded socket arrive back with source port `H` (matching what
-//!   the guest addressed).
 //!
-//! Endpoints time out after `udp_timeout` of inactivity and count toward
-//! `flow_limits.udp`.
+//! Same-guest traffic targeting a local forwarded port (`G` or `H`) is
+//! hairpinned in-memory by [`super::forwarded::ForwardedRole`] and never uses
+//! an outbound socket. Outbound endpoints time out after `udp_timeout` of
+//! inactivity and count toward `flow_limits.udp`.
 
 use super::endpoint::AddressTranslator;
 use super::endpoint::EndpointRole;
 use super::endpoint::GuestAddr;
 use super::endpoint::GuestDelivery;
-use super::endpoint::GuestSocketIndex;
 use super::endpoint::GuestView;
 use super::endpoint::HostAddr;
 use inspect::Inspect;
@@ -71,7 +68,6 @@ impl EndpointRole for OutboundRole {
         &mut self,
         src: HostAddr,
         _now: Instant,
-        _guest_sockets: &GuestSocketIndex,
         translator: &mut AddressTranslator<'_>,
     ) -> Option<GuestDelivery> {
         let (guest_src, guest_dst) = match translator.guest_view(src, self.guest.port()) {
@@ -84,8 +80,4 @@ impl EndpointRole for OutboundRole {
             dst_mac: self.guest_mac,
         })
     }
-
-    fn expire(&mut self, _now: Instant, _timeout: Duration, _guest_sockets: &GuestSocketIndex) {}
-
-    fn on_local_addr_map_cleared(&mut self) {}
 }
