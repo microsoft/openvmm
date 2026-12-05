@@ -1071,13 +1071,15 @@ impl IntoPipeline for CheckinGatesCli {
             }
 
             // See comment for standard filter. Run hyper-v servicing tests on CVM runners.
-            filter.push_str(
-                " + (test(servicing) & !(test(upgrade) + test(downgrade)) & test(hyperv))",
-            );
+            filter.push_str(" + (test(servicing) & test(hyperv))");
+
+            // exclude upgrade and downgrade tests that would require 2505 artifacts
+            filter = format!("({filter}) & !test(upgrade) & !test(downgrade)");
 
             // Exclude any PCAT tests that were picked up by other filters
+            // and any Hyper-V VBS tests (currently broken due to host bug).
             if isolation_type == "snp" {
-                filter = format!("({filter}) & !test(pcat)")
+                filter = format!("({filter}) & !test(pcat) & !(test(hyperv) & test(vbs))")
             }
             filter
         };
@@ -1147,7 +1149,7 @@ impl IntoPipeline for CheckinGatesCli {
                 label: "x64-windows-amd-snp",
                 target: CommonTriple::X86_64_WINDOWS_MSVC,
                 resolve_vmm_tests_artifacts: vmm_tests_artifacts_windows_amd_snp_x86,
-                nextest_filter_expr: format!("{} & !(test(hyperv) & test(vbs))", cvm_filter("snp")),
+                nextest_filter_expr: cvm_filter("snp"),
                 test_artifacts: cvm_x64_test_artifacts,
                 needs_prep_run: true,
             },
@@ -1172,8 +1174,7 @@ impl IntoPipeline for CheckinGatesCli {
                 label: "aarch64-windows",
                 target: CommonTriple::AARCH64_WINDOWS_MSVC,
                 resolve_vmm_tests_artifacts: vmm_tests_artifacts_windows_aarch64,
-                nextest_filter_expr:
-                    "all() & !(test(servicing) & (test(upgrade) + test(downgrade))".to_string(),
+                nextest_filter_expr: "all() & !test(upgrade) & !test(downgrade)".to_string(),
                 test_artifacts: vec![
                     KnownTestArtifacts::Alpine323Aarch64Vhd,
                     KnownTestArtifacts::Ubuntu2404ServerAarch64Vhd,
