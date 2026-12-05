@@ -134,6 +134,23 @@ impl OverlayPageRegister {
     }
 }
 
+/// Writes `contents` to the reference TSC page.
+///
+/// A VP may be reading the page. It trusts the scale and offset when it reads
+/// the same valid sequence before and after them, so write them under the
+/// invalid sequence and publish the valid one last.
+fn publish_reference_tsc_page(page: &OverlayPage, contents: hvdef::HvReferenceTscPage) {
+    let sequence = contents.tsc_sequence.to_le_bytes();
+    let unpublished = hvdef::HvReferenceTscPage {
+        tsc_sequence: hvdef::HV_REFERENCE_TSC_SEQUENCE_INVALID,
+        ..contents
+    };
+    page.restore_page(zerocopy::transmute_ref!(&unpublished));
+    // Storing one byte publishes the sequence atomically.
+    assert_eq!(sequence[1..], [0; 3]);
+    page[0].store(sequence[0], Ordering::Release);
+}
+
 /// Returns whether `reg` is a SynIC or synthetic timer register, which
 /// [`hv1_emulator::synic::ProcessorSynic`] implements.
 fn is_synic_reg(reg: HvArm64RegisterName) -> bool {
@@ -314,8 +331,10 @@ impl SetVpRegisters for HvfHypercallHandler<'_, '_> {
                     reg.write(value.as_u64(), &self.vp.partition.guest_memory)
                         .map_err(|e| (e, i))?;
                     if reg.enabled() {
-                        let page = self.vp.partition.reference_clock.tsc_page();
-                        reg.page.restore_page(zerocopy::transmute_ref!(&page));
+                        publish_reference_tsc_page(
+                            &reg.page,
+                            self.vp.partition.reference_clock.tsc_page(),
+                        );
                     }
                 }
                 HvArm64RegisterName::SyncContext => {
@@ -462,6 +481,8 @@ impl SignalEvent for HvfHypercallHandler<'_, '_> {
 mod tests {
     use super::*;
     use guestmem::GuestMemory;
+    use zerocopy::FromZeros;
+    use zerocopy::IntoBytes;
 
     #[test]
     fn validate_target_accepts_self_and_rejects_foreign_vp_or_higher_vtl() {
@@ -525,6 +546,20 @@ mod tests {
         assert_eq!(reg.write(0x1001, &gm), Ok(()));
         gm.read_at(0x1000, &mut buf).unwrap();
         assert_eq!(buf, [0x55u8; 64]);
+    }
+
+    #[test]
+    fn reference_tsc_page_is_published_whole() {
+        let contents = || hvdef::HvReferenceTscPage {
+            tsc_sequence: 1,
+            tsc_scale: 0x6aaa_aaaa_aaaa_aaaa,
+            tsc_offset: -12345,
+            ..FromZeros::new_zeroed()
+        };
+        let page = OverlayPage::default();
+        publish_reference_tsc_page(&page, contents());
+        let published: Vec<u8> = page.iter().map(|b| b.load(Ordering::Relaxed)).collect();
+        assert_eq!(published, contents().as_bytes());
     }
 
     #[test]
