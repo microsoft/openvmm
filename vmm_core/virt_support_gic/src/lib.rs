@@ -19,6 +19,8 @@ const FIRST_SPECIAL_INTID: u32 = 1020;
 
 /// The number of implemented priority bits, reported via
 /// `ICC_CTLR_EL1.PRIbits`. The low bits of every priority are RAZ/WI.
+///
+/// The guest can change one bit fewer; see [`priority_from_guest`].
 const PRIORITY_BITS: u32 = 5;
 const PRIORITY_MASK: u8 = !0 << (8 - PRIORITY_BITS);
 /// The minimum binary point values for the implemented priority bits.
@@ -43,10 +45,35 @@ fn highest_priority(priority: &[u8], intids: impl IntoIterator<Item = u32>) -> O
         .min_by_key(|&(_, priority)| priority)
 }
 
+/// Converts a priority that the guest writes into the one the GIC holds.
+///
+/// The guest makes Non-secure accesses to a GIC with two Security states, so
+/// it works with the Non-secure half of the priority range, shifted left by
+/// one bit. Guests depend on the whole view being consistent: Linux writes
+/// the lowest implemented bit to `ICC_PMR_EL1` and, if it reads back set,
+/// takes the priority mask to be unshifted and shifts the priorities it
+/// programs into the distributor to compensate.
+const fn priority_from_guest(value: u8) -> u8 {
+    (0x80 | (value >> 1)) & PRIORITY_MASK
+}
+
+/// The priority of an interrupt until the guest programs one: zero, the
+/// highest priority, in the guest's view.
+const RESET_PRIORITY: u8 = priority_from_guest(0);
+
+/// Converts a priority that the GIC holds into the one the guest reads.
+fn priority_to_guest(priority: u8) -> u8 {
+    (priority & PRIORITY_MASK) << 1
+}
+
 /// Handles a byte or word read of `IPRIORITYR` starting at `first_intid`.
 fn read_priorities(priority: &[u8], first_intid: usize, data: &mut [u8]) {
     match priority.get(first_intid..first_intid + data.len()) {
-        Some(priority) => data.copy_from_slice(priority),
+        Some(priority) => {
+            for (data, &priority) in data.iter_mut().zip(priority) {
+                *data = priority_to_guest(priority);
+            }
+        }
         None => data.fill(0),
     }
 }
@@ -55,7 +82,7 @@ fn read_priorities(priority: &[u8], first_intid: usize, data: &mut [u8]) {
 fn write_priorities(priority: &mut [u8], first_intid: usize, data: &[u8]) {
     if let Some(priority) = priority.get_mut(first_intid..first_intid + data.len()) {
         for (priority, &value) in priority.iter_mut().zip(data) {
-            *priority = value & PRIORITY_MASK;
+            *priority = priority_from_guest(value);
         }
     }
 }
@@ -63,7 +90,8 @@ fn write_priorities(priority: &mut [u8], first_intid: usize, data: &[u8]) {
 /// The GICv3 CPU interface (`ICC_*_EL1`) state of one VP.
 ///
 /// Only the owning VP accesses this state, through system register traps.
-/// Per-group state is indexed by `group1 as usize`.
+/// Per-group state is indexed by `group1 as usize`. Priorities are the ones
+/// the GIC holds, not the guest's view of them; see [`priority_from_guest`].
 #[derive(Debug, Inspect)]
 struct CpuInterface {
     #[inspect(hex)]
@@ -135,8 +163,11 @@ impl CpuInterface {
 
     fn read(&self, reg: SystemReg) -> Option<u64> {
         let v = match reg {
-            SystemReg::ICC_RPR_EL1 => self.running_priority().unwrap_or(IDLE_PRIORITY).into(),
-            SystemReg::ICC_PMR_EL1 => self.pmr.into(),
+            SystemReg::ICC_RPR_EL1 => self
+                .running_priority()
+                .map_or(IDLE_PRIORITY, priority_to_guest)
+                .into(),
+            SystemReg::ICC_PMR_EL1 => priority_to_guest(self.pmr).into(),
             SystemReg::ICC_BPR0_EL1 => self.bpr[0].into(),
             SystemReg::ICC_BPR1_EL1 => u64::from(if self.cbpr {
                 (self.bpr[0] + 1).min(7)
@@ -162,7 +193,7 @@ impl CpuInterface {
 
     fn write(&mut self, reg: SystemReg, value: u64) -> bool {
         match reg {
-            SystemReg::ICC_PMR_EL1 => self.pmr = value as u8 & PRIORITY_MASK,
+            SystemReg::ICC_PMR_EL1 => self.pmr = priority_from_guest(value as u8),
             SystemReg::ICC_BPR0_EL1 => self.bpr[0] = (value as u8 & 7).max(MIN_BPR0),
             SystemReg::ICC_BPR1_EL1 => {
                 // While CBPR is set, ICC_BPR0_EL1 controls both groups.
@@ -187,6 +218,7 @@ impl CpuInterface {
 
 mod gicd {
     use super::FIRST_SPECIAL_INTID;
+    use super::RESET_PRIORITY;
     use super::Redistributor;
     use super::SPURIOUS_INTID;
     use super::gicr::SharedState;
@@ -229,7 +261,8 @@ mod gicd {
         enable: Vec<u32>,
         #[inspect(iter_by_index)]
         cfg: Vec<u32>,
-        /// Indexed by INTID; the SGI and PPI entries are unused.
+        /// Indexed by INTID; the SGI and PPI entries are unused. As held by
+        /// the GIC; see [`super::priority_from_guest`].
         #[inspect(iter_by_index)]
         priority: Vec<u8>,
         #[inspect(iter_by_index)]
@@ -282,7 +315,7 @@ mod gicd {
                     active: vec![0; n],
                     enable: vec![0; n],
                     cfg: vec![0; n * 2],
-                    priority: vec![0; n * 32],
+                    priority: vec![RESET_PRIORITY; n * 32],
                     route: vec![0; n * 64],
                     target: vec![0; n * 32],
                     enable_grp0: false,
@@ -830,6 +863,7 @@ mod gicd {
 
 mod gicr {
     use super::CpuInterface;
+    use super::RESET_PRIORITY;
     use super::highest_priority;
     use super::intids;
     use super::read_priorities;
@@ -1113,7 +1147,7 @@ mod gicr {
                     active: 0,
                     enable: 0,
                     ppi_cfg: 0,
-                    priority: [0; 32],
+                    priority: [RESET_PRIORITY; 32],
                     sleep: false,
                 }),
             });
@@ -1305,14 +1339,14 @@ mod tests {
         assert!(mmio_write(
             &distributor,
             gicd_word,
-            &0x10203048u32.to_le_bytes()
+            &0x10203040u32.to_le_bytes()
         ));
         assert!(mmio_write(&distributor, gicd_word + 3, &[0x40]));
         assert!(mmio_write(&distributor, gicd_word + 7, &[0x50]));
 
         let mut word = [0u8; 4];
         assert!(distributor.read(gicd_word, &mut word));
-        assert_eq!(u32::from_le_bytes(word), 0x40203048);
+        assert_eq!(u32::from_le_bytes(word), 0x40203040);
 
         let mut byte = [0u8; 1];
         assert!(distributor.read(gicd_word + 3, &mut byte));
@@ -1324,13 +1358,13 @@ mod tests {
         assert!(mmio_write(
             &distributor,
             sgi_priority(8),
-            &0xa8b0c0d0u32.to_le_bytes()
+            &0xa0b0c0d0u32.to_le_bytes()
         ));
         assert!(mmio_write(&distributor, sgi_priority(8), &[0x30]));
         assert!(mmio_write(&distributor, sgi_priority(27), &[0x60]));
 
         assert!(distributor.read(sgi_priority(8), &mut word));
-        assert_eq!(u32::from_le_bytes(word), 0xa8b0c030);
+        assert_eq!(u32::from_le_bytes(word), 0xa0b0c030);
         assert!(distributor.read(sgi_priority(8), &mut byte));
         assert_eq!(byte, [0x30]);
         assert!(distributor.read(sgi_priority(27), &mut byte));
@@ -1338,13 +1372,14 @@ mod tests {
     }
 
     #[test]
-    fn priorities_and_pmr_implement_five_bits() {
+    fn guest_sees_the_non_secure_view_of_five_priority_bits() {
         let (distributor, mut gicr) = spi(39, false);
         let mut byte = [0u8; 1];
 
+        // The guest can change all the implemented bits but the lowest.
         assert!(mmio_write(&distributor, sgi_priority(3), &[0xff]));
         assert!(distributor.read(sgi_priority(3), &mut byte));
-        assert_eq!(byte, [0xf8]);
+        assert_eq!(byte, [0xf0]);
 
         let spi_priority = u64::from(GicdRegister::IPRIORITYR.start) + 39;
         assert!(mmio_write(&distributor, spi_priority, &[0x27]));
@@ -1354,12 +1389,26 @@ mod tests {
         set_sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1, 0xff);
         assert_eq!(
             sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1),
-            0xf8
+            0xf0
         );
         assert_eq!(
             (sysreg(&distributor, &mut gicr, SystemReg::ICC_CTLR_EL1) >> 8) & 7,
             u64::from(PRIORITY_BITS - 1)
         );
+
+        // Linux writes the lowest implemented bit to the priority mask to
+        // learn whether the mask uses the same view as the distributor.
+        let lowest_bit = 1 << (8 - PRIORITY_BITS);
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1, lowest_bit);
+        assert_eq!(sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1), 0);
+
+        // The mask and the priorities compare as the guest wrote them.
+        assert!(mmio_write(&distributor, spi_priority, &[0xc0]));
+        distributor.set_pending(39, true);
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1, 0xc0);
+        assert!(!distributor.irq_pending(&gicr));
+        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_PMR_EL1, 0xd0);
+        assert!(distributor.irq_pending(&gicr));
         set_sysreg(&distributor, &mut gicr, SystemReg::ICC_BPR1_EL1, 0);
         assert_eq!(
             sysreg(&distributor, &mut gicr, SystemReg::ICC_BPR1_EL1),
@@ -1508,9 +1557,10 @@ mod tests {
 
         gicr.raise(4);
         assert_eq!(ack(&distributor, &mut gicr, true), 4);
+        let active_bit = |priority| 1 << (priority_from_guest(priority) >> (8 - PRIORITY_BITS));
         assert_eq!(
             sysreg(&distributor, &mut gicr, SystemReg::ICC_AP1R0_EL1),
-            1 << (0x20 >> 3)
+            active_bit(0x20)
         );
         assert_eq!(sysreg(&distributor, &mut gicr, SystemReg::ICC_AP0R0_EL1), 0);
 
@@ -1522,12 +1572,22 @@ mod tests {
         );
 
         // Restoring active priorities restores the running priority.
-        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_AP1R0_EL1, 1 << 2);
+        set_sysreg(
+            &distributor,
+            &mut gicr,
+            SystemReg::ICC_AP1R0_EL1,
+            active_bit(0x10),
+        );
         assert_eq!(
             sysreg(&distributor, &mut gicr, SystemReg::ICC_RPR_EL1),
             0x10
         );
-        set_sysreg(&distributor, &mut gicr, SystemReg::ICC_AP1R0_EL1, 1 << 4);
+        set_sysreg(
+            &distributor,
+            &mut gicr,
+            SystemReg::ICC_AP1R0_EL1,
+            active_bit(0x20),
+        );
 
         eoi(&distributor, &mut gicr, 4);
         assert_eq!(sysreg(&distributor, &mut gicr, SystemReg::ICC_AP1R0_EL1), 0);
