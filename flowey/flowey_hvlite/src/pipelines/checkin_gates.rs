@@ -1039,16 +1039,12 @@ impl IntoPipeline for CheckinGatesCli {
             // we will exclude these tests from running in the internal mirror.
             // Our standard runners also need to be updated to run Hyper-V
             // servicing tests.
-            match backend_hint {
-                PipelineBackendHint::Ado => {
-                    filter.push_str(
-                        " & !(test(servicing) & (test(upgrade) + test(downgrade) + test(hyperv)))",
-                    );
-                }
-                _ => {
-                    filter.push_str(" & !(test(servicing) & test(hyperv))");
-                }
-            }
+            //
+            // Disabling servicing tests requiring 2505 artifacts since they have expired.
+            filter.push_str(
+                " & !(test(servicing) & (test(upgrade) + test(downgrade) + test(hyperv)))",
+            );
+
             filter
         };
 
@@ -1075,20 +1071,15 @@ impl IntoPipeline for CheckinGatesCli {
             }
 
             // See comment for standard filter. Run hyper-v servicing tests on CVM runners.
-            match backend_hint {
-                PipelineBackendHint::Ado => {
-                    filter.push_str(
-                        " + (test(servicing) & !(test(upgrade) + test(downgrade)) & test(hyperv))",
-                    );
-                }
-                _ => {
-                    filter.push_str(" + (test(servicing) & test(hyperv))");
-                }
-            }
+            filter.push_str(" + (test(servicing) & test(hyperv))");
+
+            // exclude upgrade and downgrade tests that would require 2505 artifacts
+            filter = format!("({filter}) & !test(upgrade) & !test(downgrade)");
 
             // Exclude any PCAT tests that were picked up by other filters
+            // and any Hyper-V VBS tests (currently broken due to host bug).
             if isolation_type == "snp" {
-                filter = format!("({filter}) & !test(pcat)")
+                filter = format!("({filter}) & !test(pcat) & !(test(hyperv) & test(vbs))")
             }
             filter
         };
@@ -1183,7 +1174,7 @@ impl IntoPipeline for CheckinGatesCli {
                 label: "aarch64-windows",
                 target: CommonTriple::AARCH64_WINDOWS_MSVC,
                 resolve_vmm_tests_artifacts: vmm_tests_artifacts_windows_aarch64,
-                nextest_filter_expr: "all()".to_string(),
+                nextest_filter_expr: "all() & !test(upgrade) & !test(downgrade)".to_string(),
                 test_artifacts: vec![
                     KnownTestArtifacts::Alpine323Aarch64Vhd,
                     KnownTestArtifacts::Ubuntu2404ServerAarch64Vhd,
