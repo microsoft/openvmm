@@ -136,9 +136,8 @@ impl VirtioDevice for VirtioPlan9Device {
         Some(state)
     }
 
-    async fn reset(&mut self) -> anyhow::Result<()> {
+    async fn reset(&mut self) {
         self.worker.task().fs.reset();
-        Ok(())
     }
 }
 

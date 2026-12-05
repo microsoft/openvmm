@@ -697,18 +697,17 @@ impl VirtioDevice for VhostVsockDevice {
         }
     }
 
-    async fn reset(&mut self) -> anyhow::Result<()> {
+    async fn reset(&mut self) {
         self.stop_running();
         for index in [RX_QUEUE, TX_QUEUE] {
             if self.queues[index as usize].is_some() {
-                self.backend.get_vring_base(index)?;
+                let _ = self.backend.get_vring_base(index);
                 self.backend.unbind_vring_events(index);
             }
         }
         self.queues = [const { None }; QUEUE_COUNT];
         self.negotiated_features = VirtioDeviceFeatures::new();
         self.features_set = false;
-        Ok(())
     }
 }
 

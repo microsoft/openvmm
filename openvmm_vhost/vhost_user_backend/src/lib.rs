@@ -120,8 +120,8 @@ impl VhostUserDeviceServer {
         let result = self.handle_connection(driver, &socket).await;
         self.control.reset();
         self.stop_all_queues().await;
-        let reset = self.device.reset().await;
-        result.and(reset)
+        self.device.reset().await;
+        result
     }
 
     /// Handle a single client connection's message loop.
@@ -181,7 +181,6 @@ impl VhostUserDeviceServer {
                     VhostUserRequestCode::SET_FEATURES
                         | VhostUserRequestCode::SET_PROTOCOL_FEATURES
                         | VhostUserRequestCode::SET_BACKEND_REQ_FD
-                        | VhostUserRequestCode::RESET_DEVICE
                 ) {
                     // Without a NACK the frontend would continue using features
                     // the device rejected. End the session instead.
@@ -551,11 +550,7 @@ impl VhostUserDeviceServer {
             VhostUserRequestCode::RESET_DEVICE => {
                 self.control.reset();
                 self.stop_all_queues().await;
-                self.device.reset().await?;
-                anyhow::ensure!(
-                    !self.control.needs_reset(),
-                    "device still needs reset after queue shutdown and reset"
-                );
+                self.device.reset().await;
                 state.reset(&self.device.traits());
                 maybe_ack(socket, hdr, state).await?;
             }
@@ -913,10 +908,9 @@ mod tests {
             })
         }
 
-        async fn reset(&mut self) -> anyhow::Result<()> {
+        async fn reset(&mut self) {
             self.started_queues.clear();
             self.stopped_queues.clear();
-            Ok(())
         }
     }
 
@@ -1458,7 +1452,7 @@ mod tests {
                 VirtioDevice::stop_queue(&mut self.inner, idx).await
             }
 
-            async fn reset(&mut self) -> anyhow::Result<()> {
+            async fn reset(&mut self) {
                 self.log.lock().push("reset");
                 VirtioDevice::reset(&mut self.inner).await
             }

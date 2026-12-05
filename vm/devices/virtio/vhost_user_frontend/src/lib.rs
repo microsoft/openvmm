@@ -735,7 +735,7 @@ impl VirtioDevice for VhostUserFrontend {
         })
     }
 
-    async fn reset(&mut self) -> anyhow::Result<()> {
+    async fn reset(&mut self) {
         let mut failure = None;
         // Stop every ring that may have started, including incomplete setup.
         for idx in 0..self.queues.len() {
@@ -804,10 +804,12 @@ impl VirtioDevice for VhostUserFrontend {
             failure.get_or_insert(error);
         }
         if let Some(e) = failure {
+            tracelimit::warn_ratelimited!(
+                error = &*e as &dyn std::error::Error,
+                "vhost-user device reset failed"
+            );
             self.control.request_reset();
-            return Err(e);
         }
-        Ok(())
     }
 
     fn supports_save_restore(&self) -> bool {
@@ -1443,7 +1445,6 @@ mod tests {
         started_queues: Vec<u16>,
         accepted: Option<VirtioDeviceFeatures>,
         config: Arc<AtomicU32>,
-        reject_next_reset: bool,
         reject_next_queue_start: bool,
     }
 
@@ -1460,7 +1461,6 @@ mod tests {
                 started_queues: Vec::new(),
                 accepted: None,
                 config: Arc::default(),
-                reject_next_reset: false,
                 reject_next_queue_start: false,
             }
         }
@@ -1527,15 +1527,10 @@ mod tests {
             }
         }
 
-        async fn reset(&mut self) -> anyhow::Result<()> {
-            anyhow::ensure!(
-                !std::mem::take(&mut self.reject_next_reset),
-                "rejected reset"
-            );
+        async fn reset(&mut self) {
             self.started_queues.clear();
             self.accepted = None;
             self.config.store(0, Ordering::Relaxed);
-            Ok(())
         }
     }
 
@@ -1585,29 +1580,9 @@ mod tests {
         assert_eq!(traits.max_queues, 2);
 
         // Reset.
-        frontend.reset().await.unwrap();
+        frontend.reset().await;
         assert!(frontend.supports_save_restore());
 
-        drop(frontend);
-        backend_task.await;
-    }
-
-    #[async_test]
-    async fn backend_rejects_reset_device(driver: DefaultDriver) {
-        use virtio::transport::{DeviceControlRequest, RemoteDeviceControl};
-
-        let mut device = MockBackendDevice::new();
-        device.reject_next_reset = true;
-        let (mut frontend, _, backend_task) =
-            setup_frontend_backend_with_device(&driver, device).await;
-        let transport = RemoteDeviceControl::new(frontend.control.clone());
-        let error = frontend.reset().await.unwrap_err();
-        assert!(format!("{error:#}").contains("backend returned error in ACK"));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(matches!(
-            transport.poll_request(&mut cx),
-            std::task::Poll::Ready(DeviceControlRequest::NeedsReset)
-        ));
         drop(frontend);
         backend_task.await;
     }
@@ -1634,7 +1609,7 @@ mod tests {
         assert!(!frontend.mem_table_sent);
         assert!(frontend.accept_features(rejected).await.is_err());
         assert_eq!(read_u32(&mut frontend, 0).await, 1);
-        frontend.reset().await.unwrap();
+        frontend.reset().await;
         assert_eq!(read_u32(&mut frontend, 0).await, 0);
         frontend.accept_features(selected).await.unwrap();
         assert_eq!(read_u32(&mut frontend, 0).await, 1);
@@ -2190,7 +2165,7 @@ mod tests {
                 marker = reached => assert_eq!(marker, Some(())),
             }
             release.send(());
-            reset.await.unwrap();
+            reset.await;
         }
         assert!(
             frontend
@@ -2264,7 +2239,8 @@ mod tests {
             assert!(transport.needs_reset());
             assert_eq!(frontend.queues[0].started, disconnect_backend);
             assert_eq!(frontend.queues[0].params.is_some(), disconnect_backend);
-            assert!(frontend.reset().await.is_err());
+            frontend.reset().await;
+            assert!(transport.needs_reset());
             assert_eq!(frontend.queues[0].started, disconnect_backend);
             assert_eq!(frontend.queues[0].params.is_some(), disconnect_backend);
             drop(frontend);
@@ -2330,7 +2306,7 @@ mod tests {
         assert_eq!(features.into_bits(), 1);
         frontend.accept_features(features).await.unwrap();
         frontend.accept_features(features).await.unwrap();
-        frontend.reset().await.unwrap();
+        frontend.reset().await;
         frontend.accept_features(features).await.unwrap();
         drop(frontend);
         backend_task.await;
@@ -2480,7 +2456,7 @@ mod tests {
             .await
             .expect("start_queue failed");
 
-        frontend.reset().await.unwrap();
+        frontend.reset().await;
 
         assert!(frontend.accepted_features.is_none());
         assert!(!frontend.queues[0].started);
@@ -2628,9 +2604,8 @@ mod tests {
             }
         }
 
-        async fn reset(&mut self) -> anyhow::Result<()> {
+        async fn reset(&mut self) {
             self.started_queues.clear();
-            Ok(())
         }
     }
 

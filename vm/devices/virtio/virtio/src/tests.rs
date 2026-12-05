@@ -1380,7 +1380,6 @@ struct TestDevice {
 
 #[derive(Clone, Copy)]
 enum ResetFault {
-    Error,
     RequestReset,
     QueueShutdown,
 }
@@ -1514,15 +1513,13 @@ impl VirtioDevice for TestDevice {
         Some(state)
     }
 
-    async fn reset(&mut self) -> anyhow::Result<()> {
+    async fn reset(&mut self) {
         self.workers.clear();
         match self.next_reset_fault.take() {
-            Some(ResetFault::Error) => anyhow::bail!("injected reset failure"),
             Some(ResetFault::RequestReset) => self.config.control.request_reset(),
             Some(ResetFault::QueueShutdown) => panic!("queue shutdown was skipped"),
             None => (),
         }
-        Ok(())
     }
 
     fn supports_save_restore(&self) -> bool {
@@ -1759,9 +1756,8 @@ fn mmio_config_test_device(
 }
 
 #[async_test]
-async fn failed_reset_or_request_during_reset_survives_status_completion(driver: DefaultDriver) {
+async fn request_during_reset_survives_status_completion(driver: DefaultDriver) {
     for (fault, already_sticky) in [
-        (ResetFault::Error, false),
         (ResetFault::RequestReset, false),
         (ResetFault::RequestReset, true),
         (ResetFault::QueueShutdown, true),
@@ -1892,9 +1888,8 @@ impl VirtioDevice for NegotiatingDevice {
         None
     }
 
-    async fn reset(&mut self) -> anyhow::Result<()> {
+    async fn reset(&mut self) {
         self.accepted = 0;
-        Ok(())
     }
 
     fn supports_save_restore(&self) -> bool {
@@ -5045,9 +5040,8 @@ impl VirtioDevice for PartialFailTestDevice {
         self.stopped.push(idx);
         None
     }
-    async fn reset(&mut self) -> anyhow::Result<()> {
+    async fn reset(&mut self) {
         self.reset_count += 1;
-        Ok(())
     }
 }
 

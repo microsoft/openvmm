@@ -165,8 +165,8 @@ pub trait VirtioDevice: InspectMut + Send {
     ///
     /// Called after all queues have been stopped on guest-initiated reset.
     /// Default: no-op.
-    fn reset(&mut self) -> impl Future<Output = anyhow::Result<()>> + Send {
-        async { Ok(()) }
+    fn reset(&mut self) -> impl Future<Output = ()> + Send {
+        async {}
     }
 
     /// Whether the device supports save/restore.
@@ -237,7 +237,7 @@ pub trait DynVirtioDevice: InspectMut + Send {
     ) -> Pin<Box<dyn Future<Output = Option<QueueState>> + Send + '_>>;
 
     /// Reset device-internal state.
-    fn reset(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
+    fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 
     /// Whether the device supports save/restore.
     fn supports_save_restore(&self) -> bool;
@@ -313,7 +313,7 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
         Box::pin(VirtioDevice::stop_queue(self, idx))
     }
 
-    fn reset(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+    fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(VirtioDevice::reset(self))
     }
 

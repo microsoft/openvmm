@@ -185,9 +185,8 @@ impl VirtioDevice for Device {
         Ok(())
     }
 
-    async fn reset(&mut self) -> anyhow::Result<()> {
+    async fn reset(&mut self) {
         self.accepted_features = VirtioDeviceFeatures::new();
-        Ok(())
     }
 
     fn set_shared_memory_address(&mut self, address: Option<u64>) {

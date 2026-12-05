@@ -494,7 +494,7 @@ impl TestHarness {
     async fn disable(&mut self) {
         self.device.stop_queue(0).await;
         self.device.stop_queue(1).await;
-        self.device.reset().await.unwrap();
+        self.device.reset().await;
     }
 
     /// Reset memory layout tracking for a fresh enable cycle.

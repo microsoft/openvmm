@@ -473,9 +473,8 @@ impl VirtioDevice for Device {
         None
     }
 
-    async fn reset(&mut self) -> anyhow::Result<()> {
+    async fn reset(&mut self) {
         self.pairs.fill_with(|| QueuePairState::Empty);
-        Ok(())
     }
 
     fn supports_save_restore(&self) -> bool {
