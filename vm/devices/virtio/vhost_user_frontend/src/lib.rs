@@ -728,7 +728,6 @@ impl VirtioDevice for VhostUserFrontend {
                 "backend request drain failed during stop_queue"
             );
             self.control.request_reset();
-            return None;
         }
         Some(QueueState {
             avail_index,
@@ -2228,7 +2227,10 @@ mod tests {
         use virtio::transport::RemoteDeviceControl;
 
         for disconnect_backend in [false, true] {
-            let (mut frontend, memory, backend) = setup_frontend_backend(&driver).await;
+            let device = SaveRestoreMockDevice::new(false, 100, 999);
+            let (mut frontend, memory, backend) =
+                setup_frontend_backend_with_device(&driver, device).await;
+            memory.write_at(0x2002, &77u16.to_le_bytes()).unwrap();
             let mut backend = Some(backend);
             let transport = RemoteDeviceControl::new(frontend.control.clone());
             let features = VirtioDeviceFeatures::new();
@@ -2251,7 +2253,14 @@ mod tests {
                 );
                 task.cancel().await;
             }
-            assert!(frontend.stop_queue(0).await.is_none());
+            let state = frontend.stop_queue(0).await;
+            if disconnect_backend {
+                assert!(state.is_none());
+            } else {
+                let state = state.expect("failed drain must preserve stopped queue progress");
+                assert_eq!(state.avail_index, 100);
+                assert_eq!(state.used_index, 77);
+            }
             assert!(transport.needs_reset());
             assert_eq!(frontend.queues[0].started, disconnect_backend);
             assert_eq!(frontend.queues[0].params.is_some(), disconnect_backend);
