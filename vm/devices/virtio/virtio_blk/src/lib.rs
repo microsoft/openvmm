@@ -553,15 +553,20 @@ async fn process_request(
             }
         }
         Err(status) => {
-            if let Err(err) = write_status_byte(mem, &work, status) {
-                tracelimit::error_ratelimited!(
-                    error = &err as &dyn std::error::Error,
-                    "failed to write error status byte"
-                );
-            }
+            // The trailing status byte does not initialize preceding read data.
+            let bytes_written = match write_status_byte(mem, &work, status) {
+                Ok(()) => u32::from(work.get_payload_length(true) == 1),
+                Err(err) => {
+                    tracelimit::error_ratelimited!(
+                        error = &err as &dyn std::error::Error,
+                        "failed to write error status byte"
+                    );
+                    0
+                }
+            };
             IoCompletion {
                 work,
-                bytes_written: 1, // just the status byte
+                bytes_written,
                 stat: IoStat::Error,
                 bounced: false,
             }
