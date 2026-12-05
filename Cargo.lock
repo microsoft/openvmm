@@ -9561,6 +9561,7 @@ version = "0.0.0"
 name = "underhill_config"
 version = "0.0.0"
 dependencies = [
+ "crypto",
  "guid",
  "inspect",
  "mesh",
