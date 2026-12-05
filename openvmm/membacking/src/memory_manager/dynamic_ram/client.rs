@@ -4,6 +4,7 @@
 //! Local and remote access to the serialized dynamic RAM owner.
 
 use crate::region_manager::RegionManagerClient;
+use inspect::Inspect;
 use mesh::MeshPayload;
 use mesh::error::RemoteError;
 use mesh::rpc::Rpc;
@@ -65,9 +66,11 @@ pub(crate) enum RamRequest {
 /// The caller must enforce any device-specific address limits and stop guest
 /// use before unplugging. Linux retains the VA, so ordinary accesses can
 /// repopulate discarded pages.
-#[derive(Debug, Clone, MeshPayload)]
+#[derive(Debug, Clone, MeshPayload, Inspect)]
 pub struct DynamicRamClient {
+    #[inspect(skip)]
     granule: u64,
+    #[inspect(flatten, send = "RamRequest::Inspect")]
     control: RamControl,
 }
 
@@ -143,11 +146,5 @@ impl RpcSend for &RamControl {
 
     fn send_rpc(self, request: RamRequest) {
         self.0.send_ram(request);
-    }
-}
-
-impl inspect::Inspect for DynamicRamClient {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.control.send_rpc(RamRequest::Inspect(req.defer()));
     }
 }
