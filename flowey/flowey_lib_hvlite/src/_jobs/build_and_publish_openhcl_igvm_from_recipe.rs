@@ -113,7 +113,6 @@ impl FlowNode for Node {
                         ctx.reqv(|v| crate::build_vmfirmwareigvm_dll::Request {
                             arch: recipe.common_arch(),
                             openhcl_igvm: built_igvm.clone(),
-                            resource_id: crate::build_vmfirmwareigvm_dll::SNP_RESOURCE_ID,
                             dll_version: ReadVar::from_static(
                                 crate::build_vmfirmwareigvm_dll::UNUSED_DLL_VERSION,
                             ),

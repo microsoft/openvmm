@@ -84,6 +84,29 @@ fn expected_ak_cert_hex() -> String {
     hex
 }
 
+#[cfg(windows)]
+pub(super) async fn read_windows_attestation_report(
+    agent: &PipetteClient,
+    probe: &Path,
+) -> anyhow::Result<openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase> {
+    use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase;
+    use zerocopy::FromBytes;
+
+    let guest_path = TPM_GUEST_TESTS_WINDOWS_GUEST_PATH;
+    TpmGuestTests::send_tpm_guest_tests(agent, probe, guest_path, OsFlavor::Windows).await?;
+    let report_path = format!("{guest_path}.report");
+    let sh = agent.windows_shell();
+    cmd!(sh, "{guest_path} report --output-file {report_path}")
+        .run()
+        .await?;
+
+    let bytes = agent.read_file(&report_path).await?;
+    IgvmAttestRequestBase::read_from_prefix(&bytes)
+        .ok()
+        .map(|(request, _)| request)
+        .context("truncated guest attestation report")
+}
+
 struct TpmGuestTests<'a> {
     os_flavor: OsFlavor,
     guest_binary_path: String,

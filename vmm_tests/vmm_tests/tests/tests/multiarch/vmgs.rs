@@ -2,15 +2,21 @@
 // Licensed under the MIT License.
 
 use petri::CommandError;
+#[cfg(windows)]
+use petri::IsolationType;
 use petri::PetriGuestStateLifetime;
 use petri::PetriVmBuilder;
 use petri::PetriVmmBackend;
 use petri::ResolvedArtifact;
 use petri::run_host_cmd;
 use petri_artifacts_common::tags::IsVmgsTool;
+#[cfg(windows)]
+use petri_artifacts_vmm_test::artifacts::guest_tools::TPM_GUEST_TESTS_WINDOWS_X64;
+#[cfg(windows)]
+use petri_artifacts_vmm_test::artifacts::openhcl_igvm::LATEST_CVM_X64 as CVM_IGVM;
 use petri_artifacts_vmm_test::artifacts::test_vmgs::VMGS_WITH_BOOT_ENTRY;
 #[cfg(windows)]
-use petri_artifacts_vmm_test::artifacts::vmfw_dll::LATEST_CVM_X64;
+use petri_artifacts_vmm_test::artifacts::vmfw_dll::LATEST_CVM_X64 as CVM_FIRMWARE_DLL;
 use petri_artifacts_vmm_test::artifacts::vmgstool::VMGSTOOL_DEV_NATIVE;
 use petri_artifacts_vmm_test::artifacts::vmgstool::VMGSTOOL_NATIVE;
 use std::path::Path;
@@ -155,59 +161,191 @@ async fn vmgstool_create<T: PetriVmmBackend>(
 /// Verifies `copy-igvmfile` by booting OpenHCL from the resulting VMGS.
 #[cfg(windows)]
 #[vmm_test(
-    hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped))[VMGSTOOL_NATIVE, LATEST_CVM_X64],
+    hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped))[
+        VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM, TPM_GUEST_TESTS_WINDOWS_X64
+    ],
+    hyperv_openhcl_uefi_x64[tdx](vhd(windows_datacenter_core_2025_x64_prepped))[
+        VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM, TPM_GUEST_TESTS_WINDOWS_X64
+    ],
 )]
 async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
     config: PetriVmBuilder<T>,
-    (vmgstool, vmfw_dll): (
+    (vmgstool, firmware_dll, igvm, tpm_guest_tests): (
         ResolvedArtifact<impl IsVmgsTool>,
-        ResolvedArtifact<LATEST_CVM_X64>,
+        ResolvedArtifact<CVM_FIRMWARE_DLL>,
+        ResolvedArtifact<CVM_IGVM>,
+        ResolvedArtifact<TPM_GUEST_TESTS_WINDOWS_X64>,
     ),
 ) -> Result<(), anyhow::Error> {
-    const VMGS_HEADROOM: u64 = 64 * 1024 * 1024;
-
-    // The DLL bounds the IGVM size; reserve space for metadata and other guest state.
-    let firmware_dll_size = fs_err::metadata(vmfw_dll.get())?.len();
-    let vmgs_capacity = firmware_dll_size
-        .checked_add(VMGS_HEADROOM)
-        .and_then(|size| size.checked_next_multiple_of(1024 * 1024))
-        .ok_or_else(|| anyhow::anyhow!("firmware DLL is too large to size the VMGS"))?;
-    tracing::info!(firmware_dll_size, vmgs_capacity, "sizing VMGS for firmware");
-
     let temp_dir = tempfile::tempdir()?;
     let vmgs_path = temp_dir.path().join("test.vmgs");
-    let vmgstool_path = vmgstool.get();
+    let expected = {
+        let igvm = fs_err::read(igvm.get())?;
+        create_vmgs_with_openhcl(vmgstool.get(), &vmgs_path, firmware_dll.get(), &igvm).await?;
+        FirmwareIdentity::from_igvm(&igvm, config.isolation())?
+    };
 
-    let mut cmd = Command::new(vmgstool_path);
-    cmd.arg("create")
-        .arg("--filepath")
-        .arg(&vmgs_path)
-        .arg("--file-size")
-        .arg(vmgs_capacity.to_string());
-    run_host_cmd(cmd).await?;
-
-    let mut cmd = Command::new(vmgstool_path);
-    cmd.arg("copy-igvmfile")
-        .arg("--filepath")
-        .arg(&vmgs_path)
-        .arg("--data-path")
-        .arg(vmfw_dll.get())
-        .arg("--resource-code")
-        .arg("SNP");
-    run_host_cmd(cmd).await?;
-
-    let (mut vm, agent) = config
+    let (vm, agent) = config
         .with_openhcl_from_vmgs()
+        .with_tpm(true)
+        .with_tpm_state_persistence(true)
         .with_guest_state_lifetime(PetriGuestStateLifetime::Disk)
         .with_persistent_vmgs(&vmgs_path)
         .run()
         .await?;
 
-    // TODO: Verify that OpenHCL booted the copied payload rather than inbox firmware.
-    vm.test_inspect_openhcl().await?;
+    let report = super::tpm::read_windows_attestation_report(&agent, tpm_guest_tests.get()).await?;
+    assert_eq!(
+        FirmwareIdentity::from_report(&report)?,
+        expected,
+        "running firmware identity does not match the VMGS image"
+    );
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;
 
+    Ok(())
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum FirmwareIdentity {
+    Snp {
+        measurement: [u8; 48],
+        id_key_digest: [u8; 48],
+    },
+    Tdx {
+        mrtd: [u8; 48],
+    },
+}
+
+#[cfg(windows)]
+impl FirmwareIdentity {
+    fn from_igvm(bytes: &[u8], isolation: Option<IsolationType>) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use igvm::IgvmPlatformHeader;
+
+        let igvm = igvm::IgvmFile::new_from_binary(bytes, None).context("parsing the CVM IGVM")?;
+        match isolation {
+            Some(IsolationType::Snp) => Self::from_snp_id_block(&igvm),
+            Some(IsolationType::Tdx) => {
+                let mask = igvm
+                    .platforms()
+                    .iter()
+                    .find_map(|IgvmPlatformHeader::SupportedPlatform(p)| {
+                        (p.platform_type == igvm::IsolationType::Tdx.into())
+                            .then_some(p.compatibility_mask)
+                    })
+                    .context("CVM IGVM has no TDX platform")?;
+                let mrtd = igvm::measurement::generate_tdx_measurement(igvm.directives(), mask)
+                    .context("computing the CVM IGVM's TDX launch measurement")?;
+                Ok(Self::Tdx { mrtd })
+            }
+            _ => anyhow::bail!("expected SNP or TDX isolation, got {isolation:?}"),
+        }
+    }
+
+    fn from_snp_id_block(igvm: &igvm::IgvmFile) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use igvm::IgvmDirectiveHeader;
+        use sha2::Digest;
+        use x86defs::snp::SnpPspIdAuthPublicKey;
+        use zerocopy::FromZeros;
+        use zerocopy::IntoBytes;
+
+        let mut blocks = igvm.directives().iter().filter_map(|header| match header {
+            IgvmDirectiveHeader::SnpIdBlock {
+                ld, id_public_key, ..
+            } => Some((*ld, id_public_key)),
+            _ => None,
+        });
+        let (measurement, key) = blocks.next().context("CVM IGVM has no SNP ID block")?;
+        anyhow::ensure!(
+            blocks.next().is_none(),
+            "CVM IGVM has multiple SNP ID blocks"
+        );
+
+        // The PSP hashes the padded ID_AUTH public key
+        let public_key = SnpPspIdAuthPublicKey {
+            curve: key.curve,
+            qx: key.qx,
+            qy: key.qy,
+            ..SnpPspIdAuthPublicKey::new_zeroed()
+        };
+        Ok(Self::Snp {
+            measurement,
+            id_key_digest: sha2::Sha384::digest(public_key.as_bytes()).into(),
+        })
+    }
+
+    fn from_report(
+        request: &openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestReportType;
+        use zerocopy::FromBytes;
+
+        match request.request_data.report_type {
+            IgvmAttestReportType::SNP_VM_REPORT => {
+                let report = x86defs::snp::SnpReport::read_from_bytes(&request.attestation_report)
+                    .ok()
+                    .context("invalid SNP report size")?;
+                Ok(Self::Snp {
+                    measurement: report.measurement,
+                    id_key_digest: report.id_key_digest,
+                })
+            }
+            IgvmAttestReportType::TDX_VM_REPORT => {
+                // The vTPM report field is larger than a TDREPORT so the report is padded with extra bytes
+                let (report, _) =
+                    x86defs::tdx::TdReport::read_from_prefix(&request.attestation_report)
+                        .ok()
+                        .context("truncated TDX report")?;
+                Ok(Self::Tdx {
+                    mrtd: report.td_info.td_info_base.mr_td,
+                })
+            }
+            other => anyhow::bail!("expected an SNP or TDX attestation report, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn create_vmgs_with_openhcl(
+    vmgstool: &Path,
+    vmgs_path: &Path,
+    firmware_dll: &Path,
+    igvm: &[u8],
+) -> anyhow::Result<()> {
+    const MIB: u64 = 1024 * 1024;
+    // Leave room for VMGS metadata and the state Windows writes during boot
+    let capacity = (igvm.len() as u64).next_multiple_of(MIB) + 64 * MIB;
+
+    let mut cmd = Command::new(vmgstool);
+    cmd.arg("create")
+        .arg("--filepath")
+        .arg(vmgs_path)
+        .arg("--file-size")
+        .arg(capacity.to_string());
+    run_host_cmd(cmd).await?;
+
+    let mut cmd = Command::new(vmgstool);
+    cmd.arg("copy-igvmfile")
+        .arg("--filepath")
+        .arg(vmgs_path)
+        .arg("--data-path")
+        .arg(firmware_dll)
+        .args(["--resource-code", "OPENHCL"]);
+    run_host_cmd(cmd).await?;
+
+    let disk = disk_backend::Disk::new(disk_vhd1::Vhd1Disk::open_fixed(
+        std::fs::File::open(vmgs_path)?,
+        true,
+    )?)?;
+    let mut vmgs = vmgs::Vmgs::open(disk, None).await?;
+    anyhow::ensure!(
+        vmgs.read_file(vmgs::FileId::GUEST_FIRMWARE).await? == igvm,
+        "VMGS GUEST_FIRMWARE does not match the CVM IGVM"
+    );
     Ok(())
 }
 
