@@ -49,6 +49,9 @@ pub mod fs {
     pub struct VirtioFsHandle {
         pub tag: String,
         pub fs: VirtioFsBackend,
+        /// Number of request queues, each served by its own worker thread.
+        /// `None` uses the device default.
+        pub num_request_queues: Option<u32>,
     }
 
     #[derive(MeshPayload, Default)]
