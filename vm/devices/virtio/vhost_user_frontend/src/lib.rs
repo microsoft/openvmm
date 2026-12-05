@@ -1535,7 +1535,7 @@ mod tests {
         device.traits.device_register_length = 4;
         let config = device.config.clone();
         let backend_control = VirtioDeviceControl::new();
-        let (mut frontend, _, backend_task) = setup_pair(
+        let (mut frontend, guest_memory, backend_task) = setup_pair(
             &driver,
             device,
             VhostUserConfig {
@@ -1552,6 +1552,17 @@ mod tests {
         assert!(!baseline.is_fixed());
         assert_eq!(frontend.backend_config_len, 4);
 
+        let features = VirtioDeviceFeatures::new();
+        frontend.accept_features(features).await.unwrap();
+        frontend
+            .start_queue(
+                0,
+                dummy_queue_resources(Interrupt::null(), guest_memory),
+                &features,
+                None,
+            )
+            .await
+            .unwrap();
         backend_control.notify_config();
         assert!(matches!(
             std::future::poll_fn(|cx| transport.poll_request(cx)).await,

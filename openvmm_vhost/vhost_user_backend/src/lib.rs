@@ -415,6 +415,7 @@ impl VhostUserDeviceServer {
                 // already stopped via SET_VRING_ENABLE(0), use the
                 // saved state from that stop.
                 let queue_state = if let Some(q) = state.queues.get_mut(idx) {
+                    q.set_stopped();
                     if q.is_active() {
                         let qs = stop_queue(&mut *self.device, idx as u16).await;
                         q.set_inactive();
@@ -445,11 +446,17 @@ impl VhostUserDeviceServer {
                 let idx = (msg.value & VHOST_USER_VRING_INDEX_MASK) as usize;
                 let nofd = msg.value & VHOST_USER_VRING_NOFD_MASK != 0;
                 tracing::trace!(idx, nofd, fd_count = fds.len(), "SET_VRING_KICK");
-                if !nofd
-                    && let Some(fd) = fds.into_iter().next()
-                    && let Some(q) = state.queues.get_mut(idx)
-                {
-                    q.set_kick(event_from_fd(fd));
+                if let Some(q) = state.queues.get_mut(idx) {
+                    let event = if nofd {
+                        None
+                    } else {
+                        Some(event_from_fd(
+                            fds.into_iter()
+                                .next()
+                                .context("SET_VRING_KICK missing eventfd")?,
+                        ))
+                    };
+                    q.set_kick(event);
                 }
                 maybe_ack(socket, hdr, state).await?;
             }
@@ -728,15 +735,15 @@ impl ConnectionState {
                 || (self.protocol_features.config() && self.protocol_features.backend_req()),
             "device requested a configuration notification without negotiated CONFIG and BACKEND_REQ"
         );
-        let Some(channel) = &self.backend_req else {
-            // Device resolution precedes negotiation. Retain the request while
-            // the frontend establishes its channel, independently of queues.
-            anyhow::ensure!(
-                !self.queues.iter().any(QueueSetup::is_active),
-                "device requested a configuration notification before SET_BACKEND_REQ_FD"
-            );
+        // All vrings stopped means suspended: no backend-to-frontend messages.
+        // SET_VRING_ENABLE and internal worker pauses do not stop protocol vrings.
+        if !self.queues.iter().any(QueueSetup::is_started) {
             return Ok(());
-        };
+        }
+        let channel = self
+            .backend_req
+            .as_ref()
+            .context("device requested a configuration notification before SET_BACKEND_REQ_FD")?;
         channel
             .send_message(
                 &VhostUserMsgHeader {
@@ -967,6 +974,91 @@ mod tests {
     }
 
     #[async_test]
+    async fn config_notifications_wait_for_started_vrings(driver: DefaultDriver) {
+        let device = MockDevice::new();
+        let mut state = ConnectionState::new(&device.traits);
+        state.negotiated_features = Some(VirtioDeviceFeatures::new());
+        state.protocol_features = supported_protocol_features();
+        state.protocol_negotiated = true;
+        let mut server =
+            VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
+
+        let (frontend, backend) = socket_pair();
+        let frontend = VhostUserSocket::new(PolledSocket::new(&driver, frontend).unwrap());
+        let backend = VhostUserSocket::new(PolledSocket::new(&driver, backend).unwrap());
+        let (requests, channel) = socket_pair();
+        let requests = VhostUserSocket::new(PolledSocket::new(&driver, requests).unwrap());
+        state.backend_req = Some(VhostUserSocket::new(
+            PolledSocket::new(&driver, channel).unwrap(),
+        ));
+        let mut reply_receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+        let mut request_receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+
+        use VhostUserRequestCode as Request;
+        for (code, index, notify, deliver) in [
+            (Request::GET_FEATURES, 0u32, true, false),
+            (Request::SET_VRING_KICK, 0, false, true),
+            (Request::SET_VRING_ENABLE, 0, true, true),
+            (Request::SET_VRING_KICK, 1, false, false),
+            (Request::GET_VRING_BASE, 0, true, true),
+            (Request::GET_VRING_BASE, 1, true, false),
+            (Request::SET_VRING_ENABLE, 1, true, false),
+            (Request::GET_FEATURES, 0, true, false),
+            (Request::SET_VRING_KICK, 1, false, true),
+        ] {
+            state.notify_pending |= notify;
+            let mut payload = match code {
+                Request::GET_FEATURES => Vec::new(),
+                Request::SET_VRING_KICK => VhostUserU64Msg {
+                    value: u64::from(index) | VHOST_USER_VRING_NOFD_MASK,
+                }
+                .as_bytes()
+                .to_vec(),
+                _ => VhostUserVringState { index, num: 0 }.as_bytes().to_vec(),
+            };
+            server
+                .dispatch_message(
+                    &driver,
+                    &backend,
+                    &mut state,
+                    &VhostUserMsgHeader {
+                        request: code.0,
+                        flags: VHOST_USER_FLAG_VERSION,
+                        size: payload.len() as u32,
+                    },
+                    &mut payload,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            if matches!(code, Request::GET_FEATURES | Request::GET_VRING_BASE) {
+                let (header, _, _) = frontend.recv_message(&mut reply_receiver).await.unwrap();
+                assert!(header.is_reply());
+            }
+
+            let pending = state.notify_pending;
+            state.flush_config_notification().await.unwrap();
+            assert_eq!(state.notify_pending, pending && !deliver, "{code:?}");
+            if deliver {
+                let (header, payload, fds) =
+                    requests.recv_message(&mut request_receiver).await.unwrap();
+                assert_eq!(
+                    header.request,
+                    VhostUserBackendRequestCode::CONFIG_CHANGE_MSG.0
+                );
+                assert!(payload.is_empty() && fds.is_empty());
+            }
+            assert!(
+                requests
+                    .recv_message(&mut request_receiver)
+                    .now_or_never()
+                    .is_none(),
+                "unexpected extra notification after {code:?}"
+            );
+        }
+    }
+
+    #[async_test]
     async fn test_protocol_handshake(driver: DefaultDriver) {
         let (frontend_stream, backend_stream) = socket_pair();
 
@@ -1040,6 +1132,13 @@ mod tests {
                 VhostUserRequestCode::SET_BACKEND_REQ_FD,
                 &[],
                 &[fd],
+            )
+            .await;
+            send_msg(
+                &frontend,
+                VhostUserRequestCode::SET_VRING_KICK,
+                VhostUserU64Msg { value: 0 }.as_bytes(),
+                &[Event::new()],
             )
             .await;
             let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);

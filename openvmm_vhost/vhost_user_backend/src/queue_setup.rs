@@ -31,7 +31,9 @@ pub struct QueueSetup {
     /// For packed ring: bits 0-15 = avail state (index + wrap),
     ///                  bits 16-31 = used state (index + wrap).
     base: u32,
-    /// Whether this queue is currently active (started).
+    /// Protocol started state, independent of SET_VRING_ENABLE.
+    started: bool,
+    /// Whether the device's queue worker is currently active.
     active: bool,
     /// Queue state saved when the queue was stopped via
     /// SET_VRING_ENABLE(0). GET_VRING_BASE returns this if the queue
@@ -60,6 +62,7 @@ impl QueueSetup {
             kick: None,
             call: None,
             base: 0,
+            started: false,
             active: false,
             saved_state: None,
         }
@@ -79,9 +82,20 @@ impl QueueSetup {
         });
     }
 
-    /// Store the kick eventfd (from SET_VRING_KICK).
-    pub fn set_kick(&mut self, event: Event) {
-        self.kick = Some(event);
+    /// Start the vring and store its optional kick eventfd (from SET_VRING_KICK).
+    pub fn set_kick(&mut self, event: Option<Event>) {
+        self.kick = event;
+        self.started = true;
+    }
+
+    /// Whether SET_VRING_KICK has started this vring without a later GET_VRING_BASE.
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    /// Stop the protocol vring (from GET_VRING_BASE).
+    pub fn set_stopped(&mut self) {
+        self.started = false;
     }
 
     /// Store the call interrupt (from SET_VRING_CALL).
@@ -97,7 +111,7 @@ impl QueueSetup {
         self.base = base;
     }
 
-    /// Whether this queue is currently active (started).
+    /// Whether the device's queue worker is currently active.
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -164,6 +178,7 @@ impl QueueSetup {
         self.kick = None;
         self.call = None;
         self.base = 0;
+        self.started = false;
         self.active = false;
         self.saved_state = None;
     }
@@ -196,7 +211,7 @@ mod tests {
         let mut q = QueueSetup::new();
         q.set_num(256);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
+        q.set_kick(Some(Event::new()));
         q.set_call(Interrupt::from_event(Event::new()));
         q.set_base(42);
 
@@ -214,7 +229,7 @@ mod tests {
         let mut q = QueueSetup::new();
         q.set_num(128);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
+        q.set_kick(Some(Event::new()));
         // No set_call.
 
         let (resources, _raw_base) = q.try_activate(test_mem()).unwrap();
@@ -226,13 +241,15 @@ mod tests {
         let mut q = QueueSetup::new();
         q.set_num(256);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
+        q.set_kick(Some(Event::new()));
         q.set_base(10);
         q.set_active();
         assert!(q.is_active());
+        assert!(q.is_started());
 
         q.reset();
         assert!(!q.is_active());
+        assert!(!q.is_started());
         assert!(q.try_activate(test_mem()).is_none());
     }
 
@@ -241,12 +258,26 @@ mod tests {
         let mut q = QueueSetup::new();
         q.set_num(64);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
+        q.set_kick(Some(Event::new()));
         q.set_call(Interrupt::from_event(Event::new()));
 
         // First activation succeeds.
         assert!(q.try_activate(test_mem()).is_some());
         // Second activation also succeeds — kick/call are cloned, not consumed.
         assert!(q.try_activate(test_mem()).is_some());
+    }
+
+    #[test]
+    fn stopping_worker_does_not_stop_protocol_vring() {
+        let mut q = QueueSetup::new();
+        q.set_kick(Some(Event::new()));
+        q.set_active();
+        q.set_inactive_with_state(QueueState::default());
+        assert!(q.is_started());
+        q.set_active();
+        q.set_inactive();
+        assert!(q.is_started());
+        q.set_stopped();
+        assert!(!q.is_started());
     }
 }
