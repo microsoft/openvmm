@@ -39,6 +39,8 @@ use std::sync::Arc;
 use std::task::Waker;
 use task_control::StopTask;
 use tdisp::TdispHostDeviceTargetEmulator;
+use tdisp::TdispIsolationReport;
+use tdisp::TdispResourceIsolation;
 use tdisp::TdispTdiState;
 use tdisp::test_helpers::new_null_tdisp_interface;
 use test_with_tracing::test;
@@ -615,4 +617,124 @@ async fn unattested_device_on_downlevel_host_unblocks_dma(driver: DefaultDriver)
     assert_eq!(t.device.tdisp().tdi_state().await, TdispTdiState::Run);
     assert_eq!(t.read(offset) & 0xffff, command(true));
     assert!(t.validator.dma_unblocked());
+}
+
+/// Reads the MMIO-enable bit through the relay.
+fn mmio_enabled(relay: &TestRelay) -> bool {
+    Command::from((relay.read(HeaderType00::STATUS_COMMAND.0) & 0xffff) as u16).mmio_enabled()
+}
+
+/// Reads the MMIO-enable bit straight from the host device's registers.
+fn host_mmio_enabled(relay: &TestRelay) -> bool {
+    let cfg = relay.cfg.lock();
+    let value = cfg
+        .registers
+        .get(&HeaderType00::STATUS_COMMAND.0)
+        .copied()
+        .unwrap_or(0);
+    Command::from((value & 0xffff) as u16).mmio_enabled()
+}
+
+/// A reset turns MMIO off, as closing the VPCI channel would have, and tears
+/// down a TDISP device that was activated with a mapped BAR.
+#[async_test]
+async fn reset_turns_mmio_off(driver: DefaultDriver) {
+    const BAR0_ADDRESS: u32 = 0x1000_0000;
+
+    for tdisp_capable in [false, true] {
+        let mut relay = connect_relay(&driver, tdisp_capable).await;
+
+        // Place BAR0, so that enabling MMIO activates it.
+        relay
+            .write(
+                HeaderType00::BAR0.0,
+                BAR0_ADDRESS,
+                PciConfigByteEnable::FULL,
+            )
+            .unwrap();
+        if tdisp_capable {
+            let token = relay.deferred_write(
+                HeaderType00::STATUS_COMMAND.0,
+                command(true),
+                PciConfigByteEnable::LOW_WORD,
+            );
+            relay.drive(token.write_future()).await.unwrap();
+        } else {
+            relay
+                .write(
+                    HeaderType00::STATUS_COMMAND.0,
+                    command(true),
+                    PciConfigByteEnable::LOW_WORD,
+                )
+                .unwrap();
+        }
+        assert!(mmio_enabled(&relay), "tdisp_capable={tdisp_capable}");
+        assert!(host_mmio_enabled(&relay), "tdisp_capable={tdisp_capable}");
+        assert_eq!(
+            relay.cfg.lock().registers.get(&HeaderType00::BAR0.0),
+            Some(&BAR0_ADDRESS),
+            "tdisp_capable={tdisp_capable}"
+        );
+        if tdisp_capable {
+            assert_eq!(relay.device.tdisp().tdi_state().await, TdispTdiState::Run);
+            assert!(matches!(
+                relay.device.tdisp().isolation_snapshot().await,
+                TdispIsolationReport::Ready { bars, .. }
+                    if bars[0] == TdispResourceIsolation::Shared
+            ));
+        }
+
+        relay.cfg.lock().writes.clear();
+        vmcore::device_state::ChangeDeviceState::reset(relay.relay.get_mut()).await;
+
+        assert!(!mmio_enabled(&relay), "tdisp_capable={tdisp_capable}");
+        assert!(!host_mmio_enabled(&relay), "tdisp_capable={tdisp_capable}");
+        assert!(
+            relay
+                .written_offsets()
+                .contains(&HeaderType00::STATUS_COMMAND.0),
+            "tdisp_capable={tdisp_capable}"
+        );
+        if tdisp_capable {
+            assert_eq!(
+                relay.device.tdisp().tdi_state().await,
+                TdispTdiState::Unlocked
+            );
+            assert!(matches!(
+                relay.device.tdisp().isolation_snapshot().await,
+                TdispIsolationReport::NotReady
+            ));
+        }
+    }
+}
+
+/// A channel close can turn MMIO off after the device was stopped and before it
+/// is reset. Nothing polls a stopped device, so the reset finishes that write
+/// and everything queued behind it.
+#[async_test]
+async fn reset_finishes_writes_issued_after_stop(driver: DefaultDriver) {
+    let mut relay = connect_relay(&driver, true).await;
+    let activate = relay.deferred_write(
+        HeaderType00::STATUS_COMMAND.0,
+        command(true),
+        PciConfigByteEnable::LOW_WORD,
+    );
+    relay.drive(activate.write_future()).await.unwrap();
+    assert!(mmio_enabled(&relay));
+
+    vmcore::device_state::ChangeDeviceState::stop(relay.relay.get_mut()).await;
+    let deactivate = relay.deferred_write(
+        HeaderType00::STATUS_COMMAND.0,
+        command(false),
+        PciConfigByteEnable::LOW_WORD,
+    );
+    let scratch = relay.deferred_write(SCRATCH_OFFSET, 0xabcd_0000, PciConfigByteEnable::FULL);
+
+    vmcore::device_state::ChangeDeviceState::reset(relay.relay.get_mut()).await;
+
+    deactivate.write_future().await.unwrap();
+    scratch.write_future().await.unwrap();
+    assert!(!mmio_enabled(&relay));
+    assert_ne!(relay.device.tdisp().tdi_state().await, TdispTdiState::Run);
+    assert_eq!(relay.read(SCRATCH_OFFSET), 0xabcd_0000);
 }
