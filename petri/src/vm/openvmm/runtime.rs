@@ -528,6 +528,7 @@ impl PetriVmInner {
                         }
                     },
                     force: false,
+                    message: "Petri shutdown request".into(),
                 },
             )
             .await?;
