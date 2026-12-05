@@ -92,6 +92,8 @@ enum Commands {
     Completions(completions::Completions),
     #[clap(hide = true)]
     CoverageSources(tasks::CoverageSources),
+    #[clap(hide = true)]
+    DependencyCacheBenchmark(tasks::DependencyCacheBenchmark),
 
     Clean(tasks::Clean),
     Fmt(tasks::Fmt),
@@ -139,7 +141,9 @@ fn try_main() -> anyhow::Result<()> {
 
     if !matches!(
         cli.command,
-        Commands::Complete(..) | Commands::CoverageSources(..)
+        Commands::Complete(..)
+            | Commands::CoverageSources(..)
+            | Commands::DependencyCacheBenchmark(..)
     ) {
         tasks::update_hooks(&root).context("failed to update git hooks")?;
     }
@@ -163,6 +167,7 @@ fn try_main() -> anyhow::Result<()> {
 
         Commands::Clean(task) => task.run(ctx),
         Commands::CoverageSources(task) => task.run(ctx),
+        Commands::DependencyCacheBenchmark(task) => task.run(ctx),
         Commands::Fmt(task) => task.run(ctx),
         Commands::Fuzz(task) => task.run(ctx),
         Commands::GuestTest(task) => task.run(ctx),

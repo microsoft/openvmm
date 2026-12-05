@@ -5,6 +5,7 @@
 
 mod clean;
 mod coverage_sources;
+mod dependency_cache_benchmark;
 mod fmt;
 mod fuzz;
 mod git_hooks;
@@ -15,6 +16,7 @@ pub use git_hooks::update_hooks;
 
 pub use self::clean::Clean;
 pub use self::coverage_sources::CoverageSources;
+pub use self::dependency_cache_benchmark::DependencyCacheBenchmark;
 pub use self::fmt::Fmt;
 pub use self::fuzz::Fuzz;
 pub use self::git_hooks::InstallGitHooks;

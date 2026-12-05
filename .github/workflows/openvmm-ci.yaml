@@ -362,14 +362,14 @@ jobs:
     - name: check if openvmm needs to be cloned
       run: |-
         flowey e 10 flowey_lib_common::git_checkout 0
-        flowey v 10 'flowey_lib_common::git_checkout:0:flowey_lib_common/src/git_checkout.rs' --is-raw-string --condvar flowey_lib_common::git_checkout:1:flowey_lib_common/src/git_checkout.rs write-to-env github floweyvar1
+        flowey v 10 'flowey_lib_common::git_checkout:0:flowey_lib_common/src/git_checkout.rs' --is-raw-string --condvar flowey_lib_common::git_checkout:1:flowey_lib_common/src/git_checkout.rs write-to-env github floweyvar5
         flowey v 10 'flowey_lib_common::git_checkout:1:flowey_lib_common/src/git_checkout.rs' write-to-env github FLOWEY_CONDITION
     - id: flowey_lib_common__git_checkout__1
       uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       with:
         fetch-depth: '1'
         path: repo0
-        persist-credentials: ${{ env.floweyvar1 }}
+        persist-credentials: ${{ env.floweyvar5 }}
       name: checkout repo openvmm
       if: ${{ fromJSON(env.FLOWEY_CONDITION) }}
     - name: report cloned repo directories
@@ -387,13 +387,13 @@ jobs:
     - name: Pre-processing cache vars
       run: |-
         flowey e 10 flowey_lib_common::cache 4
-        flowey v 10 'flowey_lib_common::cache:10:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar4
-        flowey v 10 'flowey_lib_common::cache:9:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar5
+        flowey v 10 'flowey_lib_common::cache:10:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar8
+        flowey v 10 'flowey_lib_common::cache:9:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar9
     - id: flowey_lib_common__cache__5
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
       with:
-        key: ${{ env.floweyvar4 }}
-        path: ${{ env.floweyvar5 }}
+        key: ${{ env.floweyvar8 }}
+        path: ${{ env.floweyvar9 }}
       name: 'Restore cache: gh-release-download'
     - name: download artifacts from github releases
       run: |-
@@ -404,63 +404,88 @@ jobs:
     - name: unpack protoc
       run: flowey e 10 flowey_lib_common::resolve_protoc 0 flowey_lib_hvlite::cfg_openvmm_magicpath 0
     - name: symlink protoc
-      run: flowey e 10 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0 flowey_lib_hvlite::init_cross_build 3
+      run: flowey e 10 flowey_lib_hvlite::init_openvmm_magicpath_protoc 0
+    - name: Prepare Rust dependency cache
+      run: |-
+        flowey e 10 flowey_lib_hvlite::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 5 flowey_lib_hvlite::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 3
+        flowey v 10 'flowey_lib_hvlite::run_cargo_build:9:flowey_lib_hvlite/src/dependency_cache.rs' --is-raw-string --condvar flowey_lib_hvlite::run_cargo_build:5:flowey_lib_hvlite/src/dependency_cache.rs write-to-env github floweyvar1
+        flowey v 10 'flowey_lib_hvlite::run_cargo_build:13:flowey_lib_hvlite/src/dependency_cache.rs' --is-raw-string --condvar flowey_lib_hvlite::run_cargo_build:5:flowey_lib_hvlite/src/dependency_cache.rs write-to-env github floweyvar2
+        flowey v 10 'flowey_lib_hvlite::run_cargo_build:11:flowey_lib_hvlite/src/dependency_cache.rs' --is-raw-string --condvar flowey_lib_hvlite::run_cargo_build:5:flowey_lib_hvlite/src/dependency_cache.rs write-to-env github floweyvar3
+        flowey v 10 'flowey_lib_hvlite::run_cargo_build:7:flowey_lib_hvlite/src/dependency_cache.rs' --is-raw-string --condvar flowey_lib_hvlite::run_cargo_build:5:flowey_lib_hvlite/src/dependency_cache.rs write-to-env github floweyvar4
+        flowey v 10 'flowey_lib_hvlite::run_cargo_build:5:flowey_lib_hvlite/src/dependency_cache.rs' write-to-env github FLOWEY_CONDITION
+    - id: flowey_lib_hvlite__run_cargo_build__6
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        cache-bin: 'false'
+        cmd-format: ${{ env.floweyvar1 }}
+        lookup-only: 'true'
+        save-if: ${{ env.floweyvar2 }}
+        shared-key: ${{ env.floweyvar3 }}
+        workspaces: ${{ env.floweyvar4 }}
+      name: Rust dependency cache
+      if: ${{ fromJSON(env.FLOWEY_CONDITION) }}
+    - name: Report Rust dependency cache lookup
+      run: |-
+        flowey v 10 'flowey_lib_hvlite::run_cargo_build:4:flowey_lib_hvlite/src/dependency_cache.rs' --is-raw-string --condvar flowey_lib_hvlite::run_cargo_build:5:flowey_lib_hvlite/src/dependency_cache.rs update --env-source steps.flowey_lib_hvlite__run_cargo_build__6.outputs.cache-hit <<EOF
+        ${{ steps.flowey_lib_hvlite__run_cargo_build__6.outputs.cache-hit }}
+        EOF
+        flowey e 10 flowey_lib_hvlite::run_cargo_build 7 flowey_lib_hvlite::init_cross_build 7
     - name: cargo build openvmm
-      run: flowey e 10 flowey_lib_common::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 7
+      run: flowey e 10 flowey_lib_common::run_cargo_build 4 flowey_lib_hvlite::run_cargo_build 15
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 3 flowey_lib_hvlite::run_cargo_build 8 flowey_lib_hvlite::build_openvmm 0 flowey_core::pipeline::artifact::publish 0 flowey_lib_hvlite::init_cross_build 5
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 6 flowey_lib_hvlite::run_cargo_build 16 flowey_lib_hvlite::build_openvmm 0 flowey_core::pipeline::artifact::publish 0 flowey_lib_hvlite::init_cross_build 8
     - name: cargo build openvmm_vhost
-      run: flowey e 10 flowey_lib_common::run_cargo_build 6 flowey_lib_hvlite::run_cargo_build 11
+      run: flowey e 10 flowey_lib_common::run_cargo_build 6 flowey_lib_hvlite::run_cargo_build 19
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 5 flowey_lib_hvlite::run_cargo_build 12 flowey_lib_hvlite::build_openvmm_vhost 0 flowey_core::pipeline::artifact::publish 1 flowey_lib_hvlite::init_cross_build 8
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 8 flowey_lib_hvlite::run_cargo_build 20 flowey_lib_hvlite::build_openvmm_vhost 0 flowey_core::pipeline::artifact::publish 1 flowey_lib_hvlite::init_cross_build 2
     - name: cargo build vmgstool
-      run: flowey e 10 flowey_lib_common::run_cargo_build 13 flowey_lib_hvlite::run_cargo_build 25
+      run: flowey e 10 flowey_lib_common::run_cargo_build 13 flowey_lib_hvlite::run_cargo_build 33
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 11 flowey_lib_hvlite::run_cargo_build 26 flowey_lib_hvlite::build_vmgstool 0 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 7
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 0 flowey_lib_hvlite::run_cargo_build 34 flowey_lib_hvlite::build_vmgstool 0 flowey_core::pipeline::artifact::publish 2 flowey_lib_hvlite::init_cross_build 10
     - name: cargo build vmgstool
-      run: flowey e 10 flowey_lib_common::run_cargo_build 12 flowey_lib_hvlite::run_cargo_build 23
+      run: flowey e 10 flowey_lib_common::run_cargo_build 12 flowey_lib_hvlite::run_cargo_build 31
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 10 flowey_lib_hvlite::run_cargo_build 24 flowey_lib_hvlite::build_vmgstool 1 flowey_core::pipeline::artifact::publish 3 flowey_lib_hvlite::init_cross_build 6
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 12 flowey_lib_hvlite::run_cargo_build 32 flowey_lib_hvlite::build_vmgstool 1 flowey_core::pipeline::artifact::publish 3 flowey_lib_hvlite::init_cross_build 9
     - name: cargo build vmgs_lib
-      run: flowey e 10 flowey_lib_common::run_cargo_build 11 flowey_lib_hvlite::run_cargo_build 22 flowey_lib_hvlite::build_and_test_vmgs_lib 0
+      run: flowey e 10 flowey_lib_common::run_cargo_build 11 flowey_lib_hvlite::run_cargo_build 30 flowey_lib_hvlite::build_and_test_vmgs_lib 0
     - name: test vmgs_lib
-      run: flowey e 10 flowey_lib_hvlite::build_and_test_vmgs_lib 1 flowey_lib_hvlite::build_and_test_vmgs_lib 2 flowey_core::pipeline::artifact::publish 4 flowey_lib_hvlite::init_cross_build 10
+      run: flowey e 10 flowey_lib_hvlite::build_and_test_vmgs_lib 1 flowey_lib_hvlite::build_and_test_vmgs_lib 2 flowey_core::pipeline::artifact::publish 4 flowey_lib_hvlite::init_cross_build 5
     - name: cargo build igvmfilegen
-      run: flowey e 10 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 2
+      run: flowey e 10 flowey_lib_common::run_cargo_build 0 flowey_lib_hvlite::run_cargo_build 10
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 1 flowey_lib_hvlite::run_cargo_build 3 flowey_lib_hvlite::build_igvmfilegen 0 flowey_core::pipeline::artifact::publish 5 flowey_lib_hvlite::init_cross_build 2
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 4 flowey_lib_hvlite::run_cargo_build 11 flowey_lib_hvlite::build_igvmfilegen 0 flowey_core::pipeline::artifact::publish 5 flowey_lib_hvlite::init_cross_build 6
     - name: cargo build ohcldiag-dev
-      run: flowey e 10 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 5
+      run: flowey e 10 flowey_lib_common::run_cargo_build 3 flowey_lib_hvlite::run_cargo_build 13
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 2 flowey_lib_hvlite::run_cargo_build 6 flowey_lib_hvlite::build_ohcldiag_dev 0 flowey_core::pipeline::artifact::publish 6
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 5 flowey_lib_hvlite::run_cargo_build 14 flowey_lib_hvlite::build_ohcldiag_dev 0 flowey_core::pipeline::artifact::publish 6
     - name: unpack openvmm-deps archive
       run: flowey e 10 flowey_lib_hvlite::resolve_openvmm_deps 0
     - name: extract X86_64 sysroot.tar.gz
       run: flowey e 10 flowey_lib_hvlite::init_openvmm_magicpath_openhcl_sysroot 0 flowey_lib_hvlite::init_cross_build 13
     - name: cargo build openvmm
-      run: flowey e 10 flowey_lib_common::run_cargo_build 5 flowey_lib_hvlite::run_cargo_build 9
+      run: flowey e 10 flowey_lib_common::run_cargo_build 5 flowey_lib_hvlite::run_cargo_build 17
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 4 flowey_lib_hvlite::run_cargo_build 10 flowey_lib_hvlite::build_openvmm 1 flowey_core::pipeline::artifact::publish 7 flowey_lib_hvlite::init_cross_build 14
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 7 flowey_lib_hvlite::run_cargo_build 18 flowey_lib_hvlite::build_openvmm 1 flowey_core::pipeline::artifact::publish 7 flowey_lib_hvlite::init_cross_build 14
     - name: cargo build openvmm_vhost
-      run: flowey e 10 flowey_lib_common::run_cargo_build 7 flowey_lib_hvlite::run_cargo_build 13
+      run: flowey e 10 flowey_lib_common::run_cargo_build 7 flowey_lib_hvlite::run_cargo_build 21
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 7 flowey_lib_hvlite::run_cargo_build 14 flowey_lib_hvlite::build_openvmm_vhost 1 flowey_core::pipeline::artifact::publish 8 flowey_lib_hvlite::init_cross_build 16
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 9 flowey_lib_hvlite::run_cargo_build 22 flowey_lib_hvlite::build_openvmm_vhost 1 flowey_core::pipeline::artifact::publish 8 flowey_lib_hvlite::init_cross_build 16
     - name: cargo build prep_steps
-      run: flowey e 10 flowey_lib_common::run_cargo_build 9 flowey_lib_hvlite::run_cargo_build 17
+      run: flowey e 10 flowey_lib_common::run_cargo_build 9 flowey_lib_hvlite::run_cargo_build 25
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 9 flowey_lib_hvlite::run_cargo_build 18 flowey_lib_hvlite::build_prep_steps 0 flowey_core::pipeline::artifact::publish 9
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 11 flowey_lib_hvlite::run_cargo_build 26 flowey_lib_hvlite::build_prep_steps 0 flowey_core::pipeline::artifact::publish 9
     - name: create cargo-nextest cache dir
       run: flowey e 10 flowey_lib_common::download_cargo_nextest 0 flowey_lib_common::download_cargo_nextest 1
     - name: Pre-processing cache vars
       run: |-
         flowey e 10 flowey_lib_common::cache 0
-        flowey v 10 'flowey_lib_common::cache:2:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar2
-        flowey v 10 'flowey_lib_common::cache:1:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar3
+        flowey v 10 'flowey_lib_common::cache:2:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar6
+        flowey v 10 'flowey_lib_common::cache:1:flowey_lib_common/src/cache.rs' --is-raw-string write-to-env github floweyvar7
     - id: flowey_lib_common__cache__1
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
       with:
-        key: ${{ env.floweyvar2 }}
-        path: ${{ env.floweyvar3 }}
+        key: ${{ env.floweyvar6 }}
+        path: ${{ env.floweyvar7 }}
       name: 'Restore cache: cargo-nextest'
     - name: downloading cargo-nextest
       run: |-
@@ -475,35 +500,35 @@ jobs:
     - name: build + archive 'vmm_tests' nextests
       run: flowey e 10 flowey_lib_common::run_cargo_nextest_archive 0 flowey_lib_hvlite::build_nextest_vmm_tests 0 flowey_core::pipeline::artifact::publish 10 flowey_lib_hvlite::init_cross_build 11
     - name: build + archive 'vmm_tests' nextests
-      run: flowey e 10 flowey_lib_common::run_cargo_nextest_archive 1 flowey_lib_hvlite::build_nextest_vmm_tests 1 flowey_core::pipeline::artifact::publish 11 flowey_lib_hvlite::init_cross_build 9
+      run: flowey e 10 flowey_lib_common::run_cargo_nextest_archive 1 flowey_lib_hvlite::build_nextest_vmm_tests 1 flowey_core::pipeline::artifact::publish 11 flowey_lib_hvlite::init_cross_build 3
     - name: cargo build vmm_perf
-      run: flowey e 10 flowey_lib_common::run_cargo_build 14 flowey_lib_hvlite::run_cargo_build 27
+      run: flowey e 10 flowey_lib_common::run_cargo_build 14 flowey_lib_hvlite::run_cargo_build 35
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 12 flowey_lib_hvlite::run_cargo_build 28 flowey_lib_hvlite::build_vmm_perf 0 flowey_core::pipeline::artifact::publish 12 flowey_lib_hvlite::init_cross_build 12
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 1 flowey_lib_hvlite::run_cargo_build 36 flowey_lib_hvlite::build_vmm_perf 0 flowey_core::pipeline::artifact::publish 12 flowey_lib_hvlite::init_cross_build 12
     - name: cargo build vmm_perf
-      run: flowey e 10 flowey_lib_common::run_cargo_build 15 flowey_lib_hvlite::run_cargo_build 29
+      run: flowey e 10 flowey_lib_common::run_cargo_build 15 flowey_lib_hvlite::run_cargo_build 37
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 0 flowey_lib_hvlite::run_cargo_build 30 flowey_lib_hvlite::build_vmm_perf 1 flowey_core::pipeline::artifact::publish 13 flowey_lib_hvlite::init_cross_build 0 flowey_lib_hvlite::run_cargo_build 19 flowey_lib_hvlite::run_cargo_build 20
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 2 flowey_lib_hvlite::run_cargo_build 38 flowey_lib_hvlite::build_vmm_perf 1 flowey_core::pipeline::artifact::publish 13 flowey_lib_hvlite::init_cross_build 0 flowey_lib_hvlite::run_cargo_build 27 flowey_lib_hvlite::run_cargo_build 28
     - name: cargo build snp_bootshim
-      run: flowey e 10 flowey_lib_common::run_cargo_build 10 flowey_lib_hvlite::run_cargo_build 21 flowey_lib_hvlite::build_snp_bootshim 0
+      run: flowey e 10 flowey_lib_common::run_cargo_build 10 flowey_lib_hvlite::run_cargo_build 29 flowey_lib_hvlite::build_snp_bootshim 0
     - name: unpack openvmm-test-linux archives
       run: flowey e 10 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack openvmm-test-initrd archives
       run: flowey e 10 flowey_lib_hvlite::resolve_openvmm_test_initrd 0 flowey_lib_hvlite::init_cross_build 15
     - name: cargo build pipette
-      run: flowey e 10 flowey_lib_common::run_cargo_build 8 flowey_lib_hvlite::run_cargo_build 15
+      run: flowey e 10 flowey_lib_common::run_cargo_build 8 flowey_lib_hvlite::run_cargo_build 23
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 8 flowey_lib_hvlite::run_cargo_build 16 flowey_lib_hvlite::build_pipette 0
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 10 flowey_lib_hvlite::run_cargo_build 24 flowey_lib_hvlite::build_pipette 0
     - name: embed pipette in SNP test initrd
       run: flowey e 10 flowey_lib_hvlite::build_snp_linux_direct_igvm 1 flowey_lib_hvlite::build_snp_linux_direct_igvm 3 flowey_lib_hvlite::init_cross_build 4
     - name: cargo build igvmfilegen
-      run: flowey e 10 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 0
+      run: flowey e 10 flowey_lib_common::run_cargo_build 1 flowey_lib_hvlite::run_cargo_build 8
     - name: split debug symbols
-      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 6 flowey_lib_hvlite::run_cargo_build 1 flowey_lib_hvlite::build_igvmfilegen 1 flowey_lib_hvlite::build_snp_linux_direct_igvm 0 flowey_lib_hvlite::build_snp_linux_direct_igvm 2
+      run: flowey e 10 flowey_lib_hvlite::run_split_debug_info 3 flowey_lib_hvlite::run_cargo_build 9 flowey_lib_hvlite::build_igvmfilegen 1 flowey_lib_hvlite::build_snp_linux_direct_igvm 0 flowey_lib_hvlite::build_snp_linux_direct_igvm 2
     - name: building igvm file
       run: flowey e 10 flowey_lib_hvlite::run_igvmfilegen 0 flowey_lib_hvlite::build_snp_linux_direct_igvm 4 flowey_core::pipeline::artifact::publish 14 flowey_lib_hvlite::init_cross_build 17
     - name: cargo build mshv_host_boot
-      run: flowey e 10 flowey_lib_common::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 4 flowey_lib_hvlite::build_mshv_host_boot 0 flowey_core::pipeline::artifact::publish 15
+      run: flowey e 10 flowey_lib_common::run_cargo_build 2 flowey_lib_hvlite::run_cargo_build 12 flowey_lib_hvlite::build_mshv_host_boot 0 flowey_core::pipeline::artifact::publish 15
     - name: resolve mshv boot payloads
       run: flowey e 10 flowey_lib_hvlite::resolve_mshv_boot_artifacts 0 flowey_core::pipeline::artifact::publish 16
     - name: 'validate cache entry: cargo-nextest'

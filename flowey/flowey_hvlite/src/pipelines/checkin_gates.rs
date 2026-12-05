@@ -1120,6 +1120,17 @@ impl IntoPipeline for CheckinGatesCli {
                     }
                 });
 
+            let job = if matches!(backend_hint, PipelineBackendHint::Github)
+                && matches!(config, PipelineConfig::Ci)
+                && matches!(arch, CommonArch::X86_64)
+            {
+                job.config(flowey_lib_hvlite::run_cargo_build::Config {
+                    dependency_cache_key: Some("openvmm-x64-linux-artifacts-release-v1".into()),
+                })
+            } else {
+                job
+            };
+
             let job = if let Some((pub_snp_igvm, _)) = snp_igvm_artifact {
                 job.publish(pub_snp_igvm, |snp_linux_direct_igvm| {
                     flowey_lib_hvlite::build_snp_linux_direct_igvm::Request {
