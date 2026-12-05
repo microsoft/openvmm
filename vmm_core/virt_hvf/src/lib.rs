@@ -263,11 +263,15 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
             // The SPIs follow the 32 SGIs and PPIs.
             self.config.processor_topology.gic_nr_irqs() - 32,
         );
+        let last_vp = self.config.processor_topology.vp_count() - 1;
         let gicrs = self
             .config
             .processor_topology
             .vps_arch()
-            .map(|vp_info| gicd.add_redistributor(vp_info.mpidr.into(), true))
+            .map(|vp_info| {
+                let last = vp_info.base.vp_index.index() == last_vp;
+                gicd.add_redistributor(vp_info.mpidr.into(), last)
+            })
             .collect::<Vec<_>>();
 
         let inner = Arc::new(HvfPartitionInner {
