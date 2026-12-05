@@ -1536,17 +1536,23 @@ impl<'p> Processor for HvfProcessor<'p> {
                         continue;
                     }
 
-                    if self.partition.gicd.irq_pending(&self.gicr) {
-                        // SAFETY: no requirements.
-                        unsafe {
-                            abi::hv_vcpu_set_pending_interrupt(
-                                self.vcpu.vcpu,
-                                abi::HvInterruptType::IRQ,
-                                true,
-                            )
-                        }
-                        .chk()
-                        .map_err(|err| dev.fatal_error(err.into()))?;
+                    // HVF keeps an IRQ asserted until `hv_vcpu_run` next
+                    // returns, so set the line on every pass: that withdraws
+                    // an IRQ asserted for an entry that did not happen (a
+                    // yield request, or another pass of this loop) once it is
+                    // no longer deliverable.
+                    let irq_pending = self.partition.gicd.irq_pending(&self.gicr);
+                    // SAFETY: no requirements.
+                    unsafe {
+                        abi::hv_vcpu_set_pending_interrupt(
+                            self.vcpu.vcpu,
+                            abi::HvInterruptType::IRQ,
+                            irq_pending,
+                        )
+                    }
+                    .chk()
+                    .map_err(|err| dev.fatal_error(err.into()))?;
+                    if irq_pending {
                         self.wfi = false;
                     }
 
