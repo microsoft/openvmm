@@ -189,14 +189,18 @@ unsafe impl GuestMemoryAccess for AlignedHeapMemory {
         (self.pages.len() * PAGE_SIZE) as u64
     }
 
-    fn cache_backing(&self) -> Option<cached::CacheBacking> {
-        Some(cached::CacheBacking::mapped(
+    fn register_cache_range(&self, address: u64, len: usize) -> Option<cached::CacheRegistration> {
+        if address.checked_add(len as u64)? > self.max_address() {
+            return None;
+        }
+        // SAFETY: the range fits in the stable allocation.
+        let pointer = unsafe { self.mapping()?.add(address as usize) };
+        cached::CacheRegistration::mapped(
             self.cache_invalidation.clone(),
-            cached::CacheMapping {
-                pointer: self.mapping()?,
-                permissions: cached::CachePermissions::READ_WRITE,
-            },
-        ))
+            address,
+            len,
+            cached::CacheMapping::new(pointer, cached::CachePermissions::READ_WRITE),
+        )
     }
 }
 
@@ -413,62 +417,34 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// well as the maximum offset into the VA range described by `mapping`.
     fn max_address(&self) -> u64;
 
-    /// Establishes the backing's cache capability at GuestMemory construction.
+    /// Registers one backing-relative range for cached access.
     ///
-    /// Return a fixed mapping or opt in to [`Self::refresh_cache`] for dynamic
-    /// range translations. This method runs outside RCU and must not consult
-    /// state whose lifetime requires a reader. Returning `None` retains ordinary
-    /// fallible access even when a mapping or page locking is available.
+    /// GuestMemory selects the backing once from the range's GPAs. Registration
+    /// must not fault in or pin guest pages, wait for a grace period, or consult
+    /// state that requires an RCU reader. Prepare resources lazily through
+    /// [`cached::RegisteredRange::refresh`]. The registration owns them until
+    /// they are replaced or its cached range is dropped.
     ///
-    /// Every byte permitted by the capability or refreshed translation and
-    /// the access bitmaps must be directly accessible. All aliases must share
-    /// an invalidation domain. Before changing accessible backing or reducing
-    /// permissions, close admission (for example by clearing bitmap bits),
-    /// invalidate that domain and synchronize [`rcu()`] before retiring the old
-    /// mapping. Never wait for synchronization while holding a lock or service
-    /// needed by memory accessors. Invalidate again after granting access.
+    /// This safe method can also be called directly: check bounds before
+    /// preparing pointer arithmetic. Returning `None` retains ordinary fallible
+    /// access, even if a mapping or page locking is available.
     ///
-    /// Invalidation must not make an already admitted view fault before its
-    /// RCU scope ends. Unexpected cached-access faults are returned as errors,
-    /// without retrying through ordinary GuestMemory access.
+    /// Every byte permitted by a refreshed translation and the access bitmaps
+    /// must be directly accessible. A translation addresses exactly this
+    /// requested range. All aliases must share an invalidation domain. Before
+    /// changing accessible backing or reducing permissions, close admission,
+    /// invalidate that domain, and synchronize [`rcu()`] before retiring old
+    /// mappings. Never wait for synchronization while holding a lock or service
+    /// needed by accessors. Invalidate again after granting access.
     ///
-    fn cache_backing(&self) -> Option<cached::CacheBacking> {
-        None
-    }
-
-    /// Prepares a dynamic range's current pointer and readiness together.
+    /// Alternatively, a registration may own pins that keep its translations
+    /// valid until refresh or drop. Views borrow the cached range, so no such
+    /// view remains when these resources are replaced or released.
     ///
-    /// GuestMemory calls this for a [`cached::CacheBacking::dynamic`] capability.
-    /// The scope guarantees caller-held guestmem RCU, but this safe method must
-    /// also handle calls made before capability selection. The range is relative
-    /// to this backing; implementations must check its bounds before using it.
-    /// Fixed mappings do not call this method. Access bitmaps and the final
-    /// invalidation generation are validated separately by GuestMemory.
-    ///
-    /// The pointer may change after invalidation and need not belong to a full
-    /// linear `mapping()`. Permitted bytes must remain accessible until readers
-    /// drain. This must not wait for the caller's grace period. Return `None`
-    /// when a contiguous direct translation is unavailable or not ready;
-    /// ordinary access can resolve faults before a later refresh.
-    ///
-    /// Publishing a different pointer must follow invalidation and synchronize
-    /// with readers so observing that pointer also orders the preceding
-    /// invalidation before the reader's final generation check.
-    ///
-    /// A refresh cannot be called without a scope:
-    ///
-    /// ```compile_fail
-    /// use guestmem::{AlignedHeapMemory, GuestMemoryAccess};
-    /// let backing = AlignedHeapMemory::new(4096);
-    /// backing.refresh_cache(0, 8);
-    /// ```
-    fn refresh_cache(
-        &self,
-        scope: &cached::AccessScope,
-        address: u64,
-        len: usize,
-    ) -> Option<cached::CacheMapping> {
-        let _ = (scope, address, len);
+    /// Invalidation must not make an admitted view fault before its scope ends.
+    /// Unexpected cached faults return errors without ordinary-access retries.
+    fn register_cache_range(&self, address: u64, len: usize) -> Option<cached::CacheRegistration> {
+        let _ = (address, len);
         None
     }
 
@@ -683,13 +659,12 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
 }
 
 trait DynGuestMemoryAccess: 'static + Send + Sync + Any {
-    fn refresh_cache(
+    fn register_cache_range(
         &self,
-        scope: &cached::AccessScope,
         region: usize,
         address: u64,
         len: usize,
-    ) -> Option<cached::CacheMapping>;
+    ) -> Option<cached::CacheRegistration>;
 
     fn subrange(
         &self,
@@ -745,14 +720,13 @@ trait DynGuestMemoryAccess: 'static + Send + Sync + Any {
 }
 
 impl<T: GuestMemoryAccess> DynGuestMemoryAccess for T {
-    fn refresh_cache(
+    fn register_cache_range(
         &self,
-        scope: &cached::AccessScope,
         _region: usize,
         address: u64,
         len: usize,
-    ) -> Option<cached::CacheMapping> {
-        self.refresh_cache(scope, address, len)
+    ) -> Option<cached::CacheRegistration> {
+        self.register_cache_range(address, len)
     }
 
     fn subrange(
@@ -863,17 +837,8 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
         self.as_ref().max_address()
     }
 
-    fn cache_backing(&self) -> Option<cached::CacheBacking> {
-        self.as_ref().cache_backing()
-    }
-
-    fn refresh_cache(
-        &self,
-        scope: &cached::AccessScope,
-        address: u64,
-        len: usize,
-    ) -> Option<cached::CacheMapping> {
-        self.as_ref().refresh_cache(scope, address, len)
+    fn register_cache_range(&self, address: u64, len: usize) -> Option<cached::CacheRegistration> {
+        self.as_ref().register_cache_range(address, len)
     }
 
     #[cfg(feature = "bitmap")]
@@ -1239,17 +1204,16 @@ impl<T: GuestMemoryAccess> MultiRegionGuestMemoryAccess<T> {
 
 // SAFETY: `mapping()` is unreachable and panics if called.
 impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess<T> {
-    fn refresh_cache(
+    fn register_cache_range(
         &self,
-        scope: &cached::AccessScope,
         region: usize,
         address: u64,
         len: usize,
-    ) -> Option<cached::CacheMapping> {
+    ) -> Option<cached::CacheRegistration> {
         self.imps
             .get(region)?
             .as_ref()?
-            .refresh_cache(scope, address, len)
+            .register_cache_range(address, len)
     }
 
     fn subrange(
@@ -1381,7 +1345,6 @@ impl<T: ?Sized> Debug for GuestMemoryInner<T> {
 #[derive(Debug, Clone, Default)]
 struct MemoryRegion {
     mapping: Option<SendPtrU8>,
-    cache: Option<cached::CacheBacking>,
     #[cfg(feature = "bitmap")]
     bitmaps: Option<[SendPtrU8; 2]>,
     #[cfg(feature = "bitmap")]
@@ -1434,7 +1397,6 @@ impl MemoryRegion {
         };
         Self {
             mapping: imp.mapping().map(SendPtrU8),
-            cache: imp.cache_backing(),
             #[cfg(feature = "bitmap")]
             bitmaps,
             #[cfg(feature = "bitmap")]
