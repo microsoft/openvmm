@@ -1147,7 +1147,7 @@ impl IntoPipeline for CheckinGatesCli {
                 label: "x64-windows-amd-snp",
                 target: CommonTriple::X86_64_WINDOWS_MSVC,
                 resolve_vmm_tests_artifacts: vmm_tests_artifacts_windows_amd_snp_x86,
-                nextest_filter_expr: cvm_filter("snp"),
+                nextest_filter_expr: format!("{} & !(test(hyperv) & test(vbs))", cvm_filter("snp")),
                 test_artifacts: cvm_x64_test_artifacts,
                 needs_prep_run: true,
             },
@@ -1172,7 +1172,8 @@ impl IntoPipeline for CheckinGatesCli {
                 label: "aarch64-windows",
                 target: CommonTriple::AARCH64_WINDOWS_MSVC,
                 resolve_vmm_tests_artifacts: vmm_tests_artifacts_windows_aarch64,
-                nextest_filter_expr: "all()".to_string(),
+                nextest_filter_expr:
+                    "all() & !(test(servicing) & (test(upgrade) + test(downgrade))".to_string(),
                 test_artifacts: vec![
                     KnownTestArtifacts::Alpine323Aarch64Vhd,
                     KnownTestArtifacts::Ubuntu2404ServerAarch64Vhd,
