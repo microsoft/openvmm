@@ -2596,7 +2596,7 @@ mod tests {
             assert!(!tpm.handle_ak_cert_renewal);
 
             tpm.flush_pending_nvram().await.unwrap();
-            blob = tpm.rt.nvram_store.restore().await.unwrap().unwrap();
+            blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
         }
     }
 
@@ -3067,7 +3067,7 @@ mod tests {
                     }
 
                     tpm.flush_pending_nvram().await.unwrap();
-                    blob = tpm.rt.nvram_store.restore().await.unwrap().unwrap();
+                    blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
                 }
             }
         }
