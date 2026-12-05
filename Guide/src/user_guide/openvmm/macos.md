@@ -209,7 +209,10 @@ command again until Setup finishes.
 ### Without enlightenments or VMBus
 
 Without VMBus, Windows needs a driver for virtio-net and must keep its NVMe
-driver enabled at boot. Prepare the image once, booted with VMBus as above:
+driver enabled at boot. Prepare the image once, booted with VMBus as above but
+with `file:path/to/windows11.vhdx` in place of
+`memdiff:file:path/to/windows11.vhdx`, because `memdiff:` would discard what
+these steps change:
 
 1. Install NetKVM from the [virtio-win drivers](https://github.com/virtio-win/virtio-win-pkg-scripts)
    (`NetKVM/w11/ARM64`). Put its files in an ISO with `hdiutil makehybrid
