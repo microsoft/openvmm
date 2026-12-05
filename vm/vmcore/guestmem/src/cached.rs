@@ -228,13 +228,20 @@ impl GuestMemory {
     /// Construction does not require the entire range to be accessible or
     /// cacheable. Each access uses a direct translation when available, or
     /// ordinary GuestMemory otherwise, and reports errors for the bytes it uses.
+    /// Observed ranges whose full translation exceeds the observer's address
+    /// space use ordinary access, preserving access to any valid prefix.
     pub fn cache_range(&self, gpa: u64, len: usize) -> CachedRange {
         let backing =
             self.inner
                 .region(gpa, len as u64)
                 .ok()
                 .and_then(|(region, offset, index)| {
-                    region.cache.as_ref().map(|cache| CachedRangeBacking {
+                    let cache = region.cache.as_ref()?;
+                    #[cfg(feature = "write-observation")]
+                    if let Some(tracker) = &region.write_tracker {
+                        tracker.validate_end(offset + len as u64).ok()?;
+                    }
+                    Some(CachedRangeBacking {
                         invalidation: cache.invalidation.clone(),
                         region: index,
                         offset,
@@ -276,6 +283,13 @@ impl CachedRange {
             len: self.len,
             read_mapping: self.mapping.filter(|_| state & READ != 0).map(|ptr| ptr.0),
             write_mapping: self.mapping.filter(|_| state & WRITE != 0).map(|ptr| ptr.0),
+            #[cfg(feature = "write-observation")]
+            write_observation: self.backing.as_ref().and_then(|backing| {
+                self.memory.inner.regions[backing.region]
+                    .write_tracker
+                    .as_ref()
+                    .map(|tracker| (tracker.scoped(scope), backing.offset))
+            }),
             _scope: PhantomData,
         }
     }
@@ -344,10 +358,23 @@ pub struct CachedAccess<'a> {
     len: usize,
     read_mapping: Option<NonNull<u8>>,
     write_mapping: Option<NonNull<u8>>,
+    #[cfg(feature = "write-observation")]
+    write_observation: Option<(crate::write_tracker::ScopedWriteTracker<'a>, u64)>,
     _scope: PhantomData<&'a AccessScope>,
 }
 
 impl CachedAccess<'_> {
+    #[cfg(feature = "write-observation")]
+    #[inline]
+    fn write_attempt(&self, offset: usize, len: usize) -> crate::write_tracker::WriteAttempt<'_> {
+        match self.write_observation.filter(|_| len != 0) {
+            // Cache admission validated the full observer range; range() checked
+            // this operation lies inside it before constructing the attempt.
+            Some((tracker, base)) => tracker.begin_write(base + offset as u64, len),
+            None => crate::write_tracker::WriteAttempt::unobserved(),
+        }
+    }
+
     #[inline]
     fn range(
         &self,
@@ -399,11 +426,16 @@ impl CachedAccess<'_> {
     ) -> Result<(), GuestMemoryError> {
         let (gpa, offset) = self.range(offset, size_of::<T>(), GuestMemoryOperation::Write)?;
         if let Some(mapping) = self.write_mapping {
+            #[cfg(feature = "write-observation")]
+            let attempt = self.write_attempt(offset, size_of::<T>());
             // SAFETY: the range is checked and the scoped pointer was admitted.
-            unsafe { trycopy::try_write_volatile(mapping.as_ptr().add(offset).cast::<T>(), value) }
-                .map_err(|fault| {
-                    self.fault(gpa, size_of::<T>(), GuestMemoryOperation::Write, fault)
-                })
+            let result = unsafe {
+                trycopy::try_write_volatile(mapping.as_ptr().add(offset).cast::<T>(), value)
+            }
+            .map_err(|fault| self.fault(gpa, size_of::<T>(), GuestMemoryOperation::Write, fault));
+            #[cfg(feature = "write-observation")]
+            attempt.finish();
+            result
         } else {
             self.memory.write_plain(gpa, value)
         }
@@ -429,9 +461,15 @@ impl CachedAccess<'_> {
         let len = src.len();
         let (gpa, offset) = self.range(offset, len, GuestMemoryOperation::Write)?;
         if let Some(mapping) = self.write_mapping {
+            #[cfg(feature = "write-observation")]
+            let attempt = self.write_attempt(offset, len);
             // SAFETY: both buffers cover src.len() bytes.
-            unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) }
-                .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault))
+            let result =
+                unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) }
+                    .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault));
+            #[cfg(feature = "write-observation")]
+            attempt.finish();
+            result
         } else {
             self.memory.write_at(gpa, src)
         }
@@ -469,6 +507,8 @@ mod tests {
         capabilities: AtomicUsize,
         checks: AtomicUsize,
         invalidation: Arc<CacheInvalidation>,
+        #[cfg(feature = "write-observation")]
+        write_tracker: Option<crate::WriteTracker>,
     }
 
     impl MovingMemory {
@@ -484,6 +524,8 @@ mod tests {
                 capabilities: AtomicUsize::new(0),
                 checks: AtomicUsize::new(0),
                 invalidation: Arc::new(CacheInvalidation::default()),
+                #[cfg(feature = "write-observation")]
+                write_tracker: None,
             })
         }
 
@@ -497,6 +539,10 @@ mod tests {
     // SAFETY: both allocations remain accessible for the backing's lifetime;
     // translation changes invalidate all aliases before returning.
     unsafe impl GuestMemoryAccess for MovingMemory {
+        #[cfg(feature = "write-observation")]
+        fn write_tracker(&self) -> Option<crate::WriteTracker> {
+            self.write_tracker.clone()
+        }
         fn mapping(&self) -> Option<NonNull<u8>> {
             None
         }
@@ -525,6 +571,56 @@ mod tests {
                 permissions: CachePermissions::READ_WRITE,
             })
         }
+    }
+
+    #[cfg(feature = "write-observation")]
+    #[test]
+    fn observed_dynamic_cached_writes_notify_after_direct_attempts() {
+        struct Observer {
+            memory: GuestMemory,
+            writes: parking_lot::Mutex<Vec<(std::ops::Range<u64>, Vec<u8>)>>,
+        }
+        impl crate::WriteObserver for Observer {
+            fn notify_write(&self, range: std::ops::Range<u64>) {
+                let mut bytes = vec![0; (range.end - range.start) as usize];
+                self.memory.read_at(range.start, &mut bytes).unwrap();
+                self.writes.lock().push((range, bytes));
+            }
+        }
+        let mut backing = MovingMemory::new();
+        let observer = Arc::new(Observer {
+            memory: backing.memories[0].clone(),
+            writes: Default::default(),
+        });
+        let tracker = crate::WriteTracker::new(observer.clone());
+        let _registration = tracker
+            .register(0..16, |registration| registration)
+            .unwrap();
+        Arc::get_mut(&mut backing).unwrap().write_tracker = Some(tracker);
+        // MovingMemory has no ordinary mapping or write fallback.
+        let memory = GuestMemory::new("observed-dynamic-cache", backing);
+        let mut cache = memory.cache_range(0, 16);
+        let faulting = sparse_mmap::SparseMapping::new(crate::PAGE_SIZE).unwrap();
+        with_access(|scope| {
+            let mut access = cache.access(scope);
+            access.write_plain(4, &42u32).unwrap();
+            access.write_at(8, &[7, 8]).unwrap();
+            access.write_at(0, &[]).unwrap();
+            assert_eq!(access.read_plain::<u32>(4).unwrap(), 42);
+            // Exercise admitted-pointer faults without changing real backing.
+            access.write_mapping = NonNull::new(faulting.as_ptr().cast());
+            assert!(access.write_plain(12, &99u32).is_err());
+            assert!(access.write_at(12, &[9; 2]).is_err());
+        });
+        assert_eq!(
+            *observer.writes.lock(),
+            [
+                (4..8, 42u32.to_ne_bytes().to_vec()),
+                (8..10, vec![7, 8]),
+                (12..16, vec![0; 4]),
+                (12..14, vec![0; 2]),
+            ]
+        );
     }
 
     #[test]
