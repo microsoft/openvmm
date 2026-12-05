@@ -75,6 +75,7 @@ openvmm_ttrpc_vmservice.workspace = true
 mesh_rpc.workspace = true
 
 tempfile.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
 pipette_client.workspace = true
 
