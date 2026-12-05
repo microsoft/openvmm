@@ -795,9 +795,7 @@ impl MappingManagerTask {
         Ok(mapper_id)
     }
 
-    async fn set_ram_plugged(&mut self, range: MemoryRange, plugged: bool) -> anyhow::Result<()> {
-        // Change fault replay and enqueue updates on the same ordered mapper
-        // channels before servicing any lazy faults during reader retirement.
+    fn set_replay_plugged(&mut self, range: MemoryRange, plugged: bool) {
         for mapping in &mut self.mappings {
             let overlap = mapping.params.range.intersection(&range);
             if let Some(ram) = &mut mapping.params.ram
@@ -806,12 +804,24 @@ impl MappingManagerTask {
                 ram.set_plugged(overlap, plugged);
             }
         }
+    }
+
+    async fn set_ram_plugged(&mut self, range: MemoryRange, plugged: bool) -> anyhow::Result<()> {
         let acks = join_all(self.mappers.mappers.iter().map(|(_, m)| {
             m.req_send
                 .call(MapperRequest::SetRamPlugged, (range, plugged))
-        }));
-        for result in self.with_fault_progress(acks).await {
-            result?;
+        }))
+        .map(|results| results.into_iter().collect::<Result<(), _>>());
+        if plugged {
+            // Plug does not wait for readers. Keep faults queued and the old
+            // replay state intact until every mapper has acknowledged.
+            acks.await?;
+            self.set_replay_plugged(range, true);
+        } else {
+            // An existing reader may need to fault before it can drain. Close
+            // replay first so a fault cannot install a still-plugged view.
+            self.set_replay_plugged(range, false);
+            self.with_fault_progress(acks).await?;
         }
         Ok(())
     }
@@ -2185,6 +2195,68 @@ mod tests {
         ));
         drop(pin);
         client.revoke_dynamic_ram(range).await.unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn plug_replay_requires_all_mapper_acknowledgements(_spawn: impl Spawn) {
+        for acknowledged in [false, true] {
+            let (fault_send, fault_recv) = mesh::mpsc_channel();
+            let mut task = MappingManagerTask::new(fault_recv, true);
+            let mut mapping = test_mapping(0, true);
+            let range = mapping.range;
+            mapping.ram = Some(RamPlugState::new(range, 4096, false));
+            task.add_mapping(mapping).await.unwrap();
+
+            let (send, mut lazy) = mesh::channel();
+            let id = task.add_mapper(send, false).await.unwrap();
+            let (send, mut peer) = mesh::channel();
+            task.add_mapper(send, false).await.unwrap();
+            let (request, mut requests) = mesh::mpsc_channel();
+            let mut actor = std::pin::pin!(task.run(&mut requests));
+            let result = request.call_failable(MappingRequest::PlugDynamicRam, range);
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            let MapperRequest::SetRamPlugged(rpc) = lazy.try_recv().unwrap() else {
+                panic!("expected plug notification");
+            };
+            rpc.complete(());
+            let MapperRequest::SetRamPlugged(last_ack) = peer.try_recv().unwrap() else {
+                panic!("expected plug notification");
+            };
+
+            // The lazy mapper has no view yet. Its first fault must not get
+            // ahead of the outstanding acknowledgement, in either direction.
+            fault_send.send((id, range));
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            assert!(matches!(lazy.try_recv(), Err(mesh::TryRecvError::Empty)));
+            if acknowledged {
+                last_ack.complete(());
+            } else {
+                drop(last_ack);
+            }
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            assert_eq!(result.await.is_ok(), acknowledged);
+            let MapperRequest::MapLazy(params) = lazy.try_recv().unwrap() else {
+                panic!("expected lazy fault replay");
+            };
+            assert_eq!(params.ram.unwrap().is_plugged(range.start()), acknowledged);
+
+            let (send, mut eager) = mesh::channel();
+            let join = request.call_failable(
+                MappingRequest::AddMapper,
+                AddMapperParams { send, eager: true },
+            );
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            let MapperRequest::MapEager(rpc) = eager.try_recv().unwrap() else {
+                panic!("expected eager replay");
+            };
+            assert_eq!(
+                rpc.input().ram.as_ref().unwrap().is_plugged(range.start()),
+                acknowledged
+            );
+            rpc.complete(Ok(()));
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            join.await.unwrap();
+        }
     }
 
     #[pal_async::async_test]
