@@ -109,6 +109,28 @@ pub(crate) struct Udp {
     max_connections: Option<usize>,
 }
 
+/// How a guest UDP packet should be routed onto a host socket.
+enum TxRoute {
+    /// `guest_src` is a forwarded guest port `G` and `guest_dst` is a recorded
+    /// peer of it. Checked before [`TxRoute::PortRemap`] so a host client whose
+    /// source port happens to equal `G` receives its reply instead of
+    /// self-looping.
+    ForwardedReply {
+        forward_key: PortForwardKey,
+        host_dst: HostAddr,
+    },
+    /// `host_dst` is local and targets a forwarded guest port `G` whose host
+    /// bind port `H` differs (`H != G`), requiring a port-remapped socket so
+    /// replies restore source port `G`.
+    PortRemap {
+        forward_key: PortForwardKey,
+        host_bind: HostAddr,
+    },
+    /// Standard outbound traffic: external hosts, unforwarded local services,
+    /// or direct sends to a forwarded host port `H`.
+    Outbound { host_dst: HostAddr },
+}
+
 impl Udp {
     pub fn new(timeout: Duration, max_connections: Option<usize>) -> Self {
         Self {
@@ -141,6 +163,46 @@ impl Udp {
         for endpoint in self.forwarded.values_mut() {
             endpoint.on_local_addr_map_cleared();
         }
+    }
+
+    /// Classifies a guest UDP packet into the host socket route it should take.
+    fn classify_tx(
+        &mut self,
+        state: &crate::ConsommeState,
+        guest_src: GuestAddr,
+        guest_dst: GuestAddr,
+        now: Instant,
+    ) -> TxRoute {
+        // Check source port first: replies from a forwarded guest port `G` to a
+        // recorded peer must leave from its forwarded host port `H`, even if
+        // the peer's port happens to equal `G`.
+        let src_forward_key = PortForwardKey::from_socket_addr(guest_src.0, guest_src.port());
+        if let Some(forwarded) = self.forwarded.get_mut(&src_forward_key)
+            && let Some(host_dst) = forwarded.role_mut().resolve_reply(guest_dst, now)
+        {
+            return TxRoute::ForwardedReply {
+                forward_key: src_forward_key,
+                host_dst,
+            };
+        }
+
+        // Check destination port next: local sends targeting a forwarded guest
+        // port `G` with host bind port `H != G` need a port-remapped socket.
+        let host_dst = state.host_view(guest_dst);
+        if state.params.is_local_address(&host_dst.0) {
+            let dst_forward_key = PortForwardKey::from_socket_addr(host_dst.0, host_dst.port());
+            if let Some(forwarded) = self.forwarded.get(&dst_forward_key) {
+                let host_bind = host_dst.with_port(forwarded.role().bind().port());
+                if host_bind.port() != guest_dst.port() {
+                    return TxRoute::PortRemap {
+                        forward_key: dst_forward_key,
+                        host_bind,
+                    };
+                }
+            }
+        }
+
+        TxRoute::Outbound { host_dst }
     }
 }
 
@@ -359,50 +421,43 @@ impl<T: Client> Access<'_, T> {
             }
         };
 
-        // 1. Replies to a recorded sender of a forwarded port leave from that
-        //    forwarded host port so the sender sees the address it sent to.
         let guest_src = GuestAddr(guest_addr);
         let guest_dst = GuestAddr(dst_sock_addr);
-        let now = Instant::now();
-        let reply_key = PortForwardKey::from_socket_addr(guest_src.0, guest_src.port());
-        if let Some(forwarded) = self.inner.udp.forwarded.get_mut(&reply_key)
-            && let Some(host_dst) = forwarded.role_mut().resolve_reply(guest_dst, now)
-        {
-            return forwarded.send_to(udp_packet.payload(), host_dst, checksum.gso);
-        }
-
-        // 2. Local destination matching a forwarded guest port whose host bind
-        //    port differs: route via a port-remapped socket so replies restore
-        //    the guest destination port.
-        let host_dst = self.inner.state.host_view(guest_dst);
-        if let Some((forward_key, host_bind)) = self.find_port_remap(guest_dst, host_dst) {
-            let endpoint = self.get_or_insert_port_remap(
-                guest_src,
-                guest_dst,
-                host_bind,
+        let route =
+            self.inner
+                .udp
+                .classify_tx(&self.inner.state, guest_src, guest_dst, Instant::now());
+        match route {
+            TxRoute::ForwardedReply {
                 forward_key,
-                Some(frame.src_addr),
-            )?;
-            return endpoint.send_to(udp_packet.payload(), host_bind, checksum.gso);
+                host_dst,
+            } => {
+                let forwarded = self
+                    .inner
+                    .udp
+                    .forwarded
+                    .get_mut(&forward_key)
+                    .expect("classified forwarded port exists");
+                forwarded.send_to(udp_packet.payload(), host_dst, checksum.gso)
+            }
+            TxRoute::PortRemap {
+                forward_key,
+                host_bind,
+            } => {
+                let endpoint = self.get_or_insert_port_remap(
+                    guest_src,
+                    guest_dst,
+                    host_bind,
+                    forward_key,
+                    Some(frame.src_addr),
+                )?;
+                endpoint.send_to(udp_packet.payload(), host_bind, checksum.gso)
+            }
+            TxRoute::Outbound { host_dst } => {
+                let endpoint = self.get_or_insert_outbound(guest_src, Some(frame.src_addr))?;
+                endpoint.send_to(udp_packet.payload(), host_dst, checksum.gso)
+            }
         }
-
-        // 3. Standard outbound traffic.
-        let endpoint = self.get_or_insert_outbound(guest_src, Some(frame.src_addr))?;
-        endpoint.send_to(udp_packet.payload(), host_dst, checksum.gso)
-    }
-
-    fn find_port_remap(
-        &self,
-        guest_dst: GuestAddr,
-        host_dst: HostAddr,
-    ) -> Option<(PortForwardKey, HostAddr)> {
-        if !self.inner.state.params.is_local_address(&host_dst.0) {
-            return None;
-        }
-        let key = PortForwardKey::from_socket_addr(host_dst.0, host_dst.port());
-        let forwarded = self.inner.udp.forwarded.get(&key)?;
-        let host_bind = host_dst.with_port(forwarded.role().bind().port());
-        (host_bind.port() != guest_dst.port()).then_some((key, host_bind))
     }
 
     fn bind_guest_udp_socket(
