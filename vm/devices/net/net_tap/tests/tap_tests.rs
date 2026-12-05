@@ -50,10 +50,11 @@ mod tap_tests {
         let ret = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) };
         if ret != 0 {
             let err = std::io::Error::last_os_error();
-            // EPERM means unprivileged user namespaces are disabled (e.g.,
-            // kernel.unprivileged_userns_clone=0 or restricted by LSM).
-            // Skip tests gracefully in that case; panic on anything else.
-            if err.raw_os_error() == Some(libc::EPERM) {
+            // A permission error means unprivileged user namespaces are
+            // disabled (e.g., kernel.unprivileged_userns_clone=0 or restricted
+            // by LSM). Skip tests gracefully in that case; panic on anything
+            // else.
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
                 return Err(format!(
                     "unshare(CLONE_NEWUSER | CLONE_NEWNET) failed: {err}",
                 ));

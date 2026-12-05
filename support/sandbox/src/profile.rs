@@ -353,7 +353,7 @@ impl RestrictionsBuilder {
     ///
     /// Repeated calls union the denials, deduplicating in first-seen order.
     pub fn syscalls(mut self, deny: &'static [&'static str]) -> Self {
-        let existing = self.inner.syscalls.get_or_insert_with(Vec::new);
+        let existing = self.inner.syscalls.get_or_insert_default();
         for &name in deny {
             if !existing.contains(&name) {
                 existing.push(name);

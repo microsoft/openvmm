@@ -4,6 +4,7 @@
 //! Globally install the Azure CLI (`az`)
 
 use flowey::node::prelude::*;
+use std::io::BufRead;
 
 flowey_config! {
     /// Config for the install_azure_cli node.
@@ -85,7 +86,7 @@ impl FlowNodeWithConfig for Node {
                             );
                             log::warn!("  ensure you have azure-cli version {version} installed");
                             log::warn!("press <enter> to continue");
-                            let _ = std::io::stdin().read_line(&mut String::new());
+                            let _ = std::io::stdin().lock().skip_until(b'\n');
 
                             let path = check_az_install(rt)?;
                             rt.write_all(get_az_cli, &path);

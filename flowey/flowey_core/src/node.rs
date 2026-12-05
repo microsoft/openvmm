@@ -2111,10 +2111,9 @@ pub mod steps {
             /// For more information on the yaml syntax for the `with` parameters,
             /// see <https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#jobsjob_idstepswith>
             pub fn with(mut self, k: impl AsRef<str>, v: impl Into<GhParam>) -> Self {
-                self.with.get_or_insert_with(BTreeMap::new);
-                if let Some(with) = &mut self.with {
-                    with.insert(k.as_ref().to_string(), v.into());
-                }
+                self.with
+                    .get_or_insert_default()
+                    .insert(k.as_ref().to_string(), v.into());
                 self
             }
 
