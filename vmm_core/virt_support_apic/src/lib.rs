@@ -41,7 +41,8 @@ use x86defs::apic::X2ApicLogicalId;
 use x86defs::apic::XApicClusterLogicalId;
 
 const NANOS_PER_TICK: u64 = 5; // 200Mhz
-const TIMER_FREQUENCY: u64 = 1_000_000_000 / NANOS_PER_TICK;
+/// Undivided frequency in Hz of the emulated local APIC timer.
+pub const TIMER_FREQUENCY: u64 = 1_000_000_000 / NANOS_PER_TICK;
 const APIC_VERSION: u32 = 0x50014;
 
 const ICR_LOW_MASK: Icr = Icr::new()

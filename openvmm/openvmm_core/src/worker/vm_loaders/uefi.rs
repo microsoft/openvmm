@@ -44,8 +44,6 @@ pub enum Error {
     GicV2NotSupported,
     #[error("invalid UEFI timer configuration: {0}")]
     TimerConfiguration(&'static str),
-    #[error("unenlightened X64 UEFI requires backend-reported TSC and local APIC frequencies")]
-    TimerClocksUnavailable,
     #[error("loader-supplied timers require X64 firmware interface major 2, minor 1 or newer")]
     TimerInterface,
 }
@@ -84,26 +82,37 @@ pub struct UefiLoadSettings {
     pub force_firmware_version: bool,
 }
 
+#[cfg(guest_arch = "x86_64")]
 fn timer_information(
     hv: bool,
-    frequencies: Option<virt::x86::ClockFrequencies>,
+    frequencies: virt::x86::ClockFrequencies,
 ) -> Result<Option<config::X64TimerInformation>, Error> {
-    if hv || cfg!(guest_arch = "aarch64") {
+    if hv {
         return Ok(None);
     }
-    let virt::x86::ClockFrequencies {
-        tsc_hz: tsc_frequency,
-        apic_hz,
-    } = frequencies.ok_or(Error::TimerClocksUnavailable)?;
+    let virt::x86::ClockFrequencies { tsc_hz, apic_hz } = frequencies;
     let apic_frequency = u32::try_from(apic_hz)
         .map_err(|_| Error::TimerConfiguration("local APIC frequency must fit in 32 bits"))?;
-    if tsc_frequency < 10_000_000
-        || !tsc_frequency.is_multiple_of(10_000_000)
-        || apic_frequency == 0
-    {
+    if tsc_hz < 10_000_000 || apic_frequency == 0 {
         return Err(Error::TimerConfiguration(
-            "TSC must be a positive multiple of 10 MHz and APIC frequency must be nonzero",
+            "TSC frequency must be at least 10 MHz and APIC frequency must be nonzero",
         ));
+    }
+    // Firmware converts TSC to 100 ns units using an integer divisor.
+    // Quantize only its input, not the actual guest clock or backend caps.
+    let tsc_frequency = tsc_hz
+        .checked_add(5_000_000)
+        .ok_or(Error::TimerConfiguration(
+            "rounded TSC frequency exceeds 64 bits",
+        ))?
+        / 10_000_000
+        * 10_000_000;
+    if tsc_frequency != tsc_hz {
+        tracing::debug!(
+            tsc_hz,
+            tsc_frequency,
+            "rounded TSC frequency for UEFI timers"
+        );
     }
     Ok(Some(config::X64TimerInformation {
         tsc_frequency,
@@ -238,13 +247,12 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     } = *params;
 
     #[cfg(guest_arch = "x86_64")]
-    let frequencies = caps.clock_frequencies;
+    let timer = timer_information(settings.hv, caps.clock_frequencies)?;
     #[cfg(guest_arch = "aarch64")]
-    let frequencies = {
+    let timer = {
         let _ = caps;
-        None
+        None::<config::X64TimerInformation>
     };
-    let timer = timer_information(settings.hv, frequencies)?;
 
     let mut loaded_image;
     let mut firmware = firmware;
@@ -502,76 +510,66 @@ mod tests {
     use zerocopy::FromBytes;
 
     #[test]
+    #[cfg(guest_arch = "x86_64")]
     fn timer_information_uses_backend_clocks_only_for_unenlightened_x64() {
-        assert!(timer_information(true, None).unwrap().is_none());
         let frequencies = virt::x86::ClockFrequencies {
             tsc_hz: 1_000_000_000,
             apic_hz: 100_000_000,
         };
-        assert!(
-            timer_information(true, Some(frequencies))
-                .unwrap()
-                .is_none()
-        );
-        if cfg!(guest_arch = "x86_64") {
+        assert!(timer_information(true, frequencies).unwrap().is_none());
+        for (tsc_hz, apic_hz) in [
+            (0, 1),
+            (9_999_999, 1),
+            (u64::MAX, 1),
+            (1_000_000_000, 0),
+            (1_000_000_000, u64::from(u32::MAX) + 1),
+        ] {
             assert!(matches!(
-                timer_information(false, None),
-                Err(Error::TimerClocksUnavailable)
+                timer_information(false, virt::x86::ClockFrequencies { tsc_hz, apic_hz }),
+                Err(Error::TimerConfiguration(_))
             ));
-            for (tsc_hz, apic_hz) in [
-                (0, 1),
-                (9_999_999, 1),
-                (10_000_001, 1),
-                (1_000_000_000, 0),
-                (1_000_000_000, u64::from(u32::MAX) + 1),
-            ] {
-                assert!(matches!(
-                    timer_information(false, Some(virt::x86::ClockFrequencies { tsc_hz, apic_hz })),
-                    Err(Error::TimerConfiguration(_))
-                ));
-            }
-            for (tsc, apic) in [(2_400_000_000, 100_000_000), (3_000_000_000, 1_000_000_000)] {
-                let info = timer_information(
-                    false,
-                    Some(virt::x86::ClockFrequencies {
-                        tsc_hz: tsc,
-                        apic_hz: apic,
-                    }),
-                )
-                .unwrap()
-                .unwrap();
-                let mut blob = config::Blob::new();
-                blob.add(&config::Flags::new().with_hv_disabled(true));
-                blob.add(&info);
-                let bytes = blob.complete();
-                let (header, rest) = config::Header::read_from_prefix(&bytes[16..]).unwrap();
-                assert_eq!(
-                    header.structure_type,
-                    config::BlobStructureType::Flags as u32
-                );
-                assert_eq!(header.length, 16);
-                let (flags, rest) = config::Flags::read_from_prefix(rest).unwrap();
-                assert!(flags.hv_disabled());
-                assert!(!flags.tpm_large_buffers_enabled());
-                assert_eq!(flags.as_bytes(), &(1u64 << 35).to_le_bytes());
-                let (header, rest) = config::Header::read_from_prefix(rest).unwrap();
-                assert_eq!(
-                    header.structure_type,
-                    config::BlobStructureType::X64TimerInformation as u32
-                );
-                assert_eq!(header.length, 24);
-                let (decoded, _) = config::X64TimerInformation::read_from_prefix(rest).unwrap();
-                assert_eq!(decoded.tsc_frequency, tsc);
-                assert_eq!(u64::from(decoded.apic_frequency), apic);
-                assert_eq!(decoded.reserved, 0);
-            }
-        } else {
-            assert!(timer_information(false, None).unwrap().is_none());
-            assert!(
-                timer_information(false, Some(frequencies))
-                    .unwrap()
-                    .is_none()
+        }
+        for (tsc, rounded_tsc, apic) in [
+            (2_400_000_000, 2_400_000_000, 100_000_000),
+            (3_000_000_000, 3_000_000_000, 1_000_000_000),
+            (2_444_999_999, 2_440_000_000, 1_000_000_000),
+            (2_445_000_000, 2_450_000_000, 1_000_000_000),
+            (2_445_428_000, 2_450_000_000, 1_000_000_000),
+            (10_000_001, 10_000_000, 1),
+        ] {
+            let info = timer_information(
+                false,
+                virt::x86::ClockFrequencies {
+                    tsc_hz: tsc,
+                    apic_hz: apic,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let mut blob = config::Blob::new();
+            blob.add(&config::Flags::new().with_hv_disabled(true));
+            blob.add(&info);
+            let bytes = blob.complete();
+            let (header, rest) = config::Header::read_from_prefix(&bytes[16..]).unwrap();
+            assert_eq!(
+                header.structure_type,
+                config::BlobStructureType::Flags as u32
             );
+            assert_eq!(header.length, 16);
+            let (flags, rest) = config::Flags::read_from_prefix(rest).unwrap();
+            assert!(flags.hv_disabled());
+            assert!(!flags.tpm_large_buffers_enabled());
+            assert_eq!(flags.as_bytes(), &(1u64 << 35).to_le_bytes());
+            let (header, rest) = config::Header::read_from_prefix(rest).unwrap();
+            assert_eq!(
+                header.structure_type,
+                config::BlobStructureType::X64TimerInformation as u32
+            );
+            assert_eq!(header.length, 24);
+            let (decoded, _) = config::X64TimerInformation::read_from_prefix(rest).unwrap();
+            assert_eq!(decoded.tsc_frequency, rounded_tsc);
+            assert_eq!(u64::from(decoded.apic_frequency), apic);
+            assert_eq!(decoded.reserved, 0);
         }
     }
 

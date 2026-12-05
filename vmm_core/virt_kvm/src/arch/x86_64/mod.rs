@@ -517,15 +517,6 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             self.vm.set_bsp(bsp_apic_id)?;
         }
 
-        let mut caps = virt::PartitionCapabilities::from_cpuid(
-            self.config.processor_topology,
-            &mut |function, index| cpuid.result(function, index, &[0; 4]),
-        )
-        .map_err(KvmError::Capabilities)?;
-
-        caps.can_freeze_time = false;
-        caps.nested_virt = self.nested_virt;
-
         // Create all VCPUs now so that they are assigned dense, sequential
         // vcpu_idx values (KVM assigns vcpu_idx in creation order).  KVM's
         // Hyper-V enlightenment code has a fast O(1) VP-index-to-vcpu lookup
@@ -537,6 +528,20 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         for vp_info in self.config.processor_topology.vps_arch() {
             self.vm.add_vp(vp_info.apic_id)?;
         }
+
+        let mut caps = virt::PartitionCapabilities::from_cpuid(
+            self.config.processor_topology,
+            virt::x86::ClockFrequencies {
+                tsc_hz: self.vm.vp(bsp_apic_id).tsc_frequency()?,
+                // KVM initializes the LAPIC bus cycle to 1 ns. We do not
+                // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
+                apic_hz: 1_000_000_000,
+            },
+            &mut |function, index| cpuid.result(function, index, &[0; 4]),
+        )
+        .map_err(KvmError::Capabilities)?;
+        caps.can_freeze_time = false;
+        caps.nested_virt = self.nested_virt;
 
         let mut gsi_routing = GsiRouting::new();
 

@@ -293,6 +293,12 @@ async fn boot_no_hv(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Resu
     Ok(())
 }
 
+/// Boot X64 UEFI using backend-supplied clocks without Hyper-V enlightenments.
+#[openvmm_test(uefi_x64(vhd(ubuntu_2404_server_x64)))]
+async fn boot_no_hv_uefi_x64(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+    check_unenlightened_uefi_boot(config).await
+}
+
 /// Boot a small aarch64 Linux guest via UEFI without Hyper-V enlightenments.
 ///
 /// The loader must pass the generic SEC platform type in `x2`, allowing the
@@ -312,6 +318,12 @@ async fn boot_no_hv(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Resu
     ),
 )]
 async fn boot_no_hv_uefi(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+    check_unenlightened_uefi_boot(config).await
+}
+
+async fn check_unenlightened_uefi_boot(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+) -> anyhow::Result<()> {
     let (vm, agent) = config
         .with_no_hv()
         .with_boot_device_type(petri::BootDeviceType::PcieNvme)

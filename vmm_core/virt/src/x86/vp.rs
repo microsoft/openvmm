@@ -2449,7 +2449,10 @@ mod tests {
             vendor: x86defs::cpuid::Vendor::INTEL,
             hv1: false,
             hv1_reference_tsc_page: false,
-            clock_frequencies: None,
+            clock_frequencies: crate::x86::ClockFrequencies {
+                tsc_hz: 1_000_000_000,
+                apic_hz: 200_000_000,
+            },
             xsave,
             x2apic: false,
             x2apic_enabled: false,

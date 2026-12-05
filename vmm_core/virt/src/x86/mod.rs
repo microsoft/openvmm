@@ -67,9 +67,8 @@ pub struct X86PartitionCapabilities {
     pub hv1: bool,
     /// The reference TSC page is available.
     pub hv1_reference_tsc_page: bool,
-    /// Backend-supplied, immutable guest clock rates; `None` when either
-    /// clock is unavailable or its frequency is unknown.
-    pub clock_frequencies: Option<ClockFrequencies>,
+    /// Backend-supplied, immutable guest clock rates.
+    pub clock_frequencies: ClockFrequencies,
     /// Xsave information.
     pub xsave: XsaveCapabilities,
     /// X2apic is supported.
@@ -129,13 +128,14 @@ pub enum X86PartitionCapabilitiesError {
 impl X86PartitionCapabilities {
     pub fn from_cpuid(
         processor_topology: &ProcessorTopology<X86Topology>,
+        clock_frequencies: ClockFrequencies,
         f: &mut dyn FnMut(u32, u32) -> [u32; 4],
     ) -> Result<Self, X86PartitionCapabilitiesError> {
         let mut this = Self {
             vendor: Vendor([0; 12]),
             hv1: false,
             hv1_reference_tsc_page: false,
-            clock_frequencies: None,
+            clock_frequencies,
             xsave: XsaveCapabilities {
                 features: 0,
                 supervisor_features: 0,
@@ -612,9 +612,14 @@ pub(crate) mod tests {
             x2apic: X2ApicState,
         ) -> Result<X86PartitionCapabilities, X86PartitionCapabilitiesError> {
             let topology = TopologyBuilder::new_x86().x2apic(x2apic).build(1).unwrap();
-            X86PartitionCapabilities::from_cpuid(&topology, &mut |leaf, subleaf| {
-                self.query(leaf, subleaf)
-            })
+            X86PartitionCapabilities::from_cpuid(
+                &topology,
+                ClockFrequencies {
+                    tsc_hz: 1_000_000_000,
+                    apic_hz: 200_000_000,
+                },
+                &mut |leaf, subleaf| self.query(leaf, subleaf),
+            )
         }
     }
 

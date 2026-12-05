@@ -42,17 +42,20 @@ image.
 
 ## Unenlightened X64 firmware
 
-Unenlightened X64 UEFI (`--no-hv --no-vmbus`) requires a backend that reports
-both guest-visible TSC and local APIC clock frequencies and an X64 firmware
-image with interface major 2, minor 1 or newer. OpenVMM supplies the clocks
+Unenlightened X64 UEFI (`--no-hv --no-vmbus`) requires an X64 firmware image
+with interface major 2, minor 1 or newer. OpenVMM supplies the backend's
+guest-visible TSC and local APIC clock frequencies
 automatically; there are no manual frequency options. These requirements
 cannot be bypassed with `force_firmware_version`.
 
-The loader supports this configuration, but the current native hypervisor
-backends do not yet report both clocks, so unenlightened X64 UEFI remains
-unavailable on those backends. Hyper-V-enabled boots and CVM/IGVM loading
-are unchanged. AArch64 retains its architectural timers and legacy register
-handoff.
+Firmware represents its counter in 100 ns units using an integer TSC divisor.
+OpenVMM therefore rounds the supplied TSC frequency to the nearest 10 MHz,
+with ties rounded up. This introduces a small firmware-time approximation
+without changing the guest's actual TSC or the backend's reported frequency.
+The actual TSC frequency must be at least 10 MHz, and the undivided local
+APIC frequency must fit in 32 bits and be nonzero.
+Hyper-V-enabled boots and CVM/IGVM loading are unchanged. AArch64 retains
+its architectural timers and legacy register handoff.
 
 ## Acquiring a copy of `mu_msvm`
 
