@@ -50,10 +50,11 @@
 //! discarding backing. On Linux the VA stays writable; an ordinary access by
 //! a non-cooperating guest can repopulate the pages.
 //!
-//! TODO: General mapping replacement drains cached readers but does not protect
-//! pointers held by page locks. Make mappings permanent where possible or
-//! track the locks on replaceable mappings and refuse conflicting changes.
-//! Do not wait for unlock: a VMBus ring may stay locked for the VM's lifetime.
+//! TODO: Define which device mappings and legacy x86 PAM-controlled RAM regions
+//! may be page-locked. Remapping a device or changing RAM visibility can change
+//! the backing or permissions at a locked VA. Draining cached readers does not
+//! protect that pointer. Either guarantee a stable mapping for the lock or
+//! refuse a conflicting operation; do not wait for a potentially lifelong pin.
 //!
 //! Guest VSM (multiple VTLs) is not supported. There is some basic support
 //! for mapping memory into both a VTL0 and a VTL2 partition, and for mapping
