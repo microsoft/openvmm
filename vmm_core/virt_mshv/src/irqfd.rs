@@ -116,15 +116,62 @@ impl MshvPartitionInner {
         Ok(())
     }
 
-    /// Clears and frees a batch of standalone GSIs in a single
+    /// Atomically frees `from_gsi` and installs `route` on `to_gsi` in a single
     /// `MSHV_SET_MSI_ROUTING` update.
+    ///
+    /// Used when an `irqfd` slot takes over an LPI previously held by a
+    /// standalone GSI: the kernel's two-pass routing sync releases `from_gsi`
+    /// before claiming `to_gsi` without an INTID collision.
     #[cfg(guest_arch = "aarch64")]
-    pub(crate) fn free_gsis(&self, gsis: &[u32]) -> anyhow::Result<()> {
+    pub(crate) fn move_gsi_route(
+        &self,
+        from_gsi: u32,
+        to_gsi: u32,
+        route: MsiRoute,
+    ) -> anyhow::Result<()> {
+        let mut states = self.gsi_states.lock();
+        anyhow::ensure!(from_gsi != to_gsi, "cannot move GSI {from_gsi} to itself");
+        anyhow::ensure!(
+            !matches!(states[from_gsi as usize], GsiState::Unallocated),
+            "cannot move from unallocated GSI {from_gsi}"
+        );
+        anyhow::ensure!(
+            !matches!(states[to_gsi as usize], GsiState::Unallocated),
+            "cannot move to unallocated GSI {to_gsi}"
+        );
+        let old_from = states[from_gsi as usize];
+        let old_to = states[to_gsi as usize];
+        states[from_gsi as usize] = GsiState::Unallocated;
+        states[to_gsi as usize] = GsiState::Enabled(route);
+
+        if let Err(e) = Self::push_routing_table(&self.vmfd, &states) {
+            states[from_gsi as usize] = old_from;
+            states[to_gsi as usize] = old_to;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Batch-clears ITS GSI routes in a single `MSHV_SET_MSI_ROUTING` update,
+    /// freeing standalone GSIs in `free_gsis` and disabling `irqfd`-owned GSIs
+    /// in `disable_gsis`.
+    #[cfg(guest_arch = "aarch64")]
+    pub(crate) fn clear_its_gsis(
+        &self,
+        free_gsis: &[u32],
+        disable_gsis: &[u32],
+    ) -> anyhow::Result<()> {
         let mut states = self.gsi_states.lock();
         let mut any_enabled = false;
-        for &gsi in gsis {
+        for &gsi in free_gsis {
             any_enabled |= matches!(states[gsi as usize], GsiState::Enabled(_));
             states[gsi as usize] = GsiState::Unallocated;
+        }
+        for &gsi in disable_gsis {
+            if !matches!(states[gsi as usize], GsiState::Unallocated) {
+                any_enabled |= matches!(states[gsi as usize], GsiState::Enabled(_));
+                states[gsi as usize] = GsiState::Disabled;
+            }
         }
         if any_enabled {
             Self::push_routing_table(&self.vmfd, &states)?;
@@ -221,11 +268,22 @@ impl MshvPartitionInner {
 /// `Arc<MshvPartitionInner>` reference for GSI management.
 pub(crate) struct MshvIrqFd {
     partition: Arc<MshvPartitionInner>,
+    #[cfg(guest_arch = "aarch64")]
+    its: Option<Arc<crate::aarch64::its::MshvItsDataPlane>>,
 }
 
 impl MshvIrqFd {
+    #[cfg(guest_arch = "x86_64")]
     pub fn new(partition: Arc<MshvPartitionInner>) -> Self {
         Self { partition }
+    }
+
+    #[cfg(guest_arch = "aarch64")]
+    pub fn new(
+        partition: Arc<MshvPartitionInner>,
+        its: Option<Arc<crate::aarch64::its::MshvItsDataPlane>>,
+    ) -> Self {
+        Self { partition, its }
     }
 }
 
@@ -245,14 +303,21 @@ impl IrqFd for MshvIrqFd {
             event: Event::new(),
             armed: Mutex::new(false),
         });
-        Ok(Box::new(MshvIrqFdRoute { slot }))
+        Ok(Box::new(MshvIrqFdRoute {
+            slot,
+            #[cfg(guest_arch = "aarch64")]
+            its: self.its.clone(),
+        }))
     }
 }
 
 /// Underlying GSI and eventfd state for a single irqfd route.
-struct MshvIrqFdSlot {
+///
+/// Shared via `Arc` with `MshvItsDataPlane` on aarch64 so ITS command queue
+/// updates (`MAPTI`, `MOVI`, `MAPC`) can update or tear down routes directly.
+pub(crate) struct MshvIrqFdSlot {
     partition: Arc<MshvPartitionInner>,
-    gsi: u32,
+    pub(crate) gsi: u32,
     event: Event,
     /// Whether the irqfd is currently armed (registered with the kernel).
     /// Serializes route updates and arm/disarm ioctls to prevent races.
@@ -278,10 +343,40 @@ impl MshvIrqFdSlot {
     ///
     /// When already armed, updating the GSI route in place lets the kernel
     /// reconcile LPI and passthrough mappings without tearing down the irqfd.
-    fn enable_route(&self, route: MsiRoute) {
+    pub(crate) fn enable_route(&self, route: MsiRoute) {
         let mut armed = self.armed.lock();
         if let Err(e) = self.partition.set_gsi_route(self.gsi, Some(route)) {
             tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to set GSI route");
+            return;
+        }
+        self.arm_locked(&mut armed);
+    }
+
+    /// Updates `route` in the partition's GSI table without arming the irqfd.
+    ///
+    /// Used when an ITS command updates the translation of a currently masked
+    /// MSI-X vector.
+    #[cfg(guest_arch = "aarch64")]
+    pub(crate) fn set_route_disarmed(&self, route: MsiRoute) {
+        let _armed = self.armed.lock();
+        if let Err(e) = self.partition.set_gsi_route(self.gsi, Some(route)) {
+            tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to set GSI route");
+        }
+    }
+
+    /// Atomically moves an LPI route from standalone `from_gsi` onto this slot
+    /// and arms the irqfd.
+    #[cfg(guest_arch = "aarch64")]
+    pub(crate) fn handoff_and_enable_route(&self, from_gsi: u32, route: MsiRoute) {
+        let mut armed = self.armed.lock();
+        if let Err(e) = self.partition.move_gsi_route(from_gsi, self.gsi, route) {
+            tracelimit::warn_ratelimited!(
+                error = ?e,
+                from_gsi,
+                to_gsi = self.gsi,
+                "failed to hand off GSI route to irqfd"
+            );
+            self.partition.free_gsi(from_gsi);
             return;
         }
         self.arm_locked(&mut armed);
@@ -298,8 +393,23 @@ impl MshvIrqFdSlot {
         }
     }
 
-    fn disarm(&self) {
+    pub(crate) fn disarm(&self) {
         let mut armed = self.armed.lock();
+        self.disarm_locked(&mut armed);
+    }
+
+    /// Clears the GSI routing entry before disarming the irqfd.
+    ///
+    /// On aarch64, clearing the route while the irqfd is still active lets the
+    /// kernel mask the physical MSI-X vector and unmap any passthrough
+    /// interrupt directly to `UNMAPPED` without transiently reserving a
+    /// virtual LPI in `del_producer`.
+    #[cfg(guest_arch = "aarch64")]
+    pub(crate) fn clear_and_disarm(&self) {
+        let mut armed = self.armed.lock();
+        if let Err(e) = self.partition.set_gsi_route(self.gsi, None) {
+            tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to clear GSI route");
+        }
         self.disarm_locked(&mut armed);
     }
 }
@@ -331,6 +441,8 @@ impl Drop for MshvIrqFdSlot {
 /// A registered irqfd route handle for a single GSI.
 struct MshvIrqFdRoute {
     slot: Arc<MshvIrqFdSlot>,
+    #[cfg(guest_arch = "aarch64")]
+    its: Option<Arc<crate::aarch64::its::MshvItsDataPlane>>,
 }
 
 impl IrqFdRoute for MshvIrqFdRoute {
@@ -338,9 +450,10 @@ impl IrqFdRoute for MshvIrqFdRoute {
         &self.slot.event
     }
 
-    fn enable(&self, address: u64, data: u32, _devid: Option<u32>) {
+    fn enable(&self, address: u64, data: u32, devid: Option<u32>) {
         #[cfg(guest_arch = "x86_64")]
         {
+            let _ = devid;
             if !kernel_supports_msi_address(address) {
                 self.disable();
                 tracelimit::warn_ratelimited!(
@@ -358,23 +471,41 @@ impl IrqFdRoute for MshvIrqFdRoute {
         }
         #[cfg(guest_arch = "aarch64")]
         {
-            let _ = address;
-            // GICv2m SPIs (< 8192): `address_hi` is MBZ and `address_lo`
-            // (`vp_index`) is ignored by the kernel.
-            self.slot.enable_route(MsiRoute {
-                address_lo: 0,
-                address_hi: 0,
-                data,
-            });
+            if let Some(its) = &self.its {
+                its.enable_irqfd(devid, address, data, &self.slot);
+            } else {
+                let _ = (address, devid);
+                // GICv2m SPIs (< 8192): `address_hi` is MBZ and `address_lo`
+                // (`vp_index`) is ignored by the kernel.
+                self.slot.enable_route(MsiRoute {
+                    address_lo: 0,
+                    address_hi: 0,
+                    data,
+                });
+            }
         }
     }
 
     fn disable(&self) {
+        #[cfg(guest_arch = "aarch64")]
+        if let Some(its) = &self.its {
+            its.disable_irqfd(&self.slot);
+            return;
+        }
         // Just disarm the irqfd. The routing entry is inert without an
         // armed eventfd, so there's no need to remove it and trigger an
         // expensive MSHV_SET_MSI_ROUTING ioctl. On re-enable, if the
         // address/data haven't changed, set_gsi_route will be a no-op.
         self.slot.disarm();
+    }
+}
+
+impl Drop for MshvIrqFdRoute {
+    fn drop(&mut self) {
+        #[cfg(guest_arch = "aarch64")]
+        if let Some(its) = &self.its {
+            its.drop_irqfd(&self.slot);
+        }
     }
 }
 

@@ -190,14 +190,17 @@ impl MsiInterrupt {
         state.data = data;
         state.enabled = true;
 
-        // Tell the backend the interrupt is live. An ITS needs this to reserve
-        // the LPI before it can ever be asserted.
-        state.target.enable_msi(address, data);
-
-        // Program the kernel route if present.
+        // Program the kernel route before `enable_msi`: under an emulated ITS,
+        // binding the irqfd slot first lets the immediate translation flush
+        // from `enable_msi` program the slot's GSI directly rather than
+        // allocating a temporary standalone GSI first.
         if let Some(route) = &state.route {
             state.enable_route(route);
         }
+
+        // Tell the backend the interrupt is live. An ITS needs this to
+        // subscribe the interrupt and flush its initial LPI translation.
+        state.target.enable_msi(address, data);
 
         if state.pending {
             state.signal_msi();
@@ -1052,9 +1055,11 @@ mod tests {
     }
 
     #[test]
-    fn msi_disabled_before_enable_on_inplace_edit() {
+    fn route_enabled_before_enable_msi_and_disabled_on_inplace_edit() {
         #[derive(Debug, Clone, PartialEq, Eq)]
         enum EventLog {
+            RouteEnable(u64, u32),
+            RouteDisable,
             MsiEnable(u64, u32),
             MsiDisable(u64, u32),
         }
@@ -1075,13 +1080,52 @@ mod tests {
             }
         }
 
+        struct OrderingIrqFd {
+            events: Arc<Mutex<Vec<EventLog>>>,
+        }
+
+        struct OrderingIrqFdRoute {
+            event: Event,
+            events: Arc<Mutex<Vec<EventLog>>>,
+        }
+
+        impl vmcore::irqfd::IrqFd for OrderingIrqFd {
+            fn new_irqfd_route(&self) -> anyhow::Result<Box<dyn vmcore::irqfd::IrqFdRoute>> {
+                Ok(Box::new(OrderingIrqFdRoute {
+                    event: Event::new(),
+                    events: self.events.clone(),
+                }))
+            }
+        }
+
+        impl vmcore::irqfd::IrqFdRoute for OrderingIrqFdRoute {
+            fn event(&self) -> &Event {
+                &self.event
+            }
+
+            fn enable(&self, address: u64, data: u32, _devid: Option<u32>) {
+                self.events
+                    .lock()
+                    .push(EventLog::RouteEnable(address, data));
+            }
+
+            fn disable(&self) {
+                self.events.lock().push(EventLog::RouteDisable);
+            }
+        }
+
         let events = Arc::new(Mutex::new(Vec::new()));
         let msi_conn = MsiConnection::new();
         msi_conn.connect(Arc::new(OrderingBackend {
             events: events.clone(),
         }));
+        msi_conn.connect_irqfd(Arc::new(OrderingIrqFd {
+            events: events.clone(),
+        }));
 
         let (mut msix, mut cap) = MsixEmulator::new(2, 1, &msi_conn.target());
+        msix.interrupt(0).unwrap().event();
+        events.lock().clear();
 
         write_cap_u32(&mut cap, 0, 0x80000000);
         msix.write_u32(0, 0xEFFD0040);
@@ -1090,17 +1134,21 @@ mod tests {
 
         assert_eq!(
             events.lock().as_slice(),
-            &[EventLog::MsiEnable(0xEFFD0040, 7)]
+            &[
+                EventLog::RouteEnable(0xEFFD0040, 7),
+                EventLog::MsiEnable(0xEFFD0040, 7),
+            ]
         );
         events.lock().clear();
 
         // Editing data or address while unmasked must unsubscribe the old pair
-        // before subscribing the new pair.
+        // first, then update the route before subscribing the new pair.
         msix.write_u32(8, 9);
         assert_eq!(
             events.lock().as_slice(),
             &[
                 EventLog::MsiDisable(0xEFFD0040, 7),
+                EventLog::RouteEnable(0xEFFD0040, 9),
                 EventLog::MsiEnable(0xEFFD0040, 9),
             ]
         );
@@ -1111,6 +1159,7 @@ mod tests {
             events.lock().as_slice(),
             &[
                 EventLog::MsiDisable(0xEFFD0040, 9),
+                EventLog::RouteEnable(0xEFFD0080, 9),
                 EventLog::MsiEnable(0xEFFD0080, 9),
             ]
         );
