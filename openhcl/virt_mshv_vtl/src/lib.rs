@@ -172,8 +172,6 @@ pub enum Error {
     BadCpuidTsc,
     #[error("failed to read tsc frequency")]
     ReadTscFrequency(#[source] std::io::Error),
-    #[error("failed to read apic frequency")]
-    ReadApicFrequency(#[source] std::io::Error),
     #[error(
         "tsc frequency mismatch between hypervisor ({hv}) and hardware {hw}, exceeds allowed error {allowed_error}"
     )]
@@ -2045,17 +2043,6 @@ impl<'a> UhProtoPartition<'a> {
 
                 let caps = UhPartition::construct_capabilities(
                     params.topology,
-                    virt::x86::ClockFrequencies {
-                        tsc_hz: get_tsc_frequency(isolation)?,
-                        apic_hz: if is_hardware_isolated {
-                            virt_support_apic::TIMER_FREQUENCY
-                        } else {
-                            MsrDevice::new(0)
-                                .map_err(Error::OpenMsr)?
-                                .read_msr(hvdef::HV_X64_MSR_APIC_FREQUENCY)
-                                .map_err(Error::ReadApicFrequency)?
-                        },
-                    },
                     &cpuid,
                     isolation,
                     params.hide_isolation,
@@ -2498,7 +2485,6 @@ impl UhPartition {
     /// Computes the partition capabilities
     fn construct_capabilities(
         topology: &ProcessorTopology,
-        clock_frequencies: virt::x86::ClockFrequencies,
         cpuid: &virt::CpuidLeafSet,
         isolation: IsolationType,
         hide_isolation: bool,
@@ -2522,8 +2508,7 @@ impl UhPartition {
         };
 
         // Compute and validate capabilities.
-        let mut caps =
-            virt::x86::X86PartitionCapabilities::from_cpuid(topology, clock_frequencies, cpuid_fn)?;
+        let mut caps = virt::x86::X86PartitionCapabilities::from_cpuid(topology, cpuid_fn)?;
         // Hardware-isolated guests use our software APIC, which does not
         // implement the architectural TSC-deadline MSR.
         caps.tsc_deadline &= !isolation.is_hardware_isolated();

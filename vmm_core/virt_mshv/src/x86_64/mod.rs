@@ -380,10 +380,7 @@ fn validate_nested_virt_config(
 impl MshvProtoPartition<'_> {
     /// Build partition capabilities from partition properties instead of
     /// CPUID.
-    fn caps_from_properties(
-        &self,
-        clock_frequencies: virt::x86::ClockFrequencies,
-    ) -> Result<virt::x86::X86PartitionCapabilities, Error> {
+    fn caps_from_properties(&self) -> Result<virt::x86::X86PartitionCapabilities, Error> {
         use virt::x86::X86PartitionCapabilities;
         use virt::x86::XsaveCapabilities;
         use x86defs::cpuid::Vendor;
@@ -440,7 +437,7 @@ impl MshvProtoPartition<'_> {
                 self.config.isolation.isolation_type(),
                 true,
             ),
-            clock_frequencies,
+            clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: xsave_states,
                 supervisor_features: 0,
@@ -569,20 +566,9 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         }
 
         let caps = {
-            let clock_frequencies = virt::x86::ClockFrequencies {
-                tsc_hz: self
-                    .vmfd
-                    .get_partition_property(HvPartitionPropertyCode::ProcessorClockFrequency.0)
-                    .map_err(|e| ErrorInner::GetPartitionProperty(e.into()))?,
-                apic_hz: self
-                    .vmfd
-                    .get_partition_property(HvPartitionPropertyCode::ApicFrequency.0)
-                    .map_err(|e| ErrorInner::GetPartitionProperty(e.into()))?,
-            };
             let mut cpuid_error = None;
             let cpuid_caps = virt::PartitionCapabilities::from_cpuid(
                 self.config.processor_topology,
-                clock_frequencies,
                 &mut |function, index| {
                     self.bsp
                         .get_cpuid_values(function, index, 0, 0)
@@ -603,8 +589,26 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                             .map(|err| err as &dyn std::error::Error),
                         "failed to query CPUID capabilities, falling back to partition properties; some features may be unavailable"
                     );
-                    self.caps_from_properties(clock_frequencies)?
+                    self.caps_from_properties()?
                 }
+            };
+            let clocks = self
+                .vmfd
+                .get_partition_property(HvPartitionPropertyCode::ProcessorClockFrequency.0)
+                .and_then(|tsc_hz| {
+                    self.vmfd
+                        .get_partition_property(HvPartitionPropertyCode::ApicFrequency.0)
+                        .map(|apic_hz| virt::x86::ClockFrequencies { tsc_hz, apic_hz })
+                });
+            caps.clock_frequencies = match clocks {
+                Ok(clocks) => Some(clocks),
+                Err(mshv_ioctls::MshvError::Hypercall { status_raw, .. })
+                    if hvdef::HvStatus(status_raw).result() == Err(hvdef::HvError::UnknownProperty) =>
+                {
+                    tracing::debug!("MSHV does not support the guest clock frequency properties");
+                    None
+                }
+                Err(err) => return Err(ErrorInner::GetPartitionProperty(err.into()).into()),
             };
             caps.hv1 = self.config.hv_config.is_some();
             caps.hv1_reference_tsc_page = hv1_reference_tsc_page_supported(

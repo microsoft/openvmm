@@ -44,6 +44,8 @@ pub enum Error {
     GicV2NotSupported,
     #[error("invalid UEFI timer configuration: {0}")]
     TimerConfiguration(&'static str),
+    #[error("unenlightened X64 UEFI requires backend-reported TSC and local APIC frequencies")]
+    TimerClocksUnavailable,
     #[error("loader-supplied timers require X64 firmware interface major 2, minor 1 or newer")]
     TimerInterface,
 }
@@ -85,12 +87,13 @@ pub struct UefiLoadSettings {
 #[cfg(guest_arch = "x86_64")]
 fn timer_information(
     hv: bool,
-    frequencies: virt::x86::ClockFrequencies,
+    frequencies: Option<virt::x86::ClockFrequencies>,
 ) -> Result<Option<config::X64TimerInformation>, Error> {
     if hv {
         return Ok(None);
     }
-    let virt::x86::ClockFrequencies { tsc_hz, apic_hz } = frequencies;
+    let virt::x86::ClockFrequencies { tsc_hz, apic_hz } =
+        frequencies.ok_or(Error::TimerClocksUnavailable)?;
     let apic_frequency = u32::try_from(apic_hz)
         .map_err(|_| Error::TimerConfiguration("local APIC frequency must fit in 32 bits"))?;
     if tsc_hz < 10_000_000 || apic_frequency == 0 {
@@ -512,11 +515,20 @@ mod tests {
     #[test]
     #[cfg(guest_arch = "x86_64")]
     fn timer_information_uses_backend_clocks_only_for_unenlightened_x64() {
+        assert!(timer_information(true, None).unwrap().is_none());
+        assert!(matches!(
+            timer_information(false, None),
+            Err(Error::TimerClocksUnavailable)
+        ));
         let frequencies = virt::x86::ClockFrequencies {
             tsc_hz: 1_000_000_000,
             apic_hz: 100_000_000,
         };
-        assert!(timer_information(true, frequencies).unwrap().is_none());
+        assert!(
+            timer_information(true, Some(frequencies))
+                .unwrap()
+                .is_none()
+        );
         for (tsc_hz, apic_hz) in [
             (0, 1),
             (9_999_999, 1),
@@ -525,7 +537,7 @@ mod tests {
             (1_000_000_000, u64::from(u32::MAX) + 1),
         ] {
             assert!(matches!(
-                timer_information(false, virt::x86::ClockFrequencies { tsc_hz, apic_hz }),
+                timer_information(false, Some(virt::x86::ClockFrequencies { tsc_hz, apic_hz })),
                 Err(Error::TimerConfiguration(_))
             ));
         }
@@ -539,10 +551,10 @@ mod tests {
         ] {
             let info = timer_information(
                 false,
-                virt::x86::ClockFrequencies {
+                Some(virt::x86::ClockFrequencies {
                     tsc_hz: tsc,
                     apic_hz: apic,
-                },
+                }),
             )
             .unwrap()
             .unwrap();

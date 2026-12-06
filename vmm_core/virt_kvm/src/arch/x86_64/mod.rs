@@ -531,15 +531,19 @@ impl ProtoPartition for KvmProtoPartition<'_> {
 
         let mut caps = virt::PartitionCapabilities::from_cpuid(
             self.config.processor_topology,
-            virt::x86::ClockFrequencies {
-                tsc_hz: self.vm.vp(bsp_apic_id).tsc_frequency()?,
-                // KVM initializes the LAPIC bus cycle to 1 ns. We do not
-                // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
-                apic_hz: 1_000_000_000,
-            },
             &mut |function, index| cpuid.result(function, index, &[0; 4]),
         )
         .map_err(KvmError::Capabilities)?;
+        caps.clock_frequencies =
+            self.vm.vp(bsp_apic_id).tsc_frequency()?.map(|tsc_hz| virt::x86::ClockFrequencies {
+                tsc_hz,
+                // KVM initializes the LAPIC bus cycle to 1 ns. We do not
+                // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
+                apic_hz: 1_000_000_000,
+            });
+        if caps.clock_frequencies.is_none() {
+            tracing::debug!("KVM cannot report guest clocks because the host TSC is unstable");
+        }
         caps.can_freeze_time = false;
         caps.nested_virt = self.nested_virt;
 

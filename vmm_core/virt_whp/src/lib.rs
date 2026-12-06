@@ -1290,19 +1290,26 @@ impl WhpPartitionInner {
             guest_arch = "x86_64" => {{
                 let mut caps = virt::x86::X86PartitionCapabilities::from_cpuid(
                     proto_config.processor_topology,
-                    virt::x86::ClockFrequencies {
-                        tsc_hz: vtl0.whp.tsc_frequency().for_op("get tsc frequency")?,
-                        apic_hz: match &vtl0.lapic {
-                            LocalApicKind::Emulated(lapic) => lapic.frequency(),
-                            LocalApicKind::Offloaded => vtl0.whp.apic_frequency()
-                                .for_op("get apic frequency")?,
-                        },
-                    },
                     &mut |function, index| {
                         cpuid.result(function, index, &vtl0.cpuid(function, index))
                     },
                 )
                 .map_err(Error::Capabilities)?;
+                let clocks = vtl0.whp.tsc_frequency().and_then(|tsc_hz| {
+                    let apic_hz = match &vtl0.lapic {
+                        LocalApicKind::Emulated(lapic) => lapic.frequency(),
+                        LocalApicKind::Offloaded => vtl0.whp.apic_frequency()?,
+                    };
+                    Ok(virt::x86::ClockFrequencies { tsc_hz, apic_hz })
+                });
+                caps.clock_frequencies = match clocks {
+                    Ok(clocks) => Some(clocks),
+                    Err(whp::WHvError::WHV_E_UNKNOWN_PROPERTY) => {
+                        tracing::debug!("WHP does not support the guest clock frequency properties");
+                        None
+                    }
+                    Err(err) => return Err(err).for_op("get guest clock frequencies"),
+                };
                 caps.can_freeze_time = true;
                 caps.tsc_deadline &= matches!(vtl0.lapic, LocalApicKind::Offloaded);
                 caps.xsaves_state_bv_broken = true;

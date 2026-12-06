@@ -1534,13 +1534,16 @@ impl<'a> Processor<'a> {
     }
 
     /// Returns the vCPU's guest-visible TSC frequency in Hz.
+    /// Returns `None` if KVM cannot determine a reliable frequency because
+    /// the host TSC is unstable.
     #[cfg(target_arch = "x86_64")]
-    pub fn tsc_frequency(&self) -> Result<u64> {
+    pub fn tsc_frequency(&self) -> Result<Option<u64>> {
         // SAFETY: KVM_GET_TSC_KHZ takes no argument and returns the frequency.
-        let khz = unsafe {
-            ioctl::kvm_get_tsc_khz(self.get().vcpu.as_raw_fd()).map_err(Error::GetTscFrequency)?
-        };
-        Ok(khz as u64 * 1000)
+        match unsafe { ioctl::kvm_get_tsc_khz(self.get().vcpu.as_raw_fd()) } {
+            Ok(khz) => Ok(Some(khz as u64 * 1000)),
+            Err(nix::errno::Errno::EIO) => Ok(None),
+            Err(err) => Err(Error::GetTscFrequency(err)),
+        }
     }
 
     /// Configures the vCPU's machine-check capability register
