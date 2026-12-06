@@ -236,26 +236,21 @@ impl IrqFd for MshvIrqFd {
             .alloc_gsi()
             .context("no free GSIs available for irqfd")?;
 
-        // Defer the MSHV_IRQFD registration until `enable()` has installed the
-        // MSI routing for this GSI. On aarch64 the kernel maps a passthrough
-        // device interrupt to the guest vector at irqfd-assign (add-producer)
-        // time and does not retarget on a later routing change, so the routing
-        // must be in place *before* the irqfd is armed. Arming lazily also
-        // works for x86_64 (enable() arms after setting the route).
-        let event = Event::new();
-        Ok(Box::new(MshvIrqFdRoute {
+        // Defer MSHV_IRQFD registration until `enable()` installs a valid MSI
+        // route for this GSI, so masked vectors keep signals pending on the
+        // eventfd rather than registering before guest routing is known.
+        let slot = Arc::new(MshvIrqFdSlot {
             partition: self.partition.clone(),
             gsi,
-            event,
+            event: Event::new(),
             armed: Mutex::new(false),
-        }))
+        });
+        Ok(Box::new(MshvIrqFdRoute { slot }))
     }
 }
 
-/// A registered irqfd route for a single GSI.
-///
-/// When dropped, unregisters the irqfd and frees the GSI.
-struct MshvIrqFdRoute {
+/// Underlying GSI and eventfd state for a single irqfd route.
+struct MshvIrqFdSlot {
     partition: Arc<MshvPartitionInner>,
     gsi: u32,
     event: Event,
@@ -264,9 +259,35 @@ struct MshvIrqFdRoute {
     armed: Mutex<bool>,
 }
 
-impl MshvIrqFdRoute {
-    fn disarm(&self) {
+impl MshvIrqFdSlot {
+    fn arm_locked(&self, armed: &mut bool) {
+        if !*armed {
+            // SAFETY: `self.event` is owned by `MshvIrqFdSlot` and outlives
+            // the registration because `Drop` unregisters before `self.event`
+            // is dropped.
+            if let Err(e) = unsafe { self.partition.register_irqfd(&self.event, self.gsi) } {
+                tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to register irqfd");
+                return;
+            }
+            *armed = true;
+        }
+    }
+
+    /// Installs `route` in the partition's GSI table and arms the irqfd if not
+    /// already armed.
+    ///
+    /// When already armed, updating the GSI route in place lets the kernel
+    /// reconcile LPI and passthrough mappings without tearing down the irqfd.
+    fn enable_route(&self, route: MsiRoute) {
         let mut armed = self.armed.lock();
+        if let Err(e) = self.partition.set_gsi_route(self.gsi, Some(route)) {
+            tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to set GSI route");
+            return;
+        }
+        self.arm_locked(&mut armed);
+    }
+
+    fn disarm_locked(&self, armed: &mut bool) {
         if *armed {
             // SAFETY: `self.event` is the same event passed to `register_irqfd`.
             if let Err(e) = unsafe { self.partition.unregister_irqfd(&self.event, self.gsi) } {
@@ -276,43 +297,75 @@ impl MshvIrqFdRoute {
             *armed = false;
         }
     }
+
+    fn disarm(&self) {
+        let mut armed = self.armed.lock();
+        self.disarm_locked(&mut armed);
+    }
+}
+
+impl Drop for MshvIrqFdSlot {
+    fn drop(&mut self) {
+        #[cfg(guest_arch = "x86_64")]
+        {
+            // On x86_64, `mshv_pthru_dev_irq_undo` in the kernel checks
+            // `girq_entry_valid` during `MSHV_IRQFD` deassign, so disarm
+            // before clearing the GSI route.
+            self.disarm();
+            self.partition.free_gsi(self.gsi);
+        }
+
+        #[cfg(guest_arch = "aarch64")]
+        {
+            // On aarch64, clearing the GSI route while the irqfd is still
+            // active transitions passthrough GSIs directly from PASSTHROUGH to
+            // UNMAPPED without transiently reserving a virtual LPI in
+            // `del_producer`.
+            let mut armed = self.armed.lock();
+            self.partition.free_gsi(self.gsi);
+            self.disarm_locked(&mut armed);
+        }
+    }
+}
+
+/// A registered irqfd route handle for a single GSI.
+struct MshvIrqFdRoute {
+    slot: Arc<MshvIrqFdSlot>,
 }
 
 impl IrqFdRoute for MshvIrqFdRoute {
     fn event(&self) -> &Event {
-        &self.event
+        &self.slot.event
     }
 
     fn enable(&self, address: u64, data: u32, _devid: Option<u32>) {
         #[cfg(guest_arch = "x86_64")]
-        if !kernel_supports_msi_address(address) {
-            self.disable();
-            tracelimit::warn_ratelimited!(
-                address,
-                gsi = self.gsi,
-                "MSHV kernel irqfd routing cannot represent this APIC destination"
-            );
-            return;
-        }
-        let mut armed = self.armed.lock();
-        let route = MsiRoute {
-            address_lo: address as u32,
-            address_hi: (address >> 32) as u32,
-            data,
-        };
-        if let Err(e) = self.partition.set_gsi_route(self.gsi, Some(route)) {
-            tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to set GSI route");
-            return;
-        }
-
-        if !*armed {
-            // SAFETY: `self.event` is owned by this struct and will outlive
-            // the registration (unregistered in `disarm` or `Drop`).
-            if let Err(e) = unsafe { self.partition.register_irqfd(&self.event, self.gsi) } {
-                tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to register irqfd");
+        {
+            if !kernel_supports_msi_address(address) {
+                self.disable();
+                tracelimit::warn_ratelimited!(
+                    address,
+                    gsi = self.slot.gsi,
+                    "MSHV kernel irqfd routing cannot represent this APIC destination"
+                );
                 return;
             }
-            *armed = true;
+            self.slot.enable_route(MsiRoute {
+                address_lo: address as u32,
+                address_hi: (address >> 32) as u32,
+                data,
+            });
+        }
+        #[cfg(guest_arch = "aarch64")]
+        {
+            let _ = address;
+            // GICv2m SPIs (< 8192): `address_hi` is MBZ and `address_lo`
+            // (`vp_index`) is ignored by the kernel.
+            self.slot.enable_route(MsiRoute {
+                address_lo: 0,
+                address_hi: 0,
+                data,
+            });
         }
     }
 
@@ -321,19 +374,7 @@ impl IrqFdRoute for MshvIrqFdRoute {
         // armed eventfd, so there's no need to remove it and trigger an
         // expensive MSHV_SET_MSI_ROUTING ioctl. On re-enable, if the
         // address/data haven't changed, set_gsi_route will be a no-op.
-        self.disarm();
-    }
-}
-
-impl Drop for MshvIrqFdRoute {
-    fn drop(&mut self) {
-        self.disarm();
-
-        self.partition
-            .set_gsi_route(self.gsi, None)
-            .expect("failed to clear GSI route on drop");
-
-        self.partition.free_gsi(self.gsi);
+        self.slot.disarm();
     }
 }
 
