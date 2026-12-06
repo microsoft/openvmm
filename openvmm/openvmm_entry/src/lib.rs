@@ -1507,10 +1507,6 @@ async fn vm_config_from_command_line(
             default_boot_always_attempt,
         } = uefi_options;
 
-        if opt.no_hv && cfg!(guest_arch = "x86_64") {
-            anyhow::bail!("--no-hv is not supported on x86_64");
-        }
-
         with_hv = !opt.no_hv;
 
         let default_firmware = cli_args::default_uefi_firmware();

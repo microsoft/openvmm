@@ -1044,7 +1044,7 @@ impl<T: PetriVmmBackend> PetriVmBuilder<T> {
     ///
     /// This also disables VMBus, since VMBus depends on the hypervisor. On
     /// aarch64 UEFI this causes the loader to pass the generic SEC platform
-    /// type to the firmware. This mode is not supported on x86_64 UEFI.
+    /// type to the firmware.
     pub fn with_no_hv(mut self) -> Self {
         self.no_hv = true;
         self.with_no_vmbus()
