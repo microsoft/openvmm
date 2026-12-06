@@ -592,24 +592,16 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                     self.caps_from_properties()?
                 }
             };
-            let clocks = self
-                .vmfd
-                .get_partition_property(HvPartitionPropertyCode::ProcessorClockFrequency.0)
-                .and_then(|tsc_hz| {
-                    self.vmfd
-                        .get_partition_property(HvPartitionPropertyCode::ApicFrequency.0)
-                        .map(|apic_hz| virt::x86::ClockFrequencies { tsc_hz, apic_hz })
-                });
-            caps.clock_frequencies = match clocks {
-                Ok(clocks) => Some(clocks),
-                Err(mshv_ioctls::MshvError::Hypercall { status_raw, .. })
-                    if hvdef::HvStatus(status_raw).result() == Err(hvdef::HvError::UnknownProperty) =>
-                {
-                    tracing::debug!("MSHV does not support the guest clock frequency properties");
-                    None
-                }
-                Err(err) => return Err(ErrorInner::GetPartitionProperty(err.into()).into()),
-            };
+            caps.clock_frequencies = Some(virt::x86::ClockFrequencies {
+                tsc_hz: self
+                    .vmfd
+                    .get_partition_property(HvPartitionPropertyCode::ProcessorClockFrequency.0)
+                    .map_err(|err| ErrorInner::GetPartitionProperty(err.into()))?,
+                apic_hz: self
+                    .vmfd
+                    .get_partition_property(HvPartitionPropertyCode::ApicFrequency.0)
+                    .map_err(|err| ErrorInner::GetPartitionProperty(err.into()))?,
+            });
             caps.hv1 = self.config.hv_config.is_some();
             caps.hv1_reference_tsc_page = hv1_reference_tsc_page_supported(
                 caps.hv1,

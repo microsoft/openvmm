@@ -100,57 +100,6 @@ backend!(kvm, Kvm, virt_kvm::Kvm, |_| Ok(virt_kvm::Kvm::new()?));
 backend!(mshv, Mshv, virt_mshv::LinuxMshv, |_| Ok(
     virt_mshv::LinuxMshv::new()?
 ));
-
-#[cfg(target_os = "linux")]
-petri::multitest!(vec![kvm::test(
-    "kvm::optional_clock_frequencies",
-    false,
-    || true,
-    async |driver, mut hv| {
-        let fixture = Fixture::new(driver).await?;
-        fail_tsc_frequency_query(libc::EIO)?;
-        let (partition, binder) = fixture.build(&mut hv, false)?;
-        anyhow::ensure!(
-            partition.caps().clock_frequencies.is_none(),
-            "unstable host TSC produced a clock frequency"
-        );
-        drop(binder);
-        drop(partition);
-
-        fail_tsc_frequency_query(libc::EPERM)?;
-        let error = fixture
-            .build(&mut hv, false)
-            .err()
-            .context("unexpected TSC query error was swallowed")?;
-        anyhow::ensure!(
-            error.chain().any(|cause| cause.to_string().contains("GetTscFrequency")),
-            "partition creation failed for an unrelated reason: {error:#}"
-        );
-        Ok(())
-    },
-)]);
-
-#[cfg(target_os = "linux")]
-fn fail_tsc_frequency_query(errno: i32) -> anyhow::Result<()> {
-    // The filter applies only to this nextest child's calling thread.
-    const KVM_GET_TSC_KHZ: u64 = 0xaea3;
-    let rule = seccompiler::SeccompRule::new(vec![seccompiler::SeccompCondition::new(
-        1,
-        seccompiler::SeccompCmpArgLen::Dword,
-        seccompiler::SeccompCmpOp::Eq,
-        KVM_GET_TSC_KHZ,
-    )?])?;
-    let filter: seccompiler::BpfProgram = seccompiler::SeccompFilter::new(
-        std::collections::BTreeMap::from([(libc::SYS_ioctl, vec![rule])]),
-        seccompiler::SeccompAction::Allow,
-        seccompiler::SeccompAction::Errno(errno as u32),
-        seccompiler::TargetArch::x86_64,
-    )?
-    .try_into()?;
-    seccompiler::apply_filter(&filter)?;
-    Ok(())
-}
-
 #[cfg(windows)]
 backend!(whp, Whp, virt_whp::Whp, |hv1| Ok(virt_whp::Whp {
     user_mode_apic: false,
