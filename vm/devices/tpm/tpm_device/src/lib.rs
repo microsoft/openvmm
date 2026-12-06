@@ -870,23 +870,27 @@ impl Tpm {
             .initialize_tpm_engine()
             .map_err(TpmErrorKind::InitializeTpmEngine)?;
 
-        // Read the mitigation marker before refreshing the TPM seeds. Create a
-        // missing AKCert index if the TPM has a large NVRAM, or if this is a
-        // refresh scenario (where OpenHCL was requested to refresh the TPM
-        // seeds) and there is no mitigation marker.
+        // Look for a mitigation marker before refreshing TPM seeds. A read
+        // error will prevent OpenHCL from handling AKCert renewal in the
+        // refresh scenario.
+        let has_mitigation_marker = if self.refresh_tpm_seeds && !large_vtpm_blob {
+            match self.tpm_engine_helper.find_nv_index(TPM_NV_INDEX_MITIGATED) {
+                Ok(index) => Some(index.is_some()),
+                Err(e) => {
+                    tracing::error!(
+                        CVM_ALLOWED,
+                        err = &e as &dyn std::error::Error,
+                        "error reading TPM mitigation marker"
+                    );
+                    None
+                }
+            }
+        } else {
+            Some(false)
+        };
+
         let create_if_missing = large_vtpm_blob
-            || (self.refresh_tpm_seeds
-                && match self.tpm_engine_helper.find_nv_index(TPM_NV_INDEX_MITIGATED) {
-                    Ok(index) => index.is_none(),
-                    Err(e) => {
-                        tracing::error!(
-                            CVM_ALLOWED,
-                            err = &e as &dyn std::error::Error,
-                            "error reading TPM mitigation marker"
-                        );
-                        false
-                    }
-                });
+            || (self.refresh_tpm_seeds && !recovered && has_mitigation_marker == Some(false));
 
         // If necessary, recreate EPS & PPS.
         // The host indicates this when VM identity changes.
@@ -908,6 +912,24 @@ impl Tpm {
                     CVM_ALLOWED,
                     err = &e as &dyn std::error::Error,
                     "error deleting AKCert after refreshing seeds"
+                );
+            }
+
+            // Deleting the AKCert bypasses the usual path that writes the
+            // mitigation marker. Write it here if needed.
+            if recovered
+                && has_mitigation_marker == Some(false)
+                && let Err(e) = self.tpm_engine_helper.nv_define_space(
+                    TPM20_RH_PLATFORM,
+                    0,
+                    TPM_NV_INDEX_MITIGATED,
+                    1,
+                )
+            {
+                tracing::error!(
+                    CVM_ALLOWED,
+                    err = &e as &dyn std::error::Error,
+                    "error recording TPM recovery mitigation after refreshing seeds"
                 );
             }
 
@@ -2552,6 +2574,40 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_recovery_mitigation_survives_seed_refresh() {
+        let mut blob = include_bytes!("../../test_data/vTpmState-corrupt.blob").to_vec();
+
+        for refresh_tpm_seeds in [true, false, true, true] {
+            let mut tpm = new_test_tpm(
+                TpmVersion::V138,
+                Some(LEGACY_VTPM_SIZE),
+                Some(blob),
+                TpmAkCertType::Trusted(Arc::new(TestRequestAkCertHelper::default()), None),
+                refresh_tpm_seeds,
+            )
+            .await
+            .unwrap();
+
+            assert!(
+                tpm.tpm_engine_helper
+                    .find_nv_index(TPM_NV_INDEX_MITIGATED)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                tpm.tpm_engine_helper
+                    .find_nv_index(TPM_NV_INDEX_AIK_CERT)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!tpm.handle_ak_cert_renewal);
+
+            tpm.flush_pending_nvram().await.unwrap();
+            blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
+        }
+    }
+
+    #[async_test]
     async fn test_ready_ak_cert_response_wakes_next_request() {
         #[derive(Default)]
         struct WakeCounter(AtomicUsize);
@@ -2977,14 +3033,14 @@ mod tests {
                         .unwrap();
                 }
                 tpm.flush_pending_nvram().await.unwrap();
-                let blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
+                let mut blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
                 assert_eq!(blob.len(), nvram_size);
 
                 // Drop the TPM instance to uninitialize the underlying
                 // platform. Otherwise the next new_test_tpm will fail.
                 drop(tpm);
 
-                for refresh_tpm_seeds in [false, true] {
+                for refresh_tpm_seeds in [false, true, true] {
                     let mut tpm = new_test_tpm(
                         TpmVersion::V138,
                         Some(nvram_size),
@@ -3007,6 +3063,18 @@ mod tests {
                         "size={nvram_size}, refresh={refresh_tpm_seeds}, marker={has_mitigation_marker}"
                     );
                     assert_eq!(tpm.handle_ak_cert_renewal, expected);
+
+                    if nvram_size == LEGACY_VTPM_SIZE && has_mitigation_marker {
+                        assert!(
+                            tpm.tpm_engine_helper
+                                .find_nv_index(TPM_NV_INDEX_MITIGATED)
+                                .unwrap()
+                                .is_some()
+                        );
+                    }
+
+                    tpm.flush_pending_nvram().await.unwrap();
+                    blob = tpm.idle_stores().nvram.restore().await.unwrap().unwrap();
                 }
             }
         }
