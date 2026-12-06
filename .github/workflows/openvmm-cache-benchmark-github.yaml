@@ -1,0 +1,16 @@
+name: OpenVMM Dependency Cache Benchmark (github)
+
+on:
+  workflow_dispatch:
+    inputs:
+      verbose:
+        description: Run with verbose output
+        type: boolean
+        default: false
+
+jobs:
+  registration-only:
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Select the feature branch for the real benchmark."
