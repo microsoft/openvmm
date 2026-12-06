@@ -42,8 +42,10 @@ pub enum Error {
     #[cfg(guest_arch = "aarch64")]
     #[error("UEFI boot with GICv2 is not supported")]
     GicV2NotSupported,
+    #[cfg(guest_arch = "x86_64")]
     #[error("invalid UEFI timer configuration: {0}")]
     TimerConfiguration(&'static str),
+    #[cfg(guest_arch = "x86_64")]
     #[error("unenlightened X64 UEFI requires backend-reported TSC and local APIC frequencies")]
     TimerClocksUnavailable,
     #[error("loader-supplied timers require X64 firmware interface major 2, minor 1 or newer")]
@@ -510,11 +512,12 @@ mod tests {
     use test_with_tracing::test;
     use uefi_specs::hyperv::firmware_version;
     use uefi_specs::uefi::firmware_volume;
-    use zerocopy::FromBytes;
 
     #[test]
     #[cfg(guest_arch = "x86_64")]
     fn timer_information_uses_backend_clocks_only_for_unenlightened_x64() {
+        use zerocopy::FromBytes;
+
         assert!(timer_information(true, None).unwrap().is_none());
         assert!(matches!(
             timer_information(false, None),
