@@ -97,4 +97,39 @@ mod tests {
         let decrypted = dec_ctx.cipher(&iv, &encrypted).unwrap();
         assert_eq!(decrypted, data);
     }
+
+    // Test: Reuse CBC contexts with distinct IVs and reject partial blocks.
+    // Expected: The IV changes ciphertext, wrong-IV decryption changes the
+    //           plaintext, and no-padding mode rejects unaligned input.
+    #[test_with_tracing::test]
+    fn cbc_uses_iv_and_rejects_unaligned_blocks() {
+        let aes = Aes256Cbc::new(&[0x42; KEY_LEN]).unwrap();
+        let iv = [0x01; IV_LEN];
+        let other_iv = [0x02; IV_LEN];
+        let plain = [0xAB; 32];
+        let mut encrypt = aes.encrypt().unwrap();
+        let ciphertext = encrypt.cipher(&iv, &plain).unwrap();
+        let other_ciphertext = encrypt.cipher(&other_iv, &plain).unwrap();
+        assert_eq!(ciphertext.len(), plain.len());
+        assert_ne!(ciphertext, other_ciphertext);
+
+        let mut decrypt = aes.decrypt().unwrap();
+        assert_ne!(decrypt.cipher(&other_iv, &ciphertext).unwrap(), plain);
+        assert_eq!(decrypt.cipher(&iv, &ciphertext).unwrap(), plain);
+
+        for length in [1, 15, 17, 31] {
+            assert!(
+                aes.encrypt()
+                    .unwrap()
+                    .cipher(&iv, &plain[..length])
+                    .is_err()
+            );
+            assert!(
+                aes.decrypt()
+                    .unwrap()
+                    .cipher(&iv, &ciphertext[..length])
+                    .is_err()
+            );
+        }
+    }
 }
