@@ -225,9 +225,9 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         });
 
         let its_data_plane = match self.config.processor_topology.gic_msi() {
-            vm_topology::processor::aarch64::GicMsiController::Its(_) => {
-                Some(Arc::new(its::MshvItsDataPlane::new(inner.clone())))
-            }
+            vm_topology::processor::aarch64::GicMsiController::Its(its) => Some(Arc::new(
+                its::MshvItsDataPlane::new(inner.clone(), its.its_base),
+            )),
             _ => None,
         };
 
@@ -281,7 +281,10 @@ impl virt::Partition for MshvPartition {
     }
 
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
-        Some(Arc::new(crate::irqfd::MshvIrqFd::new(self.inner.clone())))
+        Some(Arc::new(crate::irqfd::MshvIrqFd::new(
+            self.inner.clone(),
+            self.its_data_plane.clone(),
+        )))
     }
 
     fn request_yield(&self, vp_index: VpIndex) {

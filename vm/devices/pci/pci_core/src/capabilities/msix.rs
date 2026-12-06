@@ -123,8 +123,7 @@ impl PciCapability for MsixCapability {
         let mut state = self.state.lock();
         state.enabled = false;
         for vector in &mut state.vectors {
-            vector.update_interrupt(false);
-            vector.msi.disable();
+            vector.release_interrupt();
             vector.drain_pending();
             vector.state = EntryState::new();
         }
@@ -228,16 +227,17 @@ impl MsiInterrupt {
         state.data = data;
         state.enabled = true;
 
+        // Attach the irqfd slot before registration so the ITS can program
+        // its GSI directly instead of allocating a temporary standalone GSI.
+        if let Some(route) = &state.route {
+            state.enable_route(route);
+        }
+
         if changed {
             if let Some(rid) = rid {
                 state.target.register_msi(rid, data);
             }
             state.rid = rid;
-        }
-
-        // Program the kernel route if present.
-        if let Some(route) = &state.route {
-            state.enable_route(route);
         }
 
         if state.pending {
@@ -248,6 +248,13 @@ impl MsiInterrupt {
 
     pub(super) fn mask(&self) {
         self.0.lock().mask();
+    }
+
+    /// Releases the registration with the MSI target without disarming
+    /// delivery. Callers that also disarm must unregister first so the target
+    /// can retire its translation while the route is still armed.
+    fn unregister(&self) {
+        self.0.lock().unregister();
     }
 
     pub fn disable(&self) {
@@ -606,6 +613,14 @@ impl MsixMessageTableEntry {
         });
     }
 
+    /// Drops the MSI registration and disarms the vector. The registration
+    /// goes first so the target can retire its translation while the route is
+    /// still armed.
+    fn release_interrupt(&mut self) {
+        self.msi.unregister();
+        self.update_interrupt(false);
+    }
+
     fn drain_pending(&mut self) -> bool {
         let mut pending = self.msi.drain_pending();
         self.sources.retain(|source| {
@@ -929,8 +944,7 @@ mod save_restore {
 
             state.enabled = enabled;
             for (new_vec, vec) in vectors.into_iter().zip(state.vectors.iter_mut()) {
-                vec.update_interrupt(false);
-                vec.msi.disable();
+                vec.release_interrupt();
                 vec.drain_pending();
                 vec.state = EntryState {
                     address: new_vec.address,
@@ -1579,6 +1593,8 @@ mod tests {
     fn msix_registration_tracks_requester_id_and_data() {
         #[derive(Debug, Clone, PartialEq, Eq)]
         enum EventLog {
+            RouteEnable(u64, u32),
+            RouteDisable,
             MsiRegister(u32, u32),
             MsiUnregister(u32, u32),
         }
@@ -1603,9 +1619,46 @@ mod tests {
             }
         }
 
+        struct OrderingIrqFd {
+            events: Arc<Mutex<Vec<EventLog>>>,
+        }
+
+        struct OrderingIrqFdRoute {
+            event: Event,
+            events: Arc<Mutex<Vec<EventLog>>>,
+        }
+
+        impl vmcore::irqfd::IrqFd for OrderingIrqFd {
+            fn new_irqfd_route(&self) -> anyhow::Result<Box<dyn vmcore::irqfd::IrqFdRoute>> {
+                Ok(Box::new(OrderingIrqFdRoute {
+                    event: Event::new(),
+                    events: self.events.clone(),
+                }))
+            }
+        }
+
+        impl vmcore::irqfd::IrqFdRoute for OrderingIrqFdRoute {
+            fn event(&self) -> &Event {
+                &self.event
+            }
+
+            fn enable(&self, address: u64, data: u32, _devid: Option<u32>) {
+                self.events
+                    .lock()
+                    .push(EventLog::RouteEnable(address, data));
+            }
+
+            fn disable(&self) {
+                self.events.lock().push(EventLog::RouteDisable);
+            }
+        }
+
         let events = Arc::new(Mutex::new(Vec::new()));
         let msi_conn = MsiConnection::new();
         msi_conn.connect(Arc::new(OrderingBackend {
+            events: events.clone(),
+        }));
+        msi_conn.connect_irqfd(Arc::new(OrderingIrqFd {
             events: events.clone(),
         }));
 
@@ -1613,21 +1666,30 @@ mod tests {
         bus_range.set_bus_range(1, 1);
         let target = msi_conn.msi_target(bus_range.clone(), 0);
         let (mut msix, mut cap) = MsixEmulator::new(2, 1, &target);
+        msix.interrupt(0).unwrap().event();
+        events.lock().clear();
 
         write_cap_u32(&mut cap, 0, 0x80000000);
         msix.write_u32(0, 0xEFFD0040);
         msix.write_u32(8, 7);
         msix.write_u32(12, 0);
 
-        assert_eq!(events.lock().as_slice(), &[EventLog::MsiRegister(0x100, 7)]);
+        assert_eq!(
+            events.lock().as_slice(),
+            &[
+                EventLog::RouteEnable(0xEFFD0040, 7),
+                EventLog::MsiRegister(0x100, 7)
+            ]
+        );
         events.lock().clear();
 
-        // Unregister the old pair before registering the new pair.
+        // Unregister the old pair, update the route, then register the new pair.
         msix.write_u32(8, 9);
         assert_eq!(
             events.lock().as_slice(),
             &[
                 EventLog::MsiUnregister(0x100, 7),
+                EventLog::RouteEnable(0xEFFD0040, 9),
                 EventLog::MsiRegister(0x100, 9),
             ]
         );
@@ -1635,18 +1697,24 @@ mod tests {
 
         // An address change affects delivery, not the registration.
         msix.write_u32(0, 0xEFFD0080);
-        assert!(events.lock().is_empty());
+        assert_eq!(
+            events.lock().as_slice(),
+            &[EventLog::RouteEnable(0xEFFD0080, 9)]
+        );
+        events.lock().clear();
 
         // Masking disarms delivery but must keep the old translation live
         // until the vector is reprogrammed on unmask.
         msix.write_u32(12, 1);
         msix.write_u32(8, 10);
-        assert!(events.lock().is_empty());
+        assert_eq!(events.lock().as_slice(), &[EventLog::RouteDisable]);
+        events.lock().clear();
         msix.write_u32(12, 0);
         assert_eq!(
             events.lock().as_slice(),
             &[
                 EventLog::MsiUnregister(0x100, 9),
+                EventLog::RouteEnable(0xEFFD0080, 10),
                 EventLog::MsiRegister(0x100, 10),
             ]
         );
@@ -1657,19 +1725,29 @@ mod tests {
         assert_eq!(
             events.lock().as_slice(),
             &[
+                EventLog::RouteDisable,
                 EventLog::MsiUnregister(0x100, 10),
+                EventLog::RouteEnable(0xEFFD0080, 10),
                 EventLog::MsiRegister(0x200, 10),
             ]
         );
         events.lock().clear();
         write_cap_u32(&mut cap, 0, 0);
-        assert!(events.lock().is_empty());
+        assert_eq!(events.lock().as_slice(), &[EventLog::RouteDisable]);
         let disabled = cap.save().unwrap();
         events.lock().clear();
         cap.restore(disabled).unwrap();
+        // Unregistering must come first so the target can retire its
+        // translation while the route is still armed. The route is then
+        // disabled once for the quiesce and once more when the saved (disabled)
+        // state is reapplied.
         assert_eq!(
             events.lock().as_slice(),
-            &[EventLog::MsiUnregister(0x200, 10)]
+            &[
+                EventLog::MsiUnregister(0x200, 10),
+                EventLog::RouteDisable,
+                EventLog::RouteDisable,
+            ]
         );
         write_cap_u32(&mut cap, 0, 0x80000000);
         events.lock().clear();
@@ -1682,7 +1760,11 @@ mod tests {
         drop(cap);
         assert_eq!(
             events.lock().as_slice(),
-            &[EventLog::MsiUnregister(0x200, 10)]
+            &[
+                EventLog::RouteDisable,
+                EventLog::RouteEnable(0xEFFD0080, 10),
+                EventLog::MsiUnregister(0x200, 10),
+            ]
         );
     }
 }

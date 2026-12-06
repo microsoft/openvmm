@@ -92,14 +92,33 @@ writes are configuration-time events rather than per-interrupt events.
 `ItsDataPlane` is implemented for the Microsoft hypervisor in `virt_mshv` by
 `MshvItsDataPlane`.
 
-For each mapped `(DeviceID, EventID)` pair, `MshvItsDataPlane` allocates a GSI
-and programs its translation into the partition's kernel MSI routing table
-(`MSHV_SET_MSI_ROUTING`) with `address_lo = vp_index` and `data = intid`. The
-`mshv` kernel driver manages the virtual-LPI lifecycle for each routed GSI
-(`HVCALL_RESERVE_VIRTUAL_INTERRUPT` on initial route,
-`HVCALL_SET_VIRTUAL_INTERRUPT_TARGET` on VP moves, and
-`HVCALL_RELEASE_VIRTUAL_INTERRUPT` when unmapped), and `MshvItsDataPlane`
-asserts mapped LPIs via `MSHV_ASSERT_INTERRUPT`.
+Every mapped `(DeviceID, EventID)` translation is programmed into the
+partition's kernel MSI routing table (`MSHV_SET_MSI_ROUTING`) with
+`address_lo = vp_index` and `data = intid`:
+
+- **Devices with an `irqfd` route** (such as `vhost-user` backends and VFIO
+  assigned devices via `map_msix`) bind their `MshvIrqFdSlot` to
+  `(DeviceID, EventID)`. `MshvItsDataPlane` programs the translation on that
+  slot's GSI and arms `MSHV_IRQFD` while the MSI-X vector is unmasked.
+- **In-process emulated devices** (such as emulated NVMe or `virtio-pci`
+  without `irqfd`) allocate a standalone GSI from the partition while mapped
+  and assert interrupts via `MSHV_ASSERT_INTERRUPT`.
+
+The `mshv` kernel driver owns the hypervisor LPI lifecycle for each routed GSI
+automatically:
+
+- If an `irqbypass` producer is attached to the GSI (VFIO passthrough), the
+  kernel maps the physical interrupt into the guest partition
+  (`HVCALL_MAP_DEVICE_INTERRUPT`), retargets VP moves in place
+  (`HVCALL_RETARGET_INTERRUPT`), and masks and unmaps the physical MSI-X vector
+  when the route changes INTID or is removed.
+- Otherwise, the kernel reserves a virtual LPI
+  (`HVCALL_RESERVE_VIRTUAL_INTERRUPT`), updates its target processor on VP
+  moves (`HVCALL_SET_VIRTUAL_INTERRUPT_TARGET`), and releases it when the GSI
+  route is cleared (`HVCALL_RELEASE_VIRTUAL_INTERRUPT`).
+- Software assertions through `MSHV_ASSERT_INTERRUPT` inject virtual LPIs via
+  `HVCALL_ASSERT_VIRTUAL_INTERRUPT` and passthrough LPIs via
+  `HVCALL_ASSERT_DEVICE_INTERRUPT`.
 
 `INV` and `INVALL` are forwarded by writing the `ItsInv` VP register, whose
 value is the LPI to refresh or `!0` for all of them. That write is directed at
