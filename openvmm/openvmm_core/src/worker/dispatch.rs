@@ -3684,6 +3684,7 @@ impl LoadedVmInner {
                     memory_protections: enable_memory_protections,
                     frontpage: !disable_frontpage,
                     tpm: tpm_version.is_some(),
+                    tpm_large_buffers: tpm_version.is_some_and(|v| v >= TpmVersion::V185),
                     battery: enable_battery,
                     guest_watchdog: self.chipset_capabilities.with_guest_watchdog,
                     vpci_boot: enable_vpci_boot,
@@ -4678,6 +4679,7 @@ impl LoadedVm {
     }
 
     async fn reset(&mut self, reload_firmware: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(self.inner.partition.supports_reset(), "reset not supported");
         let resume = self.pause().await;
 
         self.state_units.reset().await?;
