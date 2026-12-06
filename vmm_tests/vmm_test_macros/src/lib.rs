@@ -1647,9 +1647,22 @@ fn build_requirements(
                     ::petri::requirements::IsolationType::Vbs
                 ))
             }
-            IsolationType::Snp => quote!(::petri::requirements::TestRequirement::Isolation(
-                ::petri::requirements::IsolationType::Snp
-            )),
+            IsolationType::Snp => {
+                let requirement = quote!(::petri::requirements::TestRequirement::Isolation(
+                    ::petri::requirements::IsolationType::Snp
+                ));
+                if resolved_vmm == Vmm::OpenVmm {
+                    quote!(#requirement.and(
+                        ::petri::requirements::TestRequirement::OpenVmmHypervisor(
+                            ::petri::requirements::OpenVmmHypervisor::Mshv
+                        ).or(::petri::requirements::TestRequirement::OpenVmmHypervisor(
+                            ::petri::requirements::OpenVmmHypervisor::Kvm
+                        ))
+                    ))
+                } else {
+                    requirement
+                }
+            }
             IsolationType::Tdx => quote!(::petri::requirements::TestRequirement::Isolation(
                 ::petri::requirements::IsolationType::Tdx
             )),
