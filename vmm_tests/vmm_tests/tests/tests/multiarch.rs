@@ -72,7 +72,7 @@ mod tpm138;
 /// Tests that explicitly force owned virtio I/O staging.
 mod virtio_bounce;
 /// Linux virtio-mem guest-driver and host-control integration.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod virtio_mem;
 /// Virtio-MMIO firmware discovery and interrupt delivery.
 mod virtio_mmio;

@@ -284,10 +284,18 @@ impl DynamicRam {
         let mut prepared: Vec<(&RamPart<'_>, MemoryRange)> = Vec::new();
         for part in parts {
             let overlap = part.range.intersection(&range);
-            if overlap.is_empty() || !matches!(part.backing, MappingBacking::Hugetlb { .. }) {
+            if overlap.is_empty() {
                 continue;
             }
-            if let Err(error) = part.prepare_hugetlb(overlap).await {
+            let result = match part.backing {
+                MappingBacking::Hugetlb { .. } => part.prepare_hugetlb(overlap).await,
+                #[cfg(windows)]
+                MappingBacking::Private => {
+                    mappings.commit_private_ram(overlap, part.numa_node).await
+                }
+                _ => continue,
+            };
+            if let Err(error) = result {
                 for (part, range) in prepared {
                     part.discard(mappings, range)
                         .await
@@ -396,6 +404,55 @@ impl RamPart<'_> {
                 std::io::ErrorKind::Unsupported,
             )))
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use crate::GuestMemoryBuilder;
+    use crate::RamBackingRequest;
+    use crate::RamError;
+    use guestmem::AccessType;
+    use memory_range::MemoryRange;
+
+    #[pal_async::async_test]
+    async fn private_unplug_preserves_reservation_and_replug_zeros_pages(
+        _spawn: impl pal_async::task::Spawn,
+    ) {
+        const BLOCK: u64 = 2 * 1024 * 1024;
+        let vm = GuestMemoryBuilder::new()
+            .ram_reclaim(BLOCK, vec![MemoryRange::new(BLOCK..3 * BLOCK)])
+            .add_backing(
+                RamBackingRequest::new(vec![MemoryRange::new(0..3 * BLOCK)]).private_memory(true),
+            )
+            .build(3 * BLOCK)
+            .await
+            .unwrap();
+        let control = vm.dynamic_ram().unwrap();
+        let memory = vm.client().guest_memory().await.unwrap();
+        memory.write_plain(0, &1u64).unwrap();
+        assert!(memory.read_plain::<u64>(BLOCK).is_err());
+        assert!(memory.write_plain(BLOCK, &2u64).is_err());
+        control.plug(BLOCK, 2 * BLOCK).await.unwrap();
+        memory.write_plain(BLOCK, &2u64).unwrap();
+        memory.write_plain(2 * BLOCK, &3u64).unwrap();
+        let held = memory
+            .lock_user_gpns(AccessType::Read, &[BLOCK / hvdef::HV_PAGE_SIZE])
+            .unwrap();
+        assert!(matches!(
+            control.unplug(BLOCK, BLOCK).await,
+            Err(RamError::Busy)
+        ));
+        drop(held);
+        control.unplug(BLOCK, BLOCK).await.unwrap();
+        assert!(memory.read_plain::<u64>(BLOCK).is_err());
+        assert_eq!(memory.read_plain::<u64>(2 * BLOCK).unwrap(), 3);
+        control.plug(BLOCK, BLOCK).await.unwrap();
+        assert_eq!(memory.read_plain::<u64>(BLOCK).unwrap(), 0);
+        assert_eq!(memory.read_plain::<u64>(0).unwrap(), 1);
+        vm.reset_dynamic_ram().await.unwrap();
+        assert!(memory.read_plain::<u64>(BLOCK).is_err());
+        assert!(memory.read_plain::<u64>(2 * BLOCK).is_err());
     }
 }
 

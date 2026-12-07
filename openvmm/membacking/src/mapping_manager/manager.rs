@@ -212,6 +212,18 @@ impl MappingManagerClient {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn commit_private_ram(
+        &self,
+        range: MemoryRange,
+        numa_node: Option<u32>,
+    ) -> Result<(), RamError> {
+        self.req_send
+            .call(MappingRequest::CommitPrivateRam, (range, numa_node))
+            .await
+            .map_err(RamError::failed)?
+    }
+
     /// Returns a secondary VA mapper for this guest memory.
     ///
     /// A *secondary* mapper is any host-side view of guest memory other than the
@@ -377,6 +389,8 @@ pub enum MappingRequest {
     RevokeDynamicRam(Rpc<MemoryRange, Result<(), RamError>>),
     /// Discard anonymous pages in their owning mapper after successful revocation.
     DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
+    #[cfg(windows)]
+    CommitPrivateRam(Rpc<(MemoryRange, Option<u32>), Result<(), RamError>>),
     /// Returns the shareable RAM mappings. An external consumer cannot follow
     /// pin withdrawal; even an already-issued sharing handle must honor this.
     GetDmaTargetMappings(FailableRpc<(), Vec<MappingParams>>),
@@ -634,6 +648,8 @@ pub enum MapperRequest {
     AbortUnplug(Rpc<MemoryRange, ()>),
     /// Decommit a revoked range in this mapper's private mapping.
     DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
+    #[cfg(windows)]
+    CommitPrivateRam(Rpc<(MemoryRange, Option<u32>), Result<(), RamError>>),
     /// Mark this mapper as eager and respond when done. Sent after all
     /// replay `MapEager` Rpcs have completed, so the mapper task
     /// processes it after all replays.
@@ -732,6 +748,23 @@ impl MappingManagerTask {
                             Ok::<_, anyhow::Error>(())
                         })
                         .await
+                    })
+                    .await
+                }
+                #[cfg(windows)]
+                MappingRequest::CommitPrivateRam(rpc) => {
+                    rpc.handle(async |input| {
+                        if self.mappers.mappers.len() != 1 {
+                            return Err(RamError::failed(
+                                "private RAM commitment requires exactly one mapper",
+                            ));
+                        }
+                        let (_, mapper) = self.mappers.mappers.iter().next().unwrap();
+                        mapper
+                            .req_send
+                            .call(MapperRequest::CommitPrivateRam, input)
+                            .await
+                            .map_err(RamError::failed)?
                     })
                     .await
                 }

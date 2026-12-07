@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use anyhow::Context;
+#[cfg(target_os = "linux")]
 use openvmm_defs::config::{NumaNode, VpAssignment};
 use pal_async::{DefaultDriver, timer::PolledTimer};
 use petri::openvmm::OpenVmmPetriBackend;
@@ -33,6 +34,22 @@ fn attach_memory(config: &mut openvmm_defs::config::Config, node: u32, port: &st
 
 async fn plugged(vm: &PetriVm<OpenVmmPetriBackend>, transport: &str) -> anyhow::Result<u64> {
     inspect_unsigned(vm, &format!("{transport}/device/memory/plugged_size")).await
+}
+
+// xtask-fmt allow-target-arch oneoff-petri-host-arch WHP ARM64 cannot resolve deferred memory faults.
+#[cfg(all(windows, target_arch = "x86_64"))]
+async fn dynamic_promotions(
+    vm: &PetriVm<OpenVmmPetriBackend>,
+    transport: &str,
+) -> anyhow::Result<u64> {
+    let base = inspect_unsigned(vm, &format!("{transport}/device/memory/base")).await?;
+    let capacity = inspect_unsigned(vm, &format!("{transport}/device/memory/capacity")).await?;
+    let range = memory_range::MemoryRange::new(base..base + capacity);
+    let path = format!("memory/mappings/{range}/soft_large_pages");
+    Ok(
+        inspect_unsigned(vm, &format!("{path}/host_promotions")).await?
+            + inspect_unsigned(vm, &format!("{path}/guest_promotions")).await?,
+    )
 }
 
 async fn inspect_unsigned(vm: &PetriVm<OpenVmmPetriBackend>, path: &str) -> anyhow::Result<u64> {
@@ -340,6 +357,12 @@ async fn run_test(
     let expected = cmd!(shell, "sha256sum /mnt/virtio-mem/sentinel")
         .read()
         .await?;
+    // xtask-fmt allow-target-arch oneoff-petri-host-arch WHP ARM64 cannot resolve deferred memory faults.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    anyhow::ensure!(
+        dynamic_promotions(&vm, transport).await? > 0,
+        "plugged RAM did not enter the soft-large-page path"
+    );
     for size in [2 * TARGET, TARGET, 0, TARGET, 0] {
         resize(&mut vm, 0, 1024 * MB, size, &driver).await?;
         let actual = cmd!(shell, "sha256sum /mnt/virtio-mem/sentinel")

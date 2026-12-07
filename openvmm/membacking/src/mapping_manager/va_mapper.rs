@@ -58,6 +58,8 @@ use super::manager::MappingParams;
 use super::manager::MappingRequest;
 use super::manager::MemoryPolicy;
 use super::ram_plug_state::RamPlugState;
+#[cfg(windows)]
+use crate::RamError;
 use crate::RemoteProcess;
 use futures::FutureExt;
 use futures::executor::block_on;
@@ -686,6 +688,58 @@ impl MapperTask {
                         .decommit(range.start() as usize, range.len() as usize)?;
                     Ok::<_, anyhow::Error>(())
                 }),
+                #[cfg(windows)]
+                MapperRequest::CommitPrivateRam(rpc) => rpc.handle_sync(|(range, node)| {
+                    if pending.is_some() || range.is_empty() {
+                        return Err(RamError::failed(
+                            "private RAM view is not ready for commitment",
+                        ));
+                    }
+                    let index = self.inner.mappings.read();
+                    let Some((view, props)) = index.view(range.start()) else {
+                        return Err(RamError::failed("private RAM view is missing"));
+                    };
+                    if !view.contains(&range)
+                        || !props.private
+                        || props
+                            .ram
+                            .as_ref()
+                            .is_none_or(|ram| ram.bits(range.start(), range.end()).any())
+                    {
+                        return Err(RamError::failed(
+                            "private RAM commitment requires an unplugged view",
+                        ));
+                    }
+                    let deferred = props.soft_lp.as_ref().is_some_and(SoftLp::deferred_protect);
+                    if let Err(error) = self.inner.commit_private(range, node, deferred) {
+                        self.inner
+                            .mapping
+                            .decommit(range.start() as usize, range.len() as usize)
+                            .map_err(|cleanup| {
+                                RamError::failed(anyhow::Error::new(cleanup).context(format!(
+                                    "failed to roll back commitment of {range} after {error}"
+                                )))
+                            })?;
+                        use windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT;
+                        use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY;
+                        use windows_sys::Win32::Foundation::ERROR_OUTOFMEMORY;
+                        if matches!(
+                            error.raw_os_error().map(|e| e as u32),
+                            Some(
+                                ERROR_COMMITMENT_LIMIT
+                                    | ERROR_NOT_ENOUGH_MEMORY
+                                    | ERROR_OUTOFMEMORY
+                            )
+                        ) {
+                            return Err(RamError::Busy);
+                        }
+                        return Err(RamError::failed(error));
+                    }
+                    if let Some(soft_lp) = &props.soft_lp {
+                        soft_lp.reset(range, view.start());
+                    }
+                    Ok(())
+                }),
                 MapperRequest::Unmap(rpc) => {
                     assert!(
                         pending.is_none(),
@@ -1075,6 +1129,32 @@ impl MapperTask {
         let offset = range.start() as usize;
         let len = range.len() as usize;
 
+        #[cfg(windows)]
+        if let Some(ram) = &params.ram {
+            self.inner
+                .mapping
+                .reserve_private(offset, len)
+                .map_err(|error| MappingError::new(range, error))?;
+            for (run, plugged) in ram.runs(range) {
+                if plugged
+                    && let Err(error) = self.inner.commit_private(run, numa_node, deferred_protect)
+                {
+                    if let Err(cleanup) = self.inner.mapping.unmap(offset, len) {
+                        return Err(MappingError::new(
+                            range,
+                            std::io::Error::other(
+                                anyhow::Error::new(cleanup).context(format!(
+                                    "failed to release reservation after {error}"
+                                )),
+                            ),
+                        ));
+                    }
+                    return Err(MappingError::new(run, error));
+                }
+            }
+            return Ok(());
+        }
+
         // On Windows, deferred-protect private RAM commits read-only so the first
         // write faults and a full 2 MB window can be raised to read-write and
         // materialized at once, giving the loader (and guest) large pages.
@@ -1145,6 +1225,22 @@ pub enum VaMapperError {
 pub struct NoMapping(MemoryRange);
 
 impl MapperInner {
+    #[cfg(windows)]
+    fn commit_private(
+        &self,
+        range: MemoryRange,
+        node: Option<u32>,
+        deferred: bool,
+    ) -> std::io::Result<()> {
+        let offset = range.start() as usize;
+        let len = range.len() as usize;
+        if deferred {
+            self.mapping.commit_read_only_numa(offset, len, node)
+        } else {
+            self.mapping.commit_numa(offset, len, node)
+        }
+    }
+
     async fn drain_cached_readers(&self, timer: &mut PolledTimer) {
         if self.published.load(Ordering::Acquire) {
             guestmem::rcu()
@@ -1534,6 +1630,16 @@ unsafe impl GuestMemoryAccess for VaMapper {
         if write {
             let mappings = self.inner.mappings.read();
             if let Some((range, props)) = mappings.view(address) {
+                if props
+                    .ram
+                    .as_ref()
+                    .is_some_and(|ram| !ram.is_plugged(address))
+                {
+                    return PageFaultAction::Fail(PageFaultError::new(
+                        GuestMemoryErrorKind::OutOfRange,
+                        UnexpectedPageFault,
+                    ));
+                }
                 if let Some(sl) = &props.soft_lp {
                     return match sl.on_host_write(
                         &self.inner.mapping,
@@ -1652,6 +1758,18 @@ impl ResolveMemoryFault for VaMapper {
         // guard against a future caller passing a wider range that starts in this
         // mapping but extends past its end.
         if !range.contains(&fault) {
+            return Err(GuestMemoryBackingError::new(
+                GuestMemoryErrorKind::OutOfRange,
+                fault.start(),
+                UnexpectedPageFault,
+            ));
+        }
+        #[cfg(windows)]
+        if props
+            .ram
+            .as_ref()
+            .is_some_and(|ram| !fault.is_empty() && !ram.bits(fault.start(), fault.end()).all())
+        {
             return Err(GuestMemoryBackingError::new(
                 GuestMemoryErrorKind::OutOfRange,
                 fault.start(),

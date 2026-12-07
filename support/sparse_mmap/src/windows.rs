@@ -596,6 +596,26 @@ impl SparseMapping {
         self.virtual_alloc(offset, len, PAGE_READWRITE, numa_node)
     }
 
+    /// Replaces a placeholder with one private reservation, without committing
+    /// its capacity. Subranges can subsequently be committed and decommitted
+    /// without splitting the reservation.
+    pub fn reserve_private(&self, offset: usize, len: usize) -> io::Result<()> {
+        self.map(offset, len, |addr| {
+            // SAFETY: map supplies an exclusively owned placeholder of this size.
+            unsafe {
+                virtual_alloc(
+                    self.process.as_ref(),
+                    addr,
+                    len,
+                    MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    &mut [],
+                )?;
+            }
+            Ok(MappingInfo::Anonymous)
+        })
+    }
+
     /// Changes the page protection of a committed range to `protection` (a
     /// `PAGE_*` flag).
     ///
@@ -1087,18 +1107,49 @@ impl SparseMapping {
     ///
     /// Committing already-committed pages is a no-op.
     pub fn commit(&self, offset: usize, len: usize) -> Result<(), Error> {
+        self.commit_numa(offset, len, None)
+    }
+
+    /// Commits private reserved pages with an optional host NUMA preference.
+    pub fn commit_numa(
+        &self,
+        offset: usize,
+        len: usize,
+        numa_node: Option<u32>,
+    ) -> Result<(), Error> {
+        self.commit_private(offset, len, PAGE_READWRITE, numa_node)
+    }
+
+    /// Commits private pages read-only for deferred first-write promotion.
+    pub fn commit_read_only_numa(
+        &self,
+        offset: usize,
+        len: usize,
+        numa_node: Option<u32>,
+    ) -> Result<(), Error> {
+        self.commit_private(offset, len, PAGE_READONLY, numa_node)
+    }
+
+    fn commit_private(
+        &self,
+        offset: usize,
+        len: usize,
+        protection: u32,
+        numa_node: Option<u32>,
+    ) -> Result<(), Error> {
         let _ = self.validate_offset_len(offset, len)?;
         if len == 0 {
             return Ok(());
         }
+        let mut param = numa_extended_param(numa_node);
         unsafe {
             virtual_alloc(
                 self.process.as_ref(),
                 self.address.wrapping_add(offset),
                 len,
                 MEM_COMMIT,
-                PAGE_READWRITE,
-                &mut [],
+                protection,
+                param.as_mut_slice(),
             )?;
         }
         Ok(())
