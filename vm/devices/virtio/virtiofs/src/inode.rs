@@ -11,6 +11,7 @@ use lxutil::LxVolume;
 use lxutil::PathBufExt;
 use parking_lot::RwLock;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::Path;
 use std::path::PathBuf;
@@ -73,6 +74,54 @@ impl VirtioFsVolume {
         self.stable_file_ids
     }
 
+    pub(crate) fn path_case_sensitivity(&self, path: &Path) -> lx::Result<Vec<bool>> {
+        let mut prefix = PathBuf::new();
+        let mut case_sensitivity = Vec::new();
+        for component in path.components() {
+            if let std::path::Component::Normal(name) = component {
+                case_sensitivity.push(self.directory_is_case_sensitive(&prefix)?);
+                prefix.push(name);
+            }
+        }
+        Ok(case_sensitivity)
+    }
+
+    fn directory_is_case_sensitive(&self, path: &Path) -> lx::Result<bool> {
+        #[cfg(windows)]
+        {
+            let mut value = [0];
+            let name: &LxStr = "system.wsl_case_sensitive".as_ref();
+            match self.get_xattr(path, name, Some(&mut value)) {
+                Ok(_) => Ok(value[0] == b'1'),
+                Err(err) if err == lx::Error::ENOTSUP => Ok(false),
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Ok(true)
+        }
+    }
+
+    pub(crate) fn paths_equal(
+        &self,
+        first: &Path,
+        second: &Path,
+        case_sensitivity: &[bool],
+    ) -> bool {
+        let first = first.components().collect::<Vec<_>>();
+        let second = second.components().collect::<Vec<_>>();
+        first.len() == second.len()
+            && first.iter().zip(second).enumerate().all(|(index, (a, b))| {
+                if case_sensitivity.get(index).copied().unwrap_or(true) {
+                    a.as_os_str() == b.as_os_str()
+                } else {
+                    components_equal_case_insensitive(a.as_os_str(), b.as_os_str())
+                }
+            })
+    }
+
     /// Returns whether `first` and `second` both name one host object, such as
     /// two hard links of a file. A volume without stable file IDs cannot tell.
     pub(crate) fn names_one_object(&self, first: &Path, second: &Path) -> bool {
@@ -114,6 +163,7 @@ pub(crate) enum DedupKey {
     Path(u32, PathBuf),
 }
 
+#[derive(Clone)]
 pub(crate) enum AliasChange {
     Keep,
     Remove,
@@ -121,17 +171,33 @@ pub(crate) enum AliasChange {
 }
 
 impl AliasChange {
-    pub fn rename(path: &Path, old: &Path, new: &Path, exchange: bool) -> Self {
-        let (base, suffix) = if let Ok(suffix) = path.strip_prefix(old) {
-            (new, suffix)
-        } else if let Ok(suffix) = path.strip_prefix(new) {
-            if !exchange {
-                return Self::Remove;
-            }
-            (old, suffix)
+    pub fn remove_under(path: &Path, removed: &Path, case_sensitivity: &[bool]) -> Self {
+        if strip_prefix_with_case(path, removed, case_sensitivity).is_some() {
+            Self::Remove
         } else {
-            return Self::Keep;
-        };
+            Self::Keep
+        }
+    }
+
+    pub fn rename(
+        path: &Path,
+        old: &Path,
+        new: &Path,
+        exchange: bool,
+        old_case_sensitivity: &[bool],
+        new_case_sensitivity: &[bool],
+    ) -> Self {
+        let (base, suffix) =
+            if let Some(suffix) = strip_prefix_with_case(path, old, old_case_sensitivity) {
+                (new, suffix)
+            } else if let Some(suffix) = strip_prefix_with_case(path, new, new_case_sensitivity) {
+                if !exchange {
+                    return Self::Remove;
+                }
+                (old, suffix)
+            } else {
+                return Self::Keep;
+            };
         // Joining an empty suffix adds a trailing separator and makes the
         // host resolve the renamed entry itself as a directory.
         Self::Move(if suffix.as_os_str().is_empty() {
@@ -140,6 +206,64 @@ impl AliasChange {
             base.join(suffix)
         })
     }
+}
+
+fn strip_prefix_with_case(
+    path: &Path,
+    prefix: &Path,
+    case_sensitivity: &[bool],
+) -> Option<PathBuf> {
+    let path_components = path.components().collect::<Vec<_>>();
+    let prefix_components = prefix.components().collect::<Vec<_>>();
+    if prefix_components.len() > path_components.len()
+        || !prefix_components
+            .iter()
+            .zip(&path_components)
+            .enumerate()
+            .all(|(index, (prefix, path))| {
+                if case_sensitivity.get(index).copied().unwrap_or(true) {
+                    prefix.as_os_str() == path.as_os_str()
+                } else {
+                    components_equal_case_insensitive(prefix.as_os_str(), path.as_os_str())
+                }
+            })
+    {
+        return None;
+    }
+
+    let mut suffix = PathBuf::new();
+    for component in path_components.iter().skip(prefix_components.len()) {
+        suffix.push(component.as_os_str());
+    }
+    Some(suffix)
+}
+
+fn components_equal_case_insensitive(first: &OsStr, second: &OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        match (first.to_str(), second.to_str()) {
+            (Some(first), Some(second)) => first.to_lowercase() == second.to_lowercase(),
+            _ => first == second,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        first == second
+    }
+}
+
+pub(crate) fn path_index_key(path: &Path) -> PathBuf {
+    let mut key = PathBuf::new();
+    for component in path.components() {
+        let name = component.as_os_str();
+        #[cfg(windows)]
+        if let Some(name) = name.to_str() {
+            key.push(name.to_lowercase());
+            continue;
+        }
+        key.push(name);
+    }
+    key
 }
 
 struct InodePaths {
@@ -492,13 +616,6 @@ impl VirtioFsInode {
         }
     }
 
-    pub(crate) fn for_each_path(&self, mut f: impl FnMut(&Path)) {
-        let paths = self.paths.read();
-        for path in paths.primary.iter().chain(&paths.others) {
-            f(path);
-        }
-    }
-
     pub(crate) fn update_paths(&self, change: &impl Fn(&Path) -> AliasChange) {
         let mut paths = self.paths.write();
         let mut moved = Vec::new();
@@ -506,28 +623,54 @@ impl VirtioFsInode {
             AliasChange::Keep => true,
             AliasChange::Remove => false,
             AliasChange::Move(to) => {
-                moved.push(to);
-                false
+                if self.path_matches_identity(&to) {
+                    moved.push(to);
+                    false
+                } else {
+                    false
+                }
             }
         });
         paths.others.extend(moved);
         if let Some(primary) = &paths.primary {
             match change(primary) {
                 AliasChange::Keep => {}
-                AliasChange::Move(to) => paths.primary = Some(to),
+                AliasChange::Move(to) if self.path_matches_identity(&to) => {
+                    paths.primary = Some(to)
+                }
+                AliasChange::Move(_) => {
+                    paths.primary = std::iter::from_fn(|| paths.others.pop_first())
+                        .find(|path| self.path_matches_identity(path));
+                }
                 AliasChange::Remove => {
                     // The host may have replaced a remembered hard link since
                     // lookup. Do not start using it for a different object.
-                    paths.primary = std::iter::from_fn(|| paths.others.pop_first()).find(|path| {
-                        !self.volume.supports_stable_file_id()
-                            || self.volume.lstat(path).is_ok_and(|stat| {
-                                stat.inode_nr == self.inode_nr
-                                    && stat.mode & lx::S_IFMT == self.file_type
-                            })
-                    });
+                    paths.primary = std::iter::from_fn(|| paths.others.pop_first())
+                        .find(|path| self.path_matches_identity(path));
                 }
             }
         }
+    }
+
+    pub(crate) fn has_path(&self, path: &Path, case_sensitivity: &[bool]) -> bool {
+        let paths = self.paths.read();
+        paths
+            .primary
+            .iter()
+            .chain(&paths.others)
+            .any(|candidate| self.volume.paths_equal(candidate, path, case_sensitivity))
+    }
+
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        let paths = self.paths.read();
+        paths.primary.iter().chain(&paths.others).cloned().collect()
+    }
+
+    pub(crate) fn path_matches_identity(&self, path: &Path) -> bool {
+        !self.volume.supports_stable_file_id()
+            || self.volume.lstat(path).is_ok_and(|stat| {
+                stat.inode_nr == self.inode_nr && stat.mode & lx::S_IFMT == self.file_type
+            })
     }
 
     /// The key used to deduplicate this inode in the `InodeMap`, so that
@@ -547,7 +690,7 @@ impl VirtioFsInode {
     }
 
     /// Appends a child name to this inode's path.
-    fn child_path(&self, name: &LxStr) -> lx::Result<PathBuf> {
+    pub(crate) fn child_path(&self, name: &LxStr) -> lx::Result<PathBuf> {
         if !lx::s_isdir(self.file_type) {
             return Err(lx::Error::ENOTDIR);
         }

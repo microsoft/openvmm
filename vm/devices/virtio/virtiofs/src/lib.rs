@@ -30,9 +30,11 @@ use inode::AliasChange;
 use inode::DedupKey;
 use inode::VirtioFsInode;
 use inode::VirtioFsVolume;
+use inode::path_index_key;
 pub use lxutil::LxVolumeOptions;
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::path::PathBuf;
@@ -145,6 +147,7 @@ impl Fuse for VirtioFs {
             self.synthetic_root_attr()
         } else {
             let inode = self.get_inode(node_id)?;
+            let _namespace = inode.volume.namespace.read();
             inode.get_attr()?
         };
 
@@ -172,6 +175,7 @@ impl Fuse for VirtioFs {
             self.synthetic_root_statx(mask)
         } else {
             let inode = self.get_inode(node_id)?;
+            let _namespace = inode.volume.namespace.read();
             inode.get_statx()?
         };
 
@@ -201,6 +205,7 @@ impl Fuse for VirtioFs {
             if arg.valid & !(FATTR_FH | FATTR_LOCKOWNER) != 0 {
                 self.check_writable(&inode)?;
             }
+            let _namespace = inode.volume.namespace.read();
             inode.set_attr(arg, request.uid())?
         };
 
@@ -235,7 +240,8 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_open_readonly(&inode, options)?;
         let reservation = self.reserve_file()?;
-        let file = inode.open(options)?;
+        let _namespace = inode.volume.namespace.read();
+        let file = Arc::clone(&inode).open(options)?;
         let fh = reservation.insert(file)?;
 
         // TODO: Optionally allow caching.
@@ -353,13 +359,18 @@ impl Fuse for VirtioFs {
         self.check_writable(&inode)?;
         let _namespace = inode.volume.namespace.write();
         let (attr, alias) = inode.link(name, &target_inode)?;
+        let already_indexed = target_inode.paths().contains(&alias);
+        let mut inodes = self.inner.inodes.write();
         if !target_inode.volume.supports_stable_file_id() {
-            self.inner.inodes.write().inodes_by_key.insert(
+            inodes.inodes_by_key.insert(
                 target_inode.dedup_key(&alias),
                 (Arc::clone(&target_inode), target),
             );
         }
-        target_inode.add_alias(alias);
+        target_inode.add_alias(alias.clone());
+        if !already_indexed {
+            inodes.index_path(target_inode.volume_id(), target, &alias, true);
+        }
 
         // Increment the lookup count since we're returning an entry for this inode.
         // The kernel will send a forget for this entry later.
@@ -376,6 +387,7 @@ impl Fuse for VirtioFs {
 
     fn read_link(&self, request: &Request) -> lx::Result<lx::LxString> {
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         inode.read_link()
     }
 
@@ -459,6 +471,10 @@ impl Fuse for VirtioFs {
         }
         self.check_writable(&inode)?;
         let _namespace = inode.volume.namespace.write();
+        let old_path = inode.child_path(name)?;
+        let new_path = new_inode.child_path(new_name)?;
+        let old_case_sensitivity = inode.volume.path_case_sensitivity(&old_path)?;
+        let new_case_sensitivity = inode.volume.path_case_sensitivity(&new_path)?;
         let (old_path, new_path) = inode.rename(name, &new_inode, new_name, flags)?;
         // POSIX rename between two links to one file leaves both in place.
         // Windows can remove the source link or change only a name's casing.
@@ -466,12 +482,24 @@ impl Fuse for VirtioFs {
         {
             return Ok(());
         }
-        self.inner
-            .inodes
-            .write()
-            .update_paths(&inode.volume, |path| {
-                AliasChange::rename(path, &old_path, &new_path, flags & RENAME_EXCHANGE != 0)
-            });
+        self.inner.inodes.write().update_paths(
+            &inode.volume,
+            &[old_path.clone(), new_path.clone()],
+            |path, alias_inode| match AliasChange::rename(
+                path,
+                &old_path,
+                &new_path,
+                flags & RENAME_EXCHANGE != 0,
+                &old_case_sensitivity,
+                &new_case_sensitivity,
+            ) {
+                AliasChange::Move(to) if alias_inode.path_matches_identity(&to) => {
+                    AliasChange::Move(to)
+                }
+                AliasChange::Move(_) => AliasChange::Remove,
+                change => change,
+            },
+        );
         Ok(())
     }
 
@@ -480,6 +508,7 @@ impl Fuse for VirtioFs {
             return Ok(fuse_kstatfs::new(0, 0, 0, 0, 0, 512, 255, 512));
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         inode.stat_fs()
     }
 
@@ -500,6 +529,7 @@ impl Fuse for VirtioFs {
             return Err(lx::Error::ENODATA);
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         let mut value = vec![0u8; size as usize];
         let size = inode.get_xattr(name, Some(&mut value))?;
         value.truncate(size);
@@ -511,6 +541,7 @@ impl Fuse for VirtioFs {
             return Err(lx::Error::ENODATA);
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         let size = inode.get_xattr(name, None)?;
         let size = size.try_into().map_err(|_| lx::Error::E2BIG)?;
         Ok(size)
@@ -528,6 +559,7 @@ impl Fuse for VirtioFs {
         }
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
+        let _namespace = inode.volume.namespace.read();
         inode.set_xattr(name, value, flags)
     }
 
@@ -536,6 +568,7 @@ impl Fuse for VirtioFs {
             return Ok(Vec::new());
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         let mut list = vec![0u8; size as usize];
         let size = inode.list_xattr(Some(&mut list))?;
         list.truncate(size);
@@ -547,6 +580,7 @@ impl Fuse for VirtioFs {
             return Ok(0);
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         let size = inode.list_xattr(None)?;
         let size = size.try_into().map_err(|_| lx::Error::E2BIG)?;
         Ok(size)
@@ -558,6 +592,7 @@ impl Fuse for VirtioFs {
         }
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
+        let _namespace = inode.volume.namespace.read();
         inode.remove_xattr(name)
     }
 
@@ -670,17 +705,14 @@ impl VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let _namespace = inode.volume.namespace.write();
+        let removed_path = inode.child_path(name)?;
+        let case_sensitivity = inode.volume.path_case_sensitivity(&removed_path)?;
         let removed = inode.unlink(name, flags)?;
-        self.inner
-            .inodes
-            .write()
-            .update_paths(&inode.volume, |path| {
-                if path.starts_with(&removed) {
-                    AliasChange::Remove
-                } else {
-                    AliasChange::Keep
-                }
-            });
+        self.inner.inodes.write().update_paths(
+            &inode.volume,
+            std::slice::from_ref(&removed),
+            |path, _| AliasChange::remove_under(path, &removed, &case_sensitivity),
+        );
         Ok(())
     }
 
@@ -919,6 +951,10 @@ struct InodeMap {
     /// Maps a [`DedupKey`] to the registered inode and its FUSE node id, so
     /// repeated lookups of one host file share a single node id.
     inodes_by_key: HashMap<DedupKey, (Arc<VirtioFsInode>, u64)>,
+    /// Maps normalized full paths to inodes which remember those names.
+    inodes_by_path: HashMap<(u32, PathBuf), HashMap<u64, usize>>,
+    /// Maps normalized path prefixes to the inodes below them.
+    inodes_by_path_prefix: HashMap<(u32, PathBuf), HashMap<u64, usize>>,
     /// When true, node 1 is synthetic and not stored in this map, so node IDs
     /// are allocated starting at 2 and `clear` does not preserve a real root.
     aggregate: bool,
@@ -934,6 +970,8 @@ impl InodeMap {
                 HandleMap::new()
             },
             inodes_by_key: HashMap::new(),
+            inodes_by_path: HashMap::new(),
+            inodes_by_path_prefix: HashMap::new(),
             aggregate,
         }
     }
@@ -959,12 +997,35 @@ impl InodeMap {
         // Reuse an existing node id for the same host file; see `DedupKey`
         // for how each volume type is keyed.
         let path = inode.clone_path()?;
+        let key = inode.dedup_key(&path);
+        if matches!(&key, DedupKey::Path(..)) && !self.inodes_by_key.contains_key(&key) {
+            let case_sensitivity = inode.volume.path_case_sensitivity(&path)?;
+            if let Some((existing, node_id)) =
+                self.find_path_equivalent(inode.volume_id(), &path, &case_sensitivity)
+                && existing.file_type() == inode.file_type()
+            {
+                let already_indexed = existing.paths().contains(&path);
+                existing.lookup(path.clone());
+                self.inodes_by_key
+                    .insert(key, (Arc::clone(&existing), node_id));
+                if !already_indexed {
+                    self.index_path(inode.volume_id(), node_id, &path, true);
+                }
+                return Ok((existing, node_id));
+            }
+        }
         match Self::dedup_entry(&mut self.inodes_by_key, &inode, &path) {
             Entry::Occupied(entry) => {
                 // Inode found; increment its count and return the existing FUSE node ID.
                 let (existing, node_id) = entry.get();
-                existing.lookup(path);
-                Ok((Arc::clone(existing), *node_id))
+                let existing = Arc::clone(existing);
+                let node_id = *node_id;
+                let already_indexed = existing.paths().contains(&path);
+                existing.lookup(path.clone());
+                if !already_indexed {
+                    self.index_path(existing.volume_id(), node_id, &path, true);
+                }
+                Ok((existing, node_id))
             }
             Entry::Vacant(entry) => {
                 // Inode not found, so insert it into both maps.
@@ -974,6 +1035,9 @@ impl InodeMap {
                     .insert(Arc::clone(&inode))
                     .ok_or(lx::Error::ENOSPC)?;
                 entry.insert((Arc::clone(&inode), node_id));
+                for path in inode.paths() {
+                    self.index_path(inode.volume_id(), node_id, &path, true);
+                }
                 Ok((inode, node_id))
             }
         }
@@ -990,12 +1054,36 @@ impl InodeMap {
         }
 
         let path = inode.clone_path()?;
+        let key = inode.dedup_key(&path);
+        if matches!(&key, DedupKey::Path(..)) && !self.inodes_by_key.contains_key(&key) {
+            let case_sensitivity = inode.volume.path_case_sensitivity(&path)?;
+            if let Some((existing, node_id)) =
+                self.find_path_equivalent(inode.volume_id(), &path, &case_sensitivity)
+                && existing.file_type() == inode.file_type()
+            {
+                self.inodes_by_node_id.release_reservation(reservation);
+                let already_indexed = existing.paths().contains(&path);
+                existing.lookup(path.clone());
+                self.inodes_by_key
+                    .insert(key, (Arc::clone(&existing), node_id));
+                if !already_indexed {
+                    self.index_path(inode.volume_id(), node_id, &path, true);
+                }
+                return Ok((existing, node_id));
+            }
+        }
         match Self::dedup_entry(&mut self.inodes_by_key, &inode, &path) {
             Entry::Occupied(entry) => {
                 self.inodes_by_node_id.release_reservation(reservation);
                 let (existing, existing_node_id) = entry.get();
-                existing.lookup(path);
-                Ok((Arc::clone(existing), *existing_node_id))
+                let existing = Arc::clone(existing);
+                let existing_node_id = *existing_node_id;
+                let already_indexed = existing.paths().contains(&path);
+                existing.lookup(path.clone());
+                if !already_indexed {
+                    self.index_path(existing.volume_id(), existing_node_id, &path, true);
+                }
+                Ok((existing, existing_node_id))
             }
             Entry::Vacant(entry) => {
                 let inode = Arc::new(inode);
@@ -1003,7 +1091,71 @@ impl InodeMap {
                     .insert_reserved(reservation, Arc::clone(&inode))
                     .map_err(|_| lx::Error::ENOSPC)?;
                 entry.insert((Arc::clone(&inode), reservation.handle));
+                for path in inode.paths() {
+                    self.index_path(inode.volume_id(), reservation.handle, &path, true);
+                }
                 Ok((inode, reservation.handle))
+            }
+        }
+    }
+
+    fn find_path_equivalent(
+        &self,
+        volume_id: u32,
+        path: &Path,
+        case_sensitivity: &[bool],
+    ) -> Option<(Arc<VirtioFsInode>, u64)> {
+        let candidates = self
+            .inodes_by_path
+            .get(&(volume_id, path_index_key(path)))?;
+        candidates.keys().find_map(|node_id| {
+            let inode = self.inodes_by_node_id.get(*node_id)?;
+            inode
+                .has_path(path, case_sensitivity)
+                .then(|| (Arc::clone(inode), *node_id))
+        })
+    }
+
+    fn index_path(&mut self, volume_id: u32, node_id: u64, path: &Path, add: bool) {
+        let key = path_index_key(path);
+        Self::update_path_index(
+            &mut self.inodes_by_path,
+            (volume_id, key.clone()),
+            node_id,
+            add,
+        );
+        for prefix in path_prefixes(&key) {
+            Self::update_path_index(
+                &mut self.inodes_by_path_prefix,
+                (volume_id, prefix),
+                node_id,
+                add,
+            );
+        }
+    }
+
+    fn update_path_index(
+        index: &mut HashMap<(u32, PathBuf), HashMap<u64, usize>>,
+        key: (u32, PathBuf),
+        node_id: u64,
+        add: bool,
+    ) {
+        if add {
+            *index.entry(key).or_default().entry(node_id).or_default() += 1;
+            return;
+        }
+
+        if let Entry::Occupied(mut entry) = index.entry(key) {
+            let nodes = entry.get_mut();
+            if let Entry::Occupied(mut node) = nodes.entry(node_id) {
+                let count = node.get_mut();
+                *count -= 1;
+                if *count == 0 {
+                    node.remove();
+                }
+            }
+            if nodes.is_empty() {
+                entry.remove();
             }
         }
     }
@@ -1038,48 +1190,115 @@ impl InodeMap {
         // path-keyed volumes the path may have been repointed to a newer inode
         // (via delete+recreate or a type-replacing insert), which must not be
         // lost.
-        let mut remove = |key| {
-            if let Entry::Occupied(entry) = self.inodes_by_key.entry(key) {
-                if entry.get().1 == node_id {
-                    entry.remove();
+        if inode.volume.supports_stable_file_id() {
+            let key = DedupKey::Ino(inode.volume_id(), inode.inode_nr());
+            if self
+                .inodes_by_key
+                .get(&key)
+                .is_some_and(|(_, current_node_id)| *current_node_id == node_id)
+            {
+                self.inodes_by_key.remove(&key);
+            }
+        } else {
+            for path in inode.paths() {
+                let key = inode.dedup_key(&path);
+                if self
+                    .inodes_by_key
+                    .get(&key)
+                    .is_some_and(|(_, current_node_id)| *current_node_id == node_id)
+                {
+                    self.inodes_by_key.remove(&key);
                 }
             }
-        };
-        if inode.volume.supports_stable_file_id() {
-            remove(DedupKey::Ino(inode.volume_id(), inode.inode_nr()));
-        } else {
-            inode.for_each_path(|path| remove(inode.dedup_key(path)));
+        }
+        for path in inode.paths() {
+            self.index_path(inode.volume_id(), node_id, &path, false);
         }
     }
 
     /// Rewrite both views of the namespace from the same host operation.
-    fn update_paths(&mut self, volume: &VirtioFsVolume, change: impl Fn(&Path) -> AliasChange) {
-        for inode in self.inodes_by_node_id.values.values() {
-            if inode.volume_id() == volume.id() {
-                inode.update_paths(&change);
+    fn update_paths(
+        &mut self,
+        volume: &VirtioFsVolume,
+        roots: &[PathBuf],
+        change: impl Fn(&Path, &VirtioFsInode) -> AliasChange,
+    ) {
+        let mut node_ids = HashSet::new();
+        for root in roots {
+            if let Some(nodes) = self
+                .inodes_by_path_prefix
+                .get(&(volume.id(), path_index_key(root)))
+            {
+                node_ids.extend(nodes.keys().copied());
             }
         }
 
-        if !volume.supports_stable_file_id() {
-            // Transform only live dedup keys: rebuilding from every node could
-            // resurrect a stale key that was evicted by a type replacement.
-            let mut moved = Vec::new();
-            self.inodes_by_key.retain(|key, entry| {
-                if let DedupKey::Path(id, path) = key {
-                    if *id == volume.id() {
-                        match change(path) {
-                            AliasChange::Keep => {}
-                            AliasChange::Remove => return false,
-                            AliasChange::Move(to) => {
-                                moved.push((DedupKey::Path(*id, to), entry.clone()));
-                                return false;
-                            }
+        let mut updates = Vec::new();
+        for node_id in node_ids {
+            let Some(inode) = self.inodes_by_node_id.get(node_id) else {
+                continue;
+            };
+            if inode.volume_id() != volume.id() {
+                continue;
+            }
+            let inode = Arc::clone(inode);
+            let old_paths = inode.paths();
+            let changes = old_paths
+                .iter()
+                .map(|path| (path.clone(), change(path, &inode)))
+                .collect::<HashMap<_, _>>();
+            if changes
+                .values()
+                .any(|change| !matches!(change, AliasChange::Keep))
+            {
+                updates.push((node_id, inode, old_paths, changes));
+            }
+        }
+
+        let mut moved_keys = Vec::new();
+        for (node_id, inode, old_paths, changes) in &updates {
+            if !volume.supports_stable_file_id() {
+                for old_path in old_paths {
+                    let Some(change) = changes.get(old_path) else {
+                        continue;
+                    };
+                    if matches!(change, AliasChange::Keep) {
+                        continue;
+                    }
+                    let old_key = inode.dedup_key(old_path);
+                    if self
+                        .inodes_by_key
+                        .get(&old_key)
+                        .is_some_and(|(_, current_node_id)| current_node_id == node_id)
+                    {
+                        self.inodes_by_key.remove(&old_key);
+                        if let AliasChange::Move(new_path) = change {
+                            moved_keys.push((
+                                *node_id,
+                                Arc::clone(inode),
+                                inode.dedup_key(new_path),
+                            ));
                         }
                     }
                 }
-                true
-            });
-            self.inodes_by_key.extend(moved);
+            }
+            for old_path in old_paths {
+                self.index_path(volume.id(), *node_id, old_path, false);
+            }
+        }
+
+        for (_, inode, _, changes) in &updates {
+            inode.update_paths(&|path| changes.get(path).cloned().unwrap_or(AliasChange::Keep));
+        }
+
+        for (node_id, inode, _, _) in &updates {
+            for path in inode.paths() {
+                self.index_path(volume.id(), *node_id, &path, true);
+            }
+        }
+
+        for (node_id, inode, key) in moved_keys {
+            self.inodes_by_key.insert(key, (inode, node_id));
         }
     }
 
@@ -1090,15 +1309,21 @@ impl InodeMap {
             // allocating node IDs after the reserved root id.
             self.inodes_by_node_id.clear();
             self.inodes_by_key.clear();
+            self.inodes_by_path.clear();
+            self.inodes_by_path_prefix.clear();
             return;
         }
 
         let Some(root_inode) = self.inodes_by_node_id.get(FUSE_ROOT_ID).cloned() else {
             self.inodes_by_node_id.clear();
             self.inodes_by_key.clear();
+            self.inodes_by_path.clear();
+            self.inodes_by_path_prefix.clear();
             return;
         };
         self.inodes_by_node_id.clear();
+        self.inodes_by_path.clear();
+        self.inodes_by_path_prefix.clear();
 
         // Re-insert the root inode.
         let inserted = self.inodes_by_node_id.insert(Arc::clone(&root_inode));
@@ -1111,8 +1336,22 @@ impl InodeMap {
         // Rebuild the dedup map with just the root.
         self.inodes_by_key.clear();
         let key = root_inode.dedup_key(Path::new(""));
-        self.inodes_by_key.insert(key, (root_inode, FUSE_ROOT_ID));
+        self.inodes_by_key
+            .insert(key, (Arc::clone(&root_inode), FUSE_ROOT_ID));
+        for path in root_inode.paths() {
+            self.index_path(root_inode.volume_id(), FUSE_ROOT_ID, &path, true);
+        }
     }
+}
+
+fn path_prefixes(path: &Path) -> Vec<PathBuf> {
+    let mut prefixes = vec![PathBuf::new()];
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        prefixes.push(prefix.clone());
+    }
+    prefixes
 }
 
 #[cfg(test)]

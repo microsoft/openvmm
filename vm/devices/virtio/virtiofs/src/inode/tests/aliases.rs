@@ -6,6 +6,7 @@ use crate::InodeMap;
 use crate::RENAME_EXCHANGE;
 use crate::VirtioFs;
 use crate::inode::VirtioFsInode;
+use crate::inode::VirtioFsVolume;
 use crate::tests::request;
 use fuse::Fuse;
 use fuse::protocol::FUSE_GETATTR_FH;
@@ -70,6 +71,64 @@ fn link_survives_unlink_and_does_not_follow_reused_name() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn path_keyed_lookup_matches_case_insensitive_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("mixed"), b"file").unwrap();
+    let fs = share(root, true);
+
+    let lower = lookup(&fs, ROOT, "mixed");
+    let upper = lookup(&fs, ROOT, "MIXED");
+
+    assert_eq!(lower, upper);
+}
+
+#[cfg(windows)]
+#[test]
+fn case_only_rename_keeps_the_cached_inode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("mixed"), b"file").unwrap();
+    let fs = share(root, true);
+    let file = lookup(&fs, ROOT, "MIXED");
+
+    fs.rename(&request(ROOT), "mixed".as_ref(), ROOT, "MIXED".as_ref(), 0)
+        .unwrap();
+
+    assert_eq!(size(&fs, file), 4);
+    assert_eq!(lookup(&fs, ROOT, "mixed"), file);
+}
+
+#[cfg(windows)]
+#[test]
+fn path_keyed_lookup_respects_case_sensitive_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("case")).unwrap();
+    let mut volume = VirtioFsVolume::new(lxutil::LxVolume::new(root).unwrap(), 0, false);
+    volume.stable_file_ids = false;
+    let name: &lx::LxStr = "system.wsl_case_sensitive".as_ref();
+    volume
+        .set_xattr(Path::new("case"), name, b"1", 0)
+        .expect("case-sensitive directories require WSL support");
+    std::fs::write(root.join("case/foo"), b"lower").unwrap();
+    std::fs::write(root.join("case/FOO"), b"upper").unwrap();
+
+    let fs = VirtioFs::new(root, None).unwrap();
+    let (root_inode, _) = VirtioFsInode::new(std::sync::Arc::new(volume), PathBuf::new()).unwrap();
+    let mut inodes = InodeMap::new(false);
+    inodes.insert(root_inode).unwrap();
+    *fs.inner.inodes.write() = inodes;
+
+    let case = lookup(&fs, ROOT, "case");
+    let lower = lookup(&fs, case, "foo");
+    let upper = lookup(&fs, case, "FOO");
+
+    assert_ne!(lower, upper);
+}
+
 #[test]
 fn unlink_does_not_select_a_host_replaced_alias() {
     let tmp = tempfile::tempdir().unwrap();
@@ -88,6 +147,31 @@ fn unlink_does_not_select_a_host_replaced_alias() {
     assert_eq!(size(&fs, file), 8);
     assert_eq!(lookup(&fs, ROOT, "survivor"), file);
     assert_ne!(lookup(&fs, ROOT, "alias"), file);
+}
+
+#[test]
+fn rename_of_host_replaced_primary_keeps_the_original_alias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("primary"), b"original").unwrap();
+    let fs = share(root, false);
+    let file = lookup(&fs, ROOT, "primary");
+    fs.link(&request(ROOT), "survivor".as_ref(), file).unwrap();
+
+    std::fs::remove_file(root.join("primary")).unwrap();
+    std::fs::write(root.join("primary"), b"replacement").unwrap();
+    fs.rename(
+        &request(ROOT),
+        "primary".as_ref(),
+        ROOT,
+        "moved".as_ref(),
+        0,
+    )
+    .unwrap();
+
+    assert_eq!(size(&fs, file), 8);
+    assert_eq!(lookup(&fs, ROOT, "survivor"), file);
+    assert_ne!(lookup(&fs, ROOT, "moved"), file);
 }
 
 #[test]
