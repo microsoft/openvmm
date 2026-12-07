@@ -44,12 +44,7 @@ pub struct VolumeState {
     fs_context: fs::FsContext,
     options: super::LxVolumeOptions,
     block_size: u32,
-    /// Serializes multi-step xattr mutations (`check_exists` + `set_ea`) because
-    /// NTFS has no atomic create-only, replace-only, or remove-if-exists EA call.
     xattr_lock: Mutex<()>,
-    /// Serializes multi-step metadata updates (such as setuid/setgid clearing in
-    /// `set_attr` and `pwrite`) so concurrent operations cannot clobber mode bits
-    /// or let a non-root write proceed before `S_ISUID`/`S_ISGID` is cleared.
     attr_lock: Mutex<()>,
 }
 
