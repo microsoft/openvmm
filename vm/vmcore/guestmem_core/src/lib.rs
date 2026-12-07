@@ -127,7 +127,7 @@ impl core::fmt::Display for GuestMemoryErrorInner {
 ///
 /// [`GuestMemoryAccess`]: https://microsoft.github.io/openvmm/api/guestmem/trait.GuestMemoryAccess.html
 #[derive(Debug, Error)]
-#[error("{err}")]
+#[error("error accessing guest memory at {gpa:#x}: {kind:?}")]
 pub struct GuestMemoryBackingError {
     #[doc(hidden)]
     pub gpa: u64,
@@ -156,7 +156,7 @@ pub enum GuestMemoryErrorKind {
 
 /// An error returned by a page fault handler in `GuestMemoryAccess::page_fault`.
 #[derive(Debug, Error)]
-#[error("{err}")]
+#[error("page fault error: {kind:?}")]
 pub struct PageFaultError {
     #[doc(hidden)]
     pub kind: GuestMemoryErrorKind,
