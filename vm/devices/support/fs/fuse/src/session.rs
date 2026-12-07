@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+pub(crate) mod saved_state;
+
 use super::Fuse;
 use super::Mapper;
 use super::protocol::*;
@@ -9,6 +11,7 @@ use super::request::FuseOperation;
 use super::request::Request;
 use super::request::RequestReader;
 use parking_lot::RwLock;
+use saved_state::SessionInfoState;
 use std::io;
 use std::sync::atomic;
 use thiserror::Error;
@@ -33,6 +36,7 @@ const DEFAULT_FLAGS: u32 = FUSE_ASYNC_READ
 const DEFAULT_FLAGS2: u32 = 0;
 
 const DEFAULT_MAX_PAGES: u32 = 256;
+const MIN_SUPPORTED_MINOR: u32 = 27;
 
 // Page size is currently hardcoded. While it could be determined from the OS, in the case of
 // virtio-fs it's not clear whether the host's or guest's page size should be used, if there's
@@ -44,10 +48,10 @@ const PAGE_SIZE: u32 = 4096;
 /// Handles negotiation and dispatching requests to the file system.
 pub struct Session {
     fs: Box<dyn Fuse + Send + Sync>,
-    // Initialized provides a quick way to check if FUSE_INIT is expected without having to take
-    // a lock, since operations mostly don't need to access the SessionInfo.
+    // Ordinary requests only need this bit. Lifecycle transitions update it under
+    // the info write lock so a snapshot observes one complete negotiation.
     initialized: atomic::AtomicBool,
-    info: RwLock<SessionInfo>,
+    info: RwLock<SessionInfoState>,
 }
 
 impl Session {
@@ -59,7 +63,7 @@ impl Session {
         Self {
             fs: Box::new(fs),
             initialized: atomic::AtomicBool::new(false),
-            info: RwLock::new(SessionInfo::default()),
+            info: RwLock::default(),
         }
     }
 
@@ -78,11 +82,7 @@ impl Session {
         mapper: Option<&dyn Mapper>,
     ) {
         let unique = request.unique();
-        let result = if self.is_initialized() {
-            self.dispatch_helper(request, sender, mapper)
-        } else {
-            self.dispatch_init(request, sender)
-        };
+        let result = self.dispatch_helper(request, sender, mapper);
 
         match result {
             Err(OperationError::FsError(e)) => {
@@ -115,10 +115,14 @@ impl Session {
     /// a virtiofs file system to be remounted after unmount.
     ///
     /// This invokes the file system's destroy callback if it hadn't been called already.
+    /// It does not drain ordinary requests; the caller must stop those before tearing down
+    /// the filesystem.
     pub fn destroy(&self) {
+        let mut info = self.info.write();
         if self.initialized.swap(false, atomic::Ordering::AcqRel) {
             self.fs.destroy();
         }
+        *info = SessionInfoState::default();
     }
 
     /// Perform the actual dispatch. This allows the caller to send an error reply if any operation
@@ -129,6 +133,14 @@ impl Session {
         sender: &mut impl ReplySender,
         mapper: Option<&dyn Mapper>,
     ) -> Result<(), OperationError> {
+        if !self.is_initialized() {
+            // Another queue can see the INIT reply before the sender returns.
+            // Wait for publication (or rollback) before deciding how to dispatch.
+            let mut info = self.info.write();
+            if !self.is_initialized() {
+                return self.dispatch_init(request, sender, &mut info);
+            }
+        }
         request.log();
 
         match request.operation() {
@@ -442,6 +454,7 @@ impl Session {
         &self,
         request: Request,
         sender: &mut impl ReplySender,
+        negotiated: &mut SessionInfoState,
     ) -> Result<(), OperationError> {
         request.log();
         let init: &fuse_init_in = if let FuseOperation::Init { arg } = request.operation() {
@@ -450,12 +463,6 @@ impl Session {
             tracelimit::error_ratelimited!(opcode = request.opcode(), "Expected FUSE_INIT");
             return Err(lx::Error::EIO.into());
         };
-
-        let mut info = self.info.write();
-        if self.is_initialized() {
-            tracelimit::error_ratelimited!("Racy FUSE_INIT requests.");
-            return Err(lx::Error::EIO.into());
-        }
 
         let mut out = fuse_init_out::new_zeroed();
         out.major = FUSE_KERNEL_VERSION;
@@ -470,7 +477,7 @@ impl Session {
 
         // Don't bother supporting old versions. Version 7.27 is what kernel 4.19 uses, and can
         // be supported without needing to change the daemon's behavior for compatibility.
-        if init.major < FUSE_KERNEL_VERSION || init.minor < 27 {
+        if init.major < FUSE_KERNEL_VERSION || init.minor < MIN_SUPPORTED_MINOR {
             tracelimit::error_ratelimited!(
                 major = init.major,
                 minor = init.minor,
@@ -480,29 +487,34 @@ impl Session {
         }
 
         // Prepare the session info and call the file system to negotiate.
-        info.major = init.major;
-        info.minor = init.minor;
-        info.max_readahead = init.max_readahead;
-        info.capable = init.flags;
-        info.want = DEFAULT_FLAGS & init.flags;
-        info.want2 = 0;
-        info.capable2 = 0;
+        let mut info = SessionInfo {
+            major: init.major,
+            minor: init.minor.min(FUSE_KERNEL_MINOR_VERSION),
+            max_readahead: init.max_readahead,
+            capable: init.flags,
+            want: DEFAULT_FLAGS & init.flags,
+            time_gran: 1,
+            max_write: DEFAULT_MAX_PAGES * PAGE_SIZE,
+            ..Default::default()
+        };
         // Negotiate flags2 when the kernel supports extended init.
         if init.flags & FUSE_INIT_EXT != 0 {
             info.capable2 = init.flags2;
             info.want2 = DEFAULT_FLAGS2 & init.flags2;
         }
-        info.time_gran = 1;
-        info.max_write = DEFAULT_MAX_PAGES * PAGE_SIZE;
         self.fs.init(&mut info);
 
-        assert!(info.want & !info.capable == 0);
         // If the filesystem cleared FUSE_INIT_EXT from want, force want2 to
         // zero so we never reply with flags2 the kernel won't expect.
         if info.want & FUSE_INIT_EXT == 0 {
             info.want2 = 0;
         }
-        assert!(info.want2 & !info.capable2 == 0);
+        let info = SessionInfoState::from(info);
+        if let Err(error) = info.validate() {
+            tracelimit::error_ratelimited!(%error, "Invalid FUSE_INIT negotiation");
+            self.fs.destroy();
+            return Err(lx::Error::EIO.into());
+        }
 
         // Report the negotiated values back to the client.
         // TODO: Set map_alignment for DAX.
@@ -518,9 +530,13 @@ impl Session {
             out.flags2 = info.want2;
         }
 
-        sender.send_arg(request.unique(), out)?;
+        if let Err(e) = sender.send_arg(request.unique(), out) {
+            self.fs.destroy();
+            return Err(e.into());
+        }
 
         // Indicate other requests can be received now.
+        *negotiated = info;
         self.initialized.store(true, atomic::Ordering::Release);
         Ok(())
     }
@@ -650,6 +666,8 @@ enum OperationError {
 
 #[cfg(test)]
 mod tests {
+    mod saved_state;
+
     use super::*;
     use crate::request::tests::*;
     use parking_lot::Mutex;
