@@ -6222,6 +6222,7 @@ dependencies = [
  "openvmm_pcat_locator",
  "serial_uart_resources",
  "smbios_defs",
+ "sparse_mmap",
  "thiserror 2.0.16",
  "tpm_resources",
  "unix_socket",
