@@ -91,7 +91,7 @@ fn pid1_reap_loop(pipette_pid: i32) -> ! {
         if pid == -1 {
             let err = io::Error::last_os_error();
             assert!(
-                err.kind() == io::ErrorKind::Interrupted,
+                err.raw_os_error() == Some(libc::EINTR),
                 "wait() failed unexpectedly: {err}"
             );
             continue;

@@ -447,7 +447,7 @@ pub(crate) mod tests {
         () => {
             match test_pool() {
                 Ok(pool) => pool,
-                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
                     println!("Test case skipped (no IO-Uring support)");
                     return;
                 }

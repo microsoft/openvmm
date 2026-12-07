@@ -1071,7 +1071,7 @@ mod tests {
                     pool
                 }
                 Err(NewDeviceError::IoctlError(DiskError::Io(err)))
-                    if err.kind() == std::io::ErrorKind::Unsupported =>
+                    if err.raw_os_error() == Some(libc::ENOSYS) =>
                 {
                     println!("Test case skipped (no IO-Uring support)");
                     return;
