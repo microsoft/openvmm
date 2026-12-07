@@ -33,6 +33,22 @@ open_enum! {
         EXCL_LIMIT          = 0x0028,
         /// Extended Feature Register (64-bit, RO).
         EXT_FEAT            = 0x0030,
+        /// MSI Vector Register 0 (32-bit, RO). §3.4.8.
+        MSI_VECTOR_0        = 0x0150,
+        /// MSI Vector Register 1 (32-bit). §3.4.8.
+        MSI_VECTOR_1        = 0x0154,
+        /// MSI Capability Header Register (32-bit). §3.4.8.
+        MSI_CAP_HEADER      = 0x0158,
+        /// MSI Address Low Register (32-bit). §3.4.8.
+        MSI_ADDR_LOW        = 0x015C,
+        /// MSI Address High Register (32-bit). §3.4.8.
+        MSI_ADDR_HIGH       = 0x0160,
+        /// MSI Data Register (32-bit). §3.4.8.
+        MSI_DATA            = 0x0164,
+        /// MSI Mapping Capability Header Register (32-bit, RO). §3.4.8.
+        MSI_MAP_CAP_HEADER  = 0x0168,
+        /// Performance Optimization Control Register (32-bit). §3.4.9.
+        PERF_OPT_CTRL       = 0x016C,
         /// General XT Interrupt Control Register (64-bit). §3.4.10.
         ///
         /// IOMMU's own MSI destination in X2APIC (XT) format. Used when
@@ -383,6 +399,97 @@ pub struct ExtFeat {
     pub force_phy_dest: bool,
     /// SNP support.
     pub snp_sup: bool,
+}
+
+/// MSI Vector Register 0 (MMIO offset 0x0150, 32-bit, RO). §3.4.8.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiVector0 {
+    /// Event log and completion-wait MSI message number.
+    #[bits(5)]
+    pub msi_num: u8,
+    #[bits(22)]
+    _reserved: u32,
+    /// PPR log MSI message number.
+    #[bits(5)]
+    pub msi_num_ppr: u8,
+}
+
+/// MSI Capability Header Register (MMIO offset 0x0158, 32-bit). §3.4.8.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiCapHeader {
+    /// MSI capability ID (RO).
+    #[bits(8)]
+    pub msi_cap_id: u8,
+    #[bits(8)]
+    _reserved1: u32,
+    /// MSI enable (RW).
+    pub msi_en: bool,
+    /// Log2 of the number of supported MSI messages (RO).
+    #[bits(3)]
+    pub msi_mult_mess_cap: u8,
+    /// Log2 of the number of enabled MSI messages (RW).
+    #[bits(3)]
+    pub msi_mult_mess_en: u8,
+    /// 64-bit MSI address support (RO, always set).
+    pub msi_64bit_en: bool,
+    #[bits(8)]
+    _reserved2: u32,
+}
+
+/// MSI Address Low Register (MMIO offset 0x015C, 32-bit). §3.4.8.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiAddressLow {
+    #[bits(2)]
+    _reserved: u32,
+    /// MSI address bits [31:2].
+    #[bits(30)]
+    pub msi_addr: u32,
+}
+
+/// MSI Data Register (MMIO offset 0x0164, 32-bit). §3.4.8.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiData {
+    /// MSI message data.
+    pub msi_data: u16,
+    #[bits(16)]
+    _reserved: u32,
+}
+
+/// Capability ID for the MSI mapping capability (§3.4.8).
+pub const MSI_MAP_CAP_ID: u8 = 0x08;
+
+/// Capability type for the MSI mapping capability (§3.4.8).
+pub const MSI_MAP_CAP_TYPE: u8 = 0x15;
+
+/// MSI Mapping Capability Header Register (MMIO offset 0x0168, 32-bit, RO).
+///
+/// §3.4.8. The mapping is always enabled and uses a fixed address range.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiMappingCapHeader {
+    /// Mapping capability ID.
+    #[bits(8)]
+    pub msi_map_cap_id: u8,
+    #[bits(8)]
+    _reserved1: u32,
+    /// MSI mapping enable (always set).
+    pub msi_map_en: bool,
+    /// Fixed MSI mapping range (always set).
+    pub msi_map_fixd: bool,
+    #[bits(9)]
+    _reserved2: u32,
+    /// Mapping capability type.
+    #[bits(5)]
+    pub msi_map_cap_type: u8,
 }
 
 /// XT Interrupt Control Register (MMIO offsets 0x0170, 0x0178, 0x0180).

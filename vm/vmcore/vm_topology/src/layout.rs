@@ -545,12 +545,6 @@ impl<'a> LayoutBuilder<'a> {
     }
 }
 
-impl Default for LayoutBuilder<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn validate_size_alignment(tag: &Arc<str>, size: u64, alignment: u64) -> Result<(), AllocateError> {
     if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
         return Err(AllocateError::InvalidSize {

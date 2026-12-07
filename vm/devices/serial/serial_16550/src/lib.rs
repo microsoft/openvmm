@@ -1048,6 +1048,7 @@ mod tests {
     use serial_core::debugger::DebuggerRelay;
     use std::collections::VecDeque;
     use std::io;
+    use std::io::Read as _;
     use std::sync::Arc;
     use std::task::Waker;
     use test_with_tracing::test;
@@ -1119,9 +1120,7 @@ mod tests {
             }
 
             let n = buf.len().min(state.rx.len());
-            for (dst, src) in buf.iter_mut().zip(state.rx.drain(..n)) {
-                *dst = src;
-            }
+            state.rx.read_exact(&mut buf[..n])?;
             if let Some(waker) = state.wait_waker.take() {
                 waker.wake();
             }

@@ -1287,6 +1287,7 @@ dependencies = [
  "mesh_worker",
  "pal_async",
  "socket2",
+ "test_with_tracing",
  "tracelimit",
  "tracing",
  "vmm_core_defs",
@@ -2199,6 +2200,7 @@ dependencies = [
 name = "fdt"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -5995,6 +5997,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spin",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "uart_16550",
  "uefi",
@@ -10143,8 +10146,11 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chipset_device",
+ "futures",
  "guestmem",
  "inspect",
+ "mesh",
  "pal_async",
  "pal_event",
  "socket2",
@@ -10170,6 +10176,8 @@ dependencies = [
  "open_enum",
  "pal_async",
  "parking_lot",
+ "socket2",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "unix_socket",
  "zerocopy",
@@ -11438,6 +11446,7 @@ dependencies = [
  "disk_vhd1",
  "disk_vhdmp",
  "disk_vmdk",
+ "disklayer_vhdx",
  "fs-err",
  "futures",
  "get_resources",
@@ -11477,6 +11486,7 @@ dependencies = [
  "tracing",
  "unix_socket",
  "vfio_assigned_device_resources",
+ "vhdx",
  "virt",
  "virt_kvm",
  "virt_mshv",
