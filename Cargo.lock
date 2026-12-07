@@ -8941,6 +8941,7 @@ dependencies = [
 name = "tmk_core"
 version = "0.0.0"
 dependencies = [
+ "aarch64defs",
  "arrayvec",
  "minimal_rt",
  "minimal_rt_build",
