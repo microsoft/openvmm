@@ -57,6 +57,10 @@ impl LxVolume {
         util::stat_at(parent.directory(), parent.name)
     }
 
+    pub fn is_case_sensitive_dir(&self, _path: &Path) -> lx::Result<bool> {
+        Ok(true)
+    }
+
     pub fn set_attr(&self, path: &Path, attr: SetAttributes) -> lx::Result<()> {
         let parent = util::Parent::new(&self.root, path)?;
         util::set_attr(

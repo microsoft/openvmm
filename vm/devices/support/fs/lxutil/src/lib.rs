@@ -131,6 +131,14 @@ impl LxVolume {
         self.inner.lstat(path.as_ref())
     }
 
+    /// Returns whether a directory treats filename case as significant.
+    ///
+    /// On Unix, filenames are always case-sensitive. On Windows, this queries
+    /// the directory's filesystem flag directly, independently of xattr overrides.
+    pub fn is_case_sensitive_dir(&self, path: impl AsRef<Path>) -> lx::Result<bool> {
+        self.inner.is_case_sensitive_dir(path.as_ref())
+    }
+
     /// Sets the attributes of a file. Symlinks are not followed.
     ///
     /// This function combines the functionality of `truncate`, `chmod`, `chown` and `utimensat`.
@@ -2579,6 +2587,24 @@ mod tests {
             .unwrap();
 
         assert_ne!(stat1.inode_nr, stat2.inode_nr);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn case_sensitive_dir_query_bypasses_xattr_overrides() {
+        for (name, value) in [
+            ("user.test", b"value".as_slice()),
+            ("system.wsl_case_sensitive", b"1".as_slice()),
+        ] {
+            let mut options = LxVolumeOptions::new();
+            options.override_xattr(name, value);
+            let env = TestEnv::with_options(&options);
+            env.volume
+                .mkdir("testdir", LxCreateOptions::new(0o777, 0, 0))
+                .unwrap();
+
+            assert!(!env.volume.is_case_sensitive_dir("testdir").unwrap());
+        }
     }
 
     #[test]

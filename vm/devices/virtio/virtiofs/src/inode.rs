@@ -12,6 +12,8 @@ use lxutil::PathBufExt;
 use parking_lot::RwLock;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::ops::Deref;
 use std::path::Path;
 use std::path::PathBuf;
@@ -87,21 +89,7 @@ impl VirtioFsVolume {
     }
 
     fn directory_is_case_sensitive(&self, path: &Path) -> lx::Result<bool> {
-        #[cfg(windows)]
-        {
-            let mut value = [0];
-            let name: &LxStr = "system.wsl_case_sensitive".as_ref();
-            match self.get_xattr(path, name, Some(&mut value)) {
-                Ok(_) => Ok(value[0] == b'1'),
-                Err(err) if err == lx::Error::ENOTSUP => Ok(false),
-                Err(err) => Err(err),
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = path;
-            Ok(true)
-        }
+        self.is_case_sensitive_dir(path)
     }
 
     pub(crate) fn paths_equal(
@@ -168,6 +156,7 @@ pub(crate) enum AliasChange {
     Keep,
     Remove,
     Move(PathBuf),
+    MoveUnverified(PathBuf),
 }
 
 impl AliasChange {
@@ -238,13 +227,47 @@ fn strip_prefix_with_case(
     Some(suffix)
 }
 
+#[cfg(windows)]
+// UNSAFETY: RtlUpcaseUnicodeChar maps one UTF-16 code unit and takes no pointers.
+#[expect(unsafe_code)]
+fn windows_upcase_code_unit(code_unit: u16) -> u16 {
+    // SAFETY: This routine maps one UTF-16 code unit and takes no pointers.
+    let upcased =
+        unsafe { windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar(code_unit) };
+    if upcased != code_unit {
+        return upcased;
+    }
+
+    // The OS upcase table can leave Unicode case equivalents such as final sigma unchanged.
+    let Some(character) = char::from_u32(u32::from(code_unit)) else {
+        return code_unit;
+    };
+    let mut mapped = character.to_uppercase();
+    let Some(first) = mapped.next() else {
+        return code_unit;
+    };
+    if mapped.next().is_some() {
+        return code_unit;
+    }
+    u16::try_from(u32::from(first)).unwrap_or(code_unit)
+}
+
+#[cfg(windows)]
+fn windows_case_key(name: &OsStr) -> OsString {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::OsStringExt;
+
+    let uppercase = name
+        .encode_wide()
+        .map(windows_upcase_code_unit)
+        .collect::<Vec<_>>();
+    OsString::from_wide(&uppercase)
+}
+
 fn components_equal_case_insensitive(first: &OsStr, second: &OsStr) -> bool {
     #[cfg(windows)]
     {
-        match (first.to_str(), second.to_str()) {
-            (Some(first), Some(second)) => first.to_lowercase() == second.to_lowercase(),
-            _ => first == second,
-        }
+        windows_case_key(first) == windows_case_key(second)
     }
     #[cfg(not(windows))]
     {
@@ -257,11 +280,14 @@ pub(crate) fn path_index_key(path: &Path) -> PathBuf {
     for component in path.components() {
         let name = component.as_os_str();
         #[cfg(windows)]
-        if let Some(name) = name.to_str() {
-            key.push(name.to_lowercase());
+        {
+            key.push(windows_case_key(name));
             continue;
         }
-        key.push(name);
+        #[cfg(not(windows))]
+        {
+            key.push(name);
+        }
     }
     key
 }
@@ -270,6 +296,7 @@ struct InodePaths {
     // Operations use the most recently looked-up name while it survives.
     primary: Option<PathBuf>,
     others: BTreeSet<PathBuf>,
+    unverified: BTreeSet<PathBuf>,
 }
 
 /// Implements inode callbacks for virtio-fs.
@@ -300,6 +327,7 @@ impl VirtioFsInode {
             paths: RwLock::new(InodePaths {
                 primary: Some(path),
                 others: BTreeSet::new(),
+                unverified: BTreeSet::new(),
             }),
             lookup_count: AtomicU64::new(1),
             inode_nr: stat.inode_nr,
@@ -366,6 +394,7 @@ impl VirtioFsInode {
     pub fn lookup(&self, new_path: PathBuf) {
         self.lookup_count.fetch_add(1, Ordering::AcqRel);
         let mut paths = self.paths.write();
+        paths.unverified.remove(&new_path);
         if paths.primary.as_ref() != Some(&new_path) {
             paths.others.remove(&new_path);
             if let Some(previous) = paths.primary.replace(new_path) {
@@ -611,6 +640,7 @@ impl VirtioFsInode {
     /// Adds an alias after a successful hard link.
     pub(crate) fn add_alias(&self, path: PathBuf) {
         let mut paths = self.paths.write();
+        paths.unverified.remove(&path);
         if paths.primary.as_ref() != Some(&path) {
             paths.others.insert(path);
         }
@@ -619,37 +649,70 @@ impl VirtioFsInode {
     pub(crate) fn update_paths(&self, change: &impl Fn(&Path) -> AliasChange) {
         let mut paths = self.paths.write();
         let mut moved = Vec::new();
-        paths.others.retain(|path| match change(path) {
-            AliasChange::Keep => true,
-            AliasChange::Remove => false,
-            AliasChange::Move(to) => {
-                if self.path_matches_identity(&to) {
-                    moved.push(to);
-                    false
-                } else {
-                    false
-                }
-            }
-        });
-        paths.others.extend(moved);
-        if let Some(primary) = &paths.primary {
-            match change(primary) {
-                AliasChange::Keep => {}
-                AliasChange::Move(to) if self.path_matches_identity(&to) => {
-                    paths.primary = Some(to)
-                }
-                AliasChange::Move(_) => {
-                    paths.primary = std::iter::from_fn(|| paths.others.pop_first())
-                        .find(|path| self.path_matches_identity(path));
+        for path in std::mem::take(&mut paths.others) {
+            match change(&path) {
+                AliasChange::Keep => {
+                    paths.others.insert(path);
                 }
                 AliasChange::Remove => {
-                    // The host may have replaced a remembered hard link since
-                    // lookup. Do not start using it for a different object.
-                    paths.primary = std::iter::from_fn(|| paths.others.pop_first())
-                        .find(|path| self.path_matches_identity(path));
+                    paths.unverified.remove(&path);
+                }
+                AliasChange::Move(to) => {
+                    paths.unverified.remove(&path);
+                    paths.unverified.remove(&to);
+                    moved.push(to);
+                }
+                AliasChange::MoveUnverified(to) => {
+                    paths.unverified.remove(&path);
+                    paths.unverified.insert(to.clone());
+                    moved.push(to);
                 }
             }
         }
+        paths.others.extend(moved);
+        if let Some(primary) = paths.primary.take() {
+            match change(&primary) {
+                AliasChange::Keep => {
+                    paths.primary = Some(primary);
+                }
+                AliasChange::Move(to) => {
+                    paths.unverified.remove(&primary);
+                    paths.unverified.remove(&to);
+                    paths.primary = Some(to);
+                }
+                AliasChange::MoveUnverified(to) => {
+                    paths.unverified.remove(&primary);
+                    paths.unverified.insert(to.clone());
+                    paths.primary = Some(to);
+                }
+                AliasChange::Remove => {
+                    paths.unverified.remove(&primary);
+                    paths.primary = self.take_valid_alias(&mut paths);
+                }
+            }
+        }
+        if let Some(primary) = paths.primary.clone() {
+            paths.others.remove(&primary);
+        }
+    }
+
+    fn take_valid_alias(&self, paths: &mut InodePaths) -> Option<PathBuf> {
+        while let Some(path) = paths.others.pop_first() {
+            match self.path_matches_identity(&path) {
+                Ok(true) => {
+                    paths.unverified.remove(&path);
+                    return Some(path);
+                }
+                Ok(false) => {
+                    paths.unverified.remove(&path);
+                }
+                Err(_) => {
+                    paths.unverified.insert(path.clone());
+                    return Some(path);
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn has_path(&self, path: &Path, case_sensitivity: &[bool]) -> bool {
@@ -666,11 +729,18 @@ impl VirtioFsInode {
         paths.primary.iter().chain(&paths.others).cloned().collect()
     }
 
-    pub(crate) fn path_matches_identity(&self, path: &Path) -> bool {
-        !self.volume.supports_stable_file_id()
-            || self.volume.lstat(path).is_ok_and(|stat| {
-                stat.inode_nr == self.inode_nr && stat.mode & lx::S_IFMT == self.file_type
-            })
+    pub(crate) fn path_matches_identity(&self, path: &Path) -> lx::Result<bool> {
+        if !self.volume.supports_stable_file_id() {
+            return Ok(true);
+        }
+
+        match self.volume.lstat(path) {
+            Ok(stat) => {
+                Ok(stat.inode_nr == self.inode_nr && stat.mode & lx::S_IFMT == self.file_type)
+            }
+            Err(error) if error == lx::Error::ENOENT || error == lx::Error::ENOTDIR => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// The key used to deduplicate this inode in the `InodeMap`, so that
@@ -707,8 +777,23 @@ impl VirtioFsInode {
 
     /// Locks the path and returns the value.
     fn get_path(&self) -> lx::Result<parking_lot::MappedRwLockReadGuard<'_, PathBuf>> {
-        parking_lot::RwLockReadGuard::try_map(self.paths.read(), |p| p.primary.as_ref())
-            .map_err(|_| lx::Error::ENOENT)
+        let mut path_error = None;
+        parking_lot::RwLockReadGuard::try_map(self.paths.read(), |paths| {
+            paths.primary.iter().find(|path| {
+                if !paths.unverified.contains(*path) {
+                    return true;
+                }
+                match self.path_matches_identity(path) {
+                    Ok(true) => true,
+                    Ok(false) => false,
+                    Err(error) => {
+                        path_error.get_or_insert(error);
+                        false
+                    }
+                }
+            })
+        })
+        .map_err(|_| path_error.unwrap_or(lx::Error::ENOENT))
     }
 }
 

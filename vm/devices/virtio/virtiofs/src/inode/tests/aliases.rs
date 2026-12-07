@@ -5,9 +5,11 @@ use super::path_keyed_volume;
 use crate::InodeMap;
 use crate::RENAME_EXCHANGE;
 use crate::VirtioFs;
+use crate::inode::AliasChange;
 use crate::inode::VirtioFsInode;
-#[cfg(windows)]
 use crate::inode::VirtioFsVolume;
+#[cfg(windows)]
+use crate::inode::path_index_key;
 use crate::tests::request;
 use fuse::Fuse;
 use fuse::protocol::FUSE_GETATTR_FH;
@@ -94,12 +96,31 @@ fn case_only_rename_keeps_the_cached_inode() {
     std::fs::write(root.join("mixed"), b"file").unwrap();
     let fs = share(root, true);
     let file = lookup(&fs, ROOT, "MIXED");
+    assert_eq!(lookup(&fs, ROOT, "mixed"), file);
 
     fs.rename(&request(ROOT), "mixed".as_ref(), ROOT, "MIXED".as_ref(), 0)
         .unwrap();
 
     assert_eq!(size(&fs, file), 4);
     assert_eq!(lookup(&fs, ROOT, "mixed"), file);
+
+    fs.unlink(&request(ROOT), "MIXED".as_ref()).unwrap();
+    std::fs::write(root.join("mixed"), b"new").unwrap();
+
+    assert_eq!(
+        fs.get_attr(&request(file), 0, 0).unwrap_err(),
+        lx::Error::ENOENT
+    );
+    assert_ne!(lookup(&fs, ROOT, "mixed"), file);
+}
+
+#[cfg(windows)]
+#[test]
+fn path_index_key_matches_windows_unicode_case_equivalence() {
+    assert_eq!(
+        path_index_key(Path::new("Σ")),
+        path_index_key(Path::new("ς"))
+    );
 }
 
 #[cfg(windows)]
@@ -211,6 +232,29 @@ fn rename_of_host_replaced_primary_keeps_the_original_alias() {
     assert_eq!(size(&fs, file), 8);
     assert_eq!(lookup(&fs, ROOT, "survivor"), file);
     assert_ne!(lookup(&fs, ROOT, "moved"), file);
+}
+
+#[test]
+fn unverified_moved_path_is_not_used_for_a_different_inode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("original"), b"original").unwrap();
+    std::fs::write(root.join("replacement"), b"replacement").unwrap();
+    let volume = std::sync::Arc::new(VirtioFsVolume::new(
+        lxutil::LxVolume::new(root).unwrap(),
+        0,
+        false,
+    ));
+    let (inode, _) = VirtioFsInode::new(volume, PathBuf::from("original")).unwrap();
+
+    inode.update_paths(&|_| AliasChange::MoveUnverified(PathBuf::from("replacement")));
+
+    assert_eq!(inode.get_attr().unwrap_err(), lx::Error::ENOENT);
+
+    std::fs::hard_link(root.join("original"), root.join("alias")).unwrap();
+    inode.update_paths(&|_| AliasChange::MoveUnverified(PathBuf::from("alias")));
+
+    assert_eq!(inode.get_attr().unwrap().size, 8);
 }
 
 #[test]

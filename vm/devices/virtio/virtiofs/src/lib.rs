@@ -493,10 +493,11 @@ impl Fuse for VirtioFs {
                 &old_case_sensitivity,
                 &new_case_sensitivity,
             ) {
-                AliasChange::Move(to) if alias_inode.path_matches_identity(&to) => {
-                    AliasChange::Move(to)
-                }
-                AliasChange::Move(_) => AliasChange::Remove,
+                AliasChange::Move(to) => match alias_inode.path_matches_identity(&to) {
+                    Ok(true) => AliasChange::Move(to),
+                    Ok(false) => AliasChange::Remove,
+                    Err(_) => AliasChange::MoveUnverified(to),
+                },
                 change => change,
             },
         );
