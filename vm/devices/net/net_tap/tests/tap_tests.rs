@@ -583,6 +583,39 @@ mod tap_tests {
         (meta, bytes)
     }
 
+    async fn test_tap_quiesce_resume(driver: DefaultDriver) {
+        let (_endpoint, mut queue, mut pool, mem) =
+            rx_queue(&driver, "tap0", Default::default()).await;
+        let first = tagged_frame(60, 0x88b5, 0x11);
+        let second = tagged_frame(60, 0x88b5, 0x22);
+        queue.rx_avail(&mut pool, &[RxId(1), RxId(2)]);
+        send_ethernet_frame("tap0", &first);
+        poll_fn(|cx| queue.poll_ready(cx, &mut pool)).await;
+
+        let result = queue.quiesce(&mut pool).await.unwrap();
+        assert_eq!(result.rx_ready, 1);
+        assert_eq!(result.tx_ready, 0);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(queue.poll_ready(&mut cx, &mut pool).is_ready());
+        let mut done = [RxId(0); 2];
+        assert_eq!(queue.rx_poll(&mut pool, &mut done).unwrap(), 1);
+        assert_eq!(done[0].0, 1);
+        assert_eq!(delivered(&pool, &mem, done[0]).1, first);
+        assert_eq!(queue.rx_poll(&mut pool, &mut done).unwrap(), 0);
+
+        // Neither the unused buffer nor one offered while stopped may
+        // receive the next frame, even after rollback.
+        send_ethernet_frame("tap0", &second);
+        queue.rx_avail(&mut pool, &[RxId(3)]);
+        assert!(queue.poll_ready(&mut cx, &mut pool).is_pending());
+        queue.resume().unwrap();
+        queue.rx_avail(&mut pool, &[RxId(4)]);
+        poll_fn(|cx| queue.poll_ready(cx, &mut pool)).await;
+        assert_eq!(queue.rx_poll(&mut pool, &mut done).unwrap(), 1);
+        assert_eq!(done[0].0, 4);
+        assert_eq!(delivered(&pool, &mem, done[0]).1, second);
+    }
+
     /// A full-size tagged frame is 4 bytes over a buffer sized for the MTU. It fits with the tag
     /// out of band, and is dropped with the tag inline. The small frame sent after it is what
     /// gets delivered if it is dropped.
@@ -1094,6 +1127,7 @@ mod tap_tests {
             async_trial("tap_get_queues", test_tap_get_queues),
             async_trial("tap_tx_sends_frame", test_tap_tx_sends_frame),
             async_trial("tap_rx_receives_packet", test_tap_rx_receives_packet),
+            async_trial("tap_quiesce_resume", test_tap_quiesce_resume),
             async_trial(
                 "tap_rx_reuses_undersized_buffer",
                 test_tap_rx_reuses_undersized_buffer,

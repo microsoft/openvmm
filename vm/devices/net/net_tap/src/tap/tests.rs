@@ -163,3 +163,49 @@ fn failed_deferred_write_does_not_complete_the_packet() {
         assert_eq!(queue.tx_poll(&mut pool, &mut done).unwrap(), 0);
     });
 }
+
+#[test]
+fn quiesce_waits_for_the_blocked_packet_before_reporting_tx_ids() {
+    DefaultPool::run_with(async |driver| {
+        let (mut queue, reader, _) = full_pipe(&driver);
+        let mut pool = Bufs::new(GuestMemory::allocate(FRAME));
+        let mut frame = [0; FRAME];
+        reader.get().read_exact(&mut frame).unwrap();
+        let batch: Vec<_> = [7, 8]
+            .into_iter()
+            .flat_map(|id| packet(id, (FRAME - HEADER) as u32))
+            .collect();
+        assert_eq!(queue.tx_avail(&mut pool, &batch).unwrap(), (false, 4));
+
+        // ID 7 is ready, but quiesce must wait for space to write ID 8.
+        let mut quiesce = queue.quiesce(&mut pool);
+        assert!(futures::poll!(&mut quiesce).is_pending());
+        reader.get().read_exact(&mut frame).unwrap();
+        let result = quiesce.await.unwrap();
+        assert_eq!(result.tx_ready, 2);
+        let mut done = [TxId(0); 2];
+        assert_eq!(queue.tx_poll(&mut pool, &mut done).unwrap(), 2);
+        assert_eq!(done.map(|id| id.0), [7, 8]);
+        assert_eq!(queue.tx_poll(&mut pool, &mut done).unwrap(), 0);
+    });
+}
+
+#[test]
+fn failed_quiesce_preserves_the_tx_error_for_rollback() {
+    DefaultPool::run_with(async |driver| {
+        let (mut queue, reader, _) = full_pipe(&driver);
+        let mut pool = Bufs::new(GuestMemory::allocate(FRAME));
+        let segments = packet(7, (FRAME - HEADER) as u32);
+        assert_eq!(queue.tx_avail(&mut pool, &segments).unwrap(), (false, 2));
+        drop(reader);
+        assert!(queue.quiesce(&mut pool).await.is_err());
+        queue.resume().unwrap();
+        let Err(TxError::Fatal(err)) = queue.tx_poll(&mut pool, &mut [TxId(0)]) else {
+            panic!("rollback lost the pending transmit error");
+        };
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    });
+}

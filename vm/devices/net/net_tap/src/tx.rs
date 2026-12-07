@@ -91,6 +91,24 @@ impl TapQueue {
         }
     }
 
+    /// Wait for the last accepted packet, even if earlier IDs are already ready.
+    pub(super) async fn quiesce_tx(&mut self) -> anyhow::Result<usize> {
+        std::future::poll_fn(|cx| {
+            self.poll_pending_tx(cx);
+            if self.tx.pending.is_none() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        // If quiesce is rolled back, tx_poll still needs to surface this error.
+        if let Some(error) = &self.tx.error {
+            anyhow::bail!("failed to quiesce TAP transmit queue: {error}");
+        }
+        Ok(self.tx.ready.len())
+    }
+
     /// Implements `tx_avail`: writes the packets of `segments` until the TAP
     /// interface applies backpressure.
     pub(crate) fn transmit(
