@@ -44,6 +44,13 @@ pub struct VolumeState {
     fs_context: fs::FsContext,
     options: super::LxVolumeOptions,
     block_size: u32,
+    /// Serializes multi-step xattr mutations (`check_exists` + `set_ea`) because
+    /// NTFS has no atomic create-only, replace-only, or remove-if-exists EA call.
+    xattr_lock: Mutex<()>,
+    /// Serializes multi-step metadata updates (such as setuid/setgid clearing in
+    /// `set_attr` and `pwrite`) so concurrent operations cannot clobber mode bits
+    /// or let a non-root write proceed before `S_ISUID`/`S_ISGID` is cleared.
+    attr_lock: Mutex<()>,
 }
 
 impl VolumeState {
@@ -56,6 +63,8 @@ impl VolumeState {
             fs_context,
             options,
             block_size,
+            xattr_lock: Mutex::new(()),
+            attr_lock: Mutex::new(()),
         })
     }
 
@@ -607,6 +616,7 @@ impl LxVolume {
         if system {
             xattr::set_system(&file, name, value, flags)
         } else {
+            let _guard = self.state.xattr_lock.lock();
             xattr::set(&file, name, value, flags)
         }
     }
@@ -744,6 +754,7 @@ impl LxVolume {
             W32Fs::FILE_READ_EA | W32Fs::FILE_WRITE_EA,
             Default::default(),
         )?;
+        let _guard = self.state.xattr_lock.lock();
         xattr::remove(&file, name.to_str().ok_or(lx::Error::EINVAL)?)
     }
 
@@ -920,7 +931,10 @@ impl LxVolume {
         self.check_sandbox_enforcement(path)?;
         let desired_access = util::permissions_for_set_attr(&attr, self.state.options.metadata);
         let file = self.open_file(path, desired_access, Default::default())?;
-        util::set_attr(&file, &self.state, attr)?;
+        {
+            let _guard = self.state.attr_lock.lock();
+            util::set_attr(&file, &self.state, attr)?;
+        }
         if get_attr {
             Ok(Some(self.get_stat_by_handle(&file)?))
         } else {
@@ -1274,7 +1288,7 @@ impl LxFile {
         (self.access & (W32Fs::FILE_WRITE_DATA | W32Fs::FILE_APPEND_DATA)).0 != 0
     }
 
-    pub fn set_attr(&self, mut attr: SetAttributes) -> lx::Result<()> {
+    pub fn set_attr(&self, attr: SetAttributes) -> lx::Result<()> {
         // ftruncate requires the descriptor to be writable, matching Linux where truncating an
         // O_RDONLY descriptor fails with EINVAL. This is enforced here because the truncate below
         // may run on a handle reopened with FILE_WRITE_DATA, which would otherwise allow truncating
@@ -1283,6 +1297,11 @@ impl LxFile {
             return Err(lx::Error::EINVAL);
         }
 
+        let _guard = self.state.attr_lock.lock();
+        self.set_attr_locked(attr)
+    }
+
+    fn set_attr_locked(&self, mut attr: SetAttributes) -> lx::Result<()> {
         util::set_attr_check_kill_priv(&self.handle, &self.state, &mut attr)?;
 
         let desired_access = util::permissions_for_set_attr(&attr, self.state.options.metadata);
@@ -1312,11 +1331,25 @@ impl LxFile {
         if self.state.options.metadata {
             if let Some(mode) = attr.mode {
                 if mode & (lx::S_ISUID | lx::S_ISGID) != 0 {
-                    self.kill_priv.swap(true, Ordering::AcqRel);
+                    self.kill_priv.store(true, Ordering::Release);
                 }
             }
         }
 
+        Ok(())
+    }
+
+    fn clear_kill_priv(&self) -> lx::Result<()> {
+        let _guard = self.state.attr_lock.lock();
+        if self.kill_priv.load(Ordering::Relaxed) {
+            let stat = self.fstat()?;
+            if stat.mode as u32 & (lx::S_ISUID | lx::S_ISGID) != 0 {
+                let mut attr = SetAttributes::default();
+                attr.mode = Some(stat.mode as u32 & !(lx::S_ISUID | lx::S_ISGID));
+                self.set_attr_locked(attr)?;
+            }
+            self.kill_priv.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1364,14 +1397,9 @@ impl LxFile {
             // to this LxFile, it will not be reset.
             if self.state.options.metadata
                 && thread_uid != 0
-                && self.kill_priv.swap(false, Ordering::AcqRel)
+                && self.kill_priv.load(Ordering::Acquire)
             {
-                let stat = self.fstat()?;
-                if stat.mode as u32 & (lx::S_ISUID | lx::S_ISGID) != 0 {
-                    let mut attr = SetAttributes::default();
-                    attr.mode = Some(stat.mode as u32 & !(lx::S_ISUID | lx::S_ISGID));
-                    self.set_attr(attr)?;
-                }
+                self.clear_kill_priv()?;
             }
 
             let mut iosb = Default::default();
@@ -2424,5 +2452,142 @@ mod tests {
             .rename(Path::new("link"), Path::new(r"dir\link"), 0)
             .unwrap();
         assert_eq!(volume.read_link(Path::new(r"dir\link")).unwrap(), "dir");
+    }
+
+    #[test]
+    fn concurrent_xattr_create_and_remove() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = LxVolume::new(root.path(), &LxVolumeOptions::new()).unwrap();
+        let path = Path::new("file");
+        let _file = volume
+            .open(
+                path,
+                lx::O_CREAT | lx::O_RDWR,
+                Some(LxCreateOptions::new(0o644, 0, 0)),
+            )
+            .unwrap();
+        let name: &lx::LxStr = "user.race".as_ref();
+
+        for _ in 0..100 {
+            let create_barrier = std::sync::Barrier::new(2);
+            let remove_barrier = std::sync::Barrier::new(2);
+            let (create_r1, create_r2, remove_r1, remove_r2) = std::thread::scope(|s| {
+                let t1 = s.spawn(|| {
+                    create_barrier.wait();
+                    let cr = volume.set_xattr(path, name, b"a", lx::XATTR_CREATE);
+                    remove_barrier.wait();
+                    let rm = volume.remove_xattr(path, name);
+                    (cr, rm)
+                });
+                let t2 = s.spawn(|| {
+                    create_barrier.wait();
+                    let cr = volume.set_xattr(path, name, b"b", lx::XATTR_CREATE);
+                    remove_barrier.wait();
+                    let rm = volume.remove_xattr(path, name);
+                    (cr, rm)
+                });
+                let (cr1, rm1) = t1.join().unwrap();
+                let (cr2, rm2) = t2.join().unwrap();
+                (cr1, cr2, rm1, rm2)
+            });
+
+            assert!(
+                matches!(
+                    (create_r1, create_r2),
+                    (Ok(()), Err(lx::Error::EEXIST)) | (Err(lx::Error::EEXIST), Ok(()))
+                ),
+                "concurrent XATTR_CREATE must succeed for exactly one caller"
+            );
+            assert!(
+                matches!(
+                    (remove_r1, remove_r2),
+                    (Ok(()), Err(lx::Error::ENODATA)) | (Err(lx::Error::ENODATA), Ok(()))
+                ),
+                "concurrent remove_xattr must succeed for exactly one caller"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_pwrite_and_set_attr_kill_priv() {
+        let root = tempfile::tempdir().unwrap();
+        let mut options = LxVolumeOptions::new();
+        options.metadata(true);
+        let volume = LxVolume::new(root.path(), &options).unwrap();
+        let path = Path::new("suid");
+        let file = volume
+            .open(
+                path,
+                lx::O_CREAT | lx::O_RDWR,
+                Some(LxCreateOptions::new(0o644, 0, 0)),
+            )
+            .unwrap();
+
+        let set_mode = |mode: u32| {
+            let mut attr = SetAttributes::default();
+            attr.mode = Some(mode);
+            file.set_attr(attr).unwrap();
+        };
+
+        // pwrite clearing S_ISUID must not clobber a concurrent path-based chmod.
+        for _ in 0..100 {
+            set_mode(lx::S_IFREG | 0o4755);
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    file.pwrite(b"x", 0, 1000).unwrap();
+                });
+                s.spawn(|| {
+                    barrier.wait();
+                    let mut attr = SetAttributes::default();
+                    attr.mode = Some(lx::S_IFREG | 0o640);
+                    volume.set_attr(path, attr).unwrap();
+                });
+            });
+            let mode = file.fstat().unwrap().mode as u32 & 0o7777;
+            assert_eq!(mode, 0o640);
+        }
+
+        // pwrite clearing S_ISUID must not clobber a concurrent fd-based chmod.
+        for _ in 0..100 {
+            set_mode(lx::S_IFREG | 0o4755);
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    file.pwrite(b"x", 0, 1000).unwrap();
+                });
+                s.spawn(|| {
+                    barrier.wait();
+                    let mut attr = SetAttributes::default();
+                    attr.mode = Some(lx::S_IFREG | 0o640);
+                    file.set_attr(attr).unwrap();
+                });
+            });
+            let mode = file.fstat().unwrap().mode as u32 & 0o7777;
+            assert_eq!(mode, 0o640);
+        }
+
+        // Concurrent non-root pwrite calls must not complete while S_ISUID is still set.
+        for _ in 0..100 {
+            set_mode(lx::S_IFREG | 0o4755);
+            let barrier = std::sync::Barrier::new(2);
+            let (m1, m2) = std::thread::scope(|s| {
+                let t1 = s.spawn(|| {
+                    barrier.wait();
+                    file.pwrite(b"a", 0, 1000).unwrap();
+                    file.fstat().unwrap().mode as u32 & 0o7777
+                });
+                let t2 = s.spawn(|| {
+                    barrier.wait();
+                    file.pwrite(b"b", 1, 1000).unwrap();
+                    file.fstat().unwrap().mode as u32 & 0o7777
+                });
+                (t1.join().unwrap(), t2.join().unwrap())
+            });
+            assert_eq!(m1 & lx::S_ISUID, 0);
+            assert_eq!(m2 & lx::S_ISUID, 0);
+        }
     }
 }
