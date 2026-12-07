@@ -500,6 +500,7 @@ mod tests {
                 resource,
                 VirtioResolveInput {
                     driver_source: &driver_source,
+                    control: &virtio::VirtioDeviceControl::new(),
                 },
             )
         };
