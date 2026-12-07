@@ -1137,7 +1137,7 @@ impl Drop for SparseMapping {
 /// Allocates a mappable shared memory object of `size` bytes.
 ///
 /// `name` is used for debugging on Linux; ignored on Windows.
-pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<OwnedHandle> {
+pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<Mappable> {
     // SAFETY: calling according to API
     unsafe {
         let h = CreateFileMappingW(
@@ -1171,7 +1171,7 @@ pub fn alloc_shared_memory_hugetlb(
     _name: &str,
     hugepage_size: Option<usize>,
     numa_node: Option<u32>,
-) -> io::Result<OwnedHandle> {
+) -> io::Result<Mappable> {
     // SAFETY: no preconditions.
     let large_page_minimum = unsafe { GetLargePageMinimum() };
     if large_page_minimum == 0 {
