@@ -40,6 +40,7 @@ pub(crate) struct TxState {
     pending: Option<PendingTx>,
     ready: VecDeque<TxId>,
     error: Option<io::Error>,
+    retry_submission: bool,
 }
 
 /// A packet accepted from the guest and not yet written to the TAP interface.
@@ -64,7 +65,10 @@ impl TapQueue {
     /// TX error are ready.
     pub(crate) fn poll_tx(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.poll_pending_tx(cx);
-        if !self.tx.ready.is_empty() || self.tx.error.is_some() {
+        if !self.tx.ready.is_empty()
+            || self.tx.error.is_some()
+            || (self.tx.pending.is_none() && std::mem::take(&mut self.tx.retry_submission))
+        {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -100,13 +104,16 @@ impl TapQueue {
     ) -> anyhow::Result<(bool, usize)> {
         // This endpoint advertises in-order completion. A new synchronous
         // completion must not overtake IDs the frontend has yet to poll.
-        if segments.is_empty()
-            || self.tx.pending.is_some()
-            || !self.tx.ready.is_empty()
-            || self.tx.error.is_some()
-        {
+        if segments.is_empty() {
             return Ok((false, 0));
         }
+        if self.tx.pending.is_some() || !self.tx.ready.is_empty() || self.tx.error.is_some() {
+            // Some frontends retry before draining completions. Tell them
+            // once when the queue can accept the rejected submission.
+            self.tx.retry_submission = true;
+            return Ok((false, 0));
+        }
+        self.tx.retry_submission = false;
 
         let submitted = *segments;
         let mut consumed = 0;
