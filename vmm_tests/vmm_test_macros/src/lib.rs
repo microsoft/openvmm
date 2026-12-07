@@ -1629,6 +1629,13 @@ fn build_requirements(
 ) -> TokenStream {
     let mut requirement_expr: TokenStream = quote!(::petri::requirements::TestRequirement::Any);
     let mut is_vbs = false;
+
+    let vmm = match resolved_vmm {
+        Vmm::OpenVmm => quote!(::petri::requirements::VmmType::OpenVmm),
+        Vmm::HyperV => quote!(::petri::requirements::VmmType::HyperV),
+        Vmm::Qemu => quote!(::petri::requirements::VmmType::Qemu),
+    };
+
     // Add isolation requirement if specified
     if let Firmware::LinuxDirect(FirmwareOptions {
         isolation: Some(isolation),
@@ -1643,16 +1650,19 @@ fn build_requirements(
         let isolation_requirement = match isolation {
             IsolationType::Vbs => {
                 is_vbs = true;
-                quote!(::petri::requirements::TestRequirement::Isolation(
-                    ::petri::requirements::IsolationType::Vbs
-                ))
+                quote!(::petri::requirements::TestRequirement::Isolation{
+                        isolation: ::petri::requirements::IsolationType::Vbs,
+                        vmm: #vmm,
+                })
             }
-            IsolationType::Snp => quote!(::petri::requirements::TestRequirement::Isolation(
-                ::petri::requirements::IsolationType::Snp
-            )),
-            IsolationType::Tdx => quote!(::petri::requirements::TestRequirement::Isolation(
-                ::petri::requirements::IsolationType::Tdx
-            )),
+            IsolationType::Snp => quote!(::petri::requirements::TestRequirement::Isolation{
+                    isolation: ::petri::requirements::IsolationType::Snp,
+                    vmm: #vmm,
+            }),
+            IsolationType::Tdx => quote!(::petri::requirements::TestRequirement::Isolation{
+                    isolation: ::petri::requirements::IsolationType::Tdx,
+                    vmm: #vmm,
+            }),
         };
 
         requirement_expr = quote!(#requirement_expr.and(#isolation_requirement));
@@ -1679,11 +1689,6 @@ fn build_requirements(
     }
 
     for capability in requires_capabilities {
-        let vmm = match resolved_vmm {
-            Vmm::OpenVmm => quote!(::petri::requirements::VmmType::OpenVmm),
-            Vmm::HyperV => quote!(::petri::requirements::VmmType::HyperV),
-            Vmm::Qemu => quote!(::petri::requirements::VmmType::Qemu),
-        };
         requirement_expr = quote!(#requirement_expr.and(
             ::petri::requirements::TestRequirement::RequiresCapability {
                 name: #capability,
