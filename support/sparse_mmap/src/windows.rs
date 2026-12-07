@@ -350,6 +350,13 @@ pub use std::os::windows::io::AsHandle as AsMappableRef;
 /// On Windows, this is a section handle. On Linux, it is a file descriptor.
 pub type MappableRef<'a> = BorrowedHandle<'a>;
 
+/// Creates a new mappable (a section) from a file.
+///
+/// The section does not keep a handle to `file` open. If the file is
+/// delete-on-close closing its last handle while no view of the section is
+/// mapped lets NTFS truncate it, and views mapped afterwards read zeros. Keep
+/// the file open until a view is mapped (a mapped view blocks the truncation),
+/// or until the section is no longer needed.
 pub fn new_mappable_from_file(
     file: &std::fs::File,
     writable: bool,

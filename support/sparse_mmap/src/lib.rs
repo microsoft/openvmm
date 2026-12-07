@@ -435,7 +435,6 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&original).unwrap();
         let mappable = new_mappable_from_file(&file, true, false).unwrap();
-        drop(file);
 
         let mapping = SparseMapping::new(2 * granularity).unwrap();
         mapping
@@ -454,6 +453,12 @@ mod tests {
         read_only
             .map_file(0, granularity, &mappable, granularity as u64, false)
             .unwrap();
+        // Only drop the file once views of it are mapped. On Windows, temp
+        // files are delete-on-close, and the section does not hold a file
+        // handle: closing the last file handle while no views exist lets NTFS
+        // truncate the file, so later views would read zeros. A mapped view
+        // blocks that truncation. See `new_mappable_from_file`.
+        drop(file);
         drop(mappable);
 
         let mut bytes = vec![0xff; 2 * granularity];
