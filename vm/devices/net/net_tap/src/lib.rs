@@ -228,6 +228,7 @@ struct TapQueue {
     enabled_rx_offloads: RxOffloadSupport,
     stale_offload_recovery: StaleOffloadRecovery,
     read_since_pending: bool,
+    tx: tx::TxState,
 }
 
 struct Inner {
@@ -282,12 +283,16 @@ impl TapQueue {
             enabled_rx_offloads,
             stale_offload_recovery,
             read_since_pending: false,
+            tx: tx::TxState::default(),
         })
     }
 }
 
 impl Queue for TapQueue {
     fn poll_ready(&mut self, cx: &mut Context<'_>, pool: &mut dyn BufferAccess) -> Poll<()> {
+        if self.poll_tx(cx).is_ready() {
+            return Poll::Ready(());
+        }
         if !self.inner.rx_ready.is_empty() {
             return Poll::Ready(());
         }
