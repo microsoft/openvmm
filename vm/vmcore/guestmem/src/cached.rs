@@ -32,9 +32,12 @@ use crate::GuestMemoryErrorKind;
 use crate::GuestMemoryOperation;
 use crate::OutOfRange;
 use crate::SendPtrU8;
+use parking_lot::Mutex;
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use zerocopy::FromBytes;
@@ -63,70 +66,188 @@ impl CachePermissions {
     };
 }
 
-/// A prepared translation, usable only after generation and bitmap validation.
+/// A prepared translation, usable only after admission and bitmap validation.
 #[derive(Debug, Copy, Clone)]
 pub struct CacheMapping {
     pub pointer: NonNull<u8>,
     pub permissions: CachePermissions,
 }
 
-/// Stable cache capability captured when a GuestMemory backing is installed.
-///
-/// The backing's [`crate::GuestMemoryAccess`] implementation is responsible for
-/// keeping the described reservation and invalidation domain alive, and for
-/// preserving admitted mappings until their RCU readers drain.
-#[derive(Debug, Clone)]
-pub struct CacheBacking {
-    invalidation: Arc<CacheInvalidation>,
-    fixed: Option<FixedCacheMapping>,
+impl CacheMapping {
+    /// Describes a translation whose lifetime is managed by its backing.
+    pub fn new(pointer: NonNull<u8>, permissions: CachePermissions) -> Self {
+        Self {
+            pointer,
+            permissions,
+        }
+    }
 }
 
-#[derive(Debug, Copy, Clone)]
-struct FixedCacheMapping {
+/// Backing-specific resources owned by one registered cached range.
+///
+/// The backing is selected once, using its backing-relative address and length.
+/// Resources needed to keep a translation pinned belong in this object and can
+/// be replaced on refresh or released on drop. GuestMemory calls `refresh`
+/// exclusively, with no view of the previous translation still borrowing it.
+///
+/// The unsafe [`crate::GuestMemoryAccess`] implementation that returns this
+/// registration must uphold the translation and invalidation contracts.
+pub trait RegisteredRange: Send + 'static {
+    /// Releases resources for the current translation without unregistering.
+    ///
+    /// Called before refresh, on rejected admission, and on registration drop.
+    /// It must tolerate an absent translation and must not wait for RCU readers.
+    /// Backings with independently managed mappings can leave this as a no-op.
+    fn release_mapping(&mut self) {}
+
+    /// Prepares the bound range's current pointer and permissions.
+    ///
+    /// Return `None` when a contiguous translation is unavailable or unready.
+    /// The caller holds guestmem RCU. Ordinary acquisition/retries are allowed
+    /// only when they can make progress independently of its grace period.
+    fn refresh(&mut self, scope: &AccessScope, address: u64, len: usize) -> Option<CacheMapping>;
+}
+
+/// A movable, non-cloneable registration that owns its backing-specific state.
+pub struct CacheRegistration {
+    state: SendPtrU8,
+    inner: Arc<RegistrationInner<dyn RegisteredRange>>,
+    invalidation: Arc<CacheInvalidation>,
+}
+
+struct RegistrationInner<T: ?Sized> {
+    state: AtomicU64,
+    start: u64,
+    end: u64,
+    backing: UnsafeCell<T>,
+}
+
+// SAFETY: the unique CacheRegistration exclusively accesses `backing` through
+// &mut self. Registry readers access only immutable bounds and atomic state.
+unsafe impl<T: Send + ?Sized> Sync for RegistrationInner<T> {}
+
+impl std::fmt::Debug for CacheRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheRegistration")
+            .field("start", &self.inner.start)
+            .field("end", &self.inner.end)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CacheRegistration {
+    /// Registers a backing-relative range without preparing or pinning it.
+    ///
+    /// The validity word and `backing` share one stable allocation. Returns
+    /// `None` if the range overflows. Dropping the handle unregisters it and
+    /// releases the backing-specific resources.
+    pub fn new(
+        invalidation: Arc<CacheInvalidation>,
+        address: u64,
+        len: usize,
+        backing: impl RegisteredRange,
+    ) -> Option<Self> {
+        let inner: Arc<RegistrationInner<dyn RegisteredRange>> = Arc::new(RegistrationInner {
+            state: AtomicU64::new(0),
+            start: address,
+            end: address.checked_add(len as u64)?,
+            backing: UnsafeCell::new(backing),
+        });
+        let state = SendPtrU8(NonNull::from(&inner.state).cast());
+        invalidation
+            .registrations
+            .lock()
+            .push(Arc::downgrade(&inner));
+        Some(Self {
+            state,
+            inner,
+            invalidation,
+        })
+    }
+
+    /// Registers a translation that remains fixed for the backing's lifetime.
+    ///
+    /// `mapping.pointer` addresses the first byte of this range, not the
+    /// backing's base. Access bitmaps still restrict its permissions.
+    pub fn mapped(
+        invalidation: Arc<CacheInvalidation>,
+        address: u64,
+        len: usize,
+        mapping: CacheMapping,
+    ) -> Option<Self> {
+        Self::new(
+            invalidation,
+            address,
+            len,
+            MappedRange {
+                pointer: SendPtrU8(mapping.pointer),
+                permissions: mapping.permissions,
+            },
+        )
+    }
+
+    #[inline]
+    fn state(&self) -> &AtomicU64 {
+        // SAFETY: `inner` owns the stable atomic whose address was cached by new.
+        // Keeping its address avoids dynamic trait-layout work on warm readers.
+        unsafe { self.state.0.cast::<AtomicU64>().as_ref() }
+    }
+
+    fn backing(&mut self) -> &mut dyn RegisteredRange {
+        // SAFETY: this handle is not cloneable, its inner allocation is private,
+        // and registry readers never access the backing-specific state.
+        unsafe { &mut *self.inner.backing.get() }
+    }
+
+    fn refresh(&mut self, scope: &AccessScope) -> Option<CacheMapping> {
+        let address = self.inner.start;
+        let len = (self.inner.end - address) as usize;
+        self.backing().refresh(scope, address, len)
+    }
+}
+
+impl Drop for CacheRegistration {
+    fn drop(&mut self) {
+        // Backend cleanup may invalidate or unwind; unregister before calling it.
+        let key = Arc::downgrade(&self.inner);
+        {
+            let mut registrations = self.invalidation.registrations.lock();
+            let index = registrations
+                .iter()
+                .position(|entry| entry.ptr_eq(&key))
+                .expect("cache range was registered");
+            registrations.swap_remove(index);
+        }
+        self.backing().release_mapping();
+    }
+}
+
+struct MappedRange {
     pointer: SendPtrU8,
     permissions: CachePermissions,
 }
 
-impl CacheBacking {
-    /// Describes a fixed translation covering the backing's complete address range.
-    ///
-    /// Permissions are additionally restricted by the backing's access bitmaps.
-    pub fn mapped(invalidation: Arc<CacheInvalidation>, mapping: CacheMapping) -> Self {
-        Self {
-            invalidation,
-            fixed: Some(FixedCacheMapping {
-                pointer: SendPtrU8(mapping.pointer),
-                permissions: mapping.permissions,
-            }),
-        }
-    }
-
-    /// Uses [`crate::GuestMemoryAccess::refresh_cache`] to prepare each cold range.
-    pub fn dynamic(invalidation: Arc<CacheInvalidation>) -> Self {
-        Self {
-            invalidation,
-            fixed: None,
-        }
+impl RegisteredRange for MappedRange {
+    fn refresh(
+        &mut self,
+        _scope: &AccessScope,
+        _address: u64,
+        _len: usize,
+    ) -> Option<CacheMapping> {
+        Some(CacheMapping::new(self.pointer.0, self.permissions))
     }
 }
 
-/// Coarse invalidation shared by every alias of a cacheable backing.
-#[derive(Debug)]
+/// Backing-owned registry whose ranges carry reader-local validation state.
+#[derive(Debug, Default)]
 pub struct CacheInvalidation {
-    generation: AtomicU64,
+    registrations: Mutex<Vec<Weak<RegistrationInner<dyn RegisteredRange>>>>,
 }
 
 const READ: u64 = 1;
 const WRITE: u64 = 2;
-const GENERATION_STEP: u64 = 4;
-
-impl Default for CacheInvalidation {
-    fn default() -> Self {
-        Self {
-            generation: AtomicU64::new(GENERATION_STEP),
-        }
-    }
-}
+const READY: u64 = 4;
+const REFRESHING: u64 = 8;
 
 impl CacheInvalidation {
     /// Publishes an invalidation without waiting for readers.
@@ -138,11 +259,28 @@ impl CacheInvalidation {
     ///
     /// Call again after preparing newly accessible backing or permissions.
     pub fn invalidate(&self) {
-        self.generation
-            .fetch_update(Ordering::Release, Ordering::Relaxed, |generation| {
-                generation.checked_add(GENERATION_STEP)
-            })
-            .expect("guest memory cache generation exhausted");
+        self.invalidate_matching(|_| true);
+    }
+
+    /// Invalidates registrations overlapping this half-open backing range.
+    pub fn invalidate_range(&self, range: std::ops::Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        self.invalidate_matching(|entry| {
+            entry.start < entry.end && entry.start < range.end && range.start < entry.end
+        });
+    }
+
+    fn invalidate_matching(
+        &self,
+        matches: impl Fn(&RegistrationInner<dyn RegisteredRange>) -> bool,
+    ) {
+        for entry in self.registrations.lock().iter().filter_map(Weak::upgrade) {
+            if matches(&entry) {
+                entry.state.store(0, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -187,8 +325,9 @@ pub struct AccessScope {
 /// Runs bounded synchronous work in one guest-memory RCU critical section.
 ///
 /// Ordinary GuestMemory calls and cache fallbacks are allowed, but must not
-/// wait directly or indirectly for this scope's grace period. Do not await,
-/// wait for readiness, or run an unbounded queue-draining loop here.
+/// wait directly or indirectly for this scope's grace period. Do not await or
+/// run an unbounded queue-draining loop here. Synchronous acquisition must be
+/// able to make progress while the scope remains active.
 #[inline]
 pub fn with_access<R>(f: impl FnOnce(&AccessScope) -> R) -> R {
     crate::rcu().run(|| {
@@ -200,24 +339,24 @@ pub fn with_access<R>(f: impl FnOnce(&AccessScope) -> R) -> R {
 
 /// A persistent bounded range with a lazily replaced translation.
 ///
-/// This object does not hold a read-side critical section or lock guest pages.
-/// Each [`access`](Self::access) validates its generation once for the resulting
+/// This object does not hold a read-side critical section. Its backing may
+/// retain mapping pins in its registration.
+/// Each [`access`](Self::access) checks its registration once for the resulting
 /// view. Ranges that cannot use a direct translation retain ordinary per-access
 /// handling, including ranges spanning GuestMemory regions or inaccessible memory.
 #[derive(Debug, inspect::Inspect)]
 #[inspect(skip)]
 pub struct CachedRange {
+    backing: Option<CachedRangeBacking>,
     memory: GuestMemory,
     gpa: u64,
     len: usize,
-    backing: Option<CachedRangeBacking>,
     mapping: Option<SendPtrU8>,
-    state: u64,
 }
 
 #[derive(Debug)]
 struct CachedRangeBacking {
-    invalidation: Arc<CacheInvalidation>,
+    registration: CacheRegistration,
     region: usize,
     offset: u64,
 }
@@ -233,23 +372,25 @@ impl GuestMemory {
             self.inner
                 .region(gpa, len as u64)
                 .ok()
-                .and_then(|(region, offset, index)| {
-                    region.cache.as_ref().map(|cache| CachedRangeBacking {
-                        invalidation: cache.invalidation.clone(),
-                        region: index,
-                        offset,
-                    })
+                .and_then(|(_region, offset, index)| {
+                    self.inner
+                        .imp
+                        .register_cache_range(index, offset, len)
+                        .map(|registration| CachedRangeBacking {
+                            registration,
+                            region: index,
+                            offset,
+                        })
                 });
         if backing.is_some() && !cfg!(miri) {
             trycopy::initialize_try_copy();
         }
         CachedRange {
+            backing,
             memory: self.clone(),
             gpa,
             len,
-            backing,
             mapping: None,
-            state: 0,
         }
     }
 }
@@ -257,40 +398,49 @@ impl GuestMemory {
 impl CachedRange {
     /// Acquires a view valid until the enclosing RCU scope ends.
     ///
-    /// Permission checks are repeated only when the backing generation changes.
+    /// Permission checks are repeated only when the registration is invalidated.
     /// Inaccessible or unsupported direct mappings select the fallible path.
     #[inline]
     pub fn access<'a>(&'a mut self, scope: &'a AccessScope) -> CachedAccess<'a> {
-        let state = if let Some(backing) = &self.backing {
-            let generation = backing.invalidation.generation.load(Ordering::Acquire);
-            if self.state & !(READ | WRITE) != generation {
-                self.refresh(scope, generation);
+        let (state, mapping) = if let Some(backing) = &self.backing {
+            let state = backing.registration.state().load(Ordering::Acquire);
+            if state & READY == 0 {
+                self.refresh(scope)
+            } else {
+                (state, self.mapping)
             }
-            self.state
         } else {
-            0
+            (0, None)
         };
         CachedAccess {
             memory: &self.memory,
             gpa: self.gpa,
             len: self.len,
-            read_mapping: self.mapping.filter(|_| state & READ != 0).map(|ptr| ptr.0),
-            write_mapping: self.mapping.filter(|_| state & WRITE != 0).map(|ptr| ptr.0),
+            read_mapping: if state & READ != 0 {
+                mapping.map(|pointer| pointer.0)
+            } else {
+                None
+            },
+            write_mapping: if state & WRITE != 0 {
+                mapping.map(|pointer| pointer.0)
+            } else {
+                None
+            },
             _scope: PhantomData,
         }
     }
 
     #[cold]
-    fn refresh(&mut self, scope: &AccessScope, generation: u64) {
-        let backing = self
-            .backing
-            .as_ref()
-            .expect("cache backing was established");
+    fn refresh(&mut self, scope: &AccessScope) -> (u64, Option<SendPtrU8>) {
+        self.mapping = None;
+        let backing = self.backing.as_mut().expect("cache range was registered");
+        backing.registration.backing().release_mapping();
+        backing
+            .registration
+            .state()
+            .swap(REFRESHING, Ordering::Acquire);
+        let mapping = backing.registration.refresh(scope);
         let region = &self.memory.inner.regions[backing.region];
-        let cache = region
-            .cache
-            .as_ref()
-            .expect("cache capability was established");
         let permits = |access| {
             // SAFETY: direct-cache eligibility includes bounds; the backing keeps bitmap
             // storage alive and this is called only inside the RCU scope.
@@ -300,21 +450,8 @@ impl CachedRange {
                     .is_ok()
             }
         };
-        let mapping = if let Some(fixed) = cache.fixed {
-            Some(CacheMapping {
-                // SAFETY: the installed capability covers this validated region range.
-                pointer: unsafe { fixed.pointer.0.add(backing.offset as usize) },
-                permissions: fixed.permissions,
-            })
-        } else {
-            self.memory
-                .inner
-                .imp
-                .refresh_cache(scope, backing.region, backing.offset, self.len)
-        };
-        self.mapping = mapping.map(|mapping| SendPtrU8(mapping.pointer));
-        let mut state = generation;
-        if let Some(mapping) = mapping {
+        let mut state = READY;
+        if let Some(mapping) = &mapping {
             if mapping.permissions.read && permits(AccessType::Read) {
                 state |= READ;
             }
@@ -322,14 +459,23 @@ impl CachedRange {
                 state |= WRITE;
             }
         }
-        // Order readiness, translation and bitmap reads before checking the
-        // generation. An acquire load alone would not order those earlier reads.
+        // A writer clears REFRESHING if it invalidates during preparation.
         std::sync::atomic::fence(Ordering::Acquire);
-        if backing.invalidation.generation.load(Ordering::Relaxed) != generation {
-            self.mapping = None;
+        if backing
+            .registration
+            .state()
+            .compare_exchange(REFRESHING, state, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
             state = 0;
         }
-        self.state = state;
+        if state & (READ | WRITE) == 0 {
+            backing.registration.backing().release_mapping();
+        }
+        self.mapping = mapping
+            .filter(|_| state & (READ | WRITE) != 0)
+            .map(|mapping| SendPtrU8(mapping.pointer));
+        (state, self.mapping)
     }
 }
 
@@ -462,12 +608,319 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use test_with_tracing::test;
 
+    #[test]
+    fn cleanup_unwind_does_not_leave_a_registration_behind() {
+        struct PanickingRange;
+
+        impl RegisteredRange for PanickingRange {
+            fn release_mapping(&mut self) {
+                panic!("backend cleanup failed");
+            }
+
+            fn refresh(
+                &mut self,
+                _scope: &AccessScope,
+                _address: u64,
+                _len: usize,
+            ) -> Option<CacheMapping> {
+                None
+            }
+        }
+
+        let invalidation = Arc::new(CacheInvalidation::default());
+        let registration =
+            CacheRegistration::new(invalidation.clone(), 0, 16, PanickingRange).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(registration);
+        }));
+        assert!(result.is_err());
+        assert!(invalidation.registrations.lock().is_empty());
+        invalidation.invalidate();
+    }
+
+    #[test]
+    fn registrations_follow_movable_ranges_and_unregister_on_drop() {
+        let backing = MovingMemory::new();
+        backing.memories[0].write_plain(64, &11u64).unwrap();
+        backing.memories[0].write_plain(128, &22u64).unwrap();
+        let memory = GuestMemory::new("registered", backing.clone());
+        let mut ranges = vec![memory.cache_range(64, 16), memory.cache_range(128, 16)];
+        ranges.reserve(64);
+        assert_eq!(backing.invalidation.registrations.lock().len(), 2);
+        with_access(|scope| {
+            assert_eq!(ranges[0].access(scope).read_plain::<u64>(0).unwrap(), 11);
+            assert_eq!(ranges[1].access(scope).read_plain::<u64>(0).unwrap(), 22);
+        });
+        let checks = backing.checks.load(Ordering::Relaxed);
+        backing.invalidation.invalidate_range(64..80);
+        with_access(|scope| {
+            assert_eq!(ranges[1].access(scope).read_plain::<u64>(0).unwrap(), 22);
+            assert_eq!(backing.checks.load(Ordering::Relaxed), checks);
+            assert_eq!(ranges[0].access(scope).read_plain::<u64>(0).unwrap(), 11);
+            assert_eq!(backing.checks.load(Ordering::Relaxed), checks + 1);
+        });
+        assert_eq!(backing.registrations.load(Ordering::Relaxed), 2);
+        ranges.remove(0);
+        assert_eq!(backing.invalidation.registrations.lock().len(), 1);
+        drop(ranges);
+        assert!(backing.invalidation.registrations.lock().is_empty());
+    }
+
+    #[test]
+    fn registrations_can_race_invalidation_and_unregistration() {
+        let backing = Arc::new(AlignedHeapMemory::new(crate::PAGE_SIZE));
+        let invalidation = backing.cache_invalidation.clone();
+        let memory = GuestMemory::new("concurrent-registrations", backing);
+        memory.write_plain(0, &41u64).unwrap();
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                let memory = &memory;
+                let start = &start;
+                threads.spawn(move || {
+                    start.wait();
+                    for _ in 0..64 {
+                        let mut range = memory.cache_range(0, 16);
+                        with_access(|scope| {
+                            assert_eq!(range.access(scope).read_plain::<u64>(0).unwrap(), 41);
+                        });
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..128 {
+                invalidation.invalidate();
+            }
+        });
+        assert!(invalidation.registrations.lock().is_empty());
+    }
+
+    #[test]
+    fn negative_translations_remain_validated_until_invalidated() {
+        #[derive(Clone)]
+        struct Unready {
+            invalidation: Arc<CacheInvalidation>,
+            checks: Arc<AtomicUsize>,
+        }
+
+        // SAFETY: this backing never offers a direct pointer.
+        unsafe impl GuestMemoryAccess for Unready {
+            fn mapping(&self) -> Option<NonNull<u8>> {
+                None
+            }
+            fn max_address(&self) -> u64 {
+                crate::PAGE_SIZE64
+            }
+            fn register_cache_range(&self, address: u64, len: usize) -> Option<CacheRegistration> {
+                if address.checked_add(len as u64)? > self.max_address() {
+                    return None;
+                }
+                CacheRegistration::new(self.invalidation.clone(), address, len, self.clone())
+            }
+        }
+
+        impl RegisteredRange for Unready {
+            fn refresh(
+                &mut self,
+                _scope: &AccessScope,
+                _address: u64,
+                _len: usize,
+            ) -> Option<CacheMapping> {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+
+        let backing = Arc::new(Unready {
+            invalidation: Arc::new(CacheInvalidation::default()),
+            checks: Arc::new(AtomicUsize::new(0)),
+        });
+        let memory = GuestMemory::new("unready-registered", backing.clone());
+        let mut range = memory.cache_range(0, 16);
+        assert!(
+            CacheRegistration::new(
+                backing.invalidation.clone(),
+                u64::MAX,
+                2,
+                backing.as_ref().clone(),
+            )
+            .is_none()
+        );
+        assert_eq!(backing.checks.load(Ordering::Relaxed), 0);
+        with_access(|scope| {
+            let _ = range.access(scope);
+            let _ = range.access(scope);
+            assert_eq!(backing.checks.load(Ordering::Relaxed), 1);
+            backing.invalidation.invalidate();
+            let _ = range.access(scope);
+            assert_eq!(backing.checks.load(Ordering::Relaxed), 2);
+        });
+        let mut empty = memory.cache_range(64, 0);
+        with_access(|scope| {
+            let _ = empty.access(scope);
+            let checks = backing.checks.load(Ordering::Relaxed);
+            backing.invalidation.invalidate_range(0..128);
+            let _ = empty.access(scope);
+            assert_eq!(backing.checks.load(Ordering::Relaxed), checks);
+            backing.invalidation.invalidate();
+            let _ = empty.access(scope);
+            assert_eq!(backing.checks.load(Ordering::Relaxed), checks + 1);
+        });
+    }
+
+    struct OwnedAllocation {
+        _memory: AlignedHeapMemory,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for OwnedAllocation {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone)]
+    struct OwnedMemory {
+        invalidation: Arc<CacheInvalidation>,
+        drops: Arc<AtomicUsize>,
+        pins: Arc<AtomicUsize>,
+        race: Arc<AtomicBool>,
+    }
+
+    // Exercise an over-aligned, non-Sync payload behind the erased allocation.
+    #[repr(align(128))]
+    struct OwnedRange {
+        backing: OwnedMemory,
+        allocation: Option<OwnedAllocation>,
+        refreshes: std::cell::Cell<usize>,
+    }
+
+    // SAFETY: registered ranges own their allocations and views borrow them.
+    unsafe impl GuestMemoryAccess for OwnedMemory {
+        fn mapping(&self) -> Option<NonNull<u8>> {
+            None
+        }
+
+        fn max_address(&self) -> u64 {
+            crate::PAGE_SIZE64
+        }
+
+        fn register_cache_range(&self, address: u64, len: usize) -> Option<CacheRegistration> {
+            if address.checked_add(len as u64)? > self.max_address() {
+                return None;
+            }
+            CacheRegistration::new(
+                self.invalidation.clone(),
+                address,
+                len,
+                OwnedRange {
+                    backing: self.clone(),
+                    allocation: None,
+                    refreshes: std::cell::Cell::new(0),
+                },
+            )
+        }
+    }
+
+    impl RegisteredRange for OwnedRange {
+        fn release_mapping(&mut self) {
+            if self.allocation.take().is_some() {
+                self.backing.invalidation.invalidate();
+            }
+        }
+
+        fn refresh(
+            &mut self,
+            _scope: &AccessScope,
+            address: u64,
+            _len: usize,
+        ) -> Option<CacheMapping> {
+            self.refreshes.set(self.refreshes.get() + 1);
+            assert_eq!(
+                self.backing.drops.load(Ordering::Relaxed),
+                self.backing.pins.fetch_add(1, Ordering::Relaxed),
+                "replacing a translation must not require a second pin slot"
+            );
+            let memory = AlignedHeapMemory::new(crate::PAGE_SIZE);
+            // SAFETY: the range was checked against the owned allocation.
+            let pointer = unsafe { memory.mapping()?.add(address as usize) };
+            if self.backing.race.swap(false, Ordering::Relaxed) {
+                self.backing.invalidation.invalidate();
+            }
+            self.allocation = Some(OwnedAllocation {
+                _memory: memory,
+                drops: self.backing.drops.clone(),
+            });
+            Some(CacheMapping::new(pointer, CachePermissions::READ_WRITE))
+        }
+    }
+
+    #[test]
+    fn registration_owns_pin_until_refresh_or_drop() {
+        let invalidation = Arc::new(CacheInvalidation::default());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let memory = GuestMemory::new(
+            "owned-mapping",
+            OwnedMemory {
+                invalidation: invalidation.clone(),
+                drops: drops.clone(),
+                pins: Arc::new(AtomicUsize::new(0)),
+                race: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let mut range = memory.cache_range(64, 16);
+        assert_eq!(invalidation.registrations.lock().len(), 1);
+        with_access(|scope| {
+            let access = range.access(scope);
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+            access.write_plain(0, &41u64).unwrap();
+        });
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        with_access(|scope| {
+            assert_eq!(range.access(scope).read_plain::<u64>(0).unwrap(), 41);
+            invalidation.invalidate();
+            let replacement = range.access(scope);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert_eq!(replacement.read_plain::<u64>(0).unwrap(), 0);
+            drop(range);
+            assert_eq!(drops.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    #[test]
+    fn raced_admission_retries_with_the_same_registration() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let invalidation = Arc::new(CacheInvalidation::default());
+        let memory = GuestMemory::new(
+            "raced-owned-mapping",
+            OwnedMemory {
+                invalidation: invalidation.clone(),
+                drops: drops.clone(),
+                pins: Arc::new(AtomicUsize::new(0)),
+                race: Arc::new(AtomicBool::new(true)),
+            },
+        );
+        let mut range = memory.cache_range(0, 16);
+        with_access(|scope| {
+            let access = range.access(scope);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert!(access.read_plain::<u64>(0).is_err());
+            assert_eq!(invalidation.registrations.lock().len(), 1);
+            range.access(scope).write_plain(0, &42u64).unwrap();
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+        });
+        drop(range);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(invalidation.registrations.lock().is_empty());
+    }
+
+    #[derive(Clone)]
     struct MovingMemory {
         memories: [GuestMemory; 2],
         pointers: [SendPtrU8; 2],
-        active: AtomicUsize,
-        capabilities: AtomicUsize,
-        checks: AtomicUsize,
+        active: Arc<AtomicUsize>,
+        registrations: Arc<AtomicUsize>,
+        checks: Arc<AtomicUsize>,
         invalidation: Arc<CacheInvalidation>,
     }
 
@@ -480,9 +933,9 @@ mod tests {
             Arc::new(Self {
                 memories: heaps.map(|heap| GuestMemory::new("moving-allocation", heap)),
                 pointers,
-                active: AtomicUsize::new(0),
-                capabilities: AtomicUsize::new(0),
-                checks: AtomicUsize::new(0),
+                active: Arc::new(AtomicUsize::new(0)),
+                registrations: Arc::new(AtomicUsize::new(0)),
+                checks: Arc::new(AtomicUsize::new(0)),
                 invalidation: Arc::new(CacheInvalidation::default()),
             })
         }
@@ -503,12 +956,18 @@ mod tests {
         fn max_address(&self) -> u64 {
             crate::PAGE_SIZE64
         }
-        fn cache_backing(&self) -> Option<CacheBacking> {
-            self.capabilities.fetch_add(1, Ordering::Relaxed);
-            Some(CacheBacking::dynamic(self.invalidation.clone()))
+        fn register_cache_range(&self, address: u64, len: usize) -> Option<CacheRegistration> {
+            if address.checked_add(len as u64)? > self.max_address() {
+                return None;
+            }
+            self.registrations.fetch_add(1, Ordering::Relaxed);
+            CacheRegistration::new(self.invalidation.clone(), address, len, self.clone())
         }
-        fn refresh_cache(
-            &self,
+    }
+
+    impl RegisteredRange for MovingMemory {
+        fn refresh(
+            &mut self,
             _scope: &AccessScope,
             address: u64,
             len: usize,
@@ -520,10 +979,7 @@ mod tests {
             let active = self.active.load(Ordering::Acquire);
             // SAFETY: bounds were checked and both allocations remain owned.
             let pointer = unsafe { self.pointers[active].0.add(address as usize) };
-            Some(CacheMapping {
-                pointer,
-                permissions: CachePermissions::READ_WRITE,
-            })
+            Some(CacheMapping::new(pointer, CachePermissions::READ_WRITE))
         }
     }
 
@@ -556,7 +1012,7 @@ mod tests {
             assert_eq!(alias.access(scope).read_plain::<u32>(0).unwrap(), 123);
         });
         assert_eq!(backing.checks.load(Ordering::Relaxed), checks);
-        assert_eq!(backing.capabilities.load(Ordering::Relaxed), 1);
+        assert_eq!(backing.registrations.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -585,21 +1041,22 @@ mod tests {
             assert_eq!(first_range.access(scope).read_plain::<u32>(0).unwrap(), 11);
         });
         assert_eq!(first.checks.load(Ordering::Relaxed), first_checks);
-        assert_eq!(first.capabilities.load(Ordering::Relaxed), 1);
-        assert_eq!(last.capabilities.load(Ordering::Relaxed), 1);
+        assert_eq!(first.registrations.load(Ordering::Relaxed), 1);
+        assert_eq!(last.registrations.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn raced_refresh_falls_back_before_using_an_unready_pointer() {
+        #[derive(Clone)]
         struct RacingMemory {
             memory: GuestMemory,
             pointer: SendPtrU8,
-            unready: sparse_mmap::SparseMapping,
+            unready: Arc<sparse_mmap::SparseMapping>,
             invalidation: Arc<CacheInvalidation>,
-            race: AtomicBool,
-            replacement: AtomicBool,
-            ready: AtomicBool,
-            ordinary_accesses: AtomicUsize,
+            race: Arc<AtomicBool>,
+            replacement: Arc<AtomicBool>,
+            ready: Arc<AtomicBool>,
+            ordinary_accesses: Arc<AtomicUsize>,
         }
 
         // SAFETY: the ordinary allocation and both VA reservations stay alive.
@@ -612,37 +1069,11 @@ mod tests {
             fn max_address(&self) -> u64 {
                 crate::PAGE_SIZE64
             }
-            fn cache_backing(&self) -> Option<CacheBacking> {
-                Some(CacheBacking::dynamic(self.invalidation.clone()))
-            }
-            fn refresh_cache(
-                &self,
-                _scope: &AccessScope,
-                address: u64,
-                len: usize,
-            ) -> Option<CacheMapping> {
+            fn register_cache_range(&self, address: u64, len: usize) -> Option<CacheRegistration> {
                 if address.checked_add(len as u64)? > self.max_address() {
                     return None;
                 }
-                let permissions = if self.ready.load(Ordering::Acquire) {
-                    CachePermissions::READ_WRITE
-                } else {
-                    CachePermissions::NONE
-                };
-                if self.race.swap(false, Ordering::Relaxed) {
-                    self.ready.store(false, Ordering::Release);
-                    self.invalidation.invalidate();
-                    self.replacement.store(true, Ordering::Release);
-                }
-                let pointer = if self.replacement.load(Ordering::Acquire) {
-                    self.unready.as_ptr().cast::<u8>()
-                } else {
-                    self.pointer.0.as_ptr()
-                };
-                Some(CacheMapping {
-                    pointer: NonNull::new(pointer.wrapping_add(address as usize))?,
-                    permissions,
-                })
+                CacheRegistration::new(self.invalidation.clone(), address, len, self.clone())
             }
             unsafe fn read_fallback(
                 &self,
@@ -672,6 +1103,35 @@ mod tests {
             }
         }
 
+        impl RegisteredRange for RacingMemory {
+            fn refresh(
+                &mut self,
+                _scope: &AccessScope,
+                address: u64,
+                _len: usize,
+            ) -> Option<CacheMapping> {
+                let permissions = if self.ready.load(Ordering::Acquire) {
+                    CachePermissions::READ_WRITE
+                } else {
+                    CachePermissions::NONE
+                };
+                if self.race.swap(false, Ordering::Relaxed) {
+                    self.ready.store(false, Ordering::Release);
+                    self.invalidation.invalidate();
+                    self.replacement.store(true, Ordering::Release);
+                }
+                let pointer = if self.replacement.load(Ordering::Acquire) {
+                    self.unready.as_ptr().cast::<u8>()
+                } else {
+                    self.pointer.0.as_ptr()
+                };
+                Some(CacheMapping::new(
+                    NonNull::new(pointer.wrapping_add(address as usize))?,
+                    permissions,
+                ))
+            }
+        }
+
         let heap = Arc::new(AlignedHeapMemory::new(crate::PAGE_SIZE));
         let pointer = SendPtrU8(heap.mapping().unwrap());
         let ordinary = GuestMemory::new("race-ordinary", heap);
@@ -679,12 +1139,12 @@ mod tests {
         let backing = Arc::new(RacingMemory {
             memory: ordinary,
             pointer,
-            unready: sparse_mmap::SparseMapping::new(crate::PAGE_SIZE).unwrap(),
+            unready: Arc::new(sparse_mmap::SparseMapping::new(crate::PAGE_SIZE).unwrap()),
             invalidation: Arc::new(CacheInvalidation::default()),
-            race: AtomicBool::new(true),
-            replacement: AtomicBool::new(false),
-            ready: AtomicBool::new(true),
-            ordinary_accesses: AtomicUsize::new(0),
+            race: Arc::new(AtomicBool::new(true)),
+            replacement: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(true)),
+            ordinary_accesses: Arc::new(AtomicUsize::new(0)),
         });
         let memory = GuestMemory::new("raced-refresh", backing.clone());
         let mut range = memory.cache_range(0, 64);
@@ -987,14 +1447,18 @@ mod tests {
             fn max_address(&self) -> u64 {
                 self.mapping.len() as u64
             }
-            fn cache_backing(&self) -> Option<CacheBacking> {
-                Some(CacheBacking::mapped(
+            fn register_cache_range(&self, address: u64, len: usize) -> Option<CacheRegistration> {
+                if address.checked_add(len as u64)? > self.max_address() {
+                    return None;
+                }
+                // SAFETY: the range fits in the stable VA reservation.
+                let pointer = unsafe { self.mapping()?.add(address as usize) };
+                CacheRegistration::mapped(
                     self.invalidation.clone(),
-                    CacheMapping {
-                        pointer: self.mapping()?,
-                        permissions: CachePermissions::READ_WRITE,
-                    },
-                ))
+                    address,
+                    len,
+                    CacheMapping::new(pointer, CachePermissions::READ_WRITE),
+                )
             }
             fn access_bitmap(&self) -> Option<BitmapInfo> {
                 Some(BitmapInfo {
