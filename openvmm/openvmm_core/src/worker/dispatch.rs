@@ -3187,11 +3187,13 @@ impl InitializedVm {
         let mut virtio_mmio_resources = virtio_mmio_devices.iter();
         for (bus, device) in cfg.virtio_devices.into_iter() {
             let id = device.id().to_string();
+            let control = virtio::VirtioDeviceControl::new();
             let device = resolver
                 .resolve(
                     device,
                     VirtioResolveInput {
                         driver_source: &driver_source,
+                        control: &control,
                     },
                 )
                 .await?;
@@ -3206,6 +3208,7 @@ impl InitializedVm {
                     chipset_builder.arc_mutex_device(id).try_add(|services| {
                         VirtioMmioDevice::new(
                             device.0,
+                            control,
                             &driver_source.simple(),
                             gm,
                             services.new_line(IRQ_LINE_SET, "interrupt", resources.irq_line()),
@@ -3235,6 +3238,7 @@ impl InitializedVm {
                         .try_add(|services| {
                             VirtioPciDevice::new(
                                 device.0,
+                                control,
                                 &driver_source.simple(),
                                 gm.clone(),
                                 PciInterruptModel::IntX(
