@@ -4,9 +4,116 @@
 use super::*;
 use consomme::Client as _;
 use guestmem::GuestMemory;
+use net_backend::Endpoint as _;
+use net_backend::TxMetadata;
+use net_backend::TxSegmentType;
 use net_backend::tests::Bufs;
 use pal_async::DefaultDriver;
+use smoltcp::wire::ArpOperation;
+use smoltcp::wire::ArpPacket;
+use smoltcp::wire::ArpRepr;
+use smoltcp::wire::EthernetAddress;
+use smoltcp::wire::EthernetFrame;
+use smoltcp::wire::EthernetProtocol;
+use smoltcp::wire::EthernetRepr;
+use std::task::Waker;
 use test_with_tracing::test;
+
+fn gateway_arp_request(params: &ConsommeParams) -> Vec<u8> {
+    let ethernet = EthernetRepr {
+        src_addr: params.client_mac,
+        dst_addr: EthernetAddress::BROADCAST,
+        ethertype: EthernetProtocol::Arp,
+    };
+    let arp = ArpRepr::EthernetIpv4 {
+        operation: ArpOperation::Request,
+        source_hardware_addr: params.client_mac,
+        source_protocol_addr: params.client_ip,
+        target_hardware_addr: EthernetAddress::BROADCAST,
+        target_protocol_addr: params.gateway_ip,
+    };
+    let mut bytes = vec![0; ethernet.buffer_len() + arp.buffer_len()];
+    let mut frame = EthernetFrame::new_unchecked(&mut bytes);
+    ethernet.emit(&mut frame);
+    arp.emit(&mut ArpPacket::new_unchecked(frame.payload_mut()));
+    bytes
+}
+
+#[pal_async::async_test]
+async fn quiesce_drains_accepted_work_and_resume_reopens_input(driver: DefaultDriver) {
+    let params = ConsommeParams::new().unwrap();
+    let request = gateway_arp_request(&params);
+    let (mut endpoint, control) = ConsommeEndpoint::new_dynamic(params);
+    let mut queues = Vec::new();
+    endpoint
+        .get_queues(
+            vec![QueueConfig {
+                driver: Box::new(driver),
+                enabled_rx_offloads: Default::default(),
+            }],
+            None,
+            &mut queues,
+        )
+        .await
+        .unwrap();
+    let mut queue = queues.pop().unwrap();
+    let mut pool = Bufs::new(GuestMemory::allocate(16 * 1024));
+    pool.guest_memory().write_at(0, &request).unwrap();
+    let segment = |id| TxSegment {
+        ty: TxSegmentType::Head(TxMetadata {
+            id: TxId(id),
+            segment_count: 1,
+            len: request.len() as u32,
+            ..Default::default()
+        }),
+        gpa: 0,
+        len: request.len() as u32,
+    };
+    queue.rx_avail(&mut pool, &[RxId(1), RxId(2)]);
+    assert_eq!(
+        queue.tx_avail(&mut pool, &[segment(5)]).unwrap(),
+        (false, 1)
+    );
+
+    // Draining the already accepted ARP request produces both its TX
+    // completion and a reply in the first posted RX buffer.
+    assert_eq!(
+        queue.quiesce(&mut pool).await.unwrap(),
+        QueueQuiesceResult {
+            rx_ready: 1,
+            tx_ready: 1
+        }
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut update = std::pin::pin!(control.update_state(Box::new(|_| {})));
+    assert!(update.as_mut().poll(&mut cx).is_pending());
+    assert!(queue.poll_ready(&mut cx, &mut pool).is_ready());
+    let mut tx = [TxId(0)];
+    assert_eq!(queue.tx_poll(&mut pool, &mut tx).unwrap(), 1);
+    assert_eq!(tx[0].0, 5);
+    assert!(queue.poll_ready(&mut cx, &mut pool).is_ready());
+    let mut rx = [RxId(0)];
+    assert_eq!(queue.rx_poll(&mut pool, &mut rx).unwrap(), 1);
+    assert_eq!(rx[0].0, 1);
+    queue.rx_avail(&mut pool, &[RxId(3)]);
+    assert!(queue.poll_ready(&mut cx, &mut pool).is_pending());
+    assert!(update.as_mut().poll(&mut cx).is_pending());
+
+    // Roll back. Neither the unused pre-quiesce buffer (2) nor the buffer
+    // posted while quiesced (3) may be used for the next reply.
+    queue.resume().unwrap();
+    queue.rx_avail(&mut pool, &[RxId(4)]);
+    assert_eq!(
+        queue.tx_avail(&mut pool, &[segment(6)]).unwrap(),
+        (false, 1)
+    );
+    assert!(queue.poll_ready(&mut cx, &mut pool).is_ready());
+    assert!(matches!(update.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    assert_eq!(queue.rx_poll(&mut pool, &mut rx).unwrap(), 1);
+    assert_eq!(rx[0].0, 4);
+    assert_eq!(queue.tx_poll(&mut pool, &mut tx).unwrap(), 1);
+    assert_eq!(tx[0].0, 6);
+}
 
 #[pal_async::async_test]
 async fn receive_gso_metadata(driver: DefaultDriver) {
