@@ -641,7 +641,9 @@ impl BackingPrivate for CcaBacked {
                                     }
                                 }
                             }
-                            this.runner.cca_rsi_plane_entry().pc += 4; // Advance PC
+                            // Advance past the emulated instruction.
+                            let entry = this.runner.cca_rsi_plane_entry();
+                            entry.pc = entry.pc.wrapping_add(4);
                         }
                         ExceptionClass::InstructionAbort => {
                             // Handle instruction abort
@@ -901,7 +903,8 @@ impl UhProcessor<'_, CcaBacked> {
 
         // The trapped AArch64 instruction has been emulated. Resume at the
         // following 4-byte instruction instead of trapping on this one again.
-        self.runner.cca_rsi_plane_entry().pc += 4;
+        let entry = self.runner.cca_rsi_plane_entry();
+        entry.pc = entry.pc.wrapping_add(4);
 
         Ok(())
     }
