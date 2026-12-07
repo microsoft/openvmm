@@ -219,7 +219,7 @@ impl CommonState {
             guest_arch = "aarch64" => {
                 TopologyBuilder::new_aarch64(vm_topology::processor::arch::Aarch64PlatformConfig {
                     gic_distributor_base: 0xff000000,
-                    gic_version: vm_topology::processor::aarch64::GicVersion::V3 {
+                    gic_version: GicVersion::V3 {
                         redistributors_base: 0xff020000,
                     },
                     gic_msi: vm_topology::processor::aarch64::GicMsiController::None,
@@ -600,7 +600,7 @@ impl RunnerBuilder {
         }
     }
 
-    #[cfg(guest_arch = "aarch64")]
+    #[cfg(all(target_os = "linux", guest_arch = "aarch64"))]
     pub fn set_gic(&mut self, gic: Arc<GicV3Model>) {
         self.gic = gic;
     }

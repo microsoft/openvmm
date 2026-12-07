@@ -80,12 +80,12 @@ enum CcaUnsupportedExit {
         reason: InstructionAbortReason,
         far_not_valid: bool,
     },
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     #[error("CCA private GIC interrupt ID {0} is outside the SGI/PPI range")]
     InvalidPrivateGicInterrupt(u32),
     #[error("unsupported CCA system register trap for {system_reg:?} in ESR_EL2 {esr_el2:#x}")]
     UnsupportedSystemRegister { system_reg: SystemReg, esr_el2: u64 },
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     #[error("CCA {system_reg:?} write in ESR_EL2 {esr_el2:#x} has no accessible source register")]
     MissingSystemRegisterValue { system_reg: SystemReg, esr_el2: u64 },
 }
@@ -1048,7 +1048,7 @@ impl UhProcessor<'_, CcaBacked> {
                 .gic
                 .reserve_pending_spi_interrupts(vp, u8::MAX)
             {
-                for (_, &interrupt) in &interrupts {
+                for &interrupt in interrupts.values() {
                     tracing::debug!(
                         intid = interrupt.intid,
                         priority = interrupt.priority,
