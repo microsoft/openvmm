@@ -107,6 +107,11 @@ fn blocked_batch_retains_packet_and_completes_each_id_in_order() {
         let mut frame = [0; FRAME];
         reader.get().read_exact(&mut frame).unwrap();
         assert_eq!(frame[HEADER], 42);
+        // Virtio-net retries before draining IDs, then waits for queue
+        // readiness before submitting again. No unrelated traffic is needed.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(queue.poll_ready(&mut cx, &mut pool).is_ready());
+        assert!(queue.poll_ready(&mut cx, &mut pool).is_pending());
         assert_eq!(queue.tx_avail(&mut pool, rest).unwrap(), (true, 2));
         reader.get().read_exact(&mut frame).unwrap();
         assert_eq!(frame[HEADER], 99);
