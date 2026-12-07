@@ -28,6 +28,8 @@ mod ioctl {
     use kvm_bindings::*;
     #[cfg(target_arch = "x86_64")]
     use nix::errno::Errno;
+    #[cfg(target_arch = "x86_64")]
+    use nix::ioctl_none;
     use nix::ioctl_read;
     use nix::ioctl_readwrite;
     use nix::ioctl_readwrite_bad;
@@ -98,6 +100,8 @@ mod ioctl {
     #[cfg(target_arch = "x86_64")]
     ioctl_write_ptr!(kvm_set_debugregs, KVMIO, 0xa2, kvm_debugregs);
     ioctl_write_ptr!(kvm_enable_cap, KVMIO, 0xa3, kvm_enable_cap);
+    #[cfg(target_arch = "x86_64")]
+    ioctl_none!(kvm_get_tsc_khz, KVMIO, 0xa3);
     #[cfg(target_arch = "x86_64")]
     ioctl_read!(kvm_get_xsave, KVMIO, 0xa4, kvm_xsave);
     #[cfg(target_arch = "x86_64")]
@@ -279,6 +283,8 @@ pub enum Error {
     CreateVCpu(#[source] nix::Error),
     #[error("GetRegs")]
     GetRegs(#[source] nix::Error),
+    #[error("GetTscFrequency")]
+    GetTscFrequency(#[source] nix::Error),
     #[error("GetSRegs")]
     GetSRegs(#[source] nix::Error),
     #[error("SetRegs")]
@@ -1525,6 +1531,19 @@ impl<'a> Processor<'a> {
             });
         }
         Ok(())
+    }
+
+    /// Returns the vCPU's guest-visible TSC frequency in Hz.
+    /// Returns `None` if KVM cannot determine a reliable frequency because
+    /// the host TSC is unstable.
+    #[cfg(target_arch = "x86_64")]
+    pub fn tsc_frequency(&self) -> Result<Option<u64>> {
+        // SAFETY: KVM_GET_TSC_KHZ takes no argument and returns the frequency.
+        match unsafe { ioctl::kvm_get_tsc_khz(self.get().vcpu.as_raw_fd()) } {
+            Ok(khz) => Ok(Some(khz as u64 * 1000)),
+            Err(nix::errno::Errno::EIO) => Ok(None),
+            Err(err) => Err(Error::GetTscFrequency(err)),
+        }
     }
 
     /// Configures the vCPU's machine-check capability register
