@@ -438,7 +438,6 @@ pub fn pend_spi(intid: u32) {
     memory_barrier();
 }
 
-#[cfg_attr(not(minimal_rt), expect(dead_code))]
 /// Handles a Group 1 IRQ delivered through the EL1 exception vector.
 ///
 /// Acknowledges the highest-priority pending interrupt, invokes the registered
@@ -464,7 +463,6 @@ extern "C" fn irq_handler() {
     write_icc_eoir1(intid);
 }
 
-#[cfg_attr(not(minimal_rt), expect(dead_code))]
 /// Reports an exception for which TMK does not install a dedicated handler.
 ///
 /// Reads the EL1 exception registers and panics without returning to the vector.
