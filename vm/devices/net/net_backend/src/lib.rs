@@ -226,6 +226,9 @@ pub trait Queue: Send + InspectMut {
     /// [`Queue::rx_poll`] and [`Queue::tx_poll`]. Apart from these completion
     /// IDs, the queue must not retain any buffer IDs or guest-memory segments.
     /// To keep this boundary stable, the frontend must stop submitting TX.
+    ///
+    /// If quiesce fails or is cancelled, the queue keeps its unused RX buffers.
+    /// The frontend must not repost those IDs.
     async fn quiesce(
         &mut self,
         _pool: &mut dyn BufferAccess,
@@ -234,7 +237,8 @@ pub trait Queue: Send + InspectMut {
     }
 
     /// Resumes host RX admission after a rolled-back quiesce transaction.
-    /// The frontend must repost any unused RX buffers it wants the queue to use.
+    /// Only when rolling back a successful quiesce must the frontend repost
+    /// the unused RX buffers it wants the queue to use again.
     fn resume(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
