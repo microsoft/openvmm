@@ -103,6 +103,44 @@ fn case_only_rename_keeps_the_cached_inode() {
 
 #[cfg(windows)]
 #[test]
+fn mixed_case_unlink_invalidates_the_cached_path_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("file"), b"original").unwrap();
+    let fs = share(root, true);
+    let file = lookup(&fs, ROOT, "FILE");
+
+    fs.unlink(&request(ROOT), "file".as_ref()).unwrap();
+    std::fs::write(root.join("file"), b"replacement").unwrap();
+
+    assert_eq!(
+        fs.get_attr(&request(file), 0, 0).unwrap_err(),
+        lx::Error::ENOENT
+    );
+    assert_ne!(lookup(&fs, ROOT, "file"), file);
+}
+
+#[cfg(windows)]
+#[test]
+fn mixed_case_ancestor_rename_updates_descendant_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join("dir/file"), b"contents").unwrap();
+    let fs = share(root, true);
+    let dir = lookup(&fs, ROOT, "dir");
+    let file = lookup(&fs, dir, "file");
+
+    fs.rename(&request(ROOT), "DIR".as_ref(), ROOT, "moved".as_ref(), 0)
+        .unwrap();
+
+    assert_eq!(size(&fs, file), 8);
+    assert_eq!(lookup(&fs, ROOT, "moved"), dir);
+    assert_eq!(lookup(&fs, dir, "file"), file);
+}
+
+#[cfg(windows)]
+#[test]
 fn path_keyed_lookup_respects_case_sensitive_directories() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
