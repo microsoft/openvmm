@@ -6,6 +6,7 @@ use crate::InodeMap;
 use crate::RENAME_EXCHANGE;
 use crate::VirtioFs;
 use crate::inode::VirtioFsInode;
+#[cfg(windows)]
 use crate::inode::VirtioFsVolume;
 use crate::tests::request;
 use fuse::Fuse;
