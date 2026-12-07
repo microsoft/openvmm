@@ -4068,11 +4068,13 @@ impl LoadedVm {
                 Event::VmRpc(Ok(message)) => match message {
                     VmRpc::Reset(rpc) => {
                         let result = self.reset(true).await;
-                        // The reset pauses the VM, so state units that still
-                        // run after it fails were left by a failed start, and
-                        // can never start again. Tear the VM down, as after a
-                        // failed restart.
-                        let start_failed = result.is_err() && self.state_units.is_running();
+                        // State units that run while the VM is paused were left
+                        // by a failed start, and can never start again. Tear
+                        // the VM down, as after a failed restart. A reset that
+                        // the partition does not support fails before it
+                        // pauses the VM, and leaves the VM running.
+                        let start_failed =
+                            result.is_err() && !self.running && self.state_units.is_running();
                         rpc.complete(result.map_err(RemoteError::new));
                         if start_failed {
                             break;
