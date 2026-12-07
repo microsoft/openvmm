@@ -425,9 +425,11 @@ impl Queue for TapQueue {
         &mut self,
         _pool: &mut dyn BufferAccess,
     ) -> anyhow::Result<net_backend::quiesce::QueueQuiesceResult> {
+        let tx_ready = self.quiesce_tx().await?;
+        // The drain borrows the whole queue. Commit the RX ownership change
+        // only on success, so cancelling the drain leaves posted buffers intact.
         self.input_quiesced = true;
         self.inner.rx_free.clear();
-        let tx_ready = self.quiesce_tx().await?;
         Ok(net_backend::quiesce::QueueQuiesceResult {
             rx_ready: self.inner.rx_ready.len(),
             tx_ready,

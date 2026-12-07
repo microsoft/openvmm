@@ -6,6 +6,7 @@ use crate::TapQueue;
 use crate::VirtioNetHdr;
 use guestmem::GuestMemory;
 use net_backend::Queue;
+use net_backend::RxId;
 use net_backend::TxError;
 use net_backend::TxId;
 use net_backend::TxMetadata;
@@ -167,25 +168,30 @@ fn failed_deferred_write_does_not_complete_the_packet() {
 #[test]
 fn quiesce_waits_for_the_blocked_packet_before_reporting_tx_ids() {
     DefaultPool::run_with(async |driver| {
-        let (mut queue, reader, _) = full_pipe(&driver);
+        let (mut queue, reader, frames) = full_pipe(&driver);
         let mut pool = Bufs::new(GuestMemory::allocate(FRAME));
-        let mut frame = [0; FRAME];
-        reader.get().read_exact(&mut frame).unwrap();
-        let batch: Vec<_> = [7, 8]
-            .into_iter()
+        let mut data = vec![0; frames * FRAME];
+        reader.get().read_exact(&mut data).unwrap();
+        let batch: Vec<_> = (0..=frames as u32)
             .flat_map(|id| packet(id, (FRAME - HEADER) as u32))
             .collect();
-        assert_eq!(queue.tx_avail(&mut pool, &batch).unwrap(), (false, 4));
+        assert_eq!(
+            queue.tx_avail(&mut pool, &batch).unwrap(),
+            (false, batch.len())
+        );
 
-        // ID 7 is ready, but quiesce must wait for space to write ID 8.
+        // All but the last ID are ready, but the last write still needs space.
+        queue.rx_avail(&mut pool, &[RxId(3)]);
         let mut quiesce = queue.quiesce(&mut pool);
         assert!(futures::poll!(&mut quiesce).is_pending());
-        reader.get().read_exact(&mut frame).unwrap();
-        let result = quiesce.await.unwrap();
-        assert_eq!(result.tx_ready, 2);
-        let mut done = [TxId(0); 2];
-        assert_eq!(queue.tx_poll(&mut pool, &mut done).unwrap(), 2);
-        assert_eq!(done.map(|id| id.0), [7, 8]);
+        drop(quiesce);
+        assert_eq!(queue.inner.rx_free.front().map(|id| id.0), Some(3));
+        reader.get().read_exact(&mut data).unwrap();
+        let result = queue.quiesce(&mut pool).await.unwrap();
+        assert_eq!(result.tx_ready, frames + 1);
+        let mut done = vec![TxId(u32::MAX); frames + 1];
+        assert_eq!(queue.tx_poll(&mut pool, &mut done).unwrap(), frames + 1);
+        assert!(done.iter().map(|id| id.0).eq(0..=frames as u32));
         assert_eq!(queue.tx_poll(&mut pool, &mut done).unwrap(), 0);
     });
 }
@@ -196,9 +202,11 @@ fn failed_quiesce_preserves_the_tx_error_for_rollback() {
         let (mut queue, reader, _) = full_pipe(&driver);
         let mut pool = Bufs::new(GuestMemory::allocate(FRAME));
         let segments = packet(7, (FRAME - HEADER) as u32);
+        queue.rx_avail(&mut pool, &[RxId(4)]);
         assert_eq!(queue.tx_avail(&mut pool, &segments).unwrap(), (false, 2));
         drop(reader);
         assert!(queue.quiesce(&mut pool).await.is_err());
+        assert_eq!(queue.inner.rx_free.front().map(|id| id.0), Some(4));
         queue.resume().unwrap();
         let Err(TxError::Fatal(err)) = queue.tx_poll(&mut pool, &mut [TxId(0)]) else {
             panic!("rollback lost the pending transmit error");
