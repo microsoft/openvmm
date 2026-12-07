@@ -106,10 +106,18 @@ flowey_request! {
     }
 }
 
-new_flow_node!(struct Node);
+flowey_config! {
+    pub struct Config {
+        /// Opt into warm-only GitHub dependency caching with an isolated job key.
+        pub dependency_cache_key: Option<String>,
+    }
+}
 
-impl FlowNode for Node {
+new_flow_node_with_config!(struct Node);
+
+impl FlowNodeWithConfig for Node {
     type Request = Request;
+    type Config = Config;
 
     fn imports(ctx: &mut ImportCtx<'_>) {
         ctx.import::<crate::install_openvmm_rust_build_essential::Node>();
@@ -121,11 +129,33 @@ impl FlowNode for Node {
         ctx.import::<flowey_lib_common::install_rust::Node>();
     }
 
-    fn emit(requests: Vec<Self::Request>, ctx: &mut NodeCtx<'_>) -> anyhow::Result<()> {
-        let base_pre_build_deps =
+    /// Emit configured Cargo builds after their required setup steps.
+    /// When opted in, complete the warm-only cache lookup before building.
+    fn emit(
+        config: Config,
+        requests: Vec<Self::Request>,
+        ctx: &mut NodeCtx<'_>,
+    ) -> anyhow::Result<()> {
+        let mut base_pre_build_deps =
             [ctx.reqv(crate::install_openvmm_rust_build_essential::Request)].to_vec();
 
         let openvmm_repo_path = ctx.reqv(crate::git_checkout_openvmm_repo::req::GetRepoDir);
+
+        if let Some(key) = config.dependency_cache_key {
+            anyhow::ensure!(
+                matches!(ctx.backend(), FlowBackend::Github),
+                "dependency caching is only supported by the GitHub backend"
+            );
+
+            let cache = crate::dependency_cache::emit(
+                ctx,
+                openvmm_repo_path.clone(),
+                base_pre_build_deps.clone(),
+                key,
+                crate::dependency_cache::Mode::WarmOnly,
+            );
+            base_pre_build_deps.push(cache.into_side_effect());
+        }
 
         for Request {
             crate_name,

@@ -16,6 +16,7 @@ pub mod burn_in;
 pub mod cca_tests;
 pub mod checkin_gates;
 pub mod custom_vmfirmwareigvm_dll;
+pub mod dependency_cache_benchmark;
 pub mod incubator;
 pub mod openvmm_source_release;
 pub mod restore_packages;
@@ -67,6 +68,7 @@ pub enum OpenvmmPipelines {
 
 #[derive(clap::Subcommand)]
 pub enum OpenvmmPipelinesCi {
+    DependencyCacheBenchmark(dependency_cache_benchmark::DependencyCacheBenchmarkCli),
     CheckinGates(checkin_gates::CheckinGatesCli),
     BuildDocs(build_docs::BuildDocsCli),
     /// Assemble, validate, and draft an OpenVMM source release.
@@ -98,6 +100,9 @@ impl IntoPipeline for OpenvmmPipelines {
             OpenvmmPipelines::BuildReproducible(cmd) => cmd.into_pipeline(pipeline_hint),
             OpenvmmPipelines::CustomVmfirmwareigvmDll(cmd) => cmd.into_pipeline(pipeline_hint),
             OpenvmmPipelines::Ci(cmd) => match cmd {
+                OpenvmmPipelinesCi::DependencyCacheBenchmark(cmd) => {
+                    cmd.into_pipeline(pipeline_hint)
+                }
                 OpenvmmPipelinesCi::CheckinGates(cmd) => cmd.into_pipeline(pipeline_hint),
                 OpenvmmPipelinesCi::BuildDocs(cmd) => cmd.into_pipeline(pipeline_hint),
                 OpenvmmPipelinesCi::OpenvmmSourceRelease(cmd) => cmd.into_pipeline(pipeline_hint),
