@@ -10,7 +10,9 @@ use lxutil::LxCreateOptions;
 use lxutil::LxVolume;
 use lxutil::PathBufExt;
 use parking_lot::RwLock;
+use std::collections::BTreeSet;
 use std::ops::Deref;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -42,6 +44,9 @@ pub(crate) struct VirtioFsVolume {
     id: u32,
     readonly: bool,
     stable_file_ids: bool,
+    // Lookups/creates publish the name they resolved before a concurrent
+    // unlink or rename can remove it. Independent volumes do not serialize.
+    pub(crate) namespace: RwLock<()>,
 }
 
 impl VirtioFsVolume {
@@ -52,6 +57,7 @@ impl VirtioFsVolume {
             id,
             readonly,
             stable_file_ids,
+            namespace: RwLock::new(()),
         }
     }
 
@@ -65,6 +71,18 @@ impl VirtioFsVolume {
 
     pub(crate) fn supports_stable_file_id(&self) -> bool {
         self.stable_file_ids
+    }
+
+    /// Returns whether `first` and `second` both name one host object, such as
+    /// two hard links of a file. A volume without stable file IDs cannot tell.
+    pub(crate) fn names_one_object(&self, first: &Path, second: &Path) -> bool {
+        let identity = |path: &Path| {
+            self.lstat(path)
+                .ok()
+                .map(|stat| (stat.device_nr, stat.inode_nr))
+        };
+        self.supports_stable_file_id()
+            && identity(first).is_some_and(|first| identity(second) == Some(first))
     }
 
     pub(crate) fn map_inode(&self, raw: lx::ino_t) -> lx::ino_t {
@@ -96,10 +114,44 @@ pub(crate) enum DedupKey {
     Path(u32, PathBuf),
 }
 
+pub(crate) enum AliasChange {
+    Keep,
+    Remove,
+    Move(PathBuf),
+}
+
+impl AliasChange {
+    pub fn rename(path: &Path, old: &Path, new: &Path, exchange: bool) -> Self {
+        let (base, suffix) = if let Ok(suffix) = path.strip_prefix(old) {
+            (new, suffix)
+        } else if let Ok(suffix) = path.strip_prefix(new) {
+            if !exchange {
+                return Self::Remove;
+            }
+            (old, suffix)
+        } else {
+            return Self::Keep;
+        };
+        // Joining an empty suffix adds a trailing separator and makes the
+        // host resolve the renamed entry itself as a directory.
+        Self::Move(if suffix.as_os_str().is_empty() {
+            base.to_owned()
+        } else {
+            base.join(suffix)
+        })
+    }
+}
+
+struct InodePaths {
+    // Operations use the most recently looked-up name while it survives.
+    primary: Option<PathBuf>,
+    others: BTreeSet<PathBuf>,
+}
+
 /// Implements inode callbacks for virtio-fs.
 pub struct VirtioFsInode {
     pub(crate) volume: Arc<VirtioFsVolume>,
-    path: RwLock<PathBuf>,
+    paths: RwLock<InodePaths>,
     lookup_count: AtomicU64,
     inode_nr: lx::ino_t,
     file_type: lx::mode_t,
@@ -121,7 +173,10 @@ impl VirtioFsInode {
         let guest_inode_nr = volume.map_inode(stat.inode_nr);
         Self {
             volume,
-            path: RwLock::new(path),
+            paths: RwLock::new(InodePaths {
+                primary: Some(path),
+                others: BTreeSet::new(),
+            }),
             lookup_count: AtomicU64::new(1),
             inode_nr: stat.inode_nr,
             file_type: stat.mode & lx::S_IFMT,
@@ -186,8 +241,13 @@ impl VirtioFsInode {
     /// Increments the lookup count.
     pub fn lookup(&self, new_path: PathBuf) {
         self.lookup_count.fetch_add(1, Ordering::AcqRel);
-        let mut path = self.path.write();
-        *path = new_path;
+        let mut paths = self.paths.write();
+        if paths.primary.as_ref() != Some(&new_path) {
+            paths.others.remove(&new_path);
+            if let Some(previous) = paths.primary.replace(new_path) {
+                paths.others.insert(previous);
+            }
+        }
     }
 
     /// Increments the lookup count without updating the path.
@@ -221,13 +281,13 @@ impl VirtioFsInode {
 
     /// Retrieves the attributes of this inode.
     pub fn get_attr(&self) -> lx::Result<fuse_attr> {
-        let stat = self.volume.lstat(&*self.get_path())?;
+        let stat = self.volume.lstat(&*self.get_path()?)?;
         Ok(self.attr_from_stat(&stat))
     }
 
     /// Validates directory policy against the object being enumerated.
     pub(crate) fn check_directory_handle(&self, file: &lxutil::LxFile) -> lx::Result<()> {
-        let path = self.get_path();
+        let path = self.get_path()?;
         let stat = self.volume.lstat(&*path)?;
         // The share root is captured by the volume, not resolved by a mutable pathname.
         if path.as_os_str().is_empty() {
@@ -246,7 +306,7 @@ impl VirtioFsInode {
 
     /// Retrieves the extended attributes of this inode.
     pub fn get_statx(&self) -> lx::Result<fuse_statx> {
-        let statx = self.volume.statx(&*self.get_path())?;
+        let statx = self.volume.statx(&*self.get_path()?)?;
         Ok(self.statx_from(&statx))
     }
 
@@ -257,13 +317,13 @@ impl VirtioFsInode {
         // Because FUSE_HANDLE_KILLPRIV is set, set-user-ID and set-group-ID must be cleared
         // depending on the attributes being set. Lxutil takes care of that on Windows (and Linux
         // does it naturally).
-        let stat = self.volume.set_attr_stat(&*self.get_path(), attr)?;
+        let stat = self.volume.set_attr_stat(&*self.get_path()?, attr)?;
         Ok(self.attr_from_stat(&stat))
     }
 
     /// Opens the inode, creating a file object.
     pub fn open(self: Arc<VirtioFsInode>, options: i32) -> lx::Result<VirtioFsFile> {
-        let file = self.volume.open(&*self.get_path(), options, None)?;
+        let file = self.volume.open(&*self.get_path()?, options, None)?;
         Ok(VirtioFsFile::new(file, self))
     }
 
@@ -346,26 +406,27 @@ impl VirtioFsInode {
     }
 
     /// Creates a new hard link as a child of this inode.
-    pub fn link(&self, name: &LxStr, target: &VirtioFsInode) -> lx::Result<fuse_attr> {
+    pub fn link(&self, name: &LxStr, target: &VirtioFsInode) -> lx::Result<(fuse_attr, PathBuf)> {
         if self.volume.id() != target.volume.id() {
             return Err(lx::Error::EXDEV);
         }
         let path = self.child_path(name)?;
-        let stat = self.volume.link_stat(&*target.get_path(), path)?;
+        let stat = self.volume.link_stat(&*target.get_path()?, &path)?;
         // The reply describes the shared (target) inode, so namespace via the
         // target rather than this directory inode.
-        Ok(target.attr_from_stat(&stat))
+        Ok((target.attr_from_stat(&stat), path))
     }
 
     /// Reads the target of the symbolic link, if this inode is a symbolic link.
     pub fn read_link(&self) -> lx::Result<LxString> {
-        self.volume.read_link(&*self.get_path())
+        self.volume.read_link(&*self.get_path()?)
     }
 
     /// Removes a file or directory child of this inode.
-    pub fn unlink(&self, name: &LxStr, flags: i32) -> lx::Result<()> {
+    pub fn unlink(&self, name: &LxStr, flags: i32) -> lx::Result<PathBuf> {
         let path = self.child_path(name)?;
-        self.volume.unlink(path, flags)
+        self.volume.unlink(&path, flags)?;
+        Ok(path)
     }
 
     /// Renames a child of this inode.
@@ -375,15 +436,16 @@ impl VirtioFsInode {
         new_dir: &VirtioFsInode,
         new_name: &LxStr,
         flags: u32,
-    ) -> lx::Result<()> {
+    ) -> lx::Result<(PathBuf, PathBuf)> {
         let path = self.child_path(name)?;
         let new_path = new_dir.child_path(new_name)?;
-        self.volume.rename(path, new_path, flags)
+        self.volume.rename(&path, &new_path, flags)?;
+        Ok((path, new_path))
     }
 
     /// Gets the attributes of the file system that the inode resides on.
     pub fn stat_fs(&self) -> lx::Result<fuse_kstatfs> {
-        let stat_fs = self.volume.stat_fs(&*self.get_path())?;
+        let stat_fs = self.volume.stat_fs(&*self.get_path()?)?;
         Ok(fuse_kstatfs::new(
             stat_fs.block_count,
             stat_fs.free_block_count,
@@ -398,28 +460,74 @@ impl VirtioFsInode {
 
     /// Gets the value or the size of an extended attribute on this inode.
     pub fn get_xattr(&self, name: &LxStr, value: Option<&mut [u8]>) -> lx::Result<usize> {
-        self.volume.get_xattr(&*self.get_path(), name, value)
+        self.volume.get_xattr(&*self.get_path()?, name, value)
     }
 
     /// Sets an extended attribute on this inode.
     pub fn set_xattr(&self, name: &LxStr, value: &[u8], flags: u32) -> lx::Result<()> {
         self.volume
-            .set_xattr(&*self.get_path(), name, value, flags as i32)
+            .set_xattr(&*self.get_path()?, name, value, flags as i32)
     }
 
     /// Lists the extended attributes on this inode.
     pub fn list_xattr(&self, list: Option<&mut [u8]>) -> lx::Result<usize> {
-        self.volume.list_xattr(&*self.get_path(), list)
+        self.volume.list_xattr(&*self.get_path()?, list)
     }
 
     /// Removes an extended attribute from this inode.
     pub fn remove_xattr(&self, name: &LxStr) -> lx::Result<()> {
-        self.volume.remove_xattr(&*self.get_path(), name)
+        self.volume.remove_xattr(&*self.get_path()?, name)
     }
 
     /// Gets a clone of the stored path.
-    pub fn clone_path(&self) -> PathBuf {
-        self.get_path().clone()
+    pub fn clone_path(&self) -> lx::Result<PathBuf> {
+        Ok(self.get_path()?.clone())
+    }
+
+    /// Adds an alias after a successful hard link.
+    pub(crate) fn add_alias(&self, path: PathBuf) {
+        let mut paths = self.paths.write();
+        if paths.primary.as_ref() != Some(&path) {
+            paths.others.insert(path);
+        }
+    }
+
+    pub(crate) fn for_each_path(&self, mut f: impl FnMut(&Path)) {
+        let paths = self.paths.read();
+        for path in paths.primary.iter().chain(&paths.others) {
+            f(path);
+        }
+    }
+
+    pub(crate) fn update_paths(&self, change: &impl Fn(&Path) -> AliasChange) {
+        let mut paths = self.paths.write();
+        let mut moved = Vec::new();
+        paths.others.retain(|path| match change(path) {
+            AliasChange::Keep => true,
+            AliasChange::Remove => false,
+            AliasChange::Move(to) => {
+                moved.push(to);
+                false
+            }
+        });
+        paths.others.extend(moved);
+        if let Some(primary) = &paths.primary {
+            match change(primary) {
+                AliasChange::Keep => {}
+                AliasChange::Move(to) => paths.primary = Some(to),
+                AliasChange::Remove => {
+                    // The host may have replaced a remembered hard link since
+                    // lookup. Do not start using it for a different object.
+                    paths.primary = std::iter::from_fn(|| paths.others.pop_first()).find(|path| {
+                        !self.volume.supports_stable_file_id()
+                            || self.volume.lstat(path).is_ok_and(|stat| {
+                                stat.inode_nr == self.inode_nr
+                                    && stat.mode & lx::S_IFMT == self.file_type
+                            })
+                    });
+                }
+            }
+        }
     }
 
     /// The key used to deduplicate this inode in the `InodeMap`, so that
@@ -431,21 +539,11 @@ impl VirtioFsInode {
     /// the empty path of a volume root, so an aggregate child root keeps one
     /// stable node id across repeated lookups rather than allocating a fresh one
     /// each time.
-    pub(crate) fn dedup_key(&self) -> DedupKey {
+    pub(crate) fn dedup_key(&self, path: &Path) -> DedupKey {
         if self.volume.supports_stable_file_id() {
             return DedupKey::Ino(self.volume_id(), self.inode_nr());
         }
-        DedupKey::Path(self.volume_id(), self.get_path().clone())
-    }
-
-    /// The [`DedupKey::Path`] that a child named `name` of this inode would use,
-    /// for path-keyed (non-stable-id) volumes only.
-    pub(crate) fn child_path_dedup_key(&self, name: &LxStr) -> Option<DedupKey> {
-        if self.volume.supports_stable_file_id() {
-            return None;
-        }
-        let path = self.child_path(name).ok()?;
-        Some(DedupKey::Path(self.volume_id(), path))
+        DedupKey::Path(self.volume_id(), path.to_owned())
     }
 
     /// Appends a child name to this inode's path.
@@ -459,19 +557,22 @@ impl VirtioFsInode {
         assert!(!name.as_bytes().contains(&b'/'), "child name contains '/'");
         assert!(name != "." && name != "..", "child name is '.' or '..'");
 
-        let mut path = self.clone_path();
+        let mut path = self.clone_path()?;
         path.push_lx(name)?;
         Ok(path)
     }
 
     /// Locks the path and returns the value.
-    fn get_path(&self) -> parking_lot::RwLockReadGuard<'_, PathBuf> {
-        self.path.read()
+    fn get_path(&self) -> lx::Result<parking_lot::MappedRwLockReadGuard<'_, PathBuf>> {
+        parking_lot::RwLockReadGuard::try_map(self.paths.read(), |p| p.primary.as_ref())
+            .map_err(|_| lx::Error::ENOENT)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod aliases;
+
     use super::*;
     use crate::InodeMap;
     use test_with_tracing::test;
@@ -639,7 +740,7 @@ mod tests {
         }
     }
 
-    fn path_keyed_volume(root: &std::path::Path, id: u32) -> Arc<VirtioFsVolume> {
+    fn path_keyed_volume(root: &Path, id: u32) -> Arc<VirtioFsVolume> {
         let mut volume = VirtioFsVolume::new(LxVolume::new(root).unwrap(), id, false);
         volume.stable_file_ids = false;
         Arc::new(volume)
@@ -662,7 +763,10 @@ mod tests {
             let (root, _) = inodes.insert(root).unwrap();
 
             let (file, _) = root.lookup_child("entry".as_ref()).unwrap();
-            assert!(matches!(file.dedup_key(), DedupKey::Ino(..)));
+            assert!(matches!(
+                file.dedup_key(Path::new("entry")),
+                DedupKey::Ino(..)
+            ));
             let (old, old_id) = inodes.insert(file).unwrap();
 
             let mut replacement_stat = volume.lstat(PathBuf::from("replacement")).unwrap();
@@ -702,7 +806,10 @@ mod tests {
             let (root, _) = VirtioFsInode::new(volume, PathBuf::new()).unwrap();
             let (root, _) = inodes.insert(root).unwrap();
             let (file, _) = root.lookup_child("entry".as_ref()).unwrap();
-            assert!(matches!(file.dedup_key(), DedupKey::Path(..)));
+            assert!(matches!(
+                file.dedup_key(Path::new("entry")),
+                DedupKey::Path(..)
+            ));
             let (old, old_id) = inodes.insert(file).unwrap();
             let (same, _) = root.lookup_child("entry".as_ref()).unwrap();
             assert_eq!(inodes.insert(same).unwrap().1, old_id);

@@ -26,6 +26,7 @@ use aggregate::SYNTHETIC_ROOT_FH;
 use file::VirtioFsFile;
 use fuse::protocol::*;
 use fuse::*;
+use inode::AliasChange;
 use inode::DedupKey;
 use inode::VirtioFsInode;
 use inode::VirtioFsVolume;
@@ -37,6 +38,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+// Linux renameat2 flag; Windows rejects nonzero flags.
+const RENAME_EXCHANGE: u32 = 2;
 
 // TODO: Make these configurable.
 // FUSE likes to spam getattr a lot, so having a small timeout on the attributes avoids excessive
@@ -252,6 +256,7 @@ impl Fuse for VirtioFs {
         self.check_writable(&inode)?;
         let inode_reservation = self.reserve_inode()?;
         let file_reservation = self.reserve_file()?;
+        let _namespace = inode.volume.namespace.read();
         let (new_inode, attr, file) =
             inode.create(name, options, arg.mode, request.uid(), request.gid())?;
 
@@ -279,6 +284,7 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let reservation = self.reserve_inode()?;
+        let _namespace = inode.volume.namespace.read();
         let (new_inode, attr) = inode.mkdir(name, arg.mode, request.uid(), request.gid())?;
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
@@ -301,6 +307,7 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let reservation = self.reserve_inode()?;
+        let _namespace = inode.volume.namespace.read();
         let (new_inode, attr) =
             inode.mknod(name, arg.mode, request.uid(), request.gid(), arg.rdev)?;
 
@@ -325,6 +332,7 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let reservation = self.reserve_inode()?;
+        let _namespace = inode.volume.namespace.read();
         let (new_inode, attr) = inode.symlink(name, target, request.uid(), request.gid())?;
 
         let (_, node_id) = reservation.insert(new_inode)?;
@@ -343,7 +351,15 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         let target_inode = self.get_inode(target)?;
         self.check_writable(&inode)?;
-        let attr = inode.link(name, &target_inode)?;
+        let _namespace = inode.volume.namespace.write();
+        let (attr, alias) = inode.link(name, &target_inode)?;
+        if !target_inode.volume.supports_stable_file_id() {
+            self.inner.inodes.write().inodes_by_key.insert(
+                target_inode.dedup_key(&alias),
+                (Arc::clone(&target_inode), target),
+            );
+        }
+        target_inode.add_alias(alias);
 
         // Increment the lookup count since we're returning an entry for this inode.
         // The kernel will send a forget for this entry later.
@@ -442,17 +458,20 @@ impl Fuse for VirtioFs {
             return Err(lx::Error::EXDEV);
         }
         self.check_writable(&inode)?;
-        inode.rename(name, &new_inode, new_name, flags)?;
-        // A rename doesn't preserve inode identity on path-keyed volumes, so
-        // evict both the vacated source path and the overwritten destination
-        // path from the dedup map.
-        let mut inodes = self.inner.inodes.write();
-        if let Some(key) = inode.child_path_dedup_key(name) {
-            inodes.evict_dedup_key(&key);
+        let _namespace = inode.volume.namespace.write();
+        let (old_path, new_path) = inode.rename(name, &new_inode, new_name, flags)?;
+        // POSIX rename between two links to one file leaves both in place.
+        // Windows can remove the source link or change only a name's casing.
+        if old_path == new_path || cfg!(unix) && inode.volume.names_one_object(&old_path, &new_path)
+        {
+            return Ok(());
         }
-        if let Some(key) = new_inode.child_path_dedup_key(new_name) {
-            inodes.evict_dedup_key(&key);
-        }
+        self.inner
+            .inodes
+            .write()
+            .update_paths(&inode.volume, |path| {
+                AliasChange::rename(path, &old_path, &new_path, flags & RENAME_EXCHANGE != 0)
+            });
         Ok(())
     }
 
@@ -632,6 +651,7 @@ impl VirtioFs {
     }
 
     fn lookup_helper(&self, inode: &VirtioFsInode, name: &lx::LxStr) -> lx::Result<fuse_entry_out> {
+        let _namespace = inode.volume.namespace.read();
         let (new_inode, attr) = inode.lookup_child(name)?;
         let (_, new_inode_nr) = self.insert_inode(new_inode)?;
         Ok(fuse_entry_out::new(
@@ -649,12 +669,18 @@ impl VirtioFs {
         }
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
-        inode.unlink(name, flags)?;
-        // On path-keyed volumes the path is the inode's identity, so evict it
-        // now; a later create at the same path must not alias the removed inode.
-        if let Some(key) = inode.child_path_dedup_key(name) {
-            self.inner.inodes.write().evict_dedup_key(&key);
-        }
+        let _namespace = inode.volume.namespace.write();
+        let removed = inode.unlink(name, flags)?;
+        self.inner
+            .inodes
+            .write()
+            .update_paths(&inode.volume, |path| {
+                if path.starts_with(&removed) {
+                    AliasChange::Remove
+                } else {
+                    AliasChange::Keep
+                }
+            });
         Ok(())
     }
 
@@ -932,12 +958,12 @@ impl InodeMap {
     pub fn insert(&mut self, inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         // Reuse an existing node id for the same host file; see `DedupKey`
         // for how each volume type is keyed.
-        match Self::dedup_entry(&mut self.inodes_by_key, &inode) {
+        let path = inode.clone_path()?;
+        match Self::dedup_entry(&mut self.inodes_by_key, &inode, &path) {
             Entry::Occupied(entry) => {
                 // Inode found; increment its count and return the existing FUSE node ID.
-                let new_path = inode.clone_path();
                 let (existing, node_id) = entry.get();
-                existing.lookup(new_path);
+                existing.lookup(path);
                 Ok((Arc::clone(existing), *node_id))
             }
             Entry::Vacant(entry) => {
@@ -963,12 +989,12 @@ impl InodeMap {
             return Err(lx::Error::ENOSPC);
         }
 
-        match Self::dedup_entry(&mut self.inodes_by_key, &inode) {
+        let path = inode.clone_path()?;
+        match Self::dedup_entry(&mut self.inodes_by_key, &inode, &path) {
             Entry::Occupied(entry) => {
                 self.inodes_by_node_id.release_reservation(reservation);
-                let new_path = inode.clone_path();
                 let (existing, existing_node_id) = entry.get();
-                existing.lookup(new_path);
+                existing.lookup(path);
                 Ok((Arc::clone(existing), *existing_node_id))
             }
             Entry::Vacant(entry) => {
@@ -991,8 +1017,9 @@ impl InodeMap {
     fn dedup_entry<'a>(
         inodes_by_key: &'a mut HashMap<DedupKey, (Arc<VirtioFsInode>, u64)>,
         inode: &VirtioFsInode,
+        path: &Path,
     ) -> Entry<'a, DedupKey, (Arc<VirtioFsInode>, u64)> {
-        let key = inode.dedup_key();
+        let key = inode.dedup_key(path);
         if inodes_by_key
             .get(&key)
             .is_some_and(|(existing, _)| existing.file_type() != inode.file_type())
@@ -1009,19 +1036,51 @@ impl InodeMap {
         };
         // Only drop the by-key entry if it still points at THIS node: on
         // path-keyed volumes the path may have been repointed to a newer inode
-        // (via delete+recreate or `evict_dedup_key`), which must not be lost.
-        if let Entry::Occupied(entry) = self.inodes_by_key.entry(inode.dedup_key()) {
-            if entry.get().1 == node_id {
-                entry.remove();
+        // (via delete+recreate or a type-replacing insert), which must not be
+        // lost.
+        let mut remove = |key| {
+            if let Entry::Occupied(entry) = self.inodes_by_key.entry(key) {
+                if entry.get().1 == node_id {
+                    entry.remove();
+                }
             }
+        };
+        if inode.volume.supports_stable_file_id() {
+            remove(DedupKey::Ino(inode.volume_id(), inode.inode_nr()));
+        } else {
+            inode.for_each_path(|path| remove(inode.dedup_key(path)));
         }
     }
 
-    /// Detach a dedup entry so a later lookup gets a fresh node id instead of
-    /// aliasing a removed, renamed, or type-replaced file. The inode stays in
-    /// `inodes_by_node_id` for any live fd or watch.
-    pub fn evict_dedup_key(&mut self, key: &DedupKey) {
-        self.inodes_by_key.remove(key);
+    /// Rewrite both views of the namespace from the same host operation.
+    fn update_paths(&mut self, volume: &VirtioFsVolume, change: impl Fn(&Path) -> AliasChange) {
+        for inode in self.inodes_by_node_id.values.values() {
+            if inode.volume_id() == volume.id() {
+                inode.update_paths(&change);
+            }
+        }
+
+        if !volume.supports_stable_file_id() {
+            // Transform only live dedup keys: rebuilding from every node could
+            // resurrect a stale key that was evicted by a type replacement.
+            let mut moved = Vec::new();
+            self.inodes_by_key.retain(|key, entry| {
+                if let DedupKey::Path(id, path) = key {
+                    if *id == volume.id() {
+                        match change(path) {
+                            AliasChange::Keep => {}
+                            AliasChange::Remove => return false,
+                            AliasChange::Move(to) => {
+                                moved.push((DedupKey::Path(*id, to), entry.clone()));
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            });
+            self.inodes_by_key.extend(moved);
+        }
     }
 
     /// Clears the map, preserving the root inode.
@@ -1051,7 +1110,7 @@ impl InodeMap {
 
         // Rebuild the dedup map with just the root.
         self.inodes_by_key.clear();
-        let key = root_inode.dedup_key();
+        let key = root_inode.dedup_key(Path::new(""));
         self.inodes_by_key.insert(key, (root_inode, FUSE_ROOT_ID));
     }
 }
@@ -1072,7 +1131,7 @@ mod tests {
     use zerocopy::FromZeros;
     use zerocopy::IntoBytes;
 
-    fn request(node_id: u64) -> Request {
+    pub(super) fn request(node_id: u64) -> Request {
         let header = fuse_in_header {
             len: (size_of::<fuse_in_header>() + 2) as u32,
             opcode: FUSE_LOOKUP,
