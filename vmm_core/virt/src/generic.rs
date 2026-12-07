@@ -892,6 +892,12 @@ impl NeedsYield {
         !self.yield_requested.swap(true, Ordering::Release)
     }
 
+    /// Returns whether `request_yield` has been called since the last call to
+    /// `maybe_yield`.
+    pub fn is_yield_requested(&self) -> bool {
+        self.yield_requested.load(Ordering::Acquire)
+    }
+
     /// Yields execution to the executor if `request_yield` has been called
     /// since the last call to `maybe_yield`.
     pub async fn maybe_yield(&self) {

@@ -323,9 +323,11 @@ Syntax: type=N,key=value[,key=value...]
 Unset keys use the loader's built-in default identity. Repeat --smbios to set
 fields across multiple structure types.
 
-OpenVMM Linux direct boot supports all listed fields. OpenHCL Linux direct
-boot and UEFI boot support Type 1 fields only. PCAT boot supports only Type 1
-`serial` and `uuid`. Unsupported fields are rejected with an error.
+OpenVMM Linux direct boot supports the Type 0 and Type 1 fields. UEFI boot
+supports the Type 1 and Type 4 fields; OpenHCL Linux direct boot, Type 1 only.
+PCAT boot supports only Type 1 `serial` and `uuid`. Unsupported fields are
+rejected with an error, except that OpenHCL Linux direct boot ignores the
+Type 4 fields.
 
 Type 0 (BIOS Information):
     vendor=<STRING>          BIOS vendor
@@ -343,11 +345,16 @@ Type 1 (System Information):
     sku=<STRING>             SKU number (product_sku)
     family=<STRING>          product family (product_family)
 
+Type 4 (Processor Information):
+    version=<STRING>         processor version. On macOS UEFI boot, defaults
+                             to the host CPU brand string.
+
 Examples:
     --smbios type=1,manufacturer=Contoso,product="Virtual Machine"
     --smbios type=1,uuid=12345678-9abc-def0-1234-56789abcdef0
     --smbios type=1,uuid=random
-    --smbios type=0,vendor=Contoso,version=1.0"#
+    --smbios type=0,vendor=Contoso,version=1.0
+    --smbios type=4,version="Contoso CPU""#
     )]
     pub smbios: Vec<SmbiosCli>,
 
@@ -678,7 +685,11 @@ options:
     #[clap(long, default_value = "auto", value_parser = parse_x2apic)]
     pub x2apic: X2ApicConfig,
 
-    /// configure PCIe MSI controller for aarch64 (auto | its | v2m)
+    /// configure PCIe MSI controller for aarch64 (auto | its | v2m[:<count>])
+    ///
+    /// `v2m:<count>` reserves `<count>` SPIs for GICv2m MSIs instead of the
+    /// default 64. Windows drivers can reserve every MSI-X entry a device
+    /// advertises, so size the pool for all PCIe devices and root ports.
     #[cfg(guest_arch = "aarch64")]
     #[clap(long, default_value = "auto")]
     pub gic_msi: GicMsiCli,
@@ -2025,6 +2036,16 @@ pub struct SmbiosCli {
     pub bios: SmbiosBiosCli,
     /// Type 1 (System Information) overrides.
     pub system: SmbiosSystemCli,
+    /// Type 4 (Processor Information) overrides.
+    pub processor: SmbiosProcessorCli,
+}
+
+/// SMBIOS Type 4 (Processor Information) overrides parsed from a
+/// `--smbios type=4,…` argument. Field names mirror `SmbiosProcessorOverrides`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, vmm_cli::KeyValueArgs)]
+pub struct SmbiosProcessorCli {
+    /// Processor version (`version`).
+    pub version: Option<String>,
 }
 
 /// Set an override slot, erroring if it is already set.
@@ -2056,6 +2077,10 @@ impl SmbiosCli {
                     family,
                     uuid,
                 },
+            processor:
+                SmbiosProcessorCli {
+                    version: processor_version,
+                },
         } = other;
         merge_smbios_field(&mut self.bios.vendor, vendor, 0, "vendor")?;
         merge_smbios_field(&mut self.bios.version, bios_version, 0, "version")?;
@@ -2073,6 +2098,7 @@ impl SmbiosCli {
         merge_smbios_field(&mut self.system.sku_number, sku_number, 1, "sku")?;
         merge_smbios_field(&mut self.system.family, family, 1, "family")?;
         merge_smbios_field(&mut self.system.uuid, uuid, 1, "uuid")?;
+        merge_smbios_field(&mut self.processor.version, processor_version, 4, "version")?;
         Ok(())
     }
 }
@@ -2130,7 +2156,11 @@ fn parse_smbios(s: &str) -> anyhow::Result<SmbiosCli> {
             system: rest.parse()?,
             ..Default::default()
         },
-        other => anyhow::bail!("unsupported smbios type '{other}' (expected 0 or 1)"),
+        4 => SmbiosCli {
+            processor: rest.parse()?,
+            ..Default::default()
+        },
+        other => anyhow::bail!("unsupported smbios type '{other}' (expected 0, 1, or 4)"),
     })
 }
 
@@ -3347,7 +3377,7 @@ pub enum Vtl0LateMapPolicyCli {
 }
 
 /// PCIe MSI controller selection for aarch64.
-#[derive(Debug, Copy, Clone, Default, ValueEnum)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub enum GicMsiCli {
     /// Use ITS when available, fall back to GICv2m.
     #[default]
@@ -3355,7 +3385,35 @@ pub enum GicMsiCli {
     /// Force GICv3 ITS (LPI-based MSIs).
     Its,
     /// Force GICv2m (SPI-based MSIs).
-    V2m,
+    V2m {
+        /// The number of SPIs to reserve for MSIs, or `None` for the
+        /// platform default.
+        spi_count: Option<u32>,
+    },
+}
+
+impl FromStr for GicMsiCli {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let r = match s {
+            "auto" => Self::Auto,
+            "its" => Self::Its,
+            "v2m" => Self::V2m { spi_count: None },
+            _ => {
+                let count = s
+                    .strip_prefix("v2m:")
+                    .ok_or("expected auto, its, v2m, or v2m:<count>")?;
+                let spi_count = count
+                    .parse::<std::num::NonZeroU32>()
+                    .map_err(|_| format!("invalid GICv2m SPI count: {count:?}"))?;
+                Self::V2m {
+                    spi_count: Some(spi_count.get()),
+                }
+            }
+        };
+        Ok(r)
+    }
 }
 
 #[derive(Debug, Copy, Clone, ValueEnum)]
@@ -4292,6 +4350,26 @@ mod tests {
                     | (ProvisionCondition::OnFailure, ProvisionCondition::OnFailure)
                     | (ProvisionCondition::Single, ProvisionCondition::Single)
             ));
+        }
+    }
+
+    #[test]
+    fn test_parse_gic_msi() {
+        for (arg, expected) in [
+            ("auto", GicMsiCli::Auto),
+            ("its", GicMsiCli::Its),
+            ("v2m", GicMsiCli::V2m { spi_count: None }),
+            (
+                "v2m:128",
+                GicMsiCli::V2m {
+                    spi_count: Some(128),
+                },
+            ),
+        ] {
+            assert_eq!(arg.parse::<GicMsiCli>().unwrap(), expected, "{arg}");
+        }
+        for arg in ["", "v2m:", "v2m:0", "v2m:-1", "v2m:x", "its:4", "v2m128"] {
+            assert!(arg.parse::<GicMsiCli>().is_err(), "{arg}");
         }
     }
 
@@ -6006,7 +6084,8 @@ mod tests {
 
     #[test]
     fn test_smbios_version_disambiguated_by_type() {
-        // `version` belongs to BIOS under type=0 and System under type=1.
+        // `version` belongs to BIOS under type=0, System under type=1, and
+        // Processor under type=4.
         let bios = parse_smbios("type=0,version=1.0").unwrap();
         assert_eq!(bios.bios.version.as_deref(), Some("1.0"));
         assert_eq!(bios.system.version, None);
@@ -6014,6 +6093,11 @@ mod tests {
         let system = parse_smbios("type=1,version=2.0").unwrap();
         assert_eq!(system.system.version.as_deref(), Some("2.0"));
         assert_eq!(system.bios.version, None);
+
+        let processor = parse_smbios("type=4,version=Contoso CPU").unwrap();
+        assert_eq!(processor.processor.version.as_deref(), Some("Contoso CPU"));
+        assert_eq!(processor.system.version, None);
+        assert!(parse_smbios("type=4,vendor=Contoso").is_err());
     }
 
     #[test]
@@ -6046,6 +6130,9 @@ mod tests {
         merged
             .merge(parse_smbios("type=1,manufacturer=M,family=F").unwrap())
             .unwrap();
+        merged
+            .merge(parse_smbios("type=4,version=Contoso CPU").unwrap())
+            .unwrap();
         assert_eq!(
             merged,
             SmbiosCli {
@@ -6057,6 +6144,9 @@ mod tests {
                     manufacturer: Some("M".to_string()),
                     family: Some("F".to_string()),
                     ..Default::default()
+                },
+                processor: SmbiosProcessorCli {
+                    version: Some("Contoso CPU".to_string()),
                 },
             }
         );

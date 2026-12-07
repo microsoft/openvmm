@@ -27,6 +27,8 @@ pub struct SmbiosConfig {
     pub bios: SmbiosBiosOverrides,
     /// Type 1 (System Information) overrides.
     pub system: SmbiosSystemOverrides,
+    /// Type 4 (Processor Information) overrides.
+    pub processor: SmbiosProcessorOverrides,
 }
 
 /// SMBIOS Type 0 (BIOS Information) overrides. `None` = use the loader default.
@@ -62,4 +64,12 @@ pub struct SmbiosSystemOverrides {
     /// System UUID (the VM's BIOS GUID). Stored as raw mixed-endian EFI GUID
     /// bytes when delivered to the guest.
     pub uuid: Guid,
+}
+
+/// SMBIOS Type 4 (Processor Information) overrides. `None` = use the loader
+/// default.
+#[derive(Debug, Clone, Default, MeshPayload)]
+pub struct SmbiosProcessorOverrides {
+    /// Processor version string.
+    pub version: Option<String>,
 }

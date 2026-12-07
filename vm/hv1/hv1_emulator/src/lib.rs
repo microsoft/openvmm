@@ -14,6 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+use hvdef::HvFeatures;
+use hvdef::HvPartitionPrivilege;
+
 pub mod cpuid;
 pub mod hv;
 pub mod hypercall;
@@ -21,6 +24,20 @@ pub mod message_queues;
 pub mod pages;
 pub mod synic;
 pub mod x86;
+
+/// The partition privileges that this emulator supports.
+pub const SUPPORTED_PRIVILEGES: HvPartitionPrivilege = HvPartitionPrivilege::new()
+    .with_access_partition_reference_counter(true)
+    .with_access_hypercall_msrs(true)
+    .with_access_vp_index(true)
+    .with_access_synic_msrs(true)
+    .with_access_synthetic_timer_msrs(true)
+    .with_access_partition_reference_tsc(true);
+
+/// The hypervisor features that this emulator supports.
+pub const SUPPORTED_FEATURES: HvFeatures = HvFeatures::new()
+    .with_privileges(SUPPORTED_PRIVILEGES)
+    .with_direct_synthetic_timers(true);
 
 /// Trait for requesting an interrupt.
 pub trait RequestInterrupt {

@@ -108,12 +108,22 @@ unsafe extern "C" {
     /// Apple `hv_vcpu.h`: reads the offset in
     /// `CNTVCT_EL0 = mach_absolute_time() - offset`.
     pub fn hv_vcpu_get_vtimer_offset(vcpu: u64, vtimer_offset: *mut u64) -> HvfResult;
+    /// Apple `hv_vcpu.h`: sets the offset in
+    /// `CNTVCT_EL0 = mach_absolute_time() - offset`.
+    pub fn hv_vcpu_set_vtimer_offset(vcpu: u64, vtimer_offset: u64) -> HvfResult;
 }
 
 #[link(name = "System")]
 unsafe extern "C" {
     pub fn mach_absolute_time() -> u64;
+    /// Apple `time.h`: returns the value of clock `clock_id` in nanoseconds,
+    /// or zero on failure.
+    pub fn clock_gettime_nsec_np(clock_id: u32) -> u64;
 }
+
+/// Apple `time.h`: the clock that measures the CPU time the calling thread has
+/// used.
+pub const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
 
 open_enum! {
     pub enum HvMemoryFlags: u64 {
