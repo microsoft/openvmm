@@ -6401,6 +6401,7 @@ dependencies = [
  "pal_async",
  "sparse_mmap",
  "tempfile",
+ "test_with_tracing",
  "tracing",
  "vm_resource",
 ]
