@@ -10146,8 +10146,11 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chipset_device",
+ "futures",
  "guestmem",
  "inspect",
+ "mesh",
  "pal_async",
  "pal_event",
  "socket2",
