@@ -467,14 +467,22 @@ impl SparseMapping {
     /// that's smaller or equal to `len`, so that large mappings can back large
     /// pages. When an explicit `address` is provided the caller controls
     /// placement, so no additional alignment requirement is imposed.
+    ///
+    /// `address` is a virtual address in the remote process, not a pointer in
+    /// the current process.
     pub fn new_remote(
         process: Process,
-        address: Option<*mut c_void>,
+        address: Option<usize>,
         len: usize,
         minimum_alignment: usize,
     ) -> Result<Self, Error> {
         let alignment = crate::reservation_alignment(len, minimum_alignment)?;
-        Self::new_inner(Some(process), address, len, alignment)
+        Self::new_inner(
+            Some(process),
+            address.map(std::ptr::without_provenance_mut),
+            len,
+            alignment,
+        )
     }
 
     fn new_inner(
@@ -1346,13 +1354,8 @@ mod tests {
         sparse.map_file(0, 0x10000, &shmem, 0, true).unwrap();
 
         let process_addr = pal::windows::process::empty_process().unwrap();
-        let sparse_addr = SparseMapping::new_remote(
-            process_addr.process,
-            Some(0x100000 as *mut std::ffi::c_void),
-            0x100000,
-            1,
-        )
-        .unwrap();
+        let sparse_addr =
+            SparseMapping::new_remote(process_addr.process, Some(0x100000), 0x100000, 1).unwrap();
         sparse_addr.map_file(0, 0x10000, &shmem, 0, true).unwrap();
     }
 

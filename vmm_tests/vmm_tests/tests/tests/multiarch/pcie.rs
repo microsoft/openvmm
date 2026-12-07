@@ -495,16 +495,21 @@ async fn pcie_acpi_eject(
         .into_resource();
         vm.add_pcie_device(PORT.into(), endpoint).await?;
 
+        // The block device node can appear before the disk accepts I/O.
+        let read_disk = cmd!(
+            sh,
+            "dd if=/dev/vda of=/dev/null bs=512 count=1 iflag=direct"
+        );
         for _ in 0..60 {
-            if cmd!(sh, "test -b /dev/vda").run().await.is_ok() {
+            if read_disk.run().await.is_ok() {
                 break;
             }
             timer.sleep(Duration::from_millis(250)).await;
         }
-        cmd!(sh, "test -b /dev/vda")
+        read_disk
             .run()
             .await
-            .context("virtio-blk did not appear after ACPI Bus Check")?;
+            .context("virtio-blk did not become ready after ACPI Bus Check")?;
         let attached = parse_guest_pci_devices(os_flavor, &agent).await?;
         assert_eq!(attached.len(), initial.len() + 1);
         assert!(attached.iter().any(|d| d.vendor_id == 0x1af4));

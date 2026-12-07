@@ -138,6 +138,7 @@ fn validate_parent_path(path: String) -> Result<Option<String>, InvalidFormatRea
 }
 
 /// Parameters for creating a new VHDX file.
+#[derive(Default)]
 pub struct CreateParams {
     /// Virtual disk size in bytes. Must be a multiple of `logical_sector_size`
     /// and at most 64 TiB.
@@ -170,22 +171,6 @@ pub struct CreateParams {
 
     /// Page 83 SCSI identifier. If zero GUID, a random one will be generated.
     pub page_83_data: Guid,
-}
-
-impl Default for CreateParams {
-    fn default() -> Self {
-        Self {
-            disk_size: 0,
-            block_size: 0,
-            logical_sector_size: 0,
-            physical_sector_size: 0,
-            disk_type: DiskType::Dynamic,
-            block_alignment: 0,
-            create_incomplete: false,
-            data_write_guid: Guid::ZERO,
-            page_83_data: Guid::ZERO,
-        }
-    }
 }
 
 /// Integer ceiling division (a / b, rounded up). Panics if b == 0.

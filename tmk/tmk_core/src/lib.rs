@@ -105,8 +105,8 @@ fn entry(input: &tmk_protocol::StartInput) -> ! {
     let tests = unsafe {
         core::slice::from_raw_parts(
             core::ptr::from_ref(&__start_tmk_tests).cast::<TestDescriptor>(),
-            (core::ptr::from_ref(&__stop_tmk_tests) as usize
-                - core::ptr::from_ref(&__start_tmk_tests) as usize)
+            (core::ptr::from_ref(&__stop_tmk_tests).addr()
+                - core::ptr::from_ref(&__start_tmk_tests).addr())
                 / size_of::<TestDescriptor>(),
         )
     };

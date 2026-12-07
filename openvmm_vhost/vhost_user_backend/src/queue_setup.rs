@@ -45,12 +45,6 @@ struct QueueAddrs {
     used_addr: u64,
 }
 
-impl Default for QueueSetup {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl QueueSetup {
     /// Create a new queue setup in the initial (inactive) state.
     pub fn new() -> Self {
