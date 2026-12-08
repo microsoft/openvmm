@@ -38,6 +38,7 @@
 
 pub mod loopback;
 pub mod null;
+pub mod quiesce;
 pub mod resolve;
 pub mod tests;
 
@@ -219,6 +220,25 @@ pub trait Queue: Send + InspectMut {
     fn tx_poll(&mut self, pool: &mut dyn BufferAccess, done: &mut [TxId])
     -> Result<usize, TxError>;
 
+    /// Stops host RX admission and finishes work already accepted by this queue.
+    ///
+    /// On success, the returned counts describe the completions available through
+    /// [`Queue::rx_poll`] and [`Queue::tx_poll`]. Apart from these completion
+    /// IDs, the queue must not retain any buffer IDs or guest-memory segments.
+    /// To keep this boundary stable, the frontend must stop submitting TX.
+    async fn quiesce(
+        &mut self,
+        _pool: &mut dyn BufferAccess,
+    ) -> anyhow::Result<quiesce::QueueQuiesceResult> {
+        anyhow::bail!("network queue does not support quiesce")
+    }
+
+    /// Resumes host RX admission after a rolled-back quiesce transaction.
+    /// The frontend must repost any unused RX buffers it wants the queue to use.
+    fn resume(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Get queue statistics
     fn queue_stats(&self) -> Option<&dyn BackendQueueStats> {
         None // Default implementation - not all queues implement stats
@@ -235,7 +255,7 @@ pub trait Queue: Send + InspectMut {
 /// to [`Queue`] methods. This means no `Arc`/`Mutex` is needed
 /// between the frontend and backend for buffer access—the borrow
 /// checker enforces exclusive access statically.
-pub trait BufferAccess {
+pub trait BufferAccess: Send {
     /// The associated guest memory accessor.
     fn guest_memory(&self) -> &GuestMemory;
 
