@@ -1042,6 +1042,77 @@ mod tests {
     }
 
     #[test]
+    fn msix_save_preserves_runtime_masked_pending() {
+        for global_enabled in [false, true] {
+            let connection = MsiConnection::new();
+            let controller = TestPciInterruptController::new();
+            connection.connect(controller.signal_msi());
+            let (mut source, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+            write_cap_u32(&mut cap, 0, u32::from(global_enabled) << 31);
+            source.write_u32(0, 0xfee00000);
+            source.write_u32(8, 0x42);
+            source.write_u32(12, u32::from(global_enabled));
+            source.interrupt(0).unwrap().deliver();
+            assert_eq!(controller.get_next_interrupt(), None);
+
+            let saved = cap.save().unwrap();
+            let (mut restored, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+            cap.restore(saved).unwrap();
+            assert_eq!(restored.read_u32(16), 1);
+            if global_enabled {
+                restored.write_u32(12, 0);
+            } else {
+                write_cap_u32(&mut cap, 0, 0x80000000);
+            }
+            assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x42)));
+            assert_eq!(controller.get_next_interrupt(), None);
+            assert_eq!(restored.read_u32(16), 0);
+        }
+    }
+
+    #[test]
+    fn msix_restore_discards_newer_pending() {
+        let connection = MsiConnection::new();
+        let controller = TestPciInterruptController::new();
+        connection.connect(controller.signal_msi());
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        msix.write_u32(0, 0xfee00000);
+        msix.write_u32(8, 0x42);
+        let saved = cap.save().unwrap();
+        let interrupt = msix.interrupt(0).unwrap();
+        interrupt.deliver();
+
+        cap.restore(saved).unwrap();
+        msix.write_u32(12, 0);
+        assert_eq!(controller.get_next_interrupt(), None);
+        assert_eq!(msix.read_u32(16), 0);
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x42)));
+    }
+
+    #[test]
+    fn msix_restore_disables_newer_delivery() {
+        let connection = MsiConnection::new();
+        let controller = TestPciInterruptController::new();
+        connection.connect(controller.signal_msi());
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+        let saved = cap.save().unwrap();
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        msix.write_u32(0, 0xfee00000);
+        msix.write_u32(8, 0x42);
+        msix.write_u32(12, 0);
+        let interrupt = msix.interrupt(0).unwrap();
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x42)));
+
+        cap.restore(saved).unwrap();
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), None);
+        assert_eq!(msix.read_u32(16), 1);
+    }
+
+    #[test]
     fn msix_restore_rejects_wrong_vector_count_without_changes() {
         let msi_conn = MsiConnection::new();
         let (mut msix, mut cap) = MsixEmulator::new(2, 1, &msi_conn.target());

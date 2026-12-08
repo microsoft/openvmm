@@ -1046,6 +1046,19 @@ async fn pci_restore_tx_notification_survives_resave_and_vector_mask(driver: Def
             q.common.queue_state = states[i];
             q.msix_vector = if i == 1 { VECTOR } else { 1 };
         }
+        drop(transport);
+        let fresh = TestHarness::new(&driver);
+        let mut transport = VirtioPciDevice::new(
+            Box::new(fresh.device),
+            fresh.control,
+            &driver,
+            harness.mem.clone(),
+            PciInterruptModel::Msix(&connection.target()),
+            None,
+            &mut ExternallyManagedMmioIntercepts,
+            None,
+        )
+        .unwrap();
         transport.restore(saved).await.unwrap();
         assert_eq!(harness.mem.read_plain::<u16>(TX_USED_ADDR + 2).unwrap(), 1);
         assert!(
@@ -1105,6 +1118,7 @@ async fn transport_restore_rejects_missing_cursors_and_bad_tx_synchronously(driv
         0x1000,
     )
     .unwrap();
+    let mut inactive = transport.save().await.unwrap();
     let err = restore_transport(
         &mut transport,
         VirtioDeviceFeatures::new(),
@@ -1113,8 +1127,8 @@ async fn transport_restore_rejects_missing_cursors_and_bad_tx_synchronously(driv
     .await
     .unwrap_err();
     assert!(format!("{:#}", anyhow::Error::new(err)).contains("no saved progress"));
+    assert!(transport.save().await.is_err());
     // Inactive, configured queues may legitimately have no saved progress.
-    let mut inactive = transport.save().await.unwrap();
     inactive.common.device_status = 0;
     inactive.queues[1].common.enable = true;
     inactive.queues[1].common.queue_state = None;
@@ -1136,6 +1150,67 @@ async fn transport_restore_rejects_missing_cursors_and_bad_tx_synchronously(driv
     .unwrap_err();
     assert!(format!("{:#}", anyhow::Error::new(err)).contains("no longer available"));
     assert!(harness.queue_handle_rx.try_recv().is_err());
+}
+
+#[async_test]
+async fn failed_tx_restore_blocks_save_and_activation(driver: DefaultDriver) {
+    use vmcore::device_state::ChangeDeviceState;
+    use vmcore::line_interrupt::LineInterrupt;
+    use vmcore::save_restore::{AsyncSaveRestore, SavedStateBlob};
+
+    let mut harness = TestHarness::new(&driver);
+    let mut transport = virtio::transport::VirtioMmioDevice::new(
+        Box::new(harness.device),
+        harness.control,
+        &driver,
+        harness.mem.clone(),
+        LineInterrupt::detached(),
+        None,
+        0,
+        0x1000,
+    )
+    .unwrap();
+    restore_transport(
+        &mut transport,
+        VirtioDeviceFeatures::new(),
+        &[Some(QueueState::default()); 2],
+    )
+    .await
+    .unwrap();
+    let good = SavedStateBlob::new(transport.save().await.unwrap());
+    let error = restore_transport(
+        &mut transport,
+        VirtioDeviceFeatures::new(),
+        &[
+            Some(QueueState::default()),
+            Some(QueueState {
+                avail_index: 1,
+                used_index: 0,
+            }),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{:#}", anyhow::Error::new(error)).contains("no longer available"));
+    assert!(transport.save().await.is_err());
+    transport.start();
+    transport.stop().await;
+    assert!(harness.queue_handle_rx.try_recv().is_err());
+    assert!(transport.save().await.is_err());
+
+    transport.restore(good.parse().unwrap()).await.unwrap();
+    transport.save().await.unwrap();
+    transport.start();
+    mesh::CancelContext::new()
+        .with_timeout(Duration::from_secs(5))
+        .until_cancelled(harness.queue_handle_rx.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(transport.save().await.is_err());
+    transport.stop().await;
+    transport.reset().await;
+    transport.save().await.unwrap();
 }
 
 #[async_test]

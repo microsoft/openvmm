@@ -4,6 +4,7 @@
 //! Shared virtio transport core — state and logic common to PCI and MMIO.
 
 use super::StalledIo;
+use super::saved_state::VirtioRestoreError;
 use super::task::DeviceCommand;
 use super::task::DeviceRunner;
 use super::task::DeviceTask;
@@ -448,6 +449,18 @@ impl VirtioTransportCore {
         if self.device_task.is_running() {
             return;
         }
+        if let Err(err) = self
+            .device_task
+            .state()
+            .expect("device state exists")
+            .activation_ready()
+        {
+            tracelimit::error_ratelimited!(
+                error = &err as &dyn std::error::Error,
+                "virtio start rejected after incomplete restore"
+            );
+            return;
+        }
         if self.device_status.driver_ok() {
             let features = self.driver_feature;
             let mut queues = Vec::new();
@@ -556,6 +569,14 @@ impl VirtioTransportCore {
         if !self.supports_save_restore {
             return Err(SaveError::NotSupported);
         }
+        if self.device_task.is_running() {
+            return Err(SaveError::Other(VirtioRestoreError::DeviceRunning.into()));
+        }
+        self.device_task
+            .state()
+            .expect("device state exists")
+            .activation_ready()
+            .map_err(|err| SaveError::Other(err.into()))?;
         let (status, config_notify_pending) = self.control.snapshot(self.device_status);
         let cursor = self.config_cursor.lock();
         Ok(super::saved_state::state::CommonSavedState {
@@ -583,6 +604,30 @@ impl VirtioTransportCore {
         }
     }
 
+    /// Check eligibility and mark restore incomplete before either transport mutates state.
+    pub fn begin_restore(&mut self) -> Result<(), RestoreError> {
+        if !self.supports_save_restore {
+            return Err(RestoreError::SavedStateNotSupported);
+        }
+        if self.device_task.is_running() {
+            return Err(RestoreError::Other(
+                VirtioRestoreError::DeviceRunning.into(),
+            ));
+        }
+        self.device_task
+            .state_mut()
+            .expect("device state exists")
+            .prepare_restore();
+        Ok(())
+    }
+
+    pub fn complete_restore(&mut self) {
+        self.device_task
+            .state_mut()
+            .expect("device state exists")
+            .complete_restore();
+    }
+
     /// Restore the transport-agnostic portion of the common configuration.
     ///
     /// Validates the saved state, then restores feature negotiation, queue
@@ -596,14 +641,7 @@ impl VirtioTransportCore {
         queue_states: impl Iterator<Item = (super::saved_state::state::CommonQueueState, u16)>,
         saved_queue_count: usize,
     ) -> Result<(), RestoreError> {
-        if !self.supports_save_restore {
-            return Err(RestoreError::SavedStateNotSupported);
-        }
-        if self.device_task.is_running() {
-            return Err(RestoreError::Other(anyhow::anyhow!(
-                "virtio device must be stopped before restore"
-            )));
-        }
+        let task = self.device_task.state_mut().expect("device state exists");
 
         let queue_items: Vec<_> = queue_states.collect();
 
@@ -626,7 +664,6 @@ impl VirtioTransportCore {
         self.queue_select = common.queue_select;
 
         let status = VirtioDeviceStatus::from(common.device_status);
-        let task = self.device_task.state_mut().expect("device state exists");
         let device = task
             .restore_features(
                 self.device_status.features_ok() || self.device_status.driver_ok(),

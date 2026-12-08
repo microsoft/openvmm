@@ -8,6 +8,7 @@
 //! parked.
 
 use super::core::ConfigCursor;
+use super::saved_state::VirtioRestoreError;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
 use crate::queue::QueueState;
@@ -199,7 +200,14 @@ pub struct DeviceTask {
     interrupts: Arc<[MsixInterrupt]>,
     max_queues: u16,
     paused: bool,
-    restoring: bool,
+    restore: RestoreState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreState {
+    None,
+    Preparing,
+    Pending,
 }
 
 impl DeviceTask {
@@ -216,8 +224,12 @@ impl DeviceTask {
             cursor,
             interrupts: interrupts.into(),
             paused: false,
-            restoring: false,
+            restore: RestoreState::None,
         }
+    }
+
+    pub fn prepare_restore(&mut self) {
+        self.restore = RestoreState::Preparing;
     }
 
     pub fn set_shared_memory_address(&mut self, address: Option<u64>) {
@@ -229,7 +241,6 @@ impl DeviceTask {
         previously_negotiated: bool,
         features: Option<VirtioDeviceFeatures>,
     ) -> anyhow::Result<&mut dyn DynVirtioDevice> {
-        self.restoring = true;
         // Discard retained queues without publishing completions into restored
         // RAM. A reset after replaying features would erase that negotiation.
         if std::mem::take(&mut self.paused) || (previously_negotiated && features.is_none()) {
@@ -241,8 +252,32 @@ impl DeviceTask {
         Ok(&mut *self.device)
     }
 
+    pub fn complete_restore(&mut self) {
+        assert!(self.restore == RestoreState::Preparing);
+        self.restore = RestoreState::Pending;
+    }
+
+    pub fn activation_ready(&self) -> Result<(), VirtioRestoreError> {
+        if self.restore == RestoreState::Preparing {
+            return Err(VirtioRestoreError::IncompleteRestore);
+        }
+        Ok(())
+    }
+
+    fn begin_activation(&mut self) -> Result<(), VirtioRestoreError> {
+        self.activation_ready()?;
+        self.restore = RestoreState::None;
+        Ok(())
+    }
+
     async fn enable(&mut self, params: EnableParams) -> TransportStateResult {
-        self.restoring = false;
+        if let Err(err) = self.begin_activation() {
+            tracelimit::error_ratelimited!(
+                error = &err as &dyn std::error::Error,
+                "virtio activation rejected after incomplete restore"
+            );
+            return TransportStateResult::FeaturesRejected;
+        }
         if params.accept_features
             && let Err(err) = self.device.accept_features(params.features).await
         {
@@ -289,7 +324,7 @@ impl DeviceTask {
     }
 
     async fn start(&mut self, params: StartParams) -> anyhow::Result<()> {
-        self.restoring = false;
+        self.begin_activation()?;
         if std::mem::take(&mut self.paused) {
             self.device.resume().await;
             self.device.start_device();
@@ -318,7 +353,7 @@ impl DeviceTask {
         // A paused device owns live work from the pre-snapshot execution.
         // Reset must discard it, not complete it into memory that will be used
         // with restored cursors (including in-place save/reset/restore).
-        if !self.paused && !self.restoring {
+        if !self.paused && self.restore == RestoreState::None {
             self.stop_all_queues().await;
         }
         self.device.reset().await;
@@ -326,7 +361,7 @@ impl DeviceTask {
             std::future::poll_fn(|cx| interrupt.poll_mapping(cx)).await;
         }
         self.paused = false;
-        self.restoring = false;
+        self.restore = RestoreState::None;
     }
 
     pub async fn teardown(mut self) {

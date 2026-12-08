@@ -445,6 +445,7 @@ mod saved_state {
             &mut self,
             state: Self::SavedState,
         ) -> Result<(), vmcore::save_restore::RestoreError> {
+            self.core.begin_restore()?;
             let saved_queue_count = state.queues.len();
             self.core
                 .restore_common(
@@ -462,6 +463,7 @@ mod saved_state {
                 is.interrupt.set_level(is.status != 0);
             }
 
+            self.core.complete_restore();
             Ok(())
         }
     }
