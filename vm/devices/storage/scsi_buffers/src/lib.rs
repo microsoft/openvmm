@@ -71,15 +71,6 @@ pub struct AtomicIoVec {
     pub len: usize,
 }
 
-impl Default for AtomicIoVec {
-    fn default() -> Self {
-        Self {
-            address: std::ptr::null(),
-            len: 0,
-        }
-    }
-}
-
 impl From<&'_ [AtomicU8]> for AtomicIoVec {
     fn from(p: &'_ [AtomicU8]) -> Self {
         Self {
@@ -109,7 +100,7 @@ unsafe impl Sync for AtomicIoVec {}
 
 /// Wrapper around an &[AtomicU8] guaranteed to be ABI compatible with the
 /// `iovec` type on Linux.
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone)]
 #[repr(transparent)]
 pub struct IoBuffer<'a> {
     io_vec: AtomicIoVec,

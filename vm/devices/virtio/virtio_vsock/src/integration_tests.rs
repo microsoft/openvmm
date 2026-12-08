@@ -1061,10 +1061,9 @@ async fn config_returns_guest_cid(driver: DefaultDriver) {
     let tmp_dir = tempfile::tempdir().unwrap();
     let mut harness = TestHarness::new(&driver, tmp_dir);
 
-    let lo = harness.device.read_registers_u32(0).await;
-    let hi = harness.device.read_registers_u32(4).await;
-    let cid = lo as u64 | ((hi as u64) << 32);
-    assert_eq!(cid, GUEST_CID);
+    let mut bytes = [0xff; 8];
+    harness.device.read_config(0, &mut bytes).await;
+    assert_eq!(u64::from_le_bytes(bytes), GUEST_CID);
 }
 
 #[async_test]
