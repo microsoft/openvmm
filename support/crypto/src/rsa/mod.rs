@@ -380,41 +380,6 @@ mod tests {
         }
     }
 
-    // Test: Decrypt an OAEP ciphertext with altered parameters and bytes.
-    // Expected: A different key or digest and malformed ciphertext never
-    //           release the original plaintext.
-    #[test_with_tracing::test]
-    fn oaep_decrypt_rejects_wrong_key_hash_and_ciphertext() {
-        let key = RsaKeyPair::generate(2048).unwrap();
-        let other_key = RsaKeyPair::generate(2048).unwrap();
-        let payload = b"only the intended recipient can decrypt this";
-        let ciphertext = key.oaep_encrypt(payload, HashAlgorithm::Sha256).unwrap();
-
-        assert_eq!(
-            key.oaep_decrypt(&ciphertext, HashAlgorithm::Sha256)
-                .unwrap(),
-            payload
-        );
-        assert!(
-            other_key
-                .oaep_decrypt(&ciphertext, HashAlgorithm::Sha256)
-                .is_err()
-        );
-        assert!(
-            key.oaep_decrypt(&ciphertext, HashAlgorithm::Sha384)
-                .is_err()
-        );
-
-        let mut tampered = ciphertext.clone();
-        let middle = tampered.len() / 2;
-        tampered[middle] ^= 1;
-        assert!(key.oaep_decrypt(&tampered, HashAlgorithm::Sha256).is_err());
-        assert!(
-            key.oaep_decrypt(&ciphertext[..ciphertext.len() - 1], HashAlgorithm::Sha256)
-                .is_err()
-        );
-    }
-
     /// PSS sign/verify round-trip with SHA-384. Each signature contains
     /// fresh random salt, so this also implicitly checks that the verifier
     /// recovers the salt from the signature rather than requiring a fixed

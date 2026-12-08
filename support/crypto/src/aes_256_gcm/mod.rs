@@ -125,16 +125,10 @@ mod tests {
         let dec_plain = dec_ctx.cipher(&iv, &cipher, &tag).unwrap();
         assert_eq!(dec_plain, plain);
     }
-}
-
-#[cfg(test)]
-mod authentication_contract {
-    use super::*;
-    use test_with_tracing::test;
 
     // Test: Reuse cipher contexts across failed authentication and message boundaries.
     // Expected: Failure releases no plaintext and does not poison the next operation.
-    #[test]
+    #[test_with_tracing::test]
     fn reused_context_recovers_after_authentication_failure() {
         let aes = Aes256Gcm::new(&[0x41; 32]).unwrap();
         let mut encrypt = aes.encrypt().unwrap();
@@ -157,7 +151,7 @@ mod authentication_contract {
     // Test: Authenticate empty, partial-block, aligned and multi-block messages.
     // Expected: Original ciphertext decrypts exactly; modified tags, nonces,
     //       keys or ciphertext return errors instead of unauthenticated bytes.
-    #[test]
+    #[test_with_tracing::test]
     fn authenticated_decryption_rejects_modified_inputs() {
         let aes = Aes256Gcm::new(&[0x41; 32]).unwrap();
         let wrong_key = Aes256Gcm::new(&[0x42; 32]).unwrap();
