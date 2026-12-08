@@ -153,8 +153,7 @@ pub fn disable_udp_connreset(socket: &UdpSocket) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Returns `true` for per-datagram `recv_from` errors that should be skipped
-/// while continuing to drain the socket.
+/// Returns `true` for per-datagram receive errors that do not invalidate the socket.
 pub fn is_transient_udp_recv_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),

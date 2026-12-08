@@ -26,8 +26,11 @@ fn insert_socketless_flows(consomme: &mut Consomme, count: usize) {
     }
 }
 
-fn guest_addr(port: u16) -> SocketAddr {
-    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), port))
+fn guest_addr(port: u16) -> GuestAddr {
+    GuestAddr(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(10, 0, 0, 2),
+        port,
+    )))
 }
 
 #[pal_async::async_test]
