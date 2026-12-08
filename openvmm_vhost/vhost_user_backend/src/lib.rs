@@ -30,19 +30,24 @@ use crate::socket::VhostUserSocket;
 use anyhow::Context as _;
 use futures::FutureExt;
 use guestmem::GuestMemory;
-use pal_async::driver::Driver;
 use pal_async::driver::SpawnDriver;
 use pal_async::socket::PolledSocket;
 use pal_event::Event;
+use std::future::poll_fn;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::pin::pin;
 use unix_socket::ScmReceiver;
 use unix_socket::UnixListener;
+use unix_socket::UnixStream;
 use vhost_user_protocol::VHOST_USER_MAX_FDS;
 use virtio::DeviceTraits;
 use virtio::DynVirtioDevice;
+use virtio::VirtioDeviceControl;
 use virtio::queue::QueueState;
 use virtio::spec::VirtioDeviceFeatures;
+use virtio::transport::DeviceControlRequest;
+use virtio::transport::RemoteDeviceControl;
 use vmcore::interrupt::Interrupt;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
@@ -53,6 +58,7 @@ use zerocopy::IntoBytes;
 /// domain socket.
 pub struct VhostUserDeviceServer {
     device: Box<dyn DynVirtioDevice>,
+    control: RemoteDeviceControl,
     /// The guest memory passed to the device on queue start.
     guest_memory: GuestMemory,
     /// Region metadata for VA→GPA translation of vring addresses.
@@ -60,13 +66,21 @@ pub struct VhostUserDeviceServer {
 }
 
 impl VhostUserDeviceServer {
-    /// Create a new server wrapping the given device.
-    pub fn new(device: Box<dyn DynVirtioDevice>) -> Self {
-        Self {
+    /// Create a server using the same control that was supplied to the device.
+    pub fn new(
+        device: Box<dyn DynVirtioDevice>,
+        control: VirtioDeviceControl,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            device.traits().shared_memory.size == 0,
+            "vhost-user backend does not support device shared memory"
+        );
+        Ok(Self {
             device,
+            control: RemoteDeviceControl::new(control),
             guest_memory: GuestMemory::empty(),
             region_info: Vec::new(),
-        }
+        })
     }
 
     /// Listen on `path` and serve a single client connection.
@@ -74,7 +88,7 @@ impl VhostUserDeviceServer {
     /// After the client disconnects, the server resets the device and
     /// returns `Ok(())`.
     pub async fn run(
-        mut self,
+        self,
         driver: &(impl SpawnDriver + ?Sized),
         path: &Path,
     ) -> anyhow::Result<()> {
@@ -92,31 +106,19 @@ impl VhostUserDeviceServer {
 
         tracing::info!("vhost-user client connected");
 
-        match self.handle_connection(&socket, driver).await {
-            Ok(()) => {
-                tracing::info!("vhost-user client disconnected");
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = &*e as &dyn std::error::Error,
-                    "vhost-user connection error"
-                );
-            }
-        }
-
-        // Clean up device state.
-        self.stop_all_queues().await;
-        self.device.reset().await;
+        self.serve_connection(driver, socket).await?;
+        tracing::info!("vhost-user client disconnected");
         Ok(())
     }
 
     /// Serve a single connection (used for testing with socketpairs).
     pub async fn serve_connection(
         mut self,
+        driver: &(impl SpawnDriver + ?Sized),
         socket: VhostUserSocket,
-        driver: &(impl Driver + ?Sized),
     ) -> anyhow::Result<()> {
-        let result = self.handle_connection(&socket, driver).await;
+        let result = self.handle_connection(driver, &socket).await;
+        self.control.reset();
         self.stop_all_queues().await;
         self.device.reset().await;
         result
@@ -125,11 +127,10 @@ impl VhostUserDeviceServer {
     /// Handle a single client connection's message loop.
     async fn handle_connection(
         &mut self,
+        driver: &(impl SpawnDriver + ?Sized),
         socket: &VhostUserSocket,
-        driver: &(impl Driver + ?Sized),
     ) -> anyhow::Result<()> {
-        let traits = self.device.traits();
-        let mut state = ConnectionState::new(&traits);
+        let mut state = ConnectionState::new(&self.device.traits());
         let process_disabled = self.device.supports_queue_enable();
 
         // Reused across the connection so each recv doesn't allocate a control
@@ -137,32 +138,36 @@ impl VhostUserDeviceServer {
         let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
 
         loop {
-            // A message receive is not cancellation safe after reading a
-            // partial header. Keep it alive while servicing first kicks.
-            let mut receive = std::pin::pin!(socket.recv_message(&mut receiver).fuse());
-            let message = loop {
-                let mut kick = std::pin::pin!(
-                    std::future::poll_fn(|cx| {
-                        for (idx, queue) in state.queues.iter_mut().enumerate() {
-                            if let std::task::Poll::Ready(result) =
-                                queue.poll_start(cx, process_disabled)
-                            {
+            // A receive may already have consumed part of a frame and its fds
+            // when a device request wakes us. Retain it until it completes.
+            let mut receive = pin!(socket.recv_message(&mut receiver).fuse());
+            let (hdr, mut payload, fds) = loop {
+                state.flush_config_notification().await?;
+
+                futures::select_biased! {
+                    idx = poll_fn(|cx| {
+                        for (idx, q) in state.queues.iter_mut().enumerate() {
+                            if let std::task::Poll::Ready(result) = q.poll_start(cx, process_disabled) {
                                 return std::task::Poll::Ready(result.map(|()| idx));
                             }
                         }
                         std::task::Poll::Pending
-                    })
-                    .fuse()
-                );
-                futures::select_biased! {
-                    idx = kick => self.start_queue(&mut state, idx?).await?,
-                    message = receive => break message,
+                    }).fuse() => {
+                        let idx = idx?;
+                        let enabled = state.queues[idx].enabled;
+                        self.start_queue(&mut state, idx, enabled).await?;
+                    },
+                    req = poll_fn(|cx| self.control.poll_request(cx)).fuse() => match req {
+                        DeviceControlRequest::NotifyConfig => state.notify_pending = true,
+                        // vhost-user has no backend-initiated DEVICE_NEEDS_RESET.
+                        DeviceControlRequest::NeedsReset => anyhow::bail!("device requested a reset"),
+                    },
+                    msg = receive => match msg {
+                        Ok(msg) => break msg,
+                        Err(SocketError::Closed) => return Ok(()),
+                        Err(e) => return Err(e.into()),
+                    },
                 }
-            };
-            let (hdr, payload, fds) = match message {
-                Ok(msg) => msg,
-                Err(SocketError::Closed) => return Ok(()),
-                Err(e) => return Err(e.into()),
             };
 
             if !hdr.version_valid() {
@@ -171,7 +176,7 @@ impl VhostUserDeviceServer {
             }
 
             if let Err(e) = self
-                .dispatch_message(socket, &mut state, &traits, &hdr, &payload, fds, driver)
+                .dispatch_message(driver, socket, &mut state, &hdr, &mut payload, fds)
                 .await
             {
                 tracelimit::warn_ratelimited!(
@@ -184,6 +189,15 @@ impl VhostUserDeviceServer {
                 if state.protocol_features.reply_ack() && hdr.need_reply() {
                     let nack = VhostUserU64Msg { value: 1 };
                     let _ = send_reply(socket, &hdr, nack.as_bytes(), &[]).await;
+                } else if matches!(
+                    hdr.code(),
+                    VhostUserRequestCode::SET_FEATURES
+                        | VhostUserRequestCode::SET_PROTOCOL_FEATURES
+                        | VhostUserRequestCode::SET_BACKEND_REQ_FD
+                ) {
+                    // Without a NACK the frontend would continue using features
+                    // the device rejected. End the session instead.
+                    return Err(e);
                 }
             }
         }
@@ -192,15 +206,15 @@ impl VhostUserDeviceServer {
     /// Dispatch a single protocol message.
     async fn dispatch_message(
         &mut self,
+        driver: &(impl SpawnDriver + ?Sized),
         socket: &VhostUserSocket,
         state: &mut ConnectionState,
-        traits: &DeviceTraits,
         hdr: &VhostUserMsgHeader,
-        payload: &[u8],
+        payload: &mut [u8],
         fds: Vec<OwnedFd>,
-        driver: &(impl Driver + ?Sized),
     ) -> anyhow::Result<()> {
         let code = hdr.code();
+        let traits = self.device.traits();
 
         match code {
             VhostUserRequestCode::GET_FEATURES => {
@@ -216,38 +230,66 @@ impl VhostUserDeviceServer {
             VhostUserRequestCode::SET_FEATURES => {
                 let msg = parse_payload::<VhostUserU64Msg>(payload)?;
                 tracing::trace!(features = %format!("0x{:x}", msg.value), "SET_FEATURES");
-                // SET_FEATURES may be sent while queues are active (e.g.,
-                // VHOST_F_LOG_ALL may be toggled). We don't currently support
-                // any features that require restarting queues on change, so
-                // just storing the new value is correct.
-                // Mask out the vhost-user protocol features bit — it's a
-                // vhost-user control bit, not a virtio device feature.
-                state.negotiated_features = VirtioDeviceFeatures::from_bits(msg.value)
-                    .with_vhost_user_protocol_features(false);
-                if !VirtioDeviceFeatures::from_bits(msg.value).vhost_user_protocol_features() {
-                    for (idx, queue) in state.queues.iter_mut().enumerate() {
+                let features = VirtioDeviceFeatures::from_bits(msg.value);
+                let uses_protocol_features = features.vhost_user_protocol_features();
+                let features = features.with_vhost_user_protocol_features(false);
+                anyhow::ensure!(
+                    features.into_bits() & !traits.device_features.into_bits() == 0,
+                    "SET_FEATURES selected unadvertised features"
+                );
+                if state.negotiated_features.map(|f| f.into_bits()) != Some(features.into_bits()) {
+                    anyhow::ensure!(
+                        !state.queues.iter().any(QueueSetup::is_active),
+                        "cannot change device features while queues are active"
+                    );
+                    self.device.accept_features(features).await?;
+                    state.negotiated_features = Some(features);
+                }
+                if !uses_protocol_features {
+                    state.protocol_negotiated = true;
+                    for (idx, q) in state.queues.iter_mut().enumerate() {
                         self.device.set_queue_enabled(idx as u16, true).await?;
-                        queue.enabled = true;
+                        q.enabled = true;
                     }
                 }
                 maybe_ack(socket, hdr, state).await?
             }
 
             VhostUserRequestCode::GET_PROTOCOL_FEATURES => {
-                let pf = VhostUserProtocolFeatures::new()
-                    .with_mq(true)
-                    .with_reply_ack(true)
-                    .with_config(true)
-                    .with_reset_device(true);
                 let reply_payload = VhostUserU64Msg {
-                    value: pf.into_bits(),
+                    value: supported_protocol_features().into_bits(),
                 };
                 send_reply(socket, hdr, reply_payload.as_bytes(), &[]).await?;
             }
 
             VhostUserRequestCode::SET_PROTOCOL_FEATURES => {
                 let msg = parse_payload::<VhostUserU64Msg>(payload)?;
+                anyhow::ensure!(
+                    msg.value & !supported_protocol_features().into_bits() == 0,
+                    "unsupported vhost-user protocol features"
+                );
+                anyhow::ensure!(
+                    !state.protocol_negotiated || msg.value == state.protocol_features.into_bits(),
+                    "cannot renegotiate vhost-user protocol features"
+                );
                 state.protocol_features = VhostUserProtocolFeatures::from_bits(msg.value);
+                state.protocol_negotiated = true;
+                maybe_ack(socket, hdr, state).await?;
+            }
+
+            VhostUserRequestCode::SET_BACKEND_REQ_FD => {
+                anyhow::ensure!(
+                    state.protocol_features.backend_req(),
+                    "BACKEND_REQ was not negotiated"
+                );
+                anyhow::ensure!(payload.is_empty(), "unexpected SET_BACKEND_REQ_FD payload");
+                let [fd] = fds
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("SET_BACKEND_REQ_FD requires one fd"))?;
+                state.backend_req = Some(VhostUserSocket::new(PolledSocket::new(
+                    driver,
+                    UnixStream::from(fd),
+                )?));
                 maybe_ack(socket, hdr, state).await?;
             }
 
@@ -272,35 +314,28 @@ impl VhostUserDeviceServer {
             }
 
             VhostUserRequestCode::GET_CONFIG => {
-                let config_hdr = parse_payload::<VhostUserConfigHeader>(payload)?;
+                let Ok((config_hdr, buffer)) = VhostUserConfigHeader::read_from_prefix(payload)
+                else {
+                    return Ok(send_reply(socket, hdr, &[], &[]).await?);
+                };
                 let offset = config_hdr.offset;
                 let size = config_hdr.size;
-                // Clamp to the device's config space length.
                 let dev_len = traits.device_register_length;
-                if size > dev_len || offset > dev_len - size {
-                    anyhow::bail!(
-                        "GET_CONFIG out of range: offset={offset} size={size} dev_len={dev_len}"
-                    );
+                if !state.protocol_features.config()
+                    || buffer.len() != size as usize
+                    || size > dev_len
+                    || offset > dev_len - size
+                    || offset > u32::from(u16::MAX)
+                {
+                    return Ok(send_reply(socket, hdr, &[], &[]).await?);
                 }
-                let mut config_data = vec![0u8; size as usize];
-                // Read device config registers 4 bytes at a time.
-                let mut pos = 0u32;
-                while pos < size {
-                    let reg_offset = offset + pos;
-                    let val = self.device.read_registers_u32(reg_offset as u16).await;
-                    let remaining = (size - pos) as usize;
-                    let bytes = val.to_le_bytes();
-                    let copy_len = remaining.min(4);
-                    config_data[pos as usize..pos as usize + copy_len]
-                        .copy_from_slice(&bytes[..copy_len]);
-                    pos += 4;
-                }
-                // Reply: config header + config data.
-                let mut reply_body =
-                    Vec::with_capacity(size_of::<VhostUserConfigHeader>() + config_data.len());
-                reply_body.extend_from_slice(config_hdr.as_bytes());
-                reply_body.extend_from_slice(&config_data);
-                send_reply(socket, hdr, &reply_body, &[]).await?;
+                self.device
+                    .read_config(
+                        offset as u16,
+                        &mut payload[size_of::<VhostUserConfigHeader>()..],
+                    )
+                    .await;
+                send_reply(socket, hdr, payload, &[]).await?;
             }
 
             VhostUserRequestCode::SET_CONFIG => {
@@ -415,7 +450,7 @@ impl VhostUserDeviceServer {
                 // For packed ring, pack both avail and used state into
                 // the reply (avail in low 16, used in high 16). For split
                 // ring, only the avail index matters.
-                let num = if state.negotiated_features.ring_packed() {
+                let num = if state.negotiated_features.is_some_and(|f| f.ring_packed()) {
                     (queue_state.avail_index as u32) | ((queue_state.used_index as u32) << 16)
                 } else {
                     queue_state.avail_index as u32
@@ -433,17 +468,16 @@ impl VhostUserDeviceServer {
                 let nofd = msg.value & VHOST_USER_VRING_NOFD_MASK != 0;
                 tracing::trace!(idx, nofd, fd_count = fds.len(), "SET_VRING_KICK");
                 anyhow::ensure!(!nofd, "queue polling without a kick fd is not supported");
-                anyhow::ensure!(fds.len() == 1, "SET_VRING_KICK requires one fd");
+                let [fd] = fds
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("SET_VRING_KICK requires one fd"))?;
                 let restart = self.stop_active_queue(state, idx).await?;
-                if !nofd
-                    && let Some(fd) = fds.into_iter().next()
-                    && let Some(q) = state.queues.get_mut(idx)
-                {
-                    q.set_kick(event_from_fd(fd));
-                    q.watch_kick(driver)?;
-                }
+                let q = &mut state.queues[idx];
+                q.set_kick(Some(event_from_fd(fd)));
+                q.watch_kick(driver)?;
                 if restart {
-                    self.start_queue(state, idx).await?;
+                    let enabled = q.enabled;
+                    self.start_queue(state, idx, enabled).await?;
                 }
                 maybe_ack(socket, hdr, state).await?;
             }
@@ -462,7 +496,8 @@ impl VhostUserDeviceServer {
                         q.set_call(Interrupt::from_event(event_from_fd(fd)));
                     }
                     if restart {
-                        self.start_queue(state, idx).await?;
+                        let enabled = q.enabled;
+                        self.start_queue(state, idx, enabled).await?;
                     }
                 }
                 maybe_ack(socket, hdr, state).await?;
@@ -478,22 +513,24 @@ impl VhostUserDeviceServer {
                 let idx = msg.index as usize;
                 let enable = msg.num != 0;
                 tracing::trace!(idx, enable, "SET_VRING_ENABLE");
-                if !enable
-                    && !self.device.supports_queue_enable()
-                    && self.stop_active_queue(state, idx).await?
-                {
-                    state.queues[idx].request_start();
+                let process_disabled = self.device.supports_queue_enable();
+                if !enable && !process_disabled {
+                    self.stop_active_queue(state, idx).await?;
                 }
-                if let Some(q) = state.queues.get_mut(idx) {
-                    self.device.set_queue_enabled(idx as u16, enable).await?;
-                    q.enabled = enable;
+                let q = state.queues.get(idx).context("invalid queue index")?;
+                if enable && !process_disabled && q.ready_after_kick() {
+                    // This ring was kicked while disabled. Report a failed
+                    // activation in the enable reply; don't mark it enabled.
+                    self.start_queue(state, idx, true).await?;
                 } else {
-                    anyhow::bail!("invalid queue index {idx}");
+                    self.device.set_queue_enabled(idx as u16, enable).await?;
                 }
+                state.queues[idx].enabled = enable;
                 maybe_ack(socket, hdr, state).await?;
             }
 
             VhostUserRequestCode::RESET_DEVICE => {
+                self.control.reset();
                 self.stop_all_queues().await;
                 self.device.reset().await;
                 state.reset(&self.device.traits());
@@ -512,12 +549,20 @@ impl VhostUserDeviceServer {
         Ok(())
     }
 
-    async fn start_queue(&mut self, state: &mut ConnectionState, idx: usize) -> anyhow::Result<()> {
+    async fn start_queue(
+        &mut self,
+        state: &mut ConnectionState,
+        idx: usize,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        let features = state
+            .negotiated_features
+            .context("queue start before successful SET_FEATURES")?;
         let q = &mut state.queues[idx];
         let (resources, base) = q
             .try_activate(self.guest_memory.clone())
             .context("queue kicked before configuration completed")?;
-        let used_index = if state.negotiated_features.ring_packed() {
+        let used_index = if features.ring_packed() {
             (base >> 16) as u16
         } else {
             self.guest_memory
@@ -531,12 +576,12 @@ impl VhostUserDeviceServer {
                 .context("reading used index")?
                 .get()
         };
-        self.device.set_queue_enabled(idx as u16, q.enabled).await?;
+        self.device.set_queue_enabled(idx as u16, enabled).await?;
         self.device
             .start_queue(
                 idx as u16,
                 resources,
-                &state.negotiated_features,
+                &features,
                 Some(QueueState {
                     avail_index: base as u16,
                     used_index,
@@ -638,7 +683,9 @@ impl VhostUserDeviceServer {
                         .start_queue(
                             idx as u16,
                             resources,
-                            &state.negotiated_features,
+                            &state
+                                .negotiated_features
+                                .expect("active queue has negotiated features"),
                             Some(queue_state),
                         )
                         .await
@@ -693,8 +740,11 @@ impl VhostUserDeviceServer {
 
 /// Per-connection protocol state.
 struct ConnectionState {
-    negotiated_features: VirtioDeviceFeatures,
+    negotiated_features: Option<VirtioDeviceFeatures>,
     protocol_features: VhostUserProtocolFeatures,
+    protocol_negotiated: bool,
+    backend_req: Option<VhostUserSocket>,
+    notify_pending: bool,
     queues: Vec<QueueSetup>,
 }
 
@@ -705,26 +755,68 @@ impl ConnectionState {
             queues.push(QueueSetup::new());
         }
         Self {
-            negotiated_features: VirtioDeviceFeatures::new(),
+            negotiated_features: None,
             protocol_features: VhostUserProtocolFeatures::default(),
+            protocol_negotiated: false,
+            backend_req: None,
+            notify_pending: false,
             queues,
         }
+    }
+
+    async fn flush_config_notification(&mut self) -> anyhow::Result<()> {
+        if !self.notify_pending {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.protocol_negotiated
+                || (self.protocol_features.config() && self.protocol_features.backend_req()),
+            "device requested a configuration notification without negotiated CONFIG and BACKEND_REQ"
+        );
+        // All vrings stopped means suspended: no backend-to-frontend messages.
+        // SET_VRING_ENABLE and internal worker pauses do not stop protocol vrings.
+        if !self.queues.iter().any(QueueSetup::is_started) {
+            return Ok(());
+        }
+        let channel = self
+            .backend_req
+            .as_ref()
+            .context("device requested a configuration notification before SET_BACKEND_REQ_FD")?;
+        channel
+            .send_message(
+                &VhostUserMsgHeader {
+                    request: VhostUserBackendRequestCode::CONFIG_CHANGE_MSG.0,
+                    flags: VHOST_USER_FLAG_VERSION,
+                    size: 0,
+                },
+                &[],
+                &[] as &[OwnedFd],
+            )
+            .await
+            .context("sending configuration notification")?;
+        self.notify_pending = false;
+        Ok(())
     }
 
     /// Reset device-level state. Connection-level state (protocol_features)
     /// is preserved — it was negotiated for the connection, not the device.
     fn reset(&mut self, traits: &DeviceTraits) {
-        let Self {
-            negotiated_features,
-            protocol_features: _, // connection-level, not reset
-            queues,
-        } = self;
-        *negotiated_features = VirtioDeviceFeatures::new();
-        queues.clear();
+        self.negotiated_features = None;
+        self.notify_pending = false;
+        self.queues.clear();
         for _ in 0..traits.max_queues {
-            queues.push(QueueSetup::new());
+            self.queues.push(QueueSetup::new());
         }
     }
+}
+
+fn supported_protocol_features() -> VhostUserProtocolFeatures {
+    VhostUserProtocolFeatures::new()
+        .with_mq(true)
+        .with_reply_ack(true)
+        .with_config(true)
+        .with_backend_req(true)
+        .with_reset_device(true)
 }
 
 /// Stop a queue on the device and return its state.
@@ -800,6 +892,7 @@ mod tests {
         traits: DeviceTraits,
         started_queues: Vec<u16>,
         stopped_queues: Vec<u16>,
+        revision: virtio::ConfigRevision,
     }
 
     impl MockDevice {
@@ -814,6 +907,7 @@ mod tests {
                 },
                 started_queues: Vec::new(),
                 stopped_queues: Vec::new(),
+                revision: virtio::ConfigRevision::FIXED,
             }
         }
     }
@@ -823,12 +917,17 @@ mod tests {
     }
 
     impl VirtioDevice for MockDevice {
+        fn config_revision(&self) -> virtio::ConfigRevision {
+            self.revision
+        }
+
         fn traits(&self) -> DeviceTraits {
             self.traits.clone()
         }
 
-        async fn read_registers_u32(&mut self, _offset: u16) -> u32 {
-            0
+        async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
+            virtio::read_config_bytes(b"0123456789", offset, dst);
+            self.revision
         }
 
         async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
@@ -856,6 +955,16 @@ mod tests {
             self.started_queues.clear();
             self.stopped_queues.clear();
         }
+    }
+
+    #[test]
+    fn rejects_unsupported_shared_memory() {
+        let mut device = MockDevice::new();
+        device.traits.shared_memory.size = 4096;
+        let error = VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new())
+            .err()
+            .expect("unsupported shared memory must be rejected");
+        assert!(error.to_string().contains("shared memory"));
     }
 
     /// Helper: create a Unix socket pair for testing.
@@ -902,13 +1011,107 @@ mod tests {
     }
 
     #[async_test]
+    async fn config_notifications_wait_for_started_vrings(driver: DefaultDriver) {
+        let device = MockDevice::new();
+        let mut state = ConnectionState::new(&device.traits);
+        state.negotiated_features = Some(VirtioDeviceFeatures::new());
+        state.protocol_features = supported_protocol_features();
+        state.protocol_negotiated = true;
+        let mut server =
+            VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
+
+        let (frontend, backend) = socket_pair();
+        let frontend = VhostUserSocket::new(PolledSocket::new(&driver, frontend).unwrap());
+        let backend = VhostUserSocket::new(PolledSocket::new(&driver, backend).unwrap());
+        let (requests, channel) = socket_pair();
+        let requests = VhostUserSocket::new(PolledSocket::new(&driver, requests).unwrap());
+        state.backend_req = Some(VhostUserSocket::new(
+            PolledSocket::new(&driver, channel).unwrap(),
+        ));
+        let mut reply_receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+        let mut request_receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+
+        use VhostUserRequestCode as Request;
+        for (code, index, notify, deliver) in [
+            (Request::GET_FEATURES, 0u32, true, false),
+            (Request::SET_VRING_KICK, 0, false, true),
+            (Request::SET_VRING_ENABLE, 0, true, true),
+            (Request::SET_VRING_KICK, 1, false, false),
+            (Request::GET_VRING_BASE, 0, true, true),
+            (Request::GET_VRING_BASE, 1, true, false),
+            (Request::SET_VRING_ENABLE, 1, true, false),
+            (Request::GET_FEATURES, 0, true, false),
+            (Request::SET_VRING_KICK, 1, false, true),
+        ] {
+            state.notify_pending |= notify;
+            let mut payload = match code {
+                Request::GET_FEATURES => Vec::new(),
+                Request::SET_VRING_KICK => VhostUserU64Msg {
+                    value: u64::from(index),
+                }
+                .as_bytes()
+                .to_vec(),
+                _ => VhostUserVringState { index, num: 0 }.as_bytes().to_vec(),
+            };
+            server
+                .dispatch_message(
+                    &driver,
+                    &backend,
+                    &mut state,
+                    &VhostUserMsgHeader {
+                        request: code.0,
+                        flags: VHOST_USER_FLAG_VERSION,
+                        size: payload.len() as u32,
+                    },
+                    &mut payload,
+                    if code == Request::SET_VRING_KICK {
+                        vec![Event::new().into()]
+                    } else {
+                        Vec::new()
+                    },
+                )
+                .await
+                .unwrap();
+            if matches!(code, Request::GET_FEATURES | Request::GET_VRING_BASE) {
+                let (header, _, _) = frontend.recv_message(&mut reply_receiver).await.unwrap();
+                assert!(header.is_reply());
+            }
+
+            let pending = state.notify_pending;
+            state.flush_config_notification().await.unwrap();
+            assert_eq!(state.notify_pending, pending && !deliver, "{code:?}");
+            if deliver {
+                let (header, payload, fds) =
+                    requests.recv_message(&mut request_receiver).await.unwrap();
+                assert_eq!(
+                    header.request,
+                    VhostUserBackendRequestCode::CONFIG_CHANGE_MSG.0
+                );
+                assert!(payload.is_empty() && fds.is_empty());
+            }
+            assert!(
+                requests
+                    .recv_message(&mut request_receiver)
+                    .now_or_never()
+                    .is_none(),
+                "unexpected extra notification after {code:?}"
+            );
+        }
+    }
+
+    #[async_test]
     async fn test_protocol_handshake(driver: DefaultDriver) {
         let (frontend_stream, backend_stream) = socket_pair();
 
         let backend_polled = PolledSocket::new(&driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
 
-        let server = VhostUserDeviceServer::new(Box::new(MockDevice::new()));
+        let mut device = MockDevice::new();
+        device.traits.device_register_length = 10;
+        device.revision = virtio::ConfigRevision::new(42);
+        let control = VirtioDeviceControl::new();
+        control.notify_config();
+        let server = VhostUserDeviceServer::new(Box::new(device), control).unwrap();
 
         // Frontend side: drive the handshake.
         let frontend_polled = PolledSocket::new(&driver, frontend_stream).unwrap();
@@ -944,6 +1147,7 @@ mod tests {
             let pf = VhostUserProtocolFeatures::from_bits(pf_msg.value);
             assert!(pf.mq());
             assert!(pf.config());
+            assert!(pf.backend_req());
 
             // SET_PROTOCOL_FEATURES
             let set_pf = VhostUserU64Msg {
@@ -951,6 +1155,7 @@ mod tests {
                     .with_mq(true)
                     .with_reply_ack(true)
                     .with_config(true)
+                    .with_backend_req(true)
                     .into_bits(),
             };
             send_msg(
@@ -960,6 +1165,54 @@ mod tests {
                 &[] as &[OwnedFd],
             )
             .await;
+
+            let (requests, fd) = socket_pair();
+            let requests = VhostUserSocket::new(PolledSocket::new(&driver, requests).unwrap());
+            send_msg(
+                &frontend,
+                VhostUserRequestCode::SET_BACKEND_REQ_FD,
+                &[],
+                &[fd],
+            )
+            .await;
+            send_msg(
+                &frontend,
+                VhostUserRequestCode::SET_VRING_KICK,
+                VhostUserU64Msg { value: 0 }.as_bytes(),
+                &[Event::new()],
+            )
+            .await;
+            let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+            let (hdr, payload, fds) = requests.recv_message(&mut receiver).await.unwrap();
+            assert_eq!(
+                hdr.request,
+                VhostUserBackendRequestCode::CONFIG_CHANGE_MSG.0
+            );
+            assert!(payload.is_empty() && fds.is_empty());
+
+            let mut request = VhostUserConfigHeader {
+                offset: 1,
+                size: 7,
+                flags: 0,
+            }
+            .as_bytes()
+            .to_vec();
+            request.extend([0; 7]);
+            let reply = send_and_recv(&frontend, VhostUserRequestCode::GET_CONFIG, &request).await;
+            assert_eq!(&reply[size_of::<VhostUserConfigHeader>()..], b"1234567");
+            let mut invalid = VhostUserConfigHeader {
+                offset: 9,
+                size: 2,
+                flags: 0,
+            }
+            .as_bytes()
+            .to_vec();
+            invalid.extend([0; 2]);
+            assert!(
+                send_and_recv(&frontend, VhostUserRequestCode::GET_CONFIG, &invalid)
+                    .await
+                    .is_empty()
+            );
 
             // GET_QUEUE_NUM
             let reply = send_and_recv(&frontend, VhostUserRequestCode::GET_QUEUE_NUM, &[]).await;
@@ -980,10 +1233,47 @@ mod tests {
         };
 
         let (server_result, ()) = futures::join!(
-            server.serve_connection(backend_socket, &driver),
+            server.serve_connection(&driver, backend_socket),
             frontend_task,
         );
         server_result.expect("server should exit cleanly");
+    }
+
+    #[async_test]
+    async fn undeliverable_device_requests_end_connection(driver: DefaultDriver) {
+        for request_reset in [false, true] {
+            let (frontend, backend) = socket_pair();
+            let frontend = VhostUserSocket::new(PolledSocket::new(&driver, frontend).unwrap());
+            let backend = VhostUserSocket::new(PolledSocket::new(&driver, backend).unwrap());
+            let control = VirtioDeviceControl::new();
+            let server =
+                VhostUserDeviceServer::new(Box::new(MockDevice::new()), control.clone()).unwrap();
+            let frontend_task = async {
+                do_handshake(&frontend).await;
+                let _ = send_and_recv(&frontend, VhostUserRequestCode::GET_FEATURES, &[]).await;
+                if request_reset {
+                    control.request_reset();
+                } else {
+                    control.notify_config();
+                }
+                let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+                assert!(matches!(
+                    frontend.recv_message(&mut receiver).await,
+                    Err(SocketError::Closed)
+                ));
+            };
+            let (result, ()) =
+                futures::join!(server.serve_connection(&driver, backend), frontend_task);
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(if request_reset {
+                    "requested a reset"
+                } else {
+                    "without negotiated CONFIG and BACKEND_REQ"
+                }),
+                "{error}"
+            );
+        }
     }
 
     /// Helper: create a temp file of the given size and return it as an OwnedFd.
@@ -1014,6 +1304,16 @@ mod tests {
 
     /// Helper: perform the standard handshake (no REPLY_ACK) on the frontend socket.
     async fn do_handshake(frontend: &VhostUserSocket) {
+        do_handshake_with(
+            frontend,
+            VhostUserProtocolFeatures::new()
+                .with_mq(true)
+                .with_config(true),
+        )
+        .await;
+    }
+
+    async fn do_handshake_with(frontend: &VhostUserSocket, protocol: VhostUserProtocolFeatures) {
         // GET_FEATURES
         let reply = send_and_recv(frontend, VhostUserRequestCode::GET_FEATURES, &[]).await;
         let features_msg = VhostUserU64Msg::read_from_bytes(&reply).unwrap();
@@ -1037,12 +1337,9 @@ mod tests {
         let _reply =
             send_and_recv(frontend, VhostUserRequestCode::GET_PROTOCOL_FEATURES, &[]).await;
 
-        // SET_PROTOCOL_FEATURES (no REPLY_ACK — keeps things simple)
+        // SET_PROTOCOL_FEATURES
         let set_pf = VhostUserU64Msg {
-            value: VhostUserProtocolFeatures::new()
-                .with_mq(true)
-                .with_config(true)
-                .into_bits(),
+            value: protocol.into_bits(),
         };
         send_msg(
             frontend,
@@ -1177,8 +1474,17 @@ mod tests {
                 VirtioDevice::traits(&self.inner)
             }
 
-            async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-                VirtioDevice::read_registers_u32(&mut self.inner, offset).await
+            async fn accept_features(
+                &mut self,
+                features: VirtioDeviceFeatures,
+            ) -> anyhow::Result<()> {
+                assert_eq!(
+                    features.into_bits(),
+                    0,
+                    "wire control bits aren't guest features"
+                );
+                self.log.lock().push("accept");
+                Ok(())
             }
 
             async fn write_registers_u32(&mut self, offset: u16, val: u32) {
@@ -1205,7 +1511,7 @@ mod tests {
 
             async fn reset(&mut self) {
                 self.log.lock().push("reset");
-                VirtioDevice::reset(&mut self.inner).await;
+                VirtioDevice::reset(&mut self.inner).await
             }
         }
 
@@ -1221,7 +1527,8 @@ mod tests {
         let (frontend_stream, backend_stream) = socket_pair();
         let backend_polled = PolledSocket::new(&driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
-        let server = VhostUserDeviceServer::new(Box::new(device));
+        let server =
+            VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
 
         let frontend_polled = PolledSocket::new(&driver, frontend_stream).unwrap();
         let frontend = VhostUserSocket::new(frontend_polled);
@@ -1236,6 +1543,20 @@ mod tests {
             setup_and_enable_queue(&frontend).await;
             started_wait.wait().await.unwrap();
 
+            // Replaying the same guest features must not reinitialize device state.
+            let features = VhostUserU64Msg {
+                value: VirtioDeviceFeatures::new()
+                    .with_vhost_user_protocol_features(true)
+                    .into_bits(),
+            };
+            send_msg(
+                &frontend,
+                VhostUserRequestCode::SET_FEATURES,
+                features.as_bytes(),
+                &[] as &[OwnedFd],
+            )
+            .await;
+
             // 3. Send another SET_MEM_TABLE while queue 0 is active.
             //    This simulates a runtime memory update (e.g., hotplug/balloon).
             //    The backend must stop and restart the queue — not leave it dead.
@@ -1249,33 +1570,15 @@ mod tests {
         };
 
         let (server_result, ()) = futures::join!(
-            server.serve_connection(backend_socket, &driver),
+            server.serve_connection(&driver, backend_socket),
             frontend_task
         );
         server_result.expect("server should exit cleanly");
 
         let log = log.lock();
-        // Expected sequence:
-        //   start  — SET_VRING_ENABLE (initial queue start)
-        //   stop   — SET_MEM_TABLE stops the active queue
-        //   start  — SET_MEM_TABLE restarts it with new memory
-        //   stop   — serve_connection cleanup (stop_all_queues)
-        //   stop   — serve_connection cleanup (second queue, not active)
-        //   reset  — serve_connection cleanup
-        //
-        // The critical assertion: after the first start, a stop is
-        // followed by another start (the restart), not just a stop.
-        let start_count = log.iter().filter(|&&s| s == "start").count();
-        assert!(
-            start_count >= 2,
-            "queue should be started at least twice (initial + restart after SET_MEM_TABLE), \
-             got {start_count}. log: {log:?}"
-        );
-        // The first three entries should be: start, stop, start
         assert_eq!(
-            &log[..3],
-            &["start", "stop", "start"],
-            "expected start→stop→start sequence for queue restart. log: {log:?}"
+            &log[..],
+            &["accept", "start", "stop", "start", "stop", "stop", "reset"]
         );
     }
 
@@ -1296,9 +1599,6 @@ mod tests {
         impl VirtioDevice for Device {
             fn traits(&self) -> DeviceTraits {
                 MockDevice::new().traits
-            }
-            async fn read_registers_u32(&mut self, _: u16) -> u32 {
-                0
             }
             async fn write_registers_u32(&mut self, _: u16, _: u32) {}
             async fn start_queue(
@@ -1332,10 +1632,14 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let started = Event::new();
         let mut wait = pal_async::wait::PolledWait::new(&driver, started.clone()).unwrap();
-        let server = VhostUserDeviceServer::new(Box::new(Device {
-            log: log.clone(),
-            started,
-        }));
+        let server = VhostUserDeviceServer::new(
+            Box::new(Device {
+                log: log.clone(),
+                started,
+            }),
+            VirtioDeviceControl::new(),
+        )
+        .unwrap();
         let (a, b) = socket_pair();
         let frontend = VhostUserSocket::new(PolledSocket::new(&driver, a).unwrap());
         let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
@@ -1373,7 +1677,7 @@ mod tests {
             assert_eq!(*log.lock(), ["disable", "enable", "stop"]);
             drop(frontend);
         };
-        let (result, ()) = futures::join!(server.serve_connection(backend, &driver), client);
+        let (result, ()) = futures::join!(server.serve_connection(&driver, backend), client);
         result.unwrap();
     }
 
@@ -1466,7 +1770,8 @@ mod tests {
                     MacAddress::new([2, 0, 0, 0, 0, 1]),
                 )
                 .unwrap();
-            let server = VhostUserDeviceServer::new(Box::new(device));
+            let server =
+                VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
             let (a, b) = socket_pair();
             let frontend = VhostUserSocket::new(PolledSocket::new(&driver, a).unwrap());
             let backend = VhostUserSocket::new(PolledSocket::new(&driver, b).unwrap());
@@ -1485,18 +1790,11 @@ mod tests {
             let kicks = [Event::new(), Event::new()];
             let calls = [Event::new(), Event::new()];
             let client = async {
-                do_handshake(&frontend).await;
-                send_msg(
+                do_handshake_with(
                     &frontend,
-                    VhostUserRequestCode::SET_PROTOCOL_FEATURES,
-                    VhostUserU64Msg {
-                        value: VhostUserProtocolFeatures::new()
-                            .with_mq(true)
-                            .with_reply_ack(true)
-                            .into_bits(),
-                    }
-                    .as_bytes(),
-                    &[] as &[OwnedFd],
+                    VhostUserProtocolFeatures::new()
+                        .with_mq(true)
+                        .with_reply_ack(true),
                 )
                 .await;
                 // vhost_net_start restores enable state before vhost_dev_start
@@ -1585,7 +1883,7 @@ mod tests {
                 }
                 drop(frontend);
             };
-            let (result, ()) = futures::join!(server.serve_connection(backend, &driver), client);
+            let (result, ()) = futures::join!(server.serve_connection(&driver, backend), client);
             result.unwrap();
         }
     }

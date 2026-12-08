@@ -435,7 +435,6 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&original).unwrap();
         let mappable = new_mappable_from_file(&file, true, false).unwrap();
-        drop(file);
 
         let mapping = SparseMapping::new(2 * granularity).unwrap();
         mapping
@@ -454,6 +453,12 @@ mod tests {
         read_only
             .map_file(0, granularity, &mappable, granularity as u64, false)
             .unwrap();
+        // Only drop the file once views of it are mapped. On Windows, temp
+        // files are delete-on-close, and the section does not hold a file
+        // handle: closing the last file handle while no views exist lets NTFS
+        // truncate the file, so later views would read zeros. A mapped view
+        // blocks that truncation. See `new_mappable_from_file`.
+        drop(file);
         drop(mappable);
 
         let mut bytes = vec![0xff; 2 * granularity];
@@ -632,13 +637,13 @@ mod tests {
 
         let mapping =
             SparseMapping::new_with_minimum_alignment(SparseMapping::page_size(), 1).unwrap();
-        assert_eq!(mapping.as_ptr() as usize % SparseMapping::page_size(), 0);
+        assert_eq!(mapping.as_ptr().addr() % SparseMapping::page_size(), 0);
 
         let alignment = 0x10000;
         let mapping =
             SparseMapping::new_with_minimum_alignment(SparseMapping::page_size(), alignment)
                 .unwrap();
-        assert_eq!(mapping.as_ptr() as usize % alignment, 0);
+        assert_eq!(mapping.as_ptr().addr() % alignment, 0);
 
         // Alignments larger than the allocation granularity are honored on
         // both platforms.
@@ -646,23 +651,23 @@ mod tests {
         let mapping =
             SparseMapping::new_with_minimum_alignment(SparseMapping::page_size(), alignment)
                 .unwrap();
-        assert_eq!(mapping.as_ptr() as usize % alignment, 0);
+        assert_eq!(mapping.as_ptr().addr() % alignment, 0);
     }
 
     #[test]
     fn test_sparse_mapping_default_alignment() {
         // A small mapping only needs page alignment.
         let mapping = SparseMapping::new(SparseMapping::page_size()).unwrap();
-        assert_eq!(mapping.as_ptr() as usize % SparseMapping::page_size(), 0);
+        assert_eq!(mapping.as_ptr().addr() % SparseMapping::page_size(), 0);
 
         // Mappings of at least 2 MB are aligned to a 2 MB boundary so that they
         // can back large pages.
         let mapping = SparseMapping::new(0x200000).unwrap();
-        assert_eq!(mapping.as_ptr() as usize % 0x200000, 0);
+        assert_eq!(mapping.as_ptr().addr() % 0x200000, 0);
 
         // Mappings of at least 1 GB are aligned to a 1 GB boundary.
         let mapping = SparseMapping::new(0x40000000).unwrap();
-        assert_eq!(mapping.as_ptr() as usize % 0x40000000, 0);
+        assert_eq!(mapping.as_ptr().addr() % 0x40000000, 0);
     }
 
     #[test]

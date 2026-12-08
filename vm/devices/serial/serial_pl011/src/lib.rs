@@ -997,6 +997,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::future::poll_fn;
     use std::io;
+    use std::io::Read as _;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::Context;
@@ -1038,10 +1039,8 @@ mod tests {
             if self.data.is_empty() {
                 return Poll::Ready(Err(ErrorKind::ConnectionAborted.into()));
             }
-            let n = buf.len().min(self.data.len());
-            for (s, d) in self.data.drain(..n).zip(buf) {
-                *d = s;
-            }
+            let n = self.data.as_slice().read(buf)?;
+            self.data.drain(..n);
             Poll::Ready(Ok(n))
         }
     }
@@ -1624,9 +1623,7 @@ mod tests {
             }
 
             let n = buf.len().min(state.rx.len());
-            for (dst, src) in buf.iter_mut().zip(state.rx.drain(..n)) {
-                *dst = src;
-            }
+            state.rx.read_exact(&mut buf[..n])?;
             if let Some(waker) = state.wait_waker.take() {
                 waker.wake();
             }

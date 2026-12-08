@@ -714,13 +714,13 @@ async fn cursor_restore_reposts_rx_and_drops_only_consumed_tx(driver: DefaultDri
     restored.device.reset().await;
 }
 
-fn restore_transport(
+async fn restore_transport(
     transport: &mut virtio::transport::VirtioMmioDevice,
     features: VirtioDeviceFeatures,
     states: &[Option<QueueState>],
 ) -> Result<(), vmcore::save_restore::RestoreError> {
-    use vmcore::save_restore::SaveRestore;
-    let mut saved = transport.save().unwrap();
+    use vmcore::save_restore::AsyncSaveRestore;
+    let mut saved = transport.save().await.unwrap();
     saved.common.device_status = virtio::spec::VirtioDeviceStatus::new()
         .with_acknowledge(true)
         .with_driver(true)
@@ -743,7 +743,7 @@ fn restore_transport(
         q.used_addr = used;
         q.queue_state = states[i];
     }
-    transport.restore(saved)
+    transport.restore(saved).await
 }
 
 #[async_test]
@@ -755,7 +755,7 @@ async fn packed_transport_restore_completes_tx_before_start_and_preserves_rx(
     use vmcore::device_state::ChangeDeviceState;
     use vmcore::line_interrupt::LineInterrupt;
     use vmcore::line_interrupt::test_helpers::TestLineInterruptTarget;
-    use vmcore::save_restore::SaveRestore;
+    use vmcore::save_restore::AsyncSaveRestore;
 
     fn descriptor(
         mem: &GuestMemory,
@@ -832,6 +832,7 @@ async fn packed_transport_restore_completes_tx_before_start_and_preserves_rx(
     let interrupt = LineInterrupt::new_with_target("restore", target.clone(), 0);
     let mut transport = virtio::transport::VirtioMmioDevice::new(
         Box::new(restored.device),
+        virtio::VirtioDeviceControl::new(),
         &driver,
         restored.mem.clone(),
         interrupt,
@@ -840,12 +841,14 @@ async fn packed_transport_restore_completes_tx_before_start_and_preserves_rx(
         0x1000,
     )
     .unwrap();
-    restore_transport(&mut transport, features, &states).unwrap();
+    restore_transport(&mut transport, features, &states)
+        .await
+        .unwrap();
     assert!(
         restored.queue_handle_rx.try_recv().is_err(),
         "restore must not create backend queues"
     );
-    let saved = transport.save().unwrap();
+    let saved = transport.save().await.unwrap();
     assert_eq!(
         saved.queues[1].common.queue_state,
         Some(QueueState {
@@ -857,7 +860,7 @@ async fn packed_transport_restore_completes_tx_before_start_and_preserves_rx(
     assert_eq!(saved.interrupt_status, 0);
     assert!(!target.is_high(0));
     // A second save/restore before start must retain the deferred notification.
-    transport.restore(saved).unwrap();
+    transport.restore(saved).await.unwrap();
     transport.start();
     assert!(target.is_high(0));
     transport.mmio_write(0x64, &1u32.to_le_bytes()).unwrap();
@@ -955,6 +958,7 @@ async fn pci_restore_tx_notification_survives_resave_and_vector_mask(driver: Def
         connection.connect(interrupts.signal_msi());
         let mut transport = VirtioPciDevice::new(
             Box::new(harness.device),
+            virtio::VirtioDeviceControl::new(),
             &driver,
             harness.mem.clone(),
             PciInterruptModel::Msix(&connection.target()),
@@ -1039,6 +1043,7 @@ async fn pci_restore_tx_notification_survives_resave_and_vector_mask(driver: Def
         let fresh = TestHarness::new(&driver);
         let mut transport = VirtioPciDevice::new(
             Box::new(fresh.device),
+            virtio::VirtioDeviceControl::new(),
             &driver,
             harness.mem.clone(),
             PciInterruptModel::Msix(&connection.target()),
@@ -1093,10 +1098,11 @@ async fn pci_restore_tx_notification_survives_resave_and_vector_mask(driver: Def
 #[async_test]
 async fn transport_restore_rejects_missing_cursors_and_bad_tx_synchronously(driver: DefaultDriver) {
     use vmcore::line_interrupt::LineInterrupt;
-    use vmcore::save_restore::SaveRestore;
+    use vmcore::save_restore::AsyncSaveRestore;
     let mut harness = TestHarness::new(&driver);
     let mut transport = virtio::transport::VirtioMmioDevice::new(
         Box::new(harness.device),
+        virtio::VirtioDeviceControl::new(),
         &driver,
         harness.mem.clone(),
         LineInterrupt::detached(),
@@ -1105,20 +1111,21 @@ async fn transport_restore_rejects_missing_cursors_and_bad_tx_synchronously(driv
         0x1000,
     )
     .unwrap();
-    let mut inactive = transport.save().unwrap();
+    let mut inactive = transport.save().await.unwrap();
     let err = restore_transport(
         &mut transport,
         VirtioDeviceFeatures::new(),
         &[Some(QueueState::default()), None],
     )
+    .await
     .unwrap_err();
     assert!(format!("{:#}", anyhow::Error::new(err)).contains("no saved progress"));
-    assert!(transport.save().is_err());
+    assert!(transport.save().await.is_err());
     // Inactive, configured queues may legitimately have no saved progress.
     inactive.common.device_status = 0;
     inactive.queues[1].common.enable = true;
     inactive.queues[1].common.queue_state = None;
-    transport.restore(inactive).unwrap();
+    transport.restore(inactive).await.unwrap();
 
     // The cursor claims one outstanding TX, but no descriptor is available.
     let err = restore_transport(
@@ -1132,6 +1139,7 @@ async fn transport_restore_rejects_missing_cursors_and_bad_tx_synchronously(driv
             }),
         ],
     )
+    .await
     .unwrap_err();
     assert!(format!("{:#}", anyhow::Error::new(err)).contains("no longer available"));
     assert!(harness.queue_handle_rx.try_recv().is_err());
@@ -1141,11 +1149,12 @@ async fn transport_restore_rejects_missing_cursors_and_bad_tx_synchronously(driv
 async fn failed_tx_restore_blocks_save_and_activation(driver: DefaultDriver) {
     use vmcore::device_state::ChangeDeviceState;
     use vmcore::line_interrupt::LineInterrupt;
-    use vmcore::save_restore::{SaveRestore, SavedStateBlob};
+    use vmcore::save_restore::{AsyncSaveRestore, SavedStateBlob};
 
     let mut harness = TestHarness::new(&driver);
     let mut transport = virtio::transport::VirtioMmioDevice::new(
         Box::new(harness.device),
+        virtio::VirtioDeviceControl::new(),
         &driver,
         harness.mem.clone(),
         LineInterrupt::detached(),
@@ -1159,8 +1168,9 @@ async fn failed_tx_restore_blocks_save_and_activation(driver: DefaultDriver) {
         VirtioDeviceFeatures::new(),
         &[Some(QueueState::default()); 2],
     )
+    .await
     .unwrap();
-    let good = SavedStateBlob::new(transport.save().unwrap());
+    let good = SavedStateBlob::new(transport.save().await.unwrap());
     let error = restore_transport(
         &mut transport,
         VirtioDeviceFeatures::new(),
@@ -1172,16 +1182,17 @@ async fn failed_tx_restore_blocks_save_and_activation(driver: DefaultDriver) {
             }),
         ],
     )
+    .await
     .unwrap_err();
     assert!(format!("{:#}", anyhow::Error::new(error)).contains("no longer available"));
-    assert!(transport.save().is_err());
+    assert!(transport.save().await.is_err());
     transport.start();
     transport.stop().await;
     assert!(harness.queue_handle_rx.try_recv().is_err());
-    assert!(transport.save().is_err());
+    assert!(transport.save().await.is_err());
 
-    transport.restore(good.parse().unwrap()).unwrap();
-    transport.save().unwrap();
+    transport.restore(good.parse().unwrap()).await.unwrap();
+    transport.save().await.unwrap();
     transport.start();
     mesh::CancelContext::new()
         .with_timeout(Duration::from_secs(5))
@@ -1189,10 +1200,10 @@ async fn failed_tx_restore_blocks_save_and_activation(driver: DefaultDriver) {
         .await
         .unwrap()
         .unwrap();
-    assert!(transport.save().is_err());
+    assert!(transport.save().await.is_err());
     transport.stop().await;
     transport.reset().await;
-    transport.save().unwrap();
+    transport.save().await.unwrap();
 }
 
 #[async_test]
@@ -1200,10 +1211,11 @@ async fn in_place_reset_does_not_publish_pre_snapshot_tx(driver: DefaultDriver) 
     use chipset_device::mmio::MmioIntercept;
     use vmcore::device_state::ChangeDeviceState;
     use vmcore::line_interrupt::LineInterrupt;
-    use vmcore::save_restore::SaveRestore;
+    use vmcore::save_restore::AsyncSaveRestore;
     let mut harness = TestHarness::new(&driver);
     let mut transport = virtio::transport::VirtioMmioDevice::new(
         Box::new(harness.device),
+        virtio::VirtioDeviceControl::new(),
         &driver,
         harness.mem.clone(),
         LineInterrupt::detached(),
@@ -1217,6 +1229,7 @@ async fn in_place_reset_does_not_publish_pre_snapshot_tx(driver: DefaultDriver) 
         VirtioDeviceFeatures::new(),
         &[Some(QueueState::default()); 2],
     )
+    .await
     .unwrap();
     transport.start();
     let mut backend = mesh::CancelContext::new()
@@ -1232,7 +1245,7 @@ async fn in_place_reset_does_not_publish_pre_snapshot_tx(driver: DefaultDriver) 
     transport.mmio_write(0x50, &1u32.to_le_bytes()).unwrap();
     backend.wait_for_tx_avail().await;
     transport.stop().await;
-    let saved = transport.save().unwrap();
+    let saved = transport.save().await.unwrap();
     assert_eq!(
         saved.queues[1].common.queue_state,
         Some(QueueState {
@@ -1242,9 +1255,13 @@ async fn in_place_reset_does_not_publish_pre_snapshot_tx(driver: DefaultDriver) 
     );
     transport.reset().await;
     assert_eq!(harness.mem.read_plain::<u16>(TX_USED_ADDR + 2).unwrap(), 0);
-    transport.restore(saved).unwrap();
+    transport.restore(saved).await.unwrap();
     assert_eq!(harness.mem.read_plain::<u16>(TX_USED_ADDR + 2).unwrap(), 1);
-    assert!(transport.save().unwrap().queues[1].common.pending_interrupt);
+    assert!(
+        transport.save().await.unwrap().queues[1]
+            .common
+            .pending_interrupt
+    );
     transport.reset().await;
 }
 
@@ -3209,7 +3226,7 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         link_speed: 10_000 * BITS_PER_MEGABIT,
     };
 
-    let device = Device::builder()
+    let mut device = Device::builder()
         .enable_rx_gso(true)
         .build(&driver_source, Box::new(endpoint), mac)
         .unwrap();
@@ -3247,9 +3264,12 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         bank1.host_uso(),
         "HOST_USO should be set when uso+udp offloads supported"
     );
-    assert_eq!(device.registers.mtu, 1500);
-    assert_eq!(device.registers.speed, 10_000);
-    assert_eq!(device.registers.duplex, 0xff);
+    // Read MTU, speed, and duplex together, starting inside a dword.
+    let mut bytes = [0; 7];
+    device.read_config(10, &mut bytes).await;
+    assert_eq!(bytes[..2], 1500u16.to_le_bytes());
+    assert_eq!(bytes[2..6], 10_000u32.to_le_bytes());
+    assert_eq!(bytes[6], 0xff);
 }
 
 /// Receive GSO is opt-in until virtio-net supports mergeable receive buffers.

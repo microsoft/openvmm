@@ -101,6 +101,18 @@ async fn frontpage<T: PetriVmmBackend>(config: PetriVmBuilder<T>) -> anyhow::Res
     Ok(())
 }
 
+/// Boot and shut down UEFI without Hyper-V enlightenments or an OS.
+#[vmm_test_with(noagent, configs(openvmm_uefi_x64(none), openvmm_uefi_aarch64(none)))]
+async fn frontpage_no_hv(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+    let vm = config
+        .with_no_hv()
+        .with_virtio_vsock(false)
+        .run_without_agent()
+        .await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
 /// Basic boot test.
 #[vmm_test(
     openvmm_linux_direct_x64,

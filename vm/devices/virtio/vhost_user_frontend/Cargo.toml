@@ -9,8 +9,10 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 guestmem.workspace = true
 inspect.workspace = true
+mesh.workspace = true
 pal_async.workspace = true
 pal_event.workspace = true
 tracelimit.workspace = true
@@ -24,7 +26,7 @@ vmcore.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
-mesh.workspace = true
+chipset_device.workspace = true
 net_backend.workspace = true
 net_backend_resources.workspace = true
 pal_async = { workspace = true, features = ["tests"] }

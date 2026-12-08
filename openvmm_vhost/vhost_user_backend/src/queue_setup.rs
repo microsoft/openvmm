@@ -35,10 +35,13 @@ pub struct QueueSetup {
     /// For packed ring: bits 0-15 = avail state (index + wrap),
     ///                  bits 16-31 = used state (index + wrap).
     base: u32,
-    /// Whether this queue is currently active (started).
+    /// Protocol started state, independent of SET_VRING_ENABLE.
+    started: bool,
+    /// Whether the device's queue worker is currently active.
     active: bool,
     pub enabled: bool,
-    started: bool,
+    /// The data plane has seen its first kick since GET_VRING_BASE.
+    kicked: bool,
     /// Queue state saved when the queue was stopped via
     /// SET_VRING_ENABLE(0). GET_VRING_BASE returns this if the queue
     /// has already been stopped.
@@ -61,9 +64,10 @@ impl QueueSetup {
             kick_wait: None,
             call: None,
             base: 0,
+            started: false,
             active: false,
             enabled: false,
-            started: false,
+            kicked: false,
             saved_state: None,
         }
     }
@@ -82,9 +86,21 @@ impl QueueSetup {
         });
     }
 
-    /// Store the kick eventfd (from SET_VRING_KICK).
-    pub fn set_kick(&mut self, event: Event) {
-        self.kick = Some(event);
+    /// Start the vring and store its optional kick eventfd (from SET_VRING_KICK).
+    pub fn set_kick(&mut self, event: Option<Event>) {
+        self.kick = event;
+        self.started = true;
+    }
+
+    /// Whether SET_VRING_KICK has started this vring without a later GET_VRING_BASE.
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    /// Stop the protocol vring (from GET_VRING_BASE).
+    pub fn set_stopped(&mut self) {
+        self.started = false;
+        self.kicked = false;
     }
 
     pub fn watch_kick(&mut self, driver: &(impl Driver + ?Sized)) -> std::io::Result<()> {
@@ -104,26 +120,26 @@ impl QueueSetup {
         if self.active {
             return Poll::Pending;
         }
-        if !self.started {
+        if !self.kicked {
             let Some(wait) = &mut self.kick_wait else {
                 return Poll::Pending;
             };
             std::task::ready!(wait.poll_wait(cx))?;
-            self.started = true;
+            self.kicked = true;
         }
-        if (self.enabled || process_disabled)
-            && self.size.is_some()
-            && self.addrs.is_some()
-            && self.kick.is_some()
-        {
+        if (self.enabled || process_disabled) && self.ready_after_kick() {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
         }
     }
 
-    pub fn request_start(&mut self) {
-        self.started = true;
+    pub fn ready_after_kick(&self) -> bool {
+        !self.active
+            && self.kicked
+            && self.size.is_some()
+            && self.addrs.is_some()
+            && self.kick.is_some()
     }
 
     /// Store the call interrupt (from SET_VRING_CALL).
@@ -145,13 +161,14 @@ impl QueueSetup {
     }
 
     pub fn stop(&mut self) {
+        self.set_stopped();
         self.set_inactive();
         self.kick_wait = None;
         self.kick = None;
         self.call = None;
     }
 
-    /// Whether this queue is currently active (started).
+    /// Whether the device's queue worker is currently active.
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -159,20 +176,17 @@ impl QueueSetup {
     /// Mark this queue as active.
     pub fn set_active(&mut self) {
         self.active = true;
-        self.started = true;
     }
 
     /// Mark this queue as inactive.
     pub fn set_inactive(&mut self) {
         self.active = false;
-        self.started = false;
     }
 
     /// Mark this queue as inactive and save its state for later
     /// retrieval by GET_VRING_BASE.
     pub fn set_inactive_with_state(&mut self, state: QueueState) {
         self.active = false;
-        self.started = false;
         self.saved_state = Some(state);
         self.base = state.avail_index as u32 | ((state.used_index as u32) << 16);
     }
@@ -223,9 +237,10 @@ impl QueueSetup {
         self.kick_wait = None;
         self.call = None;
         self.base = 0;
+        self.started = false;
         self.active = false;
         self.enabled = false;
-        self.started = false;
+        self.kicked = false;
         self.saved_state = None;
     }
 }
@@ -257,7 +272,7 @@ mod tests {
         let mut q = QueueSetup::new();
         q.set_num(256);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
+        q.set_kick(Some(Event::new()));
         q.set_call(Interrupt::from_event(Event::new()));
         q.set_base(42);
 
@@ -275,7 +290,7 @@ mod tests {
         let mut q = QueueSetup::new();
         q.set_num(128);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
+        q.set_kick(Some(Event::new()));
         // No set_call.
 
         let (resources, _raw_base) = q.try_activate(test_mem()).unwrap();
@@ -287,13 +302,15 @@ mod tests {
         let mut q = QueueSetup::new();
         q.set_num(256);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
+        q.set_kick(Some(Event::new()));
         q.set_base(10);
         q.set_active();
         assert!(q.is_active());
+        assert!(q.is_started());
 
         q.reset();
         assert!(!q.is_active());
+        assert!(!q.is_started());
         assert!(q.try_activate(test_mem()).is_none());
     }
 
@@ -302,12 +319,26 @@ mod tests {
         let mut q = QueueSetup::new();
         q.set_num(64);
         q.set_addr(0x1000, 0x2000, 0x3000);
-        q.set_kick(Event::new());
+        q.set_kick(Some(Event::new()));
         q.set_call(Interrupt::from_event(Event::new()));
 
         // First activation succeeds.
         assert!(q.try_activate(test_mem()).is_some());
         // Second activation also succeeds — kick/call are cloned, not consumed.
         assert!(q.try_activate(test_mem()).is_some());
+    }
+
+    #[test]
+    fn stopping_worker_does_not_stop_protocol_vring() {
+        let mut q = QueueSetup::new();
+        q.set_kick(Some(Event::new()));
+        q.set_active();
+        q.set_inactive_with_state(QueueState::default());
+        assert!(q.is_started());
+        q.set_active();
+        q.set_inactive();
+        assert!(q.is_started());
+        q.set_stopped();
+        assert!(!q.is_started());
     }
 }
