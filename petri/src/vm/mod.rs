@@ -634,16 +634,31 @@ impl<T: PetriVmRuntime> Drop for PetriVmRuntimeGuard<T> {
         let capture = async move {
             let vmm = async {
                 if let Some(inspector) = &inspector {
-                    collect_inspect("vmm", inspector.inspect(""), &log_source, "failure").await;
+                    futures::future::join(
+                        collect_inspect("vmm", inspector.inspect(""), &log_source, "failure"),
+                        collect_efi_diagnostics(
+                            "vmm",
+                            inspector.inspect_update("vm/uefi/process_diagnostics", "full,stdout"),
+                            &log_source,
+                        ),
+                    )
+                    .await;
                 }
             };
             let openhcl = async {
                 if let Some(diag) = &openhcl_diag_handler {
-                    collect_inspect(
-                        "openhcl",
-                        diag.inspect("", None, None),
-                        &log_source,
-                        "failure",
+                    futures::future::join(
+                        collect_inspect(
+                            "openhcl",
+                            diag.inspect("", None, None),
+                            &log_source,
+                            "failure",
+                        ),
+                        collect_efi_diagnostics(
+                            "openhcl",
+                            diag.inspect_update("vm/uefi/process_diagnostics", "full,stdout"),
+                            &log_source,
+                        ),
                     )
                     .await;
                 }
@@ -2948,6 +2963,11 @@ pub trait PetriVmInspector: Send + Sync + 'static {
     /// Get information about the state of the VM at the given inspect `path`.
     /// Pass `""` to inspect the entire tree.
     async fn inspect(&self, path: &str) -> anyhow::Result<inspect::Node>;
+
+    /// Update the inspect field at `path` and return its resulting value.
+    async fn inspect_update(&self, _path: &str, _value: &str) -> anyhow::Result<inspect::Value> {
+        anyhow::bail!("inspect updates are not supported by this backend")
+    }
 }
 
 /// Use this for the associated type if not supported
@@ -4320,6 +4340,40 @@ async fn collect_inspect(
     }
 }
 
+async fn collect_efi_diagnostics(
+    name: &'static str,
+    update: impl Future<Output = anyhow::Result<inspect::Value>>,
+    log_source: &PetriLogSource,
+) {
+    let value = match CancelContext::new()
+        .with_timeout(INSPECT_TIMEOUT)
+        .until_cancelled(update)
+        .await
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(e)) => {
+            tracing::warn!(name, ?e, "failed to collect EFI diagnostics");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(name, "timed out collecting EFI diagnostics");
+            return;
+        }
+    };
+
+    let inspect::ValueKind::String(logs) = value.kind else {
+        tracing::warn!(name, "unexpected EFI diagnostics response type");
+        return;
+    };
+
+    if let Err(e) = log_source.write_attachment(
+        &format!("failure_efi_diagnostics_{name}.log"),
+        logs.as_bytes(),
+    ) {
+        tracing::error!(name, ?e, "failed to save EFI diagnostics");
+    }
+}
+
 /// Wrapper for modification functions with stubbed out debug impl
 pub struct ModifyFn<T>(pub Box<dyn FnOnce(T) -> T + Send>);
 
@@ -4716,6 +4770,16 @@ mod tests {
                 TestInspectBehavior::Panic => panic!("inspect panicked"),
             }
         }
+
+        async fn inspect_update(&self, path: &str, value: &str) -> anyhow::Result<inspect::Value> {
+            assert_eq!(path, "vm/uefi/process_diagnostics");
+            assert_eq!(value, "full,stdout");
+            match self.0 {
+                TestInspectBehavior::Success => Ok("EFI diagnostic entry\nsecond entry\n".into()),
+                TestInspectBehavior::Error => anyhow::bail!("inspect update failed"),
+                TestInspectBehavior::Panic => panic!("inspect update panicked"),
+            }
+        }
     }
 
     struct TestFramebuffer;
@@ -4869,6 +4933,21 @@ mod tests {
         assert_eq!(error.to_string(), "original test failure");
         assert_eq!(inspect_attachment_count(&log_source), 1);
 
+        let efi_diagnostics = || {
+            fs_err::read_dir(log_source.output_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("failure_efi_diagnostics_vmm")
+                })
+                .map(|entry| fs_err::read_to_string(entry.path()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(efi_diagnostics(), ["EFI diagnostic entry\nsecond entry\n"]);
+
         let pool = pal_async::DefaultPool::new();
         let driver = pool.driver();
         let mut guard =
@@ -4878,11 +4957,13 @@ mod tests {
         drop(driver);
         pool.run();
         assert_eq!(inspect_attachment_count(&log_source), 1);
+        assert_eq!(efi_diagnostics(), ["EFI diagnostic entry\nsecond entry\n"]);
 
         for behavior in [TestInspectBehavior::Error, TestInspectBehavior::Panic] {
             let error = run_failed_test(&log_source, behavior).unwrap_err();
             assert_eq!(error.to_string(), "original test failure");
             assert_eq!(inspect_attachment_count(&log_source), 1);
+            assert_eq!(efi_diagnostics(), ["EFI diagnostic entry\nsecond entry\n"]);
         }
     }
 
