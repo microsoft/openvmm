@@ -38,7 +38,7 @@ use net_backend::TxError;
 use net_backend::TxId;
 use net_backend::TxOffloadSupport;
 use net_backend::TxSegment;
-use net_backend::quiesce::QueueQuiesceResult;
+use net_backend::quiesce::QueueQuiesce;
 use net_backend_resources::consomme::ConsommeRequest;
 use net_backend_resources::consomme::HostPortConfig;
 use net_backend_resources::consomme::HostPortProtocol;
@@ -448,6 +448,10 @@ impl net_backend::Endpoint for ConsommeEndpoint {
             uso: true,
         }
     }
+
+    fn supports_queue_quiesce(&self) -> bool {
+        true
+    }
 }
 
 pub struct ConsommeQueue {
@@ -468,6 +472,7 @@ impl InspectMut for ConsommeQueue {
             .field("rx_ready", self.state.rx_ready.len())
             .field("tx_avail", self.state.tx_avail.len())
             .field("tx_ready", self.state.tx_ready.len())
+            .field("input_quiesced", self.input_quiesced)
             .field("stats", &self.stats);
     }
 }
@@ -746,6 +751,8 @@ impl net_backend::Queue for ConsommeQueue {
 
     fn rx_avail(&mut self, _pool: &mut dyn BufferAccess, done: &[RxId]) {
         if self.input_quiesced {
+            // See `QueueQuiesce`: these buffers stay owned by the frontend.
+            self.stats.rx_avail_ignored.add(done.len() as u64);
             return;
         }
         self.state.rx_avail.extend(done);
@@ -784,14 +791,18 @@ impl net_backend::Queue for ConsommeQueue {
         Ok(n)
     }
 
-    async fn quiesce(&mut self, pool: &mut dyn BufferAccess) -> anyhow::Result<QueueQuiesceResult> {
+    fn supports_quiesce(&mut self) -> Option<&mut dyn QueueQuiesce> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl QueueQuiesce for ConsommeQueue {
+    async fn quiesce(&mut self, pool: &mut dyn BufferAccess) -> anyhow::Result<()> {
         self.input_quiesced = true;
         self.process_tx(pool);
         self.state.rx_avail.clear();
-        Ok(QueueQuiesceResult {
-            rx_ready: self.state.rx_ready.len(),
-            tx_ready: self.state.tx_ready.len(),
-        })
+        Ok(())
     }
 
     fn resume(&mut self) -> anyhow::Result<()> {
@@ -813,6 +824,8 @@ struct QueueState {
 #[derive(Inspect, Default)]
 struct Stats {
     rx_dropped: Counter,
+    /// RX buffers posted while input was quiesced.
+    rx_avail_ignored: Counter,
     tx_dropped: Counter,
     tx_errors: Counter,
     tx_unknown: Counter,

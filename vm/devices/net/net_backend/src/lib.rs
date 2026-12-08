@@ -128,6 +128,14 @@ pub trait Endpoint: Send + Sync + InspectMut {
         false
     }
 
+    /// If true, every queue created by this endpoint supports quiesce, so
+    /// [`Queue::supports_quiesce`] returns `Some`. Frontends can check this
+    /// before they stop any queue. The value must not change for the lifetime
+    /// of the endpoint.
+    fn supports_queue_quiesce(&self) -> bool {
+        false
+    }
+
     /// Sets the current data path for packet flow (e.g. via vmbus synthnic or through virtual function).
     /// This is only supported for endpoints that pair with an accelerated device.
     async fn set_data_path_to_guest_vf(&self, _use_vf: bool) -> anyhow::Result<()> {
@@ -220,27 +228,12 @@ pub trait Queue: Send + InspectMut {
     fn tx_poll(&mut self, pool: &mut dyn BufferAccess, done: &mut [TxId])
     -> Result<usize, TxError>;
 
-    /// Stops host RX admission and finishes work already accepted by this queue.
+    /// Returns the queue's quiesce support, if any.
     ///
-    /// On success, the returned counts describe the completions available through
-    /// [`Queue::rx_poll`] and [`Queue::tx_poll`]. Apart from these completion
-    /// IDs, the queue must not retain any buffer IDs or guest-memory segments.
-    /// To keep this boundary stable, the frontend must stop submitting TX.
-    ///
-    /// If quiesce fails or is cancelled, the queue keeps its unused RX buffers.
-    /// The frontend must not repost those IDs.
-    async fn quiesce(
-        &mut self,
-        _pool: &mut dyn BufferAccess,
-    ) -> anyhow::Result<quiesce::QueueQuiesceResult> {
-        anyhow::bail!("network queue does not support quiesce")
-    }
-
-    /// Resumes host RX admission after a rolled-back quiesce transaction.
-    /// Only when rolling back a successful quiesce must the frontend repost
-    /// the unused RX buffers it wants the queue to use again.
-    fn resume(&mut self) -> anyhow::Result<()> {
-        Ok(())
+    /// Must return `Some` if the endpoint that created this queue returns
+    /// `true` from [`Endpoint::supports_queue_quiesce`].
+    fn supports_quiesce(&mut self) -> Option<&mut dyn quiesce::QueueQuiesce> {
+        None
     }
 
     /// Get queue statistics
@@ -468,6 +461,12 @@ impl Endpoint for DisconnectableEndpoint {
             .as_ref()
             .expect("Endpoint needs connected at least once before use")
             .tx_fast_completions
+    }
+
+    fn supports_queue_quiesce(&self) -> bool {
+        // The connected endpoint can be replaced at any time, including by the
+        // null endpoint, so quiesce support can't be promised for future queues.
+        false
     }
 
     async fn set_data_path_to_guest_vf(&self, use_vf: bool) -> anyhow::Result<()> {
