@@ -372,12 +372,21 @@ impl ArcMutexUnderhillLocalClock {
 #[async_trait::async_trait]
 impl LocalClock for ArcMutexUnderhillLocalClock {
     async fn get_time(&mut self) -> LocalClockTime {
-        // Don't hold the clock while waiting for the host: a synchronous user
-        // of the clock, such as IPMI, may be blocking the only thread that
-        // would poll this future.
-        let host_time = self.0.lock().host_time.clone();
-        let now = host_time.now().await;
-        LocalClockTime::from(now) + self.0.lock().offset_from_host_time
+        loop {
+            // Don't hold the clock while waiting for the host: a synchronous
+            // user of the clock, such as IPMI, may be blocking the only thread
+            // that would poll this future.
+            let (host_time, offset) = {
+                let clock = self.0.lock();
+                (clock.host_time.clone(), clock.offset_from_host_time)
+            };
+            let now = host_time.now().await;
+            // If the time was set meanwhile, the new offset may be relative to
+            // a later host time than `now`, so read again.
+            if self.0.lock().offset_from_host_time == offset {
+                break LocalClockTime::from(now) + offset;
+            }
+        }
     }
 
     fn set_time(&mut self, new_time: LocalClockTime) {
@@ -985,5 +994,41 @@ mod tests {
         // third.
         let cached = clock.new_linked_clock().get_time().await;
         assert_eq!(cached, second);
+    }
+
+    #[async_test]
+    async fn a_read_does_not_mix_host_times_across_set_time(driver: DefaultDriver) {
+        const FIRST: i64 = 1_767_225_600;
+        // The GET's pool doesn't run until the read has sent its request, so
+        // the read can't get its reply before its first poll. After that, the
+        // pool runs on its own thread, so that setting the time can block on
+        // it.
+        let mut pool = DefaultPool::new();
+        let get = pool.run_until(get_with_host(
+            pool.driver(),
+            Some(vec![
+                time_reply(FIRST),
+                time_reply(FIRST + 60),
+                time_reply(FIRST + 61),
+            ]),
+        ));
+        let clock = new_clock(&driver, &get);
+
+        // A read waits for the host, and the time is set from a later host
+        // time before the read is polled again.
+        let mut rtc = clock.new_linked_clock();
+        let mut read = rtc.get_time();
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        std::thread::spawn(move || pool.run());
+        // Set the time at a later instant, so its host time is cached.
+        std::thread::sleep(Duration::from_millis(1));
+        let time = LocalClockTime::from_millis_since_unix_epoch((FIRST + 3600) * 1000);
+        clock.new_linked_clock().set_time(time);
+
+        // The read doesn't add the new offset to its earlier host time, which
+        // would be a minute before the time set. The third reply is only used
+        // if the cache expired first.
+        let read = read.await;
+        assert!(read >= time && read - time <= LocalClockDelta::from_millis(1000));
     }
 }
