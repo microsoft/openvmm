@@ -292,7 +292,7 @@ fn trace_process(
             handle_seccomp_stop(tid, tasks.entry(tid).or_default(), &config.syscalls)?;
             resume_syscall(tid, 0)?;
         } else if signal == libc::SIGTRAP && event != 0 {
-            handle_ptrace_event(&mut output, child_pid, tid, event, &mut tasks)?;
+            handle_ptrace_event(&mut output, child_pid, tid, event)?;
             resume_task(tid, tasks.get(&tid).is_some_and(Option::is_some), 0)?;
         } else {
             // Synthetic SIGTRAP stops were handled above; deliver real traps.
@@ -358,14 +358,12 @@ fn reap_child_on_trace_failure(child_pid: i32, child_reaped: bool) -> io::Result
     }
 }
 
-// Records process-tree changes reported by ptrace and enrolls newly created
-// tasks in the per-thread syscall state machine.
+// Records process-tree changes reported by ptrace.
 fn handle_ptrace_event(
     output: &mut BufWriter<File>,
     root_pid: i32,
     tid: i32,
     event: i32,
-    tasks: &mut HashMap<i32, Option<PendingSyscall>>,
 ) -> io::Result<()> {
     let event_name = match event {
         libc::PTRACE_EVENT_FORK => "fork",
@@ -390,9 +388,6 @@ fn handle_ptrace_event(
         )?;
         let child_tid = i32::try_from(message)
             .map_err(|_| io::Error::other("ptrace returned an invalid child tid"))?;
-        // The ptrace follow options attach descendants automatically; adding
-        // the new task here gives it independent syscall entry/exit state.
-        tasks.insert(child_tid, None);
         new_tid = Some(child_tid);
     }
 
@@ -1532,6 +1527,51 @@ mod tests {
                 })
                 .all(|event| event["path_metadata"].is_null())
         );
+    }
+
+    #[test]
+    fn traces_created_child_to_json_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = TraceConfig::new(
+            dir.path().to_path_buf(),
+            "worker",
+            BTreeMap::from([(libc::SYS_openat, "openat".to_string())]),
+        );
+        let mut command = pal::unix::process::Builder::new("/bin/sh");
+        command.args(["-c", "/usr/bin/cat /dev/null & wait"]);
+        command.set_trace_seccomp_filter(build_seccomp_filter(&config).unwrap());
+        let child = command.spawn().unwrap();
+        let pid = child.id();
+        let mut traced = TracedChild::start(child, "test-worker", config).unwrap();
+        assert!(
+            futures::executor::block_on(traced.wait())
+                .unwrap()
+                .success()
+        );
+
+        let contents =
+            fs_err::read_to_string(dir.path().join(format!("worker-test-worker.{pid}.jsonl")))
+                .unwrap();
+        let events = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let creation = events
+            .iter()
+            .find(|event| {
+                event["event"] == "ptrace_event"
+                    && matches!(event["kind"].as_str(), Some("fork" | "vfork" | "clone"))
+            })
+            .unwrap();
+        let child_tid = creation["new_tid"].as_i64().unwrap();
+        assert_eq!(creation["tid"], pid);
+        assert!(events.iter().any(|event| {
+            event["event"] == "syscall"
+                && event["tid"] == child_tid
+                && event["syscall"] == "openat"
+                && event["decoded_args"]["path"] == "/dev/null"
+                && event["result"].as_i64().is_some_and(|fd| fd >= 0)
+        }));
     }
 
     #[test]
