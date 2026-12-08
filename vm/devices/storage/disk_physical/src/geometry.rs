@@ -74,6 +74,7 @@ fn ioctl<I, O: Default>(file: &fs::File, code: u32, input: Option<&I>) -> io::Re
 /// type, so any failure means the handle is not a physical disk. Partitions and
 /// volumes, such as `\\.\C:`, are rejected.
 pub(crate) fn ensure_whole_disk(file: &fs::File) -> io::Result<()> {
+    pal::windows::fs::ensure_synchronous(file)?;
     if let Ok(number) =
         ioctl::<(), STORAGE_DEVICE_NUMBER>(file, IOCTL_STORAGE_GET_DEVICE_NUMBER, None)
     {
