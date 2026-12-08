@@ -729,7 +729,6 @@ fn process_message(
     }
 }
 
-#[async_trait]
 impl net_backend::Queue for ConsommeQueue {
     fn poll_ready(&mut self, cx: &mut Context<'_>, pool: &mut dyn BufferAccess) -> Poll<()> {
         self.process_tx(pool);
