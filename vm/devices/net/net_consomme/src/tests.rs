@@ -7,6 +7,7 @@ use guestmem::GuestMemory;
 use net_backend::Endpoint as _;
 use net_backend::TxMetadata;
 use net_backend::TxSegmentType;
+use net_backend::quiesce::QuiescedQueue;
 use net_backend::tests::Bufs;
 use pal_async::DefaultDriver;
 use smoltcp::wire::ArpOperation;
@@ -39,16 +40,15 @@ fn gateway_arp_request(params: &ConsommeParams) -> Vec<u8> {
     bytes
 }
 
-/// A Consomme queue whose guest memory holds an ARP request for the gateway.
-struct ArpQueue {
+/// A Consomme endpoint whose guest memory holds an ARP request for the gateway.
+struct ArpTest {
     _endpoint: ConsommeEndpoint,
-    queue: Box<dyn net_backend::Queue>,
     pool: Bufs,
     request_len: u32,
 }
 
-impl ArpQueue {
-    async fn new(driver: DefaultDriver) -> (Self, ConsommeControl) {
+impl ArpTest {
+    async fn new(driver: DefaultDriver) -> (Self, Box<dyn net_backend::Queue>, ConsommeControl) {
         let params = ConsommeParams::new().unwrap();
         let request = gateway_arp_request(&params);
         let (mut endpoint, control) = ConsommeEndpoint::new_dynamic(params);
@@ -69,11 +69,10 @@ impl ArpQueue {
         pool.guest_memory().write_at(0, &request).unwrap();
         let this = Self {
             _endpoint: endpoint,
-            queue: queues.pop().unwrap(),
             pool,
             request_len: request.len() as u32,
         };
-        (this, control)
+        (this, queues.pop().unwrap(), control)
     }
 
     /// Returns a TX segment that sends the ARP request.
@@ -89,103 +88,88 @@ impl ArpQueue {
             len: self.request_len,
         }
     }
+}
 
-    async fn quiesce(&mut self) {
-        self.queue
-            .supports_quiesce()
-            .unwrap()
-            .quiesce(&mut self.pool)
-            .await
-            .unwrap();
-    }
+async fn quiesce(queue: Box<dyn net_backend::Queue>, pool: &mut Bufs) -> QuiescedQueue {
+    let Ok(mut queue) = QuiescedQueue::new(queue) else {
+        panic!("queue supports quiesce");
+    };
+    queue.quiesce(pool).await.unwrap();
+    queue
+}
 
-    fn resume(&mut self) {
-        self.queue.supports_quiesce().unwrap().resume().unwrap();
-    }
-
-    /// Polls RX completions until none remain.
-    fn drain_rx(&mut self) -> Vec<u32> {
-        let mut ids = Vec::new();
-        let mut done = [RxId(0); 4];
-        loop {
-            let n = self.queue.rx_poll(&mut self.pool, &mut done).unwrap();
-            if n == 0 {
-                return ids;
-            }
-            ids.extend(done[..n].iter().map(|id| id.0));
+/// Polls RX completions until none remain.
+fn drain_rx(mut poll: impl FnMut(&mut [RxId]) -> anyhow::Result<usize>) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut done = [RxId(0); 4];
+    loop {
+        let n = poll(&mut done).unwrap();
+        if n == 0 {
+            return ids;
         }
+        ids.extend(done[..n].iter().map(|id| id.0));
     }
+}
 
-    /// Polls TX completions until none remain.
-    fn drain_tx(&mut self) -> Vec<u32> {
-        let mut ids = Vec::new();
-        let mut done = [TxId(0); 4];
-        loop {
-            let n = self.queue.tx_poll(&mut self.pool, &mut done).unwrap();
-            if n == 0 {
-                return ids;
-            }
-            ids.extend(done[..n].iter().map(|id| id.0));
+/// Polls TX completions until none remain.
+fn drain_tx(mut poll: impl FnMut(&mut [TxId]) -> Result<usize, TxError>) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut done = [TxId(0); 4];
+    loop {
+        let n = poll(&mut done).unwrap();
+        if n == 0 {
+            return ids;
         }
+        ids.extend(done[..n].iter().map(|id| id.0));
     }
 }
 
 #[pal_async::async_test]
 async fn quiesce_drains_accepted_work_and_resume_reopens_input(driver: DefaultDriver) {
-    let (mut t, control) = ArpQueue::new(driver).await;
-    t.queue.rx_avail(&mut t.pool, &[RxId(1), RxId(2)]);
+    let (mut t, mut queue, control) = ArpTest::new(driver).await;
+    queue.rx_avail(&mut t.pool, &[RxId(1), RxId(2)]);
     let request = t.request(5);
-    assert_eq!(
-        t.queue.tx_avail(&mut t.pool, &[request]).unwrap(),
-        (false, 1)
-    );
+    assert_eq!(queue.tx_avail(&mut t.pool, &[request]).unwrap(), (false, 1));
 
     // Quiescing finishes the accepted ARP request. Its TX completion and the
     // reply in the first posted RX buffer can be polled right away.
-    t.quiesce().await;
-    assert_eq!(t.drain_tx(), [5]);
-    assert_eq!(t.drain_rx(), [1]);
+    let mut quiesced = quiesce(queue, &mut t.pool).await;
+    assert_eq!(drain_tx(|done| quiesced.tx_poll(&mut t.pool, done)), [5]);
+    assert_eq!(drain_rx(|done| quiesced.rx_poll(&mut t.pool, done)), [1]);
 
-    // While quiesced, control requests wait and posted RX buffers are ignored.
+    // While quiesced, control requests wait.
     let mut cx = Context::from_waker(Waker::noop());
     let mut update = std::pin::pin!(control.update_state(Box::new(|_| {})));
     assert!(update.as_mut().poll(&mut cx).is_pending());
-    t.queue.rx_avail(&mut t.pool, &[RxId(3)]);
-    assert!(t.queue.poll_ready(&mut cx, &mut t.pool).is_pending());
+    assert!(quiesced.poll_ready(&mut cx, &mut t.pool).is_pending());
     assert!(update.as_mut().poll(&mut cx).is_pending());
 
-    // Roll back. Neither the unused pre-quiesce buffer (2) nor the buffer
-    // posted while quiesced (3) may be used for the next reply.
-    t.resume();
-    t.queue.rx_avail(&mut t.pool, &[RxId(4)]);
+    // Roll back. The unused pre-quiesce buffer (2) must not be used for the
+    // next reply.
+    let mut queue = quiesced.resume().unwrap();
+    queue.rx_avail(&mut t.pool, &[RxId(4)]);
     let request = t.request(6);
-    assert_eq!(
-        t.queue.tx_avail(&mut t.pool, &[request]).unwrap(),
-        (false, 1)
-    );
-    assert!(t.queue.poll_ready(&mut cx, &mut t.pool).is_ready());
+    assert_eq!(queue.tx_avail(&mut t.pool, &[request]).unwrap(), (false, 1));
+    assert!(queue.poll_ready(&mut cx, &mut t.pool).is_ready());
     assert!(matches!(update.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
-    assert_eq!(t.drain_rx(), [4]);
-    assert_eq!(t.drain_tx(), [6]);
+    assert_eq!(drain_rx(|done| queue.rx_poll(&mut t.pool, done)), [4]);
+    assert_eq!(drain_tx(|done| queue.tx_poll(&mut t.pool, done)), [6]);
 }
 
 #[pal_async::async_test]
 async fn quiesce_finishes_tx_posted_while_quiesced(driver: DefaultDriver) {
-    let (mut t, _control) = ArpQueue::new(driver).await;
-    t.queue.rx_avail(&mut t.pool, &[RxId(1)]);
-    t.quiesce().await;
-    assert!(t.drain_rx().is_empty());
+    let (mut t, mut queue, _control) = ArpTest::new(driver).await;
+    queue.rx_avail(&mut t.pool, &[RxId(1)]);
+    let mut queue = quiesce(queue, &mut t.pool).await;
+    assert!(drain_rx(|done| queue.rx_poll(&mut t.pool, done)).is_empty());
 
     // TX is still accepted while quiesced, and the next quiesce completes it.
     // The reply is dropped because quiescing released buffer 1.
     let request = t.request(7);
-    assert_eq!(
-        t.queue.tx_avail(&mut t.pool, &[request]).unwrap(),
-        (false, 1)
-    );
-    t.quiesce().await;
-    assert_eq!(t.drain_tx(), [7]);
-    assert!(t.drain_rx().is_empty());
+    assert_eq!(queue.tx_avail(&mut t.pool, &[request]).unwrap(), (false, 1));
+    queue.quiesce(&mut t.pool).await.unwrap();
+    assert_eq!(drain_tx(|done| queue.tx_poll(&mut t.pool, done)), [7]);
+    assert!(drain_rx(|done| queue.rx_poll(&mut t.pool, done)).is_empty());
 }
 
 #[pal_async::async_test]

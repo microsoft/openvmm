@@ -231,7 +231,8 @@ pub trait Queue: Send + InspectMut {
     /// Returns the queue's quiesce support, if any.
     ///
     /// Must return `Some` if the endpoint that created this queue returns
-    /// `true` from [`Endpoint::supports_queue_quiesce`].
+    /// `true` from [`Endpoint::supports_queue_quiesce`]. Frontends quiesce a
+    /// queue through [`quiesce::QuiescedQueue`].
     fn supports_quiesce(&mut self) -> Option<&mut dyn quiesce::QueueQuiesce> {
         None
     }

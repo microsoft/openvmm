@@ -39,6 +39,7 @@ use net_backend::TxId;
 use net_backend::TxOffloadSupport;
 use net_backend::TxSegment;
 use net_backend::quiesce::QueueQuiesce;
+use net_backend::quiesce::QuiesceToken;
 use net_backend_resources::consomme::ConsommeRequest;
 use net_backend_resources::consomme::HostPortConfig;
 use net_backend_resources::consomme::HostPortProtocol;
@@ -749,11 +750,6 @@ impl net_backend::Queue for ConsommeQueue {
     }
 
     fn rx_avail(&mut self, _pool: &mut dyn BufferAccess, done: &[RxId]) {
-        if self.input_quiesced {
-            // See `QueueQuiesce`: these buffers stay owned by the frontend.
-            self.stats.rx_avail_ignored.add(done.len() as u64);
-            return;
-        }
         self.state.rx_avail.extend(done);
     }
 
@@ -797,7 +793,11 @@ impl net_backend::Queue for ConsommeQueue {
 
 #[async_trait]
 impl QueueQuiesce for ConsommeQueue {
-    async fn quiesce(&mut self, pool: &mut dyn BufferAccess) -> anyhow::Result<()> {
+    async fn quiesce(
+        &mut self,
+        pool: &mut dyn BufferAccess,
+        _token: QuiesceToken,
+    ) -> anyhow::Result<()> {
         self.input_quiesced = true;
         self.process_tx(pool);
         self.state.rx_avail.clear();
@@ -823,8 +823,6 @@ struct QueueState {
 #[derive(Inspect, Default)]
 struct Stats {
     rx_dropped: Counter,
-    /// RX buffers posted while input was quiesced.
-    rx_avail_ignored: Counter,
     tx_dropped: Counter,
     tx_errors: Counter,
     tx_unknown: Counter,
