@@ -1161,7 +1161,6 @@ dependencies = [
  "sha2",
  "signature",
  "symcrypt",
- "test_with_tracing",
  "thiserror 2.0.16",
  "widestring",
  "windows 0.62.0",

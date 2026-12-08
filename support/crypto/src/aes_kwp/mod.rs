@@ -167,7 +167,7 @@ mod tests {
     // Test: Unwrap payloads that are too short or not a multiple of 8 bytes.
     // Expected: Each length is rejected for every KEK size, and the same context
     //       can still unwrap a valid payload after rejecting malformed input.
-    #[test_with_tracing::test]
+    #[test]
     fn invalid_wrapped_lengths_preserve_context() {
         for key_length in [16, 24, 32] {
             let key = AesKeyWrap::new(&vec![0x31; key_length]).unwrap();

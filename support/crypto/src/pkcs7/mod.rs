@@ -360,7 +360,7 @@ mod tests {
 
     // Test: Repeatedly sign distinct content with independent keys concurrently.
     // Expected: Signatures verify only their own content, and signing cleanup never crashes.
-    #[test_with_tracing::test]
+    #[test]
     fn concurrent_signing_survives_helper_cleanup() {
         let start = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
