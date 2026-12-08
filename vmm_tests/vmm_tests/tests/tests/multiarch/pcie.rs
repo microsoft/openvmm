@@ -440,11 +440,14 @@ async fn pcie_acpi_eject(
     use virtio_resources::blk::VirtioBlkHandle;
 
     const PORT: &str = "s0rc0rp0";
+    const PEER_PORT: &str = "s0rc0rp1";
+    const PEER_SERIAL: &str = "acpi_eject_peer";
     let os_flavor = config.os_flavor();
     let (mut vm, agent) = config
         .modify_backend(|b| {
-            b.with_pcie_root_topology(1, 1, 1)
+            b.with_pcie_root_topology(1, 1, 2)
                 .with_pcie_acpi_hotplug_port(PORT)
+                .with_pcie_acpi_hotplug_port(PEER_PORT)
         })
         .run()
         .await?;
@@ -473,73 +476,111 @@ async fn pcie_acpi_eject(
             .count()
     };
     let initial = parse_guest_pci_devices(os_flavor, &agent).await?;
-    assert_eq!(root_port_count(&initial), 1);
-    cmd!(sh, "test ! -e /dev/vda").run().await?;
+    assert_eq!(root_port_count(&initial), 2);
 
-    let mut timer = PolledTimer::new(&driver);
-    for marker in ["acpi_eject_first", "acpi_eject_second"] {
+    let endpoint = |serial: &str| {
         let disk = LayeredDiskHandle::single_layer(RamDiskLayerHandle {
             len: Some(8 * 1024 * 1024),
             sector_size: None,
         })
         .into_resource();
-        let endpoint = VirtioPciDeviceHandle(
+        VirtioPciDeviceHandle(
             VirtioBlkHandle {
                 disk,
                 read_only: false,
-                serial: None,
+                serial: Some(serial.into()),
                 options: Default::default(),
             }
             .into_resource(),
         )
-        .into_resource();
-        vm.add_pcie_device(PORT.into(), endpoint).await?;
+        .into_resource()
+    };
 
-        // The block device node can appear before the disk accepts I/O.
-        let read_disk = cmd!(
-            sh,
-            "dd if=/dev/vda of=/dev/null bs=512 count=1 iflag=direct"
-        );
+    let wait_for_disk = async |serial: &str| {
+        let script = r#"
+for path in /sys/block/vd*/serial; do
+    [ -r "$path" ] || continue
+    [ "$(cat "$path")" = "$1" ] || continue
+    disk=${path%/serial}
+    disk=/dev/${disk##*/}
+    if [ -b "$disk" ]; then
+        printf '%s\n' "$disk"
+        break
+    fi
+done
+"#;
+        let mut timer = PolledTimer::new(&driver);
         for _ in 0..60 {
-            if read_disk.run().await.is_ok() {
-                break;
+            let disk = cmd!(sh, "sh -c {script} sh {serial}").read().await?;
+            // The block device node can appear before the disk accepts I/O.
+            if !disk.is_empty()
+                && cmd!(sh, "dd if={disk} of=/dev/null bs=512 count=1 iflag=direct")
+                    .run()
+                    .await
+                    .is_ok()
+            {
+                return Ok(disk);
             }
             timer.sleep(Duration::from_millis(250)).await;
         }
-        read_disk
-            .run()
-            .await
-            .context("virtio-blk did not become ready after ACPI Bus Check")?;
-        let attached = parse_guest_pci_devices(os_flavor, &agent).await?;
-        assert_eq!(attached.len(), initial.len() + 1);
-        assert!(attached.iter().any(|d| d.vendor_id == 0x1af4));
+        anyhow::bail!("virtio-blk disk '{serial}' did not become ready after ACPI Bus Check")
+    };
+    let write_marker = async |disk: &str, marker: &str| {
         cmd!(
             sh,
-            "sh -c 'printf \"%s\" \"$1\" | dd of=/dev/vda bs=512 count=1 oflag=direct conv=sync,fsync' sh {marker}"
+            "sh -c 'printf \"%s\" \"$1\" | dd of=\"$2\" bs=512 count=1 oflag=direct conv=sync,fsync' sh {marker} {disk}"
         )
         .run()
-        .await?;
+        .await
+    };
+    let read_marker = async |disk: &str, marker: &str| -> anyhow::Result<()> {
         let len = marker.len().to_string();
         let read = cmd!(
             sh,
-            "sh -c 'dd if=/dev/vda bs=512 count=1 iflag=direct | head -c \"$1\"' sh {len}"
+            "sh -c 'dd if=\"$2\" bs=512 count=1 iflag=direct | head -c \"$1\"' sh {len} {disk}"
         )
         .read()
         .await?;
         assert_eq!(read, marker);
+        Ok(())
+    };
 
+    vm.add_pcie_device(PEER_PORT.into(), endpoint(PEER_SERIAL))
+        .await?;
+    let peer = wait_for_disk(PEER_SERIAL).await?;
+    write_marker(&peer, PEER_SERIAL).await?;
+    for marker in ["acpi_eject_first", "acpi_eject_second"] {
+        vm.add_pcie_device(PORT.into(), endpoint(marker)).await?;
+        let disk = wait_for_disk(marker).await?;
+        assert_ne!(disk, peer);
+        let attached = parse_guest_pci_devices(os_flavor, &agent).await?;
+        assert_eq!(attached.len(), initial.len() + 2);
+        write_marker(&disk, marker).await?;
+        read_marker(&disk, marker).await?;
         let error = vm.remove_pcie_device(PORT.into()).await.unwrap_err();
         assert!(format!("{error:#}").contains("use orderly eject"));
-        cmd!(sh, "test -b /dev/vda").run().await?;
+        cmd!(sh, "test -b {disk}").run().await?;
 
         vm.backend()
             .eject_pcie_device(PORT.into(), Duration::from_secs(15))
             .await?;
-        cmd!(sh, "test ! -e /dev/vda").run().await?;
+        cmd!(sh, "test ! -e {disk}").run().await?;
         let remaining = parse_guest_pci_devices(os_flavor, &agent).await?;
-        assert_eq!(remaining.len(), initial.len());
-        assert_eq!(root_port_count(&remaining), 1);
+        assert_eq!(remaining.len(), initial.len() + 1);
+        assert_eq!(root_port_count(&remaining), 2);
+        read_marker(&peer, PEER_SERIAL).await?;
     }
+
+    let error = vm.remove_pcie_device(PEER_PORT.into()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("use orderly eject"));
+    vm.backend()
+        .eject_pcie_device(PEER_PORT.into(), Duration::from_secs(15))
+        .await?;
+    cmd!(sh, "test ! -e {peer}").run().await?;
+    let remaining = parse_guest_pci_devices(os_flavor, &agent).await?;
+    assert_eq!(remaining.len(), initial.len());
+    assert_eq!(root_port_count(&remaining), 2);
+    tracing::info!("completed ACPI eject cycles with two independent ports");
 
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;
