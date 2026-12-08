@@ -1476,14 +1476,22 @@ impl InitializedVm {
         if guest_ram.is_some() && nodes_with_ranges > 1 {
             anyhow::bail!("guest RAM source not supported with {nodes_with_ranges} memory nodes");
         }
-        let mut existing_mappable = match guest_ram {
-            None => None,
+        let (mut existing_mappable, mut copy_from) = match guest_ram {
+            None => (None, None),
             Some(GuestRamSource::MapShared(fd)) => {
-                Some((Mappable::from(fd), FileMappingMode::Shared))
+                (Some((Mappable::from(fd), FileMappingMode::Shared)), None)
             }
-            Some(GuestRamSource::MapPrivate(fd)) => {
-                Some((Mappable::from(fd), FileMappingMode::CopyOnWrite))
-            }
+            Some(GuestRamSource::MapPrivate(fd)) => (
+                Some((Mappable::from(fd), FileMappingMode::CopyOnWrite)),
+                None,
+            ),
+            Some(GuestRamSource::CopyFrom {
+                source,
+                destination,
+            }) => (
+                destination.map(|fd| (Mappable::from(fd), FileMappingMode::Shared)),
+                Some(source),
+            ),
         };
 
         let mut memory_builder = GuestMemoryBuilder::new();
@@ -1525,6 +1533,9 @@ impl InitializedVm {
                 backing = backing
                     .existing_mappable(mappable)
                     .file_mapping_mode(file_mapping_mode);
+            }
+            if let Some(file) = copy_from.take() {
+                backing = backing.copy_from(file);
             }
 
             memory_builder = memory_builder.add_backing(backing);

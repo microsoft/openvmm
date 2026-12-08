@@ -30,6 +30,14 @@ pub enum GuestRamSource {
     /// Pages that the guest hasn't written are read from the file, so the
     /// file must not change while the VM runs.
     MapPrivate(SharedMemoryFd),
+    /// Populate fresh guest RAM from a snapshot memory file.
+    CopyFrom {
+        /// The snapshot memory file. Only read; never mapped.
+        source: std::fs::File,
+        /// File-backed object to use as guest RAM. When `None`, fresh shared
+        /// memory is allocated.
+        destination: Option<SharedMemoryFd>,
+    },
 }
 
 /// Launch parameters for the VM worker.
