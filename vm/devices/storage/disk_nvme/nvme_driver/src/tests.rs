@@ -11,6 +11,8 @@ use chipset_device::pci::PciConfigSpace;
 use disk_backend::Disk;
 use disk_prwrap::DiskWithReservations;
 use futures::StreamExt;
+use futures::future::Either;
+use futures::future::select;
 use guid::Guid;
 use inspect::Inspect;
 use inspect::InspectMut;
@@ -24,6 +26,8 @@ use nvme_resources::fault::AdminQueueFaultConfig;
 use nvme_resources::fault::FaultConfiguration;
 use nvme_resources::fault::IoQueueFaultBehavior;
 use nvme_resources::fault::IoQueueFaultConfig;
+use nvme_resources::fault::NamespaceChange;
+use nvme_resources::fault::NamespaceFaultConfig;
 use nvme_spec::AdminOpcode;
 use nvme_spec::AsynchronousEventRequestDw0;
 use nvme_spec::Cap;
@@ -33,6 +37,7 @@ use nvme_spec::nvm::DsmRange;
 use nvme_test::command_match::CommandMatchBuilder;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
 use pci_core::bus_range::AssignedBusRange;
 use pci_core::dma::DmaTarget;
@@ -155,6 +160,169 @@ async fn test_nvme_io_fault_long_reservation_report(driver: DefaultDriver) {
         ),
     )
     .await;
+}
+
+/// Models a driver-facing failure: a write executes but loses its completion,
+/// CSTS.CFS is raised, and a Persistent Internal Error AER is delivered.
+/// Recovery must retire that I/O and restore usable queues.
+#[async_test]
+#[ignore = "runtime NVMe error recovery is not implemented"]
+async fn test_nvme_persistent_internal_error_recovery(driver: DefaultDriver) {
+    let memory = DeviceTestMemory::new(2048, false, "test_nvme_persistent_internal_error_recovery");
+    let guest_mem = memory.guest_memory();
+    let payload_mem = memory.payload_mem();
+    let dma_client = memory.dma_client();
+    let mut fault_active = CellUpdater::new(false);
+    let (dropped_send, mut dropped_recv) = mesh::channel();
+    let (event_send, event_recv) = mesh::channel();
+    let error_event = AsynchronousEventRequestDw0::new()
+        .with_event_type(nvme_spec::AsynchronousEventType::ERROR_STATUS.0)
+        .with_information(3) // Persistent Internal Error.
+        .with_log_page_identifier(nvme_spec::LogPageIdentifier::ERROR_INFORMATION.0);
+    let faults = FaultConfiguration::new(fault_active.cell())
+        .with_admin_queue_fault(
+            AdminQueueFaultConfig::new().with_completion_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0)
+                    .build(),
+                AdminQueueFaultBehavior::CompletionDword0(error_event.into()),
+            ),
+        )
+        .with_io_queue_fault(
+            IoQueueFaultConfig::new(fault_active.cell()).with_completion_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(nvm::NvmOpcode::WRITE.0)
+                    .build(),
+                IoQueueFaultBehavior::Drop(dropped_send),
+            ),
+        )
+        .with_namespace_fault(NamespaceFaultConfig::new(event_recv));
+    let mut timer = PolledTimer::new(&driver);
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    let msi_conn = MsiConnection::new();
+    let controller = nvme_test::NvmeFaultController::new(
+        &driver_source,
+        guest_mem,
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: 2,
+            max_io_queues: 1,
+            subsystem_id: Guid::new_random(),
+        },
+        faults,
+        false,
+    );
+    controller
+        .client()
+        .add_namespace(1, disklayer_ram::ram_disk(2 << 20, false).unwrap())
+        .await
+        .unwrap();
+    let mut device = NvmeTestEmulatedDevice::new(controller, msi_conn, dma_client);
+    let registers = device.map_bar(0).unwrap();
+    let mocked_csts = device.mocked_response_u32.clone();
+    let mut nvme = NvmeDriver::new(&driver_source, 1, device, false, false)
+        .await
+        .unwrap();
+    let namespace = nvme.namespace(1).await.unwrap();
+    let buffers = OwnedRequestBuffers::linear(0, 512, true);
+    let range = buffers.buffer(&payload_mem);
+
+    payload_mem.write_at(0, &[0x5a; 512]).unwrap();
+    namespace
+        .write(0, 0, 1, false, &payload_mem, range.range())
+        .await
+        .unwrap();
+    payload_mem.write_at(0, &[0; 512]).unwrap();
+    namespace
+        .read(0, 0, 1, &payload_mem, range.range())
+        .await
+        .unwrap();
+    let mut data = [0; 512];
+    payload_mem.read_at(0, &mut data).unwrap();
+    assert_eq!(data, [0x5a; 512], "healthy baseline read/write");
+    tracing::info!("repro: healthy baseline read/write succeeded");
+
+    fault_active.set(true).await;
+    let mut pending_io = Box::pin(namespace.write(0, 1, 1, false, &payload_mem, range.range()));
+    let mut fault_delivered = false;
+    let mut reset_seen = false;
+    let mut io_retired = false;
+    let recovery = CancelContext::new()
+        .with_timeout(Duration::from_secs(10))
+        .until_cancelled(async {
+            match select(dropped_recv.next(), &mut pending_io).await {
+                Either::Left((Some(()), _)) => {}
+                _ => anyhow::bail!("fault setup failed: write completion was not dropped"),
+            }
+            let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+            let csts = nvme_spec::Csts::from(registers.read_u32(csts_offset)).with_cfs(true);
+            *mocked_csts.lock() = Some((csts_offset, csts.into()));
+            // Use the existing AER delivery path, replacing only its event payload.
+            event_send
+                .call(NamespaceChange::ChangeNotification, 1)
+                .await?;
+            fault_delivered = true;
+            tracing::info!(
+                "repro: completion dropped, CFS set, Persistent Internal Error AER posted"
+            );
+
+            // Keep the synthetic RDY bit high until we observe CC.EN=0, so a
+            // fast reset cannot escape observation between timer polls.
+            while nvme_spec::Cc::from(registers.read_u32(nvme_spec::Register::CC.0 as usize)).en() {
+                timer.sleep(Duration::from_millis(1)).await;
+            }
+            reset_seen = true;
+            *mocked_csts.lock() = None;
+            fault_active.set(false).await;
+            let result = pending_io.as_mut().await;
+            io_retired = true;
+            tracing::info!(?result, "repro: outstanding I/O retired");
+
+            // Either successful retry or a terminal error is acceptable for the
+            // abandoned command, but fresh I/O must work after recovery.
+            payload_mem.write_at(0, &[0xa5; 512])?;
+            namespace
+                .write(0, 2, 1, false, &payload_mem, range.range())
+                .await?;
+            payload_mem.write_at(0, &[0; 512])?;
+            namespace.read(0, 2, 1, &payload_mem, range.range()).await?;
+            payload_mem.read_at(0, &mut data)?;
+            anyhow::ensure!(data == [0xa5; 512], "post-recovery data mismatch");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    let pending_without_reset = if fault_delivered && !reset_seen {
+        Some(futures::poll!(pending_io.as_mut()).is_pending())
+    } else {
+        None
+    };
+    tracing::info!(
+        fault_delivered,
+        reset_seen,
+        io_retired,
+        pending_without_reset,
+        ?recovery,
+        "repro: observation finished"
+    );
+
+    // Keep the submitted request and its buffers alive through cleanup. A
+    // deadline alone does not make it safe to free memory still owned by DMA.
+    *mocked_csts.lock() = None;
+    fault_active.set(false).await;
+    CancelContext::new()
+        .with_timeout(Duration::from_secs(5))
+        .until_cancelled(nvme.shutdown())
+        .await
+        .expect("repro cleanup must finish");
+    assert!(fault_delivered, "fault injection failed: {recovery:?}");
+    assert!(
+        reset_seen,
+        "NVMe recovery missing: no CC.EN=0 reset after Persistent Internal Error AER; outstanding write lost its completion (10-second observation)"
+    );
+    recovery
+        .expect("NVMe recovery exceeded the 10-second test observation window")
+        .expect("NVMe recovery did not restore working I/O");
 }
 
 #[async_test]

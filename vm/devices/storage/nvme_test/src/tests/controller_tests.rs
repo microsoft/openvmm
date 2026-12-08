@@ -413,6 +413,33 @@ async fn test_send_identify_with_sq_fault(driver: DefaultDriver) {
     assert_eq!(cqe.cid, 10); // The CID should have been overwritten by the fault.
 }
 
+#[async_test]
+async fn test_completion_dword0_fault_preserves_queue_metadata(driver: DefaultDriver) {
+    let pattern = CommandMatchBuilder::new()
+        .match_cdw0_opcode(spec::AdminOpcode::IDENTIFY.0)
+        .build();
+    let mut command = Command::new_zeroed();
+    command.cdw0.set_opcode(spec::AdminOpcode::IDENTIFY.0);
+    command.cdw0.set_cid(10);
+    command.cdw10 = spec::Cdw10Identify::new()
+        .with_cns(spec::Cns::CONTROLLER.0)
+        .into();
+    let faults = FaultConfiguration::new(CellUpdater::new(true).cell()).with_admin_queue_fault(
+        AdminQueueFaultConfig::new()
+            .with_submission_queue_fault(pattern.clone(), AdminQueueFaultBehavior::Update(command))
+            .with_completion_queue_fault(
+                pattern,
+                AdminQueueFaultBehavior::CompletionDword0(0x10300),
+            ),
+    );
+    let cqe = send_identify(driver, faults).await;
+    assert_eq!(cqe.dw0, 0x10300);
+    assert_eq!(cqe.cid, 10);
+    assert_eq!(cqe.sqid, 0);
+    assert_eq!(cqe.sqhd, 1);
+    assert_eq!(cqe.status.status(), spec::Status::SUCCESS.0);
+}
+
 /// Doorbell offset for SQ `qid`. NVMe doorbell stride is 4 bytes and the
 /// admin SQ is at offset `0x1000`; SQ `qid` is at `0x1000 + (2*qid)*4`.
 const fn sq_db(qid: u16) -> u64 {

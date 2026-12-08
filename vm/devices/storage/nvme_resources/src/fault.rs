@@ -31,6 +31,9 @@ pub enum AdminQueueFaultBehavior<T> {
     CustomPayload(Vec<u8>),
     /// Verify that a command was seen.
     Verify(Option<OneshotSender<()>>),
+    /// Replace completion DW0 without changing its CID, queue position, or status.
+    /// Not supported for submission queue faults.
+    CompletionDword0(u32),
 }
 
 /// Supported fault behaviour for NVMe IO queues
@@ -46,6 +49,9 @@ pub enum IoQueueFaultBehavior {
     /// Delay. Note: This delay is not asynchronously applied. i.e. Subsequent
     /// commands will be processed until the delay is over.
     Delay(Duration),
+    /// Drop a completion after executing the command and notify the test.
+    /// This models a lost completion, not an unexecuted command.
+    Drop(mesh::Sender<()>),
 }
 
 /// Supported fault behaviour for PCI faults
