@@ -27,7 +27,7 @@ pub struct QueueSetup {
     /// Kick eventfd from SET_VRING_KICK.
     kick: Option<Event>,
     kick_wait: Option<PolledWait<Event>>,
-    /// Call interrupt from SET_VRING_CALL.
+    /// `None` until SET_VRING_CALL; explicit NOFD installs a null interrupt.
     call: Option<Interrupt>,
     /// Raw value from SET_VRING_BASE.
     ///
@@ -140,6 +140,7 @@ impl QueueSetup {
             && self.size.is_some()
             && self.addrs.is_some()
             && self.kick.is_some()
+            && self.call.is_some()
     }
 
     /// Store the call interrupt (from SET_VRING_CALL).
@@ -198,8 +199,7 @@ impl QueueSetup {
 
     /// Try to build `QueueResources` for activation.
     ///
-    /// Returns `Some((resources, raw_base))` if size, addrs, and kick are all set.
-    /// If call was not set, uses `Interrupt::null()`.
+    /// Returns `Some((resources, raw_base))` if size, addrs, kick, and call are all set.
     ///
     /// The caller must split `raw_base` into `QueueState` based on the
     /// negotiated features (split vs packed ring).
@@ -210,8 +210,7 @@ impl QueueSetup {
         let size = self.size?;
         let addrs = self.addrs.as_ref()?;
         let kick = self.kick.as_ref()?.clone();
-
-        let notify = self.call.clone().unwrap_or_else(Interrupt::null);
+        let notify = self.call.clone()?;
 
         let resources = QueueResources {
             params: QueueParams {
@@ -286,15 +285,69 @@ mod tests {
     }
 
     #[test]
-    fn activate_without_call_uses_null_interrupt() {
+    fn activation_distinguishes_missing_call_from_explicit_nofd() {
         let mut q = QueueSetup::new();
         q.set_num(128);
         q.set_addr(0x1000, 0x2000, 0x3000);
         q.set_kick(Some(Event::new()));
-        // No set_call.
 
-        let (resources, _raw_base) = q.try_activate(test_mem()).unwrap();
-        assert_eq!(resources.params.size, 128);
+        assert!(q.try_activate(test_mem()).is_none());
+        q.set_call(Interrupt::null());
+        assert!(q.try_activate(test_mem()).is_some());
+    }
+
+    #[pal_async::async_test]
+    async fn early_kick_waits_for_call_and_delivers_completion(driver: pal_async::DefaultDriver) {
+        use std::future::poll_fn;
+        use virtio::VirtioQueue;
+        use virtio::spec::VirtioDeviceFeatures;
+        use virtio::spec::queue::DescriptorFlags;
+        use virtio::test_helpers::{make_available, read_used, write_descriptor};
+
+        let mem = GuestMemory::allocate(0x4000);
+        let mut q = QueueSetup::new();
+        q.set_num(8);
+        q.set_addr(0, 0x1000, 0x2000);
+        q.enabled = true;
+        write_descriptor(&mem, 0, 3, 0x3000, 16, DescriptorFlags::new(), 0);
+        make_available(&mem, 0x1000, 8, 3, &mut 0);
+
+        let kick = Event::new();
+        kick.signal();
+        q.set_kick(Some(kick));
+        q.watch_kick(&driver).unwrap();
+        poll_fn(|cx| {
+            assert!(q.poll_start(cx, false).is_pending(), "started before CALL");
+            if q.kicked {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+
+        // The first kick has been consumed. Installing CALL must be enough.
+        let call = Event::new();
+        q.set_call(Interrupt::from_event(call.clone()));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(q.poll_start(&mut cx, false), Poll::Ready(Ok(()))));
+        let (resources, _) = q.try_activate(mem.clone()).unwrap();
+        let mut queue = VirtioQueue::new(
+            VirtioDeviceFeatures::new(),
+            resources.params,
+            resources.guest_memory,
+            resources.notify,
+            PolledWait::new(&driver, resources.event).unwrap(),
+            None,
+        )
+        .unwrap();
+        let work = queue.try_next().unwrap().unwrap();
+        queue.complete(work, 0);
+        assert_eq!(read_used(&mem, 0x2000, 8, &mut 0), Some((3, 0)));
+        assert!(
+            call.try_wait(),
+            "completion did not signal the installed CALL"
+        );
     }
 
     #[test]
