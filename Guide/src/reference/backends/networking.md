@@ -217,9 +217,11 @@ used when replacing memory mappings. Ordinary internal pause must not be used
 as a substitute for vhost-user suspension, which forbids guest-memory writes.
 
 Vhost-user ring enable state is independent of start/stop. A first kick starts
-a configured ring, and `GET_VRING_BASE` stops it. For virtio-net, disabling a
-started TX ring consumes and discards packets; disabling RX prevents packet
-delivery. The RX and TX rings can start and stop independently.
+a configured ring, and `GET_VRING_BASE` stops it. If the kick arrives before
+`SET_VRING_CALL`, OpenVMM remembers it and waits for the frontend to supply a
+completion event or explicitly select `NOFD` (no interrupt). For virtio-net,
+disabling a started TX ring consumes and discards packets; disabling RX
+prevents packet delivery. The RX and TX rings can start and stop independently.
 
 These operations recover device descriptors, not host network sessions.
 Restoring onto a fresh Consomme backend, for example, does not serialize its
