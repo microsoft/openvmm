@@ -61,6 +61,8 @@ use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
+mod reset;
+
 /// When given a failed AER completion this test ensures that the AER handler
 /// responds to the RPC with the appropriate error and stops issuing further AERs.
 #[async_test]

@@ -1,0 +1,657 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Tests for transparent controller reset.
+
+use super::NvmeTestEmulatedDevice;
+use super::NvmeTestMapping;
+use crate::NamespaceHandle;
+use crate::NvmeDriver;
+use crate::RequestError;
+use crate::driver::reset_limits;
+use crate::queue_pair::MAX_SQ_ENTRIES;
+use crate::queue_pair::RESET_ABORT_STATUS;
+use chipset_device::mmio::ExternallyManagedMmioIntercepts;
+use disk_backend::Disk;
+use disk_prwrap::DiskWithReservations;
+use futures::FutureExt;
+use futures::StreamExt;
+use futures::future::Either;
+use futures::future::join;
+use futures::future::join_all;
+use futures::future::select;
+use guestmem::GuestMemory;
+use guid::Guid;
+use inspect::Inspect;
+use memory_range::MemoryRange;
+use mesh::CancelContext;
+use mesh::CellUpdater;
+use mesh::rpc::RpcSend;
+use nvme_resources::fault::AdminQueueFaultBehavior;
+use nvme_resources::fault::AdminQueueFaultConfig;
+use nvme_resources::fault::FaultConfiguration;
+use nvme_resources::fault::IoQueueFaultBehavior;
+use nvme_resources::fault::IoQueueFaultConfig;
+use nvme_resources::fault::NamespaceChange;
+use nvme_resources::fault::NamespaceFaultConfig;
+use nvme_spec::AdminOpcode;
+use nvme_spec::AsynchronousEventInformationErrorStatus;
+use nvme_spec::AsynchronousEventRequestDw0;
+use nvme_spec::AsynchronousEventType;
+use nvme_spec::nvm;
+use nvme_test::NvmeFaultController;
+use nvme_test::command_match::CommandMatchBuilder;
+use page_pool_alloc::PagePool;
+use page_pool_alloc::PagePoolAllocator;
+use page_pool_alloc::PoolSource;
+use page_pool_alloc::TestMapper;
+use pal_async::DefaultDriver;
+use pal_async::async_test;
+use parking_lot::Mutex;
+use pci_core::msi::MsiConnection;
+use scsi_buffers::OwnedRequestBuffers;
+use sparse_mmap::MappableRef;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+use test_with_tracing::test;
+use user_driver::DeviceBacking;
+use user_driver::DeviceRegisterIo;
+use user_driver::DmaClient;
+use user_driver::memory::MemoryBlock;
+use user_driver_emulated_mock::DeviceTestMemory;
+use vmcore::save_restore::SaveRestore;
+use vmcore::vm_task::SingleDriverBackend;
+use vmcore::vm_task::VmTaskDriverSource;
+
+type TestDriver = NvmeDriver<NvmeTestEmulatedDevice<NvmeFaultController, PagePoolAllocator>>;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct Fixture {
+    nvme: TestDriver,
+    namespace: NamespaceHandle,
+    payload_mem: GuestMemory,
+    /// While set, completions for commands matching the configured opcodes
+    /// are dropped after the command executes.
+    io_drop: CellUpdater<bool>,
+    /// Receives a message for each dropped completion.
+    dropped: mesh::Receiver<()>,
+    /// Completes the outstanding AER, which the controller reports as a
+    /// Persistent Internal Error.
+    aen: mesh::Sender<NamespaceChange>,
+    registers: NvmeTestMapping<NvmeFaultController>,
+    mocked_csts: Arc<Mutex<Option<(usize, u32)>>>,
+    _memory: DeviceTestMemory,
+}
+
+struct FixtureConfig {
+    cpu_count: u32,
+    /// I/O opcodes whose completions are dropped while `io_drop` is set.
+    drop_opcodes: Vec<nvm::NvmOpcode>,
+    /// Overrides `CAP.TO` (in 500ms units).
+    cap_to: Option<u8>,
+}
+
+impl Default for FixtureConfig {
+    fn default() -> Self {
+        Self {
+            cpu_count: 1,
+            drop_opcodes: vec![nvm::NvmOpcode::WRITE],
+            cap_to: None,
+        }
+    }
+}
+
+async fn fixture(driver: &DefaultDriver, config: FixtureConfig) -> Fixture {
+    let memory = DeviceTestMemory::new(4096, true, "nvme_controller_reset");
+    let guest_mem = memory.guest_memory();
+    let payload_mem = memory.payload_mem();
+    let dma_client = memory.dma_client();
+
+    let mut io_drop = CellUpdater::new(false);
+    let (dropped_send, dropped) = mesh::channel();
+    let (aen, aen_recv) = mesh::channel();
+    let persistent_error = AsynchronousEventRequestDw0::new()
+        .with_event_type(AsynchronousEventType::ERROR_STATUS.0)
+        .with_information(AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR.0)
+        .with_log_page_identifier(nvme_spec::LogPageIdentifier::ERROR_INFORMATION.0);
+
+    let mut io_fault = IoQueueFaultConfig::new(io_drop.cell());
+    for opcode in &config.drop_opcodes {
+        io_fault = io_fault.with_completion_queue_fault(
+            CommandMatchBuilder::new()
+                .match_cdw0_opcode(opcode.0)
+                .build(),
+            IoQueueFaultBehavior::Drop(dropped_send.clone()),
+        );
+    }
+    // The admin fault (which turns every AEN into a Persistent Internal
+    // Error) is always active; AENs are only generated on demand via `aen`.
+    let faults = FaultConfiguration::new(CellUpdater::new(true).cell())
+        .with_admin_queue_fault(
+            AdminQueueFaultConfig::new().with_completion_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0)
+                    .build(),
+                AdminQueueFaultBehavior::CompletionDword0(persistent_error.into()),
+            ),
+        )
+        .with_io_queue_fault(io_fault)
+        .with_namespace_fault(NamespaceFaultConfig::new(aen_recv));
+
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let msi_conn = MsiConnection::new();
+    let controller = NvmeFaultController::new(
+        &driver_source,
+        guest_mem,
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: config.cpu_count.max(2) as u16,
+            max_io_queues: config.cpu_count as u16,
+            subsystem_id: Guid::new_random(),
+        },
+        faults,
+        false,
+    );
+    controller
+        .client()
+        .add_namespace(
+            1,
+            Disk::new(DiskWithReservations::new(
+                disklayer_ram::ram_disk(2 << 20, false).unwrap(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let mut device = NvmeTestEmulatedDevice::new(controller, msi_conn, dma_client);
+    let registers = device.map_bar(0).unwrap();
+    if let Some(to) = config.cap_to {
+        let cap_offset = nvme_spec::Register::CAP.0 as usize;
+        let cap = nvme_spec::Cap::from(registers.read_u64(cap_offset)).with_to(to);
+        device.set_mock_response_u64(Some((cap_offset, cap.into())));
+    }
+    let mocked_csts = device.mocked_response_u32.clone();
+    let mut nvme = NvmeDriver::new(&driver_source, config.cpu_count, device, false, false, true)
+        .await
+        .unwrap();
+    let namespace = nvme.namespace(1).await.unwrap();
+
+    Fixture {
+        nvme,
+        namespace,
+        payload_mem,
+        io_drop,
+        dropped,
+        aen,
+        registers,
+        mocked_csts,
+        _memory: memory,
+    }
+}
+
+async fn with_timeout<T>(fut: impl Future<Output = T>) -> T {
+    CancelContext::new()
+        .with_timeout(TEST_TIMEOUT)
+        .until_cancelled(fut)
+        .await
+        .expect("test timed out")
+}
+
+/// Drives `ios` until the controller has dropped `n` completions.
+async fn until_dropped<F: Future + Unpin>(ios: &mut F, dropped: &mut mesh::Receiver<()>, n: usize) {
+    with_timeout(async {
+        for _ in 0..n {
+            match select(dropped.next(), &mut *ios).await {
+                Either::Left((Some(()), _)) => {}
+                _ => panic!("expected the controller to drop a completion"),
+            }
+        }
+    })
+    .await
+}
+
+#[track_caller]
+fn assert_reset_aborted<T: std::fmt::Debug>(r: Result<T, RequestError>) {
+    match r {
+        Err(RequestError::Nvme(err)) if err.status() == RESET_ABORT_STATUS => {}
+        r => panic!("expected reset abort, got {r:?}"),
+    }
+}
+
+/// More commands are outstanding at reset than fit in the SQ. All of them
+/// are replayed, and complete successfully.
+#[async_test]
+async fn test_reset_replays_more_than_sq_capacity(driver: DefaultDriver) {
+    const BATCH: u64 = 200;
+    let mut f = fixture(&driver, FixtureConfig::default()).await;
+    let write_buf = OwnedRequestBuffers::linear(0, 512, true);
+    let write_buf = write_buf.buffer(&f.payload_mem);
+    let read_buf = OwnedRequestBuffers::linear(4096, 512, true);
+    let read_buf = read_buf.buffer(&f.payload_mem);
+    f.payload_mem.write_at(0, &[0x11; 512]).unwrap();
+
+    f.io_drop.set(true).await;
+    let write = |lba| {
+        f.namespace
+            .write(0, lba, 1, false, &f.payload_mem, write_buf.range())
+    };
+    let mut first = Box::pin(join_all((0..BATCH).map(write)));
+    until_dropped(&mut first, &mut f.dropped, BATCH as usize).await;
+    // A completed read reports the SQ head, freeing SQ slots for more
+    // writes while the first batch is still outstanding.
+    with_timeout(
+        f.namespace
+            .read(0, 1000, 1, &f.payload_mem, read_buf.range()),
+    )
+    .await
+    .unwrap();
+    let mut second = Box::pin(join_all((BATCH..BATCH * 2).map(write)));
+    until_dropped(&mut second, &mut f.dropped, BATCH as usize).await;
+    assert!(BATCH * 2 > MAX_SQ_ENTRIES.into());
+
+    f.io_drop.set(false).await;
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    let (first, second) = with_timeout(join(first, second)).await;
+    for r in first.into_iter().chain(second) {
+        r.unwrap();
+    }
+
+    f.payload_mem.write_at(4096, &[0; 512]).unwrap();
+    with_timeout(
+        f.namespace
+            .read(0, BATCH * 2 - 1, 1, &f.payload_mem, read_buf.range()),
+    )
+    .await
+    .unwrap();
+    let mut data = [0; 512];
+    f.payload_mem.read_at(4096, &mut data).unwrap();
+    assert_eq!(data, [0x11; 512]);
+
+    f.nvme.shutdown().await;
+}
+
+/// Every I/O queue is recreated with its original identity, and outstanding
+/// commands on each are replayed.
+#[async_test]
+async fn test_reset_recreates_all_io_queues(driver: DefaultDriver) {
+    const CPUS: u32 = 4;
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            cpu_count: CPUS,
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    // Create a queue for each CPU.
+    for cpu in 0..CPUS {
+        with_timeout(f.namespace.flush(cpu)).await.unwrap();
+    }
+    assert_eq!(f.nvme.fallback_cpu_count(), 0);
+
+    f.io_drop.set(true).await;
+    let mut writes = Box::pin(join_all((0..CPUS).map(|cpu| {
+        f.namespace
+            .write(cpu, cpu.into(), 1, false, &f.payload_mem, buf.range())
+    })));
+    until_dropped(&mut writes, &mut f.dropped, CPUS as usize).await;
+    f.io_drop.set(false).await;
+
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    for r in with_timeout(writes).await {
+        r.unwrap();
+    }
+    for cpu in 0..CPUS {
+        with_timeout(f.namespace.write(
+            cpu,
+            100 + u64::from(cpu),
+            1,
+            false,
+            &f.payload_mem,
+            buf.range(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    f.nvme.shutdown().await;
+}
+
+/// Non-idempotent reservation commands are failed rather than replayed,
+/// while other outstanding I/O is replayed.
+#[async_test]
+async fn test_reset_fails_reservation_register(driver: DefaultDriver) {
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            drop_opcodes: vec![nvm::NvmOpcode::WRITE, nvm::NvmOpcode::RESERVATION_REGISTER],
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    f.io_drop.set(true).await;
+    let mut ios = Box::pin(join(
+        f.namespace.reservation_register(
+            0,
+            nvm::ReservationRegisterAction::REGISTER,
+            None,
+            0x1234,
+            None,
+        ),
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    ));
+    until_dropped(&mut ios, &mut f.dropped, 2).await;
+    f.io_drop.set(false).await;
+
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    let (register, write) = with_timeout(ios).await;
+    assert_reset_aborted(register);
+    write.unwrap();
+
+    f.nvme.shutdown().await;
+}
+
+/// The AER is re-armed after a reset, so a second Persistent Internal Error
+/// triggers a second reset.
+#[async_test]
+async fn test_reset_rearms_aer(driver: DefaultDriver) {
+    let mut f = fixture(&driver, FixtureConfig::default()).await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    for round in 0..2 {
+        f.io_drop.set(true).await;
+        let mut write =
+            Box::pin(
+                f.namespace
+                    .write(0, round, 1, false, &f.payload_mem, buf.range()),
+            );
+        until_dropped(&mut write, &mut f.dropped, 1).await;
+        f.io_drop.set(false).await;
+
+        // The write only completes if the AER triggers a reset that replays
+        // it.
+        with_timeout(f.aen.call(NamespaceChange::ChangeNotification, 1))
+            .await
+            .unwrap();
+        with_timeout(write).await.unwrap();
+    }
+
+    f.nvme.shutdown().await;
+}
+
+/// Once the reset budget is exhausted, the controller fails: outstanding and
+/// new requests complete with an error instead of hanging.
+#[async_test]
+async fn test_reset_budget_exhausted(driver: DefaultDriver) {
+    let mut f = fixture(&driver, FixtureConfig::default()).await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    for lba in 0..reset_limits::BUDGET_RESETS as u64 {
+        with_timeout(f.nvme.reset_controller_for_test()).await;
+        with_timeout(
+            f.namespace
+                .write(0, lba, 1, false, &f.payload_mem, buf.range()),
+        )
+        .await
+        .unwrap();
+    }
+
+    f.io_drop.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(0, 100, 1, false, &f.payload_mem, buf.range()),
+    );
+    until_dropped(&mut write, &mut f.dropped, 1).await;
+    f.io_drop.set(false).await;
+
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    assert_reset_aborted(with_timeout(write).await);
+    assert_reset_aborted(
+        with_timeout(
+            f.namespace
+                .write(0, 101, 1, false, &f.payload_mem, buf.range()),
+        )
+        .await,
+    );
+
+    f.nvme.shutdown().await;
+}
+
+/// If the controller never reports `CSTS.RDY == 0`, it may still be doing DMA,
+/// so outstanding requests stay pending. New requests fail immediately.
+#[async_test]
+async fn test_reset_controller_does_not_stop(driver: DefaultDriver) {
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            cap_to: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    f.io_drop.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    until_dropped(&mut write, &mut f.dropped, 1).await;
+    f.io_drop.set(false).await;
+
+    // Keep CSTS.RDY set no matter what the driver does.
+    let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+    let csts = nvme_spec::Csts::from(f.registers.read_u32(csts_offset));
+    assert!(csts.rdy());
+    *f.mocked_csts.lock() = Some((csts_offset, csts.into()));
+
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    assert!(
+        (&mut write).now_or_never().is_none(),
+        "outstanding write must stay pending while the controller may still do DMA"
+    );
+    assert_reset_aborted(
+        with_timeout(
+            f.namespace
+                .write(0, 1, 1, false, &f.payload_mem, buf.range()),
+        )
+        .await,
+    );
+
+    // Shutdown resets the controller, after which the write is released.
+    *f.mocked_csts.lock() = None;
+    with_timeout(f.nvme.shutdown()).await;
+    assert!(matches!(
+        with_timeout(write).await,
+        Err(RequestError::Gone(_))
+    ));
+}
+
+/// A command that never completes, however often it is replayed, is failed
+/// once it reaches the replay limit. Other I/O keeps working.
+#[async_test]
+async fn test_reset_replay_limit(driver: DefaultDriver) {
+    let mut f = fixture(&driver, FixtureConfig::default()).await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    f.io_drop.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    until_dropped(&mut write, &mut f.dropped, 1).await;
+    for _ in 0..reset_limits::MAX_REPLAYS {
+        with_timeout(f.nvme.reset_controller_for_test()).await;
+        // Replayed, and dropped again.
+        until_dropped(&mut write, &mut f.dropped, 1).await;
+    }
+    f.io_drop.set(false).await;
+
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    assert_reset_aborted(with_timeout(write).await);
+    with_timeout(
+        f.namespace
+            .write(0, 1, 1, false, &f.payload_mem, buf.range()),
+    )
+    .await
+    .unwrap();
+
+    f.nvme.shutdown().await;
+}
+
+/// Shares one [`TestMapper`] between pools, so that a pool can be restored
+/// over the same memory as if after servicing.
+#[derive(Inspect)]
+struct SharedMapper(#[inspect(skip)] Arc<TestMapper>);
+
+impl PoolSource for SharedMapper {
+    fn address_bias(&self) -> u64 {
+        self.0.address_bias()
+    }
+
+    fn file_offset(&self, address: u64) -> u64 {
+        self.0.file_offset(address)
+    }
+
+    fn mappable(&self) -> MappableRef<'_> {
+        self.0.mappable()
+    }
+}
+
+/// A DMA client whose allocator can be replaced, so that the same emulated
+/// device can be handed to a driver restored from a new pool.
+#[derive(Inspect)]
+struct SwappableDmaClient(#[inspect(skip)] Mutex<Arc<PagePoolAllocator>>);
+
+impl DmaClient for SwappableDmaClient {
+    fn allocate_dma_buffer(&self, total_size: usize) -> anyhow::Result<MemoryBlock> {
+        self.0.lock().allocate_dma_buffer(total_size)
+    }
+
+    fn attach_pending_buffers(&self) -> anyhow::Result<Vec<MemoryBlock>> {
+        self.0.lock().attach_pending_buffers()
+    }
+}
+
+/// A failed controller is saved (keeping its memory across servicing), and
+/// the restored driver resets it and resumes I/O.
+#[async_test]
+async fn test_failed_controller_save_restore(driver: DefaultDriver) {
+    const PAGES: u64 = 4096;
+    const POOL_NAME: &str = "nvme_failed_restore";
+    let mapper = Arc::new(TestMapper::new(PAGES).unwrap());
+    let guest_mem = GuestMemory::new("test", mapper.sparse_mapping());
+    let half = PAGES / 2 * 4096;
+    let payload_mem = guest_mem.subrange(half, half, false).unwrap();
+    let pool_ranges = [MemoryRange::from_4k_gpn_range(0..PAGES / 2)];
+    let mut pool = PagePool::new(&pool_ranges, SharedMapper(mapper.clone())).unwrap();
+    let dma_client = Arc::new(SwappableDmaClient(Mutex::new(Arc::new(
+        pool.allocator(POOL_NAME.into()).unwrap(),
+    ))));
+
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let msi_conn = MsiConnection::new();
+    let controller = NvmeFaultController::new(
+        &driver_source,
+        guest_mem,
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: 2,
+            max_io_queues: 1,
+            subsystem_id: Guid::new_random(),
+        },
+        FaultConfiguration::new(CellUpdater::new(false).cell()),
+        false,
+    );
+    controller
+        .client()
+        .add_namespace(1, disklayer_ram::ram_disk(2 << 20, false).unwrap())
+        .await
+        .unwrap();
+    let device = NvmeTestEmulatedDevice::new(controller, msi_conn, dma_client.clone());
+    let restored_device = NvmeTestEmulatedDevice {
+        device: device.device.clone(),
+        mocked_response_u32: Arc::new(Mutex::new(None)),
+        mocked_response_u64: Arc::new(Mutex::new(None)),
+    };
+
+    let mut nvme = NvmeDriver::new(&driver_source, 1, device, false, false, true)
+        .await
+        .unwrap();
+    let namespace = nvme.namespace(1).await.unwrap();
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&payload_mem);
+    payload_mem.write_at(0, &[0x22; 512]).unwrap();
+    with_timeout(namespace.write(0, 0, 1, false, &payload_mem, buf.range()))
+        .await
+        .unwrap();
+
+    // Exhaust the reset budget so that the controller fails.
+    for _ in 0..=reset_limits::BUDGET_RESETS {
+        with_timeout(nvme.reset_controller_for_test()).await;
+    }
+    assert_reset_aborted(
+        with_timeout(namespace.write(0, 1, 1, false, &payload_mem, buf.range())).await,
+    );
+
+    // Service: save the driver and the pool, then restore both.
+    let saved = with_timeout(nvme.save()).await.unwrap();
+    assert!(saved.worker_data.controller_failed);
+    let pool_state = pool.save().unwrap();
+    drop(namespace);
+    // In servicing, the old process exits without touching the controller.
+    // Here, shut the old driver down so that it releases its handle to the
+    // emulated controller. That only clears CC.EN, which the failed controller
+    // already has cleared, so the restored driver sees the same device state.
+    nvme.update_servicing_flags(false);
+    with_timeout(nvme.shutdown()).await;
+
+    let mut restored_pool = PagePool::new(&pool_ranges, SharedMapper(mapper.clone())).unwrap();
+    restored_pool.restore(pool_state).unwrap();
+    *dma_client.0.lock() = Arc::new(restored_pool.allocator(POOL_NAME.into()).unwrap());
+
+    let mut nvme = with_timeout(NvmeDriver::restore(
+        &driver_source,
+        1,
+        restored_device,
+        &saved,
+        false,
+        false,
+        true,
+    ))
+    .await
+    .unwrap();
+    let namespace = nvme.namespace(1).await.unwrap();
+
+    payload_mem.write_at(0, &[0; 512]).unwrap();
+    with_timeout(namespace.read(0, 0, 1, &payload_mem, buf.range()))
+        .await
+        .unwrap();
+    let mut data = [0; 512];
+    payload_mem.read_at(0, &mut data).unwrap();
+    assert_eq!(data, [0x22; 512]);
+    with_timeout(namespace.write(0, 1, 1, false, &payload_mem, buf.range()))
+        .await
+        .unwrap();
+    restored_pool.validate_restore(false).unwrap();
+
+    drop(namespace);
+    nvme.update_servicing_flags(false);
+    with_timeout(nvme.shutdown()).await;
+}

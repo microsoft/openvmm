@@ -307,7 +307,7 @@ pub(crate) enum ResetReason {
 }
 
 /// Limits for transparent controller reset.
-mod reset_limits {
+pub(crate) mod reset_limits {
     use std::time::Duration;
 
     /// Maximum number of resets within [`BUDGET_WINDOW`] before the
