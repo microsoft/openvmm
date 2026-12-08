@@ -25,6 +25,7 @@ impl MshvProcessor<'_> {
     where
         T: HvRegisterState<HvX64RegisterName, N>,
     {
+        self.partition.isolation.check_vp_state_supported()?;
         let mut assoc = regs.names().map(|name| HvRegisterAssoc {
             name: name.into(),
             pad: [0; 3],
@@ -45,6 +46,7 @@ impl MshvProcessor<'_> {
     where
         T: HvRegisterState<HvX64RegisterName, N>,
     {
+        self.partition.isolation.check_vp_state_supported()?;
         let mut regs = T::default();
         let mut assoc = regs.names().map(|name| HvRegisterAssoc {
             name: name.into(),
@@ -217,6 +219,7 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn xsave(&mut self) -> Result<vp::Xsave, Self::Error> {
+        self.partition.isolation.check_vp_state_supported()?;
         let xsave = self.get_state(
             mshv_bindings::MSHV_VP_STATE_XSAVE,
             self.partition.caps.xsave.compact_len as usize,
@@ -228,11 +231,13 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_xsave(&mut self, value: &vp::Xsave) -> Result<(), Self::Error> {
+        self.partition.isolation.check_vp_state_supported()?;
         self.set_state(mshv_bindings::MSHV_VP_STATE_XSAVE, value.compact())?;
         Ok(())
     }
 
     fn apic(&mut self) -> Result<vp::Apic, Self::Error> {
+        self.partition.isolation.check_vp_state_supported()?;
         // Get the APIC base register.
         let mut assoc = [HvRegisterAssoc {
             name: HvX64RegisterName::ApicBase.into(),
@@ -253,6 +258,7 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_apic(&mut self, value: &vp::Apic) -> Result<(), Self::Error> {
+        self.partition.isolation.check_vp_state_supported()?;
         // Set the APIC base register first to set the APIC mode before
         // updating the APIC register state.
         self.runner
@@ -425,8 +431,21 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::Error;
+    use super::ErrorInner;
     use super::PageAlignedBuffer;
+    use crate::MshvIsolationState;
+    use crate::x86_64::snp::SnpPartitionState;
     use test_with_tracing::test;
+
+    #[test]
+    fn test_check_vp_state_supported_rejects_isolated() {
+        assert!(MshvIsolationState::None.check_vp_state_supported().is_ok());
+        assert!(matches!(
+            MshvIsolationState::Snp(SnpPartitionState::new(false)).check_vp_state_supported(),
+            Err(Error(ErrorInner::IsolatedVpStateUnsupported))
+        ));
+    }
 
     #[test]
     fn test_page_aligned_buffer() {

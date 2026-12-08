@@ -350,6 +350,13 @@ pub use std::os::windows::io::AsHandle as AsMappableRef;
 /// On Windows, this is a section handle. On Linux, it is a file descriptor.
 pub type MappableRef<'a> = BorrowedHandle<'a>;
 
+/// Creates a new mappable (a section) from a file.
+///
+/// The section does not keep a handle to `file` open. If the file is
+/// delete-on-close closing its last handle while no view of the section is
+/// mapped lets NTFS truncate it, and views mapped afterwards read zeros. Keep
+/// the file open until a view is mapped (a mapped view blocks the truncation),
+/// or until the section is no longer needed.
 pub fn new_mappable_from_file(
     file: &std::fs::File,
     writable: bool,
@@ -467,14 +474,22 @@ impl SparseMapping {
     /// that's smaller or equal to `len`, so that large mappings can back large
     /// pages. When an explicit `address` is provided the caller controls
     /// placement, so no additional alignment requirement is imposed.
+    ///
+    /// `address` is a virtual address in the remote process, not a pointer in
+    /// the current process.
     pub fn new_remote(
         process: Process,
-        address: Option<*mut c_void>,
+        address: Option<usize>,
         len: usize,
         minimum_alignment: usize,
     ) -> Result<Self, Error> {
         let alignment = crate::reservation_alignment(len, minimum_alignment)?;
-        Self::new_inner(Some(process), address, len, alignment)
+        Self::new_inner(
+            Some(process),
+            address.map(std::ptr::without_provenance_mut),
+            len,
+            alignment,
+        )
     }
 
     fn new_inner(
@@ -1122,7 +1137,7 @@ impl Drop for SparseMapping {
 /// Allocates a mappable shared memory object of `size` bytes.
 ///
 /// `name` is used for debugging on Linux; ignored on Windows.
-pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<OwnedHandle> {
+pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<Mappable> {
     // SAFETY: calling according to API
     unsafe {
         let h = CreateFileMappingW(
@@ -1156,7 +1171,7 @@ pub fn alloc_shared_memory_hugetlb(
     _name: &str,
     hugepage_size: Option<usize>,
     numa_node: Option<u32>,
-) -> io::Result<OwnedHandle> {
+) -> io::Result<Mappable> {
     // SAFETY: no preconditions.
     let large_page_minimum = unsafe { GetLargePageMinimum() };
     if large_page_minimum == 0 {
@@ -1346,13 +1361,8 @@ mod tests {
         sparse.map_file(0, 0x10000, &shmem, 0, true).unwrap();
 
         let process_addr = pal::windows::process::empty_process().unwrap();
-        let sparse_addr = SparseMapping::new_remote(
-            process_addr.process,
-            Some(0x100000 as *mut std::ffi::c_void),
-            0x100000,
-            1,
-        )
-        .unwrap();
+        let sparse_addr =
+            SparseMapping::new_remote(process_addr.process, Some(0x100000), 0x100000, 1).unwrap();
         sparse_addr.map_file(0, 0x10000, &shmem, 0, true).unwrap();
     }
 

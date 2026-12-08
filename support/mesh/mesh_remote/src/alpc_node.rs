@@ -68,7 +68,7 @@ use zerocopy::IntoBytes;
 /// A 256-bit mesh secret used to authenticate ALPC connections.
 ///
 /// Implements constant-time comparison and redacted `Debug` output.
-#[derive(Clone, Copy, Protobuf, FromBytes, IntoBytes, Immutable)]
+#[derive(Clone, Copy, Eq, Protobuf, FromBytes, IntoBytes, Immutable)]
 #[mesh(transparent)]
 #[repr(transparent)]
 pub(crate) struct MeshSecret(
@@ -89,8 +89,6 @@ impl PartialEq for MeshSecret {
         constant_time_eq_32(&self.0, &other.0)
     }
 }
-
-impl Eq for MeshSecret {}
 
 impl Debug for MeshSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
