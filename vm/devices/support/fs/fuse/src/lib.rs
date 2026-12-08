@@ -244,8 +244,9 @@ pub trait Fuse {
 
     /// Negotiate file system parameters with the client.
     ///
-    /// If the negotiation is rejected or its reply cannot be delivered,
-    /// [`Fuse::destroy`] is called before another `init` can be attempted.
+    /// Only request advertised capabilities and keep `max_write` and `time_gran`
+    /// nonzero. If the INIT reply cannot be delivered, [`Fuse::destroy`] is
+    /// called before another `init` can be attempted.
     fn init(&self, _info: &mut SessionInfo) {}
 
     /// Opens a directory.

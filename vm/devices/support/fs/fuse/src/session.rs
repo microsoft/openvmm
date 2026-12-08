@@ -11,7 +11,7 @@ use super::request::FuseOperation;
 use super::request::Request;
 use super::request::RequestReader;
 use parking_lot::RwLock;
-use saved_state::SessionInfoState;
+use saved_state::SessionState;
 use std::io;
 use std::sync::atomic;
 use thiserror::Error;
@@ -49,9 +49,9 @@ const PAGE_SIZE: u32 = 4096;
 pub struct Session {
     fs: Box<dyn Fuse + Send + Sync>,
     // Ordinary requests only need this bit. Lifecycle transitions update it under
-    // the info write lock so a snapshot observes one complete negotiation.
+    // the state write lock so a snapshot observes one complete negotiation.
     initialized: atomic::AtomicBool,
-    info: RwLock<SessionInfoState>,
+    state: RwLock<SessionState>,
 }
 
 impl Session {
@@ -63,7 +63,7 @@ impl Session {
         Self {
             fs: Box::new(fs),
             initialized: atomic::AtomicBool::new(false),
-            info: RwLock::default(),
+            state: RwLock::default(),
         }
     }
 
@@ -118,11 +118,11 @@ impl Session {
     /// It does not drain ordinary requests; the caller must stop those before tearing down
     /// the filesystem.
     pub fn destroy(&self) {
-        let mut info = self.info.write();
+        let mut state = self.state.write();
         if self.initialized.swap(false, atomic::Ordering::AcqRel) {
             self.fs.destroy();
         }
-        *info = SessionInfoState::default();
+        *state = SessionState::Uninitialized;
     }
 
     /// Perform the actual dispatch. This allows the caller to send an error reply if any operation
@@ -136,9 +136,9 @@ impl Session {
         if !self.is_initialized() {
             // Another queue can see the INIT reply before the sender returns.
             // Wait for publication (or rollback) before deciding how to dispatch.
-            let mut info = self.info.write();
+            let mut state = self.state.write();
             if !self.is_initialized() {
-                return self.dispatch_init(request, sender, &mut info);
+                return self.dispatch_init(request, sender, &mut state);
             }
         }
         request.log();
@@ -454,7 +454,7 @@ impl Session {
         &self,
         request: Request,
         sender: &mut impl ReplySender,
-        negotiated: &mut SessionInfoState,
+        state: &mut SessionState,
     ) -> Result<(), OperationError> {
         request.log();
         let init: &fuse_init_in = if let FuseOperation::Init { arg } = request.operation() {
@@ -504,17 +504,16 @@ impl Session {
         }
         self.fs.init(&mut info);
 
+        // These are filesystem callback invariants, not checks on guest input.
+        assert!(info.want & !info.capable == 0);
+        assert!(info.max_write != 0, "filesystem returned zero max_write");
+        assert!(info.time_gran != 0, "filesystem returned zero time_gran");
         // If the filesystem cleared FUSE_INIT_EXT from want, force want2 to
         // zero so we never reply with flags2 the kernel won't expect.
         if info.want & FUSE_INIT_EXT == 0 {
             info.want2 = 0;
         }
-        let info = SessionInfoState::from(info);
-        if let Err(error) = info.validate() {
-            tracelimit::error_ratelimited!(%error, "Invalid FUSE_INIT negotiation");
-            self.fs.destroy();
-            return Err(lx::Error::EIO.into());
-        }
+        assert!(info.want2 & !info.capable2 == 0);
 
         // Report the negotiated values back to the client.
         // TODO: Set map_alignment for DAX.
@@ -536,7 +535,7 @@ impl Session {
         }
 
         // Indicate other requests can be received now.
-        *negotiated = info;
+        *state = SessionState::Initialized(info.into());
         self.initialized.store(true, atomic::Ordering::Release);
         Ok(())
     }
@@ -1000,7 +999,7 @@ mod tests {
     fn init_without_ext_does_not_negotiate_flags2() {
         // Kernel does NOT advertise FUSE_INIT_EXT.
         let flags = 0x003FFFFB; // same as FUSE_INIT_REQUEST, no FUSE_INIT_EXT
-        let request_data = make_init_request(7, 27, 131072, flags, 0);
+        let request_data = make_init_request(7, 27, 131072, flags, u32::MAX);
 
         let fs = InitCapturingFs::default();
         let info_ref = fs.info.clone();
