@@ -221,7 +221,6 @@ mod tests {
     use super::*;
     use crate::rsa::RsaKeyPair;
     use crate::x509::X509SelfSignedOptions;
-    use test_with_tracing::test;
 
     /// The detached content used by the cross-backend verification tests.
     const SIGNED_CONTENT: &[u8] = b"openvmm pkcs7 cross-backend test data";
@@ -361,7 +360,7 @@ mod tests {
 
     // Test: Repeatedly sign distinct content with independent keys concurrently.
     // Expected: Signatures verify only their own content, and signing cleanup never crashes.
-    #[test]
+    #[test_with_tracing::test]
     fn concurrent_signing_survives_helper_cleanup() {
         let start = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
