@@ -19,6 +19,20 @@ use std::net::SocketAddr;
 use std::net::UdpSocket;
 use std::os::unix::io::AsRawFd;
 
+/// No-op on Unix (Windows-specific `SIO_UDP_CONNRESET` workaround).
+pub fn disable_udp_connreset(_socket: &UdpSocket) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Returns `true` for per-datagram `recv_from` errors that should be skipped
+/// while continuing to drain the socket.
+pub fn is_transient_udp_recv_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
+    )
+}
+
 /// Configure the UDP GSO segment size on `socket`.
 ///
 /// On Linux this calls `setsockopt(IPPROTO_UDP, UDP_SEGMENT, size)`, which
