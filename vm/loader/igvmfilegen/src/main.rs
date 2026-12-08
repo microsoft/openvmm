@@ -1924,6 +1924,9 @@ mod version_string_tests {
                 "{error:#}"
             );
         }
+    }
+}
+
 /// Tests for `load_manifest`, which reads a manifest and applies the edits
 /// requested on the command line before an image is built. Those edits change
 /// what goes into the measured image, so each test checks that the intended
