@@ -62,7 +62,7 @@ pub enum IsolationType {
 }
 
 /// VMM implementation types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VmmType {
     /// OpenVMM.
     OpenVmm,
@@ -90,11 +90,11 @@ pub enum OpenVmmHypervisor {
 #[derive(Debug, Clone, Default)]
 pub struct VmHostInfo {
     /// VBS support status
-    pub vbs_supported: Vec<VmmType>,
+    pub vbs_supported: BTreeSet<VmmType>,
     /// SNP support status
-    pub snp_status: Vec<VmmType>,
+    pub snp_status: BTreeSet<VmmType>,
     /// TDX support status
-    pub tdx_status: Vec<VmmType>,
+    pub tdx_status: BTreeSet<VmmType>,
 }
 
 /// Platform-specific host context extending the base HostContext
@@ -164,34 +164,37 @@ impl HostContext {
 
         let mut vm_host_info = VmHostInfo::default();
 
-        cfg_select! {
-            windows => {
-                if let Ok(info) = crate::vm::hyperv::powershell::run_get_vm_host().await {
-                    if info.guest_isolation_types.contains(
-                        &crate::vm::hyperv::powershell::HyperVGuestStateIsolationType::Vbs,
-                    ) {
-                        vm_host_info.vbs_supported.push(VmmType::HyperV);
-                    }
-                    if info.snp_status {
-                        vm_host_info.snp_status.push(VmmType::HyperV);
-                    }
-                    if info.tdx_status {
-                        vm_host_info.tdx_status.push(VmmType::HyperV);
-                    }
+        #[cfg(windows)]
+        {
+            if let Ok(info) = crate::vm::hyperv::powershell::run_get_vm_host().await {
+                if info
+                    .guest_isolation_types
+                    .contains(&crate::vm::hyperv::powershell::HyperVGuestStateIsolationType::Vbs)
+                {
+                    vm_host_info.vbs_supported.insert(VmmType::HyperV);
+                }
+                if info.snp_status {
+                    vm_host_info.snp_status.insert(VmmType::HyperV);
+                }
+                if info.tdx_status {
+                    vm_host_info.tdx_status.insert(VmmType::HyperV);
                 }
             }
-            _ => {
-                // MSHV has no SNP capability query, so probe by creating a
-                // temporary SNP partition. Only AMD hosts can support SNP.
-                if vendor == Vendor::Amd && openvmm_hypervisor == Some(OpenVmmHypervisor::Mshv) {
 
-                        if openvmm_hypervisors::mshv_snp_available() {
-                        vm_host_info.snp_status.push(VmmType::OpenVmm);
-                    }
+            // OpenVMM always supports VBS on WHP
+            vm_host_info.vbs_supported.insert(VmmType::OpenVmm);
+        }
 
+        #[cfg(unix)]
+        {
+            // MSHV has no SNP capability query, so probe by creating a
+            // temporary SNP partition. Only AMD hosts can support SNP.
+            if vendor == Vendor::Amd && openvmm_hypervisor == Some(OpenVmmHypervisor::Mshv) {
+                if openvmm_hypervisors::mshv_snp_available() {
+                    vm_host_info.snp_status.insert(VmmType::OpenVmm);
                 }
             }
-        };
+        }
 
         Self {
             vm_host_info,
