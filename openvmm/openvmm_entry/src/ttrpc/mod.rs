@@ -104,6 +104,7 @@ use openvmm_defs::config::VpAssignment;
 use openvmm_defs::config::VpciDeviceConfig;
 use openvmm_defs::config::Vtl2BaseAddressType;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_helpers::config::supports_acpi_power_button;
@@ -756,10 +757,9 @@ enum VmLifecycle {
 
 struct RestoreParameters {
     source_dir: PathBuf,
-    /// The snapshot manifest, already validated against the caller's
-    /// expectations and the host.
-    manifest: openvmm_helpers::snapshot::SnapshotManifest,
-    state_bytes: Vec<u8>,
+    /// The opened snapshot, whose manifest was already validated against the
+    /// caller's expectations.
+    snapshot: openvmm_helpers::snapshot::restore::OpenedSnapshot,
 }
 
 struct PreparedRestore {
@@ -768,19 +768,16 @@ struct PreparedRestore {
     snapshot_id: Guid,
 }
 
-/// Validates the snapshot against the VM configuration and opens its memory.
-/// The manifest and saved state were read and checked up front by
-/// `restore_vm`.
+/// Validates the snapshot against the VM configuration and prepares its memory.
+/// The snapshot was opened, and its manifest checked against the caller's
+/// expectations, by `restore_vm`.
 fn prepare_snapshot_restore(
     restore: &RestoreParameters,
     expected_memory_size: u64,
     expected_vp_count: u32,
 ) -> anyhow::Result<PreparedRestore> {
-    let RestoreParameters {
-        source_dir,
-        manifest,
-        state_bytes,
-    } = restore;
+    let snapshot = &restore.snapshot;
+    let manifest = snapshot.manifest();
     openvmm_helpers::snapshot::validate_manifest(
         manifest,
         crate::GUEST_ARCH,
@@ -789,23 +786,12 @@ fn prepare_snapshot_restore(
         crate::system_page_size(),
     )?;
 
-    let memory_file = fs_err::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(source_dir.join("memory.bin"))
-        .context("failed to open snapshot memory.bin")?;
-    let file_size = memory_file.metadata()?.len();
-    if file_size != manifest.memory_size_bytes {
-        return Err(anyhow!(Code::FailedPrecondition).context(format!(
-            "memory.bin size ({file_size} bytes) doesn't match manifest ({} bytes)",
-            manifest.memory_size_bytes,
-        )));
-    }
-
-    let shared_memory =
-        openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file.into())?;
-    let saved_state =
-        mesh::payload::decode(state_bytes).context("failed to decode saved state from snapshot")?;
+    let memory_file = snapshot
+        .duplicate_memory_file()
+        .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
+    let shared_memory = openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?;
+    let saved_state = mesh::payload::decode(snapshot.state_bytes())
+        .context("failed to decode saved state from snapshot")?;
     Ok(PreparedRestore {
         shared_memory,
         saved_state,
@@ -1075,12 +1061,12 @@ impl VmService {
             return Err(anyhow!(Code::FailedPrecondition).context("VM already created"));
         }
 
-        // Read the manifest and check the snapshot ID before doing any
-        // expensive VM construction, so a wrong snapshot fails fast. The rest
-        // of the manifest is validated against the VM configuration later.
-        let (manifest, state_bytes) = openvmm_helpers::snapshot::read_snapshot(&source_dir)?;
+        // Open the snapshot and check its ID before doing any expensive VM
+        // construction, so a wrong snapshot fails fast. The rest of the
+        // manifest is validated against the VM configuration later.
+        let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?;
         openvmm_helpers::snapshot::validate_expectations(
-            &manifest,
+            snapshot.manifest(),
             &openvmm_helpers::snapshot::SnapshotExpectations {
                 snapshot_id: expected_snapshot_id,
             },
@@ -1092,8 +1078,7 @@ impl VmService {
                 config,
                 Some(RestoreParameters {
                     source_dir,
-                    manifest,
-                    state_bytes,
+                    snapshot,
                 }),
             )
             .await?
@@ -1404,6 +1389,7 @@ impl VmService {
             pcie_generic_initiators: pcie.generic_initiators,
             vpci_devices: vec![],
             numa,
+            disable_guest_memory_locking: false,
             chipset: chipset.chipset,
             processor_topology: ProcessorTopologyConfig {
                 proc_count: config_proc_count,
@@ -1613,7 +1599,7 @@ impl VmService {
                     hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
                     cfg: config,
                     saved_state,
-                    shared_memory,
+                    guest_ram: shared_memory.map(GuestRamSource::MapShared),
                     rpc: recv,
                     notify: notify_send,
                 },
@@ -1742,6 +1728,7 @@ impl VmService {
         request: vmservice::ShutdownVmRequest,
     ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
         use vmservice::shutdown_vm_request::Mechanism;
+        use vmservice::shutdown_vm_request::Operation;
 
         enum ShutdownSender {
             HypervIc(mesh::Sender<ShutdownRpc>),
@@ -1751,6 +1738,14 @@ impl VmService {
         let requested_mechanism = Mechanism::from_i32(request.mechanism)
             .ok_or_else(|| anyhow!(Code::InvalidArgument))
             .with_context(|| format!("unknown shutdown mechanism {}", request.mechanism))?;
+        let operation = Operation::from_i32(request.operation)
+            .ok_or_else(|| anyhow!(Code::InvalidArgument))
+            .with_context(|| format!("unknown shutdown operation {}", request.operation))?;
+        let shutdown_type = match operation {
+            Operation::Unspecified | Operation::PowerOff => ShutdownType::PowerOff,
+            Operation::Reboot => ShutdownType::Reboot,
+            Operation::Hibernate => ShutdownType::Hibernate,
+        };
         match requested_mechanism {
             Mechanism::Unspecified => {
                 return Err(
@@ -1759,6 +1754,10 @@ impl VmService {
             }
             Mechanism::HypervIc => {}
             Mechanism::Acpi => {
+                anyhow::ensure!(
+                    matches!(operation, Operation::Unspecified | Operation::PowerOff),
+                    anyhow!(Code::InvalidArgument).context("ACPI shutdown supports only power-off")
+                );
                 anyhow::ensure!(
                     !request.force,
                     anyhow!(Code::InvalidArgument).context("ACPI shutdown does not support force")
@@ -1803,7 +1802,7 @@ impl VmService {
                         .until_cancelled(send.call(
                             ShutdownRpc::Shutdown,
                             ShutdownParams {
-                                shutdown_type: ShutdownType::PowerOff,
+                                shutdown_type,
                                 force: request.force,
                             },
                         ))
@@ -2706,6 +2705,7 @@ async fn build_pcie_topology(
                     .map(|d| d.try_into().context("devfn out of range"))
                     .transpose()?,
                 hotplug,
+                acpi_hotplug: false,
                 acs_capabilities_supported: acs_capabilities_supported
                     .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                     .transpose()?,
@@ -2843,6 +2843,7 @@ fn walk_pcie_attachment(
                         .map(|d| d.try_into().context("devfn out of range"))
                         .transpose()?,
                     hotplug,
+                    acpi_hotplug: false,
                     acs_capabilities_supported: acs_capabilities_supported
                         .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                         .transpose()?,
@@ -3103,16 +3104,32 @@ async fn build_virtio_device(
         }
         Kind::VhostUser(vhost_user) => build_vhost_user_device(vhost_user)?,
         Kind::Fs(config) => build_virtio_fs(config, registry)?.into_resource(),
-        Kind::Pmem(vmservice::VirtioPmem { backend, read_only }) => {
-            let path = match backend
-                .and_then(|b| b.kind)
-                .context("missing pmem backend")?
-            {
-                vmservice::pmem_backend::Kind::File(vmservice::PmemFile { path }) => path,
-            };
-            virtio_resources::pmem::VirtioPmemHandle { path, read_only }.into_resource()
-        }
+        Kind::Pmem(config) => build_virtio_pmem(config, registry)?.into_resource(),
     })
+}
+
+fn build_virtio_pmem(
+    config: vmservice::VirtioPmem,
+    registry: &ResourceRegistry,
+) -> anyhow::Result<virtio_resources::pmem::VirtioPmemHandle> {
+    let vmservice::VirtioPmem { backend, read_only } = config;
+    let file = match backend
+        .and_then(|backend| backend.kind)
+        .context("missing pmem backend")?
+    {
+        vmservice::pmem_backend::Kind::File(vmservice::PmemFile { path }) => {
+            fs_err::OpenOptions::new()
+                .read(true)
+                .write(!read_only)
+                .open(path)?
+                .into()
+        }
+        vmservice::pmem_backend::Kind::ResourceName(name) => registry
+            .resolve(&name)
+            .with_context(|| format!("failed to resolve pmem backing file '{name}'"))?
+            .into(),
+    };
+    Ok(virtio_resources::pmem::VirtioPmemHandle { file, read_only })
 }
 
 const OPENVMM_DEFAULT_VSOCK_GUEST_CID: u64 = 3;
@@ -3432,6 +3449,129 @@ mod tests {
     #[cfg(target_os = "linux")]
     use vmservice::vfio_bar_address::Source;
 
+    fn pmem_config(kind: vmservice::pmem_backend::Kind, read_only: bool) -> vmservice::VirtioPmem {
+        vmservice::VirtioPmem {
+            backend: Some(vmservice::PmemBackend { kind: Some(kind) }),
+            read_only,
+        }
+    }
+
+    #[test]
+    fn pmem_file_backends() {
+        use std::io::{Read, Write};
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"host data").unwrap();
+        for read_only in [true, false] {
+            let mut resource = build_virtio_pmem(
+                pmem_config(
+                    vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
+                        path: file.path().to_str().unwrap().into(),
+                    }),
+                    read_only,
+                ),
+                &ResourceRegistry::default(),
+            )
+            .unwrap();
+            assert_eq!(resource.read_only, read_only);
+            let mut contents = String::new();
+            resource.file.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "host data");
+            let result = resource.file.write_all(b"!");
+            if read_only {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(file.path()).unwrap(), b"host data!");
+            }
+        }
+    }
+
+    #[test]
+    fn pmem_registered_backends() {
+        use std::io::{Read, Seek, Write};
+
+        let registry = ResourceRegistry::default();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"passed file").unwrap();
+        registry.register("pmem".into(), file.into()).unwrap();
+
+        let mut resources = Vec::new();
+        for read_only in [true, false] {
+            let resource = build_virtio_pmem(
+                pmem_config(
+                    vmservice::pmem_backend::Kind::ResourceName("pmem".into()),
+                    read_only,
+                ),
+                &registry,
+            )
+            .unwrap();
+            assert_eq!(resource.read_only, read_only);
+            resources.push(resource);
+        }
+
+        registry.deregister("pmem");
+        let error = build_virtio_pmem(
+            pmem_config(
+                vmservice::pmem_backend::Kind::ResourceName("pmem".into()),
+                false,
+            ),
+            &registry,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("failed to resolve pmem backing file 'pmem'"));
+        for mut resource in resources {
+            resource.file.rewind().unwrap();
+            let mut contents = String::new();
+            resource.file.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "passed file");
+        }
+    }
+
+    #[test]
+    fn pmem_rejects_missing_backends() {
+        futures::executor::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            for (config, expected) in [
+                (vmservice::VirtioPmem::default(), "missing pmem backend"),
+                (
+                    vmservice::VirtioPmem {
+                        backend: Some(vmservice::PmemBackend::default()),
+                        read_only: false,
+                    },
+                    "missing pmem backend",
+                ),
+                (
+                    pmem_config(
+                        vmservice::pmem_backend::Kind::ResourceName(String::new()),
+                        false,
+                    ),
+                    "failed to resolve pmem backing file ''",
+                ),
+                (
+                    pmem_config(
+                        vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
+                            path: dir.path().join("missing.img").to_str().unwrap().into(),
+                        }),
+                        false,
+                    ),
+                    "missing.img",
+                ),
+            ] {
+                let error = build_virtio_device(
+                    vmservice::VirtioDevice {
+                        kind: Some(vmservice::virtio_device::Kind::Pmem(config)),
+                    },
+                    &ResourceRegistry::default(),
+                )
+                .await
+                .unwrap_err();
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            }
+        });
+    }
+
     #[test]
     fn virtio_fs_windows_options() {
         for shared_mem in [None, Some(false), Some(true)] {
@@ -3543,6 +3683,7 @@ mod tests {
         vmservice::ShutdownVmRequest {
             mechanism: vmservice::shutdown_vm_request::Mechanism::HypervIc as i32,
             force: false,
+            operation: 0,
         }
     }
 
@@ -3599,6 +3740,7 @@ mod tests {
         vmservice::ShutdownVmRequest {
             mechanism: vmservice::shutdown_vm_request::Mechanism::Acpi as i32,
             force: false,
+            operation: 0,
         }
     }
 
@@ -3996,6 +4138,122 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_operations_preserve_wire_defaults_and_force() {
+        DefaultPool::run_with(async |driver| {
+            use prost::Message;
+            use vmservice::shutdown_vm_request::Operation;
+            for (operation, expected) in [
+                (Operation::Unspecified, ShutdownType::PowerOff),
+                (Operation::PowerOff, ShutdownType::PowerOff),
+                (Operation::Reboot, ShutdownType::Reboot),
+                (Operation::Hibernate, ShutdownType::Hibernate),
+            ] {
+                for force in [false, true] {
+                    let request = vmservice::ShutdownVmRequest {
+                        operation: operation as i32,
+                        force,
+                        ..shutdown_request()
+                    };
+                    let request =
+                        vmservice::ShutdownVmRequest::decode(request.encode_to_vec().as_slice())
+                            .unwrap();
+                    let (send, mut recv) = mesh::channel();
+                    let service = service(driver.clone(), Some(send));
+                    let response = service
+                        .shutdown_vm(mesh::CancelContext::new(), request)
+                        .unwrap();
+                    let (result, ()) = futures::join!(response, async {
+                        let ShutdownRpc::Shutdown(rpc) = recv.next().await.unwrap() else {
+                            panic!("expected shutdown request");
+                        };
+                        assert_eq!(
+                            std::mem::discriminant(&rpc.input().shutdown_type),
+                            std::mem::discriminant(&expected)
+                        );
+                        assert_eq!(rpc.input().force, force);
+                        rpc.complete(ShutdownResult::Ok);
+                    });
+                    result.unwrap();
+                    assert!(matches!(service.lifecycle, VmLifecycle::Running));
+                }
+            }
+            let legacy =
+                vmservice::ShutdownVmRequest::decode(&[0x08, 0x01, 0x10, 0x01][..]).unwrap();
+            assert_eq!(legacy.operation, Operation::Unspecified as i32);
+            assert_eq!(
+                legacy,
+                vmservice::ShutdownVmRequest {
+                    force: true,
+                    ..shutdown_request()
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn shutdown_invalid_operations_do_not_send() {
+        DefaultPool::run_with(async |driver| {
+            use vmservice::shutdown_vm_request::{Mechanism, Operation};
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, Some(send));
+            let (acpi_send, mut acpi_recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .acpi_power_button_rpc = Some(acpi_send);
+            for mechanism in [Mechanism::HypervIc, Mechanism::Acpi] {
+                for operation in [
+                    -1,
+                    4,
+                    i32::MIN,
+                    i32::MAX,
+                    Operation::Reboot as i32,
+                    Operation::Hibernate as i32,
+                ] {
+                    if mechanism == Mechanism::HypervIc
+                        && matches!(
+                            Operation::from_i32(operation),
+                            Some(Operation::Reboot | Operation::Hibernate)
+                        )
+                    {
+                        continue;
+                    }
+                    for force in [false, true] {
+                        let error = service
+                            .shutdown_vm(
+                                mesh::CancelContext::new(),
+                                vmservice::ShutdownVmRequest {
+                                    mechanism: mechanism as i32,
+                                    operation,
+                                    force,
+                                },
+                            )
+                            .err()
+                            .unwrap();
+                        assert_eq!(grpc_error(error).code, Code::InvalidArgument as i32);
+                        assert!(futures::poll!(recv.next()).is_pending());
+                        assert!(futures::poll!(acpi_recv.next()).is_pending());
+                    }
+                }
+            }
+            let response = service
+                .shutdown_vm(
+                    mesh::CancelContext::new(),
+                    vmservice::ShutdownVmRequest {
+                        operation: Operation::PowerOff as i32,
+                        ..acpi_shutdown_request()
+                    },
+                )
+                .unwrap();
+            let (result, ()) = futures::join!(response, async {
+                let PowerButtonRpc::Press(rpc) = acpi_recv.next().await.unwrap();
+                rpc.complete(());
+            });
+            result.unwrap();
+            assert!(futures::poll!(recv.next()).is_pending());
+        });
+    }
+
+    #[test]
     fn acpi_shutdown_validates_force_lifecycle_and_device_without_fallback() {
         DefaultPool::run_with(async |driver| {
             let (ic_send, mut ic_recv) = mesh::channel();
@@ -4114,6 +4372,10 @@ mod tests {
             let defaults = vmservice::ShutdownVmRequest::decode(&[][..]).unwrap();
             assert_eq!(defaults.mechanism, Mechanism::Unspecified as i32);
             assert!(!defaults.force);
+            assert_eq!(
+                defaults.operation,
+                vmservice::shutdown_vm_request::Operation::Unspecified as i32
+            );
             assert_eq!(defaults, vmservice::ShutdownVmRequest::default());
 
             let (send, mut recv) = mesh::channel();
@@ -4124,7 +4386,11 @@ mod tests {
                 .acpi_power_button_rpc = Some(acpi_send);
             for mechanism in [-1, 3, i32::MIN, i32::MAX] {
                 for force in [false, true] {
-                    let request = vmservice::ShutdownVmRequest { mechanism, force };
+                    let request = vmservice::ShutdownVmRequest {
+                        mechanism,
+                        force,
+                        ..Default::default()
+                    };
                     let request =
                         vmservice::ShutdownVmRequest::decode(request.encode_to_vec().as_slice())
                             .unwrap();
@@ -4258,6 +4524,7 @@ mod tests {
                 vmservice::ShutdownVmRequest {
                     mechanism: 0,
                     force: true,
+                    operation: 0,
                 },
             ] {
                 let (response, result) = mesh::oneshot();
@@ -4555,6 +4822,116 @@ mod tests {
                 assert_eq!(service.run(listener, worker_recv).await.unwrap(), code);
             }
         });
+    }
+
+    fn snp_service_config() -> vmservice::VmConfig {
+        vmservice::VmConfig {
+            disable_vmbus: true,
+            isolation_config: Some(vmservice::IsolationConfig {
+                isolation_type: Some(vmservice::isolation_config::IsolationType::Snp(
+                    Default::default(),
+                )),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn snp_pcie_config(device: vmservice::PcieDeviceKind) -> vmservice::VmConfig {
+        vmservice::VmConfig {
+            pcie: Some(vmservice::PcieTopologyConfig {
+                root_complexes: vec![vmservice::PcieRootComplex {
+                    root_ports: vec![vmservice::PciePort {
+                        attached: Some(vmservice::PcieAttachment {
+                            kind: Some(vmservice::pcie_attachment::Kind::Switch(
+                                vmservice::PcieSwitch {
+                                    downstream_ports: vec![vmservice::PciePort {
+                                        attached: Some(vmservice::PcieAttachment {
+                                            kind: Some(vmservice::pcie_attachment::Kind::Device(
+                                                device,
+                                            )),
+                                        }),
+                                        ..Default::default()
+                                    }],
+                                    ..Default::default()
+                                },
+                            )),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..snp_service_config()
+        }
+    }
+
+    fn virtio_pci(kind: vmservice::virtio_device::Kind) -> vmservice::PcieDeviceKind {
+        vmservice::PcieDeviceKind {
+            kind: Some(vmservice::pcie_device_kind::Kind::Virtio(
+                vmservice::VirtioDevice { kind: Some(kind) },
+            )),
+        }
+    }
+
+    fn file_blk(path: &str, direct: bool) -> vmservice::VirtioBlk {
+        vmservice::VirtioBlk {
+            backend: Some(vmservice::DiskBackend {
+                kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
+                    path: path.into(),
+                    direct,
+                    create_size_bytes: None,
+                })),
+            }),
+            read_only: true,
+            serial: Some("snp-block".into()),
+        }
+    }
+
+    #[test]
+    fn snp_service_builds_supported_boot_and_hotplug_resources() {
+        use vmservice::virtio_device::Kind;
+
+        for hotplug in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let disk_path = directory.path().join("disk.raw");
+            std::fs::write(&disk_path, [0; 512]).unwrap();
+            for kind in [
+                Kind::Blk(file_blk(disk_path.to_str().unwrap(), false)),
+                Kind::Net(vmservice::VirtioNet {
+                    backend: Some(vmservice::NicBackend {
+                        kind: Some(vmservice::nic_backend::Kind::Consomme(Default::default())),
+                    }),
+                    mac_address: "00-15-5d-01-02-03".into(),
+                    ..Default::default()
+                }),
+                Kind::Vsock(vmservice::VirtioVsock {
+                    socket_path: directory.path().join("vsock").to_str().unwrap().into(),
+                    guest_cid: None,
+                }),
+            ] {
+                let device = virtio_pci(kind);
+                let registry = ResourceRegistry::default();
+                let iommufds = IommufdContexts::default();
+                if hotplug {
+                    let resource =
+                        futures::executor::block_on(build_pci_device(device, &registry, &iommufds))
+                            .unwrap();
+                    assert_eq!(resource.id(), "virtio");
+                } else {
+                    let config = snp_pcie_config(device);
+                    let topology = futures::executor::block_on(build_pcie_topology(
+                        config.pcie.unwrap(),
+                        &registry,
+                        &iommufds,
+                        true,
+                    ))
+                    .unwrap();
+                    assert_eq!(topology.devices.len(), 1);
+                    assert_eq!(topology.devices[0].resource.id(), "virtio");
+                }
+            }
+        }
     }
 
     #[test]

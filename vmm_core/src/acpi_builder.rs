@@ -6,6 +6,7 @@
 // TODO: continue to remove these hardcoded deps
 use acpi::cedt::Cedt;
 use acpi::dsdt;
+use acpi::ssdt::PcieHotplugSlot;
 use acpi::ssdt::Ssdt;
 use acpi_spec::madt::InterruptPolarity;
 use acpi_spec::madt::InterruptTriggerMode;
@@ -280,23 +281,34 @@ pub struct BuiltPcieAcpiTables {
 pub fn build_pcie_acpi_tables(
     pcie_host_bridges: &[PcieHostBridge],
 ) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
+    build_pcie_acpi_tables_with_hotplug(pcie_host_bridges, None)
+}
+
+/// Build PCIe SSDT/CEDT payloads with an optional ACPI hotplug slot.
+pub fn build_pcie_acpi_tables_with_hotplug(
+    pcie_host_bridges: &[PcieHostBridge],
+    slot: Option<PcieHotplugSlot>,
+) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
     let mut ssdt = Ssdt::new();
     let mut cedt = Cedt::new();
     let mut has_cedt_entries = false;
 
     for bridge in pcie_host_bridges {
-        ssdt.add_pcie(acpi::ssdt::PcieHostBridgeEntry {
-            index: bridge.index,
-            segment: bridge.segment,
-            start_bus: bridge.start_bus,
-            end_bus: bridge.end_bus,
-            ecam_range: bridge.ecam_range,
-            low_mmio: bridge.low_mmio,
-            high_mmio: bridge.high_mmio,
-            cxl: bridge.cxl.is_some(),
-            vnode: bridge.vnode,
-            preserve_boot_config: bridge.preserve_boot_config,
-        });
+        ssdt.add_pcie_with_hotplug_slot(
+            acpi::ssdt::PcieHostBridgeEntry {
+                index: bridge.index,
+                segment: bridge.segment,
+                start_bus: bridge.start_bus,
+                end_bus: bridge.end_bus,
+                ecam_range: bridge.ecam_range,
+                low_mmio: bridge.low_mmio,
+                high_mmio: bridge.high_mmio,
+                cxl: bridge.cxl.is_some(),
+                vnode: bridge.vnode,
+                preserve_boot_config: bridge.preserve_boot_config,
+            },
+            slot.filter(|slot| slot.bridge_index == bridge.index),
+        );
 
         if let Some(cxl) = &bridge.cxl {
             if let Err(source) = cedt.add_cxl_host_bridge(
@@ -381,7 +393,9 @@ impl AcpiTopology for X86Topology {
                     acpi_spec::madt::MadtApic {
                         apic_id: vp.apic_id as u8,
                         acpi_processor_uid: uid as u8,
-                        flags: acpi_spec::madt::MADT_APIC_ENABLED,
+                        flags: acpi_spec::madt::MadtApicFlags::new()
+                            .with_enabled(true)
+                            .into_bits(),
                         ..acpi_spec::madt::MadtApic::new()
                     }
                     .as_bytes(),
@@ -391,7 +405,9 @@ impl AcpiTopology for X86Topology {
                     acpi_spec::madt::MadtX2Apic {
                         x2_apic_id: vp.apic_id,
                         acpi_processor_uid: uid,
-                        flags: acpi_spec::madt::MADT_APIC_ENABLED,
+                        flags: acpi_spec::madt::MadtApicFlags::new()
+                            .with_enabled(true)
+                            .into_bits(),
                         ..acpi_spec::madt::MadtX2Apic::new()
                     }
                     .as_bytes(),
@@ -592,11 +608,9 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
         let (apic_addr, flags) = match self.arch {
             AcpiArchConfig::X86 { with_pic, .. } => (
                 APIC_BASE_ADDRESS,
-                if with_pic {
-                    acpi_spec::madt::MADT_PCAT_COMPAT
-                } else {
-                    0
-                },
+                acpi_spec::madt::MadtFlags::new()
+                    .with_pcat_compat(with_pic)
+                    .into_bits(),
             ),
             AcpiArchConfig::Aarch64 { .. } => (0u32, 0u32),
         };
@@ -711,7 +725,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 // [1] Single mapping: identifies the ITS group for the SMMU's
                 //     own MSI domain lookup. Referenced by
                 //     device_id_mapping_index. Linux's iort_set_device_domain()
-                //     requires IORT_ID_SINGLE_MAPPING flag on this entry.
+                //     requires the single-mapping flag on this entry.
                 //
                 // Both mappings are needed even though the SMMU uses wired SPIs
                 // (IDR0.MSI=0, GSIVs populated) for its own interrupts. The
@@ -738,7 +752,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                         0xFFFF,                     // id_count (16-bit BDF range)
                         (cfg.segment as u32) << 16, // output_base
                         its_group_offset,           // output_reference → ITS group
-                        0,                          // flags
+                        iort::IortIdMappingFlags::new(),
                     )
                     .as_bytes(),
                 );
@@ -746,11 +760,11 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 // Mapping [1]: single mapping for the SMMU's MSI domain.
                 iort_extra.extend_from_slice(
                     iort::IortIdMapping::new(
-                        0,                            // input_base (unused)
-                        0,                            // id_count (unused)
-                        0,                            // output_base (device ID)
-                        its_group_offset,             // output_reference → ITS group
-                        iort::IORT_ID_SINGLE_MAPPING, // flags
+                        0,                // input_base (unused)
+                        0,                // id_count (unused)
+                        0,                // output_base (device ID)
+                        its_group_offset, // output_reference → ITS group
+                        iort::IortIdMappingFlags::new().with_single_mapping(true),
                     )
                     .as_bytes(),
                 );
@@ -786,7 +800,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                     id_count,
                     output_base,
                     target_offset,
-                    0,
+                    iort::IortIdMappingFlags::new(),
                 ));
             }
 
@@ -816,8 +830,8 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             // full BDF range.
             let mapping_count = 1u32;
             let rmr = iort::IortRmr::new(
-                cfg_idx as u32 + 0x1000, // unique identifier
-                0,                       // flags: no ACCESS_PRIVILEGE, no REMAP_PERMITTED
+                cfg_idx as u32 + 0x1000,   // unique identifier
+                iort::IortRmrFlags::new(), // no access privilege, no remap permitted
                 rmr_count,
                 mapping_count,
             );
@@ -831,7 +845,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                     0xFFFF,      // id_count (full 16-bit BDF range)
                     0,           // output_base
                     node.offset, // output_reference → SMMUv3 node
-                    0,           // flags
+                    iort::IortIdMappingFlags::new(),
                 )
                 .as_bytes(),
             );
@@ -907,8 +921,10 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
 
             let start_bdf = (config.start_bus as u16) << 8;
             let end_bdf = ((config.end_bus as u16) << 8) | 0xFF;
-            ivrs_extra
-                .extend_from_slice(ivrs::IvhdDeviceEntry4::range_start(start_bdf, 0).as_bytes());
+            ivrs_extra.extend_from_slice(
+                ivrs::IvhdDeviceEntry4::range_start(start_bdf, ivrs::IvhdDteSetting::new())
+                    .as_bytes(),
+            );
             ivrs_extra.extend_from_slice(ivrs::IvhdDeviceEntry4::range_end(end_bdf).as_bytes());
 
             if let Some(entry) = &ioapic_special {
@@ -965,7 +981,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             let drhd_total = size_of::<dmar::DmarDrhd>() + total_scope_size;
 
             let drhd = dmar::DmarDrhd::new(
-                0, // no INCLUDE_PCI_ALL
+                dmar::DrhdFlags::new(), // no INCLUDE_PCI_ALL
                 config.pci_segment,
                 config.mmio_base,
             )
@@ -1014,7 +1030,9 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             None,
             &dmar::Dmar::new(
                 haw,
-                dmar::DMAR_FLAGS_INTR_REMAP | dmar::DMAR_FLAGS_DMA_CTRL_PLATFORM_OPT_IN,
+                dmar::DmarFlags::new()
+                    .with_intr_remap(true)
+                    .with_dma_ctrl_platform_opt_in(true),
             ),
             &[dmar_extra.as_slice()],
         ))
@@ -1168,6 +1186,19 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
     where
         F: FnOnce(&mut dsdt::Dsdt),
     {
+        self.build_acpi_tables_with_pcie_hotplug(gpa, None, add_devices_to_dsdt)
+    }
+
+    /// Builds ACPI tables with an optional ACPI managed PCIe slot.
+    pub fn build_acpi_tables_with_pcie_hotplug<F>(
+        &self,
+        gpa: u64,
+        slot: Option<PcieHotplugSlot>,
+        add_devices_to_dsdt: F,
+    ) -> BuiltAcpiTables
+    where
+        F: FnOnce(&mut dsdt::Dsdt),
+    {
         let mut dsdt_data = dsdt::Dsdt::new();
         // Name(\_S0, Package(2){0, 0})
         dsdt_data.add_object(&dsdt::NamedObject::new(
@@ -1199,10 +1230,15 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             dsdt_data.add_object(&proc);
         }
 
-        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes())
+        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes(), slot)
     }
 
-    fn build_acpi_tables_inner(&self, gpa: u64, dsdt: &[u8]) -> BuiltAcpiTables {
+    fn build_acpi_tables_inner(
+        &self,
+        gpa: u64,
+        dsdt: &[u8],
+        slot: Option<PcieHotplugSlot>,
+    ) -> BuiltAcpiTables {
         let mut b = acpi::builder::Builder::new(gpa + 0x1000, OEM_INFO);
 
         let dsdt = b.append_raw(dsdt);
@@ -1219,14 +1255,15 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 6,
                 None,
                 &acpi_spec::fadt::Fadt {
-                    flags: acpi_spec::fadt::FADT_WBINVD
-                        | acpi_spec::fadt::FADT_PROC_C1
-                        | acpi_spec::fadt::FADT_PWR_BUTTON
-                        | acpi_spec::fadt::FADT_SLP_BUTTON
-                        | acpi_spec::fadt::FADT_RTC_S4
-                        | acpi_spec::fadt::FADT_TMR_VAL_EXT
-                        | acpi_spec::fadt::FADT_RESET_REG_SUP
-                        | acpi_spec::fadt::FADT_USE_PLATFORM_CLOCK,
+                    flags: acpi_spec::fadt::FadtFlags::new()
+                        .with_wbinvd(true)
+                        .with_proc_c1(true)
+                        .with_pwr_button(true)
+                        .with_slp_button(true)
+                        .with_rtc_s4(true)
+                        .with_tmr_val_ext(true)
+                        .with_reset_reg_sup(true)
+                        .with_use_platform_clock(true),
                     x_dsdt: dsdt,
                     sci_int: acpi_irq as u16,
                     p_lvl2_lat: 101,  // disable C2
@@ -1286,7 +1323,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 6,
                 None,
                 &acpi_spec::fadt::Fadt {
-                    flags: acpi_spec::fadt::FADT_HW_REDUCED_ACPI,
+                    flags: acpi_spec::fadt::FadtFlags::new().with_hw_reduced_acpi(true),
                     arm_boot_arch: 0x0003, // PSCI_COMPLIANT | PSCI_USE_HVC
                     minor_version: 3,
                     hypervisor_vendor_identity,
@@ -1352,7 +1389,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 self.with_iort(|t| b.append(t));
             }
 
-            let pcie_tables = build_pcie_acpi_tables(self.pcie_host_bridges)
+            let pcie_tables = build_pcie_acpi_tables_with_hotplug(self.pcie_host_bridges, slot)
                 .expect("PCIe ACPI table build should not fail");
             b.append_raw(&pcie_tables.ssdt);
             if let Some(cedt) = pcie_tables.cedt {
@@ -1995,10 +2032,7 @@ mod test {
         // base_address at offset 16 from node start
         assert_eq!(u64_at(&data, smmu_node + 16), smmu_base);
         // flags: COHACC | DEVICEID_VALID (has ITS mappings)
-        assert_eq!(
-            u32_at(&data, smmu_node + 24),
-            iort::IORT_SMMUV3_FLAG_COHACC | iort::IORT_SMMUV3_FLAG_DEVICEID_VALID
-        );
+        assert_eq!(u32_at(&data, smmu_node + 24), 0x11);
         // model: 0 (generic)
         assert_eq!(u32_at(&data, smmu_node + 36), 0);
         // mapping_count = 2 (range + single for MSI domain)
@@ -2013,10 +2047,7 @@ mod test {
         // SMMU mapping [1]: single mapping for SMMU's own MSI domain
         let smmu_mapping_1 = smmu_mapping_0 + 20; // IortIdMapping is 20 bytes
         assert_eq!(u32_at(&data, smmu_mapping_1 + 12), iort::IORT_NODE_OFFSET); // → ITS group
-        assert_eq!(
-            u32_at(&data, smmu_mapping_1 + 16),
-            iort::IORT_ID_SINGLE_MAPPING
-        ); // flags
+        assert_eq!(u32_at(&data, smmu_mapping_1 + 16), 1); // flags: SINGLE_MAPPING
 
         // Third node: Root Complex
         let rc_node = smmu_node + smmu_node_len;
@@ -2461,10 +2492,7 @@ mod test {
         // Base address
         assert_eq!(u64_at(&data, smmu_node + 16), smmu_base);
         // Flags: COHACC | DEVICEID_VALID
-        assert_eq!(
-            u32_at(&data, smmu_node + 24),
-            iort::IORT_SMMUV3_FLAG_COHACC | iort::IORT_SMMUV3_FLAG_DEVICEID_VALID
-        );
+        assert_eq!(u32_at(&data, smmu_node + 24), 0x11);
         // Reserved
         assert_eq!(u32_at(&data, smmu_node + 28), 0);
         // VATOS address = 0

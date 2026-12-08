@@ -270,9 +270,7 @@ fn log_process_output(
         if bytes_read == 0 {
             return Ok(());
         }
-        while matches!(line.last(), Some(b'\n' | b'\r')) {
-            line.pop();
-        }
+        while line.pop_if(|byte| matches!(*byte, b'\n' | b'\r')).is_some() {}
         let line = String::from_utf8_lossy(&line).into_owned();
         if stream_name == "stderr" {
             tracing::warn!(

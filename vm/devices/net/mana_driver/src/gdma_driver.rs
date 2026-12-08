@@ -15,12 +15,6 @@ use crate::save_restore::SavedMemoryState;
 use anyhow::Context;
 use futures::FutureExt;
 use gdma_defs::Cqe;
-use gdma_defs::DRIVER_CAP_FLAG_1_HW_VPORT_LINK_AWARE;
-use gdma_defs::DRIVER_CAP_FLAG_1_HWC_TIMEOUT_RECONFIG;
-use gdma_defs::DRIVER_CAP_FLAG_1_SELF_RESET_ON_EQE_NOTIFICATION;
-use gdma_defs::DRIVER_CAP_FLAG_1_VARIABLE_INDIRECTION_TABLE_SUPPORT;
-use gdma_defs::DRIVER_CAP_FLAG_1_VTL2_REVOKE_SUB_ON_RESET_EQE;
-use gdma_defs::DRIVER_CAP_FLAG_1_VTL2_SELECTIVE_REVOKE_SUB_ON_RESET_EQE;
 use gdma_defs::EqeDataReconfig;
 use gdma_defs::EqeVfReset;
 use gdma_defs::EstablishHwc;
@@ -42,6 +36,7 @@ use gdma_defs::GdmaCreateQueueResp;
 use gdma_defs::GdmaDestroyDmaRegionReq;
 use gdma_defs::GdmaDevId;
 use gdma_defs::GdmaDisableQueueReq;
+use gdma_defs::GdmaDriverCapFlags1;
 #[cfg(test)]
 use gdma_defs::GdmaGenerateResetEventReq;
 use gdma_defs::GdmaGenerateTestEventReq;
@@ -1264,12 +1259,13 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         let mut req = GdmaVerifyVerReq {
             protocol_ver_min: 1,
             protocol_ver_max: 1,
-            gd_drv_cap_flags1: DRIVER_CAP_FLAG_1_VARIABLE_INDIRECTION_TABLE_SUPPORT
-                | DRIVER_CAP_FLAG_1_HW_VPORT_LINK_AWARE
-                | DRIVER_CAP_FLAG_1_HWC_TIMEOUT_RECONFIG
-                | DRIVER_CAP_FLAG_1_SELF_RESET_ON_EQE_NOTIFICATION
-                | DRIVER_CAP_FLAG_1_VTL2_REVOKE_SUB_ON_RESET_EQE
-                | DRIVER_CAP_FLAG_1_VTL2_SELECTIVE_REVOKE_SUB_ON_RESET_EQE,
+            gd_drv_cap_flags1: GdmaDriverCapFlags1::new()
+                .with_variable_indirection_table_support(true)
+                .with_hw_vport_link_aware(true)
+                .with_hwc_timeout_reconfig(true)
+                .with_self_reset_on_eqe_notification(true)
+                .with_vtl2_revoke_sub_on_reset_eqe(true)
+                .with_vtl2_selective_revoke_sub_on_reset_eqe(true),
             os_type: gdma_defs::OS_TYPE_OHCL,
             os_ver_major: ver.major(),
             os_ver_minor: ver.minor(),
@@ -1302,7 +1298,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
 
         tracing::info!(
             gdma_protocol_ver = resp.gdma_protocol_ver,
-            pf_cap_flags1 = format_args!("{:#x}", resp.pf_cap_flags1),
+            pf_cap_flags1 = format_args!("{:#x}", resp.pf_cap_flags1.into_bits()),
             pf_cap_flags2 = format_args!("{:#x}", resp.pf_cap_flags2),
             pf_cap_flags3 = format_args!("{:#x}", resp.pf_cap_flags3),
             pf_cap_flags4 = format_args!("{:#x}", resp.pf_cap_flags4),
