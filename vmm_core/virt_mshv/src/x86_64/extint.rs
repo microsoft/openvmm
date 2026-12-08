@@ -59,9 +59,10 @@ impl MshvProcessor<'_> {
     /// Requests an interrupt deliverability notification while a LINT0
     /// ExtINT is pending.
     pub(crate) fn request_extint_notification(&mut self) {
-        if let Some(notifications) =
-            extint_notifications(&self.inner.extint_pending, self.deliverability_notifications)
-        {
+        if let Some(notifications) = extint_notifications(
+            &self.inner.extint_pending,
+            self.deliverability_notifications,
+        ) {
             self.partition
                 .vmfd
                 .register_deliverabilty_notifications(
@@ -93,9 +94,9 @@ impl MshvProcessor<'_> {
             .expect("requesting deliverability is not a fallible operation");
         self.deliverability_notifications = notifications;
 
-        if let Some(vector) =
-            take_extint(&self.inner.extint_pending, || dev.acknowledge_pic_interrupt())
-        {
+        if let Some(vector) = take_extint(&self.inner.extint_pending, || {
+            dev.acknowledge_pic_interrupt()
+        }) {
             let event = hvdef::HvX64PendingExtIntEvent::new()
                 .with_event_pending(true)
                 .with_event_type(hvdef::HV_X64_PENDING_EVENT_EXT_INT)
