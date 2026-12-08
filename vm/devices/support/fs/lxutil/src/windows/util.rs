@@ -20,13 +20,15 @@ use ::windows::core::PCWSTR;
 use headervec::HeaderVec;
 use pal::windows;
 use std::ffi;
-use std::mem;
 use std::mem::offset_of;
 use std::os::windows::prelude::*;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use widestring::U16CString;
+use widestring::U16String;
+use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
@@ -36,7 +38,7 @@ use zerocopy::KnownLayout;
 // N.B. This is the same base value used for ObGetObjectSecurity.
 static LX_UTIL_FS_SECURITY_DESCRIPTOR_SIZE: AtomicUsize = AtomicUsize::new(256);
 
-// Minimum permissions needed to access a file's metadata.
+// Permissions needed for handle-based metadata queries.
 pub const MINIMUM_PERMISSIONS: W32Fs::FILE_ACCESS_RIGHTS = W32Fs::FILE_ACCESS_RIGHTS(
     W32Fs::FILE_READ_ATTRIBUTES.0 | W32Fs::FILE_READ_EA.0 | W32Fs::READ_CONTROL.0,
 );
@@ -85,6 +87,13 @@ file_information_classes!(
     SystemServices::FILE_END_OF_FILE_INFORMATION = FileSystem::FileEndOfFileInformation;
 );
 
+#[derive(Default)]
+pub struct OpenOptions<'a> {
+    pub file_attributes: W32Fs::FILE_FLAGS_AND_ATTRIBUTES,
+    pub create_options: FileSystem::NTCREATEFILE_CREATE_OPTIONS,
+    pub ea_buffer: Option<&'a [u8]>,
+}
+
 // Open a file using NtCreateFile.
 // Returns the create result from the IO_STATUS_BLOCK along with the handle.
 // N.B. The handle will always be opened synchronously.
@@ -93,21 +102,26 @@ pub fn open_relative_file(
     path: &Path,
     desired_access: W32Fs::FILE_ACCESS_RIGHTS,
     creation_disposition: FileSystem::NTCREATEFILE_CREATE_DISPOSITION,
-    file_attributes: W32Fs::FILE_FLAGS_AND_ATTRIBUTES,
-    create_options: FileSystem::NTCREATEFILE_CREATE_OPTIONS,
-    ea_buffer: Option<&[u8]>,
+    options: OpenOptions<'_>,
 ) -> lx::Result<(OwnedHandle, usize)> {
+    if root.is_some() {
+        crate::path::validate_relative_path(path)?;
+    }
     let path = dos_to_nt_path(root, path)?;
     let mut oa = windows::ObjectAttributes::new();
-    oa.name(&path)
-        .attributes(Foundation::OBJ_CASE_INSENSITIVE.0);
+    let mut attributes = Foundation::OBJ_CASE_INSENSITIVE.0;
+    if root.is_some() {
+        // FILE_OPEN_REPARSE_POINT only protects the final component.
+        attributes |= Foundation::OBJ_DONT_REPARSE.0;
+    }
+    oa.name(&path).attributes(attributes);
     if let Some(handle) = root {
         oa.root(handle.as_handle());
     }
 
     let mut handle = Default::default();
     let mut iosb = Default::default();
-    let (ea_ptr, ea_len) = if let Some(ea) = ea_buffer {
+    let (ea_ptr, ea_len) = if let Some(ea) = options.ea_buffer {
         (Some(ea.as_ptr().cast()), ea.len() as u32)
     } else {
         (None, 0)
@@ -119,10 +133,10 @@ pub fn open_relative_file(
             oa.as_ptr().cast(),
             &mut iosb,
             None,
-            file_attributes,
+            options.file_attributes,
             W32Fs::FILE_SHARE_READ | W32Fs::FILE_SHARE_WRITE | W32Fs::FILE_SHARE_DELETE,
             creation_disposition,
-            create_options | FileSystem::FILE_SYNCHRONOUS_IO_NONALERT,
+            options.create_options | FileSystem::FILE_SYNCHRONOUS_IO_NONALERT,
             ea_ptr,
             ea_len,
         );
@@ -142,9 +156,10 @@ pub fn reopen_file(
         "".as_ref(),
         desired_access,
         FileSystem::FILE_OPEN,
-        Default::default(),
-        FileSystem::FILE_OPEN_REPARSE_POINT,
-        None,
+        OpenOptions {
+            create_options: FileSystem::FILE_OPEN_REPARSE_POINT,
+            ..Default::default()
+        },
     )?;
 
     Ok(handle)
@@ -367,6 +382,10 @@ pub fn get_attributes(
         return get_attributes_by_handle(fs_context, state, existing_handle);
     }
 
+    if root_handle.is_some() {
+        crate::path::validate_relative_path(path)?;
+    }
+
     // If NtQueryInformationByName is supported, use it.
     if fs_context.compatibility_flags.supports_query_by_name() {
         let pathu = dos_to_nt_path(root_handle, path)?;
@@ -380,11 +399,12 @@ pub fn get_attributes(
             let symlink_len = if let Ok((handle, _)) = open_relative_file(
                 root_handle,
                 path,
-                MINIMUM_PERMISSIONS,
+                W32Fs::FILE_READ_ATTRIBUTES,
                 FileSystem::FILE_OPEN,
-                Default::default(),
-                FileSystem::FILE_OPEN_REPARSE_POINT,
-                None,
+                OpenOptions {
+                    create_options: FileSystem::FILE_OPEN_REPARSE_POINT,
+                    ..Default::default()
+                },
             ) {
                 // Return 0 here on failure to duplicate LxUtil behavior
                 fs::read_link_length(&handle, state).unwrap_or(0)
@@ -410,9 +430,10 @@ pub fn get_attributes(
             path,
             MINIMUM_PERMISSIONS,
             FileSystem::FILE_OPEN,
-            Default::default(),
-            FileSystem::FILE_OPEN_REPARSE_POINT,
-            None,
+            OpenOptions {
+                create_options: FileSystem::FILE_OPEN_REPARSE_POINT,
+                ..Default::default()
+            },
         )?;
 
         get_attributes_by_handle(fs_context, state, &handle)
@@ -421,9 +442,8 @@ pub fn get_attributes(
 
 // Determine if a name is a reserved legacy DOS device name
 pub fn is_dos_device_name(name: &ffi::OsStr) -> lx::Result<bool> {
-    let nameu = widestring::U16CString::from_os_str(name).map_err(|_| lx::Error::EINVAL)?;
-    if unsafe { FileSystem::RtlIsDosDeviceName_U(PCWSTR(nameu.as_slice_with_nul().as_ptr())) } == 0
-    {
+    let nameu = U16CString::from_os_str(name).map_err(|_| lx::Error::EINVAL)?;
+    if unsafe { FileSystem::RtlIsDosDeviceName_U(PCWSTR(nameu.as_ptr())) } == 0 {
         Ok(false)
     } else {
         Ok(true)
@@ -482,7 +502,7 @@ pub fn dos_to_nt_path(
     Ok(path)
 }
 
-// Convert Linux open flags o a Windows access mask.
+// Convert Linux open flags to a Windows access mask.
 pub fn open_flags_to_access_mask(flags: i32) -> W32Fs::FILE_ACCESS_RIGHTS {
     let mut mask = MINIMUM_PERMISSIONS;
     mask |= match flags & lx::O_ACCESS_MASK {
@@ -513,17 +533,13 @@ pub fn open_flags_to_attributes_options(
     FileSystem::NTCREATEFILE_CREATE_OPTIONS,
 ) {
     let mut file_attributes = Default::default();
-    let mut create_options = Default::default();
+    let mut create_options = FileSystem::FILE_OPEN_REPARSE_POINT;
 
     if flags & lx::O_DIRECTORY != 0 {
         file_attributes |= W32Fs::FILE_ATTRIBUTE_DIRECTORY;
         create_options |= FileSystem::FILE_DIRECTORY_FILE;
     } else {
         file_attributes |= W32Fs::FILE_ATTRIBUTE_NORMAL;
-    }
-
-    if flags & lx::O_NOFOLLOW != 0 {
-        create_options |= FileSystem::FILE_OPEN_REPARSE_POINT;
     }
 
     (file_attributes, create_options)
@@ -563,13 +579,15 @@ pub fn file_info_to_stat(
     let mut stat = fs::get_lx_attr(
         fs_context,
         &mut information.stat,
-        fs::LX_UTIL_FS_CALLER_HAS_TRAVERSE_PRIVILEGE,
-        block_size,
-        options.default_uid,
-        options.default_gid,
-        options.umask,
-        options.dmask,
-        options.fmask,
+        fs::LxAttrOptions {
+            flags: fs::LX_UTIL_FS_CALLER_HAS_TRAVERSE_PRIVILEGE,
+            block_size,
+            default_uid: options.default_uid,
+            default_gid: options.default_gid,
+            umask: options.umask,
+            fmask: options.fmask,
+            dmask: options.dmask,
+        },
     )?;
 
     // The uid, gid and mode options are applied to all files, even if they have metadata.
@@ -597,9 +615,10 @@ pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Res
 
     // The buffer contains the target name twice, once for the actual target name
     // and once for the display name.
-    let local_size = offset_of!(FileSystem::REPARSE_DATA_BUFFER, Anonymous)
-        + offset_of!(FileSystem::REPARSE_DATA_BUFFER_0_0, PathBuffer)
-        + (link_target.length() * 2);
+    let local_size = offset_of!(
+        FileSystem::REPARSE_DATA_BUFFER,
+        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
+    ) + (link_target.length() * 2);
 
     if local_size > u16::MAX as usize {
         return Err(lx::Error::ENAMETOOLONG);
@@ -634,8 +653,10 @@ pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Res
         path::unescape_path_in_place(link_target.as_mut_slice());
     }
 
-    let path_buffer = &mut reparse[offset_of!(FileSystem::REPARSE_DATA_BUFFER, Anonymous)
-        + offset_of!(FileSystem::REPARSE_DATA_BUFFER_0_0, PathBuffer)..];
+    let path_buffer = &mut reparse[offset_of!(
+        FileSystem::REPARSE_DATA_BUFFER,
+        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
+    )..];
 
     let link_bytes = link_target.as_slice().as_bytes();
     path_buffer[..link_bytes.len()].copy_from_slice(link_bytes);
@@ -707,7 +728,12 @@ pub fn query_information_file_by_name<T: FileInformationClass>(
         Length: size_of::<Wdk::Foundation::OBJECT_ATTRIBUTES>() as _,
         RootDirectory: root_handle,
         ObjectName: path.as_ptr().cast(),
-        Attributes: Foundation::OBJ_FORCE_ACCESS_CHECK as _,
+        Attributes: Foundation::OBJ_FORCE_ACCESS_CHECK
+            | if parent_handle.is_some() {
+                Foundation::OBJ_DONT_REPARSE
+            } else {
+                Foundation::OBJECT_ATTRIBUTE_FLAGS(0)
+            },
         SecurityDescriptor: ptr::null_mut(),
         SecurityQualityOfService: ptr::null_mut(),
     };
@@ -841,6 +867,7 @@ pub fn nt_status_to_lx(status: Foundation::NTSTATUS) -> lx::Error {
         | Foundation::STATUS_PRIVILEGE_NOT_HELD
         | Foundation::STATUS_PRIVILEGED_INSTRUCTION => lx::EPERM,
         Foundation::STATUS_IO_REPARSE_TAG_NOT_HANDLED => lx::ENXIO,
+        Foundation::STATUS_REPARSE_POINT_ENCOUNTERED => lx::ELOOP,
         Foundation::STATUS_MAPPED_FILE_SIZE_ZERO => lx::ENOEXEC,
         Foundation::STATUS_DISK_FULL => lx::ENOSPC,
         Foundation::STATUS_NOT_IMPLEMENTED => lx::ENOSYS,
@@ -1072,13 +1099,13 @@ pub fn create_link(
     link_root: &OwnedHandle,
     new_path: &Path,
 ) -> lx::Result<()> {
-    let new_path: Vec<u16> = new_path.as_os_str().encode_wide().collect();
+    let new_path = U16String::from_os_str(new_path);
 
     // This matches the public definition of FILE_LINK_INFORMATION in ntifs.h, with the variable length payload field
     // at the end removed. u8 arrays are used for fields to remove the need for padding and repr(packed).
     #[expect(non_snake_case)]
     #[repr(C)]
-    #[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+    #[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout, FromZeros)]
     struct FILE_LINK_INFORMATION {
         ReplaceIfExists: bool,
         pad: [u8; 7],
@@ -1088,11 +1115,11 @@ pub fn create_link(
         // FileName: [u16; 1]
     }
 
-    // Default + FromBytes: External APIs require Default (even though the
+    // Default + IntoBytes: External APIs require Default (even though the
     // all-zero repr is not a semantically valid default + Immutable + KnownLayout)
     impl Default for FILE_LINK_INFORMATION {
         fn default() -> Self {
-            unsafe { mem::zeroed() }
+            Self::new_zeroed()
         }
     }
 
@@ -1103,6 +1130,7 @@ pub fn create_link(
     );
 
     let file_name_length: u32 = new_path
+        .as_slice()
         .as_bytes()
         .len()
         .try_into()
@@ -1158,14 +1186,13 @@ pub fn rename(
     target_path: &Path,
     flags: fs::RenameFlags,
 ) -> lx::Result<()> {
-    // If necessary, escape the path, then convert it into a Vec<u16>
-    let target_name: Vec<u16> = if flags.escape_name() {
-        path::path_from_lx(target_path.as_os_str().as_encoded_bytes())?
-            .as_os_str()
-            .encode_wide()
-            .collect()
+    // If necessary, escape the path before converting it to UTF-16.
+    let target_name = if flags.escape_name() {
+        U16String::from_os_str(
+            path::path_from_lx(target_path.as_os_str().as_encoded_bytes())?.as_os_str(),
+        )
     } else {
-        target_path.as_os_str().encode_wide().collect()
+        U16String::from_os_str(target_path)
     };
 
     // Create the union field of FILE_RENAME_INFORMATION--if POSIX semantics are enabled,
@@ -1247,6 +1274,7 @@ pub fn rename(
     );
 
     let file_name_length: u32 = target_name
+        .as_slice()
         .as_bytes()
         .len()
         .try_into()

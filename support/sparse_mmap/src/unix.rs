@@ -5,6 +5,8 @@
 
 #![cfg(unix)]
 
+pub(crate) mod copy_on_write;
+
 use pal::unix::SyscallResult;
 use std::ffi::c_void;
 use std::fs::File;
@@ -504,11 +506,11 @@ fn new_memfd(_name: &str) -> io::Result<File> {
 ///
 /// `name` labels the memfd so it appears as `/memfd:<name>` in
 /// `/proc/{pid}/smaps` on Linux.
-pub fn alloc_shared_memory(size: usize, name: &str) -> io::Result<OwnedFd> {
-    #[cfg(target_os = "linux")]
-    let fd = new_memfd(name, libc::MFD_CLOEXEC)?;
-    #[cfg(not(target_os = "linux"))]
-    let fd = new_memfd(name)?;
+pub fn alloc_shared_memory(size: usize, name: &str) -> io::Result<Mappable> {
+    let fd = cfg_select! {
+        target_os = "linux" => new_memfd(name, libc::MFD_CLOEXEC)?,
+        _ => new_memfd(name)?,
+    };
     fd.set_len(size as u64)?;
     Ok(fd.into())
 }
@@ -523,7 +525,7 @@ pub fn alloc_shared_memory_hugetlb(
     name: &str,
     hugepage_size: Option<usize>,
     _numa_node: Option<u32>,
-) -> io::Result<OwnedFd> {
+) -> io::Result<Mappable> {
     const MFD_HUGE_SHIFT: libc::c_uint = 26;
 
     let mut flags = libc::MFD_CLOEXEC | libc::MFD_HUGETLB;
@@ -559,7 +561,7 @@ pub fn alloc_shared_memory_hugetlb(
     _name: &str,
     _hugepage_size: Option<usize>,
     _numa_node: Option<u32>,
-) -> io::Result<OwnedFd> {
+) -> io::Result<Mappable> {
     Err(Error::new(
         io::ErrorKind::Unsupported,
         "hugetlb shared memory is only supported on Linux",

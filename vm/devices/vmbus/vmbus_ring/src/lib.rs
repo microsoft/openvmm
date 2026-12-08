@@ -12,8 +12,11 @@
 //! In practice, ring buffers always come in pairs so that packets can be both
 //! sent and received. However, this module's interfaces operate on them singly.
 
+#![cfg_attr(not(test), no_std)]
 #![expect(missing_docs)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod gparange;
 
@@ -22,19 +25,20 @@ pub use protocol::PAGE_SIZE;
 pub use protocol::TransferPageRange;
 
 use crate::gparange::GpaRange;
-use guestmem::AccessError;
-use guestmem::MemoryRead;
-use guestmem::MemoryWrite;
-use guestmem::ranges::PagedRange;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::Debug;
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering;
+use guestmem_core::AccessError;
+use guestmem_core::MemoryRead;
+use guestmem_core::MemoryWrite;
+use guestmem_core::ranges::PagedRange;
 use inspect::Inspect;
 use protocol::*;
 use safeatomic::AtomicSliceOps;
-use std::fmt::Debug;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use thiserror::Error;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
@@ -71,11 +75,11 @@ mod pipe_protocol {
 
 mod protocol {
     use crate::CONTROL_WORD_COUNT;
+    use core::fmt::Debug;
+    use core::sync::atomic::AtomicU32;
+    use core::sync::atomic::Ordering;
     use inspect::Inspect;
     use safeatomic::AtomicSliceOps;
-    use std::fmt::Debug;
-    use std::sync::atomic::AtomicU32;
-    use std::sync::atomic::Ordering;
     use zerocopy::FromBytes;
     use zerocopy::Immutable;
     use zerocopy::IntoBytes;
@@ -99,7 +103,7 @@ mod protocol {
     pub struct Control<'a>(pub &'a [AtomicU32; CONTROL_WORD_COUNT]);
 
     impl<'a> Control<'a> {
-        pub fn from_page(page: &'a guestmem::Page) -> Option<Self> {
+        pub fn from_page(page: &'a guestmem_core::Page) -> Option<Self> {
             let slice = page.as_atomic_slice()?[..CONTROL_WORD_COUNT]
                 .try_into()
                 .unwrap();
@@ -141,7 +145,7 @@ mod protocol {
     }
 
     impl Debug for Control<'_> {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.debug_struct("Control")
                 .field("inp", self.inp())
                 .field("outp", self.outp())
@@ -526,7 +530,7 @@ pub struct SingleMappedRingMem<T>(pub T);
 
 impl<T: AsRef<[AtomicU8]>> SingleMappedRingMem<T> {
     fn control_range(&self) -> &[AtomicU8; PAGE_SIZE] {
-        self.0.as_ref()[..PAGE_SIZE].try_into().unwrap()
+        self.0.as_ref()[..PAGE_SIZE].as_array().unwrap()
     }
 
     fn data(&self) -> &[AtomicU8] {
@@ -597,12 +601,6 @@ impl FlatRingMem {
                 data,
             }),
         }
-    }
-}
-
-impl Debug for FlatRingMem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FlatRingMem").finish()
     }
 }
 
@@ -736,7 +734,7 @@ impl<T: PagedMemory> RingMem for PagedRingMem<T> {
     #[inline]
     fn control(&self) -> &[AtomicU32; CONTROL_WORD_COUNT] {
         self.0.control().as_atomic_slice().unwrap()[..CONTROL_WORD_COUNT]
-            .try_into()
+            .as_array()
             .unwrap()
     }
 }
@@ -808,15 +806,10 @@ pub trait Ring {
 }
 
 /// The interface to the receiving endpoint of a ring buffer.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
 pub struct IncomingRing<M: RingMem> {
     inner: InnerRing<M>,
-}
-
-impl<M: RingMem> Inspect for IncomingRing<M> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.inner.inspect(req);
-    }
 }
 
 /// The current incoming ring state.
@@ -978,15 +971,10 @@ impl<M: RingMem> IncomingRing<M> {
 }
 
 /// The sending side of a ring buffer.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
 pub struct OutgoingRing<M: RingMem> {
     inner: InnerRing<M>,
-}
-
-impl<M: RingMem> Inspect for OutgoingRing<M> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.inner.inspect(req);
-    }
 }
 
 /// An outgoing ring offset, used to determine the position to write packets to.
@@ -1246,14 +1234,14 @@ impl<M: RingMem> Inspect for InnerRing<M> {
 /// # Panics
 ///
 /// Panics if control_page is not aligned.
-pub fn inspect_ring(control_page: &guestmem::Page, response: &mut inspect::Response<'_>) {
+pub fn inspect_ring(control_page: &guestmem_core::Page, response: &mut inspect::Response<'_>) {
     let control = Control::from_page(control_page).expect("control page is not aligned");
     response.field("control", control);
 }
 
 /// Returns whether a ring buffer is in a state where the receiving end might
 /// need a signal.
-pub fn reader_needs_signal(control_page: &guestmem::Page) -> bool {
+pub fn reader_needs_signal(control_page: &guestmem_core::Page) -> bool {
     Control::from_page(control_page).is_some_and(|control| {
         control.interrupt_mask().load(Ordering::Relaxed) == 0
             && (control.inp().load(Ordering::Relaxed) != control.outp().load(Ordering::Relaxed))
@@ -1262,7 +1250,7 @@ pub fn reader_needs_signal(control_page: &guestmem::Page) -> bool {
 
 /// Returns whether a ring buffer is in a state where the sending end might need
 /// a signal.
-pub fn writer_needs_signal(control_page: &guestmem::Page, ring_size: u32) -> bool {
+pub fn writer_needs_signal(control_page: &guestmem_core::Page, ring_size: u32) -> bool {
     Control::from_page(control_page).is_some_and(|control| {
         let pending_size = control.pending_send_size().load(Ordering::Relaxed);
         pending_size != 0
@@ -1275,7 +1263,7 @@ pub fn writer_needs_signal(control_page: &guestmem::Page, ring_size: u32) -> boo
 }
 
 impl<M: RingMem> Debug for InnerRing<M> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("InnerRing")
             .field("control", &self.control())
             .field("size", &self.size)
@@ -1286,7 +1274,7 @@ impl<M: RingMem> Debug for InnerRing<M> {
 impl<M: RingMem> InnerRing<M> {
     pub fn new(mem: M) -> Result<Self, Error> {
         let ring_size = u32::try_from(mem.len()).map_err(|_| Error::InvalidRingMemory)?;
-        if ring_size % 4096 != 0 {
+        if !ring_size.is_multiple_of(4096) {
             return Err(Error::InvalidRingMemory);
         }
         let ring = InnerRing {
@@ -1351,151 +1339,4 @@ fn ring_free(size: u32, inp: u32, outp: u32) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_simple<T: RingMem>(out_ring: &mut OutgoingRing<T>, buf: &[u8]) -> Option<bool> {
-        let mut outgoing = out_ring.outgoing().unwrap();
-        match out_ring.write(
-            &mut outgoing,
-            &OutgoingPacket {
-                typ: OutgoingPacketType::InBandNoCompletion,
-                size: buf.len(),
-                transaction_id: 0,
-            },
-        ) {
-            Ok(range) => {
-                range.writer(out_ring).write(buf).unwrap();
-                Some(out_ring.commit_write(&mut outgoing))
-            }
-            Err(WriteError::Full(_)) => None,
-            Err(err) => panic!("{}", err),
-        }
-    }
-
-    fn read_simple<T: RingMem>(in_ring: &mut IncomingRing<T>) -> (Vec<u8>, bool) {
-        let mut incoming = in_ring.incoming().unwrap();
-        let msg = in_ring
-            .read(&mut incoming)
-            .unwrap()
-            .payload
-            .reader(in_ring)
-            .read_all()
-            .unwrap();
-        let signal = in_ring.commit_read(&mut incoming);
-        (msg, signal)
-    }
-
-    #[test]
-    fn test_ring() {
-        let rmem = FlatRingMem::new(16384);
-        let mut in_ring = IncomingRing::new(&rmem).unwrap();
-        in_ring.set_interrupt_mask(false);
-        let mut out_ring = OutgoingRing::new(&rmem).unwrap();
-
-        let p = &[1, 2, 3, 4, 5, 6, 7, 8];
-        assert!(write_simple(&mut out_ring, p).unwrap());
-
-        let (msg, signal) = read_simple(&mut in_ring);
-        assert!(!signal);
-
-        assert_eq!(p, &msg[..]);
-    }
-
-    #[test]
-    fn test_interrupt_mask() {
-        let rmem = FlatRingMem::new(16384);
-        let mut in_ring = IncomingRing::new(&rmem).unwrap();
-        let mut out_ring = OutgoingRing::new(&rmem).unwrap();
-
-        // Interrupts are masked, so no signal is expected.
-        assert!(!write_simple(&mut out_ring, &[1, 2, 3]).unwrap());
-        assert!(!read_simple(&mut in_ring).1);
-
-        // Unmask interrupts, then try again, expecting a signal this time.
-        in_ring.set_interrupt_mask(false);
-        assert!(write_simple(&mut out_ring, &[1, 2, 3]).unwrap());
-        assert!(!read_simple(&mut in_ring).1);
-    }
-
-    #[test]
-    fn test_pending_send_size() {
-        let rmem = FlatRingMem::new(16384);
-        let mut in_ring = IncomingRing::new(&rmem).unwrap();
-        let mut out_ring = OutgoingRing::new(&rmem).unwrap();
-
-        // Fill the ring up with some packets.
-        write_simple(&mut out_ring, &[1; 4000]).unwrap();
-        write_simple(&mut out_ring, &[2; 4000]).unwrap();
-        write_simple(&mut out_ring, &[3; 4000]).unwrap();
-        write_simple(&mut out_ring, &[4; 4000]).unwrap();
-        assert!(write_simple(&mut out_ring, &[5; 4000]).is_none());
-
-        // No pending send size yet.
-        assert!(!read_simple(&mut in_ring).1);
-
-        // Fill the ring back up.
-        write_simple(&mut out_ring, &[5; 4000]).unwrap();
-        assert!(write_simple(&mut out_ring, &[6; 4000]).is_none());
-
-        // Set a pending send size for two packets worth of space (packet size +
-        // 16 bytes for the descriptor and 8 bytes for the footer).
-        out_ring.set_pending_send_size(4024 * 2).unwrap();
-
-        // There should be a signal after two packets, then no more signals.
-        assert!(!read_simple(&mut in_ring).1);
-        assert!(read_simple(&mut in_ring).1);
-        assert!(!read_simple(&mut in_ring).1);
-    }
-
-    #[test]
-    fn test_malformed_gpa_direct_packet() {
-        let rmem = FlatRingMem::new(16384);
-
-        let desc = PacketDescriptor {
-            packet_type: PACKET_TYPE_GPA_DIRECT,
-            data_offset8: 2,
-            length8: 3,
-            flags: 0,
-            transaction_id: 0,
-        };
-
-        rmem.write_aligned(0, desc.as_bytes());
-        let header = GpaDirectHeader {
-            reserved: 0,
-            range_count: 1,
-        };
-        rmem.write_aligned(size_of::<PacketDescriptor>(), header.as_bytes());
-        let err = parse_packet(&rmem, 0, 16384).unwrap_err();
-        assert!(matches!(
-            err,
-            ReadError::Corrupt(Error::InvalidDescriptorLengths)
-        ));
-    }
-
-    #[test]
-    fn test_malformed_transfer_page_packet() {
-        let rmem = FlatRingMem::new(16384);
-
-        let desc = PacketDescriptor {
-            packet_type: PACKET_TYPE_TRANSFER_PAGES,
-            data_offset8: 2,
-            length8: 3,
-            flags: 0,
-            transaction_id: 0,
-        };
-
-        rmem.write_aligned(0, desc.as_bytes());
-        let header = TransferPageHeader {
-            range_count: 1,
-            transfer_page_set_id: 1,
-            reserved: 0,
-        };
-        rmem.write_aligned(size_of::<PacketDescriptor>(), header.as_bytes());
-        let err = parse_packet(&rmem, 0, 16384).unwrap_err();
-        assert!(matches!(
-            err,
-            ReadError::Corrupt(Error::InvalidDescriptorLengths)
-        ));
-    }
-}
+mod tests;

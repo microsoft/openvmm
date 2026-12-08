@@ -55,11 +55,10 @@ use tpm_protocol::tpm20proto::protocol::common::CmdAuth;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
-// The size of command and response buffers.
-// DEVNOTE: The specification only requires the size to be large
-// enough for the command and response fit into the buffer. We
-// would need to scale this value up in case it is not sufficient.
-const TPM_PAGE_SIZE: usize = 4096;
+/// Size of each command and response buffer for the TPM v1.38 implementation.
+pub const TPM_V138_BUFFER_SIZE: usize = 4096;
+/// Size of each command and response buffer for the TPM v1.85 implementation.
+pub const TPM_V185_BUFFER_SIZE: usize = 2 * TPM_V138_BUFFER_SIZE;
 const MAX_NV_BUFFER_SIZE: usize = MAX_DIGEST_BUFFER_SIZE;
 /// Maximum NV index size supported by the TPM v1.38 reference implementation.
 pub const TPM_V138_MAX_NV_INDEX_SIZE: u16 = 4096;
@@ -68,8 +67,10 @@ pub const TPM_V185_MAX_NV_INDEX_SIZE: u16 = 16 * 1024;
 // Scale this with maximum attestation payload
 pub(crate) const MAX_ATTESTATION_INDEX_SIZE: u16 = 2900;
 
-pub(crate) const RSA_2K_MODULUS_BITS: u16 = 2048;
-pub(crate) const RSA_2K_MODULUS_SIZE: usize = (RSA_2K_MODULUS_BITS / 8) as usize;
+/// Size of an RSA-2048 modulus in bits.
+pub const RSA_2K_MODULUS_BITS: u16 = 2048;
+/// Size of an RSA-2048 modulus in bytes.
+pub const RSA_2K_MODULUS_SIZE: usize = (RSA_2K_MODULUS_BITS / 8) as usize;
 const RSA_2K_EXPONENT_SIZE: usize = 3;
 
 /// Operation types for provisioning telemetry.
@@ -149,6 +150,9 @@ pub trait TpmEngine: Send {
         command: &mut [u8],
         response: &mut [u8],
     ) -> Result<(), TpmEngineError>;
+
+    /// Size, in bytes, of each command and response buffer for this engine.
+    fn command_response_buffer_size(&self) -> usize;
 
     /// Maximum size, in bytes, of an NV index this engine can define. This is a
     /// property of the underlying reference implementation, not the protocol.
@@ -248,7 +252,7 @@ pub struct TpmEngineHelper<E> {
     #[inspect(skip)]
     pub tpm_engine: E,
     /// Buffer used to hold the command response.
-    pub reply_buffer: [u8; TPM_PAGE_SIZE],
+    pub reply_buffer: Box<[u8]>,
 }
 
 /// Action of the `evict_or_persist`.
@@ -289,14 +293,17 @@ pub struct AllocateNvIndicesParams {
     pub mitigate_legacy_akcert: bool,
     /// Create the AKCert index if it is not present.
     pub create_if_missing: bool,
+    /// Whether the TPM blob was recovered from a corrupted state.
+    pub recovered: bool,
 }
 
 impl<E: TpmEngine> TpmEngineHelper<E> {
     /// Creates a new helper backed by the provided TPM engine implementation.
     pub fn new(tpm_engine: E) -> Self {
+        let reply_buffer = vec![0; tpm_engine.command_response_buffer_size()].into_boxed_slice();
         Self {
             tpm_engine,
-            reply_buffer: [0u8; TPM_PAGE_SIZE],
+            reply_buffer,
         }
     }
 
@@ -808,7 +815,7 @@ impl<E: TpmEngine> TpmEngineHelper<E> {
                 let will_mitigate_cert =
                     params.mitigate_legacy_akcert && cert.len() == TPM_DEFAULT_AKCERT_SIZE;
 
-                if will_mitigate_cert {
+                if params.recovered && will_mitigate_cert {
                     self.write_mitigation_marker(auth_value);
                 }
 
@@ -1942,7 +1949,7 @@ impl<E: TpmEngine> TpmEngineHelper<E> {
     /// * `duplicate` - The private part of the key to be imported.
     /// * `in_sym_seed` - The value associated with `duplicate`.
     ///
-    pub(crate) fn import(
+    pub fn import(
         &mut self,
         auth_handle: ReservedHandle,
         object_public: &Tpm2bPublic,
@@ -1987,7 +1994,7 @@ impl<E: TpmEngine> TpmEngineHelper<E> {
     /// * `in_private` - The private part of the key to be loaded.
     /// * `in_public` - The public part of the key to be loaded.
     ///
-    pub(crate) fn load(
+    pub fn load(
         &mut self,
         auth_handle: ReservedHandle,
         in_private: &Tpm2bBuffer,
@@ -2077,6 +2084,43 @@ pub fn ek_pub_template() -> Result<TpmtPublic, TpmHelperUtilityError> {
         AlgIdEnum::SHA256.into(),
         object_attributes,
         &AUTH_POLICY_A_SHA_256,
+        rsa_params,
+        &[0u8; RSA_2K_MODULUS_SIZE],
+    )
+    .map_err(TpmHelperUtilityError::InvalidInputParameter)?;
+
+    Ok(in_public)
+}
+
+/// Returns the public template for SRK
+/// <https://github.com/canonical/snapd/blob/9cb4b26eed4e49eba34ea2838e6fec3404621729/secboot/secboot_sb_test.go#L367C2-L367C19>
+pub fn srk_pub_template() -> Result<TpmtPublic, TpmHelperUtilityError> {
+    let symmetric = TpmtSymDefObject::new(
+        AlgIdEnum::AES.into(),
+        Some(128),
+        Some(AlgIdEnum::CFB.into()),
+    );
+
+    //let scheme = TpmtRsaScheme::new(AlgIdEnum::RSA.into(), Some(AlgIdEnum::SHA256.into()));
+    // Define the RSA scheme as TPM2_ALG_NULL for general use
+    let scheme = TpmtRsaScheme::new(AlgIdEnum::NULL.into(), None);
+
+    let rsa_params = TpmsRsaParams::new(symmetric, scheme, RSA_2K_MODULUS_BITS, 0); // 0 exponent means use default (2^16 + 1)
+
+    let object_attributes = TpmaObjectBits::new()
+        .with_fixed_tpm(true)
+        .with_fixed_parent(true)
+        .with_sensitive_data_origin(true)
+        .with_user_with_auth(true)
+        .with_no_da(true)
+        .with_restricted(true)
+        .with_decrypt(true);
+
+    let in_public = TpmtPublic::new(
+        AlgIdEnum::RSA.into(),
+        AlgIdEnum::SHA256.into(),
+        object_attributes,
+        &[],
         rsa_params,
         &[0u8; RSA_2K_MODULUS_SIZE],
     )

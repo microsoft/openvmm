@@ -232,9 +232,20 @@ pub struct PeekedWork<'a> {
     work: VirtioQueueCallbackWork,
 }
 
+pub(crate) enum PeekResult<'a> {
+    Empty,
+    Work(PeekedWork<'a>),
+    CapacityBlocked,
+}
+
 impl<'a> PeekedWork<'a> {
     fn new(queue: &'a mut VirtioQueue, work: VirtioQueueCallbackWork) -> Self {
         Self { queue, work }
+    }
+
+    /// Returns the descriptor index without consuming the work.
+    pub fn descriptor_index(&self) -> u16 {
+        self.work.descriptor_index()
     }
 
     /// Returns the payload descriptors.
@@ -363,6 +374,20 @@ impl VirtioQueue {
         Ok(work.map(|w| PeekedWork::new(self, w)))
     }
 
+    /// Like [`Self::try_peek`], but distinguishes an empty queue from a split
+    /// ring with no remaining head capacity. Packed capacity errors and other
+    /// errors still retire the queue.
+    pub(crate) fn try_peek_with_backpressure(&mut self) -> Result<PeekResult<'_>, Error> {
+        match self.core.try_peek_work_with_backpressure() {
+            Ok(Some(work)) => Ok(PeekResult::Work(PeekedWork::new(self, work))),
+            Ok(None) => Ok(PeekResult::Empty),
+            Err(QueueError::TooManyInFlightDescriptors { .. }) if !self.core.failed() => {
+                Ok(PeekResult::CapacityBlocked)
+            }
+            Err(err) => Err(Error::other(err)),
+        }
+    }
+
     /// Waits until a descriptor is available for peeking, without advancing
     /// the available index. See [`try_peek`](Self::try_peek).
     ///
@@ -479,25 +504,13 @@ pub struct DeviceTraitsSharedMemory {
     pub size: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DeviceTraits {
     pub device_id: VirtioDeviceType,
     pub device_features: VirtioDeviceFeatures,
     pub max_queues: u16,
     pub device_register_length: u32,
     pub shared_memory: DeviceTraitsSharedMemory,
-}
-
-impl Default for DeviceTraits {
-    fn default() -> Self {
-        Self {
-            device_id: VirtioDeviceType(0),
-            device_features: Default::default(),
-            max_queues: 0,
-            device_register_length: 0,
-            shared_memory: Default::default(),
-        }
-    }
 }
 
 pub struct QueueResources {

@@ -297,10 +297,9 @@ impl DrainAfterRestoreBuilder {
     /// nothing to drain). This checks the atomic counter and is safe to call
     /// from any thread.
     pub fn is_drain_complete(&self) -> bool {
-        match &self.0 {
-            Some(inner) => inner.counter.load(Ordering::Acquire) == 0,
-            None => true,
-        }
+        self.0
+            .as_ref()
+            .is_none_or(|inner| inner.counter.load(Ordering::Acquire) == 0)
     }
 
     /// Returns the drain state appropriate for a newly created IO queue,
@@ -369,6 +368,7 @@ impl<A: AerHandler, D: DeviceBacking> AsyncRun<()> for QueueHandlerLoop<A, D> {
         stop: &mut task_control::StopTask<'_>,
         _: &mut (),
     ) -> Result<(), task_control::Cancelled> {
+        let check = stop.check_handle()?;
         stop.until_stopped(async {
             self.queue_handler
                 .run(
@@ -376,10 +376,11 @@ impl<A: AerHandler, D: DeviceBacking> AsyncRun<()> for QueueHandlerLoop<A, D> {
                     &mut self.recv_req,
                     &mut self.recv_cmd,
                     &mut self.interrupt,
+                    &check,
                 )
-                .await;
+                .await
         })
-        .await
+        .await?
     }
 }
 
@@ -690,7 +691,7 @@ pub enum RequestError {
     TooLarge,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Error, Copy, Clone, PartialEq, Eq)]
 pub struct NvmeError(spec::Status);
 
 impl NvmeError {
@@ -704,8 +705,6 @@ impl From<spec::Status> for NvmeError {
         Self(value)
     }
 }
-
-impl std::error::Error for NvmeError {}
 
 impl std::fmt::Display for NvmeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1202,7 +1201,8 @@ impl<A: AerHandler> QueueHandler<A> {
         recv_req: &mut mesh::Receiver<Req>,
         recv_cmd: &mut mesh::Receiver<Cmd>,
         interrupt: &mut DeviceInterrupt,
-    ) {
+        check: &task_control::StopCheck<'_>,
+    ) -> Result<(), task_control::Cancelled> {
         if matches!(
             &self.drain_after_restore,
             DrainAfterRestore::Draining { .. }
@@ -1211,11 +1211,17 @@ impl<A: AerHandler> QueueHandler<A> {
         }
 
         loop {
+            if let Err(cancelled) = check.check() {
+                self.sq.commit(registers);
+                self.cq.commit(registers);
+                return Err(cancelled);
+            }
             enum Event {
                 Request(Req),
                 Command(Cmd),
                 Completion(spec::Completion),
                 DrainComplete,
+                Cancelled(task_control::Cancelled),
             }
 
             let event = if matches!(self.drain_after_restore, DrainAfterRestore::AllDrained) {
@@ -1237,6 +1243,9 @@ impl<A: AerHandler> QueueHandler<A> {
                     }
                     // Look for completions
                     while !self.commands.is_empty() {
+                        if let Err(cancelled) = check.check() {
+                            return Event::Cancelled(cancelled).into();
+                        }
                         if let Some(completion) = self.cq.read() {
                             return Event::Completion(completion).into();
                         }
@@ -1266,6 +1275,9 @@ impl<A: AerHandler> QueueHandler<A> {
                     }
 
                     while !self.commands.is_empty() {
+                        if let Err(cancelled) = check.check() {
+                            return Event::Cancelled(cancelled).into();
+                        }
                         if let Some(completion) = self.cq.read() {
                             return Event::Completion(completion).into();
                         }
@@ -1281,6 +1293,11 @@ impl<A: AerHandler> QueueHandler<A> {
             };
 
             match event {
+                Event::Cancelled(cancelled) => {
+                    self.sq.commit(registers);
+                    self.cq.commit(registers);
+                    return Err(cancelled);
+                }
                 Event::Request(req) => match req {
                     Req::Save(queue_state) => {
                         tracing::info!(pci_id = ?self.device_id, qid = ?self.qid, "received save request, shutting down ...");
@@ -1350,6 +1367,7 @@ impl<A: AerHandler> QueueHandler<A> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Save queue data for servicing.

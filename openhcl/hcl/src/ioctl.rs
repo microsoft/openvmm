@@ -55,6 +55,7 @@ use hvdef::hypercall::HvInterceptType;
 use hvdef::hypercall::HypercallOutput;
 use hvdef::hypercall::InitialVpContextX64;
 use hvdef::hypercall::ModifyHostVisibility;
+use hvdef::hypercall::ModifyHostVisibilityWithImmutability;
 use memory_range::MemoryRange;
 use pal::unix::pthread::*;
 use parking_lot::Mutex;
@@ -875,7 +876,7 @@ impl MshvHvcall {
     /// allowed.
     ///
     /// Returns on error, the hypervisor error and the number of pages
-    /// processed.
+    /// processed. It is the caller's responsibility to roll this back on failure.
     ///
     /// VBS FUTURE TODO: For defense in depth it could be useful to prevent usermode from
     /// changing visibility of a VTL2 kernel page in the kernel.
@@ -914,6 +915,62 @@ impl MshvHvcall {
                 Err(HvError::Timeout) => {}
                 Err(e) => return Err((e, result.elements_processed())),
             }
+            gpns = &gpns[result.elements_processed()..];
+        }
+        Ok(())
+    }
+
+    /// Modifies the host visibility and immutability of the given pages using
+    /// the private-hypervisor `ModifySparsePageVisibilityWithImmutability`
+    /// variant. Intended for SEV-TIO end-to-end bring-up against a
+    /// privately-built Hyper-V hypervisor.
+    ///
+    /// [`HypercallCode::HvCallModifySparseGpaPageHostVisibility`] must be
+    /// allowed.
+    ///
+    /// Returns on error, the hypervisor error and the total number of pages
+    /// processed across the whole call. It is the caller's responsibility to
+    /// roll this back on failure.
+    pub fn modify_gpa_visibility_and_immutability(
+        &self,
+        host_visibility: HostVisibilityType,
+        immutability: bool,
+        mut gpns: &[u64],
+    ) -> Result<(), (HvError, usize)> {
+        const GPNS_PER_CALL: usize = (HV_PAGE_SIZE as usize
+            - size_of::<hvdef::hypercall::ModifySparsePageVisibilityWithImmutability>())
+            / size_of::<u64>();
+
+        let mut processed_total = 0;
+
+        while !gpns.is_empty() {
+            let n = gpns.len().min(GPNS_PER_CALL);
+            // SAFETY: The input header and rep slice are the correct types for this hypercall.
+            //         The hypercall output is validated right after the hypercall is issued.
+            let result = unsafe {
+                self.hvcall_rep(
+                    HypercallCode::HvCallModifySparseGpaPageHostVisibility,
+                    &hvdef::hypercall::ModifySparsePageVisibilityWithImmutability {
+                        partition_id: HV_PARTITION_ID_SELF,
+                        host_visibility: ModifyHostVisibilityWithImmutability::new()
+                            .with_host_visibility(host_visibility)
+                            .with_immutability(immutability),
+                        reserved: 0,
+                    },
+                    HvcallRepInput::Elements(&gpns[..n]),
+                    None::<&mut [u8]>,
+                )
+                .unwrap()
+            };
+
+            match result.result() {
+                Ok(()) => {
+                    assert_eq!({ result.elements_processed() }, n);
+                }
+                Err(HvError::Timeout) => {}
+                Err(e) => return Err((e, processed_total + result.elements_processed())),
+            }
+            processed_total += result.elements_processed();
             gpns = &gpns[result.elements_processed()..];
         }
         Ok(())
@@ -1369,6 +1426,36 @@ impl MshvHvcall {
             Err(status.result().unwrap_err())
         }
     }
+
+    /// Asks the vTSM (virtual TSM) to authorize, or with `authorize` false to
+    /// unauthorize, DMA for the device the host assigned with
+    /// `logical_device_id`, on a VBS-isolated partition. The hypervisor denies
+    /// DMA from every device assigned to the partition until it's authorized.
+    ///
+    /// [`HypercallCode::HvCallVbsVmCallAuthorizeDeviceIo`] must be allowed.
+    pub fn authorize_device_io(
+        &self,
+        logical_device_id: u64,
+        authorize: bool,
+    ) -> Result<(), HvError> {
+        let input = hvdef::hypercall::VbsVmCallAuthorizeDeviceIo {
+            logical_device_id,
+            authorize: authorize.into(),
+            reserved: [0; 7],
+        };
+
+        // SAFETY: The input is the correct type for this hypercall, which has
+        //         no output.
+        unsafe {
+            self.hvcall(
+                HypercallCode::HvCallVbsVmCallAuthorizeDeviceIo,
+                &input,
+                &mut (),
+            )
+            .expect("submitting hypercall should not fail")
+            .result()
+        }
+    }
 }
 
 /// The HCL device and collection of fds.
@@ -1817,30 +1904,6 @@ impl Hcl {
             }
         };
 
-        #[cfg(guest_arch = "x86_64")]
-        {
-            // xtask-fmt allow-target-arch cpu-intrinsic
-            #[cfg(target_arch = "x86_64")]
-            let supported_isolation = {
-                let result = safe_intrinsics::cpuid(
-                    hvdef::HV_CPUID_FUNCTION_MS_HV_ISOLATION_CONFIGURATION,
-                    0,
-                );
-                match result.ebx & 0xF {
-                    0 => IsolationType::None,
-                    1 => IsolationType::Vbs,
-                    2 => IsolationType::Snp,
-                    3 => IsolationType::Tdx,
-                    ty => panic!("unknown isolation type {ty:#x}"),
-                }
-            };
-            // xtask-fmt allow-target-arch cpu-intrinsic
-            #[cfg(not(target_arch = "x86_64"))]
-            let supported_isolation = unreachable!();
-
-            validate_isolation(supported_isolation)?;
-        }
-
         let supports_vtl_ret_action = mshv_fd.check_extension(HCL_CAP_VTL_RETURN_ACTION)?;
         let supports_register_page = mshv_fd.check_extension(HCL_CAP_REGISTER_PAGE)?;
         let dr6_shared = mshv_fd.check_extension(HCL_CAP_DR6_SHARED)?;
@@ -1866,9 +1929,25 @@ impl Hcl {
 
         let vtl_fd = mshv_fd.create_vtl()?;
 
-        #[cfg(guest_arch = "aarch64")]
-        {
-            let supported_isolation = match isolation {
+        let supported_isolation = cfg_select! {
+            guest_arch = "x86_64" => cfg_select! {
+                // xtask-fmt allow-target-arch cpu-intrinsic
+                target_arch = "x86_64" => {{
+                    let result = safe_intrinsics::cpuid(
+                        hvdef::HV_CPUID_FUNCTION_MS_HV_ISOLATION_CONFIGURATION,
+                        0,
+                    );
+                    match result.ebx & 0xF {
+                        0 => IsolationType::None,
+                        1 => IsolationType::Vbs,
+                        2 => IsolationType::Snp,
+                        3 => IsolationType::Tdx,
+                        ty => panic!("unknown isolation type {ty:#x}"),
+                    }
+                }}
+                _ => unreachable!(),
+            },
+            guest_arch = "aarch64" => match isolation {
                 IsolationType::Cca => {
                     // Realm-visible ID registers can be sanitized, so use the
                     // HCL/RMM path to validate that CCA is actually available.
@@ -1879,17 +1958,9 @@ impl Hcl {
                     }
                 }
                 _ => IsolationType::None,
-            };
-
-            validate_isolation(supported_isolation)?;
-        }
-
-        #[cfg(not(any(guest_arch = "x86_64", guest_arch = "aarch64")))]
-        {
-            let supported_isolation = IsolationType::None;
-
-            validate_isolation(supported_isolation)?;
-        }
+            },
+        };
+        validate_isolation(supported_isolation)?;
 
         // Open the hypercall pseudo-device
         let mshv_hvcall = MshvHvcall::new()?;
@@ -2021,10 +2092,11 @@ impl Hcl {
         // SAFETY: The run page is guaranteed to be mapped and valid.
         // While the exit message might not be filled in yet we're only computing its address.
         let intercept_message = unsafe {
-            &*sidecar.as_ref().map_or(
-                std::ptr::addr_of!((*vp.run.as_ptr()).exit_message).cast(),
-                |s| s.intercept_message().cast(),
-            )
+            &*sidecar
+                .as_ref()
+                .map_or((&raw const (*vp.run.as_ptr()).exit_message).cast(), |s| {
+                    s.intercept_message().cast()
+                })
         };
 
         Ok(ProcessorRunner {

@@ -1,12 +1,19 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+cfg_select! {
+    guest_arch = "aarch64" => {
+        use aarch64 as arch;
+    }
+    guest_arch = "x86_64" => {
+        use x86 as arch;
+    }
+}
+
 use crate::Hv1State;
 use crate::WhpProcessor;
 use crate::memory::VtlAccess;
 use crate::vtl2;
-#[cfg(guest_arch = "aarch64")]
-use aarch64 as arch;
 use hv1_hypercall::HvRepResult;
 use hvdef::HV_PAGE_SIZE;
 use hvdef::HV_PARTITION_ID_SELF;
@@ -22,8 +29,6 @@ use std::iter::zip;
 use std::ops::RangeInclusive;
 use virt::PageVisibility;
 use virt::VpIndex;
-#[cfg(guest_arch = "x86_64")]
-use x86 as arch;
 
 pub(crate) struct WhpHypercallExit<'a, 'b> {
     vp: &'a mut WhpProcessor<'b>,
@@ -1064,9 +1069,7 @@ mod x86 {
                     self.vp.state.vtls[self.vp.state.active_vtl].vp_assist_page()
                 {
                     match self.vp.vp.partition.gm.read_plain::<[u64; 2]>(
-                        base_gpa
-                            + offset_of!(hvdef::HvVpAssistPage, vtl_control) as u64
-                            + offset_of!(hvdef::HvVpVtlControl, registers) as u64,
+                        base_gpa + offset_of!(hvdef::HvVpAssistPage, vtl_control.registers) as u64,
                     ) {
                         Ok([rax, rcx]) => {
                             self.registers.info.Rax = rax;
@@ -1212,17 +1215,20 @@ mod x86 {
                 .partition
                 .interrupt(
                     target_vtl,
-                    virt::irqcon::MsiRequest::new_x86(
-                        x86defs::apic::DeliveryMode(interrupt_control.interrupt_type().0 as u8),
-                        destination_address
+                    virt::irqcon::ApicInterrupt {
+                        delivery_mode: x86defs::apic::DeliveryMode(
+                            interrupt_control.interrupt_type().0 as u8,
+                        ),
+                        destination: destination_address
                             .try_into()
                             .map_err(|_| HvError::InvalidParameter)?,
-                        interrupt_control.x86_logical_destination_mode(),
-                        requested_vector
+                        logical: interrupt_control.x86_logical_destination_mode(),
+                        vector: requested_vector
                             .try_into()
                             .map_err(|_| HvError::InvalidParameter)?,
-                        interrupt_control.x86_level_triggered(),
-                    ),
+                        level_triggered: interrupt_control.x86_level_triggered(),
+                        asserted: interrupt_control.x86_level_triggered(),
+                    },
                 )
                 .map_err(|_| HvError::InvalidParameter)?; // TODO: translate error codes
 
@@ -1481,7 +1487,7 @@ mod x86 {
                         .unwrap();
 
                         let is_64bit =
-                            cr0 & x86defs::X64_CR0_PE != 0 && efer & x86defs::X64_EFER_LMA != 0;
+                            x86defs::Cr0::from(cr0).pe() && x86defs::Efer::from(efer).lma();
 
                         hv.vsm_code_page_offsets(is_64bit)
                     } else {
@@ -1616,10 +1622,7 @@ mod x86 {
                             return Err(HvError::InvalidParameter);
                         }
 
-                        // SAFETY: HvRegisterValue and WHV_REGISTER_VALUE are the same.
-                        unsafe {
-                            std::mem::transmute::<WHV_REGISTER_VALUE, HvRegisterValue>(whp_value[0])
-                        }
+                        HvRegisterValue::from(u128::from(whp_value[0].0))
                     } else {
                         tracing::error!(name = ?reg, "unknown register name for get_vp_registers");
                         return Err(HvError::InvalidParameter);
@@ -1736,10 +1739,7 @@ mod x86 {
                             return Err(HvError::AccessDenied);
                         }
 
-                        // SAFETY: HvRegisterValue and WHV_REGISTER_VALUE are the same.
-                        let whp_value = unsafe {
-                            std::mem::transmute::<HvRegisterValue, WHV_REGISTER_VALUE>(*value)
-                        };
+                        let whp_value = WHV_REGISTER_VALUE(value.as_u128().into());
                         if let Err(err) =
                             self.vp.whp(Vtl::Vtl0).set_registers(&[name], &[whp_value])
                         {
@@ -1931,11 +1931,7 @@ mod aarch64 {
                                 err.hv_result()
                                     .map_or(HvError::InvalidParameter, HvError::from)
                             })?;
-                        unsafe {
-                            std::mem::transmute::<whp::abi::WHV_REGISTER_VALUE, HvRegisterValue>(
-                                value[0],
-                            )
-                        }
+                        HvRegisterValue::from(u128::from(value[0].0))
                     } else {
                         tracelimit::warn_ratelimited!(name = ?reg, "unknown register name for get_vp_registers");
                         return Err(HvError::InvalidParameter);
@@ -1952,9 +1948,7 @@ mod aarch64 {
             value: &HvRegisterValue,
         ) -> HvResult<()> {
             if let Some(reg) = Self::hypervisor_owned_reg(name.into()) {
-                let value = unsafe {
-                    std::mem::transmute::<HvRegisterValue, whp::abi::WHV_REGISTER_VALUE>(*value)
-                };
+                let value = whp::abi::WHV_REGISTER_VALUE(value.as_u128().into());
                 self.current_whp()
                     .set_registers(&[reg], &[value])
                     .map_err(|err| {

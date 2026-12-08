@@ -20,8 +20,6 @@ use core::fmt::Display;
 use core::fmt::Write;
 use core::hint::spin_loop;
 use core::mem::MaybeUninit;
-use core::ptr::addr_of;
-use core::ptr::addr_of_mut;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::Acquire;
 use core::sync::atomic::Ordering::Relaxed;
@@ -57,9 +55,68 @@ use zerocopy::FromZeros;
 
 unsafe extern "C" {
     static IMAGE_PDE: Pte;
-    fn irq_entry();
-    fn exc_gpf();
-    fn exc_pf();
+}
+
+/// # Safety
+/// Must be entered with an interrupt frame and the sidecar page tables active.
+// TODO: Use extern "custom" once supported by the minimum Rust version.
+// SAFETY: Assembly saves/restores the interrupted volatile registers and returns
+// through the CPU's interrupt frame with IRETQ.
+#[unsafe(naked)]
+unsafe extern "C" fn irq_entry() -> ! {
+    core::arch::naked_asm!(
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "call {irq_handler}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "iretq",
+        irq_handler = sym super::irq_handler,
+    );
+}
+
+/// # Safety
+/// Must be entered with a general-protection fault frame on the stack.
+// TODO: Use extern "custom" once supported by the minimum Rust version.
+// SAFETY: Assembly passes the exception code and unchanged CPU stack pointer
+// to the non-returning C ABI exception handler.
+#[unsafe(naked)]
+unsafe extern "C" fn exc_gpf() -> ! {
+    core::arch::naked_asm!(
+        "mov rdi, 0xd",
+        "mov rsi, rsp",
+        "jmp {exception_handler}",
+        exception_handler = sym super::exception_handler,
+    );
+}
+
+/// # Safety
+/// Must be entered with a page-fault frame on the stack.
+// TODO: Use extern "custom" once supported by the minimum Rust version.
+// SAFETY: Assembly passes the exception code and unchanged CPU stack pointer
+// to the non-returning C ABI exception handler.
+#[unsafe(naked)]
+unsafe extern "C" fn exc_pf() -> ! {
+    core::arch::naked_asm!(
+        "mov rdi, 0xe",
+        "mov rsi, rsp",
+        "jmp {exception_handler}",
+        exception_handler = sym super::exception_handler,
+    );
 }
 
 static GDT: [GdtEntry; 4] = {
@@ -94,7 +151,9 @@ static GDT: [GdtEntry; 4] = {
 
 const IRQ: u8 = 0x20;
 
-static mut IDT: [IdtEntry64; IRQ as usize + 1] = {
+type Idt = [IdtEntry64; IRQ as usize + 1];
+
+static mut IDT: Idt = {
     let zero = IdtEntry64 {
         offset_low: 0,
         selector: 0,
@@ -146,7 +205,7 @@ impl Display for InitVpError {
     }
 }
 
-/// BSP entry point from entry.S. Called with BSS, stack, and page tables
+/// BSP entry point from the naked startup function. Called with BSS, stack, and page tables
 /// initialized, and relocations applied.
 #[cfg_attr(not(minimal_rt), expect(dead_code))]
 pub extern "C" fn start(params: u64, output: u64) -> bool {
@@ -204,7 +263,7 @@ fn init(
     // Initialize the IDT.
     {
         // SAFETY: no concurrent accessors.
-        let idt = unsafe { &mut *addr_of_mut!(IDT) };
+        let idt = unsafe { (&raw mut IDT).as_mut_unchecked() };
 
         let offset = exc_pf as *const () as u64;
         idt[Exception::PAGE_FAULT.0 as usize] = IdtEntry64 {
@@ -247,8 +306,7 @@ fn init(
             .map_err(InitError::GetVsmCodePageOffset)?
             .as_u64(),
         );
-        // SAFETY: no concurrent accessors.
-        unsafe { VTL_RETURN_OFFSET = value.return_offset() }
+        VTL_RETURN_OFFSET.store(value.return_offset(), Relaxed);
     }
 
     // Get the reported VSM capabilities.
@@ -258,12 +316,11 @@ fn init(
             HvX64RegisterName::VsmCapabilities.into(),
         )
         .map_err(InitError::GetVsmCapabilities)?;
-        // SAFETY: no concurrent accessors.
-        unsafe { VSM_CAPABILITIES = value.as_u64().into() }
+        VSM_CAPABILITIES.store(value.as_u64(), Relaxed);
     }
 
     // SAFETY: no concurrent accesses yet.
-    let node_init = unsafe { &mut *addr_of_mut!(NODE_INIT) };
+    let node_init = unsafe { (&raw mut NODE_INIT).as_mut_unchecked() };
 
     // Process each node, building the `node_init` array.
     for (node_index, (node, node_output)) in nodes.iter().zip(&mut output.nodes).enumerate() {
@@ -378,7 +435,7 @@ fn init(
     // Each AP that boots will then start helping boot additional APs.
     //
     // SAFETY: no concurrent mutators.
-    let node_init = unsafe { &*addr_of!(NODE_INIT) };
+    let node_init = unsafe { (&raw const NODE_INIT).as_ref_unchecked() };
     start_aps(node_init, mapper);
 
     // Wait for all the APs to finish starting.
@@ -442,7 +499,7 @@ unsafe fn ap_init() -> ! {
     // Start any other pending APs.
     {
         // SAFETY: `NODE_INIT` is set before this routine is called.
-        let node_init = unsafe { &*addr_of!(NODE_INIT) };
+        let node_init = unsafe { (&raw const NODE_INIT).as_ref_unchecked() };
         // SAFETY: nothing else on this CPU is using the temporary map.
         let mut mapper = unsafe { temporary_map::Mapper::new(0) };
         start_aps(node_init, &mut mapper)
@@ -549,14 +606,13 @@ impl NodeDefinition {
             attributes: x86defs::X64_DEFAULT_DATA_SEGMENT_ATTRIBUTES.into(),
         };
         let gdtr = hvdef::HvX64TableRegister {
-            base: addr_of!(GDT) as u64,
+            base: (&raw const GDT) as u64,
             limit: size_of_val(&GDT) as u16 - 1,
             pad: [0; 3],
         };
         let idtr = hvdef::HvX64TableRegister {
-            base: addr_of!(IDT) as u64,
-            // SAFETY: just getting the size
-            limit: size_of_val(unsafe { &*addr_of!(IDT) }) as u16 - 1,
+            base: (&raw const IDT) as u64,
+            limit: size_of::<Idt>() as u16 - 1,
             pad: [0; 3],
         };
         let context = hvdef::hypercall::InitialVpContextX64 {
@@ -578,10 +634,22 @@ impl NodeDefinition {
             ldtr: FromZeros::new_zeroed(),
             idtr,
             gdtr,
-            efer: x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME | x86defs::X64_EFER_NXE,
-            cr0: x86defs::X64_CR0_PG | x86defs::X64_CR0_PE | x86defs::X64_CR0_NE,
+            efer: x86defs::Efer::new()
+                .with_lma(true)
+                .with_lme(true)
+                .with_nxe(true)
+                .into_bits(),
+            cr0: x86defs::Cr0::new()
+                .with_pg(true)
+                .with_pe(true)
+                .with_ne(true)
+                .into_bits(),
             cr3: pml4_pa,
-            cr4: x86defs::X64_CR4_PAE | x86defs::X64_CR4_MCE | x86defs::X64_CR4_FXSR,
+            cr4: x86defs::Cr4::new()
+                .with_pae(true)
+                .with_mce(true)
+                .with_fxsr(true)
+                .into_bits(),
             msr_cr_pat: x86defs::X86X_MSR_DEFAULT_PAT,
         };
 

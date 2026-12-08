@@ -9,6 +9,8 @@ mod dma;
 mod hwc;
 mod queues;
 pub mod resolver;
+#[cfg(test)]
+mod test_helpers;
 
 use chipset_device::ChipsetDevice;
 use chipset_device::io::IoResult;
@@ -69,23 +71,20 @@ const SHMEM: Range<usize> = 40..72;
 const SHMEM_LEN: usize = SHMEM.end - SHMEM.start;
 const DOORBELLS: Range<usize> = 4096..8192;
 
+#[derive(InspectMut)]
 pub struct GdmaDevice {
     config: ConfigSpaceType0Emulator,
+    #[inspect(skip)]
     msix: MsixEmulator,
+    #[inspect(skip)]
     regmap: RegMap,
+    #[inspect(skip)]
     shmem: Shmem,
+    #[inspect(skip)]
     destroying_hwc: bool,
     queues: Arc<Queues>,
+    #[inspect(flatten, mut)]
     hwc: TaskControl<Devices, HwControl>,
-}
-
-impl InspectMut for GdmaDevice {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.respond()
-            .field("config", &self.config)
-            .field("queues", &self.queues)
-            .merge(&mut self.hwc);
-    }
 }
 
 struct Shmem([u32; SHMEM_LEN / 4]);

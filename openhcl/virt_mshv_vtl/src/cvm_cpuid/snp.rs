@@ -262,7 +262,7 @@ impl CpuidArchInitializer for SnpCpuidInitializer {
         results: &mut CpuidSubtable,
         extended_state_mask: u64,
     ) -> Result<(), CpuidResultsError> {
-        let summary_mask = extended_state_mask & !xsave::X86X_XSAVE_LEGACY_FEATURES;
+        let summary_mask = extended_state_mask & !xsave::XsaveFeatures::LEGACY.into_bits();
 
         for i in 0..=super::MAX_EXTENDED_STATE_ENUMERATION_SUBLEAF {
             if ((1 << i) & summary_mask != 0) && results.get(&i).is_none() {
@@ -361,7 +361,7 @@ impl CpuidArchInitializer for SnpCpuidInitializer {
             edx: 0,
         };
 
-        let x2_apic_shift = 31 - vps_per_socket.leading_zeros().min(31);
+        let x2_apic_shift = vps_per_socket.highest_one().unwrap_or(0);
 
         let topology_subleaf1 = CpuidResult {
             eax: cpuid::ExtendedTopologyEax::new()

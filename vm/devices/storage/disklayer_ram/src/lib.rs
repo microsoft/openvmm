@@ -114,7 +114,7 @@ impl Debug for RamDiskLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RamDiskLayer")
             .field("sector_count", &self.sector_count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -374,19 +374,12 @@ impl LayerIo for RamDiskLayer {
             // region, so allow it.
             state.zero_after = state.zero_after.min(sector_offset);
         }
-        // Sadly, there appears to be no way to remove a range of entries
-        // from a btree map.
-        let mut next_sector = sector_offset;
         let end = sector_offset + sector_count;
-        while next_sector < end {
-            let Some((&sector, _)) = state.data.range_mut(next_sector..).next() else {
-                break;
-            };
-            if sector >= end {
-                break;
-            }
-            state.data.remove(&sector);
-            next_sector = sector + 1;
+        if sector_offset < end {
+            state
+                .data
+                .extract_if(sector_offset..end, |_, _| true)
+                .for_each(drop);
         }
         Ok(())
     }
@@ -452,6 +445,7 @@ pub fn ram_disk_with_sector_size(
 mod tests {
     use super::RamDiskLayer;
     use disk_backend::DiskIo;
+    use disk_backend::sync_wrapper::BlockingDisk;
     use disk_layered::DiskLayer;
     use disk_layered::LayerConfiguration;
     use disk_layered::LayerIo;
@@ -459,6 +453,10 @@ mod tests {
     use guestmem::GuestMemory;
     use pal_async::async_test;
     use scsi_buffers::OwnedRequestBuffers;
+    use std::io::Read;
+    use std::io::Seek;
+    use std::io::SeekFrom;
+    use std::io::Write;
     use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
@@ -467,6 +465,56 @@ mod tests {
     const SECTOR_USIZE: usize = SECTOR_SIZE as usize;
 
     const CONFORMANCE_DISK_SIZE: u64 = 1024 * 1024;
+
+    #[test]
+    fn blocking_disk_reads_across_partial_sectors() {
+        for sector_size in [512, 4096] {
+            let size = sector_size as usize * 4;
+            let contents: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut disk = BlockingDisk::new(
+                crate::ram_disk_with_sector_size(size as u64, false, sector_size).unwrap(),
+            );
+            disk.write_all(&contents).unwrap();
+
+            let start = sector_size as usize - 3;
+            Seek::seek(&mut disk, SeekFrom::Start(start as u64)).unwrap();
+            let mut data = vec![0; sector_size as usize * 2 + 6];
+            assert_eq!(Read::read(&mut disk, &mut data).unwrap(), data.len());
+            assert_eq!(data, contents[start..start + data.len()]);
+            assert_eq!(disk.stream_position().unwrap(), (start + data.len()) as u64);
+
+            let mut tail = [0; 5];
+            assert_eq!(Read::read(&mut disk, &mut tail).unwrap(), tail.len());
+            assert_eq!(&tail, &contents[start + data.len()..][..tail.len()]);
+        }
+    }
+
+    #[test]
+    fn blocking_disk_writes_preserve_partial_sector_neighbors() {
+        for sector_size in [512, 4096] {
+            let size = sector_size as usize * 4;
+            let mut expected: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut disk = BlockingDisk::new(
+                crate::ram_disk_with_sector_size(size as u64, false, sector_size).unwrap(),
+            );
+            disk.write_all(&expected).unwrap();
+
+            let start = sector_size as usize - 3;
+            let data: Vec<u8> = (0..sector_size as usize * 2 + 6)
+                .map(|i| (i % 199) as u8 ^ 0xa5)
+                .collect();
+            Seek::seek(&mut disk, SeekFrom::Start(start as u64)).unwrap();
+            assert_eq!(Write::write(&mut disk, &data).unwrap(), data.len());
+            Write::flush(&mut disk).unwrap();
+            assert_eq!(disk.stream_position().unwrap(), (start + data.len()) as u64);
+
+            expected[start..start + data.len()].copy_from_slice(&data);
+            Seek::seek(&mut disk, SeekFrom::Start(0)).unwrap();
+            let mut actual = vec![0; size];
+            disk.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[async_test]
     async fn sector_range_conformance() {
@@ -637,6 +685,33 @@ mod tests {
             let mut buf = [0u8; SECTOR_USIZE];
             guest_mem.read_at(s as u64 * SECTOR_U64, &mut buf).unwrap();
             assert_eq!(buf, [0u8; SECTOR_USIZE]);
+        }
+    }
+
+    #[async_test]
+    async fn test_unmap_sparse_range() {
+        let guest_mem = GuestMemory::allocate(SECTOR_USIZE);
+        for (offset, count, expected) in [
+            (1, 0, &[0, 2, 4, 7][..]),
+            (1, 1, &[0, 2, 4, 7][..]),
+            (2, 2, &[0, 4, 7][..]),
+            (1, 6, &[0, 7][..]),
+            (0, 8, &[][..]),
+            (8, 0, &[0, 2, 4, 7][..]),
+        ] {
+            let mut layer = RamDiskLayer::new(8 * SECTOR_U64).unwrap();
+            for sector in [0, 2, 4, 7] {
+                write_layer(&guest_mem, &mut layer, sector, 1, 0).await;
+            }
+
+            layer.unmap(offset, count, false, true).await.unwrap();
+
+            assert_eq!(
+                layer.state.read().data.keys().copied().collect::<Vec<_>>(),
+                expected,
+                "unmap {offset}..{}",
+                offset + count,
+            );
         }
     }
 

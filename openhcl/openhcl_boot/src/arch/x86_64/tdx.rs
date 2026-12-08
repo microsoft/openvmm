@@ -69,7 +69,7 @@ pub fn uninitialize_hypercalls(io: TdxHypercallPage) {
 }
 
 /// Perform a tdcall instruction with the specified inputs.
-fn tdcall(input: TdcallInput) -> TdcallOutput {
+fn tdcall(input: &TdcallInput) -> TdcallOutput {
     let rax: u64;
     let rcx;
     let rdx;
@@ -115,7 +115,7 @@ fn tdcall(input: TdcallInput) -> TdcallOutput {
 pub struct TdcallInstruction;
 
 impl Tdcall for TdcallInstruction {
-    fn tdcall(&mut self, input: TdcallInput) -> TdcallOutput {
+    fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput {
         tdcall(input)
     }
 }
@@ -155,18 +155,23 @@ pub fn change_page_visibility(range: MemoryRange, host_visible: bool) {
     }
 }
 
-/// Tdcall based io port access.
+/// Tdcall based port I/O for a serial device at the given base port.
 #[cfg(feature = "cvm_boot_log")]
-pub struct TdxIoAccess;
+pub struct TdxSerialBackend(pub u16);
 
 #[cfg(feature = "cvm_boot_log")]
-impl minimal_rt::arch::IoAccess for TdxIoAccess {
-    unsafe fn inb(&self, port: u16) -> u8 {
-        tdcall::tdcall_io_in(&mut TdcallInstruction, port, 1).unwrap() as u8
+impl uart_16550::backend::Backend for TdxSerialBackend {
+    unsafe fn read(&mut self, register_offset: u8) -> u8 {
+        let port = self.0 + u16::from(register_offset);
+        // Best effort. The host controls the result, so don't panic. An
+        // all-ones read lets the driver treat the device as absent.
+        tdcall::tdcall_io_in(&mut TdcallInstruction, port, 1).unwrap_or(!0) as u8
     }
 
-    unsafe fn outb(&self, port: u16, data: u8) {
-        let _ = tdcall::tdcall_io_out(&mut TdcallInstruction, port, data as u32, 1);
+    unsafe fn write(&mut self, register_offset: u8, value: u8) {
+        let port = self.0 + u16::from(register_offset);
+        // Best effort
+        let _ = tdcall::tdcall_io_out(&mut TdcallInstruction, port, value as u32, 1);
     }
 }
 
@@ -211,9 +216,16 @@ pub fn tdx_prepare_ap_trampoline(cr3: u64) {
     tdxcontext.idtr_limit = 0;
     tdxcontext.code_selector = 0;
     tdxcontext.task_selector = 0;
-    tdxcontext.cr0 |= x86defs::X64_CR0_PG | x86defs::X64_CR0_PE | x86defs::X64_CR0_NE;
+    tdxcontext.cr0 = x86defs::Cr0::from(tdxcontext.cr0)
+        .with_pg(true)
+        .with_pe(true)
+        .with_ne(true)
+        .into_bits();
     tdxcontext.cr3 = cr3;
-    tdxcontext.cr4 |= x86defs::X64_CR4_PAE | x86defs::X64_CR4_MCE;
+    tdxcontext.cr4 = x86defs::Cr4::from(tdxcontext.cr4)
+        .with_pae(true)
+        .with_mce(true)
+        .into_bits();
 }
 
 pub fn setup_vtl2_vp(partition_info: &PartitionInfo) {

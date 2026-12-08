@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::KernelError;
+use headervec::HeaderSlice;
+use mshv_ioctls::VmFd;
 use std::io;
 
 pub(super) const SNP_IMPORT_CHUNK_PAGES: usize = 256;
@@ -66,6 +68,8 @@ pub(crate) enum SnpLaunchState {
 
 #[derive(Debug, inspect::Inspect)]
 pub(crate) struct MshvSnpConfig {
+    #[inspect(hex)]
+    host_data: Option<[u8; 32]>,
     #[inspect(hex)]
     snp_policy: u64,
     #[inspect(rename = "id_block_enabled", with = "Option::is_some")]
@@ -145,6 +149,7 @@ pub(super) fn prepare_snp_config(
     let vmsa_gpa = vmsa.gpa;
 
     Ok(MshvSnpConfig {
+        host_data: config.host_data,
         snp_policy: config.policy,
         id_block: config.id_block.clone(),
         vmsa_gpa,
@@ -187,6 +192,240 @@ impl SnpPartitionState {
         state.config = config;
         state
     }
+
+    pub(crate) fn acquire_host_access(
+        &self,
+        partition: &MshvPartitionInner,
+        addr: u64,
+        size: u64,
+        write: bool,
+    ) -> anyhow::Result<()> {
+        if *self.launch_state.lock() == SnpLaunchState::Failed {
+            return Err(SnpError::LaunchFailed.into());
+        }
+        let range = PageRange::new(addr, size)?;
+        let memory = partition.memory.lock();
+        let (ram, mappings) = host_access_ram(partition, &memory)?;
+        validate_ram(range, write, &ram, &mappings)?;
+        modify_snp_host_access(
+            &partition.vmfd,
+            range.start,
+            range.end - range.start,
+            if write {
+                HostAccessOperation::AcquireReadWrite
+            } else {
+                HostAccessOperation::AcquireRead
+            },
+        )?;
+        tracing::trace!(
+            addr,
+            size,
+            write,
+            "acquired SNP host access after mapping fault"
+        );
+        Ok(())
+    }
+
+    fn revoke_gpa_attribute_access(
+        &self,
+        partition: &MshvPartitionInner,
+        message: &hvdef::HvX64GpaAttributeInterceptMessage,
+    ) -> anyhow::Result<()> {
+        let memory = partition.memory.lock();
+        let (ram, mappings) = host_access_ram(partition, &memory)?;
+        let ranges = attribute_ranges(message)?;
+        release_host_access_ranges(&ranges, false, &ram, &mappings, |range| {
+            modify_snp_host_access(
+                &partition.vmfd,
+                range.start,
+                range.end - range.start,
+                HostAccessOperation::Release,
+            )
+            .map_err(Into::into)
+        })?;
+        tracing::trace!(
+            vp_index = message.vp_index,
+            adjust = message.flags.adjust(),
+            host_visibility = message.flags.host_visibility(),
+            memory_type = message.flags.memory_type(),
+            ?ranges,
+            "released SNP host access; retrying guest GPA attribute operation"
+        );
+        Ok(())
+    }
+}
+
+type HostAccessMapping = (PageRange, bool);
+
+#[derive(Debug, Error)]
+enum HostAccessError {
+    #[error("invalid or overflowing SNP host-access range")]
+    InvalidRange,
+    #[error("SNP host access requires mapped RAM with suitable permissions")]
+    NotRam,
+    #[error(
+        "SNP host access {operation:?} for {start:#x}..{end:#x} failed in batch \
+         {batch_start:#x}..{batch_end:#x}; completed prefix {start:#x}..{batch_start:#x}; \
+         the failed batch may have partial effects"
+    )]
+    Modify {
+        operation: HostAccessOperation,
+        start: u64,
+        end: u64,
+        batch_start: u64,
+        batch_end: u64,
+        #[source]
+        source: KernelError,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageRange {
+    start: u64,
+    end: u64,
+}
+
+impl PageRange {
+    fn new(addr: u64, size: u64) -> Result<Self, HostAccessError> {
+        let end = addr
+            .checked_add(size)
+            .filter(|_| size != 0)
+            .and_then(|end| end.checked_add(hvdef::HV_PAGE_SIZE - 1))
+            .ok_or(HostAccessError::InvalidRange)?
+            & !(hvdef::HV_PAGE_SIZE - 1);
+        Ok(Self {
+            start: addr & !(hvdef::HV_PAGE_SIZE - 1),
+            end,
+        })
+    }
+}
+
+fn validate_ram(
+    range: PageRange,
+    write: bool,
+    ram: &[PageRange],
+    mappings: &[HostAccessMapping],
+) -> Result<(), HostAccessError> {
+    let mut cursor = range.start;
+    while cursor < range.end {
+        let end = ram
+            .iter()
+            .filter(|ram| ram.start <= cursor && cursor < ram.end)
+            .map(|ram| ram.end)
+            .max()
+            .ok_or(HostAccessError::NotRam)?;
+        cursor = end.min(range.end);
+    }
+    let mut cursor = range.start;
+    while cursor < range.end {
+        let end = mappings
+            .iter()
+            .filter(|(mapping, writable)| {
+                mapping.start <= cursor && cursor < mapping.end && (!write || *writable)
+            })
+            .map(|(mapping, _)| mapping.end)
+            .max()
+            .ok_or(HostAccessError::NotRam)?;
+        cursor = end.min(range.end);
+    }
+    Ok(())
+}
+
+fn attribute_ranges(
+    message: &hvdef::HvX64GpaAttributeInterceptMessage,
+) -> Result<Vec<PageRange>, HostAccessError> {
+    if message.flags.into_bits() >> 14 != 0 {
+        return Err(HostAccessError::InvalidRange);
+    }
+    let count = message.flags.range_count() as usize;
+    let ranges = message
+        .ranges
+        .get(..count)
+        .filter(|ranges| !ranges.is_empty())
+        .ok_or(HostAccessError::InvalidRange)?;
+    ranges
+        .iter()
+        .map(|range| {
+            let extended = range.as_extended();
+            let (page, address_shift, size_shift) = if extended.large_page() {
+                let large = range.as_extended_large_page();
+                if range.0 & (0xff << 13) != 0 {
+                    return Err(HostAccessError::InvalidRange);
+                }
+                (
+                    large.gpa_large_page_number(),
+                    21,
+                    if large.page_size() { 30 } else { 21 },
+                )
+            } else {
+                (extended.gpa_page_number(), 12, 12)
+            };
+            let granularity = 1u64 << size_shift;
+            let start = page
+                .checked_mul(1u64 << address_shift)
+                .ok_or(HostAccessError::InvalidRange)?;
+            if !start.is_multiple_of(granularity) {
+                return Err(HostAccessError::InvalidRange);
+            }
+            let size = (extended.additional_pages() + 1)
+                .checked_mul(granularity)
+                .ok_or(HostAccessError::InvalidRange)?;
+            PageRange::new(start, size)
+        })
+        .collect()
+}
+
+fn release_host_access_ranges(
+    ranges: &[PageRange],
+    write: bool,
+    ram: &[PageRange],
+    mappings: &[HostAccessMapping],
+    mut release: impl FnMut(PageRange) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for range in ranges {
+        validate_ram(*range, write, ram, mappings)?;
+    }
+    for (index, range) in ranges.iter().enumerate() {
+        release(*range).map_err(|error| {
+            error.context(format!(
+                "SNP host release failed after {index} completed ranges"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn host_access_ram(
+    partition: &MshvPartitionInner,
+    memory: &crate::MshvMemoryRangeState,
+) -> Result<(Vec<PageRange>, Vec<HostAccessMapping>), HostAccessError> {
+    let ram = partition
+        .mem_layout
+        .ram()
+        .iter()
+        .map(|ram| PageRange {
+            start: ram.range.start(),
+            end: ram.range.end(),
+        })
+        .collect();
+    let mappings = memory
+        .ranges
+        .iter()
+        .flatten()
+        .filter(|mapping| mapping.mapped)
+        .map(|mapping| {
+            let region = &mapping.region;
+            let addr = region
+                .guest_pfn
+                .checked_mul(hvdef::HV_PAGE_SIZE)
+                .ok_or(HostAccessError::InvalidRange)?;
+            Ok((
+                PageRange::new(addr, region.size)?,
+                region.flags & (1 << mshv_bindings::MSHV_SET_MEM_BIT_WRITABLE) != 0,
+            ))
+        })
+        .collect::<Result<_, HostAccessError>>()?;
+    Ok((ram, mappings))
 }
 
 pub(crate) struct SnpVpState {
@@ -280,6 +519,7 @@ pub(super) const GHCB_SHARED_BUFFER_OFFSET: u64 =
     std::mem::offset_of!(x86defs::snp::GhcbPage, shared_buffer) as u64;
 pub(super) const SVM_NAE_SNP_AP_CREATE: u32 = 1;
 pub(super) const GHCB_ERROR_RESPONSE: u64 = 2;
+pub(super) const GHCB_ERROR_MISSING_VALID_BITMAP_BIT: u64 = 4;
 pub(super) const GHCB_ERROR_INVALID_INPUT: u64 = 5;
 pub(super) const SNP_UNSAFE_VMSA_ALIGNMENT: u64 = 2 * 1024 * 1024;
 
@@ -415,93 +655,87 @@ pub(super) fn vp_index_for_apic_id(
         .find_map(|(vp_index, candidate)| (candidate == apic_id).then_some(vp_index))
 }
 
-pub(super) fn snp_host_access_flags(visibility: u32) -> Option<u8> {
-    let acquire = 1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_ACQUIRE;
-    let readable = 1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_READABLE;
-    let writable = 1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_WRITABLE;
-    match visibility {
-        0 => Some(0),
-        // The current MSHV kernel tests the readable flag when setting
-        // writable access, so a read-only request would become read-write.
-        1 => None,
-        3 => Some(acquire | readable | writable),
-        _ => None,
-    }
-}
-
-pub(crate) fn acquire_snp_host_access(
-    partition: &MshvPartitionInner,
+fn modify_snp_host_access(
+    vmfd: &VmFd,
     addr: u64,
     size: u64,
-) -> anyhow::Result<()> {
-    // TODO: The current prototype implementation does not coordinate
-    // acquisition with guest visibility changes. In particular, there is no
-    // per-page state preventing a fault on another thread from acquiring
-    // access while a GPA attribute intercept is revoking it. A complete
-    // implementation must serialize acquisition with revocation and block or
-    // fail this request if the guest is making the page private.
-    anyhow::ensure!(
-        addr.is_multiple_of(hvdef::HV_PAGE_SIZE)
-            && size.is_multiple_of(hvdef::HV_PAGE_SIZE)
-            && size != 0,
-        "host-access range must be page aligned and nonempty"
+    operation: HostAccessOperation,
+) -> Result<(), HostAccessError> {
+    submit_host_access_batches(addr, size, operation, |buf| {
+        // SAFETY: the custom header matches `mshv_modify_gpa_host_access`,
+        // followed by `page_count` contiguous GPA values.
+        let args = unsafe {
+            &*std::ptr::from_ref(&buf.head).cast::<mshv_bindings::mshv_modify_gpa_host_access>()
+        };
+        vmfd.modify_gpa_host_access(args).map_err(KernelError::from)
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HostAccessOperation {
+    Release,
+    AcquireRead,
+    AcquireReadWrite,
+}
+
+// Keep the inline GPA list small even for guest-controlled multi-GiB releases.
+const HOST_ACCESS_BATCH_PAGES: usize = 256;
+
+fn submit_host_access_batches(
+    addr: u64,
+    size: u64,
+    operation: HostAccessOperation,
+    mut submit: impl FnMut(&HeaderSlice<ModifyGpaHostAccessHeader, [u64]>) -> Result<(), KernelError>,
+) -> Result<(), HostAccessError> {
+    let end = addr
+        .checked_add(size)
+        .filter(|_| {
+            size != 0
+                && addr.is_multiple_of(hvdef::HV_PAGE_SIZE)
+                && size.is_multiple_of(hvdef::HV_PAGE_SIZE)
+        })
+        .ok_or(HostAccessError::InvalidRange)?;
+    let mut buf = HeaderVec::<ModifyGpaHostAccessHeader, u64, HOST_ACCESS_BATCH_PAGES>::new(
+        ModifyGpaHostAccessHeader {
+            flags: host_access_flags(operation),
+            rsvd: [0; 7],
+            page_count: 0,
+        },
     );
-    let page_count = size / hvdef::HV_PAGE_SIZE;
-    let flags = (1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_ACQUIRE)
-        | (1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_READABLE)
-        | (1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_WRITABLE);
-    let mut buf = HeaderVec::<ModifyGpaHostAccessHeader, u64, 0>::new(ModifyGpaHostAccessHeader {
-        flags,
-        rsvd: [0; 7],
-        page_count,
-    });
-    let gpas = (0..page_count)
-        .map(|page| addr + page * hvdef::HV_PAGE_SIZE)
-        .collect::<Vec<_>>();
-    buf.extend_tail_from_slice(&gpas);
-    // SAFETY: The custom header matches `mshv_modify_gpa_host_access`,
-    // followed by `page_count` contiguous GPA values.
-    let args = unsafe {
-        &*buf
-            .as_ptr()
-            .cast::<mshv_bindings::mshv_modify_gpa_host_access>()
-    };
-    partition.vmfd.modify_gpa_host_access(args)?;
+    let mut cursor = addr;
+    while cursor < end {
+        let batch_start = cursor;
+        buf.clear_tail();
+        let page_count = ((end - cursor) / hvdef::HV_PAGE_SIZE).min(HOST_ACCESS_BATCH_PAGES as u64);
+        // At most the inline capacity is pushed, so HeaderVec cannot allocate.
+        for _ in 0..page_count {
+            buf.push_tail(cursor);
+            cursor += hvdef::HV_PAGE_SIZE;
+        }
+        buf.head.page_count = page_count;
+        submit(&buf).map_err(|source| HostAccessError::Modify {
+            operation,
+            start: addr,
+            end,
+            batch_start,
+            batch_end: cursor,
+            source,
+        })?;
+    }
     Ok(())
 }
 
-pub(super) fn parse_snp_gpa_range(
-    range: hvdef::hypercall::HvGpaRange,
-) -> Result<(u64, u64), VpHaltReason> {
-    const PAGES_PER_2MB: u64 = 512;
-    const PAGES_PER_1GB: u64 = 512 * PAGES_PER_2MB;
-
-    let page = range.as_extended();
-    let unit_count = page
-        .additional_pages()
-        .checked_add(1)
-        .ok_or(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })?;
-    if !page.large_page() {
-        return Ok((page.gpa_page_number(), unit_count));
+fn host_access_flags(operation: HostAccessOperation) -> u8 {
+    if matches!(operation, HostAccessOperation::Release) {
+        return 0;
     }
-
-    let page = range.as_extended_large_page();
-    let pages_per_unit = if page.page_size() {
-        PAGES_PER_1GB
-    } else {
-        PAGES_PER_2MB
-    };
-    if page.page_size() && !page.gpa_large_page_number().is_multiple_of(PAGES_PER_2MB) {
-        return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
-    }
-    let start_pfn = page
-        .gpa_large_page_number()
-        .checked_mul(PAGES_PER_2MB)
-        .ok_or(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })?;
-    let page_count = unit_count
-        .checked_mul(pages_per_unit)
-        .ok_or(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })?;
-    Ok((start_pfn, page_count))
+    (1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_ACQUIRE)
+        | (1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_READABLE)
+        | if matches!(operation, HostAccessOperation::AcquireReadWrite) {
+            1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_WRITABLE
+        } else {
+            0
+        }
 }
 
 pub(super) fn sanitize_snp_cpuid(
@@ -588,15 +822,16 @@ pub(super) fn snp_hv_cpuid_overrides(native_max_leaf: u32) -> [virt::CpuidLeaf; 
         .into_bits();
     let privilege_high = (privileges >> 32) as u32;
 
-    // TODO: Investigate why this MSHV environment does not derive the Hyper-V
-    // isolation CPUID contract from MSHV_PT_ISOLATION_SNP. Cloud Hypervisor
-    // does not install an equivalent override, but we have not confirmed
-    // whether its environment receives the isolation leaves correctly from
-    // MSHV. Without these overrides, ACI Linux does not recognize a
-    // non-paravisor Hyper-V SNP guest and uses the hypercall-page overlay
-    // instead of direct VMMCALL hypercalls. Correctly describing isolation
-    // also keeps ACI's restricted-injection doorbell EOI path active, making
-    // the previous APIC-access recommendation mask unnecessary.
+    // MSHV uses EXO partitions. Hyper-V selects their synthetic CPUID limit
+    // before checking isolation, so SNP does not make the isolation leaf
+    // discoverable. EXO partitions also do not receive the default isolation
+    // and StartVP privileges granted to ordinary isolated partitions. Supply
+    // the guest-facing isolation contract and advertise OpenVMM's StartVP
+    // handling here.
+    //
+    // Without these overrides, Linux uses the hypercall-page overlay instead
+    // of direct VMMCALL hypercalls. Describing non-paravisor SNP isolation also
+    // keeps the restricted-injection doorbell EOI path active.
     [
         // Make the isolation configuration leaf discoverable.
         virt::CpuidLeaf::new(
@@ -627,21 +862,22 @@ pub(super) fn snp_hv_cpuid_overrides(native_max_leaf: u32) -> [virt::CpuidLeaf; 
 pub(super) fn snp_start_vp_vmsa_gpa(
     context: &hvdef::hypercall::InitialVpContextX64,
 ) -> Option<u64> {
-    let encoded = context.rip;
-    // TODO: Confirm this ACI-specific overload is the intended Microsoft
-    // Hypervisor SNP contract. ACI zeroes the nominal register context and
-    // stores `vmsa_gpa | 1` in its first eight bytes for HvCallStartVP.
-    if encoded & 1 == 0
-        || context.as_bytes()[size_of::<u64>()..]
-            .iter()
-            .any(|&x| x != 0)
+    // Hyper-V's SNP StartVP guest ABI carries the SEV control register in
+    // the nominal RIP field, as supplied by Linux's hv_snp_boot_ap().
+    let sev_control = hvdef::HvX64RegisterSevControl::from(context.rip);
+    // Bits 1..=11 of SEV control are reserved.
+    if !sev_control.enable_encrypted_state() || context.rip & 0xffe != 0 {
+        return None;
+    }
+    // OpenVMM requires the unused context fields to be zero; Hyper-V ignores them.
+    if context.as_bytes()[size_of::<u64>()..]
+        .iter()
+        .any(|&x| x != 0)
     {
         return None;
     }
-    let vmsa_gpa = encoded & !1;
-    (vmsa_gpa.is_multiple_of(hvdef::HV_PAGE_SIZE)
-        && !vmsa_gpa.is_multiple_of(SNP_UNSAFE_VMSA_ALIGNMENT))
-    .then_some(vmsa_gpa)
+    let vmsa_gpa = sev_control.vmsa_gpa_page_number() * hvdef::HV_PAGE_SIZE;
+    (!vmsa_gpa.is_multiple_of(SNP_UNSAFE_VMSA_ALIGNMENT)).then_some(vmsa_gpa)
 }
 
 impl virt::AcceptInitialPages for MshvPartition {
@@ -792,34 +1028,17 @@ impl MshvPartitionInner {
             return Err(SnpError::TooManyCpuidEntries(count).into());
         }
         if self.caps.hv1 {
-            // TODO: Determine the correct long-term strategy for exposing
-            // synthetic Hyper-V CPUID leaves to direct-boot SNP guests: include
-            // them in the measured CPUID page, rely on GHCB CPUID fallback, or
-            // support both based on the guest contract.
+            // Add Hyper-V leaves to the loader's SNP CPUID page. Their values depend
+            // on the MSHV partition configuration and are filled in below before import.
             //
-            // The loader creates this page with the architectural x86 and AMD
-            // leaves needed by an SNP guest. Add the synthetic Hyper-V leaf
-            // requests here because their values depend on the MSHV partition
-            // configuration. The loop below queries MSHV for every requested
-            // leaf and writes the results into this page before it is imported
-            // through the SNP launch API. The PSP consequently measures these
-            // synthetic values along with the rest of the CPUID page.
+            // The SNP and GHCB protocols do not require these leaves in the CPUID page;
+            // guests can request them through GHCB instead. This is needed for Linux
+            // compatibility: upstream Linux returns zeros for missing synthetic leaves
+            // rather than falling back to GHCB. A zero vendor leaf (0x40000000) prevents
+            // Hyper-V detection.
             //
-            // This is not inherently required by the SNP or GHCB protocols. A
-            // guest can treat a synthetic leaf absent from the measured table
-            // as unsupported by that table and retry it through the GHCB CPUID
-            // protocol. With CPUID VMGEXIT offloading enabled, the hypervisor
-            // can answer that request using the CPUID intercept results
-            // registered above. With offloading disabled, OpenVMM answers the
-            // forwarded MSR or page-protocol request.
-            //
-            // Some Linux versions instead treat an absent, out-of-range
-            // synthetic leaf as a successful all-zero result. In particular,
-            // returning zeros for 0x40000000 prevents Hyper-V vendor detection
-            // and therefore disables the entire Hyper-V guest interface. Keep
-            // appending the leaves for compatibility with those guests. A
-            // guest that returns -EOPNOTSUPP for missing synthetic leaves does
-            // not require this augmentation.
+            // FUTURE: Consider relying on GHCB CPUID fallback instead. Removing these
+            // entries requires updating all supported guests that lack this fallback.
             add_snp_hyperv_cpuid_leaves(&mut page).map_err(SnpError::TooManyCpuidEntries)?;
         }
         let count = page.count as usize;
@@ -891,6 +1110,72 @@ impl MshvPartitionInner {
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+struct SnpGuestRequest {
+    request_gpa: u64,
+    response_gpa: u64,
+}
+
+#[derive(Debug, Error, Copy, Clone, Eq, PartialEq)]
+enum SnpGuestRequestError {
+    #[error("response address bit is not set in the GHCB valid bitmap")]
+    ResponseAddressValidBitNotSet,
+    #[error("request and response addresses are identical")]
+    SameRequestAndResponseAddress,
+    #[error("page at {0:#x} is the active GHCB")]
+    AddressMatchesGhcb(u64),
+    #[error("address {0:#x} is not page-aligned")]
+    UnalignedAddress(u64),
+    #[error("page at {0:#x} overflows the address space")]
+    AddressOverflow(u64),
+    #[error("page at {0:#x} is not fully within guest RAM")]
+    PageOutsideGuestRam(u64),
+}
+
+fn parse_snp_guest_request(
+    ghcb: &x86defs::snp::GhcbPage,
+    ghcb_gpa: u64,
+    mem_layout: &vm_topology::memory::MemoryLayout,
+) -> Result<SnpGuestRequest, SnpGuestRequestError> {
+    if !ghcb_exit_info2_is_valid(ghcb) {
+        return Err(SnpGuestRequestError::ResponseAddressValidBitNotSet);
+    }
+    let request_gpa = ghcb.save.sw_exit_info1;
+    let response_gpa = ghcb.save.sw_exit_info2;
+    if request_gpa == response_gpa {
+        return Err(SnpGuestRequestError::SameRequestAndResponseAddress);
+    }
+    // GHCB specification 56421, section 4.1.7, requires distinct, page-aligned pages.
+    for gpa in [request_gpa, response_gpa] {
+        if !gpa.is_multiple_of(hvdef::HV_PAGE_SIZE) {
+            return Err(SnpGuestRequestError::UnalignedAddress(gpa));
+        }
+        if gpa == ghcb_gpa {
+            return Err(SnpGuestRequestError::AddressMatchesGhcb(gpa));
+        }
+        let end = gpa
+            .checked_add(hvdef::HV_PAGE_SIZE)
+            .ok_or(SnpGuestRequestError::AddressOverflow(gpa))?;
+        if !mem_layout
+            .ram()
+            .iter()
+            .any(|range| range.range.contains(&MemoryRange::new(gpa..end)))
+        {
+            return Err(SnpGuestRequestError::PageOutsideGuestRam(gpa));
+        }
+    }
+    Ok(SnpGuestRequest {
+        request_gpa,
+        response_gpa,
+    })
+}
+
+fn complete_snp_guest_request(ghcb: &mut x86defs::snp::GhcbPage) {
+    ghcb.save.sw_exit_info1 = 0;
+    ghcb.save.sw_exit_info2 = 0;
+    ghcb.save.valid_bitmap1 |= GHCB_SW_EXIT_INFO1_VALID_BIT | GHCB_SW_EXIT_INFO2_VALID_BIT;
+}
+
 /// Builds the PSP launch-finish data from the prepared MSHV SNP configuration.
 ///
 /// The returned `u64` is the effective SNP policy, which the caller records in
@@ -908,6 +1193,9 @@ fn snp_launch_finish_data(
         |config| config.snp_policy,
     );
     parameters.id_block.policy = mshv_bindings::hv_snp_guest_policy { as_uint64: policy };
+    parameters.host_data = config
+        .and_then(|config| config.host_data)
+        .unwrap_or_default();
 
     if let Some(source) = config.and_then(|config| config.id_block.as_ref()) {
         let id_block = virt::x86::snp::snp_id_block(source, policy);
@@ -1016,6 +1304,14 @@ fn snp_isolated_page_type(import_type: virt::InitialPageImportType) -> Result<Op
 }
 
 impl MshvProcessor<'_> {
+    fn snp_state(partition: &MshvPartitionInner) -> &SnpPartitionState {
+        // handle_exit dispatches to these handlers only for an SNP partition.
+        partition
+            .isolation
+            .snp()
+            .expect("SNP exit requires SNP state")
+    }
+
     fn snp_hypercall_registers(
         &mut self,
         info: &hvdef::HvX64HypercallInterceptMessage,
@@ -1100,6 +1396,9 @@ impl MshvProcessor<'_> {
         dev: &impl CpuIo,
     ) -> Result<(), VpHaltReason> {
         match exit.header.typ {
+            HvMessageType::HvMessageTypeInvalidVpRegisterValue => {
+                Err(handle_invalid_vp_register_exit(self.vpindex, exit, dev))
+            }
             HvMessageType::HvMessageTypeUnrecoverableException => {
                 let info = exit.as_message::<hvdef::HvX64UnrecoverableExceptionMessage>();
                 tracelimit::warn_ratelimited!(
@@ -1109,7 +1408,25 @@ impl MshvProcessor<'_> {
                 Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })
             }
             HvMessageType::HvMessageTypeGpaAttributeIntercept => {
-                self.handle_snp_gpa_attribute_intercept(exit)
+                {
+                    let snp = Self::snp_state(self.partition);
+                    let info = exit.as_message::<hvdef::HvX64GpaAttributeInterceptMessage>();
+                    assert_eq!(info.vp_index, self.vpindex.index());
+                    if let Err(error) = snp.revoke_gpa_attribute_access(self.partition, info) {
+                        tracelimit::warn_ratelimited!(
+                            error = &*error,
+                            vp_index = info.vp_index,
+                            "rejected SNP GPA attribute request"
+                        );
+                        // TODO: Complete the intercept so the hypervisor fails the
+                        // pending guest visibility change to the guest. This requires
+                        // MSHV support that is not available yet.
+                        return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
+                    }
+                }
+                // MSHV_RUN_VP clears intercept suspend and retries the existing
+                // guest operation. No completion-register encoding is needed.
+                Ok(())
             }
             HvMessageType::HvMessageTypeHypercallIntercept => {
                 tracing::trace!("HYPERCALL_INTERCEPT");
@@ -1175,94 +1492,6 @@ impl MshvProcessor<'_> {
         Ok(())
     }
 
-    pub(super) fn modify_gpa_host_access(
-        &self,
-        gpas: &[u64],
-        flags: u8,
-    ) -> Result<(), VpHaltReason> {
-        if gpas.is_empty() {
-            return Ok(());
-        }
-
-        let mut buf =
-            HeaderVec::<ModifyGpaHostAccessHeader, u64, 0>::new(ModifyGpaHostAccessHeader {
-                flags,
-                rsvd: [0; 7],
-                page_count: gpas.len() as u64,
-            });
-        buf.extend_tail_from_slice(gpas);
-        // SAFETY: The custom header matches `mshv_modify_gpa_host_access`
-        // followed by `page_count` contiguous GPA values. Despite the UAPI
-        // field name `guest_pfns`, the kernel converts each entry with
-        // `HVPFN_DOWN`, so the variable array contains byte GPAs.
-        let args = unsafe {
-            &*buf
-                .as_ptr()
-                .cast::<mshv_bindings::mshv_modify_gpa_host_access>()
-        };
-        self.partition
-            .vmfd
-            .modify_gpa_host_access(args)
-            .map_err(|err| {
-                tracelimit::error_ratelimited!(
-                    error = &err as &dyn std::error::Error,
-                    first_gpa = gpas[0],
-                    page_count = gpas.len(),
-                    flags,
-                    "failed to modify SNP GPA host access"
-                );
-                VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
-            })
-    }
-
-    pub(super) fn handle_snp_gpa_attribute_intercept(
-        &self,
-        message: &HvMessage,
-    ) -> Result<(), VpHaltReason> {
-        const BATCH_PAGES: usize = 256;
-        let info = message.as_message::<hvdef::HvX64GpaAttributeInterceptMessage>();
-        let range_count = info.flags.range_count() as usize;
-        let ranges = &info.ranges;
-        if range_count == 0 || range_count > ranges.len() {
-            return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
-        }
-
-        let flags = snp_host_access_flags(info.flags.host_visibility())
-            .ok_or(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })?;
-        if info.flags.adjust() || info.flags.memory_type() != 0 {
-            return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
-        }
-
-        // TODO: The current prototype implementation assumes that no
-        // virtstack component is using these pages. Before revoking host
-        // access, mark the ranges as revoking so that new GuestMemory faults
-        // cannot reacquire them, then drain active GuestMemory accesses,
-        // acquisitions already in progress, locked ranges, and device/DMA
-        // users. Only after the release ioctl succeeds should the ranges be
-        // marked private and the VP resumed, allowing the pending guest
-        // visibility hypercall to be re-executed. If the accesses cannot be
-        // drained, deny the intercept instead of reporting success.
-        let mut gpas = Vec::with_capacity(BATCH_PAGES);
-        for range in &ranges[..range_count] {
-            let (start_pfn, page_count) = parse_snp_gpa_range(*range)?;
-            let end_pfn = start_pfn
-                .checked_add(page_count)
-                .ok_or(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })?;
-
-            for pfn in start_pfn..end_pfn {
-                gpas.push(
-                    pfn.checked_mul(hvdef::HV_PAGE_SIZE)
-                        .ok_or(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })?,
-                );
-                if gpas.len() == BATCH_PAGES {
-                    self.modify_gpa_host_access(&gpas, flags)?;
-                    gpas.clear();
-                }
-            }
-        }
-        self.modify_gpa_host_access(&gpas, flags)
-    }
-
     pub(super) fn sev_set_reg(
         &self,
         name: HvX64RegisterName,
@@ -1321,9 +1550,11 @@ impl MshvProcessor<'_> {
         match ghcb_op {
             GHCB_INFO_SPECIAL_DBGPRINT => {}
             GHCB_INFO_HYP_FEATURE_REQUEST if ghcb_data == 0 => {
-                let features =
-                    u64::from(GHCB_HYP_FEATURE_SEV_SNP | GHCB_HYP_FEATURE_SEV_SNP_AP_CREATION)
-                        | x86defs::snp::GHCB_HYP_FEATURE_GHCB_UNREGISTER;
+                let features = x86defs::snp::GhcbHypervisorFeatures::new()
+                    .with_sev_snp(true)
+                    .with_sev_snp_ap_creation(true)
+                    .with_ghcb_unregister(true)
+                    .into_bits();
                 let response =
                     GHCB_INFO_HYP_FEATURE_RESPONSE as u64 | features << GHCB_INFO_BIT_WIDTH;
                 self.sev_set_reg(HvX64RegisterName::Ghcb, response)?;
@@ -1676,6 +1907,9 @@ impl MshvProcessor<'_> {
             exit_code if exit_code == u64::from(SVM_EXITCODE_SNP_AP_CREATION) => {
                 self.handle_snp_ap_create(info, ghcb_gpa)?;
             }
+            exit_code if exit_code == u64::from(SVM_EXITCODE_SNP_GUEST_REQUEST) => {
+                self.handle_snp_guest_request(info, ghcb_gpa)?;
+            }
             exit_code => {
                 tracelimit::warn_ratelimited!(
                     exit_code,
@@ -1688,6 +1922,70 @@ impl MshvProcessor<'_> {
             }
         }
 
+        Ok(())
+    }
+
+    fn handle_snp_guest_request(
+        &mut self,
+        info: &hvdef::HvX64VmgexitInterceptMessage,
+        ghcb_gpa: u64,
+    ) -> Result<(), VpHaltReason> {
+        let request_gpa = info.ghcb_page.standard.sw_exit_info1;
+        let response_gpa = info.ghcb_page.standard.sw_exit_info2;
+        let request = {
+            let ghcb = self.runner.ghcb_page().ok_or_else(|| {
+                tracelimit::error_ratelimited!("missing GHCB for SNP guest request");
+                VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+            })?;
+            if ghcb.save.sw_exit_info2 != response_gpa {
+                tracelimit::warn_ratelimited!(
+                    ghcb_response_gpa = ghcb.save.sw_exit_info2,
+                    response_gpa,
+                    "SNP guest request response address differs from the intercept"
+                );
+                return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
+            }
+            match parse_snp_guest_request(ghcb, ghcb_gpa, &self.partition.mem_layout) {
+                Ok(request) => request,
+                Err(error) => {
+                    tracelimit::warn_ratelimited!(
+                        error = &error as &dyn std::error::Error,
+                        request_gpa,
+                        response_gpa,
+                        "rejected invalid SNP guest request"
+                    );
+                    // AMD GHCB specification 56421, revision 2.04, section 4.1, Table 8 (p. 49):
+                    // https://docs.amd.com/api/khub/documents/oJly8EPzLO1Bt7ncrkCytw/content
+                    let reason = match error {
+                        SnpGuestRequestError::ResponseAddressValidBitNotSet => {
+                            GHCB_ERROR_MISSING_VALID_BITMAP_BIT
+                        }
+                        _ => GHCB_ERROR_INVALID_INPUT,
+                    };
+                    set_ghcb_error(ghcb, reason);
+                    return Ok(());
+                }
+            }
+        };
+        let request = mshv_bindings::mshv_issue_psp_guest_request {
+            req_gpa: request.request_gpa,
+            rsp_gpa: request.response_gpa,
+        };
+        if let Err(error) = self.partition.vmfd.psp_issue_guest_request(&request) {
+            tracelimit::error_ratelimited!(
+                error = &error as &dyn std::error::Error,
+                request_gpa,
+                response_gpa,
+                "MSHV SNP guest request failed"
+            );
+            return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
+        }
+
+        let ghcb = self.runner.ghcb_page().ok_or_else(|| {
+            tracelimit::error_ratelimited!("missing GHCB after SNP guest request");
+            VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+        })?;
+        complete_snp_guest_request(ghcb);
         Ok(())
     }
 
@@ -1811,12 +2109,276 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    #[test]
+    fn host_access_validates_complete_mapped_ram_ranges() {
+        for (addr, size) in [(0, 0), (u64::MAX, 1), (u64::MAX - 1, 1), (1, u64::MAX)] {
+            assert!(PageRange::new(addr, size).is_err());
+        }
+        let range = PageRange::new(4095, 2).unwrap();
+        let first = PageRange::new(0, 4096).unwrap();
+        let second = PageRange::new(4096, 4096).unwrap();
+        assert_eq!(range.start, 0);
+        assert_eq!(range.end, 8192);
+        assert!(validate_ram(range, false, &[first, second], &[(range, false)]).is_ok());
+        assert!(validate_ram(range, true, &[first, second], &[(range, false)]).is_err());
+        assert!(validate_ram(range, false, &[first], &[(range, true)]).is_err());
+        assert!(validate_ram(range, false, &[first, second], &[(first, true)]).is_err());
+        assert!(
+            validate_ram(
+                range,
+                true,
+                &[first, second],
+                &[(second, true), (first, true)]
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_ram(
+                range,
+                false,
+                &[first, second],
+                &[(first, true), (second, false)]
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_ram(
+                range,
+                true,
+                &[first, second],
+                &[(first, true), (second, false)]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn host_release_validates_all_ranges_and_reports_partial_failure() {
+        let first = PageRange::new(0, 4096).unwrap();
+        let second = PageRange::new(4096, 4096).unwrap();
+        let ram = PageRange::new(0, 8192).unwrap();
+        let mut released = Vec::new();
+        assert!(
+            release_host_access_ranges(
+                &[first, second],
+                false,
+                &[first],
+                &[(ram, true)],
+                |range| {
+                    released.push(range);
+                    Ok(())
+                }
+            )
+            .is_err()
+        );
+        assert!(released.is_empty());
+        assert!(
+            release_host_access_ranges(&[first, second], true, &[ram], &[(ram, false)], |range| {
+                released.push(range);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(released.is_empty());
+        let error =
+            release_host_access_ranges(&[first, second], true, &[ram], &[(ram, true)], |range| {
+                if range == second {
+                    anyhow::bail!("backend release denied");
+                }
+                released.push(range);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(released, [first]);
+        assert!(error.to_string().contains("after 1 completed ranges"));
+        released.clear();
+        for _ in 0..16 {
+            release_host_access_ranges(&[first, second], false, &[ram], &[(ram, true)], |range| {
+                released.push(range);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(released.len(), 32);
+    }
+
+    #[test]
+    fn attribute_ranges_reject_malformed_input_and_expand_page_sizes() {
+        use hvdef::hypercall::HvGpaRange;
+        use hvdef::hypercall::HvGpaRangeExtended;
+        use hvdef::hypercall::HvGpaRangeExtendedLargePage;
+
+        let mut message = hvdef::HvX64GpaAttributeInterceptMessage::new_zeroed();
+        for count in [0, 30, 31] {
+            message.flags.set_range_count(count);
+            assert!(attribute_ranges(&message).is_err());
+        }
+        message.flags.set_range_count(3);
+        message.ranges[0] = HvGpaRange(
+            HvGpaRangeExtended::new()
+                .with_gpa_page_number(1)
+                .with_additional_pages(1)
+                .into_bits(),
+        );
+        message.ranges[1] = HvGpaRange(
+            HvGpaRangeExtendedLargePage::new()
+                .with_large_page(true)
+                .with_gpa_large_page_number(2)
+                .with_additional_pages(1)
+                .into_bits(),
+        );
+        message.ranges[2] = HvGpaRange(
+            HvGpaRangeExtendedLargePage::new()
+                .with_large_page(true)
+                .with_page_size(true)
+                .with_gpa_large_page_number(512)
+                .into_bits(),
+        );
+        assert_eq!(
+            attribute_ranges(&message).unwrap(),
+            [
+                PageRange {
+                    start: 4096,
+                    end: 12288
+                },
+                PageRange {
+                    start: 4 << 20,
+                    end: 8 << 20
+                },
+                PageRange {
+                    start: 1 << 30,
+                    end: 2 << 30
+                },
+            ]
+        );
+        message.flags.set_range_count(1);
+        for malformed in [
+            HvGpaRange(
+                HvGpaRangeExtended::new()
+                    .with_gpa_page_number((1 << 52) - 1)
+                    .into_bits(),
+            ),
+            HvGpaRange(
+                HvGpaRangeExtendedLargePage::new()
+                    .with_large_page(true)
+                    .with_page_size(true)
+                    .with_gpa_large_page_number(1)
+                    .into_bits(),
+            ),
+            HvGpaRange((1 << 11) | (1 << 13)),
+        ] {
+            message.ranges[0] = malformed;
+            assert!(attribute_ranges(&message).is_err());
+        }
+        message.ranges.fill(HvGpaRange(0));
+        message.flags.set_range_count(29);
+        assert_eq!(attribute_ranges(&message).unwrap().len(), 29);
+        message.flags = hvdef::HvX64GpaAttributeInterceptMessageFlags::from_bits(1 | (1 << 14));
+        assert!(attribute_ranges(&message).is_err());
+    }
+
+    #[test]
+    fn host_access_batches_preserve_headers_and_gpas() {
+        let acquire = 1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_ACQUIRE;
+        let readable = 1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_READABLE;
+        let writable = 1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_WRITABLE;
+        let start = 7 * hvdef::HV_PAGE_SIZE;
+        let pages = HOST_ACCESS_BATCH_PAGES as u64 * 2 + 3;
+        for (operation, flags) in [
+            (HostAccessOperation::Release, 0),
+            (HostAccessOperation::AcquireRead, acquire | readable),
+            (
+                HostAccessOperation::AcquireReadWrite,
+                acquire | readable | writable,
+            ),
+        ] {
+            let mut next = start;
+            let mut counts = Vec::new();
+            submit_host_access_batches(start, pages * hvdef::HV_PAGE_SIZE, operation, |buf| {
+                assert_eq!(buf.head.flags, flags);
+                assert_eq!(buf.head.rsvd, [0; 7]);
+                assert_eq!(buf.head.page_count, buf.tail.len() as u64);
+                counts.push(buf.tail.len());
+                for &gpa in &buf.tail {
+                    assert_eq!(gpa, next);
+                    next += hvdef::HV_PAGE_SIZE;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                counts,
+                [HOST_ACCESS_BATCH_PAGES, HOST_ACCESS_BATCH_PAGES, 3]
+            );
+            assert_eq!(next, start + pages * hvdef::HV_PAGE_SIZE);
+        }
+    }
+
+    #[test]
+    fn host_access_batch_failure_stops_and_reports_only_completed_prefix() {
+        let start = 7 * hvdef::HV_PAGE_SIZE;
+        let batch_size = HOST_ACCESS_BATCH_PAGES as u64 * hvdef::HV_PAGE_SIZE;
+        let size = batch_size * 2 + hvdef::HV_PAGE_SIZE;
+        for failed_batch in 0..3 {
+            let mut submissions = 0;
+            let error =
+                submit_host_access_batches(start, size, HostAccessOperation::Release, |_| {
+                    let batch = submissions;
+                    submissions += 1;
+                    if batch == failed_batch {
+                        Err(KernelError::Kernel(io::Error::other("injected failure")))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(submissions, failed_batch + 1);
+            let HostAccessError::Modify {
+                operation: HostAccessOperation::Release,
+                start: actual_start,
+                end,
+                batch_start,
+                batch_end,
+                ..
+            } = &error
+            else {
+                panic!("unexpected error: {error}");
+            };
+            assert_eq!(*actual_start, start);
+            assert_eq!(*end, start + size);
+            assert_eq!(*batch_start, start + failed_batch * batch_size);
+            assert_eq!(*batch_end, (batch_start + batch_size).min(start + size));
+            let context = error.to_string();
+            assert!(context.contains(&format!("completed prefix {start:#x}..{batch_start:#x}")));
+            assert!(context.contains("failed batch may have partial effects"));
+            assert!(std::error::Error::source(&error).is_some());
+        }
+    }
+
+    #[test]
+    fn invalid_host_access_batch_ranges_do_not_submit() {
+        for (addr, size) in [
+            (0, 0),
+            (1, hvdef::HV_PAGE_SIZE),
+            (0, 1),
+            (u64::MAX - hvdef::HV_PAGE_SIZE + 1, hvdef::HV_PAGE_SIZE),
+        ] {
+            let error =
+                submit_host_access_batches(addr, size, HostAccessOperation::AcquireRead, |_| {
+                    panic!("invalid range must not reach submission")
+                })
+                .unwrap_err();
+            assert!(matches!(error, HostAccessError::InvalidRange));
+        }
+    }
+
     fn snp_config(features: x86defs::snp::SevFeatures) -> virt::SnpConfig {
         let mut page = Box::new([0; 4096]);
         let (vmsa, _) = x86defs::snp::SevVmsa::mut_from_prefix(page.as_mut()).unwrap();
         vmsa.sev_features = features;
         vmsa.rip = 0x1234;
         virt::SnpConfig {
+            host_data: None,
             policy: 0x30000,
             highest_vtl: 0,
             shared_gpa_boundary: 0,
@@ -1836,8 +2398,7 @@ mod tests {
             &virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::DirectBoot {
                 restricted_injection: true,
             }),
-            false,
-            false,
+            Default::default(),
         )
         .unwrap();
         for restricted in [false, true] {
@@ -1851,8 +2412,7 @@ mod tests {
                 &virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::Igvm(Box::new(
                     config.clone(),
                 ))),
-                false,
-                false,
+                Default::default(),
             )
             .unwrap();
             assert_eq!(
@@ -1886,8 +2446,7 @@ mod tests {
                 &virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::DirectBoot {
                     restricted_injection,
                 }),
-                false,
-                false,
+                Default::default(),
             )
             .unwrap();
             let vmsa = virt::x86::snp::vmsa_from_initial_regs(
@@ -1914,8 +2473,8 @@ mod tests {
 
     #[test]
     fn injection_policy_is_snp_only() {
-        let args =
-            partition_create_args(&virt::ProtoPartitionIsolation::None, false, false).unwrap();
+        let args = partition_create_args(&virt::ProtoPartitionIsolation::None, Default::default())
+            .unwrap();
         assert_eq!(args.pt_flags & (3 << MSHV_PT_SNP_INJECTION_POLICY_SHIFT), 0);
     }
 
@@ -1937,8 +2496,7 @@ mod tests {
                     &virt::ProtoPartitionIsolation::Snp(virt::SnpPartitionConfig::Igvm(Box::new(
                         config
                     ))),
-                    false,
-                    false,
+                    Default::default(),
                 )
                 .unwrap_err()
                 .0,
@@ -1991,6 +2549,100 @@ mod tests {
         for width in [13, 48, 64] {
             prepare_snp_config(&config, width).unwrap();
         }
+    }
+
+    #[test]
+    fn validates_snp_guest_request_pages() {
+        let layout = vm_topology::memory::MemoryLayout::new(0x4000, &[], &[], &[], None).unwrap();
+        let mut ghcb = x86defs::snp::GhcbPage::new_zeroed();
+        ghcb.save.valid_bitmap1 |= GHCB_SW_EXIT_INFO2_VALID_BIT;
+        for (request_gpa, response_gpa) in [(0, 0x3000), (0x1000, 0x2000)] {
+            ghcb.save.sw_exit_info1 = request_gpa;
+            ghcb.save.sw_exit_info2 = response_gpa;
+            assert_eq!(
+                parse_snp_guest_request(&ghcb, 0x8000, &layout),
+                Ok(SnpGuestRequest {
+                    request_gpa,
+                    response_gpa,
+                })
+            );
+        }
+
+        let last_page = !(hvdef::HV_PAGE_SIZE - 1);
+        for (request_gpa, response_gpa, error) in [
+            (
+                0x1000,
+                0x1000,
+                SnpGuestRequestError::SameRequestAndResponseAddress,
+            ),
+            (
+                0x1001,
+                0x2000,
+                SnpGuestRequestError::UnalignedAddress(0x1001),
+            ),
+            (
+                0x1000,
+                0x2001,
+                SnpGuestRequestError::UnalignedAddress(0x2001),
+            ),
+            (
+                last_page,
+                0x2000,
+                SnpGuestRequestError::AddressOverflow(last_page),
+            ),
+            (
+                0x1000,
+                last_page,
+                SnpGuestRequestError::AddressOverflow(last_page),
+            ),
+            (
+                0x4000,
+                0x2000,
+                SnpGuestRequestError::PageOutsideGuestRam(0x4000),
+            ),
+            (
+                0x1000,
+                0x4000,
+                SnpGuestRequestError::PageOutsideGuestRam(0x4000),
+            ),
+        ] {
+            ghcb.save.sw_exit_info1 = request_gpa;
+            ghcb.save.sw_exit_info2 = response_gpa;
+            assert_eq!(parse_snp_guest_request(&ghcb, 0x8000, &layout), Err(error));
+        }
+    }
+
+    #[test]
+    fn requires_snp_guest_request_response_valid_bit() {
+        let layout = vm_topology::memory::MemoryLayout::new(0x4000, &[], &[], &[], None).unwrap();
+        let mut ghcb = x86defs::snp::GhcbPage::new_zeroed();
+        ghcb.save.sw_exit_info1 = 0x1000;
+        ghcb.save.sw_exit_info2 = 0x2000;
+        assert_eq!(
+            parse_snp_guest_request(&ghcb, 0x8000, &layout),
+            Err(SnpGuestRequestError::ResponseAddressValidBitNotSet)
+        );
+        ghcb.save.valid_bitmap1 |= GHCB_SW_EXIT_INFO2_VALID_BIT;
+        assert_eq!(
+            parse_snp_guest_request(&ghcb, 0x8000, &layout),
+            Ok(SnpGuestRequest {
+                request_gpa: 0x1000,
+                response_gpa: 0x2000,
+            })
+        );
+    }
+
+    #[test]
+    fn completes_snp_guest_request() {
+        let mut ghcb = x86defs::snp::GhcbPage::new_zeroed();
+        ghcb.save.sw_exit_info1 = 0x400000;
+        ghcb.save.sw_exit_info2 = 0x500000;
+        ghcb.save.valid_bitmap1 |= GHCB_SW_EXIT_CODE_VALID_BIT;
+        complete_snp_guest_request(&mut ghcb);
+        assert_eq!(ghcb.save.sw_exit_info1, 0);
+        assert_eq!(ghcb.save.sw_exit_info2, 0);
+        assert!(ghcb_exit_fields_are_valid(&ghcb));
+        assert!(ghcb_exit_info2_is_valid(&ghcb));
     }
 
     #[test]
@@ -2075,7 +2727,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_aci_snp_start_vp_context() {
+    fn parses_snp_start_vp_context() {
         let mut context = hvdef::hypercall::InitialVpContextX64::new_zeroed();
         context.rip = 0x517001;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), Some(0x517000));
@@ -2084,6 +2736,10 @@ mod tests {
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
         context.rflags = 0;
         context.rip = 0x517000;
+        assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
+        // SEV control reserves the page-offset bits except bit 0 (enable).
+        let reserved_mask = (hvdef::HV_PAGE_SIZE - 1) & !1;
+        context.rip = 0x517001 | reserved_mask;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
         context.rip = SNP_UNSAFE_VMSA_ALIGNMENT | 1;
         assert_eq!(snp_start_vp_vmsa_gpa(&context), None);
@@ -2310,67 +2966,41 @@ mod tests {
 
     #[test]
     fn encodes_ghcb_errors() {
-        let mut ghcb = x86defs::snp::GhcbPage::new_zeroed();
-        ghcb.save.valid_bitmap1 |= GHCB_SW_EXIT_CODE_VALID_BIT;
-        set_ghcb_error(&mut ghcb, GHCB_ERROR_INVALID_INPUT);
+        for reason in [
+            GHCB_ERROR_MISSING_VALID_BITMAP_BIT,
+            GHCB_ERROR_INVALID_INPUT,
+        ] {
+            let mut ghcb = x86defs::snp::GhcbPage::new_zeroed();
+            ghcb.save.valid_bitmap1 |= GHCB_SW_EXIT_CODE_VALID_BIT;
+            set_ghcb_error(&mut ghcb, reason);
 
-        assert_eq!(ghcb.save.sw_exit_info1, GHCB_ERROR_RESPONSE);
-        assert_eq!(ghcb.save.sw_exit_info2, GHCB_ERROR_INVALID_INPUT);
-        assert!(ghcb_exit_fields_are_valid(&ghcb));
-        assert!(ghcb_exit_info2_is_valid(&ghcb));
+            assert_eq!(ghcb.save.sw_exit_info1, GHCB_ERROR_RESPONSE);
+            assert_eq!(ghcb.save.sw_exit_info2, reason);
+            assert!(ghcb_exit_fields_are_valid(&ghcb));
+            assert!(ghcb_exit_info2_is_valid(&ghcb));
+        }
     }
 
     #[test]
-    fn builds_snp_host_access_flags() {
-        assert_eq!(snp_host_access_flags(0), Some(0));
-        assert_eq!(snp_host_access_flags(1), None);
-        assert_eq!(
-            snp_host_access_flags(3),
-            Some(
-                1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_ACQUIRE
-                    | 1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_READABLE
-                    | 1 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_WRITABLE
-            )
-        );
-        assert_eq!(snp_host_access_flags(2), None);
-    }
-
-    #[test]
-    fn parses_snp_gpa_ranges() {
-        let mut range = hvdef::hypercall::HvGpaRange(
-            hvdef::hypercall::HvGpaRangeExtended::new()
-                .with_additional_pages(2)
-                .with_gpa_page_number(0x1234)
-                .into_bits(),
-        );
-        assert_eq!(parse_snp_gpa_range(range).unwrap(), (0x1234, 3));
-
-        range = hvdef::hypercall::HvGpaRange(
-            hvdef::hypercall::HvGpaRangeExtendedLargePage::new()
-                .with_additional_pages(1)
-                .with_large_page(true)
-                .with_gpa_large_page_number(1)
-                .into_bits(),
-        );
-        assert_eq!(parse_snp_gpa_range(range).unwrap(), (0x200, 1024));
-
-        range = hvdef::hypercall::HvGpaRange(
-            hvdef::hypercall::HvGpaRangeExtendedLargePage::new()
-                .with_large_page(true)
-                .with_page_size(true)
-                .with_gpa_large_page_number(512)
-                .into_bits(),
-        );
-        assert_eq!(parse_snp_gpa_range(range).unwrap(), (512 * 512, 512 * 512));
-
-        range = hvdef::hypercall::HvGpaRange(
-            hvdef::hypercall::HvGpaRangeExtendedLargePage::new()
-                .with_large_page(true)
-                .with_page_size(true)
-                .with_gpa_large_page_number(1)
-                .into_bits(),
-        );
-        assert!(parse_snp_gpa_range(range).is_err());
+    fn validates_snp_gpa_attribute_range_count_independent_of_attributes() {
+        for adjust in [false, true] {
+            for memory_type in [0, 1] {
+                for host_visibility in 0..4 {
+                    for range_count in [0, 1, 29, 30, 31] {
+                        let mut info = hvdef::HvX64GpaAttributeInterceptMessage::new_zeroed();
+                        info.flags = hvdef::HvX64GpaAttributeInterceptMessageFlags::new()
+                            .with_adjust(adjust)
+                            .with_memory_type(memory_type)
+                            .with_host_visibility(host_visibility)
+                            .with_range_count(range_count);
+                        assert_eq!(
+                            attribute_ranges(&info).is_ok(),
+                            range_count == 1 || range_count == 29
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

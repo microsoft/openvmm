@@ -7,18 +7,20 @@
 #![forbid(unsafe_code)]
 
 mod buffers;
-mod protocol;
 pub mod resolver;
-mod rndisprot;
 mod rx_bufs;
 mod saved_state;
 mod test;
 
+// Re-export the shared wire modules from `netvsp_protocol` so existing
+// `crate::protocol` and `crate::rndisprot` paths keep resolving after the
+// extraction. All wire types are canonically defined in `netvsp_protocol`.
+pub use netvsp_protocol::protocol;
+pub use netvsp_protocol::rndisprot;
+
 use crate::buffers::GuestBuffers;
 use crate::protocol::VMS_SWITCH_RSS_MAX_SEND_INDIRECTION_TABLE_ENTRIES;
 use crate::protocol::Version;
-use crate::rndisprot::NDIS_HASH_FUNCTION_MASK;
-use crate::rndisprot::NDIS_RSS_PARAM_FLAG_DISABLE_RSS;
 use async_trait::async_trait;
 pub use buffers::BufferPool;
 use buffers::sub_allocation_size_for_mtu;
@@ -32,6 +34,7 @@ use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
 use guestmem::MemoryRead;
 use guestmem::MemoryWrite;
+use guestmem::ranges::GuestMemoryView;
 use guestmem::ranges::PagedRange;
 use guestmem::ranges::PagedRanges;
 use guestmem::ranges::PagedRangesReader;
@@ -131,17 +134,17 @@ const NETVSP_MAX_SUBCHANNELS_PER_VNIC: u16 = 64;
 // could get the "eth0" name. In provisioning scenarios, the scripts will make
 // assumptions about which interface should be used, with eth0 being the
 // default.
-#[cfg(not(test))]
-const VF_DEVICE_DELAY: Duration = Duration::from_secs(1);
-#[cfg(test)]
-const VF_DEVICE_DELAY: Duration = Duration::from_millis(100);
+const VF_DEVICE_DELAY: Duration = cfg_select! {
+    test => Duration::from_millis(100),
+    _ => Duration::from_secs(1),
+};
 
 // Linux guests are known to not act on link state change notifications if
 // they happen in quick succession.
-#[cfg(not(test))]
-const LINK_DELAY_DURATION: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const LINK_DELAY_DURATION: Duration = Duration::from_millis(333);
+const LINK_DELAY_DURATION: Duration = cfg_select! {
+    test => Duration::from_millis(333),
+    _ => Duration::from_secs(5),
+};
 
 #[derive(Default, PartialEq)]
 struct CoordinatorMessageUpdateType {
@@ -217,7 +220,7 @@ impl<T: RingMem + 'static + Sync> InspectTaskMut<Worker<T>> for NetQueue {
                 .merge(&state.state.stats);
             }
 
-            resp.field("packet_filter", worker.channel.packet_filter)
+            resp.field("packet_filter", worker.channel.packet_filter.into_bits())
                 .field(
                     "packet_size",
                     match worker.channel.packet_size {
@@ -471,7 +474,7 @@ struct NetChannel<T: RingMem> {
     pending_send_size: usize,
     restart: Option<CoordinatorMessage>,
     can_use_ring_size_opt: bool,
-    packet_filter: u32,
+    packet_filter: rndisprot::NdisPacketFilter,
 }
 
 // Use an enum to give the compiler more visibility into the packet size.
@@ -1110,6 +1113,7 @@ const RX_RESERVED_CONTROL_BUFFERS: u32 = 16;
 /// A network adapter.
 pub struct Nic {
     instance_id: Guid,
+    offer_order: Option<u64>,
     resources: DeviceResources,
     coordinator: TaskControl<CoordinatorState, Coordinator>,
     coordinator_send: Option<mpsc::Sender<CoordinatorMessage>>,
@@ -1119,6 +1123,7 @@ pub struct Nic {
 
 pub struct NicBuilder {
     virtual_function: Option<Box<dyn VirtualFunction>>,
+    offer_order: Option<u64>,
     limit_ring_buffer: bool,
     max_queues: u16,
     get_guest_os_id: Option<Box<dyn Fn() -> HvGuestOsId + Send + Sync>>,
@@ -1137,6 +1142,16 @@ impl NicBuilder {
 
     pub fn virtual_function(mut self, virtual_function: Box<dyn VirtualFunction>) -> Self {
         self.virtual_function = Some(virtual_function);
+        self
+    }
+
+    /// Sets the VMBus offer order for this NIC. Lower values sort first among
+    /// pending offers with the same interface ID; instance IDs break ties.
+    ///
+    /// The default is `None`, which sorts as `u64::MAX` and results in instance-ID
+    /// ordering.
+    pub fn offer_order(mut self, offer_order: u64) -> Self {
+        self.offer_order = Some(offer_order);
         self
     }
 
@@ -1230,6 +1245,7 @@ impl NicBuilder {
 
         Nic {
             instance_id,
+            offer_order: self.offer_order,
             resources: Default::default(),
             coordinator,
             coordinator_send: None,
@@ -1275,6 +1291,7 @@ impl Nic {
     pub fn builder() -> NicBuilder {
         NicBuilder {
             virtual_function: None,
+            offer_order: None,
             limit_ring_buffer: false,
             max_queues: !0,
             get_guest_os_id: None,
@@ -1306,6 +1323,7 @@ impl VmbusDevice for Nic {
                 data4: [0x91, 0x3f, 0xf2, 0xd2, 0xf9, 0x65, 0xed, 0xe],
             },
             subchannel_index: 0,
+            offer_order: self.offer_order,
             mnf_interrupt_latency: Some(Duration::from_micros(100)),
             ..Default::default()
         }
@@ -1560,7 +1578,7 @@ impl Nic {
 }
 
 struct RestoreCoordinatorState {
-    active_packet_filter: u32,
+    active_packet_filter: rndisprot::NdisPacketFilter,
 }
 
 impl Nic {
@@ -1599,7 +1617,7 @@ impl Nic {
                 num_queues,
                 active_packet_filter: restoring
                     .map(|r| r.active_packet_filter)
-                    .unwrap_or(rndisprot::NDIS_PACKET_TYPE_NONE),
+                    .unwrap_or_default(),
                 sleep_deadline: None,
             },
         );
@@ -1638,7 +1656,7 @@ impl Nic {
         mut control: RestoreControl<'_>,
         state: saved_state::SavedState,
     ) -> Result<(), NetRestoreError> {
-        let mut saved_packet_filter = 0u32;
+        let mut saved_packet_filter = rndisprot::NdisPacketFilter::new();
         if let Some(state) = state.open {
             let open = match &state.primary {
                 saved_state::Primary::Version => vec![true],
@@ -1728,7 +1746,9 @@ impl Nic {
                     } = ready;
 
                     // If saved state does not have a packet filter set, default to directed, multicast, and broadcast.
-                    saved_packet_filter = packet_filter.unwrap_or(rndisprot::NPROTO_PACKET_FILTER);
+                    saved_packet_filter = packet_filter
+                        .map(rndisprot::NdisPacketFilter::from)
+                        .unwrap_or(rndisprot::NPROTO_PACKET_FILTER);
 
                     let version = check_version(version)
                         .ok_or(NetRestoreError::UnsupportedVersion(version))?;
@@ -2012,7 +2032,7 @@ impl Nic {
                         tx_spread_sent: primary.tx_spread_sent,
                         guest_link_down: !primary.guest_link_up,
                         pending_link_action,
-                        packet_filter: Some(worker_0_packet_filter),
+                        packet_filter: Some(worker_0_packet_filter.into_bits()),
                         advertised_vf_serial_number: primary.advertised_vf_serial_number,
                     })
                 }
@@ -3586,11 +3606,12 @@ impl Adapter {
             }
             rndisprot::Oid::OID_GEN_CURRENT_PACKET_FILTER => writer.write(0u32.as_bytes())?,
             rndisprot::Oid::OID_GEN_MAC_OPTIONS => {
-                let options: u32 = rndisprot::MAC_OPTION_COPY_LOOKAHEAD_DATA
-                    | rndisprot::MAC_OPTION_TRANSFERS_NOT_PEND
-                    | rndisprot::MAC_OPTION_NO_LOOPBACK
-                    | rndisprot::MAC_OPTION_8021P_PRIORITY
-                    | rndisprot::MAC_OPTION_8021Q_VLAN;
+                let options = rndisprot::MacOptions::new()
+                    .with_copy_lookahead_data(true)
+                    .with_transfers_not_pend(true)
+                    .with_no_loopback(true)
+                    .with_priority_8021p(true)
+                    .with_vlan_8021q(true);
                 writer.write(options.as_bytes())?;
             }
             rndisprot::Oid::OID_GEN_MEDIA_CONNECT_STATUS => {
@@ -3598,9 +3619,9 @@ impl Adapter {
             }
             rndisprot::Oid::OID_GEN_MAXIMUM_SEND_PACKETS => writer.write(u32::MAX.as_bytes())?,
             rndisprot::Oid::OID_GEN_FRIENDLY_NAME => {
-                let name16: Vec<u16> = "Network Device".encode_utf16().collect();
+                let name16 = widestring::u16str!("Network Device").as_slice();
                 let mut name = rndisprot::FriendlyName::new_zeroed();
-                name.name[..name16.len()].copy_from_slice(&name16);
+                name.name[..name16.len()].copy_from_slice(name16);
                 writer.write(name.as_bytes())?
             }
             rndisprot::Oid::OID_802_3_PERMANENT_ADDRESS
@@ -3674,9 +3695,10 @@ impl Adapter {
                             size: rndisprot::NDIS_SIZEOF_RECEIVE_SCALE_CAPABILITIES_REVISION_2
                                 as u16,
                         },
-                        capabilities_flags: rndisprot::NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV4
-                            | rndisprot::NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV6
-                            | rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ,
+                        capabilities_flags: rndisprot::NdisRssCapabilities::new()
+                            .with_hash_function(rndisprot::NDIS_HASH_FUNCTION_TOEPLITZ)
+                            .with_hash_type_tcp_ipv4(true)
+                            .with_hash_type_tcp_ipv6(true),
                         number_of_interrupt_messages: 1,
                         number_of_receive_queues: self.max_queues.into(),
                         number_of_indirection_table_entries: if self.indirection_table_size != 0 {
@@ -3704,12 +3726,17 @@ impl Adapter {
         primary: &mut PrimaryChannelState,
         oid: rndisprot::Oid,
         reader: impl MemoryRead + Clone,
-    ) -> Result<(bool, Option<u32>), OidError> {
+    ) -> Result<(bool, Option<rndisprot::NdisPacketFilter>), OidError> {
         tracing::debug!(?oid, "oid set");
 
         let mut restart_endpoint = false;
         let mut packet_filter = None;
         match oid {
+            rndisprot::Oid::OID_GEN_CURRENT_LOOKAHEAD => {
+                let _: u32 = reader.clone().read_plain()?;
+                // NetVSP supplies the full packet in every receive indication, so the
+                // requested lookahead does not change behavior.
+            }
             rndisprot::Oid::OID_GEN_CURRENT_PACKET_FILTER => {
                 packet_filter = self.oid_set_packet_filter(reader)?;
             }
@@ -3758,9 +3785,7 @@ impl Adapter {
 
         let rss_was_enabled = primary.rss_state.is_some();
 
-        if ((params.flags & NDIS_RSS_PARAM_FLAG_DISABLE_RSS) != 0)
-            || ((params.hash_information & NDIS_HASH_FUNCTION_MASK) == 0)
-        {
+        if params.flags.disable_rss() || params.hash_information.hash_function() == 0 {
             primary.rss_state = None;
             return Ok(rss_was_enabled);
         }
@@ -3768,7 +3793,7 @@ impl Adapter {
         if params.hash_secret_key_size != 40 {
             return Err(OidError::InvalidInput("hash_secret_key_size"));
         }
-        if params.indirection_table_size % 4 != 0 || params.indirection_table_size == 0 {
+        if !params.indirection_table_size.is_multiple_of(4) || params.indirection_table_size == 0 {
             return Err(OidError::InvalidInput("indirection_table_size"));
         }
         let indirection_table_size =
@@ -3806,9 +3831,9 @@ impl Adapter {
     fn oid_set_packet_filter(
         &self,
         reader: impl MemoryRead + Clone,
-    ) -> Result<Option<u32>, OidError> {
-        let filter: rndisprot::RndisPacketFilterOidValue = reader.clone().read_plain()?;
-        tracing::debug!(filter, "set packet filter");
+    ) -> Result<Option<rndisprot::NdisPacketFilter>, OidError> {
+        let filter: rndisprot::NdisPacketFilter = reader.clone().read_plain()?;
+        tracing::debug!(filter = filter.into_bits(), "set packet filter");
         Ok(Some(filter))
     }
 
@@ -4036,7 +4061,7 @@ struct Coordinator {
     workers: Vec<TaskControl<NetQueue, Worker<GpadlRingMem>>>,
     buffers: Option<Arc<ChannelBuffers>>,
     num_queues: u16,
-    active_packet_filter: u32,
+    active_packet_filter: rndisprot::NdisPacketFilter,
     sleep_deadline: Option<Instant>,
 }
 
@@ -4128,7 +4153,7 @@ impl InspectTaskMut<Coordinator> for CoordinatorState {
                             .sensitivity_field(
                                 "packet_filter",
                                 SensitivityLevel::Safe,
-                                inspect::AsHex(worker.channel.packet_filter),
+                                inspect::AsHex(worker.channel.packet_filter.into_bits()),
                             );
                         });
                     }
@@ -4342,7 +4367,11 @@ impl Coordinator {
 
         // Best-effort attempt to coalesce any `RestartRequired` endpoint
         // action into this restart operation.
-        while let Some(action) = state.endpoint.wait_for_endpoint_action().now_or_never() {
+        loop {
+            stop.check()?;
+            let Some(action) = state.endpoint.wait_for_endpoint_action().now_or_never() else {
+                break;
+            };
             self.handle_endpoint_action(action).await;
         }
 
@@ -4791,6 +4820,11 @@ impl Coordinator {
                     .map(RxId)
                     .collect::<Vec<_>>();
 
+                // The guest reads the tag from the VLAN PPI.
+                let rx_offloads = net_backend::RxOffloadSupport {
+                    vlan_strip: true,
+                    ..Default::default()
+                };
                 let mut initial_rx = initial_rx.as_slice();
                 let mut range_start = 0;
                 let primary_queue_excluded = !active_queues.is_empty() && active_queues[0] != 0;
@@ -4802,6 +4836,7 @@ impl Coordinator {
                     // buffers.
                     queue_config.push(QueueConfig {
                         driver: Box::new(drivers[0].clone()),
+                        enabled_rx_offloads: rx_offloads,
                     });
                     per_queue_rx.push(Vec::new());
                     rx_buffers.push(RxBufferRange::new(
@@ -4837,6 +4872,7 @@ impl Coordinator {
                     let (this, rest) = initial_rx.split_at(end);
                     queue_config.push(QueueConfig {
                         driver: Box::new(drivers[queue_index as usize].clone()),
+                        enabled_rx_offloads: rx_offloads,
                     });
                     per_queue_rx.push(this.to_vec());
                     initial_rx = rest;
@@ -4967,14 +5003,20 @@ impl<T: RingMem + 'static> Worker<T> {
         // guest actions, or waiting for network packets to arrive) without
         // wrapping the wait on `stop.until_stopped`.
         loop {
+            stop.check()?;
             match &mut self.state {
                 WorkerState::Init(initializing) => {
                     assert_eq!(self.channel_idx, 0);
 
                     tracelimit::info_ratelimited!("network accepted");
 
+                    let check = stop.check_handle()?;
                     let (buffers, state) = stop
-                        .until_stopped(self.channel.initialize(initializing, self.mem.clone()))
+                        .until_stopped(self.channel.initialize(
+                            initializing,
+                            self.mem.clone(),
+                            &check,
+                        ))
                         .await??;
 
                     let state = ReadyState {
@@ -5116,9 +5158,11 @@ impl<T: 'static + RingMem> NetChannel<T> {
         &mut self,
         initializing: &mut Option<InitState>,
         mem: GuestMemory,
+        check: &task_control::StopCheck<'_>,
     ) -> Result<(ChannelBuffers, ActiveState), WorkerError> {
         let mut has_init_packet_arrived = false;
         loop {
+            check.check()?;
             if let Some(initializing) = &mut *initializing {
                 if Self::is_ready_to_initialize(initializing, false) || has_init_packet_arrived {
                     let recv_buffer = initializing.recv_buffer.take().unwrap();
@@ -5319,7 +5363,11 @@ impl<T: 'static + RingMem> NetChannel<T> {
                             });
                         }
                     }
-                    _ => unreachable!(),
+                    _ => {
+                        return Err(WorkerError::UnexpectedPacketOrder(
+                            PacketOrderError::InvalidPacketData,
+                        ));
+                    }
                 }
             }
         }
@@ -5331,6 +5379,10 @@ impl<T: 'static + RingMem> NetChannel<T> {
         ready_state: &mut ReadyState,
         queue_state: &mut QueueState,
     ) -> Result<CoordinatorMessage, WorkerError> {
+        if let Some(restart) = self.restart.take() {
+            return Ok(restart);
+        }
+        let check = stop.check_handle()?;
         let buffers = &ready_state.buffers;
         let state = &mut ready_state.state;
         let data = &mut ready_state.data;
@@ -5350,7 +5402,7 @@ impl<T: 'static + RingMem> NetChannel<T> {
 
         // If the packet filter has changed to allow rx packets, add any pended RxIds.
         if !state.pending_rx_packets.is_empty()
-            && self.packet_filter != rndisprot::NDIS_PACKET_TYPE_NONE
+            && self.packet_filter != rndisprot::NdisPacketFilter::new()
         {
             let (front, back) = state.pending_rx_packets.as_slices();
             queue_state.queue.rx_avail(&mut queue_state.pool, front);
@@ -5452,7 +5504,7 @@ impl<T: 'static + RingMem> NetChannel<T> {
                     queue_state.queue.as_mut(),
                     &mut queue_state.pool,
                 )?)
-                | self.process_ring_buffer(buffers, state, data, queue_state)?
+                | self.process_ring_buffer(buffers, state, data, queue_state, &check)?
                 | (!ring_full
                     && self.process_endpoint_tx(
                         state,
@@ -5470,6 +5522,12 @@ impl<T: 'static + RingMem> NetChannel<T> {
             // Process any outstanding control messages before sleeping in case
             // there are now suballocations available for use.
             self.process_control_messages(buffers, state)?;
+
+            // Finish a recorded coordinator handoff before a cancellable wait
+            // can leave the worker with a partially processed guest VF state.
+            if let Some(restart) = self.restart.take() {
+                return Ok(restart);
+            }
 
             // This should be the only await point waiting on network traffic or
             // guest actions. Wrap it in `stop.until_stopped` to allow
@@ -5581,9 +5639,9 @@ impl<T: 'static + RingMem> NetChannel<T> {
         state.stats.rx_packets_per_wake.add_sample(n as u64);
         state.stats.rx_vlan_packets.add(pool.take_rx_vlan_count());
 
-        if self.packet_filter == rndisprot::NDIS_PACKET_TYPE_NONE {
+        if self.packet_filter == rndisprot::NdisPacketFilter::new() {
             tracing::trace!(
-                packet_filter = self.packet_filter,
+                packet_filter = self.packet_filter.into_bits(),
                 "rx packets dropped due to packet filter"
             );
             // Pend the newly available RxIds until the packet filter is updated.
@@ -5727,6 +5785,7 @@ impl<T: 'static + RingMem> NetChannel<T> {
         state: &mut ActiveState,
         data: &mut ProcessingData,
         queue_state: &mut QueueState,
+        check: &task_control::StopCheck<'_>,
     ) -> Result<bool, WorkerError> {
         if !data.tx_segments.is_empty() {
             // There are still segments pending transmission. Skip polling the
@@ -5736,9 +5795,17 @@ impl<T: 'static + RingMem> NetChannel<T> {
         }
         let mut total_packets = 0;
         let mut did_some_work = false;
-        loop {
+        let cancelled = loop {
+            if self.restart.is_some() {
+                break None;
+            }
+            // Control packets can replenish TX credits inline, so the pool
+            // does not bound this loop.
+            if let Err(cancelled) = check.check() {
+                break Some(cancelled);
+            }
             if state.free_tx_packets.is_empty() {
-                break;
+                break None;
             }
             let packet = if let Some(packet) = self.try_next_packet(
                 buffers.send_buffer.as_ref(),
@@ -5747,7 +5814,7 @@ impl<T: 'static + RingMem> NetChannel<T> {
             )? {
                 packet
             } else {
-                break;
+                break None;
             };
 
             did_some_work = true;
@@ -5787,7 +5854,9 @@ impl<T: 'static + RingMem> NetChannel<T> {
                         .queue
                         .rx_avail(&mut queue_state.pool, &data.rx_done);
                 }
-                PacketData::SubChannelRequest(request) if state.primary.is_some() => {
+                PacketData::SubChannelRequest(request)
+                    if let Some(primary) = state.primary.as_mut() =>
+                {
                     let mut subchannel_count = 0;
                     // The number of requested subchannels has to stay below the maximum queue limit
                     // because one queue is always reserved for the primary channel. In other words,
@@ -5826,7 +5895,6 @@ impl<T: 'static + RingMem> NetChannel<T> {
                     )?;
 
                     if subchannel_count > 0 {
-                        let primary = state.primary.as_mut().unwrap();
                         primary.requested_num_queues = subchannel_count as u16 + 1;
                         primary.tx_spread_sent = false;
                         self.restart = Some(CoordinatorMessage::Restart { channel_idx: 0 });
@@ -5872,11 +5940,14 @@ impl<T: 'static + RingMem> NetChannel<T> {
                     ));
                 }
             }
-        }
+        };
         if total_packets > 0 && !self.transmit_segments(state, data, queue_state)? {
             state.stats.tx_stalled.increment();
         }
         state.stats.tx_packets_per_wake.add_sample(total_packets);
+        if let Some(cancelled) = cancelled {
+            return Err(cancelled.into());
+        }
         Ok(did_some_work)
     }
 

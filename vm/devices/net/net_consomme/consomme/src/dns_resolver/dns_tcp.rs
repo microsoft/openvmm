@@ -15,6 +15,7 @@ use super::DnsResponse;
 use super::build_servfail_response;
 use mesh_channel_core::Receiver;
 use std::io::IoSliceMut;
+use std::io::Read as _;
 use std::task::Context;
 use std::task::Poll;
 use std::task::ready;
@@ -331,17 +332,9 @@ impl DnsTcpHandler {
     /// Clears `response_buf` when fully drained so it can be reused for the next
     /// incoming request.
     fn drain_tx(&mut self, bufs: &mut [IoSliceMut<'_>]) -> usize {
-        let remaining = &self.response_buf[self.tx_offset..];
-        let mut written = 0;
-        for buf in bufs.iter_mut() {
-            let left = remaining.len() - written;
-            if left == 0 {
-                break;
-            }
-            let n = buf.len().min(left);
-            buf[..n].copy_from_slice(&remaining[written..written + n]);
-            written += n;
-        }
+        let written = (&self.response_buf[self.tx_offset..])
+            .read_vectored(bufs)
+            .expect("reading from a slice cannot fail");
         self.tx_offset += written;
         if self.tx_offset >= self.response_buf.len() {
             self.response_buf.clear();
@@ -375,6 +368,7 @@ mod tests {
     use crate::dns_resolver::build_query;
     use smoltcp::wire::DnsQueryType;
     use std::sync::Arc;
+    use test_with_tracing::test;
 
     /// A test DNS backend that echoes the query back as the response.
     struct EchoBackend;
@@ -478,6 +472,38 @@ mod tests {
             Poll::Ready(Err(e)) => panic!("unexpected error: {e}"),
             Poll::Pending => panic!("expected Ready"),
         }
+    }
+
+    #[test]
+    fn response_drains_across_reused_vectored_buffers_before_eof() {
+        let mut dns = DnsResolver::new_for_test(Arc::new(EchoBackend));
+        let mut handler = DnsTcpHandler::new(test_flow());
+        let frame = make_tcp_dns_message(&sample_query());
+        assert_eq!(handler.ingest(&[&frame], &mut dns).unwrap(), frame.len());
+        handler.set_guest_fin();
+
+        let mut first = [0; 1];
+        let mut second = [0; 3];
+        let mut bufs = [
+            IoSliceMut::new(&mut []),
+            IoSliceMut::new(&mut first),
+            IoSliceMut::new(&mut []),
+            IoSliceMut::new(&mut second),
+            IoSliceMut::new(&mut []),
+        ];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for expected in frame.chunks(4) {
+            match handler.poll_read(&mut cx, &mut bufs, &mut dns) {
+                Poll::Ready(Ok(n)) => assert_eq!(n, expected.len()),
+                other => panic!("expected response bytes, got {other:?}"),
+            }
+            assert_eq!(&bufs[1][..], &expected[..1]);
+            assert_eq!(&bufs[3][..expected.len() - 1], &expected[1..]);
+        }
+        assert!(matches!(
+            handler.poll_read(&mut cx, &mut bufs, &mut dns),
+            Poll::Ready(Ok(0))
+        ));
     }
 
     #[test]
@@ -617,13 +643,46 @@ mod tests {
                 // Exactly one answer.
                 assert_eq!(u16::from_be_bytes([buf[2 + 6], buf[2 + 7]]), 1);
                 // The A record RDATA appears in the response.
-                assert!(buf[2..2 + resp_len].windows(4).any(|w| w == [10, 0, 0, 9]));
+                assert!(
+                    buf[2..2 + resp_len]
+                        .array_windows::<4>()
+                        .any(|w| w == &[10, 0, 0, 9])
+                );
             }
             other => panic!("expected static response, got {other:?}"),
         }
 
         // The query was answered locally, not submitted to the backend.
         assert!(!handler.is_in_flight());
+    }
+
+    #[test]
+    fn static_aaaa_query_answered_over_tcp_without_data() {
+        let mut dns = DnsResolver::new_for_test(Arc::new(EchoBackend));
+        let mut handler = DnsTcpHandler::new(test_flow());
+        dns.add_static_record(StaticDnsRecord::A([10, 0, 0, 9]), "static.example")
+            .unwrap();
+
+        let query = build_query(0x4242, "static.example", DnsQueryType::Aaaa);
+        let msg = make_tcp_dns_message(&query);
+        assert_eq!(handler.ingest(&[&msg], &mut dns).unwrap(), msg.len());
+        assert!(!handler.is_in_flight());
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut buf = vec![0u8; 256];
+        match handler.poll_read(&mut cx, &mut [IoSliceMut::new(&mut buf)], &mut dns) {
+            Poll::Ready(Ok(n)) => {
+                assert_eq!(n, query.len() + 2);
+                assert_eq!(u16::from_be_bytes([buf[0], buf[1]]) as usize, query.len());
+                let response = &buf[2..n];
+                assert_eq!(&response[..2], &query[..2]);
+                assert_eq!(&response[2..4], &[0x85, 0x80]);
+                assert_eq!(&response[4..6], &[0, 1]);
+                assert_eq!(&response[6..12], &[0; 6]);
+                assert_eq!(&response[12..], &query[12..]);
+            }
+            other => panic!("expected empty NOERROR response, got {other:?}"),
+        }
     }
 
     #[test]

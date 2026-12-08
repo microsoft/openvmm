@@ -3,6 +3,7 @@
 
 //! Configuration for the VM worker.
 
+pub use serial_uart_resources::UartId;
 pub use smbios_defs::SmbiosBiosOverrides;
 pub use smbios_defs::SmbiosConfig;
 pub use smbios_defs::SmbiosSystemOverrides;
@@ -38,6 +39,9 @@ pub struct Config {
     pub pcie_generic_initiators: Vec<PcieGenericInitiatorConfig>,
     pub vpci_devices: Vec<VpciDeviceConfig>,
     pub numa: NumaTopology,
+    /// Disable persistent guest-memory locking while keeping CPU copies available.
+    /// Host-owned I/O buffers are not restricted.
+    pub disable_guest_memory_locking: bool,
     pub processor_topology: ProcessorTopologyConfig,
     pub hypervisor: HypervisorConfig,
     pub chipset: BaseChipsetManifest,
@@ -70,10 +74,9 @@ pub struct Config {
 
 pub const DEFAULT_GIC_DISTRIBUTOR_BASE: u64 = 0xFFFF_0000;
 // The KVM in-kernel vGICv3 requires the distributor and redistributor bases be 64KiB aligned.
-pub const DEFAULT_GIC_REDISTRIBUTORS_BASE: u64 = if cfg!(target_os = "linux") {
-    0xEFFF_0000
-} else {
-    0xEFFE_E000
+pub const DEFAULT_GIC_REDISTRIBUTORS_BASE: u64 = cfg_select! {
+    target_os = "linux" => 0xEFFF_0000,
+    _ => 0xEFFE_E000,
 };
 
 /// Base address of the guest-visible GIC v2m MSI frame (exposed via the MADT
@@ -108,6 +111,14 @@ pub const DEFAULT_GIC_NR_IRQS: u32 = 992;
 
 /// Default VMBus PPI (GIC INTID). PPI 2 = INTID 16 + 2 = 18.
 pub const DEFAULT_VMBUS_PPI: u32 = 18;
+
+/// Default IOAPIC interrupt for the ACPI power button on x86_64.
+pub const DEFAULT_ACPI_POWER_BUTTON_IRQ_X64: u32 = 10;
+/// Default GIC SPI index (INTID 39) for the ACPI power button on AArch64.
+///
+/// Firmware reserves INTIDs 35-38 for generation ID, battery, PMEM, and
+/// processor-idle events.
+pub const DEFAULT_ACPI_POWER_BUTTON_SPI_AARCH64: u32 = 7;
 
 /// How firmware tables are presented to the guest in Linux direct boot.
 ///
@@ -183,15 +194,21 @@ pub enum LoadMode {
         file: File,
         cmdline: String,
         vtl2_base_address: Vtl2BaseAddressType,
-        com_serial: Option<SerialInformation>,
+        com_serial: Option<UartId>,
+        personality: IgvmPersonality,
     },
     None,
 }
 
-#[derive(Debug, Clone, Copy, MeshPayload)]
-pub struct SerialInformation {
-    pub io_port: u16,
-    pub irq: u32,
+/// The firmware that an IGVM file contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, MeshPayload)]
+pub enum IgvmPersonality {
+    /// The OpenHCL paravisor, hosted in VTL2.
+    Openhcl,
+    /// UEFI firmware.
+    Uefi,
+    /// A Linux kernel.
+    LinuxDirect,
 }
 
 /// Different types to specify the base address for the VTL2 region of the IGVM
@@ -251,6 +268,8 @@ pub struct PcieRootComplexConfig {
     pub segment: u16,
     pub start_bus: u8,
     pub end_bus: u8,
+    /// Whether this root complex owns legacy PCI configuration I/O ports.
+    pub legacy_pci_config_io: bool,
     pub low_mmio: PcieMmioRangeConfig,
     pub high_mmio: PcieMmioRangeConfig,
     pub ports: Vec<PciePortConfig>,
@@ -282,7 +301,7 @@ pub struct PciePortConfig {
     /// error. Honored for both root-complex root ports and switch downstream
     /// ports.
     pub devfn: Option<u8>,
-    /// Enables PCIe hotplug capabilities for this port.
+    /// Advertises native PCIe slot hotplug capability.
     pub hotplug: bool,
     /// Optional ACS capability bitmask to expose on this port.
     pub acs_capabilities_supported: Option<u16>,
@@ -293,6 +312,9 @@ pub struct PciePortConfig {
     pub cxl: bool,
     /// Enables PASID support for functions downstream of this port.
     pub pasid: bool,
+    /// Routes hotplug through ACPI even if the port advertises native PCIe
+    /// hotplug capability. Only one root port per VM may use ACPI hotplug.
+    pub acpi_hotplug: bool,
 }
 
 #[derive(Debug, MeshPayload)]
@@ -407,6 +429,8 @@ pub enum PcieIommuConfig {
         accel: bool,
         /// Output address size (OAS) resolution policy.
         oas: SmmuOas,
+        /// SubstreamID width (SSIDSIZE) resolution policy.
+        ssidsize: SmmuSsidSize,
     },
     /// Intel VT-d for x86_64 guests.
     IntelVtd,
@@ -419,6 +443,17 @@ pub enum SmmuOas {
     /// sizing policy and its limits.
     Auto,
     /// Use a fixed OAS in bits (one of 32, 36, 40, 42, 44, 48, 52).
+    Fixed(u8),
+}
+
+/// SubstreamID width (SSIDSIZE) policy for an emulated SMMUv3.
+#[derive(Debug, MeshPayload, Clone, Copy)]
+pub enum SmmuSsidSize {
+    /// Disable substreams in software mode; under acceleration, adopt the
+    /// host's width before device start freezes the capabilities.
+    Auto,
+    /// Use a fixed width in bits (0..=20). Zero disables substreams.
+    /// Under acceleration, this cannot exceed the host's width.
     Fixed(u8),
 }
 
@@ -624,7 +659,10 @@ pub struct Vtl2Config {
 #[derive(Eq, PartialEq, Debug, Copy, Clone, MeshPayload)]
 pub enum IsolationType {
     Vbs,
-    Snp,
+    Snp {
+        /// Optional host-provided data included in SNP launch finish.
+        host_data: Option<[u8; 32]>,
+    },
     Cca,
 }
 
@@ -632,7 +670,7 @@ impl From<IsolationType> for virt::IsolationType {
     fn from(value: IsolationType) -> Self {
         match value {
             IsolationType::Vbs => Self::Vbs,
-            IsolationType::Snp => Self::Snp,
+            IsolationType::Snp { .. } => Self::Snp,
             IsolationType::Cca => Self::Cca,
         }
     }

@@ -9,7 +9,6 @@ rust-version.workspace = true
 [dependencies]
 get_resources.workspace = true
 
-cfg-if.workspace = true
 clap = { workspace = true, features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -18,6 +17,7 @@ parking_lot.workspace = true
 test_igvm_agent_lib.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+widestring.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Memory",
@@ -29,6 +29,9 @@ windows-sys = { workspace = true, features = [
 [build-dependencies]
 cc.workspace = true
 serde_json = { workspace = true, features = ["std"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+test_with_tracing.workspace = true
 
 [lints]
 workspace = true

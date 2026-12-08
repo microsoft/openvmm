@@ -35,6 +35,7 @@ use inspect::InspectMut;
 use inspect_counters::Counter;
 use pal_async::timer::Instant;
 use pal_async::timer::PolledTimer;
+use serial_16550_resources::COM_REGISTER_COUNT;
 use serial_16550_resources::MmioOrIoPort;
 use serial_core::SerialIo;
 use std::collections::VecDeque;
@@ -172,7 +173,7 @@ impl Serial16550 {
         wait_for_rts: bool,
         debugger_poll_timer: Option<PolledTimer>,
     ) -> Result<Self, ConfigurationError> {
-        let width = 8 * register_width as u64;
+        let width = u64::from(COM_REGISTER_COUNT) * u64::from(register_width);
         let (base_addr, io_region, mmio_region) = match base {
             MmioOrIoPort::Mmio(base) => {
                 if ![1, 2, 4, 8].contains(&register_width) {
@@ -343,7 +344,8 @@ impl Serial16550 {
             return None;
         }
         Some(Register(
-            ((addr & ((8 << self.register_shift) - 1)) >> self.register_shift) as u8,
+            ((addr & ((u64::from(COM_REGISTER_COUNT) << self.register_shift) - 1))
+                >> self.register_shift) as u8,
         ))
     }
 
@@ -369,7 +371,14 @@ impl Serial16550 {
             Register::ISR => self.state.read_isr(),
             Register::LCR => self.state.lcr.into(),
             Register::MCR => self.state.mcr.into(),
-            Register::LSR => self.state.read_lsr(),
+            Register::LSR => {
+                if !self.state.tx_buffer.is_empty()
+                    && let Some(waker) = self.poll_waker.clone()
+                {
+                    let _ = self.poll_tx(&mut Context::from_waker(&waker));
+                }
+                self.state.read_lsr()
+            }
             Register::MSR => self.state.read_msr(),
             Register::SPR => self.state.scratch,
             _ => return IoResult::Err(IoError::InvalidRegister),
@@ -1039,11 +1048,14 @@ mod tests {
     use serial_core::debugger::DebuggerRelay;
     use std::collections::VecDeque;
     use std::io;
+    use std::io::Read as _;
     use std::sync::Arc;
     use std::task::Waker;
     use test_with_tracing::test;
     use vmcore::line_interrupt::LineInterrupt;
 
+    #[derive(InspectMut)]
+    #[inspect(skip)]
     struct MockBackend {
         state: Arc<Mutex<MockState>>,
     }
@@ -1081,12 +1093,6 @@ mod tests {
         }
     }
 
-    impl InspectMut for MockBackend {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
-    }
-
     impl SerialIo for MockBackend {
         fn is_connected(&self) -> bool {
             true
@@ -1114,9 +1120,7 @@ mod tests {
             }
 
             let n = buf.len().min(state.rx.len());
-            for (dst, src) in buf.iter_mut().zip(state.rx.drain(..n)) {
-                *dst = src;
-            }
+            state.rx.read_exact(&mut buf[..n])?;
             if let Some(waker) = state.wait_waker.take() {
                 waker.wake();
             }

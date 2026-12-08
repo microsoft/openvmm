@@ -19,7 +19,7 @@ pub fn verify_stack_cookie() {
     // never came from a rust reference, and we're about to crash if the value
     // is bogus.
     unsafe {
-        let stack_ptr = core::ptr::addr_of!(STACK).cast::<u32>();
+        let stack_ptr = (&raw const STACK).cast::<u32>();
         if core::ptr::read(stack_ptr) != STACK_COOKIE {
             panic!("Stack was overrun - check for large variables");
         }

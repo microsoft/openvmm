@@ -153,6 +153,8 @@ pub(crate) enum ResourceCode {
     Tdx = 13520,
     #[value(name = "TDX_NO_HCL")]
     TdxNoHcl = 13521,
+    #[value(name = "OPENHCL")]
+    OpenHcl = 1,
 }
 
 #[derive(Args)]
@@ -387,6 +389,7 @@ fn parse_file_id(file_id: &str) -> Result<FileId, std::num::ParseIntError> {
         "TPM_NVRAM_BACKUP" => FileId::TPM_NVRAM_BACKUP,
         "EXTENDED_FILE_TABLE" => FileId::EXTENDED_FILE_TABLE,
         "TPM_185_NVRAM" => FileId::TPM_185_NVRAM,
+        "LSTORACCEL_CREDENTIAL_STORE" => FileId::LSTORACCEL_CREDENTIAL_STORE,
         v => FileId(v.parse::<u32>()?),
     })
 }

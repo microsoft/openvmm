@@ -6,17 +6,17 @@ let
          else if system == "aarch64-linux" then "aarch64"
          else "x86_64";
   hash = {
-    "aarch64" = "sha256-QYGeIE2g7SN+6aSB4x+8vHjueyF3KeK5vEJvjVaY4nw=";
-    "x86_64" = "sha256-agby67NnjZe5f3/pfohjBFzDSNYpmvNgPlQT+ZzVcTU=";
+    "aarch64" = "sha256-sUR/lk4j281J3elqpf7+Y1Vm1yPhZb5jAs8LDyaqc5Q=";
+    "x86_64" = "sha256-x6M/JyhKtbsyCLvdEdqwcBcWrgl7xPbW1C7ph1+18KE=";
   }.${arch};
 
 in stdenv.mkDerivation {
   pname = "openvmm-deps-${arch}";
-  version = "0.3.0-148";
+  version = "0.3.0-198";
 
   src = fetchzip {
     url =
-      "https://github.com/microsoft/openvmm-deps/releases/download/0.3.0-148/openvmm-deps.${arch}.0.3.0-148.tar.gz";
+      "https://github.com/microsoft/openvmm-deps/releases/download/0.3.0-198/openvmm-deps.${arch}.0.3.0-198.tar.gz";
     stripRoot = false;
     inherit hash;
   };

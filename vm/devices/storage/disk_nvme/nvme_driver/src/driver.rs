@@ -755,6 +755,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             .await?
         {
             Ok(s) => {
+                assert!(!self.fused_keepalive_device || s.allow_lazy_restore != Some(true));
                 let _e = span.entered();
                 tracing::info!(
                     namespaces = self
@@ -1048,7 +1049,8 @@ impl<D: DeviceBacking> NvmeDriver<D> {
         // back on once we run on devices with fixed interrupt assignment behavior.
         //
         // Interrupt vector 0 is shared between Admin queue and I/O queue #1.
-        let allow_lazy_restore = saved_state.worker_data.allow_lazy_restore.unwrap_or(false);
+        let allow_lazy_restore =
+            !fused_keepalive_device && saved_state.worker_data.allow_lazy_restore.unwrap_or(false);
         tracing::info!(allow_lazy_restore, ?pci_id, "io queue restore strategy");
 
         let mut max_seen_qid = 1;
@@ -1418,9 +1420,9 @@ impl<D: DeviceBacking> Drop for NvmeDriver<D> {
 }
 
 impl IoIssuers {
-    pub async fn get(&self, cpu: u32) -> Result<&Issuer, RequestError> {
+    pub async fn get(&self, cpu: u32) -> Result<Arc<Issuer>, RequestError> {
         if let Some(v) = self.per_cpu[cpu as usize].get() {
-            return Ok(&v.issuer);
+            return Ok(v.issuer.clone());
         }
 
         self.send
@@ -1428,10 +1430,11 @@ impl IoIssuers {
             .await
             .map_err(RequestError::Gone)?;
 
-        Ok(&self.per_cpu[cpu as usize]
+        Ok(self.per_cpu[cpu as usize]
             .get()
             .expect("issuer was set by rpc")
-            .issuer)
+            .issuer
+            .clone())
     }
 }
 
@@ -1978,7 +1981,7 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             io,
             qsize: worker_state.qsize,
             max_io_queues: worker_state.max_io_queues,
-            allow_lazy_restore: Some(true),
+            allow_lazy_restore: Some(false),
         })
     }
 }

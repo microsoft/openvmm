@@ -20,6 +20,7 @@ use mesh_protobuf::Protobuf;
 use mesh_protobuf::encoding::OptionField;
 use std::collections::VecDeque;
 use std::io;
+use std::io::Read as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -117,14 +118,7 @@ impl AsyncRead for ReadPipe {
                 return Poll::Pending;
             }
             let n = state.data.len().min(buf.len());
-            let (left, right) = state.data.as_slices();
-            if n > left.len() {
-                buf[..left.len()].copy_from_slice(left);
-                buf[left.len()..n].copy_from_slice(&right[..n - left.len()]);
-            } else {
-                buf[..n].copy_from_slice(&left[..n]);
-            }
-            state.data.drain(..n);
+            state.data.read_exact(&mut buf[..n])?;
             state.consumed_bytes += n as u32;
             if state.consumed_bytes >= self.quota_bytes / 2
                 || state.consumed_messages >= self.quota_messages / 2
@@ -422,6 +416,32 @@ mod tests {
     use futures_concurrency::future::TryJoin;
     use mesh_node::resource::SerializedMessage;
     use pal_async::async_test;
+    use std::collections::VecDeque;
+    use test_with_tracing::test;
+
+    #[async_test]
+    async fn test_read_spans_wrapped_queue() {
+        let (mut read, mut write) = pipe();
+        read.port.with_port_and_handler(|_, state| {
+            state.data = VecDeque::with_capacity(8);
+        });
+
+        write.write_all(b"abcdef").await.unwrap();
+        let mut prefix = [0; 4];
+        read.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"abcd");
+        write.write_all(b"ghijkl").await.unwrap();
+        read.port.with_port_and_handler(|_, state| {
+            assert!(!state.data.as_slices().1.is_empty());
+        });
+
+        let mut buf = [0; 5];
+        assert_eq!(read.read(&mut buf).await.unwrap(), 5);
+        assert_eq!(&buf, b"efghi");
+        let mut tail = [0; 3];
+        assert_eq!(read.read(&mut tail).await.unwrap(), 3);
+        assert_eq!(&tail, b"jkl");
+    }
 
     #[async_test]
     async fn test_pipe() {

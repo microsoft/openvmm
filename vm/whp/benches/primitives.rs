@@ -184,8 +184,8 @@ mod windows {
         let eb = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
 
         {
-            let an = ea as usize;
-            let bn = eb as usize;
+            let an = ea.addr();
+            let bn = eb.addr();
             std::thread::spawn(move || {
                 loop {
                     unsafe {
@@ -425,7 +425,7 @@ mod windows {
             .unwrap();
 
             let p = p.clone();
-            let event = event.map(|e| e as usize);
+            let event = event.map(|e| e.addr());
             std::thread::spawn(move || {
                 let vp = p.vp(0);
                 let mut runner = vp.runner();
@@ -433,15 +433,13 @@ mod windows {
                     let exit = runner.run().unwrap();
                     match exit.reason {
                         whp::ExitReason::Canceled => break,
-                        whp::ExitReason::MemoryAccess(_) if event.is_some() => {
+                        whp::ExitReason::MemoryAccess(_) if let Some(event) = event => {
                             vp.set_register(
                                 whp::Register64::Rip,
                                 exit.vp_context.Rip.wrapping_add(2) & 0xffffffff,
                             )
                             .unwrap();
-                            assert!(
-                                unsafe { SetEvent(event.unwrap() as *mut std::ffi::c_void) } != 0
-                            );
+                            assert!(unsafe { SetEvent(event as *mut std::ffi::c_void) } != 0);
                         }
                         _ => panic!("{:#x?}", exit),
                     }

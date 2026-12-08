@@ -25,6 +25,7 @@ impl MshvProcessor<'_> {
     where
         T: HvRegisterState<HvX64RegisterName, N>,
     {
+        self.partition.isolation.check_vp_state_supported()?;
         let mut assoc = regs.names().map(|name| HvRegisterAssoc {
             name: name.into(),
             pad: [0; 3],
@@ -45,6 +46,7 @@ impl MshvProcessor<'_> {
     where
         T: HvRegisterState<HvX64RegisterName, N>,
     {
+        self.partition.isolation.check_vp_state_supported()?;
         let mut regs = T::default();
         let mut assoc = regs.names().map(|name| HvRegisterAssoc {
             name: name.into(),
@@ -134,9 +136,9 @@ impl PageAlignedBuffer {
 
     fn new(len: usize) -> Self {
         let page_size = Self::page_size();
-        let layout =
-            std::alloc::Layout::from_size_align(len.next_multiple_of(page_size), page_size)
-                .unwrap();
+        let layout = std::alloc::Layout::from_size_align(len, page_size)
+            .unwrap()
+            .pad_to_align();
         // SAFETY: layout has non-zero size and page alignment.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         let Some(ptr) = NonNull::new(ptr) else {
@@ -217,6 +219,7 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn xsave(&mut self) -> Result<vp::Xsave, Self::Error> {
+        self.partition.isolation.check_vp_state_supported()?;
         let xsave = self.get_state(
             mshv_bindings::MSHV_VP_STATE_XSAVE,
             self.partition.caps.xsave.compact_len as usize,
@@ -228,11 +231,13 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_xsave(&mut self, value: &vp::Xsave) -> Result<(), Self::Error> {
+        self.partition.isolation.check_vp_state_supported()?;
         self.set_state(mshv_bindings::MSHV_VP_STATE_XSAVE, value.compact())?;
         Ok(())
     }
 
     fn apic(&mut self) -> Result<vp::Apic, Self::Error> {
+        self.partition.isolation.check_vp_state_supported()?;
         // Get the APIC base register.
         let mut assoc = [HvRegisterAssoc {
             name: HvX64RegisterName::ApicBase.into(),
@@ -253,6 +258,7 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_apic(&mut self, value: &vp::Apic) -> Result<(), Self::Error> {
+        self.partition.isolation.check_vp_state_supported()?;
         // Set the APIC base register first to set the APIC mode before
         // updating the APIC register state.
         self.runner
@@ -327,6 +333,14 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_tsc(&mut self, value: &vp::Tsc) -> Result<(), Self::Error> {
+        self.set_register_state(value)
+    }
+
+    fn tsc_deadline(&mut self) -> Result<vp::TscDeadline, Self::Error> {
+        self.get_register_state()
+    }
+
+    fn set_tsc_deadline(&mut self, value: &vp::TscDeadline) -> Result<(), Self::Error> {
         self.set_register_state(value)
     }
 
@@ -407,10 +421,63 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn nested_state(&mut self) -> Result<vp::NestedState, Self::Error> {
-        Err(ErrorInner::NotSupported.into())
+        Err(ErrorInner::NestedStateSaveUnsupported.into())
     }
 
     fn set_nested_state(&mut self, _value: &vp::NestedState) -> Result<(), Self::Error> {
-        Err(ErrorInner::NotSupported.into())
+        Err(ErrorInner::NestedStateRestoreUnsupported.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use super::ErrorInner;
+    use super::PageAlignedBuffer;
+    use crate::MshvIsolationState;
+    use crate::x86_64::snp::SnpPartitionState;
+    use test_with_tracing::test;
+
+    #[test]
+    fn test_check_vp_state_supported_rejects_isolated() {
+        assert!(MshvIsolationState::None.check_vp_state_supported().is_ok());
+        assert!(matches!(
+            MshvIsolationState::Snp(SnpPartitionState::new(false)).check_vp_state_supported(),
+            Err(Error(ErrorInner::IsolatedVpStateUnsupported))
+        ));
+    }
+
+    #[test]
+    fn test_page_aligned_buffer() {
+        let page_size = PageAlignedBuffer::page_size();
+        for (len, aligned_len) in [
+            (1, page_size),
+            (page_size - 1, page_size),
+            (page_size, page_size),
+            (page_size + 1, 2 * page_size),
+            (2 * page_size, 2 * page_size),
+            (2 * page_size + 1, 3 * page_size),
+        ] {
+            let mut buffer = PageAlignedBuffer::new(len);
+            assert_eq!(buffer.aligned_len(), aligned_len);
+            assert_eq!(buffer.layout.align(), page_size);
+            assert!(buffer.as_ptr().addr().is_multiple_of(page_size));
+            assert_eq!(buffer.as_bytes().len(), len);
+            assert!(buffer.as_bytes().iter().all(|&byte| byte == 0));
+            buffer.as_mut_bytes().fill(0xa5);
+            assert!(buffer.as_bytes().iter().all(|&byte| byte == 0xa5));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "LayoutError")]
+    fn test_page_aligned_buffer_size_overflow() {
+        let _ = PageAlignedBuffer::new(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "LayoutError")]
+    fn test_page_aligned_buffer_padding_overflow() {
+        let _ = PageAlignedBuffer::new(isize::MAX as usize);
     }
 }

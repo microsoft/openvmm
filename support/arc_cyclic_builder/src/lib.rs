@@ -102,12 +102,11 @@ impl<T> ArcCyclicBuilder<T> {
         // Construct the inner in the "uninitialized" state with a single
         // weak reference.
         // NOTE: `Box::new` is replaced with the `box` keyword in std
-        let uninit_ptr: NonNull<_> = Box::leak(Box::new(ArcInner {
+        let uninit_ptr = NonNull::from_mut(Box::leak(Box::new(ArcInner {
             strong: atomic::AtomicUsize::new(0),
             weak: atomic::AtomicUsize::new(1),
             data: mem::MaybeUninit::<T>::uninit(),
-        }))
-        .into();
+        })));
         let init_ptr: NonNull<ArcInner<T>> = uninit_ptr.cast();
 
         // SAFETY: equivalent of calling `Weak { ptr: init_ptr }`
@@ -131,7 +130,7 @@ impl<T> ArcCyclicBuilder<T> {
         // which has the same layout as std's.
         let strong = unsafe {
             let inner = self.init_ptr.as_ptr();
-            ptr::write(ptr::addr_of_mut!((*inner).data), data);
+            ptr::write(&raw mut (*inner).data, data);
 
             // The above write to the data field must be visible to any threads which
             // observe a non-zero strong count. Therefore we need at least "Release" ordering

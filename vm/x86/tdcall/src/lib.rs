@@ -6,10 +6,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "tracing")]
+use cvm_tracing::CVM_ALLOWED;
 use hvdef::hypercall::HypercallOutput;
 use memory_range::AlignedSubranges;
 use memory_range::MemoryRange;
 use thiserror::Error;
+use x86defs::tdx::DmarTarget;
 use x86defs::tdx::TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT;
 use x86defs::tdx::TdCallLeaf;
 use x86defs::tdx::TdCallResult;
@@ -26,8 +29,12 @@ use x86defs::tdx::TdgMemPageGpaAttr;
 use x86defs::tdx::TdgMemPageLevel;
 use x86defs::tdx::TdgMemPageReleaseRcx;
 use x86defs::tdx::TdgMemPageReleaseRcxResult;
+use x86defs::tdx::TdgTdiMmioAcceptR9;
+use x86defs::tdx::TdgTdiMmioAcceptRcx;
 use x86defs::tdx::TdgVmRdResult;
+use x86defs::tdx::TdiRdField;
 use x86defs::tdx::TdxExtendedFieldCode;
+use x86defs::tdx::TdxFunctionId;
 use x86defs::tdx::TdxGlaListInfo;
 
 /// Input to a tdcall. This is not defined in the TDX specification, but a
@@ -81,7 +88,35 @@ pub struct TdcallOutput {
 /// Trait to perform tdcalls used by this module.
 pub trait Tdcall {
     /// Perform a tdcall instruction with the specified inputs.
-    fn tdcall(&mut self, input: TdcallInput) -> TdcallOutput;
+    fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput;
+}
+
+/// Retry a tdcall indefinitely while its operand is busy.
+fn tdcall_retry_busy(call: &mut impl Tdcall, input: &TdcallInput) -> TdcallOutput {
+    #[cfg(feature = "tracing")]
+    const WARN_AFTER_BUSY_ATTEMPTS: usize = 64;
+
+    #[cfg(feature = "tracing")]
+    let mut busy_attempts = 0usize;
+    loop {
+        let output = call.tdcall(input);
+        if output.rax.code() != TdCallResultCode::OPERAND_BUSY {
+            return output;
+        }
+
+        #[cfg(feature = "tracing")]
+        {
+            busy_attempts = busy_attempts.saturating_add(1);
+            if busy_attempts == WARN_AFTER_BUSY_ATTEMPTS {
+                tracelimit::warn_ratelimited!(
+                    CVM_ALLOWED,
+                    ?input,
+                    busy_attempts,
+                    "TDCALL operand is busy; continuing to retry"
+                );
+            }
+        }
+    }
 }
 
 /// Perform a tdcall based Hypercall. This is done by issuing a TDG.VP.VMCALL.
@@ -105,7 +140,7 @@ pub fn tdcall_hypercall(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     if output.rax.code() != TdCallResultCode::SUCCESS {
         // This means something has gone horribly wrong with the TDX module, as
@@ -141,7 +176,7 @@ pub fn tdcall_rdmsr(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     // This assertion failing means something has gone horribly wrong with the
     // TDX module, as this call should always succeed with hypercall errors
@@ -186,7 +221,7 @@ pub fn tdcall_wrmsr(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     // This assertion failing means something has gone horribly wrong with the
     // TDX module, as this call should always succeed with hypercall errors
@@ -227,7 +262,7 @@ pub fn tdcall_io_out(
         r15: value as u64,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     // This assertion failing means something has gone horribly wrong with the
     // TDX module, as this call should always succeed with hypercall errors
@@ -273,7 +308,7 @@ pub fn tdcall_io_in(call: &mut impl Tdcall, port: u16, size: u8) -> Result<u32, 
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     // This assertion failing means something has gone horribly wrong with the
     // TDX module, as this call should always succeed with hypercall errors
@@ -294,6 +329,8 @@ pub fn tdcall_io_in(call: &mut impl Tdcall, port: u16, size: u8) -> Result<u32, 
 }
 
 /// Issue a TDG.MEM.PAGE.ACCEPT call.
+///
+/// Retries indefinitely on `OPERAND_BUSY`.
 pub fn tdcall_accept_pages(
     call: &mut impl Tdcall,
     gpa_page_number: u64,
@@ -324,7 +361,7 @@ pub fn tdcall_accept_pages(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = tdcall_retry_busy(call, &input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(()),
@@ -368,6 +405,8 @@ pub enum TdgPageReleaseError {
 }
 
 /// Issue a TDG.MEM.PAGE.RELEASE call
+///
+/// Retries indefinitely on `OPERAND_BUSY`.
 pub fn tdcall_release_page(
     call: &mut impl Tdcall,
     gpa_page_number: u64,
@@ -398,7 +437,7 @@ pub fn tdcall_release_page(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = tdcall_retry_busy(call, &input);
 
     let result_code = output.rax.code();
     let result_info = TdgMemPageReleaseRcxResult::from(output.rcx);
@@ -418,7 +457,6 @@ pub fn tdcall_release_page(
             expected_level: result_info.level(),
         }),
         TdCallResultCode::OPERAND_INVALID => Err(TdgPageReleaseError::Invalid(result_code)),
-        TdCallResultCode::OPERAND_BUSY => Err(TdgPageReleaseError::Busy(result_code)),
         val => Err(TdgPageReleaseError::Unknown(val)),
     }
 }
@@ -474,7 +512,7 @@ pub fn tdcall_page_attr_rd(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(TdgPageAttrRdResult {
@@ -509,7 +547,7 @@ pub fn tdcall_page_attr_wr(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = tdcall_retry_busy(call, &input);
 
     // TODO TDX: RCX and RDX also contain info that could be returned
 
@@ -534,12 +572,17 @@ fn set_page_attr(
                 let result =
                     tdcall_page_attr_rd(call, mapping.gpa_page_number() * x86defs::X64_PAGE_SIZE)
                         .unwrap();
-                assert_eq!(u64::from(mapping), result.mapping.into());
-                assert_eq!(attributes.l1(), result.attributes.l1());
-                assert_eq!(
-                    attributes.into_bits() & mask.with_reserved(0).into_bits(),
-                    result.attributes.into_bits() & mask.with_reserved(0).into_bits()
-                );
+
+                // TDX Connect gives MMIO pages different ATTR.WR/ATTR.RD rules,
+                // so their readback does not report what the write asked for.
+                if !result.mapping.mmio() {
+                    assert_eq!(u64::from(mapping), result.mapping.into());
+                    assert_eq!(attributes.l1(), result.attributes.l1());
+                    assert_eq!(
+                        attributes.into_bits() & mask.with_reserved(0).into_bits(),
+                        result.attributes.into_bits() & mask.with_reserved(0).into_bits()
+                    );
+                }
             }
 
             Ok(())
@@ -710,7 +753,7 @@ pub fn tdcall_map_gpa(
             r15: 0,
         };
 
-        let output = call.tdcall(input);
+        let output = call.tdcall(&input);
 
         // This assertion failing means something has gone horribly wrong with the
         // TDX module, as this call should always succeed with hypercall errors
@@ -762,7 +805,7 @@ pub fn tdcall_vp_wr(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(output.r8),
@@ -791,7 +834,7 @@ pub fn tdcall_vp_rd(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(output.r8),
@@ -827,7 +870,7 @@ pub fn tdcall_vm_wr(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(output.r8),
@@ -856,7 +899,7 @@ pub fn tdcall_sys_rd(call: &mut impl Tdcall, field_id: u64) -> Result<u64, TdCal
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(output.r8),
@@ -884,7 +927,7 @@ pub fn tdcall_vp_invgla(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(()),
@@ -918,7 +961,7 @@ pub fn tdcall_mr_report(call: &mut impl Tdcall, report: &mut TdReport) -> Result
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(()),
@@ -945,12 +988,174 @@ pub fn tdcall_vm_rd(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
     if output.rax.code() != TdCallResultCode::SUCCESS {
         return Err(output.rax);
     }
 
     Ok(output.r8)
+}
+
+/// Builds the [`TdcallInput`] shared by the TDX Connect guest-side leaves.
+///
+/// All of them take `GFUNCTION_ID` in RCX and leave R10-R15 zero, which the
+/// runtime (ioctl-based) tdcall path requires.
+fn tdi_input(
+    leaf: TdCallLeaf,
+    function_id: TdxFunctionId,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> TdcallInput {
+    TdcallInput {
+        leaf,
+        rcx: u32::from(function_id).into(),
+        rdx,
+        r8,
+        r9,
+        r10: 0,
+        r11: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+    }
+}
+
+/// Issue a TDG.TDI.RD call to read a field of a TDI's control structure.
+///
+/// `out_buf_gpa` is the GPA of a 4K private page receiving the hash for the
+/// `GET_TDISP_REPORT_HASH` and `GET_DEVICE_ATTESTATION_INFO_HASH` field codes,
+/// in which case the returned value is the hash length in bytes. It must be
+/// zero for every other field code, where the returned value is the field
+/// itself.
+///
+/// Note that a failure status is meaningful on its own: per the TDX Connect ABI
+/// EAS, a `GET_TDISP_STATE` read succeeds only while the TDI is bound, so
+/// `TDI_NOT_PRESENT`, `TDI_INVALID_METADATA`, and `TDI_INVALID_STATE` all
+/// report an unbound TDI rather than a malformed call.
+pub fn tdcall_tdi_rd(
+    call: &mut impl Tdcall,
+    function_id: TdxFunctionId,
+    field: TdiRdField,
+    out_buf_gpa: u64,
+) -> Result<u64, TdCallResult> {
+    #[cfg(feature = "tracing")]
+    tracing::trace!(?function_id, ?field, out_buf_gpa, "tdcall_tdi_rd");
+
+    let output = call.tdcall(&tdi_input(
+        TdCallLeaf::TDI_RD,
+        function_id,
+        field.0,
+        out_buf_gpa,
+        0,
+    ));
+
+    match output.rax.code() {
+        TdCallResultCode::SUCCESS => Ok(output.rcx),
+        _ => Err(output.rax),
+    }
+}
+
+/// Issue a TDG.TDI.START call to authorize starting a TDI's interface.
+///
+/// `exp_bind_session` is the bind session ID the TD expects the TDI to still be
+/// on, previously read with
+/// [`tdcall_tdi_rd`]`(.., TdiRdField::GET_BIND_SESSION_ID, 0)`.
+pub fn tdcall_tdi_start(
+    call: &mut impl Tdcall,
+    function_id: TdxFunctionId,
+    exp_bind_session: u64,
+) -> Result<(), TdCallResult> {
+    #[cfg(feature = "tracing")]
+    tracing::trace!(?function_id, exp_bind_session, "tdcall_tdi_start");
+
+    let output = call.tdcall(&tdi_input(
+        TdCallLeaf::TDI_START,
+        function_id,
+        exp_bind_session,
+        0,
+        0,
+    ));
+
+    match output.rax.code() {
+        TdCallResultCode::SUCCESS => Ok(()),
+        _ => Err(output.rax),
+    }
+}
+
+/// Issue a TDG.DMAR.ACCEPT call to accept a TDI's DMA remapping entry, allowing
+/// the device to DMA into the TD's private memory.
+pub fn tdcall_dmar_accept(
+    call: &mut impl Tdcall,
+    function_id: TdxFunctionId,
+    target: DmarTarget,
+) -> Result<(), TdCallResult> {
+    #[cfg(feature = "tracing")]
+    tracing::trace!(?function_id, ?target, "tdcall_dmar_accept");
+
+    let output = call.tdcall(&tdi_input(
+        TdCallLeaf::DMAR_ACCEPT,
+        function_id,
+        target.into(),
+        0,
+        0,
+    ));
+
+    match output.rax.code() {
+        TdCallResultCode::SUCCESS => Ok(()),
+        _ => Err(output.rax),
+    }
+}
+
+/// Issue a TDG.TDI.MMIO.ACCEPT call to accept a sub-range of a TDI's MMIO into
+/// the TD's private address space.
+///
+/// `mmio_range_idx` is the MMIO range index from the device interface report,
+/// i.e. which of the TDI's ranges `gpa_base_and_level` falls in.
+///
+/// The leaf is interruptible and architecturally returns how much of the range
+/// is left in R9 so the caller can resume. The runtime tdcall path cannot read
+/// R9 back (`struct mshv_tdcall` only surfaces R10/R11 as outputs), so callers
+/// on that path must pass a `range` of a single page and drive their own
+/// cursor. Once the R9 output is plumbed through the ioctl this helper should
+/// return the remaining range instead.
+pub fn tdcall_tdi_mmio_accept(
+    call: &mut impl Tdcall,
+    function_id: TdxFunctionId,
+    gpa_base_and_level: TdgTdiMmioAcceptRcx,
+    mmio_range_idx: u16,
+    range: TdgTdiMmioAcceptR9,
+) -> Result<(), TdCallResult> {
+    #[cfg(feature = "tracing")]
+    tracing::trace!(
+        ?function_id,
+        ?gpa_base_and_level,
+        mmio_range_idx,
+        ?range,
+        "tdcall_tdi_mmio_accept"
+    );
+
+    // Unlike the other Connect leaves, this one takes the GPA in RCX and the
+    // function id in R8.
+    let output = call.tdcall(&TdcallInput {
+        leaf: TdCallLeaf::TDI_MMIO_ACCEPT,
+        rcx: gpa_base_and_level.into(),
+        rdx: mmio_range_idx.into(),
+        r8: u32::from(function_id).into(),
+        r9: range.into(),
+        r10: 0,
+        r11: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+    });
+
+    match output.rax.code() {
+        TdCallResultCode::SUCCESS => Ok(()),
+        _ => Err(output.rax),
+    }
 }
 
 /// Outcome of a per-page TDCall operation.
@@ -996,4 +1201,426 @@ fn for_each_tdcall_page<E>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+    use x86defs::tdx::TdispInterfaceState;
+
+    struct PageOperationTdcall {
+        leaf: TdCallLeaf,
+        rcx: u64,
+        busy_calls: usize,
+        calls: usize,
+        final_status: TdCallResultCode,
+        result_info: u64,
+    }
+
+    impl Tdcall for PageOperationTdcall {
+        fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput {
+            assert_eq!(input.leaf, self.leaf);
+            assert_eq!(input.rcx, self.rcx);
+            assert_eq!(input.rdx, 0);
+            assert_eq!(input.r8, 0);
+            assert_eq!(input.r9, 0);
+            assert_eq!(input.r10, 0);
+            assert_eq!(input.r11, 0);
+            assert_eq!(input.r12, 0);
+            assert_eq!(input.r13, 0);
+            assert_eq!(input.r14, 0);
+            assert_eq!(input.r15, 0);
+
+            self.calls += 1;
+            TdcallOutput {
+                rax: TdCallResult::new().with_code(if self.calls <= self.busy_calls {
+                    TdCallResultCode::OPERAND_BUSY
+                } else {
+                    self.final_status
+                }),
+                rcx: self.result_info,
+                rdx: 0,
+                r8: 0,
+                r10: 0,
+                r11: 0,
+            }
+        }
+    }
+
+    #[test]
+    fn page_accept_retries_busy() {
+        for as_large_page in [false, true] {
+            for busy_calls in [0, 63, 64, 65, 4096] {
+                for final_status in [
+                    TdCallResultCode::SUCCESS,
+                    TdCallResultCode::OPERAND_INVALID,
+                    TdCallResultCode::PAGE_SIZE_MISMATCH,
+                ] {
+                    let mut call = PageOperationTdcall {
+                        leaf: TdCallLeaf::MEM_PAGE_ACCEPT,
+                        rcx: 0x200_0000 | u64::from(as_large_page),
+                        busy_calls,
+                        calls: 0,
+                        final_status,
+                        result_info: 0,
+                    };
+                    let result = tdcall_accept_pages(&mut call, 0x2000, as_large_page);
+                    let expected = match final_status {
+                        TdCallResultCode::SUCCESS => Ok(()),
+                        val => Err(val),
+                    };
+                    assert_eq!(result, expected);
+                    assert_eq!(call.calls, busy_calls + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn page_release_retries_busy() {
+        for as_large_page in [false, true] {
+            for busy_calls in [0, 63, 64, 65, 4096] {
+                for final_status in [
+                    TdCallResultCode::SUCCESS,
+                    TdCallResultCode::EPT_ENTRY_FREE,
+                    TdCallResultCode::EPT_ENTRY_STATE_INCORRECT,
+                    TdCallResultCode::PAGE_SIZE_MISMATCH,
+                    TdCallResultCode::OPERAND_INVALID,
+                    TdCallResultCode::PAGE_ALREADY_ACCEPTED,
+                ] {
+                    let mut call = PageOperationTdcall {
+                        leaf: TdCallLeaf::MEM_PAGE_RELEASE,
+                        rcx: 0x200_0000 | u64::from(as_large_page),
+                        busy_calls,
+                        calls: 0,
+                        final_status,
+                        result_info: TdgMemPageReleaseRcxResult::new()
+                            .with_level(TdgMemPageLevel::Size4k)
+                            .with_pending(true)
+                            .with_mmio(true)
+                            .into(),
+                    };
+                    let result = tdcall_release_page(&mut call, 0x2000, as_large_page);
+                    match (final_status, result) {
+                        (TdCallResultCode::SUCCESS, Ok(())) => {}
+                        (
+                            TdCallResultCode::EPT_ENTRY_FREE,
+                            Err(TdgPageReleaseError::NotAllocated(code)),
+                        )
+                        | (
+                            TdCallResultCode::OPERAND_INVALID,
+                            Err(TdgPageReleaseError::Invalid(code)),
+                        )
+                        | (
+                            TdCallResultCode::PAGE_ALREADY_ACCEPTED,
+                            Err(TdgPageReleaseError::Unknown(code)),
+                        ) => assert_eq!(code, final_status),
+                        (
+                            TdCallResultCode::EPT_ENTRY_STATE_INCORRECT,
+                            Err(TdgPageReleaseError::EntryStateInvalid {
+                                result,
+                                pending,
+                                mmio,
+                            }),
+                        ) => {
+                            assert_eq!(result, final_status);
+                            assert!(pending);
+                            assert!(mmio);
+                        }
+                        (
+                            TdCallResultCode::PAGE_SIZE_MISMATCH,
+                            Err(TdgPageReleaseError::PageSizeMismatch {
+                                result,
+                                expected_level,
+                            }),
+                        ) => {
+                            assert_eq!(result, final_status);
+                            assert_eq!(expected_level, TdgMemPageLevel::Size4k);
+                        }
+                        (status, result) => panic!("unexpected result {result:?} for {status:?}"),
+                    }
+                    assert_eq!(call.calls, busy_calls + 1);
+                }
+            }
+        }
+    }
+
+    struct AttrWriteTdcall {
+        busy_calls: usize,
+        calls: usize,
+        final_status: TdCallResultCode,
+    }
+
+    impl Tdcall for AttrWriteTdcall {
+        fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput {
+            assert_eq!(input.leaf, TdCallLeaf::MEM_PAGE_ATTR_WR);
+            assert_eq!(input.rcx, 0x2000);
+            assert_eq!(input.rdx, 0x800f_0000);
+            assert_eq!(input.r8, 0x000f_0000);
+            assert_eq!(input.r9, 0);
+            assert_eq!(input.r10, 0);
+            assert_eq!(input.r11, 0);
+            assert_eq!(input.r12, 0);
+            assert_eq!(input.r13, 0);
+            assert_eq!(input.r14, 0);
+            assert_eq!(input.r15, 0);
+
+            self.calls += 1;
+            TdcallOutput {
+                rax: TdCallResult::new().with_code(if self.calls <= self.busy_calls {
+                    TdCallResultCode::OPERAND_BUSY
+                } else {
+                    self.final_status
+                }),
+                rcx: 0,
+                rdx: 0,
+                r8: 0,
+                r10: 0,
+                r11: 0,
+            }
+        }
+    }
+
+    #[test]
+    fn page_attr_wr_retries_busy() {
+        for (busy_calls, final_status, expected, expected_calls) in [
+            (0, TdCallResultCode::SUCCESS, Ok(()), 1),
+            (63, TdCallResultCode::SUCCESS, Ok(()), 64),
+            (64, TdCallResultCode::SUCCESS, Ok(()), 65),
+            (65, TdCallResultCode::SUCCESS, Ok(()), 66),
+            (4096, TdCallResultCode::SUCCESS, Ok(()), 4097),
+            (
+                0,
+                TdCallResultCode::OPERAND_INVALID,
+                Err(TdCallResultCode::OPERAND_INVALID),
+                1,
+            ),
+            (
+                2,
+                TdCallResultCode::PAGE_SIZE_MISMATCH,
+                Err(TdCallResultCode::PAGE_SIZE_MISMATCH),
+                3,
+            ),
+            (
+                64,
+                TdCallResultCode::OPERAND_INVALID,
+                Err(TdCallResultCode::OPERAND_INVALID),
+                65,
+            ),
+        ] {
+            let mut call = AttrWriteTdcall {
+                busy_calls,
+                calls: 0,
+                final_status,
+            };
+            let result = tdcall_page_attr_wr(
+                &mut call,
+                TdgMemPageAttrWriteRcx::from(0x2000),
+                TdgMemPageGpaAttr::from(0x800f_0000),
+                TdgMemPageAttrWriteR8::from(0x000f_0000),
+            );
+            assert_eq!(result, expected);
+            assert_eq!(call.calls, expected_calls);
+        }
+    }
+
+    /// A [`Tdcall`] that records the input it was handed and replays a canned
+    /// output, so the tests can assert on register encoding without a TDX host.
+    struct RecordingTdcall {
+        input: Option<TdcallInput>,
+        rax: TdCallResultCode,
+        rcx: u64,
+    }
+
+    impl RecordingTdcall {
+        fn new(rax: TdCallResultCode) -> Self {
+            Self {
+                input: None,
+                rax,
+                rcx: 0,
+            }
+        }
+
+        fn with_rcx(mut self, rcx: u64) -> Self {
+            self.rcx = rcx;
+            self
+        }
+
+        /// The recorded input, panicking if no tdcall was issued.
+        fn input(&self) -> &TdcallInput {
+            self.input.as_ref().expect("no tdcall was issued")
+        }
+    }
+
+    impl Tdcall for RecordingTdcall {
+        fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput {
+            // The runtime path only supports one tdcall per marshalled ioctl,
+            // so a helper issuing more than one would be a bug.
+            assert!(self.input.is_none(), "more than one tdcall issued");
+
+            // The runtime path asserts these are zero before marshalling; catch
+            // a violation here rather than as a panic on a live TD.
+            assert_eq!(input.r10, 0);
+            assert_eq!(input.r11, 0);
+            assert_eq!(input.r12, 0);
+            assert_eq!(input.r13, 0);
+            assert_eq!(input.r14, 0);
+            assert_eq!(input.r15, 0);
+
+            self.input = Some(TdcallInput {
+                leaf: input.leaf,
+                rcx: input.rcx,
+                rdx: input.rdx,
+                r8: input.r8,
+                r9: input.r9,
+                r10: input.r10,
+                r11: input.r11,
+                r12: input.r12,
+                r13: input.r13,
+                r14: input.r14,
+                r15: input.r15,
+            });
+
+            TdcallOutput {
+                rax: TdCallResult::new().with_code(self.rax),
+                rcx: self.rcx,
+                rdx: 0,
+                r8: 0,
+                r10: 0,
+                r11: 0,
+            }
+        }
+    }
+
+    fn test_function_id() -> TdxFunctionId {
+        TdxFunctionId::new().with_requester_id(0x1a2b)
+    }
+
+    #[test]
+    fn tdi_rd_encoding() {
+        let mut call =
+            RecordingTdcall::new(TdCallResultCode::SUCCESS).with_rcx(TdispInterfaceState::RUN.0);
+
+        let value = tdcall_tdi_rd(
+            &mut call,
+            test_function_id(),
+            TdiRdField::GET_TDISP_STATE,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(TdispInterfaceState(value), TdispInterfaceState::RUN);
+        let input = call.input();
+        assert_eq!(input.leaf, TdCallLeaf::TDI_RD);
+        assert_eq!(input.rcx, 0x1a2b);
+        assert_eq!(input.rdx, TdiRdField::GET_TDISP_STATE.0);
+        assert_eq!(input.r8, 0);
+    }
+
+    #[test]
+    fn tdi_rd_reports_failure_status() {
+        let mut call = RecordingTdcall::new(TdCallResultCode::TDI_NOT_PRESENT);
+
+        let err = tdcall_tdi_rd(
+            &mut call,
+            test_function_id(),
+            TdiRdField::GET_TDISP_VERSION,
+            0,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code(), TdCallResultCode::TDI_NOT_PRESENT);
+    }
+
+    #[test]
+    fn tdi_rd_passes_out_buf() {
+        let mut call = RecordingTdcall::new(TdCallResultCode::SUCCESS).with_rcx(48);
+
+        let len = tdcall_tdi_rd(
+            &mut call,
+            test_function_id(),
+            TdiRdField::GET_TDISP_REPORT_HASH,
+            0x4000,
+        )
+        .unwrap();
+
+        assert_eq!(len, 48);
+        assert_eq!(call.input().r8, 0x4000);
+    }
+
+    #[test]
+    fn function_id_encodes_segment() {
+        let function_id = TdxFunctionId::new()
+            .with_requester_id(0x1a2b)
+            .with_requester_segment(0x7)
+            .with_segment_valid(true);
+
+        let mut call = RecordingTdcall::new(TdCallResultCode::SUCCESS);
+        tdcall_tdi_rd(&mut call, function_id, TdiRdField::GET_TDISP_VERSION, 0).unwrap();
+
+        // segment_valid in bit 24, segment in bits 23:16, requester id in 15:0.
+        assert_eq!(call.input().rcx, 0x0107_1a2b);
+    }
+
+    #[test]
+    fn tdi_start_encoding() {
+        let mut call = RecordingTdcall::new(TdCallResultCode::SUCCESS);
+
+        tdcall_tdi_start(&mut call, test_function_id(), 0xfeed).unwrap();
+
+        let input = call.input();
+        assert_eq!(input.leaf, TdCallLeaf::TDI_START);
+        assert_eq!(input.rcx, 0x1a2b);
+        assert_eq!(input.rdx, 0xfeed);
+    }
+
+    #[test]
+    fn dmar_accept_encoding() {
+        let mut call = RecordingTdcall::new(TdCallResultCode::SUCCESS);
+
+        tdcall_dmar_accept(
+            &mut call,
+            test_function_id(),
+            DmarTarget::new().with_vm_idx(0),
+        )
+        .unwrap();
+
+        let input = call.input();
+        assert_eq!(input.leaf, TdCallLeaf::DMAR_ACCEPT);
+        assert_eq!(input.rcx, 0x1a2b);
+        assert_eq!(input.rdx, 0);
+        assert_eq!(input.r8, 0);
+    }
+
+    #[test]
+    fn tdi_mmio_accept_encoding() {
+        let mut call = RecordingTdcall::new(TdCallResultCode::SUCCESS);
+
+        tdcall_tdi_mmio_accept(
+            &mut call,
+            test_function_id(),
+            TdgTdiMmioAcceptRcx::new()
+                .with_level(TdgMemPageLevel::Size4k)
+                .with_gpa_page_number(0x8000),
+            2,
+            TdgTdiMmioAcceptR9::new()
+                .with_range_size(1)
+                .with_range_offset(3),
+        )
+        .unwrap();
+
+        let input = call.input();
+        assert_eq!(input.leaf, TdCallLeaf::TDI_MMIO_ACCEPT);
+        // The GPA goes in RCX and the function id in R8 for this leaf, unlike
+        // the other Connect leaves.
+        assert_eq!(
+            TdgTdiMmioAcceptRcx::from(input.rcx).gpa_page_number(),
+            0x8000
+        );
+        assert_eq!(input.rdx, 2);
+        assert_eq!(input.r8, 0x1a2b);
+        assert_eq!(TdgTdiMmioAcceptR9::from(input.r9).range_size(), 1);
+        assert_eq!(TdgTdiMmioAcceptR9::from(input.r9).range_offset(), 3);
+    }
 }

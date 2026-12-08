@@ -19,8 +19,8 @@
 use super::vm_loaders::igvm::Vtl2MemoryLayoutRequest;
 use anyhow::Context;
 use anyhow::bail;
-use cxl_spec::spec::CXL_HOST_BRIDGE_COMPONENT_REGISTERS_SIZE_BYTES;
-use cxl_spec::spec::CXL_HPA_ALIGNMENT;
+use cxl_spec::CXL_HOST_BRIDGE_COMPONENT_REGISTERS_SIZE_BYTES;
+use cxl_spec::CXL_HPA_ALIGNMENT;
 use memory_range::MemoryRange;
 use openvmm_defs::config::PcieIommuConfig;
 use openvmm_defs::config::PcieMmioRangeConfig;
@@ -72,6 +72,8 @@ pub(super) struct ResolvedMemoryLayout {
     /// 4 KiB, indexed from the start of the region. `EMPTY` when no
     /// virtio-mmio devices are configured.
     pub virtio_mmio_region: MemoryRange,
+    /// MMIO page for the ACPI PCIe event device, if configured.
+    pub pcie_hotplug_mmio: Option<MemoryRange>,
     /// Resolved chipset MMIO ranges.
     pub chipset_mmio: ChipsetMmioRanges,
     /// Resolved VTL2 framebuffer GPA base. `None` when VTL2 graphics is not
@@ -127,6 +129,8 @@ pub(super) struct MemoryLayoutInput<'a> {
     /// Number of virtio-mmio device slots to allocate in 32-bit MMIO space.
     /// A single contiguous region of `count * 4 KiB` is allocated.
     pub virtio_mmio_count: usize,
+    /// Whether to allocate a page for the ACPI PCIe event device.
+    pub pcie_hotplug: bool,
     /// Place PCIe ECAM below 4 GiB for x86 guests that cannot use high ECAM.
     pub pcie_ecam_below_4gb: bool,
     /// Optional IGVM VTL2 private-memory request. This is allocated after all
@@ -146,11 +150,12 @@ pub(super) struct MemoryLayoutInput<'a> {
     pub physical_address_size: u8,
 }
 
-/// Architectural reserved zone for x86_64: LAPIC, IOAPIC, battery, TPM.
-const ARCH_RESERVED_X86_64: MemoryRange = MemoryRange::new(0xFE00_0000..0x1_0000_0000);
-
-/// Architectural reserved zone for aarch64: GIC, PL011, battery.
-const ARCH_RESERVED_AARCH64: MemoryRange = MemoryRange::new(0xEF00_0000..0x1_0000_0000);
+/// Architectural reserved zone: LAPIC, IOAPIC, battery, TPM on x86_64;
+/// GIC, PL011, battery on aarch64.
+const ARCH_RESERVED: MemoryRange = cfg_select! {
+    guest_arch = "x86_64" => MemoryRange::new(0xFE00_0000..0x1_0000_0000),
+    guest_arch = "aarch64" => MemoryRange::new(0xEF00_0000..0x1_0000_0000),
+};
 
 pub(super) fn resolve_memory_layout(
     input: MemoryLayoutInput<'_>,
@@ -184,15 +189,10 @@ pub(super) fn resolve_memory_layout(
         builder.reserve("low-ram-gap", MemoryRange::new(0..input.ram_start_address));
     }
 
-    let arch_reserved = if cfg!(guest_arch = "x86_64") {
-        ARCH_RESERVED_X86_64
-    } else {
-        ARCH_RESERVED_AARCH64
-    };
     let four_gb = 4 * GB;
     let low_mmio_size = u64::from(input.layout.chipset_low_mmio_size)
         .next_multiple_of(0x1000)
-        .max(arch_reserved.len());
+        .max(ARCH_RESERVED.len());
     let chipset_low_mmio = MemoryRange::new(four_gb - low_mmio_size..four_gb);
     builder.fixed("chipset-low-mmio", chipset_low_mmio);
 
@@ -364,6 +364,17 @@ pub(super) fn resolve_memory_layout(
                 Placement::Mmio32,
             );
         }
+    }
+
+    let mut pcie_hotplug_mmio = MemoryRange::EMPTY;
+    if input.pcie_hotplug {
+        builder.request(
+            "acpi-pcie-hotplug",
+            &mut pcie_hotplug_mmio,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Placement::Mmio32,
+        );
     }
 
     // RAM request order is part of the NUMA compatibility contract: the first
@@ -543,6 +554,7 @@ pub(super) fn resolve_memory_layout(
         memory_layout,
         pcie_root_complex_ranges,
         virtio_mmio_region,
+        pcie_hotplug_mmio: input.pcie_hotplug.then_some(pcie_hotplug_mmio),
         chipset_mmio: ChipsetMmioRanges {
             low: chipset_low_mmio,
             high: chipset_high_mmio,
@@ -618,14 +630,10 @@ mod tests {
 
     const MB: u64 = 1024 * 1024;
     // Match the production defaults from `vm_manifest_builder`.
-    #[cfg(guest_arch = "x86_64")]
-    const DEFAULT_CHIPSET_LOW_MMIO_SIZE: u32 = 128 * 1024 * 1024;
-    #[cfg(guest_arch = "aarch64")]
-    const DEFAULT_CHIPSET_LOW_MMIO_SIZE: u32 = 512 * 1024 * 1024;
-    #[cfg(guest_arch = "x86_64")]
-    const ARCH_RESERVED: MemoryRange = ARCH_RESERVED_X86_64;
-    #[cfg(guest_arch = "aarch64")]
-    const ARCH_RESERVED: MemoryRange = ARCH_RESERVED_AARCH64;
+    const DEFAULT_CHIPSET_LOW_MMIO_SIZE: u32 = cfg_select! {
+        guest_arch = "x86_64" => 128 * 1024 * 1024,
+        guest_arch = "aarch64" => 512 * 1024 * 1024,
+    };
     const DEFAULT_CHIPSET_HIGH_MMIO_SIZE: u64 = 512 * 1024 * 1024;
     const DEFAULT_VTL2_CHIPSET_MMIO_SIZE: u64 = GB;
 
@@ -644,6 +652,7 @@ mod tests {
             layout: DEFAULT_LAYOUT,
             pcie_root_complexes: &[],
             virtio_mmio_count: 0,
+            pcie_hotplug: false,
             pcie_ecam_below_4gb: false,
             vtl2_layout,
             ram_start_address: 0,
@@ -673,6 +682,7 @@ mod tests {
             segment: 0,
             start_bus: 0,
             end_bus: 0,
+            legacy_pci_config_io: false,
             low_mmio,
             high_mmio,
             ports: Vec::new(),
@@ -802,6 +812,7 @@ mod tests {
                 segment: 0,
                 start_bus: 0,
                 end_bus: 15,
+                legacy_pci_config_io: false,
                 low_mmio: PcieMmioRangeConfig::Dynamic { size: 32 * MB },
                 high_mmio: PcieMmioRangeConfig::Dynamic { size: GB },
                 ports: Vec::new(),
@@ -816,6 +827,7 @@ mod tests {
                 segment: 0,
                 start_bus: 16,
                 end_bus: 31,
+                legacy_pci_config_io: false,
                 low_mmio: PcieMmioRangeConfig::Dynamic { size: 32 * MB },
                 high_mmio: PcieMmioRangeConfig::Dynamic { size: GB },
                 ports: Vec::new(),
@@ -854,6 +866,7 @@ mod tests {
             segment: 0,
             start_bus: 0,
             end_bus: 255,
+            legacy_pci_config_io: false,
             low_mmio: PcieMmioRangeConfig::Dynamic { size: 64 * MB },
             high_mmio: PcieMmioRangeConfig::Dynamic { size: GB },
             ports: Vec::new(),
@@ -964,6 +977,35 @@ mod tests {
         let result = resolve_memory_layout(config).unwrap();
 
         assert!(result.virtio_mmio_region.is_empty());
+    }
+
+    #[test]
+    fn pcie_hotplug_mmio_is_reserved_below_4gb() {
+        let mut config = input(&[4 * GB], None);
+        config.virtio_mmio_count = 1;
+        assert!(
+            resolve_memory_layout(config)
+                .unwrap()
+                .pcie_hotplug_mmio
+                .is_none()
+        );
+        let mut config = input(&[4 * GB], None);
+        config.virtio_mmio_count = 1;
+        config.pcie_hotplug = true;
+        let result = resolve_memory_layout(config).unwrap();
+        let range = result.pcie_hotplug_mmio.unwrap();
+
+        assert_eq!(range.len(), PAGE_SIZE);
+        assert!(range.end() <= 4 * GB);
+        assert!(!range.overlaps(&result.chipset_mmio.low));
+        assert!(!range.overlaps(&result.virtio_mmio_region));
+        assert!(
+            result
+                .memory_layout
+                .ram()
+                .iter()
+                .all(|ram| !range.overlaps(&ram.range))
+        );
     }
 
     #[test]

@@ -119,37 +119,26 @@ async fn send_serialized(
 
     // Send the entire message (header + data + fds) in a single sendmsg call.
     // For stream sockets, we may need to retry on partial writes.
-    let total_len = header_bytes.len() + msg.data.len();
-    let mut sent = 0usize;
+    let mut bufs = [IoSlice::new(header_bytes), IoSlice::new(&msg.data)];
+    let mut bufs = bufs.as_mut_slice();
     let mut fds_sent = false;
-    while sent < total_len {
+    while !bufs.is_empty() {
         let n = poll_fn(|cx| {
             stream.poll_io(cx, InterestSlot::Write, PollEvents::OUT, |stream| {
-                // Build iov slices for the remaining data.
-                let header_remaining = if sent < size_of::<PayloadHeader>() {
-                    &header_bytes[sent..]
-                } else {
-                    &[]
-                };
-                let data_offset = sent.saturating_sub(size_of::<PayloadHeader>());
-                let data_remaining = &msg.data[data_offset..];
-                let bufs = [IoSlice::new(header_remaining), IoSlice::new(data_remaining)];
                 // Attach the fds on the first send only; an empty slice on
                 // subsequent (retry) sends yields no control message.
                 let to_send = if fds_sent { &fds[..0] } else { &fds[..] };
                 send_with_fds(
                     stream.get().as_fd(),
-                    &bufs,
+                    bufs,
                     to_send.iter().map(|fd| fd.as_fd()),
                 )
             })
         })
         .await
         .map_err(SendPayloadError::Io)?;
-        if !fds_sent {
-            fds_sent = true;
-        }
-        sent += n;
+        fds_sent = true;
+        IoSlice::advance_slices(&mut bufs, n);
     }
 
     Ok(())
@@ -431,7 +420,58 @@ mod tests {
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use pal_async::task::Spawn;
+    use std::io::Read;
+    use std::io::Write;
+    use std::pin::pin;
+    use std::task::Poll;
     use test_with_tracing::test;
+
+    #[async_test]
+    async fn test_send_serialized_partial_with_fd(driver: DefaultDriver) {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let socket = socket2::SockRef::from(&sender);
+        socket.set_send_buffer_size(4096).unwrap();
+        let payload: Vec<u8> = (0..socket.send_buffer_size().unwrap() * 4)
+            .map(|i| i as u8)
+            .collect();
+        let mut sender = PolledSocket::new(&driver, sender).unwrap();
+        let mut receiver = PolledSocket::new(&driver, receiver).unwrap();
+        let (fd, mut peer) = UnixStream::pair().unwrap();
+        let msg = SerializedMessage {
+            data: payload.clone(),
+            resources: vec![Resource::Os(OsResource::Fd(fd.into()))],
+        };
+        let mut send = pin!(send_serialized(&mut sender, msg));
+        assert!(
+            poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+
+        let len = size_of::<PayloadHeader>() + payload.len();
+        let receive = driver.spawn("receive", async move {
+            let mut data = vec![0; len];
+            let mut control = ScmReceiver::new(4);
+            let mut fds = Vec::new();
+            recv_exact_with_fds(&mut receiver, &mut data, &mut control, &mut fds)
+                .await
+                .unwrap();
+            (data, fds)
+        });
+
+        send.await.unwrap();
+        let (data, mut fds) = receive.await;
+        let header = PayloadHeader::read_from_bytes(&data[..size_of::<PayloadHeader>()]).unwrap();
+        assert_eq!(header.data_len as usize, payload.len());
+        assert_eq!(header.fd_count, 1);
+        assert_eq!(&data[size_of::<PayloadHeader>()..], payload);
+        assert_eq!(fds.len(), 1);
+        peer.write_all(b"fd").unwrap();
+        let mut received = UnixStream::from(fds.pop().unwrap());
+        let mut bytes = [0; 2];
+        received.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"fd");
+    }
 
     #[derive(Debug, PartialEq, mesh_protobuf::Protobuf)]
     struct SimplePayload {

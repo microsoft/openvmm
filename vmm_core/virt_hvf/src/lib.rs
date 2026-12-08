@@ -186,7 +186,8 @@ impl virt::ProtoPartition for HvfProtoPartition<'_> {
                             * self.config.processor_topology.vp_count() as u64,
             ),
             256,
-        );
+        )
+        .context("failed to create software GIC distributor")?;
         let gicrs = self
             .config
             .processor_topology
@@ -294,10 +295,6 @@ impl virt::Partition for HvfPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, _request: virt::irqcon::MsiRequest) {
-        tracelimit::warn_ratelimited!("msis not supported");
-    }
-
     fn request_yield(&self, vp_index: VpIndex) {
         let vp = &self.inner.vps[vp_index.index() as usize];
         if vp.needs_yield.request_yield() {
@@ -352,8 +349,8 @@ impl GetReferenceTime for HvfPartitionInner {
 
 impl virt::irqcon::ControlGic for HvfPartitionInner {
     fn set_spi_irq(&self, irq_id: u32, high: bool) {
-        if let Some(vp) = self.gicd.set_pending(irq_id, high) {
-            if let Some(vp) = self.vps.get(vp as usize) {
+        for vp in self.gicd.set_spi_irq(irq_id, high) {
+            if let Some(vp) = self.vps.get(vp.index() as usize) {
                 vp.wake();
             }
         }
@@ -854,7 +851,7 @@ impl Drop for HvfVcpu {
     }
 }
 
-const MAX_HOST_TIMER_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_HOST_TIMER_WAIT: Duration = Duration::from_hours(24);
 
 /// Converts an architected counter comparison into a bounded host wait.
 ///
@@ -871,11 +868,8 @@ fn vtimer_wait_duration(counter: u64, compare: u64, frequency: NonZeroU64) -> Op
     let ticks = compare - counter;
     let frequency = frequency.get();
     Some(
-        Duration::new(
-            ticks / frequency,
-            ((ticks % frequency) as u128 * 1_000_000_000 / frequency as u128) as u32,
-        )
-        .min(MAX_HOST_TIMER_WAIT),
+        Duration::from_nanos_u128(u128::from(ticks) * 1_000_000_000 / u128::from(frequency))
+            .min(MAX_HOST_TIMER_WAIT),
     )
 }
 
@@ -928,6 +922,20 @@ impl HvfProcessor<'_> {
                 unsafe { abi::hv_vcpu_get_vtimer_offset(self.vcpu.vcpu, &mut offset) }.chk()?;
                 // SAFETY: no requirements.
                 unsafe { abi::mach_absolute_time() }.wrapping_sub(offset)
+            }
+            // HVF does not virtualize the PMU and the ID register policy hides
+            // it, but the Windows arm64 boot manager reads the cycle counter
+            // anyway and divides by its delta when calibrating. A constant
+            // zero makes it fault with a divide-by-zero `brk #0xf004` before
+            // the kernel is loaded. Report a counter that advances at roughly
+            // 1 GHz, derived from the 24 MHz host timebase.
+            //
+            // TODO: this is a stopgap. Emulate the cycle counter properly:
+            // honor PMCR_EL0.{E,C}, PMCNTENSET_EL0.C and PMCCFILTR_EL0, and
+            // keep per-VP counter state so it survives save/restore.
+            SystemReg::PMCCNTR_EL0 => {
+                // SAFETY: no requirements.
+                unsafe { abi::mach_absolute_time() }.wrapping_mul(42)
             }
             _ => return Ok(None),
         };
@@ -1165,12 +1173,8 @@ impl<'p> Processor for HvfProcessor<'p> {
                     if let Some(next_ref_time) = next_ref_time {
                         // Convert from reference timer basis to vmtime basis via
                         // difference of programmed timer and current reference time.
-                        const NUM_100NS_IN_SEC: u64 = 10 * 1000 * 1000;
                         let ref_diff = next_ref_time.saturating_sub(ref_time_now);
-                        let ref_duration = Duration::new(
-                            ref_diff / NUM_100NS_IN_SEC,
-                            (ref_diff % NUM_100NS_IN_SEC) as u32 * 100,
-                        );
+                        let ref_duration = Duration::from_nanos_u128(u128::from(ref_diff) * 100);
                         let timeout = self.vmtime.now().wrapping_add(ref_duration);
                         self.vmtime.set_timeout_if_before(timeout);
                     }
@@ -1180,17 +1184,25 @@ impl<'p> Processor for HvfProcessor<'p> {
                         continue;
                     }
 
-                    if self.partition.gicd.irq_pending(&self.gicr) {
+                    let mut interrupt_pending = false;
+                    for (group1, interrupt_type) in [
+                        (false, abi::HvInterruptType::FIQ),
+                        (true, abi::HvInterruptType::IRQ),
+                    ] {
+                        let pending = self.partition.gicd.irq_pending(&self.gicr, group1);
                         // SAFETY: no requirements.
                         unsafe {
                             abi::hv_vcpu_set_pending_interrupt(
                                 self.vcpu.vcpu,
-                                abi::HvInterruptType::IRQ,
-                                true,
+                                interrupt_type,
+                                pending,
                             )
                         }
                         .chk()
                         .map_err(|err| dev.fatal_error(err.into()))?;
+                        interrupt_pending |= pending;
+                    }
+                    if interrupt_pending {
                         self.wfi = false;
                     }
 
@@ -1288,11 +1300,11 @@ impl<'p> Processor for HvfProcessor<'p> {
                                     _ => unreachable!(),
                                 }
                                 .to_ne_bytes();
-                                if !self
-                                    .partition
-                                    .gicd
-                                    .write(exception.physical_address, &data[..len])
-                                {
+                                if !self.partition.gicd.write(
+                                    exception.physical_address,
+                                    &data[..len],
+                                    |index| self.partition.vps[index].wake(),
+                                ) {
                                     dev.write_mmio(
                                         vp_index,
                                         exception.physical_address,
@@ -1317,7 +1329,7 @@ impl<'p> Processor for HvfProcessor<'p> {
                                 let mut data = u64::from_ne_bytes(data);
                                 if sign_extend {
                                     let shift = 64 - len * 8;
-                                    data = ((data as i64) << shift >> shift) as u64;
+                                    data = ((data.cast_signed() << shift) >> shift).cast_unsigned();
                                     if !iss.sf() {
                                         data &= 0xffffffff;
                                     }

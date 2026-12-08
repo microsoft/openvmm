@@ -257,8 +257,6 @@ impl BackingPrivate for HypervisorBackedArm64 {
         Ok(())
     }
 
-    fn poll_apic(_this: &mut UhProcessor<'_, Self>, _vtl: GuestVtl, _scan_irr: bool) {}
-
     fn process_interrupts(
         _this: &mut UhProcessor<'_, Self>,
         _scan_irr: hv1_structs::VtlArray<bool, 2>,
@@ -266,6 +264,13 @@ impl BackingPrivate for HypervisorBackedArm64 {
         _dev: &impl CpuIo,
     ) -> bool {
         false
+    }
+
+    fn poll_interrupt_controller(
+        _this: &mut UhProcessor<'_, Self>,
+        _vtl: GuestVtl,
+        _scan_irr: bool,
+    ) {
     }
 
     fn request_extint_readiness(this: &mut UhProcessor<'_, Self>) {
@@ -394,8 +399,7 @@ impl UhProcessor<'_, HypervisorBackedArm64> {
                 dev,
             ) {
                 let bit_offset = (gpa & (hvdef::HV_PAGE_SIZE - 1)) as u32 * 8;
-                while bitmask != 0 {
-                    let bit = 63 - bitmask.leading_zeros();
+                while let Some(bit) = bitmask.highest_one() {
                     bitmask &= !(1 << bit);
                     if let Some(connection_id) =
                         self.partition.monitor_page.write_bit(bit_offset + bit)
