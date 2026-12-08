@@ -12,16 +12,8 @@ use mesh_worker::WorkerId;
 use vm_resource::Resource;
 use vmm_core_defs::HaltReason;
 
-cfg_select! {
-    unix => {
-        /// File descriptor (Unix) or handle (Windows) for file-backed guest RAM.
-        pub type SharedMemoryFd = std::os::fd::OwnedFd;
-    }
-    windows => {
-        /// File descriptor (Unix) or handle (Windows) for file-backed guest RAM.
-        pub type SharedMemoryFd = std::os::windows::io::OwnedHandle;
-    }
-}
+/// File descriptor (Unix) or section handle (Windows) for file-backed guest RAM.
+pub type SharedMemoryFd = sparse_mmap::Mappable;
 
 pub const VM_WORKER: WorkerId<VmWorkerParameters> = WorkerId::new("VmWorker");
 
@@ -31,6 +23,13 @@ pub enum GuestRamSource {
     /// Map this file-backed object as guest RAM. Used for CreateVM with a
     /// backing file, and for restoring a snapshot in place.
     MapShared(SharedMemoryFd),
+    /// Map this file-backed object as guest RAM privately copy-on-write, so
+    /// the guest's writes stay in the VM worker's process and never reach the
+    /// file. Used for restoring a snapshot without modifying it.
+    ///
+    /// Pages that the guest hasn't written are read from the file, so the
+    /// file must not change while the VM runs.
+    MapPrivate(SharedMemoryFd),
     /// Populate fresh guest RAM from a snapshot memory file.
     CopyFrom {
         /// The snapshot memory file. Only read; never mapped.

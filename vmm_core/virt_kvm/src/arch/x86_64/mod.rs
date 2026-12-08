@@ -517,15 +517,6 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             self.vm.set_bsp(bsp_apic_id)?;
         }
 
-        let mut caps = virt::PartitionCapabilities::from_cpuid(
-            self.config.processor_topology,
-            &mut |function, index| cpuid.result(function, index, &[0; 4]),
-        )
-        .map_err(KvmError::Capabilities)?;
-
-        caps.can_freeze_time = false;
-        caps.nested_virt = self.nested_virt;
-
         // Create all VCPUs now so that they are assigned dense, sequential
         // vcpu_idx values (KVM assigns vcpu_idx in creation order).  KVM's
         // Hyper-V enlightenment code has a fast O(1) VP-index-to-vcpu lookup
@@ -537,6 +528,24 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         for vp_info in self.config.processor_topology.vps_arch() {
             self.vm.add_vp(vp_info.apic_id)?;
         }
+
+        let mut caps = virt::PartitionCapabilities::from_cpuid(
+            self.config.processor_topology,
+            &mut |function, index| cpuid.result(function, index, &[0; 4]),
+        )
+        .map_err(KvmError::Capabilities)?;
+        caps.clock_frequencies =
+            self.vm.vp(bsp_apic_id).tsc_frequency()?.map(|tsc_hz| virt::x86::ClockFrequencies {
+                tsc_hz,
+                // KVM initializes the LAPIC bus cycle to 1 ns. We do not
+                // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
+                apic_hz: 1_000_000_000,
+            });
+        if caps.clock_frequencies.is_none() {
+            tracing::debug!("KVM cannot report guest clocks because the host TSC is unstable");
+        }
+        caps.can_freeze_time = false;
+        caps.nested_virt = self.nested_virt;
 
         let mut gsi_routing = GsiRouting::new();
 
@@ -1842,11 +1851,12 @@ impl<'p> Processor for KvmProcessor<'p> {
                         dr6,
                         dr7,
                     } => {
-                        if let Some(i) = (dr6 & x86defs::DR6_BREAKPOINT_MASK).lowest_one() {
+                        let dr6_bits = x86defs::Dr6::from(dr6);
+                        if let Some(i) = dr6_bits.breakpoints().lowest_one() {
                             let i = i as usize;
                             let bp = HardwareBreakpoint::from_dr7(dr7, self.guest_debug_db[i], i);
                             return Err(VpHaltReason::HwBreak(bp));
-                        } else if dr6 & x86defs::DR6_SINGLE_STEP != 0 {
+                        } else if dr6_bits.bs() {
                             return Err(VpHaltReason::SingleStep);
                         } else {
                             tracing::warn!(dr6, "debug exit with unknown dr6 condition");

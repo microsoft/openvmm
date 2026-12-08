@@ -580,7 +580,7 @@ options:
     #[clap(long = "virtio-blk")]
     pub virtio_blk: Vec<DiskCli>,
 
-    /// Default request queues per native virtio-blk disk (1-256).
+    /// Default request queues and dedicated workers per native virtio-blk disk (1-256).
     #[clap(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=256))]
     pub virtio_blk_queues: u16,
 

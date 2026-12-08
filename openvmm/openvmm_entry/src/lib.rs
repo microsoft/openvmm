@@ -279,6 +279,7 @@ fn build_switch_list(all_switches: &[cli_args::GenericPcieSwitchCli]) -> Vec<Pci
                     name: format!("{}-downstream-{}", switch_cli.name, i),
                     devfn: None,
                     hotplug: switch_cli.hotplug,
+                    acpi_hotplug: false,
                     acs_capabilities_supported: switch_cli.acs_capabilities_supported,
                     cxl: false,
                     pasid: switch_cli.pasid,
@@ -1050,6 +1051,7 @@ async fn vm_config_from_command_line(
                 name: port_cli.name.clone(),
                 devfn: port_cli.devfn,
                 hotplug: port_cli.hotplug,
+                acpi_hotplug: false,
                 acs_capabilities_supported: port_cli.acs_capabilities_supported,
                 cxl: port_cli.cxl,
                 pasid: port_cli.pasid,
@@ -1504,10 +1506,6 @@ async fn vm_config_from_command_line(
             diagnostics: _,
             default_boot_always_attempt,
         } = uefi_options;
-
-        if opt.no_hv && cfg!(guest_arch = "x86_64") {
-            anyhow::bail!("--no-hv is not supported on x86_64");
-        }
 
         with_hv = !opt.no_hv;
 

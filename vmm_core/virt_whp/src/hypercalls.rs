@@ -1069,9 +1069,7 @@ mod x86 {
                     self.vp.state.vtls[self.vp.state.active_vtl].vp_assist_page()
                 {
                     match self.vp.vp.partition.gm.read_plain::<[u64; 2]>(
-                        base_gpa
-                            + offset_of!(hvdef::HvVpAssistPage, vtl_control) as u64
-                            + offset_of!(hvdef::HvVpVtlControl, registers) as u64,
+                        base_gpa + offset_of!(hvdef::HvVpAssistPage, vtl_control.registers) as u64,
                     ) {
                         Ok([rax, rcx]) => {
                             self.registers.info.Rax = rax;
@@ -1489,7 +1487,7 @@ mod x86 {
                         .unwrap();
 
                         let is_64bit =
-                            cr0 & x86defs::X64_CR0_PE != 0 && efer & x86defs::X64_EFER_LMA != 0;
+                            x86defs::Cr0::from(cr0).pe() && x86defs::Efer::from(efer).lma();
 
                         hv.vsm_code_page_offsets(is_64bit)
                     } else {

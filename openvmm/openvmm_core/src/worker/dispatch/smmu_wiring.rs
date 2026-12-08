@@ -302,6 +302,8 @@ mod tests {
             gic_nr_irqs: 256,
             v2m_spi_count: None,
             smmu_count: 2,
+            virtio_mmio_count: 0,
+            pcie_hotplug: false,
         })
         .unwrap();
         let resolved = resolve_smmu_resources(&root_complexes, &ranges, &spi_layout, None);

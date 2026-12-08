@@ -237,7 +237,7 @@ impl CpuidResults {
                                 .with_xsave_s(true))
                             .into(),
                             mask_ebx: 0xffffffff, // XsavesMaxSizeEnabled
-                            mask_ecx: xsave::XSAVE_SUPERVISOR_FEATURE_CET as u32, // XssMaskLow, CetU + CetS
+                            mask_ecx: xsave::XsaveFeatures::CET.into_bits() as u32, // XssMaskLow, CetU + CetS
                             mask_edx: 0,
                             is_subleaf: true,
                         })
