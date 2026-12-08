@@ -638,7 +638,7 @@ impl<T: PetriVmRuntime> Drop for PetriVmRuntimeGuard<T> {
                         collect_inspect("vmm", inspector.inspect(""), &log_source, "failure"),
                         collect_efi_diagnostics(
                             "vmm",
-                            inspector.inspect_update("vm/uefi/process_diagnostics", "full,stdout"),
+                            inspector.inspect_update("uefi/process_diagnostics", "full,stdout"),
                             &log_source,
                         ),
                     )
@@ -4772,7 +4772,7 @@ mod tests {
         }
 
         async fn inspect_update(&self, path: &str, value: &str) -> anyhow::Result<inspect::Value> {
-            assert_eq!(path, "vm/uefi/process_diagnostics");
+            assert_eq!(path, "uefi/process_diagnostics");
             assert_eq!(value, "full,stdout");
             match self.0 {
                 TestInspectBehavior::Success => Ok("EFI diagnostic entry\nsecond entry\n".into()),
