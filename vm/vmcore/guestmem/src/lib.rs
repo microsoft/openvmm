@@ -1374,7 +1374,7 @@ impl<T: ?Sized> Debug for GuestMemoryInner<T> {
         f.debug_struct("GuestMemoryInner")
             .field("region_def", &self.region_def)
             .field("regions", &self.regions)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -2656,7 +2656,7 @@ impl Debug for LockedPages {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LockedPages")
             .field("page_count", &self.pages.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

@@ -279,7 +279,7 @@ pub(crate) unsafe fn try_memmove(
     src: *const u8,
     length: usize,
 ) -> Result<(), Fault> {
-    if (dest as usize).wrapping_sub(src as usize) >= length {
+    if dest.addr().wrapping_sub(src.addr()) >= length {
         // SAFETY: caller ensured.
         unsafe { try_copy_forward(dest, src, length) }
     } else {

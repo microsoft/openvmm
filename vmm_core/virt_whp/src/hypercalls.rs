@@ -1069,9 +1069,7 @@ mod x86 {
                     self.vp.state.vtls[self.vp.state.active_vtl].vp_assist_page()
                 {
                     match self.vp.vp.partition.gm.read_plain::<[u64; 2]>(
-                        base_gpa
-                            + offset_of!(hvdef::HvVpAssistPage, vtl_control) as u64
-                            + offset_of!(hvdef::HvVpVtlControl, registers) as u64,
+                        base_gpa + offset_of!(hvdef::HvVpAssistPage, vtl_control.registers) as u64,
                     ) {
                         Ok([rax, rcx]) => {
                             self.registers.info.Rax = rax;

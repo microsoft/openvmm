@@ -88,29 +88,25 @@ impl BlockingDisk {
     }
 
     /// Reads data from the disk into the provided buffer.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, mut buf: &mut [u8]) -> io::Result<usize> {
         // If the buffer size is a multiple of sector size and the buffer is not dirty
         // use the read_full_sector method
         if buf.len().is_multiple_of(self.inner.sector_size() as usize) && !self.buffer_dirty {
             return self.read_full_sector(buf);
         }
         // Buffer size is not multiple of sector size
-        let mut total_bytes_read = 0;
-        let mut remaining = buf.len();
+        let total_bytes_read = buf.len();
         if self.buffer_dirty {
             block_on(self.flush())?;
         }
-        while remaining > 0 {
+        while !buf.is_empty() {
             block_on(self.fetch())?;
             let offset = (self.pos % self.inner.sector_size() as u64) as usize;
             let bytes_to_copy =
-                std::cmp::min(remaining, self.inner.sector_size() as usize - offset);
-            buf[total_bytes_read..total_bytes_read + bytes_to_copy]
-                .copy_from_slice(&self.buffer[offset..offset + bytes_to_copy]);
+                std::cmp::min(buf.len(), self.inner.sector_size() as usize - offset);
+            buf.write_all(&self.buffer[offset..offset + bytes_to_copy])?;
             self.pos += bytes_to_copy as u64;
-            total_bytes_read += bytes_to_copy;
-            remaining -= bytes_to_copy;
-            if remaining > 0 && offset + bytes_to_copy == self.inner.sector_size() as usize {
+            if !buf.is_empty() && offset + bytes_to_copy == self.inner.sector_size() as usize {
                 // Reached the end of a sector, fetch the next sector on the next read
                 block_on(self.fetch())?;
             }
@@ -119,35 +115,31 @@ impl BlockingDisk {
     }
 
     /// Writes data from the provided buffer to the disk.
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
         // If the buffer size is a multiple of sector size and the buffer is not dirty
         // use the write_full_sector method
         if buf.len().is_multiple_of(self.inner.sector_size() as usize) && !self.buffer_dirty {
             return self.write_full_sector(buf);
         }
         // Buffer size is not multiple of sector size
-        let mut total_bytes_written = 0;
-        let mut remaining = buf.len();
-        while remaining > 0 {
+        let total_bytes_written = buf.len();
+        while !buf.is_empty() {
             let offset = (self.pos % self.inner.sector_size() as u64) as usize;
             let bytes_to_copy =
-                std::cmp::min(remaining, self.inner.sector_size() as usize - offset);
+                std::cmp::min(buf.len(), self.inner.sector_size() as usize - offset);
             if self.buffer_dirty {
                 block_on(self.flush())?;
             } else if bytes_to_copy < self.inner.sector_size() as usize {
                 // Fetch the current sector if we are not writing a full sector
                 block_on(self.fetch())?;
             }
-            self.buffer[offset..offset + bytes_to_copy]
-                .copy_from_slice(&buf[total_bytes_written..total_bytes_written + bytes_to_copy]);
+            buf.read_exact(&mut self.buffer[offset..offset + bytes_to_copy])?;
             self.buffer_dirty = true;
             // Reached the end of a sector, flush the buffer
             if offset + bytes_to_copy == self.inner.sector_size() as usize {
                 block_on(self.flush())?;
             }
             self.pos += bytes_to_copy as u64;
-            total_bytes_written += bytes_to_copy;
-            remaining -= bytes_to_copy;
         }
         Ok(total_bytes_written)
     }

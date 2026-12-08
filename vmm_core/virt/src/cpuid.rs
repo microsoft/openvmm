@@ -54,7 +54,7 @@ impl CpuidLeaf {
     /// Returns true if this result is intended for the given `eax` and `ecx`
     /// input values.
     pub fn matches(&self, eax: u32, ecx: u32) -> bool {
-        self.function == eax && (self.index.is_none() || self.index == Some(ecx))
+        self.function == eax && self.index.is_none_or(|index| index == ecx)
     }
 
     /// Applies this result to `result`, replacing bits in `result` with

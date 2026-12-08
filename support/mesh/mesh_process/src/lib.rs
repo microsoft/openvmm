@@ -829,7 +829,7 @@ impl MeshInner {
                     mesh::payload::encode(Invitation {
                         node_name: name.clone(),
                         credentials,
-                        directory_handle: directory.as_raw_handle() as usize,
+                        directory_handle: directory.as_raw_handle().addr(),
                     }),
                 );
 
@@ -862,7 +862,7 @@ impl MeshInner {
                     let preparation = sandbox::prepare(
                         profile,
                         &sandbox::Identity::default(),
-                        &[sandbox::RawHandle(directory.as_raw_handle() as usize as u64)],
+                        &[sandbox::RawHandle(directory.as_raw_handle().addr() as u64)],
                     )
                     .context("failed to prepare sandboxed Mesh process")?;
                     builder

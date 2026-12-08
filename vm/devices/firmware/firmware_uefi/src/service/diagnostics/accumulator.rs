@@ -92,9 +92,3 @@ impl LogAccumulator {
         self.current.take()
     }
 }
-
-impl Default for LogAccumulator {
-    fn default() -> Self {
-        Self::new()
-    }
-}

@@ -7,7 +7,8 @@
 // UNSAFETY: needed to write low-level TMK code.
 #![expect(unsafe_code)]
 
-mod aarch64;
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64;
 pub mod x86_64;
 
 cfg_select! {
@@ -35,7 +36,6 @@ pub struct TestContext<'scope> {
 /// A virtual processor scope, used to interact with the virtual processor
 /// in a (relatively) memory safe way.
 pub struct Scope<'scope, 'env: 'scope> {
-    #[cfg_attr(target_arch = "aarch64", expect(dead_code))]
     arch: arch::ArchScopeState,
     _scope: PhantomData<&'scope mut &'scope ()>,
     _env: PhantomData<&'env mut &'env ()>,
@@ -105,8 +105,8 @@ fn entry(input: &tmk_protocol::StartInput) -> ! {
     let tests = unsafe {
         core::slice::from_raw_parts(
             core::ptr::from_ref(&__start_tmk_tests).cast::<TestDescriptor>(),
-            (core::ptr::from_ref(&__stop_tmk_tests) as usize
-                - core::ptr::from_ref(&__start_tmk_tests) as usize)
+            (core::ptr::from_ref(&__stop_tmk_tests).addr()
+                - core::ptr::from_ref(&__start_tmk_tests).addr())
                 / size_of::<TestDescriptor>(),
         )
     };
