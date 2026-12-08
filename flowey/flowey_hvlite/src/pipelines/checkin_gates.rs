@@ -25,7 +25,6 @@ use flowey_lib_hvlite::common::CommonArch;
 use flowey_lib_hvlite::common::CommonPlatform;
 use flowey_lib_hvlite::common::CommonProfile;
 use flowey_lib_hvlite::common::CommonTriple;
-use flowey_lib_hvlite::download_uefi_mu_msvm::FirmwareFlavor;
 use flowey_lib_hvlite::init_vmm_tests_content_dir::ResolveVmmTestsBuiltArtifacts;
 use flowey_lib_hvlite::init_vmm_tests_content_dir::VmmTestsPreBuiltArtifactsSelections;
 use flowey_lib_hvlite::init_vmm_tests_content_dir::vmm_tests_artifact_builders;
@@ -68,8 +67,6 @@ enum PipelineConfig {
     Ci,
     /// Release variant of the `Pr` pipeline.
     PrRelease,
-    /// Nightly check-in gates with Patina ClangPDB firmware.
-    PatinaNightly,
 }
 
 /// A unified pipeline defining all checkin gates required to land a commit in
@@ -91,13 +88,8 @@ impl IntoPipeline for CheckinGatesCli {
             local_run_args,
         } = self;
 
-        let patina_nightly = matches!(config, PipelineConfig::PatinaNightly);
-        if patina_nightly && !matches!(backend_hint, PipelineBackendHint::Github) {
-            anyhow::bail!("Patina nightly requires the GitHub backend");
-        }
-
         let release = match config {
-            PipelineConfig::Ci | PipelineConfig::PrRelease | PipelineConfig::PatinaNightly => true,
+            PipelineConfig::Ci | PipelineConfig::PrRelease => true,
             PipelineConfig::Pr => false,
         };
 
@@ -150,18 +142,6 @@ impl IntoPipeline for CheckinGatesCli {
                     pipeline
                         .gh_set_pr_triggers(triggers)
                         .gh_set_name("[Optional] OpenVMM Release PR");
-                }
-                PipelineConfig::PatinaNightly => {
-                    let mut triggers = GhPrTriggers::new_draftable();
-                    triggers.branches = branches;
-                    triggers.types.push("labeled".into());
-                    pipeline
-                        .gh_set_name("OpenVMM Patina Nightly")
-                        .gh_set_pr_triggers(triggers)
-                        .gh_add_schedule_trigger(GhScheduleTriggers {
-                            cron: "0 19 * * *".into(),
-                            timezone: Some("America/Los_Angeles".into()),
-                        });
                 }
             }
         }
@@ -220,16 +200,6 @@ impl IntoPipeline for CheckinGatesCli {
                 job = job.gh_dangerous_override_if(
                     "contains(github.event.pull_request.labels.*.name, 'release-ci-required') && github.event.pull_request.draft == false",
                 );
-            }
-            // Keep patina nightly scheduled/manual runs unconditional; PR runs require the label and a non-draft PR.
-            if patina_nightly {
-                let non_pr_run = "github.event_name != 'pull_request'";
-                let has_patina_label =
-                    "contains(github.event.pull_request.labels.*.name, 'needs-patina')";
-                let ready_for_review = "github.event.pull_request.draft == false";
-                job = job.gh_dangerous_override_if(format!(
-                    "{non_pr_run} || ({has_patina_label} && {ready_for_review})",
-                ));
             }
 
             job
@@ -1310,8 +1280,7 @@ impl IntoPipeline for CheckinGatesCli {
                                         } else {
                                             BTreeSet::new()
                                         },
-                                        uefi_firmware_flavor: patina_nightly
-                                            .then_some(FirmwareFlavor::PatinaClangPdb),
+                                        uefi_firmware_flavor: None,
                                         // mi secure uses release_cfg=false to select dev manifests (with larger
                                         // VTL2 memory) since mi-secure adds overhead that may not fit in
                                         // the tighter release memory budget.
@@ -1996,8 +1965,7 @@ impl IntoPipeline for CheckinGatesCli {
                         test_content_dir: None,
                         built_artifacts: resolve_vmm_tests_artifacts(ctx),
                         prebuilt_artifacts,
-                        uefi_firmware_flavor: patina_nightly
-                            .then_some(FirmwareFlavor::PatinaClangPdb),
+                        uefi_firmware_flavor: None,
                         needs_virtio_win_drivers: true,
                     },
                     downloaded_artifacts,
@@ -2248,7 +2216,6 @@ mod tests {
             ("pr", PipelineConfig::Pr),
             ("pr-release", PipelineConfig::PrRelease),
             ("ci", PipelineConfig::Ci),
-            ("patina-nightly", PipelineConfig::PatinaNightly),
         ] {
             let pipeline = CheckinGatesCli {
                 config,
