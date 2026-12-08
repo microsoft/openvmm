@@ -105,6 +105,7 @@ pub(super) struct AcpiPcieEventDevice {
     interrupt: LineInterrupt,
     events: u32,
     eject_requested: bool,
+    supports_forced_removal: bool,
     #[inspect(skip)]
     pending_eject: Option<PendingEject>,
     #[inspect(skip)]
@@ -132,6 +133,7 @@ impl AcpiPcieEventDevice {
             interrupt,
             events: 0,
             eject_requested: false,
+            supports_forced_removal: false,
             pending_eject: None,
             endpoint: None,
             ejected,
@@ -142,6 +144,7 @@ impl AcpiPcieEventDevice {
         &mut self,
         endpoint: Box<dyn pci_bus::GenericPciBusDevice>,
         mmio: MmioRevoker,
+        supports_forced_removal: bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(self.endpoint.is_none(), "ACPI PCIe slot is occupied");
         self.root
@@ -149,6 +152,7 @@ impl AcpiPcieEventDevice {
             .add_pcie_device(self.port_devfn, "hotplug-device", endpoint)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         self.endpoint = Some(mmio);
+        self.supports_forced_removal = supports_forced_removal;
         self.set_events(PcieHotplugSlot::BUS_CHECK);
         Ok(())
     }
@@ -187,14 +191,36 @@ impl AcpiPcieEventDevice {
         }
     }
 
+    pub fn force_remove(&mut self, response: EjectResponse) {
+        let result = (|| {
+            anyhow::ensure!(self.endpoint.is_some(), "ACPI PCIe slot is empty");
+            anyhow::ensure!(
+                self.supports_forced_removal,
+                "forced removal is not supported for this ACPI PCIe endpoint"
+            );
+            anyhow::ensure!(
+                self.pending_eject
+                    .as_ref()
+                    .is_some_and(|pending| pending.response.lock().is_none()),
+                "forced removal requires a timed out orderly ACPI PCIe eject"
+            );
+            self.disconnect()?;
+            self.pending_eject = None;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.ejected.send((self.slot_index, Some(response))),
+            Err(error) => response.complete(Err(RemoteError::new(error))),
+        }
+    }
+
     fn eject(&mut self) -> IoResult {
-        let Some(endpoint) = self.endpoint.take() else {
-            tracelimit::warn_ratelimited!("ACPI PCIe eject command failed: slot is empty");
-            return IoResult::Err(IoError::NoResponse);
-        };
+        // _EJ0 identifies the slot, not the attachment that prompted it.
+        if !self.eject_requested {
+            return IoResult::Ok;
+        }
         let response = self.take_eject_response();
-        if let Err(error) = self.root.lock().remove_pcie_device(self.port_devfn) {
-            self.endpoint = Some(endpoint);
+        if let Err(error) = self.disconnect() {
             self.eject_requested = false;
             tracelimit::warn_ratelimited!(%error, "ACPI PCIe eject command failed");
             if let Some(response) = response {
@@ -202,11 +228,23 @@ impl AcpiPcieEventDevice {
             }
             return IoResult::Err(IoError::NoResponse);
         }
+        self.ejected.send((self.slot_index, response));
+        IoResult::Ok
+    }
+
+    fn disconnect(&mut self) -> anyhow::Result<()> {
+        let endpoint = self
+            .endpoint
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("slot is empty"))?;
+        if let Err(error) = self.root.lock().remove_pcie_device(self.port_devfn) {
+            self.endpoint = Some(endpoint);
+            return Err(error);
+        }
         endpoint.revoke();
         self.eject_requested = false;
         self.set_events(0);
-        self.ejected.send((self.slot_index, response));
-        IoResult::Ok
+        Ok(())
     }
 
     fn take_eject_response(&mut self) -> Option<EjectResponse> {
@@ -407,7 +445,7 @@ mod tests {
             })
             .await
             .unwrap();
-        ged.attach(Box::new(TestEndpoint), revoker).unwrap();
+        ged.attach(Box::new(TestEndpoint), revoker, true).unwrap();
         assert!(matches!(
             ged.save(),
             Err(SaveError::Other(error)) if error.to_string().contains("occupied ACPI PCIe slot")
