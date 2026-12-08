@@ -151,21 +151,29 @@ impl<M: RingMem + Unpin> ShutdownChannel<M> {
                             rpc.complete(recv);
                         }
                     },
-                    ShutdownRpc::Shutdown(rpc) => match self.state {
-                        ChannelState::Negotiate(_) => rpc.complete(ShutdownResult::NotReady),
-                        ChannelState::Ready { ref mut state, .. } => match state {
-                            ReadyState::Ready => {
-                                let (input, rpc) = rpc.split();
-                                self.pending_shutdown = Some(rpc);
-                                *state = ReadyState::SendShutdown(input);
-                            }
-                            ReadyState::SendShutdown { .. } | ReadyState::WaitShutdown => {
-                                rpc.complete(ShutdownResult::AlreadyInProgress)
-                            }
-                        },
-                    },
+                    ShutdownRpc::Shutdown(rpc) => self.request_shutdown(rpc),
                 },
             }
+        }
+    }
+
+    fn request_shutdown(&mut self, rpc: Rpc<ShutdownParams, ShutdownResult>) {
+        match self.state {
+            ChannelState::Negotiate(_) => rpc.complete(ShutdownResult::NotReady),
+            ChannelState::Ready { ref mut state, .. } => match state {
+                ReadyState::Ready => {
+                    let (input, rpc) = rpc.split();
+                    if ShutdownText::new(&input.message).is_err() {
+                        rpc.complete(ShutdownResult::Failed(Status::INVALID_ARGUMENT.0));
+                        return;
+                    }
+                    self.pending_shutdown = Some(rpc);
+                    *state = ReadyState::SendShutdown(input);
+                }
+                ReadyState::SendShutdown { .. } | ReadyState::WaitShutdown => {
+                    rpc.complete(ShutdownResult::AlreadyInProgress)
+                }
+            },
         }
     }
 
@@ -606,20 +614,26 @@ mod tests {
                 "before\0after".into(),
                 "text\0".into(),
             ] {
-                let pending = send.call(
-                    ShutdownRpc::Shutdown,
-                    ShutdownParams {
-                        shutdown_type: ShutdownType::PowerOff,
-                        force: false,
-                        message,
-                    },
-                );
-                assert_eq!(
-                    with_timeout(&driver, pending).await.unwrap(),
-                    ShutdownResult::Failed(Status::INVALID_ARGUMENT.0)
-                );
-                let mut buffer = [0; hyperv_ic_protocol::MAX_MESSAGE_SIZE];
-                assert!(guest.recv(&mut buffer).now_or_never().is_none());
+                for shutdown_type in [
+                    ShutdownType::PowerOff,
+                    ShutdownType::Reboot,
+                    ShutdownType::Hibernate,
+                ] {
+                    let pending = send.call(
+                        ShutdownRpc::Shutdown,
+                        ShutdownParams {
+                            shutdown_type,
+                            force: false,
+                            message: message.clone(),
+                        },
+                    );
+                    assert_eq!(
+                        with_timeout(&driver, pending).await.unwrap(),
+                        ShutdownResult::Failed(Status::INVALID_ARGUMENT.0)
+                    );
+                    let mut buffer = [0; hyperv_ic_protocol::MAX_MESSAGE_SIZE];
+                    assert!(guest.recv(&mut buffer).now_or_never().is_none());
+                }
             }
 
             for force in [false, true] {
@@ -1262,6 +1276,232 @@ mod tests {
                 signal: guest.signal,
             },
         )
+    }
+
+    #[test]
+    fn shutdown_admission_preserves_result_priority() {
+        for (state, expected) in [
+            (
+                ChannelState::Negotiate(NegotiateState::default()),
+                ShutdownResult::NotReady,
+            ),
+            (
+                ChannelState::Ready {
+                    versions: Versions {
+                        framework_version: hyperv_ic_protocol::FRAMEWORK_VERSION_3,
+                        message_version: SHUTDOWN_VERSION_3,
+                    },
+                    state: ReadyState::SendShutdown(ShutdownParams {
+                        shutdown_type: ShutdownType::PowerOff,
+                        force: false,
+                        message: String::new(),
+                    }),
+                    clients: Vec::new(),
+                },
+                ShutdownResult::AlreadyInProgress,
+            ),
+            (
+                ChannelState::Ready {
+                    versions: Versions {
+                        framework_version: hyperv_ic_protocol::FRAMEWORK_VERSION_3,
+                        message_version: SHUTDOWN_VERSION_3,
+                    },
+                    state: ReadyState::WaitShutdown,
+                    clients: Vec::new(),
+                },
+                ShutdownResult::AlreadyInProgress,
+            ),
+        ] {
+            let (host, _guest) = save_restore_channels();
+            let mut channel = ShutdownChannel::new(host, Some(state)).unwrap();
+            channel.pipe.transaction_id = 41;
+            let (send, recv) = mesh::channel();
+            let mut ic = ShutdownIc::new(recv);
+            let pending = send.call(
+                ShutdownRpc::Shutdown,
+                ShutdownParams {
+                    shutdown_type: ShutdownType::PowerOff,
+                    force: false,
+                    message: "before\0after".into(),
+                },
+            );
+            let Some(ShutdownRpc::Shutdown(rpc)) = ic.recv.next().now_or_never().unwrap() else {
+                panic!("expected a shutdown request");
+            };
+            channel.request_shutdown(rpc);
+            assert_eq!(pending.now_or_never().unwrap().unwrap(), expected);
+            assert!(channel.pending_shutdown.is_none());
+            assert_eq!(channel.pipe.transaction_id, 41);
+        }
+    }
+
+    #[async_test]
+    async fn stop_after_shutdown_admission_preserves_snapshot(driver: DefaultDriver) {
+        struct AdmissionWorker {
+            worker: Worker<GpadlRingMem>,
+            admitted: Option<mesh::OneshotSender<()>>,
+        }
+
+        impl AsyncRun<()> for AdmissionWorker {
+            async fn run(
+                &mut self,
+                stop: &mut StopTask<'_>,
+                state: &mut (),
+            ) -> Result<(), Cancelled> {
+                if let Some(admitted) = self.admitted.take() {
+                    let Some(ShutdownRpc::Shutdown(rpc)) =
+                        stop.until_stopped(self.worker.ic.recv.next()).await?
+                    else {
+                        panic!("expected a shutdown request");
+                    };
+                    self.worker.channel.request_shutdown(rpc);
+                    admitted.send(());
+                    stop.until_stopped(std::future::pending::<()>()).await?;
+                    Ok(())
+                } else {
+                    self.worker.run(stop, state).await
+                }
+            }
+        }
+
+        let (_thread, worker_driver) = pal_async::DefaultPool::spawn_on_thread("ic-admission-stop");
+        for (message, valid) in [
+            ("a".repeat(1024), false),
+            ("\u{1f600}".repeat(512), false),
+            ("\0text".into(), false),
+            ("before\0after".into(), false),
+            ("text\0".into(), false),
+            (format!("{}a", "\u{1f600}".repeat(511)), true),
+        ] {
+            let (host, guest) = save_restore_channels();
+            let mut guest = MessagePipe::new(guest).unwrap();
+            let (send, recv) = mesh::channel();
+            let (admitted, admission) = mesh::oneshot();
+            let (ready_send, mut ready) = mesh::oneshot();
+            let mut task = TaskControl::new(AdmissionWorker {
+                worker: Worker {
+                    ic: ShutdownIc::new(recv),
+                    channel: ShutdownChannel::new(
+                        host,
+                        Some(ChannelState::Ready {
+                            versions: Versions {
+                                framework_version: hyperv_ic_protocol::FRAMEWORK_VERSION_3,
+                                message_version: SHUTDOWN_VERSION_3_2,
+                            },
+                            state: ReadyState::Ready,
+                            clients: vec![ready_send],
+                        }),
+                    )
+                    .unwrap(),
+                },
+                admitted: Some(admitted),
+            });
+            task.insert(&worker_driver, "shutdown", ());
+            task.task_mut().worker.channel.pipe.transaction_id = 41;
+            assert!(task.start());
+            let mut pending = send.call(
+                ShutdownRpc::Shutdown,
+                ShutdownParams {
+                    shutdown_type: ShutdownType::Reboot,
+                    force: true,
+                    message: message.clone(),
+                },
+            );
+            with_timeout(&driver, admission).await.unwrap();
+            stop_with_timeout(&mut task, &driver).await;
+            let worker = &mut task.task_mut().worker;
+            assert_eq!(worker.channel.pipe.transaction_id, 41);
+            assert!((&mut ready).now_or_never().is_none());
+            let mut buffer = [0; hyperv_ic_protocol::MAX_MESSAGE_SIZE];
+            assert!(guest.recv(&mut buffer).now_or_never().is_none());
+            let saved = worker.ic.save_open(&worker.channel);
+            assert_eq!(saved.shutdown_request.is_some(), valid);
+            let saved: save_restore::state::SavedState =
+                mesh::payload::decode(&mesh::payload::encode(saved)).unwrap();
+            let (host, restored_guest) = save_restore_channels();
+            let mut restored_guest = MessagePipe::new(restored_guest).unwrap();
+            let mut restored = worker.ic.restore_open(saved, host).unwrap();
+            assert_eq!(restored.pipe.transaction_id, 41);
+            if valid {
+                assert!((&mut pending).now_or_never().is_none());
+                assert!(worker.channel.pending_shutdown.is_some());
+                match &restored.state {
+                    ChannelState::Ready {
+                        state: ReadyState::SendShutdown(params),
+                        ..
+                    } => {
+                        assert_eq!(params.message, message);
+                        assert!(params.force);
+                        assert!(matches!(params.shutdown_type, ShutdownType::Reboot));
+                    }
+                    _ => panic!("valid unsent shutdown was not restored"),
+                }
+                restored
+                    .process_state_machine(&mut Vec::new())
+                    .await
+                    .unwrap();
+                let size = with_timeout(&driver, restored_guest.recv(&mut buffer))
+                    .await
+                    .unwrap();
+                let (header, body) = Header::read_from_prefix(&buffer[..size]).unwrap();
+                assert_eq!(header.transaction_id, 42);
+                let wire =
+                    hyperv_ic_protocol::shutdown::ShutdownMessage::read_from_bytes(body).unwrap();
+                let expected: Vec<u8> = message.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                assert_eq!(&wire.message[..expected.len()], expected);
+                assert!(wire.message[expected.len()..].iter().all(|byte| *byte == 0));
+                assert!(wire.flags.restart());
+                assert!(wire.flags.force());
+                assert!(restored_guest.recv(&mut buffer).now_or_never().is_none());
+            } else {
+                assert_eq!(
+                    with_timeout(&driver, &mut pending).await.unwrap(),
+                    ShutdownResult::Failed(Status::INVALID_ARGUMENT.0)
+                );
+                assert!(worker.channel.pending_shutdown.is_none());
+                for channel in [&worker.channel, &restored] {
+                    assert!(matches!(
+                        channel.state,
+                        ChannelState::Ready {
+                            state: ReadyState::Ready,
+                            ..
+                        }
+                    ));
+                }
+                assert!(restored_guest.recv(&mut buffer).now_or_never().is_none());
+            }
+
+            assert!(task.start());
+            let pending = if valid {
+                pending
+            } else {
+                send.call(
+                    ShutdownRpc::Shutdown,
+                    ShutdownParams {
+                        shutdown_type: ShutdownType::PowerOff,
+                        force: false,
+                        message: "after rejected request".into(),
+                    },
+                )
+            };
+            let size = with_timeout(&driver, guest.recv(&mut buffer))
+                .await
+                .unwrap();
+            let (header, _) = Header::read_from_prefix(&buffer[..size]).unwrap();
+            assert_eq!(header.transaction_id, 42);
+            let mut ack = response();
+            ack.message_version = SHUTDOWN_VERSION_3_2;
+            ack.transaction_id = header.transaction_id;
+            guest.try_send(ack.as_bytes()).unwrap();
+            assert_eq!(
+                with_timeout(&driver, pending).await.unwrap(),
+                ShutdownResult::Ok
+            );
+            stop_with_timeout(&mut task, &driver).await;
+            assert!(task.task().worker.channel.pending_shutdown.is_none());
+            assert!((&mut ready).now_or_never().is_none());
+            assert!(guest.recv(&mut buffer).now_or_never().is_none());
+        }
     }
 
     #[async_test]
