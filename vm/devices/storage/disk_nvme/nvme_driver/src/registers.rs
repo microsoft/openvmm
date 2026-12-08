@@ -8,6 +8,9 @@ use inspect::Inspect;
 use pal_async::driver::Driver;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
+use std::time::Instant;
+use thiserror::Error;
 use tracing::instrument;
 use user_driver::DeviceBacking;
 use user_driver::DeviceRegisterIo;
@@ -66,6 +69,25 @@ impl<T: DeviceBacking> DeviceRegisters<T> {
     }
 }
 
+/// Error waiting for a `CSTS.RDY` transition.
+#[derive(Debug, Error)]
+pub(crate) enum WaitReadyError {
+    #[error("device is gone (csts reads all ones)")]
+    DeviceGone,
+    #[error("controller fatal status, csts: {0:?}")]
+    FatalStatus(spec::Csts),
+    #[error("timed out waiting for csts.rdy, csts: {0:?}")]
+    Timeout(spec::Csts),
+}
+
+/// Returns the controller's worst-case time to transition `CSTS.RDY`
+/// (`CAP.TO`, in 500ms units), capped at `max`.
+pub(crate) fn ready_timeout(cap: spec::Cap, max: Duration) -> Duration {
+    // CAP.TO of 0 is not meaningful; treat it as the minimum unit.
+    let to = Duration::from_millis(500 * u64::from(cap.to().max(1)));
+    to.min(max)
+}
+
 #[derive(Inspect)]
 pub(crate) struct Bar0<T: Inspect>(#[inspect(flatten)] pub T);
 
@@ -112,6 +134,37 @@ impl<T: DeviceRegisterIo + Inspect> Bar0<T> {
     reg32!(cc, set_cc, CC, spec::Cc);
     reg32!(csts, set_csts, CSTS, spec::Csts);
     reg32!(aqa, set_aqa, AQA, spec::Aqa);
+
+    /// Polls `CSTS` until `CSTS.RDY == ready`, giving up after `timeout`.
+    ///
+    /// Fails early if the device returns all ones (it is gone) or, when
+    /// waiting for the controller to become ready, if it reports a fatal
+    /// error.
+    pub async fn wait_ready(
+        &self,
+        driver: &dyn Driver,
+        ready: bool,
+        timeout: Duration,
+    ) -> Result<(), WaitReadyError> {
+        let deadline = Instant::now() + timeout;
+        let mut backoff = Backoff::new(driver);
+        loop {
+            let csts = self.csts();
+            if u32::from(csts) == !0 {
+                return Err(WaitReadyError::DeviceGone);
+            }
+            if ready && csts.cfs() {
+                return Err(WaitReadyError::FatalStatus(csts));
+            }
+            if csts.rdy() == ready {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(WaitReadyError::Timeout(csts));
+            }
+            backoff.back_off().await;
+        }
+    }
 
     #[instrument(skip_all)]
     pub async fn reset(&self, driver: &dyn Driver) -> Result<(), u32> {
