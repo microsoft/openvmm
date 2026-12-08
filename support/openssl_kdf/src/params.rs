@@ -16,7 +16,6 @@ use libc::c_void;
 use openssl::error::ErrorStack;
 use openssl_sys as ffi;
 use std::ffi::CStr;
-use std::fmt;
 use std::ptr;
 
 enum Param {
@@ -167,25 +166,5 @@ impl Params {
 
     pub fn as_ptr(&mut self) -> *const OSSL_PARAM {
         self.output.as_ptr()
-    }
-}
-
-impl fmt::Debug for Params {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Params([")?;
-        for o in &self.output {
-            write!(f, "OSSL_PARAM {{")?;
-            if o.data_type != 0 {
-                // SAFETY: key is guaranteed by construction to be a valid c string.
-                write!(f, "name = {:?}, ", unsafe { CStr::from_ptr(o.key) })?;
-                write!(f, "buf = {:?}, ", o.data)?;
-                write!(f, "len = {:?}", o.data_size)?;
-            } else {
-                write!(f, "END")?;
-            }
-
-            write!(f, "}}, ")?;
-        }
-        write!(f, "])")
     }
 }

@@ -3,14 +3,25 @@
 
 //! Support for loading a TMK into VM memory.
 
+cfg_select! {
+    guest_arch = "x86_64" => {
+        pub use load_x86 as load;
+        use loader::importer::X86Register;
+        use vm_topology::processor::x86::X86Topology;
+        use zerocopy::FromZeros;
+    }
+    guest_arch = "aarch64" => {
+        pub use load_aarch64 as load;
+        use vm_topology::processor::aarch64::Aarch64Topology;
+    }
+}
+
 use anyhow::Context as _;
 use fs_err::File;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use loader::importer::GuestArch;
 use loader::importer::ImageLoad;
-#[cfg(guest_arch = "x86_64")]
-use loader::importer::X86Register;
 use object::Endianness;
 use object::Object;
 use object::ObjectSection;
@@ -20,13 +31,7 @@ use std::sync::Arc;
 use virt::VpIndex;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::ProcessorTopology;
-#[cfg(guest_arch = "aarch64")]
-use vm_topology::processor::aarch64::Aarch64Topology;
-#[cfg(guest_arch = "x86_64")]
-use vm_topology::processor::x86::X86Topology;
 use zerocopy::FromBytes as _;
-#[cfg(guest_arch = "x86_64")]
-use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
 /// Loads a TMK, returning the initial registers for the BSP.
@@ -72,14 +77,20 @@ pub fn load_x86(
             .import_vp_register(reg)
             .context("failed to set register")
     };
-    import_reg(X86Register::Cr0(x86defs::X64_CR0_PG | x86defs::X64_CR0_PE))?;
+    import_reg(X86Register::Cr0(
+        x86defs::Cr0::new().with_pg(true).with_pe(true).into_bits(),
+    ))?;
     import_reg(X86Register::Cr3(page_table_base))?;
-    import_reg(X86Register::Cr4(x86defs::X64_CR4_PAE))?;
+    import_reg(X86Register::Cr4(
+        x86defs::Cr4::new().with_pae(true).into_bits(),
+    ))?;
     import_reg(X86Register::Efer(
-        x86defs::X64_EFER_SCE
-            | x86defs::X64_EFER_LME
-            | x86defs::X64_EFER_LMA
-            | x86defs::X64_EFER_NXE,
+        x86defs::Efer::new()
+            .with_sce(true)
+            .with_lme(true)
+            .with_lma(true)
+            .with_nxe(true)
+            .into_bits(),
     ))?;
     import_reg(X86Register::Rip(load_info.entrypoint))?;
     import_reg(X86Register::Rsi(load_info.param))?;

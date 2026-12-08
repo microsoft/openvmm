@@ -3502,7 +3502,7 @@ mod tests {
         config.hardware_sealing_policy = HardwareSealingPolicy::Hash;
         let tee = BootReportTee::new();
         let bios_guid = Guid::new_random();
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let mut previous_dek = None;
 
         for boot in 1..=2 {
@@ -3554,7 +3554,7 @@ mod tests {
         let mut config = new_attestation_vm_config();
         config.tpm_persisted = false;
         config.hardware_sealing_policy = HardwareSealingPolicy::Hash;
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
 
         for migrate_after_report in [false, true] {
             let disk = new_test_file();
@@ -3682,7 +3682,7 @@ mod tests {
         // Raise one SNP TCB component on the source without changing the
         // destination, which cannot derive at the source report's higher SVN.
         tee.source.inner.tcb_version += 1;
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let result = initialize_platform_security(
             &get_pair.client,
             Guid::new_random(),
@@ -3737,7 +3737,7 @@ mod tests {
         let mut config = new_attestation_vm_config();
         config.tpm_persisted = false;
         config.hardware_sealing_policy = HardwareSealingPolicy::Hash;
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
 
         for encrypted in [false, true] {
             let disk = new_test_file();
@@ -3790,7 +3790,7 @@ mod tests {
         let get_pair = new_test_get(driver, true, None).await;
         let mut config = new_attestation_vm_config();
         config.hardware_sealing_policy = HardwareSealingPolicy::Hash;
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
 
         // The default GED has no GSP. Check both automatic policy and
         // explicitly disabled GSP with tenant-key-only encryption.
@@ -4201,7 +4201,7 @@ mod tests {
             // must continue using the older cached policy, not the runtime floor.
             tee.inner.tcb_version += 1;
             tee.malformed = malformed;
-            let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+            let ldriver = pal_async::local::block_with_io(async |ld| ld);
             let result = initialize_platform_security(
                 &get_pair.client,
                 Guid::new_random(),
@@ -4260,7 +4260,7 @@ mod tests {
         let mut config = new_attestation_vm_config();
         config.hardware_sealing_policy = HardwareSealingPolicy::Hash;
         let mut tee = BootReportTee::new();
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let first = initialize_platform_security(
             &get_pair.client,
             bios_guid,
@@ -4318,7 +4318,7 @@ mod tests {
         let tee = BootReportTee::new();
         let mut config = new_attestation_vm_config();
         config.hardware_sealing_policy = HardwareSealingPolicy::Hash;
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let result = initialize_platform_security(
             &get_pair.client,
             Guid::new_random(),
@@ -4360,7 +4360,7 @@ mod tests {
         assert!(!vmgs.encrypted());
 
         // Obtain a LocalDriver briefly, then run the async flow under the pool executor
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let res = initialize_platform_security(
             &get_pair.client,
             bios_guid,
@@ -4400,7 +4400,7 @@ mod tests {
         assert!(!vmgs.encrypted());
 
         // Obtain a LocalDriver briefly, then run the async flow under the pool executor
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let res = initialize_platform_security(
             &get_pair.client,
             bios_guid,
@@ -4486,7 +4486,7 @@ mod tests {
         assert!(!vmgs.encrypted());
 
         // Obtain a LocalDriver briefly, then run the async flow under the pool executor
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let res = initialize_platform_security(
             &get_pair.client,
             bios_guid,
@@ -4566,7 +4566,7 @@ mod tests {
 
         // Obtain a LocalDriver briefly, then run the async flow under the pool executor
         let tee = MockTeeCall::new([0x12u8; 32]);
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let res = initialize_platform_security(
             &get_pair.client,
             bios_guid,
@@ -4651,7 +4651,7 @@ mod tests {
 
         // Obtain a LocalDriver briefly, then run the async flow under the pool executor
         let tee = MockTeeCall::new([0x12u8; 32]);
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let res = initialize_platform_security(
             &get_pair.client,
             bios_guid,
@@ -4744,7 +4744,7 @@ mod tests {
         assert!(!vmgs.encrypted());
 
         // Obtain a LocalDriver briefly, then run the async flow under the pool executor
-        let ldriver = pal_async::local::block_with_io(|ld| async move { ld });
+        let ldriver = pal_async::local::block_with_io(async |ld| ld);
         let res = initialize_platform_security(
             &get_pair.client,
             bios_guid,

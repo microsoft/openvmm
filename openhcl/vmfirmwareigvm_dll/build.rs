@@ -114,10 +114,7 @@ fn main() {
     // currently sets a bunch of extraneous linker flags via
     //
     // [target.'cfg(all(windows, target_env = "msvc"))']
-    if option_env!("RUSTFLAGS")
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(true)
-    {
+    if option_env!("RUSTFLAGS").is_none_or(|s| !s.trim().is_empty()) {
         panic!("must compile with RUSTFLAGS=\"\"")
     }
 

@@ -6,6 +6,7 @@
 // TODO: continue to remove these hardcoded deps
 use acpi::cedt::Cedt;
 use acpi::dsdt;
+use acpi::ssdt::PcieHotplugSlot;
 use acpi::ssdt::Ssdt;
 use acpi_spec::madt::InterruptPolarity;
 use acpi_spec::madt::InterruptTriggerMode;
@@ -280,23 +281,34 @@ pub struct BuiltPcieAcpiTables {
 pub fn build_pcie_acpi_tables(
     pcie_host_bridges: &[PcieHostBridge],
 ) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
+    build_pcie_acpi_tables_with_hotplug(pcie_host_bridges, None)
+}
+
+/// Build PCIe SSDT/CEDT payloads with an optional ACPI hotplug slot.
+pub fn build_pcie_acpi_tables_with_hotplug(
+    pcie_host_bridges: &[PcieHostBridge],
+    slot: Option<PcieHotplugSlot>,
+) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
     let mut ssdt = Ssdt::new();
     let mut cedt = Cedt::new();
     let mut has_cedt_entries = false;
 
     for bridge in pcie_host_bridges {
-        ssdt.add_pcie(acpi::ssdt::PcieHostBridgeEntry {
-            index: bridge.index,
-            segment: bridge.segment,
-            start_bus: bridge.start_bus,
-            end_bus: bridge.end_bus,
-            ecam_range: bridge.ecam_range,
-            low_mmio: bridge.low_mmio,
-            high_mmio: bridge.high_mmio,
-            cxl: bridge.cxl.is_some(),
-            vnode: bridge.vnode,
-            preserve_boot_config: bridge.preserve_boot_config,
-        });
+        ssdt.add_pcie_with_hotplug_slot(
+            acpi::ssdt::PcieHostBridgeEntry {
+                index: bridge.index,
+                segment: bridge.segment,
+                start_bus: bridge.start_bus,
+                end_bus: bridge.end_bus,
+                ecam_range: bridge.ecam_range,
+                low_mmio: bridge.low_mmio,
+                high_mmio: bridge.high_mmio,
+                cxl: bridge.cxl.is_some(),
+                vnode: bridge.vnode,
+                preserve_boot_config: bridge.preserve_boot_config,
+            },
+            slot.filter(|slot| slot.bridge_index == bridge.index),
+        );
 
         if let Some(cxl) = &bridge.cxl {
             if let Err(source) = cedt.add_cxl_host_bridge(
@@ -381,7 +393,9 @@ impl AcpiTopology for X86Topology {
                     acpi_spec::madt::MadtApic {
                         apic_id: vp.apic_id as u8,
                         acpi_processor_uid: uid as u8,
-                        flags: acpi_spec::madt::MADT_APIC_ENABLED,
+                        flags: acpi_spec::madt::MadtApicFlags::new()
+                            .with_enabled(true)
+                            .into_bits(),
                         ..acpi_spec::madt::MadtApic::new()
                     }
                     .as_bytes(),
@@ -391,7 +405,9 @@ impl AcpiTopology for X86Topology {
                     acpi_spec::madt::MadtX2Apic {
                         x2_apic_id: vp.apic_id,
                         acpi_processor_uid: uid,
-                        flags: acpi_spec::madt::MADT_APIC_ENABLED,
+                        flags: acpi_spec::madt::MadtApicFlags::new()
+                            .with_enabled(true)
+                            .into_bits(),
                         ..acpi_spec::madt::MadtX2Apic::new()
                     }
                     .as_bytes(),
@@ -592,11 +608,9 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
         let (apic_addr, flags) = match self.arch {
             AcpiArchConfig::X86 { with_pic, .. } => (
                 APIC_BASE_ADDRESS,
-                if with_pic {
-                    acpi_spec::madt::MADT_PCAT_COMPAT
-                } else {
-                    0
-                },
+                acpi_spec::madt::MadtFlags::new()
+                    .with_pcat_compat(with_pic)
+                    .into_bits(),
             ),
             AcpiArchConfig::Aarch64 { .. } => (0u32, 0u32),
         };
@@ -667,8 +681,15 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             .iter()
             .filter(|cfg| !cfg.reserved_iova_ranges.is_empty())
             .count() as u32;
+        let mut segment_bridges: BTreeMap<u16, Vec<&PcieHostBridge>> = BTreeMap::new();
+        for bridge in self.pcie_host_bridges {
+            segment_bridges
+                .entry(bridge.segment)
+                .or_default()
+                .push(bridge);
+        }
         let node_count =
-            its_node_count + smmu_node_count + self.pcie_host_bridges.len() as u32 + rmr_node_count;
+            its_node_count + smmu_node_count + segment_bridges.len() as u32 + rmr_node_count;
 
         let mut iort_extra: Vec<u8> = Vec::new();
 
@@ -704,7 +725,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 // [1] Single mapping: identifies the ITS group for the SMMU's
                 //     own MSI domain lookup. Referenced by
                 //     device_id_mapping_index. Linux's iort_set_device_domain()
-                //     requires IORT_ID_SINGLE_MAPPING flag on this entry.
+                //     requires the single-mapping flag on this entry.
                 //
                 // Both mappings are needed even though the SMMU uses wired SPIs
                 // (IDR0.MSI=0, GSIVs populated) for its own interrupts. The
@@ -731,7 +752,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                         0xFFFF,                     // id_count (16-bit BDF range)
                         (cfg.segment as u32) << 16, // output_base
                         its_group_offset,           // output_reference → ITS group
-                        0,                          // flags
+                        iort::IortIdMappingFlags::new(),
                     )
                     .as_bytes(),
                 );
@@ -739,11 +760,11 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 // Mapping [1]: single mapping for the SMMU's MSI domain.
                 iort_extra.extend_from_slice(
                     iort::IortIdMapping::new(
-                        0,                            // input_base (unused)
-                        0,                            // id_count (unused)
-                        0,                            // output_base (device ID)
-                        its_group_offset,             // output_reference → ITS group
-                        iort::IORT_ID_SINGLE_MAPPING, // flags
+                        0,                // input_base (unused)
+                        0,                // id_count (unused)
+                        0,                // output_base (device ID)
+                        its_group_offset, // output_reference → ITS group
+                        iort::IortIdMappingFlags::new().with_single_mapping(true),
                     )
                     .as_bytes(),
                 );
@@ -754,48 +775,44 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             }
         }
 
-        for bridge in self.pcie_host_bridges {
-            // Determine the target node for this RC's ID mapping:
-            // - If this RC has an SMMU, route to the SMMU node.
-            // - Otherwise, if an ITS is present, route directly to the ITS.
-            // - Otherwise, no mapping (mapping_count = 0).
-            let smmu = smmu_nodes
-                .iter()
-                .find(|node| node.config.rc_index == bridge.index);
-            let target_offset = smmu
-                .map(|node| node.offset)
-                .or_else(|| has_its.then_some(its_group_offset));
+        for (segment, bridges) in segment_bridges {
+            let mut mappings = Vec::new();
+            let mut ats_supported = false;
+            for bridge in &bridges {
+                let smmu = smmu_nodes
+                    .iter()
+                    .find(|node| node.config.rc_index == bridge.index);
+                let input_base = u32::from(bridge.start_bus) << 8;
+                // SMMU stream IDs are BDFs; the SMMU's ITS mapping adds the segment.
+                let (target_offset, output_base) = if let Some(node) = smmu {
+                    // Linux also requires the selected SMMU to advertise ATS.
+                    ats_supported |= node.config.ats_supported;
+                    (node.offset, input_base)
+                } else if has_its {
+                    (its_group_offset, (u32::from(segment) << 16) | input_base)
+                } else {
+                    continue;
+                };
+                let id_count =
+                    ((u32::from(bridge.end_bus) - u32::from(bridge.start_bus) + 1) << 8) - 1;
+                mappings.push(iort::IortIdMapping::new(
+                    input_base,
+                    id_count,
+                    output_base,
+                    target_offset,
+                    iort::IortIdMappingFlags::new(),
+                ));
+            }
 
             let rc = iort::IortPciRootComplex::new(
-                bridge.index,
-                bridge.segment,
-                u32::from(target_offset.is_some()),
-                smmu.is_some_and(|node| node.config.ats_supported),
+                bridges[0].index,
+                segment,
+                mappings.len() as u32,
+                ats_supported,
             );
             iort_extra.extend_from_slice(rc.as_bytes());
-
-            if let Some(target_offset) = target_offset {
-                // When the RC has an SMMU, output_base is 0 because stream
-                // IDs are plain BDFs within the per-RC SMMU. The segment
-                // offset is applied in the SMMU→ITS mapping instead.
-                // When the RC goes directly to the ITS, output_base embeds
-                // the segment for globally unique ITS device IDs.
-                let output_base = if smmu.is_some() {
-                    0
-                } else {
-                    (bridge.segment as u32) << 16
-                };
-
-                iort_extra.extend_from_slice(
-                    iort::IortIdMapping::new(
-                        0,             // input_base
-                        0xFFFF,        // id_count (full 16-bit BDF range)
-                        output_base,   // output_base
-                        target_offset, // output_reference
-                        0,             // flags
-                    )
-                    .as_bytes(),
-                );
+            for mapping in mappings {
+                iort_extra.extend_from_slice(mapping.as_bytes());
             }
         }
 
@@ -813,8 +830,8 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             // full BDF range.
             let mapping_count = 1u32;
             let rmr = iort::IortRmr::new(
-                cfg_idx as u32 + 0x1000, // unique identifier
-                0,                       // flags: no ACCESS_PRIVILEGE, no REMAP_PERMITTED
+                cfg_idx as u32 + 0x1000,   // unique identifier
+                iort::IortRmrFlags::new(), // no access privilege, no remap permitted
                 rmr_count,
                 mapping_count,
             );
@@ -828,7 +845,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                     0xFFFF,      // id_count (full 16-bit BDF range)
                     0,           // output_base
                     node.offset, // output_reference → SMMUv3 node
-                    0,           // flags
+                    iort::IortIdMappingFlags::new(),
                 )
                 .as_bytes(),
             );
@@ -904,8 +921,10 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
 
             let start_bdf = (config.start_bus as u16) << 8;
             let end_bdf = ((config.end_bus as u16) << 8) | 0xFF;
-            ivrs_extra
-                .extend_from_slice(ivrs::IvhdDeviceEntry4::range_start(start_bdf, 0).as_bytes());
+            ivrs_extra.extend_from_slice(
+                ivrs::IvhdDeviceEntry4::range_start(start_bdf, ivrs::IvhdDteSetting::new())
+                    .as_bytes(),
+            );
             ivrs_extra.extend_from_slice(ivrs::IvhdDeviceEntry4::range_end(end_bdf).as_bytes());
 
             if let Some(entry) = &ioapic_special {
@@ -962,7 +981,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             let drhd_total = size_of::<dmar::DmarDrhd>() + total_scope_size;
 
             let drhd = dmar::DmarDrhd::new(
-                0, // no INCLUDE_PCI_ALL
+                dmar::DrhdFlags::new(), // no INCLUDE_PCI_ALL
                 config.pci_segment,
                 config.mmio_base,
             )
@@ -1009,7 +1028,12 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
         (f)(&acpi::builder::Table::new_dyn(
             dmar::DMAR_REVISION,
             None,
-            &dmar::Dmar::new(haw, dmar::DMAR_FLAGS_INTR_REMAP),
+            &dmar::Dmar::new(
+                haw,
+                dmar::DmarFlags::new()
+                    .with_intr_remap(true)
+                    .with_dma_ctrl_platform_opt_in(true),
+            ),
             &[dmar_extra.as_slice()],
         ))
     }
@@ -1162,6 +1186,19 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
     where
         F: FnOnce(&mut dsdt::Dsdt),
     {
+        self.build_acpi_tables_with_pcie_hotplug(gpa, None, add_devices_to_dsdt)
+    }
+
+    /// Builds ACPI tables with an optional ACPI managed PCIe slot.
+    pub fn build_acpi_tables_with_pcie_hotplug<F>(
+        &self,
+        gpa: u64,
+        slot: Option<PcieHotplugSlot>,
+        add_devices_to_dsdt: F,
+    ) -> BuiltAcpiTables
+    where
+        F: FnOnce(&mut dsdt::Dsdt),
+    {
         let mut dsdt_data = dsdt::Dsdt::new();
         // Name(\_S0, Package(2){0, 0})
         dsdt_data.add_object(&dsdt::NamedObject::new(
@@ -1193,10 +1230,15 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             dsdt_data.add_object(&proc);
         }
 
-        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes())
+        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes(), slot)
     }
 
-    fn build_acpi_tables_inner(&self, gpa: u64, dsdt: &[u8]) -> BuiltAcpiTables {
+    fn build_acpi_tables_inner(
+        &self,
+        gpa: u64,
+        dsdt: &[u8],
+        slot: Option<PcieHotplugSlot>,
+    ) -> BuiltAcpiTables {
         let mut b = acpi::builder::Builder::new(gpa + 0x1000, OEM_INFO);
 
         let dsdt = b.append_raw(dsdt);
@@ -1213,14 +1255,15 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 6,
                 None,
                 &acpi_spec::fadt::Fadt {
-                    flags: acpi_spec::fadt::FADT_WBINVD
-                        | acpi_spec::fadt::FADT_PROC_C1
-                        | acpi_spec::fadt::FADT_PWR_BUTTON
-                        | acpi_spec::fadt::FADT_SLP_BUTTON
-                        | acpi_spec::fadt::FADT_RTC_S4
-                        | acpi_spec::fadt::FADT_TMR_VAL_EXT
-                        | acpi_spec::fadt::FADT_RESET_REG_SUP
-                        | acpi_spec::fadt::FADT_USE_PLATFORM_CLOCK,
+                    flags: acpi_spec::fadt::FadtFlags::new()
+                        .with_wbinvd(true)
+                        .with_proc_c1(true)
+                        .with_pwr_button(true)
+                        .with_slp_button(true)
+                        .with_rtc_s4(true)
+                        .with_tmr_val_ext(true)
+                        .with_reset_reg_sup(true)
+                        .with_use_platform_clock(true),
                     x_dsdt: dsdt,
                     sci_int: acpi_irq as u16,
                     p_lvl2_lat: 101,  // disable C2
@@ -1280,7 +1323,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 6,
                 None,
                 &acpi_spec::fadt::Fadt {
-                    flags: acpi_spec::fadt::FADT_HW_REDUCED_ACPI,
+                    flags: acpi_spec::fadt::FadtFlags::new().with_hw_reduced_acpi(true),
                     arm_boot_arch: 0x0003, // PSCI_COMPLIANT | PSCI_USE_HVC
                     minor_version: 3,
                     hypervisor_vendor_identity,
@@ -1346,7 +1389,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 self.with_iort(|t| b.append(t));
             }
 
-            let pcie_tables = build_pcie_acpi_tables(self.pcie_host_bridges)
+            let pcie_tables = build_pcie_acpi_tables_with_hotplug(self.pcie_host_bridges, slot)
                 .expect("PCIe ACPI table build should not fail");
             b.append_raw(&pcie_tables.ssdt);
             if let Some(cedt) = pcie_tables.cedt {
@@ -1821,7 +1864,8 @@ mod test {
         assert_eq!(u32_at(&data, rc1 + 4), 7); // identifier
         assert_eq!(u32_at(&data, rc1 + 28), 3); // pci_segment_number
         let mapping1 = rc1 + 36;
-        assert_eq!(u32_at(&data, mapping1 + 8), 3 << 16); // output_base (seg 3 << 16)
+        assert_eq!(u32_at(&data, mapping1), 0x2000);
+        assert_eq!(u32_at(&data, mapping1 + 8), (3 << 16) | 0x2000);
     }
 
     #[test]
@@ -1988,10 +2032,7 @@ mod test {
         // base_address at offset 16 from node start
         assert_eq!(u64_at(&data, smmu_node + 16), smmu_base);
         // flags: COHACC | DEVICEID_VALID (has ITS mappings)
-        assert_eq!(
-            u32_at(&data, smmu_node + 24),
-            iort::IORT_SMMUV3_FLAG_COHACC | iort::IORT_SMMUV3_FLAG_DEVICEID_VALID
-        );
+        assert_eq!(u32_at(&data, smmu_node + 24), 0x11);
         // model: 0 (generic)
         assert_eq!(u32_at(&data, smmu_node + 36), 0);
         // mapping_count = 2 (range + single for MSI domain)
@@ -2006,10 +2047,7 @@ mod test {
         // SMMU mapping [1]: single mapping for SMMU's own MSI domain
         let smmu_mapping_1 = smmu_mapping_0 + 20; // IortIdMapping is 20 bytes
         assert_eq!(u32_at(&data, smmu_mapping_1 + 12), iort::IORT_NODE_OFFSET); // → ITS group
-        assert_eq!(
-            u32_at(&data, smmu_mapping_1 + 16),
-            iort::IORT_ID_SINGLE_MAPPING
-        ); // flags
+        assert_eq!(u32_at(&data, smmu_mapping_1 + 16), 1); // flags: SINGLE_MAPPING
 
         // Third node: Root Complex
         let rc_node = smmu_node + smmu_node_len;
@@ -2189,6 +2227,204 @@ mod test {
     }
 
     #[test]
+    fn test_iort_shared_segment_bus_mappings() {
+        use acpi_spec::iort;
+        use vm_topology::processor::aarch64::{
+            Aarch64PlatformConfig, GicItsInfo, GicMsiController, GicV2mInfo, GicVersion,
+        };
+
+        for has_its in [true, false] {
+            let mem = new_mem();
+            let topology = TopologyBuilder::new_aarch64(Aarch64PlatformConfig {
+                gic_distributor_base: 0xffff0000,
+                gic_version: GicVersion::V3 {
+                    redistributors_base: 0xefff0000,
+                },
+                gic_msi: if has_its {
+                    GicMsiController::Its(GicItsInfo {
+                        its_base: 0xeffc0000,
+                    })
+                } else {
+                    GicMsiController::V2m(GicV2mInfo {
+                        frame_base: 0xeffe8000,
+                        spi_base: 32,
+                        spi_count: 512,
+                    })
+                },
+                pmu_gsiv: None,
+                virt_timer_ppi: 20,
+                gic_nr_irqs: 992,
+            })
+            .build(2)
+            .unwrap();
+            let bridges: Vec<_> = [0, 0x40, 0x80]
+                .into_iter()
+                .enumerate()
+                .map(|(index, start_bus)| PcieHostBridge {
+                    index: index as u32,
+                    segment: 3,
+                    start_bus,
+                    end_bus: start_bus + 0x1f,
+                    ecam_range: MemoryRange::new(
+                        index as u64 * GB..index as u64 * GB + 32 * 256 * 4096,
+                    ),
+                    low_mmio: MemoryRange::new(0xdc000000..0xe0000000),
+                    high_mmio: MemoryRange::new(0x1000000000..0x1040000000),
+                    cxl: None,
+                    vnode: None,
+                    preserve_bars: false,
+                    preserve_boot_config: false,
+                })
+                .collect();
+            let mut builder = new_aarch64_builder(&mem, &topology, &bridges);
+            let AcpiArchConfig::Aarch64 { smmu, .. } = &mut builder.arch else {
+                unreachable!();
+            };
+            *smmu = bridges[1..]
+                .iter()
+                .map(|bridge| AcpiSmmuConfig {
+                    rc_index: bridge.index,
+                    segment: bridge.segment,
+                    base: 0xeffa0000 - u64::from(bridge.index) * 0x20000,
+                    event_gsiv: 35 + bridge.index * 2,
+                    gerr_gsiv: 36 + bridge.index * 2,
+                    ats_supported: true,
+                    reserved_iova_ranges: Vec::new(),
+                })
+                .collect();
+
+            let data = builder.build_iort().unwrap();
+            assert_eq!(checksum(&data), 0);
+            assert_eq!(u32_at(&data, 36), 3 + u32::from(has_its));
+            let mut node_offsets = Vec::new();
+            let mut offset = iort::IORT_NODE_OFFSET as usize;
+            while offset < data.len() {
+                node_offsets.push(offset);
+                offset += usize::from(u16_at(&data, offset + 1));
+            }
+            let roots: Vec<_> = node_offsets
+                .iter()
+                .copied()
+                .filter(|offset| data[*offset] == iort::IORT_NODE_TYPE_PCI_ROOT_COMPLEX)
+                .collect();
+            assert_eq!(roots.len(), 1);
+            let root = roots[0];
+            assert_eq!(u32_at(&data, root + 24), 1);
+            assert_eq!(u32_at(&data, root + 28), 3);
+            assert_eq!(u32_at(&data, root + 8), 2 + u32::from(has_its));
+            for (mapping_index, bridge) in bridges[1..].iter().enumerate() {
+                let mapping = root + 36 + (mapping_index + usize::from(has_its)) * 20;
+                let smmu_offset = node_offsets
+                    .iter()
+                    .copied()
+                    .find(|offset| {
+                        data[*offset] == iort::IORT_NODE_TYPE_SMMUV3
+                            && u32_at(&data, *offset + 4) == bridge.index
+                    })
+                    .unwrap();
+                assert_eq!(u32_at(&data, mapping), u32::from(bridge.start_bus) << 8);
+                assert_eq!(u32_at(&data, mapping + 4), 0x1fff);
+                assert_eq!(u32_at(&data, mapping + 8), u32::from(bridge.start_bus) << 8);
+                assert_eq!(u32_at(&data, mapping + 12), smmu_offset as u32);
+            }
+            if has_its {
+                let mapping = root + 36;
+                assert_eq!(u32_at(&data, mapping), 0);
+                assert_eq!(u32_at(&data, mapping + 4), 0x1fff);
+                assert_eq!(u32_at(&data, mapping + 8), 3 << 16);
+                assert_eq!(u32_at(&data, mapping + 12), iort::IORT_NODE_OFFSET);
+            }
+        }
+    }
+
+    #[test]
+    fn test_iort_multiple_shared_segments_mixed_ats() {
+        use acpi_spec::iort;
+
+        let mem = new_mem();
+        let topology = new_aarch64_its_topology();
+        let bridges: Vec<_> = [(0, 5, 0), (1, 2, 0), (2, 5, 0x20), (3, 2, 0x20)]
+            .into_iter()
+            .map(|(index, segment, start_bus)| PcieHostBridge {
+                index,
+                segment,
+                start_bus,
+                end_bus: start_bus + 0x1f,
+                ecam_range: MemoryRange::new(
+                    u64::from(index) * GB..u64::from(index) * GB + 32 * 256 * 4096,
+                ),
+                low_mmio: MemoryRange::new(0xdc000000..0xe0000000),
+                high_mmio: MemoryRange::new(0x1000000000..0x1040000000),
+                cxl: None,
+                vnode: None,
+                preserve_bars: false,
+                preserve_boot_config: false,
+            })
+            .collect();
+        let mut builder = new_aarch64_builder(&mem, &topology, &bridges);
+        let AcpiArchConfig::Aarch64 { smmu, .. } = &mut builder.arch else {
+            unreachable!();
+        };
+        *smmu = bridges
+            .iter()
+            .map(|bridge| AcpiSmmuConfig {
+                rc_index: bridge.index,
+                segment: bridge.segment,
+                base: 0xeffa0000 - u64::from(bridge.index) * 0x20000,
+                event_gsiv: 35 + bridge.index * 2,
+                gerr_gsiv: 36 + bridge.index * 2,
+                ats_supported: bridge.index == 2,
+                reserved_iova_ranges: Vec::new(),
+            })
+            .collect();
+
+        let data = builder.build_iort().unwrap();
+        assert_eq!(checksum(&data), 0);
+        assert_eq!(u32_at(&data, 36), 7); // ITS + 4 SMMUs + 2 RCs
+        let mut node_offsets = Vec::new();
+        let mut offset = iort::IORT_NODE_OFFSET as usize;
+        while offset < data.len() {
+            node_offsets.push(offset);
+            offset += usize::from(u16_at(&data, offset + 1));
+        }
+        let smmu_offset = |index| {
+            node_offsets
+                .iter()
+                .copied()
+                .find(|offset| {
+                    data[*offset] == iort::IORT_NODE_TYPE_SMMUV3
+                        && u32_at(&data, *offset + 4) == index
+                })
+                .unwrap() as u32
+        };
+        let roots: Vec<_> = node_offsets
+            .iter()
+            .copied()
+            .filter(|offset| data[*offset] == iort::IORT_NODE_TYPE_PCI_ROOT_COMPLEX)
+            .collect();
+        assert_eq!(roots.len(), 2);
+        for (root, identifier, segment, ats, members) in
+            [(roots[0], 1, 2, 0, [1, 3]), (roots[1], 0, 5, 1, [0, 2])]
+        {
+            assert_eq!(u32_at(&data, root + 4), identifier);
+            assert_eq!(u32_at(&data, root + 8), 2);
+            assert_eq!(u32_at(&data, root + 24), ats);
+            assert_eq!(u32_at(&data, root + 28), segment);
+            for (mapping_index, bridge_index) in members.into_iter().enumerate() {
+                let mapping = root + 36 + mapping_index * 20;
+                let input_base = u32::from(bridges[bridge_index].start_bus) << 8;
+                assert_eq!(u32_at(&data, mapping), input_base);
+                assert_eq!(u32_at(&data, mapping + 4), 0x1fff);
+                assert_eq!(u32_at(&data, mapping + 8), input_base);
+                assert_eq!(
+                    u32_at(&data, mapping + 12),
+                    smmu_offset(bridge_index as u32)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_iort_without_smmu_unchanged() {
         // Verify the no-SMMU case still produces RC→ITS directly (regression).
         use acpi_spec::iort;
@@ -2256,10 +2492,7 @@ mod test {
         // Base address
         assert_eq!(u64_at(&data, smmu_node + 16), smmu_base);
         // Flags: COHACC | DEVICEID_VALID
-        assert_eq!(
-            u32_at(&data, smmu_node + 24),
-            iort::IORT_SMMUV3_FLAG_COHACC | iort::IORT_SMMUV3_FLAG_DEVICEID_VALID
-        );
+        assert_eq!(u32_at(&data, smmu_node + 24), 0x11);
         // Reserved
         assert_eq!(u32_at(&data, smmu_node + 28), 0);
         // VATOS address = 0
@@ -2580,8 +2813,8 @@ mod test {
         let body_offset = 36;
         // HAW = 47 (48-1)
         assert_eq!(dmar[body_offset], 47);
-        // Flags: INTR_REMAP = 0x01
-        assert_eq!(dmar[body_offset + 1], 0x01);
+        // Flags: INTR_REMAP | DMA_CTRL_PLATFORM_OPT_IN = 0x05
+        assert_eq!(dmar[body_offset + 1], 0x05);
 
         // DRHD structure starts at offset 48 (36 header + 12 body)
         let drhd_offset = 48;

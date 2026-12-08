@@ -111,7 +111,8 @@ impl LockedIoVecs {
     }
 }
 
-impl<'a> LockedRange<'a> for LockedIoVecs {
+// SAFETY: the fuzzer does not retain references outside the owning lock guard.
+unsafe impl<'a> LockedRange<'a> for LockedIoVecs {
     fn push_sub_range(&mut self, sub_range: &'a [AtomicU8]) {
         self.0.push(sub_range.into());
     }
@@ -261,7 +262,7 @@ fn do_fuzz(input: FuzzCase) {
                 } else {
                     guestmem::AccessType::Read
                 };
-                _ = gm.lock_gpns(access, true, &gpns);
+                _ = gm.lock_kernel_gpns(access, &gpns);
             }
             GuestMemAction::ProbeGpns { gpns } => {
                 _ = gm.probe_gpns(&gpns);

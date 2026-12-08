@@ -881,7 +881,7 @@ fn validate_pinned_bars(
 
     // Check natural alignment.
     for p in &all_pinned {
-        if p.addr % p.size != 0 {
+        if !p.addr.is_multiple_of(p.size) {
             return Err(AssignmentError::PinnedBarMisaligned {
                 bus: p.bus,
                 device: p.device,

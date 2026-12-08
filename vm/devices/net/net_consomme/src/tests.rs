@@ -47,6 +47,7 @@ async fn receive_gso_metadata(driver: DefaultDriver) {
                     checksum: true,
                     tcpv4_gso: !ipv6,
                     tcpv6_gso: ipv6,
+                    vlan_strip: false,
                 },
             };
             client.recv_segments(
@@ -215,6 +216,7 @@ async fn mergeable_receive_uses_aggregate_capacity(driver: DefaultDriver) {
         checksum: true,
         tcpv4_gso: true,
         tcpv6_gso: true,
+        vlan_strip: false,
     };
     assert_eq!(client.rx_mtu(), 2000);
     client.recv_segments(
@@ -258,6 +260,7 @@ async fn receive_gso_requires_negotiated_checksum_and_ip_version(driver: Default
                         checksum,
                         tcpv4_gso,
                         tcpv6_gso,
+                        vlan_strip: false,
                     },
                 };
                 assert_eq!(client.rx_checksum_supported(), checksum);

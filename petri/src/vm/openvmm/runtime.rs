@@ -281,6 +281,11 @@ impl PetriVmOpenVmm {
         pub async fn wait_for_ipmi_sel(&mut self) -> anyhow::Result<IpmiSelEvent>
     );
     petri_vm_fn!(
+        /// Wait for OpenHCL's VTL0 start report, preserving a guest-reported
+        /// initialization error separately from transport and VM-halt errors.
+        pub async fn wait_for_vtl0_start(&mut self) -> anyhow::Result<Result<(), get_resources::ged::Vtl0StartError>>
+    );
+    petri_vm_fn!(
         /// Waits for the Hyper-V shutdown IC to be ready, returning a receiver
         /// that will be closed when it is no longer ready. Returns `None` if
         /// the shutdown IC is not configured.
@@ -339,8 +344,33 @@ impl PetriVmOpenVmm {
         ) -> anyhow::Result<()>
     );
     petri_vm_fn!(
+        /// Request an orderly eject on an ACPI managed PCIe port.
+        ///
+        /// A timeout does not cancel an eject notification sent to the guest.
+        pub async fn eject_pcie_device(
+            &mut self,
+            port_name: String,
+            timeout: Duration
+        ) -> anyhow::Result<()>
+    );
+    petri_vm_fn!(
         /// Resets the hardware state of the VM, simulating a power cycle.
         pub async fn reset(&mut self) -> anyhow::Result<()>
+    );
+    petri_vm_fn!(
+        /// Hot-add a VPCI device to VTL0 with the supplied instance ID.
+        pub async fn add_vpci_device(
+            &mut self,
+            instance_id: guid::Guid,
+            resource: vm_resource::Resource<vm_resource::kind::PciDeviceHandleKind>
+        ) -> anyhow::Result<()>
+    );
+    petri_vm_fn!(
+        /// Hot-remove a dynamically added VPCI device by instance ID.
+        pub async fn remove_vpci_device(
+            &mut self,
+            instance_id: guid::Guid
+        ) -> anyhow::Result<()>
     );
     petri_vm_fn!(
         /// Dumps the VM's processor and memory state to a `.vmrs` file at `path`.
@@ -572,6 +602,27 @@ impl PetriVmInner {
     async fn remove_pcie_device(&mut self, port_name: String) -> anyhow::Result<()> {
         self.worker.remove_pcie_device(port_name).await
     }
+
+    async fn eject_pcie_device(
+        &mut self,
+        port_name: String,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.worker.eject_pcie_device(port_name, timeout).await
+    }
+
+    async fn add_vpci_device(
+        &mut self,
+        instance_id: guid::Guid,
+        resource: vm_resource::Resource<vm_resource::kind::PciDeviceHandleKind>,
+    ) -> anyhow::Result<()> {
+        self.worker.add_vpci_device(instance_id, resource).await
+    }
+
+    async fn remove_vpci_device(&mut self, instance_id: guid::Guid) -> anyhow::Result<()> {
+        self.worker.remove_vpci_device(instance_id).await
+    }
+
     async fn dump_state(&mut self, path: &Path) -> anyhow::Result<()> {
         self.worker.dump_state(path).await
     }
@@ -600,6 +651,21 @@ impl PetriVmInner {
             .await?;
 
         Ok(())
+    }
+
+    async fn wait_for_vtl0_start(
+        &mut self,
+    ) -> anyhow::Result<Result<(), get_resources::ged::Vtl0StartError>> {
+        self.resources
+            .ged_send
+            .as_ref()
+            .context("openhcl not configured")?
+            .call(
+                get_resources::ged::GuestEmulationRequest::WaitForVtl0Start,
+                (),
+            )
+            .await
+            .context("failed to receive OpenHCL VTL0 start report")
     }
 
     async fn reset(&mut self) -> anyhow::Result<()> {
