@@ -559,15 +559,16 @@ mod save_restore {
         type SavedState = state::SavedState;
 
         fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             let enabled = state.enabled;
             let saved_state = state::SavedState {
                 enabled,
                 vectors: {
                     state
                         .vectors
-                        .iter()
+                        .iter_mut()
                         .map(|vec| {
+                            vec.check_is_pending(enabled);
                             let EntryState {
                                 address,
                                 data,
@@ -601,6 +602,8 @@ mod save_restore {
 
             state.enabled = enabled;
             for (new_vec, vec) in vectors.into_iter().zip(state.vectors.iter_mut()) {
+                vec.msi.disable();
+                vec.msi.drain_pending();
                 vec.state = EntryState {
                     address: new_vec.address,
                     data: new_vec.data,
@@ -608,7 +611,9 @@ mod save_restore {
                     is_pending: new_vec.is_pending,
                 };
                 if vec.is_enabled(enabled) {
-                    vec.msi.enable(vec.state.address, vec.state.data, false);
+                    vec.msi
+                        .enable(vec.state.address, vec.state.data, vec.state.is_pending);
+                    vec.state.is_pending = false;
                 }
             }
 
@@ -624,6 +629,7 @@ mod tests {
     use crate::test_helpers::TestPciInterruptController;
     use crate::test_helpers::read_cap_u32;
     use crate::test_helpers::write_cap_u32;
+    use test_with_tracing::test;
     use vmcore::save_restore::ProtobufSaveRestore;
 
     #[test]
@@ -749,6 +755,77 @@ mod tests {
                 assert_eq!(controller.get_next_interrupt(), None);
             }
         }
+    }
+
+    #[test]
+    fn msix_save_preserves_runtime_masked_pending() {
+        for global_enabled in [false, true] {
+            let connection = MsiConnection::new();
+            let controller = TestPciInterruptController::new();
+            connection.connect(controller.signal_msi());
+            let (mut source, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+            write_cap_u32(&mut cap, 0, u32::from(global_enabled) << 31);
+            source.write_u32(0, 0xfee00000);
+            source.write_u32(8, 0x42);
+            source.write_u32(12, u32::from(global_enabled));
+            source.interrupt(0).unwrap().deliver();
+            assert_eq!(controller.get_next_interrupt(), None);
+
+            let saved = cap.save().unwrap();
+            let (mut restored, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+            cap.restore(saved).unwrap();
+            assert_eq!(restored.read_u32(16), 1);
+            if global_enabled {
+                restored.write_u32(12, 0);
+            } else {
+                write_cap_u32(&mut cap, 0, 0x80000000);
+            }
+            assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x42)));
+            assert_eq!(controller.get_next_interrupt(), None);
+            assert_eq!(restored.read_u32(16), 0);
+        }
+    }
+
+    #[test]
+    fn msix_restore_discards_newer_pending() {
+        let connection = MsiConnection::new();
+        let controller = TestPciInterruptController::new();
+        connection.connect(controller.signal_msi());
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        msix.write_u32(0, 0xfee00000);
+        msix.write_u32(8, 0x42);
+        let saved = cap.save().unwrap();
+        let interrupt = msix.interrupt(0).unwrap();
+        interrupt.deliver();
+
+        cap.restore(saved).unwrap();
+        msix.write_u32(12, 0);
+        assert_eq!(controller.get_next_interrupt(), None);
+        assert_eq!(msix.read_u32(16), 0);
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x42)));
+    }
+
+    #[test]
+    fn msix_restore_disables_newer_delivery() {
+        let connection = MsiConnection::new();
+        let controller = TestPciInterruptController::new();
+        connection.connect(controller.signal_msi());
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+        let saved = cap.save().unwrap();
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        msix.write_u32(0, 0xfee00000);
+        msix.write_u32(8, 0x42);
+        msix.write_u32(12, 0);
+        let interrupt = msix.interrupt(0).unwrap();
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x42)));
+
+        cap.restore(saved).unwrap();
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), None);
+        assert_eq!(msix.read_u32(16), 1);
     }
 
     #[test]

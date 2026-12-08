@@ -7,6 +7,7 @@
 //! while running and accessing the device inline for fallible restore while
 //! parked.
 
+use super::saved_state::VirtioRestoreError;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
 use crate::device::DeviceConfigReadContext;
@@ -188,7 +189,14 @@ pub struct DeviceTask {
     device: Box<dyn DynVirtioDevice>,
     max_queues: u16,
     paused: bool,
-    restoring: bool,
+    restore: RestoreState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreState {
+    None,
+    Preparing,
+    Pending,
 }
 
 impl DeviceTask {
@@ -197,26 +205,47 @@ impl DeviceTask {
             max_queues: device.traits().max_queues,
             device,
             paused: false,
-            restoring: false,
+            restore: RestoreState::None,
         }
     }
 
     /// Subsequent activation must abandon old runtime state, not resume it.
     /// Teardown remains async and must not access the restored guest memory.
     pub fn prepare_restore(&mut self) -> &mut dyn DynVirtioDevice {
-        self.restoring = true;
+        self.restore = RestoreState::Preparing;
         self.paused = false;
         &mut *self.device
     }
 
-    async fn finish_restore(&mut self) {
-        if std::mem::take(&mut self.restoring) {
-            self.device.reset().await;
+    pub fn complete_restore(&mut self) {
+        assert!(self.restore == RestoreState::Preparing);
+        self.restore = RestoreState::Pending;
+    }
+
+    pub fn activation_ready(&self) -> Result<(), VirtioRestoreError> {
+        if self.restore == RestoreState::Preparing {
+            return Err(VirtioRestoreError::IncompleteRestore);
         }
+        Ok(())
+    }
+
+    async fn finish_restore(&mut self) -> anyhow::Result<()> {
+        self.activation_ready()?;
+        if self.restore == RestoreState::Pending {
+            self.device.reset().await;
+            self.restore = RestoreState::None;
+        }
+        Ok(())
     }
 
     async fn enable(&mut self, params: EnableParams) -> bool {
-        self.finish_restore().await;
+        if let Err(err) = self.finish_restore().await {
+            tracelimit::error_ratelimited!(
+                error = err.as_ref() as &dyn std::error::Error,
+                "virtio activation rejected after incomplete restore"
+            );
+            return false;
+        }
         self.paused = false;
         for (idx, resources) in params.queues {
             if let Err(err) = self
@@ -238,8 +267,7 @@ impl DeviceTask {
     }
 
     async fn disable(&mut self) {
-        self.stop_all_queues().await;
-        self.device.reset().await;
+        self.reset().await;
     }
 
     async fn stop(&mut self) -> Vec<Option<QueueState>> {
@@ -255,7 +283,7 @@ impl DeviceTask {
     }
 
     async fn start(&mut self, params: StartParams) -> anyhow::Result<()> {
-        self.finish_restore().await;
+        self.finish_restore().await?;
         if std::mem::take(&mut self.paused) {
             self.device.resume().await;
             return Ok(());
@@ -280,12 +308,12 @@ impl DeviceTask {
         // A paused device owns live work from the pre-snapshot execution.
         // Reset must discard it, not complete it into memory that will be used
         // with restored cursors (including in-place save/reset/restore).
-        if !self.paused && !self.restoring {
+        if !self.paused && self.restore == RestoreState::None {
             self.stop_all_queues().await;
         }
         self.device.reset().await;
         self.paused = false;
-        self.restoring = false;
+        self.restore = RestoreState::None;
     }
 
     async fn stop_all_queues(&mut self) {

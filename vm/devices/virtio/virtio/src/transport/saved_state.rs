@@ -61,6 +61,10 @@ use vmcore::save_restore::RestoreError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VirtioRestoreError {
+    #[error("virtio device must be stopped before save or restore")]
+    DeviceRunning,
+    #[error("virtio restore did not complete")]
+    IncompleteRestore,
     #[error("driver feature bank {bank}: saved {saved:#x} has bits not in device {device:#x}")]
     IncompatibleFeatures {
         bank: usize,

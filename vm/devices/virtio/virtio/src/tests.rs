@@ -5077,6 +5077,59 @@ async fn pci_save_restore_incompatible_features(driver: DefaultDriver) {
 }
 
 #[async_test]
+async fn pci_config_restore_failure_blocks_save_until_reset(driver: DefaultDriver) {
+    use vmcore::save_restore::{AsyncSaveRestore, SavedStateBlob};
+
+    for invalid_command in [false, true] {
+        let memory = VirtioTestMemoryAccess::new();
+        let mut dev = VirtioPciTestDevice::new(&driver, 1, &memory, None);
+        dev.pci_device.stop().await;
+        let good = SavedStateBlob::new(dev.pci_device.save().await.unwrap());
+        let mut bad = dev.pci_device.save().await.unwrap();
+        if invalid_command {
+            bad.cfg_space.command = u16::MAX;
+        } else {
+            bad.cfg_space.capabilities[0].0 = "unknown-capability".into();
+        }
+        assert!(dev.pci_device.restore(bad).await.is_err());
+        assert!(dev.pci_device.save().await.is_err());
+        dev.pci_device.start();
+        dev.pci_device.stop().await;
+        assert!(dev.pci_device.save().await.is_err());
+
+        dev.pci_device.reset().await;
+        dev.pci_device.save().await.unwrap();
+        dev.pci_device.restore(good.parse().unwrap()).await.unwrap();
+        dev.pci_device.save().await.unwrap();
+    }
+}
+
+#[async_test]
+async fn pci_running_restore_does_not_change_config(driver: DefaultDriver) {
+    use vmcore::save_restore::AsyncSaveRestore;
+
+    let memory = VirtioTestMemoryAccess::new();
+    let mut dev = VirtioPciTestDevice::new(&driver, 1, &memory, None);
+    dev.pci_device.stop().await;
+    let mut saved = dev.pci_device.save().await.unwrap();
+    let interrupt_line = saved.cfg_space.interrupt_line;
+    saved.cfg_space.interrupt_line ^= 1;
+    dev.pci_device.start();
+    assert!(dev.pci_device.save().await.is_err());
+    assert!(dev.pci_device.restore(saved).await.is_err());
+    dev.pci_device.stop().await;
+    assert_eq!(
+        dev.pci_device
+            .save()
+            .await
+            .unwrap()
+            .cfg_space
+            .interrupt_line,
+        interrupt_line
+    );
+}
+
+#[async_test]
 async fn pci_save_not_supported_device(_driver: DefaultDriver) {
     use vmcore::save_restore::AsyncSaveRestore;
 
@@ -5104,6 +5157,23 @@ async fn pci_save_not_supported_device(_driver: DefaultDriver) {
 
     let result = dev.save().await;
     assert!(result.is_err(), "save should fail for unsupported device");
+
+    let memory = VirtioTestMemoryAccess::new();
+    let mut source = VirtioPciTestDevice::new(&_driver, 1, &memory, None);
+    source.pci_device.stop().await;
+    let mut saved = source.pci_device.save().await.unwrap();
+    saved.cfg_space.interrupt_line = 42;
+    assert!(matches!(
+        dev.restore(saved).await.unwrap_err(),
+        vmcore::save_restore::RestoreError::SavedStateNotSupported
+    ));
+    let mut value = 0;
+    dev.pci_cfg_read(
+        0x3c,
+        ByteEnabledDwordRead::with_all_bytes_enabled(&mut value),
+    )
+    .unwrap();
+    assert_eq!(value as u8, 0);
 }
 
 #[async_test]

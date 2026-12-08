@@ -73,6 +73,8 @@ mod tpm138;
 mod virtio_bounce;
 /// Virtio-MMIO firmware discovery and interrupt delivery.
 mod virtio_mmio;
+/// Virtio-net traffic across pause and snapshot restore.
+mod virtio_net;
 /// Tests for VLAN (802.1Q) support on virtual NICs.
 mod vlan;
 /// Tests of vmbus relay functionality.
