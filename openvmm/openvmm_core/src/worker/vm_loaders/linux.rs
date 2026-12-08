@@ -6,6 +6,7 @@ use super::device_tree::DeviceTreeBuilder;
 use super::device_tree::DeviceTreeError;
 use super::device_tree::LinuxDirectBoot;
 use crate::worker::memory_layout::ChipsetMmioRanges;
+use crate::worker::virtio_mmio::VirtioMmioResource;
 use guestmem::GuestMemory;
 use loader::importer::Aarch64Register;
 use loader::importer::X86Register;
@@ -531,6 +532,7 @@ pub fn load_linux_arm64(
     pcie_host_bridges: &[PcieHostBridge],
     smmu_configs: &[vmm_core::acpi_builder::AcpiSmmuConfig],
     chipset_mmio: &ChipsetMmioRanges,
+    virtio_mmio_devices: &[VirtioMmioResource],
     build_acpi: Option<impl FnOnce(u64) -> vmm_core::acpi_builder::BuiltAcpiTables>,
 ) -> Result<InitialLoad<Aarch64Register>, Error> {
     let mut loader = Loader::new(gm.clone(), cfg.mem_layout, hvdef::Vtl::Vtl0);
@@ -597,6 +599,7 @@ pub fn load_linux_arm64(
                 high_mmio: chipset_mmio.high,
                 initrd: Some((initrd_start, initrd_end)),
                 smmus: smmu_configs,
+                virtio_mmio_devices,
             }),
         )
         .with_command_line(cfg.cmdline)

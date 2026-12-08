@@ -49,6 +49,7 @@ mod soft_lp;
 
 use self::soft_lp::SoftLp;
 use super::manager::DmaRegionProvider;
+use super::manager::FileMappingMode;
 use super::manager::MapperId;
 use super::manager::MapperRequest;
 use super::manager::MappingBacking;
@@ -57,26 +58,34 @@ use super::manager::MappingParams;
 use super::manager::MappingRequest;
 use super::manager::MemoryPolicy;
 use crate::RemoteProcess;
+use futures::FutureExt;
 use futures::executor::block_on;
+use futures::future::LocalBoxFuture;
 use guestmem::GuestMemoryAccess;
 use guestmem::GuestMemoryBackingError;
 use guestmem::GuestMemoryErrorKind;
 use guestmem::GuestMemorySharing;
 use guestmem::PageFaultAction;
 use guestmem::PageFaultError;
+use guestmem::cached::AccessScope;
+use guestmem::cached::CacheBacking;
+use guestmem::cached::CacheInvalidation;
+use guestmem::cached::CacheMapping;
+use guestmem::cached::CachePermissions;
 use inspect::Inspect;
 use inspect_counters::SharedCounter;
 use memory_range::MemoryRange;
 use mesh::error::RemoteError;
+use mesh::rpc::Rpc;
 use mesh::rpc::RpcError;
 use mesh::rpc::RpcSend;
+use pal_async::DefaultDriver;
+use pal_async::DefaultPool;
+use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
-use parking_lot::RwLock;
-use range_map_vec::RangeMap;
 use sparse_mmap::SparseMapping;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -86,6 +95,8 @@ use virt::ResolveMemoryFault;
 use windows_sys::Win32::System::Memory::PAGE_READONLY;
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::PAGE_WRITECOPY;
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::SECTION_MAP_READ;
 #[cfg(windows)]
@@ -123,14 +134,22 @@ pub(crate) enum MapperRole {
     Secondary,
 }
 
+pub(crate) struct VaMapperConfig {
+    pub eager: bool,
+    pub role: MapperRole,
+    pub supports_locking: bool,
+}
+
 /// Properties recorded for each active guest-memory mapping, used to answer
 /// per-address queries (private vs. shared, soft-large-page state) without a
 /// static snapshot of the RAM layout.
 #[derive(Debug)]
 struct MappingProps {
-    /// Backed by private anonymous memory (committed up front) rather than a
-    /// shared file/section mapping.
+    /// Backed by memory private to this mapper — anonymous memory (committed
+    /// up front) or a copy-on-write file view — rather than a shared
+    /// file/section mapping. This is not SNP guest page visibility.
     private: bool,
+    writable: bool,
     /// General per-mapping fault counters, always present. See [`FaultStats`].
     stats: FaultStats,
     /// Soft-large-page (Windows THP) state, or `None` when the scheme does not
@@ -169,12 +188,13 @@ impl std::fmt::Debug for VaMapper {
         f.debug_struct("VaMapper")
             .field("inner", &self.inner)
             .field("_thread", &self._thread)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl Drop for VaMapper {
     fn drop(&mut self) {
+        self.inner.published.store(false, Ordering::Release);
         // Do not join the mapper thread here. The mapping manager must process
         // this request before the mapper request channel closes, and joining in
         // Drop could deadlock if the manager task needs the current executor to
@@ -226,7 +246,7 @@ struct MapperInner {
     /// Written by the mapper task on map/unmap and read by the page-fault and
     /// fault-resolution paths. Replaces a static snapshot of the RAM layout, so
     /// hot-added ranges populate it like any other mapping.
-    mappings: RwLock<RangeMap<u64, MappingProps>>,
+    mappings: mapping_state::MappingState,
     /// Whether this mapper receives mappings eagerly (pushed by the
     /// mapping manager) or lazily (on demand via page faults).
     /// Set by the mapping manager task after replay is complete.
@@ -249,8 +269,13 @@ struct MapperInner {
     /// this is set.
     supports_memory_fault_resolution: bool,
     req_send: mesh::Sender<MappingRequest>,
-    /// Maintains a weak reference to avoid a reference cycle with the partition.
-    host_access: OnceLock<HostAccess>,
+    fault_send: mesh::Sender<(MapperId, MemoryRange)>,
+    /// A returned VaMapper handle can own cached views. Failed registration
+    /// and final handle drop cannot have any such readers of this reservation.
+    published: AtomicBool,
+    /// Fixed backing capability for persistent user and kernel page locks.
+    /// This does not describe current page access or I/O policy.
+    supports_locking: bool,
 }
 
 #[derive(Clone)]
@@ -258,7 +283,92 @@ struct HostAccess(std::sync::Weak<dyn virt::PartitionHostAccess>);
 
 impl std::fmt::Debug for HostAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("HostAccess")
+        f.debug_tuple("HostAccess").finish_non_exhaustive()
+    }
+}
+
+mod mapping_state {
+    use super::CacheBacking;
+    use super::CacheInvalidation;
+    use super::HostAccess;
+    use super::MappingProps;
+    use super::MemoryRange;
+    use parking_lot::RwLock;
+    use parking_lot::RwLockReadGuard;
+    use range_map_vec::RangeMap;
+    use std::sync::Arc;
+    use std::sync::OnceLock;
+
+    /// Admission state can only be changed together with cache invalidation.
+    /// Retiring the old VA still requires a separate RCU grace period.
+    #[derive(Debug, Default)]
+    pub(super) struct MappingState {
+        mappings: RwLock<RangeMap<u64, MappingProps>>,
+        invalidation: Arc<CacheInvalidation>,
+        /// Weak to avoid a reference cycle with the partition.
+        host_access: OnceLock<HostAccess>,
+    }
+
+    impl MappingState {
+        pub(super) fn read(&self) -> RwLockReadGuard<'_, RangeMap<u64, MappingProps>> {
+            self.mappings.read()
+        }
+
+        pub(super) fn cache_backing(&self) -> CacheBacking {
+            CacheBacking::dynamic(self.invalidation.clone())
+        }
+
+        pub(super) fn host_access(&self) -> Option<&HostAccess> {
+            self.host_access.get()
+        }
+
+        pub(super) fn install_host_access(&self, host_access: Arc<dyn virt::PartitionHostAccess>) {
+            assert!(
+                self.host_access
+                    .set(HostAccess(Arc::downgrade(&host_access)))
+                    .is_ok(),
+                "host access is already installed"
+            );
+            self.invalidation.invalidate();
+        }
+
+        pub(super) fn record(&self, range: MemoryRange, props: MappingProps) {
+            if range.is_empty() {
+                return;
+            }
+            let mut mappings = self.mappings.write();
+            mappings.remove_range(range.start()..=range.end() - 1);
+            let inserted = mappings.insert(range.start()..=range.end() - 1, props);
+            assert!(
+                inserted,
+                "mapping index range should be clear after removal"
+            );
+            self.invalidation.invalidate();
+        }
+
+        pub(super) fn remove(&self, range: MemoryRange) {
+            if range.is_empty() {
+                return;
+            }
+            let mut mappings = self.mappings.write();
+            mappings.remove_range(range.start()..=range.end() - 1);
+            self.invalidation.invalidate();
+        }
+
+        pub(super) fn clear(&self) {
+            let mut mappings = self.mappings.write();
+            *mappings = RangeMap::new();
+            self.invalidation.invalidate();
+        }
+
+        #[cfg(test)]
+        pub(super) fn assert_unlocked(&self) {
+            assert!(
+                self.mappings
+                    .try_write_for(std::time::Duration::from_secs(1))
+                    .is_some()
+            );
+        }
     }
 }
 
@@ -277,7 +387,7 @@ impl MapWaiter {
     /// needed), or `None` if the waiter still has remaining range.
     fn complete(&mut self, range: MemoryRange, writable: Option<bool>) -> Option<bool> {
         if range.contains_addr(self.range.start()) {
-            if writable.is_none() || (self.writable && writable == Some(false)) {
+            if writable.is_none_or(|writable| self.writable && !writable) {
                 return Some(false);
             }
             let new_start = self.range.end().min(range.end());
@@ -296,20 +406,92 @@ struct MapperTask {
     inner: Arc<MapperInner>,
 }
 
+struct PendingUnmap {
+    range: MemoryRange,
+    rpc: Rpc<(), ()>,
+    drain: LocalBoxFuture<'static, ()>,
+}
+
 impl MapperTask {
-    async fn run(mut self, mut req_recv: mesh::Receiver<MapperRequest>) {
-        while let Ok(req) = req_recv.recv().await {
-            match req {
-                MapperRequest::Unmap(rpc) => rpc.handle_sync(|range| {
-                    tracing::debug!(%range, "invalidate received");
+    async fn run(mut self, mut req_recv: mesh::Receiver<MapperRequest>, driver: DefaultDriver) {
+        // Retirement closes admission first, then keeps servicing requests:
+        // an admitted reader may need an unrelated lazy fault before it exits.
+        let mut pending: Option<PendingUnmap> = None;
+        loop {
+            enum Event {
+                Request(Result<MapperRequest, mesh::RecvError>),
+                Drained,
+            }
+            let event = {
+                let mut drain = std::pin::pin!(
+                    async {
+                        if let Some(pending) = &mut pending {
+                            pending.drain.as_mut().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    .fuse()
+                );
+                let mut request = std::pin::pin!(req_recv.recv().fuse());
+                futures::select! {
+                    request = request => Event::Request(request),
+                    () = drain => Event::Drained,
+                }
+            };
+            let req = match event {
+                Event::Request(Ok(req)) => req,
+                Event::Request(Err(_)) => break,
+                Event::Drained => {
+                    // No admitted reader can still use this VA. Only now may
+                    // the coordinator reclaim its backing after our reply.
+                    let pending = pending.take().unwrap();
                     self.inner
                         .mapping
-                        .unmap(range.start() as usize, range.len() as usize)
+                        .unmap(pending.range.start() as usize, pending.range.len() as usize)
                         .expect("invalidate request should be valid");
-                    self.inner.remove_mapping(range);
-                }),
+                    pending.rpc.complete(());
+                    continue;
+                }
+            };
+            match req {
+                MapperRequest::Unmap(rpc) => {
+                    assert!(
+                        pending.is_none(),
+                        "mapping manager serializes invalidations"
+                    );
+                    let (range, rpc) = rpc.split();
+                    tracing::debug!(%range, "invalidate received");
+                    // Stop admitting new cache views, but preserve the old VA
+                    // while readers and unrelated lazy faults make progress.
+                    self.inner.mappings.remove(range);
+                    self.wake_waiters(range, None);
+                    let mut timer = PolledTimer::new(&driver);
+                    pending = Some(PendingUnmap {
+                        range,
+                        rpc,
+                        drain: async move {
+                            guestmem::rcu()
+                                .synchronize(async |duration| {
+                                    timer.sleep(duration).await;
+                                })
+                                .await;
+                        }
+                        .boxed_local(),
+                    });
+                }
                 MapperRequest::MapEager(rpc) => {
                     rpc.handle_failable_sync(|params| {
+                        // Do not repopulate a retiring range before its readers drain.
+                        if pending
+                            .as_ref()
+                            .is_some_and(|p| p.range.overlaps(&params.range))
+                        {
+                            return Err(MappingError::new(
+                                params.range,
+                                std::io::Error::other("mapping is being retired"),
+                            ));
+                        }
                         tracing::debug!(range = %params.range, "eager mapping received");
                         self.map(params)
                     });
@@ -317,6 +499,10 @@ impl MapperTask {
                 MapperRequest::MapLazy(params) => {
                     tracing::debug!(range = %params.range, "lazy mapping received");
                     let (range, writable) = (params.range, params.writable);
+                    if pending.as_ref().is_some_and(|p| p.range.overlaps(&range)) {
+                        self.wake_waiters(range, None);
+                        continue;
+                    }
                     match self.map(params) {
                         Ok(()) => self.wake_waiters(range, Some(writable)),
                         Err(e) => {
@@ -342,19 +528,61 @@ impl MapperTask {
             }
         }
         // Don't allow more waiters.
-        *self.inner.waiters.lock() = None;
-        // Invalidate everything.
-        let _ = self.inner.mapping.unmap(0, self.inner.mapping.len());
+        let waiters = self.inner.waiters.lock().take();
+        drop(waiters);
+        // Channel closure retires the whole reservation, including any pending
+        // unmap. Published handles may still own admitted views.
+        self.inner.mappings.clear();
+        if self.inner.published.load(Ordering::Acquire) {
+            let mut timer = PolledTimer::new(&driver);
+            guestmem::rcu()
+                .synchronize(async |duration| {
+                    timer.sleep(duration).await;
+                })
+                .await;
+        }
+        self.inner
+            .mapping
+            .unmap(0, self.inner.mapping.len())
+            .expect("mapper shutdown range should be valid");
+        if let Some(pending) = pending {
+            pending.rpc.complete(());
+        }
     }
 
     /// Establishes a mapping in the VA space, dispatching on how it is backed.
     fn map(&self, params: MappingParams) -> Result<(), MappingError> {
+        {
+            let mappings = self.inner.mappings.read();
+            if mappings
+                .get_entry(&params.range.start())
+                .is_some_and(|(start, end, _)| {
+                    *start == params.range.start() && *end + 1 == params.range.end()
+                })
+            {
+                // Multiple faults can request the same immutable mapping.
+                // Do not replace its VA while existing readers are using it.
+                return Ok(());
+            }
+            if mappings.iter().any(|(range, _)| {
+                *range.start() < params.range.end() && params.range.start() <= *range.end()
+            }) {
+                return Err(MappingError::new(
+                    params.range,
+                    std::io::Error::other("overlapping mapping was not invalidated"),
+                ));
+            }
+        }
         // Soft large pages apply only to writable THP-eligible RAM on the primary
         // mapper (Windows); `SoftLp::new` returns `None` otherwise. See the
         // `soft_lp` module. They also depend on the partition delivering write
         // faults to raise deferred-protect windows, so don't even build one when
-        // the partition can't resolve faults.
-        let soft_lp = if self.inner.supports_memory_fault_resolution {
+        // the partition can't resolve faults. Copy-on-write views never use
+        // them: the scheme raises each window to `PAGE_READWRITE`, but a
+        // copy-on-write view must stay `PAGE_WRITECOPY` so that writes stay
+        // private.
+        let copy_on_write = matches!(params.backing, MappingBacking::CopyOnWriteFile { .. });
+        let soft_lp = if self.inner.supports_memory_fault_resolution && !copy_on_write {
             SoftLp::new(
                 params.range,
                 &params.policy,
@@ -375,18 +603,38 @@ impl MapperTask {
                 mappable,
                 file_offset,
             } => {
-                self.map_file(&params, mappable, *file_offset, deferred_protect)?;
+                self.map_file(
+                    &params,
+                    mappable,
+                    *file_offset,
+                    FileMappingMode::Shared,
+                    deferred_protect,
+                )?;
                 false
+            }
+            MappingBacking::CopyOnWriteFile {
+                mappable,
+                file_offset,
+            } => {
+                self.map_file(
+                    &params,
+                    mappable,
+                    *file_offset,
+                    FileMappingMode::CopyOnWrite,
+                    deferred_protect,
+                )?;
+                true
             }
             MappingBacking::Private => {
                 self.map_private(&params, deferred_protect)?;
                 true
             }
         };
-        self.inner.record_mapping(
+        self.inner.mappings.record(
             params.range,
             MappingProps {
                 private,
+                writable: params.writable,
                 stats: FaultStats::default(),
                 soft_lp,
             },
@@ -394,13 +642,14 @@ impl MapperTask {
         Ok(())
     }
 
-    /// Maps a file-backed region into the VA space, applying NUMA policy where
-    /// supported.
+    /// Maps a file-backed region into the VA space, shared or copy-on-write
+    /// according to `mode`, applying NUMA policy where supported.
     fn map_file(
         &self,
         params: &MappingParams,
         mappable: &super::mappable::Mappable,
         file_offset: u64,
+        mode: FileMappingMode,
         deferred_protect: bool,
     ) -> Result<(), MappingError> {
         let &MappingParams {
@@ -421,20 +670,17 @@ impl MapperTask {
         // below. Mapping the view read-only up front instead would create a view
         // whose pages cannot be raised to read-write later (`VirtualProtect`
         // fails with ERROR_INVALID_PARAMETER). Deferred protect implies
-        // `writable`.
+        // `writable`. A writable copy-on-write view is mapped `PAGE_WRITECOPY`
+        // with read-only section access, so its writes go to private pages
+        // rather than to the section.
         #[cfg(windows)]
-        let (protect, access) = (
-            if writable {
-                PAGE_READWRITE
-            } else {
-                PAGE_READONLY
-            },
-            if writable {
-                SECTION_MAP_READ | SECTION_MAP_WRITE
-            } else {
-                SECTION_MAP_READ
-            },
-        );
+        let (protect, access) = match (mode, writable) {
+            (_, false) => (PAGE_READONLY, SECTION_MAP_READ),
+            (FileMappingMode::Shared, true) => {
+                (PAGE_READWRITE, SECTION_MAP_READ | SECTION_MAP_WRITE)
+            }
+            (FileMappingMode::CopyOnWrite, true) => (PAGE_WRITECOPY, SECTION_MAP_READ),
+        };
         // `deferred_protect` is only consulted on Windows below; keep it live on
         // other targets so the shared parameter doesn't warn.
         let _ = deferred_protect;
@@ -448,13 +694,22 @@ impl MapperTask {
                 access,
                 numa_node,
             ),
-            _ => self.inner.mapping.map_file(
-                range.start() as usize,
-                range.len() as usize,
-                mappable,
-                file_offset,
-                writable,
-            ),
+            _ => match mode {
+                FileMappingMode::Shared => self.inner.mapping.map_file(
+                    range.start() as usize,
+                    range.len() as usize,
+                    mappable,
+                    file_offset,
+                    writable,
+                ),
+                FileMappingMode::CopyOnWrite => self.inner.mapping.map_file_copy_on_write(
+                    range.start() as usize,
+                    range.len() as usize,
+                    mappable,
+                    file_offset,
+                    writable,
+                ),
+            },
         };
 
         if let Err(e) = map_result {
@@ -592,16 +847,22 @@ impl MapperTask {
     }
 
     fn wake_waiters(&mut self, range: MemoryRange, writable: Option<bool>) {
-        let mut waiters = self.inner.waiters.lock();
-        let waiters = waiters.as_mut().unwrap();
-
-        let mut i = 0;
-        while i < waiters.len() {
-            if let Some(success) = waiters[i].complete(range, writable) {
-                waiters.swap_remove(i).done.send(success);
-            } else {
-                i += 1;
+        let completed = {
+            let mut waiters = self.inner.waiters.lock();
+            let waiters = waiters.as_mut().unwrap();
+            let mut completed = Vec::new();
+            let mut i = 0;
+            while i < waiters.len() {
+                if let Some(success) = waiters[i].complete(range, writable) {
+                    completed.push((waiters.swap_remove(i).done, success));
+                } else {
+                    i += 1;
+                }
             }
+            completed
+        };
+        for (done, success) in completed {
+            done.send(success);
         }
     }
 }
@@ -622,34 +883,9 @@ pub enum VaMapperError {
 pub struct NoMapping(MemoryRange);
 
 impl MapperInner {
-    /// Records an established mapping in the index, replacing any stale entry
-    /// for the same range.
-    fn record_mapping(&self, range: MemoryRange, props: MappingProps) {
-        if range.is_empty() {
-            return;
-        }
-        let mut mappings = self.mappings.write();
-        mappings.remove_range(range.start()..=range.end() - 1);
-        let inserted = mappings.insert(range.start()..=range.end() - 1, props);
-        assert!(
-            inserted,
-            "mapping index range should be clear after removal"
-        );
-    }
-
-    /// Removes a mapping from the index.
-    fn remove_mapping(&self, range: MemoryRange) {
-        if range.is_empty() {
-            return;
-        }
-        self.mappings
-            .write()
-            .remove_range(range.start()..=range.end() - 1);
-    }
-
     /// Request that the mapping manager send mappings for the given range.
     ///
-    /// Registers a waiter, sends `SendMappings` (fire-and-forget), and
+    /// Registers a waiter, sends a fault request (fire-and-forget), and
     /// awaits the waiter oneshot. The mapping manager will send `MapLazy`
     /// or `NoMapping` messages to the mapper task, which wakes the waiter.
     async fn request_mapping(
@@ -670,7 +906,7 @@ impl MapperInner {
             });
 
         tracing::debug!(%range, "waiting for mappings");
-        self.req_send.send(MappingRequest::SendMappings(id, range));
+        self.fault_send.send((id, range));
         match recv.await {
             Ok(true) => Ok(()),
             Ok(false) | Err(_) => Err(NoMapping(range)),
@@ -733,12 +969,17 @@ impl MapperInner {
 impl VaMapper {
     pub(crate) async fn new(
         req_send: mesh::Sender<MappingRequest>,
+        fault_send: mesh::Sender<(MapperId, MemoryRange)>,
         len: u64,
         remote_process: Option<RemoteProcess>,
         minimum_alignment: Option<usize>,
-        eager: bool,
-        role: MapperRole,
+        config: VaMapperConfig,
     ) -> Result<Self, VaMapperError> {
+        let VaMapperConfig {
+            eager,
+            role,
+            supports_locking,
+        } = config;
         // Soft large pages apply only to the primary mapper, and only when the
         // partition resolves faults; `supports_memory_fault_resolution` rides on
         // the `Primary` variant.
@@ -775,12 +1016,14 @@ impl VaMapper {
         let inner = Arc::new(MapperInner {
             mapping,
             waiters: Mutex::new(Some(Vec::new())),
-            mappings: RwLock::new(RangeMap::new()),
+            mappings: mapping_state::MappingState::default(),
             eager: AtomicBool::new(eager),
             primary,
             supports_memory_fault_resolution,
             req_send,
-            host_access: OnceLock::new(),
+            fault_send,
+            published: AtomicBool::new(false),
+            supports_locking,
         });
 
         // Spawn the mapper thread *before* the AddMapper RPC. The manager
@@ -795,7 +1038,11 @@ impl VaMapper {
                 let runner = MapperTask {
                     inner: inner.clone(),
                 };
-                || block_on(runner.run(req_recv))
+                move || {
+                    let mut pool = DefaultPool::new();
+                    let driver = pool.driver();
+                    pool.run_until(runner.run(req_recv, driver));
+                }
             })
             .unwrap();
 
@@ -821,6 +1068,7 @@ impl VaMapper {
             }
         };
 
+        inner.published.store(true, Ordering::Release);
         Ok(VaMapper {
             inner,
             id,
@@ -836,14 +1084,10 @@ impl VaMapper {
 
     /// Installs the callback used to recover eager-mapper faults caused by
     /// missing host permission.
+    ///
+    /// This callback does not select or change the backing's IO policy.
     pub(crate) fn install_host_access(&self, host_access: Arc<dyn virt::PartitionHostAccess>) {
-        assert!(
-            self.inner
-                .host_access
-                .set(HostAccess(Arc::downgrade(&host_access)))
-                .is_ok(),
-            "host access is already installed"
-        );
+        self.inner.mappings.install_host_access(host_access);
     }
 
     /// Returns the length of the VA reservation in bytes.
@@ -865,11 +1109,24 @@ impl VaMapper {
     pub fn process(&self) -> Option<&RemoteProcess> {
         self.process.as_ref()
     }
+
+    /// Whether this backing supports persistent guest-memory locks and exports.
+    pub(crate) fn supports_locking(&self) -> bool {
+        self.inner.supports_locking
+    }
 }
 
 /// SAFETY: the underlying VA mapping is guaranteed to be valid for the lifetime
 /// of this object.
 unsafe impl GuestMemoryAccess for VaMapper {
+    fn supports_kernel_lock(&self) -> bool {
+        self.inner.supports_locking
+    }
+
+    fn supports_user_lock(&self) -> bool {
+        self.inner.supports_locking
+    }
+
     fn mapping(&self) -> Option<NonNull<u8>> {
         // No one should be using this as a GuestMemoryAccess for remote
         // mappings, but it's convenient to have the same type for both local
@@ -882,6 +1139,50 @@ unsafe impl GuestMemoryAccess for VaMapper {
 
     fn max_address(&self) -> u64 {
         self.inner.mapping.len() as u64
+    }
+
+    fn cache_backing(&self) -> Option<CacheBacking> {
+        Some(self.inner.mappings.cache_backing())
+    }
+
+    fn refresh_cache(
+        &self,
+        _scope: &AccessScope,
+        address: u64,
+        len: usize,
+    ) -> Option<CacheMapping> {
+        if self.inner.mappings.host_access().is_some() {
+            return None;
+        }
+        let end = address
+            .checked_add(len as u64)
+            .filter(|&end| end <= self.inner.mapping.len() as u64)?;
+        let mut cursor = address;
+        let mut writable = true;
+        let mappings = self.inner.mappings.read();
+        while cursor < end {
+            let (_, mapping_end, props) = mappings.get_entry(&cursor)?;
+            // Deferred-protect/host-access mappings retain fault resolution
+            // until their permission transitions participate in this protocol.
+            if props.soft_lp.is_some() {
+                return None;
+            }
+            writable &= props.writable;
+            cursor = end.min(*mapping_end + 1);
+        }
+        Some(CacheMapping {
+            pointer: NonNull::new(
+                self.inner
+                    .mapping
+                    .as_ptr()
+                    .cast::<u8>()
+                    .wrapping_add(address as usize),
+            )?,
+            permissions: CachePermissions {
+                read: true,
+                write: writable,
+            },
+        })
     }
 
     fn page_fault(
@@ -922,19 +1223,21 @@ unsafe impl GuestMemoryAccess for VaMapper {
             // not granted userspace access to a shared page.
             if let Some(host_access) = self
                 .inner
-                .host_access
-                .get()
+                .mappings
+                .host_access()
                 .and_then(|host_access| host_access.0.upgrade())
             {
+                // Grant the remaining range only after an access faults. The
+                // OS can omit the fault address, so it may start at offset zero.
                 let start = address & !(hvdef::HV_PAGE_SIZE - 1);
-                let end = address
+                let Some(end) = address
                     .checked_add(len as u64)
                     .and_then(|end| end.checked_add(hvdef::HV_PAGE_SIZE - 1))
-                    .map(|end| end & !(hvdef::HV_PAGE_SIZE - 1));
-                let Some(end) = end else {
+                    .map(|end| end & !(hvdef::HV_PAGE_SIZE - 1))
+                else {
                     return PageFaultAction::Fail(PageFaultError::new(
                         GuestMemoryErrorKind::OutOfRange,
-                        std::io::Error::other("host-access range overflow"),
+                        UnexpectedPageFault,
                     ));
                 };
                 match host_access.acquire_host_access(start, end - start, write) {
@@ -969,10 +1272,15 @@ unsafe impl GuestMemoryAccess for VaMapper {
     }
 
     fn sharing(&self) -> Option<GuestMemorySharing> {
-        // Private anonymous memory is committed on fault in the local process
-        // and cannot be shared to a remote DMA process, so disable DMA sharing
-        // whenever any recorded mapping is private. Derived from the mapping
-        // index rather than a static flag so it tracks the actual backings.
+        if !self.inner.supports_locking {
+            return None;
+        }
+        // Private memory cannot be shared to a remote DMA process: anonymous
+        // memory is committed on fault in the local process, and the private
+        // pages of a copy-on-write view exist only in this address space. So
+        // disable DMA sharing whenever any recorded mapping is private. Derived
+        // from the mapping index rather than a static flag so it tracks the
+        // actual backings.
         if self.inner.mappings.read().iter().any(|(_, p)| p.private) {
             return None;
         }
@@ -1038,7 +1346,399 @@ impl ResolveMemoryFault for VaMapper {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use guestmem::GuestMemory;
+    use guestmem::cached::with_access;
+    use range_map_vec::RangeMap;
     use sparse_mmap::SparseMapping;
+    use test_with_tracing::test;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum HostEvent {
+        Acquire(u64, u64, bool),
+    }
+
+    struct TestHost {
+        events: Arc<Mutex<Vec<HostEvent>>>,
+        fail_acquire: AtomicBool,
+        rewrite_prefix: AtomicBool,
+        mapper: std::sync::Weak<MapperInner>,
+        ram: Arc<Mutex<RangeMap<u64, bool>>>,
+    }
+
+    impl virt::PartitionHostAccess for TestHost {
+        fn acquire_host_access(&self, addr: u64, size: u64, write: bool) -> anyhow::Result<()> {
+            let mut events = self.events.lock();
+            // No caller-held mapping-index lock may span this callback.
+            // Allow other faulting threads to complete their callbacks.
+            self.mapper.upgrade().unwrap().mappings.assert_unlocked();
+            events.push(HostEvent::Acquire(addr, size, write));
+            anyhow::ensure!(
+                !self.fail_acquire.load(Ordering::Relaxed),
+                "acquire failure"
+            );
+            let mapper = self.mapper.upgrade().unwrap();
+            let end = addr.checked_add(size).unwrap();
+            {
+                let ram = self.ram.lock();
+                for page in (addr..end).step_by(hvdef::HV_PAGE_SIZE as usize) {
+                    anyhow::ensure!(
+                        ram.get_entry(&page).is_some_and(|(_, last, writable)| page
+                            + hvdef::HV_PAGE_SIZE
+                            - 1
+                            <= *last
+                            && (!write || *writable)),
+                        "unmapped or read-only host-access page"
+                    );
+                }
+            }
+            // Like the real backend, validate the entire range before granting
+            // any access. Only the test mapping population happens per page.
+            for page in (addr..end).step_by(hvdef::HV_PAGE_SIZE as usize) {
+                if mapper.mapping.read_at(page as usize, &mut [0]).is_err() {
+                    mapper
+                        .mapping
+                        .alloc(page as usize, hvdef::HV_PAGE_SIZE as usize)?;
+                }
+            }
+            if self.rewrite_prefix.load(Ordering::Relaxed) {
+                mapper.mapping.write_at(0, &[0x77; 64])?;
+            }
+            Ok(())
+        }
+    }
+
+    struct TestMapper {
+        mapper: Arc<VaMapper>,
+        ram: Arc<Mutex<RangeMap<u64, bool>>>,
+    }
+
+    impl std::ops::Deref for TestMapper {
+        type Target = Arc<VaMapper>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.mapper
+        }
+    }
+
+    struct TestMapperConfig {
+        populated: bool,
+        supports_locking: bool,
+    }
+
+    fn test_mapper_with_locking(config: TestMapperConfig) -> TestMapper {
+        let mapping = SparseMapping::new(4 * SparseMapping::page_size()).unwrap();
+        if config.populated {
+            mapping.alloc(0, mapping.len()).unwrap();
+        }
+        let (req_send, _req_recv) = mesh::channel();
+        let (fault_send, _fault_recv) = mesh::channel();
+        let mapper = Arc::new(VaMapper {
+            inner: Arc::new(MapperInner {
+                mapping,
+                waiters: Mutex::new(Some(Vec::new())),
+                mappings: mapping_state::MappingState::default(),
+                eager: AtomicBool::new(true),
+                primary: true,
+                supports_memory_fault_resolution: false,
+                req_send,
+                fault_send,
+                published: AtomicBool::new(true),
+                supports_locking: config.supports_locking,
+            }),
+            id: MapperId(0),
+            process: None,
+            _thread: std::thread::spawn(|| {}),
+        });
+        TestMapper {
+            mapper,
+            ram: Arc::new(Mutex::new(RangeMap::new())),
+        }
+    }
+
+    fn test_mapper(populated: bool) -> TestMapper {
+        test_mapper_with_locking(TestMapperConfig {
+            populated,
+            supports_locking: false,
+        })
+    }
+
+    fn record(mapper: &TestMapper, start: u64, end: u64, writable: bool) {
+        assert!(mapper.ram.lock().insert(start..=end - 1, writable));
+        mapper.inner.mappings.record(
+            MemoryRange::new(start..end),
+            MappingProps {
+                private: false,
+                writable,
+                stats: FaultStats::default(),
+                soft_lp: None,
+            },
+        );
+    }
+
+    fn install_test_host(mapper: &TestMapper) -> Arc<TestHost> {
+        let host = Arc::new(TestHost {
+            events: Arc::new(Mutex::new(Vec::new())),
+            fail_acquire: AtomicBool::new(false),
+            rewrite_prefix: AtomicBool::new(false),
+            mapper: Arc::downgrade(&mapper.inner),
+            ram: mapper.ram.clone(),
+        });
+        mapper.install_host_access(host.clone());
+        host
+    }
+
+    #[test]
+    fn accessible_mapper_does_not_acquire_host_access() {
+        let mapper = test_mapper_with_locking(TestMapperConfig {
+            populated: true,
+            supports_locking: true,
+        });
+        record(&mapper, 0, mapper.len() as u64, true);
+        let host = install_test_host(&mapper);
+        let gm = GuestMemory::new("direct", mapper.clone());
+        assert!(gm.supports_kernel_lock());
+        assert!(gm.supports_user_lock());
+        gm.write_plain(8, &42u64).unwrap();
+        assert_eq!(gm.read_plain::<u64>(8).unwrap(), 42);
+        assert!(host.events.lock().is_empty());
+    }
+
+    #[test]
+    fn installing_host_access_invalidates_warmed_direct_translations() {
+        let mapper = test_mapper(true);
+        let page = SparseMapping::page_size() as u64;
+        record(&mapper, 0, page, true);
+        let gm = GuestMemory::new("cached-host-access", mapper.clone());
+        let mut cache = gm.cache_range(0, 8);
+        with_access(|scope| {
+            cache.access(scope).write_plain(0, &42u64).unwrap();
+        });
+
+        let host = install_test_host(&mapper);
+        mapper.inner.mapping.unmap(0, page as usize).unwrap();
+        with_access(|scope| {
+            assert_eq!(cache.access(scope).read_plain::<u64>(0).unwrap(), 0);
+        });
+        assert_eq!(
+            std::mem::take(&mut *host.events.lock()),
+            [HostEvent::Acquire(0, page, false)]
+        );
+    }
+
+    #[test]
+    fn non_lockable_mapper_denies_usermode_and_kernel_page_locks() {
+        let mapper = test_mapper(false);
+        record(&mapper, 0, mapper.len() as u64, true);
+        let gm = GuestMemory::new("copy-only", mapper.clone());
+        let range = gm
+            .subrange(0, SparseMapping::page_size() as u64, false)
+            .unwrap();
+        for memory in [&gm, &range] {
+            assert!(!memory.supports_user_lock());
+            assert!(!memory.supports_kernel_lock());
+            assert!(memory.full_mapping().is_none());
+            for access in [guestmem::AccessType::Read, guestmem::AccessType::Write] {
+                assert!(memory.lock_kernel_gpns(access, &[0]).is_err());
+                assert!(memory.lock_kernel_gpns(access, &[]).is_err());
+                assert!(memory.lock_user_gpns(access, &[0]).is_err());
+                assert!(memory.lock_user_gpns(access, &[]).is_err());
+            }
+        }
+        let host = install_test_host(&mapper);
+        assert!(!gm.supports_user_lock());
+        assert!(!gm.supports_kernel_lock());
+        assert!(host.events.lock().is_empty());
+    }
+
+    #[test]
+    fn host_access_faults_grant_the_remaining_range() {
+        let mapper = test_mapper(false);
+        let page = SparseMapping::page_size() as u64;
+        record(&mapper, 0, page, true);
+        record(&mapper, page, 2 * page, false);
+        record(&mapper, 3 * page, 4 * page, true);
+        let gm = GuestMemory::new("scoped", mapper.clone());
+        let range = gm.subrange(0, page, false).unwrap();
+        assert!(gm.full_mapping().is_none());
+        let host = install_test_host(&mapper);
+        assert!(gm.full_mapping().is_none());
+        assert!(!gm.supports_kernel_lock());
+        assert!(!gm.supports_user_lock());
+        gm.read_at(page - 1, &mut [0; 2]).unwrap();
+        assert_eq!(
+            std::mem::take(&mut *host.events.lock()),
+            [HostEvent::Acquire(0, 2 * page, false)]
+        );
+        // Fault the read-only range again, now for a write.
+        mapper.inner.mapping.unmap(0, 2 * page as usize).unwrap();
+        gm.write_at(page - 1, &[0; 2]).unwrap_err();
+        assert_eq!(
+            std::mem::take(&mut *host.events.lock()),
+            [HostEvent::Acquire(0, 2 * page, true)]
+        );
+        // Backend validation rejects the whole grant, including its valid
+        // prefix. A new copy must still fault to acquire that prefix.
+        assert!(mapper.inner.mapping.read_at(0, &mut [0]).is_err());
+        gm.write_plain(page - 1, &0x55u8).unwrap();
+        assert_eq!(
+            std::mem::take(&mut *host.events.lock()),
+            [HostEvent::Acquire(0, page, true)]
+        );
+        gm.read_at(2 * page - 1, &mut [0; 2]).unwrap_err();
+        assert_eq!(
+            std::mem::take(&mut *host.events.lock()),
+            [HostEvent::Acquire(page, 2 * page, false)]
+        );
+        assert!(
+            mapper
+                .inner
+                .mapping
+                .read_at(page as usize, &mut [0])
+                .is_err()
+        );
+        gm.read_at(4 * page - 1, &mut [0; 2]).unwrap_err();
+        gm.read_at(0, &mut []).unwrap();
+        gm.read_plain::<()>(0).unwrap();
+        assert!(host.events.lock().is_empty());
+        mapper.inner.mapping.unmap(0, page as usize).unwrap();
+        range.fill_at(8, 0, 8).unwrap();
+        assert_eq!(
+            std::mem::take(&mut *host.events.lock()),
+            [HostEvent::Acquire(0, page, true)]
+        );
+        drop(host);
+        assert!(!gm.supports_kernel_lock());
+        assert!(!gm.supports_user_lock());
+        gm.read_plain::<u8>(0).unwrap();
+    }
+
+    #[test]
+    fn overflowing_fault_grant_range_fails_without_backend_call() {
+        let mapper = test_mapper(false);
+        let host = install_test_host(&mapper);
+        for (address, len) in [(u64::MAX - 1, 4), (u64::MAX - 4095, 4095)] {
+            assert!(matches!(
+                mapper.page_fault(address, len, false, false),
+                PageFaultAction::Fail(_)
+            ));
+        }
+        assert!(host.events.lock().is_empty());
+    }
+
+    #[test]
+    fn denied_fault_grant_is_an_io_error_not_sticky_poison() {
+        let mapper = test_mapper(false);
+        record(&mapper, 0, mapper.len() as u64, true);
+        let host = install_test_host(&mapper);
+        let gm = GuestMemory::new("scoped", mapper.clone());
+        host.fail_acquire.store(true, Ordering::Relaxed);
+        let err = gm.read_plain::<u8>(8).unwrap_err();
+        assert_eq!(err.kind(), GuestMemoryErrorKind::Other);
+        assert_eq!(
+            std::mem::take(&mut *host.events.lock()),
+            [HostEvent::Acquire(
+                0,
+                SparseMapping::page_size() as u64,
+                false
+            )]
+        );
+        host.fail_acquire.store(false, Ordering::Relaxed);
+        gm.write_plain(8, &42u64).unwrap();
+        assert_eq!(gm.read_plain::<u64>(8).unwrap(), 42);
+        assert_eq!(host.events.lock().len(), 1);
+    }
+
+    #[test]
+    fn non_lockable_mapper_retries_the_full_partial_read_and_write() {
+        let mapper = test_mapper(false);
+        record(&mapper, 0, mapper.len() as u64, true);
+        let host = install_test_host(&mapper);
+        let gm = GuestMemory::new("retry", mapper.clone());
+        let page = SparseMapping::page_size();
+        mapper.inner.mapping.alloc(0, page).unwrap();
+        mapper.inner.mapping.write_at(0, &[0x11; 64]).unwrap();
+        host.rewrite_prefix.store(true, Ordering::Relaxed);
+        let mut bytes = vec![0xff; 3 * page];
+        gm.read_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes[..64], &[0x77; 64]);
+        assert!(bytes[page..].iter().all(|byte| *byte == 0));
+        assert_eq!(
+            std::mem::take(&mut *host.events.lock()),
+            [HostEvent::Acquire(page as u64, 2 * page as u64, false)]
+        );
+        mapper.inner.mapping.unmap(page, 2 * page).unwrap();
+        bytes.fill(0x42);
+        gm.write_at(0, &bytes).unwrap();
+        gm.read_at(0, &mut bytes).unwrap();
+        assert!(bytes.iter().all(|byte| *byte == 0x42));
+        assert_eq!(
+            std::mem::take(&mut *host.events.lock()),
+            [HostEvent::Acquire(page as u64, 2 * page as u64, true)]
+        );
+    }
+
+    #[test]
+    fn non_lockable_primitives_acquire_only_on_fault() {
+        let mapper = test_mapper(false);
+        let page = SparseMapping::page_size();
+        record(&mapper, 0, mapper.len() as u64, true);
+        let host = install_test_host(&mapper);
+        let gm = GuestMemory::new("primitives", mapper.clone());
+        for (operation, write) in [
+            (0, false),
+            (1, true),
+            (2, false),
+            (3, true),
+            (4, true),
+            (5, true),
+            (6, false),
+            (7, true),
+        ] {
+            mapper.inner.mapping.unmap(0, page).unwrap();
+            match operation {
+                0 => assert_eq!(gm.read_plain::<u8>(8).unwrap(), 0),
+                1 => gm.write_plain(8, &42u8).unwrap(),
+                2 => assert_eq!(gm.read_plain::<u64>(8).unwrap(), 0),
+                3 => gm.write_plain(8, &42u64).unwrap(),
+                4 => gm.fill_at(8, 0x42, 64).unwrap(),
+                5 => assert!(gm.compare_exchange(8, 0u64, 42).unwrap().is_ok()),
+                6 => gm.probe_gpa_readable(8).unwrap(),
+                7 => gm.probe_gpa_writable(8).unwrap(),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                std::mem::take(&mut *host.events.lock()),
+                [HostEvent::Acquire(0, page as u64, write)]
+            );
+            gm.read_plain::<u8>(8).unwrap();
+            assert!(host.events.lock().is_empty());
+        }
+        mapper.inner.mapping.unmap(0, page).unwrap();
+        gm.read_at(0, &mut []).unwrap();
+        gm.write_at(0, &[]).unwrap();
+        gm.fill_at(0, 0, 0).unwrap();
+        assert!(host.events.lock().is_empty());
+    }
+
+    #[test]
+    fn concurrent_non_lockable_faults_do_not_take_copy_leases() {
+        let mapper = test_mapper(false);
+        record(&mapper, 0, mapper.len() as u64, true);
+        let host = install_test_host(&mapper);
+        let gm = GuestMemory::new("concurrent", mapper.clone());
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(gm.read_plain::<u64>(0).unwrap(), 0);
+                });
+            }
+        });
+        assert!(!host.events.lock().is_empty());
+        gm.read_plain::<u64>(0).unwrap();
+    }
 
     /// Tests that private RAM pages can be allocated, written to, and read from.
     #[test]

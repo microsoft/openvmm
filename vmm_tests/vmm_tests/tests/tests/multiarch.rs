@@ -69,6 +69,10 @@ mod secureboot;
 mod tpm;
 /// TPM tests that run against the 1.38 TPM reference implementation.
 mod tpm138;
+/// Tests that explicitly force owned virtio I/O staging.
+mod virtio_bounce;
+/// Virtio-MMIO firmware discovery and interrupt delivery.
+mod virtio_mmio;
 /// Tests for VLAN (802.1Q) support on virtual NICs.
 mod vlan;
 /// Tests of vmbus relay functionality.
@@ -91,6 +95,18 @@ mod vmgs;
 )]
 async fn frontpage<T: PetriVmmBackend>(config: PetriVmBuilder<T>) -> anyhow::Result<()> {
     let vm = config.run_without_agent().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
+/// Boot and shut down UEFI without Hyper-V enlightenments or an OS.
+#[vmm_test_with(noagent, configs(openvmm_uefi_x64(none), openvmm_uefi_aarch64(none)))]
+async fn frontpage_no_hv(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+    let vm = config
+        .with_no_hv()
+        .with_virtio_vsock(false)
+        .run_without_agent()
+        .await?;
     vm.wait_for_clean_teardown().await?;
     Ok(())
 }
@@ -1378,7 +1394,7 @@ async fn vhost_user_blk_device<T>(
 
     // Spawn the openvmm_vhost backend process. Pipe stderr so we can
     // forward it to the petri log system.
-    let (stderr_read, stderr_write) = pal::pipe_pair()?;
+    let (stderr_read, stderr_write) = std::io::pipe()?;
     let backend_child = std::process::Command::new(openvmm_vhost_path)
         .arg("--socket")
         .arg(&socket_path)

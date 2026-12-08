@@ -9,7 +9,6 @@ use chipset_device::pci::ByteEnabledDwordWrite;
 use chipset_device::pio::ControlPortIoIntercept;
 use chipset_device::pio::RegisterPortIoIntercept;
 use pci_bus::GenericPciBusDevice;
-use std::fmt::Debug;
 use std::sync::mpsc;
 
 pub struct TestPcieMmioRegistration {}
@@ -189,15 +188,5 @@ where
 
     fn pci_cfg_write(&mut self, offset: u16, value: ByteEnabledDwordWrite) -> Option<IoResult> {
         (self.cfg_write_closure)(offset, value)
-    }
-}
-
-impl<R, W> Debug for TestPcieEndpoint<R, W>
-where
-    R: Fn(u16, ByteEnabledDwordRead<'_>) -> Option<IoResult> + 'static + Send,
-    W: FnMut(u16, ByteEnabledDwordWrite) -> Option<IoResult> + 'static + Send,
-{
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(fmt, "TestPcieEndpoint")
     }
 }

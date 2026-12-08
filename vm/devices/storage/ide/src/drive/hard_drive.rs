@@ -351,12 +351,6 @@ impl CommandBufferAccess {
 
 struct Io(Pin<Box<dyn Send + Future<Output = Result<(), DiskError>>>>);
 
-impl std::fmt::Debug for Io {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("io")
-    }
-}
-
 #[derive(Debug, PartialEq, Eq, Inspect)]
 enum IoType {
     Read,

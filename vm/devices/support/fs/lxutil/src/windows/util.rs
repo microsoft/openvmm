@@ -20,7 +20,6 @@ use ::windows::core::PCWSTR;
 use headervec::HeaderVec;
 use pal::windows;
 use std::ffi;
-use std::mem;
 use std::mem::offset_of;
 use std::os::windows::prelude::*;
 use std::path::Path;
@@ -29,6 +28,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use widestring::U16CString;
 use widestring::U16String;
+use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
@@ -615,9 +615,10 @@ pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Res
 
     // The buffer contains the target name twice, once for the actual target name
     // and once for the display name.
-    let local_size = offset_of!(FileSystem::REPARSE_DATA_BUFFER, Anonymous)
-        + offset_of!(FileSystem::REPARSE_DATA_BUFFER_0_0, PathBuffer)
-        + (link_target.length() * 2);
+    let local_size = offset_of!(
+        FileSystem::REPARSE_DATA_BUFFER,
+        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
+    ) + (link_target.length() * 2);
 
     if local_size > u16::MAX as usize {
         return Err(lx::Error::ENAMETOOLONG);
@@ -652,8 +653,10 @@ pub fn create_nt_link_reparse_buffer(target: &ffi::OsStr, flags: u32) -> lx::Res
         path::unescape_path_in_place(link_target.as_mut_slice());
     }
 
-    let path_buffer = &mut reparse[offset_of!(FileSystem::REPARSE_DATA_BUFFER, Anonymous)
-        + offset_of!(FileSystem::REPARSE_DATA_BUFFER_0_0, PathBuffer)..];
+    let path_buffer = &mut reparse[offset_of!(
+        FileSystem::REPARSE_DATA_BUFFER,
+        Anonymous.SymbolicLinkReparseBuffer.PathBuffer
+    )..];
 
     let link_bytes = link_target.as_slice().as_bytes();
     path_buffer[..link_bytes.len()].copy_from_slice(link_bytes);
@@ -1102,7 +1105,7 @@ pub fn create_link(
     // at the end removed. u8 arrays are used for fields to remove the need for padding and repr(packed).
     #[expect(non_snake_case)]
     #[repr(C)]
-    #[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+    #[derive(Debug, Clone, Copy, IntoBytes, Immutable, KnownLayout, FromZeros)]
     struct FILE_LINK_INFORMATION {
         ReplaceIfExists: bool,
         pad: [u8; 7],
@@ -1112,11 +1115,11 @@ pub fn create_link(
         // FileName: [u16; 1]
     }
 
-    // Default + FromBytes: External APIs require Default (even though the
+    // Default + IntoBytes: External APIs require Default (even though the
     // all-zero repr is not a semantically valid default + Immutable + KnownLayout)
     impl Default for FILE_LINK_INFORMATION {
         fn default() -> Self {
-            unsafe { mem::zeroed() }
+            Self::new_zeroed()
         }
     }
 

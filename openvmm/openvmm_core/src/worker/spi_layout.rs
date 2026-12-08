@@ -67,6 +67,10 @@ pub(super) struct SpiLayoutInput {
     /// Number of SMMUv3 instances. Each instance gets two SPIs (event queue
     /// and global error).
     pub smmu_count: usize,
+    /// One dedicated SPI per virtio-MMIO device.
+    pub virtio_mmio_count: u32,
+    /// Whether to reserve an SPI for the PCIe hotplug event device.
+    pub pcie_hotplug: bool,
 }
 
 /// Resolved SPI assignments for all platform devices.
@@ -75,6 +79,10 @@ pub(super) struct ResolvedSpiLayout {
     pub v2m_spi_base: Option<u32>,
     /// Per-SMMU SPI assignments, one entry per instance.
     pub smmu: Vec<SmmuSpiAllocation>,
+    /// Lowest virtio-MMIO GIC INTID. `None` when no devices are configured.
+    pub virtio_mmio_spi_base: Option<u32>,
+    /// PCIe hotplug interrupt as a GIC INTID.
+    pub pcie_hotplug_intid: Option<u32>,
 }
 
 /// Allocated SPI pair for a single SMMUv3 instance.
@@ -112,12 +120,29 @@ pub(super) fn resolve_spi_layout(input: &SpiLayoutInput) -> anyhow::Result<Resol
         });
     }
 
-    Ok(ResolvedSpiLayout { v2m_spi_base, smmu })
+    // 3. Virtio-MMIO device SPIs.
+    let virtio_mmio_spi_base = (input.virtio_mmio_count != 0)
+        .then(|| spi.alloc_block("virtio-mmio", input.virtio_mmio_count))
+        .transpose()?;
+
+    // 4. ACPI PCIe hotplug event device SPI.
+    let pcie_hotplug_intid = input
+        .pcie_hotplug
+        .then(|| spi.alloc("ACPI PCIe hotplug"))
+        .transpose()?;
+
+    Ok(ResolvedSpiLayout {
+        v2m_spi_base,
+        smmu,
+        virtio_mmio_spi_base,
+        pcie_hotplug_intid,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     #[test]
     fn v2m_then_smmu() {
@@ -125,6 +150,8 @@ mod tests {
             gic_nr_irqs: 992,
             v2m_spi_count: Some(64),
             smmu_count: 2,
+            virtio_mmio_count: 2,
+            pcie_hotplug: true,
         })
         .unwrap();
 
@@ -133,6 +160,8 @@ mod tests {
         assert_eq!(result.smmu[0].gerr_intid, 926);
         assert_eq!(result.smmu[1].evtq_intid, 925);
         assert_eq!(result.smmu[1].gerr_intid, 924);
+        assert_eq!(result.virtio_mmio_spi_base, Some(922));
+        assert_eq!(result.pcie_hotplug_intid, Some(921));
     }
 
     #[test]
@@ -141,12 +170,15 @@ mod tests {
             gic_nr_irqs: 992,
             v2m_spi_count: None,
             smmu_count: 1,
+            virtio_mmio_count: 2,
+            pcie_hotplug: false,
         })
         .unwrap();
 
         assert_eq!(result.v2m_spi_base, None);
         assert_eq!(result.smmu[0].evtq_intid, 991);
         assert_eq!(result.smmu[0].gerr_intid, 990);
+        assert_eq!(result.virtio_mmio_spi_base, Some(988));
     }
 
     #[test]
@@ -155,10 +187,31 @@ mod tests {
             gic_nr_irqs: 992,
             v2m_spi_count: None,
             smmu_count: 0,
+            virtio_mmio_count: 0,
+            pcie_hotplug: false,
         })
         .unwrap();
 
         assert_eq!(result.v2m_spi_base, None);
         assert!(result.smmu.is_empty());
+        assert_eq!(result.virtio_mmio_spi_base, None);
+        assert_eq!(result.pcie_hotplug_intid, None);
+    }
+
+    #[test]
+    fn virtio_mmio_exhausts_remaining_spis() {
+        let mut input = SpiLayoutInput {
+            gic_nr_irqs: 96,
+            v2m_spi_count: Some(28),
+            smmu_count: 1,
+            virtio_mmio_count: 2,
+            pcie_hotplug: false,
+        };
+        assert_eq!(
+            resolve_spi_layout(&input).unwrap().virtio_mmio_spi_base,
+            Some(64)
+        );
+        input.virtio_mmio_count = 3;
+        assert!(resolve_spi_layout(&input).is_err());
     }
 }

@@ -2179,20 +2179,10 @@ mod tests {
         }
     }
 
+    #[derive(Inspect, InspectMut)]
+    #[inspect(skip)]
     struct NullDevice {
         config_space: ConfigSpaceType0Emulator,
-    }
-
-    impl Inspect for NullDevice {
-        fn inspect(&self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
-    }
-
-    impl InspectMut for NullDevice {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
     }
 
     impl ChipsetDevice for NullDevice {
@@ -2620,6 +2610,8 @@ mod tests {
         assert_eq!(value, 0x20);
     }
 
+    #[derive(Inspect, InspectMut)]
+    #[inspect(skip)]
     struct TestDevice {
         config_space: ConfigSpaceType0Emulator,
         tdisp_interface: TdispHostDeviceTargetEmulator,
@@ -2691,18 +2683,6 @@ mod tests {
             } else {
                 panic!("Unexpected address {}/{:#x}", bar, offset);
             }
-        }
-    }
-
-    impl InspectMut for TestDevice {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
-    }
-
-    impl Inspect for TestDevice {
-        fn inspect(&self, req: inspect::Request<'_>) {
-            req.ignore();
         }
     }
 

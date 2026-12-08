@@ -206,10 +206,13 @@ impl StateRequest {
 }
 
 /// A set of state units.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
 pub struct StateUnits {
     inner: Arc<Mutex<Inner>>,
+    #[inspect(skip)]
     running: bool,
+    #[inspect(skip)]
     restore_allowed: bool,
 }
 
@@ -319,12 +322,6 @@ pub struct StateUnitsInspector {
     inner: Weak<Mutex<Inner>>,
 }
 
-impl Inspect for StateUnits {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.inner.lock().inspect(req);
-    }
-}
-
 impl Inspect for StateUnitsInspector {
     fn inspect(&self, req: inspect::Request<'_>) {
         if let Some(inner) = self.inner.upgrade() {
@@ -428,7 +425,7 @@ fn check<E: Into<anyhow::Error>>(
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 struct UnitErrorSet(Vec<(Arc<str>, anyhow::Error)>);
 
 impl Display for UnitErrorSet {
@@ -440,8 +437,6 @@ impl Display for UnitErrorSet {
         map.finish()
     }
 }
-
-impl std::error::Error for UnitErrorSet {}
 
 impl StateUnits {
     /// Creates a new instance with no initial units.
@@ -990,15 +985,6 @@ impl UnitBuilder<'_> {
 pub struct SpawnedUnit<T> {
     handle: UnitHandle,
     task: Task<T>,
-}
-
-impl<T> Debug for SpawnedUnit<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpawnedUnit")
-            .field("handle", &self.handle)
-            .field("task", &self.task)
-            .finish()
-    }
 }
 
 impl<T> SpawnedUnit<T> {

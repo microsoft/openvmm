@@ -358,8 +358,8 @@ impl SimpleFlowNode for Node {
                         let log_dir_archive = log_dir_for_iteration(&log_dir, i)?;
                         log::info!(
                             "renaming {} to {}",
-                            log_dir.to_string_lossy(),
-                            log_dir_archive.to_string_lossy()
+                            log_dir.display(),
+                            log_dir_archive.display()
                         );
                         if log_dir_archive.exists() {
                             fs_err::remove_dir_all(&log_dir_archive)?;
@@ -930,7 +930,7 @@ mod failure_summary {
                         error
                     );
                     for dir in log_dirs {
-                        println!("    {}", dir.to_string_lossy());
+                        println!("    {}", dir.display());
                     }
                 }
                 println!();
@@ -955,7 +955,7 @@ mod failure_summary {
                         name
                     );
                     for dir in log_dirs {
-                        println!("    {}", dir.to_string_lossy());
+                        println!("    {}", dir.display());
                     }
                 }
                 println!();

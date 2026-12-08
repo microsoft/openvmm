@@ -569,6 +569,7 @@ impl PetriVmConfigOpenVmm {
                         name: format!("s{}rc{}rp{}", segment, rc_index_in_segment, i),
                         devfn: None,
                         hotplug: true,
+                        acpi_hotplug: false,
                         acs_capabilities_supported: Some(0),
                         cxl: false,
                         pasid: false,
@@ -654,6 +655,7 @@ impl PetriVmConfigOpenVmm {
                     name: port_name.clone(),
                     devfn: None,
                     hotplug: false,
+                    acpi_hotplug: false,
                     acs_capabilities_supported: Some(0),
                     cxl: false,
                     pasid: false,
@@ -663,6 +665,20 @@ impl PetriVmConfigOpenVmm {
                 resource: virtio_resources::VirtioPciDeviceHandle(resource).into_resource(),
             });
         }
+        self
+    }
+
+    /// Use ACPI instead of native PCIe hotplug on a named root port.
+    /// Configure the root port before calling this method. The port must start
+    /// empty and be the only hotplug port on its bridge.
+    pub fn with_pcie_acpi_hotplug_port(mut self, port_name: &str) -> Self {
+        self.config
+            .pcie_root_complexes
+            .iter_mut()
+            .flat_map(|rc| &mut rc.ports)
+            .find(|port| port.name == port_name)
+            .unwrap_or_else(|| panic!("PCIe root port '{port_name}' must be configured first"))
+            .acpi_hotplug = true;
         self
     }
 
@@ -682,6 +698,7 @@ impl PetriVmConfigOpenVmm {
                     name: format!("{switch_name}-downstream-{i}"),
                     devfn: None,
                     hotplug,
+                    acpi_hotplug: false,
                     acs_capabilities_supported: Some(0),
                     cxl: false,
                     pasid: false,

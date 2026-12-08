@@ -757,16 +757,10 @@ impl UhVmNetworkSettings {
             .collect();
 
         // Only remove the vmbus channels and NICs from the VF Managers
-        let mut nic_channels = Vec::new();
-        let mut i = 0;
-        while i < self.nics.len() {
-            if instance_ids.contains(&self.nics[i].0) {
-                let val = self.nics.remove(i);
-                nic_channels.push(val);
-            } else {
-                i += 1;
-            }
-        }
+        let nic_channels: Vec<_> = self
+            .nics
+            .extract_if(.., |(instance_id, _)| instance_ids.contains(instance_id))
+            .collect();
 
         for instance_id in instance_ids {
             if !nic_channels.iter().any(|(id, _)| *id == instance_id) {
@@ -2566,7 +2560,9 @@ async fn new_underhill_vm(
     resolver.add_resolver(vmm_core::platform_resolvers::HaltResolver(halt_vps.clone()));
     #[cfg(guest_arch = "x86_64")]
     resolver.add_resolver(vmm_core::platform_resolvers::IoApicRoutingResolver(
-        partition.ioapic_routing(),
+        Arc::new(vmm_core::emuplat::ioapic::IoApicRouting(
+            partition.ioapic_routing(),
+        )),
     ));
     resolver.add_resolver(
         crate::emuplat::pm_timer_assist::UnderhillPmTimerAssistResolver {
@@ -2654,6 +2650,7 @@ async fn new_underhill_vm(
 
     let rtc_time_source = ArcMutexUnderhillLocalClock(Arc::new(Mutex::new(
         UnderhillLocalClock::new(
+            &driver_source.simple(),
             get_client.clone(),
             if let Some(vmgs_client) = vmgs_client.as_ref() {
                 vmgs_client
@@ -3625,6 +3622,8 @@ async fn new_underhill_vm(
                     VpciRelayOptions {
                         // Exercises a mocked TDISP flow for emulated TDISP devices produced by OpenVMM tests.
                         test_tdisp_flow,
+                        allow_unattested_devices: measured_product_policy
+                            .allow_unattested_devices(),
                     },
                 );
 
@@ -4108,7 +4107,7 @@ async fn new_underhill_vm(
             &runtime_params,
             load_kind,
             &dps,
-            dps.general.tpm_enabled && tpm_version >= TpmVersion::V185,
+            tpm_version,
             isolation.is_isolated(),
             &chipset_mmio,
         )
@@ -4134,7 +4133,7 @@ async fn new_underhill_vm(
         nvme_manager,
         emuplat_servicing: EmuplatServicing {
             get_backed_adjust_gpa_range: emuplat_adjust_gpa_range,
-            rtc_local_clock: rtc_time_source.0,
+            rtc_local_clock: rtc_time_source,
             netvsp_state,
             network_adapter_index: network_adapter_index.clone(),
         },
@@ -4522,7 +4521,7 @@ async fn load_firmware(
     runtime_params: &RuntimeParameters,
     load_kind: LoadKind,
     dps: &DevicePlatformSettings,
-    disable_sha1_pcr: bool,
+    tpm_version: TpmVersion,
     isolated: bool,
     chipset_mmio: &ChipsetMmioRanges,
 ) -> Result<(), anyhow::Error> {
@@ -4532,7 +4531,7 @@ async fn load_firmware(
     };
     let loader_config = crate::loader::Config {
         cmdline_append,
-        disable_sha1_pcr,
+        tpm_version,
     };
     let caps = partition.caps();
     let vtl0_vp_context = crate::loader::load(

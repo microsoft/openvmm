@@ -3,9 +3,9 @@
 
 #![expect(dead_code)]
 
+use bitfield_struct::bitfield;
 use guid::Guid;
 use static_assertions::const_assert_eq;
-use std::fmt;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
@@ -101,7 +101,7 @@ pub struct MessageProtocolResponse {
 const_assert_eq!(0x5, size_of::<MessageProtocolResponse>());
 
 #[repr(C, packed)]
-#[derive(Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]
+#[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct MessageDeviceInfo {
     pub device_attributes: HidAttributes,
     pub descriptor_info: HidDescriptor,
@@ -109,14 +109,6 @@ pub struct MessageDeviceInfo {
 }
 
 const_assert_eq!(169, size_of::<MessageDeviceInfo>());
-
-impl fmt::Debug for MessageDeviceInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MessageDeviceInfo")
-            .field("descriptor_info", &self.descriptor_info)
-            .finish()
-    }
-}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
@@ -173,9 +165,15 @@ pub const REPORT_DESCRIPTOR: [u8; 67] = [
     0xC0, // END_COLLECTION
 ];
 
-pub const HID_MOUSE_BUTTON_LEFT: u8 = 0x01;
-pub const HID_MOUSE_BUTTON_RIGHT: u8 = 0x02;
-pub const HID_MOUSE_BUTTON_MIDDLE: u8 = 0x04;
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct HidMouseButtons {
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
+    #[bits(5)]
+    _reserved: u8,
+}
 
 pub const MOUSE_NUMBER_BUTTONS: usize = 5;
 
@@ -195,36 +193,48 @@ pub enum ScrollType {
     Up = 1,
 }
 
-pub const MOUSE_EVENT_FLAG_XY_ABSOLUTE: u32 = 1 << 0;
-
-pub const fn event_no_change(button: u8) -> u32 {
-    1 << ((button as u32) + 1)
+#[bitfield(u32)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct MouseEventFlags {
+    pub xy_absolute: bool,
+    pub left_button_no_change: bool,
+    pub right_button_no_change: bool,
+    pub middle_button_no_change: bool,
+    pub fourth_button_no_change: bool,
+    pub fifth_button_no_change: bool,
+    #[bits(2)]
+    _reserved: u8,
+    pub force_report_event: bool,
+    #[bits(23)]
+    _reserved2: u32,
 }
 
-pub const MOUSE_EVENT_FLAG_LEFT_BUTTON_NO_CHANGE: u32 = event_no_change(MouseButton::Left as u8);
-pub const MOUSE_EVENT_FLAG_RIGHT_BUTTON_NO_CHANGE: u32 = event_no_change(MouseButton::Right as u8);
-pub const MOUSE_EVENT_FLAG_MIDDLE_BUTTON_NO_CHANGE: u32 =
-    event_no_change(MouseButton::Middle as u8);
-pub const MOUSE_EVENT_FLAG_FOURTH_BUTTON_NO_CHANGE: u32 =
-    event_no_change(MouseButton::Fourth as u8);
-pub const MOUSE_EVENT_FLAG_FIFTH_BUTTON_NO_CHANGE: u32 = event_no_change(MouseButton::Fifth as u8);
+impl MouseEventFlags {
+    pub const fn all_buttons_no_change() -> Self {
+        Self::new()
+            .with_left_button_no_change(true)
+            .with_right_button_no_change(true)
+            .with_middle_button_no_change(true)
+            .with_fourth_button_no_change(true)
+            .with_fifth_button_no_change(true)
+    }
 
-pub const MOUSE_EVENT_FLAG_ALL_BUTTONS_NO_CHANGE: u32 = MOUSE_EVENT_FLAG_LEFT_BUTTON_NO_CHANGE
-    | MOUSE_EVENT_FLAG_MIDDLE_BUTTON_NO_CHANGE
-    | MOUSE_EVENT_FLAG_RIGHT_BUTTON_NO_CHANGE
-    | MOUSE_EVENT_FLAG_FOURTH_BUTTON_NO_CHANGE
-    | MOUSE_EVENT_FLAG_FIFTH_BUTTON_NO_CHANGE;
-
-pub const fn event_single_change(button: MouseButton) -> u32 {
-    MOUSE_EVENT_FLAG_ALL_BUTTONS_NO_CHANGE & (!(event_no_change(button as u8)))
+    pub const fn single_change(button: MouseButton) -> Self {
+        let flags = Self::all_buttons_no_change();
+        match button {
+            MouseButton::Left => flags.with_left_button_no_change(false),
+            MouseButton::Right => flags.with_right_button_no_change(false),
+            MouseButton::Middle => flags.with_middle_button_no_change(false),
+            MouseButton::Fourth => flags.with_fourth_button_no_change(false),
+            MouseButton::Fifth => flags.with_fifth_button_no_change(false),
+        }
+    }
 }
-
-pub const MOUSE_EVENT_FLAG_FORCE_REPORT_EVENT: u32 = 1 << 8;
 
 #[repr(C, packed)]
 #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct MousePacket {
-    pub button_data: u8,
+    pub button_data: HidMouseButtons,
 
     pub x: u16,
     pub y: u16,

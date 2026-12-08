@@ -618,10 +618,9 @@ pub fn test_main(
             let name = test.name();
 
             // If reading from stdin, do exact matching; otherwise include all tests
-            let matches = match stdin_tests {
-                Some(ref stdin_tests) => stdin_tests.contains(&name),
-                None => true,
-            };
+            let matches = stdin_tests
+                .as_ref()
+                .is_none_or(|stdin_tests| stdin_tests.contains(&name));
 
             if matches {
                 for artifact in test.artifact_requirements.required_artifacts() {

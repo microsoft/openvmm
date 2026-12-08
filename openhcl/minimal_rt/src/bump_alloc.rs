@@ -112,8 +112,8 @@ impl BumpAllocator {
     pub fn stats(&self) -> Stats {
         let inner = self.inner.borrow();
         Stats {
-            allocated: inner.next as usize - inner.start as usize,
-            free: inner.end as usize - inner.next as usize,
+            allocated: inner.next.addr() - inner.start.addr(),
+            free: inner.end.addr() - inner.next.addr(),
             count: inner.alloc_count,
         }
     }
@@ -254,7 +254,7 @@ mod tests {
                 // SAFETY: The layout has a nonzero size.
                 let ptr = unsafe { allocator.alloc(layout(size, align)) };
                 assert!(!ptr.is_null());
-                assert_eq!(ptr as usize % align, 0);
+                assert_eq!(ptr.addr() % align, 0);
                 // SAFETY: The allocation is within the buffer.
                 unsafe { ptr.write(42) };
             }

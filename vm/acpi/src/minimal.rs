@@ -180,7 +180,7 @@ impl X86 {
                     madt::MadtApic {
                         apic_id: cpu.id as u8,
                         acpi_processor_uid: uid as u8,
-                        flags: madt::MADT_APIC_ENABLED,
+                        flags: madt::MadtApicFlags::new().with_enabled(true).into_bits(),
                         ..madt::MadtApic::new()
                     }
                     .as_bytes(),
@@ -190,7 +190,7 @@ impl X86 {
                     madt::MadtX2Apic {
                         x2_apic_id: cpu.id,
                         acpi_processor_uid: uid,
-                        flags: madt::MADT_APIC_ENABLED,
+                        flags: madt::MadtApicFlags::new().with_enabled(true).into_bits(),
                         ..madt::MadtX2Apic::new()
                     }
                     .as_bytes(),
@@ -202,7 +202,7 @@ impl X86 {
             None,
             &madt::Madt {
                 apic_addr: APIC_BASE_ADDRESS,
-                flags: madt::MADT_PCAT_COMPAT,
+                flags: madt::MadtFlags::new().with_pcat_compat(true).into_bits(),
             },
             &[&entries],
         )
@@ -224,14 +224,15 @@ impl X86 {
     fn fadt(dsdt_address: u64) -> fadt::Fadt {
         use fadt::AddressWidth;
         fadt::Fadt {
-            flags: fadt::FADT_WBINVD
-                | fadt::FADT_PROC_C1
-                | fadt::FADT_PWR_BUTTON
-                | fadt::FADT_SLP_BUTTON
-                | fadt::FADT_RTC_S4
-                | fadt::FADT_TMR_VAL_EXT
-                | fadt::FADT_RESET_REG_SUP
-                | fadt::FADT_USE_PLATFORM_CLOCK,
+            flags: fadt::FadtFlags::new()
+                .with_wbinvd(true)
+                .with_proc_c1(true)
+                .with_pwr_button(true)
+                .with_slp_button(true)
+                .with_rtc_s4(true)
+                .with_tmr_val_ext(true)
+                .with_reset_reg_sup(true)
+                .with_use_platform_clock(true),
             x_dsdt: dsdt_address,
             sci_int: hyperv::DEFAULT_ACPI_IRQ as u16,
             p_lvl2_lat: 101,
