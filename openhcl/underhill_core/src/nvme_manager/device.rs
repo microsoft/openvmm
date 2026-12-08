@@ -177,6 +177,7 @@ impl CreateNvmeDriver for VfioNvmeDriverSpawner {
                 saved_state,
                 self.is_isolated,
                 fused_keepalive_device,
+                false,
             )
             .instrument(tracing::info_span!("nvme_driver_restore"))
             .await
@@ -303,6 +304,7 @@ impl VfioNvmeDriverSpawner {
             device,
             is_isolated,
             fused_keepalive_device,
+            false,
         )
         .instrument(tracing::info_span!(
             "nvme_driver_new",
