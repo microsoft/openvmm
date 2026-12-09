@@ -312,7 +312,8 @@ pub(crate) type ResetRequest = Rpc<ResetReason, ()>;
 pub(crate) enum ResetReason {
     /// The controller reported an asynchronous event that requires a reset.
     AsyncEvent { dw0: u32 },
-    /// The controller had failed before servicing.
+    /// Before servicing, the controller had failed, or a reset it requested
+    /// had not run yet.
     Restore,
     /// Requested directly by a unit test.
     #[cfg(test)]
@@ -1468,6 +1469,12 @@ impl<D: DeviceBacking> NvmeDriver<D> {
         }
 
         if reset_failed_controller {
+            // This reset covers any reset requested while restoring, such as
+            // one that was pending at save. Requests made during the reset
+            // stay queued for the worker.
+            while let Ok(rpc) = worker.reset_recv.try_recv() {
+                rpc.complete(());
+            }
             worker
                 .reset_controller(&mut state, ResetReason::Restore)
                 .instrument(info_span!(
@@ -1568,7 +1575,7 @@ async fn handle_asynchronous_events(
             {
                 // With controller reset enabled, the admin queue requests the
                 // reset itself and does not report the event here.
-                tracing::error!(
+                tracelimit::error_ratelimited!(
                     log_page_identifier = dw0.log_page_identifier(),
                     "persistent internal error reported by controller, controller reset is disabled"
                 );
@@ -1807,12 +1814,25 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
     /// reset requested in the meantime. Otherwise, if the controller stops
     /// completing commands, the reset that would abort this one could never
     /// run. `fut` must not borrow the worker.
-    async fn wait_admin<T>(&mut self, state: &mut WorkerState, fut: impl Future<Output = T>) -> T {
+    ///
+    /// Returns `None` if a reset fails the controller, which may leave the
+    /// command pending forever. `fut` is then dropped, so it must not own
+    /// memory that the controller may access.
+    async fn wait_admin<T>(
+        &mut self,
+        state: &mut WorkerState,
+        fut: impl Future<Output = T>,
+    ) -> Option<T> {
         let mut fut = std::pin::pin!(fut);
         loop {
             match futures::future::select(fut.as_mut(), self.reset_recv.select_next_some()).await {
-                Either::Left((r, _)) => return r,
-                Either::Right((rpc, _)) => self.handle_reset_request(state, rpc).await,
+                Either::Left((r, _)) => return Some(r),
+                Either::Right((rpc, _)) => {
+                    self.handle_reset_request(state, rpc).await;
+                    if self.controller_reset.state == ControllerState::Failed {
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -2465,14 +2485,15 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
         };
 
         // A controller reset while creating the queue aborts the creation
-        // commands, but recreates this queue along with the others, so the
-        // queue is kept.
+        // commands, but recreates this queue along with the others (or fails
+        // the controller, and the queue with it), so the queue is kept. The
+        // creation commands own no memory besides the queue's.
         let resets_before = self.controller_reset.reset_count;
-        if let Err(err) = self.wait_admin(state, r).await
+        if let Some(Err(err)) = self.wait_admin(state, r).await
             && self.controller_reset.reset_count == resets_before
         {
             if created_completion_queue {
-                if let Err(err) = self
+                if let Some(Err(err)) = self
                     .wait_admin(
                         state,
                         admin.issue_raw(spec::Command {
@@ -2848,5 +2869,8 @@ pub mod save_restore {
         pub last_aen: Option<u32>,
         #[mesh(2)]
         pub await_aen_cid: Option<u16>,
+        /// A controller reset was requested and had not run yet.
+        #[mesh(3)]
+        pub reset_pending: bool,
     }
 }

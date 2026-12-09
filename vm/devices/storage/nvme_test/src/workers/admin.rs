@@ -505,14 +505,16 @@ impl AdminHandler {
                         cid: command.cdw0.cid(),
                         status: spec::CompletionStatus::new(),
                     };
+                    // If a fault drops the completion, drop the confirmation
+                    // too, so that the test sees the event was not delivered.
                     if let Some(completion) = self
                         .apply_completion_queue_fault(&command, &completion)
                         .await
                     {
                         let posted = state.admin_cq.write(completion)?;
                         assert!(posted, "{ADMIN_CQ_SLOT_RESERVED}");
+                        confirm.complete(());
                     }
-                    confirm.complete(());
                     continue;
                 }
             }

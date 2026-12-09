@@ -116,16 +116,15 @@ impl Fixture {
     }
 
     async fn raise_persistent_internal_error(&self) {
-        self.raise_event(
-            AsynchronousEventRequestDw0::new()
-                .with_event_type(AsynchronousEventType::ERROR_STATUS.0)
-                .with_information(
-                    AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR.0,
-                )
-                .with_log_page_identifier(nvme_spec::LogPageIdentifier::ERROR_INFORMATION.0),
-        )
-        .await
+        self.raise_event(persistent_internal_error()).await
     }
+}
+
+fn persistent_internal_error() -> AsynchronousEventRequestDw0 {
+    AsynchronousEventRequestDw0::new()
+        .with_event_type(AsynchronousEventType::ERROR_STATUS.0)
+        .with_information(AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR.0)
+        .with_log_page_identifier(nvme_spec::LogPageIdentifier::ERROR_INFORMATION.0)
 }
 
 async fn fixture(driver: &DefaultDriver, config: FixtureConfig) -> Fixture {
@@ -168,17 +167,19 @@ async fn fixture(driver: &DefaultDriver, config: FixtureConfig) -> Fixture {
         faults,
         false,
     );
-    controller
-        .client()
-        .add_namespace(
-            1,
-            Disk::new(DiskWithReservations::new(
-                disklayer_ram::ram_disk(2 << 20, false).unwrap(),
-            ))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+    for nsid in [1, 2] {
+        controller
+            .client()
+            .add_namespace(
+                nsid,
+                Disk::new(DiskWithReservations::new(
+                    disklayer_ram::ram_disk(2 << 20, false).unwrap(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
 
     let mut device = NvmeTestEmulatedDevice::new(controller, msi_conn, dma_client);
     let registers = device.map_bar(0).unwrap();
@@ -520,6 +521,145 @@ async fn test_reset_during_io_queue_creation(driver: DefaultDriver) {
     f.nvme.shutdown().await;
 }
 
+/// If a reset requested while an I/O queue is being created fails because the
+/// controller does not stop, the creation command may never complete. The
+/// worker stops waiting for it: the new queue is kept (its memory may still
+/// be in use) and fails its I/O, and the worker keeps serving requests.
+#[async_test]
+async fn test_failed_reset_during_io_queue_creation(driver: DefaultDriver) {
+    let (create_seen_send, create_seen) = mesh::oneshot();
+    let create_cq = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::CREATE_IO_COMPLETION_QUEUE.0)
+            .build()
+    };
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            cpu_count: 2,
+            cap_to: Some(1),
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    create_cq(),
+                    AdminQueueFaultBehavior::Verify(Some(create_seen_send)),
+                )
+                .with_completion_queue_fault(create_cq(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    f.admin_faults.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(1, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    match with_timeout(select(create_seen, &mut write)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right((r, _)) => panic!("write completed before queue creation: {r:?}"),
+    }
+    f.admin_faults.set(false).await;
+
+    // Keep CSTS.RDY set, so that the reset cannot stop the controller.
+    let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+    let csts = nvme_spec::Csts::from(f.registers.read_u32(csts_offset));
+    *f.mocked_csts.lock() = Some((csts_offset, csts.into()));
+
+    f.raise_persistent_internal_error().await;
+    assert_reset_aborted(with_timeout(write).await);
+    assert_reset_aborted(
+        with_timeout(
+            f.namespace
+                .write(0, 1, 1, false, &f.payload_mem, buf.range()),
+        )
+        .await,
+    );
+
+    *f.mocked_csts.lock() = None;
+    with_timeout(f.nvme.shutdown()).await;
+}
+
+/// Opening a namespace does not fail because a reset aborted its Identify
+/// Namespace command: the command is retried.
+#[async_test]
+async fn test_reset_during_namespace_open(driver: DefaultDriver) {
+    let (identify_seen_send, identify_seen) = mesh::oneshot();
+    let identify = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::IDENTIFY.0)
+            .build()
+    };
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    identify(),
+                    AdminQueueFaultBehavior::Verify(Some(identify_seen_send)),
+                )
+                .with_completion_queue_fault(identify(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // The controller executes Identify Namespace but never completes it, until
+    // a reset aborts it. Command processing does not yield between noticing
+    // the command and dropping its completion, so the faults can be
+    // deactivated as soon as it is seen.
+    f.admin_faults.set(true).await;
+    let mut open = Box::pin(f.nvme.namespace(2));
+    match with_timeout(select(identify_seen, &mut open)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right((r, _)) => panic!("namespace opened before identify: {r:?}"),
+    }
+    f.admin_faults.set(false).await;
+
+    with_timeout(
+        f.async_events
+            .call(AsyncEventFault::Raise, persistent_internal_error().into()),
+    )
+    .await
+    .unwrap();
+    let namespace = with_timeout(open).await.unwrap();
+    drop(namespace);
+
+    f.nvme.shutdown().await;
+}
+
+/// A dropped event completion is not confirmed to the test as delivered.
+#[async_test]
+async fn test_dropped_async_event_is_not_confirmed(driver: DefaultDriver) {
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            admin_fault: AdminQueueFaultConfig::new().with_completion_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0)
+                    .build(),
+                AdminQueueFaultBehavior::Drop,
+            ),
+            ..Default::default()
+        },
+    )
+    .await;
+    f.admin_faults.set(true).await;
+    let r = with_timeout(
+        f.async_events.call(
+            AsyncEventFault::Raise,
+            AsynchronousEventRequestDw0::new()
+                .with_event_type(AsynchronousEventType::NOTICE.0)
+                .into(),
+        ),
+    )
+    .await;
+    assert!(r.is_err(), "dropped event was confirmed");
+    f.admin_faults.set(false).await;
+    f.nvme.shutdown().await;
+}
+
 /// Once the reset budget is exhausted, the controller fails: outstanding and
 /// new requests complete with an error instead of hanging.
 #[async_test]
@@ -783,4 +923,58 @@ async fn test_failed_controller_save_restore(driver: DefaultDriver) {
     drop(namespace);
     nvme.update_servicing_flags(false);
     with_timeout(nvme.shutdown()).await;
+}
+
+/// A save does not wait for commands still waiting to be resubmitted after a
+/// reset, since the controller may stop making progress again. Those commands
+/// are not on the controller, so they are not saved as outstanding: a restored
+/// driver would wait for them forever.
+#[async_test]
+async fn test_save_with_replay_pending(driver: DefaultDriver) {
+    const BATCH: u64 = 200;
+    let mut f = fixture(&driver, FixtureConfig::default()).await;
+    let write_buf = OwnedRequestBuffers::linear(0, 512, true);
+    let write_buf = write_buf.buffer(&f.payload_mem);
+    let read_buf = OwnedRequestBuffers::linear(4096, 512, true);
+    let read_buf = read_buf.buffer(&f.payload_mem);
+
+    // More outstanding writes than fit in the SQ, as in
+    // `test_reset_replays_more_than_sq_capacity`.
+    f.io_drop.set(true).await;
+    let write = |lba| {
+        f.namespace
+            .write(0, lba, 1, false, &f.payload_mem, write_buf.range())
+    };
+    let mut first = Box::pin(join_all((0..BATCH).map(write)));
+    until_dropped(&mut first, &mut f.dropped, BATCH as usize).await;
+    with_timeout(
+        f.namespace
+            .read(0, 1000, 1, &f.payload_mem, read_buf.range()),
+    )
+    .await
+    .unwrap();
+    let mut second = Box::pin(join_all((BATCH..BATCH * 2).map(write)));
+    until_dropped(&mut second, &mut f.dropped, BATCH as usize).await;
+
+    // Completions are still dropped, so the driver never learns that the
+    // controller consumed the resubmitted commands. Its SQ stays full, and the
+    // remaining commands keep waiting to be resubmitted.
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    let saved = with_timeout(f.nvme.save()).await.unwrap();
+    let saved_commands: usize = saved
+        .worker_data
+        .io
+        .iter()
+        .map(|q| q.queue_data.handler_data.pending_cmds.commands.len())
+        .sum();
+    assert_eq!(
+        saved_commands,
+        usize::from(MAX_SQ_ENTRIES) - 1,
+        "only the commands resubmitted to the controller are saved as outstanding"
+    );
+
+    drop((first, second));
+    f.io_drop.set(false).await;
+    f.nvme.update_servicing_flags(false);
+    with_timeout(f.nvme.shutdown()).await;
 }

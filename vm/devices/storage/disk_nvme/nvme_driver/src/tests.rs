@@ -3,6 +3,7 @@
 
 use crate::NvmeDriver;
 use crate::RequestError;
+use crate::driver::ResetReason;
 use crate::queue_pair::AdminAerHandler;
 use crate::queue_pair::AerHandler;
 use chipset_device::mmio::ExternallyManagedMmioIntercepts;
@@ -115,6 +116,46 @@ async fn test_admin_aer_handler_failed_completion(_driver: DefaultDriver) {
         !handler.poll_send_aer(),
         "handler should stop issuing AERs after a failed completion"
     );
+}
+
+/// A reset that the AER handler requested but that had not run is saved, and
+/// requested again after restore, so that it is not lost if the driver saves
+/// before running it.
+#[async_test]
+async fn test_admin_aer_handler_saves_pending_reset(_driver: DefaultDriver) {
+    let (reset_send, mut reset_recv) = mesh::channel();
+    let mut handler = AdminAerHandler::new().with_reset(reset_send);
+    let cid = 5;
+    handler.update_awaiting_cid(cid);
+    handler.handle_completion(&nvme_spec::Completion {
+        dw0: AsynchronousEventRequestDw0::new()
+            .with_event_type(nvme_spec::AsynchronousEventType::ERROR_STATUS.0)
+            .with_information(
+                nvme_spec::AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR.0,
+            )
+            .into(),
+        dw1: 0,
+        sqhd: 0,
+        sqid: 0,
+        cid,
+        status: nvme_spec::CompletionStatus::new(),
+    });
+    let (reason, _) = reset_recv.next().await.unwrap().split();
+    assert!(matches!(reason, ResetReason::AsyncEvent { .. }));
+    assert!(!handler.poll_send_aer(), "no AER until the reset runs");
+
+    let saved = handler.save();
+    assert!(saved.as_ref().unwrap().reset_pending);
+
+    let (reset_send, mut reset_recv) = mesh::channel();
+    let mut restored = AdminAerHandler::new().with_reset(reset_send);
+    restored.restore(&saved);
+    let (reason, _) = reset_recv.next().await.unwrap().split();
+    assert!(matches!(reason, ResetReason::Restore));
+    assert!(!restored.poll_send_aer(), "no AER until the reset runs");
+
+    restored.reset_outstanding();
+    assert!(restored.poll_send_aer());
 }
 
 #[async_test]

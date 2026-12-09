@@ -29,6 +29,7 @@ use nvme_spec::AsynchronousEventRequestDw0;
 use pal_async::driver::SpawnDriver;
 use safeatomic::AtomicSliceOps;
 use slab::Slab;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::num::Wrapping;
@@ -547,7 +548,6 @@ impl<A: AerHandler, D: DeviceBacking> QueuePair<A, D> {
                     qid,
                     commands_forbidden,
                     replay: VecDeque::new(),
-                    deferred_save: None,
                     failed: false,
                 }
             }
@@ -1237,6 +1237,8 @@ impl AerHandler for AdminAerHandler {
         Some(AerHandlerSavedState {
             last_aen: self.last_aen.map(AsynchronousEventRequestDw0::into_bits), // Save as u32
             await_aen_cid: self.await_aen_cid,
+            // A reset requested during save is not run by the saving driver.
+            reset_pending: self.reset_pending,
         })
     }
 
@@ -1245,9 +1247,15 @@ impl AerHandler for AdminAerHandler {
             let AerHandlerSavedState {
                 last_aen,
                 await_aen_cid,
+                reset_pending,
             } = state;
             self.last_aen = last_aen.map(AsynchronousEventRequestDw0::from_bits); // Restore from u32
             self.await_aen_cid = *await_aen_cid;
+            if *reset_pending && let Some(reset_send) = &self.reset_send {
+                tracing::warn!("requesting controller reset that was pending at save");
+                reset_send.send(Rpc::detached(ResetReason::Restore));
+                self.reset_pending = true;
+            }
         }
     }
 
@@ -1296,9 +1304,6 @@ struct QueueHandler<A: AerHandler> {
     /// ahead of any new commands.
     #[inspect(with = "VecDeque::len")]
     replay: VecDeque<usize>,
-    /// A save request that arrived while `replay` was non-empty.
-    #[inspect(skip)]
-    deferred_save: Option<Rpc<(), Result<QueueHandlerSavedState, anyhow::Error>>>,
     /// The controller could not be recovered. New commands are failed
     /// immediately and nothing is submitted to the device.
     failed: bool,
@@ -1400,11 +1405,6 @@ impl<A: AerHandler> QueueHandler<A> {
             } else if matches!(self.drain_after_restore, DrainAfterRestore::AllDrained) {
                 // Normal processing of the requests and completions.
                 poll_fn(|cx| {
-                    if self.replay.is_empty() {
-                        if let Some(save) = self.deferred_save.take() {
-                            return Event::Request(Req::Save(save)).into();
-                        }
-                    }
                     // Look for NVME commands
                     if !self.sq.is_full() {
                         // Commands replayed after a controller reset go
@@ -1448,12 +1448,8 @@ impl<A: AerHandler> QueueHandler<A> {
                 // Only process in-flight completions (and resubmit in-flight
                 // commands after a controller reset).
                 poll_fn(|cx| {
-                    if !self.replay.is_empty() {
-                        if !self.sq.is_full() {
-                            return Event::Replay.into();
-                        }
-                    } else if let Some(save) = self.deferred_save.take() {
-                        return Event::Request(Req::Save(save)).into();
+                    if !self.replay.is_empty() && !self.sq.is_full() {
+                        return Event::Replay.into();
                     }
 
                     // Look for control plane requests like Save/Inspect
@@ -1494,14 +1490,6 @@ impl<A: AerHandler> QueueHandler<A> {
                     return Err(cancelled);
                 }
                 Event::Request(req) => match req {
-                    Req::Save(queue_state) if !self.replay.is_empty() => {
-                        // Commands still waiting to be resubmitted after a
-                        // controller reset are not on the device, so saving
-                        // them as in flight would make the restored driver
-                        // wait for them forever. Save once they are submitted.
-                        tracing::info!(pci_id = ?self.device_id, qid = ?self.qid, replay = self.replay.len(), "deferring save until replay completes");
-                        self.deferred_save = Some(queue_state);
-                    }
                     Req::Save(queue_state) => {
                         tracing::info!(pci_id = ?self.device_id, qid = ?self.qid, "received save request, shutting down ...");
                         queue_state.complete(self.save().await);
@@ -1698,12 +1686,6 @@ impl<A: AerHandler> QueueHandler<A> {
     /// stopped DMA (`CSTS.RDY == 0`); otherwise the issuers could reuse
     /// buffers the device still writes to, so the commands are left pending.
     fn fail(&mut self, complete_pending: bool) -> usize {
-        // A save is only deferred while the driver worker waits for it, and
-        // the worker also runs resets, so the two cannot overlap.
-        assert!(
-            self.deferred_save.is_none(),
-            "queue failed with a deferred save pending"
-        );
         self.failed = true;
         self.replay.clear();
         if !complete_pending {
@@ -1737,11 +1719,29 @@ impl<A: AerHandler> QueueHandler<A> {
             }
         }
 
+        // Commands still waiting to be resubmitted after a controller reset
+        // are not on the controller (the reset dropped them), so the restored
+        // driver must not wait for them. Like other commands pending at save,
+        // their issuers do not survive servicing. Saving does not wait for
+        // them to be resubmitted, since the controller may stop making
+        // progress again.
+        let mut pending_cmds = self.commands.save();
+        if !self.replay.is_empty() {
+            let not_on_controller: HashSet<u16> = self
+                .replay
+                .iter()
+                .map(|&key| self.commands.commands[key].command.cdw0.cid())
+                .collect();
+            pending_cmds
+                .commands
+                .retain(|cmd| !not_on_controller.contains(&cmd.command.cdw0.cid()));
+        }
+
         // The data is collected from both QueuePair and QueueHandler.
         Ok(QueueHandlerSavedState {
             sq_state: self.sq.save(),
             cq_state: self.cq.save(),
-            pending_cmds: self.commands.save(),
+            pending_cmds,
             aer_handler: self.aer_handler.save(),
         })
     }
@@ -1779,7 +1779,6 @@ impl<A: AerHandler> QueueHandler<A> {
             qid,
             commands_forbidden,
             replay: VecDeque::new(),
-            deferred_save: None,
             failed: false,
         })
     }

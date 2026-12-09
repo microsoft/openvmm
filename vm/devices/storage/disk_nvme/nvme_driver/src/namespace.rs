@@ -7,8 +7,10 @@ use super::spec;
 use super::spec::nvm;
 use crate::NVME_PAGE_SHIFT;
 use crate::driver::IoIssuers;
+use crate::driver::reset_limits;
 use crate::driver::save_restore::SavedNamespaceData;
 use crate::queue_pair::Issuer;
+use crate::queue_pair::RESET_ABORT_STATUS;
 use crate::queue_pair::RequestError;
 use crate::queue_pair::admin_cmd;
 use futures::StreamExt;
@@ -652,24 +654,46 @@ impl DynamicState {
     }
 }
 
+/// Issues Identify Namespace.
+///
+/// A controller reset aborts the command without it having failed, so it is
+/// retried, so that opening or rescanning a namespace does not fail because
+/// of a reset. Retries are bounded by the reset budget: once it is exhausted,
+/// the controller fails and commands are aborted immediately.
 async fn identify_namespace(
     admin: &Issuer,
     nsid: u32,
 ) -> Result<nvm::IdentifyNamespace, RequestError> {
-    let mut identify = nvm::IdentifyNamespace::new_zeroed();
-    admin
-        .issue_out(
-            spec::Command {
-                nsid,
-                cdw10: spec::Cdw10Identify::new()
-                    .with_cns(spec::Cns::NAMESPACE.0)
-                    .into(),
-                ..admin_cmd(spec::AdminOpcode::IDENTIFY)
-            },
-            identify.as_mut_bytes(),
-        )
-        .await?;
-    Ok(identify)
+    let mut retries = 0;
+    loop {
+        let mut identify = nvm::IdentifyNamespace::new_zeroed();
+        match admin
+            .issue_out(
+                spec::Command {
+                    nsid,
+                    cdw10: spec::Cdw10Identify::new()
+                        .with_cns(spec::Cns::NAMESPACE.0)
+                        .into(),
+                    ..admin_cmd(spec::AdminOpcode::IDENTIFY)
+                },
+                identify.as_mut_bytes(),
+            )
+            .await
+        {
+            Ok(_) => return Ok(identify),
+            Err(RequestError::Nvme(err))
+                if err.status() == RESET_ABORT_STATUS && retries < reset_limits::BUDGET_RESETS =>
+            {
+                retries += 1;
+                tracing::info!(
+                    nsid,
+                    retries,
+                    "identify namespace aborted by controller reset, retrying"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn nvm_cmd(opcode: nvm::NvmOpcode, nsid: u32) -> spec::Command {

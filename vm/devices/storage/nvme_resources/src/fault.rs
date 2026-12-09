@@ -72,6 +72,8 @@ pub enum AsyncEventFault {
     /// Input: the Asynchronous Event Request completion DW0, Output: empty
     /// confirmation, sent once the event has been posted to the completion
     /// queue (which waits for an Asynchronous Event Request to be pending).
+    /// If a completion queue fault drops the event, the confirmation is
+    /// dropped too.
     Raise(Rpc<u32, ()>),
 }
 
