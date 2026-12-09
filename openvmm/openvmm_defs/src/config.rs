@@ -313,7 +313,8 @@ pub struct PciePortConfig {
     /// Enables PASID support for functions downstream of this port.
     pub pasid: bool,
     /// Routes hotplug through ACPI even if the port advertises native PCIe
-    /// hotplug capability. Only one root port per VM may use ACPI hotplug.
+    /// hotplug capability. Only root ports can use ACPI hotplug, and each
+    /// configured port needs a dedicated platform interrupt.
     pub acpi_hotplug: bool,
 }
 

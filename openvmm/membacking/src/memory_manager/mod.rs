@@ -4,6 +4,7 @@
 //! OpenVMM's memory manager.
 
 mod device_memory;
+pub(crate) mod dynamic_ram;
 
 pub use device_memory::DeviceMemoryMapper;
 
@@ -62,6 +63,8 @@ pub struct GuestMemoryManager {
     /// enabling on-demand fault resolution via [`VaMapper`]. Recorded here for
     /// lazy-commit gating.
     supports_memory_fault_resolution: bool,
+    #[inspect(skip)]
+    dynamic_ram: Option<dynamic_ram::DynamicRamClient>,
 }
 
 /// A single RAM backing allocation — one memfd or anonymous region.
@@ -102,6 +105,9 @@ pub enum PartitionAttachError {
 /// Errors creating a [`GuestMemoryManager`].
 #[derive(Error, Debug)]
 pub enum MemoryBuildError {
+    /// Unsupported dynamic RAM geometry or backing policy.
+    #[error("invalid dynamic RAM configuration")]
+    DynamicRam(#[source] anyhow::Error),
     /// RAM too large.
     #[error("ram size {0} is too large")]
     RamTooLarge(MemorySize),
@@ -209,11 +215,7 @@ pub enum MemoryBuildError {
 
 const DEFAULT_HUGEPAGE_SIZE: u64 = 2 * 1024 * 1024;
 
-/// A request to allocate one RAM backing region (one memfd or anonymous
-/// allocation). For non-NUMA VMs, a single request covers all RAM. For
-/// NUMA VMs, one request per node with memory.
-///
-/// Construct via [`RamBackingRequest::new`].
+/// A request for one RAM backing covering one or more GPA ranges.
 #[derive(Debug)]
 pub struct RamBackingRequest {
     ranges: Vec<MemoryRange>,
@@ -385,6 +387,7 @@ pub struct GuestMemoryBuilder {
     supports_memory_fault_resolution: bool,
     backing_requests: Vec<RamBackingRequest>,
     supports_locking: bool,
+    reclaim: Option<dynamic_ram::DynamicRam>,
 }
 
 impl GuestMemoryBuilder {
@@ -397,6 +400,7 @@ impl GuestMemoryBuilder {
             supports_memory_fault_resolution: false,
             backing_requests: Vec::new(),
             supports_locking: true,
+            reclaim: None,
         }
     }
 
@@ -454,6 +458,19 @@ impl GuestMemoryBuilder {
         self
     }
 
+    /// Enables Linux reclaim across all ordinary RAM. The granule must be a
+    /// power of two at least as large as a host page. Each backing extent's
+    /// guest-physical base and length must be multiples of the granule.
+    /// All RAM starts plugged except `initially_unplugged`; these ranges need
+    /// not follow backing boundaries and do not limit what may be unplugged later.
+    pub fn ram_reclaim(mut self, plug_granule: u64, initially_unplugged: Vec<MemoryRange>) -> Self {
+        self.reclaim = Some(dynamic_ram::DynamicRam::new(
+            plug_granule,
+            initially_unplugged,
+        ));
+        self
+    }
+
     /// Builds the memory backing, allocating one memfd or anonymous region
     /// per backing request.
     ///
@@ -462,6 +479,28 @@ impl GuestMemoryBuilder {
     /// private requests use anonymous pages.
     pub async fn build(self, max_addr: u64) -> Result<GuestMemoryManager, MemoryBuildError> {
         let backing_requests = self.backing_requests;
+
+        let mut reclaim = self.reclaim;
+        if let Some(reclaim) = &mut reclaim {
+            if !cfg!(target_os = "linux")
+                || self.vtl0_alias_map.is_some()
+                || self.pin_mappings
+                || backing_requests
+                    .iter()
+                    .any(|r| r.hugepages || r.prefetch || r.existing_mappable.is_some())
+            {
+                return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                    "RAM reclaim requires ordinary Linux RAM without prefetch, hugepages, aliases, permanent pins or existing backing"
+                )));
+            }
+            let ranges = backing_requests
+                .iter()
+                .flat_map(|r| r.ranges.iter().copied())
+                .collect();
+            reclaim
+                .validate(ranges, max_addr)
+                .map_err(MemoryBuildError::DynamicRam)?;
+        }
 
         // Validate per-request constraints.
         for req in &backing_requests {
@@ -532,7 +571,6 @@ impl GuestMemoryBuilder {
         let mut backings = Vec::with_capacity(num_backings);
         for (i, req) in backing_requests.into_iter().enumerate() {
             let size: u64 = req.ranges.iter().map(|r| r.len()).sum();
-
             if req.private_memory {
                 backings.push(RamBacking {
                     mappable: None,
@@ -630,15 +668,21 @@ impl GuestMemoryBuilder {
             MappingManagerConfig {
                 supports_memory_fault_resolution: self.supports_memory_fault_resolution,
                 supports_locking: self.supports_locking,
+                supports_reclaim: reclaim.is_some(),
             },
         )
         .await
         .map_err(MemoryBuildError::VaMapper)?;
 
-        let region_manager = RegionManager::new(&spawner, mapping_manager.client().clone());
+        let plug_granule = reclaim.as_ref().map(|ram| ram.granule);
+        let region_manager =
+            RegionManager::new(&spawner, mapping_manager.client().clone(), reclaim);
 
         // Build RAM regions from each backing's ranges.
         let mut ram_regions = Vec::new();
+        let dynamic_ram = plug_granule.map(|granule| {
+            dynamic_ram::DynamicRamClient::new(granule, region_manager.client().clone())
+        });
         for backing in &backings {
             let mut file_offset = 0u64;
             for range in &backing.ranges {
@@ -741,6 +785,7 @@ impl GuestMemoryBuilder {
             vtl0_alias_map_offset,
             pin_mappings: self.pin_mappings,
             supports_memory_fault_resolution: self.supports_memory_fault_resolution,
+            dynamic_ram,
         };
         Ok(gm)
     }
@@ -792,6 +837,23 @@ const RAM_PRIORITY: u8 = 255;
 const DEVICE_PRIORITY: u8 = 0;
 
 impl GuestMemoryManager {
+    /// Range-based RAM control, if reclaim was enabled for this VM.
+    pub fn dynamic_ram(&self) -> Option<&dynamic_ram::DynamicRamClient> {
+        self.dynamic_ram.as_ref()
+    }
+
+    /// Restores RAM to its initial plug state after devices have stopped.
+    /// Boot RAM that remained plugged keeps its contents.
+    ///
+    /// If an extent is busy it remains unchanged. Earlier extents may already
+    /// have been restored.
+    pub async fn reset_dynamic_ram(&self) -> Result<(), dynamic_ram::RamError> {
+        if let Some(control) = &self.dynamic_ram {
+            control.reset().await?;
+        }
+        Ok(())
+    }
+
     /// Returns an object to access guest memory.
     pub fn client(&self) -> GuestMemoryClient {
         GuestMemoryClient {
@@ -843,15 +905,13 @@ impl GuestMemoryManager {
     /// should be managing a given memory backing at a time, though, or the
     /// guest may see unpredictable results.
     ///
-    /// Returns `None` unless there is exactly one backing and it is a shared
-    /// file backing. This currently means multi-backing, private-memory, and
-    /// copy-on-write configurations cannot be restarted.
+    /// Requires exactly one shared file backing with reclaim disabled. An
+    /// exported file cannot express RAM plug state or participate in withdrawal.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
         if !self.va_mapper.supports_locking() {
             return None;
         }
-        // Require exactly one backing, and it must be file-backed.
-        if self.guest_ram.len() != 1 {
+        if self.guest_ram.len() != 1 || self.dynamic_ram.is_some() {
             return None;
         }
         // The guest's writes to a copy-on-write backing never reach its file,
