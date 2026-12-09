@@ -618,11 +618,9 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             .context("failed to set number of queues")?;
 
         // See how many queues are actually available.
-        let dw0 = spec::Cdw11FeatureNumberOfQueues::from(completion.dw0);
-        let sq_count = dw0.nsq_z() + 1;
-        let cq_count = dw0.ncq_z() + 1;
+        let (sq_count, cq_count) = granted_io_queue_counts(completion.dw0);
         let allocated_io_queue_count = sq_count.min(cq_count);
-        if allocated_io_queue_count < requested_io_queue_count {
+        if allocated_io_queue_count < requested_io_queue_count.into() {
             tracing::warn!(
                 sq_count,
                 cq_count,
@@ -632,7 +630,8 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             );
         }
 
-        let max_io_queues = allocated_io_queue_count.min(requested_io_queue_count);
+        // Fits in a u16 because it is no larger than the requested count.
+        let max_io_queues = allocated_io_queue_count.min(requested_io_queue_count.into()) as u16;
 
         let qsize = {
             if worker.registers.cap.mqes_z() < 1 {
@@ -1643,6 +1642,35 @@ fn program_admin_queue<D: DeviceBacking>(
     registers.bar0.set_acq(admin.cq_addr());
 }
 
+/// Returns the numbers of I/O submission and completion queues granted by a
+/// Set Features (Number of Queues) completion's DW0.
+///
+/// The controller reports 0's based counts. They are widened before adding
+/// one, so that a malformed count of 0xffff cannot overflow.
+fn granted_io_queue_counts(dw0: u32) -> (u32, u32) {
+    let dw0 = spec::Cdw11FeatureNumberOfQueues::from(dw0);
+    (u32::from(dw0.nsq_z()) + 1, u32::from(dw0.ncq_z()) + 1)
+}
+
+#[cfg(test)]
+mod granted_io_queue_counts_tests {
+    use super::granted_io_queue_counts;
+    use crate::spec;
+
+    #[test]
+    fn counts_are_one_based() {
+        let dw0 = spec::Cdw11FeatureNumberOfQueues::new()
+            .with_nsq_z(3)
+            .with_ncq_z(7);
+        assert_eq!(granted_io_queue_counts(dw0.into()), (4, 8));
+    }
+
+    #[test]
+    fn maximum_counts_do_not_overflow() {
+        assert_eq!(granted_io_queue_counts(!0), (0x10000, 0x10000));
+    }
+}
+
 /// Builds a Create I/O Completion Queue command.
 fn create_io_cq_command(qid: u16, entries: u16, iv: u16, addr: u64) -> spec::Command {
     spec::Command {
@@ -2015,14 +2043,16 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
         )
         .await
         .context("failed to set number of queues")?;
-        let dw0 = spec::Cdw11FeatureNumberOfQueues::from(completion.dw0);
-        let allocated = (dw0.nsq_z() + 1).min(dw0.ncq_z() + 1);
-        if allocated < highest_qid {
+        let (sq_count, cq_count) = granted_io_queue_counts(completion.dw0);
+        let allocated = sq_count.min(cq_count);
+        if allocated < highest_qid.into() {
             anyhow::bail!(
                 "controller granted {allocated} io queues after reset, {highest_qid} are in use"
             );
         }
-        state.max_io_queues = state.max_io_queues.min(allocated);
+        state.max_io_queues = state
+            .max_io_queues
+            .min(allocated.try_into().unwrap_or(u16::MAX));
 
         // Recreate the I/O queues with the same IDs, memory, sizes, and
         // interrupt vectors. This includes prototype queues restored from a
