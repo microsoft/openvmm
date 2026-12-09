@@ -81,7 +81,35 @@ pub struct TdcallOutput {
 /// Trait to perform tdcalls used by this module.
 pub trait Tdcall {
     /// Perform a tdcall instruction with the specified inputs.
-    fn tdcall(&mut self, input: TdcallInput) -> TdcallOutput;
+    fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput;
+}
+
+/// Retry a tdcall indefinitely while its operand is busy.
+fn tdcall_retry_busy(call: &mut impl Tdcall, input: &TdcallInput) -> TdcallOutput {
+    #[cfg(feature = "tracing")]
+    const WARN_AFTER_BUSY_ATTEMPTS: usize = 64;
+
+    #[cfg(feature = "tracing")]
+    let mut busy_attempts = 0usize;
+    loop {
+        let output = call.tdcall(input);
+        if output.rax.code() != TdCallResultCode::OPERAND_BUSY {
+            return output;
+        }
+
+        #[cfg(feature = "tracing")]
+        {
+            busy_attempts = busy_attempts.saturating_add(1);
+            if busy_attempts == WARN_AFTER_BUSY_ATTEMPTS {
+                tracelimit::warn_ratelimited!(
+                    CVM_ALLOWED,
+                    ?input,
+                    busy_attempts,
+                    "TDCALL operand is busy; continuing to retry"
+                );
+            }
+        }
+    }
 }
 
 /// Perform a tdcall based Hypercall. This is done by issuing a TDG.VP.VMCALL.
@@ -105,7 +133,7 @@ pub fn tdcall_hypercall(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     if output.rax.code() != TdCallResultCode::SUCCESS {
         // This means something has gone horribly wrong with the TDX module, as
@@ -141,7 +169,7 @@ pub fn tdcall_rdmsr(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     // This assertion failing means something has gone horribly wrong with the
     // TDX module, as this call should always succeed with hypercall errors
@@ -186,7 +214,7 @@ pub fn tdcall_wrmsr(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     // This assertion failing means something has gone horribly wrong with the
     // TDX module, as this call should always succeed with hypercall errors
@@ -227,7 +255,7 @@ pub fn tdcall_io_out(
         r15: value as u64,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     // This assertion failing means something has gone horribly wrong with the
     // TDX module, as this call should always succeed with hypercall errors
@@ -273,7 +301,7 @@ pub fn tdcall_io_in(call: &mut impl Tdcall, port: u16, size: u8) -> Result<u32, 
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     // This assertion failing means something has gone horribly wrong with the
     // TDX module, as this call should always succeed with hypercall errors
@@ -294,6 +322,8 @@ pub fn tdcall_io_in(call: &mut impl Tdcall, port: u16, size: u8) -> Result<u32, 
 }
 
 /// Issue a TDG.MEM.PAGE.ACCEPT call.
+///
+/// Retries indefinitely on `OPERAND_BUSY`.
 pub fn tdcall_accept_pages(
     call: &mut impl Tdcall,
     gpa_page_number: u64,
@@ -324,7 +354,7 @@ pub fn tdcall_accept_pages(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = tdcall_retry_busy(call, &input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(()),
@@ -363,7 +393,7 @@ pub fn tdcall_page_attr_rd(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(TdgPageAttrRdResult {
@@ -382,52 +412,29 @@ pub fn tdcall_page_attr_wr(
     mask: TdgMemPageAttrWriteR8,
 ) -> Result<(), TdCallResultCode> {
     #[cfg(feature = "tracing")]
-    const WARN_AFTER_BUSY_ATTEMPTS: usize = 64;
-
-    #[cfg(feature = "tracing")]
     tracing::trace!(?mapping, ?attributes, ?mask, "tdcall_page_attr_wr");
 
-    #[cfg(feature = "tracing")]
-    let mut busy_attempts = 0usize;
-    loop {
-        let input = TdcallInput {
-            leaf: TdCallLeaf::MEM_PAGE_ATTR_WR,
-            rcx: mapping.into(),
-            rdx: attributes.into(),
-            r8: mask.into(),
-            r9: 0,
-            r10: 0,
-            r11: 0,
-            r12: 0,
-            r13: 0,
-            r14: 0,
-            r15: 0,
-        };
+    let input = TdcallInput {
+        leaf: TdCallLeaf::MEM_PAGE_ATTR_WR,
+        rcx: mapping.into(),
+        rdx: attributes.into(),
+        r8: mask.into(),
+        r9: 0,
+        r10: 0,
+        r11: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+    };
 
-        let output = call.tdcall(input);
+    let output = tdcall_retry_busy(call, &input);
 
-        // TODO TDX: RCX and RDX also contain info that could be returned
+    // TODO TDX: RCX and RDX also contain info that could be returned
 
-        match output.rax.code() {
-            TdCallResultCode::OPERAND_BUSY => {
-                #[cfg(feature = "tracing")]
-                {
-                    busy_attempts = busy_attempts.saturating_add(1);
-                    if busy_attempts == WARN_AFTER_BUSY_ATTEMPTS {
-                        tracelimit::warn_ratelimited!(
-                            CVM_ALLOWED,
-                            ?mapping,
-                            ?attributes,
-                            ?mask,
-                            busy_attempts,
-                            "TDG.MEM.PAGE.ATTR.WR is busy; continuing to retry"
-                        );
-                    }
-                }
-            }
-            TdCallResultCode::SUCCESS => break Ok(()),
-            val => break Err(val),
-        }
+    match output.rax.code() {
+        TdCallResultCode::SUCCESS => Ok(()),
+        val => Err(val),
     }
 }
 
@@ -665,7 +672,7 @@ pub fn tdcall_map_gpa(
             r15: 0,
         };
 
-        let output = call.tdcall(input);
+        let output = call.tdcall(&input);
 
         // This assertion failing means something has gone horribly wrong with the
         // TDX module, as this call should always succeed with hypercall errors
@@ -717,7 +724,7 @@ pub fn tdcall_vp_wr(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(output.r8),
@@ -746,7 +753,7 @@ pub fn tdcall_vp_rd(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(output.r8),
@@ -777,7 +784,7 @@ pub fn tdcall_vm_rd(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(output.r8),
@@ -813,7 +820,7 @@ pub fn tdcall_vm_wr(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(output.r8),
@@ -842,7 +849,7 @@ pub fn tdcall_sys_rd(call: &mut impl Tdcall, field_id: u64) -> Result<u64, TdCal
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(output.r8),
@@ -870,7 +877,7 @@ pub fn tdcall_vp_invgla(
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(()),
@@ -904,7 +911,7 @@ pub fn tdcall_mr_report(call: &mut impl Tdcall, report: &mut TdReport) -> Result
         r15: 0,
     };
 
-    let output = call.tdcall(input);
+    let output = call.tdcall(&input);
 
     match output.rax.code() {
         TdCallResultCode::SUCCESS => Ok(()),
@@ -917,6 +924,74 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
 
+    struct PageOperationTdcall {
+        leaf: TdCallLeaf,
+        rcx: u64,
+        busy_calls: usize,
+        calls: usize,
+        final_status: TdCallResultCode,
+        result_info: u64,
+    }
+
+    impl Tdcall for PageOperationTdcall {
+        fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput {
+            assert_eq!(input.leaf, self.leaf);
+            assert_eq!(input.rcx, self.rcx);
+            assert_eq!(input.rdx, 0);
+            assert_eq!(input.r8, 0);
+            assert_eq!(input.r9, 0);
+            assert_eq!(input.r10, 0);
+            assert_eq!(input.r11, 0);
+            assert_eq!(input.r12, 0);
+            assert_eq!(input.r13, 0);
+            assert_eq!(input.r14, 0);
+            assert_eq!(input.r15, 0);
+
+            self.calls += 1;
+            TdcallOutput {
+                rax: TdCallResult::new().with_code(if self.calls <= self.busy_calls {
+                    TdCallResultCode::OPERAND_BUSY
+                } else {
+                    self.final_status
+                }),
+                rcx: self.result_info,
+                rdx: 0,
+                r8: 0,
+                r10: 0,
+                r11: 0,
+            }
+        }
+    }
+
+    #[test]
+    fn page_accept_retries_busy() {
+        for as_large_page in [false, true] {
+            for busy_calls in [0, 63, 64, 65, 4096] {
+                for final_status in [
+                    TdCallResultCode::SUCCESS,
+                    TdCallResultCode::OPERAND_INVALID,
+                    TdCallResultCode::PAGE_SIZE_MISMATCH,
+                ] {
+                    let mut call = PageOperationTdcall {
+                        leaf: TdCallLeaf::MEM_PAGE_ACCEPT,
+                        rcx: 0x200_0000 | u64::from(as_large_page),
+                        busy_calls,
+                        calls: 0,
+                        final_status,
+                        result_info: 0,
+                    };
+                    let result = tdcall_accept_pages(&mut call, 0x2000, as_large_page);
+                    let expected = match final_status {
+                        TdCallResultCode::SUCCESS => Ok(()),
+                        val => Err(val),
+                    };
+                    assert_eq!(result, expected);
+                    assert_eq!(call.calls, busy_calls + 1);
+                }
+            }
+        }
+    }
+
     struct AttrWriteTdcall {
         busy_calls: usize,
         calls: usize,
@@ -924,7 +999,7 @@ mod tests {
     }
 
     impl Tdcall for AttrWriteTdcall {
-        fn tdcall(&mut self, input: TdcallInput) -> TdcallOutput {
+        fn tdcall(&mut self, input: &TdcallInput) -> TdcallOutput {
             assert_eq!(input.leaf, TdCallLeaf::MEM_PAGE_ATTR_WR);
             assert_eq!(input.rcx, 0x2000);
             assert_eq!(input.rdx, 0x800f_0000);
