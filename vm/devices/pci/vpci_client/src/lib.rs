@@ -172,7 +172,8 @@ async fn send_eject_complete<M: RingMem>(
                 message_type: protocol::MessageType::EJECT_COMPLETE,
                 slot,
                 status: protocol::Status::SUCCESS,
-            }.as_bytes()],
+            }
+            .as_bytes()],
         })
         .await?;
 
