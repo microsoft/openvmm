@@ -29,7 +29,6 @@ All paths below are relative to the repository root.
 | `support/` | General-purpose, VM-agnostic libraries, including `mesh`, `inspect`, platform abstractions under `pal/`, and async task utilities. |
 | `workers/` | Worker process implementations and message definitions for components. |
 | `openvmm_vhost/` | A vhost-user backend executable and supporting library for hosting OpenVMM virtio devices in a separate process. |
-| `hyperv/` | Utilities for working with Hyper-V hosts, including the `hypestv` interactive management tool. |
 
 ### Inside `vm/`
 
@@ -51,7 +50,7 @@ For how these pieces fit together at runtime, see
 [Architecture](../reference/architecture.md) and the
 [crate API documentation](../rustdoc.md).
 
-## Tests and guest payloads
+## Tests, tooling, and guest payloads
 
 | Directory | Contents |
 | --- | --- |
@@ -60,6 +59,7 @@ For how these pieces fit together at runtime, see
 | `guest_test_uefi/` | Small pure-UEFI test application. |
 | `tmk/` | Bare-metal Test Microkernel payloads, shared test runtime, and the `tmk_vmm` host executor. |
 | `opentmk/` | UEFI-based Test Microkernel and its supporting crates and executor. |
+| `hyperv/` | Utilities for working with Hyper-V hosts, including the `hypestv` interactive management tool. |
 
 Unit tests usually live alongside their crates rather than in a central
 directory. Fuzz targets also live near the code they exercise, typically in
