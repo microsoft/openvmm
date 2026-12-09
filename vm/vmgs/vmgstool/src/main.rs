@@ -2203,44 +2203,31 @@ mod tests {
     }
 
     #[async_test]
-    async fn copy_igvmfile_openhcl_to_empty_vmgs() {
-        let (dir, path) = new_path();
-        let dll = dir.path().join("firmware.dll");
-        let payload = b"OpenHCL";
-        fs_err::write(&dll, create_test_vmfw_dll(payload, 1)).unwrap();
-        test_vmgs_create(&path, None, false, None).await.unwrap();
-
-        vmgs_file_copy_igvmfile(&path, &dll, false, ResourceCode::OpenHcl)
-            .await
-            .unwrap();
-        assert_eq!(read_guest_firmware(&path).await, payload);
-    }
-
-    #[async_test]
     async fn copy_igvmfile_overwrite() {
         let (dir, path) = new_path();
         let dll = dir.path().join("firmware.dll");
         test_vmgs_create(&path, None, false, None).await.unwrap();
-        fs_err::write(&dll, create_test_vmfw_dll(b"legacy SNP", 13515)).unwrap();
-        vmgs_file_copy_igvmfile(&path, &dll, false, ResourceCode::Snp)
+        fs_err::write(&dll, create_test_vmfw_dll(b"original", 1)).unwrap();
+        vmgs_file_copy_igvmfile(&path, &dll, false, ResourceCode::OpenHcl)
             .await
             .unwrap();
 
+        fs_err::write(&dll, create_test_vmfw_dll(b"replacement", 2)).unwrap();
         let result = vmgs_file_copy_igvmfile(&path, &dll, true, ResourceCode::OpenHcl).await;
         assert!(matches!(result, Err(Error::IgvmFile(_))));
-        assert_eq!(read_guest_firmware(&path).await, b"legacy SNP");
+        assert_eq!(read_guest_firmware(&path).await, b"original");
 
-        fs_err::write(&dll, create_test_vmfw_dll(b"OpenHCL", 1)).unwrap();
+        fs_err::write(&dll, create_test_vmfw_dll(b"replacement", 1)).unwrap();
         let result = vmgs_file_copy_igvmfile(&path, &dll, false, ResourceCode::OpenHcl).await;
         assert!(matches!(
             result,
             Err(Error::FileIdExists(FileId::GUEST_FIRMWARE))
         ));
-        assert_eq!(read_guest_firmware(&path).await, b"legacy SNP");
+        assert_eq!(read_guest_firmware(&path).await, b"original");
 
         vmgs_file_copy_igvmfile(&path, &dll, true, ResourceCode::OpenHcl)
             .await
             .unwrap();
-        assert_eq!(read_guest_firmware(&path).await, b"OpenHCL");
+        assert_eq!(read_guest_firmware(&path).await, b"replacement");
     }
 }
