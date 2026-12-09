@@ -417,13 +417,18 @@ mod tests {
         let backing = GuestMemoryBackingError::new(fault.kind, 0x1234, fault);
         let error: &dyn Error = &backing;
 
-        assert_eq!(error.to_string(), message);
+        assert_eq!(
+            error.to_string(),
+            "error accessing guest memory at 0x1234: OutOfRange"
+        );
         let fault = error
             .source()
             .unwrap()
             .downcast_ref::<PageFaultError>()
             .unwrap();
         assert_eq!(fault.kind, GuestMemoryErrorKind::OutOfRange);
-        assert!(fault.source().unwrap().is::<InvalidGpn>());
+        let cause = fault.source().unwrap();
+        assert!(cause.is::<InvalidGpn>());
+        assert_eq!(cause.to_string(), message);
     }
 }
