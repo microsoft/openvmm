@@ -392,7 +392,7 @@ impl Worker for VmWorker {
             LOADED_VM.store(&vm);
 
             if running {
-                vm.resume().await;
+                vm.resume().await?;
             }
             Ok(Self {
                 vm,
@@ -3865,13 +3865,13 @@ impl LoadedVmInner {
 
 impl LoadedVm {
     #[tracing::instrument(name = "resume_vm", target = "openvmm::perf", skip_all)]
-    async fn resume(&mut self) -> bool {
+    async fn resume(&mut self) -> anyhow::Result<bool> {
         if self.running {
-            return false;
+            return Ok(false);
         }
-        self.state_units.start().await;
+        self.state_units.start().await?;
         self.running = true;
-        true
+        Ok(true)
     }
 
     async fn pause(&mut self) -> bool {
@@ -3911,7 +3911,7 @@ impl LoadedVm {
 
         // Start state units so device config space is accessible. This also
         // freezes SMMU capabilities before firmware reads them.
-        self.state_units.start().await;
+        self.state_units.start().await?;
 
         let result = ecam_config_access::assign_pci_resources_for_root_complexes(
             &self.inner.chipset,
@@ -4052,9 +4052,12 @@ impl LoadedVm {
 
                                 return;
                             }
-                            Err(err) => {
+                            Err(mut err) => {
                                 if stopped {
-                                    self.state_units.start().await;
+                                    if let Err(start_error) = self.state_units.start().await {
+                                        self.running = false;
+                                        err = err.context(format!("failed to resume after restart failure: {start_error:#}"));
+                                    }
                                 }
                                 rpc.complete(Err(RemoteError::new(err)));
                             }
@@ -4080,7 +4083,7 @@ impl LoadedVm {
                         rpc.handle(async |()| self.inner.partition_unit.clear_halt().await)
                             .await
                     }
-                    VmRpc::Resume(rpc) => rpc.handle(async |()| self.resume().await).await,
+                    VmRpc::Resume(rpc) => rpc.handle_failable(async |()| self.resume().await).await,
                     VmRpc::Pause(rpc) => rpc.handle(async |()| self.pause().await).await,
                     VmRpc::Save(rpc) => {
                         rpc.handle_failable(async |()| self.save().await.map(ProtobufMessage::new))
@@ -4125,8 +4128,11 @@ impl LoadedVm {
                                 resource,
                             )
                             .await?;
+                            if let Err(error) = self.state_units.start_stopped_units().await {
+                                drop(device.remove().await);
+                                return Err(error.into());
+                            }
                             self.inner.vmbus_devices.push(device);
-                            self.state_units.start_stopped_units().await;
                             anyhow::Ok(())
                         })
                         .await
@@ -4176,7 +4182,7 @@ impl LoadedVm {
                             self.save_reset_restore().await?;
 
                             if paused {
-                                self.resume().await;
+                                self.resume().await?;
                             }
                             Ok(())
                         })
@@ -4305,7 +4311,11 @@ impl LoadedVm {
 
                             self.inner.pcie_hotplug_devices.push((port_name.clone(), unit, device));
 
-                            self.state_units.start_stopped_units().await;
+                            if let Err(error) = self.state_units.start_stopped_units().await {
+                                let (_, unit, _) = self.inner.pcie_hotplug_devices.pop().unwrap();
+                                unit.remove().await;
+                                return Err(error.into());
+                            }
 
                             let result = if let Some((slot, revoker)) = acpi_slot.zip(revoker) {
                                 slot.device.lock().attach(bus_device, revoker)
@@ -4728,7 +4738,7 @@ impl LoadedVm {
         }
 
         if resume {
-            self.resume().await;
+            self.resume().await?;
         }
         Ok(())
     }
