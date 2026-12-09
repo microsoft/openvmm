@@ -88,6 +88,8 @@ pub struct AesKeyUnwrapCtx<'a>(sys::AesKeyUnwrapCtxInner<'a>);
 
 impl AesKeyUnwrapCtx<'_> {
     /// Unwraps `wrapped_payload` using AES key unwrap with padding (RFC 5649).
+    ///
+    /// `wrapped_payload` must be at least 16 bytes and a multiple of 8 bytes.
     pub fn unwrap(&mut self, wrapped_payload: &[u8]) -> Result<Vec<u8>, AesKeyWrapError> {
         self.0.unwrap(wrapped_payload)
     }
@@ -160,5 +162,31 @@ mod tests {
 
         let unwrapped_key = kw.unwrapper().unwrap().unwrap(&AES_WRAPPED_KEY).unwrap();
         assert_eq!(unwrapped_key, KEY);
+    }
+
+    // Test: Unwrap payloads that are too short or not a multiple of 8 bytes.
+    // Expected: Each length is rejected for every KEK size, and the same context
+    //       can still unwrap a valid payload after rejecting malformed input.
+    #[test]
+    fn invalid_wrapped_lengths_preserve_context() {
+        for key_length in [16, 24, 32] {
+            let key = AesKeyWrap::new(&vec![0x31; key_length]).unwrap();
+            let payload = [0x42; 9];
+            let wrapped = key.wrapper().unwrap().wrap(&payload).unwrap();
+            let mut unwrapper = key.unwrapper().unwrap();
+            for length in [0, 1, 7, 8, 9, 15, 17, 23, 25, 31, 33] {
+                let result = unwrapper.unwrap(&vec![0; length]);
+                assert!(
+                    result.is_err(),
+                    "accepted {length} bytes with a {key_length}-byte KEK"
+                );
+                #[cfg(openssl)]
+                assert!(matches!(
+                    result,
+                    Err(AesKeyWrapError(AesKeyWrapErrorInner::Backend(_)))
+                ));
+            }
+            assert_eq!(unwrapper.unwrap(&wrapped).unwrap(), payload);
+        }
     }
 }
