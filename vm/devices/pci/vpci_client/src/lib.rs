@@ -168,11 +168,11 @@ async fn send_eject_complete<M: RingMem>(
         .write(OutgoingPacket {
             transaction_id: 0,
             packet_type: vmbus_ring::OutgoingPacketType::InBandNoCompletion,
-            payload: &[protocol::PdoMessage {
+            payload: &[protocol::DeviceEjectComplete {
                 message_type: protocol::MessageType::EJECT_COMPLETE,
                 slot,
-            }
-            .as_bytes()],
+                status: protocol::Status::SUCCESS,
+            }.as_bytes()],
         })
         .await?;
 
