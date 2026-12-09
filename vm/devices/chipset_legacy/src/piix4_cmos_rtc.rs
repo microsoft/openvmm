@@ -71,7 +71,9 @@ impl Piix4CmosRtc {
 impl ChangeDeviceState for Piix4CmosRtc {
     fn start(&mut self) {}
 
-    async fn stop(&mut self) {}
+    async fn stop(&mut self) {
+        self.inner.stop().await;
+    }
 
     async fn reset(&mut self) {
         self.inner.reset().await;
@@ -93,23 +95,22 @@ impl PortIoIntercept for Piix4CmosRtc {
         // We assume all accesses are one byte in size. Attempts to
         // access larger sizes will return a single byte of information
         // (zero-extended to the size of the access).
-        data[0] = match Piix4CmosRtcIoPort(io_port) {
+        match Piix4CmosRtcIoPort(io_port) {
             Piix4CmosRtcIoPort::ADDRESS | Piix4CmosRtcIoPort::DATA => {
-                return self.inner.io_read(io_port, data);
+                self.inner.io_read(io_port, data)
             }
             Piix4CmosRtcIoPort::ADDRESS_SHADOW_2 | Piix4CmosRtcIoPort::DATA_SHADOW_2 => {
-                return self.inner.io_read(io_port - 4, data);
+                self.inner.io_read(io_port - 4, data)
             }
             Piix4CmosRtcIoPort::EXTENDED_ADDRESS | Piix4CmosRtcIoPort::ADDRESS_SHADOW_3 => {
-                self.state.ext_addr
+                data[0] = self.state.ext_addr;
+                IoResult::Ok
             }
             Piix4CmosRtcIoPort::EXTENDED_DATA | Piix4CmosRtcIoPort::DATA_SHADOW_3 => {
-                self.inner.get_cmos_byte(self.state.ext_addr + 128)
+                self.inner.get_cmos_byte(self.state.ext_addr + 128, data)
             }
-            _ => return IoResult::Err(IoError::InvalidRegister),
-        };
-
-        IoResult::Ok
+            _ => IoResult::Err(IoError::InvalidRegister),
+        }
     }
 
     fn io_write(&mut self, io_port: u16, data: &[u8]) -> IoResult {
@@ -118,21 +119,20 @@ impl PortIoIntercept for Piix4CmosRtc {
         // (zero-extended to the size of the access).
         match Piix4CmosRtcIoPort(io_port) {
             Piix4CmosRtcIoPort::ADDRESS | Piix4CmosRtcIoPort::DATA => {
-                return self.inner.io_write(io_port, data);
+                self.inner.io_write(io_port, data)
             }
             Piix4CmosRtcIoPort::ADDRESS_SHADOW_2 | Piix4CmosRtcIoPort::DATA_SHADOW_2 => {
-                return self.inner.io_write(io_port - 4, data);
+                self.inner.io_write(io_port - 4, data)
             }
             Piix4CmosRtcIoPort::EXTENDED_ADDRESS | Piix4CmosRtcIoPort::ADDRESS_SHADOW_3 => {
                 self.state.ext_addr = data[0] & 0x7F;
+                IoResult::Ok
             }
             Piix4CmosRtcIoPort::EXTENDED_DATA | Piix4CmosRtcIoPort::DATA_SHADOW_3 => {
-                self.inner.set_cmos_byte(self.state.ext_addr + 128, data[0]);
+                self.inner.set_cmos_byte(self.state.ext_addr + 128, data[0])
             }
-            _ => return IoResult::Err(IoError::InvalidRegister),
+            _ => IoResult::Err(IoError::InvalidRegister),
         }
-
-        IoResult::Ok
     }
 
     fn get_static_regions(&mut self) -> &[(&str, RangeInclusive<u16>)] {

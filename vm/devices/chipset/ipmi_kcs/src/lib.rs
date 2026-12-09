@@ -18,6 +18,8 @@ mod sel;
 mod tests;
 
 pub use chipset_resources::ipmi_kcs::SelEventSink;
+use inspect::Inspect;
+use inspect::InspectMut;
 pub use ipmi_protocol::KCS_COMMAND_GET_STATUS_ABORT;
 pub use ipmi_protocol::KCS_COMMAND_WRITE_END;
 pub use ipmi_protocol::KCS_COMMAND_WRITE_START;
@@ -41,15 +43,16 @@ pub const KCS_MESSAGE_MAX: usize = 64;
 /// without lossy conversion. Like a physical BMC clock, this may be
 /// guest-adjustable (for example, the platform RTC), so it must not be used to
 /// enforce host-facing limits.
+#[async_trait::async_trait]
 pub trait WallClock: Send {
     /// Returns the current wall-clock time in Unix seconds.
-    fn unix_seconds(&mut self) -> i64;
+    async fn unix_seconds(&mut self) -> i64;
 }
 
 /// Diagnostic counters for SEL additions.
 ///
 /// These counters are intentionally excluded from saved state.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Inspect)]
 pub struct SelStats {
     /// Records successfully committed to the SEL.
     pub committed: u64,
@@ -61,16 +64,25 @@ pub struct SelStats {
     pub sink_dropped: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Inspect)]
 struct KcsTransaction {
+    #[inspect(hex, with = "|s: &KcsStatus| s.into_bits()")]
     status: KcsStatus,
+    #[inspect(skip)]
     data_out: u8,
+    #[inspect(skip)]
     request: [u8; KCS_MESSAGE_MAX],
+    #[inspect(skip)]
     request_len: usize,
+    #[inspect(skip)]
     response: [u8; KCS_MESSAGE_MAX],
+    #[inspect(skip)]
     response_len: usize,
+    #[inspect(skip)]
     response_pos: usize,
+    #[inspect(skip)]
     write_end_pending: bool,
+    #[inspect(skip)]
     abort_pending: bool,
 }
 
@@ -123,11 +135,17 @@ struct SelForwarder {
 }
 
 /// A minimal virtual IPMI BMC exposed through byte-oriented KCS registers.
+#[derive(InspectMut)]
 pub struct IpmiKcs {
+    #[inspect(flatten)]
     transaction: KcsTransaction,
+    #[inspect(flatten)]
     sel: SelState,
+    #[inspect(skip)]
     clock: Box<dyn WallClock>,
+    #[inspect(skip)]
     forwarder: Option<SelForwarder>,
+    #[inspect(flatten)]
     stats: SelStats,
 }
 
@@ -207,12 +225,12 @@ impl IpmiKcs {
     }
 
     /// Writes one byte to the KCS data register.
-    pub fn write_data(&mut self, byte: u8) {
+    pub async fn write_data(&mut self, byte: u8) {
         self.transaction.status.set_ibf(true);
         self.transaction.status.set_cd(false);
 
         match self.transaction.state() {
-            KcsState::WRITE => self.handle_write_data(byte),
+            KcsState::WRITE => self.handle_write_data(byte).await,
             KcsState::READ if byte == KCS_DATA_READ_NEXT => self.handle_read_next(),
             KcsState::READ => self.enter_error_state(),
             KcsState::IDLE | KcsState::ERROR => {}
@@ -247,7 +265,7 @@ impl IpmiKcs {
         self.sel.time_offset_seconds
     }
 
-    fn handle_write_data(&mut self, byte: u8) {
+    async fn handle_write_data(&mut self, byte: u8) {
         if self.transaction.abort_pending {
             self.complete_abort();
             return;
@@ -260,7 +278,7 @@ impl IpmiKcs {
 
         if self.transaction.write_end_pending {
             self.transaction.write_end_pending = false;
-            self.process_ipmi_message();
+            self.process_ipmi_message().await;
         } else {
             self.transaction.stage_dummy();
         }

@@ -49,8 +49,10 @@ use std::fmt::Debug;
 /// affect that particular instance (as opposed to changing the global system
 /// time).
 ///
-/// NOTE: These methods may be invoked fairly often, and as such, implementors
-/// should ensure these methods do not block!
+/// NOTE: These methods may be invoked from device I/O handlers and poll loops,
+/// so implementors must not block the calling thread; any asynchronous work
+/// (such as querying a host time service) should be awaited instead.
+#[async_trait::async_trait]
 pub trait LocalClock: Send {
     /// Return the current clock time.
     ///
@@ -81,10 +83,10 @@ pub trait LocalClock: Send {
     ///
     /// NOTE: implementations SHOULD ensure that real time continues to tick
     /// even when the device / platform itself has shutdown / been paused.
-    fn get_time(&mut self) -> LocalClockTime;
+    async fn get_time(&mut self) -> LocalClockTime;
 
     /// Set the current clock time.
-    fn set_time(&mut self, new_time: LocalClockTime);
+    async fn set_time(&mut self, new_time: LocalClockTime);
 }
 
 /// A delta between two [`LocalClockTime`] instances.

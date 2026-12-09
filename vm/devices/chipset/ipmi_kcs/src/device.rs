@@ -7,8 +7,10 @@ use crate::IpmiKcs;
 use chipset_device::ChipsetDevice;
 use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
+use chipset_device::io::deferred::DeferredRunner;
 use chipset_device::mmio::MmioIntercept;
 use chipset_device::pio::PortIoIntercept;
+use chipset_device::poll_device::PollDevice;
 use chipset_resources::ipmi_kcs::IPMI_KCS_DATA_PORT;
 use chipset_resources::ipmi_kcs::IPMI_KCS_MMIO_BASE_ADDRESS_AARCH64;
 use chipset_resources::ipmi_kcs::IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64;
@@ -39,8 +41,12 @@ enum Transport {
 }
 
 /// Transport adapter for a virtual IPMI KCS interface.
+#[derive(InspectMut)]
+#[inspect(transparent)]
 pub struct IpmiKcsDevice {
-    core: IpmiKcs,
+    #[inspect(mut)]
+    core: DeferredRunner<IpmiKcs>,
+    #[inspect(skip)]
     transport: Transport,
 }
 
@@ -48,7 +54,7 @@ impl IpmiKcsDevice {
     /// Creates an AMD64 port-I/O device around the transport-independent KCS core.
     pub fn new_pio(core: IpmiKcs) -> Self {
         Self {
-            core,
+            core: DeferredRunner::new(core),
             transport: Transport::Pio,
         }
     }
@@ -56,7 +62,7 @@ impl IpmiKcsDevice {
     /// Creates an ARM64 MMIO device around the transport-independent KCS core.
     pub fn new_mmio(core: IpmiKcs) -> Self {
         Self {
-            core,
+            core: DeferredRunner::new(core),
             transport: Transport::Mmio,
         }
     }
@@ -65,10 +71,12 @@ impl IpmiKcsDevice {
 impl ChangeDeviceState for IpmiKcsDevice {
     fn start(&mut self) {}
 
-    async fn stop(&mut self) {}
+    async fn stop(&mut self) {
+        self.core.finish().await;
+    }
 
     async fn reset(&mut self) {
-        self.core.reset();
+        self.core.finish().await.reset();
     }
 }
 
@@ -86,33 +94,48 @@ impl ChipsetDevice for IpmiKcsDevice {
             Transport::Mmio => Some(self),
         }
     }
+
+    fn supports_poll_device(&mut self) -> Option<&mut dyn PollDevice> {
+        Some(self)
+    }
+}
+
+impl PollDevice for IpmiKcsDevice {
+    fn poll_device(&mut self, cx: &mut std::task::Context<'_>) {
+        self.core.poll(cx);
+    }
 }
 
 impl PortIoIntercept for IpmiKcsDevice {
     fn io_read(&mut self, io_port: u16, data: &mut [u8]) -> IoResult {
-        let [value] = data else {
+        if data.len() != 1 {
             return IoResult::Err(IoError::InvalidAccessSize);
-        };
+        }
 
-        *value = match io_port {
-            IPMI_KCS_DATA_PORT => self.core.read_data(),
-            IPMI_KCS_STATUS_COMMAND_PORT => self.core.read_status().into_bits(),
-            _ => return IoResult::Err(IoError::InvalidRegister),
-        };
-        IoResult::Ok
+        self.core
+            .try_run_read(data, move |mut core, mut buf| async move {
+                buf[0] = match io_port {
+                    IPMI_KCS_DATA_PORT => core.read_data(),
+                    IPMI_KCS_STATUS_COMMAND_PORT => core.read_status().into_bits(),
+                    _ => return (core, Err(IoError::InvalidRegister)),
+                };
+                (core, Ok(buf))
+            })
     }
 
     fn io_write(&mut self, io_port: u16, data: &[u8]) -> IoResult {
-        let [value] = data else {
+        let &[value] = data else {
             return IoResult::Err(IoError::InvalidAccessSize);
         };
 
-        match io_port {
-            IPMI_KCS_DATA_PORT => self.core.write_data(*value),
-            IPMI_KCS_STATUS_COMMAND_PORT => self.core.write_command(*value),
-            _ => return IoResult::Err(IoError::InvalidRegister),
-        }
-        IoResult::Ok
+        self.core.try_run_write(move |mut core| async move {
+            match io_port {
+                IPMI_KCS_DATA_PORT => core.write_data(value).await,
+                IPMI_KCS_STATUS_COMMAND_PORT => core.write_command(value),
+                _ => return (core, Err(IoError::InvalidRegister)),
+            }
+            (core, Ok(()))
+        })
     }
 
     fn get_static_regions(&mut self) -> &[(&str, RangeInclusive<u16>)] {
@@ -122,29 +145,34 @@ impl PortIoIntercept for IpmiKcsDevice {
 
 impl MmioIntercept for IpmiKcsDevice {
     fn mmio_read(&mut self, address: u64, data: &mut [u8]) -> IoResult {
-        let [value] = data else {
+        if data.len() != 1 {
             return IoResult::Err(IoError::InvalidAccessSize);
-        };
+        }
 
-        *value = match address {
-            IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64 => self.core.read_data(),
-            IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64 => self.core.read_status().into_bits(),
-            _ => return IoResult::Err(IoError::InvalidRegister),
-        };
-        IoResult::Ok
+        self.core
+            .try_run_read(data, move |mut core, mut buf| async move {
+                buf[0] = match address {
+                    IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64 => core.read_data(),
+                    IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64 => core.read_status().into_bits(),
+                    _ => return (core, Err(IoError::InvalidRegister)),
+                };
+                (core, Ok(buf))
+            })
     }
 
     fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
-        let [value] = data else {
+        let &[value] = data else {
             return IoResult::Err(IoError::InvalidAccessSize);
         };
 
-        match address {
-            IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64 => self.core.write_data(*value),
-            IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64 => self.core.write_command(*value),
-            _ => return IoResult::Err(IoError::InvalidRegister),
-        }
-        IoResult::Ok
+        self.core.try_run_write(move |mut core| async move {
+            match address {
+                IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64 => core.write_data(value).await,
+                IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64 => core.write_command(value),
+                _ => return (core, Err(IoError::InvalidRegister)),
+            }
+            (core, Ok(()))
+        })
     }
 
     fn get_static_regions(&mut self) -> &[(&str, RangeInclusive<u64>)] {
@@ -152,32 +180,15 @@ impl MmioIntercept for IpmiKcsDevice {
     }
 }
 
-impl InspectMut for IpmiKcsDevice {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        let stats = self.core.stats();
-        req.respond()
-            .hex("status", self.core.read_status().into_bits())
-            .field("sel_records", self.core.sel_len())
-            .field(
-                "sel_time_offset_seconds",
-                self.core.sel_time_offset_seconds(),
-            )
-            .field("committed", stats.committed)
-            .field("forwarded", stats.forwarded)
-            .field("rate_limited", stats.rate_limited)
-            .field("sink_dropped", stats.sink_dropped);
-    }
-}
-
 impl SaveRestore for IpmiKcsDevice {
     type SavedState = <IpmiKcs as SaveRestore>::SavedState;
 
     fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-        self.core.save()
+        self.core.expect_idle().save()
     }
 
     fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
-        self.core.restore(state)
+        self.core.expect_idle().restore(state)
     }
 }
 
@@ -206,8 +217,9 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl WallClock for FakeClock {
-        fn unix_seconds(&mut self) -> i64 {
+        async fn unix_seconds(&mut self) -> i64 {
             self.0.load(Ordering::Relaxed)
         }
     }
@@ -405,5 +417,73 @@ mod tests {
         assert_eq!(response[0], (NETFN_APPLICATION << 2) | 0x04);
         assert_eq!(response[1], COMMAND_GET_DEVICE_ID);
         assert_eq!(response[2], 0x00);
+    }
+
+    struct GatedClock {
+        seconds: i64,
+        permits: mesh::Receiver<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl WallClock for GatedClock {
+        async fn unix_seconds(&mut self) -> i64 {
+            self.permits.recv().await.unwrap();
+            self.seconds
+        }
+    }
+
+    #[pal_async::async_test]
+    async fn sel_time_defers_queues_followup_and_finishes_on_stop() {
+        use ipmi_protocol::COMMAND_GET_SEL_TIME;
+        use ipmi_protocol::NETFN_STORAGE;
+        use std::future::Future;
+        use std::task::Context;
+        use std::task::Waker;
+
+        let (permits, permits_recv) = mesh::channel();
+        let mut device = IpmiKcsDevice::new_pio(IpmiKcs::new(Box::new(GatedClock {
+            seconds: 0x1234_5678,
+            permits: permits_recv,
+        })));
+        device.poll_device(&mut Context::from_waker(Waker::noop()));
+
+        write(
+            &mut device,
+            IPMI_KCS_STATUS_COMMAND_PORT,
+            KCS_COMMAND_WRITE_START,
+        );
+        assert_eq!(read(&mut device, IPMI_KCS_DATA_PORT), 0);
+        write(&mut device, IPMI_KCS_DATA_PORT, NETFN_STORAGE << 2);
+        assert_eq!(read(&mut device, IPMI_KCS_DATA_PORT), 0);
+        write(
+            &mut device,
+            IPMI_KCS_STATUS_COMMAND_PORT,
+            KCS_COMMAND_WRITE_END,
+        );
+        assert_eq!(read(&mut device, IPMI_KCS_DATA_PORT), 0);
+
+        let IoResult::Defer(mut write_tok) =
+            device.io_write(IPMI_KCS_DATA_PORT, &[COMMAND_GET_SEL_TIME])
+        else {
+            panic!("expected GET_SEL_TIME write to defer");
+        };
+        let mut status_buf = [0u8; 1];
+        let IoResult::Defer(mut status_tok) =
+            device.io_read(IPMI_KCS_STATUS_COMMAND_PORT, &mut status_buf)
+        else {
+            panic!("expected queued status read to defer");
+        };
+
+        let mut stop = Box::pin(device.stop());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(stop.as_mut().poll(&mut cx).is_pending());
+        assert!(write_tok.poll_write(&mut cx).is_pending());
+        assert!(status_tok.poll_read(&mut cx, &mut status_buf).is_pending());
+
+        permits.send(());
+        stop.await;
+        write_tok.write_future().await.unwrap();
+        status_tok.read_future(&mut status_buf).await.unwrap();
+        assert_eq!(KcsStatus::from(status_buf[0]).state(), KcsState::READ);
     }
 }

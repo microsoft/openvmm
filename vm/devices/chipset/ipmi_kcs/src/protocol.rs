@@ -21,7 +21,7 @@ use zerocopy::IntoBytes;
 
 impl IpmiKcs {
     /// Dispatches the accumulated IPMI request and stages its KCS response.
-    pub(crate) fn process_ipmi_message(&mut self) {
+    pub(crate) async fn process_ipmi_message(&mut self) {
         // Keep a local copy so the command handlers can mutably borrow the device.
         let request = self.transaction.request;
         let request = &request[..self.transaction.request_len];
@@ -33,7 +33,10 @@ impl IpmiKcs {
 
         let body_len = match header.netfn() {
             NETFN_APPLICATION => self.handle_application_command(header.command, data, &mut body),
-            NETFN_STORAGE => self.handle_sel_command(header.command, data, &mut body),
+            NETFN_STORAGE => {
+                self.handle_sel_command(header.command, data, &mut body)
+                    .await
+            }
             _ => {
                 body[0] = COMPLETION_INVALID_COMMAND;
                 1

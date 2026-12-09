@@ -3,14 +3,14 @@
 
 //! Resource resolver for the CMOS RTC time source.
 
-use super::local_clock::ArcMutexUnderhillLocalClock;
+use super::local_clock::ArcUnderhillLocalClock;
 use chipset_resources::CmosRtcTimeSourceHandleKind;
 use chipset_resources::ResolvedCmosRtcTimeSource;
 use vm_resource::PlatformResource;
 use vm_resource::ResolveResource;
 
 pub struct UnderhillCmosRtcTimeSourceResolver {
-    pub time_source: ArcMutexUnderhillLocalClock,
+    pub time_source: ArcUnderhillLocalClock,
 }
 
 impl ResolveResource<CmosRtcTimeSourceHandleKind, PlatformResource>

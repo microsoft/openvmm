@@ -51,7 +51,7 @@ const RTC_SKEW_PERSIST_DELAY: Duration = Duration::from_secs(1);
 pub struct UnderhillLocalClock {
     persistence: SkewPersistence,
     host_time: HostSystemTimeAccess,
-    offset_from_host_time: LocalClockDelta,
+    offset_from_host_time: Mutex<LocalClockDelta>,
 }
 
 impl std::fmt::Debug for UnderhillLocalClock {
@@ -94,7 +94,7 @@ impl UnderhillLocalClock {
                     // Windows assumes the time stored in the RTC is the machine's
                     // _local_ time, whereas Linux assume the time stored in the RTC
                     // stores UTC.
-                    let skew = host_time.now().offset();
+                    let skew = host_time.now().await.offset();
                     let skew = LocalClockDelta::from_millis(skew.seconds() as i64 * 1000);
                     tracing::info!(
                         CVM_ALLOWED,
@@ -123,16 +123,34 @@ impl UnderhillLocalClock {
         let mut this = Self {
             persistence: SkewPersistence::new(driver, store),
             host_time,
-            offset_from_host_time,
+            offset_from_host_time: Mutex::new(offset_from_host_time),
         };
         if let Some(mut state) = saved_state {
             state.offset_from_host_time_millis = clamp_skew(state.offset_from_host_time_millis);
             this.restore(state)?;
         } else {
-            this.offset_from_host_time =
+            *this.offset_from_host_time.get_mut() =
                 LocalClockDelta::from_millis(clamp_skew(offset_from_host_time.as_millis()));
         }
         Ok(this)
+    }
+
+    async fn get_time_shared(&self) -> LocalClockTime {
+        LocalClockTime::from(self.host_time.now().await) + *self.offset_from_host_time.lock()
+    }
+
+    async fn set_time_shared(&self, new_time: LocalClockTime) {
+        let new_skew = new_time - LocalClockTime::from(self.host_time.now().await);
+        *self.offset_from_host_time.lock() = new_skew;
+        self.persistence.queue(new_skew);
+    }
+
+    fn save_shared(
+        &self,
+    ) -> Result<<Self as SaveRestore>::SavedState, vmcore::save_restore::SaveError> {
+        Ok(save_restore::state::SavedState {
+            offset_from_host_time_millis: self.offset_from_host_time.lock().as_millis(),
+        })
     }
 }
 
@@ -151,15 +169,14 @@ async fn fetch_skew_from_store(
     Ok(Some(skew))
 }
 
+#[async_trait::async_trait]
 impl LocalClock for UnderhillLocalClock {
-    fn get_time(&mut self) -> LocalClockTime {
-        LocalClockTime::from(self.host_time.now()) + self.offset_from_host_time
+    async fn get_time(&mut self) -> LocalClockTime {
+        self.get_time_shared().await
     }
 
-    fn set_time(&mut self, new_time: LocalClockTime) {
-        let new_skew = new_time - LocalClockTime::from(self.host_time.now());
-        self.offset_from_host_time = new_skew;
-        self.persistence.queue(new_skew);
+    async fn set_time(&mut self, new_time: LocalClockTime) {
+        self.set_time_shared(new_time).await;
     }
 }
 
@@ -265,9 +282,9 @@ async fn persist_pending_skew(
 }
 
 mod host_time {
+    use futures::lock::Mutex;
     use inspect::Inspect;
     use jiff::Zoned;
-    use parking_lot::Mutex;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -288,9 +305,11 @@ mod host_time {
 
             let mut res = req.respond();
 
-            if let Some((last_query, ref cached_time)) = *cached_host_time.lock() {
-                res.display_debug("since_last_query", &(Instant::now() - last_query))
-                    .display("cached_time", cached_time);
+            if let Some(cached_host_time) = cached_host_time.try_lock() {
+                if let Some((last_query, ref cached_time)) = *cached_host_time {
+                    res.display_debug("since_last_query", &(Instant::now() - last_query))
+                        .display("cached_time", cached_time);
+                }
             }
         }
     }
@@ -306,7 +325,7 @@ mod host_time {
         }
 
         /// Return the host's current time
-        pub fn now(&self) -> Zoned {
+        pub async fn now(&self) -> Zoned {
             // The RTC only has 1s time granularity, so there's no reason to
             // spam the GET with time requests if the previous request was less
             // than a second ago.
@@ -316,10 +335,8 @@ mod host_time {
             // constantly query the host over the GET to get current time (using
             // VTL2 local time-keeping to maintain a delta since last host
             // query).
-            //
-            // ...but this is fine for now.
+            let mut cached_host_time = self.cached_host_time.lock().await;
             let now = Instant::now();
-            let mut cached_host_time = self.cached_host_time.lock();
 
             match &*cached_host_time {
                 Some((last_query, cached_time))
@@ -328,12 +345,9 @@ mod host_time {
                     cached_time.clone()
                 }
                 _ => {
-                    // TODO: this block_on really ain't great, but since we're
-                    // not hammering the GET on _each_ access, it's okay for now...
-                    let new_time =
-                        pal_async::local::block_with_io(|_| self.get.host_time()).to_jiff();
+                    let new_time = self.get.host_time().await.to_jiff();
                     let result = new_time.clone();
-                    *cached_host_time = Some((now, new_time));
+                    *cached_host_time = Some((Instant::now(), new_time));
                     result
                 }
             }
@@ -343,13 +357,20 @@ mod host_time {
 
 #[derive(Debug, Inspect)]
 #[inspect(transparent)]
-pub struct ArcMutexUnderhillLocalClock(pub Arc<Mutex<UnderhillLocalClock>>);
+pub struct ArcUnderhillLocalClock(pub Arc<UnderhillLocalClock>);
 
-impl ArcMutexUnderhillLocalClock {
+impl ArcUnderhillLocalClock {
     pub async fn flush(&self) -> anyhow::Result<()> {
-        let completion = self.0.lock().persistence.request_flush();
+        let completion = self.0.persistence.request_flush();
         completion.await??;
         Ok(())
+    }
+
+    pub fn save(
+        &self,
+    ) -> Result<<UnderhillLocalClock as SaveRestore>::SavedState, vmcore::save_restore::SaveError>
+    {
+        self.0.save_shared()
     }
 
     /// Creates a new clock that is backed by the same time source.
@@ -361,18 +382,19 @@ impl ArcMutexUnderhillLocalClock {
     /// one time source, so the time sources would trample each other without
     /// extending the VMGS file or saving a second one.
     pub fn new_linked_clock(&self) -> Self {
-        ArcMutexUnderhillLocalClock(self.0.clone())
+        ArcUnderhillLocalClock(self.0.clone())
     }
 }
 
 // required for emuplat servicing optimization
-impl LocalClock for ArcMutexUnderhillLocalClock {
-    fn get_time(&mut self) -> LocalClockTime {
-        self.0.lock().get_time()
+#[async_trait::async_trait]
+impl LocalClock for ArcUnderhillLocalClock {
+    async fn get_time(&mut self) -> LocalClockTime {
+        self.0.get_time_shared().await
     }
 
-    fn set_time(&mut self, new_time: LocalClockTime) {
-        self.0.lock().set_time(new_time)
+    async fn set_time(&mut self, new_time: LocalClockTime) {
+        self.0.set_time_shared(new_time).await;
     }
 }
 
@@ -382,7 +404,7 @@ mod save_restore {
     use vmcore::save_restore::SaveError;
     use vmcore::save_restore::SaveRestore;
 
-    mod state {
+    pub(super) mod state {
         use mesh::payload::Protobuf;
         use vmcore::save_restore::SavedStateRoot;
 
@@ -398,9 +420,7 @@ mod save_restore {
         type SavedState = state::SavedState;
 
         fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-            Ok(state::SavedState {
-                offset_from_host_time_millis: self.offset_from_host_time.as_millis(),
-            })
+            self.save_shared()
         }
 
         fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
@@ -408,8 +428,9 @@ mod save_restore {
                 offset_from_host_time_millis,
             } = state;
 
-            self.offset_from_host_time = LocalClockDelta::from_millis(offset_from_host_time_millis);
-            self.persistence.queue(self.offset_from_host_time);
+            let offset = LocalClockDelta::from_millis(offset_from_host_time_millis);
+            *self.offset_from_host_time.get_mut() = offset;
+            self.persistence.queue(offset);
 
             Ok(())
         }
@@ -727,9 +748,9 @@ mod tests {
         let mut clock = UnderhillLocalClock {
             persistence: SkewPersistence::new(&driver, store()),
             host_time: HostSystemTimeAccess::new(get.client.clone()),
-            offset_from_host_time: LocalClockDelta::from_millis(100),
+            offset_from_host_time: Mutex::new(LocalClockDelta::from_millis(100)),
         };
-        clock.persistence.queue(clock.offset_from_host_time);
+        clock.persistence.queue(*clock.offset_from_host_time.lock());
         let saved = clock.save().unwrap();
         assert!(writes.lock().is_empty());
         drop(clock);
@@ -738,10 +759,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            restored.offset_from_host_time,
+            *restored.offset_from_host_time.lock(),
             LocalClockDelta::from_millis(100)
         );
-        ArcMutexUnderhillLocalClock(Arc::new(Mutex::new(restored)))
+        ArcUnderhillLocalClock(Arc::new(restored))
             .flush()
             .await
             .unwrap();
@@ -770,7 +791,7 @@ mod tests {
             let mut clock = UnderhillLocalClock {
                 persistence: SkewPersistence::new(&driver, store()),
                 host_time: HostSystemTimeAccess::new(get.client.clone()),
-                offset_from_host_time: LocalClockDelta::from_millis(millis),
+                offset_from_host_time: Mutex::new(LocalClockDelta::from_millis(millis)),
             };
             let saved = clock.save().unwrap();
             drop(clock);
@@ -778,12 +799,12 @@ mod tests {
                 .await
                 .unwrap();
             let expected = millis.max(-MILLIS_IN_TWO_DAYS);
-            assert_eq!(clock.offset_from_host_time.as_millis(), expected);
+            assert_eq!(clock.offset_from_host_time.lock().as_millis(), expected);
             assert_eq!(
                 *clock.persistence.pending.lock(),
                 Some(LocalClockDelta::from_millis(expected))
             );
-            ArcMutexUnderhillLocalClock(Arc::new(Mutex::new(clock)))
+            ArcUnderhillLocalClock(Arc::new(clock))
                 .flush()
                 .await
                 .unwrap();
@@ -805,7 +826,7 @@ mod tests {
             let writes = Arc::new(Mutex::new(Vec::new()));
             let (complete, completion) = mesh::oneshot();
             let (send, mut attempts) = mesh::channel();
-            let clock = Arc::new(Mutex::new(UnderhillLocalClock {
+            let clock = Arc::new(UnderhillLocalClock {
                 persistence: SkewPersistence::new(
                     &driver,
                     Box::new(RecordingStore {
@@ -815,14 +836,11 @@ mod tests {
                     }),
                 ),
                 host_time: HostSystemTimeAccess::new(get.client.clone()),
-                offset_from_host_time: LocalClockDelta::from_millis(100),
-            }));
-            clock
-                .lock()
-                .persistence
-                .queue(LocalClockDelta::from_millis(100));
+                offset_from_host_time: Mutex::new(LocalClockDelta::from_millis(100)),
+            });
+            clock.persistence.queue(LocalClockDelta::from_millis(100));
             let mut servicing = super::super::EmuplatServicing {
-                rtc_local_clock: ArcMutexUnderhillLocalClock(clock.clone()),
+                rtc_local_clock: ArcUnderhillLocalClock(clock.clone()),
                 get_backed_adjust_gpa_range: None,
                 netvsp_state: Vec::new(),
                 network_adapter_index: super::super::netvsp::NetworkAdapterIndex::new(None),
@@ -843,13 +861,13 @@ mod tests {
                 next_attempt(&mut attempts, &driver).await,
                 1_000_000i64.to_le_bytes()
             );
-            assert!(clock.try_lock().is_some());
+            assert!(clock.offset_from_host_time.try_lock().is_some());
             assert!(operation.as_mut().now_or_never().is_none());
             complete.send(success);
             let result = operation.await;
             if success {
                 assert_eq!(result.unwrap(), save_state.then_some(100));
-                assert!(clock.lock().persistence.pending.lock().is_none());
+                assert!(clock.persistence.pending.lock().is_none());
             } else {
                 assert!(
                     result
@@ -859,11 +877,56 @@ mod tests {
                         .contains("RTC skew flush failed")
                 );
                 assert_eq!(
-                    *clock.lock().persistence.pending.lock(),
+                    *clock.persistence.pending.lock(),
                     Some(LocalClockDelta::from_millis(100))
                 );
             }
             assert_eq!(*writes.lock(), [1_000_000i64.to_le_bytes().to_vec()]);
         }
+    }
+
+    #[async_test]
+    async fn host_time_fetches_asynchronously_without_blocking(driver: DefaultDriver) {
+        let get = guest_emulation_transport::test_utilities::new_transport_pair(
+            driver.clone(),
+            None,
+            get_protocol::ProtocolVersion::NICKEL_REV2,
+            None,
+            None,
+        )
+        .await;
+        let store = || {
+            Box::new(RecordingStore {
+                writes: Arc::new(Mutex::new(Vec::new())),
+                completion: None,
+                attempts: None,
+            }) as Box<dyn NonVolatileStore>
+        };
+
+        // Constructing without saved state queries host time asynchronously on
+        // the same single-threaded driver serving the GET transport.
+        let mut clock = UnderhillLocalClock::new(&driver, get.client.clone(), store(), None)
+            .await
+            .unwrap();
+        assert!(clock.get_time().now_or_never().is_some());
+
+        // Concurrent linked-clock reads on a cold cache coalesce without
+        // blocking offset access while awaiting GET.
+        let clock = ArcUnderhillLocalClock(Arc::new(UnderhillLocalClock {
+            persistence: SkewPersistence::new(&driver, store()),
+            host_time: HostSystemTimeAccess::new(get.client.clone()),
+            offset_from_host_time: Mutex::new(LocalClockDelta::from_millis(500)),
+        }));
+        let mut linked_a = clock.new_linked_clock();
+        let mut linked_b = clock.new_linked_clock();
+        let (time_a, time_b) = {
+            let mut fut_a = linked_a.get_time();
+            let mut fut_b = linked_b.get_time();
+            assert!(fut_a.as_mut().now_or_never().is_none());
+            assert!(fut_b.as_mut().now_or_never().is_none());
+            assert!(clock.0.offset_from_host_time.try_lock().is_some());
+            futures::future::join(fut_a, fut_b).await
+        };
+        assert_eq!(time_a, time_b);
     }
 }

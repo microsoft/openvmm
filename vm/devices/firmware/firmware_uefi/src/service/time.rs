@@ -7,7 +7,7 @@
 //! SetTime) so that the time retrieved by the guest (with UEFI GetTime)
 //! reflects the time that has elapsed. Currently only used on ARM64.
 
-use crate::UefiDevice;
+use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
 use inspect::InspectMut;
 use jiff::civil::DateTime;
@@ -97,7 +97,7 @@ impl TimeServices {
     ///
     /// The clock implementation should handle any time delta between the host
     /// and guest, including timezone and daylight.
-    pub fn get_time(&mut self) -> Result<EFI_TIME, TimeServiceError> {
+    pub async fn get_time(&mut self) -> Result<EFI_TIME, TimeServiceError> {
         if !self.daylight.valid() || !self.timezone.valid() {
             return Err(TimeServiceError::InvalidArg);
         }
@@ -105,6 +105,7 @@ impl TimeServices {
         let timestamp: jiff::Timestamp = self
             .clock
             .get_time()
+            .await
             .try_into()
             .map_err(|_| TimeServiceError::Overflow)?;
         let datetime = timestamp.to_zoned(jiff::tz::TimeZone::UTC).datetime();
@@ -121,7 +122,7 @@ impl TimeServices {
     ///
     /// The timezone and daylight information are saved so they can be retrieved
     /// by the guest, but not processed.
-    pub fn set_time(&mut self, new_time: EFI_TIME) -> Result<(), TimeServiceError> {
+    pub async fn set_time(&mut self, new_time: EFI_TIME) -> Result<(), TimeServiceError> {
         let EfiOffsetDateTime {
             datetime,
             timezone,
@@ -132,19 +133,21 @@ impl TimeServices {
             return Err(TimeServiceError::InvalidArg);
         }
 
+        let timestamp = datetime.to_zoned(jiff::tz::TimeZone::UTC)?.timestamp();
+        self.clock.set_time(timestamp.into()).await;
         self.timezone = timezone;
         self.daylight = daylight;
-        let timestamp = datetime.to_zoned(jiff::tz::TimeZone::UTC)?.timestamp();
-        self.clock.set_time(timestamp.into());
 
         Ok(())
     }
-}
 
-impl UefiDevice {
     /// Writes the time and status to the address specified.
-    pub(crate) fn get_time(&mut self, gpa: u64) -> Result<(), GuestMemoryError> {
-        let vm_time = match self.service.time.get_time() {
+    pub(crate) async fn handle_get_time(
+        &mut self,
+        gm: &GuestMemory,
+        gpa: u64,
+    ) -> Result<(), GuestMemoryError> {
+        let vm_time = match self.get_time().await {
             Ok(time) => VmEfiTime {
                 status: EfiStatus::SUCCESS.into(),
                 time,
@@ -159,14 +162,18 @@ impl UefiDevice {
         };
 
         tracing::trace!("get_time: {:?}", vm_time);
-        self.gm.write_plain(gpa, &vm_time)
+        gm.write_plain(gpa, &vm_time)
     }
 
     /// Reads the time from address specified, updates internal state,
     /// and writes back the status.
-    pub(crate) fn set_time(&mut self, gpa: u64) -> Result<(), GuestMemoryError> {
-        let vm_time = self.gm.read_plain::<VmEfiTime>(gpa)?;
-        let status = match self.service.time.set_time(vm_time.time) {
+    pub(crate) async fn handle_set_time(
+        &mut self,
+        gm: &GuestMemory,
+        gpa: u64,
+    ) -> Result<(), GuestMemoryError> {
+        let vm_time = gm.read_plain::<VmEfiTime>(gpa)?;
+        let status = match self.set_time(vm_time.time).await {
             Ok(_) => EfiStatus::SUCCESS,
             Err(e) => {
                 tracing::debug!("set_time: {}", e);
@@ -182,7 +189,7 @@ impl UefiDevice {
             status: status.into(),
         };
         tracing::debug!("set_time: {:?}", vm_time);
-        self.gm.write_plain(gpa, &vm_time)
+        gm.write_plain(gpa, &vm_time)
     }
 }
 
@@ -230,6 +237,7 @@ mod tests {
     use super::*;
     use local_clock::MockLocalClock;
     use local_clock::MockLocalClockAccessor;
+    use pal_async::async_test;
     use std::time::Duration;
     use test_with_tracing::test;
 
@@ -240,8 +248,8 @@ mod tests {
         (time_access, service)
     }
 
-    #[test]
-    fn test_basic_get_time_set_time() {
+    #[async_test]
+    async fn test_basic_get_time_set_time() {
         let (time_access, mut service) = new_test_time_service();
         let mut init_time = EFI_TIME {
             year: 2023,
@@ -256,16 +264,16 @@ mod tests {
             daylight: EfiDaylight::new().with_adjust_daylight(true),
             pad2: 0,
         };
-        service.set_time(init_time).unwrap();
+        service.set_time(init_time).await.unwrap();
         time_access.tick(Duration::from_secs(2));
         init_time.second += 2;
-        let new_time = service.get_time().unwrap();
+        let new_time = service.get_time().await.unwrap();
         assert_eq!(init_time, new_time);
     }
 
-    #[test]
+    #[async_test]
     #[should_panic]
-    fn test_validate_timezone() {
+    async fn test_validate_timezone() {
         let (_, mut service) = new_test_time_service();
         let init_time = EFI_TIME {
             year: 2023,
@@ -280,12 +288,12 @@ mod tests {
             daylight: EfiDaylight::new().with_adjust_daylight(true),
             pad2: 0,
         };
-        service.set_time(init_time).unwrap();
+        service.set_time(init_time).await.unwrap();
     }
 
-    #[test]
+    #[async_test]
     #[should_panic]
-    fn test_validate_daylight() {
+    async fn test_validate_daylight() {
         let (_, mut service) = new_test_time_service();
         let init_time = EFI_TIME {
             year: 2023,
@@ -300,6 +308,6 @@ mod tests {
             daylight: EfiDaylight::from(4),
             pad2: 0,
         };
-        service.set_time(init_time).unwrap();
+        service.set_time(init_time).await.unwrap();
     }
 }

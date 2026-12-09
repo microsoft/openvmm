@@ -31,7 +31,7 @@ use crate::emuplat::cmos_rtc_time_source::UnderhillCmosRtcTimeSourceResolver;
 use crate::emuplat::fallback_mmio_device::FallbackMmioDevice;
 use crate::emuplat::framebuffer::FramebufferRemoteControl;
 use crate::emuplat::i440bx_host_pci_bridge::GetBackedAdjustGpaRange;
-use crate::emuplat::local_clock::ArcMutexUnderhillLocalClock;
+use crate::emuplat::local_clock::ArcUnderhillLocalClock;
 use crate::emuplat::local_clock::UnderhillLocalClock;
 use crate::emuplat::netvsp::HclNetworkVFManager;
 use crate::emuplat::netvsp::HclNetworkVFManagerEndpointInfo;
@@ -2648,7 +2648,7 @@ async fn new_underhill_vm(
         Some(n) => n.to_ne_bytes(),
     };
 
-    let rtc_time_source = ArcMutexUnderhillLocalClock(Arc::new(Mutex::new(
+    let rtc_time_source = ArcUnderhillLocalClock(Arc::new(
         UnderhillLocalClock::new(
             &driver_source.simple(),
             get_client.clone(),
@@ -2663,7 +2663,7 @@ async fn new_underhill_vm(
         )
         .await
         .context("failed to initialize UnderhillLocalClock emuplat")?,
-    )));
+    ));
 
     resolver.add_resolver(UnderhillCmosRtcTimeSourceResolver {
         time_source: rtc_time_source.new_linked_clock(),

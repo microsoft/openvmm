@@ -37,8 +37,9 @@ impl FakeClock {
     }
 }
 
+#[async_trait::async_trait]
 impl WallClock for FakeClock {
-    fn unix_seconds(&mut self) -> i64 {
+    async fn unix_seconds(&mut self) -> i64 {
         self.0.load(Ordering::Relaxed)
     }
 }
@@ -85,24 +86,24 @@ fn storage_request(command: u8, data: &[u8]) -> Vec<u8> {
     request
 }
 
-fn submit_request(device: &mut IpmiKcs, request: &[u8]) {
+async fn submit_request(device: &mut IpmiKcs, request: &[u8]) {
     assert!(!request.is_empty());
     device.write_command(KCS_COMMAND_WRITE_START);
     assert_eq!(device.read_status().state(), KcsState::WRITE);
     assert_eq!(device.read_data(), 0);
 
     for byte in &request[..request.len() - 1] {
-        device.write_data(*byte);
+        device.write_data(*byte).await;
         assert_eq!(device.read_status().state(), KcsState::WRITE);
         assert_eq!(device.read_data(), 0);
     }
 
     device.write_command(KCS_COMMAND_WRITE_END);
     assert_eq!(device.read_data(), 0);
-    device.write_data(request[request.len() - 1]);
+    device.write_data(request[request.len() - 1]).await;
 }
 
-fn read_response(device: &mut IpmiKcs) -> Vec<u8> {
+async fn read_response(device: &mut IpmiKcs) -> Vec<u8> {
     let mut response = Vec::new();
     loop {
         assert_eq!(device.read_status().state(), KcsState::READ);
@@ -110,7 +111,7 @@ fn read_response(device: &mut IpmiKcs) -> Vec<u8> {
         response.push(device.read_data());
         assert!(!device.read_status().obf());
 
-        device.write_data(KCS_DATA_READ_NEXT);
+        device.write_data(KCS_DATA_READ_NEXT).await;
         if device.read_status().state() == KcsState::IDLE {
             assert!(device.read_status().obf());
             assert_eq!(device.read_data(), 0);
@@ -120,9 +121,9 @@ fn read_response(device: &mut IpmiKcs) -> Vec<u8> {
     response
 }
 
-fn transact(device: &mut IpmiKcs, request: &[u8]) -> Vec<u8> {
-    submit_request(device, request);
-    read_response(device)
+async fn transact(device: &mut IpmiKcs, request: &[u8]) -> Vec<u8> {
+    submit_request(device, request).await;
+    read_response(device).await
 }
 
 fn assert_completion(response: &[u8], request_netfn_lun: u8, command: u8, completion: u8) {
@@ -132,19 +133,19 @@ fn assert_completion(response: &[u8], request_netfn_lun: u8, command: u8, comple
     );
 }
 
-fn add_record(device: &mut IpmiKcs, fill: u8) -> Vec<u8> {
-    transact(device, &storage_request(COMMAND_ADD_SEL_ENTRY, &[fill; 16]))
+async fn add_record(device: &mut IpmiKcs, fill: u8) -> Vec<u8> {
+    transact(device, &storage_request(COMMAND_ADD_SEL_ENTRY, &[fill; 16])).await
 }
 
-fn clear(device: &mut IpmiKcs, reservation: u16, action: u8) -> Vec<u8> {
+async fn clear(device: &mut IpmiKcs, reservation: u16, action: u8) -> Vec<u8> {
     let mut data = Vec::from(reservation.to_le_bytes());
     data.extend_from_slice(b"CLR");
     data.push(action);
-    transact(device, &storage_request(COMMAND_CLEAR_SEL, &data))
+    transact(device, &storage_request(COMMAND_CLEAR_SEL, &data)).await
 }
 
-#[test]
-fn kcs_transitions_and_get_device_id() {
+#[async_test]
+async fn kcs_transitions_and_get_device_id() {
     let (_, mut device) = device(100);
     assert_eq!(device.read_status(), KcsStatus::new());
 
@@ -156,7 +157,7 @@ fn kcs_transitions_and_get_device_id() {
     assert!(!status.ibf());
     assert_eq!(device.read_data(), 0);
 
-    device.write_data(APPLICATION_REQUEST);
+    device.write_data(APPLICATION_REQUEST).await;
     let status = device.read_status();
     assert_eq!(status.state(), KcsState::WRITE);
     assert!(status.obf());
@@ -168,10 +169,10 @@ fn kcs_transitions_and_get_device_id() {
     assert!(device.read_status().cd());
     assert_eq!(device.read_data(), 0);
 
-    device.write_data(COMMAND_GET_DEVICE_ID);
+    device.write_data(COMMAND_GET_DEVICE_ID).await;
     assert_eq!(device.read_status().state(), KcsState::READ);
     assert!(!device.read_status().cd());
-    let response = read_response(&mut device);
+    let response = read_response(&mut device).await;
     assert_eq!(
         response,
         [
@@ -193,12 +194,12 @@ fn kcs_transitions_and_get_device_id() {
     );
 }
 
-#[test]
-fn abort_exposes_status_byte_then_returns_idle() {
+#[async_test]
+async fn abort_exposes_status_byte_then_returns_idle() {
     let (_, mut device) = device(0);
     device.write_command(KCS_COMMAND_WRITE_START);
     assert_eq!(device.read_data(), 0);
-    device.write_data(APPLICATION_REQUEST);
+    device.write_data(APPLICATION_REQUEST).await;
     assert_eq!(device.read_data(), 0);
 
     // IPMI v2.0 KCS error recovery: GET_STATUS/ABORT, clear OBF, write a
@@ -209,17 +210,17 @@ fn abort_exposes_status_byte_then_returns_idle() {
     assert_eq!(device.read_data(), 0);
     assert!(!device.read_status().obf());
 
-    device.write_data(0);
+    device.write_data(0).await;
     assert_eq!(device.read_status().state(), KcsState::READ);
     assert!(device.read_status().obf());
     assert_eq!(device.read_data(), KCS_STATUS_ABORTED_BY_COMMAND);
 
-    device.write_data(KCS_DATA_READ_NEXT);
+    device.write_data(KCS_DATA_READ_NEXT).await;
     assert_eq!(device.read_status().state(), KcsState::IDLE);
     assert!(!device.read_status().cd());
     assert_eq!(device.read_data(), 0);
 
-    let response = transact(&mut device, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]);
+    let response = transact(&mut device, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]).await;
     assert_completion(
         &response,
         APPLICATION_REQUEST,
@@ -228,15 +229,15 @@ fn abort_exposes_status_byte_then_returns_idle() {
     );
 }
 
-#[test]
-fn abort_recovers_from_read_and_error_states() {
+#[async_test]
+async fn abort_recovers_from_read_and_error_states() {
     let (_, mut device) = device(0);
 
     for initial_state in [KcsState::READ, KcsState::ERROR] {
-        submit_request(&mut device, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]);
+        submit_request(&mut device, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]).await;
         assert_eq!(device.read_status().state(), KcsState::READ);
         if initial_state == KcsState::ERROR {
-            device.write_data(0x69);
+            device.write_data(0x69).await;
         }
         assert_eq!(device.read_status().state(), initial_state);
 
@@ -244,20 +245,20 @@ fn abort_recovers_from_read_and_error_states() {
         device.write_command(KCS_COMMAND_GET_STATUS_ABORT);
         assert_eq!(device.read_status().state(), KcsState::WRITE);
         assert_eq!(device.read_data(), 0);
-        device.write_data(0);
+        device.write_data(0).await;
         assert_eq!(device.read_status().state(), KcsState::READ);
         assert_eq!(device.read_data(), KCS_STATUS_ABORTED_BY_COMMAND);
-        device.write_data(KCS_DATA_READ_NEXT);
+        device.write_data(KCS_DATA_READ_NEXT).await;
         assert_eq!(device.read_status().state(), KcsState::IDLE);
         assert_eq!(device.read_data(), 0);
     }
 }
 
-#[test]
-fn malformed_kcs_sequences_are_handled_without_panicking() {
+#[async_test]
+async fn malformed_kcs_sequences_are_handled_without_panicking() {
     let (_, mut device) = device(0);
 
-    device.write_data(0);
+    device.write_data(0).await;
     assert_eq!(device.read_status().state(), KcsState::IDLE);
 
     device.reset();
@@ -268,7 +269,7 @@ fn malformed_kcs_sequences_are_handled_without_panicking() {
     device.write_command(0xff);
     assert_eq!(device.read_status().state(), KcsState::WRITE);
     assert_eq!(device.read_data(), 0);
-    device.write_data(0);
+    device.write_data(0).await;
     assert_eq!(device.read_status().state(), KcsState::READ);
     assert_eq!(device.read_data(), KCS_STATUS_ILLEGAL_CONTROL_CODE);
 
@@ -278,57 +279,58 @@ fn malformed_kcs_sequences_are_handled_without_panicking() {
     assert_eq!(device.read_data(), 0);
 
     device.reset();
-    submit_request(&mut device, &[APPLICATION_REQUEST]);
+    submit_request(&mut device, &[APPLICATION_REQUEST]).await;
     assert_eq!(device.read_status().state(), KcsState::ERROR);
 
     device.reset();
-    submit_request(&mut device, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]);
+    submit_request(&mut device, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]).await;
     assert_eq!(device.read_data(), APPLICATION_REQUEST | 0x04);
-    device.write_data(0x69);
+    device.write_data(0x69).await;
     assert_eq!(device.read_status().state(), KcsState::ERROR);
     assert_eq!(device.read_data(), 0xff);
 }
 
-#[test]
-fn request_buffer_boundaries_are_safe() {
+#[async_test]
+async fn request_buffer_boundaries_are_safe() {
     let (_, mut device) = device(0);
     for length in [63, 64] {
-        let response = transact(&mut device, &vec![0; length]);
+        let response = transact(&mut device, &vec![0; length]).await;
         assert_completion(&response, 0, 0, COMPLETION_INVALID_COMMAND);
     }
 
     device.write_command(KCS_COMMAND_WRITE_START);
     assert_eq!(device.read_data(), 0);
     for _ in 0..64 {
-        device.write_data(0);
+        device.write_data(0).await;
         assert_eq!(device.read_status().state(), KcsState::WRITE);
         assert_eq!(device.read_data(), 0);
     }
     device.write_command(KCS_COMMAND_WRITE_END);
     assert_eq!(device.read_data(), 0);
-    device.write_data(0);
+    device.write_data(0).await;
     assert_eq!(device.read_status().state(), KcsState::READ);
-    let response = read_response(&mut device);
+    let response = read_response(&mut device).await;
     assert_completion(&response, 0, 0, COMPLETION_INVALID_COMMAND);
 }
 
-#[test]
-fn command_lengths_and_unknown_commands_return_completion_codes() {
+#[async_test]
+async fn command_lengths_and_unknown_commands_return_completion_codes() {
     let (_, mut device) = device(0);
 
-    let response = transact(&mut device, &[APPLICATION_REQUEST, 0xfe]);
+    let response = transact(&mut device, &[APPLICATION_REQUEST, 0xfe]).await;
     assert_completion(
         &response,
         APPLICATION_REQUEST,
         0xfe,
         COMPLETION_INVALID_COMMAND,
     );
-    let response = transact(&mut device, &storage_request(0xfe, &[]));
+    let response = transact(&mut device, &storage_request(0xfe, &[])).await;
     assert_completion(&response, STORAGE_REQUEST, 0xfe, COMPLETION_INVALID_COMMAND);
     let response = transact(
         &mut device,
         &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID, 0],
-    );
+    )
+    .await;
     assert_completion(
         &response,
         APPLICATION_REQUEST,
@@ -341,7 +343,7 @@ fn command_lengths_and_unknown_commands_return_completion_codes() {
         COMMAND_RESERVE_SEL,
         COMMAND_GET_SEL_TIME,
     ] {
-        let response = transact(&mut device, &storage_request(command, &[0]));
+        let response = transact(&mut device, &storage_request(command, &[0])).await;
         assert_completion(&response, STORAGE_REQUEST, command, COMPLETION_SUCCESS);
     }
 
@@ -354,7 +356,8 @@ fn command_lengths_and_unknown_commands_return_completion_codes() {
         let response = transact(
             &mut device,
             &storage_request(command, &vec![0; valid_length - 1]),
-        );
+        )
+        .await;
         assert_completion(
             &response,
             STORAGE_REQUEST,
@@ -366,7 +369,8 @@ fn command_lengths_and_unknown_commands_return_completion_codes() {
     let response = transact(
         &mut device,
         &storage_request(COMMAND_GET_SEL_ENTRY, &[0, 0, 0, 0, 0, 0, 0xff]),
-    );
+    )
+    .await;
     assert_completion(
         &response,
         STORAGE_REQUEST,
@@ -379,16 +383,16 @@ fn command_lengths_and_unknown_commands_return_completion_codes() {
         (COMMAND_CLEAR_SEL, vec![0, 0, b'C', b'L', b'R', 0, 0xff]),
         (COMMAND_SET_SEL_TIME, vec![0; 5]),
     ] {
-        let response = transact(&mut device, &storage_request(command, &data));
+        let response = transact(&mut device, &storage_request(command, &data)).await;
         assert_completion(&response, STORAGE_REQUEST, command, COMPLETION_SUCCESS);
     }
 }
 
-#[test]
-fn sel_info_add_and_record_preservation() {
+#[async_test]
+async fn sel_info_add_and_record_preservation() {
     let (_, mut device) = device(0x0102_0304);
 
-    let info = transact(&mut device, &storage_request(COMMAND_GET_SEL_INFO, &[]));
+    let info = transact(&mut device, &storage_request(COMMAND_GET_SEL_INFO, &[])).await;
     assert_eq!(
         info,
         [
@@ -418,7 +422,8 @@ fn sel_info_add_and_record_preservation() {
     let response = transact(
         &mut device,
         &storage_request(COMMAND_ADD_SEL_ENTRY, &record),
-    );
+    )
+    .await;
     assert_eq!(
         response,
         [
@@ -437,7 +442,7 @@ fn sel_info_add_and_record_preservation() {
     assert_eq!(stored[7], 0x77);
     assert_eq!(&stored[8..], &record[8..]);
 
-    let info = transact(&mut device, &storage_request(COMMAND_GET_SEL_INFO, &[]));
+    let info = transact(&mut device, &storage_request(COMMAND_GET_SEL_INFO, &[])).await;
     assert_eq!(u16::from_le_bytes([info[4], info[5]]), 1);
     assert_eq!(u16::from_le_bytes([info[6], info[7]]), 2032);
     assert_eq!(
@@ -446,8 +451,8 @@ fn sel_info_add_and_record_preservation() {
     );
 }
 
-#[test]
-fn oem_non_timestamped_records_preserve_payload() {
+#[async_test]
+async fn oem_non_timestamped_records_preserve_payload() {
     let (clock, mut device) = device(0x0102_0304);
 
     let mut record = [0; 16];
@@ -458,7 +463,8 @@ fn oem_non_timestamped_records_preserve_payload() {
     let response = transact(
         &mut device,
         &storage_request(COMMAND_ADD_SEL_ENTRY, &record),
-    );
+    )
+    .await;
     assert_completion(
         &response,
         STORAGE_REQUEST,
@@ -470,7 +476,7 @@ fn oem_non_timestamped_records_preserve_payload() {
     assert_eq!(&stored[0..2], &1u16.to_le_bytes());
     assert_eq!(&stored[2..], &record[2..]);
 
-    let info = transact(&mut device, &storage_request(COMMAND_GET_SEL_INFO, &[]));
+    let info = transact(&mut device, &storage_request(COMMAND_GET_SEL_INFO, &[])).await;
     assert_eq!(
         u32::from_le_bytes([info[8], info[9], info[10], info[11]]),
         0x0102_0304
@@ -479,15 +485,15 @@ fn oem_non_timestamped_records_preserve_payload() {
     clock.set(0x0102_0400);
     let mut timestamped = [0; 16];
     timestamped[2] = 0xdf;
-    add_record_bytes(&mut device, &timestamped);
+    add_record_bytes(&mut device, &timestamped).await;
     assert_eq!(
         &device.sel_record(1).unwrap()[3..7],
         &0x0102_0400u32.to_le_bytes()
     );
 }
 
-fn add_record_bytes(device: &mut IpmiKcs, record: &[u8; 16]) {
-    let response = transact(device, &storage_request(COMMAND_ADD_SEL_ENTRY, record));
+async fn add_record_bytes(device: &mut IpmiKcs, record: &[u8; 16]) {
+    let response = transact(device, &storage_request(COMMAND_ADD_SEL_ENTRY, record)).await;
     assert_completion(
         &response,
         STORAGE_REQUEST,
@@ -496,13 +502,14 @@ fn add_record_bytes(device: &mut IpmiKcs, record: &[u8; 16]) {
     );
 }
 
-#[test]
-fn sel_entry_ids_sentinels_partial_reads_and_reservations() {
+#[async_test]
+async fn sel_entry_ids_sentinels_partial_reads_and_reservations() {
     let (_, mut device) = device(10);
     let empty = transact(
         &mut device,
         &storage_request(COMMAND_GET_SEL_ENTRY, &[0, 0, 0, 0, 0, 16]),
-    );
+    )
+    .await;
     assert_completion(
         &empty,
         STORAGE_REQUEST,
@@ -510,12 +517,12 @@ fn sel_entry_ids_sentinels_partial_reads_and_reservations() {
         COMPLETION_RECORD_NOT_PRESENT,
     );
 
-    assert_eq!(add_record(&mut device, 0x11)[3..5], [1, 0]);
-    assert_eq!(add_record(&mut device, 0x22)[3..5], [2, 0]);
+    assert_eq!(add_record(&mut device, 0x11).await[3..5], [1, 0]);
+    assert_eq!(add_record(&mut device, 0x22).await[3..5], [2, 0]);
 
-    let reserve_one = transact(&mut device, &storage_request(COMMAND_RESERVE_SEL, &[]));
+    let reserve_one = transact(&mut device, &storage_request(COMMAND_RESERVE_SEL, &[])).await;
     let reservation_one = u16::from_le_bytes([reserve_one[3], reserve_one[4]]);
-    let reserve_two = transact(&mut device, &storage_request(COMMAND_RESERVE_SEL, &[]));
+    let reserve_two = transact(&mut device, &storage_request(COMMAND_RESERVE_SEL, &[])).await;
     let reservation_two = u16::from_le_bytes([reserve_two[3], reserve_two[4]]);
     assert_eq!(reservation_one, 1);
     assert_eq!(reservation_two, 2);
@@ -525,7 +532,8 @@ fn sel_entry_ids_sentinels_partial_reads_and_reservations() {
     let response = transact(
         &mut device,
         &storage_request(COMMAND_GET_SEL_ENTRY, &old_reservation),
-    );
+    )
+    .await;
     assert_completion(
         &response,
         STORAGE_REQUEST,
@@ -539,7 +547,8 @@ fn sel_entry_ids_sentinels_partial_reads_and_reservations() {
     let response = transact(
         &mut device,
         &storage_request(COMMAND_GET_SEL_ENTRY, &first_partial),
-    );
+    )
+    .await;
     assert_completion(
         &response,
         STORAGE_REQUEST,
@@ -552,7 +561,7 @@ fn sel_entry_ids_sentinels_partial_reads_and_reservations() {
     let mut last = Vec::from(reservation_two.to_le_bytes());
     last.extend_from_slice(&0xffffu16.to_le_bytes());
     last.extend_from_slice(&[0, 0xff]);
-    let response = transact(&mut device, &storage_request(COMMAND_GET_SEL_ENTRY, &last));
+    let response = transact(&mut device, &storage_request(COMMAND_GET_SEL_ENTRY, &last)).await;
     assert_eq!(&response[3..5], &0xffffu16.to_le_bytes());
     assert_eq!(response.len(), 21);
     assert_eq!(&response[5..7], &2u16.to_le_bytes());
@@ -563,7 +572,8 @@ fn sel_entry_ids_sentinels_partial_reads_and_reservations() {
     let response = transact(
         &mut device,
         &storage_request(COMMAND_GET_SEL_ENTRY, &missing),
-    );
+    )
+    .await;
     assert_completion(
         &response,
         STORAGE_REQUEST,
@@ -574,7 +584,8 @@ fn sel_entry_ids_sentinels_partial_reads_and_reservations() {
     let response = transact(
         &mut device,
         &storage_request(COMMAND_GET_SEL_ENTRY, &[0, 0, 0, 0, 16, 1]),
-    );
+    )
+    .await;
     assert_completion(
         &response,
         STORAGE_REQUEST,
@@ -583,11 +594,11 @@ fn sel_entry_ids_sentinels_partial_reads_and_reservations() {
     );
 }
 
-#[test]
-fn sel_capacity_is_bounded_without_overwrite() {
+#[async_test]
+async fn sel_capacity_is_bounded_without_overwrite() {
     let (_, mut device) = device(1);
     for expected_id in 1..=128u16 {
-        let response = add_record(&mut device, expected_id as u8);
+        let response = add_record(&mut device, expected_id as u8).await;
         assert_completion(
             &response,
             STORAGE_REQUEST,
@@ -598,7 +609,7 @@ fn sel_capacity_is_bounded_without_overwrite() {
     }
     assert_eq!(device.sel_len(), 128);
 
-    let response = add_record(&mut device, 0xff);
+    let response = add_record(&mut device, 0xff).await;
     assert_completion(
         &response,
         STORAGE_REQUEST,
@@ -609,23 +620,24 @@ fn sel_capacity_is_bounded_without_overwrite() {
     assert_eq!(device.sel_record(0).unwrap()[7], 1);
 }
 
-#[test]
-fn clear_sel_validates_fields_and_resets_store() {
+#[async_test]
+async fn clear_sel_validates_fields_and_resets_store() {
     let clock = FakeClock::new(100);
     let mut device = IpmiKcs::new(Box::new(clock.clone()));
-    add_record(&mut device, 0x33);
+    add_record(&mut device, 0x33).await;
 
     let bad_signature = transact(
         &mut device,
         &storage_request(COMMAND_CLEAR_SEL, &[0, 0, b'X', b'L', b'R', 0xaa]),
-    );
+    )
+    .await;
     assert_completion(
         &bad_signature,
         STORAGE_REQUEST,
         COMMAND_CLEAR_SEL,
         COMPLETION_INVALID_DATA_FIELD,
     );
-    let bad_action = clear(&mut device, 0, 1);
+    let bad_action = clear(&mut device, 0, 1).await;
     assert_completion(
         &bad_action,
         STORAGE_REQUEST,
@@ -634,7 +646,7 @@ fn clear_sel_validates_fields_and_resets_store() {
     );
 
     assert_eq!(
-        clear(&mut device, 0xdead, 0),
+        clear(&mut device, 0xdead, 0).await,
         [
             STORAGE_REQUEST | 0x04,
             COMMAND_CLEAR_SEL,
@@ -646,7 +658,7 @@ fn clear_sel_validates_fields_and_resets_store() {
 
     clock.set(120);
     assert_eq!(
-        clear(&mut device, 0xbeef, 0xaa),
+        clear(&mut device, 0xbeef, 0xaa).await,
         [
             STORAGE_REQUEST | 0x04,
             COMMAND_CLEAR_SEL,
@@ -655,27 +667,28 @@ fn clear_sel_validates_fields_and_resets_store() {
         ]
     );
     assert_eq!(device.sel_len(), 0);
-    assert_eq!(add_record(&mut device, 0x44)[3..5], [1, 0]);
+    assert_eq!(add_record(&mut device, 0x44).await[3..5], [1, 0]);
 
-    let info = transact(&mut device, &storage_request(COMMAND_GET_SEL_INFO, &[]));
+    let info = transact(&mut device, &storage_request(COMMAND_GET_SEL_INFO, &[])).await;
     assert_eq!(
         u32::from_le_bytes([info[12], info[13], info[14], info[15]]),
         120
     );
 }
 
-#[test]
-fn sel_time_supports_positive_and_negative_offsets() {
+#[async_test]
+async fn sel_time_supports_positive_and_negative_offsets() {
     let clock = FakeClock::new(1000);
     let mut device = IpmiKcs::new(Box::new(clock.clone()));
 
-    let time = transact(&mut device, &storage_request(COMMAND_GET_SEL_TIME, &[]));
+    let time = transact(&mut device, &storage_request(COMMAND_GET_SEL_TIME, &[])).await;
     assert_eq!(u32::from_le_bytes(time[3..7].try_into().unwrap()), 1000);
 
     let response = transact(
         &mut device,
         &storage_request(COMMAND_SET_SEL_TIME, &1500u32.to_le_bytes()),
-    );
+    )
+    .await;
     assert_completion(
         &response,
         STORAGE_REQUEST,
@@ -684,17 +697,18 @@ fn sel_time_supports_positive_and_negative_offsets() {
     );
     assert_eq!(device.sel_time_offset_seconds(), 500);
     clock.set(1100);
-    let time = transact(&mut device, &storage_request(COMMAND_GET_SEL_TIME, &[]));
+    let time = transact(&mut device, &storage_request(COMMAND_GET_SEL_TIME, &[])).await;
     assert_eq!(u32::from_le_bytes(time[3..7].try_into().unwrap()), 1600);
 
     clock.set(1000);
     transact(
         &mut device,
         &storage_request(COMMAND_SET_SEL_TIME, &100u32.to_le_bytes()),
-    );
+    )
+    .await;
     assert_eq!(device.sel_time_offset_seconds(), -900);
     clock.set(500);
-    let time = transact(&mut device, &storage_request(COMMAND_GET_SEL_TIME, &[]));
+    let time = transact(&mut device, &storage_request(COMMAND_GET_SEL_TIME, &[])).await;
     assert_eq!(u32::from_le_bytes(time[3..7].try_into().unwrap()), 0);
 }
 
@@ -710,9 +724,9 @@ async fn sink_results_do_not_change_committed_records(driver: DefaultDriver) {
     };
     let mut device = IpmiKcs::with_event_sink(Box::new(clock), vmtime, Box::new(sink));
 
-    add_record(&mut device, 0x11);
+    add_record(&mut device, 0x11).await;
     accept.store(false, Ordering::Relaxed);
-    add_record(&mut device, 0x22);
+    add_record(&mut device, 0x22).await;
 
     assert_eq!(device.sel_len(), 2);
     assert_eq!(
@@ -743,14 +757,14 @@ async fn sink_forwarding_is_limited_to_256_per_vmtime_second(driver: DefaultDriv
 
     for _ in 0..256 {
         assert_completion(
-            &add_record(&mut device, 0x5a),
+            &add_record(&mut device, 0x5a).await,
             STORAGE_REQUEST,
             COMMAND_ADD_SEL_ENTRY,
             COMPLETION_SUCCESS,
         );
-        clear(&mut device, 0, 0xaa);
+        clear(&mut device, 0, 0xaa).await;
     }
-    add_record(&mut device, 0x5b);
+    add_record(&mut device, 0x5b).await;
 
     assert_eq!(device.sel_len(), 1);
     assert_eq!(device.sel_record(0).unwrap()[7], 0x5b);
@@ -762,8 +776,8 @@ async fn sink_forwarding_is_limited_to_256_per_vmtime_second(driver: DefaultDriv
     // Guest-adjustable wall-clock changes must not replenish the budget.
     for wall_seconds in [11, 1000, 5] {
         wall_clock.set(wall_seconds);
-        clear(&mut device, 0, 0xaa);
-        add_record(&mut device, 0x5c);
+        clear(&mut device, 0, 0xaa).await;
+        add_record(&mut device, 0x5c).await;
     }
     assert_eq!(device.stats().forwarded, 256);
     assert_eq!(device.stats().rate_limited, 4);
@@ -774,36 +788,37 @@ async fn sink_forwarding_is_limited_to_256_per_vmtime_second(driver: DefaultDriv
         )))
         .await;
     for _ in 0..256 {
-        clear(&mut device, 0, 0xaa);
-        add_record(&mut device, 0x5d);
+        clear(&mut device, 0, 0xaa).await;
+        add_record(&mut device, 0x5d).await;
     }
     assert_eq!(device.stats().forwarded, 512);
-    clear(&mut device, 0, 0xaa);
-    add_record(&mut device, 0x5e);
+    clear(&mut device, 0, 0xaa).await;
+    add_record(&mut device, 0x5e).await;
     assert_eq!(device.stats().forwarded, 512);
     assert_eq!(device.stats().rate_limited, 5);
 }
 
-#[test]
-fn reset_clears_transaction_and_preserves_sel() {
+#[async_test]
+async fn reset_clears_transaction_and_preserves_sel() {
     let clock = FakeClock::new(100);
     let mut device = IpmiKcs::new(Box::new(clock));
     transact(
         &mut device,
         &storage_request(COMMAND_SET_SEL_TIME, &200u32.to_le_bytes()),
-    );
-    add_record(&mut device, 0x42);
+    )
+    .await;
+    add_record(&mut device, 0x42).await;
 
     device.write_command(KCS_COMMAND_WRITE_START);
     assert_eq!(device.read_data(), 0);
-    device.write_data(APPLICATION_REQUEST);
+    device.write_data(APPLICATION_REQUEST).await;
     assert_eq!(device.read_status().state(), KcsState::WRITE);
     device.reset();
 
     assert_eq!(device.read_status(), KcsStatus::new());
     assert_eq!(device.sel_len(), 1);
     assert_eq!(device.sel_time_offset_seconds(), 100);
-    assert_eq!(add_record(&mut device, 0x43)[3..5], [2, 0]);
+    assert_eq!(add_record(&mut device, 0x43).await[3..5], [2, 0]);
 }
 
 fn restore_target(seconds: i64, state: save_restore::SavedState) -> IpmiKcs {
@@ -812,8 +827,8 @@ fn restore_target(seconds: i64, state: save_restore::SavedState) -> IpmiKcs {
     target
 }
 
-#[test]
-fn save_restore_idle_write_and_read_transactions() {
+#[async_test]
+async fn save_restore_idle_write_and_read_transactions() {
     let (_, mut idle) = device(1);
     let idle_state = idle.save().unwrap();
     let idle = restore_target(1, idle_state);
@@ -822,15 +837,15 @@ fn save_restore_idle_write_and_read_transactions() {
     let (_, mut writing) = device(1);
     writing.write_command(KCS_COMMAND_WRITE_START);
     assert_eq!(writing.read_data(), 0);
-    writing.write_data(APPLICATION_REQUEST);
+    writing.write_data(APPLICATION_REQUEST).await;
     assert_eq!(writing.read_data(), 0);
     writing.write_command(KCS_COMMAND_WRITE_END);
     assert_eq!(writing.read_data(), 0);
     let write_state = writing.save().unwrap();
     let mut writing = restore_target(1, write_state);
     assert_eq!(writing.read_status().state(), KcsState::WRITE);
-    writing.write_data(COMMAND_GET_DEVICE_ID);
-    let response = read_response(&mut writing);
+    writing.write_data(COMMAND_GET_DEVICE_ID).await;
+    let response = read_response(&mut writing).await;
     assert_completion(
         &response,
         APPLICATION_REQUEST,
@@ -839,11 +854,11 @@ fn save_restore_idle_write_and_read_transactions() {
     );
 
     let (_, mut reading) = device(1);
-    submit_request(&mut reading, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]);
+    submit_request(&mut reading, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]).await;
     let read_state = reading.save().unwrap();
     let mut reading = restore_target(1, read_state);
     assert_eq!(reading.read_status().state(), KcsState::READ);
-    let response = read_response(&mut reading);
+    let response = read_response(&mut reading).await;
     assert_completion(
         &response,
         APPLICATION_REQUEST,
@@ -852,8 +867,8 @@ fn save_restore_idle_write_and_read_transactions() {
     );
 }
 
-#[test]
-fn save_restore_preserves_abort_phase() {
+#[async_test]
+async fn save_restore_preserves_abort_phase() {
     let (_, mut source) = device(1);
     source.write_command(KCS_COMMAND_GET_STATUS_ABORT);
     assert_eq!(source.read_data(), 0);
@@ -864,23 +879,24 @@ fn save_restore_preserves_abort_phase() {
 
     let mut restored = restore_target(1, state);
     assert_eq!(restored.read_status().state(), KcsState::WRITE);
-    restored.write_data(0);
+    restored.write_data(0).await;
     assert_eq!(restored.read_status().state(), KcsState::READ);
     assert_eq!(restored.read_data(), KCS_STATUS_ABORTED_BY_COMMAND);
-    restored.write_data(KCS_DATA_READ_NEXT);
+    restored.write_data(KCS_DATA_READ_NEXT).await;
     assert_eq!(restored.read_status().state(), KcsState::IDLE);
 }
 
-#[test]
-fn save_restore_preserves_sel_and_adjusted_time() {
+#[async_test]
+async fn save_restore_preserves_sel_and_adjusted_time() {
     let clock = FakeClock::new(1000);
     let mut source = IpmiKcs::new(Box::new(clock.clone()));
     transact(
         &mut source,
         &storage_request(COMMAND_SET_SEL_TIME, &1500u32.to_le_bytes()),
-    );
-    add_record(&mut source, 0x11);
-    add_record(&mut source, 0x22);
+    )
+    .await;
+    add_record(&mut source, 0x11).await;
+    add_record(&mut source, 0x22).await;
 
     let state = source.save().unwrap();
     let state = SavedStateBlob::new(state)
@@ -891,9 +907,9 @@ fn save_restore_preserves_sel_and_adjusted_time() {
     assert_eq!(restored.sel_record(0).unwrap()[7], 0x11);
     assert_eq!(restored.sel_record(1).unwrap()[7], 0x22);
     assert_eq!(restored.sel_time_offset_seconds(), 500);
-    let time = transact(&mut restored, &storage_request(COMMAND_GET_SEL_TIME, &[]));
+    let time = transact(&mut restored, &storage_request(COMMAND_GET_SEL_TIME, &[])).await;
     assert_eq!(u32::from_le_bytes(time[3..7].try_into().unwrap()), 1600);
-    assert_eq!(add_record(&mut restored, 0x33)[3..5], [3, 0]);
+    assert_eq!(add_record(&mut restored, 0x33).await[3..5], [3, 0]);
 }
 
 fn assert_invalid_state(state: save_restore::SavedState) {

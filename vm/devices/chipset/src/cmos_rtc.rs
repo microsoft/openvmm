@@ -15,6 +15,7 @@ use self::spec::StatusRegD;
 use chipset_device::ChipsetDevice;
 use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
+use chipset_device::io::deferred::DeferredRunner;
 use chipset_device::pio::PortIoIntercept;
 use chipset_device::poll_device::PollDevice;
 use inspect::Inspect;
@@ -169,7 +170,14 @@ impl std::ops::IndexMut<CmosReg> for CmosData {
 
 /// CMOS RTC device
 #[derive(InspectMut)]
+#[inspect(transparent)]
 pub struct Rtc {
+    #[inspect(mut)]
+    inner: DeferredRunner<RtcInner>,
+}
+
+#[derive(InspectMut)]
+struct RtcInner {
     // Static configuration
     century_reg: CmosReg,
     initial_cmos: Option<[u8; 256]>,
@@ -227,13 +235,16 @@ impl RtcState {
 impl ChangeDeviceState for Rtc {
     fn start(&mut self) {}
 
-    async fn stop(&mut self) {}
+    async fn stop(&mut self) {
+        self.inner.finish().await;
+    }
 
     async fn reset(&mut self) {
-        self.state = RtcState::new(self.initial_cmos);
+        let inner = self.inner.finish().await;
+        inner.state = RtcState::new(inner.initial_cmos);
 
-        self.update_timers();
-        self.sync_interrupt_line_level();
+        inner.update_timers().await;
+        inner.sync_interrupt_line_level();
     }
 }
 
@@ -313,27 +324,58 @@ impl Rtc {
         enlightened_interrupts: bool,
     ) -> Self {
         Rtc {
-            century_reg: CmosReg(century_reg_idx),
-            initial_cmos,
-            enlightened_interrupts,
+            inner: DeferredRunner::new(RtcInner {
+                century_reg: CmosReg(century_reg_idx),
+                initial_cmos,
+                enlightened_interrupts,
 
-            real_time_source,
-            interrupt,
-            vmtime_alarm: vmtime_source.access("rtc-alarm"),
-            vmtimer_periodic: VmTimerPeriodic::new(vmtime_source.access("rtc-periodic")),
-            vmtimer_update: VmTimerPeriodic::new(vmtime_source.access("rtc-update")),
+                real_time_source,
+                interrupt,
+                vmtime_alarm: vmtime_source.access("rtc-alarm"),
+                vmtimer_periodic: VmTimerPeriodic::new(vmtime_source.access("rtc-periodic")),
+                vmtimer_update: VmTimerPeriodic::new(vmtime_source.access("rtc-update")),
 
-            last_update_bit_blip: LocalClockTime::from_millis_since_unix_epoch(0),
+                last_update_bit_blip: LocalClockTime::from_millis_since_unix_epoch(0),
 
-            state: RtcState::new(initial_cmos),
+                state: RtcState::new(initial_cmos),
+            }),
         }
     }
 
     /// (for use by wrapper devices) reference to the raw underlying CMOS data
     pub fn raw_cmos(&mut self) -> &mut [u8; 256] {
-        &mut self.state.cmos.0
+        &mut self.inner.expect_idle().state.cmos.0
     }
 
+    /// Directly write a byte in the CMOS, deferring if the backing clock needs
+    /// to wait asynchronously.
+    ///
+    /// This method is marked `pub` to in order to implement wrapper devices
+    /// that inject platform-specific CMOS memory contents. e.g: the AMI RTC
+    /// device.
+    pub fn set_cmos_byte(&mut self, addr: u8, data: u8) -> IoResult {
+        self.inner.run_write(move |mut inner| async move {
+            inner.set_cmos_byte(addr, data).await;
+            inner
+        })
+    }
+
+    /// Directly read a byte in the CMOS into `data`, deferring if the backing
+    /// clock needs to wait asynchronously.
+    ///
+    /// This method is marked `pub` to in order to implement wrapper devices
+    /// that inject platform-specific CMOS memory contents. e.g: the AMI RTC
+    /// device.
+    pub fn get_cmos_byte(&mut self, addr: u8, data: &mut [u8]) -> IoResult {
+        self.inner
+            .run_read(data, move |mut inner, mut buf| async move {
+                buf[0] = inner.get_cmos_byte(addr).await;
+                (inner, buf)
+            })
+    }
+}
+
+impl RtcInner {
     /// Calculate the duration to the next strictly future matching alarm time.
     /// Raw alarm fields in 0xC0..=0xFF are wildcards; all other fields must
     /// match. Invalid decoded alarm fields are retried after one day.
@@ -418,22 +460,22 @@ impl Rtc {
         alarm_duration
     }
 
-    fn set_alarm_timer(&mut self, now: VmTime) {
-        self.sync_clock_to_cmos();
+    async fn set_alarm_timer(&mut self, now: VmTime) {
+        self.sync_clock_to_cmos().await;
         let alarm_duration = self.calculate_alarm_duration();
 
         self.vmtime_alarm
             .set_timeout(now.wrapping_add(alarm_duration));
     }
 
-    fn on_alarm_timer(&mut self, now: VmTime) {
+    async fn on_alarm_timer(&mut self, now: VmTime) {
         let status_c = StatusRegC::from(self.state.cmos[CmosReg::STATUS_C]);
         self.state.cmos[CmosReg::STATUS_C] = status_c.with_irq_alarm(true).into();
 
         self.signal_interrupt();
 
         // re-arm the alarm timer
-        self.set_alarm_timer(now)
+        self.set_alarm_timer(now).await
     }
 
     fn set_periodic_timer(&mut self) {
@@ -504,12 +546,12 @@ impl Rtc {
 
     /// Synchronize vmtime-backed timers with current timer / alarm register
     /// configuration.
-    fn update_timers(&mut self) {
+    async fn update_timers(&mut self) {
         let status_b = StatusRegB::from(self.state.cmos[CmosReg::STATUS_B]);
 
         if status_b.irq_enable_alarm() {
             if self.vmtime_alarm.get_timeout().is_none() {
-                self.set_alarm_timer(self.vmtime_alarm.now())
+                self.set_alarm_timer(self.vmtime_alarm.now()).await
             }
         } else {
             self.vmtime_alarm.cancel_timeout();
@@ -532,56 +574,46 @@ impl Rtc {
         }
     }
 
-    /// Directly write a byte in the CMOS.
-    ///
-    /// This method is marked `pub` to in order to implement wrapper devices
-    /// that inject platform-specific CMOS memory contents. e.g: the AMI RTC
-    /// device.
-    pub fn set_cmos_byte(&mut self, addr: u8, data: u8) {
+    async fn set_cmos_byte(&mut self, addr: u8, data: u8) {
         let addr = CmosReg(addr);
 
         tracing::trace!(?addr, ?data, "set_cmos_byte");
 
         if (CmosReg::STATUS_A..=CmosReg::STATUS_D).contains(&addr) {
-            self.set_status_byte(addr, data);
+            self.set_status_byte(addr, data).await;
         } else {
             let old_data = self.state.cmos[addr];
 
             if data != old_data || addr.depends_on_rtc(self.century_reg) {
                 // make sure the cmos time is up-to-date
                 if addr.depends_on_rtc(self.century_reg) {
-                    self.sync_clock_to_cmos();
+                    self.sync_clock_to_cmos().await;
                 }
 
                 self.state.cmos[addr] = data;
 
                 // update the skew after setting the time
                 if addr.depends_on_rtc(self.century_reg) {
-                    self.sync_cmos_to_clock();
+                    self.sync_cmos_to_clock().await;
                 }
 
                 if addr.depends_on_alarm() || addr.depends_on_rtc(self.century_reg) {
                     if self.vmtime_alarm.get_timeout().is_some() {
-                        self.set_alarm_timer(self.vmtime_alarm.now());
+                        self.set_alarm_timer(self.vmtime_alarm.now()).await;
                     }
                 }
             }
         }
     }
 
-    /// Directly read a byte in the CMOS.
-    ///
-    /// This method is marked `pub` to in order to implement wrapper devices
-    /// that inject platform-specific CMOS memory contents. e.g: the AMI RTC
-    /// device.
-    pub fn get_cmos_byte(&mut self, addr: u8) -> u8 {
+    async fn get_cmos_byte(&mut self, addr: u8) -> u8 {
         let addr = CmosReg(addr);
 
         let data = if (CmosReg::STATUS_A..=CmosReg::STATUS_D).contains(&addr) {
-            self.get_status_byte(addr)
+            self.get_status_byte(addr).await
         } else {
             if addr.depends_on_rtc(self.century_reg) {
-                self.sync_clock_to_cmos();
+                self.sync_clock_to_cmos().await;
             }
 
             self.state.cmos[addr]
@@ -592,7 +624,7 @@ impl Rtc {
         data
     }
 
-    fn set_status_byte(&mut self, addr: CmosReg, data: u8) {
+    async fn set_status_byte(&mut self, addr: CmosReg, data: u8) {
         match addr {
             CmosReg::STATUS_A => {
                 let new_reg = StatusRegA::from(data);
@@ -612,7 +644,7 @@ impl Rtc {
                 // update bit is read-only
                 self.state.cmos[CmosReg::STATUS_A] = data & 0x7F;
 
-                self.update_timers();
+                self.update_timers().await;
             }
             CmosReg::STATUS_B => {
                 let mut new_reg = StatusRegB::from(data);
@@ -625,7 +657,7 @@ impl Rtc {
 
                 self.state.cmos[CmosReg::STATUS_B] = new_reg.into();
 
-                self.update_timers();
+                self.update_timers().await;
                 self.sync_interrupt_line_level();
             }
             // The AMI BIOS, in all its great wisdom, writes to these read-only registers.
@@ -635,7 +667,7 @@ impl Rtc {
         }
     }
 
-    fn get_status_byte(&mut self, addr: CmosReg) -> u8 {
+    async fn get_status_byte(&mut self, addr: CmosReg) -> u8 {
         match addr {
             CmosReg::STATUS_A => {
                 let mut data = StatusRegA::from(self.state.cmos[CmosReg::STATUS_A]);
@@ -647,7 +679,7 @@ impl Rtc {
                 // wait for a rising or falling transition of the bit (typically rising edge),
                 // and then the guest OS will wait for another of the same transition.
                 if !StatusRegB::from(self.state.cmos[CmosReg::STATUS_B]).set() {
-                    let now = self.real_time_source.get_time();
+                    let now = self.real_time_source.get_time().await;
                     let elapsed = now - self.last_update_bit_blip;
 
                     // check if the programmed time jumped backwards
@@ -667,7 +699,7 @@ impl Rtc {
                     if elapsed_millis > 1000 {
                         // Update the date/time and note that we set the update bit now.
                         data.set_update(true);
-                        self.sync_clock_to_cmos();
+                        self.sync_clock_to_cmos().await;
                         self.last_update_bit_blip = now;
                         tracing::trace!(
                             ?data,
@@ -734,7 +766,7 @@ impl Rtc {
 
     /// Update the CMOS RTC registers with the current time from the backing
     /// `real_time_source`.
-    fn sync_clock_to_cmos(&mut self) {
+    async fn sync_clock_to_cmos(&mut self) {
         if StatusRegA::from(self.state.cmos[CmosReg::STATUS_A]).oscillator_control()
             != ENABLE_OSCILLATOR_CONTROL
         {
@@ -747,7 +779,7 @@ impl Rtc {
             return;
         }
 
-        let real_time = self.real_time_source.get_time();
+        let real_time = self.real_time_source.get_time().await;
         let Ok(clock_time): Result<jiff::Timestamp, _> = real_time.try_into() else {
             tracelimit::warn_ratelimited!(
                 ?real_time,
@@ -812,7 +844,7 @@ impl Rtc {
 
     /// Write-back the current contents of the CMOS RTC registers into the
     /// backing `real_time_source`
-    fn sync_cmos_to_clock(&mut self) {
+    async fn sync_cmos_to_clock(&mut self) {
         let cmos_time: jiff::Timestamp = match self
             .read_cmos_date_time()
             .and_then(|cmos_time| cmos_time.to_zoned(jiff::tz::TimeZone::UTC))
@@ -823,13 +855,43 @@ impl Rtc {
                 return;
             }
         };
-        self.real_time_source.set_time(cmos_time.into());
+        self.real_time_source.set_time(cmos_time.into()).await;
     }
 
-    #[cfg(test)]
-    fn get_cmos_date_time(&mut self) -> Result<jiff::civil::DateTime, jiff::Error> {
-        self.sync_clock_to_cmos();
-        self.read_cmos_date_time()
+    fn write_addr(&mut self, value: u8) {
+        if value & 0x7F != value {
+            tracing::debug!("guest tried to set high-bit in CMOS addr register")
+        }
+
+        self.state.addr = value & 0x7F;
+    }
+
+    async fn poll_timers(&mut self) {
+        let mut alarm_now = None;
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(now) = self.vmtime_alarm.poll_timeout(cx) {
+                alarm_now = Some(now);
+            }
+            if let Poll::Ready(_now) = self.vmtimer_periodic.poll_timeout(cx) {
+                self.on_periodic_timer();
+            }
+            if let Poll::Ready(_now) = self.vmtimer_update.poll_timeout(cx) {
+                self.on_update_timer();
+            }
+            Poll::Ready(())
+        })
+        .await;
+
+        while let Some(now) = alarm_now.take() {
+            self.on_alarm_timer(now).await;
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(now) = self.vmtime_alarm.poll_timeout(cx) {
+                    alarm_now = Some(now);
+                }
+                Poll::Ready(())
+            })
+            .await;
+        }
     }
 }
 
@@ -838,32 +900,37 @@ impl PortIoIntercept for Rtc {
         // We assume all accesses are one byte in size. Attempts to
         // access larger sizes will return a single byte of information
         // (zero-extended to the size of the access).
-        data[0] = match RtcIoPort(io_port) {
-            RtcIoPort::ADDR => self.state.addr,
-            RtcIoPort::DATA => self.get_cmos_byte(self.state.addr),
-            _ => return IoResult::Err(IoError::InvalidRegister),
-        };
-
-        IoResult::Ok
+        match RtcIoPort(io_port) {
+            RtcIoPort::ADDR => self.inner.run_read(data, |inner, mut buf| async move {
+                buf[0] = inner.state.addr;
+                (inner, buf)
+            }),
+            RtcIoPort::DATA => self.inner.run_read(data, |mut inner, mut buf| async move {
+                let addr = inner.state.addr;
+                buf[0] = inner.get_cmos_byte(addr).await;
+                (inner, buf)
+            }),
+            _ => IoResult::Err(IoError::InvalidRegister),
+        }
     }
 
     fn io_write(&mut self, io_port: u16, data: &[u8]) -> IoResult {
         // We assume all accesses are one byte in size. Attempts to
         // access larger sizes will return a single byte of information
         // (zero-extended to the size of the access).
+        let value = data[0];
         match RtcIoPort(io_port) {
-            RtcIoPort::ADDR => {
-                if data[0] & 0x7F != data[0] {
-                    tracing::debug!("guest tried to set high-bit in CMOS addr register")
-                }
-
-                self.state.addr = data[0] & 0x7F
-            }
-            RtcIoPort::DATA => self.set_cmos_byte(self.state.addr, data[0]),
-            _ => return IoResult::Err(IoError::InvalidRegister),
+            RtcIoPort::ADDR => self.inner.run_write(move |mut inner| async move {
+                inner.write_addr(value);
+                inner
+            }),
+            RtcIoPort::DATA => self.inner.run_write(move |mut inner| async move {
+                let addr = inner.state.addr;
+                inner.set_cmos_byte(addr, value).await;
+                inner
+            }),
+            _ => IoResult::Err(IoError::InvalidRegister),
         }
-
-        IoResult::Ok
     }
 
     fn get_static_regions(&mut self) -> &[(&str, RangeInclusive<u16>)] {
@@ -873,17 +940,11 @@ impl PortIoIntercept for Rtc {
 
 impl PollDevice for Rtc {
     fn poll_device(&mut self, cx: &mut std::task::Context<'_>) {
-        while let Poll::Ready(now) = self.vmtime_alarm.poll_timeout(cx) {
-            self.on_alarm_timer(now)
-        }
-
-        if let Poll::Ready(_now) = self.vmtimer_periodic.poll_timeout(cx) {
-            self.on_periodic_timer()
-        }
-
-        if let Poll::Ready(_now) = self.vmtimer_update.poll_timeout(cx) {
-            self.on_update_timer()
-        }
+        self.inner.poll(cx);
+        self.inner.try_run_background(|mut inner| async move {
+            inner.poll_timers().await;
+            inner
+        });
     }
 }
 
@@ -912,7 +973,7 @@ mod save_restore {
         type SavedState = state::SavedState;
 
         fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-            let RtcState { addr, ref cmos } = self.state;
+            let RtcState { addr, ref cmos } = self.inner.expect_idle().state;
 
             let saved_state = state::SavedState { addr, cmos: cmos.0 };
 
@@ -922,16 +983,55 @@ mod save_restore {
         fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
             let state::SavedState { addr, cmos } = state;
 
-            self.state = RtcState {
+            let inner = self.inner.expect_idle();
+            inner.state = RtcState {
                 addr,
                 cmos: CmosData(cmos),
             };
-
-            self.update_timers();
-            self.sync_interrupt_line_level();
+            inner.sync_interrupt_line_level();
+            self.inner.try_run_background(|mut inner| async move {
+                inner.update_timers().await;
+                inner
+            });
 
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+impl Rtc {
+    fn inner(&mut self) -> &mut RtcInner {
+        self.inner.expect_idle()
+    }
+
+    fn sync_clock_to_cmos(&mut self) {
+        futures::executor::block_on(self.inner().sync_clock_to_cmos());
+    }
+
+    fn on_alarm_timer(&mut self, now: VmTime) {
+        futures::executor::block_on(self.inner().on_alarm_timer(now));
+    }
+
+    fn on_periodic_timer(&mut self) {
+        self.inner().on_periodic_timer();
+    }
+
+    fn on_update_timer(&mut self) {
+        self.inner().on_update_timer();
+    }
+
+    fn calculate_alarm_duration(&mut self) -> Duration {
+        self.inner().calculate_alarm_duration()
+    }
+
+    fn get_cmos_date_time(&mut self) -> Result<jiff::civil::DateTime, jiff::Error> {
+        self.sync_clock_to_cmos();
+        self.inner().read_cmos_date_time()
+    }
+
+    fn set_clock_time(&mut self, time: LocalClockTime) {
+        futures::executor::block_on(self.inner().real_time_source.set_time(time));
     }
 }
 
@@ -959,10 +1059,10 @@ mod tests {
         for enlightened in [false, true] {
             for (source, other_source) in [(0x10, 0x20), (0x20, 0x40), (0x40, 0x10)] {
                 let (_, _, _, mut rtc) = new_test_rtc();
-                rtc.enlightened_interrupts = enlightened;
+                rtc.inner().enlightened_interrupts = enlightened;
                 set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x06 | source);
                 let target = Arc::new(RecordingTarget::default());
-                rtc.interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
+                rtc.inner().interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
                 target.0.lock().clear();
 
                 let fire = |rtc: &mut Rtc| match source {
@@ -972,7 +1072,7 @@ mod tests {
                     _ => unreachable!(),
                 };
                 fire(&mut rtc);
-                assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], source | 0x80);
+                assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], source | 0x80);
                 assert_eq!(target.0.lock().last(), Some(&true));
 
                 target.0.lock().clear();
@@ -985,16 +1085,16 @@ mod tests {
 
                 target.0.lock().clear();
                 set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x06);
-                assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], source);
+                assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], source);
                 assert_eq!(*target.0.lock(), [false]);
 
                 target.0.lock().clear();
                 set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x06 | other_source);
-                assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], source);
+                assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], source);
                 assert!(!target.0.lock().contains(&true));
 
                 set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x06 | source);
-                assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], source | 0x80);
+                assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], source | 0x80);
                 assert_eq!(target.0.lock().last(), Some(&true));
 
                 target.0.lock().clear();
@@ -1007,7 +1107,7 @@ mod tests {
                 target.0.lock().clear();
                 set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x06 | other_source);
                 fire(&mut rtc);
-                assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], source);
+                assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], source);
                 assert!(!target.0.lock().contains(&true));
                 assert_eq!(get_cmos_data(&mut rtc, CmosReg::STATUS_C), source);
                 assert_eq!(get_cmos_data(&mut rtc, CmosReg::STATUS_C), 0);
@@ -1019,27 +1119,27 @@ mod tests {
     fn test_interrupt_mixed_sources() {
         for enlightened in [false, true] {
             let (_, _, _, mut rtc) = new_test_rtc();
-            rtc.enlightened_interrupts = enlightened;
+            rtc.inner().enlightened_interrupts = enlightened;
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x76);
             let target = Arc::new(RecordingTarget::default());
-            rtc.interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
+            rtc.inner().interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
             rtc.on_periodic_timer();
             rtc.on_update_timer();
-            assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], 0xD0);
+            assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], 0xD0);
 
             target.0.lock().clear();
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x26);
-            assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], 0x50);
+            assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], 0x50);
             assert_eq!(*target.0.lock(), [false]);
 
             target.0.lock().clear();
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x16);
-            assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], 0xD0);
+            assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], 0xD0);
             assert_eq!(*target.0.lock(), [true]);
 
             target.0.lock().clear();
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x46);
-            assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], 0xD0);
+            assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], 0xD0);
             assert!(!target.0.lock().contains(&false));
             assert_eq!(get_cmos_data(&mut rtc, CmosReg::STATUS_C), 0xD0);
             assert_eq!(target.0.lock().last(), Some(&false));
@@ -1053,7 +1153,7 @@ mod tests {
 
         for enlightened in [false, true] {
             let (mut pool, _, _, mut rtc) = new_test_rtc();
-            rtc.enlightened_interrupts = enlightened;
+            rtc.inner().enlightened_interrupts = enlightened;
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x46);
             rtc.on_periodic_timer();
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x06);
@@ -1062,11 +1162,11 @@ mod tests {
             pool.run_until(rtc.reset());
 
             let target = Arc::new(RecordingTarget::default());
-            rtc.interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
-            rtc.interrupt.set_level(true);
+            rtc.inner().interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
+            rtc.inner().interrupt.set_level(true);
             target.0.lock().clear();
             SaveRestore::restore(&mut rtc, state).unwrap();
-            assert_eq!(rtc.state.cmos[CmosReg::STATUS_C], 0x40);
+            assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], 0x40);
             assert_eq!(*target.0.lock(), [false]);
 
             target.0.lock().clear();
@@ -1082,13 +1182,13 @@ mod tests {
         use vmcore::save_restore::SaveRestore;
 
         let (mut pool, _, _, mut rtc) = new_test_rtc();
-        rtc.enlightened_interrupts = true;
+        rtc.inner().enlightened_interrupts = true;
         set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x46);
         rtc.on_periodic_timer();
         let state = SaveRestore::save(&mut rtc).unwrap();
         pool.run_until(rtc.reset());
         let target = Arc::new(RecordingTarget::default());
-        rtc.interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
+        rtc.inner().interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
         target.0.lock().clear();
         SaveRestore::restore(&mut rtc, state).unwrap();
         assert_eq!(*target.0.lock(), [true]);
@@ -1386,7 +1486,7 @@ mod tests {
 
         //Registers 0x0f..0x7f should be writable, skip 0x32 which is century field of RTC
         for i in (0x0F..=0x7F).map(CmosReg) {
-            if i == rtc.century_reg {
+            if i == rtc.inner().century_reg {
                 continue;
             }
 
@@ -1422,10 +1522,10 @@ mod tests {
                 let initial: jiff::Timestamp = initial.parse().unwrap();
                 let current: jiff::Timestamp = current.parse().unwrap();
                 let expected: jiff::Timestamp = expected.parse().unwrap();
-                rtc.real_time_source.set_time(initial.into());
+                rtc.set_clock_time(initial.into());
                 assert_eq!(get_cmos_data(&mut rtc, register), value);
 
-                rtc.real_time_source.set_time(current.into());
+                rtc.set_clock_time(current.into());
                 set_cmos_data(&mut rtc, register, value);
 
                 let actual: jiff::Timestamp = time.get_time().try_into().unwrap();
@@ -1544,7 +1644,7 @@ mod tests {
             for (hour, bcd_hour, binary_hour) in hours {
                 let timestamp: jiff::Timestamp =
                     format!("2026-01-01T{hour:02}:00:00Z").parse().unwrap();
-                rtc.real_time_source.set_time(timestamp.into());
+                rtc.set_clock_time(timestamp.into());
                 let expected = match status {
                     0x00 => bcd_hour,
                     0x02 => to_bcd(hour),
@@ -1574,7 +1674,7 @@ mod tests {
                 let timestamp: jiff::Timestamp = format!("2026-01-01T{start_hour:02}:59:59Z")
                     .parse()
                     .unwrap();
-                rtc.real_time_source.set_time(timestamp.into());
+                rtc.set_clock_time(timestamp.into());
                 time.tick(Duration::from_secs(2));
 
                 assert_eq!(
@@ -1597,7 +1697,7 @@ mod tests {
             for (pm_bit, expected_hour) in [(0x00, 0), (0x80, 12)] {
                 set_cmos_data(&mut rtc, CmosReg::STATUS_B, status);
                 let timestamp: jiff::Timestamp = "2026-01-01T06:00:00Z".parse().unwrap();
-                rtc.real_time_source.set_time(timestamp.into());
+                rtc.set_clock_time(timestamp.into());
                 rtc.sync_clock_to_cmos();
                 set_cmos_data(&mut rtc, CmosReg::STATUS_A, 0x06);
                 let encoded_hour = midnight_hour | pm_bit;
@@ -1636,7 +1736,7 @@ mod tests {
                 let timestamp: jiff::Timestamp = format!("2026-01-01T{start_hour:02}:59:59Z")
                     .parse()
                     .unwrap();
-                rtc.real_time_source.set_time(timestamp.into());
+                rtc.set_clock_time(timestamp.into());
                 rtc.sync_clock_to_cmos();
                 set_cmos_data(&mut rtc, CmosReg::HOUR_ALARM, alarm_hours[mode]);
                 set_cmos_data(&mut rtc, CmosReg::MINUTE_ALARM, 0);
@@ -1850,7 +1950,7 @@ mod tests {
 
                 let mut timestamp: jiff::Timestamp = format!("2026-01-01T{time}Z").parse().unwrap();
                 for expected_seconds in delays {
-                    rtc.real_time_source.set_time(timestamp.into());
+                    rtc.set_clock_time(timestamp.into());
                     rtc.sync_clock_to_cmos();
                     assert_eq!(
                         rtc.calculate_alarm_duration(),
@@ -1871,7 +1971,7 @@ mod tests {
         for status in [0x00, 0x02, 0x04, 0x06] {
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, status);
             let timestamp: jiff::Timestamp = "2026-01-01T12:00:00Z".parse().unwrap();
-            rtc.real_time_source.set_time(timestamp.into());
+            rtc.set_clock_time(timestamp.into());
             rtc.sync_clock_to_cmos();
             for invalid_field in 0..3 {
                 for (field, register) in [
@@ -1905,7 +2005,7 @@ mod tests {
         ] {
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, status);
             let timestamp: jiff::Timestamp = "2026-01-01T13:00:00Z".parse().unwrap();
-            rtc.real_time_source.set_time(timestamp.into());
+            rtc.set_clock_time(timestamp.into());
             rtc.sync_clock_to_cmos();
 
             for wildcard in 0xC0..=0xFF {
@@ -1964,5 +2064,117 @@ mod tests {
         assert_eq!(rtc.calculate_alarm_duration(), hms_to_duration(0, 0, 1));
 
         // TODO: test some more alarm scenarios
+    }
+
+    #[derive(Inspect)]
+    struct GatedClock {
+        time: Arc<Mutex<LocalClockTime>>,
+        #[inspect(skip)]
+        permits: mesh::Receiver<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl local_clock::LocalClock for GatedClock {
+        async fn get_time(&mut self) -> LocalClockTime {
+            self.permits.recv().await.unwrap();
+            *self.time.lock()
+        }
+
+        async fn set_time(&mut self, new_time: LocalClockTime) {
+            self.permits.recv().await.unwrap();
+            *self.time.lock() = new_time;
+        }
+    }
+
+    #[test]
+    fn deferred_rtc_io_and_stop() {
+        use futures::FutureExt;
+        use std::task::Context;
+        use std::task::Waker;
+        use vmcore::save_restore::SaveRestore;
+
+        let mut pool = pal_async::DefaultPool::new();
+        let driver = pool.driver();
+        let vm_time_keeper = vmcore::vmtime::VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let vm_time_source = pool
+            .run_until(vm_time_keeper.builder().build(&driver))
+            .unwrap();
+
+        let initial: jiff::Timestamp = "2026-05-06T12:34:56Z".parse().unwrap();
+        let clock_time = Arc::new(Mutex::new(initial.into()));
+        let (permits, permits_recv) = mesh::channel();
+        let mut rtc = Rtc::new(
+            Box::new(GatedClock {
+                time: clock_time.clone(),
+                permits: permits_recv,
+            }),
+            LineInterrupt::detached(),
+            &vm_time_source,
+            0x32,
+            None,
+            false,
+        );
+        set_binary(&mut rtc);
+
+        // Deferred read + queued ADDR write + queued DATA read preserve FIFO order.
+        rtc.io_write(RtcIoPort::ADDR.0, &[CmosReg::SECOND.0])
+            .unwrap();
+        let mut buf1 = [0u8; 1];
+        let IoResult::Defer(tok1) = rtc.io_read(RtcIoPort::DATA.0, &mut buf1) else {
+            panic!("expected deferred read");
+        };
+        let IoResult::Defer(tok_addr) = rtc.io_write(RtcIoPort::ADDR.0, &[CmosReg::MINUTE.0])
+        else {
+            panic!("expected queued addr write");
+        };
+        let mut buf2 = [0u8; 1];
+        let IoResult::Defer(tok2) = rtc.io_read(RtcIoPort::DATA.0, &mut buf2) else {
+            panic!("expected queued read");
+        };
+
+        permits.send(());
+        permits.send(());
+        rtc.poll_device(&mut Context::from_waker(Waker::noop()));
+        tok1.read_future(&mut buf1).now_or_never().unwrap().unwrap();
+        tok_addr.write_future().now_or_never().unwrap().unwrap();
+        tok2.read_future(&mut buf2).now_or_never().unwrap().unwrap();
+        assert_eq!((buf1[0], buf2[0]), (56, 34));
+
+        // Deferred RTC write (get_time + set_time) is drained cleanly by stop().
+        rtc.io_write(RtcIoPort::ADDR.0, &[CmosReg::SECOND.0])
+            .unwrap();
+        let IoResult::Defer(write_tok) = rtc.io_write(RtcIoPort::DATA.0, &[10]) else {
+            panic!("expected deferred write");
+        };
+        {
+            let mut stop_fut = std::pin::pin!(rtc.stop());
+            assert!(stop_fut.as_mut().now_or_never().is_none());
+            permits.send(());
+            assert!(stop_fut.as_mut().now_or_never().is_none());
+            permits.send(());
+            pool.run_until(stop_fut);
+        }
+        write_tok.write_future().now_or_never().unwrap().unwrap();
+        let expected: jiff::Timestamp = "2026-05-06T12:34:10Z".parse().unwrap();
+        assert_eq!(*clock_time.lock(), expected.into());
+
+        // restore() with alarm enabled defers arming rather than blocking.
+        permits.send(());
+        set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x26);
+        let saved = SaveRestore::save(&mut rtc).unwrap();
+        pool.run_until(rtc.reset());
+        SaveRestore::restore(&mut rtc, saved).unwrap();
+        let mut addr_buf = [0u8; 1];
+        let IoResult::Defer(addr_tok) = rtc.io_read(RtcIoPort::ADDR.0, &mut addr_buf) else {
+            panic!("expected restore alarm arming to be in flight");
+        };
+        permits.send(());
+        rtc.poll_device(&mut Context::from_waker(Waker::noop()));
+        addr_tok
+            .read_future(&mut addr_buf)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(rtc.inner().vmtime_alarm.get_timeout().is_some());
     }
 }

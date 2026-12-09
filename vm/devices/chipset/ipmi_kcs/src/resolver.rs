@@ -47,10 +47,12 @@ pub enum ResolveIpmiKcsError {
 
 struct WallClockAdapter(Box<dyn InspectableLocalClock>);
 
+#[async_trait]
 impl WallClock for WallClockAdapter {
-    fn unix_seconds(&mut self) -> i64 {
+    async fn unix_seconds(&mut self) -> i64 {
         self.0
             .get_time()
+            .await
             .as_millis_since_unix_epoch()
             .div_euclid(1000)
     }

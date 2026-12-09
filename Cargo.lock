@@ -4587,8 +4587,10 @@ dependencies = [
 name = "local_clock"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "inspect",
  "jiff",
+ "pal_async",
  "parking_lot",
 ]
 

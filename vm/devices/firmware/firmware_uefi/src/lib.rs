@@ -53,6 +53,7 @@ cfg_select! {
 use chipset_device::ChipsetDevice;
 use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
+use chipset_device::io::deferred::DeferredRunner;
 use chipset_device::io::deferred::DeferredToken;
 use chipset_device::io::deferred::DeferredWrite;
 use chipset_device::io::deferred::defer_write;
@@ -103,7 +104,7 @@ struct UefiDeviceServices {
     #[inspect(mut)]
     generation_id: service::generation_id::GenerationIdServices,
     #[inspect(mut)]
-    time: service::time::TimeServices,
+    time: DeferredRunner<service::time::TimeServices>,
     diagnostics: service::diagnostics::DiagnosticsServices,
 }
 
@@ -264,7 +265,7 @@ impl UefiDevice {
                     cfg.initial_generation_id,
                     generation_id_deps,
                 ),
-                time: service::time::TimeServices::new(time_source),
+                time: DeferredRunner::new(service::time::TimeServices::new(time_source)),
                 diagnostics: service::diagnostics::DiagnosticsServices::new(
                     cfg.diagnostics_log_level,
                 ),
@@ -323,19 +324,35 @@ impl UefiDevice {
                 // We set MTRRs across all processors at load time, so we don't need to do anything here.
             }
             UefiCommand::GET_TIME if self.command_set == UefiCommandSet::Aarch64 => {
-                if let Err(err) = self.get_time(data as u64) {
-                    tracelimit::error_ratelimited!(
-                        error = &err as &dyn std::error::Error,
-                        "failed to access memory for GET_TIME"
-                    );
+                let gm = self.gm.clone();
+                if let IoResult::Defer(token) =
+                    self.service.time.run_write(move |mut time| async move {
+                        if let Err(err) = time.handle_get_time(&gm, data.into()).await {
+                            tracelimit::error_ratelimited!(
+                                error = &err as &dyn std::error::Error,
+                                "failed to access memory for GET_TIME"
+                            );
+                        }
+                        time
+                    })
+                {
+                    return Some(token);
                 }
             }
             UefiCommand::SET_TIME if self.command_set == UefiCommandSet::Aarch64 => {
-                if let Err(err) = self.set_time(data as u64) {
-                    tracelimit::error_ratelimited!(
-                        error = &err as &dyn std::error::Error,
-                        "failed to access memory for SET_TIME"
-                    );
+                let gm = self.gm.clone();
+                if let IoResult::Defer(token) =
+                    self.service.time.run_write(move |mut time| async move {
+                        if let Err(err) = time.handle_set_time(&gm, data.into()).await {
+                            tracelimit::error_ratelimited!(
+                                error = &err as &dyn std::error::Error,
+                                "failed to access memory for SET_TIME"
+                            );
+                        }
+                        time
+                    })
+                {
+                    return Some(token);
                 }
             }
             UefiCommand::SET_EFI_DIAGNOSTICS_GPA => {
@@ -496,12 +513,14 @@ impl ChangeDeviceState for UefiDevice {
             .finish_timeout_action()
             .await;
         self.finish_nvram_commands().await;
+        self.service.time.finish().await;
     }
 
     async fn reset(&mut self) {
         self.address = 0;
 
         self.finish_nvram_commands().await;
+        self.service.time.finish().await;
         self.idle_nvram().reset();
         self.service.event_log.reset();
         self.service.uefi_watchdog.watchdog.reset();
@@ -528,6 +547,7 @@ impl PollDevice for UefiDevice {
     fn poll_device(&mut self, cx: &mut Context<'_>) {
         self.waker = Some(cx.waker().clone());
         self.poll_nvram(cx);
+        self.service.time.poll(cx);
 
         // Poll services
         self.service.uefi_watchdog.watchdog.poll(cx);
@@ -768,7 +788,7 @@ mod save_restore {
                 event_log: event_log.save()?,
                 watchdog: uefi_watchdog.save()?,
                 generation_id: generation_id.save()?,
-                time: time.save()?,
+                time: time.expect_idle().save()?,
                 diagnostics: diagnostics.save()?,
             })
         }
@@ -791,7 +811,7 @@ mod save_restore {
             self.service.event_log.restore(event_log)?;
             self.service.uefi_watchdog.restore(watchdog)?;
             self.service.generation_id.restore(generation_id)?;
-            self.service.time.restore(time)?;
+            self.service.time.expect_idle().restore(time)?;
             self.service.diagnostics.restore(diagnostics)?;
 
             Ok(())
@@ -988,9 +1008,9 @@ mod tests {
                         notify_interrupt: vmcore::line_interrupt::LineInterrupt::detached(),
                     },
                 ),
-                time: service::time::TimeServices::new(
-                    Box::new(local_clock::MockLocalClock::new()),
-                ),
+                time: DeferredRunner::new(service::time::TimeServices::new(Box::new(
+                    local_clock::MockLocalClock::new(),
+                ))),
                 diagnostics: service::diagnostics::DiagnosticsServices::new(
                     LogLevel::make_default(),
                 ),
@@ -1246,5 +1266,124 @@ mod tests {
         assert_eq!(status(&gm, first), EfiStatus::SUCCESS);
         assert_eq!(status(&gm, second), EfiStatus::SUCCESS);
         assert_eq!(*writes.lock(), [vec![1], vec![2]]);
+    }
+
+    #[derive(Inspect)]
+    struct GatedClock {
+        time: Arc<Mutex<local_clock::LocalClockTime>>,
+        #[inspect(skip)]
+        permits: mesh::Receiver<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl local_clock::LocalClock for GatedClock {
+        async fn get_time(&mut self) -> local_clock::LocalClockTime {
+            self.permits.recv().await.unwrap();
+            *self.time.lock()
+        }
+
+        async fn set_time(&mut self, new_time: local_clock::LocalClockTime) {
+            self.permits.recv().await.unwrap();
+            *self.time.lock() = new_time;
+        }
+    }
+
+    #[async_test]
+    async fn time_commands_defer_queue_and_finish_on_stop(driver: DefaultDriver) {
+        use uefi_specs::hyperv::time::VmEfiTime;
+        use uefi_specs::uefi::time::EfiDaylight;
+        use uefi_specs::uefi::time::EfiTimezone;
+
+        let TestDevice {
+            mut dev,
+            gm,
+            permits: _,
+            writes: _,
+            _keeper,
+        } = test_device(&driver, true).await;
+        let (clock_permits, clock_permits_recv) = mesh::channel();
+        dev.command_set = UefiCommandSet::Aarch64;
+        dev.service.time =
+            DeferredRunner::new(service::time::TimeServices::new(Box::new(GatedClock {
+                time: Arc::new(Mutex::new(
+                    local_clock::LocalClockTime::from_millis_since_unix_epoch(0),
+                )),
+                permits: clock_permits_recv,
+            })));
+        dev.poll_device(&mut Context::from_waker(Waker::noop()));
+
+        let base = MMIO_RANGE_BEGIN;
+        let (set_gpa, get_gpa) = (0x1000u64, 0x2000u64);
+        let expected_time = EFI_TIME {
+            year: 2026,
+            month: 7,
+            day: 8,
+            hour: 9,
+            minute: 10,
+            second: 11,
+            pad1: 0,
+            nanosecond: 0,
+            timezone: EfiTimezone(-480),
+            daylight: EfiDaylight::new().with_adjust_daylight(true),
+            pad2: 0,
+        };
+        gm.write_plain(
+            set_gpa,
+            &VmEfiTime {
+                status: EfiStatus::DEVICE_ERROR.into(),
+                time: expected_time,
+            },
+        )
+        .unwrap();
+        gm.write_plain(
+            get_gpa,
+            &VmEfiTime {
+                status: EfiStatus::DEVICE_ERROR.into(),
+                time: Default::default(),
+            },
+        )
+        .unwrap();
+
+        dev.mmio_write(
+            base + u64::from(REGISTER_ADDRESS),
+            &UefiCommand::SET_TIME.0.to_ne_bytes(),
+        )
+        .unwrap();
+        let IoResult::Defer(mut set_token) = dev.mmio_write(
+            base + u64::from(REGISTER_DATA),
+            &(set_gpa as u32).to_ne_bytes(),
+        ) else {
+            panic!("SET_TIME must defer when clock is pending");
+        };
+
+        dev.mmio_write(
+            base + u64::from(REGISTER_ADDRESS),
+            &UefiCommand::GET_TIME.0.to_ne_bytes(),
+        )
+        .unwrap();
+        let IoResult::Defer(get_token) = dev.mmio_write(
+            base + u64::from(REGISTER_DATA),
+            &(get_gpa as u32).to_ne_bytes(),
+        ) else {
+            panic!("GET_TIME must defer behind in-flight SET_TIME");
+        };
+
+        let mut stop = Box::pin(dev.stop());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(stop.as_mut().poll(&mut cx).is_pending());
+        assert!(set_token.poll_write(&mut cx).is_pending());
+
+        clock_permits.send(());
+        clock_permits.send(());
+        stop.await;
+        set_token.write_future().await.unwrap();
+        get_token.write_future().await.unwrap();
+
+        let set_result = gm.read_plain::<VmEfiTime>(set_gpa).unwrap();
+        let get_result = gm.read_plain::<VmEfiTime>(get_gpa).unwrap();
+        let actual_time = get_result.time;
+        assert_eq!(EfiStatus::from(set_result.status), EfiStatus::SUCCESS);
+        assert_eq!(EfiStatus::from(get_result.status), EfiStatus::SUCCESS);
+        assert_eq!(actual_time, expected_time);
     }
 }

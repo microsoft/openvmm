@@ -30,7 +30,7 @@ register_static_resolvers! {
 }
 
 pub struct EmuplatServicing {
-    pub rtc_local_clock: local_clock::ArcMutexUnderhillLocalClock,
+    pub rtc_local_clock: local_clock::ArcUnderhillLocalClock,
     pub get_backed_adjust_gpa_range:
         Option<Arc<Mutex<i440bx_host_pci_bridge::GetBackedAdjustGpaRange>>>,
     pub netvsp_state: Vec<netvsp::RuntimeSavedState>,
@@ -48,7 +48,7 @@ impl EmuplatServicing {
     pub async fn save(&mut self) -> Result<EmuplatSavedState, SaveError> {
         self.flush().await?;
         Ok(EmuplatSavedState {
-            rtc_local_clock: self.rtc_local_clock.0.lock().save()?,
+            rtc_local_clock: self.rtc_local_clock.save()?,
             get_backed_adjust_gpa_range: {
                 self.get_backed_adjust_gpa_range
                     .as_ref()

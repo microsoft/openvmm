@@ -8,6 +8,7 @@ use crate::KCS_MESSAGE_MAX;
 use crate::protocol::completion;
 use crate::protocol::invalid_length;
 use crate::protocol::write_response;
+use inspect::Inspect;
 use ipmi_protocol::AddSelEntryRequest;
 use ipmi_protocol::AddSelEntryResponse;
 use ipmi_protocol::CLEAR_SEL_ERASE_COMPLETE;
@@ -48,13 +49,19 @@ const SEL_FORWARD_LIMIT: u32 = 256;
 /// First SEL record type whose bytes 3..16 are OEM payload with no timestamp.
 const SEL_RECORD_TYPE_OEM_NON_TIMESTAMPED: u8 = 0xe0;
 
-#[derive(Default)]
+#[derive(Default, Inspect)]
 pub(crate) struct SelState {
+    #[inspect(rename = "sel_records", with = "Vec::len")]
     pub(crate) records: Vec<SelRecord>,
+    #[inspect(skip)]
     pub(crate) next_record_id: u16,
+    #[inspect(skip)]
     pub(crate) reservation_id: u16,
+    #[inspect(rename = "sel_time_offset_seconds")]
     pub(crate) time_offset_seconds: i64,
+    #[inspect(skip)]
     pub(crate) last_addition_timestamp: u32,
+    #[inspect(skip)]
     pub(crate) last_erase_timestamp: u32,
 }
 
@@ -99,7 +106,7 @@ impl RateLimiter {
 
 impl IpmiKcs {
     /// Dispatches an IPMI storage command implemented by the SEL.
-    pub(crate) fn handle_sel_command(
+    pub(crate) async fn handle_sel_command(
         &mut self,
         command: u8,
         data: &[u8],
@@ -109,10 +116,10 @@ impl IpmiKcs {
             COMMAND_GET_SEL_INFO => self.get_sel_info(out),
             COMMAND_RESERVE_SEL => self.reserve_sel(out),
             COMMAND_GET_SEL_ENTRY => self.get_sel_entry(data, out),
-            COMMAND_ADD_SEL_ENTRY => self.add_sel_entry(data, out),
-            COMMAND_CLEAR_SEL => self.clear_sel(data, out),
-            COMMAND_GET_SEL_TIME => self.get_sel_time(out),
-            COMMAND_SET_SEL_TIME => self.set_sel_time(data, out),
+            COMMAND_ADD_SEL_ENTRY => self.add_sel_entry(data, out).await,
+            COMMAND_CLEAR_SEL => self.clear_sel(data, out).await,
+            COMMAND_GET_SEL_TIME => self.get_sel_time(out).await,
+            COMMAND_SET_SEL_TIME => self.set_sel_time(data, out).await,
             _ => completion(out, COMPLETION_INVALID_COMMAND),
         }
     }
@@ -190,7 +197,7 @@ impl IpmiKcs {
         header_len + bytes.len()
     }
 
-    fn add_sel_entry(&mut self, data: &[u8], out: &mut [u8; KCS_MESSAGE_MAX]) -> usize {
+    async fn add_sel_entry(&mut self, data: &[u8], out: &mut [u8; KCS_MESSAGE_MAX]) -> usize {
         let Ok((request, _)) = AddSelEntryRequest::read_from_prefix(data) else {
             return invalid_length(out);
         };
@@ -203,7 +210,7 @@ impl IpmiKcs {
         let Some(record_id) = self.allocate_record_id() else {
             return completion(out, COMPLETION_SEL_FULL);
         };
-        let wall_seconds = self.clock.unix_seconds();
+        let wall_seconds = self.clock.unix_seconds().await;
         let timestamp = adjusted_timestamp(wall_seconds, self.sel.time_offset_seconds);
         record[0..2].copy_from_slice(&record_id.to_le_bytes());
         // OEM non-timestamped records carry payload in the timestamp bytes.
@@ -239,7 +246,7 @@ impl IpmiKcs {
         )
     }
 
-    fn clear_sel(&mut self, data: &[u8], out: &mut [u8; KCS_MESSAGE_MAX]) -> usize {
+    async fn clear_sel(&mut self, data: &[u8], out: &mut [u8; KCS_MESSAGE_MAX]) -> usize {
         let Ok((request, _)) = ClearSelRequest::read_from_prefix(data) else {
             return invalid_length(out);
         };
@@ -251,10 +258,10 @@ impl IpmiKcs {
 
         match request.operation {
             CLEAR_SEL_INITIATE_ERASE => {
+                let wall_seconds = self.clock.unix_seconds().await;
                 self.sel.records.clear();
                 self.sel.next_record_id = 1;
                 self.sel.last_addition_timestamp = 0;
-                let wall_seconds = self.clock.unix_seconds();
                 self.sel.last_erase_timestamp =
                     adjusted_timestamp(wall_seconds, self.sel.time_offset_seconds);
             }
@@ -271,8 +278,8 @@ impl IpmiKcs {
         )
     }
 
-    fn get_sel_time(&mut self, out: &mut [u8; KCS_MESSAGE_MAX]) -> usize {
-        let wall_seconds = self.clock.unix_seconds();
+    async fn get_sel_time(&mut self, out: &mut [u8; KCS_MESSAGE_MAX]) -> usize {
+        let wall_seconds = self.clock.unix_seconds().await;
         write_response(
             out,
             &GetSelTimeResponse {
@@ -285,13 +292,13 @@ impl IpmiKcs {
         )
     }
 
-    fn set_sel_time(&mut self, data: &[u8], out: &mut [u8; KCS_MESSAGE_MAX]) -> usize {
+    async fn set_sel_time(&mut self, data: &[u8], out: &mut [u8; KCS_MESSAGE_MAX]) -> usize {
         let Ok((request, _)) = SetSelTimeRequest::read_from_prefix(data) else {
             return invalid_length(out);
         };
 
         let requested = i64::from(request.timestamp.get());
-        self.sel.time_offset_seconds = requested.saturating_sub(self.clock.unix_seconds());
+        self.sel.time_offset_seconds = requested.saturating_sub(self.clock.unix_seconds().await);
         completion(out, COMPLETION_SUCCESS)
     }
 
