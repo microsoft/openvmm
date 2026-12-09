@@ -18,6 +18,9 @@ on:
     paths-ignore:
     - Guide/**
     - petri/logview/**
+  schedule:
+  - cron: 0 19 1 * *
+    timezone: America/Los_Angeles
 jobs:
   job0:
     name: xtask fmt (windows)
