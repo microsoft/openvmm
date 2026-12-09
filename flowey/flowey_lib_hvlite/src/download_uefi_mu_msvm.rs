@@ -104,7 +104,7 @@ impl FlowNodeWithConfig for Node {
 
         for (arch, out_vars) in reqs {
             let file_name = match arch {
-                CommonArch::X86_64 => "firmware-RELEASE-X64-CLANGPDB.tar.gz",
+                CommonArch::X86_64 => "firmware-RELEASE-X64-CLANGPDB-legacy.tar.gz",
                 CommonArch::Aarch64 => "firmware-RELEASE-AARCH64-CLANGPDB.tar.gz",
             };
 

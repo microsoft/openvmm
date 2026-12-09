@@ -2,14 +2,14 @@
 
 let
   # Allow explicit override of architecture, otherwise derive from host system
-  # Both architectures use the Patina core with CLANGPDB
-  archToolchain = if targetArch == "x86_64" then "X64-CLANGPDB"
+  # Both architectures use CLANGPDB; x64 uses the legacy C core
+  archToolchain = if targetArch == "x86_64" then "X64-CLANGPDB-legacy"
          else if targetArch == "aarch64" then "AARCH64-CLANGPDB"
          else if system == "aarch64-linux" then "AARCH64-CLANGPDB"
-         else "X64-CLANGPDB";
+         else "X64-CLANGPDB-legacy";
   hash = {
     "AARCH64-CLANGPDB" = "sha256-2RJdBTkF2kUEGANoaTWQHwRckNsEbZVURTN737XMhXc=";
-    "X64-CLANGPDB" = "sha256-Z0IX8ZeLsN/YdVyvkBqdJiFns2JParkV81oyoLc+CV8=";
+    "X64-CLANGPDB-legacy" = "sha256-ebK5aweBETJav2OFzG/M9UrexGCRu7G4Z/u+SrfPN30=";
   }.${archToolchain};
 
 in stdenv.mkDerivation rec {
