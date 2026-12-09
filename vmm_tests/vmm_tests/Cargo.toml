@@ -94,7 +94,9 @@ virt_mshv.workspace = true
 der.workspace = true
 disk_vhdmp.workspace = true
 igvm = { workspace = true, features = ["corim"] }
+igvm_defs.workspace = true
 openhcl_attestation_protocol.workspace = true
+resource_dll_parser.workspace = true
 sha2.workspace = true
 virt_whp.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Security"] }

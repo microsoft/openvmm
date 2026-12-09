@@ -247,6 +247,22 @@ pub enum TestRequirement {
 }
 
 impl TestRequirement {
+    /// Require an AMD Milan or Genoa host.
+    pub fn amd_milan_or_genoa() -> Self {
+        Self::Vendor(Vendor::Amd).and(Self::HostCapability(|| {
+            cfg_select! {
+                // xtask-fmt allow-target-arch cpu-intrinsic
+                target_arch = "x86_64" => {
+                    let version = safe_intrinsics::cpuid(
+                        x86defs::cpuid::CpuidFunction::VersionAndFeatures.0, 0,
+                    );
+                    is_milan_or_genoa(version.eax)
+                }
+                _ => false,
+            }
+        }))
+    }
+
     /// Combine this requirement with another requirement using logical AND.
     pub fn and(self, other: TestRequirement) -> TestRequirement {
         TestRequirement::And(Box::new(self), Box::new(other))
@@ -296,6 +312,19 @@ impl TestRequirement {
             TestRequirement::Any => true,
         }
     }
+}
+
+// xtask-fmt allow-target-arch cpu-intrinsic
+#[cfg(target_arch = "x86_64")]
+fn is_milan_or_genoa(signature: u32) -> bool {
+    use x86defs::snp::SNP_CPUID_FAMILY_MILAN_GENOA;
+    use x86defs::snp::SNP_CPUID_MODELS_MILAN_GENOA;
+
+    let version = x86defs::cpuid::VersionAndFeaturesEax::from(signature);
+    version.processor_family() == 0xf
+        && 0xf + u32::from(version.extended_family()) == u32::from(SNP_CPUID_FAMILY_MILAN_GENOA)
+        && SNP_CPUID_MODELS_MILAN_GENOA
+            .contains(&((version.extended_model() << 4 | version.processor_model()) as u8))
 }
 
 /// Returns the canonical runtime name for a known capability.
@@ -410,6 +439,16 @@ pub fn can_run_test_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // xtask-fmt allow-target-arch cpu-intrinsic
+    #[cfg(target_arch = "x86_64")]
+    #[test_with_tracing::test]
+    fn milan_or_genoa_host_models() {
+        assert!(is_milan_or_genoa(0x00a0_0f11)); // Milan
+        assert!(is_milan_or_genoa(0x00a1_0f11)); // Genoa
+        assert!(!is_milan_or_genoa(0x00b0_0f21)); // Turin
+        assert!(!is_milan_or_genoa(0x00a6_0f12)); // Same family, different model
+    }
 
     fn host_context(openvmm_hypervisor: OpenVmmHypervisor) -> HostContext {
         HostContext {

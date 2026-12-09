@@ -71,7 +71,9 @@ mod tests {
             PetriVmArtifacts {
                 backend: OpenVmmPetriBackend::from_binary("unused-openvmm".into()),
                 firmware: Firmware::Uefi {
-                    uefi_firmware: ResolvedArtifact::from_local_path(firmware.to_path_buf()),
+                    uefi_firmware: crate::UefiFirmware::File(ResolvedArtifact::from_local_path(
+                        firmware.to_path_buf(),
+                    )),
                     guest,
                     uefi_config: UefiConfig {
                         disable_frontpage: false,

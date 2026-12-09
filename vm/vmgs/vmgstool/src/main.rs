@@ -2226,7 +2226,6 @@ mod tests {
             .await
             .unwrap();
 
-        // A missing resource must leave file 8 intact
         let result = vmgs_file_copy_igvmfile(&path, &dll, true, ResourceCode::OpenHcl).await;
         assert!(matches!(result, Err(Error::IgvmFile(_))));
         assert_eq!(read_guest_firmware(&path).await, b"legacy SNP");

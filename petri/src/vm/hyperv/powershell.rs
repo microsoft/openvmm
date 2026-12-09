@@ -513,6 +513,8 @@ impl HyperVNewCustomVMArgs {
             todo!("custom VTL2 base address type not yet supported for Hyper-V")
         }
 
+        let has_paravisor = properties.is_openhcl
+            || (properties.is_isolated && !firmware.is_isolated_without_paravisor());
         Ok(HyperVNewCustomVMArgs {
             name: make_vm_safe_name(name),
             generation: Some(if properties.is_pcat {
@@ -532,16 +534,16 @@ impl HyperVNewCustomVMArgs {
                     .as_ref()
                     .map(|c| c.no_persistent_secrets)
                     .unwrap_or(false);
-                if no_persistent_secrets && !properties.is_openhcl {
+                if no_persistent_secrets && !has_paravisor {
                     anyhow::bail!("no persistent secrets requires an hcl");
                 }
-                properties.is_openhcl.then_some(if no_persistent_secrets {
+                has_paravisor.then_some(if no_persistent_secrets {
                     HyperVGuestStateIsolationMode::NoPersistentSecrets
                 } else {
                     HyperVGuestStateIsolationMode::Default
                 })
             },
-            guest_state_lifetime: properties.is_openhcl.then_some(match &vmgs {
+            guest_state_lifetime: has_paravisor.then_some(match &vmgs {
                 PetriVmgsResource::Disk(_) => HyperVGuestStateLifetime::Default,
                 PetriVmgsResource::ReprovisionOnFailure(_) => {
                     HyperVGuestStateLifetime::ReprovisionOnFailure
@@ -1802,6 +1804,32 @@ define_winevents!(
         pub const MSVM_START_VTL0_REQUEST_ERROR: u32 = 18620;
     )
 );
+
+pub(super) async fn verify_igvm_loaded_from_vmgs(
+    vmid: &Guid,
+    start_time: &Timestamp,
+) -> anyhow::Result<()> {
+    // Check event 1820  worker messages for proof that the IGVM was loaded from VMGS
+    let events = run_get_winevent(
+        &[HYPERV_WORKER_OPERATIONAL_TABLE],
+        &["Microsoft-Windows-Hyper-V-Worker"],
+        Some(start_time),
+        Some(&vmid.to_string()),
+        &[1820],
+    )
+    .await?;
+    let source = events
+        .iter()
+        .rev()
+        .filter_map(|e| e.properties.first())
+        .find(|message| message.starts_with("Loading IGVM file "))
+        .with_context(|| format!("no IGVM source event for VM {vmid} since {start_time}"))?;
+    anyhow::ensure!(
+        source == "Loading IGVM file from VMGS file.",
+        "VM {vmid} did not load its IGVM from VMGS: {source}"
+    );
+    Ok(())
+}
 
 /// Get Hyper-V event logs for a VM
 pub async fn hyperv_event_logs(vmid: Option<&Guid>, start_time: &Timestamp) -> Vec<WinEvent> {

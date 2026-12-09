@@ -82,6 +82,13 @@ pub struct HyperVPetriRuntime {
     properties: PetriVmProperties,
 }
 
+impl HyperVPetriRuntime {
+    /// Check the worker's IGVM source for the current boot of the VM.
+    pub async fn verify_igvm_loaded_from_vmgs(&self) -> anyhow::Result<()> {
+        powershell::verify_igvm_loaded_from_vmgs(self.vm.vmid(), self.vm.last_boot_time()).await
+    }
+}
+
 #[async_trait]
 impl PetriVmmBackend for HyperVPetriBackend {
     type VmmConfig = ();

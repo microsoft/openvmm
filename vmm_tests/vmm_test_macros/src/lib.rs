@@ -41,7 +41,7 @@ struct ResolvedConfig {
     extra_deps: Vec<Path>,
     unstable: Option<Unstable>,
     ignored: Option<String>,
-    requires_host_vendor: Option<HostVendor>,
+    requires_host_cpu: Option<HostCpu>,
     requires_capabilities: Vec<&'static str>,
 }
 
@@ -127,13 +127,11 @@ enum Vmm {
     Qemu,
 }
 
-/// Host CPU vendor that a test can be restricted to via macro overrides.
-///
-/// When set, the test is marked ignored at runtime on hosts whose vendor
-/// does not match (e.g. an `amd`-gated test is skipped on Intel hosts).
+/// Host CPU requirement selected by a test-wide override.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HostVendor {
+enum HostCpu {
     Amd,
+    AmdMilanOrGenoa,
     Intel,
 }
 
@@ -142,9 +140,26 @@ enum Firmware {
     LinuxDirectBzImage,
     Pcat(PcatGuest),
     Uefi(UefiGuest),
+    LegacyHclUefi(IsolationType, UefiGuest),
     OpenhclLinuxDirect,
     OpenhclPcat(PcatGuest),
     OpenhclUefi(FirmwareOptions, UefiGuest),
+}
+
+impl Firmware {
+    fn isolation(&self) -> Option<&IsolationType> {
+        match self {
+            Self::LegacyHclUefi(isolation, _) => Some(isolation),
+            Self::LinuxDirect(options) | Self::OpenhclUefi(options, _) => {
+                options.isolation.as_ref()
+            }
+            Self::LinuxDirectBzImage
+            | Self::Pcat(_)
+            | Self::Uefi(_)
+            | Self::OpenhclLinuxDirect
+            | Self::OpenhclPcat(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -219,6 +234,7 @@ impl ResolvedConfig {
             Firmware::LinuxDirectBzImage => "linux_bzimage",
             Firmware::Pcat(_) => "pcat",
             Firmware::Uefi(_) => "uefi",
+            Firmware::LegacyHclUefi(..) => "legacy_hcl_uefi",
             Firmware::OpenhclLinuxDirect => "openhcl_linux",
             Firmware::OpenhclPcat(..) => "openhcl_pcat",
             Firmware::OpenhclUefi(..) => "openhcl_uefi",
@@ -229,16 +245,9 @@ impl ResolvedConfig {
             | Firmware::LinuxDirectBzImage
             | Firmware::OpenhclLinuxDirect => None,
             Firmware::Pcat(guest) | Firmware::OpenhclPcat(guest) => Some(guest.name_prefix()),
-            Firmware::Uefi(guest) | Firmware::OpenhclUefi(_, guest) => guest.name_prefix(),
-        };
-
-        let options_prefix = match &self.firmware {
-            Firmware::LinuxDirectBzImage
-            | Firmware::Pcat(_)
-            | Firmware::Uefi(_)
-            | Firmware::OpenhclLinuxDirect
-            | Firmware::OpenhclPcat(_) => None,
-            Firmware::LinuxDirect(opt) | Firmware::OpenhclUefi(opt, _) => opt.name_prefix(),
+            Firmware::Uefi(guest)
+            | Firmware::LegacyHclUefi(_, guest)
+            | Firmware::OpenhclUefi(_, guest) => guest.name_prefix(),
         };
 
         let mut name_prefix = format!("{}_{}_{}", vmm_prefix, firmware_prefix, arch_prefix);
@@ -246,9 +255,9 @@ impl ResolvedConfig {
             name_prefix.push('_');
             name_prefix.push_str(&guest_prefix);
         }
-        if let Some(options_prefix) = options_prefix {
+        if let Some(isolation) = self.firmware.isolation() {
             name_prefix.push('_');
-            name_prefix.push_str(&options_prefix);
+            name_prefix.push_str(isolation.name());
         }
 
         name_prefix
@@ -331,6 +340,9 @@ impl ToTokens for FirmwareAndArch {
             }
             Firmware::Uefi(guest) => {
                 quote!(::petri::Firmware::uefi(resolver, #arch, #guest))
+            }
+            Firmware::LegacyHclUefi(isolation, guest) => {
+                quote!(::petri::Firmware::legacy_hcl_uefi(#guest, #isolation))
             }
             Firmware::OpenhclLinuxDirect => {
                 quote!(::petri::Firmware::openhcl_linux_direct(resolver, #arch))
@@ -455,7 +467,7 @@ struct ParsedOverrides {
     unstable: Option<Unstable>,
     ignored: Option<String>,
     with_vtl0_pipette: bool,
-    requires_host_vendor: Option<HostVendor>,
+    requires_host_cpu: Option<HostCpu>,
     requires_capabilities: Vec<&'static str>,
 }
 
@@ -466,34 +478,28 @@ impl ParsedOverrides {
             unstable: None,
             ignored: None,
             with_vtl0_pipette: true,
-            requires_host_vendor: None,
+            requires_host_cpu: None,
             requires_capabilities: Vec::new(),
         }
     }
 
     fn apply_ident(&mut self, ident: &Ident) -> syn::Result<()> {
-        let ident_string = ident.to_string();
         let conflict_err = || Err(Error::new(ident.span(), "conflicting override"));
-        match ident_string.as_str() {
+        let cpu = match ident.to_string().as_str() {
             "noagent" => {
                 if !self.with_vtl0_pipette {
                     return conflict_err();
                 }
                 self.with_vtl0_pipette = false;
+                return Ok(());
             }
-            "amd" => {
-                if self.requires_host_vendor.is_some() {
-                    return conflict_err();
-                }
-                self.requires_host_vendor = Some(HostVendor::Amd);
-            }
-            "intel" => {
-                if self.requires_host_vendor.is_some() {
-                    return conflict_err();
-                }
-                self.requires_host_vendor = Some(HostVendor::Intel);
-            }
+            "amd" => HostCpu::Amd,
+            "amd_milan_or_genoa" => HostCpu::AmdMilanOrGenoa,
+            "intel" => HostCpu::Intel,
             _ => return Err(Error::new(ident.span(), "unrecognized vmm test override")),
+        };
+        if self.requires_host_cpu.replace(cpu).is_some() {
+            return conflict_err();
         }
         Ok(())
     }
@@ -566,7 +572,7 @@ impl Config {
             // dominates at runtime (the test is skipped).
             unstable: self.unstable.or_else(|| overrides.unstable.clone()),
             ignored: self.ignored.or_else(|| overrides.ignored.clone()),
-            requires_host_vendor: overrides.requires_host_vendor,
+            requires_host_cpu: overrides.requires_host_cpu,
             requires_capabilities: overrides.requires_capabilities.clone(),
         };
         if config.vmm != Vmm::OpenVmm
@@ -595,6 +601,9 @@ impl Config {
                 reason: HYPERV_VBS_UNSTABLE_REASON.to_string(),
                 on: None,
             });
+        }
+        if matches!(&config.firmware, Firmware::LegacyHclUefi(..)) && config.vmm != Vmm::HyperV {
+            return Err(Error::new(self.span, "legacy HCL requires Hyper-V"));
         }
         if matches!(&config.firmware, Firmware::Uefi(UefiGuest::Mshv)) {
             if config.vmm != Vmm::OpenVmm {
@@ -703,7 +712,11 @@ fn validate_firmware(config: &Config) -> syn::Result<()> {
         Firmware::OpenhclUefi(_, UefiGuest::Mshv) => {
             return Err(Error::new(config.span, "mshv does not support OpenHCL"));
         }
-        Firmware::Uefi(UefiGuest::Vhd(ImageInfo { arch, .. })) => {
+        Firmware::LegacyHclUefi(_, UefiGuest::Mshv) => {
+            return Err(Error::new(config.span, "mshv does not support legacy HCL"));
+        }
+        Firmware::Uefi(UefiGuest::Vhd(ImageInfo { arch, .. }))
+        | Firmware::LegacyHclUefi(_, UefiGuest::Vhd(ImageInfo { arch, .. })) => {
             if config.arch != arch {
                 return Err(Error::new(
                     config.span,
@@ -820,6 +833,18 @@ fn parse_config(input: ParseStream<'_>, word: Ident) -> syn::Result<Config> {
             MachineArch::X86_64,
             Firmware::Uefi(parse_uefi_guest(input)?),
         ),
+        "legacy_hcl_uefi_x64" => (
+            MachineArch::X86_64,
+            Firmware::LegacyHclUefi(
+                parse_hcl_uefi_options(input)?.isolation.ok_or_else(|| {
+                    Error::new(
+                        word.span(),
+                        "specify the guest isolation type for legacy HCL",
+                    )
+                })?,
+                parse_uefi_guest(input)?,
+            ),
+        ),
         "uefi_aarch64" => (
             MachineArch::Aarch64,
             Firmware::Uefi(parse_uefi_guest(input)?),
@@ -830,11 +855,11 @@ fn parse_config(input: ParseStream<'_>, word: Ident) -> syn::Result<Config> {
         ),
         "openhcl_uefi_x64" => (
             MachineArch::X86_64,
-            Firmware::OpenhclUefi(parse_openhcl_uefi_options(input)?, parse_uefi_guest(input)?),
+            Firmware::OpenhclUefi(parse_hcl_uefi_options(input)?, parse_uefi_guest(input)?),
         ),
         "openhcl_uefi_aarch64" => (
             MachineArch::Aarch64,
-            Firmware::OpenhclUefi(parse_openhcl_uefi_options(input)?, parse_uefi_guest(input)?),
+            Firmware::OpenhclUefi(parse_hcl_uefi_options(input)?, parse_uefi_guest(input)?),
         ),
         "openhcl_linux_direct_aarch64" | "pcat_aarch64" => {
             return Err(Error::new(
@@ -1016,20 +1041,20 @@ fn parse_iso(input: ParseStream<'_>) -> syn::Result<ImageInfo> {
     })
 }
 
-impl FirmwareOptions {
-    fn name_prefix(&self) -> Option<String> {
-        let mut prefix = String::new();
-        if let Some(isolation) = &self.isolation {
-            prefix.push_str(match isolation {
-                IsolationType::Vbs => "vbs",
-                IsolationType::Snp => "snp",
-                IsolationType::Tdx => "tdx",
-            });
+impl IsolationType {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Vbs => "vbs",
+            Self::Snp => "snp",
+            Self::Tdx => "tdx",
         }
-        if prefix.is_empty() {
-            None
-        } else {
-            Some(prefix)
+    }
+
+    fn variant(&self) -> TokenStream {
+        match self {
+            Self::Vbs => quote!(Vbs),
+            Self::Snp => quote!(Snp),
+            Self::Tdx => quote!(Tdx),
         }
     }
 }
@@ -1068,15 +1093,12 @@ impl Parse for FirmwareOptions {
 
 impl ToTokens for IsolationType {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        tokens.extend(match self {
-            IsolationType::Vbs => quote!(petri::IsolationType::Vbs),
-            IsolationType::Snp => quote!(petri::IsolationType::Snp),
-            IsolationType::Tdx => quote!(petri::IsolationType::Tdx),
-        });
+        let variant = self.variant();
+        tokens.extend(quote!(::petri::IsolationType::#variant));
     }
 }
 
-fn parse_openhcl_uefi_options(input: ParseStream<'_>) -> syn::Result<FirmwareOptions> {
+fn parse_hcl_uefi_options(input: ParseStream<'_>) -> syn::Result<FirmwareOptions> {
     if input.peek(syn::token::Paren) {
         return Ok(Default::default());
     }
@@ -1247,6 +1269,7 @@ fn parse_nested(input: ParseStream<'_>) -> syn::Result<MaybeNestedConfig> {
 /// - `{vmm}_openhcl_linux_direct_{arch}`: Our provided Linux direct image with OpenHCL
 /// - `{vmm}_pcat_{arch}(<PCAT guest>)`: A Gen 1 configuration
 /// - `{vmm}_uefi_{arch}(<UEFI guest>)`: A Gen 2 configuration
+/// - `hyperv_legacy_hcl_uefi_x64[isolation](<UEFI guest>)`: A Gen 2 configuration with legacy HCL
 /// - `{vmm}_openhcl_pcat_{arch}(<PCAT guest>)`: A Gen 1 configuration with OpenHCL
 /// - `{vmm}_openhcl_uefi_{arch}[list,of,options](<UEFI guest>)`: A Gen 2 configuration with OpenHCL
 ///
@@ -1330,7 +1353,7 @@ pub fn vmm_test(
             unstable: None,
             ignored: None,
             with_vtl0_pipette: true,
-            requires_host_vendor: None,
+            requires_host_cpu: None,
             requires_capabilities: Vec::new(),
         },
     };
@@ -1406,7 +1429,7 @@ pub fn openvmm_test(
             unstable: None,
             ignored: None,
             with_vtl0_pipette: true,
-            requires_host_vendor: None,
+            requires_host_cpu: None,
             requires_capabilities: Vec::new(),
         },
     };
@@ -1430,7 +1453,7 @@ pub fn openvmm_test_no_agent(
             unstable: None,
             ignored: None,
             with_vtl0_pipette: false,
-            requires_host_vendor: None,
+            requires_host_cpu: None,
             requires_capabilities: Vec::new(),
         },
     };
@@ -1543,7 +1566,7 @@ fn make_vmm_test_config(
     let requirements = build_requirements(
         &config.firmware,
         config.vmm,
-        config.requires_host_vendor,
+        config.requires_host_cpu,
         &config.requires_capabilities,
     );
 
@@ -1624,58 +1647,32 @@ fn make_vmm_test_config(
 fn build_requirements(
     firmware: &Firmware,
     resolved_vmm: Vmm,
-    requires_host_vendor: Option<HostVendor>,
+    requires_host_cpu: Option<HostCpu>,
     requires_capabilities: &[&'static str],
 ) -> TokenStream {
     let mut requirement_expr: TokenStream = quote!(::petri::requirements::TestRequirement::Any);
-    let mut is_vbs = false;
-    // Add isolation requirement if specified
-    if let Firmware::LinuxDirect(FirmwareOptions {
-        isolation: Some(isolation),
-    })
-    | Firmware::OpenhclUefi(
-        FirmwareOptions {
-            isolation: Some(isolation),
-        },
-        _,
-    ) = firmware
-    {
-        let isolation_requirement = match isolation {
-            IsolationType::Vbs => {
-                is_vbs = true;
-                quote!(::petri::requirements::TestRequirement::Isolation(
-                    ::petri::requirements::IsolationType::Vbs
-                ))
-            }
-            IsolationType::Snp => quote!(::petri::requirements::TestRequirement::Isolation(
-                ::petri::requirements::IsolationType::Snp
-            )),
-            IsolationType::Tdx => quote!(::petri::requirements::TestRequirement::Isolation(
-                ::petri::requirements::IsolationType::Tdx
-            )),
-        };
-
-        requirement_expr = quote!(#requirement_expr.and(#isolation_requirement));
+    if let Some(isolation) = firmware.isolation() {
+        let variant = isolation.variant();
+        requirement_expr = quote!(#requirement_expr.and(
+            ::petri::requirements::TestRequirement::Isolation(::petri::requirements::IsolationType::#variant)
+        ));
+        if resolved_vmm == Vmm::HyperV && matches!(isolation, IsolationType::Vbs) {
+            requirement_expr = quote!(#requirement_expr.and(
+                ::petri::requirements::TestRequirement::ExecutionEnvironment(
+                    ::petri::requirements::ExecutionEnvironment::Baremetal
+                )
+            ));
+        }
     }
 
-    let is_hyperv = resolved_vmm == Vmm::HyperV;
-
-    if is_hyperv && is_vbs {
-        requirement_expr = quote!(#requirement_expr.and(
-            ::petri::requirements::TestRequirement::ExecutionEnvironment(
-                ::petri::requirements::ExecutionEnvironment::Baremetal
-            )
-        ));
-    }
-
-    if let Some(vendor) = requires_host_vendor {
-        let vendor_tokens = match vendor {
-            HostVendor::Amd => quote!(::petri::requirements::Vendor::Amd),
-            HostVendor::Intel => quote!(::petri::requirements::Vendor::Intel),
+    if let Some(cpu) = requires_host_cpu {
+        let req = quote!(::petri::requirements::TestRequirement);
+        let requirement = match cpu {
+            HostCpu::Amd => quote!(#req::Vendor(::petri::requirements::Vendor::Amd)),
+            HostCpu::Intel => quote!(#req::Vendor(::petri::requirements::Vendor::Intel)),
+            HostCpu::AmdMilanOrGenoa => quote!(#req::amd_milan_or_genoa()),
         };
-        requirement_expr = quote!(#requirement_expr.and(
-            ::petri::requirements::TestRequirement::Vendor(#vendor_tokens)
-        ));
+        requirement_expr = quote!(#requirement_expr.and(#requirement));
     }
 
     for capability in requires_capabilities {
@@ -1712,6 +1709,27 @@ mod tests {
         let output = make_vmm_test(args, item)?;
         syn::parse2::<syn::File>(output.clone())?;
         Ok(output.to_string())
+    }
+
+    #[test]
+    fn legacy_hcl_isolation_is_independent_of_host_cpu() -> syn::Result<()> {
+        let cpu = quote!(::petri::requirements::TestRequirement::amd_milan_or_genoa()).to_string();
+
+        for (option, isolation) in [(quote!(snp), quote!(Snp)), (quote!(tdx), quote!(Tdx))] {
+            let config = quote!(configs(legacy_hcl_uefi_x64[#option](none)));
+            let output = expand(quote!(hyperv, #config))?;
+            let constructor = quote!(::petri::Firmware::legacy_hcl_uefi(
+                ::petri::UefiGuest::None, ::petri::IsolationType::#isolation
+            ));
+            let requirement = quote!(::petri::requirements::TestRequirement::Isolation(
+                ::petri::requirements::IsolationType::#isolation
+            ));
+            assert!(output.contains(&constructor.to_string()));
+            assert!(output.contains(&requirement.to_string()));
+            assert!(!output.contains(&cpu));
+            assert!(expand(quote!(hyperv, amd_milan_or_genoa, #config))?.contains(&cpu));
+        }
+        Ok(())
     }
 
     #[test]
