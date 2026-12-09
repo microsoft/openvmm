@@ -829,7 +829,7 @@ impl MeshInner {
                     mesh::payload::encode(Invitation {
                         node_name: name.clone(),
                         credentials,
-                        directory_handle: directory.as_raw_handle() as usize,
+                        directory_handle: directory.as_raw_handle().addr(),
                     }),
                 );
 
@@ -862,7 +862,7 @@ impl MeshInner {
                     let preparation = sandbox::prepare(
                         profile,
                         &sandbox::Identity::default(),
-                        &[sandbox::RawHandle(directory.as_raw_handle() as usize as u64)],
+                        &[sandbox::RawHandle(directory.as_raw_handle().addr() as u64)],
                     )
                     .context("failed to prepare sandboxed Mesh process")?;
                     builder
@@ -1068,6 +1068,22 @@ mod tests {
         args: Vec<String>,
         value: Option<String>,
         invitation_cleared: bool,
+        #[cfg(target_os = "linux")]
+        namespace_ids: Vec<String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn namespace_ids() -> Vec<String> {
+        ["user", "mnt", "ipc", "net"]
+            .into_iter()
+            .map(|name| {
+                std::fs::read_link(format!("/proc/self/ns/{name}"))
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
     }
 
     #[derive(MeshPayload)]
@@ -1131,6 +1147,8 @@ mod tests {
                 args: std::env::args().skip(1).collect(),
                 value: std::env::var(VALUE_ENV).ok(),
                 invitation_cleared: std::env::var_os(INVITATION_ENV_NAME).is_none(),
+                #[cfg(target_os = "linux")]
+                namespace_ids: namespace_ids(),
             });
             eprintln!("{STDERR_MARKER}");
             while let Some(request) = requests.next().await {
@@ -1236,35 +1254,44 @@ mod tests {
         );
     }
 
-    struct TestSandbox;
-
-    impl SandboxProfile for TestSandbox {
-        fn apply(&mut self, builder: &mut ProcessBuilder<'_>) {
-            #[cfg(unix)]
-            builder.env(VALUE_ENV, "sandbox-applied");
-            #[cfg(windows)]
-            builder.extend_env([(OsString::from(VALUE_ENV), OsString::from("sandbox-applied"))]);
-        }
-    }
-
-    // Test: Launch an explicit executable with a sandbox profile and no appended worker argument.
-    // Expected: The profile affects the actual child environment and the argument opt-out is honored.
+    // Test: Launch an explicit executable with no appended worker argument.
+    // Expected: The environment and argument opt-out reach the child.
     #[async_test]
-    async fn sandbox_and_explicit_executable_configuration_reach_the_child() {
-        let mesh = Mesh::new("sandbox-lifecycle".into()).unwrap();
+    async fn explicit_executable_configuration_reaches_the_child() {
+        let mesh = Mesh::new("explicit-executable".into()).unwrap();
         let host = launch(
             &mesh,
-            ProcessConfig::new_with_sandbox("sandbox-worker", Box::new(TestSandbox))
+            ProcessConfig::new("explicit-worker")
                 .process_name(std::env::current_exe().unwrap())
                 .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
+                .env([(OsString::from(VALUE_ENV), OsString::from("configured"))])
                 .skip_worker_arg(true),
         )
         .await;
-        assert_eq!(host.details.value.as_deref(), Some("sandbox-applied"));
+        assert_eq!(host.details.value.as_deref(), Some("configured"));
         assert_eq!(
             host.details.args,
             ["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"]
         );
+        assert_eq!(echo(&host, "explicit echo").await, "explicit echo");
+        drop(host);
+        mesh.shutdown().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    #[ignore = "requires user namespaces and UID/GID mapping permitted by host policy"]
+    async fn sandbox_launch_creates_private_namespaces() {
+        let mesh = Mesh::new("sandbox-lifecycle".into()).unwrap();
+        let host = launch(
+            &mesh,
+            ProcessConfig::new_with_sandbox("sandbox-worker", sandbox::Profile::deny_all().build())
+                .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"]),
+        )
+        .await;
+        for (parent, child) in namespace_ids().iter().zip(&host.details.namespace_ids) {
+            assert_ne!(parent, child);
+        }
         assert_eq!(echo(&host, "sandbox echo").await, "sandbox echo");
         drop(host);
         mesh.shutdown().await;

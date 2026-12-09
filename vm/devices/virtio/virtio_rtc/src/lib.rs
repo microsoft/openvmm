@@ -75,10 +75,6 @@ impl VirtioDevice for VirtioRtcDevice {
         }
     }
 
-    async fn read_registers_u32(&mut self, _offset: u16) -> u32 {
-        0
-    }
-
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
     async fn start_queue(

@@ -1651,10 +1651,19 @@ fn build_requirements(
     requires_capabilities: &[&'static str],
 ) -> TokenStream {
     let mut requirement_expr: TokenStream = quote!(::petri::requirements::TestRequirement::Any);
+    let vmm = match resolved_vmm {
+        Vmm::OpenVmm => quote!(::petri::requirements::VmmType::OpenVmm),
+        Vmm::HyperV => quote!(::petri::requirements::VmmType::HyperV),
+        Vmm::Qemu => quote!(::petri::requirements::VmmType::Qemu),
+    };
+
     if let Some(isolation) = firmware.isolation() {
         let variant = isolation.variant();
         requirement_expr = quote!(#requirement_expr.and(
-            ::petri::requirements::TestRequirement::Isolation(::petri::requirements::IsolationType::#variant)
+            ::petri::requirements::TestRequirement::Isolation {
+                isolation: ::petri::requirements::IsolationType::#variant,
+                vmm: #vmm,
+            }
         ));
         if resolved_vmm == Vmm::HyperV && matches!(isolation, IsolationType::Vbs) {
             requirement_expr = quote!(#requirement_expr.and(
@@ -1676,11 +1685,6 @@ fn build_requirements(
     }
 
     for capability in requires_capabilities {
-        let vmm = match resolved_vmm {
-            Vmm::OpenVmm => quote!(::petri::requirements::VmmType::OpenVmm),
-            Vmm::HyperV => quote!(::petri::requirements::VmmType::HyperV),
-            Vmm::Qemu => quote!(::petri::requirements::VmmType::Qemu),
-        };
         requirement_expr = quote!(#requirement_expr.and(
             ::petri::requirements::TestRequirement::RequiresCapability {
                 name: #capability,
@@ -1721,9 +1725,10 @@ mod tests {
             let constructor = quote!(::petri::Firmware::legacy_hcl_uefi(
                 ::petri::UefiGuest::None, ::petri::IsolationType::#isolation
             ));
-            let requirement = quote!(::petri::requirements::TestRequirement::Isolation(
-                ::petri::requirements::IsolationType::#isolation
-            ));
+            let requirement = quote!(::petri::requirements::TestRequirement::Isolation {
+                isolation: ::petri::requirements::IsolationType::#isolation,
+                vmm: ::petri::requirements::VmmType::HyperV,
+            });
             assert!(output.contains(&constructor.to_string()));
             assert!(output.contains(&requirement.to_string()));
             assert!(!output.contains(&cpu));

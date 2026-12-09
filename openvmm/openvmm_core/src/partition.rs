@@ -362,13 +362,9 @@ impl<T: 'static + MapVpciInterrupt + SignalMsi> VpciDevice for T {
     }
 }
 
+#[derive(InspectMut)]
+#[inspect(transparent(mut), bound = "T: InspectMut")]
 struct WrappedVp<'a, T>(&'a mut T);
-
-impl<T: InspectMut> InspectMut for WrappedVp<'_, T> {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        self.0.inspect_mut(req)
-    }
-}
 
 impl<T: Processor> Processor for WrappedVp<'_, T> {
     type StateAccess<'a>

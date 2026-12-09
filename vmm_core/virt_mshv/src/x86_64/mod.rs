@@ -437,6 +437,7 @@ impl MshvProtoPartition<'_> {
                 self.config.isolation.isolation_type(),
                 true,
             ),
+            clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: xsave_states,
                 supervisor_features: 0,
@@ -491,10 +492,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         self,
         config: PartitionConfig<'_>,
     ) -> Result<(Self::Partition, Vec<Self::ProcessorBinder>), Self::Error> {
-        validate_guest_memory_locking(
-            self.supports_guest_memory_locking(),
-            config.guest_memory,
-        )?;
+        validate_guest_memory_locking(self.supports_guest_memory_locking(), config.guest_memory)?;
         let snp_config = match &self.isolation {
             MshvProtoPartitionIsolation::None => None,
             MshvProtoPartitionIsolation::Snp { config, .. } => config.as_deref(),
@@ -594,6 +592,16 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                     self.caps_from_properties()?
                 }
             };
+            caps.clock_frequencies = Some(virt::x86::ClockFrequencies {
+                tsc_hz: self
+                    .vmfd
+                    .get_partition_property(HvPartitionPropertyCode::ProcessorClockFrequency.0)
+                    .map_err(|err| ErrorInner::GetPartitionProperty(err.into()))?,
+                apic_hz: self
+                    .vmfd
+                    .get_partition_property(HvPartitionPropertyCode::ApicFrequency.0)
+                    .map_err(|err| ErrorInner::GetPartitionProperty(err.into()))?,
+            });
             caps.hv1 = self.config.hv_config.is_some();
             caps.hv1_reference_tsc_page = hv1_reference_tsc_page_supported(
                 caps.hv1,

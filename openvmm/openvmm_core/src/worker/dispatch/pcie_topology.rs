@@ -10,6 +10,7 @@
 use cxl_spec::pci_registers::flex_bus_port_dvsec::CxlFlexBusPortDvsecCapability;
 use openvmm_defs::config::PciePortConfig;
 use openvmm_defs::config::PcieRootComplexConfig;
+use openvmm_defs::config::PcieSwitchConfig;
 use pci_core::spec::caps::acs::DEFAULT_ACS_CAP_MASK;
 use pci_core::spec::caps::pci_express::MaxEndEndTlpPrefixes;
 use pcie::GenericPciePortDefinition;
@@ -46,6 +47,25 @@ pub(super) fn build_port_definition(port_cfg: &PciePortConfig) -> GenericPciePor
         hotplug: port_cfg.hotplug,
         settings,
     }
+}
+
+pub(super) fn acpi_hotplug_port_count(
+    root_complexes: &[PcieRootComplexConfig],
+    switches: &[PcieSwitchConfig],
+) -> anyhow::Result<u32> {
+    anyhow::ensure!(
+        !switches
+            .iter()
+            .flat_map(|s| &s.ports)
+            .any(|p| p.acpi_hotplug),
+        "ACPI PCIe hotplug is only supported on root ports"
+    );
+    Ok(root_complexes
+        .iter()
+        .flat_map(|rc| &rc.ports)
+        .filter(|port| port.acpi_hotplug)
+        .count()
+        .try_into()?)
 }
 
 /// Validates that the configured PCIe root complexes form a consistent
@@ -90,6 +110,8 @@ pub(super) fn validate_pcie_root_complexes(
 mod tests {
     use super::*;
     use openvmm_defs::config::PcieMmioRangeConfig;
+    use test_with_tracing::test;
+
     fn rc(name: &str, segment: u16, start_bus: u8, end_bus: u8) -> PcieRootComplexConfig {
         PcieRootComplexConfig {
             index: 0,
@@ -129,5 +151,49 @@ mod tests {
     fn rejects_overlapping_ranges_on_same_segment() {
         let rcs = [rc("rc0", 0, 0, 4), rc("rc1", 0, 4, 8)];
         assert!(validate_pcie_root_complexes(&rcs).is_err());
+    }
+
+    fn acpi_port(name: &str) -> PciePortConfig {
+        PciePortConfig {
+            name: name.into(),
+            devfn: None,
+            hotplug: true,
+            acs_capabilities_supported: None,
+            cxl: false,
+            pasid: false,
+            acpi_hotplug: true,
+        }
+    }
+
+    #[test]
+    fn selects_only_the_acpi_root_port() {
+        let mut rcs = [rc("rc0", 0, 0, 4), rc("rc1", 0, 5, 9)];
+        rcs[0].ports.push(PciePortConfig {
+            acpi_hotplug: false,
+            ..acpi_port("rp0")
+        });
+        assert_eq!(acpi_hotplug_port_count(&rcs, &[]).unwrap(), 0);
+
+        rcs[1].ports.push(acpi_port("rp1"));
+        assert_eq!(acpi_hotplug_port_count(&rcs, &[]).unwrap(), 1);
+    }
+
+    #[test]
+    fn counts_acpi_root_ports_across_bridges() {
+        let mut rcs = [rc("rc0", 0, 0, 4), rc("rc1", 0, 5, 9)];
+        rcs[0].ports.push(acpi_port("rp0"));
+        rcs[1].ports.push(acpi_port("rp1"));
+        rcs[1].ports.push(acpi_port("rp2"));
+        assert_eq!(acpi_hotplug_port_count(&rcs, &[]).unwrap(), 3);
+    }
+
+    #[test]
+    fn rejects_acpi_switch_ports() {
+        let switches = [PcieSwitchConfig {
+            name: "switch0".into(),
+            parent_port: "rp0".into(),
+            ports: vec![acpi_port("downstream0")],
+        }];
+        assert!(acpi_hotplug_port_count(&[rc("rc0", 0, 0, 4)], &switches).is_err());
     }
 }

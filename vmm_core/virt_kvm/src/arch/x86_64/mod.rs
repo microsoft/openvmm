@@ -72,9 +72,9 @@ use virt::StopVp;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
+use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
 use virt::irqcon::IoApicRouting;
-use virt::irqcon::ApicInterrupt;
 use virt::state::StateElement;
 use virt::vm::AccessVmState;
 use virt::x86::HardwareBreakpoint;
@@ -517,15 +517,6 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             self.vm.set_bsp(bsp_apic_id)?;
         }
 
-        let mut caps = virt::PartitionCapabilities::from_cpuid(
-            self.config.processor_topology,
-            &mut |function, index| cpuid.result(function, index, &[0; 4]),
-        )
-        .map_err(KvmError::Capabilities)?;
-
-        caps.can_freeze_time = false;
-        caps.nested_virt = self.nested_virt;
-
         // Create all VCPUs now so that they are assigned dense, sequential
         // vcpu_idx values (KVM assigns vcpu_idx in creation order).  KVM's
         // Hyper-V enlightenment code has a fast O(1) VP-index-to-vcpu lookup
@@ -537,6 +528,24 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         for vp_info in self.config.processor_topology.vps_arch() {
             self.vm.add_vp(vp_info.apic_id)?;
         }
+
+        let mut caps = virt::PartitionCapabilities::from_cpuid(
+            self.config.processor_topology,
+            &mut |function, index| cpuid.result(function, index, &[0; 4]),
+        )
+        .map_err(KvmError::Capabilities)?;
+        caps.clock_frequencies =
+            self.vm.vp(bsp_apic_id).tsc_frequency()?.map(|tsc_hz| virt::x86::ClockFrequencies {
+                tsc_hz,
+                // KVM initializes the LAPIC bus cycle to 1 ns. We do not
+                // override it with KVM_CAP_X86_APIC_BUS_CYCLES.
+                apic_hz: 1_000_000_000,
+            });
+        if caps.clock_frequencies.is_none() {
+            tracing::debug!("KVM cannot report guest clocks because the host TSC is unstable");
+        }
+        caps.can_freeze_time = false;
+        caps.nested_virt = self.nested_virt;
 
         let mut gsi_routing = GsiRouting::new();
 
@@ -815,7 +824,6 @@ impl Partition for KvmPartition {
             self.inner.evaluate_vp(vp_index);
         }
     }
-
 }
 
 impl virt::X86Partition for KvmPartition {
@@ -1286,10 +1294,7 @@ impl KvmPartitionInner {
             data,
         }) = KvmMsi::new(request)
         else {
-            tracelimit::warn_ratelimited!(
-                ?request,
-                "invalid interrupt request"
-            );
+            tracelimit::warn_ratelimited!(?request, "invalid interrupt request");
             return;
         };
         if let Err(err) = self.kvm.request_msi(&kvm::kvm_msi {
@@ -1846,11 +1851,12 @@ impl<'p> Processor for KvmProcessor<'p> {
                         dr6,
                         dr7,
                     } => {
-                        if let Some(i) = (dr6 & x86defs::DR6_BREAKPOINT_MASK).lowest_one() {
+                        let dr6_bits = x86defs::Dr6::from(dr6);
+                        if let Some(i) = dr6_bits.breakpoints().lowest_one() {
                             let i = i as usize;
                             let bp = HardwareBreakpoint::from_dr7(dr7, self.guest_debug_db[i], i);
                             return Err(VpHaltReason::HwBreak(bp));
-                        } else if dr6 & x86defs::DR6_SINGLE_STEP != 0 {
+                        } else if dr6_bits.bs() {
                             return Err(VpHaltReason::SingleStep);
                         } else {
                             tracing::warn!(dr6, "debug exit with unknown dr6 condition");
@@ -2075,7 +2081,14 @@ mod tests {
         for destination in [0xff, 0x100, 0x7fff, 0x8000, 0x1234_5678, u32::MAX] {
             for logical in [false, true] {
                 for level in [false, true] {
-                    let request = ApicInterrupt { delivery_mode: DeliveryMode::LOWEST_PRIORITY, destination, logical, vector: 0x71, level_triggered: level, asserted: level };
+                    let request = ApicInterrupt {
+                        delivery_mode: DeliveryMode::LOWEST_PRIORITY,
+                        destination,
+                        logical,
+                        vector: 0x71,
+                        level_triggered: level,
+                        asserted: level,
+                    };
                     let msi = KvmMsi::new(request).unwrap();
                     let address = MsiAddress::from(msi.address_lo);
                     let data = MsiData::from(msi.data);
@@ -2105,7 +2118,9 @@ mod tests {
         let interrupt = vmcore::msi::MsiMessage {
             address: address.into_bits().into(),
             data: data.into_bits(),
-        }.decode_x86().unwrap();
+        }
+        .decode_x86()
+        .unwrap();
         let msi = KvmMsi::new(interrupt).unwrap();
         assert_eq!(msi.address_hi, 0x7f00);
         assert_eq!(MsiAddress::from(msi.address_lo).destination(), 0xff);
@@ -2114,8 +2129,25 @@ mod tests {
         assert!(MsiData::from(msi.data).trigger_mode_level());
         assert!(!MsiAddress::from(msi.address_lo).destination_mode_logical());
         assert!(!MsiData::from(msi.data).destination_mode_logical());
-        assert!(vmcore::msi::MsiMessage { address: 0, data: 0x71 }.decode_x86().is_none());
-        assert!(KvmMsi::new(ApicInterrupt { delivery_mode: DeliveryMode(8), destination: 0, logical: false, vector: 0x71, level_triggered: false, asserted: false }).is_none());
+        assert!(
+            vmcore::msi::MsiMessage {
+                address: 0,
+                data: 0x71
+            }
+            .decode_x86()
+            .is_none()
+        );
+        assert!(
+            KvmMsi::new(ApicInterrupt {
+                delivery_mode: DeliveryMode(8),
+                destination: 0,
+                logical: false,
+                vector: 0x71,
+                level_triggered: false,
+                asserted: false
+            })
+            .is_none()
+        );
     }
 
     #[test]

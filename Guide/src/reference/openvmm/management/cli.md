@@ -69,10 +69,9 @@ describes the source definitions.
 * `--hv`: Exposes Hyper-V enlightenments. VMBus is enabled by default
   when `--hv` is active; pass `--no-vmbus` to suppress VMBus while keeping
   enlightenments.
-* `--no-hv`: Boots AArch64 UEFI without exposing Hyper-V enlightenments.
+* `--no-hv`: Boots UEFI without exposing Hyper-V enlightenments.
   By default, UEFI exposes the enlightenments. This option requires
-  `--no-vmbus`, is not supported for x86_64 UEFI, and conflicts with `--hv`,
-  `--vtl2`, `--get`, and `--pcat`.
+  `--no-vmbus` and conflicts with `--hv`, `--vtl2`, `--get`, and `--pcat`.
 * `--no-vmbus`: Disables the VMBus server and all VMBus devices, even when
   `--hv` or `--uefi` is active. The guest boots using only standard PCIe
   devices and virtio transports. Incompatible with `--disk`, `--pcat`,
@@ -530,20 +529,23 @@ PCIe root port. The syntax varies slightly between device types:
 The optional `serial` value accepts 1-20 printable ASCII bytes except commas
 and brackets. If omitted, OpenVMM uses the disk ID or `openvmm-virtio-blk`.
 
-Native virtio-blk concurrency is opt-in. Each disk accepts `num_queues=<COUNT>`
+Each native virtio-blk disk accepts `num_queues=<COUNT>`
 to select 1-256 request queues. When omitted, `--virtio-blk-queues <COUNT>`
 supplies the default (1). `--virtio-blk-io-depth <COUNT>` limits in-flight
 requests per queue (default 64). Additional queues require the guest to negotiate
-`VIRTIO_BLK_F_MQ`; guests without it use queue 0. Queues use the default shared
-executor. These options apply to native `--virtio-blk` disks, not vhost-user
-devices.
+`VIRTIO_BLK_F_MQ`; guests without it use queue 0.
+The standalone VMM uses one dedicated host worker thread per configured queue,
+including the default single-queue configuration. These options apply to
+native `--virtio-blk` disks, not vhost-user devices.
 
-For example, four queues with the same aggregate 64-request limit per disk
-as the default configuration:
+For example, four queues and four dedicated worker threads per disk, with
+the same aggregate 64-request limit per disk as the default configuration:
 
-```sh
+```bash
 --virtio-blk-queues 4 --virtio-blk-io-depth 16
 ```
+
+With six disks this creates twenty-four dedicated worker threads.
 
 Different disks can override the default independently, including selecting
 a single queue:

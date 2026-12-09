@@ -26,7 +26,7 @@ pub mod env {
 
 /// A type-erased artifact that holds references to information about a certain
 /// test image that implements `IsHostedOnHvliteAzureBlobStore`
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Eq)]
 pub struct ErasedVmmTestImage {
     artifact_id_str: &'static str,
     filename: &'static str,
@@ -37,7 +37,7 @@ pub struct ErasedVmmTestImage {
 
 impl std::fmt::Debug for ErasedVmmTestImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.global_unique_id())
+        f.pad(self.global_unique_id())
     }
 }
 
@@ -87,8 +87,6 @@ impl Ord for ErasedVmmTestImage {
         self.artifact_id_str.cmp(other.artifact_id_str)
     }
 }
-
-impl Eq for ErasedVmmTestImage {}
 
 impl ErasedVmmTestImage {
     /// used to serialize the artifact handle when querying petri for test requirements
