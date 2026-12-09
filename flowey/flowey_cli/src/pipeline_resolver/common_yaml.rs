@@ -310,6 +310,7 @@ where
 /// Merges a list of bash commands into a single YAML step.
 pub(crate) struct BashCommands {
     commands: Vec<BashCommand>,
+    env: BTreeMap<String, String>,
     label: Option<String>,
     can_merge: bool,
     github: bool,
@@ -329,6 +330,7 @@ impl BashCommands {
     pub fn new_github() -> Self {
         Self {
             commands: Vec::new(),
+            env: BTreeMap::new(),
             label: None,
             can_merge: true,
             github: true,
@@ -338,6 +340,7 @@ impl BashCommands {
     pub fn new_ado() -> Self {
         Self {
             commands: Vec::new(),
+            env: BTreeMap::new(),
             label: None,
             can_merge: true,
             github: false,
@@ -400,6 +403,22 @@ impl BashCommands {
         assert!(self.push(None, true, cmd).is_none());
     }
 
+    /// Registers an expression in the current step's `env:` map and returns the
+    /// allocated environment variable name.
+    pub fn push_env(&mut self, value: String) -> String {
+        if let Some((existing_key, _)) = self.env.iter().find(|(_, v)| **v == value) {
+            return existing_key.clone();
+        }
+        let prefix = if self.github {
+            "FLOWEY_GH_VAR"
+        } else {
+            "FLOWEY_ADO_VAR"
+        };
+        let name = format!("{prefix}_{}", self.env.len());
+        self.env.insert(name.clone(), value);
+        name
+    }
+
     fn render_commands(&self) -> String {
         let mut commands: Vec<String> = Vec::new();
         let mut previous_snippet = None;
@@ -438,6 +457,7 @@ impl BashCommands {
     #[must_use]
     pub fn flush(&mut self) -> Option<Value> {
         if self.commands.is_empty() {
+            assert!(self.env.is_empty());
             return None;
         }
         let label = if self.commands.len() == 1 || !self.can_merge {
@@ -447,7 +467,7 @@ impl BashCommands {
         };
         let label = label.unwrap_or_else(|| "🦀 flowey rust steps".into());
         let commands = self.render_commands();
-        let map = if self.github {
+        let mut map = if self.github {
             serde_yaml::Mapping::from_iter([
                 ("name".into(), label.into()),
                 ("run".into(), commands.into()),
@@ -465,8 +485,84 @@ impl BashCommands {
                 ("displayName".into(), label.into()),
             ])
         };
+        if !self.env.is_empty() {
+            let env_map = self
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone().into(), v.clone().into()))
+                .collect::<serde_yaml::Mapping>();
+            map.insert("env".into(), env_map.into());
+        }
         self.commands.clear();
+        self.env.clear();
         self.can_merge = true;
         Some(map.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_commands_emits_and_clears_gh_env() {
+        let mut cmds = BashCommands::new_github();
+        let v0 = cmds.push_env("${{ github.base_ref }}".into());
+        let v0_dup = cmds.push_env("${{ github.base_ref }}".into());
+        let v1 = cmds.push_env("${{ steps.cache.outputs.cache-hit }}".into());
+        assert_eq!(v0, "FLOWEY_GH_VAR_0");
+        assert_eq!(v0_dup, v0);
+        assert_eq!(v1, "FLOWEY_GH_VAR_1");
+
+        cmds.push_minor(format!("flowey v 0 'a' update --from-env {v0}"));
+        cmds.push_minor(format!("flowey v 0 'b' update --from-env {v1}"));
+
+        let step = cmds.flush().expect("step emitted");
+        let mapping = step.as_mapping().expect("step is mapping");
+        let env = mapping
+            .get("env")
+            .expect("env present")
+            .as_mapping()
+            .expect("env is mapping");
+        assert_eq!(env.len(), 2);
+        assert_eq!(env["FLOWEY_GH_VAR_0"], "${{ github.base_ref }}");
+        assert_eq!(
+            env["FLOWEY_GH_VAR_1"],
+            "${{ steps.cache.outputs.cache-hit }}"
+        );
+
+        // Next step starts with clean env and omits `env` key when unused.
+        cmds.push_minor("echo hi".into());
+        let next = cmds.flush().expect("next step emitted");
+        assert!(next.as_mapping().unwrap().get("env").is_none());
+    }
+
+    #[test]
+    fn bash_commands_emits_and_clears_ado_env() {
+        let mut cmds = BashCommands::new_ado();
+        let v0 = cmds.push_env("$(Pipeline.Workspace)".into());
+        let v0_dup = cmds.push_env("$(Pipeline.Workspace)".into());
+        let v1 = cmds.push_env("$(FLOWEY_CACHE_HITVAR)".into());
+        assert_eq!(v0, "FLOWEY_ADO_VAR_0");
+        assert_eq!(v0_dup, v0);
+        assert_eq!(v1, "FLOWEY_ADO_VAR_1");
+
+        cmds.push_minor(format!("$FLOWEY_BIN v 0 'a' update --from-env {v0}"));
+        cmds.push_minor(format!("$FLOWEY_BIN v 0 'b' update --from-env {v1}"));
+
+        let step = cmds.flush().expect("step emitted");
+        let mapping = step.as_mapping().expect("step is mapping");
+        let env = mapping
+            .get("env")
+            .expect("env present")
+            .as_mapping()
+            .expect("env is mapping");
+        assert_eq!(env.len(), 2);
+        assert_eq!(env["FLOWEY_ADO_VAR_0"], "$(Pipeline.Workspace)");
+        assert_eq!(env["FLOWEY_ADO_VAR_1"], "$(FLOWEY_CACHE_HITVAR)");
+
+        cmds.push_minor("echo hi".into());
+        let next = cmds.flush().expect("next step emitted");
+        assert!(next.as_mapping().unwrap().get("env").is_none());
     }
 }
