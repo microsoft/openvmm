@@ -2904,6 +2904,7 @@ fn do_main(pidfile_guard: &mut Option<pidfile::Pidfile>) -> anyhow::Result<i32> 
                         listener,
                         transport,
                         exit_code: exit_code_send,
+                        single_process: opt.single_process,
                         trace_dir: opt
                             .trace_dir
                             .as_ref()

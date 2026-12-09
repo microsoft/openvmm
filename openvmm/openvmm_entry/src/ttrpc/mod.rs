@@ -196,6 +196,7 @@ pub struct Parameters {
     pub listener: UnixListener,
     pub transport: RpcTransport,
     pub exit_code: mesh::OneshotSender<i32>,
+    pub single_process: bool,
     pub trace_dir: Option<Vec<u8>>,
     pub tpm_version: Option<TpmVersion>,
 }
@@ -373,6 +374,7 @@ pub struct TtrpcWorker {
     listener: UnixListener,
     transport: ResolvedTransport,
     exit_code: mesh::OneshotSender<i32>,
+    single_process: bool,
     trace_dir: Option<PathBuf>,
     tpm_version: Option<TpmVersion>,
 }
@@ -398,6 +400,7 @@ impl Worker for TtrpcWorker {
                 #[allow(unreachable_patterns)]
                 transport => bail!("unsupported transport {transport}"),
             },
+            single_process: parameters.single_process,
             trace_dir: cfg_select! {
                 target_os = "linux" => {{
                     use std::os::unix::ffi::OsStringExt;
@@ -428,6 +431,7 @@ impl Worker for TtrpcWorker {
                 rpc_tasks: Vec::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
+                single_process: self.single_process,
                 trace_dir: self.trace_dir,
                 tpm_version: self.tpm_version,
             };
@@ -831,6 +835,7 @@ impl From<&VmLifecycle> for vmservice::VmState {
 
 struct VmService {
     driver: DefaultDriver,
+    single_process: bool,
     trace_dir: Option<PathBuf>,
     tpm_version: Option<TpmVersion>,
     vm: Option<Arc<Vm>>,
@@ -1583,8 +1588,7 @@ impl VmService {
         let (send, recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
 
-        // Keep the VM worker in a separate process so its sandbox is applied.
-        let mesh = VmmMesh::new(&self.driver, false, self.trace_dir.clone())?;
+        let mesh = VmmMesh::new(&self.driver, self.single_process, self.trace_dir.clone())?;
         if let Some(version) = self.tpm_version {
             config.chipset_devices.push(ChipsetDeviceHandle {
                 name: "tpm".to_string(),
@@ -3722,6 +3726,7 @@ mod tests {
             rpc_tasks: Vec::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
+            single_process: false,
             trace_dir: None,
             tpm_version: None,
         }
@@ -4633,6 +4638,72 @@ mod tests {
 
     #[cfg(feature = "ttrpc")]
     #[test]
+    #[cfg(target_os = "linux")]
+    fn single_process_worker_rejects_tracing_over_ttrpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("rpc.sock");
+        let kernel = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let (exit_code, _exit_recv) = mesh::oneshot();
+        let mut worker = futures::executor::block_on(
+            mesh_worker::launch_local_worker::<TtrpcWorker>(Parameters {
+                listener: UnixListener::bind(&socket_path).unwrap(),
+                transport: RpcTransport::Ttrpc,
+                exit_code,
+                single_process: true,
+                trace_dir: Some(dir.path().as_os_str().as_encoded_bytes().to_vec()),
+                tpm_version: None,
+            }),
+        )
+        .unwrap();
+        let status = DefaultPool::run_with(async |driver| {
+            let socket = unix_socket::UnixStream::connect(&socket_path).unwrap();
+            let client = mesh_rpc::Client::new(
+                &driver,
+                mesh_rpc::client::ExistingConnection::new(
+                    pal_async::socket::PolledSocket::new(&driver, socket).unwrap(),
+                ),
+            );
+            let status = client
+                .call()
+                .timeout(Some(Duration::from_secs(5)))
+                .start(
+                    vmservice::Vm::CreateVm,
+                    vmservice::CreateVmRequest {
+                        config: Some(vmservice::VmConfig {
+                            disable_hv: true,
+                            disable_vmbus: true,
+                            boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
+                                vmservice::DirectBoot {
+                                    kernel_path: kernel.path().to_str().unwrap().into(),
+                                    ..Default::default()
+                                },
+                            )),
+                            memory_config: Some(vmservice::MemoryConfig {
+                                memory_mb: 64,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            client.shutdown().await;
+            status
+        });
+        worker.stop();
+        futures::executor::block_on(worker.join()).unwrap();
+        assert!(
+            status
+                .message
+                .contains("worker tracing requires separate worker processes"),
+            "{status:?}"
+        );
+    }
+
+    #[cfg(feature = "ttrpc")]
+    #[test]
     fn shutdown_deadline_over_ttrpc() {
         DefaultPool::run_with(async |driver| {
             mesh::CancelContext::new()
@@ -4865,6 +4936,7 @@ mod tests {
                     rpc_tasks: vec![driver.spawn("pending-rpc", std::future::pending())],
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),
+                    single_process: false,
                     trace_dir: None,
                     tpm_version: None,
                 };
