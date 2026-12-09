@@ -426,26 +426,9 @@ impl VirtioDevice for VirtioBlkDevice {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-        // The transport reads the device config space as a sequence of u32s.
-        // We serialize VirtioBlkConfig to bytes and return the requested
-        // 4-byte window. Three cases:
-        let config_bytes = self.config.as_bytes();
-        let offset = offset as usize;
-        if offset + 4 <= config_bytes.len() {
-            // Normal case: full u32 within bounds.
-            u32::from_le_bytes(config_bytes[offset..offset + 4].try_into().unwrap())
-        } else if offset < config_bytes.len() {
-            // Partial read at the end of config space: zero-pad the
-            // remaining bytes so the transport always gets a full u32.
-            let mut bytes = [0u8; 4];
-            let len = config_bytes.len() - offset;
-            bytes[..len].copy_from_slice(&config_bytes[offset..]);
-            u32::from_le_bytes(bytes)
-        } else {
-            // Completely out of range: return zero.
-            0
-        }
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
+        virtio::read_config_bytes(self.config.as_bytes(), offset, dst);
+        virtio::ConfigRevision::FIXED
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {
@@ -553,15 +536,20 @@ async fn process_request(
             }
         }
         Err(status) => {
-            if let Err(err) = write_status_byte(mem, &work, status) {
-                tracelimit::error_ratelimited!(
-                    error = &err as &dyn std::error::Error,
-                    "failed to write error status byte"
-                );
-            }
+            // The trailing status byte does not initialize preceding read data.
+            let bytes_written = match write_status_byte(mem, &work, status) {
+                Ok(()) => u32::from(work.get_payload_length(true) == 1),
+                Err(err) => {
+                    tracelimit::error_ratelimited!(
+                        error = &err as &dyn std::error::Error,
+                        "failed to write error status byte"
+                    );
+                    0
+                }
+            };
             IoCompletion {
                 work,
-                bytes_written: 1, // just the status byte
+                bytes_written,
                 stat: IoStat::Error,
                 bounced: false,
             }

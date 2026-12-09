@@ -2435,7 +2435,7 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         link_speed: 10_000 * BITS_PER_MEGABIT,
     };
 
-    let device = Device::builder()
+    let mut device = Device::builder()
         .enable_rx_gso(true)
         .build(&driver_source, Box::new(endpoint), mac)
         .unwrap();
@@ -2473,9 +2473,12 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         bank1.host_uso(),
         "HOST_USO should be set when uso+udp offloads supported"
     );
-    assert_eq!(device.registers.mtu, 1500);
-    assert_eq!(device.registers.speed, 10_000);
-    assert_eq!(device.registers.duplex, 0xff);
+    // Read MTU, speed, and duplex together, starting inside a dword.
+    let mut bytes = [0; 7];
+    device.read_config(10, &mut bytes).await;
+    assert_eq!(bytes[..2], 1500u16.to_le_bytes());
+    assert_eq!(bytes[2..6], 10_000u32.to_le_bytes());
+    assert_eq!(bytes[6], 0xff);
 }
 
 /// Receive GSO is opt-in until virtio-net supports mergeable receive buffers.

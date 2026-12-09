@@ -942,7 +942,7 @@ where
 
 /// Create a hypervisor SNP CPUID page with the default values.
 fn create_snp_cpuid_page() -> HV_PSP_CPUID_PAGE {
-    let mut cpuid_page = HV_PSP_CPUID_PAGE::default();
+    let mut cpuid_page = HV_PSP_CPUID_PAGE::new_zeroed();
 
     // TODO SNP: The list used here is based earlier Microsoft projects.
     // 1. ExtendedStateEnumeration should be part of BootPageAcceptance::CpuidExtendedStatePage,

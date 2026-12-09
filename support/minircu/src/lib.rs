@@ -362,7 +362,7 @@ impl RcuDomain {
         let seq = self
             .data
             .seq
-            .fetch_update(SeqCst, Relaxed, |seq| {
+            .try_update(SeqCst, Relaxed, |seq| {
                 seq.checked_add(SEQ_INCREMENT)
                     .filter(|next| next & SEQ_MASK_QUIESCED == 0)
             })

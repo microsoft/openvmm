@@ -32,12 +32,13 @@ use vmcore::vm_task::VmTaskDriver;
 use vmotherboard::MmioRevoker;
 
 pub(super) type EjectResponse = FailableRpc<(), ()>;
+pub(super) type EjectCompletion = (u32, Option<EjectResponse>);
 
 #[cfg(guest_arch = "x86_64")]
-pub(super) fn select_ioapic_gsi(power_button_gsi: Option<u32>) -> Option<u32> {
+pub(super) fn ioapic_gsis(power_button_gsi: Option<u32>) -> impl Iterator<Item = u32> {
     // Leave ISA interrupts and the PCI and virtio MMIO lines 16 and 17 alone.
     (18..u32::from(chipset_resources::ioapic::IOAPIC_NUM_ENTRIES))
-        .find(|&gsi| Some(gsi) != power_button_gsi)
+        .filter(move |&gsi| Some(gsi) != power_button_gsi)
 }
 
 pub(super) fn validate_endpoint(resource_id: &str) -> anyhow::Result<()> {
@@ -91,7 +92,6 @@ pub(super) struct AcpiPcieHotplug {
     pub port: String,
     pub slot: PcieHotplugSlot,
     pub device: Arc<CloseableMutex<AcpiPcieEventDevice>>,
-    pub ejected: mesh::Receiver<Option<EjectResponse>>,
 }
 
 #[derive(InspectMut)]
@@ -99,6 +99,7 @@ pub(super) struct AcpiPcieEventDevice {
     #[inspect(skip)]
     root: Arc<CloseableMutex<GenericPcieRootComplex>>,
     port_devfn: u8,
+    slot_index: u32,
     #[inspect(skip)]
     registers: [(&'static str, RangeInclusive<u64>); 1],
     interrupt: LineInterrupt,
@@ -109,7 +110,7 @@ pub(super) struct AcpiPcieEventDevice {
     #[inspect(skip)]
     endpoint: Option<MmioRevoker>,
     #[inspect(skip)]
-    ejected: mesh::Sender<Option<EjectResponse>>,
+    ejected: mesh::Sender<EjectCompletion>,
 }
 
 impl AcpiPcieEventDevice {
@@ -117,12 +118,13 @@ impl AcpiPcieEventDevice {
         root: Arc<CloseableMutex<GenericPcieRootComplex>>,
         slot: PcieHotplugSlot,
         interrupt: LineInterrupt,
-        ejected: mesh::Sender<Option<EjectResponse>>,
+        ejected: mesh::Sender<EjectCompletion>,
     ) -> Self {
         let base = u64::from(slot.mmio_base);
         Self {
             root,
             port_devfn: slot.port_devfn,
+            slot_index: slot.index,
             registers: [(
                 "registers",
                 base..=base + u64::from(PcieHotplugSlot::REGISTER_LEN) - 1,
@@ -203,7 +205,7 @@ impl AcpiPcieEventDevice {
         endpoint.revoke();
         self.eject_requested = false;
         self.set_events(0);
-        self.ejected.send(response);
+        self.ejected.send((self.slot_index, response));
         IoResult::Ok
     }
 
@@ -295,8 +297,14 @@ mod tests {
     #[cfg(guest_arch = "x86_64")]
     #[test]
     fn ioapic_gsi_avoids_the_power_button() {
-        assert_eq!(select_ioapic_gsi(None), Some(18));
-        assert_eq!(select_ioapic_gsi(Some(18)), Some(19));
+        assert_eq!(
+            ioapic_gsis(None).collect::<Vec<_>>(),
+            [18, 19, 20, 21, 22, 23]
+        );
+        assert_eq!(
+            ioapic_gsis(Some(20)).collect::<Vec<_>>(),
+            [18, 19, 21, 22, 23]
+        );
     }
 
     #[test]
@@ -370,6 +378,7 @@ mod tests {
             .unwrap();
         let (chipset, devices) = builder.build().unwrap();
         let slot = PcieHotplugSlot {
+            index: 1,
             bridge_index: 0,
             port_devfn: DEVFN,
             gsi: IRQ,
@@ -451,7 +460,9 @@ mod tests {
         assert_eq!(data, [0xff; 4]);
         assert!(caller.as_mut().now_or_never().is_none());
 
-        let response = cleanup.recv().await.unwrap().unwrap();
+        let (index, response) = cleanup.recv().await.unwrap();
+        assert_eq!(index, slot.index);
+        let response = response.unwrap();
         unit.remove().await;
         drop(region);
         response.complete(Ok(()));

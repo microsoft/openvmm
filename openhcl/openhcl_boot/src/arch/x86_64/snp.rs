@@ -538,9 +538,9 @@ impl Ghcb {
 impl Ghcb {
     pub fn initialize() {
         // Make sure page alignment.
-        assert_eq!((PAGE_TABLE.get() as u64) & (X64_PAGE_SIZE - 1), 0);
-        assert_eq!((PD_TABLE.get() as u64) & (X64_PAGE_SIZE - 1), 0);
-        assert_eq!((PDP_TABLE.get() as u64) & (X64_PAGE_SIZE - 1), 0);
+        assert_eq!(PAGE_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
+        assert_eq!(PD_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
+        assert_eq!(PDP_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
 
         // Map the GHCB page in the guest as non-confidential.
 
