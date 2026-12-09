@@ -1001,7 +1001,13 @@ impl MshvHvcall {
             } else {
                 if call_object.control.rep_count() == 0 {
                     // For non-rep hypercalls, the elements processed field should be 0.
-                    assert_eq!(call_object.status.elements_processed(), 0);
+                    assert_eq!(
+                        call_object.status.elements_processed(),
+                        0,
+                        "inconsistent non-rep hypercall output: code={:?}, result={:?}",
+                        HypercallCode(call_object.control.code()),
+                        call_object.status.result(),
+                    );
                 } else {
                     // Hardware isolated VMs cannot trust output from the hypervisor, but check for
                     // consistency between the number of elements processed and the expected count. A
@@ -1012,7 +1018,12 @@ impl MshvHvcall {
                                 == call_object.status.elements_processed())
                             || (call_object.status.result().is_err()
                                 && call_object.control.rep_count()
-                                    > call_object.status.elements_processed())
+                                    > call_object.status.elements_processed()),
+                        "inconsistent rep hypercall output: code={:?}, result={:?}, rep_count={}, elements_processed={}",
+                        HypercallCode(call_object.control.code()),
+                        call_object.status.result(),
+                        call_object.control.rep_count(),
+                        call_object.status.elements_processed(),
                     );
                 }
 
