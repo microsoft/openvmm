@@ -638,17 +638,16 @@ mod tests {
                 }
                 1 => {
                     let n = u64::from_le_bytes(
-                        v.get(..8)
+                        v.split_off(..8)
                             .ok_or(DecodeError::EofFixed64)?
                             .try_into()
                             .unwrap(),
                     );
                     writeln!(s, "fixed64 {n:#018x}").ok();
-                    v = &v[8..];
                 }
                 2 => {
                     let len = read_varint(&mut v)? as usize;
-                    let data = v.get(..len).ok_or(DecodeError::EofByteArray)?;
+                    let data = v.split_off(..len).ok_or(DecodeError::EofByteArray)?;
                     if !data.is_empty() && data.iter().all(|&x| matches!(x, 0x20..=0x7e)) {
                         let data = core::str::from_utf8(data).unwrap();
                         writeln!(s, "string \"{data}\"").ok();
@@ -656,17 +655,15 @@ mod tests {
                         let data = hex_str(data);
                         writeln!(s, "bytes <{data}>").ok();
                     }
-                    v = &v[len..];
                 }
                 5 => {
                     let n = u32::from_le_bytes(
-                        v.get(..4)
+                        v.split_off(..4)
                             .ok_or(DecodeError::EofFixed32)?
                             .try_into()
                             .unwrap(),
                     );
                     writeln!(s, "fixed32 {n:#010x}").ok();
-                    v = &v[4..];
                 }
                 n => Err(DecodeError::UnknownWireType(n))?,
             }

@@ -5,6 +5,7 @@
 //! boot.
 
 use super::super::memory_layout::ChipsetMmioRanges;
+use crate::worker::virtio_mmio::VirtioMmioResource;
 use fdt::builder::Builder;
 use fdt::builder::Nest;
 use fdt::builder::StringId;
@@ -105,6 +106,7 @@ pub(crate) struct LinuxDirectBoot<'a> {
     pub high_mmio: MemoryRange,
     pub initrd: Option<(u64, u64)>,
     pub smmus: &'a [AcpiSmmuConfig],
+    pub virtio_mmio_devices: &'a [VirtioMmioResource],
 }
 
 impl<'a, T: DeviceTreeArch> DeviceTreeBuilder<'a, T> {
@@ -254,6 +256,19 @@ impl<'a, T: DeviceTreeArch> DeviceTreeBuilder<'a, T> {
                 }
             }
             DeviceTreeBootType::LinuxDirect(linux) => {
+                for device in linux.virtio_mmio_devices {
+                    root = root
+                        .start_node(&format!("virtio_mmio@{:x}", device.base))?
+                        .add_str(p.compatible, "virtio,mmio")?
+                        .add_u64_array(p.reg, &[device.base, hvdef::HV_PAGE_SIZE])?
+                        .add_u32(p.interrupt_parent, PHANDLE_GIC)?
+                        .add_u32_array(
+                            p.interrupts,
+                            &[GIC_SPI, device.gsi - 32, IRQ_TYPE_LEVEL_HIGH],
+                        )?
+                        .add_null(p.dma_coherent)?
+                        .end_node()?;
+                }
                 root = emit_linux_bus(root, &p, linux.low_mmio, linux.high_mmio, self.dt_uarts)?;
                 root = emit_chosen(root, &p, self.command_line, self.console, linux.initrd)?;
             }
@@ -1100,6 +1115,7 @@ mod tests {
             high_mmio: mmio().high,
             initrd: None,
             smmus: &[],
+            virtio_mmio_devices: &[],
         }
     }
 
@@ -1304,6 +1320,77 @@ mod tests {
             [0, u32_property(&smmu, "phandle")[0], 0, 0x10000]
         );
         assert_eq!(u32_property(&pcie, "linux,pci-probe-only"), [1]);
+    }
+
+    #[test]
+    fn arm_virtio_mmio_resources() {
+        let topology = TopologyBuilder::new_aarch64(arm_platform())
+            .build(2)
+            .unwrap();
+        let devices = [
+            VirtioMmioResource {
+                base: 0xe000_0000,
+                gsi: 254,
+            },
+            VirtioMmioResource {
+                base: 0xe000_1000,
+                gsi: 255,
+            },
+        ];
+        let build = |devices| {
+            DeviceTreeBuilder::new(
+                &topology,
+                RAM,
+                &[],
+                &[],
+                0x10000,
+                DeviceTreeBootType::LinuxDirect(LinuxDirectBoot {
+                    virtio_mmio_devices: devices,
+                    ..linux_boot()
+                }),
+            )
+            .build()
+            .unwrap()
+        };
+        let dt = build(&devices);
+        let gic = node(&dt, "/intc@ffff0000");
+        for (index, path) in ["/virtio_mmio@e0000000", "/virtio_mmio@e0001000"]
+            .into_iter()
+            .enumerate()
+        {
+            let device = node(&dt, path);
+            assert_eq!(
+                device.find_property("compatible").unwrap().unwrap().data,
+                b"virtio,mmio\0"
+            );
+            assert_eq!(
+                u64_property(&device, "reg"),
+                [0xe000_0000 + index as u64 * 0x1000, 0x1000]
+            );
+            assert_eq!(
+                u32_property(&device, "interrupts"),
+                [0, 222 + index as u32, 4]
+            );
+            assert_eq!(
+                u32_property(&device, "interrupt-parent"),
+                u32_property(&gic, "phandle")
+            );
+            assert!(
+                device
+                    .find_property("dma-coherent")
+                    .unwrap()
+                    .unwrap()
+                    .data
+                    .is_empty()
+            );
+        }
+        let empty_dt = build(&[]);
+        assert!(
+            !node(&empty_dt, "/")
+                .children()
+                .map(Result::unwrap)
+                .any(|child| child.name.starts_with("virtio_mmio@"))
+        );
     }
 
     #[test]

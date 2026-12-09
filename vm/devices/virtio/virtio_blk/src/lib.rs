@@ -358,7 +358,7 @@ impl VirtioBlkDevice {
         let supports_discard = disk.unmap_behavior() != disk_backend::UnmapBehavior::Ignored;
 
         let workers = (0..options.queue_count)
-            .map(|_| QueueWorker {
+            .map(|index| QueueWorker {
                 worker: TaskControl::new(BlkWorker {
                     disk: disk.clone(),
                     read_only,
@@ -367,7 +367,10 @@ impl VirtioBlkDevice {
                     stats: WorkerStats::default(),
                     ios: FuturesUnordered::new(),
                 }),
-                driver: driver_source.simple(),
+                driver: driver_source
+                    .builder()
+                    .target_vp(u32::from(index))
+                    .build(format!("virtio-blk-{index}")),
             })
             .collect();
 
@@ -397,28 +400,22 @@ fn parse_serial(serial: String) -> anyhow::Result<[u8; VIRTIO_BLK_ID_BYTES]> {
 
 impl VirtioDevice for VirtioBlkDevice {
     fn traits(&self) -> DeviceTraits {
-        let mut features = VIRTIO_BLK_F_SEG_MAX
-            | VIRTIO_BLK_F_BLK_SIZE
-            | VIRTIO_BLK_F_FLUSH
-            | VIRTIO_BLK_F_TOPOLOGY;
-
-        if self.read_only {
-            features |= VIRTIO_BLK_F_RO;
-        }
-        if self.config.num_queues > 1 {
-            features |= VIRTIO_BLK_F_MQ;
-        }
-        if self.supports_discard {
-            features |= VIRTIO_BLK_F_DISCARD;
-            // FUTURE: investigate adding VIRTIO_BLK_F_WRITE_ZEROES support
-            // by adding an explicit write_zeroes operation to the DiskIo
-            // backend trait, rather than emulating it with bounce-buffer writes.
-        }
+        // FUTURE: investigate adding VIRTIO_BLK_F_WRITE_ZEROES support
+        // by adding an explicit write_zeroes operation to the DiskIo
+        // backend trait, rather than emulating it with bounce-buffer writes.
+        let features = BlkFeatures::new()
+            .with_seg_max(true)
+            .with_blk_size(true)
+            .with_flush(true)
+            .with_topology(true)
+            .with_ro(self.read_only)
+            .with_mq(self.config.num_queues > 1)
+            .with_discard(self.supports_discard);
 
         DeviceTraits {
             device_id: virtio::spec::VirtioDeviceType::BLK,
             device_features: VirtioDeviceFeatures::new()
-                .with_device_specific_low(features)
+                .with_device_specific_low(features.into_bits())
                 .with_ring_event_idx(true)
                 .with_ring_indirect_desc(true)
                 .with_ring_packed(true),
@@ -429,26 +426,9 @@ impl VirtioDevice for VirtioBlkDevice {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-        // The transport reads the device config space as a sequence of u32s.
-        // We serialize VirtioBlkConfig to bytes and return the requested
-        // 4-byte window. Three cases:
-        let config_bytes = self.config.as_bytes();
-        let offset = offset as usize;
-        if offset + 4 <= config_bytes.len() {
-            // Normal case: full u32 within bounds.
-            u32::from_le_bytes(config_bytes[offset..offset + 4].try_into().unwrap())
-        } else if offset < config_bytes.len() {
-            // Partial read at the end of config space: zero-pad the
-            // remaining bytes so the transport always gets a full u32.
-            let mut bytes = [0u8; 4];
-            let len = config_bytes.len() - offset;
-            bytes[..len].copy_from_slice(&config_bytes[offset..]);
-            u32::from_le_bytes(bytes)
-        } else {
-            // Completely out of range: return zero.
-            0
-        }
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
+        virtio::read_config_bytes(self.config.as_bytes(), offset, dst);
+        virtio::ConfigRevision::FIXED
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {
@@ -463,7 +443,7 @@ impl VirtioDevice for VirtioBlkDevice {
         initial_state: Option<QueueState>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            idx == 0 || features.device_specific_low() & VIRTIO_BLK_F_MQ != 0,
+            idx == 0 || BlkFeatures::from(features.device_specific_low()).mq(),
             "virtio-blk multiqueue was not negotiated"
         );
         let worker = self
@@ -493,7 +473,7 @@ impl VirtioDevice for VirtioBlkDevice {
             BlkQueueState {
                 queue,
                 memory: resources.guest_memory,
-                write_cache_policy: if features.device_specific_low() & VIRTIO_BLK_F_FLUSH == 0 {
+                write_cache_policy: if !BlkFeatures::from(features.device_specific_low()).flush() {
                     WriteCachePolicy::WriteThrough
                 } else {
                     WriteCachePolicy::WriteBack
@@ -556,15 +536,20 @@ async fn process_request(
             }
         }
         Err(status) => {
-            if let Err(err) = write_status_byte(mem, &work, status) {
-                tracelimit::error_ratelimited!(
-                    error = &err as &dyn std::error::Error,
-                    "failed to write error status byte"
-                );
-            }
+            // The trailing status byte does not initialize preceding read data.
+            let bytes_written = match write_status_byte(mem, &work, status) {
+                Ok(()) => u32::from(work.get_payload_length(true) == 1),
+                Err(err) => {
+                    tracelimit::error_ratelimited!(
+                        error = &err as &dyn std::error::Error,
+                        "failed to write error status byte"
+                    );
+                    0
+                }
+            };
             IoCompletion {
                 work,
-                bytes_written: 1, // just the status byte
+                bytes_written,
                 stat: IoStat::Error,
                 bounced: false,
             }
@@ -902,6 +887,7 @@ fn write_status_byte(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     // ---- copy_regions tests ----
 

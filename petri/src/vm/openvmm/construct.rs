@@ -700,6 +700,7 @@ impl PetriVmConfigOpenVmm {
 
             // CPU and RAM
             numa,
+            disable_guest_memory_locking: false,
             processor_topology,
 
             // Base chipset
@@ -1030,10 +1031,6 @@ impl PetriVmConfigSetupCore<'_> {
                         },
                 },
             ) => {
-                anyhow::ensure!(
-                    !(self.no_hv && self.arch == MachineArch::X86_64),
-                    "x86_64 UEFI firmware requires Hyper-V enlightenments"
-                );
                 let firmware = File::open(firmware.clone())
                     .context("Failed to open uefi firmware file")?
                     .into();

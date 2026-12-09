@@ -160,7 +160,7 @@ impl<S: StorageBackend> HclCompatNvram<S> {
         let mut buf = self.nvram_buf.as_slice();
         // TODO: zerocopy: error propagation (https://github.com/microsoft/openvmm/issues/759)
         while let Ok((header, _)) = format::NvramHeader::read_from_prefix(buf) {
-            if buf.len() < header.length as usize {
+            let Some(entry_buf) = buf.split_off(..header.length as usize) else {
                 return Err(NvramStorageError::Load(
                     format!(
                         "unexpected EOF. expected at least {} more bytes, but only found {}",
@@ -169,12 +169,6 @@ impl<S: StorageBackend> HclCompatNvram<S> {
                     )
                     .into(),
                 ));
-            }
-
-            let entry_buf = {
-                let (entry_buf, remaining) = buf.split_at(header.length as usize);
-                buf = remaining;
-                entry_buf
             };
 
             match header.header_type {

@@ -51,6 +51,8 @@ struct TfpRecord {
     /// Space ownership to restore on abort. `None` for an in-place
     /// PartiallyPresent → FullyPresent promotion.
     allocation: Option<BlockAllocation>,
+    /// Whether initialization must be flushed before publishing the BAT.
+    needs_flush_before_log: bool,
 }
 
 /// Resolved range from a read operation.
@@ -424,6 +426,7 @@ impl<F: AsyncFile> VhdxFile<F> {
                         block_number: span.block_number,
                         original_mapping: original,
                         allocation: None,
+                        needs_flush_before_log: false,
                     });
 
                     ranges.push(WriteRange::Data {
@@ -536,6 +539,7 @@ impl<F: AsyncFile> VhdxFile<F> {
             block_number: span.block_number,
             original_mapping,
             allocation: Some(allocation),
+            needs_flush_before_log: !allocation.state.is_safe(),
         });
 
         ranges.push(WriteRange::Data {
@@ -561,6 +565,8 @@ impl<F: AsyncFile> VhdxFile<F> {
     /// caller zero-fills reused space lets another writer store data that
     /// those zero ranges then erase, and lets a reader observe the stale
     /// payload. Abort restores the allocation's original ownership.
+    /// Same-block reuse must also flush padding before publication when the
+    /// original mapping defines zeros, rather than permitting old contents.
     async fn allocate_partial_block(
         &self,
         span: &BlockSpan,
@@ -579,6 +585,13 @@ impl<F: AsyncFile> VhdxFile<F> {
             block_number: span.block_number,
             original_mapping: mapping,
             allocation: Some(allocation),
+            needs_flush_before_log: !space_state.is_safe()
+                || (space_state == SpaceState::OwnStale
+                    && !is_partial_present
+                    && matches!(
+                        mapping.bat_state(),
+                        BatEntryState::Zero | BatEntryState::NotPresent
+                    )),
         });
 
         let pre_log_fsn = if is_partial_present && !space_state.is_safe() {
@@ -733,14 +746,14 @@ impl<F: AsyncFile> VhdxFile<F> {
     ) -> Result<(), VhdxIoError> {
         let had_tfp = !tfp_records.is_empty();
 
-        // Capture FSN after the caller's data writes.
+        // Capture FSN after the caller's data and padding writes: a flush
+        // may have run while initialization was still outstanding.
         // Passed into write_block_mapping so it's stamped on the
         // cache page atomically with the dirty-mark.
-        let pre_log_fsn = if tfp_records.iter().any(|record| {
-            record
-                .allocation
-                .is_some_and(|allocation| !allocation.state.is_safe())
-        }) {
+        let pre_log_fsn = if tfp_records
+            .iter()
+            .any(|record| record.needs_flush_before_log)
+        {
             self.log_state
                 .as_ref()
                 .map(|state| state.flush_sequencer.current_fsn())
@@ -849,14 +862,22 @@ impl<F: AsyncFile> VhdxFile<F> {
     /// Flush all writes to stable storage.
     ///
     /// Commits dirty cache pages to the log task, waits for the WAL
-    /// entry to be written, then flushes to make everything durable:
-    /// user data writes, WAL entries, and apply-task writes.
+    /// entry to be written, then makes payload writes and WAL entries durable.
+    /// Applying metadata to its final offsets can happen later.
     pub async fn flush(&self) -> Result<(), VhdxIoError> {
         self.failed.check()?;
 
         if self.read_only {
             return Err(VhdxIoErrorInner::ReadOnly.into());
         }
+
+        let state = self
+            .log_state
+            .as_ref()
+            .expect("writable file has log_state");
+        // Capture payload durability before waiting for WAL writes, so a
+        // covering flush during that wait can satisfy both requirements.
+        let data_fsn = state.flush_sequencer.current_fsn();
 
         // Stamp all uncommitted deferred entries with the current
         // generation BEFORE commit(). This ensures that entries stamped
@@ -867,22 +888,17 @@ impl<F: AsyncFile> VhdxFile<F> {
 
         let lsn = self.cache.commit().map_err(VhdxIoErrorInner::CommitCache)?;
 
-        let state = self
-            .log_state
-            .as_ref()
-            .expect("writable file has log_state");
-
         // Wait for the log task to write WAL entries through this LSN.
-        state
+        let wal_fsn = state
             .logged_lsn
             .wait_for(lsn)
             .await
             .map_err(VhdxIoErrorInner::Failed)?;
 
-        // Flush everything: user data, WAL entries, applied pages.
+        // An older durable WAL must not suppress a new payload-only flush.
         state
             .flush_sequencer
-            .flush(self.file.as_ref())
+            .flush_through(self.file.as_ref(), data_fsn.max(wal_fsn))
             .await
             .map_err(VhdxIoErrorInner::Flush)?;
 

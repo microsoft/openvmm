@@ -40,22 +40,18 @@ use zerocopy::KnownLayout;
 // Offset the queue IDs seen by the guest.
 const ID_OFFSET: usize = 24;
 
+#[derive(Inspect)]
 struct CqEq<T> {
+    #[inspect(skip)]
     region: DmaRegion,
+    #[inspect(skip)]
     shift: u32,
+    #[inspect(hex, rename = "size")]
     cap: u32,
+    #[inspect(hex)]
     tail: u32,
     armed: bool,
     _phantom: PhantomData<fn(T)>,
-}
-
-impl<T> Inspect for CqEq<T> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.respond()
-            .hex("size", self.cap)
-            .hex("tail", self.tail)
-            .field("armed", self.armed);
-    }
 }
 
 #[derive(Debug, Error)]
@@ -156,32 +152,25 @@ struct Cq {
     eq_id: u32,
 }
 
+#[derive(Inspect)]
 struct Eq {
+    #[inspect(flatten)]
     q: CqEq<Eqe>,
     msix: u32,
 }
 
-impl Inspect for Eq {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.respond().field("msix", self.msix).merge(&self.q);
-    }
-}
-
+#[derive(Inspect)]
 struct Wq {
+    #[inspect(skip)]
     region: DmaRegion,
+    #[inspect(hex, rename = "size")]
     cap: u32,
+    #[inspect(hex)]
     head: u32,
+    #[inspect(hex)]
     tail: u32,
+    #[inspect(skip)]
     waker: Option<Waker>,
-}
-
-impl Inspect for Wq {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.respond()
-            .hex("size", self.cap)
-            .hex("head", self.head)
-            .hex("tail", self.tail);
-    }
 }
 
 impl Wq {
