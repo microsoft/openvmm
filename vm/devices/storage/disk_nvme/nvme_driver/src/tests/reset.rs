@@ -27,14 +27,12 @@ use memory_range::MemoryRange;
 use mesh::CancelContext;
 use mesh::CellUpdater;
 use mesh::rpc::RpcSend;
-use nvme_resources::fault::AdminQueueFaultBehavior;
 use nvme_resources::fault::AdminQueueFaultConfig;
+use nvme_resources::fault::AsyncEventFault;
+use nvme_resources::fault::AsyncEventFaultConfig;
 use nvme_resources::fault::FaultConfiguration;
 use nvme_resources::fault::IoQueueFaultBehavior;
 use nvme_resources::fault::IoQueueFaultConfig;
-use nvme_resources::fault::NamespaceChange;
-use nvme_resources::fault::NamespaceFaultConfig;
-use nvme_spec::AdminOpcode;
 use nvme_spec::AsynchronousEventInformationErrorStatus;
 use nvme_spec::AsynchronousEventRequestDw0;
 use nvme_spec::AsynchronousEventType;
@@ -77,9 +75,8 @@ struct Fixture {
     io_drop: CellUpdater<bool>,
     /// Receives a message for each dropped completion.
     dropped: mesh::Receiver<()>,
-    /// Completes the outstanding AER, which the controller reports as a
-    /// Persistent Internal Error.
-    aen: mesh::Sender<NamespaceChange>,
+    /// Raises asynchronous events.
+    async_events: mesh::Sender<AsyncEventFault>,
     registers: NvmeTestMapping<NvmeFaultController>,
     mocked_csts: Arc<Mutex<Option<(usize, u32)>>>,
     _memory: DeviceTestMemory,
@@ -91,6 +88,8 @@ struct FixtureConfig {
     drop_opcodes: Vec<nvm::NvmOpcode>,
     /// Overrides `CAP.TO` (in 500ms units).
     cap_to: Option<u8>,
+    /// Admin queue faults, active while `Fixture::admin_faults` is set.
+    admin_fault: AdminQueueFaultConfig,
 }
 
 impl Default for FixtureConfig {
@@ -99,7 +98,29 @@ impl Default for FixtureConfig {
             cpu_count: 1,
             drop_opcodes: vec![nvm::NvmOpcode::WRITE],
             cap_to: None,
+            admin_fault: AdminQueueFaultConfig::new(),
         }
+    }
+}
+
+impl Fixture {
+    /// Completes the outstanding Asynchronous Event Request with `dw0`.
+    async fn raise_event(&self, dw0: AsynchronousEventRequestDw0) {
+        with_timeout(self.async_events.call(AsyncEventFault::Raise, dw0.into()))
+            .await
+            .unwrap();
+    }
+
+    async fn raise_persistent_internal_error(&self) {
+        self.raise_event(
+            AsynchronousEventRequestDw0::new()
+                .with_event_type(AsynchronousEventType::ERROR_STATUS.0)
+                .with_information(
+                    AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR.0,
+                )
+                .with_log_page_identifier(nvme_spec::LogPageIdentifier::ERROR_INFORMATION.0),
+        )
+        .await
     }
 }
 
@@ -110,12 +131,9 @@ async fn fixture(driver: &DefaultDriver, config: FixtureConfig) -> Fixture {
     let dma_client = memory.dma_client();
 
     let mut io_drop = CellUpdater::new(false);
+    let mut admin_faults = CellUpdater::new(false);
     let (dropped_send, dropped) = mesh::channel();
-    let (aen, aen_recv) = mesh::channel();
-    let persistent_error = AsynchronousEventRequestDw0::new()
-        .with_event_type(AsynchronousEventType::ERROR_STATUS.0)
-        .with_information(AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR.0)
-        .with_log_page_identifier(nvme_spec::LogPageIdentifier::ERROR_INFORMATION.0);
+    let (async_events, async_events_recv) = mesh::channel();
 
     let mut io_fault = IoQueueFaultConfig::new(io_drop.cell());
     for opcode in &config.drop_opcodes {
@@ -126,19 +144,10 @@ async fn fixture(driver: &DefaultDriver, config: FixtureConfig) -> Fixture {
             IoQueueFaultBehavior::Drop(dropped_send.clone()),
         );
     }
-    // The admin fault (which turns every AEN into a Persistent Internal
-    // Error) is always active; AENs are only generated on demand via `aen`.
-    let faults = FaultConfiguration::new(CellUpdater::new(true).cell())
-        .with_admin_queue_fault(
-            AdminQueueFaultConfig::new().with_completion_queue_fault(
-                CommandMatchBuilder::new()
-                    .match_cdw0_opcode(AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0)
-                    .build(),
-                AdminQueueFaultBehavior::CompletionDword0(persistent_error.into()),
-            ),
-        )
+    let faults = FaultConfiguration::new(admin_faults.cell())
+        .with_admin_queue_fault(config.admin_fault)
         .with_io_queue_fault(io_fault)
-        .with_namespace_fault(NamespaceFaultConfig::new(aen_recv));
+        .with_async_event_fault(AsyncEventFaultConfig::new(async_events_recv));
 
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
     let msi_conn = MsiConnection::new();
@@ -186,7 +195,7 @@ async fn fixture(driver: &DefaultDriver, config: FixtureConfig) -> Fixture {
         payload_mem,
         io_drop,
         dropped,
-        aen,
+        async_events,
         registers,
         mocked_csts,
         _memory: memory,
@@ -382,9 +391,7 @@ async fn test_reset_rearms_aer(driver: DefaultDriver) {
 
         // The write only completes if the AER triggers a reset that replays
         // it.
-        with_timeout(f.aen.call(NamespaceChange::ChangeNotification, 1))
-            .await
-            .unwrap();
+        f.raise_persistent_internal_error().await;
         with_timeout(write).await.unwrap();
     }
 
