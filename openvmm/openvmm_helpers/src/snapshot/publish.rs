@@ -3,8 +3,8 @@
 
 //! Snapshot publication. Artifacts are written and flushed in a private
 //! staging directory next to the destination, which is then renamed into
-//! place in one operation; failures roll back and clean up the staging
-//! directory.
+//! place in one operation. Failures before the rename roll back staging;
+//! a parent-directory flush failure after the rename leaves the snapshot published.
 
 use super::MANIFEST_VERSION;
 use super::SnapshotManifest;
@@ -14,11 +14,9 @@ use super::fs::RenamedDirectory;
 use super::fs::copy_exact;
 use super::fs::create_private_directory;
 use super::fs::ensure_path_absent;
-use super::fs::open_regular_file;
 use super::fs::path_exists;
 use super::fs::rename_no_replace;
 use super::fs::snapshot_parent;
-use super::fs::sync_directory;
 use super::fs::validate_directory;
 use super::fs::write_bytes;
 use anyhow::Context;
@@ -97,7 +95,12 @@ pub fn write_snapshot(
     saved_state_bytes: &[u8],
     memory_file_path: &Path,
 ) -> Result<(), SnapshotWriteError> {
-    let memory_file = open_regular_file(memory_file_path, "memory backing file")?;
+    let memory_file = pal::fs::open_regular_file(memory_file_path).with_context(|| {
+        format!(
+            "failed to open memory backing file at {}",
+            memory_file_path.display()
+        )
+    })?;
     write_snapshot_from_memory_file(dir, manifest, saved_state_bytes, &memory_file)
 }
 
@@ -171,7 +174,12 @@ fn stage_snapshot(
             "snapshot memory",
         )?;
         write_bytes(&manifest_path, &manifest_bytes, "snapshot manifest")?;
-        sync_directory(staging.path())?;
+        pal::fs::sync_directory_path(staging.path()).with_context(|| {
+            format!(
+                "failed to flush staging directory {}",
+                staging.path().display()
+            )
+        })?;
         Ok(())
     })();
     match result {
@@ -290,7 +298,8 @@ impl StagingDirectory {
             "snapshot staging directory still exists after removal: {}",
             path.display()
         );
-        sync_directory(&parent).context("failed to flush snapshot staging cleanup")?;
+        pal::fs::sync_directory_path(&parent)
+            .context("failed to flush snapshot staging cleanup")?;
         self.path = None;
         Ok(())
     }
@@ -490,6 +499,18 @@ mod staging_tests {
         write_snapshot(&snap_dir, &test_manifest(), b"state", &mem_path).unwrap();
 
         assert!(snap_dir.join(MEMORY_FILE_NAME).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publication_uses_the_win32_destination_name() {
+        let dir = tempfile::tempdir().unwrap();
+        // A Win32 path ending in a period names "snap", but an NT relative
+        // rename takes the component literally.
+        let destination = dir.path().join("snap.");
+        let mut staging = StagingDirectory::create(dir.path(), &destination).unwrap();
+        staging.publish(&destination).unwrap().sync().unwrap();
+        assert!(dir.path().join("snap").is_dir());
     }
 
     #[test]

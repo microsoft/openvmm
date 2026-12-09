@@ -10,6 +10,7 @@
 
 #![expect(missing_docs)]
 
+pub mod fs;
 pub mod process;
 pub mod unix;
 pub mod windows;

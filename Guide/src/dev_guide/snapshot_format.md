@@ -54,7 +54,7 @@ the handle backing guest RAM doesn't depend on the path.
 `manifest.bin` in a uniquely named, private staging directory next to the
 destination, and then renames it to the destination in one operation that never
 replaces an existing path. The rename is the commit point. A failure before the
-commit removes the staging directory and leaves the destination absent. The
+commit cleans up staging without publishing anything at the destination. The
 destination must not already exist, but its parent must, and
 `check_snapshot_destination()` checks both, so that callers can reject a
 destination before they pause the VM. Staging and publication go through the
@@ -67,8 +67,10 @@ On Unix, the staging directory is flushed before the rename, and the parent
 directory after it, through the handle that the rename used. A failure to flush
 the parent directory after the commit is reported as
 `SnapshotWriteError::Committed`, since the snapshot is already published.
-Windows has no directory flush: the files are flushed, but the file system
-decides when the rename becomes durable.
+On Windows, publication renames the staging directory relative to the open
+parent without replacing an existing entry. The files are flushed first, but
+there is no equivalent directory flush: even after a successful save, a crash
+can lose the rename before the file system makes it durable.
 
 ## Restore
 

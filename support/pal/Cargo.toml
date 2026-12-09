@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 sandbox.workspace = true
+tracing.workspace = true
 
 [features]
 # Disable tests that do not pass in the CI environment.
@@ -93,6 +94,7 @@ fs-err.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
 test_with_tracing.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]

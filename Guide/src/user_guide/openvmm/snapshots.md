@@ -62,10 +62,12 @@ atomically renames the completed directory to the specified path. The
 destination must not already exist, so existing data is never overwritten, but
 its parent directory must, since OpenVMM doesn't create missing directories;
 the save checks both before it pauses the VM. It also fails rather than replace
-a directory that appears at the destination while it runs, even an empty one. The rename is the commit point: if saving
-fails before it, nothing is published at the destination. If only flushing the
-destination's parent directory fails after it, the save fails, but the snapshot
-is published, and the VM stays paused as after a successful save.
+a directory that appears at the destination while it runs, even an empty one.
+The rename is the commit point: if saving fails before it, nothing is
+published. On Unix, if flushing the parent directory fails after the rename,
+the save reports an error, but the snapshot is published and the VM stays
+paused. On Windows the rename is atomic, but there is no equivalent directory
+flush, so a crash can lose the rename even after a successful save.
 
 ```admonish warning
 After saving, the VM remains **paused** and the REPL blocks resume.

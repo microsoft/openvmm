@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+pub(crate) mod copy;
+
 use std::fs::File;
 use std::io;
 use std::path::Path;

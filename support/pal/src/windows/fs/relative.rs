@@ -2,8 +2,8 @@
 // Licensed under the MIT License.
 
 //! Directory-relative operations on opened handles: opening, creating,
-//! hard-linking, and enumerating files relative to an opened directory, and
-//! querying the identity of an opened file.
+//! renaming, hard-linking, and enumerating entries relative to an opened
+//! directory, and querying the identity of an opened file.
 
 use crate::windows::ObjectAttributes;
 use crate::windows::UnicodeString;
@@ -135,12 +135,13 @@ pub fn open_relative_read_only(
     directory: &fs::File,
     name: &std::ffi::OsStr,
 ) -> io::Result<fs::File> {
-    open_relative_file(
+    open_relative(
         directory,
         name,
         FILE_GENERIC_READ,
         FILE_SHARE_READ,
         ntioapi::FILE_OPEN,
+        ntioapi::FILE_NON_DIRECTORY_FILE,
     )
 }
 
@@ -151,12 +152,13 @@ pub fn open_relative_for_identity(
     directory: &fs::File,
     name: &std::ffi::OsStr,
 ) -> io::Result<fs::File> {
-    open_relative_file(
+    open_relative(
         directory,
         name,
         FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         ntioapi::FILE_OPEN,
+        ntioapi::FILE_NON_DIRECTORY_FILE,
     )
 }
 
@@ -165,21 +167,23 @@ pub fn open_relative_for_identity(
 /// The returned handle supports writing, identity queries, and hard-link
 /// creation.
 pub fn create_relative_new(directory: &fs::File, name: &std::ffi::OsStr) -> io::Result<fs::File> {
-    open_relative_file(
+    open_relative(
         directory,
         name,
         FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
         FILE_SHARE_READ,
         ntioapi::FILE_CREATE,
+        ntioapi::FILE_NON_DIRECTORY_FILE,
     )
 }
 
-fn open_relative_file(
+fn open_relative(
     directory: &fs::File,
     name: &std::ffi::OsStr,
     desired_access: u32,
     share_access: u32,
     create_disposition: u32,
+    file_type: u32,
 ) -> io::Result<fs::File> {
     let name = validate_relative_component(name, "file")?;
     let name = UnicodeString::new(name.as_slice())
@@ -201,9 +205,7 @@ fn open_relative_file(
             FILE_ATTRIBUTE_NORMAL,
             share_access,
             create_disposition,
-            ntioapi::FILE_NON_DIRECTORY_FILE
-                | ntioapi::FILE_OPEN_REPARSE_POINT
-                | ntioapi::FILE_SYNCHRONOUS_IO_NONALERT,
+            file_type | ntioapi::FILE_OPEN_REPARSE_POINT | ntioapi::FILE_SYNCHRONOUS_IO_NONALERT,
             ptr::null(),
             0,
         )
@@ -222,43 +224,93 @@ pub fn hard_link_relative(
 ) -> io::Result<()> {
     ensure_synchronous(source)?;
     let name = validate_relative_component(name, "hard-link")?;
+    set_relative_name(source, directory, &name, NameOperation::HardLink)
+}
 
+/// Renames a directory between two opened parents without replacing an
+/// existing entry. Both names must be single, non-special components.
+pub fn rename_directory_no_replace(
+    from_directory: &fs::File,
+    from: &std::ffi::OsStr,
+    to_directory: &fs::File,
+    to: &std::ffi::OsStr,
+) -> io::Result<()> {
+    let name = validate_relative_component(to, "rename")?;
+    let source = open_relative(
+        from_directory,
+        from,
+        DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        ntioapi::FILE_OPEN,
+        ntioapi::FILE_DIRECTORY_FILE,
+    )?;
+    set_relative_name(&source, to_directory, &name, NameOperation::Rename)
+}
+
+enum NameOperation {
+    HardLink,
+    Rename,
+}
+
+// Both callers supply a synchronous source with DELETE access.
+fn set_relative_name(
+    source: &fs::File,
+    directory: &fs::File,
+    name: &U16Str,
+    operation: NameOperation,
+) -> io::Result<()> {
+    let too_long = || io::Error::new(io::ErrorKind::InvalidInput, "destination name is too long");
     let name_bytes = name
         .len()
         .checked_mul(size_of::<u16>())
         .and_then(|length| u32::try_from(length).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "hard-link name is too long"))?;
-    let header_bytes = std::mem::offset_of!(ntioapi::FILE_LINK_INFORMATION, FileName);
-    let information_bytes = header_bytes
-        .checked_add(name_bytes as usize)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "hard-link name is too long"))?
-        .max(size_of::<ntioapi::FILE_LINK_INFORMATION>());
-    let information_length = u32::try_from(information_bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "hard-link name is too long"))?;
-    let mut information = vec![0_u64; information_bytes.div_ceil(size_of::<u64>())];
-    let information = information
-        .as_mut_ptr()
-        .cast::<ntioapi::FILE_LINK_INFORMATION>();
-    let mut io_status = IO_STATUS_BLOCK::default();
+        .ok_or_else(too_long)?;
 
-    // SAFETY: `information` is aligned and sized for FILE_LINK_INFORMATION
-    // followed by the exact UTF-16 name. Both handles remain live for the
-    // duration of the synchronous call, which does not retain the buffer.
+    // The link and rename requests have the same fields, each with a trailing
+    // UTF-16 name. Use the kernel's layout for the selected information class.
+    macro_rules! name_information {
+        ($ty:ty) => {{
+            let bytes = std::mem::offset_of!($ty, FileName)
+                .checked_add(name_bytes as usize)
+                .ok_or_else(too_long)?
+                .max(size_of::<$ty>());
+            let length = u32::try_from(bytes).map_err(|_| too_long())?;
+            let mut buffer = vec![0_u64; bytes.div_ceil(size_of::<u64>())];
+            let information = buffer.as_mut_ptr().cast::<$ty>();
+            // SAFETY: the buffer is aligned and sized for the header and exact name.
+            unsafe {
+                (*information).Anonymous.ReplaceIfExists = false;
+                (*information).RootDirectory = directory.as_raw_handle();
+                (*information).FileNameLength = name_bytes;
+                ptr::copy_nonoverlapping(
+                    name.as_ptr(),
+                    (&raw mut (*information).FileName).cast::<u16>(),
+                    name.len(),
+                );
+            }
+            (buffer, length)
+        }};
+    }
+    let ((mut information, length), class) = match operation {
+        NameOperation::HardLink => (
+            name_information!(ntioapi::FILE_LINK_INFORMATION),
+            ntioapi::FileLinkInformation,
+        ),
+        NameOperation::Rename => (
+            name_information!(ntioapi::FILE_RENAME_INFORMATION),
+            ntioapi::FileRenameInformation,
+        ),
+    };
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // SAFETY: both handles and the corresponding information buffer remain
+    // live for the synchronous call, which retains none of them.
     unsafe {
-        (*information).Anonymous.ReplaceIfExists = false;
-        (*information).RootDirectory = directory.as_raw_handle();
-        (*information).FileNameLength = name_bytes;
-        ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            (&raw mut (*information).FileName).cast::<u16>(),
-            name.len(),
-        );
         chk_status(ntioapi::NtSetInformationFile(
             source.as_raw_handle(),
             &mut io_status,
-            information.cast(),
-            information_length,
-            ntioapi::FileLinkInformation,
+            information.as_mut_ptr().cast(),
+            length,
+            class,
         ))?;
     }
     Ok(())
@@ -550,6 +602,65 @@ mod tests {
         let name = U16String::from_vec([b'f' as u16, 0xd800]);
         let validated = validate_relative_component(&name.to_os_string(), "file").unwrap();
         assert_eq!(validated, name);
+    }
+
+    #[test]
+    fn rename_directory_no_replace_leaves_existing_destinations_under_long_paths() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut root = directory.path().to_owned();
+        while root.as_os_str().encode_wide().count() <= 320 {
+            root.push("long-path-component");
+        }
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("file"), b"source").unwrap();
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::write(root.join("file"), b"file").unwrap();
+        let parent = crate::fs::open_directory(&root).unwrap();
+        let rename = |from: &str, to: &str| {
+            rename_directory_no_replace(&parent, from.as_ref(), &parent, to.as_ref())
+        };
+
+        for destination in ["empty", "file"] {
+            let error = rename("source", destination).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists,
+                "{destination}: {error}"
+            );
+        }
+        for invalid in ["a\0b", "..", "nested\\renamed"] {
+            assert_eq!(
+                rename("source", invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                rename(invalid, "renamed").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(rename("file", "renamed").is_err());
+        assert!(fs::read_dir(root.join("empty")).unwrap().next().is_none());
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"file");
+        assert_eq!(fs::read(source.join("file")).unwrap(), b"source");
+
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let target_parent = crate::fs::open_directory(&nested).unwrap();
+        rename_directory_no_replace(
+            &parent,
+            "source".as_ref(),
+            &target_parent,
+            "renamed".as_ref(),
+        )
+        .unwrap();
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(nested.join("renamed").join("file")).unwrap(),
+            b"source"
+        );
     }
 
     #[test]
