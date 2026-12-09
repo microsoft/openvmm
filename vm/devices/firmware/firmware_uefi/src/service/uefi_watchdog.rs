@@ -114,7 +114,7 @@ mod save_restore {
         use test_with_tracing::test;
         use uefi_nvram_storage::in_memory::InMemoryNvram;
         use vmcore::device_state::ChangeDeviceState;
-        use vmcore::save_restore::SaveRestore;
+        use vmcore::save_restore::AsyncSaveRestore;
         use vmcore::vmtime::SavedState as VmTimeSavedState;
         use vmcore::vmtime::VmTime;
         use vmcore::vmtime::VmTimeKeeper;
@@ -263,7 +263,7 @@ mod save_restore {
                 stop.await;
             }
             assert_eq!(completed.load(Ordering::SeqCst), 1);
-            let saved = device.save().unwrap();
+            let saved = device.save().await.unwrap();
             device.reset().await;
             assert_eq!(
                 read_register(&mut device, use_mmio, UefiCommand::WATCHDOG_CONFIG) & 0b11,
@@ -283,7 +283,7 @@ mod save_restore {
                 true,
             )
             .await;
-            restored.restore(saved).unwrap();
+            restored.restore(saved).await.unwrap();
             restored.start();
             advance_to(&mut keeper, 20).await;
             restored.poll_device(&mut Context::from_waker(Waker::noop()));

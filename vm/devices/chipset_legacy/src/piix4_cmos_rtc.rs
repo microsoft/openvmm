@@ -157,13 +157,13 @@ impl PollDevice for Piix4CmosRtc {
 
 mod save_restore {
     use super::*;
+    use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::save_restore::RestoreError;
     use vmcore::save_restore::SaveError;
-    use vmcore::save_restore::SaveRestore;
 
     mod state {
         use mesh::payload::Protobuf;
-        use vmcore::save_restore::SaveRestore;
+        use vmcore::save_restore::AsyncSaveRestore;
         use vmcore::save_restore::SavedStateRoot;
 
         #[derive(Protobuf, SavedStateRoot)]
@@ -172,28 +172,28 @@ mod save_restore {
             #[mesh(1)]
             pub ext_addr: u8,
             #[mesh(2)]
-            pub inner: <chipset::cmos_rtc::Rtc as SaveRestore>::SavedState,
+            pub inner: <chipset::cmos_rtc::Rtc as AsyncSaveRestore>::SavedState,
         }
     }
 
-    impl SaveRestore for Piix4CmosRtc {
+    impl AsyncSaveRestore for Piix4CmosRtc {
         type SavedState = state::SavedState;
 
-        fn save(&mut self) -> Result<Self::SavedState, SaveError> {
+        async fn save(&mut self) -> Result<Self::SavedState, SaveError> {
             let Piix4CmosRtcState { ext_addr } = self.state;
 
             let saved_state = state::SavedState {
                 ext_addr,
-                inner: self.inner.save()?,
+                inner: self.inner.save().await?,
             };
 
             Ok(saved_state)
         }
 
-        fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+        async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
             let state::SavedState { ext_addr, inner } = state;
             self.state = Piix4CmosRtcState { ext_addr };
-            self.inner.restore(inner)?;
+            self.inner.restore(inner).await?;
             Ok(())
         }
     }

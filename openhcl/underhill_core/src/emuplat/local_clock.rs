@@ -141,7 +141,8 @@ impl UnderhillLocalClock {
 
     async fn set_time_shared(&self, new_time: LocalClockTime) {
         let new_skew = new_time - LocalClockTime::from(self.host_time.now().await);
-        *self.offset_from_host_time.lock() = new_skew;
+        let mut offset = self.offset_from_host_time.lock();
+        *offset = new_skew;
         self.persistence.queue(new_skew);
     }
 

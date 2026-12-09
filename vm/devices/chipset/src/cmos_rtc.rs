@@ -950,9 +950,9 @@ impl PollDevice for Rtc {
 
 mod save_restore {
     use super::*;
+    use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::save_restore::RestoreError;
     use vmcore::save_restore::SaveError;
-    use vmcore::save_restore::SaveRestore;
 
     mod state {
         use mesh::payload::Protobuf;
@@ -969,30 +969,27 @@ mod save_restore {
         }
     }
 
-    impl SaveRestore for Rtc {
+    impl AsyncSaveRestore for Rtc {
         type SavedState = state::SavedState;
 
-        fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-            let RtcState { addr, ref cmos } = self.inner.expect_idle().state;
+        async fn save(&mut self) -> Result<Self::SavedState, SaveError> {
+            let RtcState { addr, ref cmos } = self.inner.finish().await.state;
 
             let saved_state = state::SavedState { addr, cmos: cmos.0 };
 
             Ok(saved_state)
         }
 
-        fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+        async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
             let state::SavedState { addr, cmos } = state;
 
-            let inner = self.inner.expect_idle();
+            let inner = self.inner.finish().await;
             inner.state = RtcState {
                 addr,
                 cmos: CmosData(cmos),
             };
+            inner.update_timers().await;
             inner.sync_interrupt_line_level();
-            self.inner.try_run_background(|mut inner| async move {
-                inner.update_timers().await;
-                inner
-            });
 
             Ok(())
         }
@@ -1149,7 +1146,7 @@ mod tests {
 
     #[test]
     fn restore_masked_pending_flag_clears_stale_irqf() {
-        use vmcore::save_restore::SaveRestore;
+        use vmcore::save_restore::AsyncSaveRestore;
 
         for enlightened in [false, true] {
             let (mut pool, _, _, mut rtc) = new_test_rtc();
@@ -1157,7 +1154,7 @@ mod tests {
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x46);
             rtc.on_periodic_timer();
             set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x06);
-            let mut state = SaveRestore::save(&mut rtc).unwrap();
+            let mut state = pool.run_until(AsyncSaveRestore::save(&mut rtc)).unwrap();
             state.cmos[usize::from(CmosReg::STATUS_C.0)] = 0xC0;
             pool.run_until(rtc.reset());
 
@@ -1165,7 +1162,8 @@ mod tests {
             rtc.inner().interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
             rtc.inner().interrupt.set_level(true);
             target.0.lock().clear();
-            SaveRestore::restore(&mut rtc, state).unwrap();
+            pool.run_until(AsyncSaveRestore::restore(&mut rtc, state))
+                .unwrap();
             assert_eq!(rtc.inner().state.cmos[CmosReg::STATUS_C], 0x40);
             assert_eq!(*target.0.lock(), [false]);
 
@@ -1179,18 +1177,19 @@ mod tests {
 
     #[test]
     fn restore_enlightened_rtc_publishes_level_without_a_pulse() {
-        use vmcore::save_restore::SaveRestore;
+        use vmcore::save_restore::AsyncSaveRestore;
 
         let (mut pool, _, _, mut rtc) = new_test_rtc();
         rtc.inner().enlightened_interrupts = true;
         set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x46);
         rtc.on_periodic_timer();
-        let state = SaveRestore::save(&mut rtc).unwrap();
+        let state = pool.run_until(AsyncSaveRestore::save(&mut rtc)).unwrap();
         pool.run_until(rtc.reset());
         let target = Arc::new(RecordingTarget::default());
         rtc.inner().interrupt = LineInterrupt::new_with_target("rtc", target.clone(), 0);
         target.0.lock().clear();
-        SaveRestore::restore(&mut rtc, state).unwrap();
+        pool.run_until(AsyncSaveRestore::restore(&mut rtc, state))
+            .unwrap();
         assert_eq!(*target.0.lock(), [true]);
 
         target.0.lock().clear();
@@ -2091,7 +2090,7 @@ mod tests {
         use futures::FutureExt;
         use std::task::Context;
         use std::task::Waker;
-        use vmcore::save_restore::SaveRestore;
+        use vmcore::save_restore::AsyncSaveRestore;
 
         let mut pool = pal_async::DefaultPool::new();
         let driver = pool.driver();
@@ -2158,23 +2157,22 @@ mod tests {
         let expected: jiff::Timestamp = "2026-05-06T12:34:10Z".parse().unwrap();
         assert_eq!(*clock_time.lock(), expected.into());
 
-        // restore() with alarm enabled defers arming rather than blocking.
+        // restore() with alarm enabled awaits clock refresh asynchronously,
+        // leaving the runner idle so save() before start succeeds.
         permits.send(());
         set_cmos_data(&mut rtc, CmosReg::STATUS_B, 0x26);
-        let saved = SaveRestore::save(&mut rtc).unwrap();
+        let saved = pool.run_until(AsyncSaveRestore::save(&mut rtc)).unwrap();
+        let (expected_addr, expected_cmos) = (saved.addr, saved.cmos);
         pool.run_until(rtc.reset());
-        SaveRestore::restore(&mut rtc, saved).unwrap();
-        let mut addr_buf = [0u8; 1];
-        let IoResult::Defer(addr_tok) = rtc.io_read(RtcIoPort::ADDR.0, &mut addr_buf) else {
-            panic!("expected restore alarm arming to be in flight");
-        };
-        permits.send(());
-        rtc.poll_device(&mut Context::from_waker(Waker::noop()));
-        addr_tok
-            .read_future(&mut addr_buf)
-            .now_or_never()
-            .unwrap()
-            .unwrap();
+        {
+            let mut restore_fut = std::pin::pin!(AsyncSaveRestore::restore(&mut rtc, saved));
+            assert!(restore_fut.as_mut().now_or_never().is_none());
+            permits.send(());
+            pool.run_until(restore_fut).unwrap();
+        }
         assert!(rtc.inner().vmtime_alarm.get_timeout().is_some());
+        let resaved = pool.run_until(AsyncSaveRestore::save(&mut rtc)).unwrap();
+        assert_eq!(resaved.cmos, expected_cmos);
+        assert_eq!(resaved.addr, expected_addr);
     }
 }

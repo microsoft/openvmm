@@ -20,6 +20,7 @@ use chipset_resources::ipmi_kcs::IPMI_KCS_STATUS_COMMAND_PORT;
 use inspect::InspectMut;
 use std::ops::RangeInclusive;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::save_restore::AsyncSaveRestore;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SaveRestore;
@@ -180,15 +181,15 @@ impl MmioIntercept for IpmiKcsDevice {
     }
 }
 
-impl SaveRestore for IpmiKcsDevice {
+impl AsyncSaveRestore for IpmiKcsDevice {
     type SavedState = <IpmiKcs as SaveRestore>::SavedState;
 
-    fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-        self.core.expect_idle().save()
+    async fn save(&mut self) -> Result<Self::SavedState, SaveError> {
+        SaveRestore::save(self.core.finish().await)
     }
 
-    fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
-        self.core.expect_idle().restore(state)
+    async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+        SaveRestore::restore(self.core.finish().await, state)
     }
 }
 

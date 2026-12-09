@@ -715,9 +715,9 @@ open_enum::open_enum! {
 
 mod save_restore {
     use super::*;
+    use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::save_restore::RestoreError;
     use vmcore::save_restore::SaveError;
-    use vmcore::save_restore::SaveRestore;
 
     mod state {
         use crate::service::diagnostics::DiagnosticsServices;
@@ -751,10 +751,18 @@ mod save_restore {
         }
     }
 
-    impl SaveRestore for UefiDevice {
+    impl AsyncSaveRestore for UefiDevice {
         type SavedState = state::SavedState;
 
-        fn save(&mut self) -> Result<Self::SavedState, SaveError> {
+        async fn save(&mut self) -> Result<Self::SavedState, SaveError> {
+            self.service
+                .uefi_watchdog
+                .watchdog
+                .finish_timeout_action()
+                .await;
+            self.finish_nvram_commands().await;
+            let time = self.service.time.finish().await.save().await?;
+
             let Self {
                 use_mmio: _,
                 command_set: _,
@@ -767,7 +775,7 @@ mod save_restore {
                         event_log,
                         uefi_watchdog,
                         generation_id,
-                        time,
+                        time: _,
                         diagnostics,
                     },
                 address,
@@ -777,23 +785,21 @@ mod save_restore {
             Ok(state::SavedState {
                 address: *address,
 
-                // The device is stopped before it is saved, and stopping it
-                // finishes every NVRAM command.
                 nvram: match nvram {
-                    NvramState::Idle(nvram) => nvram.save()?,
+                    NvramState::Idle(nvram) => nvram.save().await?,
                     NvramState::Running(_) | NvramState::Invalid => {
                         unreachable!("NVRAM command in progress at save")
                     }
                 },
-                event_log: event_log.save()?,
-                watchdog: uefi_watchdog.save()?,
-                generation_id: generation_id.save()?,
-                time: time.expect_idle().save()?,
-                diagnostics: diagnostics.save()?,
+                event_log: event_log.save().await?,
+                watchdog: uefi_watchdog.save().await?,
+                generation_id: generation_id.save().await?,
+                time,
+                diagnostics: diagnostics.save().await?,
             })
         }
 
-        fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+        async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
             let state::SavedState {
                 address,
 
@@ -805,14 +811,20 @@ mod save_restore {
                 diagnostics,
             } = state;
 
+            self.service
+                .uefi_watchdog
+                .watchdog
+                .finish_timeout_action()
+                .await;
+            self.finish_nvram_commands().await;
             self.address = address;
 
-            self.idle_nvram().restore(nvram)?;
-            self.service.event_log.restore(event_log)?;
-            self.service.uefi_watchdog.restore(watchdog)?;
-            self.service.generation_id.restore(generation_id)?;
-            self.service.time.expect_idle().restore(time)?;
-            self.service.diagnostics.restore(diagnostics)?;
+            self.idle_nvram().restore(nvram).await?;
+            self.service.event_log.restore(event_log).await?;
+            self.service.uefi_watchdog.restore(watchdog).await?;
+            self.service.generation_id.restore(generation_id).await?;
+            self.service.time.finish().await.restore(time).await?;
+            self.service.diagnostics.restore(diagnostics).await?;
 
             Ok(())
         }
