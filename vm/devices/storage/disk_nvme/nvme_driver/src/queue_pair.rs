@@ -4,6 +4,8 @@
 //! Implementation of an admin or IO queue pair.
 
 use super::spec;
+use crate::driver::ResetReason;
+use crate::driver::ResetRequest;
 use crate::driver::save_restore::AerHandlerSavedState;
 use crate::driver::save_restore::Error;
 use crate::driver::save_restore::PendingCommandSavedState;
@@ -1114,6 +1116,15 @@ pub struct AdminAerHandler {
     /// When true, no AER commands will be issued. Used for fused keepalive
     /// devices where admin commands must never be issued after initialization.
     disabled: bool,
+    /// Requests a controller reset when the controller reports a Persistent
+    /// Internal Error. This is done here, rather than by the driver's event
+    /// task, so that the reset cannot wait behind an admin command that the
+    /// failed controller never completes.
+    reset_send: Option<mesh::Sender<ResetRequest>>,
+    /// A reset was requested and has not run yet. No AER is issued
+    /// meanwhile, so that the controller cannot request another reset for
+    /// the same failure.
+    reset_pending: bool,
 }
 
 impl AdminAerHandler {
@@ -1124,7 +1135,16 @@ impl AdminAerHandler {
             send_aen: None,
             failed_status: None,
             disabled: false,
+            reset_send: None,
+            reset_pending: false,
         }
+    }
+
+    /// Requests controller resets on `reset_send` for Persistent Internal
+    /// Errors, instead of reporting them as events.
+    pub fn with_reset(mut self, reset_send: mesh::Sender<ResetRequest>) -> Self {
+        self.reset_send = Some(reset_send);
+        self
     }
 
     /// Creates a handler that never issues AER commands. Used for fused
@@ -1136,6 +1156,8 @@ impl AdminAerHandler {
             send_aen: None,
             failed_status: None,
             disabled: true,
+            reset_send: None,
+            reset_pending: false,
         }
     }
 }
@@ -1158,8 +1180,24 @@ impl AerHandler for AdminAerHandler {
                 }
                 return;
             }
-            // Complete the AEN or pend it.
             let aen = AsynchronousEventRequestDw0::from_bits(completion.dw0);
+            if let Some(reset_send) = &self.reset_send
+                && spec::AsynchronousEventType(aen.event_type())
+                    == spec::AsynchronousEventType::ERROR_STATUS
+                && spec::AsynchronousEventInformationErrorStatus(aen.information())
+                    == spec::AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR
+            {
+                tracing::error!(
+                    log_page_identifier = aen.log_page_identifier(),
+                    "persistent internal error reported by controller, resetting controller"
+                );
+                reset_send.send(Rpc::detached(ResetReason::AsyncEvent {
+                    dw0: completion.dw0,
+                }));
+                self.reset_pending = true;
+                return;
+            }
+            // Complete the AEN or pend it.
             if let Some(send_aen) = self.send_aen.take() {
                 send_aen.complete(Ok(aen));
             } else {
@@ -1182,7 +1220,10 @@ impl AerHandler for AdminAerHandler {
     }
 
     fn poll_send_aer(&self) -> bool {
-        !self.disabled && self.await_aen_cid.is_none() && self.failed_status.is_none()
+        !self.disabled
+            && !self.reset_pending
+            && self.await_aen_cid.is_none()
+            && self.failed_status.is_none()
     }
 
     fn update_awaiting_cid(&mut self, cid: u16) {
@@ -1211,22 +1252,12 @@ impl AerHandler for AdminAerHandler {
     }
 
     fn reset_outstanding(&mut self) {
-        // Keep `send_aen` (the driver waiting for the next event). Clear the
-        // failure state so that AERs are re-armed after the reset.
+        // Keep `last_aen` and `send_aen` (the driver waiting for the next
+        // event). Clear the failure and pending reset state so that AERs are
+        // re-armed after the reset.
         self.await_aen_cid = None;
         self.failed_status = None;
-        // A Persistent Internal Error delivered but not yet consumed arrived
-        // before this reset completed, so the reset covers it. Drop it rather
-        // than triggering another reset. Keep any other event.
-        if self.last_aen.is_some_and(|aen| {
-            spec::AsynchronousEventType(aen.event_type())
-                == spec::AsynchronousEventType::ERROR_STATUS
-                && spec::AsynchronousEventInformationErrorStatus(aen.information())
-                    == spec::AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR
-        }) {
-            tracing::info!("dropping persistent internal error event covered by controller reset");
-            self.last_aen = None;
-        }
+        self.reset_pending = false;
     }
 }
 

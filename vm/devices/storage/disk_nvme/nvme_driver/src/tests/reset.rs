@@ -27,12 +27,14 @@ use memory_range::MemoryRange;
 use mesh::CancelContext;
 use mesh::CellUpdater;
 use mesh::rpc::RpcSend;
+use nvme_resources::fault::AdminQueueFaultBehavior;
 use nvme_resources::fault::AdminQueueFaultConfig;
 use nvme_resources::fault::AsyncEventFault;
 use nvme_resources::fault::AsyncEventFaultConfig;
 use nvme_resources::fault::FaultConfiguration;
 use nvme_resources::fault::IoQueueFaultBehavior;
 use nvme_resources::fault::IoQueueFaultConfig;
+use nvme_spec::AdminOpcode;
 use nvme_spec::AsynchronousEventInformationErrorStatus;
 use nvme_spec::AsynchronousEventRequestDw0;
 use nvme_spec::AsynchronousEventType;
@@ -75,6 +77,8 @@ struct Fixture {
     io_drop: CellUpdater<bool>,
     /// Receives a message for each dropped completion.
     dropped: mesh::Receiver<()>,
+    /// Activates the configured admin queue faults.
+    admin_faults: CellUpdater<bool>,
     /// Raises asynchronous events.
     async_events: mesh::Sender<AsyncEventFault>,
     registers: NvmeTestMapping<NvmeFaultController>,
@@ -195,6 +199,7 @@ async fn fixture(driver: &DefaultDriver, config: FixtureConfig) -> Fixture {
         payload_mem,
         io_drop,
         dropped,
+        admin_faults,
         async_events,
         registers,
         mocked_csts,
@@ -394,6 +399,123 @@ async fn test_reset_rearms_aer(driver: DefaultDriver) {
         f.raise_persistent_internal_error().await;
         with_timeout(write).await.unwrap();
     }
+
+    f.nvme.shutdown().await;
+}
+
+/// A Persistent Internal Error is handled even while the read of the changed
+/// namespace list for an earlier notice never completes. The reset aborts
+/// that read.
+#[async_test]
+async fn test_reset_with_stuck_changed_namespace_read(driver: DefaultDriver) {
+    let (log_page_seen_send, log_page_seen) = mesh::oneshot();
+    let get_log_page = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::GET_LOG_PAGE.0)
+            .build()
+    };
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    get_log_page(),
+                    AdminQueueFaultBehavior::Verify(Some(log_page_seen_send)),
+                )
+                .with_completion_queue_fault(get_log_page(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    // An outstanding write that only completes if the controller is reset.
+    f.io_drop.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    until_dropped(&mut write, &mut f.dropped, 1).await;
+    f.io_drop.set(false).await;
+
+    // A namespace notice, whose changed namespace list read never completes.
+    f.admin_faults.set(true).await;
+    f.raise_event(
+        AsynchronousEventRequestDw0::new()
+            .with_event_type(AsynchronousEventType::NOTICE.0)
+            .with_information(
+                nvme_spec::AsynchronousEventInformationNotice::NAMESPACE_ATTRIBUTE_CHANGED.0,
+            )
+            .with_log_page_identifier(nvme_spec::LogPageIdentifier::CHANGED_NAMESPACE_LIST.0),
+    )
+    .await;
+    with_timeout(log_page_seen).await.unwrap();
+
+    f.raise_persistent_internal_error().await;
+    with_timeout(write).await.unwrap();
+
+    f.admin_faults.set(false).await;
+    f.nvme.shutdown().await;
+}
+
+/// A reset requested while the driver is creating an I/O queue, and the
+/// controller never completes the creation command, still runs. The reset
+/// recreates the new queue, which is then used normally.
+#[async_test]
+async fn test_reset_during_io_queue_creation(driver: DefaultDriver) {
+    let (create_seen_send, create_seen) = mesh::oneshot();
+    let create_cq = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::CREATE_IO_COMPLETION_QUEUE.0)
+            .build()
+    };
+    let f = fixture(
+        &driver,
+        FixtureConfig {
+            cpu_count: 2,
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    create_cq(),
+                    AdminQueueFaultBehavior::Verify(Some(create_seen_send)),
+                )
+                .with_completion_queue_fault(create_cq(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut f = f;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    // The first I/O on CPU 1 creates its queue. The controller executes the
+    // Create I/O Completion Queue command but never completes it. Command
+    // processing does not yield between noticing the command and dropping its
+    // completion, so the faults can be deactivated as soon as it is seen.
+    f.admin_faults.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(1, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    match with_timeout(select(create_seen, &mut write)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right((r, _)) => panic!("write completed before queue creation: {r:?}"),
+    }
+    f.admin_faults.set(false).await;
+
+    f.raise_persistent_internal_error().await;
+    with_timeout(write).await.unwrap();
+    assert_eq!(
+        f.nvme.fallback_cpu_count(),
+        0,
+        "cpu 1 should use the queue created for it"
+    );
+    with_timeout(
+        f.namespace
+            .write(1, 1, 1, false, &f.payload_mem, buf.range()),
+    )
+    .await
+    .unwrap();
 
     f.nvme.shutdown().await;
 }
