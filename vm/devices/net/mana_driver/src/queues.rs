@@ -34,6 +34,9 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
+/// Maximum queue ID representable in a 24-bit doorbell field.
+pub(crate) const MAX_QUEUE_ID: u32 = 0x00ff_ffff;
+
 /// An interface to write a doorbell value to signal the device.
 pub trait Doorbell: Send + Sync {
     /// Returns the maximum page number.

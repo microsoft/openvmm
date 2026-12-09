@@ -6,6 +6,7 @@ use crate::queues::Cq;
 use crate::queues::Doorbell;
 use crate::queues::DoorbellPage;
 use crate::queues::Eq;
+use crate::queues::MAX_QUEUE_ID;
 use crate::queues::Wq;
 use crate::resources::Resource;
 use crate::resources::ResourceArena;
@@ -455,6 +456,11 @@ impl<T: DeviceBacking> GdmaDriver<T> {
         let pdid = pdid.context("pdid not provided")?;
 
         let cq_id = cq_id.context("cq id not provided")?;
+        let max_num_cqs = max_num_cqs.context("max number of CQs not provided")?;
+        anyhow::ensure!(
+            cq_id < max_num_cqs,
+            "HWC CQ ID {cq_id:#x} exceeds advertised CQ limit {max_num_cqs:#x}",
+        );
         let cq = Cq::new_cq(
             dma_buffer.subblock(CQ_PAGE * PAGE_SIZE, PAGE_SIZE),
             DoorbellPage::new(bar0.clone(), db_id)?,
@@ -507,13 +513,6 @@ impl<T: DeviceBacking> GdmaDriver<T> {
             db_id,
             reset_request_pending: None,
         };
-
-        let max_num_cqs = max_num_cqs.context("max number of CQs not provided")?;
-        anyhow::ensure!(
-            this.cq.id() < max_num_cqs,
-            "HWC CQ ID {:#x} exceeds advertised CQ limit {max_num_cqs:#x}",
-            this.cq.id(),
-        );
 
         this.push_rqe();
 
@@ -1564,7 +1563,7 @@ impl<T: DeviceBacking> GdmaDriver<T> {
 struct EqIdOutOfRange(u32);
 
 fn validate_eq_id(id: u32) -> Result<(), EqIdOutOfRange> {
-    if id > 0x00ff_ffff {
+    if id > MAX_QUEUE_ID {
         return Err(EqIdOutOfRange(id));
     }
     Ok(())
@@ -1767,7 +1766,7 @@ mod tests {
     #[test]
     fn test_validate_eq_id() {
         assert_eq!(validate_eq_id(0), Ok(()));
-        assert_eq!(validate_eq_id(0x00ff_ffff), Ok(()));
+        assert_eq!(validate_eq_id(MAX_QUEUE_ID), Ok(()));
         for id in [0x0100_0000, u32::MAX] {
             assert_eq!(validate_eq_id(id), Err(EqIdOutOfRange(id)));
         }

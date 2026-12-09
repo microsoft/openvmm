@@ -5,6 +5,7 @@
 
 use crate::gdma_driver::GdmaDriver;
 use crate::mana::ResourceArena;
+use crate::queues::MAX_QUEUE_ID;
 use crate::resources::Resource;
 use gdma_defs::GdmaDevId;
 use gdma_defs::GdmaQueueType;
@@ -105,6 +106,11 @@ impl<'a, T: DeviceBacking> BnicDriver<'a, T> {
         wq_type: GdmaQueueType,
         config: &WqConfig,
     ) -> anyhow::Result<ManaCreateWqobjResp> {
+        assert!(matches!(
+            wq_type,
+            GdmaQueueType::GDMA_SQ | GdmaQueueType::GDMA_RQ
+        ));
+
         let resp: ManaCreateWqobjResp = self
             .gdma
             .request(
@@ -135,7 +141,7 @@ impl<'a, T: DeviceBacking> BnicDriver<'a, T> {
         });
         // The request succeeded, and WQ resources have been moved to the arena.
         // The caller should make a best-effort attempt to cleanup.
-        if let Err(err) = validate_create_wq_response(&resp, wq_type) {
+        if let Err(err) = validate_create_wq_response(&resp) {
             tracelimit::error_ratelimited!(
                 error = &err as &dyn std::error::Error,
                 cq_id = resp.cq_id,
@@ -330,24 +336,18 @@ pub struct WqConfig {
 enum CreateWqResponseValidationError {
     #[error("MANA create WQ returned an invalid WQ object handle")]
     InvalidWqObjectHandle,
-    #[error("MANA create WQ used an unsupported queue type {wq_type:?}")]
-    InvalidWqType { wq_type: GdmaQueueType },
     #[error("MANA create WQ returned an out-of-range queue ID, cq_id={cq_id:#x}, wq_id={wq_id:#x}")]
     QueueIdOutOfRange { cq_id: u32, wq_id: u32 },
 }
 
 fn validate_create_wq_response(
     resp: &ManaCreateWqobjResp,
-    wq_type: GdmaQueueType,
 ) -> Result<(), CreateWqResponseValidationError> {
     if resp.wq_obj == u64::MAX {
         return Err(CreateWqResponseValidationError::InvalidWqObjectHandle);
     }
-    if !matches!(wq_type, GdmaQueueType::GDMA_SQ | GdmaQueueType::GDMA_RQ) {
-        return Err(CreateWqResponseValidationError::InvalidWqType { wq_type });
-    }
     // Resource counts are allocation limits, not bounds on queue IDs.
-    if resp.cq_id > 0x00ff_ffff || resp.wq_id > 0x00ff_ffff {
+    if resp.cq_id > MAX_QUEUE_ID || resp.wq_id > MAX_QUEUE_ID {
         return Err(CreateWqResponseValidationError::QueueIdOutOfRange {
             cq_id: resp.cq_id,
             wq_id: resp.wq_id,
@@ -375,10 +375,7 @@ mod tests {
             wq_obj,
         };
 
-        assert_eq!(
-            validate_create_wq_response(&resp, GdmaQueueType::GDMA_SQ),
-            expected
-        );
+        assert_eq!(validate_create_wq_response(&resp), expected);
     }
 
     #[test]
@@ -388,7 +385,7 @@ mod tests {
 
     #[test]
     fn test_create_wq_response_max_valid() {
-        check_create_wq_response(0x00ff_ffff, 0x00ff_ffff, 0, Ok(()));
+        check_create_wq_response(MAX_QUEUE_ID, MAX_QUEUE_ID, 0, Ok(()));
     }
 
     #[test]
@@ -431,30 +428,8 @@ mod tests {
     fn test_create_wq_response_offset_ids_valid() {
         // The emulator allocates SQ/RQ IDs 24..=87 and CQ IDs 24..=151,
         // despite advertising capacities of 64 SQs/RQs and 128 CQs.
-        for wq_type in [GdmaQueueType::GDMA_SQ, GdmaQueueType::GDMA_RQ] {
-            for (wq_id, cq_id) in [(64, 24), (24, 128), (87, 151)] {
-                let resp = ManaCreateWqobjResp {
-                    wq_id,
-                    cq_id,
-                    wq_obj: 0,
-                };
-                assert_eq!(validate_create_wq_response(&resp, wq_type), Ok(()));
-            }
+        for (wq_id, cq_id) in [(64, 24), (24, 128), (87, 151)] {
+            check_create_wq_response(wq_id, cq_id, 0, Ok(()));
         }
-    }
-
-    #[test]
-    fn test_create_wq_response_invalid_queue_type_rejected() {
-        let resp = ManaCreateWqobjResp {
-            wq_id: 0,
-            cq_id: 0,
-            wq_obj: 0,
-        };
-        assert_eq!(
-            validate_create_wq_response(&resp, GdmaQueueType::GDMA_CQ),
-            Err(CreateWqResponseValidationError::InvalidWqType {
-                wq_type: GdmaQueueType::GDMA_CQ,
-            }),
-        );
     }
 }
