@@ -2636,7 +2636,9 @@ mod tests {
         }
 
         for version in [TpmVersion::V138, TpmVersion::V185] {
-            let mut tpm = new_test_tpm(version, None, None).await.unwrap();
+            let mut tpm = new_test_tpm(version, None, None, TpmAkCertType::None, false)
+                .await
+                .unwrap();
             let helper = Arc::new(ReportHelper::default());
             tpm.ak_cert_type = TpmAkCertType::HwAttested(helper.clone());
             tpm.allow_ak_cert_renewal = true;
