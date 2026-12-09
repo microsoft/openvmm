@@ -197,6 +197,22 @@ mod tests {
     use test_with_tracing::test;
 
     #[test]
+    fn single_process_worker_host_selection() {
+        pal_async::DefaultPool::run_with(async |driver| {
+            for single_process in [false, true] {
+                let mesh = VmmMesh::new(&driver, single_process, None).unwrap();
+                assert_eq!(mesh.mesh.is_none(), single_process);
+                if single_process {
+                    for role in [SandboxRole::Vm, SandboxRole::Tpm] {
+                        mesh.make_sandboxed_host(role, None).await.unwrap();
+                    }
+                }
+                mesh.shutdown().await;
+            }
+        });
+    }
+
+    #[test]
     fn worker_trace_build_gating() {
         assert!(worker_trace_config(None).unwrap().is_none());
         let output_dir = PathBuf::from("traces");
