@@ -4723,9 +4723,11 @@ name = "membacking"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bitvec",
  "futures",
  "getrandom 0.4.2",
  "guestmem",
+ "guestmem_core",
  "hvdef",
  "inspect",
  "inspect_counters",
