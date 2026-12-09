@@ -598,10 +598,11 @@ pub fn enter_linux(map: MemoryMap, boot: &Boot) -> ! {
             "push r11",
             // Reserve the 32-byte shadow space and keep RSP 16-byte aligned
             // at the call.
-            "sub rsp, 40",
+            "sub rsp, {call_frame_size}",
             "call r8",
-            "add rsp, 40",
+            "add rsp, {call_frame_size}",
             "pop rsp",
+            call_frame_size = const 32 + 8,
             in("rcx") image_handle,
             in("rdx") system_table,
             in("r8") boot.kernel_entry,

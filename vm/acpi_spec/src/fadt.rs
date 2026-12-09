@@ -3,8 +3,10 @@
 
 use super::Header;
 use super::Table;
+use bitfield_struct::bitfield;
 use core::mem::size_of;
 use static_assertions::const_assert_eq;
+use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
@@ -65,7 +67,7 @@ pub struct Fadt {
     pub rsvd2: u8,
 
     // 112
-    pub flags: u32,
+    pub flags: FadtFlags,
 
     // 116
     pub reset_reg: GenericAddress,
@@ -98,28 +100,34 @@ impl Table for Fadt {
     const SIGNATURE: [u8; 4] = *b"FACP";
 }
 
-pub const FADT_WBINVD: u32 = 1 << 0;
-pub const FADT_WBINVD_FLUSH: u32 = 1 << 1;
-pub const FADT_PROC_C1: u32 = 1 << 2;
-pub const FADT_LVL2_UP: u32 = 1 << 3;
-pub const FADT_PWR_BUTTON: u32 = 1 << 4;
-pub const FADT_SLP_BUTTON: u32 = 1 << 5;
-pub const FADT_FIX_RTC: u32 = 1 << 6;
-pub const FADT_RTC_S4: u32 = 1 << 7;
-pub const FADT_TMR_VAL_EXT: u32 = 1 << 8;
-pub const FADT_DCK_CAP: u32 = 1 << 9;
-pub const FADT_RESET_REG_SUP: u32 = 1 << 10;
-pub const FADT_SEALED_CASE: u32 = 1 << 11;
-pub const FADT_HEADLESS: u32 = 1 << 12;
-pub const FADT_CPU_SW_SLP: u32 = 1 << 13;
-pub const FADT_PCI_EXP_WAK: u32 = 1 << 14;
-pub const FADT_USE_PLATFORM_CLOCK: u32 = 1 << 15;
-pub const FADT_S4_RTC_STS_VALID: u32 = 1 << 16;
-pub const FADT_REMOTE_POWER_ON_CAPABLE: u32 = 1 << 17;
-pub const FADT_FORCE_APIC_CLUSTER_MODE: u32 = 1 << 18;
-pub const FADT_FORCE_APIC_PHYSICAL_DESTINATION_MODE: u32 = 1 << 19;
-pub const FADT_HW_REDUCED_ACPI: u32 = 1 << 20;
-pub const FADT_LOW_POWER_S0_IDLE_CAPABLE: u32 = 1 << 21;
+#[bitfield(u32)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct FadtFlags {
+    pub wbinvd: bool,
+    pub wbinvd_flush: bool,
+    pub proc_c1: bool,
+    pub lvl2_up: bool,
+    pub pwr_button: bool,
+    pub slp_button: bool,
+    pub fix_rtc: bool,
+    pub rtc_s4: bool,
+    pub tmr_val_ext: bool,
+    pub dck_cap: bool,
+    pub reset_reg_sup: bool,
+    pub sealed_case: bool,
+    pub headless: bool,
+    pub cpu_sw_slp: bool,
+    pub pci_exp_wak: bool,
+    pub use_platform_clock: bool,
+    pub s4_rtc_sts_valid: bool,
+    pub remote_power_on_capable: bool,
+    pub force_apic_cluster_mode: bool,
+    pub force_apic_physical_destination_mode: bool,
+    pub hw_reduced_acpi: bool,
+    pub low_power_s0_idle_capable: bool,
+    #[bits(10)]
+    _reserved: u32,
+}
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, Default)]

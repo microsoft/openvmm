@@ -43,7 +43,7 @@ enum OwnedMessageInner {
 
 impl Debug for OwnedMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad("OwnedMessage")
+        f.debug_tuple("OwnedMessage").finish_non_exhaustive()
     }
 }
 
@@ -294,7 +294,7 @@ pub struct Message<'a>(MessageInner<'a>);
 
 impl Debug for Message<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad("Message")
+        f.debug_tuple("Message").finish_non_exhaustive()
     }
 }
 

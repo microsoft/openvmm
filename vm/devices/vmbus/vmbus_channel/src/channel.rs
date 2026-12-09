@@ -163,7 +163,7 @@ impl ChannelControl {
 ///
 /// The channel will be revoked when this is dropped.
 #[must_use]
-#[derive(Inspect)]
+#[derive(Debug, Inspect)]
 pub(crate) struct GenericChannelHandle {
     #[inspect(flatten, send = "StateRequest::Inspect")]
     state_req: mesh::Sender<StateRequest>,
@@ -195,12 +195,6 @@ enum StateRequest {
 
     /// Inspect state.
     Inspect(inspect::Deferred),
-}
-
-impl std::fmt::Debug for GenericChannelHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("ChannelHandle")
-    }
 }
 
 impl GenericChannelHandle {
@@ -255,7 +249,7 @@ pub struct ChannelHandle<T: ?Sized>(GenericChannelHandle, PhantomData<fn() -> Bo
 
 impl<T: ?Sized> std::fmt::Debug for ChannelHandle<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("ChannelHandle")
+        f.debug_tuple("ChannelHandle").field(&self.0).finish()
     }
 }
 

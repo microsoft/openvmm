@@ -24,6 +24,9 @@ pub use request::RequestReader;
 pub use request::check_name;
 pub use session::Session;
 pub use session::SessionInfo;
+pub use session::saved_state::SessionInfoState;
+pub use session::saved_state::SessionState;
+pub use session::saved_state::SessionStateError;
 
 use lx::LxStr;
 use lx::LxString;
@@ -240,6 +243,10 @@ pub trait Fuse {
     }
 
     /// Negotiate file system parameters with the client.
+    ///
+    /// Only request advertised capabilities and keep `max_write` and `time_gran`
+    /// nonzero. If the INIT reply cannot be delivered, [`Fuse::destroy`] is
+    /// called before another `init` can be attempted.
     fn init(&self, _info: &mut SessionInfo) {}
 
     /// Opens a directory.

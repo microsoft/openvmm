@@ -156,7 +156,7 @@ impl<T> InplaceOption<'_, Box<T>> {
             // SAFETY: the value is known to be initialized.
             inplace = unsafe { InplaceOption::new_init_unchecked(&mut *boxed) };
         } else {
-            boxed = Box::new(MaybeUninit::uninit());
+            boxed = Box::new_uninit();
             inplace = InplaceOption::uninit(&mut *boxed);
         }
 
@@ -193,7 +193,7 @@ impl<T: Clone> InplaceOption<'_, Arc<T>> {
                 inplace = InplaceOption::new_init_unchecked(Arc::get_mut(&mut arced).unwrap())
             };
         } else {
-            arced = Arc::new(MaybeUninit::uninit());
+            arced = Arc::new_uninit();
             inplace = InplaceOption::uninit(Arc::get_mut(&mut arced).unwrap());
         }
 

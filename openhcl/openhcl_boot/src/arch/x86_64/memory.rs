@@ -839,7 +839,7 @@ pub fn setup_vtl2_memory(
     // Make sure imported regions are in increasing order.
     let mut last_range_end = None;
     for (imported_range, _) in shim_params.imported_regions() {
-        assert!(last_range_end.is_none() || imported_range.start() > last_range_end.unwrap());
+        assert!(last_range_end.is_none_or(|end| imported_range.start() > end));
         last_range_end = Some(imported_range.end() - hvdef::HV_PAGE_SIZE);
     }
 

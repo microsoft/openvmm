@@ -9,7 +9,7 @@
 //!   `Nvsp1MsgSendRndisPacket`, version enums, feature bits, etc.).
 //! - [`rndisprot`]: RNDIS messages carried inside `Nvsp1MsgSendRndisPacket`
 //!   (`RndisMessageHeader`, `RndisPacket`, `RndisInitializeRequest`,
-//!   `RndisSetRequest`, `NDIS_PACKET_TYPE_*`, `OID_*`, status codes).
+//!   `RndisSetRequest`, `NdisPacketFilter`, `OID_*`, status codes).
 //!
 //! Both modules are `no_std + alloc`-friendly.
 
