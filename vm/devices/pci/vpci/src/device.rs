@@ -1250,14 +1250,14 @@ fn build_isolation_reply(
 
 impl VpciChannel {
     /// Runs `f` on the device's config space, or returns `None` if the channel
-    /// is closing and the device is closed.
+    /// is closing and the device has been removed.
     ///
-    /// A VM reset can close this channel while the device's state unit holds
-    /// the device closed for its own reset, which turns the device off, so
-    /// there is nothing left for the channel to write.
-    fn with_open_device<R>(&self, f: impl FnOnce(&mut dyn PciConfigSpace) -> R) -> Option<R> {
+    /// The channel can close while the device's state unit holds the device
+    /// closed for a reset, stop, save or restore. The close then waits for
+    /// the unit to reopen the device, so its cleanup is not lost.
+    async fn with_open_device<R>(&self, f: impl FnOnce(&mut dyn PciConfigSpace) -> R) -> Option<R> {
         let mut device = if self.closing {
-            self.device.lock_if_open()?
+            self.device.lock_when_open().await?
         } else {
             self.device.lock()
         };
@@ -1270,18 +1270,19 @@ impl VpciChannel {
             // everything is mapped at 0.
             return [MmioResource::default(); 6];
         }
-        let Some(bars) = self.with_open_device(|pci| {
+        let bars = {
+            let mut device = self.device.lock();
             let mut buf = 0;
             [0, 1, 2, 3, 4, 5].map(|i| {
                 let value = ByteEnabledDwordRead::with_all_bytes_enabled(&mut buf);
-                pci.pci_cfg_read(cfg_space::HeaderType00::BAR0.0 + 4 * i, value)
+                device
+                    .supports_pci()
+                    .unwrap()
+                    .pci_cfg_read(cfg_space::HeaderType00::BAR0.0 + 4 * i, value)
                     .now_or_never()
                     .map(|_| buf)
                     .unwrap_or(0)
             })
-        }) else {
-            tracing::debug!(instance_id = %self.instance_id, "device closed, no bars to read");
-            return [MmioResource::default(); 6];
         };
         let mut resources = [MmioResource::default(); 6];
         for bar in BarMappings::parse(&bars, &self.bar_masks).iter() {
@@ -1335,10 +1336,13 @@ impl VpciChannel {
         {
             for (i, bar) in bars.into_iter().enumerate() {
                 let bar = ByteEnabledDwordWrite::with_all_bytes_enabled(bar);
-                let Some(result) = self.with_open_device(|pci| {
-                    pci.pci_cfg_write(cfg_space::HeaderType00::BAR0.0 + 4 * i as u16, bar)
-                }) else {
-                    tracing::debug!(instance_id = %self.instance_id, "device closed, bars not written");
+                let Some(result) = self
+                    .with_open_device(|pci| {
+                        pci.pci_cfg_write(cfg_space::HeaderType00::BAR0.0 + 4 * i as u16, bar)
+                    })
+                    .await
+                else {
+                    tracing::debug!(instance_id = %self.instance_id, "device removed, bars not written");
                     return Ok(());
                 };
                 match result {
@@ -1363,29 +1367,31 @@ impl VpciChannel {
     }
 
     async fn set_power(&mut self, on: bool) {
-        let result = self.with_open_device(|pci| {
-            let mut command = {
-                let mut value_u32 = 0;
-                let value =
-                    ByteEnabledDwordRead::new(&mut value_u32, PciConfigByteEnable::LOW_WORD);
-                pci.pci_cfg_read(cfg_space::HeaderType00::STATUS_COMMAND.0, value)
-                    .now_or_never()
-                    .map(|_| value_u32)
-                    .unwrap_or(0)
-            };
-            let mmio = cfg_space::Command::new()
-                .with_mmio_enabled(true)
-                .into_bits() as u32;
-            if on {
-                command |= mmio;
-            } else {
-                command &= !mmio;
-            }
-            let command = ByteEnabledDwordWrite::new(command, PciConfigByteEnable::LOW_WORD);
-            pci.pci_cfg_write(cfg_space::HeaderType00::STATUS_COMMAND.0, command)
-        });
+        let result = self
+            .with_open_device(|pci| {
+                let mut command = {
+                    let mut value_u32 = 0;
+                    let value =
+                        ByteEnabledDwordRead::new(&mut value_u32, PciConfigByteEnable::LOW_WORD);
+                    pci.pci_cfg_read(cfg_space::HeaderType00::STATUS_COMMAND.0, value)
+                        .now_or_never()
+                        .map(|_| value_u32)
+                        .unwrap_or(0)
+                };
+                let mmio = cfg_space::Command::new()
+                    .with_mmio_enabled(true)
+                    .into_bits() as u32;
+                if on {
+                    command |= mmio;
+                } else {
+                    command &= !mmio;
+                }
+                let command = ByteEnabledDwordWrite::new(command, PciConfigByteEnable::LOW_WORD);
+                pci.pci_cfg_write(cfg_space::HeaderType00::STATUS_COMMAND.0, command)
+            })
+            .await;
         let Some(result) = result else {
-            tracing::debug!(instance_id = %self.instance_id, on, "device closed, power not changed");
+            tracing::debug!(instance_id = %self.instance_id, on, "device removed, power not changed");
             return;
         };
         match result {
@@ -1507,7 +1513,8 @@ pub struct VpciChannel {
 
     // State.
     bars_set: bool,
-    /// Set while `close` runs, the only time the device may be closed.
+    /// Set while `close` runs, the only time the channel waits for a closed
+    /// device instead of requiring it open.
     closing: bool,
     #[inspect(iter_by_index)]
     interrupts: Vec<MsiAddressData>,
@@ -1777,9 +1784,12 @@ mod tests {
     use pci_core::spec::hwid::Subclass;
     use ring::FlatRingMem;
     use ring::OutgoingPacketType;
+    use std::pin::pin;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Waker;
     use tdisp::GuestToHostResponseExt;
     use tdisp::TdispCommandResponseGetDeviceInterfaceInfo;
     use tdisp::TdispHostDeviceTargetEmulator;
@@ -2292,25 +2302,50 @@ mod tests {
         pci_core::spec::cfg_space::Command::from_bits(command as u16).mmio_enabled()
     }
 
-    /// The channel can close while the device's state unit is resetting it.
+    /// The channel can close while the device's state unit holds the device
+    /// closed (a reset, stop, save or restore). The close waits for the unit
+    /// to reopen the device, then powers it off.
     #[async_test]
-    async fn close_while_the_device_is_closed_does_not_touch_it(_driver: DefaultDriver) {
+    async fn close_waits_for_a_closed_device_then_powers_it_off(_driver: DefaultDriver) {
         let pci = null_device();
         let mut channel = channel_for(pci.clone());
         channel.set_power(true).await;
         assert!(mmio_enabled(&pci));
 
         let owner = pci.clone().close();
-        <VpciChannel as SimpleVmbusDevice<FlatRingMem>>::close(&mut channel).await;
+        {
+            let mut close = pin!(<VpciChannel as SimpleVmbusDevice<FlatRingMem>>::close(
+                &mut channel
+            ));
+            assert!(
+                close
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "the close finished with the device still closed"
+            );
+            drop(owner);
+            close.await;
+        }
         assert!(!channel.bars_set);
-        drop(owner);
-
-        // The channel wrote nothing to the device.
-        assert!(mmio_enabled(&pci));
+        assert!(!mmio_enabled(&pci));
     }
 
-    /// Only closing the channel skips a closed device. A guest request is
-    /// acknowledged to the guest, so it must not be dropped.
+    /// A device closed for good (removed) is skipped: the close finishes
+    /// without it.
+    #[async_test]
+    async fn close_skips_a_removed_device(_driver: DefaultDriver) {
+        let pci = null_device();
+        let mut channel = channel_for(pci.clone());
+        channel.set_power(true).await;
+
+        let _removed = pci.clone().close_permanently();
+        <VpciChannel as SimpleVmbusDevice<FlatRingMem>>::close(&mut channel).await;
+        assert!(!channel.bars_set);
+    }
+
+    /// Only closing the channel waits for a closed device. A guest request
+    /// requires it open.
     #[async_test]
     #[should_panic(expected = "lock should not be closed")]
     async fn guest_power_request_needs_the_device_open(_driver: DefaultDriver) {

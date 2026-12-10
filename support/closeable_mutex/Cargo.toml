@@ -7,7 +7,11 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+event-listener.workspace = true
 parking_lot.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
 
 [lints]
 workspace = true

@@ -884,9 +884,9 @@ impl ChangeDeviceState for RelayedVpciDevice {
         // turning MMIO off when it closes.
         self.finish_pending().await;
 
-        // Turn MMIO off, as closing the VPCI channel does. The channel skips the
-        // device while it is being reset, so this is the only place the relayed
-        // device gets this write.
+        // Turn MMIO off, as closing the VPCI channel does. A channel close that
+        // overlaps the reset waits for it and writes this again, but the device
+        // is off when the reset returns either way.
         let offset = HeaderType00::STATUS_COMMAND.0;
         let mut current = 0;
         self.device.read_cfg(

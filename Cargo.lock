@@ -847,6 +847,8 @@ dependencies = [
 name = "closeable_mutex"
 version = "0.0.0"
 dependencies = [
+ "event-listener",
+ "futures",
  "parking_lot",
 ]
 

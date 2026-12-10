@@ -22,6 +22,7 @@
 // UNSAFETY: unsafe needed to implement interior mutability to locked values.
 #![expect(unsafe_code)]
 
+use event_listener::Event;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use std::cell::UnsafeCell;
@@ -36,11 +37,14 @@ use std::sync::Arc;
 /// cannot be locked by anyone else.
 pub struct CloseableMutex<T: ?Sized> {
     mutex: Mutex<MutexState>,
+    /// Notified when the mutex reopens.
+    opened: Event,
     value: UnsafeCell<ManuallyDrop<T>>,
 }
 
 struct MutexState {
     closed: bool,
+    permanent: bool,
     taken: bool,
 }
 
@@ -63,8 +67,10 @@ impl<T> CloseableMutex<T> {
         Self {
             mutex: Mutex::new(MutexState {
                 closed: false,
+                permanent: false,
                 taken: false,
             }),
+            opened: Event::new(),
             value: UnsafeCell::new(ManuallyDrop::new(value)),
         }
     }
@@ -97,6 +103,7 @@ impl<T: ?Sized> CloseableMutex<T> {
     pub fn close_permanently(self: Arc<Self>) -> PermanentClosedGuard<T> {
         let mut guard = self.close();
         guard.reopen = false;
+        guard.mutex.mutex.lock().permanent = true;
         PermanentClosedGuard(guard)
     }
 
@@ -111,6 +118,27 @@ impl<T: ?Sized> CloseableMutex<T> {
         }
         MutexGuard::leak(closed);
         Some(OpenGuard(self))
+    }
+
+    /// Waits for the mutex to be open and the lock to become available, and
+    /// returns a guard that can be used to access the underlying value.
+    ///
+    /// Returns `None` if the mutex is, or becomes, closed permanently.
+    pub async fn lock_when_open(&self) -> Option<OpenGuard<'_, T>> {
+        loop {
+            let opened = self.opened.listen();
+            {
+                let state = self.mutex.lock();
+                if !state.closed {
+                    MutexGuard::leak(state);
+                    return Some(OpenGuard(self));
+                }
+                if state.permanent {
+                    return None;
+                }
+            }
+            opened.await;
+        }
     }
 
     /// Waits for the lock to become available and returns a guard that can be
@@ -232,6 +260,7 @@ impl<T: ?Sized> ClosedGuard<T> {
                 closed.closed = false;
             }
         }
+        self.mutex.opened.notify(usize::MAX);
         // SAFETY: this is called exactly once.
         unsafe { ManuallyDrop::take(&mut self.mutex) }
     }
@@ -256,6 +285,9 @@ impl<T: ?Sized> DerefMut for ClosedGuard<T> {
 #[cfg(test)]
 mod tests {
     use crate::CloseableMutex;
+    use futures::FutureExt;
+    use futures::executor::block_on;
+    use std::pin::pin;
     use std::sync::Arc;
 
     #[test]
@@ -275,6 +307,30 @@ mod tests {
         // Locks are allowed again.
         assert_eq!(*x.lock_if_open().unwrap(), 7);
         assert_eq!(*x.lock(), 7);
+    }
+
+    #[test]
+    fn lock_when_open_waits_for_reopen() {
+        let x = Arc::new(CloseableMutex::new(0));
+        assert_eq!(*x.lock_when_open().now_or_never().unwrap().unwrap(), 0);
+
+        let closed = x.clone().close();
+        let mut wait = pin!(x.lock_when_open());
+        assert!(wait.as_mut().now_or_never().is_none());
+        drop(closed);
+        let mut guard = block_on(wait).expect("the mutex reopened");
+        *guard = 1;
+        drop(guard);
+        assert_eq!(*x.lock(), 1);
+    }
+
+    #[test]
+    fn lock_when_open_gives_up_on_a_permanent_close() {
+        let x = Arc::new(CloseableMutex::new(0));
+        let permanent = x.clone().close_permanently();
+        assert!(block_on(x.lock_when_open()).is_none());
+        drop(permanent);
+        assert!(block_on(x.lock_when_open()).is_none());
     }
 
     #[test]
