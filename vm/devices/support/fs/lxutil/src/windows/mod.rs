@@ -1312,24 +1312,11 @@ impl LxFile {
         if self.state.options.metadata {
             if let Some(mode) = attr.mode {
                 if mode & (lx::S_ISUID | lx::S_ISGID) != 0 {
-                    self.kill_priv.store(true, Ordering::Release);
+                    self.kill_priv.swap(true, Ordering::AcqRel);
                 }
             }
         }
 
-        Ok(())
-    }
-
-    fn clear_kill_priv(&self) -> lx::Result<()> {
-        if self.kill_priv.load(Ordering::Relaxed) {
-            let stat = self.fstat()?;
-            if stat.mode as u32 & (lx::S_ISUID | lx::S_ISGID) != 0 {
-                let mut attr = SetAttributes::default();
-                attr.mode = Some(stat.mode as u32 & !(lx::S_ISUID | lx::S_ISGID));
-                self.set_attr(attr)?;
-            }
-            self.kill_priv.store(false, Ordering::Release);
-        }
         Ok(())
     }
 
@@ -1377,9 +1364,14 @@ impl LxFile {
             // to this LxFile, it will not be reset.
             if self.state.options.metadata
                 && thread_uid != 0
-                && self.kill_priv.load(Ordering::Acquire)
+                && self.kill_priv.swap(false, Ordering::AcqRel)
             {
-                self.clear_kill_priv()?;
+                let stat = self.fstat()?;
+                if stat.mode as u32 & (lx::S_ISUID | lx::S_ISGID) != 0 {
+                    let mut attr = SetAttributes::default();
+                    attr.mode = Some(stat.mode as u32 & !(lx::S_ISUID | lx::S_ISGID));
+                    self.set_attr(attr)?;
+                }
             }
 
             let mut iosb = Default::default();
