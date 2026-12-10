@@ -1018,7 +1018,8 @@ impl MeshInner {
 
 #[cfg(windows)]
 async fn wait_mesh_child(mut child: pal_async::windows::PolledProcess, name: &str, pid: i32) {
-    match child.wait().await {
+    let result = child.wait().await;
+    match result {
         Ok(0) => {
             tracing::info!(pid, name, "mesh child exited successfully");
         }
