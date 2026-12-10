@@ -11465,6 +11465,7 @@ dependencies = [
  "disklayer_vhdx",
  "fs-err",
  "futures",
+ "gdma_resources",
  "get_resources",
  "guestmem",
  "guid",

@@ -477,6 +477,96 @@ async fn pcie_acpi_nvme_force_remove_with_pending_write(
     pcie_acpi_removal(config, driver, AcpiRemoval::PendingWrite, AcpiDisk::Nvme).await
 }
 
+#[vmm_test_with(openvmm, configs(linux_direct_x64))]
+async fn pcie_acpi_gdma_removal(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    const PORT: &str = "s0rc0rp0";
+    let (mut vm, agent) = config
+        .modify_backend(|b| {
+            b.with_pcie_root_topology(1, 1, 1)
+                .with_pcie_acpi_hotplug_port(PORT)
+        })
+        .run()
+        .await?;
+    let sh = agent.unix_shell();
+    let mac = PCIE_NIC_MAC_ADDRESSES[0];
+    let address = mac.to_string().replace('-', ":");
+    let find_interface = r#"
+for attempt in $(seq 60); do
+    if path=$(grep -lFx "$1" /sys/class/net/*/address); then
+        path=${path%/address}
+        printf '%s\n' "${path##*/}"
+        exit 0
+    fi
+    sleep 0.25
+done
+echo "GDMA interface with MAC $1 did not appear" >&2
+exit 1
+"#;
+    for removal in [AcpiRemoval::Orderly, AcpiRemoval::Forced] {
+        let endpoint = net_backend_resources::consomme::ConsommeHandle {
+            cidr: None,
+            params: Default::default(),
+            ports: Vec::new(),
+            internal_dns: true,
+            recv: None,
+        };
+        vm.add_pcie_device(
+            PORT.into(),
+            gdma_resources::GdmaDeviceHandle {
+                vports: vec![gdma_resources::VportDefinition {
+                    mac_address: mac,
+                    endpoint: endpoint.into_resource(),
+                }],
+            }
+            .into_resource(),
+        )
+        .await?;
+
+        let interface = cmd!(sh, "sh -c {find_interface} sh {address}")
+            .read()
+            .await?;
+        cmd!(sh, "ip addr replace 10.0.0.2/24 dev {interface}")
+            .run()
+            .await?;
+        cmd!(sh, "ip link set {interface} up").run().await?;
+        cmd!(sh, "ping -I {interface} -c 3 -W 5 10.0.0.1")
+            .run()
+            .await?;
+        let path = format!("/sys/class/net/{interface}");
+        if matches!(removal, AcpiRemoval::Orderly) {
+            vm.backend()
+                .eject_pcie_device(PORT.into(), Duration::from_secs(15))
+                .await?;
+            cmd!(sh, "test ! -e {path}").run().await?;
+        } else {
+            let config = cmd!(sh, "readlink -f {path}/device/config").read().await?;
+            let read_id = async || cmd!(sh, "od -An -tx1 -N4 {config}").read().await;
+            assert!(
+                read_id()
+                    .await?
+                    .split_whitespace()
+                    .eq(["14", "14", "ba", "00"])
+            );
+            wait_for_acpi_eject_timeout(&mut vm, &sh, PORT).await?;
+            let backend = vm.backend();
+            let mut timer = PolledTimer::new(&driver);
+            futures::select! {
+                result = backend.force_remove_pcie_device(PORT.into()).fuse() => result?,
+                _ = timer.sleep(Duration::from_secs(15)).fuse() => {
+                    anyhow::bail!("GDMA host cleanup did not finish");
+                }
+            }
+            assert!(read_id().await?.split_whitespace().eq(["ff"; 4]));
+        }
+    }
+
+    vm.teardown().await
+}
+
 enum AcpiRemoval {
     Orderly,
     Forced,
