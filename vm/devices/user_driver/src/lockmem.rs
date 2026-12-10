@@ -62,7 +62,7 @@ impl Mapping {
     fn pages(&self) -> anyhow::Result<Vec<u64>> {
         let mut pagemap = File::open("/proc/self/pagemap").context("failed to open pagemap")?;
         pagemap
-            .seek(SeekFrom::Start((8 * self.addr as usize / PAGE_SIZE) as u64))
+            .seek(SeekFrom::Start((8 * self.addr.addr() / PAGE_SIZE) as u64))
             .context("failed to seek")?;
         let n = self.len / PAGE_SIZE;
         let mut pfns = vec![0u64; n];

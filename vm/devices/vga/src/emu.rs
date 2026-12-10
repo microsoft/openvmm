@@ -1492,7 +1492,7 @@ impl Emulator {
             }
 
             CrtControlReg::UNDERLINE_LOCATION_REGISTER => {
-                self.state.dbl_word_mode = (value & spec::CRT_UNDERLINE_MODE_DWMASK) != 0;
+                self.state.dbl_word_mode = spec::CrtUnderlineLocation::from(value).double_word();
                 self.update_access_vars();
             }
 
@@ -1903,8 +1903,9 @@ impl Emulator {
                 }
 
                 VgaSequencerReg::MEMORY_MODE_CONTROL_REGISTER => {
-                    self.state.chain_4_mode = (new_value & spec::SEQ_MEM_MODE_CHAIN4_MASK) != 0;
-                    self.state.odd_even_mode = (new_value & spec::SEQ_MODE_ODD_EVEN_MASK) == 0;
+                    let mode = spec::SeqMemoryMode::from(new_value);
+                    self.state.chain_4_mode = mode.chain4();
+                    self.state.odd_even_mode = !mode.odd_even_disable();
                     self.update_access_vars();
                     self.calculate_graphics_mode_variables();
                     self.calculate_monitor_timing();
@@ -1967,7 +1968,7 @@ impl Emulator {
                         let was_text_mode = self.state.persistent_state.text_mode;
 
                         self.state.persistent_state.text_mode =
-                            (new_value & spec::ATTRIBUTE_CONTROLLER_MODE_CONTROL_AG_MASK) == 0;
+                            !spec::AttribModeControl::from(new_value).graphics_enable();
 
                         // This can change the color attributes, so force redraw
                         self.force_screen_redraw();
@@ -2069,12 +2070,13 @@ impl Emulator {
                 }
 
                 VgaGraphicsReg::MODE_REGISTER => {
-                    self.state.write_mode = new_value & 0x3;
-                    self.state.read_mode = (new_value >> 3) & 0x1;
+                    let mode = spec::GraphicsMode::from(new_value);
+                    self.state.write_mode = mode.write_mode();
+                    self.state.read_mode = mode.read_mode();
 
                     // If the color shift value changed, we also need to
                     // recalculate the palette.
-                    if ((new_value ^ old_value) & 0x60) != 0 {
+                    if mode.shift_mode() != spec::GraphicsMode::from(old_value).shift_mode() {
                         self.calculate_graphics_mode_variables();
                         self.calculate_monitor_timing();
                     }
@@ -2146,10 +2148,11 @@ impl Emulator {
         if self.state.persistent_state.s3.enhanced_mode {
             self.state.dbl_word_mode = false;
         } else {
-            self.state.dbl_word_mode = (self.state.persistent_state.crt_control_regs
-                [CrtControlReg::UNDERLINE_LOCATION_REGISTER]
-                & spec::CRT_UNDERLINE_MODE_DWMASK)
-                != 0;
+            self.state.dbl_word_mode = spec::CrtUnderlineLocation::from(
+                self.state.persistent_state.crt_control_regs
+                    [CrtControlReg::UNDERLINE_LOCATION_REGISTER],
+            )
+            .double_word();
 
             let pixel_mask = self.state.persistent_state.vga_graphics_regs
                 [VgaGraphicsReg::BIT_MASK_REGISTER] as u32;
@@ -2272,18 +2275,19 @@ impl Emulator {
 
             // Shift mode 2/3 indicates we should use 256 colors, 1 indicates
             // 4 colors and 0 indicates 16 colors.
-            let shift_reg_value =
-                (self.state.persistent_state.vga_graphics_regs[VgaGraphicsReg::MODE_REGISTER] >> 5)
-                    & 0x3;
+            let shift_reg_value = spec::GraphicsMode::from(
+                self.state.persistent_state.vga_graphics_regs[VgaGraphicsReg::MODE_REGISTER],
+            )
+            .shift_mode();
 
             if shift_reg_value >= 2 {
                 new_bits_per_pixel = 8;
             } else if shift_reg_value == 1 {
                 new_bits_per_pixel = 2;
-            } else if (self.state.persistent_state.crt_control_regs
-                [CrtControlReg::MODE_CONTROL_REGISTER]
-                & 0x20)
-                == 0
+            } else if !spec::CrtModeControl::from(
+                self.state.persistent_state.crt_control_regs[CrtControlReg::MODE_CONTROL_REGISTER],
+            )
+            .address_wrap()
                 && self.state.persistent_state.vga_attrib_regs
                     [VgaAttribReg::COLOR_PLANE_ENABLE_REGISTER]
                     == 1
@@ -2497,9 +2501,10 @@ impl Emulator {
         // Set the text font height (assume it is always at least 10 pixels)
         let old_value = self.text.text_char_height;
 
-        let temp_byte = (self.state.persistent_state.crt_control_regs
-            [CrtControlReg::MAX_SCANLINE_REGISTER]
-            & 0x1F)
+        let temp_byte = spec::CrtMaxScanLine::from(
+            self.state.persistent_state.crt_control_regs[CrtControlReg::MAX_SCANLINE_REGISTER],
+        )
+        .max_scan_line()
             + 1;
 
         // Make sure we are using a screen height within reason
@@ -2558,12 +2563,13 @@ impl Emulator {
         };
 
         // check for blinking
-        let attr_mode_control =
-            self.state.persistent_state.vga_attrib_regs[VgaAttribReg::MODE_CONTROL_REGISTER];
+        let attr_mode_control = spec::AttribModeControl::from(
+            self.state.persistent_state.vga_attrib_regs[VgaAttribReg::MODE_CONTROL_REGISTER],
+        );
 
-        self.text.blinking_enabled = (attr_mode_control & 0x08) != 0;
+        self.text.blinking_enabled = attr_mode_control.blink_enable();
         self.evaluate_text_blink_timer_active_status();
-        self.text.mono_text_mode = (attr_mode_control & 0x02) != 0;
+        self.text.mono_text_mode = attr_mode_control.mono_emulation();
 
         self.calculate_text_cursor_variables();
     }
@@ -2571,24 +2577,24 @@ impl Emulator {
     /// This function recalculates the internal cursor variables when
     /// ever the cursor changes position or other video parameters change.
     fn calculate_text_cursor_variables(&mut self) {
-        self.text.draw_text_cursor = (self.state.persistent_state.crt_control_regs
-            [CrtControlReg::CURSOR_START_REGISTER]
-            & spec::CURSOR_ENABLED_FLAG)
-            == 0;
+        let cursor_start = spec::CrtCursorStart::from(
+            self.state.persistent_state.crt_control_regs[CrtControlReg::CURSOR_START_REGISTER],
+        );
+        self.text.draw_text_cursor = !cursor_start.cursor_disable();
 
         self.evaluate_cursor_blink_timer_active_status();
 
-        let start_scan_line = (self.state.persistent_state.crt_control_regs
-            [CrtControlReg::CURSOR_START_REGISTER]
-            & spec::CURSOR_SCAN_LINE_MASK) as u16;
+        let start_scan_line = cursor_start.scan_line_start() as u16;
 
-        let end_scan_line = (self.state.persistent_state.crt_control_regs
-            [CrtControlReg::CURSOR_END_REGISTER]
-            & spec::CURSOR_SCAN_LINE_MASK) as u16;
+        let end_scan_line = spec::CrtCursorEnd::from(
+            self.state.persistent_state.crt_control_regs[CrtControlReg::CURSOR_END_REGISTER],
+        )
+        .scan_line_end() as u16;
 
-        let char_height = (self.state.persistent_state.crt_control_regs
-            [CrtControlReg::MAX_SCANLINE_REGISTER]
-            & spec::CRT_MAX_SCAN_LINE_MASK) as u16
+        let char_height = spec::CrtMaxScanLine::from(
+            self.state.persistent_state.crt_control_regs[CrtControlReg::MAX_SCANLINE_REGISTER],
+        )
+        .max_scan_line() as u16
             + 1;
 
         // Calculate cursor offset and height
@@ -2955,9 +2961,10 @@ impl Emulator {
             let palette_reg_value =
                 self.state.persistent_state.vga_attrib_regs[VgaAttribReg(palette_reg_index & 0xF)];
 
-            if (self.state.persistent_state.vga_attrib_regs[VgaAttribReg::MODE_CONTROL_REGISTER]
-                & spec::ATTRIBUTE_CONTROLLER_MODE_CONTROL_IPS_MASK)
-                == 0
+            if !spec::AttribModeControl::from(
+                self.state.persistent_state.vga_attrib_regs[VgaAttribReg::MODE_CONTROL_REGISTER],
+            )
+            .palette_bits_5_4_select()
             {
                 // Use bits 0-5 from palette register and bits 6-7 from pixel padding reg
                 (palette_reg_value & 0x3F)

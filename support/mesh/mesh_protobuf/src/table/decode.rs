@@ -482,7 +482,7 @@ impl ErasedDecoderEntry {
     unsafe fn decode<'de, R>(&self) -> Result<&StaticDecoderVtable<'de, R>, &DecoderTable> {
         // SAFETY: guaranteed by caller.
         unsafe {
-            if self.0 as usize & ENTRY_IS_TABLE == 0 {
+            if self.0.addr() & ENTRY_IS_TABLE == 0 {
                 Ok(&*self.0.cast::<StaticDecoderVtable<'_, R>>())
             } else {
                 Err(&*self

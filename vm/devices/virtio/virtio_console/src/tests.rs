@@ -95,14 +95,10 @@ struct MockShared {
 /// The device side uses this via the `SerialIo` trait; the test side uses
 /// `MockSerialHandle` to inject data, read written data, and control
 /// connect/disconnect.
+#[derive(InspectMut)]
+#[inspect(skip)]
 struct MockSerialIo {
     shared: Arc<Mutex<MockShared>>,
-}
-
-impl InspectMut for MockSerialIo {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
 }
 
 impl SerialIo for MockSerialIo {
@@ -891,15 +887,18 @@ async fn rx_zero_length_buffer_no_disconnect(driver: DefaultDriver) {
     assert_eq!(&readback, b"still connected");
 }
 
-/// Config space read returns cols | (rows << 16) at offset 0.
+/// An unaligned config read spans both little-endian fields and zero-pads the tail.
 #[async_test]
 async fn config_read(driver: DefaultDriver) {
     let (io, _handle) = new_mock_serial();
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
     let mut device = VirtioConsoleDevice::new(&driver_source, Box::new(io));
-    // Default config: cols=0, rows=0
-    let val = device.read_registers_u32(0).await;
-    assert_eq!(val, 0);
+    device.config.cols = 0x1234;
+    device.config.rows = 0x5678;
+    let mut bytes = [0xff; 4];
+    let revision = device.read_config(1, &mut bytes).await;
+    assert_eq!(revision, device.config_revision());
+    assert_eq!(bytes, [0x12, 0x78, 0x56, 0]);
 }
 
 /// When only the transmitq (queue 1) is enabled, TX should still work.

@@ -33,6 +33,7 @@ use flowey_lib_hvlite::init_vmm_tests_env::PetriParams;
 use flowey_lib_hvlite::install_vmm_tests_external_deps::VmmTestsExternalDeps;
 use flowey_lib_hvlite::install_vmm_tests_external_deps::VmmTestsExternalDepsLinux;
 use flowey_lib_hvlite::install_vmm_tests_external_deps::VmmTestsExternalDepsWindows;
+use flowey_lib_hvlite::run_cargo_nextest_run::NextestProfile;
 use petri_artifacts_vmm_test::ErasedVmmTestImage;
 use petri_artifacts_vmm_test::artifacts::test_iso;
 use petri_artifacts_vmm_test::artifacts::test_vhd;
@@ -44,6 +45,17 @@ use target_lexicon::Triple;
 // This is a cap for surplus 2 MiB hugetlb pages, not a reservation. Keep it
 // generous enough for VMM tests without tying CI provisioning to one test's RAM.
 const HUGETLB_2MB_OVERCOMMIT_PAGES: u64 = 4096;
+
+// Build job label categories. Every artifact published by a `FOR_VMM_TESTS`
+// or `SHARED_VMM_TESTS` job must be consumed by at least one VMM test job, and
+// every artifact published by a `SHARED_VMM_TESTS` job must be consumed by VMM
+// tests for more than one target. Artifacts needed by only one target belong
+// in a `FOR_VMM_TESTS` job so that other test jobs don't wait on them. These
+// rules apply per artifact kind: an artifact may go unused on one architecture
+// if its equivalent for another architecture is used.
+const FOR_VMM_TESTS: &str = "(for VMM tests)";
+const SHARED_VMM_TESTS: &str = "(shared VMM tests)";
+const NOT_FOR_VMM_TESTS: &str = "(not for VMM tests)";
 
 #[derive(Copy, Clone, clap::ValueEnum)]
 enum PipelineConfig {
@@ -115,7 +127,12 @@ impl IntoPipeline for CheckinGatesCli {
                             paths_ignore: ci_paths_ignore.clone(),
                             ..Default::default()
                         })
-                        .gh_set_name("OpenVMM CI");
+                        .gh_set_name("OpenVMM CI")
+                        // Keep recent CI artifacts available even when no code changes trigger a run.
+                        .gh_add_schedule_trigger(GhScheduleTriggers {
+                            cron: "0 19 1 * *".into(),
+                            timezone: Some("America/Los_Angeles".into()),
+                        });
                 }
                 PipelineConfig::Pr => {
                     pipeline
@@ -140,8 +157,12 @@ impl IntoPipeline for CheckinGatesCli {
                         .gh_set_name("[Optional] OpenVMM Release PR");
                 }
                 PipelineConfig::PatinaNightly => {
+                    let mut triggers = GhPrTriggers::new_draftable();
+                    triggers.branches = branches;
+                    triggers.types.push("labeled".into());
                     pipeline
                         .gh_set_name("OpenVMM Patina Nightly")
+                        .gh_set_pr_triggers(triggers)
                         .gh_add_schedule_trigger(GhScheduleTriggers {
                             cron: "0 19 * * *".into(),
                             timezone: Some("America/Los_Angeles".into()),
@@ -204,6 +225,16 @@ impl IntoPipeline for CheckinGatesCli {
                 job = job.gh_dangerous_override_if(
                     "contains(github.event.pull_request.labels.*.name, 'release-ci-required') && github.event.pull_request.draft == false",
                 );
+            }
+            // Keep patina nightly scheduled/manual runs unconditional; PR runs require the label and a non-draft PR.
+            if patina_nightly {
+                let non_pr_run = "github.event_name != 'pull_request'";
+                let has_patina_label =
+                    "contains(github.event.pull_request.labels.*.name, 'needs-patina')";
+                let ready_for_review = "github.event.pull_request.draft == false";
+                job = job.gh_dangerous_override_if(format!(
+                    "{non_pr_run} || ({has_patina_label} && {ready_for_review})",
+                ));
             }
 
             job
@@ -273,7 +304,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowArch::X86_64,
                     "quick check [fmt, clippy x64-linux]",
                 )
-                .gh_set_pool(gh_pools::default_linux())
+                .gh_set_pool(gh_pools::default_linux().0)
                 .ado_set_pool(ado_pools::default_linux())
                 // 1. xtask fmt (linux)
                 .side_effect(|done| flowey_lib_hvlite::_jobs::check_xtask_fmt::Request {
@@ -303,7 +334,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowArch::X86_64,
                     "xtask fmt (windows)",
                 )
-                .gh_set_pool(gh_pools::windows_x64_gh())
+                .gh_set_pool(gh_pools::windows_x64_gh().0)
                 .ado_set_pool(ado_pools::default_windows())
                 .side_effect(|done| flowey_lib_hvlite::_jobs::check_xtask_fmt::Request {
                     target: CommonTriple::X86_64_WINDOWS_MSVC,
@@ -322,7 +353,7 @@ impl IntoPipeline for CheckinGatesCli {
                         FlowArch::X86_64,
                         "xtask fmt (linux)",
                     )
-                    .gh_set_pool(gh_pools::linux_x64_gh())
+                    .gh_set_pool(gh_pools::linux_x64_gh().0)
                     .ado_set_pool(ado_pools::default_linux())
                     .side_effect(|done| flowey_lib_hvlite::_jobs::check_xtask_fmt::Request {
                         target: CommonTriple::X86_64_LINUX_GNU,
@@ -347,7 +378,7 @@ impl IntoPipeline for CheckinGatesCli {
                 FlowArch::X86_64,
                 "cargo hack (linux)",
             )
-            .gh_set_pool(gh_pools::linux_x64_gh())
+            .gh_set_pool(gh_pools::linux_x64_gh().0)
             .ado_set_pool(ado_pools::default_linux())
             .side_effect(|done| flowey_lib_hvlite::_jobs::check_cargo_hack::Request {
                 profile: CommonProfile::from_release(release),
@@ -394,9 +425,9 @@ impl IntoPipeline for CheckinGatesCli {
             .new_job(
                 FlowPlatform::Windows,
                 FlowArch::X86_64,
-                "build artifacts (shared VMM tests) [windows]",
+                format!("build artifacts {SHARED_VMM_TESTS} [windows]"),
             )
-            .gh_set_pool(gh_pools::default_windows())
+            .gh_set_pool(gh_pools::default_windows().0)
             .ado_set_pool(ado_pools::default_windows());
         for (arch, pub_pipette_windows) in shared_win_pipette_artifacts {
             shared_win_job = shared_win_job.publish(pub_pipette_windows, |pipette| {
@@ -424,8 +455,6 @@ impl IntoPipeline for CheckinGatesCli {
                 CommonArch::Aarch64 => "aarch64",
             };
 
-            let (pub_tpm_guest_tests, use_tpm_guest_tests) =
-                pipeline.new_typed_artifact(format!("{arch_tag}-linux-tpm_guest_tests"));
             let (pub_guest_test_uefi, use_guest_test_uefi) =
                 pipeline.new_typed_artifact(format!("{arch_tag}-guest_test_uefi"));
             let (pub_pipette_linux_musl, use_pipette_linux_musl) =
@@ -442,8 +471,6 @@ impl IntoPipeline for CheckinGatesCli {
                         Some(use_guest_test_uefi.clone());
                     vmm_tests_artifacts_windows_x86.use_tmks_x64 = Some(use_tmks.clone());
                     vmm_tests_artifacts_linux_x86.use_tmks_x64 = Some(use_tmks.clone());
-                    vmm_tests_artifacts_windows_x86.use_tpm_guest_tests_linux_x64 =
-                        Some(use_tpm_guest_tests.clone());
                     vmm_tests_artifacts_linux_musl_x86.use_guest_test_uefi_x64 =
                         Some(use_guest_test_uefi.clone());
                     vmm_tests_artifacts_linux_musl_x86.use_tmks_x64 = Some(use_tmks.clone());
@@ -475,7 +502,6 @@ impl IntoPipeline for CheckinGatesCli {
 
             shared_linux_artifacts.push((
                 arch,
-                pub_tpm_guest_tests,
                 pub_guest_test_uefi,
                 pub_pipette_linux_musl,
                 pub_tmk_vmm,
@@ -483,27 +509,16 @@ impl IntoPipeline for CheckinGatesCli {
             ));
         }
 
-        // Create incubator artifact handle.
-        // Must be created before the shared_linux_job builder to avoid
-        // borrowing `pipeline` while the job builder holds a mutable borrow.
-        let (pub_incubator, _use_incubator) = pipeline.new_typed_artifact("x64-linux-incubator");
-
         let mut shared_linux_job = pipeline
             .new_job(
                 FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
                 FlowArch::X86_64,
-                "build artifacts (shared VMM tests) [linux]",
+                format!("build artifacts {SHARED_VMM_TESTS} [linux]"),
             )
-            .gh_set_pool(gh_pools::linux_amd_v6_1es())
+            .gh_set_pool(gh_pools::linux_amd_v6_1es().0)
             .ado_set_pool(ado_pools::default_linux());
-        for (
-            arch,
-            pub_tpm_guest_tests,
-            pub_guest_test_uefi,
-            pub_pipette_linux_musl,
-            pub_tmk_vmm,
-            pub_tmks,
-        ) in shared_linux_artifacts
+        for (arch, pub_guest_test_uefi, pub_pipette_linux_musl, pub_tmk_vmm, pub_tmks) in
+            shared_linux_artifacts
         {
             shared_linux_job = shared_linux_job
                 .publish(pub_guest_test_uefi, |guest_test_uefi| {
@@ -517,16 +532,6 @@ impl IntoPipeline for CheckinGatesCli {
                     arch,
                     profile: CommonProfile::from_release(release),
                     tmks,
-                })
-                .publish(pub_tpm_guest_tests, |tpm_guest_tests| {
-                    flowey_lib_hvlite::build_tpm_guest_tests::Request {
-                        target: CommonTriple::Common {
-                            arch,
-                            platform: CommonPlatform::LinuxGnu,
-                        },
-                        profile: CommonProfile::from_release(release),
-                        tpm_guest_tests,
-                    }
                 })
                 .publish(pub_pipette_linux_musl, |pipette| {
                     flowey_lib_hvlite::build_pipette::Request {
@@ -549,15 +554,6 @@ impl IntoPipeline for CheckinGatesCli {
                     }
                 });
         }
-
-        // Build incubator binary (x86_64 Linux, for running TCG tests on CI hosts)
-        shared_linux_job = shared_linux_job.publish(pub_incubator, |incubator| {
-            flowey_lib_hvlite::build_incubator::Request {
-                target: CommonTriple::X86_64_LINUX_GNU,
-                profile: CommonProfile::from_release(release).into(),
-                incubator,
-            }
-        });
 
         all_jobs.push(shared_linux_job.finish());
 
@@ -654,9 +650,9 @@ impl IntoPipeline for CheckinGatesCli {
                 .new_job(
                     FlowPlatform::Windows,
                     FlowArch::X86_64,
-                    format!("build artifacts (not for VMM tests) [{arch_tag}-windows]"),
+                    format!("build artifacts {NOT_FOR_VMM_TESTS} [{arch_tag}-windows]"),
                 )
-                .gh_set_pool(gh_pools::default_windows())
+                .gh_set_pool(gh_pools::default_windows().0)
                 .ado_set_pool(ado_pools::default_windows())
                 .publish(pub_hypestv, |hypestv| {
                     flowey_lib_hvlite::build_hypestv::Request {
@@ -730,9 +726,9 @@ impl IntoPipeline for CheckinGatesCli {
                 .new_job(
                     FlowPlatform::Windows,
                     FlowArch::X86_64,
-                    format!("build artifacts (for VMM tests) [{arch_tag}-windows]"),
+                    format!("build artifacts {FOR_VMM_TESTS} [{arch_tag}-windows]"),
                 )
-                .gh_set_pool(gh_pools::default_windows())
+                .gh_set_pool(gh_pools::default_windows().0)
                 .ado_set_pool(ado_pools::default_windows())
                 .publish(pub_openvmm, |openvmm| {
                     flowey_lib_hvlite::build_openvmm::Request {
@@ -865,11 +861,21 @@ impl IntoPipeline for CheckinGatesCli {
                 pipeline.new_typed_artifact(format!("{arch_tag}-linux-musl-vmm-perf-runner"));
             let snp_igvm_artifact = matches!(arch, CommonArch::X86_64)
                 .then(|| pipeline.new_typed_artifact("x64-linux-snp-linux-direct-igvm"));
+            let mshv_host_boot_artifact = matches!(arch, CommonArch::X86_64)
+                .then(|| pipeline.new_typed_artifact("x64-mshv-host-boot"));
+            let mshv_payload_artifact = matches!(arch, CommonArch::X86_64)
+                .then(|| pipeline.new_typed_artifact("x64-mshv-boot-artifacts"));
+            let incubator_artifact = matches!(arch, CommonArch::X86_64)
+                .then(|| pipeline.new_typed_artifact("x64-linux-incubator"));
+            let (pub_tpm_guest_tests, use_tpm_guest_tests) =
+                pipeline.new_typed_artifact(format!("{arch_tag}-linux-tpm_guest_tests"));
 
             // skim off interesting artifacts required by the VMM tests job
             match arch {
                 CommonArch::X86_64 => {
                     vmm_tests_artifacts_linux_x86.use_openvmm_linux_x64 = Some(use_openvmm.clone());
+                    vmm_tests_artifacts_windows_x86.use_tpm_guest_tests_linux_x64 =
+                        Some(use_tpm_guest_tests.clone());
                     vmm_tests_artifacts_linux_x86.use_openvmm_vhost_linux_x64 =
                         Some(use_openvmm_vhost.clone());
                     vmm_tests_artifacts_linux_x86.use_prep_steps_linux_musl_x64 =
@@ -894,6 +900,22 @@ impl IntoPipeline for CheckinGatesCli {
                         Some(use_snp_igvm.clone());
                     vmm_tests_artifacts_linux_musl_x86.use_snp_linux_direct_igvm_x64 =
                         Some(use_snp_igvm.clone());
+                    let (_, use_mshv_host_boot) = mshv_host_boot_artifact.as_ref().unwrap();
+                    vmm_tests_artifacts_linux_x86.use_mshv_host_boot_x64 =
+                        Some(use_mshv_host_boot.clone());
+                    vmm_tests_artifacts_windows_x86.use_mshv_host_boot_x64 =
+                        Some(use_mshv_host_boot.clone());
+                    let (_, use_mshv_payloads) = mshv_payload_artifact.as_ref().unwrap();
+                    vmm_tests_artifacts_linux_x86.use_mshv_boot_artifacts_x64 =
+                        Some(use_mshv_payloads.clone());
+                    vmm_tests_artifacts_windows_x86.use_mshv_boot_artifacts_x64 =
+                        Some(use_mshv_payloads.clone());
+                    vmm_tests_artifacts_windows_x86.use_nextest_vmm_tests_archive_linux_musl_x64 =
+                        Some(use_vmm_tests_archive_musl.clone());
+                    vmm_tests_artifacts_windows_x86.use_openvmm_linux_musl_x64 =
+                        Some(use_openvmm_musl.clone());
+                    vmm_tests_artifacts_windows_x86.use_prep_steps_linux_musl_x64 =
+                        Some(use_prep_steps_musl.clone());
                     use_vmm_perf_runner_gnu_x64 = Some(use_vmm_perf_gnu);
                     use_vmm_perf_runner_musl_x64 = Some(use_vmm_perf_musl);
                     use_vmm_perf_openvmm_gnu_x64 = Some(use_openvmm.clone());
@@ -919,42 +941,15 @@ impl IntoPipeline for CheckinGatesCli {
                 anyhow::bail!("multiple vmgstools for the same target");
             }
 
-            // Emit a job for building dependencies used by just linux vmm tests
+            // Emit a job for artifacts which _are not_ in the VMM tests "hot path"
             let job = pipeline
                 .new_job(
                     FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
                     FlowArch::X86_64,
-                    format!("build artifacts (for VMM tests) [{arch_tag}-linux]"),
+                    format!("build artifacts {NOT_FOR_VMM_TESTS} [{arch_tag}-linux]"),
                 )
-                .gh_set_pool(gh_pools::default_linux())
+                .gh_set_pool(gh_pools::default_linux().0)
                 .ado_set_pool(ado_pools::default_linux())
-                .publish(pub_openvmm, |openvmm| {
-                    flowey_lib_hvlite::build_openvmm::Request {
-                        params: flowey_lib_hvlite::build_openvmm::OpenvmmBuildParams {
-                            target: CommonTriple::Common {
-                                arch,
-                                platform: CommonPlatform::LinuxGnu,
-                            },
-                            profile: CommonProfile::from_release(release),
-                            // FIXME: this relies on openvmm default features
-                            features: [flowey_lib_hvlite::build_openvmm::OpenvmmFeature::Tpm]
-                                .into(),
-                        },
-                        openvmm,
-                    }
-                })
-                .publish(pub_openvmm_vhost, |openvmm_vhost| {
-                    flowey_lib_hvlite::build_openvmm_vhost::Request {
-                        params: flowey_lib_hvlite::build_openvmm_vhost::OpenvmmVhostBuildParams {
-                            target: CommonTriple::Common {
-                                arch,
-                                platform: CommonPlatform::LinuxGnu,
-                            },
-                            profile: CommonProfile::from_release(release),
-                        },
-                        openvmm_vhost,
-                    }
-                })
                 .publish(pub_vmgstool, |vmgstool| {
                     flowey_lib_hvlite::build_vmgstool::Request {
                         target: vmgstool_target.clone(),
@@ -1004,6 +999,87 @@ impl IntoPipeline for CheckinGatesCli {
                         },
                         profile: CommonProfile::from_release(release),
                         ohcldiag_dev,
+                    }
+                })
+                .publish(pub_vmm_perf_gnu, |vmm_perf| {
+                    flowey_lib_hvlite::build_vmm_perf::Request {
+                        target: CommonTriple::Common {
+                            arch,
+                            platform: CommonPlatform::LinuxGnu,
+                        },
+                        profile: CommonProfile::from_release(release),
+                        vmm_perf,
+                    }
+                })
+                .publish(pub_vmm_perf_musl, |vmm_perf| {
+                    flowey_lib_hvlite::build_vmm_perf::Request {
+                        target: CommonTriple::Common {
+                            arch,
+                            platform: CommonPlatform::LinuxMusl,
+                        },
+                        profile: CommonProfile::from_release(release),
+                        vmm_perf,
+                    }
+                });
+
+            let job = if let Some((pub_incubator, _)) = incubator_artifact {
+                // Build incubator binary (x86_64 Linux, for running TCG tests on CI hosts)
+                job.publish(pub_incubator, |incubator| {
+                    flowey_lib_hvlite::build_incubator::Request {
+                        target: CommonTriple::X86_64_LINUX_GNU,
+                        profile: CommonProfile::from_release(release).into(),
+                        incubator,
+                    }
+                })
+            } else {
+                job
+            };
+            all_jobs.push(job.finish());
+
+            // Emit a job for building dependencies used by just linux vmm tests
+            let job = pipeline
+                .new_job(
+                    FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
+                    FlowArch::X86_64,
+                    format!("build artifacts {FOR_VMM_TESTS} [{arch_tag}-linux]"),
+                )
+                .gh_set_pool(gh_pools::default_linux().0)
+                .ado_set_pool(ado_pools::default_linux())
+                .publish(pub_openvmm, |openvmm| {
+                    flowey_lib_hvlite::build_openvmm::Request {
+                        params: flowey_lib_hvlite::build_openvmm::OpenvmmBuildParams {
+                            target: CommonTriple::Common {
+                                arch,
+                                platform: CommonPlatform::LinuxGnu,
+                            },
+                            profile: CommonProfile::from_release(release),
+                            // FIXME: this relies on openvmm default features
+                            features: [flowey_lib_hvlite::build_openvmm::OpenvmmFeature::Tpm]
+                                .into(),
+                        },
+                        openvmm,
+                    }
+                })
+                .publish(pub_openvmm_vhost, |openvmm_vhost| {
+                    flowey_lib_hvlite::build_openvmm_vhost::Request {
+                        params: flowey_lib_hvlite::build_openvmm_vhost::OpenvmmVhostBuildParams {
+                            target: CommonTriple::Common {
+                                arch,
+                                platform: CommonPlatform::LinuxGnu,
+                            },
+                            profile: CommonProfile::from_release(release),
+                        },
+                        openvmm_vhost,
+                    }
+                })
+                .publish(pub_tpm_guest_tests, |tpm_guest_tests| {
+                    flowey_lib_hvlite::build_tpm_guest_tests::Request {
+                        target: CommonTriple::Common {
+                            arch,
+                            platform: CommonPlatform::LinuxGnu,
+                        },
+                        profile: CommonProfile::from_release(release),
+                        tpm_guest_tests,
                     }
                 })
                 .publish(pub_openvmm_musl, |openvmm| {
@@ -1063,32 +1139,32 @@ impl IntoPipeline for CheckinGatesCli {
                         profile: CommonProfile::from_release(release),
                         build_mode: BuildNextestVmmTestsMode::Archive(archive),
                     }
-                })
-                .publish(pub_vmm_perf_gnu, |vmm_perf| {
-                    flowey_lib_hvlite::build_vmm_perf::Request {
-                        target: CommonTriple::Common {
-                            arch,
-                            platform: CommonPlatform::LinuxGnu,
-                        },
-                        profile: CommonProfile::from_release(release),
-                        vmm_perf,
-                    }
-                })
-                .publish(pub_vmm_perf_musl, |vmm_perf| {
-                    flowey_lib_hvlite::build_vmm_perf::Request {
-                        target: CommonTriple::Common {
-                            arch,
-                            platform: CommonPlatform::LinuxMusl,
-                        },
-                        profile: CommonProfile::from_release(release),
-                        vmm_perf,
-                    }
                 });
 
             let job = if let Some((pub_snp_igvm, _)) = snp_igvm_artifact {
                 job.publish(pub_snp_igvm, |snp_linux_direct_igvm| {
                     flowey_lib_hvlite::build_snp_linux_direct_igvm::Request {
                         snp_linux_direct_igvm,
+                    }
+                })
+            } else {
+                job
+            };
+            let job = if let Some((pub_host_boot, _)) = mshv_host_boot_artifact {
+                job.publish(pub_host_boot, |host_boot| {
+                    flowey_lib_hvlite::build_mshv_host_boot::Request {
+                        profile: CommonProfile::from_release(release),
+                        host_boot,
+                    }
+                })
+            } else {
+                job
+            };
+            let job = if let Some((publish, _)) = mshv_payload_artifact {
+                job.publish(publish, |artifacts| {
+                    flowey_lib_hvlite::resolve_mshv_boot_artifacts::Request {
+                        arch: CommonArch::X86_64,
+                        artifacts,
                     }
                 })
             } else {
@@ -1197,7 +1273,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowArch::X86_64,
                     build_openhcl_job_tag(arch_tag, mi_secure),
                 )
-                .gh_set_pool(gh_pools::linux_amd_v6_1es())
+                .gh_set_pool(gh_pools::linux_amd_v6_1es().0)
                 .ado_set_pool(ado_pools::default_linux())
                 .dep_on(|ctx| {
                     let mut pub_openhcl_baseline = pub_openhcl_baseline;
@@ -1277,7 +1353,7 @@ impl IntoPipeline for CheckinGatesCli {
                         FlowArch::X86_64,
                         format!("verify openhcl binary size [{}]", arch_tag),
                     )
-                    .gh_set_pool(gh_pools::linux_x64_gh())
+                    .gh_set_pool(gh_pools::linux_x64_gh().0)
                     .side_effect(|done| {
                         flowey_lib_hvlite::_jobs::check_openvmm_hcl_size::Request {
                             target: CommonTriple::Common {
@@ -1323,7 +1399,7 @@ impl IntoPipeline for CheckinGatesCli {
             ClippyUnitTestJobParams {
                 platform: FlowPlatform::Windows,
                 arch: FlowArch::X86_64,
-                gh_pool: gh_pools::windows_intel_v6_1es(),
+                gh_pool: gh_pools::windows_intel_v6_1es().0,
                 ado_pool: Some(ado_pools::windows_amd_v6_1es()),
                 clippy_targets: Some((
                     "x64-windows",
@@ -1337,7 +1413,7 @@ impl IntoPipeline for CheckinGatesCli {
             ClippyUnitTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
                 arch: FlowArch::X86_64,
-                gh_pool: gh_pools::linux_amd_v6_1es(),
+                gh_pool: gh_pools::linux_amd_v6_1es().0,
                 ado_pool: Some(ado_pools::linux_amd_v6_1es()),
                 clippy_targets: if quick_check_job.is_some() {
                     // quick check already ran clippy for x64-linux;
@@ -1357,7 +1433,7 @@ impl IntoPipeline for CheckinGatesCli {
             ClippyUnitTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
                 arch: FlowArch::X86_64,
-                gh_pool: gh_pools::linux_amd_v6_1es(),
+                gh_pool: gh_pools::linux_amd_v6_1es().0,
                 ado_pool: Some(ado_pools::linux_amd_v6_1es()),
                 clippy_targets: Some((
                     "x64-linux-musl, misc nostd",
@@ -1368,7 +1444,7 @@ impl IntoPipeline for CheckinGatesCli {
             ClippyUnitTestJobParams {
                 platform: FlowPlatform::Windows,
                 arch: FlowArch::Aarch64,
-                gh_pool: gh_pools::windows_arm_v6_1es(),
+                gh_pool: gh_pools::windows_arm_v6_1es().0,
                 ado_pool: None,
                 clippy_targets: Some((
                     "aarch64-windows",
@@ -1382,7 +1458,7 @@ impl IntoPipeline for CheckinGatesCli {
             ClippyUnitTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
                 arch: FlowArch::Aarch64,
-                gh_pool: gh_pools::linux_arm_v5_1es(),
+                gh_pool: gh_pools::linux_arm_v5_1es().0,
                 ado_pool: None,
                 clippy_targets: Some((
                     "aarch64-linux",
@@ -1396,7 +1472,7 @@ impl IntoPipeline for CheckinGatesCli {
             ClippyUnitTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
                 arch: FlowArch::Aarch64,
-                gh_pool: gh_pools::linux_arm_v5_1es(),
+                gh_pool: gh_pools::linux_arm_v5_1es().0,
                 ado_pool: None,
                 clippy_targets: Some((
                     "aarch64-linux-musl, misc nostd",
@@ -1459,8 +1535,7 @@ impl IntoPipeline for CheckinGatesCli {
                     .dep_on(|ctx| {
                         flowey_lib_hvlite::_jobs::build_and_run_nextest_unit_tests::Params {
                             junit_test_label: test_label,
-                            nextest_profile:
-                                flowey_lib_hvlite::run_cargo_nextest_run::NextestProfile::Ci,
+                            nextest_profile: NextestProfile::Ci,
                             fail_job_on_test_fail: true,
                             target: target.clone(),
                             profile: CommonProfile::from_release(release),
@@ -1550,7 +1625,7 @@ impl IntoPipeline for CheckinGatesCli {
         struct VmmTestJobParams<'a> {
             platform: FlowPlatform,
             arch: FlowArch,
-            gh_pool: GhRunner,
+            gh_pool: (GhRunner, NextestProfile),
             ado_pool: Option<AdoPool>,
             label: &'a str,
             target: CommonTriple,
@@ -1633,12 +1708,12 @@ impl IntoPipeline for CheckinGatesCli {
         // (e.g. boot_no_vmbus_windows needs the no-vmbus prepped VHD).
         let standard_x64_prep_variants: Vec<String> = vec!["no-vmbus".into()];
 
-        // arbitrarily breaking up this string to please rustfmt
-        let mut mi_secure_filter =
-            "test(openhcl) & !test(servicing) & !test(vbs) & !test(memory_validation)".to_string();
-        mi_secure_filter.push_str("& !test(very_heavy) & !test(pcat) & !test(heuristic)");
-        mi_secure_filter
-            .push_str(" & !test(ubuntu_2404_server_x64) & !test(windows_datacenter_core_2025_x64)");
+        // Run the OpenHCL subset of the standard tests against the mi-secure
+        // builds. Exclude tests that check OpenHCL memory usage against fixed
+        // baselines, since mi-secure's guard pages change the memory usage.
+        let mi_secure_filter = format!(
+            "({standard_filter}) & test(openhcl) & !test(memory_validation) & !test(heuristic)"
+        );
 
         // Run everything that we didn't run in the standard filter
         let cvm_filter = format!("!({standard_filter})");
@@ -1659,6 +1734,8 @@ impl IntoPipeline for CheckinGatesCli {
             test_linux_kernel_x64: true,
             test_linux_bzimage_x64: true,
             uefi_x64: true,
+            release_openhcl_standard_x64: !matches!(backend_hint, PipelineBackendHint::Ado),
+            release_openhcl_linux_direct_x64: !matches!(backend_hint, PipelineBackendHint::Ado),
             ..Default::default()
         };
 
@@ -1692,7 +1769,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: false,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    mshv_test_kernel_x64: true,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Windows,
@@ -1728,7 +1808,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: true,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    release_openhcl_linux_direct_x64: false,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Windows,
@@ -1748,7 +1831,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: false,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    mshv_test_kernel_x64: true,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Windows,
@@ -1758,8 +1844,9 @@ impl IntoPipeline for CheckinGatesCli {
                 label: "x64-windows-amd-snp",
                 target: CommonTriple::X86_64_WINDOWS_MSVC,
                 resolve_vmm_tests_artifacts: vmm_tests_artifacts_windows_amd_snp_x86,
-                // PCAT VMs are unstable on AMD
-                nextest_filter_expr: format!("{cvm_filter} & !test(pcat)"),
+                // - Hyper-V VBS VMs fail on AMD with recent prerelease builds
+                // TODO: re-enable once fixed.
+                nextest_filter_expr: format!("{cvm_filter} & !(test(hyperv) & test(vbs))"),
                 downloaded_artifacts: windows_x64_cvm_test_artifacts,
                 prep_steps_variants: vec!["standard".into()],
                 external_deps: VmmTestsExternalDeps::Windows(VmmTestsExternalDepsWindows {
@@ -1767,7 +1854,10 @@ impl IntoPipeline for CheckinGatesCli {
                     whp: true,
                     hardware_isolation: true,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    release_openhcl_linux_direct_x64: false,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
@@ -1791,6 +1881,8 @@ impl IntoPipeline for CheckinGatesCli {
                     test_linux_initrd_aarch64: true,
                     uefi_aarch64: true,
                     qemu_system_aarch64_linux_x64: true,
+                    mshv_test_kernel_x64: true,
+                    release_openhcl_standard_x64: false,
                     ..standard_x64_prebuilt_artifacts
                 },
             },
@@ -1813,7 +1905,10 @@ impl IntoPipeline for CheckinGatesCli {
                     hugetlb_2mb_overcommit_pages: None,
                     prepare_vhost_vsock: true,
                 }),
-                prebuilt_artifacts: standard_x64_prebuilt_artifacts.clone(),
+                prebuilt_artifacts: VmmTestsPreBuiltArtifactsSelections {
+                    release_openhcl_standard_x64: false,
+                    ..standard_x64_prebuilt_artifacts.clone()
+                },
             },
             VmmTestJobParams {
                 platform: FlowPlatform::Linux(FlowPlatformLinuxDistro::AzureLinux),
@@ -1862,6 +1957,10 @@ impl IntoPipeline for CheckinGatesCli {
                     test_linux_kernel_aarch64: true,
                     test_linux_initrd_aarch64: true,
                     uefi_aarch64: true,
+                    release_openhcl_standard_aarch64: !matches!(
+                        backend_hint,
+                        PipelineBackendHint::Ado
+                    ),
                     ..Default::default()
                 },
             },
@@ -1872,6 +1971,8 @@ impl IntoPipeline for CheckinGatesCli {
             }
 
             let test_label = format!("{label}-vmm-tests");
+
+            let (gh_pool, nextest_profile) = gh_pool;
 
             let mut vmm_tests_run_job = pipeline
                 .new_job(platform, arch, format!("run vmm-tests [{label}]"))
@@ -1894,7 +1995,7 @@ impl IntoPipeline for CheckinGatesCli {
                 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive::Params {
                     junit_test_label: test_label,
                     target: target.as_triple(),
-                    nextest_profile: flowey_lib_hvlite::run_cargo_nextest_run::NextestProfile::Ci,
+                    nextest_profile,
                     nextest_filter_expr: Some(nextest_filter_expr),
                     test_content_config: TestContentConfig::Uninitialized {
                         test_content_dir: None,
@@ -1903,7 +2004,6 @@ impl IntoPipeline for CheckinGatesCli {
                         uefi_firmware_flavor: patina_nightly
                             .then_some(FirmwareFlavor::PatinaClangPdb),
                         needs_virtio_win_drivers: true,
-                        needs_release_igvm: !matches!(backend_hint, PipelineBackendHint::Ado),
                     },
                     downloaded_artifacts,
                     prep_steps_variants,
@@ -1951,7 +2051,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowPlatform::Linux(FlowPlatformLinuxDistro::Ubuntu),
                     FlowArch::X86_64,
                     CommonTriple::X86_64_LINUX_GNU,
-                    gh_pools::linux_amd_v7_1es(),
+                    gh_pools::linux_amd_v7_1es().0,
                     openvmm_gnu,
                     runner_gnu,
                     Some(HUGETLB_2MB_OVERCOMMIT_PAGES),
@@ -1961,7 +2061,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowPlatform::Linux(FlowPlatformLinuxDistro::AzureLinux),
                     FlowArch::X86_64,
                     CommonTriple::X86_64_LINUX_MUSL,
-                    gh_pools::linux_mshv_intel_v5_1es(),
+                    gh_pools::linux_mshv_intel_v5_1es().0,
                     openvmm_musl,
                     runner_musl,
                     None,
@@ -1971,7 +2071,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowPlatform::Windows,
                     FlowArch::X86_64,
                     CommonTriple::X86_64_WINDOWS_MSVC,
-                    gh_pools::windows_amd_v6_1es(),
+                    gh_pools::windows_amd_v6_1es().0,
                     openvmm_windows.clone(),
                     runner_windows.clone(),
                     None,
@@ -1981,7 +2081,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowPlatform::Windows,
                     FlowArch::X86_64,
                     CommonTriple::X86_64_WINDOWS_MSVC,
-                    gh_pools::windows_intel_v6_1es(),
+                    gh_pools::windows_intel_v6_1es().0,
                     openvmm_windows,
                     runner_windows,
                     None,
@@ -1991,7 +2091,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowPlatform::Windows,
                     FlowArch::Aarch64,
                     CommonTriple::AARCH64_WINDOWS_MSVC,
-                    gh_pools::windows_arm_self_hosted_baremetal(),
+                    gh_pools::windows_arm_self_hosted_baremetal().0,
                     openvmm_windows_aarch64,
                     runner_windows_aarch64,
                     None,
@@ -2031,7 +2131,7 @@ impl IntoPipeline for CheckinGatesCli {
                         FlowArch::X86_64,
                         "test flowey local backend",
                     )
-                    .gh_set_pool(gh_pools::linux_x64_gh())
+                    .gh_set_pool(gh_pools::linux_x64_gh().0)
                     .side_effect(|done| {
                         flowey_lib_hvlite::_jobs::test_local_flowey_build_igvm::Request {
                             base_recipe: OpenhclIgvmRecipe::X64,
@@ -2051,7 +2151,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowArch::X86_64,
                     "build openvmm [distribution config, x64-linux-gnu]",
                 )
-                .gh_set_pool(gh_pools::linux_x64_gh())
+                .gh_set_pool(gh_pools::linux_x64_gh().0)
                 .ado_set_pool(ado_pools::default_linux())
                 .side_effect(|done| {
                     flowey_lib_hvlite::_jobs::check_distro_build_from_checkout::Request { done }
@@ -2087,7 +2187,7 @@ impl IntoPipeline for CheckinGatesCli {
                     FlowArch::X86_64,
                     "openvmm checkin gates",
                 )
-                .gh_set_pool(gh_pools::linux_x64_gh())
+                .gh_set_pool(gh_pools::linux_x64_gh().0)
                 // always run this job, regardless whether or not any previous jobs failed
                 .gh_dangerous_override_if("always() && github.event.pull_request.draft == false")
                 .gh_dangerous_global_env_var("ANY_JOBS_FAILED", "${{ contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure') }}")
@@ -2115,7 +2215,7 @@ impl IntoPipeline for CheckinGatesCli {
                     GhPermission::Contents,
                     GhPermissionValue::Write,
                 )])
-                .gh_set_pool(gh_pools::linux_x64_gh())
+                .gh_set_pool(gh_pools::linux_x64_gh().0)
                 .dep_on(
                     |ctx| flowey_lib_hvlite::_jobs::publish_vmgstool_gh_release::Request {
                         vmgstools: vmgstools
@@ -2134,5 +2234,111 @@ impl IntoPipeline for CheckinGatesCli {
         }
 
         Ok(pipeline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flowey_core::node::NodeHandle;
+    use flowey_core::pipeline::internal::PipelineFinalized;
+    use flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive;
+    use test_with_tracing::test;
+
+    #[test]
+    fn vmm_test_build_artifacts_are_placed_correctly() {
+        let test_node = NodeHandle::from_type::<consume_and_test_nextest_vmm_tests_archive::Node>();
+        let mut violations = Vec::new();
+        for (name, config) in [
+            ("pr", PipelineConfig::Pr),
+            ("pr-release", PipelineConfig::PrRelease),
+            ("ci", PipelineConfig::Ci),
+            ("patina-nightly", PipelineConfig::PatinaNightly),
+        ] {
+            let pipeline = CheckinGatesCli {
+                config,
+                local_run_args: None,
+            }
+            .into_pipeline(PipelineBackendHint::Github)
+            .unwrap();
+            let pipeline = PipelineFinalized::from_pipeline(pipeline);
+
+            // VMM test job index -> the target it tests.
+            let test_targets: BTreeMap<_, _> = pipeline
+                .jobs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, job)| {
+                    let requests = job.root_nodes.get(&test_node)?;
+                    let params: consume_and_test_nextest_vmm_tests_archive::Params =
+                        serde_json::from_slice(&requests[0]).unwrap();
+                    Some((idx, params.target.to_string()))
+                })
+                .collect();
+            assert!(!test_targets.is_empty(), "{name}: no VMM test jobs");
+
+            // Artifact kind (name without the arch prefix) -> VMM test targets
+            // that use any architecture's variant of it.
+            let kind = |name: &str| {
+                let kind = name.strip_prefix("x64-");
+                kind.or_else(|| name.strip_prefix("aarch64-"))
+                    .unwrap_or(name)
+                    .to_owned()
+            };
+            let mut kind_targets = BTreeMap::<_, BTreeSet<_>>::new();
+            for artifact in &pipeline.artifacts {
+                kind_targets
+                    .entry(kind(&artifact.name))
+                    .or_default()
+                    .extend(
+                        artifact
+                            .used_by_jobs
+                            .iter()
+                            .filter_map(|idx| test_targets.get(idx)),
+                    );
+            }
+
+            for category in [FOR_VMM_TESTS, SHARED_VMM_TESTS] {
+                let jobs: Vec<_> = pipeline
+                    .jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, job)| job.label.contains(category))
+                    .collect();
+                assert!(!jobs.is_empty(), "{name}: no {category} jobs");
+                for (idx, job) in jobs {
+                    let artifacts: Vec<_> = pipeline
+                        .artifacts
+                        .iter()
+                        .filter(|artifact| artifact.published_by_job == Some(idx))
+                        .collect();
+                    assert!(
+                        !artifacts.is_empty(),
+                        "{name}: {} publishes nothing",
+                        job.label
+                    );
+                    for artifact in artifacts {
+                        let targets = &kind_targets[&kind(&artifact.name)];
+                        if targets.is_empty() {
+                            violations.push(format!(
+                                "{name}: {} from {} is not used by any VMM test on any architecture",
+                                artifact.name, job.label
+                            ));
+                        } else if category == SHARED_VMM_TESTS && targets.len() < 2 {
+                            violations.push(format!(
+                                "{name}: {} from {} is only used by VMM tests for {targets:?}; \
+                                 move it to a {FOR_VMM_TESTS} job",
+                                artifact.name, job.label
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "misplaced VMM test artifacts:\n{}",
+            violations.join("\n")
+        );
     }
 }

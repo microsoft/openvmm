@@ -128,9 +128,7 @@ impl<'a> WhpProcessor<'a> {
         // Update the assist page with the switch reason.
         if let Some(base_gpa) = self.state.vtls[Vtl::Vtl2].vp_assist_page() {
             match self.vp.partition.gm.write_plain(
-                base_gpa
-                    + offset_of!(hvdef::HvVpAssistPage, vtl_control) as u64
-                    + offset_of!(hvdef::HvVpVtlControl, entry_reason) as u64,
+                base_gpa + offset_of!(hvdef::HvVpAssistPage, vtl_control.entry_reason) as u64,
                 &reason,
             ) {
                 Ok(()) => {}
@@ -639,9 +637,9 @@ mod x86 {
                 .with_cpl(
                     x86defs::SegmentAttributes::from(ss.Attributes).descriptor_privilege_level(),
                 )
-                .with_cr0_pe(cr0 & x86defs::X64_CR0_PE != 0)
-                .with_cr0_am(cr0 & x86defs::X64_CR0_AM != 0)
-                .with_efer_lma(efer & x86defs::X64_EFER_LMA != 0)
+                .with_cr0_pe(x86defs::Cr0::from(cr0).pe())
+                .with_cr0_am(x86defs::Cr0::from(cr0).am())
+                .with_efer_lma(x86defs::Efer::from(efer).lma())
                 .with_interruption_pending(pending_interruption.interruption_pending())
                 .with_interrupt_shadow(interrupt_state.interrupt_shadow());
 
@@ -1667,7 +1665,6 @@ mod x86 {
         /// https://docs.microsoft.com/en-us/virtualization/hyper-v-on-windows/tlfs/vsm#virtual-processor-state-isolation
         ///
         /// TODO: Not not the full list, but cribbed from what previous Microsoft HCL versions used.
-        #[cfg(guest_arch = "x86_64")]
         pub(super) const VTL_SHARED_REGISTERS: &'static [whp::abi::WHV_REGISTER_NAME] = &[
             whp::abi::WHV_REGISTER_NAME(whp::Register64::MsrMtrrDefType as u32),
             whp::abi::WHV_REGISTER_NAME(whp::Register64::MsrMtrrPhysBase0 as u32),
@@ -1839,7 +1836,6 @@ mod aarch64 {
             Ok(())
         }
 
-        #[cfg(guest_arch = "aarch64")]
         fn handle_sint_deliverable(&mut self, message: &hvdef::HvArm64SynicSintDeliverableMessage) {
             tracing::trace!(sints = message.deliverable_sints, "sints deliverable");
             self.sints_deliverable(self.state.active_vtl, message.deliverable_sints);
@@ -1884,7 +1880,7 @@ mod aarch64 {
                         let mut data = u64::from_ne_bytes(data);
                         if sign_extend {
                             let shift = 64 - len * 8;
-                            data = ((data as i64) << shift >> shift) as u64;
+                            data = ((data.cast_signed() << shift) >> shift).cast_unsigned();
                             if !iss.sf() {
                                 data &= 0xffffffff;
                             }

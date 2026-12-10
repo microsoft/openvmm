@@ -10,7 +10,6 @@ use guid::Guid;
 use open_enum::open_enum;
 use static_assertions::const_assert_eq;
 use zerocopy::FromBytes;
-use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
@@ -220,16 +219,6 @@ impl Debug for Header {
     }
 }
 
-impl Default for Header {
-    fn default() -> Self {
-        Self {
-            message_version: MessageVersions::INVALID,
-            message_type: MessageTypes::INVALID,
-            message_id: MessageId::new_zeroed(),
-        }
-    }
-}
-
 impl Header {
     /// Create a new header for a guest notification message.
     pub fn new_guest_notification(guest_notification: GuestNotifications) -> Self {
@@ -330,17 +319,6 @@ pub struct TxDataAvailableMessage {
     pub pad: u8,
 }
 
-impl Default for TxDataAvailableMessage {
-    fn default() -> Self {
-        Self {
-            header: Header::default(),
-            buffer_length: 0,
-            buffer: [0; UART_MSG_MAX_PAYLOAD],
-            pad: 0,
-        }
-    }
-}
-
 const_assert_eq!(70, size_of::<TxDataAvailableMessage>());
 
 // Guest Notifications
@@ -369,15 +347,6 @@ pub struct VersionRequestMessage {
     pub header: Header,
     /// The requested protocol version to use.
     pub requested_version: ProtocolVersions,
-}
-
-impl Default for VersionRequestMessage {
-    fn default() -> Self {
-        Self {
-            header: Header::default(),
-            requested_version: ProtocolVersions(0),
-        }
-    }
 }
 
 const_assert_eq!(8, size_of::<VersionRequestMessage>());
@@ -411,14 +380,3 @@ pub struct RxDataResponse {
 }
 
 const_assert_eq!(70, size_of::<RxDataResponse>());
-
-impl Default for RxDataResponse {
-    fn default() -> Self {
-        Self {
-            header: Header::default(),
-            buffer_length: 0,
-            more_data_available: 0,
-            buffer: [0; UART_MSG_MAX_PAYLOAD],
-        }
-    }
-}
