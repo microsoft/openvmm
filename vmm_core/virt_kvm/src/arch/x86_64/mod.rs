@@ -8,6 +8,7 @@ mod regs;
 pub(crate) mod snp;
 mod vm_state;
 mod vp_state;
+mod xsave;
 
 pub(crate) use vp_state::seg_reg;
 pub(crate) use vp_state::table_reg;
