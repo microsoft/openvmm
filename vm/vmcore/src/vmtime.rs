@@ -56,6 +56,23 @@ use thiserror::Error;
 #[mesh(transparent)]
 pub struct VmTime(#[inspect(hex)] u64);
 
+/// The result of converting a VM time to a host deadline.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum HostTime {
+    /// VM time is stopped, so there is no host deadline.
+    Stopped,
+    /// The corresponding host time, relative to the last resume.
+    At(Instant),
+    /// A past VM time before the last resume. The contained host time is the
+    /// resume timestamp, not an exact conversion of the requested VM time.
+    BeforeResume {
+        /// The host time when the VM last resumed.
+        resume_time: Instant,
+    },
+    /// A future deadline beyond the host clock's range.
+    BeyondHostRange,
+}
+
 impl VmTime {
     /// Converts from a time in 100ns units.
     pub fn from_100ns(n: u64) -> Self {
@@ -208,26 +225,30 @@ impl TimerState {
         }
     }
 
-    /// Returns the timestamp corresponding to the given VM time.
+    /// Returns the host deadline corresponding to the given VM time.
     ///
-    /// If the VM time is in the past and before the last start time, then the
-    /// timestamp is at the host time when the VM last started. If the VM time
-    /// is in the future, beyond what the host clock can represent, then the
-    /// timestamp is at the host clock's latest time.
-    fn timestamp(&self, time: VmTime) -> Option<Timestamp> {
-        let start_time = self.time.start_time()?;
-        let os_time = if let Some(since) = time.checked_sub(start_time.vmtime) {
-            start_time.os_time().saturating_add(since)
+    /// Past times before the last start are reported separately, with the host
+    /// time when the VM last started.
+    fn host_time(&self, time: VmTime) -> HostTime {
+        let Some(start_time) = self.time.start_time() else {
+            return HostTime::Stopped;
+        };
+        if let Some(since) = time.checked_sub(start_time.vmtime) {
+            match u64::try_from(u128::from(start_time.os_time) + since.as_nanos()) {
+                Ok(nanos) => HostTime::At(Instant::from_nanos(nanos)),
+                Err(_) => HostTime::BeyondHostRange,
+            }
         } else if time.is_after(self.now(Instant::now()).vmtime) {
             // Once VM time has run since the start, a time nearly half the ring
             // after now is more than half the ring after the start, which VM
             // time's circular order puts before it. Such a time is still in
             // the future, far beyond the host clock.
-            Instant::from_nanos(u64::MAX)
+            HostTime::BeyondHostRange
         } else {
-            start_time.os_time()
-        };
-        Some(Timestamp::new(time, os_time))
+            HostTime::BeforeResume {
+                resume_time: start_time.os_time(),
+            }
+        }
     }
 
     /// Returns the current guest time given a host time.
@@ -236,14 +257,18 @@ impl TimerState {
     }
 
     fn set_next(&mut self, next: VmTime) {
-        if !self.time.is_started() {
-            return;
-        }
         if self
             .next
             .is_none_or(|current_next| next.is_before(current_next))
         {
-            let deadline = self.timestamp(next).unwrap().os_time();
+            let deadline = match self.host_time(next) {
+                HostTime::Stopped => return,
+                HostTime::At(deadline) => deadline,
+                // Clamp past deadlines to the resume timestamp, which is already due.
+                HostTime::BeforeResume { resume_time } => resume_time,
+                // Keep distant VM deadlines pending until an earlier one replaces them.
+                HostTime::BeyondHostRange => Instant::from_nanos(u64::MAX),
+            };
             tracing::trace!(?deadline, "updating deadline");
             self.timer.set_deadline(deadline);
             self.next = Some(next);
@@ -822,14 +847,14 @@ impl VmTimeAccess {
 
     /// Returns the host time corresponding to a VM time.
     ///
-    /// If the VM time is in the past and before the VM last resumed, then
-    /// returns the time the VM last resumed. If the VM time is in the future,
-    /// beyond what the host clock can represent, then returns the host clock's
-    /// latest time.
+    /// Past VM times before the last resume return [`HostTime::BeforeResume`]
+    /// containing the host resume timestamp, not an exact historical conversion.
+    /// Future deadlines beyond the host clock's range return
+    /// [`HostTime::BeyondHostRange`]. Callers choose how to schedule either case.
     ///
-    /// If the VM is not running, returns `None`.
-    pub fn host_time(&self, time: VmTime) -> Option<Instant> {
-        Some(self.state.read().timestamp(time)?.os_time())
+    /// If the VM is not running, returns [`HostTime::Stopped`].
+    pub fn host_time(&self, time: VmTime) -> HostTime {
+        self.state.read().host_time(time)
     }
 
     /// Get the currently set timeout.

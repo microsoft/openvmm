@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::vmtime::HostTime;
 use crate::vmtime::SavedState;
 use crate::vmtime::TimerState;
 use crate::vmtime::Timestamp;
@@ -26,40 +27,74 @@ async fn representable_host_times_across_vm_time_wrap(driver: DefaultDriver) {
         .await
         .unwrap()
         .access("test");
-    assert_eq!(access.host_time(start), None);
+    assert_eq!(access.host_time(start), HostTime::Stopped);
     keeper.start().await;
 
-    let host_start = access.host_time(start).unwrap();
+    let HostTime::At(host_start) = access.host_time(start) else {
+        panic!("VM time should be running");
+    };
     assert_eq!(
         access.host_time(VmTime::from_100ns(u64::MAX - 3)),
-        Some(host_start)
+        HostTime::BeforeResume {
+            resume_time: host_start
+        }
     );
     assert_eq!(
         access.host_time(VmTime::from_100ns(u64::MAX)),
-        Some(host_start + Duration::from_nanos(200))
+        HostTime::At(host_start + Duration::from_nanos(200))
     );
     assert_eq!(
         access.host_time(VmTime::from_100ns(0)),
-        Some(host_start + Duration::from_nanos(300))
+        HostTime::At(host_start + Duration::from_nanos(300))
     );
     keeper.stop().await;
-    assert_eq!(access.host_time(start), None);
+    assert_eq!(access.host_time(start), HostTime::Stopped);
+}
+
+#[async_test]
+async fn timeout_before_resume(driver: DefaultDriver) {
+    let start = VmTime::from_100ns(1000);
+    let host_start = Instant::now();
+    let mut state = TimerState::new(&driver, start);
+    state.start(Timestamp::new(start, host_start));
+
+    let past = VmTime::from_100ns(999);
+    assert_eq!(
+        state.host_time(past),
+        HostTime::BeforeResume {
+            resume_time: host_start
+        }
+    );
+    state.set_next(past);
+    assert_eq!(state.next, Some(past));
+    assert!(
+        poll_fn(|cx| state.timer.poll_timer(cx, None))
+            .now_or_never()
+            .is_some()
+    );
 }
 
 #[async_test]
 async fn host_clock_limit(driver: DefaultDriver) {
     let start = VmTime::from_100ns(0);
     let mut state = TimerState::new(&driver, start);
+    assert_eq!(state.host_time(start), HostTime::Stopped);
+    state.set_next(VmTime::from_100ns(4));
+    assert_eq!(state.next, None);
     state.start(Timestamp::new(start, Instant::from_nanos(u64::MAX - 300)));
 
-    for (ticks, expected) in [(2, u64::MAX - 100), (3, u64::MAX), (4, u64::MAX)] {
-        let timestamp = state.timestamp(VmTime::from_100ns(ticks)).unwrap();
-        assert_eq!(timestamp.vmtime, VmTime::from_100ns(ticks));
-        assert_eq!(timestamp.os_time(), Instant::from_nanos(expected));
+    for (ticks, expected) in [
+        (0, HostTime::At(Instant::from_nanos(u64::MAX - 300))),
+        (2, HostTime::At(Instant::from_nanos(u64::MAX - 100))),
+        (3, HostTime::At(Instant::from_nanos(u64::MAX))),
+        (4, HostTime::BeyondHostRange),
+        (u64::MAX / 100 + 1, HostTime::BeyondHostRange),
+    ] {
+        assert_eq!(state.host_time(VmTime::from_100ns(ticks)), expected);
     }
 }
 
-/// A saturated deadline must stay pending without preventing an earlier
+/// An unrepresentable deadline must stay pending without preventing an earlier
 /// replacement from waking the same waiter.
 async fn check_unrepresentable_timeout(driver: &DefaultDriver, access: &mut VmTimeAccess) {
     let mut timer = PolledTimer::new(driver);
@@ -95,10 +130,7 @@ async fn timeout_beyond_host_clock(driver: DefaultDriver) {
     let timeout = access
         .now()
         .wrapping_add(Duration::from_secs(1000 * 365 * 24 * 60 * 60));
-    assert_eq!(
-        access.host_time(timeout),
-        Some(Instant::from_nanos(u64::MAX))
-    );
+    assert_eq!(access.host_time(timeout), HostTime::BeyondHostRange);
     access.set_timeout(timeout);
     check_unrepresentable_timeout(&driver, &mut access).await;
     keeper.stop().await;
@@ -128,11 +160,9 @@ async fn timeout_beyond_host_clock_after_restore(driver: DefaultDriver) {
     let restored = VmTime::from_100ns(15_800_000_000_000_000_000);
     assert!(timeout.checked_sub(restored).unwrap().as_nanos() > u64::MAX.into());
     keeper.restore(SavedState::from_vmtime(restored)).await;
+    assert_eq!(access.host_time(timeout), HostTime::Stopped);
     keeper.start().await;
-    assert_eq!(
-        access.host_time(timeout),
-        Some(Instant::from_nanos(u64::MAX))
-    );
+    assert_eq!(access.host_time(timeout), HostTime::BeyondHostRange);
     check_unrepresentable_timeout(&driver, &mut access).await;
     keeper.stop().await;
 }
@@ -157,14 +187,16 @@ async fn timeout_nearly_half_the_ring_ahead(driver: DefaultDriver) {
     let timeout = VmTime::from_100ns(now.as_100ns().wrapping_add(i64::MAX as u64));
     assert!(timeout.is_after(now));
     assert!(timeout.is_before(start));
-    assert_eq!(
-        access.host_time(timeout),
-        Some(Instant::from_nanos(u64::MAX))
-    );
-    // A genuinely past time before the start still maps to the start.
+    assert_eq!(access.host_time(timeout), HostTime::BeyondHostRange);
+    // A genuinely past time is distinguished from the near-half-ring future.
+    let HostTime::At(host_start) = access.host_time(start) else {
+        panic!("VM time should be running");
+    };
     assert_eq!(
         access.host_time(VmTime::from_100ns(u64::MAX)),
-        access.host_time(start)
+        HostTime::BeforeResume {
+            resume_time: host_start
+        }
     );
     access.set_timeout(timeout);
     check_unrepresentable_timeout(&driver, &mut access).await;
