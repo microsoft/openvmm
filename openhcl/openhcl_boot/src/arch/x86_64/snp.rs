@@ -20,14 +20,12 @@ use x86defs::snp::GhcbPageStateOperation;
 #[cfg(feature = "cvm_boot_log")]
 use {
     super::address_space::PAGE_TABLE_ENTRY_COUNT, super::address_space::X64_PAGE_SHIFT,
-    super::address_space::X64_PTE_ACCESSED, super::address_space::X64_PTE_PRESENT,
-    super::address_space::X64_PTE_READ_WRITE,
     crate::arch::x86_64::address_space::X64_PTE_CONFIDENTIAL,
     crate::single_threaded::SingleThreaded, bitfield_struct::bitfield, core::cell::Cell,
     core::cell::UnsafeCell, core::sync::atomic::compiler_fence, hvdef::HvRegisterValue,
     hvdef::HvX64RegisterName, hvdef::hypercall::HvInputVtl, hvdef::hypercall::HypercallOutput,
-    x86defs::snp::GhcbProtocolVersion, x86defs::snp::GhcbUsage, x86defs::snp::SevExitCode,
-    x86defs::snp::SevIoAccessInfo, zerocopy::IntoBytes,
+    x86defs::Pte, x86defs::snp::GhcbProtocolVersion, x86defs::snp::GhcbUsage,
+    x86defs::snp::SevExitCode, x86defs::snp::SevIoAccessInfo, zerocopy::IntoBytes,
 };
 
 /// Flush all cache lines covering a single page-sized region starting at the
@@ -66,9 +64,11 @@ pub enum AcceptGpaStatus {
     Retry,
 }
 
-#[expect(dead_code)] // Printed via Debug in the error case.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AcceptGpaError {
+    #[error(
+        "memory security violation: error code {error_code:#x}, carry flag {carry_flag}, page number {page_number:#x}, large page {large_page}, validate {validate}"
+    )]
     MemorySecurityViolation {
         error_code: u32,
         carry_flag: u32,
@@ -76,6 +76,7 @@ pub enum AcceptGpaError {
         large_page: bool,
         validate: bool,
     },
+    #[error("unknown memory acceptance error")]
     Unknown,
 }
 
@@ -200,8 +201,12 @@ mod ghcb_page_mapping {
     }
 
     pub fn pte_for_pfn(pfn: u64, confidential: bool) -> u64 {
-        let common =
-            X64_PTE_PRESENT | X64_PTE_ACCESSED | X64_PTE_READ_WRITE | (pfn << X64_PAGE_SHIFT);
+        let common = Pte::new()
+            .with_present(true)
+            .with_accessed(true)
+            .with_read_write(true)
+            .with_pfn(pfn)
+            .into_bits();
         if confidential {
             common | X64_PTE_CONFIDENTIAL
         } else {
@@ -533,15 +538,15 @@ impl Ghcb {
 impl Ghcb {
     pub fn initialize() {
         // Make sure page alignment.
-        assert_eq!((PAGE_TABLE.get() as u64) & (X64_PAGE_SIZE - 1), 0);
-        assert_eq!((PD_TABLE.get() as u64) & (X64_PAGE_SIZE - 1), 0);
-        assert_eq!((PDP_TABLE.get() as u64) & (X64_PAGE_SIZE - 1), 0);
+        assert_eq!(PAGE_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
+        assert_eq!(PD_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
+        assert_eq!(PDP_TABLE.get().addr() as u64 & (X64_PAGE_SIZE - 1), 0);
 
         // Map the GHCB page in the guest as non-confidential.
 
         let page_root = get_cr3() & !(X64_PAGE_SIZE - 1);
         let pml4table = page_table(page_root >> X64_PAGE_SHIFT);
-        assert!(pml4table[PML4_INDEX] & X64_PTE_PRESENT == 0);
+        assert!(!Pte::from_bits(pml4table[PML4_INDEX]).present());
 
         // Running in identical mapping.
         let pdp_table_pfn = (PDP_TABLE.get() as u64) >> X64_PAGE_SHIFT;

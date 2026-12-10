@@ -114,7 +114,7 @@ impl Debug for RamDiskLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RamDiskLayer")
             .field("sector_count", &self.sector_count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -445,6 +445,7 @@ pub fn ram_disk_with_sector_size(
 mod tests {
     use super::RamDiskLayer;
     use disk_backend::DiskIo;
+    use disk_backend::sync_wrapper::BlockingDisk;
     use disk_layered::DiskLayer;
     use disk_layered::LayerConfiguration;
     use disk_layered::LayerIo;
@@ -452,6 +453,10 @@ mod tests {
     use guestmem::GuestMemory;
     use pal_async::async_test;
     use scsi_buffers::OwnedRequestBuffers;
+    use std::io::Read;
+    use std::io::Seek;
+    use std::io::SeekFrom;
+    use std::io::Write;
     use test_with_tracing::test;
     use zerocopy::IntoBytes;
 
@@ -460,6 +465,56 @@ mod tests {
     const SECTOR_USIZE: usize = SECTOR_SIZE as usize;
 
     const CONFORMANCE_DISK_SIZE: u64 = 1024 * 1024;
+
+    #[test]
+    fn blocking_disk_reads_across_partial_sectors() {
+        for sector_size in [512, 4096] {
+            let size = sector_size as usize * 4;
+            let contents: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut disk = BlockingDisk::new(
+                crate::ram_disk_with_sector_size(size as u64, false, sector_size).unwrap(),
+            );
+            disk.write_all(&contents).unwrap();
+
+            let start = sector_size as usize - 3;
+            Seek::seek(&mut disk, SeekFrom::Start(start as u64)).unwrap();
+            let mut data = vec![0; sector_size as usize * 2 + 6];
+            assert_eq!(Read::read(&mut disk, &mut data).unwrap(), data.len());
+            assert_eq!(data, contents[start..start + data.len()]);
+            assert_eq!(disk.stream_position().unwrap(), (start + data.len()) as u64);
+
+            let mut tail = [0; 5];
+            assert_eq!(Read::read(&mut disk, &mut tail).unwrap(), tail.len());
+            assert_eq!(&tail, &contents[start + data.len()..][..tail.len()]);
+        }
+    }
+
+    #[test]
+    fn blocking_disk_writes_preserve_partial_sector_neighbors() {
+        for sector_size in [512, 4096] {
+            let size = sector_size as usize * 4;
+            let mut expected: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut disk = BlockingDisk::new(
+                crate::ram_disk_with_sector_size(size as u64, false, sector_size).unwrap(),
+            );
+            disk.write_all(&expected).unwrap();
+
+            let start = sector_size as usize - 3;
+            let data: Vec<u8> = (0..sector_size as usize * 2 + 6)
+                .map(|i| (i % 199) as u8 ^ 0xa5)
+                .collect();
+            Seek::seek(&mut disk, SeekFrom::Start(start as u64)).unwrap();
+            assert_eq!(Write::write(&mut disk, &data).unwrap(), data.len());
+            Write::flush(&mut disk).unwrap();
+            assert_eq!(disk.stream_position().unwrap(), (start + data.len()) as u64);
+
+            expected[start..start + data.len()].copy_from_slice(&data);
+            Seek::seek(&mut disk, SeekFrom::Start(0)).unwrap();
+            let mut actual = vec![0; size];
+            disk.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[async_test]
     async fn sector_range_conformance() {

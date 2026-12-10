@@ -144,7 +144,27 @@ const CVM_GUEST_VA_BITS_57: u32 = 57;
 /// - Bit 27 (LASS): linear-address space separation.
 /// - Bit 32 (FRED): flexible return and event delivery.
 /// - Bits 15, 26, 28-31, 33-63: architecturally reserved.
-const X64_CR4_INVALID_MASK: u64 = 0xFFFF_FFFF_FF48_E000;
+const X64_CR4_INVALID_MASK: u64 = !Cr4::new()
+    .with_vme(true)
+    .with_pvi(true)
+    .with_tsd(true)
+    .with_de(true)
+    .with_pse(true)
+    .with_pae(true)
+    .with_mce(true)
+    .with_pge(true)
+    .with_pce(true)
+    .with_fxsr(true)
+    .with_xmmexcpt(true)
+    .with_umip(true)
+    .with_la57(true)
+    .with_rwfsgs(true)
+    .with_pcide(true)
+    .with_osxsave(true)
+    .with_smep(true)
+    .with_smap(true)
+    .with_cet(true)
+    .into_bits();
 
 /// EFER bits allowed for a CVM guest.
 const X64_EFER_VALID_MASK: u64 = Efer::new()
@@ -2851,7 +2871,7 @@ impl<B: HardwareIsolatedBacking> UhProcessor<'_, B> {
             // Process interrupts.
             self.update_synic(vtl, false);
 
-            B::poll_apic(self, vtl, scan_irr[vtl] || *first_scan_irr);
+            B::poll_interrupt_controller(self, vtl, scan_irr[vtl] || *first_scan_irr);
         }
         *first_scan_irr = false;
 
@@ -3484,6 +3504,7 @@ mod tests {
 
     #[test]
     fn cr4_invalid_mask_covers_expected_bits() {
+        assert_eq!(X64_CR4_INVALID_MASK, 0xFFFF_FFFF_FF48_E000);
         // Reserved and unsupported bits per the Windows reference:
         // 13 VMXE, 14 SMXE, 15 rsvd, 19 KL, 22 PKE, 24 PKS, 25 UINTR,
         // 26 rsvd, 27 LASS, 28-31 rsvd, 32 FRED, 33-63 rsvd.

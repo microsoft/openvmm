@@ -4,12 +4,12 @@
 //! Reading VM snapshots from a directory.
 
 use super::SnapshotManifest;
+use super::file::MANIFEST_FILE;
+use super::file::STATE_FILE;
 use anyhow::Context;
 use std::fs::File;
 use std::path::Path;
 
-const MANIFEST_FILE_NAME: &str = "manifest.bin";
-const STATE_FILE_NAME: &str = "state.bin";
 const MEMORY_FILE_NAME: &str = "memory.bin";
 
 /// A snapshot opened for restore.
@@ -80,13 +80,13 @@ impl OpenedSnapshot {
 /// Returns the decoded manifest and the raw saved-state bytes.
 /// The caller is responsible for opening `memory.bin` separately.
 pub fn read_snapshot(dir: &Path) -> anyhow::Result<(SnapshotManifest, Vec<u8>)> {
-    let manifest_bytes =
-        fs_err::read(dir.join(MANIFEST_FILE_NAME)).context("failed to read manifest.bin")?;
+    let manifest_bytes = MANIFEST_FILE
+        .read(dir)
+        .context("failed to read manifest.bin")?;
     let manifest: SnapshotManifest =
         mesh::payload::decode(&manifest_bytes).context("failed to decode snapshot manifest")?;
 
-    let state_bytes =
-        fs_err::read(dir.join(STATE_FILE_NAME)).context("failed to read state.bin")?;
+    let state_bytes = STATE_FILE.read(dir).context("failed to read state.bin")?;
 
     Ok((manifest, state_bytes))
 }

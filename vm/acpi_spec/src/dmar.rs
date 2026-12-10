@@ -13,6 +13,7 @@
 
 use super::Table;
 use crate::packed_nums::*;
+use bitfield_struct::bitfield;
 use core::mem::size_of;
 use static_assertions::const_assert_eq;
 use zerocopy::FromBytes;
@@ -24,17 +25,31 @@ use zerocopy::Unaligned;
 /// DMAR table revision (VT-d spec §8.1).
 pub const DMAR_REVISION: u8 = 1;
 
-/// DMAR flags: interrupt remapping supported (§8.1, Table 8-1).
-pub const DMAR_FLAGS_INTR_REMAP: u8 = 0x01;
-
-/// DMAR flags: platform firmware has opted into DMA control (§8.1, Table 8-1).
-pub const DMAR_FLAGS_DMA_CTRL_PLATFORM_OPT_IN: u8 = 0x04;
+/// DMAR flags (§8.1, Table 8-1).
+#[bitfield(u8)]
+pub struct DmarFlags {
+    /// Interrupt remapping supported.
+    pub intr_remap: bool,
+    /// x2APIC opt-out requested by platform firmware.
+    pub x2apic_opt_out: bool,
+    /// Platform firmware has opted into DMA control.
+    pub dma_ctrl_platform_opt_in: bool,
+    #[bits(5)]
+    _reserved: u8,
+}
 
 /// DRHD structure type (§8.2).
 pub const DMAR_TYPE_DRHD: u16 = 0x0000;
 
-/// DRHD flags: INCLUDE_PCI_ALL (§8.2).
-pub const DRHD_FLAGS_INCLUDE_PCI_ALL: u8 = 0x01;
+/// DRHD flags (§8.2).
+#[bitfield(u8)]
+pub struct DrhdFlags {
+    /// INCLUDE_PCI_ALL: the unit covers all PCI devices in the segment not
+    /// covered by another DRHD.
+    pub include_pci_all: bool,
+    #[bits(7)]
+    _reserved: u8,
+}
 
 /// Device scope entry type: PCI endpoint device (§8.3.1, Table 8-5).
 pub const DEVICE_SCOPE_PCI_ENDPOINT: u8 = 0x01;
@@ -61,7 +76,7 @@ pub struct Dmar {
     /// Host Address Width: maximum DMA physical addressability.
     /// Value is N where address width = N + 1. E.g., 0x2F = 48-bit.
     pub host_address_width: u8,
-    /// Flags (see `DMAR_FLAGS_*` constants).
+    /// Flags (see [`DmarFlags`]).
     pub flags: u8,
     /// Reserved, must be zero.
     pub reserved: [u8; 10],
@@ -69,10 +84,10 @@ pub struct Dmar {
 
 impl Dmar {
     /// Create a new DMAR header with the given host address width and flags.
-    pub fn new(host_address_width: u8, flags: u8) -> Self {
+    pub fn new(host_address_width: u8, flags: DmarFlags) -> Self {
         Self {
             host_address_width,
-            flags,
+            flags: flags.into_bits(),
             reserved: [0; 10],
         }
     }
@@ -95,7 +110,7 @@ pub struct DmarDrhd {
     pub structure_type: u16_ne,
     /// Length of the entire DRHD structure including device scope entries.
     pub length: u16_ne,
-    /// Flags (see `DRHD_FLAGS_*` constants).
+    /// Flags (see [`DrhdFlags`]).
     pub flags: u8,
     /// Size: register set size as 2^N 4KB pages. 0 = 1 page (4KB).
     pub size: u8,
@@ -107,11 +122,11 @@ pub struct DmarDrhd {
 
 impl DmarDrhd {
     /// Create a new DRHD structure.
-    pub fn new(flags: u8, segment_number: u16, register_base_address: u64) -> Self {
+    pub fn new(flags: DrhdFlags, segment_number: u16, register_base_address: u64) -> Self {
         Self {
             structure_type: DMAR_TYPE_DRHD.into(),
             length: (size_of::<Self>() as u16).into(),
-            flags,
+            flags: flags.into_bits(),
             size: 0, // 1 page (4KB)
             segment_number: segment_number.into(),
             register_base_address: register_base_address.into(),

@@ -88,12 +88,12 @@ fn storage_request(command: u8, data: &[u8]) -> Vec<u8> {
 fn submit_request(device: &mut IpmiKcs, request: &[u8]) {
     assert!(!request.is_empty());
     device.write_command(KCS_COMMAND_WRITE_START);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
+    assert_eq!(device.read_status().state(), KcsState::WRITE);
     assert_eq!(device.read_data(), 0);
 
     for byte in &request[..request.len() - 1] {
         device.write_data(*byte);
-        assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
+        assert_eq!(device.read_status().state(), KcsState::WRITE);
         assert_eq!(device.read_data(), 0);
     }
 
@@ -105,14 +105,14 @@ fn submit_request(device: &mut IpmiKcs, request: &[u8]) {
 fn read_response(device: &mut IpmiKcs) -> Vec<u8> {
     let mut response = Vec::new();
     loop {
-        assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_READ);
-        assert_ne!(device.read_status() & STATUS_OBF, 0);
+        assert_eq!(device.read_status().state(), KcsState::READ);
+        assert!(device.read_status().obf());
         response.push(device.read_data());
-        assert_eq!(device.read_status() & STATUS_OBF, 0);
+        assert!(!device.read_status().obf());
 
         device.write_data(KCS_DATA_READ_NEXT);
-        if device.read_status() & STATUS_STATE_MASK == KCS_STATE_IDLE {
-            assert_ne!(device.read_status() & STATUS_OBF, 0);
+        if device.read_status().state() == KcsState::IDLE {
+            assert!(device.read_status().obf());
             assert_eq!(device.read_data(), 0);
             break;
         }
@@ -146,31 +146,31 @@ fn clear(device: &mut IpmiKcs, reservation: u16, action: u8) -> Vec<u8> {
 #[test]
 fn kcs_transitions_and_get_device_id() {
     let (_, mut device) = device(100);
-    assert_eq!(device.read_status(), KCS_STATE_IDLE);
+    assert_eq!(device.read_status(), KcsStatus::new());
 
     device.write_command(KCS_COMMAND_WRITE_START);
     let status = device.read_status();
-    assert_eq!(status & STATUS_STATE_MASK, KCS_STATE_WRITE);
-    assert_ne!(status & STATUS_OBF, 0);
-    assert_ne!(status & STATUS_CD, 0);
-    assert_eq!(status & STATUS_IBF, 0);
+    assert_eq!(status.state(), KcsState::WRITE);
+    assert!(status.obf());
+    assert!(status.cd());
+    assert!(!status.ibf());
     assert_eq!(device.read_data(), 0);
 
     device.write_data(APPLICATION_REQUEST);
     let status = device.read_status();
-    assert_eq!(status & STATUS_STATE_MASK, KCS_STATE_WRITE);
-    assert_ne!(status & STATUS_OBF, 0);
-    assert_eq!(status & STATUS_CD, 0);
+    assert_eq!(status.state(), KcsState::WRITE);
+    assert!(status.obf());
+    assert!(!status.cd());
     assert_eq!(device.read_data(), 0);
 
     device.write_command(KCS_COMMAND_WRITE_END);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
-    assert_ne!(device.read_status() & STATUS_CD, 0);
+    assert_eq!(device.read_status().state(), KcsState::WRITE);
+    assert!(device.read_status().cd());
     assert_eq!(device.read_data(), 0);
 
     device.write_data(COMMAND_GET_DEVICE_ID);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_READ);
-    assert_eq!(device.read_status() & STATUS_CD, 0);
+    assert_eq!(device.read_status().state(), KcsState::READ);
+    assert!(!device.read_status().cd());
     let response = read_response(&mut device);
     assert_eq!(
         response,
@@ -204,19 +204,19 @@ fn abort_exposes_status_byte_then_returns_idle() {
     // IPMI v2.0 KCS error recovery: GET_STATUS/ABORT, clear OBF, write a
     // dummy 0x00 data byte, read the status byte, then READ_NEXT to IDLE.
     device.write_command(KCS_COMMAND_GET_STATUS_ABORT);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
-    assert_ne!(device.read_status() & STATUS_CD, 0);
+    assert_eq!(device.read_status().state(), KcsState::WRITE);
+    assert!(device.read_status().cd());
     assert_eq!(device.read_data(), 0);
-    assert_eq!(device.read_status() & STATUS_OBF, 0);
+    assert!(!device.read_status().obf());
 
     device.write_data(0);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_READ);
-    assert_ne!(device.read_status() & STATUS_OBF, 0);
+    assert_eq!(device.read_status().state(), KcsState::READ);
+    assert!(device.read_status().obf());
     assert_eq!(device.read_data(), KCS_STATUS_ABORTED_BY_COMMAND);
 
     device.write_data(KCS_DATA_READ_NEXT);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_IDLE);
-    assert_eq!(device.read_status() & STATUS_CD, 0);
+    assert_eq!(device.read_status().state(), KcsState::IDLE);
+    assert!(!device.read_status().cd());
     assert_eq!(device.read_data(), 0);
 
     let response = transact(&mut device, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]);
@@ -232,23 +232,23 @@ fn abort_exposes_status_byte_then_returns_idle() {
 fn abort_recovers_from_read_and_error_states() {
     let (_, mut device) = device(0);
 
-    for initial_state in [KCS_STATE_READ, KCS_STATE_ERROR] {
+    for initial_state in [KcsState::READ, KcsState::ERROR] {
         submit_request(&mut device, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]);
-        assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_READ);
-        if initial_state == KCS_STATE_ERROR {
+        assert_eq!(device.read_status().state(), KcsState::READ);
+        if initial_state == KcsState::ERROR {
             device.write_data(0x69);
         }
-        assert_eq!(device.read_status() & STATUS_STATE_MASK, initial_state);
+        assert_eq!(device.read_status().state(), initial_state);
 
         device.read_data();
         device.write_command(KCS_COMMAND_GET_STATUS_ABORT);
-        assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
+        assert_eq!(device.read_status().state(), KcsState::WRITE);
         assert_eq!(device.read_data(), 0);
         device.write_data(0);
-        assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_READ);
+        assert_eq!(device.read_status().state(), KcsState::READ);
         assert_eq!(device.read_data(), KCS_STATUS_ABORTED_BY_COMMAND);
         device.write_data(KCS_DATA_READ_NEXT);
-        assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_IDLE);
+        assert_eq!(device.read_status().state(), KcsState::IDLE);
         assert_eq!(device.read_data(), 0);
     }
 }
@@ -258,34 +258,34 @@ fn malformed_kcs_sequences_are_handled_without_panicking() {
     let (_, mut device) = device(0);
 
     device.write_data(0);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_IDLE);
+    assert_eq!(device.read_status().state(), KcsState::IDLE);
 
     device.reset();
     device.write_command(KCS_DATA_READ_NEXT);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_IDLE);
+    assert_eq!(device.read_status().state(), KcsState::IDLE);
 
     device.reset();
     device.write_command(0xff);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
+    assert_eq!(device.read_status().state(), KcsState::WRITE);
     assert_eq!(device.read_data(), 0);
     device.write_data(0);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_READ);
+    assert_eq!(device.read_status().state(), KcsState::READ);
     assert_eq!(device.read_data(), KCS_STATUS_ILLEGAL_CONTROL_CODE);
 
     device.reset();
     device.write_command(KCS_COMMAND_WRITE_END);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
+    assert_eq!(device.read_status().state(), KcsState::WRITE);
     assert_eq!(device.read_data(), 0);
 
     device.reset();
     submit_request(&mut device, &[APPLICATION_REQUEST]);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_ERROR);
+    assert_eq!(device.read_status().state(), KcsState::ERROR);
 
     device.reset();
     submit_request(&mut device, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]);
     assert_eq!(device.read_data(), APPLICATION_REQUEST | 0x04);
     device.write_data(0x69);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_ERROR);
+    assert_eq!(device.read_status().state(), KcsState::ERROR);
     assert_eq!(device.read_data(), 0xff);
 }
 
@@ -301,13 +301,13 @@ fn request_buffer_boundaries_are_safe() {
     assert_eq!(device.read_data(), 0);
     for _ in 0..64 {
         device.write_data(0);
-        assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
+        assert_eq!(device.read_status().state(), KcsState::WRITE);
         assert_eq!(device.read_data(), 0);
     }
     device.write_command(KCS_COMMAND_WRITE_END);
     assert_eq!(device.read_data(), 0);
     device.write_data(0);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_READ);
+    assert_eq!(device.read_status().state(), KcsState::READ);
     let response = read_response(&mut device);
     assert_completion(&response, 0, 0, COMPLETION_INVALID_COMMAND);
 }
@@ -797,10 +797,10 @@ fn reset_clears_transaction_and_preserves_sel() {
     device.write_command(KCS_COMMAND_WRITE_START);
     assert_eq!(device.read_data(), 0);
     device.write_data(APPLICATION_REQUEST);
-    assert_eq!(device.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
+    assert_eq!(device.read_status().state(), KcsState::WRITE);
     device.reset();
 
-    assert_eq!(device.read_status(), KCS_STATE_IDLE);
+    assert_eq!(device.read_status(), KcsStatus::new());
     assert_eq!(device.sel_len(), 1);
     assert_eq!(device.sel_time_offset_seconds(), 100);
     assert_eq!(add_record(&mut device, 0x43)[3..5], [2, 0]);
@@ -817,7 +817,7 @@ fn save_restore_idle_write_and_read_transactions() {
     let (_, mut idle) = device(1);
     let idle_state = idle.save().unwrap();
     let idle = restore_target(1, idle_state);
-    assert_eq!(idle.read_status(), KCS_STATE_IDLE);
+    assert_eq!(idle.read_status(), KcsStatus::new());
 
     let (_, mut writing) = device(1);
     writing.write_command(KCS_COMMAND_WRITE_START);
@@ -828,7 +828,7 @@ fn save_restore_idle_write_and_read_transactions() {
     assert_eq!(writing.read_data(), 0);
     let write_state = writing.save().unwrap();
     let mut writing = restore_target(1, write_state);
-    assert_eq!(writing.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
+    assert_eq!(writing.read_status().state(), KcsState::WRITE);
     writing.write_data(COMMAND_GET_DEVICE_ID);
     let response = read_response(&mut writing);
     assert_completion(
@@ -842,7 +842,7 @@ fn save_restore_idle_write_and_read_transactions() {
     submit_request(&mut reading, &[APPLICATION_REQUEST, COMMAND_GET_DEVICE_ID]);
     let read_state = reading.save().unwrap();
     let mut reading = restore_target(1, read_state);
-    assert_eq!(reading.read_status() & STATUS_STATE_MASK, KCS_STATE_READ);
+    assert_eq!(reading.read_status().state(), KcsState::READ);
     let response = read_response(&mut reading);
     assert_completion(
         &response,
@@ -863,12 +863,12 @@ fn save_restore_preserves_abort_phase() {
         .unwrap();
 
     let mut restored = restore_target(1, state);
-    assert_eq!(restored.read_status() & STATUS_STATE_MASK, KCS_STATE_WRITE);
+    assert_eq!(restored.read_status().state(), KcsState::WRITE);
     restored.write_data(0);
-    assert_eq!(restored.read_status() & STATUS_STATE_MASK, KCS_STATE_READ);
+    assert_eq!(restored.read_status().state(), KcsState::READ);
     assert_eq!(restored.read_data(), KCS_STATUS_ABORTED_BY_COMMAND);
     restored.write_data(KCS_DATA_READ_NEXT);
-    assert_eq!(restored.read_status() & STATUS_STATE_MASK, KCS_STATE_IDLE);
+    assert_eq!(restored.read_status().state(), KcsState::IDLE);
 }
 
 #[test]

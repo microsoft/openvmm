@@ -75,7 +75,8 @@ impl From<BoxedError> for EncodedError {
 ///
 /// This is a distinct type so that we can implement
 /// [`std::error::Error::source`] for it.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
 struct DecodedError {
     source: Option<Box<DecodedError>>,
     error: String,
@@ -96,18 +97,6 @@ impl From<EncodedError> for DecodedError {
             };
         }
         decoded
-    }
-}
-
-impl Display for DecodedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.error)
-    }
-}
-
-impl std::error::Error for DecodedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_ref().map(|s| s as _)
     }
 }
 
