@@ -517,6 +517,15 @@ impl TestHarness {
 
 #[async_test]
 async fn stop_between_tx_chunks_preserves_partial_write_on_resume(driver: DefaultDriver) {
+    restart_after_partial_tx(driver, false).await;
+}
+
+#[async_test]
+async fn replacing_tx_queue_discards_old_partial_write_offset(driver: DefaultDriver) {
+    restart_after_partial_tx(driver, true).await;
+}
+
+async fn restart_after_partial_tx(driver: DefaultDriver, replace_queue: bool) {
     async fn stop(h: &mut TestHarness, driver: &DefaultDriver) {
         let mut timer = PolledTimer::new(driver);
         match futures::future::select(
@@ -545,6 +554,17 @@ async fn stop_between_tx_chunks_preserves_partial_write_on_resume(driver: Defaul
     stop(&mut h, &driver).await;
     assert_eq!(h.device.worker.state().unwrap().partial_transmit, 4096);
     assert_eq!(h.handle.take_tx_data(), data[..4096]);
+    if replace_queue {
+        h.device.stop_queue(0).await.unwrap();
+        h.device.stop_queue(1).await.unwrap();
+        h.reset_rings();
+        h.enable().await;
+        h.post_tx_and_signal(0, b"new");
+        assert_eq!(h.wait_for_tx_used().await, (0, 0));
+        stop(&mut h, &driver).await;
+        assert_eq!(h.handle.take_tx_data(), b"new");
+        return;
+    }
     assert!(h.device.worker.start());
     let (id, len) = h.wait_for_tx_used().await;
     assert_eq!(id, 0);

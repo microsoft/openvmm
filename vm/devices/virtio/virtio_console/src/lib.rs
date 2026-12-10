@@ -158,6 +158,9 @@ impl VirtioDevice for VirtioConsoleDevice {
             "queue must be stopped before reconfiguration"
         );
         state.mem = guest_memory;
+        if idx == 1 {
+            state.partial_transmit = 0;
+        }
         self.stopped_queues[usize::from(idx)] = Some(queue);
         if running {
             self.worker.start();

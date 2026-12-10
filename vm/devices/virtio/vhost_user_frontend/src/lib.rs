@@ -835,17 +835,15 @@ impl VirtioDevice for VhostUserFrontend {
                     Ok(_) => {
                         self.queues[idx].started = false;
                         self.queues[idx].params = None;
-                        self.queues[idx]._event_proxy = None;
-                        self.queues[idx].call_event = None;
                     }
                     Err(e) => {
                         failure.get_or_insert_with(|| e.context(format!("stopping queue {idx}")));
                     }
                 }
-                if !self.queues[idx].started {
-                    self.queues[idx].call_event = None;
-                    self.queues[idx]._event_proxy = None;
-                }
+            }
+            if !self.queues[idx].started {
+                self.queues[idx].call_event = None;
+                self.queues[idx]._event_proxy = None;
             }
         }
         self.accepted_features = None;
@@ -2337,7 +2335,7 @@ mod tests {
             frontend
                 .enable_queue(
                     0,
-                    dummy_queue_resources(Interrupt::null(), memory),
+                    dummy_queue_resources(Interrupt::from_fn(|| {}), memory),
                     &features,
                     None,
                 )
@@ -2367,6 +2365,11 @@ mod tests {
             assert!(transport.needs_reset());
             assert_eq!(frontend.queues[0].started, disconnect_backend);
             assert_eq!(frontend.queues[0].params.is_some(), disconnect_backend);
+            assert_eq!(
+                frontend.queues[0]._event_proxy.is_some(),
+                disconnect_backend
+            );
+            assert_eq!(frontend.queues[0].call_event.is_some(), disconnect_backend);
             drop(frontend);
             if let Some(backend) = backend {
                 backend.await;
@@ -2633,6 +2636,37 @@ mod tests {
 
         drop(frontend);
         backend_task.await;
+    }
+
+    #[async_test]
+    async fn reset_without_protocol_reset_releases_stopped_queue_resources(driver: DefaultDriver) {
+        for start_then_stop in [false, true] {
+            let (mut frontend, memory, backend) = setup_frontend_backend(&driver).await;
+            frontend.protocol_features = frontend.protocol_features.with_reset_device(false);
+            let features = VirtioDeviceFeatures::new();
+            frontend.accept_features(features).await.unwrap();
+            frontend
+                .configure_queue(
+                    0,
+                    dummy_queue_resources(Interrupt::from_fn(|| {}), memory),
+                    &features,
+                    None,
+                )
+                .await
+                .unwrap();
+            if start_then_stop {
+                frontend.start_queue(0).await;
+                frontend.stop_queue(0).await.unwrap();
+            }
+            assert!(frontend.queues[0].call_event.is_some());
+            assert!(frontend.queues[0]._event_proxy.is_some());
+            frontend.reset().await;
+            assert!(frontend.queues[0].configuration.is_none());
+            assert!(frontend.queues[0].call_event.is_none());
+            assert!(frontend.queues[0]._event_proxy.is_none());
+            drop(frontend);
+            backend.await;
+        }
     }
 
     /// Reset stops all queues and permits a fresh negotiation on the same connection.
