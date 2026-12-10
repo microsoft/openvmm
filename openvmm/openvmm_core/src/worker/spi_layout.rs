@@ -69,6 +69,8 @@ pub(super) struct SpiLayoutInput {
     pub smmu_count: usize,
     /// One dedicated SPI per virtio-MMIO device.
     pub virtio_mmio_count: u32,
+    /// Number of ACPI managed PCIe root ports, each with a dedicated SPI.
+    pub acpi_hotplug_port_count: u32,
 }
 
 /// Resolved SPI assignments for all platform devices.
@@ -79,6 +81,8 @@ pub(super) struct ResolvedSpiLayout {
     pub smmu: Vec<SmmuSpiAllocation>,
     /// Lowest virtio-MMIO GIC INTID. `None` when no devices are configured.
     pub virtio_mmio_spi_base: Option<u32>,
+    /// PCIe hotplug interrupts as GIC INTIDs, highest first.
+    pub pcie_hotplug_intids: Vec<u32>,
 }
 
 /// Allocated SPI pair for a single SMMUv3 instance.
@@ -121,10 +125,18 @@ pub(super) fn resolve_spi_layout(input: &SpiLayoutInput) -> anyhow::Result<Resol
         .then(|| spi.alloc_block("virtio-mmio", input.virtio_mmio_count))
         .transpose()?;
 
+    // 4. ACPI PCIe hotplug event device SPIs.
+    let pcie_hotplug_base = spi.alloc_block("ACPI PCIe hotplug", input.acpi_hotplug_port_count)?;
+    let pcie_hotplug_intids = (pcie_hotplug_base
+        ..pcie_hotplug_base + input.acpi_hotplug_port_count)
+        .rev()
+        .collect();
+
     Ok(ResolvedSpiLayout {
         v2m_spi_base,
         smmu,
         virtio_mmio_spi_base,
+        pcie_hotplug_intids,
     })
 }
 
@@ -140,6 +152,7 @@ mod tests {
             v2m_spi_count: Some(64),
             smmu_count: 2,
             virtio_mmio_count: 2,
+            acpi_hotplug_port_count: 2,
         })
         .unwrap();
 
@@ -149,6 +162,7 @@ mod tests {
         assert_eq!(result.smmu[1].evtq_intid, 925);
         assert_eq!(result.smmu[1].gerr_intid, 924);
         assert_eq!(result.virtio_mmio_spi_base, Some(922));
+        assert_eq!(result.pcie_hotplug_intids, [921, 920]);
     }
 
     #[test]
@@ -158,6 +172,7 @@ mod tests {
             v2m_spi_count: None,
             smmu_count: 1,
             virtio_mmio_count: 2,
+            acpi_hotplug_port_count: 0,
         })
         .unwrap();
 
@@ -174,12 +189,14 @@ mod tests {
             v2m_spi_count: None,
             smmu_count: 0,
             virtio_mmio_count: 0,
+            acpi_hotplug_port_count: 0,
         })
         .unwrap();
 
         assert_eq!(result.v2m_spi_base, None);
         assert!(result.smmu.is_empty());
         assert_eq!(result.virtio_mmio_spi_base, None);
+        assert!(result.pcie_hotplug_intids.is_empty());
     }
 
     #[test]
@@ -189,6 +206,7 @@ mod tests {
             v2m_spi_count: Some(28),
             smmu_count: 1,
             virtio_mmio_count: 2,
+            acpi_hotplug_port_count: 0,
         };
         assert_eq!(
             resolve_spi_layout(&input).unwrap().virtio_mmio_spi_base,

@@ -128,9 +128,7 @@ impl<'a> WhpProcessor<'a> {
         // Update the assist page with the switch reason.
         if let Some(base_gpa) = self.state.vtls[Vtl::Vtl2].vp_assist_page() {
             match self.vp.partition.gm.write_plain(
-                base_gpa
-                    + offset_of!(hvdef::HvVpAssistPage, vtl_control) as u64
-                    + offset_of!(hvdef::HvVpVtlControl, entry_reason) as u64,
+                base_gpa + offset_of!(hvdef::HvVpAssistPage, vtl_control.entry_reason) as u64,
                 &reason,
             ) {
                 Ok(()) => {}

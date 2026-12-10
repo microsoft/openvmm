@@ -1804,6 +1804,7 @@ impl VmService {
                             ShutdownParams {
                                 shutdown_type,
                                 force: request.force,
+                                message: Default::default(),
                             },
                         ))
                         .await
@@ -2705,6 +2706,7 @@ async fn build_pcie_topology(
                     .map(|d| d.try_into().context("devfn out of range"))
                     .transpose()?,
                 hotplug,
+                acpi_hotplug: false,
                 acs_capabilities_supported: acs_capabilities_supported
                     .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                     .transpose()?,
@@ -2842,6 +2844,7 @@ fn walk_pcie_attachment(
                         .map(|d| d.try_into().context("devfn out of range"))
                         .transpose()?,
                     hotplug,
+                    acpi_hotplug: false,
                     acs_capabilities_supported: acs_capabilities_supported
                         .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                         .transpose()?,

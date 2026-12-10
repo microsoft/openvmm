@@ -568,7 +568,7 @@ impl Debug for RemoteNode {
             .field("local_node", &self.local_node.id)
             .field("id", &self.id)
             .field("failed", &self.failed)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -663,6 +663,12 @@ impl RemoteNode {
         // be sent back through this node.
         if let Some((conn, event)) = send {
             conn.event(event);
+            // Serializing the event may have started proxying ports to this
+            // node. If the node failed concurrently, its disconnect may have
+            // looked for such ports before they existed, so fail them here.
+            if let Err(err) = self.node_status() {
+                self.local_node.fail_remote_ports(self, err);
+            }
         }
         self.check_failed();
     }
@@ -972,15 +978,12 @@ impl PortRef {
 
     /// Returns whether messages to this port can reference `port`.
     fn is_compatible_node(&self, local_node: &Option<Weak<LocalNodeInner>>) -> bool {
-        match local_node {
-            None => true,
-            Some(local_node) => match self {
-                PortRef::LocalPort(_) => true,
-                PortRef::RemotePort(node, _) => {
-                    Weak::as_ptr(local_node) == Arc::as_ptr(&node.local_node)
-                }
-            },
-        }
+        local_node.as_ref().is_none_or(|local_node| match self {
+            PortRef::LocalPort(_) => true,
+            PortRef::RemotePort(node, _) => {
+                Weak::as_ptr(local_node) == Arc::as_ptr(&node.local_node)
+            }
+        })
     }
 }
 
@@ -1565,17 +1568,10 @@ impl PortInner {
 
 /// A handle to a remote node connection. When dropped, the connection is
 /// failed, along with any associated ports.
+#[derive(Debug)]
 pub struct RemoteNodeHandle {
     id: NodeId,
     remote_node: Weak<RemoteNode>,
-}
-
-impl Debug for RemoteNodeHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteNodeHandle")
-            .field("id", &self.id)
-            .finish()
-    }
 }
 
 impl Drop for RemoteNodeHandle {
@@ -2254,6 +2250,18 @@ impl LocalNodeInner {
         // Fail the node so that no new ports will reference it.
         remote_node.fail(err.clone());
 
+        self.fail_remote_ports(remote_node, err);
+
+        // Finally, forget the node.
+        self.state.lock().nodes.remove(&remote_node.id);
+    }
+
+    /// Fails the ports that reference a failed remote node.
+    ///
+    /// Ports that start referencing the node after this scans for them are
+    /// failed by the caller that sent them to the node; see
+    /// [`RemoteNode::event`].
+    fn fail_remote_ports(&self, remote_node: &Arc<RemoteNode>, err: NodeError) {
         // Capture all the ports in order to fail the ones associated with this
         // node.
         let ports: Vec<_> = self.state.lock().ports.values().cloned().collect();
@@ -2301,9 +2309,6 @@ impl LocalNodeInner {
             }
         }
         pending_events.process();
-
-        // Finally, forget the node.
-        self.state.lock().nodes.remove(&remote_node.id);
     }
 }
 
@@ -2725,6 +2730,41 @@ pub mod tests {
         yield_once().await;
         assert!(node.node.is_empty());
         assert!(node2.node.is_empty());
+    }
+
+    #[async_test]
+    async fn test_send_port_to_node_disconnecting_during_send(driver: DefaultDriver) {
+        // A connection that is torn down after the event was handed to it but
+        // before the event (and the ports it carries) is serialized, as happens
+        // when a remote process exits while a message is being sent to it.
+        struct DisconnectingEventsFrom {
+            handle: Arc<OnceLock<RemoteNodeHandle>>,
+        }
+
+        impl SendEvent for DisconnectingEventsFrom {
+            fn event(&self, event: OutgoingEvent<'_>) {
+                self.handle.get().unwrap().disconnect();
+                let mut buffer = Vec::with_capacity(event.len());
+                event.write_to(&mut buffer, &mut Vec::new());
+            }
+        }
+
+        let node = Arc::new(RemoteLocalNode::new(&driver));
+        let node2 = Arc::new(RemoteLocalNode::new(&driver));
+        let handle = Arc::new(OnceLock::new());
+        let remote = node.node.add_remote(node2.node.id());
+        remote.connect(DisconnectingEventsFrom {
+            handle: handle.clone(),
+        });
+        handle.set(remote).unwrap();
+        let _handle2 = node2.connect(&node);
+        let (left, _right) = new_remote_port_pair(&node.node, &node2.node);
+        let (mut left2, right2) = <Channel>::new_pair();
+        left.send(SerializedMessage {
+            resources: vec![Resource::Port(right2.into())],
+            ..Default::default()
+        });
+        assert!(matches!(left2.recv().await, Err(RecvError::Failed)));
     }
 
     #[async_test]

@@ -325,6 +325,14 @@ enum MshvIsolationState {
 }
 
 impl MshvIsolationState {
+    #[cfg(guest_arch = "x86_64")]
+    fn check_vp_state_supported(&self) -> Result<(), Error> {
+        match self {
+            Self::None => Ok(()),
+            Self::Snp(_) => Err(ErrorInner::IsolatedVpStateUnsupported.into()),
+        }
+    }
+
     fn supports_device_memory(&self) -> bool {
         // TODO: Track device backing separately from SNP RAM before supporting
         // it, so it cannot become private or receive SNP host-access operations.
@@ -1026,6 +1034,9 @@ enum ErrorInner {
     #[cfg(guest_arch = "x86_64")]
     #[error("restoring nested virtualization state is not supported by MSHV")]
     NestedStateRestoreUnsupported,
+    #[cfg(guest_arch = "x86_64")]
+    #[error("accessing VP state is not supported for isolated partitions")]
+    IsolatedVpStateUnsupported,
     #[cfg(guest_arch = "x86_64")]
     #[error("failed to register cpuid override")]
     RegisterCpuid(#[source] KernelError),
