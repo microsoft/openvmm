@@ -11,6 +11,7 @@
 
 pub mod blk;
 pub mod fs;
+pub mod mem;
 
 use bitfield_struct::bitfield;
 use inspect::Inspect;
