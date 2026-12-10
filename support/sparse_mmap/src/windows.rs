@@ -9,6 +9,7 @@ pub(crate) mod copy_on_write;
 
 use Memory::CreateFileMappingNumaW;
 use Memory::CreateFileMappingW;
+use Memory::FlushViewOfFile;
 use Memory::GetLargePageMinimum;
 use Memory::MEM_COMMIT;
 use Memory::MEM_DECOMMIT;
@@ -349,6 +350,13 @@ pub use std::os::windows::io::AsHandle as AsMappableRef;
 /// On Windows, this is a section handle. On Linux, it is a file descriptor.
 pub type MappableRef<'a> = BorrowedHandle<'a>;
 
+/// Creates a new mappable (a section) from a file.
+///
+/// The section does not keep a handle to `file` open. If the file is
+/// delete-on-close closing its last handle while no view of the section is
+/// mapped lets NTFS truncate it, and views mapped afterwards read zeros. Keep
+/// the file open until a view is mapped (a mapped view blocks the truncation),
+/// or until the section is no longer needed.
 pub fn new_mappable_from_file(
     file: &std::fs::File,
     writable: bool,
@@ -466,14 +474,22 @@ impl SparseMapping {
     /// that's smaller or equal to `len`, so that large mappings can back large
     /// pages. When an explicit `address` is provided the caller controls
     /// placement, so no additional alignment requirement is imposed.
+    ///
+    /// `address` is a virtual address in the remote process, not a pointer in
+    /// the current process.
     pub fn new_remote(
         process: Process,
-        address: Option<*mut c_void>,
+        address: Option<usize>,
         len: usize,
         minimum_alignment: usize,
     ) -> Result<Self, Error> {
         let alignment = crate::reservation_alignment(len, minimum_alignment)?;
-        Self::new_inner(Some(process), address, len, alignment)
+        Self::new_inner(
+            Some(process),
+            address.map(std::ptr::without_provenance_mut),
+            len,
+            alignment,
+        )
     }
 
     fn new_inner(
@@ -655,6 +671,21 @@ impl SparseMapping {
             )
         };
         if ret == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Flushes a mapped view to the backing file.
+    pub fn flush_view(&self, offset: usize, len: usize) -> Result<(), Error> {
+        assert!(self.is_local(), "cannot flush remote mappings");
+        let _ = self.validate_offset_len(offset, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `validate_offset_len` confirms this range is within the
+        // sparse mapping, and the caller must ensure it is mapped to a file.
+        if unsafe { FlushViewOfFile(self.address.wrapping_add(offset), len) } == 0 {
             return Err(Error::last_os_error());
         }
         Ok(())
@@ -1106,7 +1137,7 @@ impl Drop for SparseMapping {
 /// Allocates a mappable shared memory object of `size` bytes.
 ///
 /// `name` is used for debugging on Linux; ignored on Windows.
-pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<OwnedHandle> {
+pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<Mappable> {
     // SAFETY: calling according to API
     unsafe {
         let h = CreateFileMappingW(
@@ -1140,7 +1171,7 @@ pub fn alloc_shared_memory_hugetlb(
     _name: &str,
     hugepage_size: Option<usize>,
     numa_node: Option<u32>,
-) -> io::Result<OwnedHandle> {
+) -> io::Result<Mappable> {
     // SAFETY: no preconditions.
     let large_page_minimum = unsafe { GetLargePageMinimum() };
     if large_page_minimum == 0 {
@@ -1208,45 +1239,23 @@ pub fn alloc_shared_memory_hugetlb(
 /// Fails loudly if the privilege is not held, rather than silently allowing the
 /// large-page allocation in `f` to fail with a less actionable error.
 fn with_lock_memory_privilege<R>(f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+    use pal::windows::security::RevertToSelfGuard;
     use windows_sys::Wdk::System::SystemServices::SE_LOCK_MEMORY_PRIVILEGE;
     use windows_sys::Win32::Foundation::ERROR_NOT_ALL_ASSIGNED;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Foundation::LUID;
     use windows_sys::Win32::Security::AdjustTokenPrivileges;
-    use windows_sys::Win32::Security::ImpersonateSelf;
     use windows_sys::Win32::Security::LUID_AND_ATTRIBUTES;
-    use windows_sys::Win32::Security::RevertToSelf;
     use windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED;
-    use windows_sys::Win32::Security::SecurityImpersonation;
     use windows_sys::Win32::Security::TOKEN_ADJUST_PRIVILEGES;
     use windows_sys::Win32::Security::TOKEN_PRIVILEGES;
     use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Threading::GetCurrentThread;
     use windows_sys::Win32::System::Threading::OpenThreadToken;
 
-    /// Reverts the calling thread to its process security context on drop, so
-    /// the impersonation token is removed even if `f` panics or an early return
-    /// occurs after impersonation is established.
-    struct RevertToSelfGuard;
-    impl Drop for RevertToSelfGuard {
-        fn drop(&mut self) {
-            // SAFETY: no preconditions.
-            if unsafe { RevertToSelf() } == 0 {
-                panic!(
-                    "failed to revert thread impersonation: {}",
-                    Error::last_os_error()
-                );
-            }
-        }
-    }
-
     // Give the current thread an impersonation token copied from the process
     // token, so that the privilege change below is scoped to this thread.
-    // SAFETY: calling per API contract.
-    if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
-        return Err(Error::last_os_error());
-    }
-    let _revert = RevertToSelfGuard;
+    let _revert = RevertToSelfGuard::impersonate_self()?;
 
     // Open this thread's impersonation token for privilege adjustment.
     // SAFETY: calling per API contract; the returned token handle is owned and
@@ -1352,13 +1361,8 @@ mod tests {
         sparse.map_file(0, 0x10000, &shmem, 0, true).unwrap();
 
         let process_addr = pal::windows::process::empty_process().unwrap();
-        let sparse_addr = SparseMapping::new_remote(
-            process_addr.process,
-            Some(0x100000 as *mut std::ffi::c_void),
-            0x100000,
-            1,
-        )
-        .unwrap();
+        let sparse_addr =
+            SparseMapping::new_remote(process_addr.process, Some(0x100000), 0x100000, 1).unwrap();
         sparse_addr.map_file(0, 0x10000, &shmem, 0, true).unwrap();
     }
 

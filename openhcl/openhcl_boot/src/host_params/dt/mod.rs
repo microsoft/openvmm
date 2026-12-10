@@ -51,6 +51,12 @@ pub enum DtError {
     /// Host did not provide a device tree.
     #[error("no device tree provided by host")]
     NoDeviceTree,
+    /// Host did not provide any RAM ranges for VTL2 allocation.
+    #[error("host did not provide any RAM ranges")]
+    NoMemory,
+    /// Host-derived VTL2 RAM range end overflows the guest physical address space.
+    #[error("VTL2 RAM range base {base:#x} plus size {len:#x} overflows")]
+    InvalidVtl2RamRange { base: u64, len: u64 },
     /// Invalid device tree.
     #[error("host provided device tree is invalid")]
     DeviceTree(#[source] host_fdt_parser::Error<'static>),
@@ -217,7 +223,11 @@ fn allocate_vtl2_ram(
     params: &ShimParams,
     partition_memory_map: &[MemoryEntry],
     ram_size: Option<u64>,
-) -> OffStackRef<'static, impl AsRef<[MemoryEntry]> + use<>> {
+) -> Result<OffStackRef<'static, impl AsRef<[MemoryEntry]> + use<>>, DtError> {
+    if partition_memory_map.is_empty() {
+        return Err(DtError::NoMemory);
+    }
+
     // First, calculate how many numa nodes there are by looking at unique numa
     // nodes in the memory map.
     let mut numa_nodes = off_stack!(ArrayVec<u32, MAX_NUMA_NODES>, ArrayVec::new_const());
@@ -253,10 +263,7 @@ fn allocate_vtl2_ram(
 
     // Seed the remaining allocation list with the memory required per node.
     let mut memory_per_node = off_stack!(ArrayVec<u64, MAX_NUMA_NODES>, ArrayVec::new_const());
-    memory_per_node.extend((0..numa_node_count).map(|_| 0));
-    for entry in partition_memory_map.iter() {
-        memory_per_node[entry.vnode as usize] = ram_per_node;
-    }
+    memory_per_node.extend((0..numa_node_count).map(|_| ram_per_node));
 
     // The range the IGVM file was loaded into is special - it is already
     // counted as "allocated". This may have been split across different numa
@@ -345,7 +352,10 @@ fn allocate_vtl2_ram(
 
     // Subtract the used ranges from vtl2_ram
     for entry in vtl2_ram.iter() {
-        let mem_req = &mut memory_per_node[entry.vnode as usize];
+        let node_index = numa_nodes
+            .binary_search(&entry.vnode)
+            .expect("all memory map vnodes were enumerated");
+        let mem_req = &mut memory_per_node[node_index];
 
         if entry.range.len() > *mem_req {
             // TODO: Today if a used range is larger than the mem required, we
@@ -362,7 +372,8 @@ fn allocate_vtl2_ram(
     }
 
     // Allocate remaining memory per node required.
-    for (node, required_mem) in memory_per_node.iter().enumerate() {
+    for (node_index, required_mem) in memory_per_node.iter().enumerate() {
+        let node = numa_nodes[node_index];
         let mut required_mem = *required_mem;
         if required_mem == 0 {
             continue;
@@ -371,7 +382,7 @@ fn allocate_vtl2_ram(
         // Start allocation from the top of the free list, which is high memory
         // in reverse order.
         for entry in free_memory.iter_mut().rev() {
-            if entry.vnode == node as u32 && !entry.range.is_empty() {
+            if entry.vnode == node && !entry.range.is_empty() {
                 assert!(required_mem != 0);
                 let bytes_to_allocate = core::cmp::min(entry.range.len(), required_mem);
 
@@ -389,7 +400,7 @@ fn allocate_vtl2_ram(
                 vtl2_ram.push(MemoryEntry {
                     range: alloc,
                     mem_type: entry.mem_type,
-                    vnode: node as u32,
+                    vnode: node,
                 });
 
                 required_mem = required_mem.saturating_sub(alloc.len());
@@ -413,27 +424,31 @@ fn allocate_vtl2_ram(
     // Sort VTL2 ram as we may have allocated from different places.
     vtl2_ram.sort_unstable_by_key(|e| e.range.start());
 
-    vtl2_ram
+    Ok(vtl2_ram)
 }
 
 /// Parse VTL2 ram from host provided ranges.
 fn parse_host_vtl2_ram(
     params: &ShimParams,
     memory: &[MemoryEntry],
-) -> OffStackRef<'static, impl AsRef<[MemoryEntry]> + use<>> {
+) -> Result<OffStackRef<'static, impl AsRef<[MemoryEntry]> + use<>>, DtError> {
     // If no VTL2 protectable ram was provided by the host, use the build time
     // value encoded in ShimParams.
     let mut vtl2_ram = off_stack!(ArrayVec<MemoryEntry, MAX_NUMA_NODES>, ArrayVec::new_const());
     if params.isolation_type.is_hardware_isolated() {
         // Hardware isolated VMs use the size hint by the host, but use the base
         // address encoded in the file.
-        let vtl2_size = memory.iter().fold(0, |acc, entry| {
+        let vtl2_size = memory.iter().try_fold(0u64, |acc, entry| {
             if entry.mem_type == MemoryMapEntryType::VTL2_PROTECTABLE {
-                acc + entry.range.len()
+                acc.checked_add(entry.range.len())
+                    .ok_or(DtError::InvalidVtl2RamRange {
+                        base: params.memory_start_address,
+                        len: u64::MAX,
+                    })
             } else {
-                acc
+                Ok(acc)
             }
-        });
+        })?;
 
         log::info!(
             "host provided vtl2 ram size is {:x}, measured size is {:x}",
@@ -442,10 +457,14 @@ fn parse_host_vtl2_ram(
         );
 
         let vtl2_size = max(vtl2_size, params.memory_size);
+        let end = params.memory_start_address.checked_add(vtl2_size).ok_or(
+            DtError::InvalidVtl2RamRange {
+                base: params.memory_start_address,
+                len: vtl2_size,
+            },
+        )?;
         vtl2_ram.push(MemoryEntry {
-            range: MemoryRange::new(
-                params.memory_start_address..(params.memory_start_address + vtl2_size),
-            ),
+            range: MemoryRange::new(params.memory_start_address..end),
             mem_type: MemoryMapEntryType::VTL2_PROTECTABLE,
             vnode: 0,
         });
@@ -470,7 +489,7 @@ fn parse_host_vtl2_ram(
         });
     }
 
-    vtl2_ram
+    Ok(vtl2_ram)
 }
 
 fn init_heap(params: &ShimParams) {
@@ -536,7 +555,13 @@ struct PersistedPartitionTopology {
 fn calculate_default_mmio_size(parsed: &ParsedDt) -> Result<u64, DtError> {
     const MINIMUM_MMIO_SIZE: u64 = 128 * (1 << 20);
     const MAXIMUM_MMIO_SIZE: u64 = 1 << 30;
-    let half_high_gap = parsed.vmbus_vtl0.as_ref().ok_or(DtError::Vtl0Vmbus)?.mmio[1].len() / 2;
+    let vmbus_vtl0 = parsed.vmbus_vtl0.as_ref().ok_or(DtError::Vtl0Vmbus)?;
+    let half_high_gap = vmbus_vtl0
+        .mmio
+        .get(1)
+        .ok_or(DtError::NotEnoughVtl0Mmio)?
+        .len()
+        / 2;
     Ok(half_high_gap.clamp(MINIMUM_MMIO_SIZE, MAXIMUM_MMIO_SIZE))
 }
 
@@ -558,7 +583,7 @@ fn topology_from_host_dt(
     match memory_allocation_mode {
         MemoryAllocationMode::Host => {
             vtl2_ram
-                .try_extend_from_slice(parse_host_vtl2_ram(params, &parsed.memory).as_ref())
+                .try_extend_from_slice(parse_host_vtl2_ram(params, &parsed.memory)?.as_ref())
                 .expect("vtl2 ram should only be 64 big");
         }
         MemoryAllocationMode::Vtl2 {
@@ -567,7 +592,7 @@ fn topology_from_host_dt(
         } => {
             vtl2_ram
                 .try_extend_from_slice(
-                    allocate_vtl2_ram(params, &parsed.memory, memory_size).as_ref(),
+                    allocate_vtl2_ram(params, &parsed.memory, memory_size)?.as_ref(),
                 )
                 .expect("vtl2 ram should only be 64 big");
         }
@@ -853,7 +878,7 @@ fn topology_from_persisted_state(
     // FUTURE: When VTL2 itself did allocation, we should verify that all ranges
     // are still within the provided memory map.
     if matches!(memory_allocation_mode, MemoryAllocationMode::Host) {
-        let host_vtl2_ram = parse_host_vtl2_ram(params, &parsed.memory);
+        let host_vtl2_ram = parse_host_vtl2_ram(params, &parsed.memory)?;
         assert_eq!(
             vtl2_ram.as_slice(),
             host_vtl2_ram.as_ref(),
@@ -1123,8 +1148,8 @@ impl PartitionInfo {
                 log::info!(
                     "sidecar: disabling, too many CPUs for per-CPU state (max id {max_cpu_id})"
                 );
-                boot_options.sidecar = SidecarOptions::DisabledServicing;
-                options.sidecar = SidecarOptions::DisabledServicing;
+                boot_options.sidecar = SidecarOptions::DisabledPerCpuStateCapacity;
+                options.sidecar = SidecarOptions::DisabledPerCpuStateCapacity;
             }
         }
 
@@ -1162,5 +1187,143 @@ impl PartitionInfo {
         *boot_options = options;
 
         Ok(storage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrayvec::ArrayVec;
+    use core::mem::size_of;
+
+    const IMPORTED_REGION_PAGES: usize =
+        (loader_defs::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_ACCEPTED_MEMORY_PAGE_INDEX + 1)
+            as usize;
+
+    #[repr(align(4096))]
+    struct AlignedPages([u8; IMPORTED_REGION_PAGES * 4096]);
+
+    static IMPORTED_REGIONS: AlignedPages = AlignedPages([0; IMPORTED_REGION_PAGES * 4096]);
+
+    fn test_params() -> ShimParams {
+        let empty = MemoryRange::EMPTY;
+        ShimParams {
+            kernel_entry_address: 0,
+            cmdline_base: 0,
+            initrd_base: 0,
+            initrd_size: 0,
+            initrd_crc: 0,
+            memory_start_address: 0x100000,
+            memory_size: 0x1000,
+            parameter_region_start: core::ptr::addr_of!(IMPORTED_REGIONS.0) as usize as u64,
+            parameter_region_size: size_of::<AlignedPages>() as u64,
+            vtl2_reserved_region_start: 0,
+            vtl2_reserved_region_size: 0,
+            isolation_type: IsolationType::None,
+            sidecar_entry_address: 0,
+            sidecar_base: 0,
+            sidecar_size: 0,
+            used: empty,
+            bounce_buffer: None,
+            log_buffer: empty,
+            heap: empty,
+            persisted_state: empty,
+        }
+    }
+
+    #[test]
+    fn invalid_memory_maps_are_reported_without_panicking() {
+        let params = test_params();
+        let empty = allocate_vtl2_ram(&params, &[], None);
+        assert!(matches!(empty, Err(DtError::NoMemory)));
+
+        let sparse_vnodes = allocate_vtl2_ram(
+            &params,
+            &[
+                MemoryEntry {
+                    range: MemoryRange::new(0x100000..0x101000),
+                    mem_type: MemoryMapEntryType::MEMORY,
+                    vnode: 4,
+                },
+                MemoryEntry {
+                    range: MemoryRange::new(0x200000..0x280000),
+                    mem_type: MemoryMapEntryType::MEMORY,
+                    vnode: 4,
+                },
+                MemoryEntry {
+                    range: MemoryRange::new(0x300000..0x380000),
+                    mem_type: MemoryMapEntryType::MEMORY,
+                    vnode: 2,
+                },
+            ],
+            None,
+        )
+        .expect("out-of-order sparse vnode IDs should map to dense allocation indices");
+
+        assert_eq!(
+            sparse_vnodes.as_ref(),
+            &[
+                MemoryEntry {
+                    range: MemoryRange::new(0x100000..0x101000),
+                    mem_type: MemoryMapEntryType::MEMORY,
+                    vnode: 4,
+                },
+                MemoryEntry {
+                    range: MemoryRange::new(0x278000..0x280000),
+                    mem_type: MemoryMapEntryType::MEMORY,
+                    vnode: 4,
+                },
+                MemoryEntry {
+                    range: MemoryRange::new(0x378000..0x380000),
+                    mem_type: MemoryMapEntryType::MEMORY,
+                    vnode: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn default_mmio_size_rejects_missing_high_range() {
+        let mut one_range = ArrayVec::new();
+        one_range.push(MemoryRange::new(0x3000_0000..0x4000_0000));
+        let cases: [ArrayVec<MemoryRange, 2>; 2] = [ArrayVec::new(), one_range];
+        for mmio in cases {
+            let mut parsed = ParsedDt::new();
+            parsed.vmbus_vtl0 = Some(VmbusInfo { mmio });
+            assert!(matches!(
+                calculate_default_mmio_size(&parsed),
+                Err(DtError::NotEnoughVtl0Mmio)
+            ));
+        }
+    }
+
+    #[test]
+    fn default_mmio_size_uses_high_range() {
+        let mut parsed = ParsedDt::new();
+        parsed.vmbus_vtl0 = Some(VmbusInfo {
+            mmio: ArrayVec::from([
+                MemoryRange::new(0x3000_0000..0x4000_0000),
+                MemoryRange::new(1 << 32..(2 << 32)),
+            ]),
+        });
+        assert_eq!(calculate_default_mmio_size(&parsed).unwrap(), 1 << 30);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn host_vtl2_ram_rebase_overflow_is_rejected() {
+        let mut params = test_params();
+        params.memory_start_address = 0x1000;
+        params.isolation_type = IsolationType::Tdx;
+        let memory = [MemoryEntry {
+            range: MemoryRange::new(0..(u64::MAX - 0xfff)),
+            mem_type: MemoryMapEntryType::VTL2_PROTECTABLE,
+            vnode: 0,
+        }];
+
+        assert!(matches!(
+            parse_host_vtl2_ram(&params, &memory),
+            Err(DtError::InvalidVtl2RamRange { base: 0x1000, .. })
+        ));
     }
 }

@@ -13,6 +13,7 @@ use std::ops::RangeInclusive;
 use vm_resource::CanResolveTo;
 use vm_resource::kind::ChipsetDeviceHandleKind;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::device_state::InputGateWait;
 use vmcore::line_interrupt::LineInterrupt;
 use vmcore::save_restore::AsyncProtobufSaveRestore;
 use vmcore::vm_task::VmTaskDriverSource;
@@ -92,8 +93,11 @@ pub trait ConfigureChipsetDevice: Send {
 #[async_trait]
 trait DynChipsetDevice: ChipsetDevice + AsyncProtobufSaveRestore + InspectMut {
     fn start(&mut self);
+    fn quiesce_input(&mut self) -> InputGateWait;
+    fn resume_input(&mut self) -> InputGateWait;
     async fn stop(&mut self);
     async fn reset(&mut self);
+    async fn teardown(self: Box<Self>);
 }
 
 #[async_trait]
@@ -103,11 +107,20 @@ impl<T: ChangeDeviceState + ChipsetDevice + AsyncProtobufSaveRestore + InspectMu
     fn start(&mut self) {
         self.start()
     }
+    fn quiesce_input(&mut self) -> InputGateWait {
+        ChangeDeviceState::quiesce_input(self)
+    }
+    fn resume_input(&mut self) -> InputGateWait {
+        ChangeDeviceState::resume_input(self)
+    }
     async fn stop(&mut self) {
         self.stop().await
     }
     async fn reset(&mut self) {
         self.reset().await
+    }
+    async fn teardown(self: Box<Self>) {
+        (*self).teardown().await
     }
 }
 
@@ -132,12 +145,24 @@ impl ChangeDeviceState for ErasedChipsetDevice {
         self.0.start()
     }
 
+    fn quiesce_input(&mut self) -> InputGateWait {
+        self.0.quiesce_input()
+    }
+
+    fn resume_input(&mut self) -> InputGateWait {
+        self.0.resume_input()
+    }
+
     async fn stop(&mut self) {
         self.0.stop().await
     }
 
     async fn reset(&mut self) {
         self.0.reset().await
+    }
+
+    async fn teardown(self) {
+        self.0.teardown().await
     }
 }
 

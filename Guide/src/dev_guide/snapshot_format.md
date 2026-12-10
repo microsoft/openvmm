@@ -14,6 +14,11 @@ snapshot-dir/
 └── memory.bin     # Hard link to the guest memory backing file
 ```
 
+The encoded `manifest.bin` can be at most 1 MiB and `state.bin` at most
+256 MiB. Save checks both sizes before creating the snapshot directory.
+Restore rejects larger files, including those written by earlier builds.
+These limits do not apply to `memory.bin`.
+
 ## Manifest format
 
 The manifest is a protobuf message defined as
@@ -36,20 +41,25 @@ default values, forward/backward compatibility) apply.
 ```admonish note
 The hard-link approach means the memory backing file and snapshot directory
 must reside on the same filesystem. If they are on different filesystems,
-`write_snapshot` returns an error with a suggestion to place the backing
-file inside the snapshot directory.
+`write_snapshot` returns an error.
 ```
 
-### Same-file detection
+The snapshot directory must not exist before the save, so the memory backing
+file can't be placed inside it.
 
-If the user passes `--memory file=<snapshot_dir>/memory.bin`, the source and
-target of the hard link are the same file. The code detects this by
-canonicalizing both paths and comparing them. When they match, the hard-link
-step is skipped.
+## Restore
+
+Restore reads `manifest.bin` and `state.bin` and opens `memory.bin`, once
+each, and maps that opened `memory.bin` as guest RAM after checking that it
+has the length that the manifest records. Restore doesn't detect other changes
+to the snapshot, so nothing else may modify or replace its files while a
+restore is in progress.
 
 ## Code references
 
 - Manifest type and I/O: `openvmm/openvmm_helpers/src/snapshot.rs`
+- Restore-side file access: `OpenedSnapshot` in
+  `openvmm/openvmm_helpers/src/snapshot/restore.rs`
 - Restore entry point: `prepare_snapshot_restore()` in
   `openvmm/openvmm_entry/src/lib.rs`
 - File-backed memory: `SharedMemoryFd` type alias in

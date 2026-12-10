@@ -61,10 +61,16 @@ pub(crate) enum DeviceRequest {
     PciConfigWrite(WriteRequest<u16, u32>, PciConfigByteEnable),
     /// Start the device
     Start,
+    /// Stop accepting new host input before snapshot.
+    QuiesceInput(mesh::rpc::FailableRpc<(), ()>),
+    /// Resume host input after a failed snapshot.
+    ResumeInput(mesh::rpc::FailableRpc<(), ()>),
     /// Stop the device
     Stop(Rpc<(), ()>),
     /// Reset the device
     Reset(Rpc<(), ()>),
+    /// Release resources of a stopped device and exit the worker.
+    Teardown(Rpc<(), ()>),
     /// Save the device state
     Save(Rpc<(), Result<SavedStateBlob, RemoteError>>),
     /// Restore the device state

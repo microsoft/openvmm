@@ -109,7 +109,9 @@ impl<K: ResourceKind> Resource<K> {
 
 impl<K: ResourceKind> std::fmt::Debug for Resource<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Resource").field("id", &self.id).finish()
+        f.debug_struct("Resource")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -515,7 +517,7 @@ impl ResourceResolver {
             .collect::<Vec<_>>();
 
         static_resolvers.sort_by_key(|r| &r.key);
-        for (x, y) in static_resolvers.iter().zip(static_resolvers.iter().skip(1)) {
+        for [x, y] in static_resolvers.array_windows() {
             if x.key == y.key {
                 panic!("duplicate static resolver for {}", x.key);
             }

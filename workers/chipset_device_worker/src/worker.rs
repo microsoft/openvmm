@@ -22,6 +22,8 @@ use chipset_device::pci::ByteEnabledDwordRead;
 use chipset_device::pci::ByteEnabledDwordWrite;
 use chipset_device_resources::ErasedChipsetDevice;
 use chipset_device_resources::ResolveChipsetDeviceHandleParams;
+use futures::FutureExt;
+use futures::future::LocalBoxFuture;
 use mesh::MeshPayload;
 use mesh::error::RemoteError;
 use mesh_worker::Worker;
@@ -67,6 +69,7 @@ pub(crate) struct RemoteChipsetDeviceHandleParams {
 /// This worker wraps any device implementing ChipsetDevice and handles
 /// device operations sent via mesh channels.
 pub struct RemoteChipsetDeviceWorker<T> {
+    running: bool,
     device: ErasedChipsetDevice,
     pool: Option<DefaultPool>,
     req_recv: mesh::Receiver<DeviceRequest>,
@@ -172,6 +175,7 @@ impl<T: RemoteDynamicResolvers> Worker for RemoteChipsetDeviceWorker<T> {
         });
 
         Ok(Self {
+            running: false,
             device,
             pool: Some(pool),
             req_recv,
@@ -188,6 +192,11 @@ impl<T: RemoteDynamicResolvers> Worker for RemoteChipsetDeviceWorker<T> {
 
     fn run(mut self, mut rpc_recv: mesh::Receiver<WorkerRpc<Self::State>>) -> anyhow::Result<()> {
         self.pool.take().unwrap().run_until(async move {
+            // The changes of the device's input gate whose waits are pending,
+            // each of which answers its request when its wait completes. The
+            // vCPUs may access the device while its gate changes, so the worker
+            // keeps serving their requests, and polling the device, meanwhile.
+            let mut gate_changes = Vec::<LocalBoxFuture<'static, ()>>::new();
             loop {
                 enum WorkerEvent {
                     Rpc(WorkerRpc<()>),
@@ -195,7 +204,9 @@ impl<T: RemoteDynamicResolvers> Worker for RemoteChipsetDeviceWorker<T> {
                 }
 
                 let event = std::future::poll_fn(|cx| {
-                    if let Some(poll_device) = self.device.supports_poll_device() {
+                    if self.running
+                        && let Some(poll_device) = self.device.supports_poll_device()
+                    {
                         poll_device.poll_device(cx);
                     }
 
@@ -228,6 +239,8 @@ impl<T: RemoteDynamicResolvers> Worker for RemoteChipsetDeviceWorker<T> {
                         })
                         .for_each(|_| ());
 
+                    gate_changes.retain_mut(|change| change.poll_unpin(cx).is_pending());
+
                     // If either of these channels fail, we fail the worker too.
                     if let Poll::Ready(r) = rpc_recv.poll_recv(cx) {
                         return Poll::Ready(r.map(WorkerEvent::Rpc));
@@ -245,6 +258,11 @@ impl<T: RemoteDynamicResolvers> Worker for RemoteChipsetDeviceWorker<T> {
                             deferred.inspect(&mut self.device);
                         }
                         WorkerRpc::Stop => {
+                            if self.running {
+                                self.device.stop().await;
+                                self.running = false;
+                            }
+                            self.device.teardown().await;
                             return Ok(());
                         }
                         WorkerRpc::Restart(rpc) => {
@@ -252,9 +270,35 @@ impl<T: RemoteDynamicResolvers> Worker for RemoteChipsetDeviceWorker<T> {
                         }
                     },
                     WorkerEvent::DeviceRequest(req) => match req {
-                        DeviceRequest::Start => self.device.start(),
+                        DeviceRequest::Start => {
+                            self.device.start();
+                            self.running = true;
+                        }
+                        DeviceRequest::Teardown(rpc) => {
+                            assert!(
+                                !self.running,
+                                "remote device must be stopped before teardown"
+                            );
+                            self.device.teardown().await;
+                            drop(self.deferred_reads);
+                            drop(self.deferred_writes);
+                            rpc.complete(());
+                            return Ok(());
+                        }
+                        DeviceRequest::QuiesceInput(rpc) => {
+                            let wait = self.device.quiesce_input();
+                            gate_changes
+                                .push(rpc.handle_failable(async |()| wait.await).boxed_local());
+                        }
+                        DeviceRequest::ResumeInput(rpc) => {
+                            let wait = self.device.resume_input();
+                            gate_changes
+                                .push(rpc.handle_failable(async |()| wait.await).boxed_local());
+                        }
                         DeviceRequest::Stop(rpc) => {
-                            rpc.handle(async |()| self.device.stop().await).await
+                            self.device.stop().await;
+                            self.running = false;
+                            rpc.complete(());
                         }
                         DeviceRequest::Reset(rpc) => {
                             self.deferred_reads.clear();

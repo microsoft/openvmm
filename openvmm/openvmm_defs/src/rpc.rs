@@ -11,7 +11,6 @@ use mesh::error::RemoteError;
 use mesh::payload::message::ProtobufMessage;
 use mesh::rpc::FailableRpc;
 use mesh::rpc::Rpc;
-use std::fmt;
 use std::fs::File;
 use vm_resource::Resource;
 use vm_resource::kind::PciDeviceHandleKind;
@@ -42,6 +41,8 @@ pub enum VmRpc {
     AddPcieDevice(FailableRpc<(String, Resource<PciDeviceHandleKind>), ()>),
     /// Hot-remove a PCIe device from a named port at runtime.
     RemovePcieDevice(FailableRpc<String, ()>),
+    /// Request orderly ACPI ejection and wait for host cleanup.
+    EjectPcieDevice(FailableRpc<(String, std::time::Duration), ()>),
     /// Hot-add a VPCI device to VTL0 at runtime with the supplied instance ID.
     AddVpciDevice(FailableRpc<(Guid, Resource<PciDeviceHandleKind>), ()>),
     /// Hot-remove a dynamically added VPCI device by instance ID.
@@ -66,34 +67,5 @@ pub enum PulseSaveRestoreError {
 impl From<anyhow::Error> for PulseSaveRestoreError {
     fn from(err: anyhow::Error) -> Self {
         Self::Other(RemoteError::new(err))
-    }
-}
-
-impl fmt::Debug for VmRpc {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            VmRpc::Reset(_) => "Reset",
-            VmRpc::Save(_) => "Save",
-            VmRpc::Resume(_) => "Resume",
-            VmRpc::Pause(_) => "Pause",
-            VmRpc::ClearHalt(_) => "ClearHalt",
-            VmRpc::Nmi(_) => "Nmi",
-            VmRpc::AddVmbusDevice(_) => "AddVmbusDevice",
-            VmRpc::ConnectHvsock(_) => "ConnectHvsock",
-            VmRpc::AddHvsockListener(_) => "AddHvsockListener",
-            VmRpc::RemoveHvsockListener(_) => "RemoveHvsockListener",
-            VmRpc::PulseSaveRestore(_) => "PulseSaveRestore",
-            VmRpc::StartReloadIgvm(_) => "StartReloadIgvm",
-            VmRpc::CompleteReloadIgvm(_) => "CompleteReloadIgvm",
-            VmRpc::ReadMemory(_) => "ReadMemory",
-            VmRpc::WriteMemory(_) => "WriteMemory",
-            VmRpc::UpdateCliParams(_) => "UpdateCliParams",
-            VmRpc::AddPcieDevice(_) => "AddPcieDevice",
-            VmRpc::RemovePcieDevice(_) => "RemovePcieDevice",
-            VmRpc::AddVpciDevice(_) => "AddVpciDevice",
-            VmRpc::RemoveVpciDevice(_) => "RemoveVpciDevice",
-            VmRpc::DumpState(_) => "DumpState",
-        };
-        f.pad(s)
     }
 }

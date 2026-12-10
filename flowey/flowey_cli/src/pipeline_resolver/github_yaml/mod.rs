@@ -218,6 +218,9 @@ pub fn github_yaml(
                             FlowPlatform::Linux(FlowPlatformLinuxDistro::Fedora) => {
                                 "sudo dnf install -y gcc"
                             }
+                            FlowPlatform::Linux(FlowPlatformLinuxDistro::OpenSuse) => {
+                                "sudo zypper --non-interactive install --no-recommends gcc glibc-devel"
+                            }
                             _ => {
                                 "i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let \"i=i+1\"; sleep 1; done;\n    sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends"
                             }
@@ -403,10 +406,14 @@ echo "{RUNNER_TEMP}/work" | {var_db_insert_working_dir}
         })?;
 
         // import pipeline vars being used by the job into flowey
-        for ResolvedJobUseParameter {
-            flowey_var,
-            pipeline_param_idx,
-        } in parameters_used
+        let mut flowey_bootstrap_env = serde_yaml::Mapping::new();
+        for (
+            idx,
+            ResolvedJobUseParameter {
+                flowey_var,
+                pipeline_param_idx,
+            },
+        ) in parameters_used.iter().enumerate()
         {
             let is_string = matches!(
                 parameters[*pipeline_param_idx],
@@ -426,20 +433,18 @@ echo "{RUNNER_TEMP}/work" | {var_db_insert_working_dir}
             }
             .expect("defaults are currently required for parameters in Github backend");
 
-            let var_db_inject_cmd = bootstrap_bash_var_db_inject(flowey_var, is_string);
-
             let name = parameters[*pipeline_param_idx].name();
+            let env_var = format!("FLOWEY_PARAM_{idx}");
+            flowey_bootstrap_env.insert(
+                env_var.clone().into(),
+                format!("${{{{ inputs.{name} != '' && inputs.{name} || '{default}' }}}}").into(),
+            );
 
-            let cmd = format!(
-                r#"
-cat <<'EOF' | {var_db_inject_cmd}
-${{{{ inputs.{name} != '' && inputs.{name} || '{default}' }}}}
-EOF
-"#
-            )
-            .trim()
-            .to_string();
-            writeln!(flowey_bootstrap_bash, "{}", cmd)?;
+            let var_db_inject_cmd = var_db
+                .update_from_env(flowey_var, &env_var, false)
+                .raw_string(is_string)
+                .to_string();
+            writeln!(flowey_bootstrap_bash, "{var_db_inject_cmd}")?;
         }
 
         // next, emit GitHub steps to create dirs for artifacts which will be
@@ -494,6 +499,9 @@ EOF
                 serde_yaml::Value::String(flowey_bootstrap_bash),
             );
             map.insert("shell".into(), "bash".into());
+            if !flowey_bootstrap_env.is_empty() {
+                map.insert("env".into(), flowey_bootstrap_env.into());
+            }
             map.into()
         });
 
@@ -937,14 +945,19 @@ fn resolve_flow_as_github_yaml_steps(
                         format!(r#"${{{{ {} }}}}"#, gh_var_state.raw_name)
                     };
 
+                    let env_var = bash_commands.push_env(value);
+
                     let write_var = var_db
-                        .update_from_stdin(&gh_var_state.backing_var, gh_var_state.is_secret)
+                        .update_from_env(
+                            &gh_var_state.backing_var,
+                            &env_var,
+                            gh_var_state.is_secret,
+                        )
                         .raw_string(!gh_var_state.is_object)
                         .condvar(condvar.as_deref())
                         .env_source(Some(&gh_var_state.raw_name));
 
-                    let cmd = format!("{write_var} <<EOF\n{value}\nEOF",);
-                    bash_commands.push_minor(cmd);
+                    bash_commands.push_minor(write_var.to_string());
                 }
             }
         }
