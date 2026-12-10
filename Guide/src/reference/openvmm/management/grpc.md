@@ -32,6 +32,8 @@ before their implementation is connected end to end.
 * TeardownVM
 * PauseVM
 * ResumeVM
+* SaveVM
+* RestoreVM
 * ShutdownVM
 * WaitVM
 * CapabilitiesVM
@@ -42,6 +44,28 @@ before their implementation is connected end to end.
 * AddVpciDevice
 * RemoveVpciDevice
 * Quit
+
+## Snapshots (SaveVM and RestoreVM)
+
+`SaveVM` is a compound operation that pauses the VM and writes `manifest.bin`,
+`state.bin`, and `memory.bin` to the requested directory. The VM must use the
+`MemoryConfig.backing_file_path` setting. The currently supported
+implementation hard-links that backing file into the snapshot, so after a
+successful save the VM can't be resumed and should be torn down. Each save
+generates a unique snapshot ID (a GUID string) that is stored in
+`manifest.bin` and returned in `SaveVMResponse.snapshot_id`.
+Cancelling `SaveVM` only stops the caller from waiting; the save may still
+complete.
+
+`RestoreVM` creates a VM from a snapshot directory and a compatible
+`VMConfig`. Device configuration is not stored in the snapshot and must be
+supplied by the caller. `memory.bin` is used directly as mutable guest memory,
+so `MemoryConfig.backing_file_path` must not be set, and a snapshot can be
+restored only once. If `expected_snapshot_id` is provided, the restore fails
+unless it matches the snapshot ID in `manifest.bin`. An empty value is treated
+as not provided, so the ID isn't checked. The restored snapshot's
+ID is returned in `RestoreVMResponse.snapshot_id`. Set `resume` to start the
+restored VM immediately; otherwise it is created paused.
 
 ## Virtio-console file output
 
@@ -84,13 +108,38 @@ If a write fails, OpenVMM logs the error and disconnects the file backend.
 Further console output is discarded; the backend does not automatically retry
 or reopen the file.
 
+## Passing handles on Windows
+
+Some API fields reference OS handles by name. For example,
+`VirtioFs.WindowsOptions.user_token_name` names an access token that virtio-fs
+impersonates for host file access. `DiskBackend.virtual_disk` names a VHD or
+VHDX handle that the client opened with `OpenVirtualDisk` and attached for raw
+access, so OpenVMM accesses the image with the client's rights rather than its
+own. `VirtioPmem.backend.resource_name` names a pre-opened pmem backing-file
+handle.
+
+Clients register these handles over the same socket using the
+[resource-passing protocol]. Because Windows Unix sockets cannot carry handles,
+the client duplicates each handle into the OpenVMM process with
+`DuplicateHandle`, which requires `PROCESS_DUP_HANDLE` access to it, and sends
+the handle value under a name. OpenVMM makes its own duplicate; the client then
+closes its copy in OpenVMM.
+
 ## Graceful guest shutdown
 
 `ShutdownVM` requests a cooperative guest power-off, non-forced by default.
 
+Set `operation` to `OPERATION_REBOOT` or `OPERATION_HIBERNATE` to request a
+different power-state change through the Hyper-V IC. Reboot requires shutdown
+protocol version 3.1 or later; hibernate requires version 3.2. Omitting
+`operation`, or setting `OPERATION_UNSPECIFIED` or `OPERATION_POWER_OFF`,
+preserves power-off behavior. ACPI supports only power-off. Unknown operations
+and non-power-off ACPI requests are rejected without issuing a command.
+
 Success means IC acknowledgement or ACPI event injection, not that the guest
-has halted. Neither mechanism falls back to the other or forcibly powers off
-the VM.
+has completed the requested power-state change. Neither mechanism falls back
+to the other or forcibly powers off the VM. For a power-off request, use
+`WaitVM` to observe a halt; it is not a reboot or hibernation completion signal.
 
 See `ShutdownVM` and `ShutdownVMRequest` in [`vmservice.proto`] for prerequisites,
 request fields, shutdown lifecycle.
@@ -246,3 +295,4 @@ When editing `vmservice.proto`, follow the
 [Protocol Buffers enum conventions](../../../dev_guide/contrib/code.md#protocol-buffers-enums).
 
 [`vmservice.proto`]: https://github.com/microsoft/openvmm/blob/main/openvmm/openvmm_ttrpc_vmservice/src/vmservice.proto
+[resource-passing protocol]: https://github.com/microsoft/openvmm/blob/main/openvmm/openvmm_ttrpc_vmservice/src/resource_passing.md

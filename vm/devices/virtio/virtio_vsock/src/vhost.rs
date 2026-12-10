@@ -598,21 +598,12 @@ impl VirtioDevice for VhostVsockDevice {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
         let config = VsockConfig {
             guest_cid: u64::from(self.guest_cid).to_le(),
         };
-        let bytes = config.as_bytes();
-        let offset = usize::from(offset);
-        if offset + 4 > bytes.len() {
-            return 0;
-        }
-        u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ])
+        virtio::read_config_bytes(config.as_bytes(), offset, dst);
+        virtio::ConfigRevision::FIXED
     }
 
     async fn write_registers_u32(&mut self, offset: u16, val: u32) {
@@ -799,6 +790,14 @@ mod tests {
             self.size
         }
 
+        fn supports_kernel_lock(&self) -> bool {
+            false
+        }
+
+        fn supports_user_lock(&self) -> bool {
+            false
+        }
+
         fn sharing(&self) -> Option<GuestMemorySharing> {
             Some(GuestMemorySharing::new(TestRegionProvider {
                 file: self.file.clone(),
@@ -855,6 +854,17 @@ mod tests {
                 avail_index: 0x8007,
                 used_index: 0x8005,
             }
+        );
+    }
+
+    #[async_test]
+    async fn rejects_unshared_guest_memory_export() {
+        let guest_memory = GuestMemory::allocate(SparseMapping::page_size());
+        let error = VhostMemory::new(&guest_memory).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("requires shared file-backed guest memory")
         );
     }
 

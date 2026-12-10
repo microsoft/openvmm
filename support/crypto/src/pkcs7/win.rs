@@ -94,6 +94,7 @@ impl Pkcs7SignedDataInner {
         use windows::Win32::Security::Cryptography::CERT_KEY_CONTEXT_0;
         use windows::Win32::Security::Cryptography::CERT_KEY_CONTEXT_PROP_ID;
         use windows::Win32::Security::Cryptography::CERT_NCRYPT_KEY_SPEC;
+        use windows::Win32::Security::Cryptography::CERT_STORE_NO_CRYPT_RELEASE_FLAG;
         use windows::Win32::Security::Cryptography::CRYPT_ALGORITHM_IDENTIFIER;
         use windows::Win32::Security::Cryptography::CRYPT_SIGN_MESSAGE_PARA;
         use windows::Win32::Security::Cryptography::CertCreateCertificateContext;
@@ -163,12 +164,14 @@ impl Pkcs7SignedDataInner {
             dwKeySpec: CERT_NCRYPT_KEY_SPEC.0,
         };
         // SAFETY: signing_ctx owns a valid CERT_CONTEXT; key_ctx is sized
-        // to match CERT_KEY_CONTEXT.
+        // to match CERT_KEY_CONTEXT. signing_ctx is dropped before nkey.
+        // The flag prevents certificate cleanup from releasing the key;
+        // NCryptKey remains its sole owner and releases it once.
         unsafe {
             CertSetCertificateContextProperty(
                 signing_ctx.0.as_ptr(),
                 CERT_KEY_CONTEXT_PROP_ID,
-                0,
+                CERT_STORE_NO_CRYPT_RELEASE_FLAG.0,
                 Some(std::ptr::from_ref(&key_ctx).cast::<c_void>()),
             )
         }
