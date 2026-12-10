@@ -5,11 +5,13 @@
 //! VA mappers retire access before the owner can discard any storage.
 
 mod client;
+mod resolver;
 
 pub use client::DynamicRamClient;
 pub use client::RamError;
 pub use client::RamRangeState;
 pub(crate) use client::RamRequest;
+pub use resolver::DynamicRamResolver;
 
 use crate::mapping_manager::MappingBacking;
 use crate::mapping_manager::MappingManagerClient;
@@ -124,6 +126,15 @@ impl DynamicRam {
                                 .map(|p| p.state.plugged_size(p.range))
                                 .sum::<u64>(),
                         );
+                    }
+                });
+            }
+            RamRequest::InspectRange(range, deferred) => {
+                deferred.respond(|response| {
+                    if let Some(error) = &self.failed {
+                        response.display("failed", error);
+                    } else {
+                        response.field("plugged_size", Self::plugged_size(&parts, range));
                     }
                 });
             }

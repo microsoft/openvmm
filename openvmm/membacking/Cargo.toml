@@ -20,6 +20,7 @@ pal_async.workspace = true
 sparse_mmap.workspace = true
 
 anyhow.workspace = true
+async-trait.workspace = true
 bitvec.workspace = true
 futures.workspace = true
 getrandom.workspace = true
@@ -27,6 +28,7 @@ parking_lot.workspace = true
 slab.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+vm_resource.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
