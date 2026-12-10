@@ -42,6 +42,14 @@ pub enum Error {
     #[cfg(guest_arch = "aarch64")]
     #[error("UEFI boot with GICv2 is not supported")]
     GicV2NotSupported,
+    #[cfg(guest_arch = "x86_64")]
+    #[error("invalid UEFI timer configuration: {0}")]
+    TimerConfiguration(&'static str),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("unenlightened X64 UEFI requires backend-reported TSC and local APIC frequencies")]
+    TimerClocksUnavailable,
+    #[error("loader-supplied timers require X64 firmware interface major 2, minor 1 or newer")]
+    TimerInterface,
 }
 
 pub struct UefiLoadSettings {
@@ -76,6 +84,58 @@ pub struct UefiLoadSettings {
     pub disable_sha1_pcr: bool,
     /// Continue loading firmware with malformed or incompatible version information.
     pub force_firmware_version: bool,
+}
+
+#[cfg(guest_arch = "x86_64")]
+fn timer_information(
+    hv: bool,
+    frequencies: Option<virt::x86::ClockFrequencies>,
+) -> Result<Option<config::X64TimerInformation>, Error> {
+    if hv {
+        return Ok(None);
+    }
+    let virt::x86::ClockFrequencies { tsc_hz, apic_hz } =
+        frequencies.ok_or(Error::TimerClocksUnavailable)?;
+    let apic_frequency = u32::try_from(apic_hz)
+        .map_err(|_| Error::TimerConfiguration("local APIC frequency must fit in 32 bits"))?;
+    if tsc_hz < 10_000_000 || apic_frequency == 0 {
+        return Err(Error::TimerConfiguration(
+            "TSC frequency must be at least 10 MHz and APIC frequency must be nonzero",
+        ));
+    }
+    // Firmware converts TSC to 100 ns units using an integer divisor.
+    // Quantize only its input, not the actual guest clock or backend caps.
+    let tsc_frequency = tsc_hz
+        .checked_add(5_000_000)
+        .ok_or(Error::TimerConfiguration(
+            "rounded TSC frequency exceeds 64 bits",
+        ))?
+        / 10_000_000
+        * 10_000_000;
+    if tsc_frequency != tsc_hz {
+        tracing::debug!(
+            tsc_hz,
+            tsc_frequency,
+            "rounded TSC frequency for UEFI timers"
+        );
+    }
+    Ok(Some(config::X64TimerInformation {
+        tsc_frequency,
+        apic_frequency,
+        reserved: 0,
+    }))
+}
+
+fn check_timer_interface(image: &[u8]) -> Result<(), Error> {
+    let version = loader::uefi::firmware_version::find_in_firmware_image(image)
+        .map_err(Error::FirmwareVersion)?;
+    if cfg!(guest_arch = "x86_64")
+        && version.is_some_and(|v| v.interface_version_major == 2 && v.interface_version_minor >= 1)
+    {
+        Ok(())
+    } else {
+        Err(Error::TimerInterface)
+    }
 }
 
 const FIRMWARE_INTERFACE_MINIMUM_MAJOR: u16 = 1;
@@ -165,11 +225,12 @@ fn check_firmware_version(image: &[u8], force: bool) -> Result<(), Error> {
 /// All inputs needed by [`load_uefi`].
 pub struct LoadUefiParams<'a> {
     pub firmware: &'a std::fs::File,
+    pub caps: &'a virt::PartitionCapabilities,
     pub gm: &'a GuestMemory,
     pub processor_topology: &'a ProcessorTopology,
     pub mem_layout: &'a MemoryLayout,
     pub pcie_host_bridges: &'a [PcieHostBridge],
-    pub pcie_hotplug_slot: Option<acpi::ssdt::PcieHotplugSlot>,
+    pub pcie_hotplug_slots: &'a [acpi::ssdt::PcieHotplugSlot],
     pub settings: UefiLoadSettings,
     pub chipset_mmio: &'a ChipsetMmioRanges,
     pub acpi_tables: &'a [&'a [u8]],
@@ -179,15 +240,24 @@ pub struct LoadUefiParams<'a> {
 pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     let LoadUefiParams {
         firmware,
+        caps,
         gm,
         processor_topology,
         mem_layout,
         pcie_host_bridges,
-        pcie_hotplug_slot,
+        pcie_hotplug_slots,
         ref settings,
         chipset_mmio,
         acpi_tables,
     } = *params;
+
+    #[cfg(guest_arch = "x86_64")]
+    let timer = timer_information(settings.hv, caps.clock_frequencies)?;
+    #[cfg(guest_arch = "aarch64")]
+    let timer = {
+        let _ = caps;
+        None::<config::X64TimerInformation>
+    };
 
     let mut loaded_image;
     let mut firmware = firmware;
@@ -201,6 +271,9 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     };
 
     check_firmware_version(image, settings.force_firmware_version)?;
+    if timer.is_some() {
+        check_timer_interface(image)?;
+    }
 
     let mut entropy = [0; 64];
     getrandom::fill(&mut entropy).expect("rng failure");
@@ -251,6 +324,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         .with_vmbus_disabled(!settings.vmbus)
         .with_pci_resources_pre_assigned(true)
         .with_force_dma_bounce_enabled(settings.force_dma_bounce)
+        .with_hv_disabled(!settings.hv)
         .with_disable_sha1_pcr(settings.disable_sha1_pcr);
 
     let mut cfg = config::Blob::new();
@@ -282,6 +356,10 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     })
     .add(&flags);
 
+    if let Some(timer) = timer {
+        cfg.add(&timer);
+    }
+
     // Emit the SMBIOS configuration: the system UUID (as the VM's `BiosGuid`)
     // plus any overridden Type 1 strings. Rejects overrides the firmware can't
     // honor.
@@ -310,7 +388,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     if !pcie_host_bridges.is_empty() {
         let pcie_tables = vmm_core::acpi_builder::build_pcie_acpi_tables_with_hotplug(
             pcie_host_bridges,
-            pcie_hotplug_slot,
+            pcie_hotplug_slots,
         )
         .map_err(Error::PcieAcpi)?;
         cfg.add_raw(config::BlobStructureType::AcpiTable, &pcie_tables.ssdt);
@@ -435,6 +513,108 @@ mod tests {
     use uefi_specs::hyperv::firmware_version;
     use uefi_specs::uefi::firmware_volume;
 
+    #[test]
+    #[cfg(guest_arch = "x86_64")]
+    fn timer_information_uses_backend_clocks_only_for_unenlightened_x64() {
+        use zerocopy::FromBytes;
+
+        assert!(timer_information(true, None).unwrap().is_none());
+        assert!(matches!(
+            timer_information(false, None),
+            Err(Error::TimerClocksUnavailable)
+        ));
+        let frequencies = virt::x86::ClockFrequencies {
+            tsc_hz: 1_000_000_000,
+            apic_hz: 100_000_000,
+        };
+        assert!(
+            timer_information(true, Some(frequencies))
+                .unwrap()
+                .is_none()
+        );
+        for (tsc_hz, apic_hz) in [
+            (0, 1),
+            (9_999_999, 1),
+            (u64::MAX, 1),
+            (1_000_000_000, 0),
+            (1_000_000_000, u64::from(u32::MAX) + 1),
+        ] {
+            assert!(matches!(
+                timer_information(false, Some(virt::x86::ClockFrequencies { tsc_hz, apic_hz })),
+                Err(Error::TimerConfiguration(_))
+            ));
+        }
+        for (tsc, rounded_tsc, apic) in [
+            (2_400_000_000, 2_400_000_000, 100_000_000),
+            (3_000_000_000, 3_000_000_000, 1_000_000_000),
+            (2_444_999_999, 2_440_000_000, 1_000_000_000),
+            (2_445_000_000, 2_450_000_000, 1_000_000_000),
+            (2_445_428_000, 2_450_000_000, 1_000_000_000),
+            (10_000_001, 10_000_000, 1),
+        ] {
+            let info = timer_information(
+                false,
+                Some(virt::x86::ClockFrequencies {
+                    tsc_hz: tsc,
+                    apic_hz: apic,
+                }),
+            )
+            .unwrap()
+            .unwrap();
+            let mut blob = config::Blob::new();
+            blob.add(&config::Flags::new().with_hv_disabled(true));
+            blob.add(&info);
+            let bytes = blob.complete();
+            let (header, rest) = config::Header::read_from_prefix(&bytes[16..]).unwrap();
+            assert_eq!(
+                header.structure_type,
+                config::BlobStructureType::Flags as u32
+            );
+            assert_eq!(header.length, 16);
+            let (flags, rest) = config::Flags::read_from_prefix(rest).unwrap();
+            assert!(flags.hv_disabled());
+            assert!(!flags.tpm_large_buffers_enabled());
+            assert_eq!(flags.as_bytes(), &(1u64 << 35).to_le_bytes());
+            let (header, rest) = config::Header::read_from_prefix(rest).unwrap();
+            assert_eq!(
+                header.structure_type,
+                config::BlobStructureType::X64TimerInformation as u32
+            );
+            assert_eq!(header.length, 24);
+            let (decoded, _) = config::X64TimerInformation::read_from_prefix(rest).unwrap();
+            assert_eq!(decoded.tsc_frequency, rounded_tsc);
+            assert_eq!(u64::from(decoded.apic_frequency), apic);
+            assert_eq!(decoded.reserved, 0);
+        }
+    }
+
+    #[test]
+    fn timer_profile_requires_an_advertised_interface() {
+        for interface in [None, Some((1, 0)), Some((2, 0)), Some((3, 1))] {
+            let image = firmware_image(interface);
+            assert!(check_firmware_version(&image, true).is_ok());
+            assert!(matches!(
+                check_timer_interface(&image),
+                Err(Error::TimerInterface)
+            ));
+        }
+        for minor in [1, 2] {
+            for flags in [
+                0,
+                firmware_version::FLAG_DIRTY | firmware_version::FLAG_OFFICIAL,
+                0x8000_0000,
+            ] {
+                let result =
+                    check_timer_interface(&firmware_image_with_flags(Some((2, minor)), flags));
+                if cfg!(guest_arch = "x86_64") {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(Error::TimerInterface)));
+                }
+            }
+        }
+    }
+
     const FIRMWARE_VOLUME_OFFSET: usize = cfg_select! {
         guest_arch = "x86_64" => 0,
         guest_arch = "aarch64" => 0x1000,
@@ -446,6 +626,10 @@ mod tests {
     }
 
     fn firmware_image(interface: Option<(u16, u16)>) -> Vec<u8> {
+        firmware_image_with_flags(interface, 0)
+    }
+
+    fn firmware_image_with_flags(interface: Option<(u16, u16)>, flags: u32) -> Vec<u8> {
         let mut image = vec![0; FIRMWARE_VOLUME_OFFSET];
         let mut fv = vec![0xff; 0x1000];
         let fv_length = fv.len() as u64;
@@ -460,6 +644,7 @@ mod tests {
             record[0..4].copy_from_slice(firmware_version::SIGNATURE);
             record[4..6].copy_from_slice(&firmware_version::STRUCT_VERSION.to_le_bytes());
             record[6..8].copy_from_slice(&(firmware_version::HEADER_SIZE as u16).to_le_bytes());
+            record[8..12].copy_from_slice(&flags.to_le_bytes());
             record[12..14].copy_from_slice(&major.to_le_bytes());
             record[14..16].copy_from_slice(&minor.to_le_bytes());
             record[16] = 0;

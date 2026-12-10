@@ -139,7 +139,7 @@ impl CacheInvalidation {
     /// Call again after preparing newly accessible backing or permissions.
     pub fn invalidate(&self) {
         self.generation
-            .fetch_update(Ordering::Release, Ordering::Relaxed, |generation| {
+            .try_update(Ordering::Release, Ordering::Relaxed, |generation| {
                 generation.checked_add(GENERATION_STEP)
             })
             .expect("guest memory cache generation exhausted");

@@ -62,7 +62,8 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("kernel command line is too long")]
 struct CommandLineTooLong;
 
 impl From<core::fmt::Error> for CommandLineTooLong {
@@ -384,9 +385,10 @@ mod x86_boot {
         Ok(())
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, thiserror::Error)]
     pub enum BuildE820MapError {
         /// Out of e820 entries.
+        #[error("out of e820 entries")]
         OutOfE820Entries,
     }
 

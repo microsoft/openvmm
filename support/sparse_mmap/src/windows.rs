@@ -350,6 +350,13 @@ pub use std::os::windows::io::AsHandle as AsMappableRef;
 /// On Windows, this is a section handle. On Linux, it is a file descriptor.
 pub type MappableRef<'a> = BorrowedHandle<'a>;
 
+/// Creates a new mappable (a section) from a file.
+///
+/// The section does not keep a handle to `file` open. If the file is
+/// delete-on-close closing its last handle while no view of the section is
+/// mapped lets NTFS truncate it, and views mapped afterwards read zeros. Keep
+/// the file open until a view is mapped (a mapped view blocks the truncation),
+/// or until the section is no longer needed.
 pub fn new_mappable_from_file(
     file: &std::fs::File,
     writable: bool,
@@ -1130,7 +1137,7 @@ impl Drop for SparseMapping {
 /// Allocates a mappable shared memory object of `size` bytes.
 ///
 /// `name` is used for debugging on Linux; ignored on Windows.
-pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<OwnedHandle> {
+pub fn alloc_shared_memory(size: usize, _name: &str) -> io::Result<Mappable> {
     // SAFETY: calling according to API
     unsafe {
         let h = CreateFileMappingW(
@@ -1164,7 +1171,7 @@ pub fn alloc_shared_memory_hugetlb(
     _name: &str,
     hugepage_size: Option<usize>,
     numa_node: Option<u32>,
-) -> io::Result<OwnedHandle> {
+) -> io::Result<Mappable> {
     // SAFETY: no preconditions.
     let large_page_minimum = unsafe { GetLargePageMinimum() };
     if large_page_minimum == 0 {

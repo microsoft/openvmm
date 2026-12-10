@@ -43,12 +43,48 @@ pub struct VhostUserSocket {
     socket: parking_lot::Mutex<PolledSocket<UnixStream>>,
 }
 
+/// A message whose first bytes and attached descriptors have been received.
+///
+/// Complete it before starting another receive on the same socket.
+pub struct IncomingMessage {
+    header: [u8; size_of::<VhostUserMsgHeader>()],
+    header_bytes: usize,
+    fds: Vec<OwnedFd>,
+}
+
+impl IncomingMessage {
+    /// Finish receiving this message. Cancellation can discard a partial frame.
+    pub async fn complete(
+        mut self,
+        socket: &VhostUserSocket,
+        receiver: &mut ScmReceiver,
+    ) -> Result<(VhostUserMsgHeader, Vec<u8>, Vec<OwnedFd>), SocketError> {
+        socket
+            .recv_exact_no_fds(receiver, &mut self.header[self.header_bytes..])
+            .await?;
+        let header = VhostUserMsgHeader::read_from_bytes(&self.header)
+            .expect("header is exactly the right size");
+        if header.size > MAX_PAYLOAD_SIZE {
+            return Err(SocketError::PayloadTooLarge(header.size));
+        }
+        let mut payload = vec![0; header.size as usize];
+        socket.recv_exact_no_fds(receiver, &mut payload).await?;
+        Ok((header, payload, self.fds))
+    }
+}
+
 impl VhostUserSocket {
     /// Wrap a connected `UnixStream` in an async vhost-user socket.
     pub fn new(socket: PolledSocket<UnixStream>) -> Self {
         Self {
             socket: parking_lot::Mutex::new(socket),
         }
+    }
+
+    /// Duplicate the socket for a separate hangup-only poll registration.
+    /// The observer must not consume any protocol data.
+    pub fn clone_for_hangup(&self) -> io::Result<UnixStream> {
+        self.socket.lock().get().try_clone()
     }
 
     /// Receive a vhost-user message (header + payload + optional fds).
@@ -61,30 +97,54 @@ impl VhostUserSocket {
         &self,
         receiver: &mut ScmReceiver,
     ) -> Result<(VhostUserMsgHeader, Vec<u8>, Vec<OwnedFd>), SocketError> {
-        // Read header + ancillary data (fds come with the first recvmsg).
-        let mut hdr_buf = [0u8; size_of::<VhostUserMsgHeader>()];
+        self.recv_message_start(receiver)
+            .await?
+            .complete(self, receiver)
+            .await
+    }
+
+    /// Receive the first bytes of a message with its attached descriptors.
+    ///
+    /// Unlike a complete message receive, cancelling this future while it is
+    /// pending consumes no bytes or descriptors. After it completes, finish the
+    /// returned message before servicing operations that require a frame boundary.
+    pub async fn recv_message_start(
+        &self,
+        receiver: &mut ScmReceiver,
+    ) -> Result<IncomingMessage, SocketError> {
+        let mut header = [0; size_of::<VhostUserMsgHeader>()];
         let mut fds = Vec::new();
-        let n = self.recv_exact(receiver, &mut hdr_buf, &mut fds).await?;
-        if n == 0 {
+        let header_bytes = self.recv_raw(receiver, &mut header, Some(&mut fds)).await?;
+        if header_bytes == 0 {
             return Err(SocketError::Closed);
         }
+        Ok(IncomingMessage {
+            header,
+            header_bytes,
+            fds,
+        })
+    }
 
-        let hdr = VhostUserMsgHeader::read_from_bytes(&hdr_buf)
-            .expect("hdr_buf is exactly the right size");
-
-        // Read payload if any.
-        let payload = if hdr.size > 0 {
-            if hdr.size > MAX_PAYLOAD_SIZE {
-                return Err(SocketError::PayloadTooLarge(hdr.size));
-            }
-            let mut payload = vec![0u8; hdr.size as usize];
-            self.recv_exact_no_fds(receiver, &mut payload).await?;
-            payload
-        } else {
-            Vec::new()
+    /// Try the first receive immediately, without waiting for readiness dispatch.
+    ///
+    /// `None` means there are no unread bytes. If a frame has started, its
+    /// completion may still need to wait for more bytes.
+    pub fn try_recv_message_start(
+        &self,
+        receiver: &mut ScmReceiver,
+    ) -> Result<Option<IncomingMessage>, SocketError> {
+        let mut header = [0; size_of::<VhostUserMsgHeader>()];
+        let header_bytes = match receiver.recv(self.socket.lock().get().as_fd(), &mut header) {
+            Ok(0) => return Err(SocketError::Closed),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
-
-        Ok((hdr, payload, fds))
+        Ok(Some(IncomingMessage {
+            header,
+            header_bytes,
+            fds: receiver.drain().collect(),
+        }))
     }
 
     /// Send a vhost-user message (header + payload + optional fds).
@@ -97,33 +157,6 @@ impl VhostUserSocket {
         let hdr_bytes = header.as_bytes();
         let mut iov = [IoSlice::new(hdr_bytes), IoSlice::new(payload)];
         self.send_with_fds(&mut iov, fds).await
-    }
-
-    /// Receive exactly `buf.len()` bytes, collecting any fds from the first recvmsg.
-    async fn recv_exact(
-        &self,
-        receiver: &mut ScmReceiver,
-        buf: &mut [u8],
-        fds: &mut Vec<OwnedFd>,
-    ) -> Result<usize, SocketError> {
-        let mut read = 0;
-        while read < buf.len() {
-            let n = self
-                .recv_raw(
-                    receiver,
-                    &mut buf[read..],
-                    if read == 0 { Some(fds) } else { None },
-                )
-                .await?;
-            if n == 0 {
-                if read == 0 {
-                    return Ok(0);
-                }
-                return Err(SocketError::Closed);
-            }
-            read += n;
-        }
-        Ok(read)
     }
 
     /// Receive exactly `buf.len()` bytes, ignoring any ancillary data.
