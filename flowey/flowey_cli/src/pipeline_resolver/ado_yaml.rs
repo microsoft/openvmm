@@ -308,10 +308,14 @@ echo "$(FLOWEY_TEMP_DIR)/work" | {var_db_insert_working_dir}
         })?;
 
         // import pipeline vars being used by the job into flowey
-        for ResolvedJobUseParameter {
-            flowey_var,
-            pipeline_param_idx,
-        } in parameters_used
+        let mut flowey_bootstrap_env = serde_yaml::Mapping::new();
+        for (
+            idx,
+            ResolvedJobUseParameter {
+                flowey_var,
+                pipeline_param_idx,
+            },
+        ) in parameters_used.iter().enumerate()
         {
             let is_string = matches!(
                 parameters[*pipeline_param_idx],
@@ -323,26 +327,26 @@ echo "$(FLOWEY_TEMP_DIR)/work" | {var_db_insert_working_dir}
             );
 
             let name = parameters[*pipeline_param_idx].name();
+            let env_var = format!("FLOWEY_PARAM_{idx}");
+            flowey_bootstrap_env.insert(
+                env_var.clone().into(),
+                format!("${{{{ parameters.{name} }}}}").into(),
+            );
 
-            // ADO resolves bools as `True` and `False`, _sigh_
-            let with_lowercase = if is_bool {
-                r#" | tr '[:upper:]' '[:lower:]'"#
+            if is_bool {
+                // ADO resolves bools as `True` and `False`, _sigh_
+                let var_db_inject_cmd = bootstrap_bash_var_db_inject(flowey_var, false);
+                writeln!(
+                    flowey_bootstrap_bash,
+                    r#"printf '%s' "${env_var}" | tr '[:upper:]' '[:lower:]' | {var_db_inject_cmd}"#,
+                )?;
             } else {
-                ""
-            };
-
-            let var_db_inject_cmd = bootstrap_bash_var_db_inject(flowey_var, is_string);
-
-            let cmd = format!(
-                r#"
-cat <<'EOF'{with_lowercase} | {var_db_inject_cmd}
-${{{{ parameters.{name} }}}}
-EOF
-"#
-            )
-            .trim()
-            .to_string();
-            writeln!(flowey_bootstrap_bash, "{}", cmd)?;
+                let var_db_inject_cmd = var_db
+                    .update_from_env(flowey_var, &env_var, false)
+                    .raw_string(is_string)
+                    .to_string();
+                writeln!(flowey_bootstrap_bash, "{var_db_inject_cmd}")?;
+            }
         }
 
         // next, emit ado steps to create dirs for artifacts which will be
@@ -450,6 +454,9 @@ EOF
                 serde_yaml::Value::String(flowey_bootstrap_bash),
             );
             map.insert("displayName".into(), "🌼🛫 Initialize job".into());
+            if !flowey_bootstrap_env.is_empty() {
+                map.insert("env".into(), flowey_bootstrap_env.into());
+            }
             map.into()
         });
 
@@ -1003,24 +1010,16 @@ pub(crate) fn resolve_flow_as_ado_yaml_steps(
                 }
 
                 for (ado_var, rust_var, is_secret) in ado_to_rust {
+                    let env_var = bash_commands.push_env(format!("$({ado_var})"));
+
                     // flowey considers all ADO vars to be typed as raw strings
                     let write_rust_var = var_db
-                        .update_from_stdin(&rust_var, is_secret)
+                        .update_from_env(&rust_var, &env_var, is_secret)
                         .raw_string(true)
                         .condvar(condvar.as_deref())
                         .env_source(Some(&ado_var));
 
-                    let cmd = format!(
-                        r#"
-{write_rust_var} <<'EOF'
-$({ado_var})
-EOF
-"#
-                    )
-                    .trim()
-                    .to_string();
-
-                    bash_commands.push_minor(cmd);
+                    bash_commands.push_minor(write_rust_var.to_string());
                 }
             }
             Step::GitHubYaml { label, .. } => {
