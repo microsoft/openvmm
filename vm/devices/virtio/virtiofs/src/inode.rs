@@ -9,6 +9,8 @@ use lx::LxString;
 use lxutil::LxCreateOptions;
 use lxutil::LxVolume;
 use lxutil::PathBufExt;
+use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 use parking_lot::RwLock;
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -100,6 +102,11 @@ pub(crate) enum DedupKey {
 pub struct VirtioFsInode {
     pub(crate) volume: Arc<VirtioFsVolume>,
     path: RwLock<PathBuf>,
+    /// Serializes writes and attribute updates on this inode across open
+    /// handles and hard-link aliases so multi-step metadata emulation (such as
+    /// Windows `FUSE_HANDLE_KILLPRIV` clearing `S_ISUID`/`S_ISGID` on write)
+    /// cannot race with concurrent `set_attr` calls.
+    attr_lock: Mutex<()>,
     lookup_count: AtomicU64,
     inode_nr: lx::ino_t,
     file_type: lx::mode_t,
@@ -122,11 +129,18 @@ impl VirtioFsInode {
         Self {
             volume,
             path: RwLock::new(path),
+            attr_lock: Mutex::new(()),
             lookup_count: AtomicU64::new(1),
             inode_nr: stat.inode_nr,
             file_type: stat.mode & lx::S_IFMT,
             guest_inode_nr,
         }
+    }
+
+    /// Acquires the per-inode lock that serializes writes and attribute
+    /// updates across open handles and hard-link aliases.
+    pub(crate) fn lock_attr(&self) -> MutexGuard<'_, ()> {
+        self.attr_lock.lock()
     }
 
     /// Return the files inode number as reported by the underlying file system.
@@ -257,6 +271,7 @@ impl VirtioFsInode {
         // Because FUSE_HANDLE_KILLPRIV is set, set-user-ID and set-group-ID must be cleared
         // depending on the attributes being set. Lxutil takes care of that on Windows (and Linux
         // does it naturally).
+        let _guard = self.lock_attr();
         let stat = self.volume.set_attr_stat(&*self.get_path(), attr)?;
         Ok(self.attr_from_stat(&stat))
     }
