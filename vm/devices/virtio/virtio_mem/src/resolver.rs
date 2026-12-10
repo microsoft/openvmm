@@ -28,12 +28,19 @@ impl AsyncResolveResource<VirtioDeviceHandle, VirtioMemHandle> for VirtioMemReso
         resource: VirtioMemHandle,
         input: VirtioResolveInput<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        Ok(crate::Device::new(
+        let (target, receiver) = mesh::channel();
+        let mut device = crate::Device::new(
             input.driver_source,
             input.control.clone(),
-            resolver.resolve(resource.memory, ()).await?,
+            resolver
+                .resolve(
+                    resource.memory,
+                    vmcore::ram_control::RamControlInput { target },
+                )
+                .await?,
         )
-        .await?
-        .into())
+        .await?;
+        device.start_target_control(receiver);
+        Ok(device.into())
     }
 }

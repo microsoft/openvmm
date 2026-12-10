@@ -421,15 +421,23 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
     use virtio_resources::mem::VirtioMemHandle;
     use vm_resource::kind::RamControlHandleKind;
     use vm_resource::{IntoResource, PlatformResource, ResolveResource, ResourceResolver};
-    struct TestRamResolver(Arc<dyn RamControl>);
+    struct TestRamResolver {
+        memory: Arc<dyn RamControl>,
+        target: Arc<Mutex<Option<mesh::Sender<RamTargetRequest>>>>,
+    }
 
     impl ResolveResource<RamControlHandleKind, PlatformResource> for TestRamResolver {
         type Output = ResolvedRamControl;
         type Error = std::convert::Infallible;
 
-        fn resolve(&self, _: PlatformResource, (): ()) -> Result<Self::Output, Self::Error> {
+        fn resolve(
+            &self,
+            _: PlatformResource,
+            input: vmcore::ram_control::RamControlInput,
+        ) -> Result<Self::Output, Self::Error> {
+            *self.target.lock() = Some(input.target);
             Ok(ResolvedRamControl {
-                control: self.0.clone(),
+                control: self.memory.clone(),
                 max_plugged_size: 2 * BLOCK,
                 proximity_domain: Some(3),
             })
@@ -459,7 +467,11 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
             .await
             .is_err()
     );
-    resolver.add_resolver(TestRamResolver(ram_control(&manager, BASE)));
+    let target = Arc::new(Mutex::new(None));
+    resolver.add_resolver(TestRamResolver {
+        memory: ram_control(&manager, BASE),
+        target: target.clone(),
+    });
     let mut device = resolver
         .resolve(
             resource(),
@@ -478,6 +490,30 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
     assert_ne!(
         device.0.traits().device_features.device_specific_low() & ACPI_PXM,
         0
+    );
+    use mesh::rpc::RpcSend;
+    let target = target.lock().clone().unwrap();
+    target
+        .call_failable(RamTargetRequest::Set, BLOCK)
+        .await
+        .unwrap();
+    let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
+    assert_eq!(state.requested_size, BLOCK);
+    assert_eq!(state.plugged_size, Some(0));
+    assert!(state.failure.is_none());
+    assert!(
+        target
+            .call_failable(RamTargetRequest::Set, 1)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        target
+            .call(RamTargetRequest::Query, ())
+            .await
+            .unwrap()
+            .requested_size,
+        BLOCK
     );
     inspect::update(
         "worker/requested_size",
@@ -1146,10 +1182,22 @@ async fn backing_failure_reports_error_and_preserves_last_config_snapshot(driver
     .await
     .unwrap();
     let control = virtio::RemoteDeviceControl::new(device.config.policy.lock().control.clone());
+    let (target, receiver) = mesh::channel();
+    device.start_target_control(receiver);
     assert_eq!(config_u64(&mut device, 40).await, BLOCK);
     let error = device.set_requested_size(0).unwrap_err().to_string();
     assert!(error.contains("recreate the VM"));
     assert!(error.contains("test backing failure"));
+    use mesh::rpc::RpcSend;
+    let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
+    assert_eq!(state.plugged_size, None);
+    assert!(state.failure.unwrap().contains("test backing failure"));
+    assert!(
+        target
+            .call_failable(RamTargetRequest::Set, 0)
+            .await
+            .is_err()
+    );
     assert!(matches!(
         control_request(&control),
         std::task::Poll::Ready(virtio::DeviceControlRequest::NeedsReset)

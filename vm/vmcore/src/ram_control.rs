@@ -39,7 +39,33 @@ pub enum RamError {
 }
 
 impl CanResolveTo<ResolvedRamControl> for RamControlHandleKind {
-    type Input<'a> = ();
+    type Input<'a> = RamControlInput;
+}
+
+/// Device endpoint for applying a dynamic-memory target in bytes.
+pub struct RamControlInput {
+    /// Acknowledges target acceptance, not guest convergence.
+    pub target: mesh::Sender<RamTargetRequest>,
+}
+
+/// Host management requests handled by a dynamic-memory device.
+#[derive(MeshPayload)]
+pub enum RamTargetRequest {
+    /// Changes the dynamic target in bytes.
+    Set(mesh::rpc::FailableRpc<u64, ()>),
+    /// Samples target and backing state.
+    Query(mesh::rpc::Rpc<(), RamTargetState>),
+}
+
+/// Dynamic target and authoritative backing observation.
+#[derive(MeshPayload)]
+pub struct RamTargetState {
+    /// Host-accepted dynamic target in bytes.
+    pub requested_size: u64,
+    /// Absent if the backing cannot be queried reliably.
+    pub plugged_size: Option<u64>,
+    /// Terminal backing failure, if any.
+    pub failure: Option<String>,
 }
 
 /// Runtime result of resolving a dynamic RAM resource.

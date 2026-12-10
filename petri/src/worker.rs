@@ -32,7 +32,10 @@ impl Worker {
         let (notify_send, notify_recv) = mesh::channel();
 
         cfg.virtio_devices
-            .extend(openvmm_helpers::config::virtio_mem_devices(&cfg.numa)?);
+            .extend(openvmm_helpers::config::dynamic_memory_devices(
+                cfg.dynamic_memory,
+                &cfg.numa,
+            )?);
         let params = VmWorkerParameters {
             hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
             cfg,
@@ -68,6 +71,19 @@ impl Worker {
     pub(crate) async fn reset(&self) -> anyhow::Result<()> {
         self.rpc.call(VmRpc::Reset, ()).await??;
         Ok(())
+    }
+
+    pub(crate) async fn resize_ram(&self, node: u32, memory_bytes: u64) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::ResizeRam, (node, memory_bytes))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn query_memory(
+        &self,
+    ) -> anyhow::Result<Vec<openvmm_defs::rpc::NodeMemoryState>> {
+        Ok(self.rpc.call_failable(VmRpc::QueryMemory, ()).await?)
     }
 
     pub(crate) async fn dump_state(&self, path: &std::path::Path) -> anyhow::Result<()> {

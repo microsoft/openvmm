@@ -695,6 +695,7 @@ impl PetriVmConfigOpenVmm {
         }
 
         let config = Config {
+            dynamic_memory: None,
             // Firmware
             load_mode,
             firmware_event_send: Some(firmware_event_send),

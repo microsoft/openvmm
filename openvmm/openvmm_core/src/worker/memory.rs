@@ -13,18 +13,23 @@ use membacking::Mappable;
 use membacking::RamBackingRequest;
 use memory_range::MemoryRange;
 use mesh::MeshPayload;
+use mesh::rpc::{FailableRpc, RpcSend};
+use openvmm_defs::config::DynamicMemoryTechnology;
 use openvmm_defs::config::HypervisorConfig;
 use openvmm_defs::config::LinuxDirectBootMode;
 use openvmm_defs::config::LoadMode;
 use openvmm_defs::config::MemoryConfig;
 use openvmm_defs::config::NumaRamControlHandle;
 use openvmm_defs::config::NumaTopology;
+use openvmm_defs::rpc::NodeMemoryState;
 use openvmm_defs::worker::GuestRamSource;
-use vm_resource::ResolveResource;
+use pal_async::task::{Spawn, Task};
+use vm_resource::AsyncResolveResource;
+use vm_resource::ResourceResolver;
 use vm_resource::kind::RamControlHandleKind;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::memory::MemoryRangeWithNode;
-use vmcore::ram_control::ResolvedRamControl;
+use vmcore::ram_control::{RamTargetRequest, ResolvedRamControl};
 
 const RAM_PLUG_GRANULE: u64 = 2 * 1024 * 1024;
 const LINUX_HOTPLUG_ALIGNMENT: u64 = 128 * 1024 * 1024;
@@ -44,22 +49,135 @@ pub(super) struct RamPlan<'a> {
 pub(super) struct BuiltMemory {
     pub manager: GuestMemoryManager,
     pub ram_control: Option<NumaRamControlResolver>,
+    pub resize: Option<RamResize>,
+}
+
+#[derive(MeshPayload)]
+enum RamManagementRequest {
+    Register(FailableRpc<(u32, mesh::Sender<RamTargetRequest>), ()>),
+    Resize(FailableRpc<(u32, u64), ()>),
+    Query(FailableRpc<(), Vec<NodeMemoryState>>),
+}
+
+pub(super) struct RamResize {
+    sender: mesh::Sender<RamManagementRequest>,
+    _task: Task<()>,
+}
+
+impl RamResize {
+    fn new(numa: &NumaTopology, driver: &impl Spawn) -> Self {
+        let mut nodes: Vec<_> = numa
+            .nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.mem.map_or(0, |memory| memory.mem_size),
+                    node.mem
+                        .map_or(0, |memory| memory.max_mem_size.unwrap_or(memory.mem_size)),
+                    None,
+                )
+            })
+            .collect();
+        let (sender, mut receiver) = mesh::channel();
+        let task = driver.spawn("ram-management", async move {
+            while let Ok(request) = receiver.recv().await {
+                match request {
+                    RamManagementRequest::Register(rpc) => rpc.handle_failable_sync(|(vnode, target)| {
+                        let (_, _, endpoint) = nodes.get_mut(vnode as usize).context("unknown NUMA node")?;
+                        anyhow::ensure!(endpoint.is_none(), "NUMA node already has a memory target controller");
+                        *endpoint = Some(target);
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                    RamManagementRequest::Resize(rpc) => {
+                        rpc.handle_failable(async |(vnode, size)| {
+                            let (floor, _, endpoint) = nodes.get(vnode as usize).context("unknown NUMA node")?;
+                            let endpoint = endpoint.as_ref().context("NUMA node has no dynamic-memory controller")?;
+                            let target = size.checked_sub(*floor).context("RAM target is below node startup memory")?;
+                            endpoint.call_failable(RamTargetRequest::Set, target).await?;
+                            Ok::<_, anyhow::Error>(())
+                        }).await;
+                    }
+                    RamManagementRequest::Query(rpc) => {
+                        rpc.handle_failable(async |()| {
+                            let mut result = Vec::new();
+                            for (vnode, (startup, maximum, endpoint)) in nodes.iter().enumerate() {
+                                let state = match endpoint {
+                                    Some(endpoint) => {
+                                        let state = endpoint.call(RamTargetRequest::Query, ()).await?;
+                                        NodeMemoryState {
+                                            node: vnode as u32,
+                                            startup_bytes: *startup,
+                                            maximum_bytes: *maximum,
+                                            requested_bytes: startup + state.requested_size,
+                                            plugged_bytes: state.plugged_size.map(|size| startup + size),
+                                            failure: state.failure,
+                                        }
+                                    }
+                                    None => {
+                                        anyhow::ensure!(startup == maximum, "NUMA node {vnode} dynamic-memory controller is not initialized");
+                                        NodeMemoryState {
+                                        node: vnode as u32,
+                                        startup_bytes: *startup,
+                                        maximum_bytes: *maximum,
+                                        requested_bytes: *startup,
+                                        plugged_bytes: Some(*startup),
+                                        failure: None,
+                                        }
+                                    },
+                                };
+                                result.push(state);
+                            }
+                            Ok::<_, anyhow::Error>(result)
+                        }).await;
+                    }
+                }
+            }
+        });
+        Self {
+            sender,
+            _task: task,
+        }
+    }
+
+    pub async fn resize(&self, vnode: u32, size: u64) -> anyhow::Result<()> {
+        self.sender
+            .call_failable(RamManagementRequest::Resize, (vnode, size))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn query(&self) -> anyhow::Result<Vec<NodeMemoryState>> {
+        Ok(self
+            .sender
+            .call_failable(RamManagementRequest::Query, ())
+            .await?)
+    }
+}
+
+pub(super) fn fixed_memory_state(numa: &NumaTopology) -> Vec<NodeMemoryState> {
+    numa.nodes
+        .iter()
+        .enumerate()
+        .map(|(node, config)| {
+            let size = config.mem.map_or(0, |memory| memory.mem_size);
+            NodeMemoryState {
+                node: node as u32,
+                startup_bytes: size,
+                maximum_bytes: size,
+                requested_bytes: size,
+                plugged_bytes: Some(size),
+                failure: None,
+            }
+        })
+        .collect()
 }
 
 impl<'a> RamPlan<'a> {
-    pub fn new(
+    fn new(
         numa: &'a NumaTopology,
-        hypervisor: &HypervisorConfig,
-        load_mode: &LoadMode,
         guest_ram: Option<GuestRamSource>,
+        with_acpi: bool,
     ) -> anyhow::Result<Self> {
-        let with_acpi = matches!(
-            load_mode,
-            LoadMode::Linux {
-                boot_mode: LinuxDirectBootMode::Acpi,
-                ..
-            } | LoadMode::Uefi { .. }
-        );
         let mut windows = Vec::new();
         for (vnode, node) in numa.nodes.iter().enumerate() {
             let Some(memory) = node.mem else { continue };
@@ -72,22 +190,6 @@ impl<'a> RamPlan<'a> {
             if max_plugged_size == 0 {
                 continue;
             }
-            anyhow::ensure!(
-                hypervisor.with_isolation.is_none() && hypervisor.with_vtl2.is_none(),
-                "memory growth does not support isolation or VTL2"
-            );
-            anyhow::ensure!(
-                guest_ram.is_none(),
-                "memory growth does not support existing RAM files or restore"
-            );
-            anyhow::ensure!(
-                cfg!(target_os = "linux"),
-                "memory growth requires a Linux host"
-            );
-            anyhow::ensure!(
-                numa.nodes.len() == 1 || with_acpi,
-                "multi-node memory growth requires ACPI Linux direct boot or UEFI"
-            );
             anyhow::ensure!(
                 max_plugged_size.is_multiple_of(RAM_PLUG_GRANULE),
                 "node {vnode}: max minus size must be a multiple of {RAM_PLUG_GRANULE} bytes"
@@ -114,7 +216,58 @@ impl<'a> RamPlan<'a> {
             guest_ram,
         })
     }
+}
 
+pub(super) fn prepare<'a>(
+    numa: &'a NumaTopology,
+    technology: Option<DynamicMemoryTechnology>,
+    hypervisor: &HypervisorConfig,
+    load_mode: &LoadMode,
+    guest_ram: Option<GuestRamSource>,
+) -> anyhow::Result<RamPlan<'a>> {
+    let with_acpi = matches!(
+        load_mode,
+        LoadMode::Linux {
+            boot_mode: LinuxDirectBootMode::Acpi,
+            ..
+        } | LoadMode::Uefi { .. }
+    );
+    validate_configuration(numa, technology, hypervisor, with_acpi)?;
+    RamPlan::new(numa, guest_ram, with_acpi)
+}
+
+fn validate_configuration(
+    numa: &NumaTopology,
+    technology: Option<DynamicMemoryTechnology>,
+    hypervisor: &HypervisorConfig,
+    with_acpi: bool,
+) -> anyhow::Result<()> {
+    let has_growth = numa
+        .nodes
+        .iter()
+        .filter_map(|node| node.mem)
+        .any(|memory| memory.max_mem_size.is_some_and(|max| max > memory.mem_size));
+    if !has_growth {
+        return Ok(());
+    }
+    let technology =
+        technology.context("memory growth requires an explicit dynamic-memory technology")?;
+    match technology {
+        DynamicMemoryTechnology::VirtioMem => {
+            anyhow::ensure!(
+                hypervisor.with_isolation.is_none() && hypervisor.with_vtl2.is_none(),
+                "virtio-mem does not support isolation or VTL2"
+            );
+            anyhow::ensure!(
+                numa.nodes.len() == 1 || with_acpi,
+                "multi-node virtio-mem requires ACPI Linux direct boot or UEFI"
+            );
+        }
+    }
+    Ok(())
+}
+
+impl RamPlan<'_> {
     pub fn boot_ram_sizes(&self) -> Vec<u64> {
         self.numa
             .nodes
@@ -131,6 +284,7 @@ impl<'a> RamPlan<'a> {
         self,
         mut builder: GuestMemoryBuilder,
         layout: &MemoryLayout,
+        driver: &impl Spawn,
     ) -> anyhow::Result<BuiltMemory> {
         let Self {
             numa,
@@ -234,14 +388,20 @@ impl<'a> RamPlan<'a> {
             .build(max_addr)
             .await
             .context("failed to build guest memory")?;
-        let ram_control = manager.dynamic_ram().map(|client| NumaRamControlResolver {
-            client: client.clone(),
-            windows,
-            with_acpi,
-        });
+        let resize = manager.dynamic_ram().map(|_| RamResize::new(numa, driver));
+        let ram_control = manager
+            .dynamic_ram()
+            .zip(resize.as_ref())
+            .map(|(client, resize)| NumaRamControlResolver {
+                client: client.clone(),
+                windows,
+                with_acpi,
+                management: resize.sender.clone(),
+            });
         Ok(BuiltMemory {
             manager,
             ram_control,
+            resize,
         })
     }
 }
@@ -280,13 +440,20 @@ pub(super) struct NumaRamControlResolver {
     client: DynamicRamClient,
     windows: Vec<RamWindow>,
     with_acpi: bool,
+    management: mesh::Sender<RamManagementRequest>,
 }
 
-impl ResolveResource<RamControlHandleKind, NumaRamControlHandle> for NumaRamControlResolver {
+#[async_trait::async_trait]
+impl AsyncResolveResource<RamControlHandleKind, NumaRamControlHandle> for NumaRamControlResolver {
     type Output = ResolvedRamControl;
     type Error = anyhow::Error;
 
-    fn resolve(&self, resource: NumaRamControlHandle, (): ()) -> anyhow::Result<Self::Output> {
+    async fn resolve(
+        &self,
+        _: &ResourceResolver,
+        resource: NumaRamControlHandle,
+        input: <RamControlHandleKind as vm_resource::CanResolveTo<Self::Output>>::Input<'_>,
+    ) -> anyhow::Result<Self::Output> {
         let window = self
             .windows
             .iter()
@@ -297,6 +464,12 @@ impl ResolveResource<RamControlHandleKind, NumaRamControlHandle> for NumaRamCont
                     resource.vnode
                 )
             })?;
+        self.management
+            .call_failable(
+                RamManagementRequest::Register,
+                (resource.vnode, input.target),
+            )
+            .await?;
         Ok(ResolvedRamControl {
             control: std::sync::Arc::new(
                 self.client
@@ -313,10 +486,11 @@ mod tests {
     use super::*;
     use membacking::{GuestMemoryBuilder, RamBackingRequest};
     use memory_range::MemoryRange;
-    use openvmm_defs::config::{LinuxIsolationConfig, NumaNode, VpAssignment};
+    use openvmm_defs::config::{NumaNode, VpAssignment};
     use pal_async::async_test;
     use std::os::unix::fs::FileExt;
     use vm_resource::{IntoResource, ResourceResolver};
+    use vmcore::ram_control::RamControlInput;
 
     fn topology(memories: Vec<MemoryConfig>) -> NumaTopology {
         NumaTopology {
@@ -344,18 +518,6 @@ mod tests {
         }
     }
 
-    fn acpi_boot() -> LoadMode {
-        LoadMode::Linux {
-            kernel: std::fs::File::open("/dev/null").unwrap(),
-            initrd: None,
-            cmdline: String::new(),
-            enable_serial: false,
-            isolation: LinuxIsolationConfig::None,
-            boot_mode: LinuxDirectBootMode::Acpi,
-            smbios: Box::default(),
-        }
-    }
-
     fn source() -> GuestRamSource {
         GuestRamSource::MapShared(sparse_mmap::alloc_shared_memory(4096, "ram-plan").unwrap())
     }
@@ -363,13 +525,12 @@ mod tests {
     #[test_with_tracing::test]
     fn only_capacity_above_startup_creates_windows() {
         let mut numa = topology(vec![memory(RAM_PLUG_GRANULE, None)]);
-        let hypervisor = HypervisorConfig::default();
-        let plan = RamPlan::new(&numa, &hypervisor, &LoadMode::None, None).unwrap();
+        let plan = RamPlan::new(&numa, None, false).unwrap();
         assert_eq!(plan.boot_ram_sizes(), [RAM_PLUG_GRANULE]);
         assert!(plan.hotplug_requests().is_empty());
         numa.nodes[0].mem.as_mut().unwrap().max_mem_size = Some(RAM_PLUG_GRANULE);
         assert!(
-            RamPlan::new(&numa, &hypervisor, &LoadMode::None, Some(source()))
+            RamPlan::new(&numa, Some(source()), false)
                 .unwrap()
                 .hotplug_requests()
                 .is_empty()
@@ -377,37 +538,114 @@ mod tests {
         numa.nodes[0].mem.as_mut().unwrap().max_mem_size =
             Some(RAM_PLUG_GRANULE + 300 * 1024 * 1024);
         numa.nodes[0].mem.as_mut().unwrap().private_memory = true;
-        let plan = RamPlan::new(&numa, &hypervisor, &LoadMode::None, None).unwrap();
+        let plan = RamPlan::new(&numa, None, false).unwrap();
         assert_eq!(plan.boot_ram_sizes(), [RAM_PLUG_GRANULE]);
         assert_eq!(plan.hotplug_requests()[0].size, 384 * 1024 * 1024);
         assert_eq!(plan.windows[0].max_plugged_size, 300 * 1024 * 1024);
-        assert!(RamPlan::new(&numa, &hypervisor, &LoadMode::None, Some(source())).is_err());
-        numa.nodes.push(NumaNode {
-            mem: Some(memory(0, None)),
-            vps: VpAssignment::Empty,
-        });
-        assert!(RamPlan::new(&numa, &hypervisor, &LoadMode::None, None).is_err());
     }
 
     #[test_with_tracing::test]
     fn invalid_headroom_and_window_overflow_are_rejected() {
-        let hypervisor = HypervisorConfig::default();
         for max in [
             RAM_PLUG_GRANULE - 1,
             RAM_PLUG_GRANULE + 1,
             u64::MAX - (RAM_PLUG_GRANULE - 1),
         ] {
             let numa = topology(vec![memory(RAM_PLUG_GRANULE, Some(max))]);
-            assert!(RamPlan::new(&numa, &hypervisor, &LoadMode::None, None).is_err());
+            assert!(RamPlan::new(&numa, None, false).is_err());
         }
     }
 
+    #[test_with_tracing::test]
+    fn growth_selection_and_firmware_checks_are_configuration_policy() {
+        let block = RAM_PLUG_GRANULE;
+        let numa = topology(vec![memory(block, Some(2 * block))]);
+        let mut hypervisor = HypervisorConfig::default();
+        let technology = Some(DynamicMemoryTechnology::VirtioMem);
+        assert!(validate_configuration(&numa, None, &hypervisor, true).is_err());
+        validate_configuration(&numa, technology, &hypervisor, true).unwrap();
+        hypervisor.with_isolation = Some(openvmm_defs::config::IsolationType::Vbs);
+        assert!(validate_configuration(&numa, technology, &hypervisor, true).is_err());
+        let numa = topology(vec![memory(block, None), memory(0, Some(block))]);
+        let hypervisor = HypervisorConfig::default();
+        assert!(validate_configuration(&numa, technology, &hypervisor, false).is_err());
+        validate_configuration(&numa, technology, &hypervisor, true).unwrap();
+        let fixed = topology(vec![memory(block, Some(block))]);
+        validate_configuration(&fixed, None, &hypervisor, false).unwrap();
+        validate_configuration(&fixed, technology, &hypervisor, false).unwrap();
+    }
+
     #[async_test]
-    async fn mixed_ram_uses_node_identity_and_reset_preserves_boot_contents() {
+    async fn resize_routes_total_targets_without_waiting_for_plugging(
+        driver: pal_async::DefaultDriver,
+    ) {
+        let block = RAM_PLUG_GRANULE;
+        let numa = topology(vec![memory(block, Some(3 * block)), memory(block, None)]);
+        let resize = RamResize::new(&numa, &driver);
+        assert!(resize.resize(0, 2 * block).await.is_err());
+        let (target, mut recv) = mesh::channel();
+        resize
+            .sender
+            .call_failable(RamManagementRequest::Register, (0, target.clone()))
+            .await
+            .unwrap();
+        assert!(
+            resize
+                .sender
+                .call_failable(RamManagementRequest::Register, (0, target))
+                .await
+                .is_err()
+        );
+        let device = driver.spawn("test-target", async move {
+            let mut requested = 0;
+            while let Ok(request) = recv.recv().await {
+                match request {
+                    RamTargetRequest::Set(rpc) => rpc.handle_failable_sync(|size| {
+                        anyhow::ensure!(
+                            size <= 2 * block && size.is_multiple_of(block),
+                            "invalid target"
+                        );
+                        requested = size;
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                    RamTargetRequest::Query(rpc) => {
+                        rpc.complete(vmcore::ram_control::RamTargetState {
+                            requested_size: requested,
+                            plugged_size: Some(0),
+                            failure: None,
+                        })
+                    }
+                }
+            }
+        });
+        resize.resize(0, 2 * block).await.unwrap();
+        for (node, size) in [
+            (0, block - 1),
+            (0, 4 * block),
+            (0, block + 1),
+            (1, 2 * block),
+            (3, block),
+        ] {
+            assert!(resize.resize(node, size).await.is_err());
+        }
+        let nodes = resize.query().await.unwrap();
+        assert_eq!(nodes[0].requested_bytes, 2 * block);
+        assert_eq!(nodes[0].plugged_bytes, Some(block));
+        assert_eq!(nodes[0].maximum_bytes, 3 * block);
+        assert_eq!(nodes[1].requested_bytes, block);
+        assert_eq!(nodes[1].plugged_bytes, Some(block));
+        drop(device);
+        assert!(resize.query().await.is_err());
+    }
+
+    #[async_test]
+    async fn mixed_ram_uses_node_identity_and_reset_preserves_boot_contents(
+        driver: pal_async::DefaultDriver,
+    ) {
         let block = RAM_PLUG_GRANULE;
         let mut numa = topology(vec![memory(block, Some(3 * block)), memory(0, Some(block))]);
         numa.nodes[1].mem.as_mut().unwrap().private_memory = true;
-        let plan = RamPlan::new(&numa, &HypervisorConfig::default(), &acpi_boot(), None).unwrap();
+        let plan = RamPlan::new(&numa, None, true).unwrap();
         let first = MemoryRange::new(4 * LINUX_HOTPLUG_ALIGNMENT..5 * LINUX_HOTPLUG_ALIGNMENT);
         let second = MemoryRange::new(2 * LINUX_HOTPLUG_ALIGNMENT..3 * LINUX_HOTPLUG_ALIGNMENT);
         let layout = MemoryLayout::new_from_resolved_ranges(
@@ -432,15 +670,25 @@ mod tests {
         )
         .unwrap();
         let built = plan
-            .build(GuestMemoryBuilder::new(), &layout)
+            .build(GuestMemoryBuilder::new(), &layout, &driver)
             .await
             .unwrap();
         let resolver = built.ram_control.as_ref().unwrap();
         let first_control = resolver
-            .resolve(NumaRamControlHandle { vnode: 0 }, ())
+            .resolve(
+                &ResourceResolver::new(),
+                NumaRamControlHandle { vnode: 0 },
+                target_input(),
+            )
+            .await
             .unwrap();
         let second_control = resolver
-            .resolve(NumaRamControlHandle { vnode: 1 }, ())
+            .resolve(
+                &ResourceResolver::new(),
+                NumaRamControlHandle { vnode: 1 },
+                target_input(),
+            )
+            .await
             .unwrap();
         assert_eq!(first_control.control.base(), first.start());
         assert_eq!(first_control.max_plugged_size, 2 * block);
@@ -476,7 +724,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn existing_ram_retains_shared_and_copy_on_write_modes() {
+    async fn existing_ram_retains_shared_and_copy_on_write_modes(driver: pal_async::DefaultDriver) {
         let block = RAM_PLUG_GRANULE;
         let numa = topology(vec![memory(block, None)]);
         let layout = MemoryLayout::new(block, &[], &[], &[], None).unwrap();
@@ -489,15 +737,9 @@ mod tests {
             } else {
                 GuestRamSource::MapShared(mappable)
             };
-            let plan = RamPlan::new(
-                &numa,
-                &HypervisorConfig::default(),
-                &LoadMode::None,
-                Some(source),
-            )
-            .unwrap();
+            let plan = RamPlan::new(&numa, Some(source), false).unwrap();
             let built = plan
-                .build(GuestMemoryBuilder::new(), &layout)
+                .build(GuestMemoryBuilder::new(), &layout, &driver)
                 .await
                 .unwrap();
             assert!(built.ram_control.is_none());
@@ -512,7 +754,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn vtl2_backing_uses_the_first_memory_node() {
+    async fn vtl2_backing_uses_the_first_memory_node(driver: pal_async::DefaultDriver) {
         let block = RAM_PLUG_GRANULE;
         let mut numa = topology(vec![memory(block, None)]);
         numa.nodes.insert(
@@ -535,10 +777,9 @@ mod tests {
             Some(vtl2),
         )
         .unwrap();
-        let plan =
-            RamPlan::new(&numa, &HypervisorConfig::default(), &LoadMode::None, None).unwrap();
+        let plan = RamPlan::new(&numa, None, false).unwrap();
         let built = plan
-            .build(GuestMemoryBuilder::new(), &layout)
+            .build(GuestMemoryBuilder::new(), &layout, &driver)
             .await
             .unwrap();
         let memory = built.manager.client().guest_memory().await.unwrap();
@@ -550,19 +791,13 @@ mod tests {
     }
 
     #[async_test]
-    async fn existing_ram_source_rejects_multiple_memory_nodes() {
+    async fn existing_ram_source_rejects_multiple_memory_nodes(driver: pal_async::DefaultDriver) {
         let block = RAM_PLUG_GRANULE;
         let numa = topology(vec![memory(block, None), memory(block, None)]);
         let layout = MemoryLayout::new_with_numa(&[block, block], &[], &[], &[], None).unwrap();
-        let plan = RamPlan::new(
-            &numa,
-            &HypervisorConfig::default(),
-            &LoadMode::None,
-            Some(source()),
-        )
-        .unwrap();
+        let plan = RamPlan::new(&numa, Some(source()), false).unwrap();
         let error = plan
-            .build(GuestMemoryBuilder::new(), &layout)
+            .build(GuestMemoryBuilder::new(), &layout, &driver)
             .await
             .err()
             .unwrap();
@@ -574,7 +809,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn resolves_only_the_assigned_guest_node() {
+    async fn resolves_only_the_assigned_guest_node(driver: pal_async::DefaultDriver) {
         const BLOCK: u64 = 2 << 20;
         let range = MemoryRange::new(4 * BLOCK..6 * BLOCK);
         let manager = GuestMemoryBuilder::new()
@@ -584,6 +819,7 @@ mod tests {
             .await
             .unwrap();
         let mut resolver = ResourceResolver::new();
+        let resize = RamResize::new(&topology(vec![memory(0, None); 4]), &driver);
         let ram_resolver = NumaRamControlResolver {
             client: manager.dynamic_ram().unwrap().clone(),
             windows: vec![RamWindow {
@@ -592,24 +828,66 @@ mod tests {
                 max_plugged_size: BLOCK,
             }],
             with_acpi: true,
+            management: resize.sender.clone(),
         };
-        resolver.add_resolver(ram_resolver.clone());
+        resolver.add_async_resolver(ram_resolver.clone());
         let handle = |vnode| NumaRamControlHandle { vnode }.into_resource();
-        assert!(resolver.resolve(handle(0), ()).await.is_err());
-        let ram: ResolvedRamControl = resolver.resolve(handle(3), ()).await.unwrap();
+        assert!(resolver.resolve(handle(0), target_input()).await.is_err());
+        let ram: ResolvedRamControl = resolver.resolve(handle(3), target_input()).await.unwrap();
         assert_eq!(ram.control.base(), range.start());
         assert_eq!(ram.control.size(), range.len());
         assert_eq!(ram.max_plugged_size, BLOCK);
         assert_eq!(ram.proximity_domain, Some(3));
+        let without_acpi_resize = RamResize::new(&topology(vec![memory(0, None); 4]), &driver);
         let without_acpi = NumaRamControlResolver {
             with_acpi: false,
+            management: without_acpi_resize.sender.clone(),
             ..ram_resolver
         }
-        .resolve(NumaRamControlHandle { vnode: 3 }, ())
+        .resolve(
+            &ResourceResolver::new(),
+            NumaRamControlHandle { vnode: 3 },
+            target_input(),
+        )
+        .await
         .unwrap();
         assert_eq!(without_acpi.proximity_domain, None);
         assert!(ram.control.plug(0, BLOCK).await.is_err());
         ram.control.plug(range.start(), BLOCK).await.unwrap();
         assert_eq!(ram.control.plugged_size().await.unwrap(), BLOCK);
+    }
+
+    #[async_test]
+    async fn backing_layer_rejects_existing_ram_with_growth(driver: pal_async::DefaultDriver) {
+        let block = RAM_PLUG_GRANULE;
+        let numa = topology(vec![memory(block, Some(2 * block))]);
+        let plan = RamPlan::new(&numa, Some(source()), false).unwrap();
+        let layout = MemoryLayout::new_from_resolved_ranges(
+            vec![MemoryRangeWithNode {
+                range: MemoryRange::new(0..block),
+                vnode: 0,
+            }],
+            vec![MemoryRangeWithNode {
+                range: MemoryRange::new(LINUX_HOTPLUG_ALIGNMENT..2 * LINUX_HOTPLUG_ALIGNMENT),
+                vnode: 0,
+            }],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let error = plan
+            .build(GuestMemoryBuilder::new(), &layout, &driver)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("RAM reclaim is VM-wide"));
+    }
+
+    fn target_input() -> RamControlInput {
+        RamControlInput {
+            target: mesh::channel().0,
+        }
     }
 }

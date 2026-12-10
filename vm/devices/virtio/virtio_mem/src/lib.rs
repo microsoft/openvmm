@@ -11,6 +11,7 @@ use anyhow::Context;
 use futures::StreamExt;
 use guestmem::GuestMemory;
 use inspect::InspectMut;
+use pal_async::task::{Spawn, Task};
 use pal_async::wait::PolledWait;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -24,7 +25,9 @@ use virtio::spec::{VirtioDeviceFeatures, VirtioDeviceType};
 use virtio::{
     ConfigRevision, DeviceTraits, QueueResources, VirtioDevice, VirtioDeviceControl, VirtioQueue,
 };
-use vmcore::ram_control::{RamControl, RamError, RamState, ResolvedRamControl};
+use vmcore::ram_control::{
+    RamControl, RamError, RamState, RamTargetRequest, RamTargetState, ResolvedRamControl,
+};
 use vmcore::vm_task::{VmTaskDriver, VmTaskDriverSource};
 use zerocopy::IntoBytes;
 
@@ -100,6 +103,8 @@ pub struct Device {
     config: Arc<SharedConfig>,
     #[inspect(mut)]
     worker: TaskControl<Worker, MemQueue>,
+    #[inspect(skip)]
+    target_task: Option<Task<()>>,
 }
 
 impl Device {
@@ -157,7 +162,36 @@ impl Device {
             memory,
             config,
             proximity_domain,
+            target_task: None,
         })
+    }
+
+    fn start_target_control(&mut self, mut receiver: mesh::Receiver<RamTargetRequest>) {
+        let memory = self.memory.clone();
+        let config = self.config.clone();
+        self.target_task = Some(self.driver.spawn("virtio-mem-target", async move {
+            while let Ok(request) = receiver.recv().await {
+                match request {
+                    RamTargetRequest::Set(rpc) => rpc.handle_failable_sync(|size| {
+                        set_target(memory.as_ref(), &mut config.policy.lock(), size)
+                    }),
+                    RamTargetRequest::Query(rpc) => {
+                        if let Err(error) = config.refresh_plugged_size(memory.as_ref()).await {
+                            report_failure(&config.policy, error);
+                        }
+                        let policy = config.policy.lock();
+                        rpc.complete(RamTargetState {
+                            requested_size: policy.requested_size,
+                            plugged_size: policy
+                                .failed
+                                .is_none()
+                                .then_some(policy.last_plugged_size),
+                            failure: policy.failed.clone(),
+                        });
+                    }
+                }
+            }
+        }));
     }
 
     /// Updates the host-authoritative target, notifying the guest on change.
