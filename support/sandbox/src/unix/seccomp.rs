@@ -169,6 +169,7 @@ pub fn nr_for_name(name: &str) -> Option<i64> {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         "open" => libc::SYS_open,
         "openat" => libc::SYS_openat,
+        "openat2" => libc::SYS_openat2,
         "fstat" => libc::SYS_fstat,
         "newfstatat" => libc::SYS_newfstatat,
         "statx" => libc::SYS_statx,
@@ -1027,6 +1028,7 @@ mod tests {
     fn nr_for_name_resolves_known_and_rejects_unknown() {
         assert_eq!(nr_for_name("read"), Some(libc::SYS_read));
         assert_eq!(nr_for_name("openat"), Some(libc::SYS_openat));
+        assert_eq!(nr_for_name("openat2"), Some(libc::SYS_openat2));
         assert_eq!(nr_for_name("kill"), Some(libc::SYS_kill));
         assert_eq!(nr_for_name("tkill"), Some(libc::SYS_tkill));
         assert_eq!(nr_for_name("tgkill"), Some(libc::SYS_tgkill));
