@@ -1669,8 +1669,14 @@ impl InitializedVm {
                 windows: hotplug_ram
                     .iter()
                     .cloned()
-                    .zip(windows.iter().map(|window| window.block_size))
+                    .zip(&windows)
+                    .map(|(range, window)| super::dynamic_ram::RamWindow {
+                        range,
+                        block_size: window.block_size,
+                        max_plugged_size: window.max_plugged_size,
+                    })
                     .collect(),
+                with_acpi: acpi_memory,
             }
         });
         Ok(Self {

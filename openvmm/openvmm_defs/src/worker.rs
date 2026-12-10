@@ -34,7 +34,6 @@ pub enum GuestRamSource {
 
 /// Launch parameters for the VM worker.
 #[derive(MeshPayload)]
-#[non_exhaustive]
 pub struct VmWorkerParameters {
     /// The hypervisor to use.
     pub hypervisor: Resource<HypervisorKind>,
@@ -49,27 +48,4 @@ pub struct VmWorkerParameters {
     pub rpc: mesh::Receiver<VmRpc>,
     /// The notification channel.
     pub notify: mesh::Sender<HaltReason>,
-}
-
-impl VmWorkerParameters {
-    /// Builds the launch parameters in the control process, including
-    /// devices implied by the final VM configuration.
-    pub fn new(
-        hypervisor: Resource<HypervisorKind>,
-        mut cfg: Config,
-        saved_state: Option<ProtobufMessage>,
-        guest_ram: Option<GuestRamSource>,
-        rpc: mesh::Receiver<VmRpc>,
-        notify: mesh::Sender<HaltReason>,
-    ) -> anyhow::Result<Self> {
-        cfg.add_virtio_mem_devices()?;
-        Ok(Self {
-            hypervisor,
-            cfg,
-            saved_state,
-            guest_ram,
-            rpc,
-            notify,
-        })
-    }
 }

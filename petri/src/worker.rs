@@ -24,21 +24,23 @@ pub(crate) struct Worker {
 impl Worker {
     pub(crate) async fn launch(
         host: &WorkerHost,
-        cfg: Config,
+        mut cfg: Config,
         shared_memory: Option<openvmm_defs::worker::SharedMemoryFd>,
         saved_state: Option<mesh::payload::message::ProtobufMessage>,
     ) -> anyhow::Result<(Self, mesh::Receiver<HaltReason>)> {
         let (vm_rpc, rpc_recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
 
-        let params = VmWorkerParameters::new(
-            openvmm_helpers::hypervisor::choose_hypervisor()?,
+        cfg.virtio_devices
+            .extend(openvmm_helpers::config::virtio_mem_devices(&cfg.numa)?);
+        let params = VmWorkerParameters {
+            hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
             cfg,
             saved_state,
-            shared_memory.map(GuestRamSource::MapShared),
-            rpc_recv,
-            notify_send,
-        )?;
+            guest_ram: shared_memory.map(GuestRamSource::MapShared),
+            rpc: rpc_recv,
+            notify: notify_send,
+        };
         let vm_worker = host.launch_worker(VM_WORKER, params).await?;
 
         Ok((

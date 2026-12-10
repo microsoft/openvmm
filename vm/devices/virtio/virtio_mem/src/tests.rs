@@ -50,16 +50,18 @@ async fn build_with_limit(
         .unwrap();
     let memory = manager.client().guest_memory().await.unwrap();
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
-    let device = Device::new(
+    let mut device = Device::new(
         &source,
         VirtioDeviceControl::new(),
-        ram_control(&manager, BASE),
-        max_plugged_size,
-        target,
-        None,
+        ResolvedRamControl {
+            control: ram_control(&manager, BASE),
+            max_plugged_size,
+            proximity_domain: None,
+        },
     )
     .await
     .unwrap();
+    device.set_requested_size(target).unwrap();
     (manager, memory, device)
 }
 
@@ -180,16 +182,23 @@ async fn config_device(driver: &DefaultDriver) -> (Device, Arc<ConfigRam>, Worke
         delay_next_sample: Mutex::new(None),
     });
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
-    let device = Device::new(
+    let mut device = Device::new(
         &source,
         VirtioDeviceControl::new(),
-        memory.clone(),
-        memory.size(),
-        memory.size(),
-        None,
+        ResolvedRamControl {
+            control: memory.clone(),
+            max_plugged_size: memory.size(),
+            proximity_domain: None,
+        },
     )
     .await
     .unwrap();
+    device.set_requested_size(memory.size()).unwrap();
+    let control = virtio::RemoteDeviceControl::new(device.config.policy.lock().control.clone());
+    assert!(matches!(
+        control_request(&control),
+        std::task::Poll::Ready(virtio::DeviceControlRequest::NotifyConfig)
+    ));
     let worker = Worker {
         memory: device.memory.clone(),
         config: device.config.clone(),
@@ -231,12 +240,12 @@ async fn full_size_read_uses_one_owner_sample(driver: DefaultDriver) {
         assert!(futures::poll!(&mut read).is_pending());
         memory.size.store(SIZE_BOUNDARY, Ordering::Relaxed);
         release.send(());
-        assert_eq!(read.await, ConfigRevision::new(0));
+        assert_eq!(read.await, ConfigRevision::new(1));
     }
     assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY - BLOCK);
     assert_eq!(
         device.read_config(40, &mut bytes).await,
-        ConfigRevision::new(1)
+        ConfigRevision::new(2)
     );
     assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY);
 }
@@ -257,7 +266,7 @@ async fn delayed_worker_sample_does_not_overwrite_newer_config(driver: DefaultDr
         assert_eq!(worker.await.status.get(), ACK);
     });
     assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY);
-    assert_eq!(revision, ConfigRevision::new(1));
+    assert_eq!(revision, ConfigRevision::new(2));
     assert_eq!(device.read_config(40, &mut bytes).await, revision);
     assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY);
 }
@@ -412,8 +421,6 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
     use virtio_resources::mem::VirtioMemHandle;
     use vm_resource::kind::RamControlHandleKind;
     use vm_resource::{IntoResource, PlatformResource, ResolveResource, ResourceResolver};
-    use vmcore::ram_control::ResolvedRamControl;
-
     struct TestRamResolver(Arc<dyn RamControl>);
 
     impl ResolveResource<RamControlHandleKind, PlatformResource> for TestRamResolver {
@@ -421,7 +428,11 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
         type Error = std::convert::Infallible;
 
         fn resolve(&self, _: PlatformResource, (): ()) -> Result<Self::Output, Self::Error> {
-            Ok(ResolvedRamControl(self.0.clone()))
+            Ok(ResolvedRamControl {
+                control: self.0.clone(),
+                max_plugged_size: 2 * BLOCK,
+                proximity_domain: Some(3),
+            })
         }
     }
 
@@ -431,9 +442,6 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
     let resource = || {
         VirtioMemHandle {
             memory: PlatformResource.into_resource(),
-            proximity_domain: Some(3),
-            max_plugged_size: CAPACITY,
-            requested_size: BLOCK,
         }
         .into_resource()
     };
@@ -462,7 +470,7 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
         )
         .await
         .unwrap();
-    for (offset, expected) in [(0, BLOCK as u32), (48, BLOCK as u32), (8, 3)] {
+    for (offset, expected) in [(0, BLOCK as u32), (24, CAPACITY as u32), (48, 0), (8, 3)] {
         let mut bytes = [0; 4];
         device.0.read_config(offset, &mut bytes).await;
         assert_eq!(u32::from_le_bytes(bytes), expected);
@@ -471,6 +479,47 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
         device.0.traits().device_features.device_specific_low() & ACPI_PXM,
         0
     );
+    inspect::update(
+        "worker/requested_size",
+        &(2 * BLOCK).to_string(),
+        &mut *device.0,
+    )
+    .await
+    .unwrap();
+    assert!(
+        inspect::update(
+            "worker/requested_size",
+            &CAPACITY.to_string(),
+            &mut *device.0
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[async_test]
+async fn invalid_resolved_ram_metadata_is_rejected(driver: DefaultDriver) {
+    let (manager, _memory, _device) = build(&driver, 0).await;
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    for (max_plugged_size, proximity_domain) in [
+        (CAPACITY + BLOCK, None),
+        (BLOCK + 1, None),
+        (BLOCK, Some(u32::from(u16::MAX) + 1)),
+    ] {
+        assert!(
+            Device::new(
+                &source,
+                VirtioDeviceControl::new(),
+                ResolvedRamControl {
+                    control: ram_control(&manager, BASE),
+                    max_plugged_size,
+                    proximity_domain,
+                },
+            )
+            .await
+            .is_err()
+        );
+    }
 }
 
 #[async_test]
@@ -563,23 +612,27 @@ async fn independent_windows_do_not_share_plug_state_or_reset_effects(driver: De
     let mut first = Device::new(
         &source,
         VirtioDeviceControl::new(),
-        ram_control(&manager, BASE),
-        CAPACITY,
-        BLOCK,
-        Some(0),
+        ResolvedRamControl {
+            control: ram_control(&manager, BASE),
+            max_plugged_size: CAPACITY,
+            proximity_domain: Some(0),
+        },
     )
     .await
     .unwrap();
     let mut second = Device::new(
         &source,
         VirtioDeviceControl::new(),
-        ram_control(&manager, other_base),
-        CAPACITY,
-        BLOCK,
-        Some(1),
+        ResolvedRamControl {
+            control: ram_control(&manager, other_base),
+            max_plugged_size: CAPACITY,
+            proximity_domain: Some(1),
+        },
     )
     .await
     .unwrap();
+    first.set_requested_size(BLOCK).unwrap();
+    second.set_requested_size(BLOCK).unwrap();
     assert_eq!(handle(&first, &request(0, BASE, 1)).await.status.get(), ACK);
     assert_eq!(
         handle(&second, &request(0, other_base, 1))
@@ -618,6 +671,10 @@ async fn independent_windows_do_not_share_plug_state_or_reset_effects(driver: De
 async fn device_reset_preserves_ram_and_owner_reset_clears_it(driver: DefaultDriver) {
     let (manager, memory, mut device) = build(&driver, BLOCK).await;
     let control = virtio::RemoteDeviceControl::new(device.config.policy.lock().control.clone());
+    assert!(matches!(
+        control_request(&control),
+        std::task::Poll::Ready(virtio::DeviceControlRequest::NotifyConfig)
+    ));
     async fn sizes(device: &mut Device) -> (ConfigRevision, u64, u64) {
         let mut bytes = [0; 16];
         let revision = device.read_config(40, &mut bytes).await;
@@ -629,7 +686,7 @@ async fn device_reset_preserves_ram_and_owner_reset_clears_it(driver: DefaultDri
         )
     }
 
-    assert_eq!(sizes(&mut device).await, (ConfigRevision::new(0), 0, BLOCK));
+    assert_eq!(sizes(&mut device).await, (ConfigRevision::new(1), 0, BLOCK));
     assert_eq!(
         handle(&device, &request(0, BASE, 1)).await.status.get(),
         ACK
@@ -638,7 +695,7 @@ async fn device_reset_preserves_ram_and_owner_reset_clears_it(driver: DefaultDri
     VirtioDevice::reset(&mut device).await;
     assert_eq!(
         sizes(&mut device).await,
-        (ConfigRevision::new(1), BLOCK, BLOCK)
+        (ConfigRevision::new(2), BLOCK, BLOCK)
     );
     assert!(control_request(&control).is_pending());
     assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 123);
@@ -646,7 +703,7 @@ async fn device_reset_preserves_ram_and_owner_reset_clears_it(driver: DefaultDri
     device.set_requested_size(CAPACITY).unwrap();
     assert_eq!(
         sizes(&mut device).await,
-        (ConfigRevision::new(2), BLOCK, CAPACITY)
+        (ConfigRevision::new(3), BLOCK, CAPACITY)
     );
     assert!(matches!(
         control_request(&control),
@@ -656,14 +713,14 @@ async fn device_reset_preserves_ram_and_owner_reset_clears_it(driver: DefaultDri
     assert!(device.set_requested_size(1).is_err());
     assert_eq!(
         sizes(&mut device).await,
-        (ConfigRevision::new(2), BLOCK, CAPACITY)
+        (ConfigRevision::new(3), BLOCK, CAPACITY)
     );
     assert!(control_request(&control).is_pending());
 
     manager.reset_dynamic_ram().await.unwrap();
     assert_eq!(
         sizes(&mut device).await,
-        (ConfigRevision::new(3), 0, CAPACITY)
+        (ConfigRevision::new(4), 0, CAPACITY)
     );
     assert!(control_request(&control).is_pending());
 }
@@ -1080,10 +1137,11 @@ async fn backing_failure_reports_error_and_preserves_last_config_snapshot(driver
     let mut device = Device::new(
         &source,
         VirtioDeviceControl::new(),
-        Arc::new(FailingRam(std::sync::atomic::AtomicBool::new(true))),
-        CAPACITY,
-        BLOCK,
-        None,
+        ResolvedRamControl {
+            control: Arc::new(FailingRam(std::sync::atomic::AtomicBool::new(true))),
+            max_plugged_size: CAPACITY,
+            proximity_domain: None,
+        },
     )
     .await
     .unwrap();

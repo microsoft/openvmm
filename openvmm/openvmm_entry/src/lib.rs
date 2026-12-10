@@ -3091,14 +3091,19 @@ async fn run_control_inner(
             (shared_memory, None)
         };
 
-        let params = VmWorkerParameters::new(
+        vm_config
+            .virtio_devices
+            .extend(openvmm_helpers::config::virtio_mem_devices(
+                &vm_config.numa,
+            )?);
+        let params = VmWorkerParameters {
             hypervisor,
-            vm_config,
+            cfg: vm_config,
             saved_state,
-            shared_memory.map(GuestRamSource::MapShared),
-            rpc_recv,
-            notify_send,
-        )?;
+            guest_ram: shared_memory.map(GuestRamSource::MapShared),
+            rpc: rpc_recv,
+            notify: notify_send,
+        };
         vm_host
             .launch_worker(VM_WORKER, params)
             .await

@@ -43,12 +43,13 @@ impl CanResolveTo<ResolvedRamControl> for RamControlHandleKind {
 }
 
 /// Runtime result of resolving a dynamic RAM resource.
-pub struct ResolvedRamControl(pub Arc<dyn RamControl>);
-
-impl<T: RamControl + 'static> From<T> for ResolvedRamControl {
-    fn from(control: T) -> Self {
-        Self(Arc::new(control))
-    }
+pub struct ResolvedRamControl {
+    /// Control of the placed RAM window.
+    pub control: Arc<dyn RamControl>,
+    /// Maximum plugged bytes, excluding any address-placement padding.
+    pub max_plugged_size: u64,
+    /// ACPI proximity domain, if the platform exposes one for this RAM.
+    pub proximity_domain: Option<u32>,
 }
 
 /// Controls one RAM window whose state and lifetime are owned by the backing.
