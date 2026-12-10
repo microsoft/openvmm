@@ -1875,8 +1875,8 @@ impl VmService {
                 anyhow!(Code::FailedPrecondition).context("SaveVM requires a running or paused VM")
             );
         }
-        // The snapshot shares the VM's memory backing file, so only one
-        // snapshot per VM is allowed.
+        // A saved VM stays paused until it is torn down, so only one snapshot
+        // per VM is allowed.
         if self.snapshot_saved {
             return Err(anyhow!(Code::FailedPrecondition)
                 .context("VM already saved; tear down the VM or restore the snapshot"));
@@ -1895,29 +1895,32 @@ impl VmService {
             .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
 
         // The controller pauses the VM and then writes the snapshot, which
-        // hard-links the guest memory backing file. Record that before
-        // awaiting: if this future is dropped (the client cancelled), the
-        // controller still finishes the save, and resuming would then write
-        // guest memory into the snapshot.
+        // copies the guest memory backing file. Record that before awaiting:
+        // if this future is dropped (the client cancelled), the controller
+        // still finishes the save, which leaves the VM paused for teardown.
         self.snapshot_saved = true;
         self.lifecycle = VmLifecycle::Paused;
 
-        let result = controller
+        match controller
             .call(VmControllerRpc::SaveSnapshot, request.destination_dir)
             .await
-            .map_err(anyhow::Error::from)
-            .and_then(|r| r.map_err(anyhow::Error::from));
-        match result {
-            Ok(snapshot_id) => Ok(vmservice::SaveVmResponse {
+        {
+            Ok(Ok(snapshot_id)) => Ok(vmservice::SaveVmResponse {
                 snapshot_id: snapshot_id.to_string(),
             }),
+            Ok(Err(err)) => {
+                // A save that fails before it publishes the snapshot lets the
+                // VM resume. One that fails after, when only flushing the
+                // destination's parent directory fails, leaves the VM saved, as
+                // a successful save does. Either way, the prechecks above ensure
+                // the controller paused the VM before failing, so the VM stays
+                // paused.
+                self.snapshot_saved = err.published;
+                Err(anyhow::Error::from(err.error)).context("snapshot failed")
+            }
             Err(err) => {
-                // On failure the controller removes the files it created, so
-                // no snapshot references guest memory and the VM may be
-                // resumed. The prechecks above ensure the controller paused
-                // the VM before failing, so the VM stays paused.
                 self.snapshot_saved = false;
-                Err(err).context("snapshot failed")
+                Err(anyhow::Error::from(err)).context("snapshot failed")
             }
         }
     }
@@ -3444,6 +3447,7 @@ fn build_vhost_user_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm_controller::SaveSnapshotError;
     use test_with_tracing::test;
     #[cfg(target_os = "linux")]
     use vfio_assigned_device_resources::BarAddressConfig;
@@ -3734,6 +3738,97 @@ mod tests {
                 let (response, ()) = futures::join!(response, worker);
                 assert!(response.unwrap().result.is_none());
             }
+        });
+    }
+
+    #[test]
+    fn save_vm_failure_refuses_resume_and_save_only_once_published() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir().unwrap();
+            for published in [false, true] {
+                let mut service = service(driver.clone(), None);
+                let (worker_send, mut worker_recv) = mesh::channel();
+                Arc::get_mut(service.vm.as_mut().unwrap())
+                    .unwrap()
+                    .worker_rpc = worker_send;
+                let (controller_send, mut controller_recv) = mesh::channel();
+                service.vm_controller = Some(controller_send);
+                service.memory_backing_file = Some(dir.path().join("memory.bin"));
+                let request = |name: &str| vmservice::SaveVmRequest {
+                    destination_dir: dir
+                        .path()
+                        .join(format!("{name}-{published}"))
+                        .to_str()
+                        .unwrap()
+                        .into(),
+                };
+
+                let (result, ()) = futures::join!(service.save_vm(request("first")), async {
+                    let Some(VmControllerRpc::SaveSnapshot(rpc)) = controller_recv.next().await
+                    else {
+                        panic!("expected a save request");
+                    };
+                    rpc.complete(Err(SaveSnapshotError {
+                        published,
+                        error: RemoteError::new(anyhow!("flush failed")),
+                    }));
+                });
+                assert!(format!("{:#}", result.unwrap_err()).contains("flush failed"));
+                assert!(matches!(service.lifecycle, VmLifecycle::Paused));
+
+                // A refused request fails on its first poll. An allowed one has
+                // sent its RPC by then and waits for the worker or controller.
+                let resume = service.resume_vm().now_or_never();
+                let save = service.save_vm(request("second")).now_or_never();
+                if published {
+                    let error = resume.expect("ResumeVM was not refused").unwrap_err();
+                    assert!(format!("{error:#}").contains("cannot resume a VM after SaveVM"));
+                    let status = grpc_error(save.expect("SaveVM was not refused").unwrap_err());
+                    assert_eq!(status.code, Code::FailedPrecondition as i32);
+                    assert!(status.message.contains("VM already saved"));
+                    assert!(futures::poll!(worker_recv.next()).is_pending());
+                    assert!(futures::poll!(controller_recv.next()).is_pending());
+                } else {
+                    assert!(resume.is_none() && save.is_none());
+                    assert!(matches!(worker_recv.next().await, Some(VmRpc::Resume(_))));
+                    let Some(VmControllerRpc::SaveSnapshot(rpc)) = controller_recv.next().await
+                    else {
+                        panic!("expected a save request");
+                    };
+                    assert_eq!(rpc.input(), &request("second").destination_dir);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn save_vm_rejects_a_missing_parent_before_pausing() {
+        DefaultPool::run_with(async |driver| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut service = service(driver, None);
+            let (controller_send, mut controller_recv) = mesh::channel();
+            service.vm_controller = Some(controller_send);
+            service.memory_backing_file = Some(dir.path().join("memory.bin"));
+            let request = vmservice::SaveVmRequest {
+                destination_dir: dir
+                    .path()
+                    .join("missing")
+                    .join("snap")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            };
+
+            let error = service
+                .save_vm(request)
+                .now_or_never()
+                .expect("SaveVM waited for the controller")
+                .unwrap_err();
+            let status = grpc_error(error);
+            assert_eq!(status.code, Code::FailedPrecondition as i32);
+            assert!(status.message.contains("snapshot parent directory"));
+            assert!(matches!(service.lifecycle, VmLifecycle::Running));
+            assert!(futures::poll!(controller_recv.next()).is_pending());
         });
     }
 

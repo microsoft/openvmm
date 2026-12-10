@@ -6245,6 +6245,7 @@ name = "openvmm_entry"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "blocking",
  "build_rs_guest_arch",
  "chipset_device_worker_defs",
  "chipset_resources",
@@ -6405,10 +6406,12 @@ dependencies = [
  "libc",
  "mesh",
  "openvmm_defs",
+ "pal",
  "pal_async",
  "sparse_mmap",
  "tempfile",
  "test_with_tracing",
+ "thiserror 2.0.16",
  "tracing",
  "vm_resource",
 ]
@@ -6602,6 +6605,7 @@ dependencies = [
  "getrandom 0.4.2",
  "headervec",
  "libc",
+ "nix 0.30.1",
  "ntapi",
  "pal_event",
  "sandbox",
@@ -6609,6 +6613,7 @@ dependencies = [
  "tempfile",
  "test_with_tracing",
  "thiserror 2.0.16",
+ "tracing",
  "widestring",
  "winapi",
  "windows 0.62.0",
