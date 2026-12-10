@@ -5,33 +5,25 @@ use mesh::payload::DefaultEncoding;
 use mesh::payload::encoding::ResourceField;
 use std::sync::Arc;
 
-/// A section handle.
-#[cfg(windows)]
-type OwnedType = std::os::windows::io::OwnedHandle;
-
-/// A file descriptor.
-#[cfg(unix)]
-type OwnedType = std::os::fd::OwnedFd;
-
 /// A handle/fd to an OS object that can be mapped into memory.
 ///
 /// This uses `Arc` to make `clone` cheap and reliable.
 #[derive(Debug, Clone)]
-pub struct Mappable(Arc<OwnedType>);
+pub struct Mappable(Arc<sparse_mmap::Mappable>);
 
-impl From<OwnedType> for Mappable {
-    fn from(value: OwnedType) -> Self {
+impl From<sparse_mmap::Mappable> for Mappable {
+    fn from(value: sparse_mmap::Mappable) -> Self {
         Self(Arc::new(value))
     }
 }
 
-impl From<Arc<OwnedType>> for Mappable {
-    fn from(value: Arc<OwnedType>) -> Self {
+impl From<Arc<sparse_mmap::Mappable>> for Mappable {
+    fn from(value: Arc<sparse_mmap::Mappable>) -> Self {
         Self(value)
     }
 }
 
-impl From<Mappable> for OwnedType {
+impl From<Mappable> for sparse_mmap::Mappable {
     fn from(value: Mappable) -> Self {
         // Currently there is no way to avoid the unwrap here. Mesh improvements
         // to how resources are handled could make this unnecessary.
@@ -54,12 +46,28 @@ impl std::os::windows::io::AsHandle for Mappable {
 }
 
 impl Mappable {
+    /// Releases shared backing while retaining mapped views.
+    pub(crate) fn discard(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            sparse_mmap::discard_shared_memory(self, offset, len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "shared backing discard",
+            ))
+        }
+    }
+
     /// Returns a clone of the inner `Arc`, avoiding an OS-level `dup()`.
-    pub fn inner_arc(&self) -> Arc<OwnedType> {
+    pub fn inner_arc(&self) -> Arc<sparse_mmap::Mappable> {
         self.0.clone()
     }
 }
 
 impl DefaultEncoding for Mappable {
-    type Encoding = ResourceField<OwnedType>;
+    type Encoding = ResourceField<sparse_mmap::Mappable>;
 }

@@ -11,6 +11,7 @@ use mesh_worker::WorkerHost;
 use openvmm_defs::config::Config;
 use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
 use vmm_core_defs::HaltReason;
@@ -34,7 +35,7 @@ impl Worker {
             hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
             cfg,
             saved_state,
-            shared_memory,
+            guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
         };
@@ -138,6 +139,35 @@ impl Worker {
     pub(crate) async fn remove_pcie_device(&self, port_name: String) -> anyhow::Result<()> {
         self.rpc
             .call_failable(VmRpc::RemovePcieDevice, port_name)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn eject_pcie_device(
+        &self,
+        port_name: String,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::EjectPcieDevice, (port_name, timeout))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn add_vpci_device(
+        &self,
+        instance_id: guid::Guid,
+        resource: vm_resource::Resource<vm_resource::kind::PciDeviceHandleKind>,
+    ) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::AddVpciDevice, (instance_id, resource))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_vpci_device(&self, instance_id: guid::Guid) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::RemoveVpciDevice, instance_id)
             .await?;
         Ok(())
     }

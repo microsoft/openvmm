@@ -63,6 +63,8 @@ use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
+use zerocopy::little_endian::U16;
+use zerocopy::little_endian::U32;
 
 // These correspond to VIRTIO_NET_F_ flags.
 #[bitfield(u32)]
@@ -146,16 +148,17 @@ const BITS_PER_MEGABIT: u64 = 1_000_000;
 const VIRTIO_NET_MAX_QUEUES: u16 = 0x8000;
 
 #[repr(C)]
+#[derive(IntoBytes, Immutable)]
 struct NetConfig {
     pub mac: [u8; 6],
-    pub status: u16,
-    pub max_virtqueue_pairs: u16,
-    pub mtu: u16,
-    pub speed: u32,                            // MBit/s; 0xffffffff - unknown speed
+    pub status: U16,
+    pub max_virtqueue_pairs: U16,
+    pub mtu: U16,
+    pub speed: U32,                            // MBit/s; 0xffffffff - unknown speed
     pub duplex: u8,                            // 0 - half, 1 - full, 0xff - unknown
     pub rss_max_key_size: u8,                  // VIRTIO_NET_F_RSS or VIRTIO_NET_F_HASH_REPORT
-    pub rss_max_indirection_table_length: u16, // VIRTIO_NET_F_RSS
-    pub supported_hash_types: u32,             // VIRTIO_NET_F_RSS or VIRTIO_NET_F_HASH_REPORT
+    pub rss_max_indirection_table_length: U16, // VIRTIO_NET_F_RSS
+    pub supported_hash_types: U32,             // VIRTIO_NET_F_RSS or VIRTIO_NET_F_HASH_REPORT
 }
 
 // These correspond to VIRTIO_NET_HDR_F_ flags.
@@ -298,29 +301,15 @@ impl VirtioDevice for Device {
                 // don't yet take advantage of the ability to do batched
                 // completions, but we may in the future.
                 .with_in_order(true),
-            max_queues: 2 * self.registers.max_virtqueue_pairs,
+            max_queues: 2 * self.registers.max_virtqueue_pairs.get(),
             device_register_length: size_of::<NetConfig>() as u32,
             shared_memory: DeviceTraitsSharedMemory { id: 0, size: 0 },
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-        match offset {
-            0 => u32::from_le_bytes(self.registers.mac[..4].try_into().unwrap()),
-            4 => {
-                (u16::from_le_bytes(self.registers.mac[4..].try_into().unwrap()) as u32)
-                    | ((self.registers.status as u32) << 16)
-            }
-            8 => (self.registers.max_virtqueue_pairs as u32) | ((self.registers.mtu as u32) << 16),
-            12 => self.registers.speed,
-            16 => {
-                (self.registers.duplex as u32)
-                    | ((self.registers.rss_max_key_size as u32) << 8)
-                    | ((self.registers.rss_max_indirection_table_length as u32) << 16)
-            }
-            20 => self.registers.supported_hash_types,
-            _ => 0,
-        }
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
+        virtio::read_config_bytes(self.registers.as_bytes(), offset, dst);
+        virtio::ConfigRevision::FIXED
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
@@ -636,14 +625,14 @@ impl NicBuilder {
 
         let registers = NetConfig {
             mac: mac_address.to_bytes(),
-            status: NetStatus::new().with_link_up(true).into(),
-            max_virtqueue_pairs: max_queue_pairs,
-            mtu: DEFAULT_MTU,
-            speed,
+            status: NetStatus::new().with_link_up(true).into_bits().into(),
+            max_virtqueue_pairs: max_queue_pairs.into(),
+            mtu: DEFAULT_MTU.into(),
+            speed: speed.into(),
             duplex: 0xff,
             rss_max_key_size: 0,
-            rss_max_indirection_table_length: 0,
-            supported_hash_types: 0,
+            rss_max_indirection_table_length: U16::ZERO,
+            supported_hash_types: U32::ZERO,
         };
 
         Ok(Device {
@@ -664,6 +653,8 @@ fn negotiated_rx_offload_support(features: NetworkFeaturesBank0) -> RxOffloadSup
         checksum,
         tcpv4_gso: checksum && features.guest_tso4(),
         tcpv6_gso: checksum && features.guest_tso6(),
+        // A virtio net header has no tag field, so the tag stays in the frame.
+        vlan_strip: false,
     }
 }
 
@@ -966,6 +957,8 @@ impl Worker {
             // cancellation.
             let pending_rx_packets = &mut self.active_state.pending_rx_packets;
             let tx_segments = &self.active_state.data.tx_segments;
+            let tx_in_order = &self.virtio_state.tx_in_order;
+            let rx_in_order = &self.virtio_state.rx_in_order;
             let tx_queue = &mut self.virtio_state.tx_queue;
             let rx_queue = &mut self.virtio_state.rx_queue;
             stop.until_stopped(std::future::poll_fn(|cx| {
@@ -974,12 +967,12 @@ impl Worker {
                 }
 
                 if tx_segments.is_empty()
-                    && let Poll::Ready(()) = tx_queue.poll_kick(cx)
+                    && let Poll::Ready(()) = tx_in_order.poll_kick(tx_queue, cx)
                 {
                     return Poll::Ready(());
                 }
 
-                if let Poll::Ready(()) = rx_queue.poll_kick(cx) {
+                if let Poll::Ready(()) = rx_in_order.poll_kick(rx_queue, cx) {
                     return Poll::Ready(());
                 }
 

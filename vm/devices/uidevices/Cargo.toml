@@ -25,6 +25,7 @@ task_control.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true
+bitfield-struct.workspace = true
 futures.workspace = true
 static_assertions.workspace = true
 thiserror.workspace = true
