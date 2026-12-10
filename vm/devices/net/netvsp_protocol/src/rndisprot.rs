@@ -280,16 +280,22 @@ pub const MINOR_VERSION: u32 = 0x00000000;
 //
 // Ndis MAC option bits (OID_GEN_MAC_OPTIONS).
 //
-pub const MAC_OPTION_COPY_LOOKAHEAD_DATA: u32 = 0x00000001;
-pub const MAC_OPTION_RECEIVE_SERIALIZED: u32 = 0x00000002;
-pub const MAC_OPTION_TRANSFERS_NOT_PEND: u32 = 0x00000004;
-pub const MAC_OPTION_NO_LOOPBACK: u32 = 0x00000008;
-pub const MAC_OPTION_FULL_DUPLEX: u32 = 0x00000010;
-pub const MAC_OPTION_EOTX_INDICATION: u32 = 0x00000020;
-pub const MAC_OPTION_8021P_PRIORITY: u32 = 0x00000040;
-pub const MAC_OPTION_SUPPORTS_MAC_ADDRESS_OVERWRITE: u32 = 0x00000080;
-pub const MAC_OPTION_RECEIVE_AT_DPC: u32 = 0x00000100;
-pub const MAC_OPTION_8021Q_VLAN: u32 = 0x00000200;
+#[bitfield(u32)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct MacOptions {
+    pub copy_lookahead_data: bool,
+    pub receive_serialized: bool,
+    pub transfers_not_pend: bool,
+    pub no_loopback: bool,
+    pub full_duplex: bool,
+    pub eotx_indication: bool,
+    pub priority_8021p: bool,
+    pub supports_mac_address_overwrite: bool,
+    pub receive_at_dpc: bool,
+    pub vlan_8021q: bool,
+    #[bits(22)]
+    _reserved: u32,
+}
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]
@@ -527,9 +533,15 @@ pub struct Oobd {
     pub class_information_offset: u32,
 }
 
-pub const PACKET_INFO_FLAGS_MULTI_SUBALLOC: u8 = 1 << 0;
-pub const PACKET_INFO_FLAGS_MULTI_SUBALLOC_FIRST_FRAGMENT: u8 = 1 << 1;
-pub const PACKET_INFO_FLAGS_MULTI_SUBALLOC_LAST_FRAGMENT: u8 = 1 << 2;
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct PacketInfoFlags {
+    pub multi_suballoc: bool,
+    pub multi_suballoc_first_fragment: bool,
+    pub multi_suballoc_last_fragment: bool,
+    #[bits(5)]
+    _reserved: u8,
+}
 
 pub const PACKET_INFO_ID_VERSION_V1: u8 = 1;
 
@@ -537,7 +549,7 @@ pub const PACKET_INFO_ID_VERSION_V1: u8 = 1;
 #[derive(Debug, Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct PacketIdInfo {
     pub version: u8,
-    pub flags: u8,
+    pub flags: PacketInfoFlags,
     pub packet_id: u16,
 }
 
@@ -800,7 +812,7 @@ pub struct NdisObjectHeader {
 #[derive(Debug, Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct NdisReceiveScaleCapabilities {
     pub header: NdisObjectHeader,
-    pub capabilities_flags: u32,
+    pub capabilities_flags: NdisRssCapabilities,
     pub number_of_interrupt_messages: u32,
     pub number_of_receive_queues: u32,
     pub number_of_indirection_table_entries: u16,
@@ -815,13 +827,13 @@ pub struct NdisReceiveScaleParameters {
     pub header: NdisObjectHeader,
 
     // Qualifies the rest of the information.
-    pub flags: u16,
+    pub flags: NdisRssParamFlags,
 
     // The base CPU number to do receive processing. not used.
     pub base_cpu_number: u16,
 
     // This describes the hash function and type being enabled.
-    pub hash_information: u32,
+    pub hash_information: NdisHashInformation,
 
     // The size of indirection table array.
     pub indirection_table_size: u16,
@@ -852,12 +864,18 @@ pub const NDIS_SIZEOF_RECEIVE_SCALE_PARAMETERS_REVISION_2: usize = 40;
 pub const NDIS_SIZEOF_RECEIVE_SCALE_PARAMETERS_REVISION_3: usize = 44;
 
 // Flags to denote the parameters that are kept unmodified.
-pub const NDIS_RSS_PARAM_FLAG_BASE_CPU_UNCHANGED: u16 = 0x0001;
-pub const NDIS_RSS_PARAM_FLAG_HASH_INFO_UNCHANGED: u16 = 0x0002;
-pub const NDIS_RSS_PARAM_FLAG_ITABLE_UNCHANGED: u16 = 0x0004;
-pub const NDIS_RSS_PARAM_FLAG_HASH_KEY_UNCHANGED: u16 = 0x0008;
-pub const NDIS_RSS_PARAM_FLAG_DISABLE_RSS: u16 = 0x0010;
-pub const NDIS_RSS_PARAM_FLAG_DEFAULT_PROCESSOR_UNCHANGED: u16 = 0x0020;
+#[bitfield(u16)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct NdisRssParamFlags {
+    pub base_cpu_unchanged: bool,
+    pub hash_info_unchanged: bool,
+    pub itable_unchanged: bool,
+    pub hash_key_unchanged: bool,
+    pub disable_rss: bool,
+    pub default_processor_unchanged: bool,
+    #[bits(10)]
+    _reserved: u16,
+}
 
 pub const NDIS_RSS_INDIRECTION_TABLE_SIZE_REVISION_1: u8 = 128;
 pub const NDIS_RSS_HASH_SECRET_KEY_SIZE_REVISION_1: u8 = 40;
@@ -866,32 +884,46 @@ pub const NDIS_RSS_INDIRECTION_TABLE_MAX_SIZE_REVISION_1: usize = 128;
 //pub const NDIS_RSS_INDIRECTION_TABLE_MAX_SIZE_REVISION_2: usize = (128 * sizeof(PROCESSOR_NUMBER));
 //pub const NDIS_RSS_INDIRECTION_TABLE_MAX_SIZE_REVISION_3: usize = (128 * sizeof(PROCESSOR_NUMBER));
 
-pub const NDIS_HASH_FUNCTION_MASK: u32 = 0x000000FF;
-pub const NDIS_HASH_FUNCTION_TOEPLITZ: u32 = 0x00000001;
+pub const NDIS_HASH_FUNCTION_TOEPLITZ: u8 = 0x01;
 
-pub const NDIS_HASH_IPV4: u32 = 0x00000100;
-pub const NDIS_HASH_TCP_IPV4: u32 = 0x00000200;
-pub const NDIS_HASH_IPV6: u32 = 0x00000400;
-pub const NDIS_HASH_IPV6_EX: u32 = 0x00000800;
-pub const NDIS_HASH_TCP_IPV6: u32 = 0x00001000;
-pub const NDIS_HASH_TCP_IPV6_EX: u32 = 0x00002000;
-pub const NDIS_HASH_UDP_IPV4: u32 = 0x00004000;
-pub const NDIS_HASH_UDP_IPV6: u32 = 0x00008000;
-pub const NDIS_HASH_UDP_IPV6_EX: u32 = 0x00010000;
+#[bitfield(u32)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct NdisHashInformation {
+    pub hash_function: u8,
+    pub ipv4: bool,
+    pub tcp_ipv4: bool,
+    pub ipv6: bool,
+    pub ipv6_ex: bool,
+    pub tcp_ipv6: bool,
+    pub tcp_ipv6_ex: bool,
+    pub udp_ipv4: bool,
+    pub udp_ipv6: bool,
+    pub udp_ipv6_ex: bool,
+    #[bits(15)]
+    _reserved: u16,
+}
 
-pub const NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV4: u32 = 0x00000100;
-pub const NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV6: u32 = 0x00000200;
-pub const NDIS_RSS_CAPS_HASH_TYPE_TCP_IPV6_EX: u32 = 0x00000400;
-pub const NDIS_RSS_CAPS_HASH_TYPE_UDP_IPV4: u32 = 0x00000800;
-pub const NDIS_RSS_CAPS_HASH_TYPE_UDP_IPV6: u32 = 0x00001000;
-pub const NDIS_RSS_CAPS_HASH_TYPE_UDP_IPV6_EX: u32 = 0x00002000;
-pub const NDIS_RSS_CAPS_MESSAGE_SIGNALED_INTERRUPTS: u32 = 0x01000000;
-pub const NDIS_RSS_CAPS_CLASSIFICATION_AT_ISR: u32 = 0x02000000;
-pub const NDIS_RSS_CAPS_CLASSIFICATION_AT_DPC: u32 = 0x04000000;
-pub const NDIS_RSS_CAPS_USING_MSI_X: u32 = 0x08000000;
-pub const NDIS_RSS_CAPS_RSS_AVAILABLE_ON_PORTS: u32 = 0x10000000;
-pub const NDIS_RSS_CAPS_SUPPORTS_MSI_X: u32 = 0x20000000;
-pub const NDIS_RSS_CAPS_SUPPORTS_INDEPENDENT_ENTRY_MOVE: u32 = 0x40000000;
+#[bitfield(u32)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct NdisRssCapabilities {
+    pub hash_function: u8,
+    pub hash_type_tcp_ipv4: bool,
+    pub hash_type_tcp_ipv6: bool,
+    pub hash_type_tcp_ipv6_ex: bool,
+    pub hash_type_udp_ipv4: bool,
+    pub hash_type_udp_ipv6: bool,
+    pub hash_type_udp_ipv6_ex: bool,
+    #[bits(10)]
+    _reserved0: u16,
+    pub message_signaled_interrupts: bool,
+    pub classification_at_isr: bool,
+    pub classification_at_dpc: bool,
+    pub using_msi_x: bool,
+    pub rss_available_on_ports: bool,
+    pub supports_msi_x: bool,
+    pub supports_independent_entry_move: bool,
+    _reserved1: bool,
+}
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]
@@ -1121,13 +1153,19 @@ open_enum! {
     }
 }
 
-pub type RndisPacketFilterOidValue = u32;
-
 // Rndis Packet Filter Flags (OID_GEN_CURRENT_PACKET_FILTER)
-pub const NDIS_PACKET_TYPE_NONE: u32 = 0x00000000;
-pub const NDIS_PACKET_TYPE_DIRECTED: u32 = 0x00000001;
-pub const NDIS_PACKET_TYPE_MULTICAST: u32 = 0x00000002;
-pub const NDIS_PACKET_TYPE_ALL_MULTICAST: u32 = 0x00000004;
-pub const NDIS_PACKET_TYPE_BROADCAST: u32 = 0x00000008;
-pub const NPROTO_PACKET_FILTER: u32 =
-    NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_ALL_MULTICAST | NDIS_PACKET_TYPE_BROADCAST;
+#[bitfield(u32)]
+#[derive(PartialEq, Eq, IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct NdisPacketFilter {
+    pub directed: bool,
+    pub multicast: bool,
+    pub all_multicast: bool,
+    pub broadcast: bool,
+    #[bits(28)]
+    _reserved: u32,
+}
+
+pub const NPROTO_PACKET_FILTER: NdisPacketFilter = NdisPacketFilter::new()
+    .with_directed(true)
+    .with_all_multicast(true)
+    .with_broadcast(true);

@@ -50,17 +50,16 @@ pub(crate) fn parse_options() -> Options {
     // space. This is easier and more reliable than configuring the PE binary to
     // have a larger stack.
     fn on_big_stack<R: Send>(f: impl Send + FnOnce() -> R) -> R {
-        if cfg!(windows) {
-            std::thread::scope(|s| {
+        cfg_select! {
+            windows => std::thread::scope(|s| {
                 std::thread::Builder::new()
                     .stack_size(0x400000)
                     .spawn_scoped(s, f)
                     .unwrap()
                     .join()
                     .unwrap()
-            })
-        } else {
-            f()
+            }),
+            _ => f(),
         }
     }
 
@@ -151,6 +150,15 @@ pub struct NumaDistanceCli {
     long_version = openvmm_build_info::get().long_version(),
 )]
 pub struct Options {
+    /// Disable persistent guest-RAM locking while keeping CPU copies available.
+    ///
+    /// Unsupported export operations fail when requested.
+    /// VMBus rings and synthetic-page loans may be unavailable. Host-owned
+    /// I/O buffers are not restricted. MSHV SNP uses non-lockable backing
+    /// automatically, without this option.
+    #[clap(long)]
+    pub force_guest_memory_bounce: bool,
+
     /// processor count
     #[clap(short = 'p', long, value_name = "COUNT", default_value = "1")]
     pub processors: u32,
@@ -567,9 +575,18 @@ flags:
 options:
     `pcie_port=<name>`             present the disk using pcie under the specified port
     `serial=<value>`               1-20 printable ASCII bytes except comma and brackets
+    `num_queues=<count>`           request queues (1-256); overrides --virtio-blk-queues
 "#)]
     #[clap(long = "virtio-blk")]
     pub virtio_blk: Vec<DiskCli>,
+
+    /// Default request queues and dedicated workers per native virtio-blk disk (1-256).
+    #[clap(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=256))]
+    pub virtio_blk_queues: u16,
+
+    /// Maximum in-flight requests per native virtio-blk queue.
+    #[clap(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..))]
+    pub virtio_blk_io_depth: u16,
 
     /// Attach a vhost-user device via a Unix socket.
     ///
@@ -1594,6 +1611,13 @@ impl Options {
         Ok(())
     }
 
+    /// Validates VM options before resource construction or other side effects.
+    pub fn validate_vm_options(&self) -> anyhow::Result<()> {
+        self.validate_isolation_options()?;
+        self.validate_igvm_options()?;
+        Ok(())
+    }
+
     /// Validates IGVM personality selection.
     pub fn validate_igvm_options(&self) -> anyhow::Result<()> {
         let Some(igvm) = &self.igvm else {
@@ -2541,6 +2565,7 @@ pub struct DiskCli {
     pub underhill: Option<UnderhillDiskSource>,
     pub pcie_port: Option<String>,
     pub serial: Option<String>,
+    pub num_queues: Option<u16>,
     pub controller: Option<String>,
     pub nsid: Option<u32>,
     pub lun: Option<u8>,
@@ -2595,6 +2620,7 @@ struct DiskArgs {
     uh_nvme: bool,
     pcie_port: Option<String>,
     serial: Option<String>,
+    num_queues: Option<u16>,
     #[kv(key = "on")]
     controller: Option<String>,
     nsid: Option<u32>,
@@ -2619,10 +2645,15 @@ impl FromStr for DiskCli {
         let vtl = args.vtl;
         let pcie_port = args.pcie_port;
         let serial = args.serial;
+        let num_queues = args.num_queues;
         let controller = args.controller;
         let nsid = args.nsid;
         let lun = args.lun;
         let relay = args.relay.map(|r| (r.name, r.location));
+
+        if num_queues.is_some_and(|count| !(1..=256).contains(&count)) {
+            anyhow::bail!("`num_queues` must be between 1 and 256");
+        }
 
         if serial.as_ref().is_some_and(|serial| {
             serial.bytes().any(|byte| {
@@ -2682,6 +2713,7 @@ impl FromStr for DiskCli {
             underhill,
             pcie_port,
             serial,
+            num_queues,
             controller,
             nsid,
             lun,
@@ -4131,7 +4163,6 @@ fn default_value_from_arch_env(name: &str) -> OsString {
     let prefix = cfg_select! {
         guest_arch = "x86_64" => "X86_64",
         guest_arch = "aarch64" => "AARCH64",
-        _ => compile_error!("unsupported guest architecture"),
     };
     let prefixed = format!("{}_{}", prefix, name);
     std::env::var_os(name)
@@ -4422,6 +4453,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn force_guest_memory_bounce_is_vm_wide_and_defaults_off() {
+        assert!(
+            !Options::try_parse_from(["openvmm"])
+                .unwrap()
+                .force_guest_memory_bounce
+        );
+        assert!(
+            Options::try_parse_from(["openvmm", "--force-guest-memory-bounce"])
+                .unwrap()
+                .force_guest_memory_bounce
+        );
+    }
+
     /// `--version` reports the resolved build identity rather than clap's
     /// default, which would be the parser crate's own name and version.
     #[test]
@@ -4568,6 +4613,43 @@ mod tests {
         assert!(DiskCli::from_str("file:disk.vhd,pcie_port=p0,vtl2").is_err());
         assert!(DiskCli::from_str("file:disk.vhd,pcie_port=p0,uh").is_err());
         assert!(DiskCli::from_str("file:disk.vhd,pcie_port=p0,uh-nvme").is_err());
+    }
+
+    #[test]
+    fn test_parse_virtio_blk_queue_count() {
+        assert_eq!(DiskCli::from_str("mem:1G").unwrap().num_queues, None);
+        for count in [1, 2, 4, 256] {
+            let disk = format!("mem:1G,ro,pcie_port=p0,num_queues={count}");
+            assert_eq!(DiskCli::from_str(&disk).unwrap().num_queues, Some(count));
+        }
+        for count in ["0", "257", "65536", "-1", "", "many"] {
+            let disk = format!("mem:1G,num_queues={count}");
+            assert!(DiskCli::from_str(&disk).is_err(), "{disk}");
+        }
+    }
+
+    #[test]
+    fn test_virtio_blk_per_disk_queue_options() {
+        let opt = Options::try_parse_from([
+            "openvmm",
+            "--virtio-blk-queues",
+            "8",
+            "--virtio-blk",
+            "mem:1G,num_queues=4",
+            "--virtio-blk",
+            "mem:1G,num_queues=1",
+            "--virtio-blk",
+            "mem:1G",
+        ])
+        .unwrap();
+        assert_eq!(opt.virtio_blk_queues, 8);
+        assert_eq!(
+            opt.virtio_blk
+                .iter()
+                .map(|disk| disk.num_queues)
+                .collect::<Vec<_>>(),
+            [Some(4), Some(1), None]
+        );
     }
 
     #[test]
@@ -6171,6 +6253,8 @@ mod tests {
             "--isolation",
             "snp",
             "--snp-restricted-injection",
+            "--memory",
+            "thp=off",
         ])
         .unwrap();
         assert_eq!(
@@ -6185,6 +6269,8 @@ mod tests {
             "--isolation",
             "snp",
             "--snp-restricted-injection",
+            "--memory",
+            "thp=off",
         ])
         .unwrap();
         opt.validate_isolation_options().unwrap();

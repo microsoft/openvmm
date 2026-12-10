@@ -34,35 +34,15 @@ impl<T: 'static + SerialBackend> From<T> for ResolvedSerialBackend {
     }
 }
 
-/// Trait implemented by types that resolve from [`SerialBackendHandle`]. Provides a
-/// [`SerialIo`] implementation but also provides for converting the type back
-/// to a resource.
-pub trait SerialBackend: Send {
+/// Trait implemented by types that resolve from [`SerialBackendHandle`].
+pub trait SerialBackend: SerialIo {
     /// Reclaims the resource.
     fn into_resource(self: Box<Self>) -> Resource<SerialBackendHandle>;
-    /// Gets the inner IO trait.
-    fn as_io(&self) -> &dyn SerialIo;
-    /// Gets the inner IO trait mutably.
-    fn as_io_mut(&mut self) -> &mut dyn SerialIo;
-    /// Gets the inner IO trait object.
-    fn into_io(self: Box<Self>) -> Box<dyn SerialIo>;
 }
 
 impl<T: 'static + SerialIo + Into<Resource<SerialBackendHandle>>> SerialBackend for T {
     fn into_resource(self: Box<Self>) -> Resource<SerialBackendHandle> {
         (*self).into()
-    }
-
-    fn as_io(&self) -> &dyn SerialIo {
-        self
-    }
-
-    fn as_io_mut(&mut self) -> &mut dyn SerialIo {
-        self
-    }
-
-    fn into_io(self: Box<Self>) -> Box<dyn SerialIo> {
-        self
     }
 }
 

@@ -296,7 +296,7 @@ mod tests {
         let path = dir.path().join("test.vhdx");
 
         let path2 = path.clone();
-        pal_async::DefaultPool::run_with(|_driver| async move {
+        pal_async::DefaultPool::run_with(async move |_driver| {
             let bf = crate::io::BlockingFile::open(&path2, false).unwrap();
             let mut params = vhdx::CreateParams {
                 disk_size: 1024 * 1024,
@@ -321,7 +321,7 @@ mod tests {
         let path = dir.path().join("base.vhdx");
 
         let path2 = path.clone();
-        pal_async::DefaultPool::run_with(|_driver| async move {
+        pal_async::DefaultPool::run_with(async move |_driver| {
             let bf = crate::io::BlockingFile::open(&path2, false).unwrap();
             let mut params = vhdx::CreateParams {
                 disk_size: 1024 * 1024,

@@ -8,11 +8,15 @@
 use super::mappable::Mappable;
 use super::object_cache::ObjectCache;
 use super::object_cache::ObjectId;
+use super::ram_plug_state::RamPlugState;
 use super::va_mapper::MapperRole;
 use super::va_mapper::VaMapper;
+use super::va_mapper::VaMapperConfig;
 use super::va_mapper::VaMapperError;
+use crate::RamError;
 use crate::RemoteProcess;
 use crate::region_manager::MappingType;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::join_all;
 use guestmem::ProvideShareableRegions;
@@ -40,6 +44,18 @@ pub struct MappingManager {
     client: MappingManagerClient,
 }
 
+/// Fixed capabilities for a mapping manager and its mappers.
+pub struct MappingManagerConfig {
+    /// Whether the partition resolves guest-memory faults.
+    pub supports_memory_fault_resolution: bool,
+    /// Whether guest pages can be locked for direct access.
+    pub supports_locking: bool,
+    /// Whether unplugging guest RAM can discard its host backing. If enabled,
+    /// mappers track RAM pins and deny new pins and direct cached views for
+    /// unplugged ranges.
+    pub supports_reclaim: bool,
+}
+
 impl MappingManager {
     /// Returns a new mapping manager (mapping addresses up to `max_addr`) and
     /// its primary VA mapper.
@@ -60,9 +76,9 @@ impl MappingManager {
         spawn: impl Spawn,
         max_addr: u64,
         minimum_va_alignment: Option<usize>,
-        supports_memory_fault_resolution: bool,
+        config: MappingManagerConfig,
     ) -> Result<(Self, Arc<VaMapper>), VaMapperError> {
-        let this = Self::new_bare(spawn, max_addr, minimum_va_alignment);
+        let this = Self::new_bare(spawn, max_addr, minimum_va_alignment, &config);
         // Create the primary mapper as part of construction. Being first, it is
         // the instance the shared cache hands to every later `new_mapper` in
         // this process.
@@ -71,7 +87,7 @@ impl MappingManager {
             .get_or_create_mapper(
                 true,
                 MapperRole::Primary {
-                    supports_memory_fault_resolution,
+                    supports_memory_fault_resolution: config.supports_memory_fault_resolution,
                 },
             )
             .await?;
@@ -80,11 +96,17 @@ impl MappingManager {
 
     /// Spawns the manager task and builds the client, without creating a primary
     /// mapper.
-    fn new_bare(spawn: impl Spawn, max_addr: u64, minimum_va_alignment: Option<usize>) -> Self {
+    fn new_bare(
+        spawn: impl Spawn,
+        max_addr: u64,
+        minimum_va_alignment: Option<usize>,
+        config: &MappingManagerConfig,
+    ) -> Self {
         let (req_send, mut req_recv) = mesh::mpsc_channel();
+        let (fault_send, fault_recv) = mesh::mpsc_channel();
         spawn
             .spawn("mapping_manager", {
-                let mut task = MappingManagerTask::new();
+                let mut task = MappingManagerTask::new(fault_recv, config.supports_reclaim);
                 async move {
                     task.run(&mut req_recv).await;
                 }
@@ -96,6 +118,9 @@ impl MappingManager {
                 req_send,
                 max_addr,
                 minimum_va_alignment,
+                supports_locking: config.supports_locking,
+                supports_reclaim: config.supports_reclaim,
+                fault_send,
             },
         }
     }
@@ -109,7 +134,16 @@ impl MappingManager {
         max_addr: u64,
         minimum_va_alignment: Option<usize>,
     ) -> Self {
-        Self::new_bare(spawn, max_addr, minimum_va_alignment)
+        Self::new_bare(
+            spawn,
+            max_addr,
+            minimum_va_alignment,
+            &MappingManagerConfig {
+                supports_locking: true,
+                supports_reclaim: false,
+                supports_memory_fault_resolution: false,
+            },
+        )
     }
 
     /// Returns an object used to access the mapping manager, potentially from a
@@ -126,11 +160,58 @@ pub struct MappingManagerClient {
     id: ObjectId,
     max_addr: u64,
     minimum_va_alignment: Option<usize>,
+    // Carried over mesh so every mapper has the same fixed locking support.
+    supports_locking: bool,
+    supports_reclaim: bool,
+    /// Resolves reader faults independently while structural updates await RCU.
+    fault_send: mesh::Sender<(MapperId, MemoryRange)>,
 }
 
 static MAPPER_CACHE: ObjectCache<VaMapper> = ObjectCache::new();
 
 impl MappingManagerClient {
+    #[cfg(test)]
+    pub(crate) async fn new_uncached_eager_mapper(&self) -> Result<Arc<VaMapper>, VaMapperError> {
+        Ok(Arc::new(
+            VaMapper::new(
+                self.req_send.clone(),
+                self.fault_send.clone(),
+                self.max_addr,
+                None,
+                self.minimum_va_alignment,
+                VaMapperConfig {
+                    eager: true,
+                    role: MapperRole::Secondary,
+                    supports_locking: self.supports_locking,
+                    supports_reclaim: self.supports_reclaim,
+                },
+            )
+            .await?,
+        ))
+    }
+
+    pub(crate) async fn plug_dynamic_ram(&self, range: MemoryRange) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(MappingRequest::PlugDynamicRam, range)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn revoke_dynamic_ram(&self, range: MemoryRange) -> Result<(), RamError> {
+        self.req_send
+            .call(MappingRequest::RevokeDynamicRam, range)
+            .await
+            .map_err(RamError::failed)?
+    }
+
+    /// Discards private pages after lock admission closure and cache retirement.
+    pub(crate) async fn discard_private_ram(&self, range: MemoryRange) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(MappingRequest::DiscardPrivateRam, range)
+            .await?;
+        Ok(())
+    }
+
     /// Returns a secondary VA mapper for this guest memory.
     ///
     /// A *secondary* mapper is any host-side view of guest memory other than the
@@ -175,11 +256,16 @@ impl MappingManagerClient {
             .get_or_insert_with(&self.id, async {
                 VaMapper::new(
                     self.req_send.clone(),
+                    self.fault_send.clone(),
                     self.max_addr,
                     None,
                     self.minimum_va_alignment,
-                    eager,
-                    role,
+                    VaMapperConfig {
+                        eager,
+                        role,
+                        supports_locking: self.supports_locking,
+                        supports_reclaim: self.supports_reclaim,
+                    },
                 )
                 .await
             })
@@ -213,16 +299,21 @@ impl MappingManagerClient {
         Ok(Arc::new(
             VaMapper::new(
                 self.req_send.clone(),
+                self.fault_send.clone(),
                 self.max_addr,
                 Some(process),
                 self.minimum_va_alignment,
-                true, // eager — remote mappers used for partition mappings
-                // Secondary: this backs a partition from a remote process, but
-                // the soft-large-page work (deferred protect, first-write 2 MB
-                // populate, fault resolution) runs on the single primary mapper
-                // in the owning process. This mapper shares the same section
-                // pages, so it just maps them plain read-write 4 KB.
-                MapperRole::Secondary,
+                VaMapperConfig {
+                    eager: true, // eager — remote mappers used for partition mappings
+                    // Secondary: this backs a partition from a remote process, but
+                    // the soft-large-page work (deferred protect, first-write 2 MB
+                    // populate, fault resolution) runs on the single primary mapper
+                    // in the owning process. This mapper shares the same section
+                    // pages, so it just maps them plain read-write 4 KB.
+                    role: MapperRole::Secondary,
+                    supports_locking: self.supports_locking,
+                    supports_reclaim: self.supports_reclaim,
+                },
             )
             .await?,
         ))
@@ -237,6 +328,10 @@ impl MappingManagerClient {
     /// mapping. This needs to be fixed to allow this to overlap existing
     /// mappings, in which case the old ones will be split and replaced.
     pub async fn add_mapping(&self, params: MappingParams) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.supports_reclaim || params.ram.is_none(),
+            "mapping manager does not support reclaimable RAM"
+        );
         self.req_send
             .call_failable(MappingRequest::AddMapping, params)
             .await?;
@@ -270,17 +365,21 @@ pub enum MappingRequest {
     /// Register a new VA mapper.
     AddMapper(FailableRpc<AddMapperParams, MapperId>),
     RemoveMapper(MapperId),
-    /// Request that mappings covering the given range be sent to the specified
-    /// mapper via fire-and-forget `MapLazy` messages. Used by lazy mappers
-    /// to populate on demand.
-    SendMappings(MapperId, MemoryRange),
     /// Upgrade a lazy mapper to eager: replay all existing mappings and
     /// mark it for future pushes.
     UpgradeToEager(FailableRpc<MapperId, ()>),
     AddMapping(FailableRpc<MappingParams, ()>),
     RemoveMappings(Rpc<MemoryRange, ()>),
-    /// Returns all mappings that have [`MappingType::Ram`] type.
-    GetDmaTargetMappings(Rpc<(), Vec<MappingParams>>),
+    /// Mark the range as plugged so mappers may grant page pins and direct cached views.
+    PlugDynamicRam(FailableRpc<MemoryRange, ()>),
+    /// Refuse if pinned; otherwise close admission and drain cached readers
+    /// before the owner discards the backing.
+    RevokeDynamicRam(Rpc<MemoryRange, Result<(), RamError>>),
+    /// Discard anonymous pages in their owning mapper after successful revocation.
+    DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
+    /// Returns the shareable RAM mappings. An external consumer cannot follow
+    /// pin withdrawal; even an already-issued sharing handle must honor this.
+    GetDmaTargetMappings(FailableRpc<(), Vec<MappingParams>>),
     Inspect(inspect::Deferred),
 }
 
@@ -290,6 +389,9 @@ struct MappingManagerTask {
     mappings: Vec<Mapping>,
     #[inspect(skip)]
     mappers: Mappers,
+    #[inspect(skip)]
+    fault_recv: futures::stream::Fuse<mesh::Receiver<(MapperId, MemoryRange)>>,
+    supports_reclaim: bool,
 }
 
 fn inspect_mappings(mappings: &Vec<Mapping>) -> impl '_ + Inspect {
@@ -315,6 +417,16 @@ struct Mapping {
     active_mappers: Vec<MapperId>,
 }
 
+/// Controls whether writes to a file-backed mapping reach the file.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FileMappingMode {
+    /// Writes go to the file and are visible through every mapping of it.
+    Shared,
+    /// Reads see the file's contents, but writes go to pages private to the
+    /// mapping and never reach the file.
+    CopyOnWrite,
+}
+
 /// How a guest memory mapping is backed by host memory.
 #[derive(Debug, MeshPayload, Clone)]
 pub enum MappingBacking {
@@ -323,6 +435,23 @@ pub enum MappingBacking {
     /// same physical pages are shared across all mappers (and shareable with
     /// other processes via `GuestMemorySharing`).
     File {
+        /// The OS object to map.
+        mappable: Mappable,
+        /// The file offset into `mappable`.
+        file_offset: u64,
+    },
+    /// Backed by a file mapped privately copy-on-write. The mapping reads the
+    /// file's contents, but writes go to pages private to the VA mapper's
+    /// address space and never reach the file.
+    ///
+    /// Like [`Private`](Self::Private) memory, the written pages exist only in
+    /// one mapper, so this backing is subject to the same single-mapper
+    /// restriction. A second mapper, or a DMA target or process that mapped
+    /// `mappable` itself, would see the file's contents instead of those
+    /// writes. [`mappable`](Self::mappable) therefore does not expose the
+    /// object: the mapping is never shared through `GuestMemorySharing`, and
+    /// DMA targets reach it only by host VA.
+    CopyOnWriteFile {
         /// The OS object to map.
         mappable: Mappable,
         /// The file offset into `mappable`.
@@ -350,20 +479,35 @@ pub enum MappingBacking {
 }
 
 impl MappingBacking {
-    /// Returns the backing object, if this mapping is file-backed.
+    /// Returns the backing object, if the mapping can be shared through it
+    /// with other mappers, processes, and DMA targets.
+    ///
+    /// Returns `None` for private backings, including copy-on-write files,
+    /// whose written pages exist only in one mapper's address space.
     pub fn mappable(&self) -> Option<&Mappable> {
         match self {
             MappingBacking::File { mappable, .. } => Some(mappable),
-            MappingBacking::Private => None,
+            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => None,
         }
     }
 
-    /// Returns the offset within the backing object, or 0 if there is none.
+    /// Returns the offset within the [`mappable`](Self::mappable) backing
+    /// object, or 0 if there is none.
     pub fn file_offset(&self) -> u64 {
         match self {
             MappingBacking::File { file_offset, .. } => *file_offset,
-            MappingBacking::Private => 0,
+            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => 0,
         }
+    }
+
+    /// Returns whether the mapping's contents live only in one mapper's
+    /// address space (anonymous memory or a copy-on-write file), so it cannot
+    /// be shared with a second mapper.
+    pub fn is_private(&self) -> bool {
+        matches!(
+            self,
+            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private
+        )
     }
 }
 
@@ -412,6 +556,9 @@ impl MemoryPolicy {
 pub struct MappingParams {
     /// The memory range for the mapping.
     pub range: MemoryRange,
+    /// Committed plug state for an ordinary RAM view when reclaim is enabled.
+    /// Replayed with the normal mapping message, including on the first lazy fault.
+    pub(crate) ram: Option<RamPlugState>,
     /// How the mapping is backed by host memory.
     pub backing: MappingBacking,
     /// Whether to map the memory as writable.
@@ -470,6 +617,14 @@ pub enum MapperRequest {
     NoMapping(MemoryRange),
     /// Unmap the specified range and send a response when it's done.
     Unmap(Rpc<MemoryRange, ()>),
+    /// Keep the VA mapped. On unplug, acknowledge only after existing cached readers drain.
+    SetRamPlugged(Rpc<(MemoryRange, bool), ()>),
+    /// Refuse if any block is pinned; otherwise prevent new pins until commit or abort.
+    PrepareUnplug(Rpc<MemoryRange, bool>),
+    /// Reopen only blocks that were plugged before prepare.
+    AbortUnplug(Rpc<MemoryRange, ()>),
+    /// Decommit a revoked range in this mapper's private mapping.
+    DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
     /// Mark this mapper as eager and respond when done. Sent after all
     /// replay `MapEager` Rpcs have completed, so the mapper task
     /// processes it after all replays.
@@ -477,27 +632,41 @@ pub enum MapperRequest {
 }
 
 impl MappingManagerTask {
-    fn new() -> Self {
+    fn new(fault_recv: mesh::Receiver<(MapperId, MemoryRange)>, supports_reclaim: bool) -> Self {
         Self {
             mappers: Mappers {
                 mappers: Slab::new(),
             },
             mappings: Vec::new(),
+            fault_recv: fault_recv.fuse(),
+            supports_reclaim,
         }
     }
 
     async fn run(&mut self, req_recv: &mut mesh::Receiver<MappingRequest>) {
-        while let Some(req) = req_recv.next().await {
+        loop {
+            let req = futures::select! {
+                req = req_recv.next().fuse() => {
+                    let Some(req) = req else { break };
+                    req
+                }
+                (id, range) = self.fault_recv.select_next_some() => {
+                    self.send_mappings(id, range);
+                    continue;
+                }
+            };
             match req {
                 MappingRequest::AddMapper(rpc) => {
                     rpc.handle_failable(async |params: AddMapperParams| {
-                        // Private memory is anonymous: its storage *is* a single
-                        // mapper's address space, with no backing fd to share, so
-                        // a second mapper would get its own incoherent copy.
-                        // Private RAM therefore requires at most one mapper.
-                        // Reject a new mapper if private memory is already
-                        // present; the reverse direction (private RAM added
-                        // later) is enforced in `add_mapping`.
+                        // Private memory keeps its contents in a single
+                        // mapper's address space: anonymous memory has no
+                        // backing fd to share, and the writes to a
+                        // copy-on-write view never reach its file. A second
+                        // mapper would get its own incoherent copy, so private
+                        // RAM requires at most one mapper. Reject a new mapper
+                        // if private memory is already present; the reverse
+                        // direction (private RAM added later) is enforced in
+                        // `add_mapping`.
                         if !self.mappers.mappers.is_empty() && self.has_private_mapping() {
                             return Err(MappingError::new(
                                 MemoryRange::EMPTY,
@@ -513,9 +682,6 @@ impl MappingManagerTask {
                 MappingRequest::RemoveMapper(id) => {
                     self.remove_mapper(id);
                 }
-                MappingRequest::SendMappings(id, range) => {
-                    self.send_mappings(id, range);
-                }
                 MappingRequest::UpgradeToEager(rpc) => {
                     rpc.handle_failable(async |id| self.upgrade_to_eager(id).await)
                         .await
@@ -528,10 +694,57 @@ impl MappingManagerTask {
                     rpc.handle(async |range| self.remove_mappings(range).await)
                         .await
                 }
-                MappingRequest::GetDmaTargetMappings(rpc) => {
-                    rpc.handle_sync(|()| self.get_dma_target_mappings())
+                MappingRequest::PlugDynamicRam(rpc) => {
+                    rpc.handle_failable(async |range| self.set_ram_plugged(range, true).await)
+                        .await
                 }
+                MappingRequest::RevokeDynamicRam(rpc) => {
+                    rpc.handle(async |range| self.revoke_dynamic_ram(range).await)
+                        .await
+                }
+                MappingRequest::DiscardPrivateRam(rpc) => {
+                    rpc.handle_failable(async |range| {
+                        anyhow::ensure!(
+                            self.mappers.mappers.len() == 1,
+                            "private RAM discard requires exactly one mapper"
+                        );
+                        let send = self
+                            .mappers
+                            .mappers
+                            .iter()
+                            .next()
+                            .unwrap()
+                            .1
+                            .req_send
+                            .clone();
+                        self.with_fault_progress(async move {
+                            send.call_failable(MapperRequest::DiscardPrivateRam, range)
+                                .await?;
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await
+                    })
+                    .await
+                }
+                MappingRequest::GetDmaTargetMappings(rpc) => rpc.handle_failable_sync(|()| {
+                    anyhow::ensure!(!self.supports_reclaim, "cannot export reclaimable RAM");
+                    Ok::<_, anyhow::Error>(self.get_dma_target_mappings())
+                }),
                 MappingRequest::Inspect(deferred) => deferred.inspect(&mut *self),
+            }
+        }
+    }
+
+    /// Structural requests remain serialized on their original channel, while
+    /// readers can still resolve faults during an RCU retirement.
+    async fn with_fault_progress<F: Future>(&mut self, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        loop {
+            futures::select! {
+                result = future.as_mut().fuse() => return result,
+                (id, range) = self.fault_recv.select_next_some() => {
+                    self.send_mappings(id, range);
+                }
             }
         }
     }
@@ -580,6 +793,80 @@ impl MappingManagerTask {
         }
 
         Ok(mapper_id)
+    }
+
+    fn set_replay_plugged(&mut self, range: MemoryRange, plugged: bool) {
+        for mapping in &mut self.mappings {
+            let overlap = mapping.params.range.intersection(&range);
+            if let Some(ram) = &mut mapping.params.ram
+                && !overlap.is_empty()
+            {
+                ram.set_plugged(overlap, plugged);
+            }
+        }
+    }
+
+    async fn set_ram_plugged(&mut self, range: MemoryRange, plugged: bool) -> anyhow::Result<()> {
+        let acks = join_all(self.mappers.mappers.iter().map(|(_, m)| {
+            m.req_send
+                .call(MapperRequest::SetRamPlugged, (range, plugged))
+        }))
+        .map(|results| results.into_iter().collect::<Result<(), _>>());
+        if plugged {
+            // Plug does not wait for readers. Keep faults queued and the old
+            // replay state intact until every mapper has acknowledged.
+            acks.await?;
+            self.set_replay_plugged(range, true);
+        } else {
+            // An existing reader may need to fault before it can drain. Close
+            // replay first so a fault cannot install a still-plugged view.
+            self.set_replay_plugged(range, false);
+            self.with_fault_progress(acks).await?;
+        }
+        Ok(())
+    }
+
+    async fn revoke_dynamic_ram(&mut self, range: MemoryRange) -> Result<(), RamError> {
+        // Prepare/abort only inspect local pins: neither waits for readers. Do
+        // not install a new lazy view from the old snapshot between the two.
+        // Ask every live mapper, not just the current mapping's active list:
+        // best-effort structural unmap is not proof a disconnected peer retired
+        // its old view. Without an acknowledgement it isn't safe to discard.
+        let prepare = join_all(
+            self.mappers
+                .mappers
+                .iter()
+                .map(|(_, m)| m.req_send.call(MapperRequest::PrepareUnplug, range)),
+        )
+        .await;
+        let prepared = prepare
+            .into_iter()
+            .try_fold(true, |all, result| result.map(|ready| all && ready));
+        let error = match prepared {
+            Ok(true) => {
+                // Registration is serialized here: a new mapper will start
+                // with the committed range unplugged.
+                return self
+                    .set_ram_plugged(range, false)
+                    .await
+                    .map_err(RamError::failed);
+            }
+            Ok(false) => RamError::Busy,
+            Err(error) => RamError::failed(error),
+        };
+        // No storage has been discarded. Restore every reachable mapper,
+        // even if another mapper disconnected after receiving prepare.
+        let abort = join_all(
+            self.mappers
+                .mappers
+                .iter()
+                .map(|(_, m)| m.req_send.call(MapperRequest::AbortUnplug, range)),
+        )
+        .await;
+        for result in abort {
+            result.map_err(RamError::failed)?;
+        }
+        Err(error)
     }
 
     fn remove_mapper(&mut self, id: MapperId) {
@@ -666,6 +953,11 @@ impl MappingManagerTask {
     /// to the mapper via fire-and-forget `MapLazy` messages. Gaps send
     /// `NoMapping` so the mapper task can wake waiters with failure.
     fn send_mappings(&mut self, id: MapperId, mut range: MemoryRange) {
+        let Some(mapper) = self.mappers.mappers.get(id.0) else {
+            tracing::debug!(?id, "ignoring fault from removed mapper");
+            return;
+        };
+        let send = mapper.req_send.clone();
         while !range.is_empty() {
             // Find the next mapping that overlaps range.
             let (this_end, params) = if let Some(mapping) = self
@@ -699,7 +991,7 @@ impl MappingManagerTask {
                 tracing::debug!(range = %this_range, "no mapping for range");
                 MapperRequest::NoMapping(this_range)
             };
-            self.mappers.mappers[id.0].req_send.send(req);
+            send.send(req);
             range = MemoryRange::new(this_end..range.end());
         }
     }
@@ -707,14 +999,21 @@ impl MappingManagerTask {
     async fn add_mapping(&mut self, params: MappingParams) -> anyhow::Result<()> {
         tracing::debug!(range = %params.range, "adding mapping");
 
-        // Private memory is anonymous and lives in a single mapper's address
-        // space, so it requires at most one mapper. Reject adding private RAM
-        // (e.g. via hotplug) while more than one mapper is present.
-        if matches!(params.backing, MappingBacking::Private) && self.mappers.mappers.len() > 1 {
+        // Private memory (anonymous or copy-on-write) lives in a single
+        // mapper's address space, so it requires at most one mapper. Reject
+        // adding private RAM (e.g. via hotplug) while more than one mapper is
+        // present.
+        if params.backing.is_private() && self.mappers.mappers.len() > 1 {
             anyhow::bail!("cannot add private memory while multiple mappers are present");
         }
 
-        assert!(!self.mappings.iter().any(|m| m.params.range == params.range));
+        anyhow::ensure!(
+            !self
+                .mappings
+                .iter()
+                .any(|m| m.params.range.overlaps(&params.range)),
+            "overlapping mapping must be removed before replacement"
+        );
 
         // Push to eager mappers only. Lazy mappers will request on demand.
         let mut active_mappers = Vec::new();
@@ -735,9 +1034,12 @@ impl MappingManagerTask {
                     // Unmap from mappers that already succeeded before returning
                     // the error.
                     for &rollback_id in &active_mappers {
-                        if let Err(err) = self.mappers.mappers[rollback_id.0]
-                            .req_send
-                            .call(MapperRequest::Unmap, params.range)
+                        let send = self.mappers.mappers[rollback_id.0].req_send.clone();
+                        let range = params.range;
+                        if let Err(err) = self
+                            .with_fault_progress(async move {
+                                send.call(MapperRequest::Unmap, range).await
+                            })
                             .await
                         {
                             tracing::warn!(
@@ -765,16 +1067,15 @@ impl MappingManagerTask {
 
     /// Returns true if any current mapping is backed by private memory.
     fn has_private_mapping(&self) -> bool {
-        self.mappings
-            .iter()
-            .any(|m| matches!(m.params.backing, MappingBacking::Private))
+        self.mappings.iter().any(|m| m.params.backing.is_private())
     }
 
     fn get_dma_target_mappings(&self) -> Vec<MappingParams> {
         self.mappings
             .iter()
-            // Only file-backed RAM can be shared with other processes;
-            // private/anonymous RAM has no fd to hand out.
+            // Only shared file-backed RAM can be shared with other processes;
+            // private RAM (anonymous or copy-on-write) has no fd that would
+            // share its contents.
             .filter(|m| {
                 m.params.mapping_type == MappingType::Ram && m.params.backing.mappable().is_some()
             })
@@ -783,41 +1084,48 @@ impl MappingManagerTask {
     }
 
     async fn remove_mappings(&mut self, range: MemoryRange) {
-        let mut mappers = Vec::new();
-        self.mappings.retain_mut(|mapping| {
-            if !range.contains(&mapping.params.range) {
+        let mut mappers: Vec<_> = self
+            .mappings
+            .extract_if(.., |mapping| {
+                if range.contains(&mapping.params.range) {
+                    return true;
+                }
                 assert!(
                     !range.overlaps(&mapping.params.range),
                     "no partial unmappings allowed"
                 );
-                return true;
-            }
-            tracing::debug!(range = %mapping.params.range, "removing mapping");
-            mappers.append(&mut mapping.active_mappers);
-            false
-        });
+                false
+            })
+            .flat_map(|mapping| {
+                tracing::debug!(range = %mapping.params.range, "removing mapping");
+                mapping.active_mappers
+            })
+            .collect();
         mappers.sort();
         mappers.dedup();
-        self.mappers.invalidate(&mappers, range).await;
+        let invalidation = self.mappers.invalidate(&mappers, range);
+        self.with_fault_progress(invalidation).await;
     }
 }
 
 impl Mappers {
-    async fn invalidate(&self, ids: &[MapperId], range: MemoryRange) {
+    fn invalidate(&self, ids: &[MapperId], range: MemoryRange) -> impl Future<Output = ()> + use<> {
         tracing::debug!(mapper_count = ids.len(), %range, "sending invalidations");
-        join_all(ids.iter().map(async |&MapperId(i)| {
-            if let Err(err) = self.mappers[i]
-                .req_send
-                .call(MapperRequest::Unmap, range)
-                .await
-            {
-                tracing::warn!(
-                    error = &err as &dyn std::error::Error,
-                    "mapper dropped invalidate request"
-                );
-            }
-        }))
-        .await;
+        let senders: Vec<_> = ids
+            .iter()
+            .map(|&MapperId(i)| self.mappers[i].req_send.clone())
+            .collect();
+        async move {
+            join_all(senders.into_iter().map(async |send| {
+                if let Err(err) = send.call(MapperRequest::Unmap, range).await {
+                    tracing::warn!(
+                        error = &err as &dyn std::error::Error,
+                        "mapper dropped invalidate request"
+                    );
+                }
+            }))
+            .await;
+        }
     }
 }
 
@@ -832,7 +1140,7 @@ impl ProvideShareableRegions for DmaRegionProvider {
     async fn get_regions(&self) -> Result<Vec<ShareableRegion>, guestmem::ShareableRegionError> {
         let mappings = self
             .req_send
-            .call(MappingRequest::GetDmaTargetMappings, ())
+            .call_failable(MappingRequest::GetDmaTargetMappings, ())
             .await?;
 
         Ok(mappings
@@ -854,9 +1162,15 @@ impl ProvideShareableRegions for DmaRegionProvider {
 mod tests {
     use super::*;
     use crate::region_manager::MappingType;
+    use guestmem::AccessType;
+    use guestmem::GuestMemory;
     use guestmem::GuestMemoryAccess;
     use guestmem::ProvideShareableRegions;
+    use guestmem::cached::with_access;
     use memory_range::MemoryRange;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
 
     #[pal_async::async_test]
     async fn test_dma_target_regions_returned(spawn: impl Spawn) {
@@ -880,6 +1194,7 @@ mod tests {
                 writable: true,
                 mapping_type: MappingType::Ram,
                 policy: MemoryPolicy::none(),
+                ram: None,
             })
             .await
             .unwrap();
@@ -894,6 +1209,7 @@ mod tests {
                 writable: true,
                 mapping_type: MappingType::Device,
                 policy: MemoryPolicy::none(),
+                ram: None,
             })
             .await
             .unwrap();
@@ -929,6 +1245,7 @@ mod tests {
                 writable: true,
                 mapping_type: MappingType::Device,
                 policy: MemoryPolicy::none(),
+                ram: None,
             })
             .await
             .unwrap();
@@ -940,9 +1257,73 @@ mod tests {
         assert!(regions.is_empty());
     }
 
+    /// A copy-on-write mapping keeps its written pages in one mapper's address
+    /// space, so, like private memory, it is never offered as a shareable
+    /// region, and it allows at most one mapper.
+    #[pal_async::async_test]
+    async fn test_copy_on_write_mapping_is_private(spawn: impl Spawn) {
+        const SIZE: u64 = 0x10000;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(SIZE).unwrap();
+        let mappable: Mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file)
+            .unwrap()
+            .into();
+        let params = MappingParams {
+            range: MemoryRange::new(0..SIZE),
+            backing: MappingBacking::CopyOnWriteFile {
+                mappable,
+                file_offset: 0,
+            },
+            writable: true,
+            mapping_type: MappingType::Ram,
+            policy: MemoryPolicy::none(),
+            ram: None,
+        };
+
+        let mm = MappingManager::new_without_primary(&spawn, SIZE, None);
+        let req_send = mm.client().req_send.clone();
+        mm.client().add_mapping(params.clone()).await.unwrap();
+
+        let provider = DmaRegionProvider {
+            req_send: req_send.clone(),
+        };
+        assert!(provider.get_regions().await.unwrap().is_empty());
+
+        // The first mapper registers, but a second one is refused.
+        let new_lazy_mapper = || {
+            VaMapper::new(
+                req_send.clone(),
+                mm.client().fault_send.clone(),
+                SIZE,
+                None,
+                None,
+                VaMapperConfig {
+                    eager: false,
+                    role: MapperRole::Secondary,
+                    supports_locking: true,
+                    supports_reclaim: false,
+                },
+            )
+        };
+        let _first = new_lazy_mapper().await.unwrap();
+        assert!(matches!(
+            new_lazy_mapper().await,
+            Err(VaMapperError::Registration(_))
+        ));
+
+        // Nor can the mapping be added while two mappers are present.
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
+        let (send1, _recv1) = mesh::channel();
+        task.add_mapper(send1, false).await.unwrap();
+        let (send2, _recv2) = mesh::channel();
+        task.add_mapper(send2, false).await.unwrap();
+        assert!(task.add_mapping(params).await.is_err());
+        assert!(task.mappings.is_empty());
+    }
+
     /// Helper: create a MappingManagerTask and add a mapping.
     async fn task_with_mapping() -> (MappingManagerTask, MappingParams) {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
         let mappable: Mappable = sparse_mmap::alloc_shared_memory(0x10000, "test")
             .unwrap()
             .into();
@@ -955,6 +1336,7 @@ mod tests {
             writable: true,
             mapping_type: MappingType::Ram,
             policy: MemoryPolicy::none(),
+            ram: None,
         };
         task.add_mapping(params.clone()).await.unwrap();
         (task, params)
@@ -1009,7 +1391,7 @@ mod tests {
 
     #[pal_async::async_test]
     async fn test_add_mapping_pushes_only_to_eager(_spawn: impl Spawn) {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
 
         // Add one eager and one lazy mapper.
         let (eager_send, mut eager_recv) = mesh::channel();
@@ -1031,6 +1413,7 @@ mod tests {
             writable: true,
             mapping_type: MappingType::Device,
             policy: MemoryPolicy::none(),
+            ram: None,
         };
 
         // The eager mapper needs to respond to the MapEager Rpc.
@@ -1115,7 +1498,7 @@ mod tests {
 
     #[pal_async::async_test]
     async fn test_after_upgrade_new_mappings_are_pushed(_spawn: impl Spawn) {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
 
         // Add a lazy mapper.
         let (send, mut recv) = mesh::channel();
@@ -1146,6 +1529,7 @@ mod tests {
             writable: true,
             mapping_type: MappingType::Device,
             policy: MemoryPolicy::none(),
+            ram: None,
         };
 
         let add_future = task.add_mapping(params);
@@ -1252,7 +1636,7 @@ mod tests {
 
     /// Helper: create a task with two mappings for rollback tests.
     async fn task_with_two_mappings() -> MappingManagerTask {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
         for (start, end) in [(0u64, 0x10000u64), (0x10000, 0x20000)] {
             let mappable: Mappable = sparse_mmap::alloc_shared_memory(0x10000, "test")
                 .unwrap()
@@ -1266,6 +1650,7 @@ mod tests {
                 writable: true,
                 mapping_type: MappingType::Ram,
                 policy: MemoryPolicy::none(),
+                ram: None,
             })
             .await
             .unwrap();
@@ -1334,7 +1719,7 @@ mod tests {
 
     #[pal_async::async_test]
     async fn test_add_mapping_rollback_on_eager_failure(_spawn: impl Spawn) {
-        let mut task = MappingManagerTask::new();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
 
         // Add two eager mappers.
         let (send1, mut recv1) = mesh::channel();
@@ -1356,6 +1741,7 @@ mod tests {
             writable: true,
             mapping_type: MappingType::Device,
             policy: MemoryPolicy::none(),
+            ram: None,
         };
 
         let add_future = task.add_mapping(params);
@@ -1465,6 +1851,7 @@ mod tests {
             writable: true,
             mapping_type: MappingType::Device,
             policy: MemoryPolicy::none(),
+            ram: None,
         })
         .await
         .unwrap();
@@ -1484,12 +1871,17 @@ mod tests {
         let (req_send, mut req_recv) = mesh::channel::<MappingRequest>();
         let mapper_future = VaMapper::new(
             req_send,
+            mesh::mpsc_channel().0,
             0x10000,
             None,
             None,
-            true, // eager
-            MapperRole::Primary {
-                supports_memory_fault_resolution: false,
+            VaMapperConfig {
+                eager: true,
+                role: MapperRole::Primary {
+                    supports_memory_fault_resolution: false,
+                },
+                supports_locking: true,
+                supports_reclaim: false,
             },
         );
         let (mapper, _) = futures::join!(mapper_future, async {
@@ -1524,12 +1916,17 @@ mod tests {
         let (req_send, mut req_recv) = mesh::channel::<MappingRequest>();
         let mapper_future = VaMapper::new(
             req_send,
+            mesh::mpsc_channel().0,
             0x10000,
             None,
             None,
-            true, // eager
-            MapperRole::Primary {
-                supports_memory_fault_resolution: false,
+            VaMapperConfig {
+                eager: true,
+                role: MapperRole::Primary {
+                    supports_memory_fault_resolution: false,
+                },
+                supports_locking: true,
+                supports_reclaim: false,
             },
         );
         let (mapper, mapper_req_send) = futures::join!(mapper_future, async {
@@ -1578,6 +1975,7 @@ mod tests {
                 writable: true,
                 mapping_type: MappingType::Device,
                 policy: MemoryPolicy::none(),
+                ram: None,
             })
             .await
             .unwrap();
@@ -1588,7 +1986,7 @@ mod tests {
 
         // page_fault calls block_on(request_mapping(...)), which blocks the
         // calling thread. The MappingManager task is running on its own pool
-        // thread, so it can still serve SendMappings while this test thread is
+        // thread, so it can still serve faults while this test thread is
         // blocked here.
         let action = mapper.page_fault(0x1000, 0x1000, false, false);
         assert!(
@@ -1628,6 +2026,7 @@ mod tests {
                 writable: true,
                 mapping_type: MappingType::Ram,
                 policy: MemoryPolicy::none(),
+                ram: None,
             })
             .await
             .unwrap();
@@ -1666,6 +2065,7 @@ mod tests {
                 writable: true,
                 mapping_type: MappingType::Device,
                 policy: MemoryPolicy::none(),
+                ram: None,
             })
             .await
             .unwrap();
@@ -1697,6 +2097,7 @@ mod tests {
                 writable: true,
                 mapping_type: MappingType::Device,
                 policy: MemoryPolicy::none(),
+                ram: None,
             })
             .await
             .unwrap();
@@ -1709,6 +2110,713 @@ mod tests {
         drop(client);
         drop(mm);
         drop(manager_driver);
+        manager_thread.join().unwrap();
+    }
+
+    fn test_mapping(start: u64, writable: bool) -> MappingParams {
+        MappingParams {
+            range: MemoryRange::new(start..start + 4096),
+            backing: MappingBacking::File {
+                mappable: sparse_mmap::alloc_shared_memory(4096, "cached-mapping-test")
+                    .unwrap()
+                    .into(),
+                file_offset: 0,
+            },
+            writable,
+            mapping_type: MappingType::Ram,
+            policy: MemoryPolicy::none(),
+            ram: None,
+        }
+    }
+
+    fn reclaim_manager(spawn: impl Spawn) -> MappingManager {
+        MappingManager::new_bare(
+            spawn,
+            0x10000,
+            None,
+            &MappingManagerConfig {
+                supports_locking: true,
+                supports_reclaim: true,
+                supports_memory_fault_resolution: false,
+            },
+        )
+    }
+
+    async fn add_test_ram(client: &MappingManagerClient, range: MemoryRange, granule: u64) {
+        let file: Mappable = sparse_mmap::alloc_shared_memory(range.len() as usize, "test-ram")
+            .unwrap()
+            .into();
+        for start in (range.start()..range.end()).step_by(4096) {
+            let view = MemoryRange::new(start..start + 4096);
+            client
+                .add_mapping(MappingParams {
+                    range: view,
+                    backing: MappingBacking::File {
+                        mappable: file.clone(),
+                        file_offset: start - range.start(),
+                    },
+                    writable: true,
+                    mapping_type: MappingType::Ram,
+                    policy: MemoryPolicy::none(),
+                    ram: Some(RamPlugState::new(view, granule, false)),
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[pal_async::async_test]
+    async fn pin_fault_before_registration_uses_new_backing(spawn: impl Spawn) {
+        let manager = reclaim_manager(&spawn);
+        let mut client = manager.client().clone();
+        let (intercept, mut faults) = mesh::mpsc_channel();
+        let forward = std::mem::replace(&mut client.fault_send, intercept);
+        let mapper = client.new_mapper(false).await.unwrap();
+        let memory = GuestMemory::new("pin-fault", mapper);
+        let (send, recv) = mesh::oneshot();
+        let locker = std::thread::spawn(move || {
+            send.send(memory.lock_kernel_gpns(AccessType::Read, &[0]));
+        });
+
+        // Hold the lazy fault until the initially unknown GPA has become a
+        // plugged RAM view. A pin that had already elected not to track this
+        // GPA would pass its subsequent VA probe, but not block unplug.
+        let fault = faults.recv().await.unwrap();
+        let range = MemoryRange::new(0..4096);
+        assert_eq!(fault.1, range);
+        add_test_ram(&client, range, 4096).await;
+        client.plug_dynamic_ram(range).await.unwrap();
+        forward.send(fault);
+        let pin = recv.await.unwrap().unwrap();
+        locker.join().unwrap();
+        assert!(matches!(
+            client.revoke_dynamic_ram(range).await,
+            Err(RamError::Busy)
+        ));
+        drop(pin);
+        client.revoke_dynamic_ram(range).await.unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn plug_replay_requires_all_mapper_acknowledgements(_spawn: impl Spawn) {
+        for acknowledged in [false, true] {
+            let (fault_send, fault_recv) = mesh::mpsc_channel();
+            let mut task = MappingManagerTask::new(fault_recv, true);
+            let mut mapping = test_mapping(0, true);
+            let range = mapping.range;
+            mapping.ram = Some(RamPlugState::new(range, 4096, false));
+            task.add_mapping(mapping).await.unwrap();
+
+            let (send, mut lazy) = mesh::channel();
+            let id = task.add_mapper(send, false).await.unwrap();
+            let (send, mut peer) = mesh::channel();
+            task.add_mapper(send, false).await.unwrap();
+            let (request, mut requests) = mesh::mpsc_channel();
+            let mut actor = std::pin::pin!(task.run(&mut requests));
+            let result = request.call_failable(MappingRequest::PlugDynamicRam, range);
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            let MapperRequest::SetRamPlugged(rpc) = lazy.try_recv().unwrap() else {
+                panic!("expected plug notification");
+            };
+            rpc.complete(());
+            let MapperRequest::SetRamPlugged(last_ack) = peer.try_recv().unwrap() else {
+                panic!("expected plug notification");
+            };
+
+            // The lazy mapper has no view yet. Its first fault must not get
+            // ahead of the outstanding acknowledgement, in either direction.
+            fault_send.send((id, range));
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            assert!(matches!(lazy.try_recv(), Err(mesh::TryRecvError::Empty)));
+            if acknowledged {
+                last_ack.complete(());
+            } else {
+                drop(last_ack);
+            }
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            assert_eq!(result.await.is_ok(), acknowledged);
+            let MapperRequest::MapLazy(params) = lazy.try_recv().unwrap() else {
+                panic!("expected lazy fault replay");
+            };
+            assert_eq!(params.ram.unwrap().is_plugged(range.start()), acknowledged);
+
+            let (send, mut eager) = mesh::channel();
+            let join = request.call_failable(
+                MappingRequest::AddMapper,
+                AddMapperParams { send, eager: true },
+            );
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            let MapperRequest::MapEager(rpc) = eager.try_recv().unwrap() else {
+                panic!("expected eager replay");
+            };
+            assert_eq!(
+                rpc.input().ram.as_ref().unwrap().is_plugged(range.start()),
+                acknowledged
+            );
+            rpc.complete(Ok(()));
+            assert!(futures::poll!(actor.as_mut()).is_pending());
+            join.await.unwrap();
+        }
+    }
+
+    #[pal_async::async_test]
+    async fn unconfirmed_view_retirement_cannot_authorize_reclaim(_spawn: impl Spawn) {
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, true);
+        let (send, mut recv) = mesh::channel();
+        let mapper = task.add_mapper(send, false).await.unwrap();
+        let mut mapping = test_mapping(0, true);
+        let range = mapping.range;
+        mapping.ram = Some(RamPlugState::new(range, 4096, false));
+        task.add_mapping(mapping).await.unwrap();
+        task.send_mappings(mapper, range);
+        assert!(matches!(
+            recv.recv().await.unwrap(),
+            MapperRequest::MapLazy(_)
+        ));
+        drop(recv);
+        task.remove_mappings(range).await;
+        let (send, mut live) = mesh::channel();
+        task.add_mapper(send, false).await.unwrap();
+        let (result, ()) =
+            futures::join!(async move { task.revoke_dynamic_ram(range).await }, async {
+                let MapperRequest::PrepareUnplug(rpc) = live.recv().await.unwrap() else {
+                    panic!("expected prepare");
+                };
+                rpc.handle_sync(|_| true);
+                let MapperRequest::AbortUnplug(rpc) = live.recv().await.unwrap() else {
+                    panic!("a lost peer must not strand prepared views");
+                };
+                rpc.handle_sync(|_| ());
+            });
+        assert!(matches!(result, Err(RamError::Failed(_))));
+    }
+
+    #[pal_async::async_test]
+    async fn range_withdrawal_spans_backings_and_preserves_neighbors(spawn: impl Spawn) {
+        let manager = reclaim_manager(&spawn);
+        let client = manager.client();
+        let mapper = client.new_mapper(true).await.unwrap();
+        let device = MappingParams {
+            mapping_type: MappingType::Device,
+            ..test_mapping(0, true)
+        };
+        client.add_mapping(device).await.unwrap();
+        assert!(mapper.sharing().is_none());
+        let provider = DmaRegionProvider {
+            req_send: client.req_send.clone(),
+        };
+        let memory = GuestMemory::new("backing-registration", mapper.clone());
+        const GRANULE: u64 = 8192;
+        // The first half of a granule is installed already plugged; the
+        // second half lives in a separate file with two more granules.
+        let mut first = test_mapping(GRANULE, true);
+        first.ram = Some(RamPlugState::new(first.range, GRANULE, true));
+        client.add_mapping(first).await.unwrap();
+        let pin = memory.lock_user_gpns(AccessType::Read, &[2, 2]).unwrap();
+        let second = MemoryRange::new(GRANULE + 4096..4 * GRANULE);
+        add_test_ram(client, second, GRANULE).await;
+        let span = MemoryRange::new(GRANULE..3 * GRANULE);
+        let clipped = MemoryRange::new(second.start()..2 * GRANULE);
+        client.plug_dynamic_ram(clipped).await.unwrap();
+        // Closing only this view's half of a granule leaves the neighboring
+        // boot view open and doesn't wait for its pin.
+        client.revoke_dynamic_ram(clipped).await.unwrap();
+        assert!(memory.lock_user_gpns(AccessType::Read, &[2]).is_ok());
+        assert!(memory.lock_user_gpns(AccessType::Read, &[3]).is_err());
+        assert!(matches!(
+            client
+                .revoke_dynamic_ram(MemoryRange::new(GRANULE..2 * GRANULE))
+                .await,
+            Err(RamError::Busy)
+        ));
+        client.plug_dynamic_ram(clipped).await.unwrap();
+        let neighbor = MemoryRange::new(3 * GRANULE..4 * GRANULE);
+        client.plug_dynamic_ram(neighbor).await.unwrap();
+        assert!(!mapper.lock_kernel_gpns(&[0, 0]).unwrap());
+        assert!(mapper.sharing().is_none());
+        assert!(provider.get_regions().await.is_err());
+        let late = client.new_uncached_eager_mapper().await.unwrap();
+        let late = GuestMemory::new("late", late);
+        assert!(matches!(
+            client.revoke_dynamic_ram(span).await,
+            Err(RamError::Busy)
+        ));
+        for memory in [&memory, &late] {
+            assert!(memory.lock_user_gpns(AccessType::Read, &[2, 3]).is_ok());
+            assert!(memory.lock_user_gpns(AccessType::Read, &[4]).is_err());
+        }
+        drop(pin);
+        client.revoke_dynamic_ram(span).await.unwrap();
+        for gpn in [2, 3, 4] {
+            assert!(late.lock_user_gpns(AccessType::Read, &[gpn]).is_err());
+        }
+        assert!(late.lock_user_gpns(AccessType::Read, &[6]).is_ok());
+        client.plug_dynamic_ram(span).await.unwrap();
+        assert!(late.lock_user_gpns(AccessType::Read, &[2, 3, 4]).is_ok());
+    }
+
+    #[pal_async::async_test]
+    async fn page_locks_do_not_wait_for_memory_owner(_spawn: impl Spawn) {
+        let (thread, driver) = pal_async::DefaultPool::spawn_on_thread("lock-owner");
+        let range = MemoryRange::new(0..4096);
+        let manager = reclaim_manager(&driver);
+        let client = manager.client().clone();
+        add_test_ram(&client, range, 4096).await;
+        client.plug_dynamic_ram(range).await.unwrap();
+        let mapper = client.new_mapper(true).await.unwrap();
+        let memory = GuestMemory::new("local-lock-test", mapper.clone());
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (release_send, release_recv) = mpsc::channel();
+        driver
+            .spawn("stalled-owner", async move {
+                entered_send.send(()).unwrap();
+                release_recv.recv().unwrap();
+            })
+            .detach();
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done_send, done_recv) = mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            for kernel in [false, true] {
+                if kernel {
+                    drop(memory.lock_kernel_gpns(AccessType::Read, &[0]).unwrap());
+                } else {
+                    drop(memory.lock_user_gpns(AccessType::Read, &[0]).unwrap());
+                }
+            }
+            done_send.send(()).unwrap();
+        });
+        let completed = done_recv.recv_timeout(Duration::from_secs(5));
+        release_send.send(()).unwrap();
+        locker.join().unwrap();
+        completed.expect("page lock/unlock waited for the owner executor");
+        client.revoke_dynamic_ram(range).await.unwrap();
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn cache_revocation_retains_va_and_drains_readers(_spawn: impl Spawn) {
+        let (thread, driver) = pal_async::DefaultPool::spawn_on_thread("cache-readiness");
+        let range = MemoryRange::new(0..8192);
+        let manager = reclaim_manager(&driver);
+        let client = manager.client().clone();
+        let mapper = client.new_mapper(false).await.unwrap();
+        add_test_ram(&client, range, 4096).await;
+        client.plug_dynamic_ram(range).await.unwrap();
+        let memory = GuestMemory::new("cache-readiness", mapper.clone());
+        memory.write_plain(0, &123u64).unwrap();
+        let mut cache = memory.cache_range(0, 64);
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (closed_send, closed_recv) = mpsc::channel();
+        let (release_send, release_recv) = mpsc::channel();
+        let reader_mapper = mapper.clone();
+        let reader_memory = memory.clone();
+        let reader = std::thread::spawn(move || {
+            with_access(|scope| {
+                let access = cache.access(scope);
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+                entered_send.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reader_mapper.refresh_cache(scope, 0, 8).is_some() {
+                    assert!(Instant::now() < deadline, "cache admission stayed open");
+                    std::thread::yield_now();
+                }
+                // This other view of the same backing is first installed *during*
+                // retirement. Its VA still works, but it must not admit a pin.
+                assert_eq!(reader_memory.read_plain::<u64>(4096).unwrap(), 0);
+                assert!(
+                    reader_memory
+                        .lock_user_gpns(AccessType::Read, &[1])
+                        .is_err()
+                );
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+                closed_send.send(()).unwrap();
+                release_recv.recv().unwrap();
+            });
+            cache
+        });
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let revoke_client = client.clone();
+        let (done_send, done_recv) = mpsc::channel();
+        let revoke = std::thread::spawn(move || {
+            futures::executor::block_on(revoke_client.revoke_dynamic_ram(range)).unwrap();
+            done_send.send(()).unwrap();
+        });
+        closed_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            done_recv.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        release_send.send(()).unwrap();
+        let mut cache = reader.join().unwrap();
+        done_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        revoke.join().unwrap();
+        assert!(with_access(|scope| mapper.refresh_cache(scope, 0, 8)).is_none());
+        with_access(|scope| {
+            cache.access(scope).write_plain(0, &456u64).unwrap();
+        });
+        assert_eq!(memory.read_plain::<u64>(0).unwrap(), 456);
+        client.plug_dynamic_ram(range).await.unwrap();
+        assert!(with_access(|scope| mapper.refresh_cache(scope, 0, 8)).is_some());
+        with_access(|scope| assert_eq!(cache.access(scope).read_plain::<u64>(0).unwrap(), 456));
+        drop(cache);
+        drop(memory);
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn joining_mapper_replays_committed_ram_state(_spawn: impl Spawn) {
+        let (thread, driver) = pal_async::DefaultPool::spawn_on_thread("cache-replay");
+        let range = MemoryRange::new(0..12288);
+        let manager = reclaim_manager(&driver);
+        let client = manager.client().clone();
+        let first = client.new_mapper(true).await.unwrap();
+        add_test_ram(&client, range, 4096).await;
+        client.plug_dynamic_ram(range).await.unwrap();
+        client
+            .revoke_dynamic_ram(MemoryRange::new(4096..8192))
+            .await
+            .unwrap();
+        let mapper = client.new_uncached_eager_mapper().await.unwrap();
+        let memory = GuestMemory::new("cache-replay", mapper.clone());
+        for (start, ready) in [(0, true), (4096, false), (8192, true)] {
+            assert_eq!(
+                with_access(|scope| mapper.refresh_cache(scope, start, 8)).is_some(),
+                ready
+            );
+            assert_eq!(
+                memory
+                    .lock_user_gpns(AccessType::Read, &[start / 4096])
+                    .is_ok(),
+                ready
+            );
+            memory.write_plain(start, &42u64).unwrap();
+        }
+        assert!(with_access(|scope| mapper.refresh_cache(scope, 4095, 2)).is_none());
+        drop(memory);
+        drop(mapper);
+        drop(first);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn closed_fault_channel_keeps_metadata_requests_alive(_spawn: impl Spawn) {
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
+        let (send, mut recv) = mesh::mpsc_channel();
+        let mut actor = std::pin::pin!(task.run(&mut recv));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        futures::join!(actor, async move {
+            let regions = send
+                .call_failable(MappingRequest::GetDmaTargetMappings, ())
+                .await
+                .unwrap();
+            assert!(regions.is_empty());
+            drop(send);
+        });
+    }
+
+    #[pal_async::async_test]
+    async fn failed_registration_does_not_wait_for_unrelated_readers(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+        use guestmem::cached::with_access;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (manager_thread, driver) =
+            pal_async::DefaultPool::spawn_on_thread("failed-mapper-registration");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+        client
+            .add_mapping(MappingParams {
+                backing: MappingBacking::Private,
+                ..test_mapping(0, true)
+            })
+            .await
+            .unwrap();
+        let mapper = client.new_mapper(true).await.unwrap();
+        let memory = GuestMemory::new("held-reader", mapper.clone());
+        let mut cache = memory.cache_range(0, 64);
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (release_send, release_recv) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            with_access(|scope| {
+                assert_eq!(cache.access(scope).read_plain::<u64>(0).unwrap(), 0);
+                entered_send.send(()).unwrap();
+                release_recv.recv().unwrap();
+            });
+        });
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request = client.req_send.clone();
+        let faults = client.fault_send.clone();
+        let (done_send, done_recv) = mpsc::channel();
+        let registration = std::thread::spawn(move || {
+            let result = futures::executor::block_on(VaMapper::new(
+                request,
+                faults,
+                0x10000,
+                None,
+                None,
+                VaMapperConfig {
+                    eager: true,
+                    role: MapperRole::Secondary,
+                    supports_locking: true,
+                    supports_reclaim: false,
+                },
+            ));
+            done_send.send(result.is_err()).unwrap();
+        });
+        let result = done_recv.recv_timeout(Duration::from_secs(2));
+        release_send.send(()).unwrap();
+        reader.join().unwrap();
+        registration.join().unwrap();
+        drop(memory);
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        manager_thread.join().unwrap();
+        assert!(
+            matches!(result, Ok(true)),
+            "failed mapper waited for an unrelated RCU reader: {result:?}"
+        );
+    }
+
+    #[pal_async::async_test]
+    async fn cached_reader_faults_unrelated_range_during_retirement(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+        use guestmem::cached::with_access;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let (manager_thread, driver) =
+            pal_async::DefaultPool::spawn_on_thread("cached-mapping-manager");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+        client.add_mapping(test_mapping(0, true)).await.unwrap();
+        client.add_mapping(test_mapping(4096, true)).await.unwrap();
+        client.add_mapping(test_mapping(8192, true)).await.unwrap();
+        let mapper = client.new_mapper(false).await.unwrap();
+        let memory = GuestMemory::new("cached-lazy", mapper.clone());
+        memory.write_plain(0, &123u64).unwrap();
+        assert!(with_access(|scope| mapper
+            .refresh_cache(scope, 0, 8)
+            .is_some()));
+        assert!(with_access(|scope| mapper
+            .refresh_cache(scope, 4096, 8)
+            .is_none()));
+        let mut cache = memory.cache_range(0, 64);
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (reader_send, reader_recv) = mpsc::channel();
+        let reader_mapper = mapper.clone();
+        let reader_memory = memory.clone();
+        let reader = std::thread::spawn(move || {
+            let mut cold = reader_memory.cache_range(4096, 8);
+            with_access(|scope| {
+                let access = cache.access(scope);
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+                entered_send.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reader_mapper.refresh_cache(scope, 0, 8).is_some() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "retirement did not close admission"
+                    );
+                    std::thread::yield_now();
+                }
+                // Both actors must service this fault while waiting for the
+                // current reader to stop using the unrelated old mapping.
+                assert_eq!(cold.access(scope).read_plain::<u64>(0).unwrap(), 0);
+                assert_eq!(cold.access(scope).read_plain::<u64>(0).unwrap(), 0);
+                assert_eq!(reader_memory.read_plain::<u64>(8192).unwrap(), 0);
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+            });
+            reader_send.send(()).unwrap();
+            cache
+        });
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (removed_send, removed_recv) = mpsc::channel();
+        let removal_client = client.clone();
+        let removal = std::thread::spawn(move || {
+            futures::executor::block_on(removal_client.remove_mappings(MemoryRange::new(0..4096)));
+            removed_send.send(()).unwrap();
+        });
+        reader_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut cache = reader.join().unwrap();
+        removed_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        removal.join().unwrap();
+        assert!(memory.read_plain::<u64>(0).is_err());
+        assert_eq!(memory.read_plain::<u64>(4096).unwrap(), 0);
+
+        client.add_mapping(test_mapping(0, true)).await.unwrap();
+        memory.write_plain(0, &456u64).unwrap();
+        with_access(|scope| assert_eq!(cache.access(scope).read_plain::<u64>(0).unwrap(), 456));
+        drop(cache);
+        drop(memory);
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        manager_thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn manager_disconnect_drains_cached_readers_but_not_page_pins(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+        use guestmem::cached::with_access;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let (manager_thread, driver) =
+            pal_async::DefaultPool::spawn_on_thread("cached-mapper-disconnect");
+        let (req_send, mut req_recv) = mesh::mpsc_channel();
+        let (fault_send, fault_recv) = mesh::mpsc_channel();
+        let (stop_send, stop_recv) = mesh::oneshot::<()>();
+        driver
+            .spawn("disconnectable-manager", async move {
+                let mut task = MappingManagerTask::new(fault_recv, true);
+                futures::select! {
+                    _ = task.run(&mut req_recv).fuse() => {},
+                    _ = stop_recv.fuse() => {},
+                }
+            })
+            .detach();
+        let client = MappingManagerClient {
+            req_send,
+            id: ObjectId::new(),
+            max_addr: 0x10000,
+            minimum_va_alignment: None,
+            fault_send,
+            supports_locking: true,
+            supports_reclaim: true,
+        };
+        let range = MemoryRange::new(0..4096);
+        add_test_ram(&client, range, 4096).await;
+        client.plug_dynamic_ram(range).await.unwrap();
+        let mapper = client.new_mapper(true).await.unwrap();
+        let memory = GuestMemory::new("cached-disconnect", mapper.clone());
+        let pin = memory.lock_user_gpns(AccessType::Read, &[0]).unwrap();
+        memory.write_plain(0, &123u64).unwrap();
+        let mut cache = memory.cache_range(0, 64);
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (release_send, release_recv) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            with_access(|scope| {
+                let access = cache.access(scope);
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+                entered_send.send(()).unwrap();
+                release_recv.recv().unwrap();
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+            });
+        });
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop_send.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while with_access(|scope| mapper.refresh_cache(scope, 0, 8).is_some()) {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown did not close admission"
+            );
+            std::thread::yield_now();
+        }
+        release_send.send(()).unwrap();
+        reader.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while memory.read_plain::<u64>(0).is_ok() {
+            assert!(Instant::now() < deadline, "shutdown did not unmap memory");
+            std::thread::yield_now();
+        }
+        drop(pin);
+        drop(memory);
+        drop(mapper);
+        drop(client);
+        drop(driver);
+        manager_thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn cached_ranges_respect_readonly_mappings_and_holes(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+        use guestmem::cached::with_access;
+
+        let (manager_thread, driver) =
+            pal_async::DefaultPool::spawn_on_thread("cached-mapping-permissions");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+        client.add_mapping(test_mapping(0, false)).await.unwrap();
+        client.add_mapping(test_mapping(4096, true)).await.unwrap();
+        let mapper = client.new_mapper(true).await.unwrap();
+        let memory = GuestMemory::new("cached-permissions", mapper.clone());
+        let ready = with_access(|scope| mapper.refresh_cache(scope, 0, 8192).unwrap().permissions);
+        assert!(ready.read);
+        assert!(!ready.write);
+        let mut cache = memory.cache_range(0, 8192);
+        with_access(|scope| {
+            let access = cache.access(scope);
+            assert_eq!(access.read_plain::<u64>(0).unwrap(), 0);
+            assert!(access.write_plain(0, &99u64).is_err());
+            access.write_plain(4096, &42u64).unwrap();
+            assert_eq!(access.read_plain::<u64>(4096).unwrap(), 42);
+        });
+        assert!(with_access(|scope| mapper
+            .refresh_cache(scope, 4096, 8192)
+            .is_none()));
+        let mut hole = memory.cache_range(4096, 8192);
+        with_access(|scope| {
+            let access = hole.access(scope);
+            assert_eq!(access.read_plain::<u64>(0).unwrap(), 42);
+            assert!(access.read_plain::<u64>(4096).is_err());
+        });
+        drop(hole);
+        drop(cache);
+        drop(memory);
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        manager_thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn repeated_lazy_private_mapping_preserves_contents(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+
+        let (manager_thread, driver) =
+            pal_async::DefaultPool::spawn_on_thread("cached-private-mapping");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+        client
+            .add_mapping(MappingParams {
+                backing: MappingBacking::Private,
+                ..test_mapping(0, true)
+            })
+            .await
+            .unwrap();
+        let mapper = client.new_mapper(false).await.unwrap();
+        let memory = GuestMemory::new("private", mapper.clone());
+        memory.write_plain(0, &123u64).unwrap();
+        assert!(matches!(
+            mapper.page_fault(0, 8, false, false),
+            guestmem::PageFaultAction::Retry
+        ));
+        assert_eq!(memory.read_plain::<u64>(0).unwrap(), 123);
+        drop(memory);
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
         manager_thread.join().unwrap();
     }
 }

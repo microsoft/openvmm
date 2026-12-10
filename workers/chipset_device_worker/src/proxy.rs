@@ -32,6 +32,7 @@ use slab::Slab;
 use std::task::Poll;
 use task_control::TaskControl;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::device_state::InputGateWait;
 use vmcore::save_restore::AsyncProtobufSaveRestore;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
@@ -275,6 +276,25 @@ impl ChangeDeviceState for ChipsetDeviceProxy {
         self.req_send.send(DeviceRequest::Start)
     }
 
+    // The request is sent now, on the channel that carries the guest's
+    // forwarded accesses, so the remote device takes the gate in their order;
+    // the wait for its answer does not borrow the proxy.
+    fn quiesce_input(&mut self) -> InputGateWait {
+        let answer = self.req_send.call_failable(DeviceRequest::QuiesceInput, ());
+        InputGateWait::new(async move {
+            answer.await?;
+            Ok(())
+        })
+    }
+
+    fn resume_input(&mut self) -> InputGateWait {
+        let answer = self.req_send.call_failable(DeviceRequest::ResumeInput, ());
+        InputGateWait::new(async move {
+            answer.await?;
+            Ok(())
+        })
+    }
+
     async fn stop(&mut self) {
         self.req_send
             .call(DeviceRequest::Stop, ())
@@ -317,6 +337,7 @@ impl AsyncProtobufSaveRestore for ChipsetDeviceProxy {
 #[cfg(test)]
 mod tests {
     use super::ChipsetDeviceProxy;
+    use super::PioProxy;
     use crate::RemoteDynamicResolvers;
     use crate::guestmem::GuestMemoryTask;
     use crate::protocol::DeviceInit;
@@ -324,6 +345,9 @@ mod tests {
     use crate::worker::RemoteChipsetDeviceWorker;
     use crate::worker::RemoteChipsetDeviceWorkerParameters;
     use chipset_device::ChipsetDevice;
+    use chipset_device::io::IoResult;
+    use chipset_device::pio::PortIoIntercept;
+    use chipset_device::poll_device::PollDevice;
     use chipset_device_resources::ResolveChipsetDeviceHandleParams;
     use chipset_device_resources::ResolvedChipsetDevice;
     use guestmem::GuestMemory;
@@ -343,6 +367,7 @@ mod tests {
     use vm_resource::ResourceResolver;
     use vm_resource::kind::ChipsetDeviceHandleKind;
     use vmcore::device_state::ChangeDeviceState;
+    use vmcore::device_state::InputGateWait;
     use vmcore::save_restore::AsyncProtobufSaveRestore;
     use vmcore::save_restore::AsyncSaveRestore;
     use vmcore::save_restore::RestoreError;
@@ -366,6 +391,8 @@ mod tests {
         guest_memory: GuestMemory,
         #[inspect(skip)]
         encrypted_guest_memory: GuestMemory,
+        #[inspect(skip)]
+        port_write: Option<mesh::OneshotSender<()>>,
     }
 
     impl TestDevice {
@@ -384,10 +411,63 @@ mod tests {
         }
     }
 
-    impl ChipsetDevice for TestDevice {}
+    impl ChipsetDevice for TestDevice {
+        fn supports_pio(&mut self) -> Option<&mut dyn PortIoIntercept> {
+            Some(self)
+        }
+    }
+
+    impl PortIoIntercept for TestDevice {
+        fn io_read(&mut self, _io_port: u16, data: &mut [u8]) -> IoResult {
+            data.fill(0);
+            IoResult::Ok
+        }
+
+        fn io_write(&mut self, _io_port: u16, _data: &[u8]) -> IoResult {
+            if let Some(port_write) = self.port_write.take() {
+                port_write.send(());
+            }
+            IoResult::Ok
+        }
+    }
+
+    /// The value for which [`TestDevice`]'s input gate fails.
+    const GATE_FAILS: u32 = 0x9a7e;
+
+    /// The value for which [`TestDevice`]'s input gate waits for the guest's
+    /// next port write.
+    const GATE_WAITS_FOR_PORT_WRITE: u32 = 0x9a7f;
+
+    impl TestDevice {
+        fn change_gate(&mut self) -> InputGateWait {
+            // Guest memory is served without the proxy, so the gate may use it
+            // even though nothing polls the proxy while it waits.
+            self.access_memory();
+            if self.value == GATE_WAITS_FOR_PORT_WRITE {
+                let (port_write, port_written) = mesh::oneshot();
+                self.port_write = Some(port_write);
+                return InputGateWait::new(async move {
+                    port_written.await?;
+                    Ok(())
+                });
+            }
+            let result = if self.value == GATE_FAILS {
+                Err(anyhow::anyhow!("the gate failed"))
+            } else {
+                Ok(())
+            };
+            InputGateWait::new(async move { result })
+        }
+    }
 
     impl ChangeDeviceState for TestDevice {
         fn start(&mut self) {}
+        fn quiesce_input(&mut self) -> InputGateWait {
+            self.change_gate()
+        }
+        fn resume_input(&mut self) -> InputGateWait {
+            self.change_gate()
+        }
         async fn stop(&mut self) {
             self.access_memory();
         }
@@ -456,6 +536,7 @@ mod tests {
                 value: 0,
                 guest_memory: input.guest_memory.clone(),
                 encrypted_guest_memory: input.encrypted_guest_memory.clone(),
+                port_write: None,
             };
             device.access_memory();
             Ok(device.into())
@@ -506,7 +587,7 @@ mod tests {
         .unwrap();
 
         let DeviceInit { mmio, pio, pci } = cap_recv.await.unwrap();
-        assert!(mmio.is_none() && pio.is_none() && pci.is_none());
+        assert!(mmio.is_none() && pci.is_none());
         ChipsetDeviceProxy {
             req_send,
             resp_recv,
@@ -515,7 +596,9 @@ mod tests {
             in_flight_writes: Slab::new(),
             _guest_memory: guest_memory,
             mmio: None,
-            pio: None,
+            pio: pio.map(|_| PioProxy {
+                static_regions: Vec::new(),
+            }),
             pci: None,
         }
     }
@@ -588,6 +671,62 @@ mod tests {
                 .value,
             42
         );
+        stop_worker(&mut proxy).await;
+    }
+
+    /// A gate change's request reaches the remote device when the change is
+    /// made, before the requests that the proxy sends during its wait: the
+    /// gate fails for the value that the device holds before the restore
+    /// that follows it.
+    #[async_test]
+    async fn remote_input_gate_changes_keep_the_order_of_requests(driver: DefaultDriver) {
+        let vmtime = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let mut proxy = new_proxy(&vmtime, &driver).await;
+        for change in [
+            ChipsetDeviceProxy::quiesce_input,
+            ChipsetDeviceProxy::resume_input,
+        ] {
+            proxy.restore(state(GATE_FAILS)).await.unwrap();
+            let wait = change(&mut proxy);
+            proxy.restore(state(0)).await.unwrap();
+            let error = wait.await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("the gate failed"),
+                "{error:#}"
+            );
+            change(&mut proxy).await.unwrap();
+        }
+        stop_worker(&mut proxy).await;
+    }
+
+    /// The vCPUs may access a remote device while its input gate changes, and
+    /// the change's wait may depend on their accesses, as a local device's
+    /// may: the worker keeps serving the guest's requests, which the proxy
+    /// sends after the gate's request, while the change waits.
+    #[async_test]
+    async fn remote_input_gate_changes_serve_guest_requests(driver: DefaultDriver) {
+        let vmtime = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let mut proxy = new_proxy(&vmtime, &driver).await;
+        proxy
+            .restore(state(GATE_WAITS_FOR_PORT_WRITE))
+            .await
+            .unwrap();
+        for change in [
+            ChipsetDeviceProxy::quiesce_input,
+            ChipsetDeviceProxy::resume_input,
+        ] {
+            let wait = change(&mut proxy);
+            let IoResult::Defer(mut write) = proxy.io_write(0, &[1]) else {
+                panic!("the proxy defers port writes");
+            };
+            wait.await.unwrap();
+            std::future::poll_fn(|cx| {
+                proxy.poll_device(cx);
+                write.poll_write(cx)
+            })
+            .await
+            .unwrap();
+        }
         stop_worker(&mut proxy).await;
     }
 }

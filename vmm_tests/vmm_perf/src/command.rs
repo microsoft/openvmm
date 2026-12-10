@@ -270,9 +270,7 @@ fn log_process_output(
         if bytes_read == 0 {
             return Ok(());
         }
-        while matches!(line.last(), Some(b'\n' | b'\r')) {
-            line.pop();
-        }
+        while line.pop_if(|byte| matches!(*byte, b'\n' | b'\r')).is_some() {}
         let line = String::from_utf8_lossy(&line).into_owned();
         if stream_name == "stderr" {
             tracing::warn!(
@@ -314,11 +312,7 @@ mod tests {
             .expect("test profile is valid");
         let invocation = VirtualClientCommandBuilder::new(
             runtime_dir,
-            &runtime_dir.join(if cfg!(target_os = "windows") {
-                "VirtualClient.exe"
-            } else {
-                "VirtualClient"
-            }),
+            &runtime_dir.join(crate::runtime::virtual_client_name()),
         )
         .profile(profile.clone())
         .iterations(1)
