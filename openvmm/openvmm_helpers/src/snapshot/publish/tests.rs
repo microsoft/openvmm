@@ -36,6 +36,11 @@ fn encoded_manifest_limit_is_inclusive_and_checked_before_creating_directories()
     let (restored, _) = read_snapshot(&snap).unwrap();
     assert!(restored.openvmm_version == manifest.openvmm_version);
 
+    // The size check includes the recorded state length.
+    let err = write_snapshot(&parent.join("snap"), &manifest, b"x", &ram).unwrap_err();
+    assert!(err.to_string().contains("manifest.bin"), "{err:#}");
+    assert!(!parent.exists());
+
     manifest.openvmm_version.push('x');
     let err = write_snapshot(&parent.join("snap"), &manifest, b"", &ram).unwrap_err();
     assert!(err.to_string().contains("manifest.bin"), "{err:#}");

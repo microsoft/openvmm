@@ -26,6 +26,14 @@ The manifest is a protobuf message defined as
 in `openvmm/openvmm_helpers/src/snapshot.rs`, encoded using the `mesh`
 crate's protobuf encoding.
 
+New snapshots use manifest version 3. Its magic is `OPENVMM_SNAPSHOT_V3`
+followed by a NUL byte. It identifies the `state.bin` protobuf root as
+`openvmm.SavedState`, schema version 1, and records the file's exact byte
+length. Restore accepts only this format: it rejects any other manifest
+version or format identifier before reading `state.bin`, and rejects both
+truncated state and trailing bytes. These checks don't authenticate the files
+or detect same-length corruption.
+
 ## Device state (`state.bin`)
 
 The device state contains every device's saved state, collected via the

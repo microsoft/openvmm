@@ -74,11 +74,14 @@ fn write_synced(cleanup: &mut SnapshotCleanup, path: &Path, data: &[u8]) -> anyh
     Ok(())
 }
 
-/// Check both output sizes before allocating the encoded manifest or creating
-/// anything at the destination.
+/// Record the state length in the manifest, then check both output sizes
+/// before allocating the encoded manifest or creating anything at the
+/// destination.
 fn prepare_manifest(manifest: &SnapshotManifest, state_len: usize) -> anyhow::Result<Vec<u8>> {
     STATE_FILE.check_len(state_len as u64)?;
-    let encoder = Encoder::<_, _, NoResources>::new(manifest.clone());
+    let mut manifest = manifest.clone();
+    manifest.state_size_bytes = state_len as u64;
+    let encoder = Encoder::<_, _, NoResources>::new(manifest);
     MANIFEST_FILE.check_len(encoder.len() as u64)?;
     Ok(encoder.encode().0)
 }
@@ -91,6 +94,9 @@ fn prepare_manifest(manifest: &SnapshotManifest, state_len: usize) -> anyhow::Re
 /// - `state.bin` — raw device saved-state bytes
 /// - `memory.bin` — hard link to the memory backing file
 ///
+/// The manifest must use the current format. Its saved-state length is set
+/// from `saved_state_bytes`, not from the caller's manifest.
+///
 /// `state.bin` and `memory.bin` are written first and `manifest.bin` last,
 /// each flushed to disk, so the presence of `manifest.bin` indicates that the
 /// snapshot was written completely. On failure, the directory and the files
@@ -101,6 +107,7 @@ pub fn write_snapshot(
     saved_state_bytes: &[u8],
     memory_file_path: &Path,
 ) -> anyhow::Result<()> {
+    super::format::validate_header(manifest)?;
     check_snapshot_destination(dir)?;
     let manifest_bytes = prepare_manifest(manifest, saved_state_bytes.len())?;
     if let Some(parent) = dir.parent() {

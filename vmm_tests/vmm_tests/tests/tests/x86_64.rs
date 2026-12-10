@@ -1046,7 +1046,6 @@ async fn snapshot_save_to_disk(
     // vp_count and page_size are hardcoded to match the petri test defaults.
     // If those defaults change, update these values accordingly.
     let manifest = openvmm_helpers::snapshot::SnapshotManifest {
-        version: openvmm_helpers::snapshot::MANIFEST_VERSION,
         created_at: std::time::SystemTime::now().into(),
         openvmm_version: env!("CARGO_PKG_VERSION").to_string(),
         memory_size_bytes: mem_size,
@@ -1054,6 +1053,7 @@ async fn snapshot_save_to_disk(
         page_size: 4096,
         architecture: "x86_64".to_string(),
         snapshot_id: Guid::new_random(),
+        ..Default::default()
     };
     openvmm_helpers::snapshot::write_snapshot(&snap_dir, &manifest, &saved_state_bytes, &mem_path)?;
 
