@@ -83,9 +83,9 @@ pub struct HyperVPetriRuntime {
 }
 
 impl HyperVPetriRuntime {
-    /// Check the worker's IGVM source for the current boot of the VM.
-    pub async fn verify_igvm_loaded_from_vmgs(&self) -> anyhow::Result<()> {
-        powershell::verify_igvm_loaded_from_vmgs(self.vm.vmid(), self.vm.last_boot_time()).await
+    /// Return the worker event's record ID if the current boot loaded its IGVM from VMGS
+    pub async fn vmgs_igvm_load_record_id(&self) -> anyhow::Result<u64> {
+        powershell::vmgs_igvm_load_record_id(self.vm.vmid(), self.vm.last_boot_time()).await
     }
 }
 

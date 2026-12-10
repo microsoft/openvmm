@@ -1527,6 +1527,8 @@ pub struct WinEvent {
     pub level: u8,
     /// Event ID
     pub id: u32,
+    /// Record number within the event's channel when available
+    pub record_id: Option<u64>,
     /// Message content
     pub message: String,
     /// Raw event data property values, stringified in template order. Empty
@@ -1661,6 +1663,7 @@ async fn run_get_winevent_with_error_action(
         ps::Value::new("ProviderName"),
         ps::Value::new("Level"),
         ps::Value::new("Id"),
+        ps::Value::new("RecordId"),
         ps::Value::new("Message"),
         ps::Value::new(ps::HashTable::new([
             ("label", ps::Value::new("Properties")),
@@ -1820,10 +1823,10 @@ define_winevents!(
 
 const WORKER_TRACE_MESSAGE: u32 = 1820;
 
-pub(super) async fn verify_igvm_loaded_from_vmgs(
+pub(super) async fn vmgs_igvm_load_record_id(
     vmid: &Guid,
     start_time: &Timestamp,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     const VMGS_SOURCE: &str = "Loading IGVM file from VMGS file.";
 
     // Both channels must be readable since a partial result could omit a guest-initiated reset
@@ -1843,18 +1846,18 @@ pub(super) async fn verify_igvm_loaded_from_vmgs(
         .filter(|e| HALT_EVENT_IDS.contains(&e.id))
         .map(|e| e.time_created)
         .max();
-    let (_, source) = events
+    let (event, source) = events
         .iter()
         .filter(|e| e.id == WORKER_TRACE_MESSAGE && last_halt.is_none_or(|t| e.time_created > t))
-        .filter_map(|e| Some((e.time_created, e.properties.first()?.as_str())))
+        .filter_map(|e| Some((e, e.properties.first()?.as_str())))
         .filter(|(_, message)| message.starts_with("Loading IGVM file "))
-        .max_by_key(|(time, message)| (*time, *message != VMGS_SOURCE))
+        .max_by_key(|(e, message)| (e.time_created, *message != VMGS_SOURCE, e.record_id))
         .with_context(|| format!("no IGVM source event for the current boot of VM {vmid}"))?;
     anyhow::ensure!(
         source == VMGS_SOURCE,
         "latest IGVM source event for VM {vmid} did not confirm a VMGS load: {source}"
     );
-    Ok(())
+    event.record_id.context("VMGS load event has no record ID")
 }
 
 /// Get Hyper-V event logs for a VM

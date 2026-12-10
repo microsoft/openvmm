@@ -95,6 +95,8 @@ virt_mshv.workspace = true
 [target.'cfg(windows)'.dev-dependencies]
 der.workspace = true
 disk_vhdmp.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 igvm = { workspace = true, features = ["corim"] }
 igvm_defs.workspace = true
 openhcl_attestation_protocol.workspace = true

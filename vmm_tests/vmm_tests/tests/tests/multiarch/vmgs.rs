@@ -268,13 +268,17 @@ async fn boot_and_verify_firmware(
         .run()
         .await?;
 
+    let load_record = vm.backend().vmgs_igvm_load_record_id().await?;
     let report = super::tpm::read_windows_attestation_report(&agent, tpm_guest_tests).await?;
+    anyhow::ensure!(
+        vm.backend().vmgs_igvm_load_record_id().await? == load_record,
+        "the VM's IGVM load event changed while reading its attestation report"
+    );
     assert_eq!(
-        FirmwareIdentity::from_report(&report)?,
+        FirmwareIdentity::from_report(&report),
         expected,
         "running firmware identity does not match the VMGS image"
     );
-    vm.backend().verify_igvm_loaded_from_vmgs().await?;
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;
     Ok(())
@@ -377,33 +381,17 @@ impl FirmwareIdentity {
         })
     }
 
-    fn from_report(
-        request: &openhcl_attestation_protocol::igvm_attest::get::IgvmAttestRequestBase,
-    ) -> anyhow::Result<Self> {
-        use openhcl_attestation_protocol::igvm_attest::get::IgvmAttestReportType;
-        use zerocopy::FromBytes;
+    fn from_report(report: &super::tpm::AttestationReport) -> Self {
+        use super::tpm::AttestationReport;
 
-        match request.request_data.report_type {
-            IgvmAttestReportType::SNP_VM_REPORT => {
-                let report = x86defs::snp::SnpReport::read_from_bytes(&request.attestation_report)
-                    .ok()
-                    .context("invalid SNP report size")?;
-                Ok(Self::Snp {
-                    measurement: report.measurement,
-                    id_key_digest: report.id_key_digest,
-                })
-            }
-            IgvmAttestReportType::TDX_VM_REPORT => {
-                // The vTPM pads a TDREPORT to the size of an SNP report.
-                let (report, _) =
-                    x86defs::tdx::TdReport::read_from_prefix(&request.attestation_report)
-                        .ok()
-                        .context("truncated TDX report")?;
-                Ok(Self::Tdx {
-                    mrtd: report.td_info.td_info_base.mr_td,
-                })
-            }
-            other => anyhow::bail!("expected an SNP or TDX attestation report, got {other:?}"),
+        match report {
+            AttestationReport::Snp(report) => Self::Snp {
+                measurement: report.measurement,
+                id_key_digest: report.id_key_digest,
+            },
+            AttestationReport::Tdx(report) => Self::Tdx {
+                mrtd: report.td_info.td_info_base.mr_td,
+            },
         }
     }
 }
