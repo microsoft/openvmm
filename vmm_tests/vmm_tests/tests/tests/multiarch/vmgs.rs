@@ -248,6 +248,13 @@ fn read_legacy_snp_igvm(dll: &Path) -> anyhow::Result<Vec<u8>> {
             .with_context(|| format!("locating the legacy SNP resource in {}", dll.display()))?
             .context("legacy HCL firmware is not a resource DLL")?;
     file.seek(SeekFrom::Start(offset))?;
+    const MAX_IGVM_SIZE: usize = 256 * 1024 * 1024;
+    anyhow::ensure!(len <= MAX_IGVM_SIZE, "legacy SNP IGVM exceeds 256 MiB");
+    let file_size = file.metadata()?.len();
+    anyhow::ensure!(
+        offset <= file_size && len as u64 <= file_size - offset,
+        "legacy SNP IGVM extends past the end of the DLL"
+    );
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes)?;
     Ok(bytes)
