@@ -2207,12 +2207,12 @@ mod tests {
         let (dir, path) = new_path();
         let dll = dir.path().join("firmware.dll");
         test_vmgs_create(&path, None, false, None).await.unwrap();
-        fs_err::write(&dll, create_test_vmfw_dll(b"original", 1)).unwrap();
-        vmgs_file_copy_igvmfile(&path, &dll, false, ResourceCode::OpenHcl)
+        fs_err::write(&dll, create_test_vmfw_dll(b"original", 13515)).unwrap();
+        vmgs_file_copy_igvmfile(&path, &dll, false, ResourceCode::Snp)
             .await
             .unwrap();
+        assert_eq!(read_guest_firmware(&path).await, b"original");
 
-        fs_err::write(&dll, create_test_vmfw_dll(b"replacement", 2)).unwrap();
         let result = vmgs_file_copy_igvmfile(&path, &dll, true, ResourceCode::OpenHcl).await;
         assert!(matches!(result, Err(Error::IgvmFile(_))));
         assert_eq!(read_guest_firmware(&path).await, b"original");

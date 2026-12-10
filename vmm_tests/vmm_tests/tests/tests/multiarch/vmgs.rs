@@ -31,9 +31,6 @@ use vmm_test_macros::openvmm_test;
 use vmm_test_macros::vmm_test;
 use vmm_test_macros::vmm_test_with;
 
-#[cfg(windows)]
-const MIB: u64 = 1024 * 1024;
-
 /// Verify that UEFI default boots even if invalid boot entries exist
 /// when `default_boot_always_attempt` is enabled.
 #[vmm_test(
@@ -184,96 +181,16 @@ async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
         ResolvedArtifact<TPM_GUEST_TESTS_WINDOWS_X64>,
     ),
 ) -> anyhow::Result<()> {
-    copy_igvmfile_and_boot(
-        config,
-        vmgstool.get(),
-        firmware_dll.get(),
-        igvm.get(),
-        tpm_guest_tests.get(),
-        None,
-    )
-    .await
-}
-
-// TEMPORARY: Remove both capacity probes after testing the 128 MiB boundary.
-#[cfg(windows)]
-#[vmm_test(
-    hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped))[
-        VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM, TPM_GUEST_TESTS_WINDOWS_X64
-    ],
-    hyperv_openhcl_uefi_x64[tdx](vhd(windows_datacenter_core_2025_x64_prepped))[
-        VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM, TPM_GUEST_TESTS_WINDOWS_X64
-    ],
-)]
-async fn vmgstool_copy_igvmfile_capacity_127mib<T: PetriVmmBackend>(
-    config: PetriVmBuilder<T>,
-    (vmgstool, firmware_dll, igvm, tpm_guest_tests): (
-        ResolvedArtifact<impl IsVmgsTool>,
-        ResolvedArtifact<CVM_FIRMWARE_DLL>,
-        ResolvedArtifact<CVM_IGVM>,
-        ResolvedArtifact<TPM_GUEST_TESTS_WINDOWS_X64>,
-    ),
-) -> anyhow::Result<()> {
-    copy_igvmfile_and_boot(
-        config,
-        vmgstool.get(),
-        firmware_dll.get(),
-        igvm.get(),
-        tpm_guest_tests.get(),
-        Some(127 * MIB),
-    )
-    .await
-}
-
-#[cfg(windows)]
-#[vmm_test(
-    hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped))[
-        VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM, TPM_GUEST_TESTS_WINDOWS_X64
-    ],
-    hyperv_openhcl_uefi_x64[tdx](vhd(windows_datacenter_core_2025_x64_prepped))[
-        VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM, TPM_GUEST_TESTS_WINDOWS_X64
-    ],
-)]
-async fn vmgstool_copy_igvmfile_capacity_129mib<T: PetriVmmBackend>(
-    config: PetriVmBuilder<T>,
-    (vmgstool, firmware_dll, igvm, tpm_guest_tests): (
-        ResolvedArtifact<impl IsVmgsTool>,
-        ResolvedArtifact<CVM_FIRMWARE_DLL>,
-        ResolvedArtifact<CVM_IGVM>,
-        ResolvedArtifact<TPM_GUEST_TESTS_WINDOWS_X64>,
-    ),
-) -> anyhow::Result<()> {
-    copy_igvmfile_and_boot(
-        config,
-        vmgstool.get(),
-        firmware_dll.get(),
-        igvm.get(),
-        tpm_guest_tests.get(),
-        Some(129 * MIB),
-    )
-    .await
-}
-
-#[cfg(windows)]
-async fn copy_igvmfile_and_boot<T: PetriVmmBackend>(
-    config: PetriVmBuilder<T>,
-    vmgstool: &Path,
-    firmware_dll: &Path,
-    igvm: &Path,
-    tpm_guest_tests: &Path,
-    capacity: Option<u64>,
-) -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let vmgs_path = temp_dir.path().join("test.vmgs");
     let expected = {
-        let igvm = fs_err::read(igvm)?;
+        let igvm = fs_err::read(igvm.get())?;
         create_vmgs_with_igvm(
-            vmgstool,
+            vmgstool.get(),
             &vmgs_path,
-            firmware_dll,
+            firmware_dll.get(),
             "OPENHCL",
             &igvm,
-            capacity,
         )
         .await?;
         FirmwareIdentity::from_igvm(&igvm, config.isolation())?
@@ -283,7 +200,7 @@ async fn copy_igvmfile_and_boot<T: PetriVmmBackend>(
         config.with_openhcl_from_vmgs(),
         &vmgs_path,
         expected,
-        tpm_guest_tests,
+        tpm_guest_tests.get(),
     )
     .await?;
     agent.power_off().await?;
@@ -314,7 +231,7 @@ async fn vmgstool_copy_igvmfile_legacy_hcl(
     let temp_dir = tempfile::tempdir()?;
     let vmgs_path = temp_dir.path().join("test.vmgs");
     let igvm = read_legacy_snp_igvm(&dll)?;
-    create_vmgs_with_igvm(vmgstool.get(), &vmgs_path, &dll, "SNP", &igvm, None).await?;
+    create_vmgs_with_igvm(vmgstool.get(), &vmgs_path, &dll, "SNP", &igvm).await?;
     let expected = FirmwareIdentity::from_legacy_snp_igvm(igvm)?;
 
     let (mut vm, agent) =
@@ -503,11 +420,10 @@ async fn create_vmgs_with_igvm(
     firmware_dll: &Path,
     resource_code: &str,
     igvm: &[u8],
-    capacity: Option<u64>,
 ) -> anyhow::Result<()> {
+    const MIB: u64 = 1024 * 1024;
     const GUEST_STATE_HEADROOM: u64 = 64 * MIB;
-    let capacity = capacity
-        .unwrap_or_else(|| (igvm.len() as u64).next_multiple_of(MIB) + GUEST_STATE_HEADROOM);
+    let capacity = (igvm.len() as u64).next_multiple_of(MIB) + GUEST_STATE_HEADROOM;
 
     let mut cmd = Command::new(vmgstool);
     cmd.arg("create")
