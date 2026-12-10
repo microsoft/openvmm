@@ -257,12 +257,6 @@ impl<T: Serialize + DeserializeOwned> Clone for ConfigVar<T> {
     }
 }
 
-impl<T> std::fmt::Debug for ConfigVar<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ConfigVar").finish()
-    }
-}
-
 impl<T: Serialize + DeserializeOwned + PartialEq + Eq + Clone> PartialEq for ConfigVar<T> {
     fn eq(&self, other: &Self) -> bool {
         VarEqBacking::eq(&self.0, &other.0)

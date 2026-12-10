@@ -16,15 +16,13 @@ cfg_select! {
         mod x86_64;
         use x86_64 as arch;
     }
-    _ => {
-        compile_error!("unsupported guest architecture");
-    }
 }
 
 // irqfd is arch-independent (MSI routing + MSHV_IRQFD), wired up on both
 // x86_64 and aarch64.
 pub mod irqfd;
 
+use anyhow::Context as _;
 use guestmem::DoorbellRegistration;
 use guestmem::GuestMemory;
 use hv1_emulator::message_queues::MessageQueues;
@@ -250,6 +248,28 @@ pub fn is_available() -> Result<bool, Error> {
     }
 }
 
+/// Probes partition scrub support using a temporary, non-isolated partition.
+pub fn is_partition_scrub_available() -> bool {
+    let probe = || -> anyhow::Result<bool> {
+        let hv = LinuxMshv::new().context("open MSHV for partition scrub probe")?;
+        let vmfd = hv
+            .mshv
+            .create_vm()
+            .context("create scrub probe partition")?;
+        vmfd.initialize()
+            .context("initialize scrub probe partition")?;
+        let _vp = vmfd.create_vcpu(0).context("create scrub probe VP")?;
+        scrub_partition(&vmfd).context("scrub probe partition")
+    };
+    match probe() {
+        Ok(supported) => supported,
+        Err(err) => {
+            tracing::warn!(error = &*err, "MSHV partition scrub probe failed");
+            false
+        }
+    }
+}
+
 /// Returns whether MSHV can create SEV-SNP partitions on this machine.
 /// This function currently probes SNP availability by attempting to create
 /// a temporary SNP partition.
@@ -305,6 +325,20 @@ enum MshvIsolationState {
 }
 
 impl MshvIsolationState {
+    #[cfg(guest_arch = "x86_64")]
+    fn check_vp_state_supported(&self) -> Result<(), Error> {
+        match self {
+            Self::None => Ok(()),
+            Self::Snp(_) => Err(ErrorInner::IsolatedVpStateUnsupported.into()),
+        }
+    }
+
+    fn supports_device_memory(&self) -> bool {
+        // TODO: Track device backing separately from SNP RAM before supporting
+        // it, so it cannot become private or receive SNP host-access operations.
+        matches!(self, Self::None)
+    }
+
     #[cfg(guest_arch = "x86_64")]
     fn initial_vp_state_source(&self) -> virt::InitialVpStateSource {
         match self {
@@ -573,7 +607,7 @@ impl MshvPartitionInner {
         let mut args = mshv_root_hvcall {
             code: hvdef::HypercallCode::HvCallPostMessageDirect.0,
             in_sz: size_of::<hvdef::hypercall::PostMessageDirect>() as u16,
-            in_ptr: std::ptr::addr_of!(post_message) as u64,
+            in_ptr: (&raw const post_message) as u64,
             ..Default::default()
         };
         self.vmfd.hvcall(&mut args)
@@ -602,8 +636,8 @@ impl MshvPartitionInner {
             code: hvdef::HypercallCode::HvCallSignalEventDirect.0,
             in_sz: size_of::<hvdef::hypercall::SignalEventDirect>() as u16,
             out_sz: size_of::<hvdef::hypercall::SignalEventDirectOutput>() as u16,
-            in_ptr: std::ptr::addr_of!(input) as u64,
-            out_ptr: std::ptr::addr_of_mut!(output) as u64,
+            in_ptr: (&raw const input) as u64,
+            out_ptr: (&raw mut output) as u64,
             ..Default::default()
         };
         self.vmfd.hvcall(&mut args)
@@ -1001,6 +1035,9 @@ enum ErrorInner {
     #[error("restoring nested virtualization state is not supported by MSHV")]
     NestedStateRestoreUnsupported,
     #[cfg(guest_arch = "x86_64")]
+    #[error("accessing VP state is not supported for isolated partitions")]
+    IsolatedVpStateUnsupported,
+    #[cfg(guest_arch = "x86_64")]
     #[error("failed to register cpuid override")]
     RegisterCpuid(#[source] KernelError),
     #[error("too many virtual processors: {0}")]
@@ -1117,6 +1154,10 @@ struct MshvMemoryRange {
 }
 
 impl virt::PartitionMemoryMapper for MshvPartition {
+    fn supports_device_memory(&self) -> bool {
+        self.inner.isolation.supports_device_memory()
+    }
+
     fn memory_mapper(&self, vtl: Vtl) -> Arc<dyn virt::PartitionMemoryMap> {
         assert_eq!(vtl, Vtl::Vtl0);
         self.inner.clone()
@@ -1134,16 +1175,9 @@ impl virt::PartitionMemoryMapper for MshvPartition {
 // TODO: figure out a better abstraction that also works for KVM and WHP.
 impl virt::PartitionHostAccess for MshvPartitionInner {
     fn acquire_host_access(&self, _addr: u64, _size: u64, _write: bool) -> anyhow::Result<()> {
-        // TODO: The current prototype only provides the acquisition half of
-        // the host-visibility lifecycle. This is sufficient for single-threaded
-        // bring-up with no concurrent page-state changes, but the GPA attribute
-        // intercept revocation path must share serialized state with
-        // acquire_snp_host_access before concurrent use is safe.
-        // TODO: Investigate whether MSHV supports read-only host-access
-        // requests and use `_write` to avoid granting write access for reads.
         #[cfg(guest_arch = "x86_64")]
-        if self.isolation.snp().is_some() {
-            return arch::acquire_snp_host_access(self, _addr, _size);
+        if let Some(snp) = self.isolation.snp() {
+            return snp.acquire_host_access(self, _addr, _size, _write);
         }
         anyhow::bail!("acquiring host access is not supported")
     }

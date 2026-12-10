@@ -556,6 +556,8 @@ mod tests {
     /// A minimal PCI device that returns `IoResult::Ok` for all operations
     /// until `start_deferring` is called, after which `pci_cfg_write` defers
     /// completion until driven by `poll_device`.
+    #[derive(InspectMut)]
+    #[inspect(skip)]
     struct DeferWriteDevice {
         pending_read: Option<DeferredRead>,
         pending_write: Option<DeferredWrite>,
@@ -701,12 +703,6 @@ mod tests {
             write.poll_write(&mut cx),
             Poll::Ready(Err(IoError::NoResponse))
         ));
-    }
-
-    impl InspectMut for DeferWriteDevice {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
     }
 
     impl ChipsetDevice for DeferWriteDevice {

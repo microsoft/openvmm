@@ -35,6 +35,7 @@ static_assertions.workspace = true
 thiserror.workspace = true
 tracelimit.workspace = true
 tracing.workspace = true
+widestring.workspace = true
 zerocopy.workspace = true
 hvdef.workspace = true
 
@@ -45,7 +46,6 @@ parking_lot.workspace = true
 test_with_tracing.workspace = true
 vmbus_core.workspace = true
 
-getrandom.workspace = true
 
 
 [lints]

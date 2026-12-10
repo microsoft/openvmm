@@ -185,7 +185,10 @@ const ISO_SECTOR_SIZE: u32 = 2048;
 
 impl SimpleScsiDvd {
     pub fn new(disk: Option<Disk>) -> Self {
-        assert!(disk.as_ref().is_none() || disk.as_ref().unwrap().sector_size() <= ISO_SECTOR_SIZE);
+        assert!(
+            disk.as_ref()
+                .is_none_or(|disk| disk.sector_size() <= ISO_SECTOR_SIZE)
+        );
 
         let (media, pending_medium_event, drive_state) = if let Some(disk) = disk {
             (
@@ -481,7 +484,7 @@ impl SimpleScsiDvd {
         let mut media_status = scsi::NotificationMediaStatus::new_zeroed();
         {
             let mut media_state = self.media_state.lock();
-            if (cdb.notification_class_request & scsi::NOTIFICATION_MEDIA_STATUS_CLASS_MASK) != 0 {
+            if cdb.notification_class_request.media_status() {
                 pending_medium_event = media_state.pending_medium_event;
                 match media_state.pending_medium_event {
                     IsoMediumEvent::None => (),
@@ -539,9 +542,7 @@ impl SimpleScsiDvd {
             }
             header_size + body_size
         } else {
-            if (cdb.notification_class_request & scsi::NOTIFICATION_OPERATIONAL_CHANGE_CLASS_MASK)
-                != 0
-            {
+            if cdb.notification_class_request.operational_change() {
                 let persistent_prevented = self.media_state.lock().persistent;
                 let operational_status = scsi::NotificationOperationalStatus {
                     operation_event: scsi::NOTIFICATION_POWER_EVENT_NO_CHANGE,
@@ -573,10 +574,7 @@ impl SimpleScsiDvd {
                     .map_err(ScsiDvdError::MemoryAccess)?;
 
                 header_size + body_size
-            } else if (cdb.notification_class_request
-                & scsi::NOTIFICATION_POWER_MANAGEMENT_CLASS_MASK)
-                != 0
-            {
+            } else if cdb.notification_class_request.power_management() {
                 let header_size = self.iso_init_event_header(
                     external_data,
                     allocation_length,
@@ -602,10 +600,7 @@ impl SimpleScsiDvd {
                     .map_err(ScsiDvdError::MemoryAccess)?;
 
                 header_size + body_size
-            } else if (cdb.notification_class_request
-                & scsi::NOTIFICATION_EXTERNAL_REQUEST_CLASS_MASK)
-                != 0
-            {
+            } else if cdb.notification_class_request.external_request() {
                 let persistent_prevented = self.media_state.lock().persistent;
                 let external_status = scsi::NotificationExternalStatus {
                     external_event: scsi::NOTIFICATION_EXTERNAL_EVENT_NO_CHANGE,
@@ -636,9 +631,7 @@ impl SimpleScsiDvd {
                     .map_err(ScsiDvdError::MemoryAccess)?;
 
                 header_size + body_size
-            } else if (cdb.notification_class_request & scsi::NOTIFICATION_MULTI_HOST_CLASS_MASK)
-                != 0
-            {
+            } else if cdb.notification_class_request.multi_host() {
                 let header_size = self.iso_init_event_header(
                     external_data,
                     allocation_length,
@@ -667,9 +660,7 @@ impl SimpleScsiDvd {
                     .map_err(ScsiDvdError::MemoryAccess)?;
 
                 header_size + body_size
-            } else if (cdb.notification_class_request & scsi::NOTIFICATION_MEDIA_STATUS_CLASS_MASK)
-                != 0
-            {
+            } else if cdb.notification_class_request.media_status() {
                 let header_size = self.iso_init_event_header(
                     external_data,
                     allocation_length,
@@ -693,9 +684,7 @@ impl SimpleScsiDvd {
                     .write(&datab[..body_size])
                     .map_err(ScsiDvdError::MemoryAccess)?;
                 header_size + body_size
-            } else if (cdb.notification_class_request & scsi::NOTIFICATION_DEVICE_BUSY_CLASS_MASK)
-                != 0
-            {
+            } else if cdb.notification_class_request.device_busy() {
                 let header_size = self.iso_init_event_header(
                     external_data,
                     allocation_length,
@@ -1701,12 +1690,13 @@ impl SimpleScsiDvd {
         header.event_data_length.set(event_data_length);
         header.flags.set_nea(nea);
         header.flags.set_notification_class(notification_class);
-        header.supported_event_classes = scsi::NOTIFICATION_OPERATIONAL_CHANGE_CLASS_MASK
-            | scsi::NOTIFICATION_POWER_MANAGEMENT_CLASS_MASK
-            | scsi::NOTIFICATION_EXTERNAL_REQUEST_CLASS_MASK
-            | scsi::NOTIFICATION_MEDIA_STATUS_CLASS_MASK
-            | scsi::NOTIFICATION_MULTI_HOST_CLASS_MASK
-            | scsi::NOTIFICATION_DEVICE_BUSY_CLASS_MASK;
+        header.supported_event_classes = scsi::NotificationEventClasses::new()
+            .with_operational_change(true)
+            .with_power_management(true)
+            .with_external_request(true)
+            .with_media_status(true)
+            .with_multi_host(true)
+            .with_device_busy(true);
         let tx: usize = std::cmp::min(
             size_of::<scsi::NotificationEventStatusHeader>(),
             buffer_size,

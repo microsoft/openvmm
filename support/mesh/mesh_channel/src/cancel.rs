@@ -194,7 +194,7 @@ impl Default for CancelContext {
 #[derive(Debug)]
 pub struct Cancelled<'a>(&'a mut CancelContext);
 
-#[derive(Debug, Protobuf, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Error, Protobuf, Copy, Clone, PartialEq, Eq)]
 pub enum CancelReason {
     Cancelled,
     DeadlineExceeded,
@@ -208,8 +208,6 @@ impl std::fmt::Display for CancelReason {
         })
     }
 }
-
-impl std::error::Error for CancelReason {}
 
 #[derive(Error, Debug)]
 pub enum ErrorOrCancelled<E> {

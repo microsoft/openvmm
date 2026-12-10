@@ -303,6 +303,164 @@ async fn vpci_filter(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Res
     Ok(())
 }
 
+/// Removing the first relay device must leave the second device usable.
+#[openvmm_test(openhcl_linux_direct_x64)]
+async fn vpci_relay_hot_remove(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: pal_async::DefaultDriver,
+) -> anyhow::Result<()> {
+    use disk_backend_resources::LayeredDiskHandle;
+    use disk_backend_resources::layer::RamDiskLayerHandle;
+    use nvme_resources::NamespaceDefinition;
+
+    let (mut vm, agent) = config
+        .with_openhcl_command_line("OPENHCL_ENABLE_VPCI_RELAY=1")
+        .with_vmbus_redirect(true)
+        .run()
+        .await?;
+    let sh = agent.unix_shell();
+    let mut timer = pal_async::timer::PolledTimer::new(&driver);
+    let instance_ids = [
+        guid::guid!("78fc4861-29bf-408d-88b7-24199de560d1"),
+        guid::guid!("dce4ebad-182f-46c0-8d30-8446c1c62ab3"),
+    ];
+    let mut first_device = String::new();
+    let mut second_device = String::new();
+
+    // Wait after each add so the first device gets the lower relay slab key.
+    for (index, instance_id) in instance_ids.into_iter().enumerate() {
+        vm.backend()
+            .add_vpci_device(
+                instance_id,
+                NvmeControllerHandle {
+                    subsystem_id: instance_id,
+                    msix_count: 1,
+                    max_io_queues: 1,
+                    namespaces: if index == 1 {
+                        vec![NamespaceDefinition {
+                            nsid: 1,
+                            disk: LayeredDiskHandle::single_layer(RamDiskLayerHandle {
+                                len: Some(8 * 1024 * 1024),
+                                sector_size: None,
+                            })
+                            .into_resource(),
+                            read_only: false,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    requests: None,
+                }
+                .into_resource(),
+            )
+            .await?;
+
+        let mut found = false;
+        for _ in 0..60 {
+            let output = cmd!(sh, "ls /sys/bus/pci/devices").read().await?;
+            let devices: Vec<_> = output.lines().collect();
+            if devices.len() == index + 1 {
+                if index == 0 {
+                    first_device = devices[0].to_owned();
+                } else {
+                    second_device = devices
+                        .into_iter()
+                        .find(|device| *device != first_device)
+                        .context("second NVMe device has no distinct PCI address")?
+                        .to_owned();
+                }
+                found = true;
+                break;
+            }
+            timer.sleep(std::time::Duration::from_millis(500)).await;
+        }
+        anyhow::ensure!(found, "NVMe device {index} did not appear after hot-add");
+    }
+
+    let expected_data = [0x5a; 4096];
+    let survivor_disk = mesh::CancelContext::new()
+        .with_timeout(std::time::Duration::from_secs(30))
+        .until_cancelled(async {
+            let disk = loop {
+                let blocks = cmd!(sh, "ls /sys/block").read().await?;
+                let mut disk = None;
+                for block in blocks.lines().filter(|block| block.starts_with("nvme")) {
+                    let pci_path = cmd!(sh, "readlink -f /sys/block/{block}/device")
+                        .read()
+                        .await?;
+                    if pci_path
+                        .split('/')
+                        .any(|component| component == second_device)
+                    {
+                        disk = Some(format!("/dev/{block}"));
+                        break;
+                    }
+                }
+                if let Some(disk) = disk {
+                    break disk;
+                }
+                timer.sleep(std::time::Duration::from_millis(500)).await;
+            };
+            agent
+                .write_file("/tmp/vpci_relay_expected", &expected_data[..])
+                .await?;
+            cmd!(
+                sh,
+                "dd if=/tmp/vpci_relay_expected of={disk} bs=4096 count=1 oflag=direct conv=fsync"
+            )
+            .run()
+            .await
+            .context("failed to write known data to the surviving NVMe namespace")?;
+            anyhow::Ok(disk)
+        })
+        .await
+        .context("timed out preparing the surviving NVMe namespace")??;
+
+    mesh::CancelContext::new()
+        .with_timeout(std::time::Duration::from_secs(30))
+        .until_cancelled(vm.backend().remove_vpci_device(instance_ids[0]))
+        .await
+        .context("timed out hot-removing the first NVMe device")??;
+
+    let mut removed = false;
+    for _ in 0..60 {
+        let output = cmd!(sh, "ls /sys/bus/pci/devices").read().await?;
+        if output.lines().collect::<Vec<_>>() == vec![second_device.as_str()] {
+            removed = true;
+            break;
+        }
+        timer.sleep(std::time::Duration::from_millis(500)).await;
+    }
+    anyhow::ensure!(
+        removed,
+        "first NVMe device did not disappear with the second device still present"
+    );
+    mesh::CancelContext::new()
+        .with_timeout(std::time::Duration::from_secs(30))
+        .until_cancelled(async {
+            cmd!(
+                sh,
+                "dd if={survivor_disk} of=/tmp/vpci_relay_actual bs=4096 count=1 iflag=direct,fullblock"
+            )
+            .run()
+            .await
+            .context("failed to read the surviving NVMe namespace after removal")?;
+            let actual_data = agent.read_file("/tmp/vpci_relay_actual").await?;
+            anyhow::ensure!(
+                actual_data == expected_data,
+                "surviving NVMe namespace returned incorrect data after removal"
+            );
+            anyhow::Ok(())
+        })
+        .await
+        .context("timed out reading the surviving NVMe namespace after removal")??;
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
 #[openvmm_test(openhcl_linux_direct_x64)]
 async fn vpci_relay_tdisp_device(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
@@ -358,10 +516,7 @@ async fn vpci_relay_tdisp_device(
 }
 
 /// Boot with a virtio-blk disk via virtio-mmio and verify the device appears in the guest.
-#[openvmm_test(unstable(
-    reason = "virtio-blk over virtio-mmio boot test fails frequently in CI; root cause unknown",
-    linux_direct_x64
-))]
+#[openvmm_test(linux_direct_x64)]
 async fn virtio_blk_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
     use disk_backend_resources::LayeredDiskHandle;
     use disk_backend_resources::layer::RamDiskLayerHandle;
@@ -384,6 +539,7 @@ async fn virtio_blk_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyho
                         disk: disk_resource,
                         read_only: false,
                         serial: None,
+                        options: Default::default(),
                     }
                     .into_resource(),
                 ));
@@ -471,6 +627,191 @@ async fn virtio_blk_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyho
 
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
+/// Create a Rust-VHDX file at `dir/name` with the given geometry and return a
+/// virtio-blk-capable disk resource backed by it. When `read_only` is set the
+/// disk is presented read-only to the guest.
+async fn vhdx_blk_disk_resource(
+    dir: &std::path::Path,
+    name: &str,
+    mut params: vhdx::CreateParams,
+    read_only: bool,
+) -> anyhow::Result<vm_resource::Resource<vm_resource::kind::DiskHandleKind>> {
+    use disk_backend_resources::LayeredDiskHandle;
+    use disk_backend_resources::layer::VhdxDiskLayerHandle;
+    use disklayer_vhdx::io::BlockingFile;
+
+    let path = dir.join(name);
+    {
+        let bf = BlockingFile::open(&path, false).context("create vhdx file")?;
+        vhdx::create(&bf, &mut params)
+            .await
+            .context("write vhdx format")?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .context("open vhdx file")?;
+    Ok(LayeredDiskHandle::single_layer(VhdxDiskLayerHandle { file, read_only }).into_resource())
+}
+
+/// Verify VHDX-backed virtio-blk production wiring, guest-visible metadata,
+/// direct I/O, and continued operation across VM save/restore.
+#[openvmm_test(unstable(
+    reason = "virtio-blk over virtio-mmio boot test fails frequently in CI; root cause unknown",
+    linux_direct_x64
+))]
+async fn virtio_blk_device_vhdx(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
+    use openvmm_defs::config::VirtioBus;
+    use virtio_resources::blk::VirtioBlkHandle;
+
+    let disk_size: u64 = 8 * 1024 * 1024;
+    let page83: Guid = "d7e5f3a1-1234-5678-9abc-def012345678"
+        .parse()
+        .context("parse page83 guid")?;
+
+    // GET_ID exposes the first 20 hex characters of the backend disk ID.
+    let disk_id: [u8; 16] = page83.into();
+    let expected_serial: String = disk_id[..10]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    let dir = tempfile::tempdir().context("create VHDX fixture directory")?;
+    let disk = vhdx_blk_disk_resource(
+        dir.path(),
+        "disk.vhdx",
+        vhdx::CreateParams {
+            disk_size,
+            logical_sector_size: 512,
+            physical_sector_size: 512,
+            disk_type: vhdx::DiskType::Dynamic,
+            page_83_data: page83,
+            ..Default::default()
+        },
+        false,
+    )
+    .await?;
+
+    let (mut vm, agent) = config
+        .modify_backend(move |b| {
+            b.with_custom_config(move |c| {
+                c.virtio_devices.push((
+                    VirtioBus::Mmio,
+                    VirtioBlkHandle {
+                        disk,
+                        read_only: false,
+                        serial: None,
+                        options: Default::default(),
+                    }
+                    .into_resource(),
+                ));
+            })
+        })
+        .run()
+        .await?;
+
+    let sh = agent.unix_shell();
+
+    let sectors: u64 = cmd!(sh, "cat /sys/block/vda/size")
+        .read()
+        .await
+        .context("discover VHDX-backed disk")?
+        .trim()
+        .parse()
+        .context("parse disk capacity")?;
+    assert_eq!(sectors, disk_size / 512, "unexpected disk capacity");
+
+    assert_eq!(
+        cmd!(sh, "blockdev --getss /dev/vda").read().await?.trim(),
+        "512",
+        "unexpected logical sector size"
+    );
+    assert_eq!(
+        cmd!(sh, "cat /sys/block/vda/queue/physical_block_size")
+            .read()
+            .await?
+            .trim(),
+        "512",
+        "unexpected physical sector size"
+    );
+
+    let serial = cmd!(sh, "cat /sys/block/vda/serial")
+        .read()
+        .await
+        .context("read VHDX-derived serial")?;
+    assert_eq!(
+        serial.trim(),
+        expected_serial,
+        "guest serial does not match the VHDX Page-83 identifier"
+    );
+
+    let pattern: Vec<u8> = (0u8..=250).cycle().take(4096).collect();
+    agent
+        .write_file("/tmp/vhdx_expected", pattern.as_slice())
+        .await
+        .context("copy expected data to guest")?;
+
+    let write_command = "dd if=/tmp/vhdx_expected of=/dev/vda bs=4096 count=1 \
+         oflag=direct conv=fsync,notrunc";
+    let verify_command = r#"set -eu
+dd if=/dev/vda of=/tmp/vhdx_actual bs=4096 count=1 iflag=direct,fullblock
+
+actual_bytes=$(wc -c < /tmp/vhdx_actual)
+if [ "$actual_bytes" -ne 4096 ]; then
+    printf 'Expected 4096 bytes, read %s\n' "$actual_bytes" >&2
+    exit 1
+fi
+
+cmp /tmp/vhdx_expected /tmp/vhdx_actual
+"#;
+
+    cmd!(sh, "sh -c {write_command}")
+        .run()
+        .await
+        .context("direct write and synchronization")?;
+    cmd!(sh, "sh -c {verify_command}")
+        .run()
+        .await
+        .context("compare complete direct-I/O readback")?;
+
+    drop(agent);
+    vm.backend().verify_save_restore().await?;
+
+    let agent = vm.backend().wait_for_agent(false).await?;
+    let sh = agent.unix_shell();
+
+    cmd!(sh, "sh -c {verify_command}")
+        .run()
+        .await
+        .context("verify original data after save/restore")?;
+
+    let new_pattern: Vec<u8> = pattern.iter().map(|byte| byte ^ 0xA5).collect();
+    agent
+        .write_file("/tmp/vhdx_expected", new_pattern.as_slice())
+        .await
+        .context("copy post-restore expected data to guest")?;
+
+    cmd!(sh, "sh -c {write_command}")
+        .run()
+        .await
+        .context("direct write and synchronization after save/restore")?;
+    cmd!(sh, "sh -c {verify_command}")
+        .run()
+        .await
+        .context("compare complete post-restore readback")?;
+
+    cmd!(sh, "rm /tmp/vhdx_expected /tmp/vhdx_actual")
+        .run()
+        .await?;
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+
+    dir.close().context("remove VHDX fixture directory")?;
     Ok(())
 }
 
@@ -565,11 +906,7 @@ async fn virtio_pmem_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyh
     file.as_file().set_len(PMEM_SIZE)?;
     file.write_all(HOST_DATA)?;
     file.flush()?;
-    let path = file
-        .path()
-        .to_str()
-        .context("non-utf8 temp path")?
-        .to_owned();
+    let backing_file = file.reopen()?;
 
     let (vm, agent) = config
         .modify_backend(move |b| {
@@ -578,7 +915,7 @@ async fn virtio_pmem_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyh
                     port_name: "s0rc0rp0".to_string(),
                     resource: VirtioPciDeviceHandle(
                         VirtioPmemHandle {
-                            path,
+                            file: backing_file,
                             read_only: false,
                         }
                         .into_resource(),

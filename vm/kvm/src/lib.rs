@@ -17,8 +17,8 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::unix::prelude::*;
 use std::sync::Once;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use thiserror::Error;
 
@@ -28,6 +28,8 @@ mod ioctl {
     use kvm_bindings::*;
     #[cfg(target_arch = "x86_64")]
     use nix::errno::Errno;
+    #[cfg(target_arch = "x86_64")]
+    use nix::ioctl_none;
     use nix::ioctl_read;
     use nix::ioctl_readwrite;
     use nix::ioctl_readwrite_bad;
@@ -99,6 +101,8 @@ mod ioctl {
     ioctl_write_ptr!(kvm_set_debugregs, KVMIO, 0xa2, kvm_debugregs);
     ioctl_write_ptr!(kvm_enable_cap, KVMIO, 0xa3, kvm_enable_cap);
     #[cfg(target_arch = "x86_64")]
+    ioctl_none!(kvm_get_tsc_khz, KVMIO, 0xa3);
+    #[cfg(target_arch = "x86_64")]
     ioctl_read!(kvm_get_xsave, KVMIO, 0xa4, kvm_xsave);
     #[cfg(target_arch = "x86_64")]
     ioctl_write_ptr!(kvm_set_xsave, KVMIO, 0xa5, kvm_xsave);
@@ -107,6 +111,8 @@ mod ioctl {
     ioctl_read!(kvm_get_xcrs, KVMIO, 0xa6, kvm_xcrs);
     #[cfg(target_arch = "x86_64")]
     ioctl_write_ptr!(kvm_set_xcrs, KVMIO, 0xa7, kvm_xcrs);
+    #[cfg(target_arch = "x86_64")]
+    ioctl_write_ptr!(kvm_set_nested_state, KVMIO, 0xbf, kvm_nested_state);
     ioctl_write_ptr!(kvm_get_reg, KVMIO, 0xab, kvm_one_reg);
     ioctl_write_ptr!(kvm_set_reg, KVMIO, 0xac, kvm_one_reg);
     #[cfg(target_arch = "aarch64")]
@@ -277,6 +283,8 @@ pub enum Error {
     CreateVCpu(#[source] nix::Error),
     #[error("GetRegs")]
     GetRegs(#[source] nix::Error),
+    #[error("GetTscFrequency")]
+    GetTscFrequency(#[source] nix::Error),
     #[error("GetSRegs")]
     GetSRegs(#[source] nix::Error),
     #[error("SetRegs")]
@@ -313,6 +321,9 @@ pub enum Error {
     GetXsave(#[source] nix::Error),
     #[error("SetXsave")]
     SetXsave(#[source] nix::Error),
+    #[cfg(target_arch = "x86_64")]
+    #[error("SetNestedState")]
+    SetNestedState(#[source] nix::Error),
     #[error("GetDebugRegs")]
     GetDebugRegs(#[source] nix::Error),
     #[error("SetDebugRegs")]
@@ -534,13 +545,9 @@ impl Kvm {
         // For that, include the `KVM_VM_TYPE_ARM_PROTECTED` flag.
         // Use 0 as the fallback machine type, which implies 40bit
         // IPA on ARM64, and on x86_64 is the only option.
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.check_extension(KVM_CAP_ARM_VM_IPA_SIZE).unwrap_or(0)
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            0
+        cfg_select! {
+            target_arch = "aarch64" => self.check_extension(KVM_CAP_ARM_VM_IPA_SIZE).unwrap_or(0),
+            _ => 0,
         }
     }
 
@@ -1275,6 +1282,29 @@ pub enum RoutingEntry {
 
 pub struct Processor<'a>(&'a Partition, u32);
 
+#[cfg(target_arch = "x86_64")]
+// Architectural reset discards any prior L2 state. Only the CPU vendor
+// determines the inactive VMX/SVM header; no VMCS/VMCB payload survives.
+fn nested_state_at_reset(vmx: bool) -> kvm_nested_state {
+    let mut state = kvm_nested_state {
+        size: size_of::<kvm_nested_state>() as u32,
+        ..Default::default()
+    };
+    if vmx {
+        state.format = KVM_STATE_NESTED_FORMAT_VMX as u16;
+        // No VMXON region or current VMCS exists after reset.
+        state.hdr.vmx = kvm_vmx_nested_state_hdr {
+            vmxon_pa: u64::MAX,
+            vmcs12_pa: u64::MAX,
+            ..Default::default()
+        };
+    } else {
+        state.format = KVM_STATE_NESTED_FORMAT_SVM as u16;
+        state.flags = KVM_STATE_NESTED_GIF_SET as u16;
+    }
+    state
+}
+
 impl<'a> Processor<'a> {
     pub fn enable_synic(&self) -> Result<()> {
         // TODO: We are not checking KVM_CAP_ENABLE_CAP_VM first.
@@ -1503,6 +1533,19 @@ impl<'a> Processor<'a> {
         Ok(())
     }
 
+    /// Returns the vCPU's guest-visible TSC frequency in Hz.
+    /// Returns `None` if KVM cannot determine a reliable frequency because
+    /// the host TSC is unstable.
+    #[cfg(target_arch = "x86_64")]
+    pub fn tsc_frequency(&self) -> Result<Option<u64>> {
+        // SAFETY: KVM_GET_TSC_KHZ takes no argument and returns the frequency.
+        match unsafe { ioctl::kvm_get_tsc_khz(self.get().vcpu.as_raw_fd()) } {
+            Ok(khz) => Ok(Some(khz as u64 * 1000)),
+            Err(nix::errno::Errno::EIO) => Ok(None),
+            Err(err) => Err(Error::GetTscFrequency(err)),
+        }
+    }
+
     /// Configures the vCPU's machine-check capability register
     /// (`IA32_MCG_CAP`) via `KVM_X86_SETUP_MCE`.
     ///
@@ -1567,6 +1610,19 @@ impl<'a> Processor<'a> {
         unsafe {
             ioctl::kvm_set_xsave(self.get().vcpu.as_raw_fd(), state.as_ptr().cast())
                 .map_err(Error::SetXsave)?;
+        }
+        Ok(())
+    }
+
+    /// Leaves nested guest mode and resets VMX or SVM state.
+    #[cfg(target_arch = "x86_64")]
+    pub fn reset_nested_state(&self, vmx: bool) -> Result<()> {
+        let state = nested_state_at_reset(vmx);
+        // SAFETY: The reset state advertises only the initialized header's
+        // size and has no nested guest payload for KVM to read.
+        unsafe {
+            ioctl::kvm_set_nested_state(self.get().vcpu.as_raw_fd(), &state)
+                .map_err(Error::SetNestedState)?;
         }
         Ok(())
     }
@@ -1821,7 +1877,7 @@ impl<'a> VpRunner<'a> {
 
             // Swap the kvm_run structure pointer in so the signal handler can set
             // immediate_exit if the signal arrives just before the kvm_run ioctl.
-            match r.swap(vp.run_data.ptr as usize, Ordering::Relaxed) {
+            match r.swap(vp.run_data.ptr, Ordering::Relaxed) {
                 NO_KVM_RUN => {}
                 CANCEL_KVM_RUN => {
                     // A cancel request signal arrived before the swap. Set
@@ -1836,7 +1892,7 @@ impl<'a> VpRunner<'a> {
                     // will also use `set_immediate_exit`.
                     unsafe { set_immediate_exit(vp.run_data.ptr) };
                 }
-                state => unreachable!("unexpected state {:#x}", state),
+                state => unreachable!("unexpected state {state:p}"),
             }
 
             // SAFETY: Calling IOCTL as documented, with no special requirements.
@@ -2187,7 +2243,7 @@ pub fn init() {
                     _ => {
                         // SAFETY: other concurrent accesses to the structure are via
                         // `set_immediate_exit` or via atomic accesses in the kernel.
-                        unsafe { set_immediate_exit(rdata as *mut kvm_run) };
+                        unsafe { set_immediate_exit(rdata) };
                     }
                 }
             })
@@ -2206,11 +2262,11 @@ pub fn init() {
     });
 }
 
-const NO_KVM_RUN: usize = 0;
-const CANCEL_KVM_RUN: usize = 1;
+const NO_KVM_RUN: *mut kvm_run = std::ptr::null_mut();
+const CANCEL_KVM_RUN: *mut kvm_run = std::ptr::without_provenance_mut(1);
 
 thread_local! {
-    static CURRENT_KVM_RUN: AtomicUsize = const { AtomicUsize::new(NO_KVM_RUN) };
+    static CURRENT_KVM_RUN: AtomicPtr<kvm_run> = const { AtomicPtr::new(NO_KVM_RUN) };
 }
 
 /// Sets `rdata.immediate_exit` to 1 without constructing a mutable reference.
@@ -2224,8 +2280,7 @@ unsafe fn set_immediate_exit(rdata: *mut kvm_run) {
     // atomic store to carefully write without requiring a mutable
     // reference.
     unsafe {
-        (*(std::ptr::addr_of!((*rdata).immediate_exit).cast::<AtomicU8>()))
-            .store(1, Ordering::Relaxed);
+        (*(&raw const (*rdata).immediate_exit).cast::<AtomicU8>()).store(1, Ordering::Relaxed);
     }
 }
 

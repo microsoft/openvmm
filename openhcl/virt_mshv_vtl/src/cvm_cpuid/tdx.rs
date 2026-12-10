@@ -225,7 +225,7 @@ impl CpuidArchInitializer for TdxCpuidInitializer<'_> {
             ));
         };
 
-        let summary_mask = extended_state_mask & !xsave::X86X_XSAVE_LEGACY_FEATURES;
+        let summary_mask = extended_state_mask & !xsave::XsaveFeatures::LEGACY.into_bits();
 
         for i in 0..=super::MAX_EXTENDED_STATE_ENUMERATION_SUBLEAF {
             if (1 << i) & summary_mask != 0 {
@@ -375,9 +375,8 @@ impl CpuidArchInitializer for TdxCpuidInitializer<'_> {
 
         let mut disable_avx_512 = false;
 
-        if (xsave_support & xsave::XFEATURE_YMM != xsave::XFEATURE_YMM)
-            || (xsave_support & xsave::XFEATURE_SSE != xsave::XFEATURE_SSE)
-        {
+        let features = xsave::XsaveFeatures::from(xsave_support);
+        if !features.ymm() || !features.sse() {
             clear_extended_features1_eax.set_avx_vnni(true);
             clear_extended_features1_eax.set_avx_ifma(true);
 
@@ -388,11 +387,15 @@ impl CpuidArchInitializer for TdxCpuidInitializer<'_> {
             disable_avx_512 = true;
         }
 
-        if disable_avx_512 || (xsave_support & xsave::XFEATURE_AVX512 != xsave::XFEATURE_AVX512) {
+        if disable_avx_512
+            || !features.avx512_opmask()
+            || !features.avx512_zmm_hi256()
+            || !features.avx512_hi16_zmm()
+        {
             clear_extended_features1_eax.set_avx512_bfloat16(true);
         }
 
-        if xsave_support & xsave::XFEATURE_AMX != xsave::XFEATURE_AMX {
+        if !features.xtilecfg() || !features.xtiledata() {
             clear_extended_features0_edx.set_amx_tile(true);
             clear_extended_features0_edx.set_amx_int8(true);
             clear_extended_features0_edx.set_amx_bf16(true);
