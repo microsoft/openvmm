@@ -3,7 +3,6 @@
 
 use super::KvmProcessor;
 use super::regs::register_to_msr;
-use super::xsave;
 use crate::KvmError;
 use crate::KvmPartitionInner;
 use hvdef::HvRegisterValue;
@@ -15,7 +14,11 @@ use virt::x86::TableRegister;
 use virt::x86::vp;
 use virt::x86::vp::AccessVpState;
 use x86defs::SegmentAttributes;
+use x86defs::xsave::XSAVE_LEGACY_LEN;
+use x86defs::xsave::XsaveFeatures;
+use x86defs::xsave::XsaveHeader;
 use zerocopy::FromZeros;
+use zerocopy::IntoBytes;
 
 /// Per-VP state access for a bound [`KvmProcessor`].
 ///
@@ -157,6 +160,22 @@ pub(crate) fn table_reg_from_kvm(reg: kvm::kvm_dtable) -> TableRegister {
         base: reg.base,
         limit: reg.limit,
     }
+}
+
+fn check_xstate_bv(value: &vp::Xsave, user_features: u64) -> Result<(), KvmError> {
+    // Check any bitmap that's present, even if the rest of the header is missing.
+    let bytes = value.compact().get(XSAVE_LEGACY_LEN..).unwrap_or_default();
+    let mut header = XsaveHeader::new_zeroed();
+    let len = bytes.len().min(size_of::<XsaveHeader>());
+    header.as_mut_bytes()[..len].copy_from_slice(&bytes[..len]);
+
+    // x87 and SSE are available even without CPUID leaf 0xD.
+    if header.xstate_bv & !(user_features | XsaveFeatures::LEGACY.into_bits()) != 0 {
+        return Err(KvmError::InvalidState(
+            "XSTATE_BV selects an XSAVE component that the partition does not have",
+        ));
+    }
+    Ok(())
 }
 
 impl AccessVpState for KvmVpStateAccess<'_, '_> {
@@ -434,7 +453,13 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
     }
 
     fn set_xsave(&mut self, value: &vp::Xsave) -> Result<(), Self::Error> {
-        xsave::restore(&self.kvm(), &self.vp.partition.caps, value)
+        // KVM can accept host components outside guest CPUID and silently drop them on save.
+        let caps = &self.vp.partition.caps;
+        check_xstate_bv(value, caps.xsave.features)?;
+        let mut data = [0; 4096];
+        value.write_standard(&mut data, caps);
+        self.kvm().set_xsave(&data)?;
+        Ok(())
     }
 
     fn apic(&mut self) -> Result<vp::Apic, Self::Error> {
@@ -711,5 +736,37 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
         self.kvm()
             .reset_nested_state(self.vp.partition.caps.vendor.is_intel_compatible())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+    use x86defs::xsave::XSAVE_VARIABLE_OFFSET;
+
+    #[test]
+    fn xstate_bv_checks_guest_features_even_in_a_partial_header() {
+        let mut area = vp::Xsave {
+            data: vec![0; XSAVE_LEGACY_LEN / size_of::<u64>()],
+        };
+        check_xstate_bv(&area, 0).unwrap();
+
+        let features = XsaveFeatures::LEGACY.with_ymm(true);
+        area.data.push(features.into_bits());
+        assert!(matches!(
+            check_xstate_bv(&area, 0),
+            Err(KvmError::InvalidState(_))
+        ));
+
+        area.data.push(features.with_compacted(true).into_bits());
+        area.data
+            .resize(XSAVE_VARIABLE_OFFSET / size_of::<u64>(), 0);
+        let avx = XsaveFeatures::new().with_ymm(true).into_bits();
+        check_xstate_bv(&area, avx).unwrap();
+        assert!(matches!(
+            check_xstate_bv(&area, 0),
+            Err(KvmError::InvalidState(_))
+        ));
     }
 }
