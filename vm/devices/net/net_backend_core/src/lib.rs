@@ -47,7 +47,7 @@ pub struct RxBufferSegment {
 }
 
 /// Receive packet metadata.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Default)]
 pub struct RxMetadata {
     /// The offset of the packet data from the beginning of the receive buffer.
     pub offset: usize,
@@ -65,20 +65,6 @@ pub struct RxMetadata {
     /// is populated. Only applies when traffic is being received over an L2 connection,
     /// so L3-only or above traffic will not use this option.
     pub vlan: Option<VlanMetadata>,
-}
-
-impl Default for RxMetadata {
-    fn default() -> Self {
-        Self {
-            offset: 0,
-            len: 0,
-            ip_checksum: RxChecksumState::Unknown,
-            l4_checksum: RxChecksumState::Unknown,
-            l4_protocol: L4Protocol::Unknown,
-            offload: RxOffload::default(),
-            vlan: None,
-        }
-    }
 }
 
 /// Receive checksum or segmentation offload metadata.
@@ -206,20 +192,25 @@ pub struct RxOffloadSupport {
     pub tcpv4_gso: bool,
     /// The guest can receive TCPv6 GSO packets.
     pub tcpv6_gso: bool,
+    /// The backend strips a received 802.1Q tag from the frame and reports it in
+    /// [`RxMetadata::vlan`].
+    pub vlan_strip: bool,
 }
 
 /// The "L4" protocol: the TCP/UDP layer.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub enum L4Protocol {
+    #[default]
     Unknown,
     Tcp,
     Udp,
 }
 
 /// The receive checksum state for a packet.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub enum RxChecksumState {
     /// The checksum was not evaluated.
+    #[default]
     Unknown,
     /// The checksum value is correct.
     Good,
@@ -241,7 +232,7 @@ impl RxChecksumState {
 }
 
 /// A transmit ID. This may be used by multiple segments at the same time.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Default)]
 #[repr(transparent)]
 pub struct TxId(pub u32);
 
@@ -254,7 +245,7 @@ pub enum TxSegmentType {
     Tail,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 /// Transmit packet metadata.
 pub struct TxMetadata {
     /// The transmit ID.
@@ -317,23 +308,6 @@ pub struct TxFlags {
     pub offload_udp_segmentation: bool,
     #[bits(1)]
     _reserved: u8,
-}
-
-impl Default for TxMetadata {
-    fn default() -> Self {
-        Self {
-            id: TxId(0),
-            segment_count: 0,
-            len: 0,
-            flags: TxFlags::new(),
-            l2_len: 0,
-            l3_len: 0,
-            l4_len: 0,
-            transport_header_offset: 0,
-            max_segment_size: 0,
-            vlan: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

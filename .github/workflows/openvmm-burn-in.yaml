@@ -72,9 +72,9 @@ jobs:
         echo '"debug"' | flowey.exe v 0 'FLOWEY_LOG' update
         echo "${{ runner.temp }}/work" | flowey.exe v 0 '_internal_WORKING_DIR' --is-raw-string update
 
-        cat <<'EOF' | flowey.exe v 0 'verbose' update
-        ${{ inputs.verbose != '' && inputs.verbose || 'false' }}
-        EOF
+        flowey.exe v 0 'verbose' update --from-env FLOWEY_PARAM_0
+      env:
+        FLOWEY_PARAM_0: ${{ inputs.verbose != '' && inputs.verbose || 'false' }}
     - name: create gh-release-download cache dir
       run: flowey.exe e 0 flowey_lib_common::download_gh_release 0
     - name: Pre-processing cache vars
@@ -90,10 +90,10 @@ jobs:
       name: 'Restore cache: gh-release-download'
     - name: download artifacts from github releases
       run: |-
-        flowey.exe v 0 'flowey_lib_common::cache:20:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source steps.flowey_lib_common__cache__9.outputs.cache-hit <<EOF
-        ${{ steps.flowey_lib_common__cache__9.outputs.cache-hit }}
-        EOF
+        flowey.exe v 0 'flowey_lib_common::cache:20:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source steps.flowey_lib_common__cache__9.outputs.cache-hit --from-env FLOWEY_GH_VAR_0
         flowey.exe e 0 flowey_lib_common::cache 10 flowey_lib_common::download_gh_release 1
+      env:
+        FLOWEY_GH_VAR_0: ${{ steps.flowey_lib_common__cache__9.outputs.cache-hit }}
     - name: extract azcopy from archive
       run: flowey.exe e 0 flowey_lib_common::download_azcopy 0
     - name: calculating required VMM tests disk images
@@ -103,10 +103,10 @@ jobs:
     - name: remove leftover Hyper-V VMs
       run: |-
         flowey.exe e 0 flowey_lib_hvlite::cleanup_leftover_hyperv_vms 0
-        flowey.exe v 0 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:3:flowey_core/src/node/github_context.rs' --is-raw-string update --env-source runner.temp <<EOF
-        ${{ runner.temp }}
-        EOF
+        flowey.exe v 0 'flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive:3:flowey_core/src/node/github_context.rs' --is-raw-string update --env-source runner.temp --from-env FLOWEY_GH_VAR_0
         flowey.exe e 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 1 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 2
+      env:
+        FLOWEY_GH_VAR_0: ${{ runner.temp }}
     - name: create gh cache dir
       run: flowey.exe e 0 flowey_lib_common::download_gh_cli 0
     - name: Pre-processing cache vars
@@ -122,13 +122,12 @@ jobs:
       name: 'Restore cache: gh-cli'
     - name: installing gh
       run: |-
-        flowey.exe v 0 'flowey_lib_common::cache:12:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source steps.flowey_lib_common__cache__5.outputs.cache-hit <<EOF
-        ${{ steps.flowey_lib_common__cache__5.outputs.cache-hit }}
-        EOF
+        flowey.exe v 0 'flowey_lib_common::cache:12:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source steps.flowey_lib_common__cache__5.outputs.cache-hit --from-env FLOWEY_GH_VAR_0
         flowey.exe e 0 flowey_lib_common::cache 6 flowey_lib_common::download_gh_cli 1
-        flowey.exe v 0 'flowey_lib_hvlite::_jobs::cfg_common:0:flowey_core/src/node/github_context.rs' --is-raw-string update --env-source github.token <<EOF
-        ${{ github.token }}
-        EOF
+        flowey.exe v 0 'flowey_lib_hvlite::_jobs::cfg_common:0:flowey_core/src/node/github_context.rs' --is-raw-string update --env-source github.token --from-env FLOWEY_GH_VAR_1
+      env:
+        FLOWEY_GH_VAR_0: ${{ steps.flowey_lib_common__cache__5.outputs.cache-hit }}
+        FLOWEY_GH_VAR_1: ${{ github.token }}
     - name: setup gh cli
       run: flowey.exe e 0 flowey_lib_common::use_gh_cli 0
     - name: get latest commit by branch
@@ -136,55 +135,67 @@ jobs:
     - name: get action id by commit
       run: flowey.exe e 0 flowey_lib_common::gh_workflow_id 1 flowey_lib_hvlite::download_vmm_tests_built_artifacts 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 19 flowey_core::pipeline::artifact::resolve 12
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 25 flowey_core::pipeline::artifact::resolve 19
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 7 flowey_core::pipeline::artifact::resolve 3
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 2 flowey_core::pipeline::artifact::resolve 3
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 8 flowey_core::pipeline::artifact::resolve 4
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 4
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 9 flowey_core::pipeline::artifact::resolve 5
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 10 flowey_core::pipeline::artifact::resolve 7
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 15 flowey_core::pipeline::artifact::resolve 6
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 11 flowey_core::pipeline::artifact::resolve 8
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 2 flowey_core::pipeline::artifact::resolve 7
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 16 flowey_core::pipeline::artifact::resolve 9
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 17 flowey_core::pipeline::artifact::resolve 8
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 13 flowey_core::pipeline::artifact::resolve 10
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 18 flowey_core::pipeline::artifact::resolve 9
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 14 flowey_core::pipeline::artifact::resolve 11
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 16 flowey_core::pipeline::artifact::resolve 10
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 15 flowey_core::pipeline::artifact::resolve 12
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 3 flowey_core::pipeline::artifact::resolve 11
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 21 flowey_core::pipeline::artifact::resolve 13
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 14 flowey_core::pipeline::artifact::resolve 14
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 4 flowey_core::pipeline::artifact::resolve 14
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 11 flowey_core::pipeline::artifact::resolve 15
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 5 flowey_core::pipeline::artifact::resolve 20
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 12 flowey_core::pipeline::artifact::resolve 16
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 23 flowey_core::pipeline::artifact::resolve 15
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 1 flowey_core::pipeline::artifact::resolve 17
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 24 flowey_core::pipeline::artifact::resolve 16
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 0 flowey_core::pipeline::artifact::resolve 18
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 22 flowey_core::pipeline::artifact::resolve 17
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 5 flowey_core::pipeline::artifact::resolve 0
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 6 flowey_core::pipeline::artifact::resolve 18
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 6 flowey_core::pipeline::artifact::resolve 1
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 3 flowey_core::pipeline::artifact::resolve 22
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 10 flowey_core::pipeline::artifact::resolve 2
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 20 flowey_core::pipeline::artifact::resolve 23
+    - name: download artifacts from github actions run
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 8 flowey_core::pipeline::artifact::resolve 5
+    - name: download artifacts from github actions run
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 7 flowey_core::pipeline::artifact::resolve 6
+    - name: download artifacts from github actions run
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 17 flowey_core::pipeline::artifact::resolve 24
+    - name: download artifacts from github actions run
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 1 flowey_core::pipeline::artifact::resolve 25
+    - name: download artifacts from github actions run
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 18 flowey_core::pipeline::artifact::resolve 2
     - name: unpack openvmm-test-initrd archives
       run: flowey.exe e 0 flowey_lib_hvlite::resolve_openvmm_test_initrd 0
+    - name: unpack openvmm-test-virtio-win archive
+      run: flowey.exe e 0 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: unpack openvmm-test-linux archives
       run: flowey.exe e 0 flowey_lib_hvlite::resolve_openvmm_test_linux_kernel 0
     - name: unpack mu_msvm package (x64)
       run: flowey.exe e 0 flowey_lib_hvlite::download_uefi_mu_msvm 0
-    - name: unpack openvmm-test-virtio-win archive
-      run: flowey.exe e 0 flowey_lib_hvlite::resolve_openvmm_test_virtio_win 0
     - name: get latest commit by branch
       run: flowey.exe e 0 flowey_lib_common::gh_workflow_id 2
     - name: get action id by commit
       run: flowey.exe e 0 flowey_lib_common::gh_workflow_id 3 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 4 flowey_lib_hvlite::download_release_igvm_files_from_gh::resolve 1
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 9 flowey_core::pipeline::artifact::resolve 0
+    - name: download artifacts from github actions run
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 12 flowey_core::pipeline::artifact::resolve 1
     - name: setting up vmm_tests content dir
       run: flowey.exe e 0 flowey_lib_hvlite::init_vmm_tests_content_dir 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 3
     - name: setting up vmm_tests env
@@ -204,10 +215,10 @@ jobs:
       name: 'Restore cache: cargo-nextest'
     - name: downloading cargo-nextest
       run: |-
-        flowey.exe v 0 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source steps.flowey_lib_common__cache__1.outputs.cache-hit <<EOF
-        ${{ steps.flowey_lib_common__cache__1.outputs.cache-hit }}
-        EOF
+        flowey.exe v 0 'flowey_lib_common::cache:4:flowey_lib_common/src/cache.rs' --is-raw-string update --env-source steps.flowey_lib_common__cache__1.outputs.cache-hit --from-env FLOWEY_GH_VAR_0
         flowey.exe e 0 flowey_lib_common::cache 2 flowey_lib_common::download_cargo_nextest 2
+      env:
+        FLOWEY_GH_VAR_0: ${{ steps.flowey_lib_common__cache__1.outputs.cache-hit }}
     - name: check if openvmm needs to be cloned
       run: |-
         flowey.exe e 0 flowey_lib_common::git_checkout 0
@@ -223,10 +234,10 @@ jobs:
       if: ${{ fromJSON(env.FLOWEY_CONDITION) }}
     - name: report cloned repo directories
       run: |-
-        flowey.exe v 0 'flowey_lib_common::git_checkout:4:flowey_core/src/node/github_context.rs' --is-raw-string update --env-source github.workspace <<EOF
-        ${{ github.workspace }}
-        EOF
+        flowey.exe v 0 'flowey_lib_common::git_checkout:4:flowey_core/src/node/github_context.rs' --is-raw-string update --env-source github.workspace --from-env FLOWEY_GH_VAR_0
         flowey.exe e 0 flowey_lib_common::git_checkout 3
+      env:
+        FLOWEY_GH_VAR_0: ${{ github.workspace }}
     - name: print system info
       run: flowey.exe e 0 flowey_lib_common::system_info 0 flowey_lib_hvlite::git_checkout_openvmm_repo 0 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 4 flowey_lib_hvlite::run_cargo_nextest_run 21 flowey_lib_hvlite::test_nextest_vmm_tests_archive 24
     - name: generate nextest command
@@ -234,7 +245,7 @@ jobs:
     - name: install vmm tests deps (windows)
       run: flowey.exe e 0 flowey_lib_hvlite::install_vmm_tests_external_deps 0
     - name: download artifacts from github actions run
-      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 13 flowey_core::pipeline::artifact::resolve 13 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 5
+      run: flowey.exe e 0 flowey_lib_common::download_gh_artifact 19 flowey_core::pipeline::artifact::resolve 21 flowey_lib_hvlite::_jobs::consume_and_test_nextest_vmm_tests_archive 5
     - name: running vmm_test prep_steps
       run: flowey.exe e 0 flowey_lib_hvlite::run_prep_steps 1
     - name: running vmm_test prep_steps

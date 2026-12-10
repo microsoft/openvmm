@@ -218,7 +218,10 @@ impl CpuidResults {
                 secure_avic,
             } => {
                 assert!(
-                    cpuid_pages.len() % size_of::<HvPspCpuidPage>() == 0 && !cpuid_pages.is_empty()
+                    cpuid_pages
+                        .len()
+                        .is_multiple_of(size_of::<HvPspCpuidPage>())
+                        && !cpuid_pages.is_empty()
                 );
 
                 snp_init = SnpCpuidInitializer::new(cpuid_pages, access_vsm, vtom, secure_avic);
@@ -267,7 +270,7 @@ impl CpuidResults {
                     let mut masked = mask.apply_mask(&result);
                     if leaf == CpuidFunction::ExtendedStateEnumeration && subleaf == 0 {
                         // These are inherently part of the architecture, so indicate this.
-                        masked.eax |= xsave::X86X_XSAVE_LEGACY_FEATURES as u32;
+                        masked.eax |= xsave::XsaveFeatures::LEGACY.into_bits() as u32;
                     }
                     masked
                 };
@@ -530,7 +533,8 @@ impl CpuidResults {
 
         // Suppress the availability of CET if the required XSS support has been
         // inhibited.
-        if (max_xss & xsave::XSAVE_SUPERVISOR_FEATURE_CET) != xsave::XSAVE_SUPERVISOR_FEATURE_CET {
+        let xss = xsave::XsaveFeatures::from(max_xss);
+        if !xss.cet_u() || !xss.cet_s() {
             let extended_features_entry = self
                 .leaf_result_mut_ref(CpuidFunction::ExtendedFeatures, Some(0))
                 .expect("validated this leaf exists");
@@ -552,7 +556,7 @@ impl CpuidResults {
     /// features
     fn xsave_size(&self, mask: u64) -> u32 {
         let mut area_size = xsave::XSAVE_MINIMUM_XSAVE_AREA_SIZE;
-        let summary_mask = mask & !xsave::X86X_XSAVE_LEGACY_FEATURES;
+        let summary_mask = mask & !xsave::XsaveFeatures::LEGACY.into_bits();
 
         if let CpuidEntry::Subtable(extended_state_subtable) = self
             .results
@@ -661,9 +665,8 @@ impl CpuidResults {
 
         let mut disable_avx_512 = false;
 
-        if (xsave_support & xsave::XFEATURE_YMM != xsave::XFEATURE_YMM)
-            || (xsave_support & xsave::XFEATURE_SSE != xsave::XFEATURE_SSE)
-        {
+        let features = xsave::XsaveFeatures::from(xsave_support);
+        if !features.ymm() || !features.sse() {
             clear_version_and_features0_ecx.set_avx(true);
             clear_version_and_features0_ecx.set_fma(true);
 
@@ -676,7 +679,11 @@ impl CpuidResults {
             disable_avx_512 = true;
         }
 
-        if disable_avx_512 || (xsave_support & xsave::XFEATURE_AVX512 != xsave::XFEATURE_AVX512) {
+        if disable_avx_512
+            || !features.avx512_opmask()
+            || !features.avx512_zmm_hi256()
+            || !features.avx512_hi16_zmm()
+        {
             clear_extended_features0_ebx.set_avx512f(true);
             clear_extended_features0_ebx.set_avx512dq(true);
             clear_extended_features0_ebx.set_avx512_ifma(true);

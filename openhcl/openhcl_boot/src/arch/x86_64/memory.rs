@@ -841,7 +841,7 @@ pub fn setup_vtl2_memory(
     // Make sure imported regions are in increasing order.
     let mut last_range_end = None;
     for (imported_range, _) in shim_params.imported_regions() {
-        assert!(last_range_end.is_none() || imported_range.start() > last_range_end.unwrap());
+        assert!(last_range_end.is_none_or(|end| imported_range.start() > end));
         last_range_end = Some(imported_range.end() - hvdef::HV_PAGE_SIZE);
     }
 
@@ -859,7 +859,7 @@ pub fn setup_vtl2_memory(
     }
 
     let ram_buffer = if let Some(bounce_buffer) = shim_params.bounce_buffer {
-        assert!(bounce_buffer.start() % X64_LARGE_PAGE_SIZE == 0);
+        assert!(bounce_buffer.start().is_multiple_of(X64_LARGE_PAGE_SIZE));
         assert!(bounce_buffer.len() >= X64_LARGE_PAGE_SIZE);
 
         for range in memory_range::subtract_ranges(

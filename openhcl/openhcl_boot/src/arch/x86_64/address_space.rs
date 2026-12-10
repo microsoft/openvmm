@@ -19,17 +19,14 @@ use core::sync::atomic::Ordering;
 use core::sync::atomic::compiler_fence;
 use hvdef::HV_PAGE_SIZE;
 use memory_range::MemoryRange;
+use x86defs::LargePde;
+use x86defs::Pte;
 use x86defs::X64_LARGE_PAGE_SIZE;
 use x86defs::tdx::TDX_SHARED_GPA_BOUNDARY_ADDRESS_BIT;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
-pub const X64_PTE_PRESENT: u64 = 1;
-pub const X64_PTE_READ_WRITE: u64 = 1 << 1;
-pub const X64_PTE_ACCESSED: u64 = 1 << 5;
-const X64_PTE_DIRTY: u64 = 1 << 6;
-const X64_PTE_LARGE_PAGE: u64 = 1 << 7;
 pub const X64_PTE_CONFIDENTIAL: u64 = 1 << 51;
 
 pub const PAGE_TABLE_ENTRY_COUNT: usize = 512;
@@ -59,35 +56,36 @@ impl PageTableEntry {
     /// Set an AMD64 PDE to either represent a leaf 2MB page or PDE.
     /// This sets the PTE to preset, accessed, dirty, read write execute.
     pub fn set_entry(&mut self, entry_type: PageTableEntryType, confidential: bool) {
-        let mut entry: u64 = X64_PTE_PRESENT | X64_PTE_ACCESSED | X64_PTE_READ_WRITE;
-        if confidential {
-            entry |= X64_PTE_CONFIDENTIAL;
-        }
-
-        match entry_type {
+        let mut entry = match entry_type {
             PageTableEntryType::Leaf2MbPage(address) => {
                 // Leaf entry, set like UEFI does for 2MB pages. Must be 2MB aligned.
-                assert!(address % X64_LARGE_PAGE_SIZE == 0);
-                entry |= address;
-                entry |= X64_PTE_LARGE_PAGE | X64_PTE_DIRTY;
+                assert!(address.is_multiple_of(X64_LARGE_PAGE_SIZE));
+                LargePde::from_bits(address)
+                    .with_present(true)
+                    .with_accessed(true)
+                    .with_read_write(true)
+                    .with_large_page(true)
+                    .with_dirty(true)
+                    .into_bits()
             }
+        };
+        if confidential {
+            entry |= X64_PTE_CONFIDENTIAL;
         }
 
         self.write_pte(entry);
     }
 
     pub fn is_present(&self) -> bool {
-        self.read_pte() & X64_PTE_PRESENT == X64_PTE_PRESENT
+        Pte::from_bits(self.read_pte()).present()
     }
 
     pub fn is_large_page(&self) -> bool {
-        self.read_pte() & X64_PTE_LARGE_PAGE == X64_PTE_LARGE_PAGE
+        LargePde::from_bits(self.read_pte()).large_page()
     }
 
     pub fn get_addr(&self) -> u64 {
-        const VALID_BITS: u64 = 0x000f_ffff_ffff_f000;
-
-        self.read_pte() & VALID_BITS & !X64_PTE_CONFIDENTIAL
+        Pte::from_bits(self.read_pte()).address() & !X64_PTE_CONFIDENTIAL
     }
 
     pub fn clear(&mut self) {

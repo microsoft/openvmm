@@ -50,6 +50,8 @@ vfio_assigned_device_resources.workspace = true
 virtio_resources.workspace = true
 vm_resource.workspace = true
 disk_vhd1.workspace = true
+disklayer_vhdx.workspace = true
+vhdx.workspace = true
 
 guid = { workspace = true, features = ["getrandom"] }
 hvs_file.workspace = true
@@ -92,7 +94,9 @@ virt_mshv.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 der.workspace = true
+disk_vhdmp.workspace = true
 virt_whp.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Security"] }
 x509-cert.workspace = true
 
 [build-dependencies]

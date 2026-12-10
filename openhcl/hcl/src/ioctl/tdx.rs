@@ -700,7 +700,7 @@ impl TdxPrivateRegs {
 struct MshvVtlTdcall<'a>(&'a MshvVtl);
 
 impl Tdcall for MshvVtlTdcall<'_> {
-    fn tdcall(&mut self, input: tdcall::TdcallInput) -> tdcall::TdcallOutput {
+    fn tdcall(&mut self, input: &tdcall::TdcallInput) -> tdcall::TdcallOutput {
         let mut mshv_tdcall_args = {
             let tdcall::TdcallInput {
                 leaf,
@@ -714,7 +714,7 @@ impl Tdcall for MshvVtlTdcall<'_> {
                 r13,
                 r14,
                 r15,
-            } = input;
+            } = *input;
 
             // NOTE: Only TD module calls are supported by the kernel, so assert
             // that here before dispatching. Additionally, the kernel only

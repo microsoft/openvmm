@@ -41,6 +41,7 @@ use vmbus_ring::RingMem;
 use vmbus_serial_protocol as protocol;
 use vmcore::save_restore::SavedStateNotSupported;
 use zerocopy::FromBytes;
+use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
@@ -269,7 +270,7 @@ impl<T: RingMem + Unpin> SerialChannel<T> {
 
     async fn process_init(&mut self) -> Result<(), Error> {
         // Negotiate transport version with the client.
-        let mut version_request = protocol::VersionRequestMessage::default();
+        let mut version_request = protocol::VersionRequestMessage::new_zeroed();
         self.read_pipe(version_request.as_mut_bytes()).await?;
         tracing::trace!(?version_request);
 

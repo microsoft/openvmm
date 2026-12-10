@@ -76,6 +76,8 @@ pub enum ChannelError {
     ChannelAlreadyOpen,
     #[error("trying to close a closed channel")]
     ChannelNotOpen,
+    #[error("invalid GPADL header")]
+    InvalidGpadlHeader,
     #[error("invalid GPADL state for operation")]
     InvalidGpadlState,
     #[error("invalid channel state for operation")]
@@ -2800,6 +2802,11 @@ impl<'a, N: 'a + Notifier> ServerWithNotifier<'a, N> {
         // GPADLs for reserved channels to avoid GPADL ID conflicts.
         if channel.state.is_reserved() {
             return Err(ChannelError::ChannelReserved);
+        }
+
+        // Validate the header.
+        if input.gpadl_id.0 == 0 || input.count == 0 || input.len == 0 {
+            return Err(ChannelError::InvalidGpadlHeader);
         }
 
         // Create a new GPADL.
