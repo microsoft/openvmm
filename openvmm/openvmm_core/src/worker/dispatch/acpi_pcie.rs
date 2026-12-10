@@ -435,7 +435,7 @@ mod tests {
         );
         ged.mmio_read(BASE.into(), &mut data).unwrap();
         assert_ne!(u32::from_le_bytes(data) & PcieHotplugSlot::EJECT_REQUEST, 0);
-        ged.mmio_write(BASE.into(), &data).unwrap();
+        ged.mmio_write(0, BASE.into(), &data).unwrap();
         let error = first.await.unwrap_err();
         assert!(format!("{error:#}").contains("timed out waiting for guest ACPI PCIe eject"));
         chipset.mmio_read(0, endpoint_ecam, &mut data).await;
@@ -450,7 +450,7 @@ mod tests {
         ged.mmio_read(BASE.into(), &mut data).unwrap();
         assert_eq!(data, [0; 4]);
         assert!(caller.as_mut().now_or_never().is_none());
-        ged.mmio_write(u64::from(BASE) + 8, &1u32.to_le_bytes())
+        ged.mmio_write(0, u64::from(BASE) + 8, &1u32.to_le_bytes())
             .unwrap();
 
         chipset.mmio_read(0, endpoint_ecam, &mut data).await;
@@ -524,7 +524,7 @@ impl MmioIntercept for AcpiPcieEventDevice {
         IoResult::Ok
     }
 
-    fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, _vp_index: u32, address: u64, data: &[u8]) -> IoResult {
         let offset = match self.register_offset(address, data.len()) {
             Ok(offset) => offset,
             Err(error) => return IoResult::Err(error),

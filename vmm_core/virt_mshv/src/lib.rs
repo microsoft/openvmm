@@ -316,6 +316,9 @@ pub struct MshvPartition {
     inner: Arc<MshvPartitionInner>,
     #[inspect(skip)]
     synic_ports: Arc<virt::synic::SynicPorts<MshvPartitionInner>>,
+    #[cfg(guest_arch = "aarch64")]
+    #[inspect(skip)]
+    its_data_plane: Option<Arc<aarch64::its::MshvItsDataPlane>>,
 }
 
 enum MshvIsolationState {
@@ -501,6 +504,8 @@ impl virt::ResetPartition for MshvPartition {
         let Self {
             inner,
             synic_ports: _,
+            #[cfg(guest_arch = "aarch64")]
+            its_data_plane,
         } = self;
         let MshvPartitionInner {
             vmfd,
@@ -522,6 +527,11 @@ impl virt::ResetPartition for MshvPartition {
             #[cfg(guest_arch = "aarch64")]
                 gic_msi: _,
         } = inner.as_ref();
+
+        #[cfg(guest_arch = "aarch64")]
+        if let Some(its) = its_data_plane {
+            its.reset();
+        }
 
         reset_with_scrub.store(false, Ordering::Release);
         let scrubbed = scrub_partition(vmfd).map_err(ErrorInner::ScrubPartition)?;

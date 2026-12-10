@@ -95,7 +95,7 @@ impl MmioIntercept for FallbackMmioDevice {
         IoResult::Defer(token)
     }
 
-    fn mmio_write(&mut self, addr: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, _vp_index: u32, addr: u64, data: &[u8]) -> IoResult {
         if !self.is_allowed(addr, data.len()) {
             return IoResult::Ok;
         }

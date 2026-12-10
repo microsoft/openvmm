@@ -49,14 +49,14 @@ impl MmioIntercept for MmioForwarder {
         .unwrap_or(IoResult::Err(IoError::NoResponse))
     }
 
-    fn mmio_write(&mut self, addr: u64, data: &[u8]) -> IoResult {
+    fn mmio_write(&mut self, vp_index: u32, addr: u64, data: &[u8]) -> IoResult {
         (|| {
             Some(
                 self.0
                     .upgrade()?
                     .lock_if_open()?
                     .supports_mmio()?
-                    .mmio_write(addr, data),
+                    .mmio_write(vp_index, addr, data),
             )
         })()
         .unwrap_or(IoResult::Err(IoError::NoResponse))
@@ -82,7 +82,7 @@ mod tests {
             IoResult::Ok
         }
 
-        fn mmio_write(&mut self, _: u64, _: &[u8]) -> IoResult {
+        fn mmio_write(&mut self, _: u32, _: u64, _: &[u8]) -> IoResult {
             IoResult::Ok
         }
     }

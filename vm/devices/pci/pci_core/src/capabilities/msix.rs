@@ -182,15 +182,25 @@ impl MsiInterrupt {
 
     pub fn enable(&self, address: u64, data: u32, set_pending: bool) {
         let mut state = self.0.lock();
+        if state.enabled && (state.address != address || state.data != data) {
+            state.target.disable_msi(state.address, state.data);
+        }
         state.pending |= set_pending;
         state.address = address;
         state.data = data;
         state.enabled = true;
 
-        // Program the kernel route if present.
+        // Program the kernel route before `enable_msi`: under an emulated ITS,
+        // binding the irqfd slot first lets the immediate translation flush
+        // from `enable_msi` program the slot's GSI directly rather than
+        // allocating a temporary standalone GSI first.
         if let Some(route) = &state.route {
             state.enable_route(route);
         }
+
+        // Tell the backend the interrupt is live. An ITS needs this to
+        // subscribe the interrupt and flush its initial LPI translation.
+        state.target.enable_msi(address, data);
 
         if state.pending {
             state.signal_msi();
@@ -201,6 +211,7 @@ impl MsiInterrupt {
     pub fn disable(&self) {
         let mut state = self.0.lock();
         state.enabled = false;
+        state.target.disable_msi(state.address, state.data);
         if let Some(route) = &state.route {
             route.disable();
         }
@@ -1041,5 +1052,116 @@ mod tests {
             address: 0xFEE00000,
             data: 0x99
         }));
+    }
+
+    #[test]
+    fn route_enabled_before_enable_msi_and_disabled_on_inplace_edit() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum EventLog {
+            RouteEnable(u64, u32),
+            RouteDisable,
+            MsiEnable(u64, u32),
+            MsiDisable(u64, u32),
+        }
+
+        struct OrderingBackend {
+            events: Arc<Mutex<Vec<EventLog>>>,
+        }
+
+        impl crate::msi::SignalMsi for OrderingBackend {
+            fn signal_msi(&self, _devid: Option<u32>, _address: u64, _data: u32) {}
+
+            fn enable_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
+                self.events.lock().push(EventLog::MsiEnable(address, data));
+            }
+
+            fn disable_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
+                self.events.lock().push(EventLog::MsiDisable(address, data));
+            }
+        }
+
+        struct OrderingIrqFd {
+            events: Arc<Mutex<Vec<EventLog>>>,
+        }
+
+        struct OrderingIrqFdRoute {
+            event: Event,
+            events: Arc<Mutex<Vec<EventLog>>>,
+        }
+
+        impl vmcore::irqfd::IrqFd for OrderingIrqFd {
+            fn new_irqfd_route(&self) -> anyhow::Result<Box<dyn vmcore::irqfd::IrqFdRoute>> {
+                Ok(Box::new(OrderingIrqFdRoute {
+                    event: Event::new(),
+                    events: self.events.clone(),
+                }))
+            }
+        }
+
+        impl vmcore::irqfd::IrqFdRoute for OrderingIrqFdRoute {
+            fn event(&self) -> &Event {
+                &self.event
+            }
+
+            fn enable(&self, address: u64, data: u32, _devid: Option<u32>) {
+                self.events
+                    .lock()
+                    .push(EventLog::RouteEnable(address, data));
+            }
+
+            fn disable(&self) {
+                self.events.lock().push(EventLog::RouteDisable);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let msi_conn = MsiConnection::new();
+        msi_conn.connect(Arc::new(OrderingBackend {
+            events: events.clone(),
+        }));
+        msi_conn.connect_irqfd(Arc::new(OrderingIrqFd {
+            events: events.clone(),
+        }));
+
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &msi_conn.target());
+        msix.interrupt(0).unwrap().event();
+        events.lock().clear();
+
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        msix.write_u32(0, 0xEFFD0040);
+        msix.write_u32(8, 7);
+        msix.write_u32(12, 0);
+
+        assert_eq!(
+            events.lock().as_slice(),
+            &[
+                EventLog::RouteEnable(0xEFFD0040, 7),
+                EventLog::MsiEnable(0xEFFD0040, 7),
+            ]
+        );
+        events.lock().clear();
+
+        // Editing data or address while unmasked must unsubscribe the old pair
+        // first, then update the route before subscribing the new pair.
+        msix.write_u32(8, 9);
+        assert_eq!(
+            events.lock().as_slice(),
+            &[
+                EventLog::MsiDisable(0xEFFD0040, 7),
+                EventLog::RouteEnable(0xEFFD0040, 9),
+                EventLog::MsiEnable(0xEFFD0040, 9),
+            ]
+        );
+        events.lock().clear();
+
+        msix.write_u32(0, 0xEFFD0080);
+        assert_eq!(
+            events.lock().as_slice(),
+            &[
+                EventLog::MsiDisable(0xEFFD0040, 9),
+                EventLog::RouteEnable(0xEFFD0080, 9),
+                EventLog::MsiEnable(0xEFFD0080, 9),
+            ]
+        );
     }
 }

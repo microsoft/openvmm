@@ -174,7 +174,7 @@ async fn writes_are_dropped_while_the_range_is_blocked(driver: DefaultDriver) {
         controller
             .supports_mmio()
             .unwrap()
-            .mmio_write(BAR0_BASE + INTMS, &value.to_ne_bytes())
+            .mmio_write(0, BAR0_BASE + INTMS, &value.to_ne_bytes())
             .unwrap()
     };
 
