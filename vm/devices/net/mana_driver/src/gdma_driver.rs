@@ -1590,28 +1590,27 @@ fn validate_completions(
             is_send: cqes[0].params.is_send_wq(),
         });
     }
-    for cqe in cqes {
-        let send_queue_id_mismatch = cqe.params.is_send_wq() && cqe.params.wq_number() != sq_id;
-        if send_queue_id_mismatch {
-            return Err(CompletionValidationError::SendQueueIdMismatch {
-                expected: sq_id,
-                received: cqe.params.wq_number(),
-            });
-        }
-    }
-
     let mut received_size = None;
-    for cqe in cqes.iter().filter(|cqe| !cqe.params.is_send_wq()) {
+    for cqe in cqes {
         let received = cqe.params.wq_number();
-        if received != rq_id {
-            return Err(CompletionValidationError::ReceiveQueueIdMismatch {
-                expected: rq_id,
-                received,
-            });
+        if cqe.params.is_send_wq() {
+            if received != sq_id {
+                return Err(CompletionValidationError::SendQueueIdMismatch {
+                    expected: sq_id,
+                    received,
+                });
+            }
+        } else {
+            if received != rq_id {
+                return Err(CompletionValidationError::ReceiveQueueIdMismatch {
+                    expected: rq_id,
+                    received,
+                });
+            }
+            let (rx_oob, _) =
+                HwcRxOob::read_from_prefix(&cqe.data).expect("CQE data holds HWC receive OOB");
+            received_size = Some(rx_oob.tx_oob_data_size);
         }
-        let (rx_oob, _) =
-            HwcRxOob::read_from_prefix(&cqe.data).expect("CQE data holds HWC receive OOB");
-        received_size = Some(rx_oob.tx_oob_data_size);
     }
     Ok(received_size)
 }
