@@ -830,6 +830,17 @@ impl DmaClient for SwappableDmaClient {
 /// the restored driver resets it and resumes I/O.
 #[async_test]
 async fn test_failed_controller_save_restore(driver: DefaultDriver) {
+    failed_controller_save_restore(driver, true).await
+}
+
+/// A failed controller restored by a driver with controller reset disabled
+/// stays failed: restore succeeds, and requests fail rather than hang.
+#[async_test]
+async fn test_failed_controller_restore_with_reset_disabled(driver: DefaultDriver) {
+    failed_controller_save_restore(driver, false).await
+}
+
+async fn failed_controller_save_restore(driver: DefaultDriver, reset_on_restore: bool) {
     const PAGES: u64 = 4096;
     const POOL_NAME: &str = "nvme_failed_restore";
     let mapper = Arc::new(TestMapper::new(PAGES).unwrap());
@@ -868,6 +879,7 @@ async fn test_failed_controller_save_restore(driver: DefaultDriver) {
         mocked_response_u32: Arc::new(Mutex::new(None)),
         mocked_response_u64: Arc::new(Mutex::new(None)),
     };
+    let restored_csts = restored_device.mocked_response_u32.clone();
 
     let mut nvme = NvmeDriver::new(&driver_source, 1, device, false, false, true)
         .await
@@ -904,6 +916,12 @@ async fn test_failed_controller_save_restore(driver: DefaultDriver) {
     restored_pool.restore(pool_state).unwrap();
     *dma_client.0.lock() = Arc::new(restored_pool.allocator(POOL_NAME.into()).unwrap());
 
+    if !reset_on_restore {
+        // Model a controller that failed without stopping, which only a reset
+        // could recover. (The emulated controller has actually stopped.)
+        let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+        *restored_csts.lock() = Some((csts_offset, nvme_spec::Csts::new().with_rdy(true).into()));
+    }
     let mut nvme = with_timeout(NvmeDriver::restore(
         &driver_source,
         1,
@@ -911,11 +929,22 @@ async fn test_failed_controller_save_restore(driver: DefaultDriver) {
         &saved,
         false,
         false,
-        true,
+        reset_on_restore,
     ))
     .await
     .unwrap();
+    restored_pool.validate_restore(false).unwrap();
     let namespace = nvme.namespace(1).await.unwrap();
+    if !reset_on_restore {
+        assert_reset_aborted(
+            with_timeout(namespace.read(0, 0, 1, &payload_mem, buf.range())).await,
+        );
+        drop(namespace);
+        *restored_csts.lock() = None;
+        nvme.update_servicing_flags(false);
+        with_timeout(nvme.shutdown()).await;
+        return;
+    }
 
     payload_mem.write_at(0, &[0; 512]).unwrap();
     with_timeout(namespace.read(0, 0, 1, &payload_mem, buf.range()))
@@ -927,7 +956,6 @@ async fn test_failed_controller_save_restore(driver: DefaultDriver) {
     with_timeout(namespace.write(0, 1, 1, false, &payload_mem, buf.range()))
         .await
         .unwrap();
-    restored_pool.validate_restore(false).unwrap();
 
     drop(namespace);
     nvme.update_servicing_flags(false);
@@ -1171,4 +1199,69 @@ async fn test_failed_controller_with_exhausted_page_pool(driver: DefaultDriver) 
     *f.mocked_csts.lock() = None;
     with_timeout(f.nvme.shutdown()).await;
     drop(outstanding);
+}
+
+/// A save handled right after a command was written to the SQ, before the
+/// queue would otherwise ring the doorbell, hands the command to the
+/// controller first. Otherwise the restored driver would submit a command
+/// whose PRP list or bounce buffer belonged to the previous process.
+#[async_test]
+async fn test_save_rings_sq_doorbell(driver: DefaultDriver) {
+    let memory = DeviceTestMemory::new(1024, true, "nvme_save_doorbell");
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let msi_conn = MsiConnection::new();
+    let controller = NvmeFaultController::new(
+        &driver_source,
+        memory.guest_memory(),
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: 2,
+            max_io_queues: 1,
+            subsystem_id: Guid::new_random(),
+        },
+        FaultConfiguration::new(CellUpdater::new(false).cell()),
+        false,
+    );
+    let mut device = NvmeTestEmulatedDevice::new(controller, msi_conn, memory.dma_client());
+    let registers = Arc::new(DeviceRegisters::new(Bar0(device.map_bar(0).unwrap())));
+    let interrupt = device.map_interrupt(1, 0).unwrap();
+    let mut queue = QueuePair::new(
+        driver.clone(),
+        &device,
+        1,
+        64,
+        64,
+        interrupt,
+        registers,
+        false,
+        NoOpAerHandler,
+        DrainAfterRestoreBuilder::new_no_drain(),
+        false,
+    )
+    .unwrap();
+
+    // Buffer a command and then a save before the queue handler runs. The
+    // handler writes the command to the SQ and then handles the save. (The
+    // resumed handler does not run until this single-threaded test yields.)
+    queue.pause().await;
+    let issuer = queue.issuer().clone();
+    let mut flush = std::pin::pin!(issuer.issue_neither(spec::Command {
+        cdw0: spec::Cdw0::new().with_opcode(nvm::NvmOpcode::FLUSH.0),
+        nsid: 1,
+        ..FromZeros::new_zeroed()
+    }));
+    assert!(futures::poll!(flush.as_mut()).is_pending());
+    queue.resume();
+    let saved = with_timeout(queue.save()).await.unwrap();
+
+    let sq = &saved.handler_data.sq_state;
+    assert_eq!(saved.handler_data.pending_cmds.commands.len(), 1);
+    assert_eq!(sq.tail, 1);
+    assert_eq!(
+        sq.committed_tail, sq.tail,
+        "saved with the doorbell not rung"
+    );
+
+    drop(queue.shutdown().await);
 }

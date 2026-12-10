@@ -956,9 +956,9 @@ impl<D: DeviceBacking> NvmeDriver<D> {
         }
 
         // It is expected for the device to be alive when restoring, unless it
-        // had failed and is about to be reset.
+        // had failed.
         let csts = bar0.csts();
-        if !csts.rdy() && !reset_failed_controller {
+        if !csts.rdy() && !saved_state.worker_data.controller_failed {
             tracing::error!(
                 csts = u32::from(csts),
                 ?pci_id,
@@ -1483,6 +1483,14 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                     reason = "restore"
                 ))
                 .await;
+        } else if saved_state.worker_data.controller_failed {
+            // Controller reset is not available to recover the controller,
+            // so it stays failed: new requests fail rather than hang.
+            // Outstanding requests are completed only if the controller has
+            // stopped, since it may otherwise still use their memory.
+            let stopped = !csts.rdy();
+            worker.pause_queues().await;
+            worker.enter_failed(stopped, stopped);
         }
 
         task.insert(&this.driver, "nvme_worker", state);
@@ -1922,10 +1930,7 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
         // Quiesce: stop all queue handlers so that nothing is submitted and
         // their state can be manipulated. New requests are held in the
         // queues' channels.
-        self.admin.as_mut().unwrap().pause().await;
-        for io in &mut self.io {
-            io.queue.pause().await;
-        }
+        self.pause_queues().await;
 
         // Disable the controller. Once CSTS.RDY reads 0, the controller does
         // no more DMA for commands submitted before the reset, so the queue
@@ -2014,6 +2019,14 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
         // was already consumed.
         for notifier in self.rescan_notifiers.read().values() {
             notifier.send(());
+        }
+    }
+
+    /// Stops every queue handler.
+    async fn pause_queues(&mut self) {
+        self.admin.as_mut().unwrap().pause().await;
+        for io in &mut self.io {
+            io.queue.pause().await;
         }
     }
 

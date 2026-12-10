@@ -1593,6 +1593,11 @@ impl<A: AerHandler> QueueHandler<A> {
                 Event::Request(req) => match req {
                     Req::Save(queue_state) => {
                         tracing::info!(pci_id = ?self.device_id, qid = ?self.qid, "received save request, shutting down ...");
+                        // Hand every command saved as outstanding to the
+                        // controller now. Otherwise the restored driver would
+                        // submit commands whose PRP lists or bounce buffers
+                        // belonged to this process.
+                        self.sq.commit(registers);
                         queue_state.complete(self.save().await);
                         // Do not allow any more processing after save completed.
                         break;
