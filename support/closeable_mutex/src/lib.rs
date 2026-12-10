@@ -101,10 +101,18 @@ impl<T: ?Sized> CloseableMutex<T> {
     /// Other references cannot lock the mutex, even after this guard is dropped.
     /// The returned guard cannot reopen the mutex.
     pub fn close_permanently(self: Arc<Self>) -> PermanentClosedGuard<T> {
-        let mut guard = self.close();
-        guard.reopen = false;
-        guard.mutex.mutex.lock().permanent = true;
-        PermanentClosedGuard(guard)
+        {
+            // Set both under one lock, so `lock_when_open` never sees the
+            // mutex closed without knowing it is closed for good.
+            let mut state = self.mutex.lock();
+            assert!(!state.closed, "object is already closed");
+            state.closed = true;
+            state.permanent = true;
+        }
+        PermanentClosedGuard(ClosedGuard {
+            mutex: ManuallyDrop::new(self),
+            reopen: false,
+        })
     }
 
     /// If the lock is open, waits for it to become available and returns a
@@ -289,6 +297,19 @@ mod tests {
     use futures::executor::block_on;
     use std::pin::pin;
     use std::sync::Arc;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
+
+    /// A waker that counts how often it is woken.
+    struct CountWakes(std::sync::atomic::AtomicUsize);
+
+    impl Wake for CountWakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn test_mutex() {
@@ -315,10 +336,22 @@ mod tests {
         assert_eq!(*x.lock_when_open().now_or_never().unwrap().unwrap(), 0);
 
         let closed = x.clone().close();
+        let wakes = Arc::new(CountWakes(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
         let mut wait = pin!(x.lock_when_open());
-        assert!(wait.as_mut().now_or_never().is_none());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+
         drop(closed);
-        let mut guard = block_on(wait).expect("the mutex reopened");
+        assert_eq!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "reopening did not wake the waiter"
+        );
+        let Poll::Ready(Some(mut guard)) = wait.as_mut().poll(&mut cx) else {
+            panic!("the mutex reopened, but the waiter did not get the lock");
+        };
         *guard = 1;
         drop(guard);
         assert_eq!(*x.lock(), 1);
@@ -331,6 +364,35 @@ mod tests {
         assert!(block_on(x.lock_when_open()).is_none());
         drop(permanent);
         assert!(block_on(x.lock_when_open()).is_none());
+    }
+
+    /// A waiter racing `close_permanently` on another thread never sees the
+    /// mutex closed but not yet closed for good, which would leave it waiting
+    /// for a reopen that never comes.
+    #[test]
+    fn lock_when_open_never_sees_a_half_done_permanent_close() {
+        let (send, recv) = std::sync::mpsc::channel::<Arc<CloseableMutex<u32>>>();
+        let (closed_send, closed_recv) = std::sync::mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            for x in recv {
+                let _permanent = x.close_permanently();
+                closed_send.send(()).unwrap();
+            }
+        });
+        for _ in 0..20_000 {
+            let x = Arc::new(CloseableMutex::new(0));
+            send.send(x.clone()).unwrap();
+            loop {
+                match x.lock_when_open().now_or_never() {
+                    Some(Some(_)) => {}
+                    Some(None) => break,
+                    None => panic!("lock_when_open waited on a permanent close"),
+                }
+            }
+            closed_recv.recv().unwrap();
+        }
+        drop(send);
+        closer.join().unwrap();
     }
 
     #[test]
