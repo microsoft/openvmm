@@ -17,7 +17,6 @@ use net_backend_resources::mac_address::MacAddress;
 use openvmm_pcat_locator::RomFileLocation;
 use std::fs::File;
 use tpm_resources::TpmVersion;
-use vm_resource::IntoResource;
 use vm_resource::Resource;
 use vm_resource::kind::PciDeviceHandleKind;
 use vm_resource::kind::RamControlHandleKind;
@@ -510,34 +509,6 @@ impl vm_resource::ResourceId<RamControlHandleKind> for NumaRamControlHandle {
     const ID: &'static str = "numa-ram";
 }
 
-impl Config {
-    pub(crate) fn add_virtio_mem_devices(&mut self) -> anyhow::Result<()> {
-        let acpi = matches!(
-            self.load_mode,
-            LoadMode::Linux {
-                boot_mode: LinuxDirectBootMode::Acpi,
-                ..
-            } | LoadMode::Uefi { .. }
-        );
-        for growth in self.numa.memory_growth() {
-            let (node, max_plugged_size) = growth?;
-            let node = u16::try_from(node)
-                .map_err(|_| anyhow::anyhow!("virtio-mem proximity domain exceeds 16 bits"))?;
-            self.virtio_devices.push((
-                VirtioBus::Mmio,
-                virtio_resources::mem::VirtioMemHandle {
-                    memory: NumaRamControlHandle { vnode: node.into() }.into_resource(),
-                    proximity_domain: acpi.then_some(node),
-                    max_plugged_size,
-                    requested_size: 0,
-                }
-                .into_resource(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// Per-node memory allocation configuration.
 #[derive(Debug, Clone, Copy, MeshPayload)]
 pub struct MemoryConfig {
@@ -562,24 +533,6 @@ pub struct NumaTopology {
     /// Inter-node distances for the SLIT. If empty, defaults are used
     /// (10 for self, 20 for cross-node).
     pub distances: Vec<NumaDistance>,
-}
-
-impl NumaTopology {
-    /// Guest NUMA nodes with memory headroom, paired with the number of
-    /// additional bytes they can take.
-    pub fn memory_growth(&self) -> impl Iterator<Item = anyhow::Result<(usize, u64)>> + '_ {
-        self.nodes.iter().enumerate().filter_map(|(node, config)| {
-            let memory = config.mem?;
-            let max = memory.max_mem_size?;
-            match max.checked_sub(memory.mem_size) {
-                Some(0) => None,
-                Some(headroom) => Some(Ok((node, headroom))),
-                None => Some(Err(anyhow::anyhow!(
-                    "node {node}: maximum RAM is below startup RAM"
-                ))),
-            }
-        })
-    }
 }
 
 /// A single virtual NUMA node.

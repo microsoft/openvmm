@@ -155,7 +155,7 @@ pub(super) struct MemoryLayoutInput<'a> {
 }
 
 pub(super) struct VirtioMemLayout {
-    pub node: u16,
+    pub node: u32,
     pub max_plugged_size: u64,
     pub block_size: u64,
 }
@@ -173,8 +173,17 @@ pub(super) fn virtio_mem_windows(
     has_guest_ram_source: bool,
 ) -> anyhow::Result<Vec<VirtioMemLayout>> {
     let mut windows = Vec::new();
-    for growth in numa.memory_growth() {
-        let (node, max_plugged_size) = growth?;
+    for (node, config) in numa.nodes.iter().enumerate() {
+        let Some(memory) = config.mem else { continue };
+        let Some(max) = memory.max_mem_size else {
+            continue;
+        };
+        let max_plugged_size = max
+            .checked_sub(memory.mem_size)
+            .with_context(|| format!("node {node}: maximum RAM is below startup RAM"))?;
+        if max_plugged_size == 0 {
+            continue;
+        }
         anyhow::ensure!(
             hypervisor.with_isolation.is_none() && hypervisor.with_vtl2.is_none(),
             "virtio-mem does not support isolation or VTL2"
@@ -190,7 +199,7 @@ pub(super) fn virtio_mem_windows(
         windows.push(VirtioMemLayout {
             node: node
                 .try_into()
-                .context("virtio-mem proximity domain exceeds 16 bits")?,
+                .context("guest NUMA node index exceeds 32 bits")?,
             max_plugged_size,
             block_size: TWO_MB,
         });
@@ -441,7 +450,7 @@ pub(super) fn resolve_memory_layout(
         .iter()
         .map(|window| MemoryRangeWithNode {
             range: MemoryRange::EMPTY,
-            vnode: window.node.into(),
+            vnode: window.node,
         })
         .collect();
     for (index, (window, range)) in input

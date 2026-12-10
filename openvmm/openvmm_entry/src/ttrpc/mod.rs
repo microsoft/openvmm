@@ -1576,17 +1576,20 @@ impl VmService {
                 (shared_memory, None, memory_backing_file, None)
             };
 
+        config
+            .virtio_devices
+            .extend(openvmm_helpers::config::virtio_mem_devices(&config.numa)?);
         let worker = vm_host
             .launch_worker(
                 VM_WORKER,
-                VmWorkerParameters::new(
-                    openvmm_helpers::hypervisor::choose_hypervisor()?,
-                    config,
+                VmWorkerParameters {
+                    hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
+                    cfg: config,
                     saved_state,
-                    shared_memory.map(GuestRamSource::MapShared),
-                    recv,
-                    notify_send,
-                )?,
+                    guest_ram: shared_memory.map(GuestRamSource::MapShared),
+                    rpc: recv,
+                    notify: notify_send,
+                },
             )
             .await?;
 

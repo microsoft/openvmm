@@ -20,7 +20,7 @@ use virtio::spec::{VirtioDeviceFeatures, VirtioDeviceType};
 use virtio::{
     ConfigRevision, DeviceTraits, QueueResources, VirtioDevice, VirtioDeviceControl, VirtioQueue,
 };
-use vmcore::ram_control::{RamControl, RamError, RamState};
+use vmcore::ram_control::{RamControl, RamError, RamState, ResolvedRamControl};
 use vmcore::vm_task::{VmTaskDriver, VmTaskDriverSource};
 use zerocopy::byteorder::{LittleEndian, U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -148,15 +148,21 @@ pub struct Device {
 }
 
 impl Device {
-    /// Constructs a device with fixed window geometry and a host target.
+    /// Constructs a device from resolved RAM with an initially zero host target.
     pub async fn new(
         driver_source: &VmTaskDriverSource,
         control: VirtioDeviceControl,
-        memory: Arc<dyn RamControl>,
-        max_plugged_size: u64,
-        requested_size: u64,
-        proximity_domain: Option<u16>,
+        memory: ResolvedRamControl,
     ) -> anyhow::Result<Self> {
+        let ResolvedRamControl {
+            control: memory,
+            max_plugged_size,
+            proximity_domain,
+        } = memory;
+        let proximity_domain = proximity_domain
+            .map(u16::try_from)
+            .transpose()
+            .context("virtio-mem proximity domain exceeds 16 bits")?;
         let block = memory.block_size();
         anyhow::ensure!(
             block.is_power_of_two()
@@ -171,7 +177,6 @@ impl Device {
             max_plugged_size <= memory.size() && max_plugged_size.is_multiple_of(block),
             "invalid virtio-mem plug limit"
         );
-        validate_target(block, max_plugged_size, requested_size)?;
         let plugged = memory.plugged_size().await?;
         anyhow::ensure!(
             plugged <= max_plugged_size && plugged.is_multiple_of(block),
@@ -180,7 +185,7 @@ impl Device {
         let config = Arc::new(SharedConfig {
             policy: Mutex::new(Policy {
                 max_plugged_size,
-                requested_size,
+                requested_size: 0,
                 last_plugged_size: plugged,
                 revision: 0,
                 failed: None,

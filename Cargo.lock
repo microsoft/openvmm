@@ -6252,7 +6252,6 @@ dependencies = [
  "unix_socket",
  "virt",
  "virt_whp",
- "virtio_resources",
  "vm_resource",
  "vmbus_proxy",
  "vmgs_resources",
@@ -6432,6 +6431,7 @@ dependencies = [
  "tempfile",
  "test_with_tracing",
  "tracing",
+ "virtio_resources",
  "vm_resource",
 ]
 

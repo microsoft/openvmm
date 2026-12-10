@@ -31,10 +31,7 @@ impl AsyncResolveResource<VirtioDeviceHandle, VirtioMemHandle> for VirtioMemReso
         Ok(crate::Device::new(
             input.driver_source,
             input.control.clone(),
-            resolver.resolve(resource.memory, ()).await?.0,
-            resource.max_plugged_size,
-            resource.requested_size,
-            resource.proximity_domain,
+            resolver.resolve(resource.memory, ()).await?,
         )
         .await?
         .into())
