@@ -211,7 +211,6 @@ async fn pci_restored_msix_vector_delivers_after_start(driver: DefaultDriver) {
     let mut restored = VirtioPciTestDevice::new(&driver, 1, &test_mem, Some(work));
     restored.pci_device.restore(saved).await.unwrap();
     restored.pci_device.start();
-    restored.pci_device.confirm_start().await.unwrap();
     assert_eq!(restored.test_intc.get_next_interrupt(), None);
 
     guest.add_to_avail_queue(0);

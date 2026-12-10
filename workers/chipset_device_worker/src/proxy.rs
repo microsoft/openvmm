@@ -276,13 +276,6 @@ impl ChangeDeviceState for ChipsetDeviceProxy {
         self.req_send.send(DeviceRequest::Start)
     }
 
-    async fn confirm_start(&mut self) -> anyhow::Result<()> {
-        self.req_send
-            .call_failable(DeviceRequest::ConfirmStart, ())
-            .await?;
-        Ok(())
-    }
-
     // The request is sent now, on the channel that carries the guest's
     // forwarded accesses, so the remote device takes the gate in their order;
     // the wait for its answer does not borrow the proxy.
@@ -469,10 +462,6 @@ mod tests {
 
     impl ChangeDeviceState for TestDevice {
         fn start(&mut self) {}
-        async fn confirm_start(&mut self) -> anyhow::Result<()> {
-            anyhow::ensure!(self.value != 0xbad, "the device did not start");
-            Ok(())
-        }
         fn quiesce_input(&mut self) -> InputGateWait {
             self.change_gate()
         }
@@ -741,28 +730,7 @@ mod tests {
         stop_worker(&mut proxy).await;
     }
 
-    #[async_test]
-    async fn remote_start_confirmations_are_reported(driver: DefaultDriver) {
-        let vmtime = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
-        let mut proxy = new_proxy(&vmtime, &driver).await;
-        proxy.start();
-        proxy.confirm_start().await.unwrap();
-        proxy.stop().await;
-
-        proxy.restore(state(0xbad)).await.unwrap();
-        proxy.start();
-        let error = proxy.confirm_start().await.unwrap_err();
-        assert!(
-            format!("{error:#}").contains("the device did not start"),
-            "{error:#}"
-        );
-        proxy.stop().await;
-        stop_worker(&mut proxy).await;
-    }
-
-    /// A device whose worker has ended does not start: its start and the
-    /// changes of its input gate fail, rather than succeed without the
-    /// device.
+    /// Input gate changes fail when the remote worker has ended.
     #[async_test]
     async fn requests_to_an_ended_worker_fail(driver: DefaultDriver) {
         let vmtime = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -770,7 +738,6 @@ mod tests {
         stop_worker(&mut proxy).await;
 
         proxy.start();
-        assert!(proxy.confirm_start().await.is_err());
         assert!(proxy.quiesce_input().await.is_err());
         assert!(proxy.resume_input().await.is_err());
     }

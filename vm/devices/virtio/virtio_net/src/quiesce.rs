@@ -81,6 +81,7 @@ impl Device {
         if !self.coordinator.is_running() && self.coordinator.state().is_none() {
             return Ok(());
         }
+        let restart = restart && self.lifecycle.running;
         self.coordinator.stop().await;
         {
             let coordinator = self
@@ -118,6 +119,7 @@ impl Device {
         if !self.coordinator.is_running() && self.coordinator.state().is_none() {
             return Ok(());
         }
+        let running = self.lifecycle.running;
         self.coordinator.stop().await;
         {
             let coordinator = self
@@ -132,10 +134,14 @@ impl Device {
                 let (queue, state) = worker.get_mut();
                 let state = state.context("virtio-net worker state is unavailable")?;
                 state.resume_endpoint(queue)?;
-                worker.start();
+                if running {
+                    worker.start();
+                }
             }
         }
-        self.coordinator.start();
+        if running {
+            self.coordinator.start();
+        }
         Ok(())
     }
 }
@@ -341,7 +347,7 @@ impl Worker {
     /// that the worker kept while the queue was out of normal operation.
     ///
     /// If the queue cannot resume, keeps it out of normal operation.
-    fn resume_endpoint(&mut self, queue: &mut NetQueue) -> anyhow::Result<()> {
+    pub(super) fn resume_endpoint(&mut self, queue: &mut NetQueue) -> anyhow::Result<()> {
         if let Some(queue_state @ EndpointQueueState::Quiesced(_)) = &mut queue.state {
             // Poll the RX completions that the queue still holds, so that it
             // holds none of the buffers that are posted again.

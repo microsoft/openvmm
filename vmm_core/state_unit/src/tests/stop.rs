@@ -28,12 +28,10 @@ fn flag() -> Arc<AtomicBool> {
 /// Runs a unit whose task answers its start and the confirmation of that
 /// start, and then exits, as a task that has failed would.
 async fn run_lost_after_start(mut recv: Receiver<StateRequest>) {
-    while let Some(request) = recv.next().await {
+    if let Some(request) = recv.next().await {
         match request {
-            StateRequest::Start(response) => response.complete(()),
-            StateRequest::ConfirmStart(response) => {
-                response.complete(Ok(()));
-                break;
+            StateRequest::Start(response) => {
+                response.complete(());
             }
             request => panic!("unexpected request {request:?}"),
         }

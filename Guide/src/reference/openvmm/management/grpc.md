@@ -491,9 +491,9 @@ state, or a saved virtio-fs object that OpenVMM cannot reopen, fails the
 restore rather than `ResumeVM`.
 The readiness endpoint is a process-local orchestration attachment and is not
 part of saved state. Each successful restore publishes one event; validation,
-attachment, or worker-start failure publishes none. `ResumeVM` waits for the
-devices to start their queues before any vCPU runs: a queue that fails to start
-fails it, and the restore then publishes no event, as
+attachment, or queue-configuration failure publishes none. Built-in virtio
+devices prepare their stopped queues during restore; `ResumeVM` activates
+those retained queues rather than allocating them, as
 [Snapshots](../../../user_guide/openvmm/snapshots.md#restoring-a-snapshot)
 describes.
 

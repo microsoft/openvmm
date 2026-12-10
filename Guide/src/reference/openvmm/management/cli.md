@@ -485,9 +485,10 @@ describes the source definitions.
   Restore completes the restoration of every device while the VM is stopped,
   before any vCPU starts, even when the VM stays paused: invalid
   device-private state, or a saved virtio-fs object that OpenVMM cannot
-  reopen, fails the restore itself rather than a later resume. The resume
-  waits for the devices to start their queues before any vCPU runs: a queue
-  that fails to start fails the resume, as
+  reopen, fails the restore itself rather than a later resume. Built-in
+  virtio devices also prepare their queues during restore, without processing
+  guest requests. Resume activates these retained queues rather than rebuilding
+  them, as
   [Snapshots](../../../user_guide/openvmm/snapshots.md#restoring-a-snapshot)
   describes.
 

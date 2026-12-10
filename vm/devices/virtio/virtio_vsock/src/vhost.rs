@@ -441,6 +441,8 @@ impl QueueRuntime {
 /// A virtio-vsock device whose data path is handled by Linux `vhost_vsock`.
 #[derive(InspectMut)]
 pub struct VhostVsockDevice {
+    #[inspect(skip)]
+    control: virtio::VirtioDeviceControl,
     guest_cid: u32,
     #[inspect(skip)]
     driver: VmTaskDriver,
@@ -455,6 +457,7 @@ pub struct VhostVsockDevice {
     negotiated_features: VirtioDeviceFeatures,
     features_set: bool,
     running: bool,
+    activation_failed: bool,
 }
 
 impl VhostVsockDevice {
@@ -463,9 +466,11 @@ impl VhostVsockDevice {
         driver_source: &VmTaskDriverSource,
         vhost: OwnedFd,
         guest_cid: u32,
+        control: virtio::VirtioDeviceControl,
     ) -> anyhow::Result<Self> {
         let (backend, kernel_features) = VhostBackend::new(vhost, guest_cid)?;
         Ok(Self {
+            control,
             guest_cid,
             driver: driver_source.simple(),
             backend,
@@ -475,6 +480,7 @@ impl VhostVsockDevice {
             negotiated_features: VirtioDeviceFeatures::new(),
             features_set: false,
             running: false,
+            activation_failed: false,
         })
     }
 
@@ -610,7 +616,7 @@ impl VirtioDevice for VhostVsockDevice {
         tracelimit::warn_ratelimited!(offset, val, "vhost-vsock: unexpected config write");
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         index: u16,
         resources: QueueResources,
@@ -620,9 +626,12 @@ impl VirtioDevice for VhostVsockDevice {
         let queue_index = usize::from(index);
         anyhow::ensure!(queue_index < QUEUE_COUNT, "invalid queue index {index}");
         anyhow::ensure!(
-            self.queues[queue_index].is_none(),
-            "virtio queue {index} is already started"
+            !self.running,
+            "cannot reconfigure a running vhost-vsock queue"
         );
+        if self.queues[queue_index].take().is_some() && index != EVENT_QUEUE {
+            self.backend.unbind_vring_events(index);
+        }
 
         if index == EVENT_QUEUE {
             self.queues[queue_index] = Some(QueueRuntime::event_queue(resources.params));
@@ -634,40 +643,36 @@ impl VirtioDevice for VhostVsockDevice {
         let runtime = self.configure_data_queue(index, resources, initial_state)?;
         self.queues[queue_index] = Some(runtime);
 
+        Ok(())
+    }
+
+    async fn start_queue(&mut self, _index: u16) {
+        if self.activation_failed {
+            return;
+        }
         if self.queues[RX_QUEUE as usize].is_some()
             && self.queues[TX_QUEUE as usize].is_some()
             && !self.running
         {
             if let Err(error) = self.backend.set_running(true) {
-                for data_queue in [RX_QUEUE, TX_QUEUE] {
-                    if self.queues[data_queue as usize].take().is_some() {
-                        let _ = self.backend.get_vring_base(data_queue);
-                        self.backend.unbind_vring_events(data_queue);
-                    }
-                }
-                return Err(error);
+                self.activation_failed = true;
+                tracelimit::error_ratelimited!(%error, "vhost-vsock activation failed");
+                self.control.request_reset();
+                return;
             }
             self.running = true;
         }
-
-        Ok(())
     }
 
     async fn stop_queue(&mut self, index: u16) -> Option<QueueState> {
         let queue_index = usize::from(index);
-        let runtime = self.queues.get_mut(queue_index)?.take()?;
+        self.stop_running();
+        let runtime = self.queues.get(queue_index)?.as_ref()?;
         if index == EVENT_QUEUE {
             return Some(QueueState::default());
         }
 
-        self.stop_running();
         let base = self.backend.get_vring_base(index);
-        self.backend.unbind_vring_events(index);
-
-        // TODO: Remove once the trait shape supports it
-        drop(runtime._kick);
-        drop(runtime._call);
-        drop(runtime._proxy);
 
         match base {
             Ok(base) => {
@@ -687,6 +692,7 @@ impl VirtioDevice for VhostVsockDevice {
                 ))
             }
             Err(error) => {
+                self.control.request_reset();
                 tracelimit::warn_ratelimited!(
                     error = &*error as &dyn std::error::Error,
                     index,
@@ -698,6 +704,7 @@ impl VirtioDevice for VhostVsockDevice {
     }
 
     async fn reset(&mut self) {
+        self.activation_failed = false;
         self.stop_running();
         for index in [RX_QUEUE, TX_QUEUE] {
             if self.queues[index as usize].is_some() {

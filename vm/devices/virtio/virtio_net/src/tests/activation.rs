@@ -183,7 +183,7 @@ async fn endpoint_queue_failure_fails_the_queue_start(driver: DefaultDriver) {
     harness.start_rx_queue(&features).await;
     let error = harness
         .device
-        .start_queue(1, harness.tx_queue_resources(), &features, None)
+        .configure_queue(1, harness.tx_queue_resources(), &features, None)
         .await
         .unwrap_err();
     assert!(
@@ -253,12 +253,12 @@ async fn failed_start_of_a_restored_nic_keeps_its_queue_lifecycle(driver: Defaul
         // The TX queue completes the pair, which fails to start.
         restored
             .device
-            .start_queue(0, restored.rx_queue_resources(), &features, Some(rx))
+            .configure_queue(0, restored.rx_queue_resources(), &features, Some(rx))
             .await
             .unwrap();
         let error = restored
             .device
-            .start_queue(1, restored.tx_queue_resources(), &features, Some(tx_state))
+            .configure_queue(1, restored.tx_queue_resources(), &features, Some(tx_state))
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains(failure), "{error:#}");
@@ -281,14 +281,16 @@ async fn failed_start_of_a_restored_nic_keeps_its_queue_lifecycle(driver: Defaul
     // next packet, and not the one that it transmitted before the snapshot.
     restored
         .device
-        .start_queue(0, restored.rx_queue_resources(), &features, Some(rx))
+        .configure_queue(0, restored.rx_queue_resources(), &features, Some(rx))
         .await
         .unwrap();
     restored
         .device
-        .start_queue(1, restored.tx_queue_resources(), &features, Some(tx))
+        .configure_queue(1, restored.tx_queue_resources(), &features, Some(tx))
         .await
         .unwrap();
+    restored.device.start_queue(0).await;
+    restored.device.start_queue(1).await;
     let queue = restored.wait_for_recreated_queue().await;
     restored.post_tx_and_signal(2, 64);
     assert_eq!(restored.wait_for_used().await.0, 2);

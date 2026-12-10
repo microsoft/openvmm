@@ -276,7 +276,7 @@ impl VirtioDevice for VirtioFsDevice {
         Ok(())
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -313,8 +313,6 @@ impl VirtioDevice for VirtioFsDevice {
                 mem: resources.guest_memory,
             },
         );
-        tc.start();
-
         let idx = idx as usize;
         if idx >= self.workers.len() {
             self.workers.resize_with(idx + 1, || {
@@ -332,13 +330,17 @@ impl VirtioDevice for VirtioFsDevice {
         Ok(())
     }
 
+    async fn start_queue(&mut self, idx: u16) {
+        self.workers[usize::from(idx)].start();
+    }
+
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
         let idx = idx as usize;
         if idx >= self.workers.len() || !self.workers[idx].has_state() {
             return None;
         }
         self.workers[idx].stop().await;
-        let state = self.workers[idx].remove().queue.queue_state();
+        let state = self.workers[idx].state().unwrap().queue.queue_state();
         Some(state)
     }
 

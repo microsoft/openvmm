@@ -13,12 +13,10 @@ use inspect::InspectMut;
 use mesh::Receiver;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
-use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use test_with_tracing::test;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
@@ -98,6 +96,46 @@ pub(super) fn unit_state(units: &StateUnits, name: &str) -> State {
 }
 
 #[async_test]
+async fn dependents_wait_for_start_to_complete(driver: DefaultDriver) {
+    let mut units = StateUnits::new();
+    let (entered, waiting) = mesh::oneshot();
+    let (release, ready) = mesh::oneshot();
+    let dependency = units
+        .add("dependency")
+        .spawn(&driver, |mut recv| async move {
+            let Some(StateRequest::Start(rpc)) = recv.next().await else {
+                panic!("expected start");
+            };
+            entered.send(());
+            ready.await.unwrap();
+            rpc.complete(());
+            while let Some(StateRequest::Stop(rpc)) = recv.next().await {
+                rpc.complete(());
+            }
+        })
+        .unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let _dependent = units
+        .add("dependent")
+        .depends_on(dependency.handle())
+        .spawn(&driver, |recv| {
+            run_unit(
+                recording_unit(&started, &Arc::new(AtomicBool::new(false))),
+                recv,
+            )
+        })
+        .unwrap();
+    let (result, ()) = futures::join!(units.start(), async {
+        waiting.await.unwrap();
+        assert!(!started.load(Ordering::Relaxed));
+        release.send(());
+    });
+    result.unwrap();
+    assert!(started.load(Ordering::Relaxed));
+    units.stop().await.unwrap();
+}
+
+#[async_test]
 async fn an_unanswered_start_rolls_back_and_blocks_dependents(driver: DefaultDriver) {
     let mut units = StateUnits::new();
     let independent_started = Arc::new(AtomicBool::new(false));
@@ -147,223 +185,6 @@ async fn an_unanswered_start_rolls_back_and_blocks_dependents(driver: DefaultDri
     assert!(independent_stopped.load(Ordering::Relaxed));
     assert!(!dependent_started.load(Ordering::Relaxed));
     // The unanswered unit may be running.
-    assert!(units.is_running());
-    let retry_error = units.start().await.unwrap_err();
-    assert!(retry_error.to_string().contains("terminal state"));
-}
-
-/// The record of the starts, confirmations, and stops of [`ConfirmUnit`]s.
-#[derive(Clone, Default)]
-struct Events(Arc<Mutex<Vec<String>>>);
-
-impl Events {
-    fn push(&self, unit: &str, event: &str) {
-        self.0.lock().push(format!("{unit} {event}"));
-    }
-
-    fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.0.lock())
-    }
-}
-
-/// A unit whose start confirmation takes `delay`, then fails while `fail`
-/// is set, as one whose device failed to start would.
-struct ConfirmUnit {
-    name: &'static str,
-    driver: DefaultDriver,
-    delay: Duration,
-    fail: Arc<AtomicBool>,
-    events: Events,
-}
-
-impl StateUnit for ConfirmUnit {
-    async fn start(&mut self) {
-        self.events.push(self.name, "started");
-    }
-
-    async fn confirm_start(&mut self) -> anyhow::Result<()> {
-        pal_async::timer::PolledTimer::new(&self.driver)
-            .sleep(self.delay)
-            .await;
-        anyhow::ensure!(
-            !self.fail.load(Ordering::Relaxed),
-            "the unit's device did not start"
-        );
-        self.events.push(self.name, "confirmed");
-        Ok(())
-    }
-
-    async fn stop(&mut self) {
-        self.events.push(self.name, "stopped");
-    }
-
-    async fn reset(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn save(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {
-        Ok(None)
-    }
-
-    async fn restore(&mut self, _state: SavedStateBlob) -> Result<(), RestoreError> {
-        Err(RestoreError::SavedStateNotSupported)
-    }
-}
-
-impl InspectMut for ConfirmUnit {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.respond();
-    }
-}
-
-/// Adds a [`ConfirmUnit`] named `name`, which depends on `dependency` if
-/// one is given.
-fn add_confirm_unit(
-    units: &StateUnits,
-    driver: &DefaultDriver,
-    name: &'static str,
-    dependency: Option<&crate::UnitHandle>,
-    delay: Duration,
-    fail: &Arc<AtomicBool>,
-    events: &Events,
-) -> crate::SpawnedUnit<ConfirmUnit> {
-    let mut builder = units.add(name);
-    if let Some(dependency) = dependency {
-        builder = builder.depends_on(dependency);
-    }
-    let unit = ConfirmUnit {
-        name,
-        driver: driver.clone(),
-        delay,
-        fail: fail.clone(),
-        events: events.clone(),
-    };
-    builder.spawn(driver, |recv| run_unit(unit, recv)).unwrap()
-}
-
-#[async_test]
-async fn a_failed_confirmation_rolls_back_and_blocks_dependents(driver: DefaultDriver) {
-    let mut units = StateUnits::new();
-    let events = Events::default();
-    let no_failure = Arc::new(AtomicBool::new(false));
-    let fail = Arc::new(AtomicBool::new(true));
-    let _independent = add_confirm_unit(
-        &units,
-        &driver,
-        "independent",
-        None,
-        Duration::ZERO,
-        &no_failure,
-        &events,
-    );
-    let failing = add_confirm_unit(
-        &units,
-        &driver,
-        "failing",
-        None,
-        Duration::ZERO,
-        &fail,
-        &events,
-    );
-    let _dependent = add_confirm_unit(
-        &units,
-        &driver,
-        "dependent",
-        Some(failing.handle()),
-        Duration::ZERO,
-        &no_failure,
-        &events,
-    );
-
-    let error = format!("{:#}", units.start().await.unwrap_err());
-    assert!(
-        error.contains("failing: the unit's device did not start"),
-        "{error}"
-    );
-    assert!(
-        error.contains("dependent: a dependency did not start"),
-        "{error}"
-    );
-    assert!(!units.is_running());
-    // The unit whose confirmation failed did start, so it stops again with
-    // the others, and its dependent never starts.
-    let first = events.take();
-    for event in ["independent stopped", "failing started", "failing stopped"] {
-        assert!(first.iter().any(|e| e == event), "{first:?}");
-    }
-    assert!(
-        !first.iter().any(|e| e.starts_with("dependent")),
-        "{first:?}"
-    );
-
-    // Unlike a unit that does not answer, the unit can start again.
-    fail.store(false, Ordering::Relaxed);
-    units.start().await.unwrap();
-    assert!(units.is_running());
-    let second = events.take();
-    assert!(
-        second.iter().any(|e| e == "dependent confirmed"),
-        "{second:?}"
-    );
-}
-
-#[async_test]
-async fn dependents_start_once_their_dependencies_confirm(driver: DefaultDriver) {
-    let mut units = StateUnits::new();
-    let events = Events::default();
-    let no_failure = Arc::new(AtomicBool::new(false));
-    let dependency = add_confirm_unit(
-        &units,
-        &driver,
-        "dependency",
-        None,
-        Duration::from_millis(50),
-        &no_failure,
-        &events,
-    );
-    let _dependent = add_confirm_unit(
-        &units,
-        &driver,
-        "dependent",
-        Some(dependency.handle()),
-        Duration::ZERO,
-        &no_failure,
-        &events,
-    );
-
-    units.start().await.unwrap();
-    assert_eq!(
-        events.take(),
-        [
-            "dependency started",
-            "dependency confirmed",
-            "dependent started",
-            "dependent confirmed"
-        ]
-    );
-}
-
-#[async_test]
-async fn an_unanswered_confirmation_leaves_a_terminal_unit(driver: DefaultDriver) {
-    let mut units = StateUnits::new();
-    // A unit whose task starts, then drops its confirmation request without
-    // answering, as a task that has failed would.
-    let _unanswered = units
-        .add("unanswered")
-        .spawn(&driver, |mut recv| async move {
-            while let Some(request) = recv.next().await {
-                match request {
-                    StateRequest::Start(rpc) => rpc.complete(()),
-                    StateRequest::ConfirmStart(_) => break,
-                    _ => {}
-                }
-            }
-        })
-        .unwrap();
-
-    let error = units.start().await.unwrap_err();
-    assert!(error.to_string().contains("unanswered"), "{error:#}");
-    // The unit may be running, so the units stay running for a stop.
     assert!(units.is_running());
     let retry_error = units.start().await.unwrap_err();
     assert!(retry_error.to_string().contains("terminal state"));
@@ -504,10 +325,6 @@ async fn test_started_unit_exit_during_rollback_returns_error(driver: DefaultDri
                 panic!("unexpected request");
             };
             response.complete(());
-            let Some(StateRequest::ConfirmStart(response)) = recv.next().await else {
-                panic!("unexpected request");
-            };
-            response.complete(Ok(()));
         })
         .unwrap();
     let unanswered_stopped = Arc::new(AtomicBool::new(false));
@@ -672,10 +489,9 @@ async fn test_teardown_stop_after_unit_exits_before_answering_start(driver: Defa
         .add("exited")
         .depends_on(dependency.handle())
         .spawn(&driver, |mut recv| async move {
-            for _ in 0..3 {
+            for _ in 0..2 {
                 match recv.next().await {
                     Some(StateRequest::Start(response)) => response.complete(()),
-                    Some(StateRequest::ConfirmStart(response)) => response.complete(Ok(())),
                     Some(StateRequest::Stop(response)) => response.complete(()),
                     _ => panic!("unexpected request"),
                 }

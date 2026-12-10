@@ -135,15 +135,15 @@ impl TestHarness {
     }
 
     async fn enable(&mut self) {
-        self.start_queue(None).await;
+        self.configure_queue(None).await;
     }
 
     /// Starts queue 0, which carries every request of the harness, from
     /// `initial_state` if there is one, as a restore starts it.
-    async fn start_queue(&mut self, initial_state: Option<QueueState>) {
+    async fn configure_queue(&mut self, initial_state: Option<QueueState>) {
         let interrupt = Interrupt::from_event(self.interrupt_event.clone());
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -162,6 +162,7 @@ impl TestHarness {
             )
             .await
             .unwrap();
+        self.device.start_queue(0).await;
     }
 
     fn alloc_data(&mut self, size: u32) -> u64 {
@@ -525,7 +526,7 @@ async fn microvm_queue_stopped_while_input_is_quiesced_keeps_its_requests(driver
     assert_eq!(state.avail_index, 0, "the stopped queue took a request");
     harness.device.save_device().unwrap();
 
-    harness.start_queue(Some(state)).await;
+    harness.configure_queue(Some(state)).await;
     harness.assert_no_request_completes().await;
     harness.device.resume_input().await.unwrap();
     harness.wait_for_init(unique, resp_gpa).await;

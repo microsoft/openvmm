@@ -43,8 +43,8 @@ struct PrivateStateProbe {
     initial_used: Arc<AtomicUsize>,
     value_at_start: Arc<AtomicUsize>,
     fail_restore: Arc<AtomicBool>,
-    /// The index of the queue whose start fails, or `usize::MAX` for none.
-    fail_start_at: Arc<AtomicUsize>,
+    /// The index of the queue whose configuration fails, or `usize::MAX` for none.
+    fail_configure_at: Arc<AtomicUsize>,
     dropped: Arc<AtomicBool>,
 }
 
@@ -61,7 +61,7 @@ impl PrivateStateTestDevice {
             initial_used: Arc::new(AtomicUsize::new(usize::MAX)),
             value_at_start: Arc::new(AtomicUsize::new(usize::MAX)),
             fail_restore: Arc::new(AtomicBool::new(fail_restore)),
-            fail_start_at: Arc::new(AtomicUsize::new(usize::MAX)),
+            fail_configure_at: Arc::new(AtomicUsize::new(usize::MAX)),
             dropped: Arc::new(AtomicBool::new(false)),
         };
         (
@@ -115,23 +115,17 @@ impl VirtioDevice for PrivateStateTestDevice {
         self.probe.value.store(val as usize, Ordering::Relaxed);
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
         _features: &VirtioDeviceFeatures,
         initial_state: Option<QueueState>,
     ) -> anyhow::Result<()> {
-        if usize::from(idx) == self.probe.fail_start_at.load(Ordering::Relaxed) {
-            anyhow::bail!("intentional queue start failure");
+        if usize::from(idx) == self.probe.fail_configure_at.load(Ordering::Relaxed) {
+            anyhow::bail!("intentional queue configuration failure");
         }
-        self.running[usize::from(idx)] = true;
-        self.probe.start_count.fetch_add(1, Ordering::Relaxed);
-        self.probe.running_count.fetch_add(1, Ordering::Relaxed);
         *self.probe.queue_event.lock() = Some(resources.event.clone());
-        self.probe
-            .value_at_start
-            .store(self.probe.value.load(Ordering::Relaxed), Ordering::Relaxed);
         if let Some(initial_state) = initial_state {
             self.probe
                 .initial_avail
@@ -141,6 +135,15 @@ impl VirtioDevice for PrivateStateTestDevice {
                 .store(initial_state.used_index as usize, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    async fn start_queue(&mut self, idx: u16) {
+        self.probe
+            .value_at_start
+            .store(self.probe.value.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.running[usize::from(idx)] = true;
+        self.probe.start_count.fetch_add(1, Ordering::Relaxed);
+        self.probe.running_count.fetch_add(1, Ordering::Relaxed);
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -943,97 +946,36 @@ async fn pci_restore_reports_private_state_failure(driver: DefaultDriver) {
     assert_eq!(probe.start_count.load(Ordering::Relaxed), 0);
 }
 
-/// Starts the device's two queues, then resumes it with the second queue
-/// failing to start.
-async fn fail_resume(transport: &mut impl TestTransport, probe: &PrivateStateProbe) {
-    transport.write_driver_ok();
-    yield_and_poll(transport).await;
-    assert_ne!(transport.read_status() & VIRTIO_DRIVER_OK, 0);
-    assert_eq!(probe.running_count.load(Ordering::Relaxed), 2);
-    transport.stop().await;
+#[async_test]
+async fn mmio_restore_reports_queue_configuration_failure(driver: DefaultDriver) {
+    use vmcore::save_restore::AsyncSaveRestore;
 
-    probe.fail_start_at.store(1, Ordering::Relaxed);
-    transport.start();
-}
-
-/// A resume whose second queue fails to start fails its confirmation and
-/// leaves the device as it was: the queue that started is stopped again, and
-/// the device is not marked as needing reset, since the guest does not run
-/// until a start succeeds. The VM's next start then starts both queues.
-async fn verify_failed_resume_fails_its_confirmation(
-    transport: &mut impl TestTransport,
-    probe: &PrivateStateProbe,
-) {
-    fail_resume(transport, probe).await;
-    let error = transport.confirm_start().await.unwrap_err();
-    assert!(
-        format!("{error:#}").contains("intentional queue start failure"),
-        "{error:#}"
-    );
-    let status = transport.read_status();
-    assert_eq!(status & VIRTIO_DEVICE_NEEDS_RESET, 0);
-    assert_ne!(status & VIRTIO_DRIVER_OK, 0);
-    assert_eq!(probe.running_count.load(Ordering::Relaxed), 0);
-
-    // The VM stops the device again, and its next start succeeds.
-    transport.stop().await;
-    assert_eq!(transport.read_status() & VIRTIO_DEVICE_NEEDS_RESET, 0);
-    probe.fail_start_at.store(usize::MAX, Ordering::Relaxed);
-    transport.start();
-    transport.confirm_start().await.unwrap();
-    assert_eq!(probe.running_count.load(Ordering::Relaxed), 2);
-}
-
-/// A resume that nothing confirms leaves the failure to the next stop, which
-/// marks the device as needing reset.
-async fn verify_stop_applies_failed_start(
-    transport: &mut impl TestTransport,
-    probe: &PrivateStateProbe,
-) {
-    fail_resume(transport, probe).await;
-    transport.stop().await;
-    assert_ne!(transport.read_status() & VIRTIO_DEVICE_NEEDS_RESET, 0);
+    let memory = VirtioTestMemoryAccess::new();
+    let saved = save_active_private_mmio(&driver, &memory).await;
+    let (device, probe) = PrivateStateTestDevice::new(0, 1, false);
+    probe.fail_configure_at.store(0, Ordering::Relaxed);
+    let mut destination = new_private_mmio(&driver, GuestMemory::new("test", memory), device);
+    let error = destination.restore(saved).await.unwrap_err();
+    assert!(error_chain(&error).contains("intentional queue configuration failure"));
+    assert_eq!(probe.restore_count.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.start_count.load(Ordering::Relaxed), 0);
     assert_eq!(probe.running_count.load(Ordering::Relaxed), 0);
 }
 
-/// A guest reset that is in flight when the answer of a failed start arrives
-/// discards that start, so the reset device does not need reset.
-async fn verify_reset_discards_failed_start(
-    transport: &mut impl TestTransport,
-    probe: &PrivateStateProbe,
-) {
-    fail_resume(transport, probe).await;
-    transport.write_status_zero();
-    transport.stop().await;
-    assert_eq!(transport.read_status(), 0);
-}
-
 #[async_test]
-async fn failed_resume_fails_its_confirmation_mmio(driver: DefaultDriver) {
-    let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
-    let mut transport = MmioTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_failed_resume_fails_its_confirmation(&mut transport, &probe).await;
-}
+async fn pci_restore_reports_queue_configuration_failure(driver: DefaultDriver) {
+    use vmcore::save_restore::AsyncSaveRestore;
 
-#[async_test]
-async fn failed_resume_fails_its_confirmation_pci(driver: DefaultDriver) {
-    let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
-    let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_failed_resume_fails_its_confirmation(&mut transport, &probe).await;
-}
-
-#[async_test]
-async fn stop_applies_failed_start_mmio(driver: DefaultDriver) {
-    let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
-    let mut transport = MmioTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_stop_applies_failed_start(&mut transport, &probe).await;
-}
-
-#[async_test]
-async fn stop_applies_failed_start_pci(driver: DefaultDriver) {
-    let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
-    let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_stop_applies_failed_start(&mut transport, &probe).await;
+    let memory = VirtioTestMemoryAccess::new();
+    let saved = save_active_private_pci(&driver, &memory).await;
+    let (device, probe) = PrivateStateTestDevice::new(0, 1, false);
+    probe.fail_configure_at.store(0, Ordering::Relaxed);
+    let mut destination = VirtioPciTestDevice::new_with_device(&driver, &memory, Box::new(device));
+    let error = destination.pci_device.restore(saved).await.unwrap_err();
+    assert!(error_chain(&error).contains("intentional queue configuration failure"));
+    assert_eq!(probe.restore_count.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.start_count.load(Ordering::Relaxed), 0);
+    assert_eq!(probe.running_count.load(Ordering::Relaxed), 0);
 }
 
 /// Stops and starts an active device twice, as ordinary pauses and resumes
@@ -1058,8 +1000,8 @@ async fn verify_stop_start_keeps_queue_progress(
         transport.stop().await;
         assert_eq!(probe.start_count.load(Ordering::Relaxed), starts);
         assert_eq!(probe.running_count.load(Ordering::Relaxed), 0);
-        assert_eq!(probe.initial_avail.load(Ordering::Relaxed), 3);
-        assert_eq!(probe.initial_used.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.initial_avail.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(probe.initial_used.load(Ordering::Relaxed), usize::MAX);
     }
 
     assert_eq!(probe.restore_count.load(Ordering::Relaxed), 0);
@@ -1082,20 +1024,6 @@ async fn stop_start_keeps_queue_progress_pci(driver: DefaultDriver) {
     let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
     let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
     verify_stop_start_keeps_queue_progress(&mut transport, &probe).await;
-}
-
-#[async_test]
-async fn reset_discards_failed_start_mmio(driver: DefaultDriver) {
-    let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
-    let mut transport = MmioTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_reset_discards_failed_start(&mut transport, &probe).await;
-}
-
-#[async_test]
-async fn reset_discards_failed_start_pci(driver: DefaultDriver) {
-    let (device, probe) = PrivateStateTestDevice::new(0, 2, false);
-    let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_reset_discards_failed_start(&mut transport, &probe).await;
 }
 
 #[async_test]
@@ -1321,7 +1249,7 @@ async fn verify_queue_above_device_size_restores<T>(
     restore_or_panic(&mut destination, saved).await;
     assert_eq!(destination.read_queue_size(), size);
     destination.start();
-    destination.confirm_start().await.unwrap();
+    yield_and_poll_device(&mut destination).await;
     assert_eq!(probe.start_count.load(Ordering::Relaxed), 1);
     destination.stop().await;
 }
@@ -1351,7 +1279,7 @@ async fn verify_queue_ready_before_rings_restores<T>(
     restore_or_panic(&mut destination, saved).await;
     assert!(destination.read_queue_ready());
     destination.start();
-    destination.confirm_start().await.unwrap();
+    yield_and_poll_device(&mut destination).await;
     destination.write_queue_rings(test_queue_rings(0));
     destination.write_status(VIRTIO_DRIVER_OK);
     yield_and_poll_device(&mut destination).await;

@@ -1,66 +1,25 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Tests for restarting the queues of an active device when the VM starts:
-//! the confirmation of the start, a queue that fails to start, and the
-//! progress of the queues that started before it.
+//! Queue configuration happens once; VM resume only activates retained state.
 
 use super::*;
 use test_with_tracing::test;
 
-/// The state that a [`ProgressDevice`] queue reports when it stops, having
-/// completed one request since it started at `state`.
-fn advanced(state: QueueState) -> QueueState {
-    QueueState {
-        avail_index: state.avail_index.wrapping_add(1),
-        used_index: state.used_index.wrapping_add(1),
-    }
+#[derive(Clone, Default)]
+struct ProgressProbe {
+    configured: Arc<AtomicUsize>,
+    starts: Arc<AtomicUsize>,
+    progress: Arc<Mutex<[u16; 2]>>,
+    fail: Arc<Mutex<bool>>,
 }
 
-/// A two-queue device whose queues each complete one request while they run,
-/// and whose queue start fails for the queue that the probe names.
 #[derive(InspectMut)]
 #[inspect(skip)]
 struct ProgressDevice {
     probe: ProgressProbe,
-    running: [Option<QueueState>; 2],
-}
-
-#[derive(Clone, Default)]
-struct ProgressProbe {
-    /// Per queue, the initial state of its last start.
-    last_start: Arc<Mutex<[Option<QueueState>; 2]>>,
-    /// The queue whose start fails.
-    fail_at: Arc<Mutex<Option<u16>>>,
-    /// The queue whose stop reports no progress.
-    forget_at: Arc<Mutex<Option<u16>>>,
-}
-
-impl ProgressProbe {
-    fn last_start(&self, idx: usize) -> Option<QueueState> {
-        self.last_start.lock()[idx]
-    }
-
-    fn fail_at(&self, idx: Option<u16>) {
-        *self.fail_at.lock() = idx;
-    }
-
-    fn forget_at(&self, idx: Option<u16>) {
-        *self.forget_at.lock() = idx;
-    }
-}
-
-impl ProgressDevice {
-    fn new() -> (Self, ProgressProbe) {
-        let probe = ProgressProbe::default();
-        (
-            Self {
-                probe: probe.clone(),
-                running: [None; 2],
-            },
-            probe,
-        )
-    }
+    configured: [bool; 2],
+    running: [bool; 2],
 }
 
 impl VirtioDevice for ProgressDevice {
@@ -74,211 +33,119 @@ impl VirtioDevice for ProgressDevice {
         }
     }
 
-    async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
+    async fn write_registers_u32(&mut self, _: u16, _: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
-        _resources: QueueResources,
-        _features: &VirtioDeviceFeatures,
-        initial_state: Option<QueueState>,
+        _: QueueResources,
+        _: &VirtioDeviceFeatures,
+        state: Option<QueueState>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            *self.probe.fail_at.lock() != Some(idx),
-            "intentional queue start failure"
+            !*self.probe.fail.lock(),
+            "injected queue configuration failure"
         );
-        self.probe.last_start.lock()[usize::from(idx)] = initial_state;
-        self.running[usize::from(idx)] = Some(initial_state.unwrap_or_default());
+        self.configured[usize::from(idx)] = true;
+        self.probe.progress.lock()[usize::from(idx)] = state.unwrap_or_default().used_index;
+        self.probe.configured.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
+    async fn start_queue(&mut self, idx: u16) {
+        let idx = usize::from(idx);
+        assert!(self.configured[idx]);
+        assert!(!self.running[idx]);
+        self.running[idx] = true;
+        self.probe.progress.lock()[idx] += 1;
+        self.probe.starts.fetch_add(1, Ordering::Relaxed);
+    }
+
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
-        let state = self.running[usize::from(idx)].take().map(advanced);
-        // A device may report no progress, as virtio-net does for the queue
-        // pair that a failed start drops.
-        if *self.probe.forget_at.lock() == Some(idx) {
-            None
-        } else {
-            state
-        }
+        let idx = usize::from(idx);
+        self.running[idx] = false;
+        self.configured[idx].then(|| {
+            let progress = self.probe.progress.lock()[idx];
+            QueueState {
+                avail_index: progress,
+                used_index: progress,
+            }
+        })
+    }
+
+    async fn reset(&mut self) {
+        self.configured = [false; 2];
+        self.running = [false; 2];
     }
 }
 
-/// Starts the device's queues, then resumes it twice, first with the second
-/// queue failing to start, as `verify_failed_start_keeps_queue_progress`
-/// does, but with the first queue reporting no progress when the failed start
-/// stops it: the next start resumes that queue from the progress that the
-/// transport saved before the failed start.
-async fn verify_failed_start_keeps_saved_progress(
-    transport: &mut impl TestTransport,
-    probe: &ProgressProbe,
-) {
-    transport.write_driver_ok();
-    yield_and_poll(transport).await;
-    transport.stop().await;
+fn device() -> (Box<dyn DynVirtioDevice>, ProgressProbe) {
+    let probe = ProgressProbe::default();
+    (
+        Box::new(ProgressDevice {
+            probe: probe.clone(),
+            configured: [false; 2],
+            running: [false; 2],
+        }),
+        probe,
+    )
+}
 
-    probe.fail_at(Some(1));
-    probe.forget_at(Some(0));
+async fn retained_progress(transport: &mut impl TestTransport, probe: &ProgressProbe) {
     transport.start();
     transport.stop().await;
-
-    probe.fail_at(None);
-    probe.forget_at(None);
-    transport.start();
-    transport.stop().await;
-    assert_eq!(
-        probe.last_start(0),
-        Some(QueueState {
-            avail_index: 1,
-            used_index: 1
-        })
-    );
-}
-
-#[async_test]
-async fn failed_start_keeps_saved_progress_mmio(driver: DefaultDriver) {
-    let (device, probe) = ProgressDevice::new();
-    let mut transport = MmioTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_failed_start_keeps_saved_progress(&mut transport, &probe).await;
-}
-
-#[async_test]
-async fn failed_start_keeps_saved_progress_pci(driver: DefaultDriver) {
-    let (device, probe) = ProgressDevice::new();
-    let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_failed_start_keeps_saved_progress(&mut transport, &probe).await;
-}
-
-/// Starts the device's queues, then resumes it twice: first with the second
-/// queue failing to start after the first queue has completed a request,
-/// then successfully.
-async fn verify_failed_start_keeps_queue_progress(
-    transport: &mut impl TestTransport,
-    probe: &ProgressProbe,
-) {
-    let progress = |n| QueueState {
-        avail_index: n,
-        used_index: n,
-    };
-
-    transport.write_driver_ok();
-    yield_and_poll(transport).await;
-    assert_ne!(transport.read_status() & VIRTIO_DRIVER_OK, 0);
-    transport.stop().await;
-
-    probe.fail_at(Some(1));
-    transport.start();
-    transport.stop().await;
-    assert_eq!(probe.last_start(0), Some(progress(1)));
-
-    // The next start resumes the first queue after the request that it
-    // completed before the failed start stopped it, rather than repeating
-    // that request.
-    probe.fail_at(None);
-    transport.start();
-    transport.stop().await;
-    assert_eq!(probe.last_start(0), Some(progress(2)));
-    assert_eq!(probe.last_start(1), Some(progress(1)));
-}
-
-#[async_test]
-async fn failed_start_keeps_queue_progress_mmio(driver: DefaultDriver) {
-    let (device, probe) = ProgressDevice::new();
-    let mut transport = MmioTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_failed_start_keeps_queue_progress(&mut transport, &probe).await;
-}
-
-#[async_test]
-async fn failed_start_keeps_queue_progress_pci(driver: DefaultDriver) {
-    let (device, probe) = ProgressDevice::new();
-    let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_failed_start_keeps_queue_progress(&mut transport, &probe).await;
-}
-
-/// Confirms the starts of an inactive device, which starts nothing, and of
-/// the same device once its queues are active.
-async fn verify_start_confirmation(transport: &mut impl TestTransport, probe: &ProgressProbe) {
-    transport.start();
-    transport.confirm_start().await.unwrap();
-    transport.stop().await;
-    assert_eq!(probe.last_start(0), None);
+    assert_eq!(probe.configured.load(Ordering::Relaxed), 0);
 
     transport.write_driver_ok();
     yield_and_poll(transport).await;
     transport.stop().await;
-    transport.start();
-    transport.confirm_start().await.unwrap();
-    assert_eq!(
-        probe.last_start(0),
-        Some(QueueState {
-            avail_index: 1,
-            used_index: 1
-        })
-    );
-    // A confirmed start leaves no answer for the stop to apply.
-    transport.stop().await;
+    assert_eq!(probe.configured.load(Ordering::Relaxed), 2);
+    assert_eq!(*probe.progress.lock(), [1, 1]);
+
+    // Future setup failure cannot affect resume, which does not configure.
+    *probe.fail.lock() = true;
+    for progress in 2..=3 {
+        transport.start();
+        transport.stop().await;
+        assert_eq!(*probe.progress.lock(), [progress; 2]);
+    }
+    assert_eq!(probe.configured.load(Ordering::Relaxed), 2);
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 6);
     assert_eq!(transport.read_status() & VIRTIO_DEVICE_NEEDS_RESET, 0);
 }
 
 #[async_test]
-async fn start_confirmation_mmio(driver: DefaultDriver) {
-    let (device, probe) = ProgressDevice::new();
-    let mut transport = MmioTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_start_confirmation(&mut transport, &probe).await;
+async fn resume_retains_queues_mmio(driver: DefaultDriver) {
+    let (device, probe) = device();
+    let mut transport = MmioTestTransport::new(device, &driver, 2).await;
+    retained_progress(&mut transport, &probe).await;
 }
 
 #[async_test]
-async fn start_confirmation_pci(driver: DefaultDriver) {
-    let (device, probe) = ProgressDevice::new();
-    let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_start_confirmation(&mut transport, &probe).await;
+async fn resume_retains_queues_pci(driver: DefaultDriver) {
+    let (device, probe) = device();
+    let mut transport = PciTestTransport::new(device, &driver, 2).await;
+    retained_progress(&mut transport, &probe).await;
 }
 
-/// Fails the confirmation of a start whose second queue fails to start, then
-/// stops and starts the device again, as the VM does when it rolls the start
-/// back and later resumes: the device is never marked as needing reset, and
-/// the first queue resumes after the request that it completed.
-async fn verify_failed_confirmation_keeps_queue_progress(
-    transport: &mut impl TestTransport,
-    probe: &ProgressProbe,
-) {
+async fn configuration_failure(transport: &mut impl TestTransport, probe: &ProgressProbe) {
+    *probe.fail.lock() = true;
     transport.write_driver_ok();
     yield_and_poll(transport).await;
-    transport.stop().await;
-
-    probe.fail_at(Some(1));
-    transport.start();
-    let error = transport.confirm_start().await.unwrap_err();
-    assert!(
-        format!("{error:#}").contains("intentional queue start failure"),
-        "{error:#}"
-    );
-    transport.stop().await;
-
-    probe.fail_at(None);
-    transport.start();
-    transport.confirm_start().await.unwrap();
-    assert_eq!(
-        probe.last_start(0),
-        Some(QueueState {
-            avail_index: 2,
-            used_index: 2
-        })
-    );
-    transport.stop().await;
-    assert_eq!(transport.read_status() & VIRTIO_DEVICE_NEEDS_RESET, 0);
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 0);
+    assert_eq!(transport.read_status(), 0);
 }
 
 #[async_test]
-async fn failed_confirmation_keeps_queue_progress_mmio(driver: DefaultDriver) {
-    let (device, probe) = ProgressDevice::new();
-    let mut transport = MmioTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_failed_confirmation_keeps_queue_progress(&mut transport, &probe).await;
+async fn guest_configuration_failure_starts_nothing_mmio(driver: DefaultDriver) {
+    let (device, probe) = device();
+    let mut transport = MmioTestTransport::new(device, &driver, 2).await;
+    configuration_failure(&mut transport, &probe).await;
 }
 
 #[async_test]
-async fn failed_confirmation_keeps_queue_progress_pci(driver: DefaultDriver) {
-    let (device, probe) = ProgressDevice::new();
-    let mut transport = PciTestTransport::new(Box::new(device), &driver, 2).await;
-    verify_failed_confirmation_keeps_queue_progress(&mut transport, &probe).await;
+async fn guest_configuration_failure_starts_nothing_pci(driver: DefaultDriver) {
+    let (device, probe) = device();
+    let mut transport = PciTestTransport::new(device, &driver, 2).await;
+    configuration_failure(&mut transport, &probe).await;
 }

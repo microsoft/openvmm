@@ -413,11 +413,7 @@ impl VirtioMmioDevice {
 impl ChangeDeviceState for VirtioMmioDevice {
     fn start(&mut self) {
         self.mmio.release_held_interrupt();
-        self.core.start(&mut self.mmio);
-    }
-
-    async fn confirm_start(&mut self) -> anyhow::Result<()> {
-        self.core.confirm_start().await
+        self.core.start();
     }
 
     fn quiesce_input(&mut self) -> InputGateWait {
@@ -530,7 +526,9 @@ mod saved_state {
                 is.restore_status(state.interrupt_status)?;
             }
 
-            self.core.restore_device_state(state.device_state).await
+            self.core
+                .restore_device_state(&mut self.mmio, state.device_state)
+                .await
         }
     }
 }

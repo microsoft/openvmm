@@ -916,11 +916,7 @@ impl VirtioPciDevice {
 impl ChangeDeviceState for VirtioPciDevice {
     fn start(&mut self) {
         self.pci.release_held_interrupts();
-        self.core.start(&mut self.pci);
-    }
-
-    async fn confirm_start(&mut self) -> anyhow::Result<()> {
-        self.core.confirm_start().await
+        self.core.start();
     }
 
     fn quiesce_input(&mut self) -> InputGateWait {
@@ -1085,7 +1081,9 @@ mod saved_state {
             self.pci
                 .restore_interrupts(state.interrupt_status, state.msix_config_vector);
 
-            self.core.restore_device_state(state.device_state).await
+            self.core
+                .restore_device_state(&mut self.pci, state.device_state)
+                .await
         }
     }
 

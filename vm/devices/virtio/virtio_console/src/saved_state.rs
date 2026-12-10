@@ -61,6 +61,7 @@ impl VirtioConsoleDevice {
     /// Stops or resumes accepting new host input, preserving device and queue
     /// state.
     pub(crate) async fn set_input_gated(&mut self, input_gated: bool) -> anyhow::Result<()> {
+        let running = self.worker.is_running();
         self.worker.stop().await;
         let (worker, state) = self.worker.get_mut();
         let state = state.unwrap();
@@ -71,20 +72,20 @@ impl VirtioConsoleDevice {
             mode.restart_auth_deadline();
         }
         state.input_gated = input_gated;
-        if state.receiveq.is_some() || state.transmitq.is_some() {
+        if running {
             self.worker.start();
         }
         Ok(())
     }
 
     pub(crate) fn save_private_state(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {
-        let (worker, state) = self.worker.get();
-        let state = state.as_ref().unwrap();
-        if state.receiveq.is_some() || state.transmitq.is_some() {
+        if self.worker.is_running() {
             return Err(SaveError::Other(anyhow::anyhow!(
                 "virtio-console queues are still running"
             )));
         }
+        let (worker, state) = self.worker.get();
+        let state = state.as_ref().unwrap();
         if state.staged_rx.len() > MAX_STAGED_RX_BYTES {
             return Err(SaveError::InvalidChildSavedState(anyhow::anyhow!(
                 "virtio-console staged RX exceeds its ABI bound"
@@ -123,6 +124,11 @@ impl VirtioConsoleDevice {
         &mut self,
         state: Option<SavedStateBlob>,
     ) -> Result<(), RestoreError> {
+        if self.worker.is_running() {
+            return Err(RestoreError::Other(anyhow::anyhow!(
+                "cannot restore a running virtio-console"
+            )));
+        }
         let (worker, runtime) = self.worker.get_mut();
         let mut saved = validate_saved_state(state.as_ref(), worker.mode.validation_mode())?;
         let runtime = runtime.ok_or_else(|| {
@@ -130,11 +136,6 @@ impl VirtioConsoleDevice {
                 "virtio-console worker state is unavailable"
             ))
         })?;
-        if runtime.receiveq.is_some() || runtime.transmitq.is_some() {
-            return Err(RestoreError::Other(anyhow::anyhow!(
-                "cannot restore a running virtio-console"
-            )));
-        }
         let columns = u16::try_from(saved.columns)
             .map_err(|_| invalid_saved_state("console column count is out of range"))?;
         let rows = u16::try_from(saved.rows)

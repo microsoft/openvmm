@@ -16,6 +16,20 @@ use test_with_tracing::test;
 use virtio::VirtioDevice;
 
 #[async_test]
+async fn input_gate_changes_do_not_start_retained_stopped_queues(driver: DefaultDriver) {
+    let mut harness = TestHarness::new_save_restore(&driver);
+    let _handle = harness.enable_and_get_handle().await;
+    harness.device.stop_queue(0).await.unwrap();
+    harness.device.stop_queue(1).await.unwrap();
+    assert!(harness.device.coordinator.has_state());
+    assert!(!harness.device.coordinator.is_running());
+    harness.device.quiesce_input().await.unwrap();
+    assert!(!harness.device.coordinator.is_running());
+    harness.device.resume_input().await.unwrap();
+    assert!(!harness.device.coordinator.is_running());
+}
+
+#[async_test]
 async fn input_quiesce_latches_before_queue_start(driver: DefaultDriver) {
     let mut harness = TestHarness::new_save_restore(&driver);
     harness.device.quiesce_input().await.unwrap();
