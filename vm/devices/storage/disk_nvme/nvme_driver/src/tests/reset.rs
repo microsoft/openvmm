@@ -1123,3 +1123,52 @@ async fn test_reset_retires_restored_commands(driver: DefaultDriver) {
     drop(restored.shutdown().await);
     drop(queue.shutdown().await);
 }
+
+/// If the controller fails without stopping, outstanding requests keep their
+/// pages from the queue's pool, since the controller may still use them. New
+/// requests that need pages from the exhausted pool fail instead of waiting
+/// for pages that are never freed.
+#[async_test]
+async fn test_failed_controller_with_exhausted_page_pool(driver: DefaultDriver) {
+    // Each write spans 3 pages, so it needs a PRP list page from the queue's
+    // pool, which has 64 pages.
+    const WRITES: usize = 64;
+    const BLOCKS: u32 = 24;
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            cap_to: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, BLOCKS as usize * 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    f.io_drop.set(true).await;
+    let write = |lba| {
+        f.namespace
+            .write(0, lba, BLOCKS, false, &f.payload_mem, buf.range())
+    };
+    let mut outstanding = Box::pin(join_all((0..WRITES as u64).map(|i| write(i * 64))));
+    until_dropped(&mut outstanding, &mut f.dropped, WRITES).await;
+    let mut waiting = Box::pin(write(10_000));
+    assert!(
+        futures::poll!(waiting.as_mut()).is_pending(),
+        "the write waits for a page"
+    );
+
+    // Keep CSTS.RDY set, so that the reset cannot stop the controller.
+    let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+    let csts = nvme_spec::Csts::from(f.registers.read_u32(csts_offset));
+    *f.mocked_csts.lock() = Some((csts_offset, csts.into()));
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+
+    assert_reset_aborted(with_timeout(waiting).await);
+    assert_reset_aborted(with_timeout(write(20_000)).await);
+
+    f.io_drop.set(false).await;
+    *f.mocked_csts.lock() = None;
+    with_timeout(f.nvme.shutdown()).await;
+    drop(outstanding);
+}

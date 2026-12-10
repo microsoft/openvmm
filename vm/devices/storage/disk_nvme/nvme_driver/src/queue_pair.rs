@@ -17,6 +17,7 @@ use crate::queues::SubmissionQueue;
 use crate::registers::DeviceRegisters;
 use anyhow::Context;
 use futures::StreamExt;
+use futures::future::Either;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
 use guestmem::ranges::PagedRange;
@@ -34,6 +35,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::num::Wrapping;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
@@ -47,6 +49,7 @@ use user_driver::interrupt::DeviceInterruptSource;
 use user_driver::memory::MemoryBlock;
 use user_driver::memory::PAGE_SIZE;
 use user_driver::memory::PAGE_SIZE64;
+use user_driver::page_allocator::PageAllocationError;
 use user_driver::page_allocator::PageAllocator;
 use user_driver::page_allocator::ScopedPages;
 use zerocopy::FromZeros;
@@ -598,6 +601,10 @@ impl<A: AerHandler, D: DeviceBacking> QueuePair<A, D> {
                 send_req,
                 send_cmd,
                 alloc,
+                failed: FailedSignal {
+                    failed: AtomicBool::new(false),
+                    source: DeviceInterruptSource::new(),
+                },
             }),
             mem,
             device_id: device_id.into(),
@@ -660,20 +667,26 @@ impl<A: AerHandler, D: DeviceBacking> QueuePair<A, D> {
             recv_cmd,
             ..
         } = self.task.task_mut();
-        let mut stats = queue_handler.prepare_reenable(max_replays);
+        // Admin commands sent before the reset but not yet accepted by the
+        // queue are retired like those already submitted. Otherwise they
+        // would reach the controller ahead of its bring-up, for example a
+        // Create I/O Queue before Set Features (Number of Queues). Requests
+        // buffered for I/O queues are new I/O, which runs after the reset.
+        //
+        // Take them before completing anything: an issuer may retry a
+        // retired command right away, and the retry must not be retired too.
+        let mut buffered = Vec::new();
         if self.qid == 0 {
-            // Admin commands sent before the reset but not yet accepted by
-            // the queue are retired like those already submitted. Otherwise
-            // they would reach the controller ahead of its bring-up, for
-            // example a Create I/O Queue before Set Features (Number of
-            // Queues). Requests buffered for I/O queues are new I/O, which
-            // runs after the reset.
             while let Ok(cmd) = recv_cmd.try_recv() {
-                if let Cmd::Command(rpc) = cmd {
-                    let (command, respond) = rpc.split();
-                    respond.complete(queue_handler.synthesized_completion(command.cdw0.cid()));
-                    stats.aborted += 1;
-                }
+                buffered.push(cmd);
+            }
+        }
+        let mut stats = queue_handler.prepare_reenable(max_replays);
+        for cmd in buffered {
+            if let Cmd::Command(rpc) = cmd {
+                let (command, respond) = rpc.split();
+                respond.complete(queue_handler.synthesized_completion(command.cdw0.cid()));
+                stats.aborted += 1;
             }
         }
         stats
@@ -681,6 +694,7 @@ impl<A: AerHandler, D: DeviceBacking> QueuePair<A, D> {
 
     /// Puts the paused queue into the failed state. See `QueueHandler::fail`.
     pub fn fail(&mut self, complete_pending: bool) -> usize {
+        self.issuer.fail();
         self.task.task_mut().queue_handler.fail(complete_pending)
     }
 
@@ -829,9 +843,54 @@ pub struct Issuer {
     #[inspect(skip)]
     send_req: mesh::Sender<Req>,
     alloc: PageAllocator,
+    #[inspect(skip)]
+    failed: FailedSignal,
+}
+
+/// Signals that a queue has failed, so that requests waiting to allocate
+/// pages fail instead of waiting forever: if the controller did not stop,
+/// outstanding requests keep their pages, since it may still use them.
+struct FailedSignal {
+    failed: AtomicBool,
+    source: DeviceInterruptSource,
+}
+
+impl std::fmt::Debug for FailedSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FailedSignal")
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The error for a request to a failed queue, matching the status of
+/// commands the failed queue completes.
+fn queue_failed_error() -> RequestError {
+    RequestError::Nvme(NvmeError(RESET_ABORT_STATUS))
 }
 
 impl Issuer {
+    fn fail(&self) {
+        self.failed.failed.store(true, Ordering::Release);
+        self.failed.source.signal_uncached();
+    }
+
+    /// Allocates pages from the queue's pool, failing if the queue fails.
+    async fn alloc_bytes(&self, n: usize) -> Result<ScopedPages<'_>, AllocError> {
+        let mut failed = self.failed.source.new_target();
+        // Check after registering the waiter, so that a failure in between
+        // is not missed.
+        if self.failed.failed.load(Ordering::Acquire) {
+            return Err(AllocError::QueueFailed);
+        }
+        let alloc = std::pin::pin!(self.alloc.alloc_bytes(n));
+        let failed = std::pin::pin!(failed.wait());
+        match futures::future::select(alloc, failed).await {
+            Either::Left((r, _)) => r.map_err(AllocError::TooLarge),
+            Either::Right(_) => Err(AllocError::QueueFailed),
+        }
+    }
+
     pub async fn issue_raw(
         &self,
         command: spec::Command,
@@ -890,17 +949,16 @@ impl Issuer {
                     .iter()
                     .map(|&gpn| guest_memory.iova(gpn * PAGE_SIZE64).unwrap()),
             )
-            .await
+            .await?
         } else {
             tracing::debug!(opcode = opcode.0, size = mem.len(), "double buffering");
 
             // Guest memory is not accessible by the device. Double buffer
             // through an allocation.
             let double_buffer_pages = double_buffer_pages.insert(
-                self.alloc
-                    .alloc_bytes(mem.len())
+                self.alloc_bytes(mem.len())
                     .await
-                    .map_err(|_| RequestError::TooLarge)?,
+                    .map_err(AllocError::into_request_error)?,
             );
 
             if opcode.transfer_host_to_controller() {
@@ -914,7 +972,7 @@ impl Issuer {
                 (0..double_buffer_pages.page_count())
                     .map(|i| double_buffer_pages.physical_address(i)),
             )
-            .await
+            .await?
         };
 
         command.dptr = prp.dptr;
@@ -933,7 +991,7 @@ impl Issuer {
         &self,
         offset: u64,
         mut iovas: impl ExactSizeIterator<Item = u64>,
-    ) -> Prp<'_> {
+    ) -> Result<Prp<'_>, RequestError> {
         let mut prp_pages = None;
         let dptr = match iovas.len() {
             0 => [INVALID_PAGE_ADDR; 2],
@@ -942,11 +1000,11 @@ impl Issuer {
             _ => {
                 let a = iovas.next().unwrap();
                 assert!(iovas.len() <= 4096);
-                let prp = self
-                    .alloc
-                    .alloc_pages(1)
-                    .await
-                    .expect("pool capacity is >= 1 page");
+                let prp = match self.alloc_bytes(PAGE_SIZE).await {
+                    Ok(prp) => prp,
+                    Err(AllocError::QueueFailed) => return Err(queue_failed_error()),
+                    Err(AllocError::TooLarge(_)) => panic!("pool capacity is >= 1 page"),
+                };
 
                 let prp_addr = prp.physical_address(0);
                 let page = prp.page_as_slice(0);
@@ -957,10 +1015,10 @@ impl Issuer {
                 [a + offset, prp_addr]
             }
         };
-        Prp {
+        Ok(Prp {
             dptr,
             _pages: prp_pages,
-        }
+        })
     }
 
     pub async fn issue_neither(
@@ -976,13 +1034,15 @@ impl Issuer {
         mut command: spec::Command,
         data: &[u8],
     ) -> Result<spec::Completion, RequestError> {
-        let mem = self.alloc.alloc_bytes(data.len()).await.map_err(|e| {
-            tracelimit::warn_ratelimited!(
-                requested_pages = e.requested,
-                max_pages = e.max,
-                "Insufficient memory to complete issue in request"
-            );
-            RequestError::TooLarge
+        let mem = self.alloc_bytes(data.len()).await.map_err(|e| {
+            if let AllocError::TooLarge(e) = &e {
+                tracelimit::warn_ratelimited!(
+                    requested_pages = e.requested,
+                    max_pages = e.max,
+                    "Insufficient memory to complete issue in request"
+                );
+            }
+            e.into_request_error()
         })?;
 
         mem.write(data);
@@ -1004,18 +1064,20 @@ impl Issuer {
         mut command: spec::Command,
         data: &mut [u8],
     ) -> Result<spec::Completion, RequestError> {
-        let mem = self.alloc.alloc_bytes(data.len()).await.map_err(|e| {
-            tracelimit::warn_ratelimited!(
-                requested_pages = e.requested,
-                max_pages = e.max,
-                "Insufficient memory to complete issue out request"
-            );
-            RequestError::TooLarge
+        let mem = self.alloc_bytes(data.len()).await.map_err(|e| {
+            if let AllocError::TooLarge(e) = &e {
+                tracelimit::warn_ratelimited!(
+                    requested_pages = e.requested,
+                    max_pages = e.max,
+                    "Insufficient memory to complete issue out request"
+                );
+            }
+            e.into_request_error()
         })?;
 
         let prp = self
             .make_prp(0, (0..mem.page_count()).map(|i| mem.physical_address(i)))
-            .await;
+            .await?;
 
         command.dptr = prp.dptr;
         let completion = self.issue_raw(command).await;
@@ -1027,6 +1089,20 @@ impl Issuer {
 struct Prp<'a> {
     dptr: [u64; 2],
     _pages: Option<ScopedPages<'a>>,
+}
+
+enum AllocError {
+    TooLarge(PageAllocationError),
+    QueueFailed,
+}
+
+impl AllocError {
+    fn into_request_error(self) -> RequestError {
+        match self {
+            AllocError::TooLarge(_) => RequestError::TooLarge,
+            AllocError::QueueFailed => queue_failed_error(),
+        }
+    }
 }
 
 #[derive(Inspect)]

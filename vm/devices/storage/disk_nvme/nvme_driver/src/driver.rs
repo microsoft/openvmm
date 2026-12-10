@@ -1592,6 +1592,15 @@ async fn handle_asynchronous_events(
     }
 }
 
+/// Waits for the next reset request. Never completes once the driver has
+/// dropped its sender, which can happen while the worker is still running.
+async fn next_reset_request(recv: &mut mesh::Receiver<ResetRequest>) -> ResetRequest {
+    match recv.next().await {
+        Some(rpc) => rpc,
+        None => std::future::pending().await,
+    }
+}
+
 /// Clears `CC.EN` and waits, bounded by `CAP.TO`, for `CSTS.RDY` to clear.
 async fn disable_controller<D: DeviceBacking>(
     registers: &DeviceRegisters<D>,
@@ -1654,6 +1663,25 @@ fn program_admin_queue<D: DeviceBacking>(
 fn granted_io_queue_counts(dw0: u32) -> (u32, u32) {
     let dw0 = spec::Cdw11FeatureNumberOfQueues::from(dw0);
     (u32::from(dw0.nsq_z()) + 1, u32::from(dw0.ncq_z()) + 1)
+}
+
+#[cfg(test)]
+mod next_reset_request_tests {
+    use super::ResetRequest;
+    use super::next_reset_request;
+
+    /// The driver can drop the reset sender, for example when it is dropped
+    /// with controller reset disabled, while the worker still runs. Waiting
+    /// for a reset request must then stay pending rather than panic.
+    #[pal_async::async_test]
+    async fn closed_channel_stays_pending() {
+        let (send, mut recv) = mesh::channel::<ResetRequest>();
+        drop(send);
+        let mut next = std::pin::pin!(next_reset_request(&mut recv));
+        for _ in 0..2 {
+            assert!(futures::poll!(next.as_mut()).is_pending());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1761,17 +1789,20 @@ impl<D: DeviceBacking> AsyncRun<WorkerState> for DriverWorkerTask<D> {
     ) -> Result<(), task_control::Cancelled> {
         loop {
             let event = stop
-                .until_stopped(futures::future::select(
-                    self.reset_recv.select_next_some(),
-                    self.recv.next(),
-                ))
+                .until_stopped(async {
+                    let reset = std::pin::pin!(next_reset_request(&mut self.reset_recv));
+                    match futures::future::select(reset, self.recv.next()).await {
+                        Either::Left((rpc, _)) => Either::Left(rpc),
+                        Either::Right((cmd, _)) => Either::Right(cmd),
+                    }
+                })
                 .await?;
             let cmd = match event {
-                Either::Left((rpc, _)) => {
+                Either::Left(rpc) => {
                     self.handle_reset_request(state, rpc).await;
                     continue;
                 }
-                Either::Right((cmd, _)) => cmd,
+                Either::Right(cmd) => cmd,
             };
             match cmd {
                 Some(NvmeWorkerRequest::CreateIssuer(rpc)) => {
@@ -1825,14 +1856,18 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
     ) -> Option<T> {
         let mut fut = std::pin::pin!(fut);
         loop {
-            match futures::future::select(fut.as_mut(), self.reset_recv.select_next_some()).await {
+            let rpc = match futures::future::select(
+                fut.as_mut(),
+                std::pin::pin!(next_reset_request(&mut self.reset_recv)),
+            )
+            .await
+            {
                 Either::Left((r, _)) => return Some(r),
-                Either::Right((rpc, _)) => {
-                    self.handle_reset_request(state, rpc).await;
-                    if self.controller_reset.state == ControllerState::Failed {
-                        return None;
-                    }
-                }
+                Either::Right((rpc, _)) => rpc,
+            };
+            self.handle_reset_request(state, rpc).await;
+            if self.controller_reset.state == ControllerState::Failed {
+                return None;
             }
         }
     }
