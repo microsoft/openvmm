@@ -193,6 +193,16 @@ struct Vport {
     serial_no: u32,
 }
 
+impl Vport {
+    async fn stop(&mut self) {
+        if self.task.has_state() {
+            self.task.stop().await;
+            drop(self.task.remove());
+            self.endpoint.stop().await;
+        }
+    }
+}
+
 impl InspectMut for Vport {
     fn inspect_mut(&mut self, req: inspect::Request<'_>) {
         req.respond()
@@ -235,6 +245,12 @@ impl BasicNic {
             .collect();
 
         Self { vports, config }
+    }
+
+    pub async fn teardown(&mut self) {
+        for vport in &mut self.vports {
+            vport.stop().await;
+        }
     }
 
     pub async fn handle_req(
@@ -377,12 +393,8 @@ impl BasicNic {
                     .context("invalid vport")?;
 
                 match req.rx_enable {
-                    Tristate::FALSE if vport.task.is_running() => {
-                        vport.task.stop().await;
-                        vport.task.remove();
-                        vport.endpoint.stop().await;
-                    }
-                    Tristate::TRUE if !vport.task.is_running() => {
+                    Tristate::FALSE => vport.stop().await,
+                    Tristate::TRUE if !vport.task.has_state() => {
                         if let (Some((sq_id, sq_cq_id)), Some((rq_id, rq_cq_id))) =
                             (vport.queue_cfg.tx, vport.queue_cfg.rx)
                         {
