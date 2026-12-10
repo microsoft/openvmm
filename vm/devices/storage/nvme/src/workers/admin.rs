@@ -28,6 +28,7 @@ use disk_backend::Disk;
 use futures::FutureExt;
 use futures::SinkExt;
 use futures::StreamExt;
+use futures::future::join_all;
 use futures_concurrency::future::Race;
 use guestmem::GuestMemory;
 use guid::Guid;
@@ -249,16 +250,31 @@ impl AdminState {
         state
     }
 
-    /// Stops all submission queues and drains them of any pending IO.
+    /// Stops all I/O workers, then drains their pending I/O concurrently.
     ///
     /// This future may be dropped and reissued.
     pub async fn drain(&mut self) {
         for cq in &mut self.io_cqs {
             cq.task.stop().await;
-            if let Some(state) = cq.task.state_mut() {
-                state.drain().await;
+        }
+        // I/O on one queue can hold a backend lock needed by another queue.
+        join_all(
+            self.io_cqs
+                .iter_mut()
+                .filter_map(|cq| cq.task.state_mut())
+                .map(IoState::drain),
+        )
+        .await;
+        for cq in &mut self.io_cqs {
+            if cq.task.has_state() {
                 cq.task.remove();
             }
+        }
+    }
+
+    pub async fn stop_namespace_notifiers(&mut self) {
+        for task in std::mem::take(&mut self.poll_namespace_change).into_values() {
+            task.cancel().await;
         }
     }
 
@@ -410,6 +426,9 @@ pub enum AddNamespaceError {
     /// subsystem (see the `NN` field of Identify Controller).
     #[error("namespace id {0} is out of range (must be 1..={MAX_NSID})")]
     OutOfRange(u32),
+    /// The namespace RPC did not complete.
+    #[error("NVMe controller is no longer available")]
+    ControllerStopped(#[source] mesh::rpc::RpcError),
 }
 
 impl AdminHandler {
