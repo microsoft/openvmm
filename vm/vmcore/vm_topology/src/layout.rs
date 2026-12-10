@@ -546,7 +546,7 @@ impl<'a> LayoutBuilder<'a> {
     ///
     /// The window starts after preceding RAM requests and is skipped over by
     /// subsequent RAM and high-MMIO allocations.
-    pub fn ram_window(
+    pub fn contiguous_ram(
         &mut self,
         tag: impl Into<Arc<str>>,
         target: &'a mut MemoryRange,
@@ -924,7 +924,7 @@ mod tests {
         let mut second_boot = Vec::new();
         let mut high_mmio = MemoryRange::EMPTY;
         builder.ram("node0-boot", &mut first_boot, GIB, GIB);
-        builder.ram_window("node0-growth", &mut first_growth, 2 * GIB, GIB);
+        builder.contiguous_ram("node0-growth", &mut first_growth, 2 * GIB, GIB);
         builder.ram("node1-boot", &mut second_boot, GIB, GIB);
         builder.request("mmio", &mut high_mmio, GIB, GIB, Placement::Mmio64);
         builder.allocate().unwrap();

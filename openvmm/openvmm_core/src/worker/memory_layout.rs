@@ -414,7 +414,7 @@ pub(super) fn resolve_memory_layout(
             builder.ram(format!("ram{vnode}"), ram_ranges, ram_size, ram_alignment);
         }
         if let Some(window) = hotplug_by_node[vnode] {
-            builder.ram_window(
+            builder.contiguous_ram(
                 format!("hotplug-ram{vnode}"),
                 &mut growth.range,
                 window.size,
