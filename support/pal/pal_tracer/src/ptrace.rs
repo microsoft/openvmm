@@ -121,6 +121,13 @@ pub struct TracedChild {
     completion: Option<async_channel::Receiver<io::Result<ExitStatus>>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildState {
+    Untraced,
+    Traced,
+    Reaped,
+}
+
 impl TracedChild {
     /// Starts a dedicated ptrace thread before the child begins executing.
     pub fn start(
@@ -137,19 +144,32 @@ impl TracedChild {
         let spawned = std::thread::Builder::new()
             .name(format!("ptrace-{process_name}-{child_pid}"))
             .spawn(move || {
-                let result = trace_process(child_pid, &process_name, &config);
-                let _ = send.send_blocking(result);
+                let mut child_state = ChildState::Untraced;
+                let mut tracing_result =
+                    trace_process(child_pid, &process_name, &config, &mut child_state);
+                if let Err(error) = &tracing_result {
+                    if let Err(worker_cleanup_error) =
+                        reap_child_on_trace_failure(child_pid, child_state)
+                    {
+                        tracing_result = Err(io::Error::other(format!(
+                            "{error}; worker cleanup also failed: {worker_cleanup_error}"
+                        )));
+                    }
+                }
+                let _ = send.send_blocking(tracing_result);
             });
 
-        if let Err(spawn_error) = spawned {
-            if let Err(cleanup_error) = reap_child_on_trace_failure(child_pid, false) {
+        if let Err(tracing_thread_spawn_error) = spawned {
+            if let Err(worker_cleanup_error) =
+                reap_child_on_trace_failure(child_pid, ChildState::Untraced)
+            {
                 return Err(io::Error::other(format!(
-                    "failed to create tracing thread: {spawn_error}; \
-                     worker cleanup also failed: {cleanup_error}"
+                    "failed to create tracing thread: {tracing_thread_spawn_error}; \
+                     worker cleanup also failed: {worker_cleanup_error}"
                 )));
             }
 
-            return Err(spawn_error);
+            return Err(tracing_thread_spawn_error);
         }
 
         Ok(Self {
@@ -158,7 +178,7 @@ impl TracedChild {
         })
     }
 
-    /// Waits for the root child process and its tracer to finish.
+    /// Waits for the worker process and its tracer to finish.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         self.completion
             .take()
@@ -187,46 +207,28 @@ fn trace_process(
     child_pid: i32,
     process_name: &str,
     config: &TraceConfig,
+    child_state: &mut ChildState,
 ) -> io::Result<ExitStatus> {
-    let mut child_reaped = false;
+    fs_err::create_dir_all(&config.output_dir)?;
 
-    let initialization: io::Result<_> = (|| {
-        fs_err::create_dir_all(&config.output_dir)?;
+    let trace_path = config.output_dir.join(format!(
+        "{}-{}.{child_pid}.jsonl",
+        sanitize_name(&config.file_prefix),
+        sanitize_name(process_name)
+    ));
 
-        let trace_path = config.output_dir.join(format!(
-            "{}-{}.{child_pid}.jsonl",
-            sanitize_name(&config.file_prefix),
-            sanitize_name(process_name)
-        ));
+    // Batch writes so a slow output filesystem cannot stall a traced task at
+    // every syscall stop. The buffer is flushed when it fills and at exit.
+    let mut output = BufWriter::with_capacity(TRACE_BUFFER_CAPACITY, File::create(&trace_path)?);
 
-        // Batch writes so a slow output filesystem cannot stall a traced task at
-        // every syscall stop. The buffer is flushed when it fills and at exit.
-        let output = BufWriter::with_capacity(TRACE_BUFFER_CAPACITY, File::create(&trace_path)?);
-
-        wait_for_initial_stop(child_pid, &mut child_reaped)?;
-        ptrace(
-            libc::PTRACE_SEIZE as _,
-            child_pid,
-            0,
-            trace_options() as usize,
-        )?;
-
-        // Attachment succeeded; the cleanup scope ends here.
-        Ok(output)
-    })();
-
-    let mut output = match initialization {
-        Ok(initialized) => initialized,
-        Err(error) => {
-            if let Err(cleanup_error) = reap_child_on_trace_failure(child_pid, child_reaped) {
-                return Err(io::Error::other(format!(
-                    "{error}; worker cleanup also failed: {cleanup_error}"
-                )));
-            }
-
-            return Err(error);
-        }
-    };
+    wait_for_initial_stop(child_pid, child_state)?;
+    ptrace(
+        libc::PTRACE_SEIZE as _,
+        child_pid,
+        0,
+        trace_options() as usize,
+    )?;
+    *child_state = ChildState::Traced;
 
     let initial_cwd = fd_target(child_pid, libc::AT_FDCWD as u64);
 
@@ -244,7 +246,7 @@ fn trace_process(
         }),
     )?;
 
-    // ptrace reports stops for every followed thread and descendant through
+    // ptrace reports stops for all followed threads and children through
     // one wait queue. The optional value tracks whether that task is between a
     // selected syscall's entry and exit stops.
     let mut tasks = HashMap::<i32, Option<PendingSyscall>>::new();
@@ -258,6 +260,9 @@ fn trace_process(
         })?;
 
         if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+            if tid == child_pid {
+                *child_state = ChildState::Reaped;
+            }
             write_event(
                 &mut output,
                 json!({
@@ -302,7 +307,7 @@ fn trace_process(
     }
 }
 
-fn wait_for_initial_stop(pid: i32, child_reaped: &mut bool) -> io::Result<()> {
+fn wait_for_initial_stop(pid: i32, child_state: &mut ChildState) -> io::Result<()> {
     let status = loop {
         let mut status = 0;
         // SAFETY: status is writable.
@@ -314,7 +319,7 @@ fn wait_for_initial_stop(pid: i32, child_reaped: &mut bool) -> io::Result<()> {
     };
 
     if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-        *child_reaped = true;
+        *child_state = ChildState::Reaped;
     }
 
     if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGSTOP {
@@ -326,8 +331,8 @@ fn wait_for_initial_stop(pid: i32, child_reaped: &mut bool) -> io::Result<()> {
     Ok(())
 }
 
-fn reap_child_on_trace_failure(child_pid: i32, child_reaped: bool) -> io::Result<()> {
-    if child_reaped {
+fn reap_child_on_trace_failure(child_pid: i32, child_state: ChildState) -> io::Result<()> {
+    if child_state == ChildState::Reaped {
         return Ok(());
     }
 
@@ -344,11 +349,47 @@ fn reap_child_on_trace_failure(child_pid: i32, child_reaped: bool) -> io::Result
         }
     }
 
+    let (wait_pid, options) = if child_state == ChildState::Traced {
+        // The traced worker may have child threads or child processes.
+        // Wait for them as well as the main worker thread (child_pid).
+        (-1, libc::__WALL | libc::__WNOTHREAD)
+    } else {
+        // Attachment never succeeded, so only reap the worker we spawned.
+        (child_pid, 0)
+    };
+
+    // Cleans up the process tree rooted at the worker's main thread (child_pid).
+    // Send SIGKILL to terminate the main thread, then repeatedly call
+    // waitpid() to collect its children's termination statuses. If a child
+    // is reported stopped, send SIGKILL and attempt PTRACE_CONT so it
+    // can finish terminating. Waiting exclusively for child_pid could hang:
+    // a child may be paused at a ptrace exit stop, while Linux delays
+    // reporting the main thread's final termination until the children
+    // exit. Cleanup finishes when it collects the main thread's status.
     loop {
         let mut status = 0;
-        // SAFETY: status is writable; flags=0 waits for this untraced child's exit.
-        match syscall_result(unsafe { libc::waitpid(child_pid, &mut status, 0) }) {
-            Ok(_) => return Ok(()),
+        // SAFETY: status is writable, and the wait scope contains only owned children.
+        match syscall_result(unsafe { libc::waitpid(wait_pid, &mut status, options) }) {
+            Ok(tid) if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) => {
+                // waitpid reports the worker's main thread (child_pid) as exited
+                // only after its other threads exit. Keep waiting if we reaped
+                // a different task.
+                if tid == child_pid {
+                    return Ok(());
+                }
+            }
+            Ok(tid) if libc::WIFSTOPPED(status) => {
+                // Send SIGKILL, then resume the stopped task so it can finish
+                // terminating. If it has already died, resume_cont ignores ESRCH.
+                // SAFETY: tid identifies a stopped task owned by this tracer.
+                if let Err(error) = syscall_result(unsafe { libc::kill(tid, libc::SIGKILL) }) {
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(error);
+                    }
+                }
+                resume_cont(tid, 0)?;
+            }
+            Ok(_) => {}
             // A signal interrupted the wait; retry instead of abandoning cleanup.
             Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
             // No child with this PID remains for our process to wait for.
@@ -1575,6 +1616,77 @@ mod tests {
     }
 
     #[test]
+    fn tracing_output_failure_reaps_worker() {
+        let mut unrelated = pal::unix::process::Builder::new("/usr/bin/true")
+            .spawn()
+            .unwrap();
+        let mut pollfd = libc::pollfd {
+            fd: unrelated.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Keep another exited child waitable to detect cross-worker reaping.
+        // SAFETY: pollfd contains this test's valid child pidfd.
+        assert_eq!(unsafe { libc::poll(&mut pollfd, 1, 5000) }, 1);
+        assert_ne!(pollfd.revents & libc::POLLIN, 0);
+
+        let test_exe = std::env::current_exe().unwrap();
+        let openat = BTreeMap::from([(libc::SYS_openat, "openat".to_string())]);
+        for (program, args, syscalls) in [
+            ("/usr/bin/true", Vec::new(), BTreeMap::new()),
+            (
+                "/bin/sh",
+                vec!["-c", "/bin/sh -c 'while :; do : < /dev/null; done' & wait"],
+                openat.clone(),
+            ),
+            (
+                test_exe.to_str().unwrap(),
+                vec![
+                    "--ignored",
+                    "--exact",
+                    "ptrace::tests::helper_tracing_output_failure",
+                ],
+                openat,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = TraceConfig::new(dir.path().to_path_buf(), "worker", syscalls);
+            let mut command = pal::unix::process::Builder::new(program);
+            command
+                .args(args)
+                .set_trace_seccomp_filter(build_seccomp_filter(&config).unwrap());
+            let child = command.spawn().unwrap();
+            let child_pid = child.id();
+            let pidfd = child.as_fd().try_clone_to_owned().unwrap();
+            std::os::unix::fs::symlink(
+                "/dev/full",
+                dir.path()
+                    .join(format!("worker-test-worker.{child_pid}.jsonl")),
+            )
+            .unwrap();
+
+            let mut traced = TracedChild::start(child, "test-worker", config).unwrap();
+            let result = futures::executor::block_on(traced.wait());
+
+            assert_worker_reaped(child_pid, pidfd.as_fd());
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        }
+        assert!(unrelated.wait().unwrap().success());
+    }
+
+    #[test]
+    #[ignore]
+    fn helper_tracing_output_failure() {
+        std::thread::spawn(|| {
+            loop {
+                drop(File::open("/dev/null").unwrap());
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn initialization_failure_reaps_worker() {
         for fail_file_creation in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -1624,6 +1736,200 @@ mod tests {
     }
 
     #[test]
+    fn worker_exit_before_attachment_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = TraceConfig::new(dir.path().to_path_buf(), "worker", BTreeMap::new());
+        let mut command = pal::unix::process::Builder::new("/usr/bin/true");
+        command.set_trace_seccomp_filter(build_seccomp_filter(&config).unwrap());
+        let child = command.spawn().unwrap();
+        let child_pid = child.id();
+        let pidfd = child.as_fd().try_clone_to_owned().unwrap();
+        // SAFETY: child_pid is this test's unreaped worker.
+        syscall_result(unsafe { libc::kill(child_pid, libc::SIGKILL) }).unwrap();
+        let mut pollfd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pollfd contains this test's valid child pidfd.
+        assert_eq!(unsafe { libc::poll(&mut pollfd, 1, 5000) }, 1);
+        assert_ne!(pollfd.revents & libc::POLLIN, 0);
+
+        let mut traced = TracedChild::start(child, "test-worker", config).unwrap();
+        let result = futures::executor::block_on(traced.wait());
+
+        assert_worker_reaped(child_pid, pidfd.as_fd());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("did not stop before exec")
+        );
+    }
+
+    #[test]
+    fn tracing_syscall_failure_reaps_worker() {
+        for (syscall, argument, value) in [
+            (libc::SYS_ptrace, 0, libc::PTRACE_SEIZE as u64),
+            (libc::SYS_ptrace, 0, PTRACE_GET_SYSCALL_INFO as u64),
+            (libc::SYS_ptrace, 0, libc::PTRACE_GETEVENTMSG as u64),
+            (libc::SYS_ptrace, 0, libc::PTRACE_SYSCALL as u64),
+            (libc::SYS_kill, 1, libc::SIGCONT as u64),
+        ] {
+            std::thread::spawn(move || {
+                let rule = seccompiler::SeccompRule::new(vec![
+                    seccompiler::SeccompCondition::new(
+                        argument,
+                        seccompiler::SeccompCmpArgLen::Dword,
+                        seccompiler::SeccompCmpOp::Eq,
+                        value,
+                    )
+                    .unwrap(),
+                ])
+                .unwrap();
+                let filter: seccompiler::BpfProgram = SeccompFilter::new(
+                    BTreeMap::from([(syscall, vec![rule])]),
+                    SeccompAction::Allow,
+                    SeccompAction::Errno(libc::EPERM as u32),
+                    target_arch(),
+                )
+                .unwrap()
+                .try_into()
+                .unwrap();
+                // The filter affects only this disposable thread and its children.
+                seccompiler::apply_filter(&filter).unwrap();
+
+                let dir = tempfile::tempdir().unwrap();
+                let config = TraceConfig::new(
+                    dir.path().to_path_buf(),
+                    "worker",
+                    BTreeMap::from([(libc::SYS_openat, "openat".to_string())]),
+                );
+                let mut command = pal::unix::process::Builder::new("/bin/sh");
+                command
+                    .args(["-c", "/usr/bin/true & wait"])
+                    .set_trace_seccomp_filter(build_seccomp_filter(&config).unwrap());
+                let child = command.spawn().unwrap();
+                let child_pid = child.id();
+                let pidfd = child.as_fd().try_clone_to_owned().unwrap();
+                let mut traced = TracedChild::start(child, "test-worker", config).unwrap();
+                let result = futures::executor::block_on(traced.wait());
+
+                assert_worker_reaped(child_pid, pidfd.as_fd());
+                assert_eq!(
+                    result.unwrap_err().raw_os_error(),
+                    Some(libc::EPERM),
+                    "blocked syscall {syscall}, argument {argument} = {value}"
+                );
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn tracing_thread_creation_failure_reaps_worker() {
+        std::thread::spawn(|| {
+            let filter: seccompiler::BpfProgram = SeccompFilter::new(
+                BTreeMap::from([
+                    (libc::SYS_clone, Vec::new()),
+                    (libc::SYS_clone3, Vec::new()),
+                ]),
+                SeccompAction::Allow,
+                SeccompAction::Errno(libc::EAGAIN as u32),
+                target_arch(),
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let config = TraceConfig::new(dir.path().to_path_buf(), "worker", BTreeMap::new());
+            let mut command = pal::unix::process::Builder::new("/usr/bin/true");
+            command.set_trace_seccomp_filter(build_seccomp_filter(&config).unwrap());
+            let child = command.spawn().unwrap();
+            let child_pid = child.id();
+            let pidfd = child.as_fd().try_clone_to_owned().unwrap();
+            seccompiler::apply_filter(&filter).unwrap();
+
+            let error = TracedChild::start(child, "test-worker", config)
+                .err()
+                .expect("tracing thread creation unexpectedly succeeded");
+
+            assert_worker_reaped(child_pid, pidfd.as_fd());
+            assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn cleanup_failure_preserves_tracing_error() {
+        std::thread::spawn(|| {
+            let rule = seccompiler::SeccompRule::new(vec![
+                seccompiler::SeccompCondition::new(
+                    1,
+                    seccompiler::SeccompCmpArgLen::Dword,
+                    seccompiler::SeccompCmpOp::Eq,
+                    libc::SIGKILL as u64,
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+            let filter: seccompiler::BpfProgram = SeccompFilter::new(
+                BTreeMap::from([(libc::SYS_kill, vec![rule])]),
+                SeccompAction::Allow,
+                SeccompAction::Errno(libc::EPERM as u32),
+                target_arch(),
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+            seccompiler::apply_filter(&filter).unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let config = TraceConfig::new(
+                dir.path().to_path_buf(),
+                "worker",
+                BTreeMap::from([(libc::SYS_openat, "openat".to_string())]),
+            );
+            let mut command = pal::unix::process::Builder::new("/bin/sh");
+            command
+                .args(["-c", "while :; do : < /dev/null; done"])
+                .set_trace_seccomp_filter(build_seccomp_filter(&config).unwrap());
+            let child = command.spawn().unwrap();
+            let child_pid = child.id();
+            let pidfd = child.as_fd().try_clone_to_owned().unwrap();
+            std::os::unix::fs::symlink(
+                "/dev/full",
+                dir.path()
+                    .join(format!("worker-test-worker.{child_pid}.jsonl")),
+            )
+            .unwrap();
+            let mut traced = TracedChild::start(child, "test-worker", config).unwrap();
+            let error = futures::executor::block_on(traced.wait()).unwrap_err();
+
+            let mut pollfd = libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // EXITKILL terminates the worker after explicit cleanup was denied.
+            // SAFETY: pollfd contains this test's valid child pidfd.
+            assert_eq!(unsafe { libc::poll(&mut pollfd, 1, 5000) }, 1);
+            assert_ne!(pollfd.revents & libc::POLLIN, 0);
+            assert_eq!(traced._child.wait().unwrap().signal(), Some(libc::SIGKILL));
+
+            let message = error.to_string();
+            assert!(message.contains("worker cleanup also failed"));
+            for errno in [libc::ENOSPC, libc::EPERM] {
+                assert!(message.contains(&io::Error::from_raw_os_error(errno).to_string()));
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn cleanup_before_tracer_start_reaps_worker() {
         let dir = tempfile::tempdir().unwrap();
         let config = TraceConfig::new(dir.path().to_path_buf(), "worker", BTreeMap::new());
@@ -1633,7 +1939,7 @@ mod tests {
         let child = command.spawn().unwrap();
         let child_pid = child.id();
 
-        reap_child_on_trace_failure(child_pid, false).unwrap();
+        reap_child_on_trace_failure(child_pid, ChildState::Untraced).unwrap();
 
         assert_worker_reaped(child_pid, child.as_fd());
     }
