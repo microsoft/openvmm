@@ -21,6 +21,14 @@
 //! The regions and their mappings are maintained by the region manager
 //! (`RegionManager`). Its job is to determine the currently active set of
 //! mappings, which it sends to the mapping manager (`MappingManager`).
+//! RAM reclaim lets the host discard the pages backing an unplugged range
+//! without removing that range from the guest address space. When enabled via
+//! [`GuestMemoryBuilder::ram_reclaim`], all ordinary RAM, including boot RAM,
+//! is reclaimable in units of the configured plug granule; device mappings
+//! are not. The region manager resolves a GPA range to its underlying
+//! allocations and owns the plug state. Enabling a region installs
+//! its current state with the mapping; hiding it removes the view, not that
+//! state. Device-specific address limits belong to the caller.
 //!
 //! The mapping manager tracks the virtual address space mappers (`VaMapper`),
 //! which are used to maintain a linear virtual address space for guest memory
@@ -38,31 +46,25 @@
 //! about the individual mappings but instead just reference the linear virtual
 //! address space maintained by a VA mapper.
 //!
-//! Currently, there are some holes in this implementation:
+//! Unplug returns busy for a long-lived pin, then drains cached readers before
+//! discarding backing. On Linux the VA stays writable; an ordinary access by
+//! a non-cooperating guest can repopulate the pages.
 //!
-//! * Guest VSM (multiple VTLs) is not supported. There is some basic support
-//!   for mapping memory into both a VTL0 and a VTL2 partition, and for mapping
-//!   a VTL0 alias map into VTL2, but there is no support for page protections
-//!   or per-VTL [`GuestMemory`](guestmem::GuestMemory) objects.
+//! TODO: Define which device mappings and legacy x86 PAM-controlled RAM regions
+//! may be page-locked. Remapping a device or changing RAM visibility can change
+//! the backing or permissions at a locked VA. Draining cached readers does not
+//! protect that pointer. Either guarantee a stable mapping for the lock or
+//! refuse a conflicting operation; do not wait for a potentially lifelong pin.
 //!
-//!   Supporting this could be implemented via separate VA spaces for VTL0 and
-//!   VTL2 memory. However, eventually we will use the hypervisor's
-//!   implementation of a combined partition for VTL0 and VTL2 (and VTL1), which
-//!   will require handling this very differently.
+//! Guest VSM (multiple VTLs) is not supported. There is some basic support
+//! for mapping memory into both a VTL0 and a VTL2 partition, and for mapping
+//! a VTL0 alias map into VTL2, but there is no support for page protections
+//! or per-VTL [`GuestMemory`](guestmem::GuestMemory) objects.
 //!
-//! * There is no support for locking memory. We obviously have to "support"
-//!   this because the lock APIs exist on `GuestMemory`, but currently we can
-//!   tear down mappings while they are locked. This has two side effects:
-//!
-//!   1. We can segfault in normal Rust code if the guest does something to
-//!      unmap some memory that is locked. E.g., it can cause us to segfault in
-//!      vmbus code accessing a ring buffer. This is not a memory safety issue
-//!      but it is certainly undesirable.
-//!
-//!   2. The guest might be able to access or mutate memory after the VMM has
-//!      torn it down, e.g. by issuing a storage IO to it concurrently with
-//!      unmapping it. The exact implications of this are not easy to reason
-//!      about.
+//! Supporting this could be implemented via separate VA spaces for VTL0 and
+//! VTL2 memory. However, eventually we will use the hypervisor's
+//! implementation of a combined partition for VTL0 and VTL2 (and VTL1), which
+//! will require handling this very differently.
 
 mod mapping_manager;
 mod memory_manager;
@@ -90,6 +92,7 @@ mod sys {
 /// On Unix, this is an empty (uninhabitable) enum.
 pub type RemoteProcess = sys::RemoteProcess;
 
+pub use mapping_manager::FileMappingMode;
 pub use mapping_manager::Mappable;
 pub use memory_manager::DeviceMemoryMapper;
 pub use memory_manager::GuestMemoryBuilder;
@@ -101,6 +104,9 @@ pub use memory_manager::RamBackingRequest;
 pub use memory_manager::RamVisibility;
 pub use memory_manager::RamVisibilityControl;
 pub use memory_manager::SharedMemoryBacking;
+pub use memory_manager::dynamic_ram::DynamicRamClient;
+pub use memory_manager::dynamic_ram::RamError;
+pub use memory_manager::dynamic_ram::RamRangeState;
 pub use region_manager::DmaMapRequest;
 pub use region_manager::DmaMapperClient;
 pub use region_manager::DmaMapperHandle;

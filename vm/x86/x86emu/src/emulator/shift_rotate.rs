@@ -28,8 +28,8 @@ impl<T: Cpu> Emulator<'_, T> {
     ) -> Result<(), InternalError<T::Error>> {
         let value = self.op_value(instr, 0, ReadKind::ReadModifyWrite).await?;
         let shift = 64 - instr.memory_size().size() * 8;
-        let left = ((value as i64) << shift) >> shift;
-        self.shift::<SarOp>(instr, left as u64, 1).await
+        let left = (value.cast_signed() << shift) >> shift;
+        self.shift::<SarOp>(instr, left.cast_unsigned(), 1).await
     }
 
     // shld rm, r, imm/cl
@@ -148,7 +148,7 @@ impl ShiftingOp for SarOp {
     const ZERO_SHIFT_UPDATES_CARRY: bool = false;
     const MASKED_COUNT_UPDATES_OF: bool = false;
     fn op(left: u64, _right: u64, count: u32, _flags: RFlags, _operand_bit_size: u32) -> u64 {
-        ((left as i64) >> count) as u64
+        (left.cast_signed() >> count).cast_unsigned()
     }
 
     fn mod_count(masked_count: u32, _operand_bit_size: u32) -> u32 {
@@ -410,7 +410,7 @@ fn rox_mod_count(masked_count: u32, operand_bit_size: u32) -> u32 {
 /// Truncates and sign-extends the result to the correct operand size
 fn sign_extend(value: u64, operand_bit_size: u32) -> u64 {
     let sign_shift = 64 - operand_bit_size;
-    (((value as i64) << sign_shift) >> sign_shift) as u64
+    ((value.cast_signed() << sign_shift) >> sign_shift).cast_unsigned()
 }
 
 /// Adjusts the count for shift instructions

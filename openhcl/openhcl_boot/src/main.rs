@@ -62,7 +62,8 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("kernel command line is too long")]
 struct CommandLineTooLong;
 
 impl From<core::fmt::Error> for CommandLineTooLong {
@@ -330,7 +331,7 @@ fn shim_parameters(shim_params_raw_offset: isize) -> ShimParams {
         static __ehdr_start: u8;
     }
 
-    let shim_base = core::ptr::addr_of!(__ehdr_start) as usize;
+    let shim_base = (&raw const __ehdr_start) as usize;
 
     // SAFETY: The host is required to relocate everything by the same bias, so
     //         the shim parameters should be at the build time specified offset
@@ -384,9 +385,10 @@ mod x86_boot {
         Ok(())
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, thiserror::Error)]
     pub enum BuildE820MapError {
         /// Out of e820 entries.
+        #[error("out of e820 entries")]
         OutOfE820Entries,
     }
 
@@ -1412,7 +1414,7 @@ mod test {
                 .allocate(
                     None,
                     ONE_MB,
-                    if i % 2 == 0 {
+                    if i.is_multiple_of(2) {
                         AllocationType::GpaPool
                     } else {
                         AllocationType::SidecarNode

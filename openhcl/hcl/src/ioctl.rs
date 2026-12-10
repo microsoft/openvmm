@@ -1034,7 +1034,13 @@ impl MshvHvcall {
             } else {
                 if call_object.control.rep_count() == 0 {
                     // For non-rep hypercalls, the elements processed field should be 0.
-                    assert_eq!(call_object.status.elements_processed(), 0);
+                    assert_eq!(
+                        call_object.status.elements_processed(),
+                        0,
+                        "inconsistent non-rep hypercall output: code={:?}, result={:?}",
+                        HypercallCode(call_object.control.code()),
+                        call_object.status.result(),
+                    );
                 } else {
                     // Hardware isolated VMs cannot trust output from the hypervisor, but check for
                     // consistency between the number of elements processed and the expected count. A
@@ -1045,7 +1051,12 @@ impl MshvHvcall {
                                 == call_object.status.elements_processed())
                             || (call_object.status.result().is_err()
                                 && call_object.control.rep_count()
-                                    > call_object.status.elements_processed())
+                                    > call_object.status.elements_processed()),
+                        "inconsistent rep hypercall output: code={:?}, result={:?}, rep_count={}, elements_processed={}",
+                        HypercallCode(call_object.control.code()),
+                        call_object.status.result(),
+                        call_object.control.rep_count(),
+                        call_object.status.elements_processed(),
                     );
                 }
 
@@ -1424,6 +1435,36 @@ impl MshvHvcall {
             Ok(output.report)
         } else {
             Err(status.result().unwrap_err())
+        }
+    }
+
+    /// Asks the vTSM (virtual TSM) to authorize, or with `authorize` false to
+    /// unauthorize, DMA for the device the host assigned with
+    /// `logical_device_id`, on a VBS-isolated partition. The hypervisor denies
+    /// DMA from every device assigned to the partition until it's authorized.
+    ///
+    /// [`HypercallCode::HvCallVbsVmCallAuthorizeDeviceIo`] must be allowed.
+    pub fn authorize_device_io(
+        &self,
+        logical_device_id: u64,
+        authorize: bool,
+    ) -> Result<(), HvError> {
+        let input = hvdef::hypercall::VbsVmCallAuthorizeDeviceIo {
+            logical_device_id,
+            authorize: authorize.into(),
+            reserved: [0; 7],
+        };
+
+        // SAFETY: The input is the correct type for this hypercall, which has
+        //         no output.
+        unsafe {
+            self.hvcall(
+                HypercallCode::HvCallVbsVmCallAuthorizeDeviceIo,
+                &input,
+                &mut (),
+            )
+            .expect("submitting hypercall should not fail")
+            .result()
         }
     }
 }
@@ -2062,10 +2103,11 @@ impl Hcl {
         // SAFETY: The run page is guaranteed to be mapped and valid.
         // While the exit message might not be filled in yet we're only computing its address.
         let intercept_message = unsafe {
-            &*sidecar.as_ref().map_or(
-                std::ptr::addr_of!((*vp.run.as_ptr()).exit_message).cast(),
-                |s| s.intercept_message().cast(),
-            )
+            &*sidecar
+                .as_ref()
+                .map_or((&raw const (*vp.run.as_ptr()).exit_message).cast(), |s| {
+                    s.intercept_message().cast()
+                })
         };
 
         Ok(ProcessorRunner {
