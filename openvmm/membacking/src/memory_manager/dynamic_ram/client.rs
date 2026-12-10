@@ -5,6 +5,7 @@
 
 use crate::region_manager::RegionManagerClient;
 use inspect::Inspect;
+use memory_range::MemoryRange;
 use mesh::MeshPayload;
 use mesh::error::RemoteError;
 use mesh::rpc::Rpc;
@@ -55,6 +56,7 @@ pub(crate) enum Change {
 #[derive(MeshPayload)]
 pub(crate) enum RamRequest {
     Inspect(inspect::Deferred),
+    InspectRange(MemoryRange, inspect::Deferred),
     Change(Rpc<(u64, u64, Change), Result<(), RamError>>),
     PluggedSize(Rpc<(u64, u64), Result<u64, RamError>>),
     Reset(Rpc<(), Result<(), RamError>>),
@@ -78,6 +80,10 @@ pub struct DynamicRamClient {
 struct RamControl(RegionManagerClient);
 
 impl DynamicRamClient {
+    pub(super) fn inspect_range(&self, range: MemoryRange, req: inspect::Request<'_>) {
+        self.control
+            .send_rpc(RamRequest::InspectRange(range, req.defer()));
+    }
     pub(crate) fn new(granule: u64, manager: RegionManagerClient) -> Self {
         Self {
             granule,

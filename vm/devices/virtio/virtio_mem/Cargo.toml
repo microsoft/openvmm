@@ -1,0 +1,35 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "virtio_mem"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+virtio.workspace = true
+virtio_resources.workspace = true
+guestmem.workspace = true
+vmcore.workspace = true
+vm_resource.workspace = true
+task_control.workspace = true
+pal_async.workspace = true
+inspect.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+tracelimit.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+chipset_device.workspace = true
+inspect = { workspace = true, features = ["initiate"] }
+membacking.workspace = true
+memory_range.workspace = true
+mesh.workspace = true
+pal_event.workspace = true
+pci_core.workspace = true
+
+[lints]
+workspace = true

@@ -116,6 +116,32 @@ pub mod pmem {
     }
 }
 
+/// Memory hotplug over a capability resolved from the RAM owner.
+pub mod mem {
+    use mesh::MeshPayload;
+    use vm_resource::{
+        Resource, ResourceId,
+        kind::{RamControlHandleKind, VirtioDeviceHandle},
+    };
+
+    /// A fixed dynamic RAM window and its initial host target.
+    #[derive(MeshPayload)]
+    pub struct VirtioMemHandle {
+        /// Identifies manager-owned RAM, resolved when constructing the device.
+        pub memory: Resource<RamControlHandleKind>,
+        /// Valid ACPI proximity domain for the window, when advertised.
+        pub proximity_domain: Option<u16>,
+        /// Maximum number of plugged bytes, excluding any window padding.
+        pub max_plugged_size: u64,
+        /// Initial target number of plugged bytes.
+        pub requested_size: u64,
+    }
+
+    impl ResourceId<VirtioDeviceHandle> for VirtioMemHandle {
+        const ID: &'static str = "virtio-mem";
+    }
+}
+
 pub mod rng {
     use mesh::MeshPayload;
     use vm_resource::ResourceId;
