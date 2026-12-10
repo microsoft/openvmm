@@ -394,7 +394,8 @@ impl MsixEmulator {
             Self {
                 state: state.clone(),
                 pending_bits_offset,
-                pending_bits_dword_count: count.div_ceil(32),
+                // The PBA is an array of QWORDs.
+                pending_bits_dword_count: count.div_ceil(64) * 2,
             },
             MsixCapability {
                 count,
@@ -423,8 +424,9 @@ impl MsixEmulator {
             }
         } else {
             let dword = (offset - self.pending_bits_offset as u64) / 4;
-            let start = dword as usize * 32;
-            if start < state.vectors.len() {
+            if dword < self.pending_bits_dword_count as u64 {
+                // The upper dword of the last QWORD may hold no vectors.
+                let start = (dword as usize * 32).min(state.vectors.len());
                 let end = (start + 32).min(state.vectors.len());
                 let mut val = 0u32;
                 for (i, entry) in state.vectors[start..end].iter_mut().enumerate() {
@@ -681,6 +683,29 @@ mod tests {
         msix.clear_pending_bit(1);
         assert_eq!(msix.read_u32(0x400), 0x80000000);
         assert_eq!(msix.read_u32(0x404), 0x80000002);
+    }
+
+    #[test]
+    fn pba_is_sized_in_qwords() {
+        let msi_conn = MsiConnection::new();
+        for count in [1, 24, 32, 33, 64, 65, 2048] {
+            let (msix, _cap) = MsixEmulator::new(2, count, &msi_conn.target());
+            let pba = u64::from(count) * 16;
+            let end = pba + u64::from(count).div_ceil(64) * 8;
+            assert_eq!(msix.bar_len(), end, "{count} vectors");
+
+            let last = count - 1;
+            msix.set_pending_bit(last);
+            let last_dword = pba + u64::from(last / 32) * 4;
+            assert_eq!(
+                msix.read_u32(last_dword),
+                1 << (last % 32),
+                "{count} vectors"
+            );
+            if last_dword != end - 4 {
+                assert_eq!(msix.read_u32(end - 4), 0, "{count} vectors");
+            }
+        }
     }
 
     #[test]
