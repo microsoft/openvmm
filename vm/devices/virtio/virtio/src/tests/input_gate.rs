@@ -32,7 +32,7 @@ impl VirtioDevice for GateOrderDevice {
         self.events.lock().push(format!("config write {val}"));
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         _idx: u16,
         _resources: QueueResources,

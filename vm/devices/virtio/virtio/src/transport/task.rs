@@ -44,10 +44,10 @@ pub enum DeviceCommand {
     /// Reinstate negotiated features on the stopped device before sampling its revision.
     RestoreConfig(FailableRpc<Option<VirtioDeviceFeatures>, ConfigRevision>),
     SetSharedMemoryAddress(Option<u64>),
-    /// ChangeDeviceState::start() — restart queues with saved states.
-    Start(FailableRpc<StartParams, ()>),
+    /// ChangeDeviceState::start() — activate retained queues.
+    Start(Rpc<(), ()>),
     /// Restore device-private state into the stopped device.
-    Restore(FailableRpc<Option<SavedStateBlob>, ()>),
+    Restore(FailableRpc<RestoreParams, ()>),
     /// ChangeDeviceState::reset() — stop queues, reset device.
     Reset(Rpc<(), ()>),
     /// Drop the stopped backend and exit, acknowledging after destruction.
@@ -95,10 +95,16 @@ pub struct EnableParams {
     pub features: VirtioDeviceFeatures,
 }
 
-/// Parameters for the Start command.
-pub struct StartParams {
+/// Queue setup used by restore.
+pub struct QueueConfiguration {
     pub queues: Vec<(u16, QueueResources, Option<QueueState>)>,
     pub features: VirtioDeviceFeatures,
+}
+
+/// A stopped device's private state and configured queues.
+pub struct RestoreParams {
+    pub device_state: Option<SavedStateBlob>,
+    pub queues: QueueConfiguration,
 }
 
 /// Transport-side state machine tracking in-flight device operations.
@@ -210,14 +216,12 @@ struct DeviceTask {
     /// Per queue, whether it started since the last stop, and so has progress
     /// for the next stop to report.
     started: Vec<bool>,
-    /// Per queue, the progress of a started queue that a failed start stopped
-    /// again, which the next stop reports instead of stopping the queue.
-    stopped_progress: Vec<Option<QueueState>>,
+    configured: Vec<bool>,
 }
 
 impl DeviceTask {
-    /// Starts one queue and records whether it started.
-    async fn start_queue(
+    /// Configures one queue without activating it.
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -228,11 +232,11 @@ impl DeviceTask {
         let restored_progress = initial_state.is_some();
         let result = self
             .device
-            .start_queue(idx, resources, features, initial_state)
+            .configure_queue(idx, resources, features, initial_state)
             .await;
         tracing::debug!(
             target: "virtio_restore",
-            event = "queue_start",
+            event = "queue_configure",
             device_type = self.device_type,
             trigger,
             queue_index = i32::from(idx),
@@ -240,9 +244,7 @@ impl DeviceTask {
             success = result.is_ok(),
             "virtio restore lifecycle"
         );
-        if result.is_ok() {
-            self.started[idx as usize] = true;
-        }
+        self.configured[idx as usize] = result.is_ok();
         result
     }
 
@@ -261,69 +263,39 @@ impl DeviceTask {
         };
         for (idx, resources, initial_state) in queues {
             if let Err(err) = self
-                .start_queue(idx, resources, &params.features, initial_state, "driver-ok")
+                .configure_queue(idx, resources, &params.features, initial_state, "driver-ok")
                 .await
             {
                 tracelimit::error_ratelimited!(
                     error = &*err as &dyn std::error::Error,
                     idx,
-                    "virtio device start_queue failed"
+                    "virtio device configure_queue failed"
                 );
                 self.reset().await;
                 return TransportStateResult::EnableFailed;
             }
         }
+        self.start().await;
         TransportStateResult::Enabled
     }
 
     async fn stop(&mut self) -> restore::StopResult {
         let mut states = vec![None; self.max_queues as usize];
         for idx in 0..self.max_queues {
-            states[idx as usize] = match self.stopped_progress[idx as usize].take() {
-                Some(progress) => Some(progress),
-                None => self.device.stop_queue(idx).await,
-            };
+            if self.configured[idx as usize] {
+                states[idx as usize] = self.device.stop_queue(idx).await;
+            }
         }
         self.stop_result(states)
     }
 
-    /// Restarts the queues of a running device. If one fails to start, stops
-    /// the queues that did, so that the device processes nothing, and keeps
-    /// their progress for the next stop, so that a later start resumes them
-    /// where they stopped rather than repeating their work.
-    async fn start(&mut self, params: StartParams) -> anyhow::Result<()> {
-        for (idx, resources, initial_state) in params.queues {
-            if let Err(err) = self
-                .start_queue(
-                    idx,
-                    resources,
-                    &params.features,
-                    initial_state,
-                    "active-start",
-                )
-                .await
-            {
-                tracelimit::error_ratelimited!(
-                    error = &*err as &dyn std::error::Error,
-                    idx,
-                    "virtio device start_queue failed on resume"
-                );
-                for queue in 0..self.max_queues {
-                    if self.started[queue as usize] {
-                        match self.device.stop_queue(queue).await {
-                            Some(progress) => {
-                                self.stopped_progress[queue as usize] = Some(progress);
-                            }
-                            // A queue without progress to report keeps the
-                            // progress that the transport saved.
-                            None => self.started[queue as usize] = false,
-                        }
-                    }
-                }
-                return Err(err);
+    async fn start(&mut self) {
+        for idx in 0..self.max_queues {
+            if self.configured[idx as usize] && !self.started[idx as usize] {
+                self.device.start_queue(idx).await;
+                self.started[idx as usize] = true;
             }
         }
-        Ok(())
     }
 
     async fn reset(&mut self) {
@@ -338,7 +310,7 @@ impl DeviceTask {
         for idx in 0..self.max_queues {
             self.device.stop_queue(idx).await;
             self.started[idx as usize] = false;
-            self.stopped_progress[idx as usize] = None;
+            self.configured[idx as usize] = false;
         }
     }
 }
@@ -356,7 +328,7 @@ pub(super) async fn run_device_task(
         control,
         device_type: traits.device_id.0,
         started: vec![false; traits.max_queues as usize],
-        stopped_progress: vec![None; traits.max_queues as usize],
+        configured: vec![false; traits.max_queues as usize],
         device,
     };
 
@@ -372,8 +344,7 @@ pub(super) async fn run_device_task(
                 rpc.handle(async |()| task.stop().await).await;
             }
             DeviceCommand::Start(rpc) => {
-                rpc.handle_failable(async |params| task.start(params).await)
-                    .await;
+                rpc.handle(async |()| task.start().await).await;
             }
             DeviceCommand::RestoreConfig(rpc) => {
                 rpc.handle_failable(async |features| {
@@ -388,13 +359,14 @@ pub(super) async fn run_device_task(
                 task.device.set_shared_memory_address(address);
             }
             DeviceCommand::Restore(rpc) => {
-                rpc.handle_failable(async |state| task.restore_device(state))
+                rpc.handle_failable(async |state| task.restore_device(state).await)
                     .await;
             }
             DeviceCommand::Reset(rpc) => {
                 rpc.handle(async |()| task.reset().await).await;
             }
             DeviceCommand::Teardown(rpc) => {
+                task.reset().await;
                 drop(task);
                 rpc.complete(());
                 return;

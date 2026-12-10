@@ -43,6 +43,7 @@ pub(crate) struct SaveRestoreConfig {
 /// Queue-pair stop, quiesce and restore bookkeeping of a [`Device`].
 #[derive(Default)]
 pub(crate) struct Lifecycle {
+    pub(crate) running: bool,
     stop_error: Option<anyhow::Error>,
     stopped_feature_banks: Option<[u32; 2]>,
     stopped_queue_count: u32,
@@ -54,6 +55,7 @@ impl Lifecycle {
     /// Clears the queue-pair state on device reset. The endpoint generation is
     /// kept, and so is the input gate, which only resuming input releases.
     pub(crate) fn reset(&mut self) {
+        self.running = false;
         self.stop_error = None;
         self.stopped_feature_banks = None;
         self.stopped_queue_count = 0;
@@ -92,33 +94,21 @@ impl NicBuilder {
 }
 
 impl Device {
-    /// Checks the saved queue-pair state before `start_queue` starts queue
-    /// `pair_idx`/`is_rx`.
-    ///
-    /// The queue-pair lifecycle that the last stop or restore recorded stays
-    /// as it is: the next stop of a started pair records it again, and a start
-    /// that fails leaves it for the next save, as the transport keeps the
-    /// saved progress of the queues that do not start.
-    pub(crate) fn prepare_queue_start(
+    /// Validates queue features against the retained or restored pair.
+    pub(crate) fn validate_queue_configuration(
         &self,
         pair_idx: usize,
         is_rx: bool,
         features: &VirtioDeviceFeatures,
     ) -> anyhow::Result<()> {
         let feature_banks = [features.bank(0), features.bank(1)];
+        if let Some(previous) = self.lifecycle.stopped_feature_banks {
+            anyhow::ensure!(
+                previous == feature_banks,
+                "virtio-net negotiated features changed without reset"
+            );
+        }
         match self.pairs.get(pair_idx) {
-            Some(QueuePairState::Stopped { rx, tx }) => {
-                anyhow::ensure!(
-                    rx.is_none() && tx.is_none(),
-                    "cannot restart virtio-net before all stopped queue states are collected"
-                );
-                if let Some(previous) = self.lifecycle.stopped_feature_banks {
-                    anyhow::ensure!(
-                        previous == feature_banks,
-                        "virtio-net negotiated features changed while restarting queues"
-                    );
-                }
-            }
             Some(QueuePairState::HalfOpen {
                 is_rx: pending_is_rx,
                 feature_banks: pending_feature_banks,
@@ -134,8 +124,7 @@ impl Device {
         Ok(())
     }
 
-    /// Stops queue `idx` when its state is kept: a started half-open queue, an
-    /// active pair of a device built for save and restore, or a stopped pair.
+    /// Captures stopped progress while retaining queue and worker objects.
     ///
     /// Returns [`ControlFlow::Continue`] when `stop_queue` must stop the queue
     /// itself.
@@ -146,53 +135,42 @@ impl Device {
         }
         match self.pairs[pair_idx] {
             QueuePairState::HalfOpen { is_rx, .. } if is_rx == idx.is_multiple_of(2) => {
-                let previous = std::mem::replace(&mut self.pairs[pair_idx], QueuePairState::Empty);
                 let QueuePairState::HalfOpen {
                     queue,
                     feature_banks,
                     ..
-                } = previous
+                } = &self.pairs[pair_idx]
                 else {
                     unreachable!()
                 };
-                self.lifecycle.stopped_feature_banks = Some(feature_banks);
+                self.lifecycle.stopped_feature_banks = Some(*feature_banks);
                 self.lifecycle.stopped_queue_count = 1;
                 ControlFlow::Break(Some(queue.queue_state()))
             }
-            QueuePairState::Active if self.adapter.save_restore.is_some() => {
-                if let Err(error) = self.capture_stopped_pairs().await {
-                    self.lifecycle.stop_error = Some(error);
-                    return ControlFlow::Break(None);
+            QueuePairState::Configured if self.adapter.save_restore.is_some() => {
+                match self.capture_stopped_pairs().await {
+                    Ok(states) => ControlFlow::Break(Some(if idx.is_multiple_of(2) {
+                        states[pair_idx].0
+                    } else {
+                        states[pair_idx].1
+                    })),
+                    Err(error) => {
+                        self.lifecycle.stop_error = Some(error);
+                        ControlFlow::Break(None)
+                    }
                 }
-                ControlFlow::Break(self.take_stopped_queue(idx))
             }
-            QueuePairState::Stopped { .. } => ControlFlow::Break(self.take_stopped_queue(idx)),
             _ => ControlFlow::Continue(()),
         }
     }
 
-    fn take_stopped_queue(&mut self, idx: u16) -> Option<QueueState> {
-        let pair_idx = (idx / 2) as usize;
-        match self.pairs.get_mut(pair_idx) {
-            Some(QueuePairState::Stopped { rx, tx }) => {
-                if idx.is_multiple_of(2) {
-                    rx.take()
-                } else {
-                    tx.take()
-                }
-            }
-            _ => None,
-        }
-    }
-
-    async fn capture_stopped_pairs(&mut self) -> anyhow::Result<()> {
+    async fn capture_stopped_pairs(&mut self) -> anyhow::Result<Vec<(QueueState, QueueState)>> {
         self.quiesce_active_workers(false).await?;
-        let mut coordinator = self.coordinator.remove();
+        let coordinator = self.coordinator.state_mut().unwrap();
         self.lifecycle.stopped_queue_count = 0;
-        for (pair_index, worker) in coordinator.workers.iter_mut().enumerate() {
-            worker.task_mut().state.take();
-            let worker = worker.remove();
-            let (rx, tx, feature_banks) = worker.into_stopped_state()?;
+        let mut states = Vec::new();
+        for worker in &mut coordinator.workers {
+            let (rx, tx, feature_banks) = worker.state_mut().unwrap().stopped_state()?;
             if let Some(previous) = self.lifecycle.stopped_feature_banks {
                 anyhow::ensure!(
                     previous == feature_banks,
@@ -201,13 +179,10 @@ impl Device {
             } else {
                 self.lifecycle.stopped_feature_banks = Some(feature_banks);
             }
-            self.pairs[pair_index] = QueuePairState::Stopped {
-                rx: Some(rx),
-                tx: Some(tx),
-            };
+            states.push((rx, tx));
             self.lifecycle.stopped_queue_count += 2;
         }
-        Ok(())
+        Ok(states)
     }
 
     /// Implements `save_device`.
@@ -222,12 +197,7 @@ impl Device {
         })?;
         let static_ipv4 = &config.static_ipv4;
         let effective_features = config.effective_features;
-        if !self.pairs.iter().all(|pair| {
-            matches!(
-                pair,
-                QueuePairState::Empty | QueuePairState::Stopped { rx: None, tx: None }
-            )
-        }) {
+        if self.coordinator.is_running() {
             return Err(SaveError::Other(anyhow::anyhow!(
                 "virtio-net queues are still running"
             )));
@@ -302,7 +272,7 @@ impl Device {
 }
 
 impl Worker {
-    fn into_stopped_state(mut self) -> anyhow::Result<(QueueState, QueueState, [u32; 2])> {
+    fn stopped_state(&mut self) -> anyhow::Result<(QueueState, QueueState, [u32; 2])> {
         anyhow::ensure!(
             self.active_state.data.tx_segments.is_empty()
                 && self

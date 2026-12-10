@@ -89,10 +89,18 @@ impl VirtioTransportCore {
     /// resources, fails the restore rather than a later start.
     pub async fn restore_device_state(
         &mut self,
+        ops: &mut dyn super::TransportOps,
         device_state: Option<SavedStateBlob>,
     ) -> Result<(), RestoreError> {
+        let queues = self.queue_configuration(ops);
         self.device_sender
-            .call_failable(DeviceCommand::Restore, device_state)
+            .call_failable(
+                DeviceCommand::Restore,
+                crate::transport::task::RestoreParams {
+                    device_state,
+                    queues,
+                },
+            )
             .await
             .map_err(|error| RestoreError::Other(error.into()))
     }

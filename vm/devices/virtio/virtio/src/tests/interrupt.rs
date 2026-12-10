@@ -134,14 +134,14 @@ impl VirtioDevice for NoAcceleratedDoorbells {
         VirtioDevice::write_registers_u32(&mut self.0, offset, val).await
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
         features: &VirtioDeviceFeatures,
         initial_state: Option<QueueState>,
     ) -> anyhow::Result<()> {
-        VirtioDevice::start_queue(&mut self.0, idx, resources, features, initial_state).await
+        VirtioDevice::configure_queue(&mut self.0, idx, resources, features, initial_state).await
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {

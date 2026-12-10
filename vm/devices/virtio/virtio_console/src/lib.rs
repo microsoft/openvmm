@@ -118,7 +118,7 @@ impl VirtioDevice for VirtioConsoleDevice {
         // Console config is read-only from the guest perspective.
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -146,8 +146,11 @@ impl VirtioDevice for VirtioConsoleDevice {
         } else {
             state.transmitq = Some(queue);
         }
-        self.worker.start();
         Ok(())
+    }
+
+    async fn start_queue(&mut self, _idx: u16) {
+        self.worker.start();
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -161,21 +164,18 @@ impl VirtioDevice for VirtioConsoleDevice {
 
         let state = self.worker.state_mut().unwrap();
         let queue = match idx {
-            0 => state.receiveq.take(),
-            1 => state.transmitq.take(),
+            0 => state.receiveq.as_ref(),
+            1 => state.transmitq.as_ref(),
             _ => return None,
         };
-
-        // Keep the stopped worker state when both queues are gone so private
-        // TX/RX progress remains available to snapshot capture.
-        if state.receiveq.is_some() || state.transmitq.is_some() {
-            self.worker.start();
-        }
 
         queue.map(|q| q.queue_state())
     }
 
     async fn reset(&mut self) {
+        let state = self.worker.state_mut().unwrap();
+        state.receiveq = None;
+        state.transmitq = None;
         self.reset_private_state();
     }
 

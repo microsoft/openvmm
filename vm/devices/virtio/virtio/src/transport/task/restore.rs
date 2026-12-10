@@ -22,12 +22,15 @@ pub struct StopResult {
 impl DeviceTask {
     /// Handles `DeviceCommand::Restore`: restores device-private state into
     /// the device, which must have no started queue.
-    pub(super) fn restore_device(&mut self, state: Option<SavedStateBlob>) -> anyhow::Result<()> {
+    pub(super) async fn restore_device(
+        &mut self,
+        state: super::RestoreParams,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.started.contains(&true),
             "virtio device restore requires a stopped device"
         );
-        let result = self.device.restore_device(state);
+        let result = self.device.restore_device(state.device_state);
         tracing::debug!(
             target: "virtio_restore",
             event = "private_state_restore",
@@ -35,7 +38,18 @@ impl DeviceTask {
             success = result.is_ok(),
             "virtio restore lifecycle"
         );
-        Ok(result?)
+        result?;
+        for (idx, resources, initial_state) in state.queues.queues {
+            self.configure_queue(
+                idx,
+                resources,
+                &state.queues.features,
+                initial_state,
+                "restore",
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Builds the `DeviceCommand::Stop` result from the stopped queue states.

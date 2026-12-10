@@ -293,7 +293,7 @@ impl VirtioDevice for ReportingDevice {
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         _idx: u16,
         resources: QueueResources,

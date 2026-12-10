@@ -97,6 +97,8 @@ pub struct VhostUserConfig {
 
 /// Per-queue tracking state.
 struct FrontendQueueState {
+    configuration: Option<(QueueResources, VirtioDeviceFeatures, Option<QueueState>)>,
+    prepared: bool,
     /// The ring may have started, even if later queue setup failed.
     started: bool,
     /// Saved queue params for reading used ring index during stop.
@@ -127,6 +129,7 @@ impl BackendRequests {
 #[derive(InspectMut)]
 #[inspect(skip)]
 pub struct VhostUserFrontend {
+    activation_failed: bool,
     _hangup_task: Task<()>,
     backend_requests: Option<BackendRequests>,
     control: VirtioDeviceControl,
@@ -151,12 +154,12 @@ pub struct VhostUserFrontend {
     /// The backend's accepted subset of guest features, retained across queue stops.
     accepted_features: Option<VirtioDeviceFeatures>,
     /// Whether the memory table has been sent to the backend. The memory
-    /// table is sent once (on the first `start_queue`) and not resent on
+    /// table is sent once (on the first `configure_queue`) and not resent on
     /// reset, because the guest memory backing is the same file-backed
     /// allocation for the lifetime of the socket connection.
     mem_table_sent: bool,
     queues: Vec<FrontendQueueState>,
-    /// Set on the first `start_queue` call, used by `stop_queue` to read
+    /// Set on the first `configure_queue` call, used by `stop_queue` to read
     /// the used index from the guest-visible used ring.
     guest_memory: Option<GuestMemory>,
 }
@@ -344,6 +347,8 @@ impl VhostUserFrontend {
 
         let queues = (0..max_queues)
             .map(|_| FrontendQueueState {
+                configuration: None,
+                prepared: false,
                 started: false,
                 params: None,
                 _event_proxy: None,
@@ -351,6 +356,7 @@ impl VhostUserFrontend {
             .collect();
 
         Ok(Self {
+            activation_failed: false,
             control: control.clone(),
             _hangup_task: hangup_task,
             backend_requests,
@@ -491,13 +497,15 @@ impl VirtioDevice for VhostUserFrontend {
         }
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
         features: &VirtioDeviceFeatures,
         initial_state: Option<QueueState>,
     ) -> anyhow::Result<()> {
+        self.queues[usize::from(idx)].configuration =
+            Some((resources.clone(), *features, initial_state));
         let accepted = self
             .accepted_features
             .context("features not yet accepted")?;
@@ -564,7 +572,7 @@ impl VirtioDevice for VhostUserFrontend {
             used = %format!("0x{:x}", resources.params.used_addr),
             base,
             has_event_interrupt = resources.notify.event().is_some(),
-            "start_queue",
+            "configure_queue",
         );
 
         // SET_VRING_NUM
@@ -634,22 +642,43 @@ impl VirtioDevice for VhostUserFrontend {
         )
         .await?;
 
-        // SET_VRING_ENABLE
-        send_vring_state(
-            &self.socket,
-            &mut self.receiver,
-            VhostUserRequestCode::SET_VRING_ENABLE,
-            idx,
-            1,
-            self.protocol_features.reply_ack(),
-        )
-        .await?;
-
         if let Some(q) = self.queues.get_mut(idx as usize) {
             q.params = Some(resources.params);
             q._event_proxy = event_proxy;
+            q.prepared = true;
         }
         Ok(())
+    }
+
+    async fn start_queue(&mut self, idx: u16) {
+        if self.activation_failed {
+            return;
+        }
+        let result = async {
+            if !self.queues[usize::from(idx)].prepared {
+                let (resources, features, state) = self.queues[usize::from(idx)]
+                    .configuration
+                    .clone()
+                    .expect("queue is configured");
+                self.configure_queue(idx, resources, &features, state)
+                    .await?;
+            }
+            send_vring_state(
+                &self.socket,
+                &mut self.receiver,
+                VhostUserRequestCode::SET_VRING_ENABLE,
+                idx,
+                1,
+                self.protocol_features.reply_ack(),
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = result {
+            self.activation_failed = true;
+            tracelimit::error_ratelimited!(%error, idx, "vhost-user queue activation failed");
+            self.control.request_reset();
+        }
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -710,7 +739,7 @@ impl VirtioDevice for VhostUserFrontend {
                     read_used_index(
                         self.guest_memory
                             .as_ref()
-                            .expect("memory set in start_queue"),
+                            .expect("memory set in configure_queue"),
                         params,
                     )
                 })
@@ -720,6 +749,13 @@ impl VirtioDevice for VhostUserFrontend {
 
         q.params = None;
         q._event_proxy = None;
+        q.prepared = false;
+        if let Some((_, _, state)) = &mut q.configuration {
+            *state = Some(QueueState {
+                avail_index,
+                used_index,
+            });
+        }
         if !self.queues.iter().any(|q| q.started)
             && let Err(error) = self.drain_backend_requests().await
         {
@@ -736,6 +772,11 @@ impl VirtioDevice for VhostUserFrontend {
     }
 
     async fn reset(&mut self) {
+        self.activation_failed = false;
+        for queue in &mut self.queues {
+            queue.configuration = None;
+            queue.prepared = false;
+        }
         let mut failure = None;
         // Stop every ring that may have started, including incomplete setup.
         for idx in 0..self.queues.len() {
@@ -1334,6 +1375,20 @@ fn read_used_index(mem: &GuestMemory, params: &virtio::queue::QueueParams) -> u1
 #[expect(unsafe_code)]
 mod tests {
     use super::*;
+
+    impl VhostUserFrontend {
+        async fn enable_queue(
+            &mut self,
+            idx: u16,
+            resources: QueueResources,
+            features: &VirtioDeviceFeatures,
+            state: Option<QueueState>,
+        ) -> anyhow::Result<()> {
+            VirtioDevice::configure_queue(self, idx, resources, features, state).await?;
+            VirtioDevice::start_queue(self, idx).await;
+            Ok(())
+        }
+    }
     use chipset_device::io::IoResult;
     use chipset_device::mmio::MmioIntercept;
     use chipset_device::poll_device::PollDevice;
@@ -1496,7 +1551,7 @@ mod tests {
 
         async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
-        async fn start_queue(
+        async fn configure_queue(
             &mut self,
             idx: u16,
             _resources: QueueResources,
@@ -1645,7 +1700,7 @@ mod tests {
         let features = VirtioDeviceFeatures::new();
         frontend.accept_features(features).await.unwrap();
         frontend
-            .start_queue(
+            .enable_queue(
                 0,
                 dummy_queue_resources(Interrupt::null(), guest_memory),
                 &features,
@@ -2132,19 +2187,19 @@ mod tests {
         let transport = RemoteDeviceControl::new(frontend.control.clone());
         let features = VirtioDeviceFeatures::new();
         frontend.accept_features(features).await.unwrap();
-        assert!(
-            frontend
-                .start_queue(
-                    0,
-                    dummy_queue_resources(Interrupt::null(), memory.clone()),
-                    &features,
-                    None,
-                )
-                .await
-                .is_err()
-        );
+        frontend
+            .enable_queue(
+                0,
+                dummy_queue_resources(Interrupt::null(), memory.clone()),
+                &features,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(transport.needs_reset());
         assert!(frontend.queues[0].started);
-        assert!(frontend.queues[0].params.is_none());
+        assert!(frontend.queues[0].params.is_some());
+        transport.reset();
         requests
             .send_message(
                 &VhostUserMsgHeader {
@@ -2182,7 +2237,7 @@ mod tests {
         assert!(transport.poll_request(&mut cx).is_pending());
         frontend.accept_features(features).await.unwrap();
         frontend
-            .start_queue(
+            .enable_queue(
                 0,
                 dummy_queue_resources(Interrupt::null(), memory),
                 &features,
@@ -2211,7 +2266,7 @@ mod tests {
             let features = VirtioDeviceFeatures::new();
             frontend.accept_features(features).await.unwrap();
             frontend
-                .start_queue(
+                .enable_queue(
                     0,
                     dummy_queue_resources(Interrupt::null(), memory),
                     &features,
@@ -2324,7 +2379,7 @@ mod tests {
             GuestMemory::allocate(65536),
         );
         let error = frontend
-            .start_queue(0, resources, &VirtioDeviceFeatures::new(), None)
+            .enable_queue(0, resources, &VirtioDeviceFeatures::new(), None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -2336,7 +2391,7 @@ mod tests {
         backend_task.await;
     }
 
-    /// Test start_queue + stop_queue with an event-backed interrupt.
+    /// Test configure_queue + stop_queue with an event-backed interrupt.
     /// When the interrupt is event-backed, the event is passed directly
     /// to SET_VRING_CALL with no proxy task needed.
     #[async_test]
@@ -2349,9 +2404,9 @@ mod tests {
             dummy_queue_resources(Interrupt::from_event(Event::new()), guest_memory.clone());
 
         frontend
-            .start_queue(0, resources, &features, None)
+            .enable_queue(0, resources, &features, None)
             .await
-            .expect("start_queue failed");
+            .expect("configure_queue failed");
 
         // Event-backed interrupt — no proxy needed.
         assert!(frontend.queues[0]._event_proxy.is_none());
@@ -2368,7 +2423,7 @@ mod tests {
         backend_task.await;
     }
 
-    /// Test start_queue + stop_queue with a function-backed interrupt.
+    /// Test configure_queue + stop_queue with a function-backed interrupt.
     /// Verifies the proxy works with non-event interrupts (e.g., MSI-X).
     #[async_test]
     async fn start_stop_queue_fn_interrupt(driver: DefaultDriver) {
@@ -2389,9 +2444,9 @@ mod tests {
         assert!(resources.notify.event().is_none());
 
         frontend
-            .start_queue(0, resources, &features, None)
+            .enable_queue(0, resources, &features, None)
             .await
-            .expect("start_queue failed");
+            .expect("configure_queue failed");
 
         // Stop the queue — this drops the InterruptEvent and its proxy task.
         let state = frontend.stop_queue(0).await;
@@ -2418,9 +2473,9 @@ mod tests {
         );
 
         frontend
-            .start_queue(0, resources, &features, None)
+            .enable_queue(0, resources, &features, None)
             .await
-            .expect("start_queue failed");
+            .expect("configure_queue failed");
 
         // The proxy task is waiting on the event we sent via SET_VRING_CALL.
         // The backend holds a clone of that event. When the backend signals it,
@@ -2452,9 +2507,9 @@ mod tests {
         let resources =
             dummy_queue_resources(Interrupt::from_event(Event::new()), guest_memory.clone());
         frontend
-            .start_queue(0, resources, &features, None)
+            .enable_queue(0, resources, &features, None)
             .await
-            .expect("start_queue failed");
+            .expect("configure_queue failed");
 
         frontend.reset().await;
 
@@ -2468,9 +2523,9 @@ mod tests {
         let resources2 =
             dummy_queue_resources(Interrupt::from_event(Event::new()), guest_memory.clone());
         frontend
-            .start_queue(0, resources2, &features, None)
+            .enable_queue(0, resources2, &features, None)
             .await
-            .expect("start_queue after reset failed");
+            .expect("configure_queue after reset failed");
 
         drop(frontend);
         backend_task.await;
@@ -2581,7 +2636,7 @@ mod tests {
 
         async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
-        async fn start_queue(
+        async fn configure_queue(
             &mut self,
             idx: u16,
             _resources: QueueResources,
@@ -2634,9 +2689,9 @@ mod tests {
         let resources =
             dummy_queue_resources(Interrupt::from_event(Event::new()), guest_memory.clone());
         frontend
-            .start_queue(0, resources, &features, None)
+            .enable_queue(0, resources, &features, None)
             .await
-            .expect("start_queue failed");
+            .expect("configure_queue failed");
 
         let state = frontend
             .stop_queue(0)
@@ -2669,9 +2724,9 @@ mod tests {
         let resources =
             dummy_queue_resources(Interrupt::from_event(Event::new()), guest_memory.clone());
         frontend
-            .start_queue(0, resources, &features, None)
+            .enable_queue(0, resources, &features, None)
             .await
-            .expect("start_queue failed");
+            .expect("configure_queue failed");
 
         let state = frontend
             .stop_queue(0)

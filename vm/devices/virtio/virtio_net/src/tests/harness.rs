@@ -364,7 +364,7 @@ impl TestHarness {
 
         // Queue 0: RX
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -383,6 +383,7 @@ impl TestHarness {
             )
             .await
             .unwrap();
+        self.device.start_queue(0).await;
     }
 
     pub(super) fn post_tx_frame_and_signal(&mut self, desc_index: u16, frame: &[u8]) {

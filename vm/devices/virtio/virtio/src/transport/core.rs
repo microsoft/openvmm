@@ -8,7 +8,7 @@ pub(crate) mod restore;
 use super::StalledIo;
 use super::task::DeviceCommand;
 use super::task::EnableParams;
-use super::task::StartParams;
+use super::task::QueueConfiguration;
 use super::task::TransportState;
 use super::task::TransportStateResult;
 use super::task::run_device_task;
@@ -20,7 +20,6 @@ use crate::queue::QueueState;
 use crate::spec::VirtioDeviceFeatures;
 use crate::spec::VirtioDeviceStatus;
 use crate::{ConfigRevision, VirtioDeviceControl};
-use anyhow::Context as _;
 use chipset_device::io::deferred::DeferredWrite;
 use futures::task::AtomicWaker;
 use guestmem::DoorbellRegistration;
@@ -28,9 +27,7 @@ use guestmem::GuestMemory;
 use guestmem::RefusalHook;
 use guestmem::RestrictError;
 use inspect::Inspect;
-use mesh::error::RemoteError;
-use mesh::rpc::PendingFailableRpc;
-use mesh::rpc::RpcError;
+use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
@@ -146,10 +143,6 @@ pub(crate) struct VirtioTransportCore {
     control: VirtioDeviceControl,
     #[inspect(with = "|c| c.lock().generation")]
     config_cursor: Arc<parking_lot::Mutex<ConfigCursor>>,
-    /// The device task's answer to the last start, until `confirm_start()` or
-    /// `stop()` takes it.
-    #[inspect(skip)]
-    pending_start: Option<PendingFailableRpc<()>>,
     /// Whether the reset in flight follows a DRIVER_OK that refused its
     /// queues, so that the device needs reset once it completes.
     driver_ok_refused: bool,
@@ -249,7 +242,6 @@ impl VirtioTransportCore {
             stalled_io: Vec::new(),
             control,
             config_cursor,
-            pending_start: None,
             driver_ok_refused: false,
         })
     }
@@ -337,9 +329,6 @@ impl VirtioTransportCore {
             control: _,
             config_cursor: _,
 
-            // A start whose answer is pending — moot once the device resets.
-            pending_start,
-
             // A refusal applies to the reset in flight, which this one supersedes.
             driver_ok_refused,
 
@@ -357,7 +346,6 @@ impl VirtioTransportCore {
 
         drop(pending_status_deferred.take());
         stalled_io.clear();
-        *pending_start = None;
         *driver_ok_refused = false;
         restore.reset();
 
@@ -579,59 +567,14 @@ impl VirtioTransportCore {
         }
     }
 
-    /// `ChangeDeviceState::start()` implementation.
-    ///
-    /// `start()` cannot wait for the device task, so `confirm_start()`, or the
-    /// next `stop()` when nothing confirms the start, takes its answer.
-    pub fn start(&mut self, ops: &mut dyn TransportOps) {
-        if let Some(params) = self.start_params(ops) {
-            self.pending_start = Some(
-                self.device_sender
-                    .call_failable(DeviceCommand::Start, params),
-            );
-        }
-    }
-
-    /// `ChangeDeviceState::confirm_start()` implementation.
-    ///
-    /// Waits for the device task's answer to the last start and fails if a
-    /// queue did not start. The device task has then stopped the queues that
-    /// did and kept their progress, so the caller's stop leaves the device as
-    /// it was before the start. The transport does not mark the device as
-    /// needing reset, since the caller stops it again rather than let the
-    /// guest use it.
-    pub async fn confirm_start(&mut self) -> anyhow::Result<()> {
-        if let Some(start) = self.pending_start.take() {
-            start
-                .await
-                .context("virtio device failed to start its queues")?;
-        }
-        Ok(())
-    }
-
-    /// Applies the device task's answer to a start that nothing confirmed: a
-    /// device whose queues did not all start processes nothing, so the
-    /// transport marks it as needing reset, as virtio 1.2 section 2.1.2
-    /// requires of a device in an error state, rather than let the guest wait
-    /// on it. The device control latches `DEVICE_NEEDS_RESET` and notifies a
-    /// driver that has set `DRIVER_OK`.
-    fn complete_start(&mut self, result: Result<(), RpcError<RemoteError>>) {
-        if let Err(err) = result {
-            tracelimit::error_ratelimited!(
-                error = &err as &dyn std::error::Error,
-                "virtio device failed to start, marking it as needing reset"
-            );
-            // The device task failed the start before the reset that a
-            // disable in flight performs, which already discards it. A request
-            // latched now would outlive that reset.
-            if !matches!(self.state, TransportState::Disabling { .. }) {
-                self.control.request_reset();
-            }
-        }
-    }
-
-    fn start_params(&mut self, ops: &mut dyn TransportOps) -> Option<StartParams> {
+    /// Resumes the queues configured by guest enable or restore.
+    pub fn start(&mut self) {
         self.restore.discard_captured();
+        self.device_sender
+            .send(DeviceCommand::Start(Rpc::detached(())));
+    }
+
+    pub(super) fn queue_configuration(&mut self, ops: &mut dyn TransportOps) -> QueueConfiguration {
         if self.device_status.driver_ok() {
             let features = self.driver_feature;
             let mut queues = Vec::new();
@@ -665,16 +608,16 @@ impl VirtioTransportCore {
                 })
                 .collect();
 
-            return Some(StartParams { queues, features });
+            return QueueConfiguration { queues, features };
         }
-        None
+        QueueConfiguration {
+            queues: Vec::new(),
+            features: self.driver_feature,
+        }
     }
 
     /// `ChangeDeviceState::stop()` implementation.
     pub async fn stop(&mut self, ops: &mut dyn TransportOps) {
-        if let Some(start) = self.pending_start.take() {
-            self.complete_start(start.await);
-        }
         if let Some(result) = self.state.drain().await {
             self.apply_transport_result(ops, result);
         }
@@ -694,7 +637,6 @@ impl VirtioTransportCore {
 
     /// `ChangeDeviceState::reset()` implementation.
     pub async fn reset(&mut self, ops: &mut dyn TransportOps) {
-        self.pending_start = None;
         let _ = self.state.drain().await;
         if self
             .device_sender

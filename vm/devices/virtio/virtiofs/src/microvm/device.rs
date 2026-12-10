@@ -198,7 +198,7 @@ pub(crate) fn save_device(
     if let Some(error) = device.save_error.take() {
         return Err(SaveError::Other(error));
     }
-    if device.workers.iter().any(TaskControl::has_state) {
+    if device.workers.iter().any(TaskControl::is_running) {
         return Err(SaveError::Other(anyhow::anyhow!(
             "virtio-fs queues are still running"
         )));

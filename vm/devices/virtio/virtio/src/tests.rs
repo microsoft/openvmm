@@ -1342,7 +1342,7 @@ struct VirtioPciTestDevice {
 type TestDeviceQueueWorkFn =
     Arc<dyn Fn(u16, &mut VirtioQueue, VirtioQueueCallbackWork) + Send + Sync>;
 
-/// A minimal VirtioDevice whose start_queue() always returns an error.
+/// A minimal VirtioDevice whose configure_queue() always returns an error.
 /// Used to test that transports correctly handle enable failures.
 #[derive(InspectMut)]
 #[inspect(skip)]
@@ -1357,7 +1357,7 @@ impl VirtioDevice for FailingTestDevice {
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         _idx: u16,
         _resources: QueueResources,
@@ -1476,7 +1476,7 @@ impl VirtioDevice for TestDevice {
         }
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -1893,7 +1893,7 @@ impl VirtioDevice for NegotiatingDevice {
 
     async fn write_registers_u32(&mut self, _: u16, _: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         _: u16,
         _: QueueResources,
@@ -5063,7 +5063,7 @@ async fn packed_queue_new_with_state_roundtrip(driver: DefaultDriver) {
 // Queue failure / disable tests
 // ---------------------------------------------------------------------------
 
-/// A device where `start_queue` succeeds for indices < `fail_at` and
+/// A device where `configure_queue` succeeds for indices < `fail_at` and
 /// fails at `fail_at`. Tracks start/stop calls for assertions.
 #[derive(InspectMut)]
 #[inspect(skip)]
@@ -5099,7 +5099,7 @@ impl VirtioDevice for PartialFailTestDevice {
         self.traits.clone()
     }
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         _resources: QueueResources,
@@ -5138,8 +5138,6 @@ trait TestTransport {
     fn stop(&mut self) -> impl Future<Output = ()>;
     /// Drive ChangeDeviceState::start().
     fn start(&mut self);
-    /// Drive ChangeDeviceState::confirm_start().
-    fn confirm_start(&mut self) -> impl Future<Output = anyhow::Result<()>>;
     /// Drive ChangeDeviceState::quiesce_input().
     fn quiesce_input(&mut self) -> InputGateWait;
     /// Drive ChangeDeviceState::resume_input().
@@ -5247,9 +5245,6 @@ impl TestTransport for MmioTestTransport {
     }
     fn start(&mut self) {
         ChangeDeviceState::start(&mut self.dev);
-    }
-    async fn confirm_start(&mut self) -> anyhow::Result<()> {
-        ChangeDeviceState::confirm_start(&mut self.dev).await
     }
     fn quiesce_input(&mut self) -> InputGateWait {
         ChangeDeviceState::quiesce_input(&mut self.dev)
@@ -5416,9 +5411,6 @@ impl TestTransport for PciTestTransport {
     }
     fn start(&mut self) {
         ChangeDeviceState::start(&mut self.dev);
-    }
-    async fn confirm_start(&mut self) -> anyhow::Result<()> {
-        ChangeDeviceState::confirm_start(&mut self.dev).await
     }
     fn quiesce_input(&mut self) -> InputGateWait {
         ChangeDeviceState::quiesce_input(&mut self.dev)
@@ -7666,7 +7658,7 @@ impl VirtioDevice for DropTrackingDevice {
 
     async fn write_registers_u32(&mut self, _: u16, _: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         _: u16,
         _: QueueResources,

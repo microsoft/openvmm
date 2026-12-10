@@ -588,7 +588,7 @@ impl TestHarness {
 
         // Queue 0: RX
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -610,7 +610,7 @@ impl TestHarness {
 
         // Queue 1: TX
         self.device
-            .start_queue(
+            .configure_queue(
                 1,
                 QueueResources {
                     params: QueueParams {
@@ -629,6 +629,9 @@ impl TestHarness {
             )
             .await
             .unwrap();
+
+        self.device.start_queue(0).await;
+        self.device.start_queue(1).await;
 
         // Wait for the mock endpoint to provide a queue handle
         mesh::CancelContext::new()
