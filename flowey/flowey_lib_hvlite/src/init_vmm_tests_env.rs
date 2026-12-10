@@ -475,7 +475,7 @@ impl SimpleFlowNode for Node {
                         "hyperv.uefi.mscoreuefi.AARCH64.RELEASE/MsvmAARCH64/RELEASE_CLANGPDB/FV"
                     }
                     CommonArch::X86_64 => {
-                        "hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV"
+                        "hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_CLANGPDB/FV"
                     }
                 });
                 fs_err::create_dir_all(&uefi_dir)?;
