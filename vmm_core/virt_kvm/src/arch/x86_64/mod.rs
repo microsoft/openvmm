@@ -1281,19 +1281,25 @@ fn align_guest_tsc_to_reference_clock(
     // exactly like the unsupported-attribute branch above does: the alignment is best
     // effort and must not fail the partition build over it.
     //
-    // Whether a rate is usable at all is the wrapper's judgement, not this function's -
-    // it rejects anything not strictly positive - so there is one place to look and no
-    // second opinion to keep in step with it here.
-    let guest_tsc_khz = match bsp.tsc_khz() {
-        Ok(khz) => khz,
+    // `tsc_frequency` reports `None` when the host TSC is unstable, and a rate of zero
+    // kHz is no more usable than none.
+    let guest_tsc_khz = match bsp.tsc_frequency() {
+        Ok(hz) => hz.and_then(|hz| u32::try_from(hz / 1000).ok().filter(|&khz| khz != 0)),
         Err(err) => {
             tracelimit::warn_ratelimited!(
                 error = &err as &dyn std::error::Error,
-                "could not read a usable guest tsc rate; \
+                "could not read the guest tsc rate; \
                  the guest tsc will not be aligned to the partition reference clock"
             );
             return Ok(None);
         }
+    };
+    let Some(guest_tsc_khz) = guest_tsc_khz else {
+        tracelimit::warn_ratelimited!(
+            "kvm reports no usable guest tsc rate; \
+             the guest tsc will not be aligned to the partition reference clock"
+        );
+        return Ok(None);
     };
     let offset = bsp.tsc_offset()?;
 

@@ -386,8 +386,6 @@ pub enum Error {
     SetDeviceAttr(#[source] nix::Error),
     #[error("GetDeviceAttr")]
     GetDeviceAttr(#[source] nix::Error),
-    #[error("GetTscKhz")]
-    GetTscKhz(#[source] nix::Error),
     #[error("kvm reported an implausible guest tsc rate of {0} kHz")]
     ImplausibleTscKhz(libc::c_int),
     #[error("GetTscOffset")]
@@ -1245,12 +1243,12 @@ impl Partition {
     ///
     /// The rate a vcpu starts with unless userspace sets its own: the host's, as KVM
     /// recorded it when the vm was created. A vcpu reporting this same rate runs its
-    /// counter unscaled. Rejected the same way [`Processor::tsc_khz`] rejects a rate that
-    /// is not strictly positive.
+    /// counter unscaled. A rate that is not strictly positive is an error.
     #[cfg(target_arch = "x86_64")]
     pub fn default_tsc_khz(&self) -> Result<u32> {
         // SAFETY: the request carries no payload; the rate comes back as the result.
-        let khz = unsafe { ioctl::kvm_get_tsc_khz(self.vm.as_raw_fd()).map_err(Error::GetTscKhz)? };
+        let khz =
+            unsafe { ioctl::kvm_get_tsc_khz(self.vm.as_raw_fd()).map_err(Error::GetTscFrequency)? };
         if khz <= 0 {
             return Err(Error::ImplausibleTscKhz(khz));
         }
@@ -1863,31 +1861,6 @@ impl<'a> Processor<'a> {
                 },
             )
         }
-    }
-
-    /// Returns the rate the guest's timestamp counter runs at, in kHz.
-    ///
-    /// Asked of the vcpu rather than the vm so that the answer is the rate the GUEST
-    /// sees: where the hardware supports TSC scaling the two differ, and every conversion
-    /// between the counter and a wall-clock duration has to use the guest's rate to come
-    /// out right.
-    ///
-    /// A rate that is not strictly positive is an error rather than a cast. The ioctl
-    /// hands back a signed int, so a negative one widens into a rate near 4.29e9 kHz and
-    /// a zero divides or multiplies every conversion down to nothing; both give a caller
-    /// a number it cannot tell from a real one, and a scaling derived from either is
-    /// worse than no scaling at all. Returning the raw value keeps which of the two it
-    /// was in the error.
-    #[cfg(target_arch = "x86_64")]
-    pub fn tsc_khz(&self) -> Result<u32> {
-        // SAFETY: the request carries no payload; the rate comes back as the result.
-        let khz = unsafe {
-            ioctl::kvm_get_tsc_khz(self.get().vcpu.as_raw_fd()).map_err(Error::GetTscKhz)?
-        };
-        if khz <= 0 {
-            return Err(Error::ImplausibleTscKhz(khz));
-        }
-        Ok(khz as u32)
     }
 
     /// Returns whether the kernel implements the vcpu TSC-offset attribute.
