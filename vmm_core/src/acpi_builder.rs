@@ -509,6 +509,17 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 .as_bytes(),
             );
         }
+        for range in self.mem_layout.hotplug_ram() {
+            let mut affinity = acpi_spec::srat::SratMemory::new(
+                range.range.start(),
+                range.range.len(),
+                range.vnode,
+            );
+            affinity.flags = (acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                | acpi_spec::srat::SratMemoryFlags::HOT_PLUGGABLE.0)
+                .into();
+            srat_extra.extend_from_slice(affinity.as_bytes());
+        }
         for gi in self.generic_initiators {
             srat_extra.extend_from_slice(
                 acpi_spec::srat::SratGenericInitiator::new_pci(
@@ -1564,6 +1575,54 @@ mod test {
                 iommu: None,
             },
         }
+    }
+
+    #[test]
+    fn srat_dynamic_only_node_has_hotplug_affinity_not_boot_ram() {
+        let boot = new_mem();
+        let topology = TopologyBuilder::new_x86().build(2).unwrap();
+        let bridges = vec![];
+        let memory = MemoryLayout::new_from_resolved_ranges(
+            boot.ram().to_vec(),
+            vec![vm_topology::memory::MemoryRangeWithNode {
+                range: MemoryRange::new(2 * TB..2 * TB + GB),
+                vnode: 7,
+            }],
+            boot.mmio().to_vec(),
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let srat = new_builder(&memory, &topology, &bridges).build_srat();
+        let mut found = false;
+        acpi_spec::srat::parse_srat(
+            &srat,
+            |_| {},
+            |range| {
+                if u32::from(range.proximity_domain) == 7 {
+                    assert_eq!(
+                        u32::from(range.flags),
+                        acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                            | acpi_spec::srat::SratMemoryFlags::HOT_PLUGGABLE.0
+                    );
+                    assert_eq!(
+                        (u64::from(u32::from(range.high_address)) << 32)
+                            | u64::from(u32::from(range.low_address)),
+                        2 * TB
+                    );
+                    found = true;
+                } else {
+                    assert_eq!(
+                        u32::from(range.flags),
+                        acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                    );
+                }
+            },
+        )
+        .unwrap();
+        assert!(found);
+        assert_eq!(memory.ram(), boot.ram());
     }
 
     #[test]

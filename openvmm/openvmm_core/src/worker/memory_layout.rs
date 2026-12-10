@@ -34,6 +34,7 @@ use vm_topology::memory::MemoryRangeWithNode;
 const PAGE_SIZE: u64 = 4096;
 pub(super) const ACPI_HOTPLUG_MMIO_SIZE_PER_SLOT: u64 = PAGE_SIZE;
 const TWO_MB: u64 = 2 * 1024 * 1024;
+const VIRTIO_MEM_ALIGNMENT: u64 = 128 * 1024 * 1024;
 const GB: u64 = 1024 * 1024 * 1024;
 
 /// SMMUv3 MMIO region size: two 64 KiB pages (page 0 + page 1).
@@ -149,6 +150,14 @@ pub(super) struct MemoryLayoutInput<'a> {
     /// Host-supported physical address width used only after allocation. The
     /// allocator computes the smallest layout it can; host fit is validation.
     pub physical_address_size: u8,
+    /// Additional RAM windows, in guest node order.
+    pub virtio_mem_windows: &'a [VirtioMemLayout],
+}
+
+pub(super) struct VirtioMemLayout {
+    pub node: u16,
+    pub max_plugged_size: u64,
+    pub block_size: u64,
 }
 
 /// Architectural reserved zone: LAPIC, IOAPIC, battery, TPM on x86_64;
@@ -157,6 +166,37 @@ const ARCH_RESERVED: MemoryRange = cfg_select! {
     guest_arch = "x86_64" => MemoryRange::new(0xFE00_0000..0x1_0000_0000),
     guest_arch = "aarch64" => MemoryRange::new(0xEF00_0000..0x1_0000_0000),
 };
+
+pub(super) fn virtio_mem_windows(
+    numa: &openvmm_defs::config::NumaTopology,
+    hypervisor: &openvmm_defs::config::HypervisorConfig,
+    has_guest_ram_source: bool,
+) -> anyhow::Result<Vec<VirtioMemLayout>> {
+    let mut windows = Vec::new();
+    for growth in numa.memory_growth() {
+        let (node, max_plugged_size) = growth?;
+        anyhow::ensure!(
+            hypervisor.with_isolation.is_none() && hypervisor.with_vtl2.is_none(),
+            "virtio-mem does not support isolation or VTL2"
+        );
+        anyhow::ensure!(
+            !has_guest_ram_source,
+            "virtio-mem does not support existing RAM files or restore"
+        );
+        anyhow::ensure!(
+            cfg!(target_os = "linux"),
+            "virtio-mem requires a Linux host"
+        );
+        windows.push(VirtioMemLayout {
+            node: node
+                .try_into()
+                .context("virtio-mem proximity domain exceeds 16 bits")?,
+            max_plugged_size,
+            block_size: TWO_MB,
+        });
+    }
+    Ok(windows)
+}
 
 pub(super) fn resolve_memory_layout(
     input: MemoryLayoutInput<'_>,
@@ -396,6 +436,42 @@ pub(super) fn resolve_memory_layout(
         builder.ram(format!("ram{vnode}"), ram_ranges, ram_size, ram_alignment);
     }
 
+    let mut hotplug_ram: Vec<_> = input
+        .virtio_mem_windows
+        .iter()
+        .map(|window| MemoryRangeWithNode {
+            range: MemoryRange::EMPTY,
+            vnode: window.node.into(),
+        })
+        .collect();
+    for (index, (window, range)) in input
+        .virtio_mem_windows
+        .iter()
+        .zip(&mut hotplug_ram)
+        .enumerate()
+    {
+        let alignment = window.block_size.max(VIRTIO_MEM_ALIGNMENT);
+        anyhow::ensure!(
+            window.max_plugged_size != 0
+                && window.max_plugged_size.is_multiple_of(window.block_size),
+            "node {}: max minus size must be a nonzero multiple of {} bytes",
+            window.node,
+            window.block_size
+        );
+        let window_size = window
+            .max_plugged_size
+            .checked_add(alignment - 1)
+            .map(|size| size & !(alignment - 1))
+            .with_context(|| format!("node {}: virtio-mem window size overflows", window.node))?;
+        builder.request(
+            format!("virtio-mem{index}"),
+            &mut range.range,
+            window_size,
+            alignment,
+            Placement::PostMmio,
+        );
+    }
+
     // VTL2 chipset MMIO is implementation-private — placed after all
     // VTL0-visible RAM/MMIO so enabling VTL2 does not move VTL0 addresses.
     let mut vtl2_chipset_mmio = MemoryRange::EMPTY;
@@ -530,6 +606,7 @@ pub(super) fn resolve_memory_layout(
 
     let memory_layout = MemoryLayout::new_from_resolved_ranges(
         ram,
+        hotplug_ram,
         mmio_gaps,
         pci_ecam_gaps,
         pci_mmio_gaps,
@@ -644,6 +721,160 @@ mod tests {
         vtl2_chipset_mmio_size: 0,
     };
 
+    #[test]
+    fn virtio_mem_window_is_separate_from_boot_ram_and_mmio() {
+        let baseline = resolve_memory_layout(input(&[GB], None)).unwrap();
+        let mut request = input(&[GB], None);
+        let windows = [window(300 * 1024 * 1024)];
+        request.virtio_mem_windows = &windows;
+        let resolved = resolve_memory_layout(request).unwrap();
+        let window = resolved.memory_layout.hotplug_ram()[0].range;
+        assert_eq!(window.len(), 3 * VIRTIO_MEM_ALIGNMENT);
+        assert!(window.start().is_multiple_of(VIRTIO_MEM_ALIGNMENT));
+        assert_eq!(resolved.memory_layout.ram(), baseline.memory_layout.ram());
+        assert_eq!(resolved.memory_layout.mmio(), baseline.memory_layout.mmio());
+        for range in resolved.memory_layout.ram() {
+            assert!(!range.range.overlaps(&window));
+        }
+        for range in resolved.memory_layout.mmio() {
+            assert!(!range.overlaps(&window));
+        }
+        assert_eq!(resolved.memory_layout.end_of_layout(), window.end());
+        assert_eq!(resolved.memory_layout.ram_size(), GB);
+        assert_eq!(
+            resolved.memory_layout.probe_address(window.start()),
+            Some(AddressType::HotplugRam)
+        );
+        assert!(baseline.memory_layout.hotplug_ram().is_empty());
+    }
+
+    #[test]
+    fn virtio_mem_capacity_participates_in_address_width_validation() {
+        let mut request = input(&[GB], None);
+        request.physical_address_size = 33;
+        assert!(resolve_memory_layout(request).is_ok());
+        let mut request = input(&[GB], None);
+        request.physical_address_size = 33;
+        let windows = [window(8 * GB)];
+        request.virtio_mem_windows = &windows;
+        assert!(resolve_memory_layout(request).is_err());
+        let mut request = input(&[GB], None);
+        let windows = [window(1)];
+        request.virtio_mem_windows = &windows;
+        assert!(resolve_memory_layout(request).is_err());
+        let mut request = input(&[GB], None);
+        let windows = [window(u64::MAX - (TWO_MB - 1))];
+        request.virtio_mem_windows = &windows;
+        let error = resolve_memory_layout(request).err().unwrap();
+        assert!(error.to_string().contains("window size overflows"));
+        let mut request = input(&[GB], None);
+        request.physical_address_size = 33;
+        let windows = [window(2 * GB), window(2 * GB)];
+        request.virtio_mem_windows = &windows;
+        assert!(resolve_memory_layout(request).is_err());
+    }
+
+    #[test]
+    fn gigabyte_backing_aligns_the_entire_dynamic_window() {
+        let mut request = input(&[GB], None);
+        let windows = [VirtioMemLayout {
+            max_plugged_size: 2 * GB,
+            block_size: GB,
+            node: 0,
+        }];
+        request.virtio_mem_windows = &windows;
+        let resolved = resolve_memory_layout(request).unwrap();
+        let range = resolved.memory_layout.hotplug_ram()[0].range;
+        assert!(range.start().is_multiple_of(GB));
+        assert_eq!(range.len(), 2 * GB);
+    }
+
+    #[test]
+    fn multiple_dynamic_windows_are_disjoint_and_outside_boot_ram() {
+        let mut request = input(&[GB, 0], None);
+        let windows = [
+            window(GB),
+            VirtioMemLayout {
+                node: 1,
+                ..window(2 * GB)
+            },
+        ];
+        request.virtio_mem_windows = &windows;
+        let resolved = resolve_memory_layout(request).unwrap();
+        let windows = resolved.memory_layout.hotplug_ram();
+        assert_eq!(windows.len(), 2);
+        assert!(!windows[0].range.overlaps(&windows[1].range));
+        assert_eq!(windows[0].range.len(), GB);
+        assert_eq!(windows[1].range.len(), 2 * GB);
+        assert_eq!([windows[0].vnode, windows[1].vnode], [0, 1]);
+        for window in windows {
+            let window = &window.range;
+            assert!(window.start().is_multiple_of(VIRTIO_MEM_ALIGNMENT));
+            assert!(
+                resolved
+                    .memory_layout
+                    .ram()
+                    .iter()
+                    .all(|ram| !ram.range.overlaps(window))
+            );
+            assert!(
+                resolved
+                    .memory_layout
+                    .mmio()
+                    .iter()
+                    .all(|mmio| !mmio.overlaps(window))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_capacity_above_startup_creates_windows() {
+        use openvmm_defs::config::{
+            HypervisorConfig, MemoryConfig, NumaNode, NumaTopology, VpAssignment,
+        };
+        let mut numa = NumaTopology {
+            nodes: vec![NumaNode {
+                mem: Some(MemoryConfig {
+                    mem_size: GB,
+                    max_mem_size: None,
+                    prefetch_memory: false,
+                    private_memory: false,
+                    transparent_hugepages: false,
+                    hugepages: false,
+                    hugepage_size: None,
+                    host_numa_node: None,
+                }),
+                vps: VpAssignment::FromTopology,
+            }],
+            distances: vec![],
+        };
+        let hypervisor = HypervisorConfig::default();
+        assert!(
+            virtio_mem_windows(&numa, &hypervisor, false)
+                .unwrap()
+                .is_empty()
+        );
+        numa.nodes[0].mem.as_mut().unwrap().max_mem_size = Some(GB);
+        assert!(
+            virtio_mem_windows(&numa, &hypervisor, true)
+                .unwrap()
+                .is_empty()
+        );
+        numa.nodes[0].mem.as_mut().unwrap().max_mem_size = Some(GB - 1);
+        assert!(virtio_mem_windows(&numa, &hypervisor, false).is_err());
+        numa.nodes[0].mem.as_mut().unwrap().max_mem_size = Some(3 * GB);
+        assert_eq!(
+            virtio_mem_windows(&numa, &hypervisor, false).is_ok(),
+            cfg!(target_os = "linux")
+        );
+        numa.nodes[0].mem.as_mut().unwrap().private_memory = true;
+        let windows = virtio_mem_windows(&numa, &hypervisor, false).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].max_plugged_size, 2 * GB);
+        assert!(virtio_mem_windows(&numa, &hypervisor, true).is_err());
+    }
+
     fn input(
         node_mem_sizes: &[u64],
         vtl2_layout: Option<Vtl2MemoryLayoutRequest>,
@@ -659,11 +890,20 @@ mod tests {
             ram_start_address: 0,
             vtl2_framebuffer_size: 0,
             physical_address_size: 46,
+            virtio_mem_windows: &[],
         }
     }
 
     fn resolve(input: MemoryLayoutInput<'_>) -> MemoryLayout {
         resolve_memory_layout(input).unwrap().memory_layout
+    }
+
+    fn window(max_plugged_size: u64) -> VirtioMemLayout {
+        VirtioMemLayout {
+            max_plugged_size,
+            node: 0,
+            block_size: TWO_MB,
+        }
     }
 
     fn vtl2_layout(size: u64) -> Vtl2MemoryLayoutRequest {

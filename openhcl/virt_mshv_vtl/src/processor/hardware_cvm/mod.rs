@@ -2970,7 +2970,7 @@ impl<B: HardwareIsolatedBacking> UhProcessor<'_, B> {
                 // OpenHCL so this should never happen.
                 panic!("unexpected pci range");
             }
-            Some(AddressType::Ram) => {
+            Some(AddressType::Ram | AddressType::HotplugRam) => {
                 let (access_check, access_type) = if is_write {
                     (
                         self.partition.gm[vtl].probe_gpa_writable(gpa),

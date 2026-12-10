@@ -1339,36 +1339,20 @@ impl VmService {
                 .context("memory backing file cannot be specified when restoring a snapshot"));
         }
 
-        let (numa, config_mem_size) = if let Some(numa_config) = req_config.numa_config.take() {
-            if req_config.memory_config.is_some() {
-                bail!("memory_config and numa_config are mutually exclusive");
-            }
-            build_numa_topology(numa_config)?
-        } else {
-            let mem_size = req_config
-                .memory_config
-                .as_ref()
-                .context("missing memory configuration")?
-                .memory_mb
-                .checked_mul(0x100000)
-                .context("invalid memory configuration")?;
-            let numa = NumaTopology {
-                nodes: vec![NumaNode {
-                    mem: Some(MemoryConfig {
-                        mem_size,
-                        prefetch_memory: false,
-                        private_memory: false,
-                        transparent_hugepages: true,
-                        hugepages: false,
-                        hugepage_size: None,
-                        host_numa_node: None,
-                    }),
-                    vps: VpAssignment::FromTopology,
-                }],
-                distances: vec![],
-            };
-            (numa, mem_size)
-        };
+        let (numa, config_mem_size) = build_vm_memory(
+            req_config.memory_config.as_ref(),
+            req_config.numa_config.take(),
+        )?;
+        if restore.is_some() || memory_backing_file.is_some() {
+            anyhow::ensure!(
+                !numa
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.mem)
+                    .any(|m| m.max_mem_size.is_some_and(|max| max > m.mem_size)),
+                "memory growth does not support existing RAM files or restore"
+            );
+        }
 
         let config_proc_count = req_config
             .processor_config
@@ -1595,14 +1579,14 @@ impl VmService {
         let worker = vm_host
             .launch_worker(
                 VM_WORKER,
-                VmWorkerParameters {
-                    hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
-                    cfg: config,
+                VmWorkerParameters::new(
+                    openvmm_helpers::hypervisor::choose_hypervisor()?,
+                    config,
                     saved_state,
-                    guest_ram: shared_memory.map(GuestRamSource::MapShared),
-                    rpc: recv,
-                    notify: notify_send,
-                },
+                    shared_memory.map(GuestRamSource::MapShared),
+                    recv,
+                    notify_send,
+                )?,
             )
             .await?;
 
@@ -2566,6 +2550,44 @@ fn apply_mmio_overrides(
     Ok(layout)
 }
 
+fn build_vm_memory(
+    memory: Option<&vmservice::MemoryConfig>,
+    numa: Option<vmservice::NumaConfig>,
+) -> anyhow::Result<(NumaTopology, u64)> {
+    if let Some(numa) = numa {
+        anyhow::ensure!(
+            memory.is_none(),
+            "memory_config and numa_config are mutually exclusive"
+        );
+        return build_numa_topology(numa);
+    }
+    let memory = memory.context("missing memory configuration")?;
+    build_numa_topology(vmservice::NumaConfig {
+        nodes: vec![vmservice::NumaNode {
+            memory: Some(vmservice::NodeMemoryConfig {
+                memory_mb: memory.memory_mb,
+                max_memory_mb: memory.max_memory_mb,
+                ..Default::default()
+            }),
+            vps: None,
+        }],
+        distances: vec![],
+    })
+}
+
+fn max_memory_bytes(startup_mb: u64, max_mb: Option<u64>) -> anyhow::Result<Option<u64>> {
+    max_mb
+        .map(|max| {
+            anyhow::ensure!(
+                max >= startup_mb,
+                "max_memory_mb must be at least memory_mb"
+            );
+            max.checked_mul(0x100000)
+                .context("maximum memory size overflows")
+        })
+        .transpose()
+}
+
 /// Builds a [`NumaTopology`] from the proto `NumaConfig`, returning the
 /// topology and the total guest memory in bytes (summed across the nodes).
 fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopology, u64)> {
@@ -2580,6 +2602,7 @@ fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopol
         let mem = if let Some(mem) = memory {
             let vmservice::NodeMemoryConfig {
                 memory_mb,
+                max_memory_mb,
                 host_numa_node,
                 prefetch,
                 private_memory,
@@ -2595,6 +2618,7 @@ fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopol
                 .context("total memory overflow")?;
             Some(MemoryConfig {
                 mem_size,
+                max_mem_size: max_memory_bytes(memory_mb, max_memory_mb)?,
                 prefetch_memory: prefetch,
                 private_memory,
                 transparent_hugepages: transparent_hugepages.unwrap_or(true),
@@ -3552,6 +3576,44 @@ mod tests {
                 result.unwrap();
                 assert_eq!(std::fs::read(file.path()).unwrap(), b"host data!");
             }
+        }
+    }
+
+    #[test]
+    fn maximum_ram_does_not_inflate_rpc_startup_memory() {
+        let memory = vmservice::MemoryConfig {
+            memory_mb: 512,
+            max_memory_mb: Some(1536),
+            ..Default::default()
+        };
+        let (topology, boot) = build_vm_memory(Some(&memory), None).unwrap();
+        assert_eq!(boot, 512 << 20);
+        assert_eq!(
+            topology.nodes[0].mem.unwrap().max_mem_size,
+            Some(1536 << 20)
+        );
+        let node = |size, max| vmservice::NumaNode {
+            memory: Some(vmservice::NodeMemoryConfig {
+                memory_mb: size,
+                max_memory_mb: max,
+                ..Default::default()
+            }),
+            vps: None,
+        };
+        let numa = |nodes| vmservice::NumaConfig {
+            nodes,
+            distances: vec![],
+        };
+        let (topology, boot) =
+            build_vm_memory(None, Some(numa(vec![node(512, None), node(0, Some(1024))]))).unwrap();
+        assert_eq!(boot, 512 << 20);
+        assert_eq!(topology.nodes[0].mem.unwrap().max_mem_size, None);
+        assert_eq!(
+            topology.nodes[1].mem.unwrap().max_mem_size,
+            Some(1024 << 20)
+        );
+        for max in [511, u64::MAX] {
+            assert!(build_vm_memory(None, Some(numa(vec![node(512, Some(max))]))).is_err());
         }
     }
 

@@ -460,6 +460,7 @@ pub(crate) struct InitializedVm {
     gm: GuestMemory,
     cfg: Manifest,
     mem_layout: MemoryLayout,
+    dynamic_ram: Option<super::dynamic_ram::NumaRamControlResolver>,
     resolved_pcie_root_complex_ranges: Vec<ResolvedPcieRootComplexRanges>,
     virtio_mmio_devices: Vec<VirtioMmioResource>,
     pcie_hotplug_mmio: Option<MemoryRange>,
@@ -1132,6 +1133,22 @@ impl InitializedVm {
     {
         let acpi_hotplug_port_count =
             pcie_topology::acpi_hotplug_port_count(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
+        let windows = super::memory_layout::virtio_mem_windows(
+            &cfg.numa,
+            &cfg.hypervisor,
+            guest_ram.is_some(),
+        )?;
+        let acpi_memory = matches!(
+            &cfg.load_mode,
+            LoadMode::Linux {
+                boot_mode: openvmm_defs::config::LinuxDirectBootMode::Acpi,
+                ..
+            } | LoadMode::Uefi { .. }
+        );
+        anyhow::ensure!(
+            windows.is_empty() || cfg.numa.nodes.len() == 1 || acpi_memory,
+            "multi-node virtio-mem requires ACPI Linux direct boot or UEFI"
+        );
         let node_mem_sizes: Vec<u64> = cfg
             .numa
             .nodes
@@ -1349,6 +1366,7 @@ impl InitializedVm {
             ram_start_address,
             vtl2_framebuffer_size,
             physical_address_size,
+            virtio_mem_windows: &windows,
         })
         .context("invalid memory configuration")?;
         let mem_layout = resolved_layout.memory_layout;
@@ -1373,6 +1391,7 @@ impl InitializedVm {
             })
             .collect::<Vec<_>>();
         let chipset_mmio = resolved_layout.chipset_mmio;
+        let hotplug_ram = mem_layout.hotplug_ram();
 
         // Combine the IOMMU RC configs with the MMIO ranges from the layout
         // engine into the resolved per-instance resources. A VM has at most one
@@ -1504,7 +1523,6 @@ impl InitializedVm {
             if ranges.is_empty() {
                 continue;
             }
-
             let mem = cfg.numa.nodes[vnode]
                 .mem
                 .as_ref()
@@ -1530,6 +1548,25 @@ impl InitializedVm {
                     .file_mapping_mode(file_mapping_mode);
             }
 
+            memory_builder = memory_builder.add_backing(backing);
+        }
+
+        if !windows.is_empty() {
+            let granule = windows.iter().map(|w| w.block_size).min().unwrap();
+            memory_builder =
+                memory_builder.ram_reclaim(granule, hotplug_ram.iter().map(|r| r.range).collect());
+        }
+        for range in hotplug_ram {
+            let memory = cfg.numa.nodes[range.vnode as usize]
+                .mem
+                .expect("window has node memory");
+            let mut backing = membacking::RamBackingRequest::new(vec![range.range])
+                .private_memory(memory.private_memory)
+                .transparent_hugepages(memory.transparent_hugepages)
+                .host_numa_node(memory.host_numa_node);
+            if memory.hugepages {
+                backing = backing.hugepages(memory.hugepage_size);
+            }
             memory_builder = memory_builder.add_backing(backing);
         }
 
@@ -1560,7 +1597,6 @@ impl InitializedVm {
             .build(max_addr)
             .await
             .context("failed to build guest memory")?;
-
         let gm = memory_manager
             .client()
             .guest_memory()
@@ -1626,6 +1662,17 @@ impl InitializedVm {
                 .context("failed to attach memory to VTL2")?;
         }
 
+        let dynamic_ram = memory_manager.dynamic_ram().map(|client| {
+            super::dynamic_ram::NumaRamControlResolver {
+                client: client.clone(),
+                // Post-MMIO allocation preserves request order.
+                windows: hotplug_ram
+                    .iter()
+                    .cloned()
+                    .zip(windows.iter().map(|window| window.block_size))
+                    .collect(),
+            }
+        });
         Ok(Self {
             partition,
             vps,
@@ -1635,6 +1682,7 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
+            dynamic_ram,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             pcie_hotplug_mmio: resolved_layout.pcie_hotplug_mmio,
@@ -1669,6 +1717,7 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
+            dynamic_ram,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             pcie_hotplug_mmio,
@@ -1683,6 +1732,10 @@ impl InitializedVm {
         } = self;
 
         let mut resolver = ResourceResolver::new();
+
+        if let Some(memory) = &dynamic_ram {
+            resolver.add_resolver(memory.clone());
+        }
 
         // Expose the partition reference time source, if available.
         if cfg.hypervisor.with_hv {
@@ -1746,6 +1799,7 @@ impl InitializedVm {
             chipset_device_worker::resolver::RemoteChipsetDeviceResolver(
                 OpenVmmRemoteDynamicResolvers {
                     vmgs: vmgs_client.clone(),
+                    dynamic_ram,
                 },
             ),
         );
@@ -4730,6 +4784,14 @@ impl LoadedVm {
         let resume = self.pause().await;
 
         self.state_units.reset().await?;
+        if let Err(error) = self.inner.memory_manager.reset_dynamic_ram().await {
+            let context = if matches!(error, membacking::RamError::Failed(_)) {
+                "dynamic RAM backing failed; recreate the VM"
+            } else {
+                "failed to reset dynamic RAM"
+            };
+            return Err(error).context(context);
+        }
         // TODO: _vmnic
         // TODO: gdb?
 
@@ -5026,6 +5088,7 @@ impl WatchdogCallback for WatchdogTimeout {
 #[derive(MeshPayload, Clone)]
 struct OpenVmmRemoteDynamicResolvers {
     vmgs: Option<vmgs_broker::VmgsClient>,
+    dynamic_ram: Option<super::dynamic_ram::NumaRamControlResolver>,
 }
 
 impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResolvers {
@@ -5037,6 +5100,9 @@ impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResol
     ) -> anyhow::Result<()> {
         if let Some(vmgs) = self.vmgs {
             resolver.add_resolver(vmgs);
+        }
+        if let Some(memory) = self.dynamic_ram {
+            resolver.add_resolver(memory);
         }
         Ok(())
     }

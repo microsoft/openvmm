@@ -3,51 +3,30 @@
 
 use super::DynamicRamClient;
 use memory_range::MemoryRange;
-use mesh::MeshPayload;
-use std::io;
-use vm_resource::ResolveResource;
-use vm_resource::kind::RamControlHandle;
-use vm_resource::kind::RamControlHandleKind;
 use vmcore::ram_control::RamControl;
 use vmcore::ram_control::RamError;
 use vmcore::ram_control::RamState;
-use vmcore::ram_control::ResolvedRamControl;
 
-/// Resolves device RAM ranges against the windows configured by the VM worker.
-#[derive(Debug, Clone, MeshPayload)]
-pub struct DynamicRamResolver {
-    client: DynamicRamClient,
-    windows: Vec<(MemoryRange, u64)>,
-}
-
-impl DynamicRamResolver {
-    /// Creates a resolver with the advertised GPA range and block size of each device.
-    pub fn new(client: DynamicRamClient, windows: Vec<(MemoryRange, u64)>) -> Self {
-        Self { client, windows }
-    }
-}
-
-impl ResolveResource<RamControlHandleKind, RamControlHandle> for DynamicRamResolver {
-    type Output = ResolvedRamControl;
-    type Error = io::Error;
-
-    fn resolve(&self, resource: RamControlHandle, (): ()) -> Result<Self::Output, Self::Error> {
-        let &(range, block_size) = self
-            .windows
-            .iter()
-            .find(|(range, _)| range.start() == resource.base)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("no dynamic RAM window at {:#x}", resource.base),
-                )
-            })?;
+impl DynamicRamClient {
+    /// Binds RAM control to a window already placed and backed by the caller.
+    pub fn window_control(
+        &self,
+        range: MemoryRange,
+        block_size: u64,
+    ) -> Result<impl RamControl + use<>, RamError> {
+        if block_size == 0
+            || !block_size.is_multiple_of(self.plug_granule())
+            || range.is_empty()
+            || !range.start().is_multiple_of(block_size)
+            || !range.len().is_multiple_of(block_size)
+        {
+            return Err(RamError::InvalidRange);
+        }
         Ok(WindowControl {
             range,
             block_size,
-            client: self.client.clone(),
-        }
-        .into())
+            client: self.clone(),
+        })
     }
 }
 

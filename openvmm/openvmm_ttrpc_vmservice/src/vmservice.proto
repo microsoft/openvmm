@@ -216,6 +216,8 @@ message MemoryConfig {
     // Optional host file used to back guest memory. SaveVM requires
     // file-backed memory. Must not be set for RestoreVM.
     optional string backing_file_path = 10;
+    // Total memory limit in MiB, including memory_mb. Absent means fixed RAM.
+    optional uint64 max_memory_mb = 11;
 }
 
 message ProcessorConfig {
@@ -645,6 +647,8 @@ message NodeMemoryConfig {
     bool hugepages             = 6;
     // Hugetlb page size in bytes (requires hugepages). Absent => default.
     optional uint64 hugepage_size_bytes = 7;
+    // Total memory limit for this node in MiB, including memory_mb.
+    optional uint64 max_memory_mb = 8;
 }
 
 // An inter-node distance entry for the ACPI SLIT.

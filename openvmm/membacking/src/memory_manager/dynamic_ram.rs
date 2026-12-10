@@ -5,13 +5,12 @@
 //! VA mappers retire access before the owner can discard any storage.
 
 mod client;
-mod resolver;
+mod window;
 
 pub use client::DynamicRamClient;
 pub use client::RamError;
 pub use client::RamRangeState;
 pub(crate) use client::RamRequest;
-pub use resolver::DynamicRamResolver;
 
 use crate::mapping_manager::MappingBacking;
 use crate::mapping_manager::MappingManagerClient;

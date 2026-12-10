@@ -113,7 +113,9 @@ fn validate_target(block_size: u64, max_plugged_size: u64, size: u64) -> anyhow:
 
 fn set_target(memory: &dyn RamControl, policy: &mut Policy, size: u64) -> anyhow::Result<()> {
     validate_target(memory.block_size(), policy.max_plugged_size, size)?;
-    anyhow::ensure!(policy.failed.is_none(), "virtio-mem backing has failed");
+    if let Some(cause) = &policy.failed {
+        anyhow::bail!("virtio-mem backing failed; recreate the VM: {cause}");
+    }
     if policy.requested_size != size {
         policy.requested_size = size;
         policy.revision = policy.revision.wrapping_add(1);
@@ -122,12 +124,14 @@ fn set_target(memory: &dyn RamControl, policy: &mut Policy, size: u64) -> anyhow
     Ok(())
 }
 
-fn report_failure(policy: &Mutex<Policy>, error: &RamError) {
+fn report_failure(policy: &Mutex<Policy>, error: RamError) {
     let mut policy = policy.lock();
     if policy.failed.is_none() {
-        tracelimit::error_ratelimited!(%error, "virtio-mem backing failed");
-        policy.failed = Some(error.to_string());
+        let cause = format!("{:#}", anyhow::Error::new(error));
+        tracelimit::error_ratelimited!(%cause, "virtio-mem backing failed; recreate the VM");
+        policy.failed = Some(cause);
     }
+    // This notifies the guest of the failure; reset cannot repair the backing.
     policy.control.request_reset();
 }
 
@@ -238,7 +242,7 @@ impl VirtioDevice for Device {
 
     async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> ConfigRevision {
         if let Err(error) = self.config.refresh_plugged_size(self.memory.as_ref()).await {
-            report_failure(&self.config.policy, &error);
+            report_failure(&self.config.policy, error);
         }
         let policy = self.config.policy.lock();
         // On backing failure retain the last reported count and request reset;
@@ -421,7 +425,7 @@ impl Worker {
             RamError::Busy => BUSY,
             RamError::InvalidRange | RamError::WrongState => ERROR,
             error @ RamError::Failed(_) => {
-                report_failure(&self.config.policy, &error);
+                report_failure(&self.config.policy, error);
                 ERROR
             }
         })

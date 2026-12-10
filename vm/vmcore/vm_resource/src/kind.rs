@@ -122,14 +122,3 @@ pub enum RamControlHandleKind {}
 impl ResourceKind for RamControlHandleKind {
     const NAME: &'static str = "ram_control";
 }
-
-/// Identifies a manager-owned dynamic RAM window.
-#[derive(mesh::MeshPayload)]
-pub struct RamControlHandle {
-    /// Resolved guest physical base of the window.
-    pub base: u64,
-}
-
-impl crate::ResourceId<RamControlHandleKind> for RamControlHandle {
-    const ID: &'static str = "allocation";
-}
