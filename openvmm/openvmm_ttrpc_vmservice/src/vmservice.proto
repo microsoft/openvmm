@@ -27,6 +27,11 @@ service VM {
     // has had PauseVM called on it, or to start a VM that was created with CreateVM.
     rpc ResumeVM(google.protobuf.Empty) returns (google.protobuf.Empty);
 
+    // Sets a node's desired total RAM, including its fixed startup RAM.
+    // Success means the target was accepted, not that the guest has converged.
+    // Cancellation stops waiting but an accepted target may still take effect.
+    rpc ResizeRAM(ResizeRAMRequest) returns (google.protobuf.Empty);
+
     // SaveVM captures the VM's memory, device state, and processor state into
     // a new snapshot directory and returns a unique snapshot ID, which is also
     // stored in the snapshot manifest. The current implementation hard-links
@@ -120,6 +125,14 @@ message ShutdownVMRequest {
     // ACPI supports only power-off. Reboot and hibernate require Hyper-V IC
     // protocol versions 3.1 and 3.2 respectively. Unknown values are invalid.
     Operation operation = 3;
+}
+
+message ResizeRAMRequest {
+    // Guest NUMA node index, not a host NUMA node or guest OS node number.
+    uint32 node = 1;
+    // Total target in bytes. Must be between startup and maximum RAM, with
+    // dynamic capacity aligned to the selected technology's granularity.
+    uint64 memory_bytes = 2;
 }
 
 message DirectBoot {
@@ -216,8 +229,8 @@ message MemoryConfig {
     // Optional host file used to back guest memory. SaveVM requires
     // file-backed memory. Must not be set for RestoreVM.
     optional string backing_file_path = 10;
-    // Total memory limit in MiB, including memory_mb. Absent means fixed RAM.
-    optional uint64 max_memory_mb = 11;
+    reserved 11;
+    reserved "max_memory_mb";
 }
 
 message ProcessorConfig {
@@ -783,6 +796,12 @@ message PcieAttachment {
 }
 
 message VMConfig {
+    enum DynamicMemoryTechnology {
+        // No technology selected; memory growth is disabled.
+        DYNAMIC_MEMORY_TECHNOLOGY_UNSPECIFIED = 0;
+        DYNAMIC_MEMORY_TECHNOLOGY_VIRTIO_MEM = 1;
+    }
+
     // Action for the VMM to take when the guest triggers a power event.
     enum GuestPowerAction {
         // No action specified. Use the default for this event.
@@ -864,6 +883,8 @@ message VMConfig {
     // Enable the guest watchdog device. Timeout behavior is configured
     // separately by guest_power_actions.watchdog.
     bool guest_watchdog = 22;
+    // Explicit opt-in. Growth maxima belong in numa_config, not memory_config.
+    DynamicMemoryTechnology dynamic_memory = 23;
 }
 
 // WindowsOptions contains virtual machine configurations that are only present on a Windows host.
@@ -975,6 +996,16 @@ message MemoryStats {
     uint64 assigned_memory = 4;
 }
 
+message NodeMemoryState {
+    uint32 node = 1;
+    uint64 startup_bytes = 2;
+    uint64 maximum_bytes = 3;
+    uint64 requested_bytes = 4;
+    // Absent if the backing is in a failed state.
+    optional uint64 plugged_bytes = 5;
+    optional string failure = 6;
+}
+
 message ProcessorStats {
     uint64 total_runtime_ns = 1;
 }
@@ -1000,6 +1031,9 @@ message PropertiesVMResponse {
     VmState state = 3;
     // Set when state is Halted.
     optional string halt_reason = 4;
+    // Included when Memory is requested. Not host commitment/RSS or guest-OS
+    // onlined-memory measurements. Each node is sampled separately.
+    repeated NodeMemoryState memory = 5;
 }
 
 message CapabilitiesVMResponse {

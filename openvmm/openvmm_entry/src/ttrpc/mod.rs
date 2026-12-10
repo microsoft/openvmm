@@ -889,8 +889,9 @@ impl VmService {
             vmservice::Vm::CapabilitiesVm((), response) => {
                 response.send(Ok(self.build_capabilities()));
             }
-            vmservice::Vm::PropertiesVm(_request, response) => {
-                response.send(Ok(self.build_properties()));
+            vmservice::Vm::PropertiesVm(request, response) => {
+                let r = self.properties_vm(request);
+                self.start_rpc(response, r);
             }
             vmservice::Vm::PauseVm((), response) => {
                 response.send(map_grpc(self.pause_vm().await));
@@ -965,6 +966,10 @@ impl VmService {
             }
             vmservice::Vm::RemoveVpciDevice(request, response) => {
                 let r = self.remove_vpci_device(request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::ResizeRam(request, response) => {
+                let r = self.resize_ram(request);
                 self.start_rpc(response, r);
             }
         }
@@ -1362,6 +1367,7 @@ impl VmService {
         let arch = parse_arch_topology_overrides(req_config.processor_config.as_ref())?;
 
         let mut config = Config {
+            dynamic_memory: parse_dynamic_memory(req_config.dynamic_memory)?,
             // TODO: devices, other stuff
             load_mode,
             ide_disks: vec![],
@@ -1578,7 +1584,10 @@ impl VmService {
 
         config
             .virtio_devices
-            .extend(openvmm_helpers::config::virtio_mem_devices(&config.numa)?);
+            .extend(openvmm_helpers::config::dynamic_memory_devices(
+                config.dynamic_memory,
+                &config.numa,
+            )?);
         let worker = vm_host
             .launch_worker(
                 VM_WORKER,
@@ -1666,6 +1675,46 @@ impl VmService {
         Ok(())
     }
 
+    fn properties_vm(
+        &self,
+        request: vmservice::PropertiesVmRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::PropertiesVmResponse>> + use<>>
+    {
+        let mut properties = self.build_properties();
+        let memory = if request
+            .types
+            .contains(&(vmservice::properties_vm_request::PropertiesType::Memory as i32))
+        {
+            Some(
+                self.vm
+                    .as_ref()
+                    .context("VM not created yet")?
+                    .worker_rpc
+                    .call_failable(VmRpc::QueryMemory, ()),
+            )
+        } else {
+            None
+        };
+        Ok(async move {
+            if let Some(memory) = memory {
+                let nodes = memory
+                    .await?
+                    .into_iter()
+                    .map(|state| vmservice::NodeMemoryState {
+                        node: state.node,
+                        startup_bytes: state.startup_bytes,
+                        maximum_bytes: state.maximum_bytes,
+                        requested_bytes: state.requested_bytes,
+                        plugged_bytes: state.plugged_bytes,
+                        failure: state.failure,
+                    })
+                    .collect();
+                properties.memory = nodes;
+            }
+            Ok(properties)
+        })
+    }
+
     fn build_properties(&self) -> vmservice::PropertiesVmResponse {
         let halt_reason = match &self.lifecycle {
             VmLifecycle::Halted(reason) => Some(reason.clone()),
@@ -1676,6 +1725,7 @@ impl VmService {
             processor_stats: None,
             state: vmservice::VmState::from(&self.lifecycle) as i32,
             halt_reason,
+            memory: vec![],
         }
     }
 
@@ -1949,6 +1999,19 @@ impl VmService {
             }
         }
         None
+    }
+
+    fn resize_ram(
+        &self,
+        request: vmservice::ResizeRamRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
+        let recv = self
+            .vm
+            .as_ref()
+            .context("VM not created yet")?
+            .worker_rpc
+            .call_failable(VmRpc::ResizeRam, (request.node, request.memory_bytes));
+        Ok(async move { recv.await.map_err(anyhow::Error::from) })
     }
 
     fn add_pcie_device(
@@ -2569,13 +2632,25 @@ fn build_vm_memory(
         nodes: vec![vmservice::NumaNode {
             memory: Some(vmservice::NodeMemoryConfig {
                 memory_mb: memory.memory_mb,
-                max_memory_mb: memory.max_memory_mb,
                 ..Default::default()
             }),
             vps: None,
         }],
         distances: vec![],
     })
+}
+
+fn parse_dynamic_memory(
+    value: i32,
+) -> anyhow::Result<Option<openvmm_defs::config::DynamicMemoryTechnology>> {
+    use vmservice::vm_config::DynamicMemoryTechnology;
+    match DynamicMemoryTechnology::from_i32(value) {
+        Some(DynamicMemoryTechnology::Unspecified) => Ok(None),
+        Some(DynamicMemoryTechnology::VirtioMem) => Ok(Some(
+            openvmm_defs::config::DynamicMemoryTechnology::VirtioMem,
+        )),
+        None => anyhow::bail!("unknown dynamic-memory technology {value}"),
+    }
 }
 
 fn max_memory_bytes(startup_mb: u64, max_mb: Option<u64>) -> anyhow::Result<Option<u64>> {
@@ -3586,15 +3661,11 @@ mod tests {
     fn maximum_ram_does_not_inflate_rpc_startup_memory() {
         let memory = vmservice::MemoryConfig {
             memory_mb: 512,
-            max_memory_mb: Some(1536),
             ..Default::default()
         };
         let (topology, boot) = build_vm_memory(Some(&memory), None).unwrap();
         assert_eq!(boot, 512 << 20);
-        assert_eq!(
-            topology.nodes[0].mem.unwrap().max_mem_size,
-            Some(1536 << 20)
-        );
+        assert_eq!(topology.nodes[0].mem.unwrap().max_mem_size, None);
         let node = |size, max| vmservice::NumaNode {
             memory: Some(vmservice::NodeMemoryConfig {
                 memory_mb: size,
@@ -3618,6 +3689,86 @@ mod tests {
         for max in [511, u64::MAX] {
             assert!(build_vm_memory(None, Some(numa(vec![node(512, Some(max))]))).is_err());
         }
+    }
+
+    #[test]
+    fn dynamic_memory_requires_a_known_explicit_selection() {
+        assert!(parse_dynamic_memory(0).unwrap().is_none());
+        assert!(matches!(
+            parse_dynamic_memory(1).unwrap(),
+            Some(openvmm_defs::config::DynamicMemoryTechnology::VirtioMem)
+        ));
+        assert!(parse_dynamic_memory(99).is_err());
+    }
+
+    #[test]
+    fn node_memory_management_uses_typed_worker_rpcs() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let resize = service
+                .resize_ram(vmservice::ResizeRamRequest {
+                    node: 3,
+                    memory_bytes: 4096,
+                })
+                .unwrap();
+            let worker = async {
+                let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected resize RPC")
+                };
+                let (input, response) = rpc.split();
+                assert_eq!(input, (3, 4096));
+                response.complete(Ok(()));
+            };
+            let (result, ()) = futures::join!(resize, worker);
+            result.unwrap();
+
+            let properties = service
+                .properties_vm(vmservice::PropertiesVmRequest {
+                    types: vec![vmservice::properties_vm_request::PropertiesType::Memory as i32],
+                })
+                .unwrap();
+            let worker = async {
+                let VmRpc::QueryMemory(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected memory query RPC")
+                };
+                rpc.complete(Ok(vec![openvmm_defs::rpc::NodeMemoryState {
+                    node: 3,
+                    startup_bytes: 1024,
+                    maximum_bytes: 8192,
+                    requested_bytes: 4096,
+                    plugged_bytes: Some(2048),
+                    failure: None,
+                }]));
+            };
+            let (result, ()) = futures::join!(properties, worker);
+            let nodes = result.unwrap().memory;
+            assert_eq!(nodes[0].requested_bytes, 4096);
+            assert_eq!(nodes[0].plugged_bytes, Some(2048));
+
+            let query = service
+                .properties_vm(vmservice::PropertiesVmRequest {
+                    types: vec![vmservice::properties_vm_request::PropertiesType::Memory as i32],
+                })
+                .unwrap();
+            let worker = async {
+                let VmRpc::QueryMemory(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected memory query RPC")
+                };
+                rpc.complete(Err(RemoteError::new("backing service failed")));
+            };
+            let (result, ()) = futures::join!(query, worker);
+            assert!(result.is_err());
+            service.vm = None;
+            assert!(
+                service
+                    .resize_ram(vmservice::ResizeRamRequest::default())
+                    .is_err()
+            );
+        });
     }
 
     #[test]

@@ -362,6 +362,14 @@ impl PetriVmOpenVmm {
         pub async fn reset(&mut self) -> anyhow::Result<()>
     );
     petri_vm_fn!(
+        /// Requests a NUMA node's total RAM target in bytes, without waiting for convergence.
+        pub async fn resize_ram(&mut self, node: u32, memory_bytes: u64) -> anyhow::Result<()>
+    );
+    petri_vm_fn!(
+        /// Queries per-node configured, requested and actually plugged RAM.
+        pub async fn query_memory(&mut self) -> anyhow::Result<Vec<openvmm_defs::rpc::NodeMemoryState>>
+    );
+    petri_vm_fn!(
         /// Hot-add a VPCI device to VTL0 with the supplied instance ID.
         pub async fn add_vpci_device(
             &mut self,
@@ -675,6 +683,14 @@ impl PetriVmInner {
             )
             .await
             .context("failed to receive OpenHCL VTL0 start report")
+    }
+
+    async fn resize_ram(&mut self, node: u32, memory_bytes: u64) -> anyhow::Result<()> {
+        self.worker.resize_ram(node, memory_bytes).await
+    }
+
+    async fn query_memory(&mut self) -> anyhow::Result<Vec<openvmm_defs::rpc::NodeMemoryState>> {
+        self.worker.query_memory().await
     }
 
     async fn reset(&mut self) -> anyhow::Result<()> {

@@ -5,16 +5,18 @@ host control.
 
 ## Configuration
 
-Set `max` on `--memory` or on an individual `--numa` entry:
+Select `--dynamic-memory virtio-mem` for the VM, then set `max` on `--memory`
+or on an individual `--numa` entry:
 
 ```bash
 openvmm --kernel path/to/Image --initrd path/to/initrd \
-  --memory size=2G,max=8G
+  --dynamic-memory virtio-mem --memory size=2G,max=8G
 ```
 
 This VM starts with 2 GiB and reserves a 6 GiB window. `max` is the
 **total** limit and cannot be smaller than `size`. Omit `max` or set it equal
-to `size` for fixed RAM with no device. Each node with additional capacity
+to `size` for fixed RAM with no device. A larger maximum without an explicit
+dynamic-memory technology is an error. Each node with additional capacity
 gets one virtio-MMIO device. Its window is not boot RAM; the initial target
 and plugged size are both zero. The guest driver chooses which blocks to plug
 after a target increase. Targets apply only to the window, so shrinking to
@@ -38,13 +40,19 @@ up to the larger of 128 MiB and the device block size. The extra address space
 does not increase the plug limit. A Linux guest with larger memory-hotplug
 blocks may not be able to use the entire window or reach every target.
 
+Each node's boot RAM is followed by its aligned, contiguous growth window
+before the next node is placed. Fixed address holes can split boot RAM or
+force a growth window farther up. High MMIO is placed after all nodes' RAM.
+Changing configured maxima can move later nodes and MMIO; runtime resize does
+not change the reserved layout.
+
 ### Multiple windows and guest NUMA nodes
 
 Set a maximum on each node that should have a window:
 
 ```bash
 openvmm --kernel path/to/Image --initrd path/to/initrd \
-  --processors 4 --numa 'size=2G,max=6G,vps=[0-3]' \
+  --dynamic-memory virtio-mem --processors 4 --numa 'size=2G,max=6G,vps=[0-3]' \
   --numa 'size=0,max=4G,vps=[]'
 ```
 
@@ -62,6 +70,20 @@ Single-node non-ACPI boot retains the no-proximity-feature behavior. Proximity
 domains advertised by virtio-mem must fit its 16-bit `node_id` field.
 
 ## Runtime resizing
+
+RPC clients call `ResizeRAM` with a guest NUMA node index and `memory_bytes`,
+the desired **total** RAM for that node, including its fixed startup RAM.
+The total must be between startup RAM and the configured maximum, with the
+dynamic portion aligned to the device block size. Unknown or fixed-only nodes
+are rejected. Success means the target was accepted, not that the guest has
+finished resizing; cancelling the RPC does not undo an accepted target.
+
+Request `Memory` from `PropertiesVM` and read its `memory` list to observe each
+node's startup, maximum, requested, and actually plugged byte counts. These
+are not host RSS or guest-OS onlined-memory measurements. Nodes are sampled
+separately, not as one atomic VM-wide snapshot. A terminal backing failure
+sets `failure` and leaves `plugged_bytes` absent rather than reporting a
+fabricated count. Query failures are returned as RPC errors.
 
 Use the existing host inspection interface to change the target. Find the
 virtio-mem transport with `inspect -r` in the OpenVMM interactive console.
@@ -113,9 +135,12 @@ External RAM files and snapshot restore cannot be combined with growth.
 Isolation/VTL2, assigned devices, external vhost-user memory sharing,
 `dump-state`, save/restore, and servicing are not supported. Persistent suspend
 is not advertised.
-RPC clients set `max_memory_mb` alongside `memory_mb` on either
-`VMConfig.memory_config` or `VMConfig.numa_config.nodes[].memory`. Both
-values are in MiB. As with the CLI, omitting the maximum means fixed RAM.
+RPC clients select `VMConfig.dynamic_memory =
+DYNAMIC_MEMORY_TECHNOLOGY_VIRTIO_MEM` and set `max_memory_mb` alongside
+`memory_mb` in `VMConfig.numa_config.nodes[].memory`. Both configuration
+sizes are in MiB; runtime resize and query sizes are in bytes. Omitting the
+maximum means fixed RAM. The legacy `VMConfig.memory_config` has no maximum
+and does not support configuring memory growth.
 
 ## Integration testing
 

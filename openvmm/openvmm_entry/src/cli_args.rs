@@ -186,7 +186,7 @@ Size suffixes accept K, M, G, and T, optionally followed by B.
 
 Options:
     size=<SIZE>              guest RAM size, default 1GB
-    max=<SIZE>               total RAM limit; capacity above size uses virtio-mem
+    max=<SIZE>               total RAM limit; growth requires --dynamic-memory
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark guest RAM as THP-eligible (Linux), default on
@@ -201,6 +201,10 @@ Examples:
     --memory size=4G,thp=off"#
     )]
     pub memory: MemoryCli,
+
+    /// Dynamic-memory technology. Required when a RAM maximum exceeds startup RAM.
+    #[clap(long, value_enum)]
+    pub dynamic_memory: Option<DynamicMemoryCli>,
 
     /// NUMA node configuration (repeatable, one per node).
     ///
@@ -1495,6 +1499,11 @@ Syntax: id=<name>
     #[cfg(target_os = "linux")]
     #[clap(long, conflicts_with("pcat"))]
     pub iommu: Vec<IommuCli>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum DynamicMemoryCli {
+    VirtioMem,
 }
 
 impl Options {
@@ -5905,6 +5914,25 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn dynamic_memory_technology_is_an_explicit_vm_option() {
+        let defaults = Options::try_parse_from(["openvmm", "--memory", "size=1G,max=2G"]).unwrap();
+        assert!(defaults.dynamic_memory.is_none());
+        let selected = Options::try_parse_from([
+            "openvmm",
+            "--dynamic-memory",
+            "virtio-mem",
+            "--memory",
+            "size=1G,max=2G",
+        ])
+        .unwrap();
+        assert!(matches!(
+            selected.dynamic_memory,
+            Some(DynamicMemoryCli::VirtioMem)
+        ));
+        assert!(Options::try_parse_from(["openvmm", "--dynamic-memory", "unknown"]).is_err());
     }
 
     #[test]

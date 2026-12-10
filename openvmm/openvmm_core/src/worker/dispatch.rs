@@ -22,7 +22,6 @@ use crate::partition::BindHvliteVp;
 use crate::partition::HvlitePartition;
 use crate::vmgs_non_volatile_store::HvLiteVmgsNonVolatileStore;
 use crate::worker::memory::BuiltMemory;
-use crate::worker::memory::RamPlan;
 use crate::worker::memory_layout::ACPI_HOTPLUG_MMIO_SIZE_PER_SLOT;
 use crate::worker::memory_layout::ChipsetMmioRanges;
 use crate::worker::memory_layout::MemoryLayoutInput;
@@ -211,6 +210,7 @@ impl Manifest {
             vpci_devices: config.vpci_devices,
             hypervisor: config.hypervisor,
             numa: config.numa,
+            dynamic_memory: config.dynamic_memory,
             disable_guest_memory_locking: config.disable_guest_memory_locking,
             processor_topology: config.processor_topology,
             chipset: config.chipset,
@@ -255,6 +255,7 @@ pub struct Manifest {
     pcie_generic_initiators: Vec<openvmm_defs::config::PcieGenericInitiatorConfig>,
     vpci_devices: Vec<VpciDeviceConfig>,
     numa: NumaTopology,
+    dynamic_memory: Option<openvmm_defs::config::DynamicMemoryTechnology>,
     disable_guest_memory_locking: bool,
     processor_topology: ProcessorTopologyConfig,
     hypervisor: HypervisorConfig,
@@ -461,6 +462,7 @@ pub(crate) struct InitializedVm {
     cfg: Manifest,
     mem_layout: MemoryLayout,
     ram_control: Option<super::memory::NumaRamControlResolver>,
+    ram_resize: Option<super::memory::RamResize>,
     resolved_pcie_root_complex_ranges: Vec<ResolvedPcieRootComplexRanges>,
     virtio_mmio_devices: Vec<VirtioMmioResource>,
     pcie_hotplug_mmio: Option<MemoryRange>,
@@ -902,6 +904,7 @@ struct LoadedVmInner {
     chipset_devices: ChipsetDevices,
     _vmtime: SpawnedUnit<VmTimeKeeper>,
     memory_manager: GuestMemoryManager,
+    ram_resize: Option<super::memory::RamResize>,
     gm: GuestMemory,
     vtl0_hvsock_relay: Option<HvsockRelay>,
     vtl2_hvsock_relay: Option<HvsockRelay>,
@@ -912,6 +915,7 @@ struct LoadedVmInner {
     #[cfg(windows)]
     _kernel_vmnics: Vec<vmswitch::kernel::KernelVmNic>,
     numa_cfg: NumaTopology,
+    dynamic_memory: Option<openvmm_defs::config::DynamicMemoryTechnology>,
     mem_layout: MemoryLayout,
     processor_topology: ProcessorTopology,
     hypervisor_cfg: HypervisorConfig,
@@ -1133,7 +1137,13 @@ impl InitializedVm {
     {
         let acpi_hotplug_port_count =
             pcie_topology::acpi_hotplug_port_count(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
-        let ram_plan = RamPlan::new(&cfg.numa, &cfg.hypervisor, &cfg.load_mode, guest_ram)?;
+        let ram_plan = super::memory::prepare(
+            &cfg.numa,
+            cfg.dynamic_memory,
+            &cfg.hypervisor,
+            &cfg.load_mode,
+            guest_ram,
+        )?;
         let node_mem_sizes = ram_plan.boot_ram_sizes();
         let hotplug_requests = ram_plan.hotplug_requests();
 
@@ -1483,7 +1493,10 @@ impl InitializedVm {
         let BuiltMemory {
             manager: mut memory_manager,
             ram_control,
-        } = ram_plan.build(memory_builder, &mem_layout).await?;
+            resize: ram_resize,
+        } = ram_plan
+            .build(memory_builder, &mem_layout, &driver_source.simple())
+            .await?;
         let gm = memory_manager
             .client()
             .guest_memory()
@@ -1559,6 +1572,7 @@ impl InitializedVm {
             cfg,
             mem_layout,
             ram_control,
+            ram_resize,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             pcie_hotplug_mmio: resolved_layout.pcie_hotplug_mmio,
@@ -1594,6 +1608,7 @@ impl InitializedVm {
             cfg,
             mem_layout,
             ram_control,
+            ram_resize,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             pcie_hotplug_mmio,
@@ -1610,7 +1625,7 @@ impl InitializedVm {
         let mut resolver = ResourceResolver::new();
 
         if let Some(memory) = &ram_control {
-            resolver.add_resolver(memory.clone());
+            resolver.add_async_resolver(memory.clone());
         }
 
         // Expose the partition reference time source, if available.
@@ -3280,6 +3295,7 @@ impl InitializedVm {
                 chipset_devices: devices,
                 _vmtime: vmtime,
                 memory_manager,
+                ram_resize,
                 gm,
                 vtl0_hvsock_relay,
                 vtl2_hvsock_relay,
@@ -3288,6 +3304,7 @@ impl InitializedVm {
                 hypervisor_cfg: cfg.hypervisor,
                 disable_guest_memory_locking: cfg.disable_guest_memory_locking,
                 numa_cfg: cfg.numa,
+                dynamic_memory: cfg.dynamic_memory,
                 mem_layout,
                 processor_topology,
                 vmbus_redirect,
@@ -4006,6 +4023,21 @@ impl LoadedVm {
                     VmRpc::Reset(rpc) => {
                         rpc.handle_failable(async |()| self.reset(true).await).await
                     }
+                    VmRpc::ResizeRam(rpc) => {
+                        rpc.handle_failable(async |(vnode, size)| {
+                            self.inner.ram_resize.as_ref()
+                                .context("VM has no dynamic-memory controller")?
+                                .resize(vnode, size).await
+                        }).await;
+                    }
+                    VmRpc::QueryMemory(rpc) => {
+                        rpc.handle_failable(async |()| {
+                            match &self.inner.ram_resize {
+                                Some(memory) => memory.query().await,
+                                None => Ok(super::memory::fixed_memory_state(&self.inner.numa_cfg)),
+                            }
+                        }).await;
+                    }
                     VmRpc::ClearHalt(rpc) => {
                         rpc.handle(async |()| self.inner.partition_unit.clear_halt().await)
                             .await
@@ -4613,6 +4645,7 @@ impl LoadedVm {
             pcie_generic_initiators: vec![], // TODO
             vpci_devices: vec![],            // TODO
             numa: self.inner.numa_cfg,
+            dynamic_memory: self.inner.dynamic_memory,
             disable_guest_memory_locking: self.inner.disable_guest_memory_locking,
             processor_topology: self.inner.processor_topology.to_config(),
             chipset: self.inner.chipset_cfg,
@@ -4971,7 +5004,7 @@ impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResol
             resolver.add_resolver(vmgs);
         }
         if let Some(memory) = self.ram_control {
-            resolver.add_resolver(memory);
+            resolver.add_async_resolver(memory);
         }
         Ok(())
     }

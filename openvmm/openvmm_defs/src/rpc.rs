@@ -23,6 +23,11 @@ pub enum VmRpc {
     Pause(Rpc<(), bool>),
     ClearHalt(Rpc<(), bool>),
     Reset(FailableRpc<(), ()>),
+    /// Sets a NUMA node's total RAM target in bytes, including startup RAM.
+    /// Success acknowledges acceptance, not guest convergence.
+    ResizeRam(FailableRpc<(u32, u64), ()>),
+    /// Queries per-node configured, requested and actually plugged RAM.
+    QueryMemory(FailableRpc<(), Vec<NodeMemoryState>>),
     Nmi(Rpc<u32, ()>),
     AddVmbusDevice(FailableRpc<(DeviceVtl, Resource<VmbusDeviceHandleKind>), ()>),
     ConnectHvsock(FailableRpc<(CancelContext, Guid, DeviceVtl), unix_socket::UnixStream>),
@@ -61,6 +66,16 @@ pub enum VmRpc {
     /// Only endpoints that opt in can be removed this way. The guest may
     /// retain stale device state. The slot can be reused after host cleanup.
     ForceRemovePcieDevice(FailableRpc<String, ()>),
+}
+
+#[derive(Debug, MeshPayload)]
+pub struct NodeMemoryState {
+    pub node: u32,
+    pub startup_bytes: u64,
+    pub maximum_bytes: u64,
+    pub requested_bytes: u64,
+    pub plugged_bytes: Option<u64>,
+    pub failure: Option<String>,
 }
 
 #[derive(Debug, MeshPayload, thiserror::Error)]

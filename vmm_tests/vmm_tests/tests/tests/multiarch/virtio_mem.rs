@@ -29,21 +29,32 @@ async fn inspect_unsigned(vm: &PetriVm<OpenVmmPetriBackend>, path: &str) -> anyh
 }
 
 async fn resize(
-    vm: &PetriVm<OpenVmmPetriBackend>,
-    transport: &str,
+    vm: &mut PetriVm<OpenVmmPetriBackend>,
+    node: u32,
+    startup: u64,
     size: u64,
     driver: &DefaultDriver,
 ) -> anyhow::Result<()> {
-    vm.inspect_update_vmm(
-        &format!("{transport}/device/worker/requested_size"),
-        &size.to_string(),
-    )
-    .await?;
+    vm.backend().resize_ram(node, startup + size).await?;
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut timer = PolledTimer::new(driver);
     loop {
-        let actual = plugged(vm, transport).await?;
-        if actual == size {
+        let states = vm.backend().query_memory().await?;
+        let state = states
+            .iter()
+            .find(|state| state.node == node)
+            .context("missing memory state")?;
+        anyhow::ensure!(
+            state.failure.is_none(),
+            "memory backing failed: {:?}",
+            state.failure
+        );
+        anyhow::ensure!(
+            state.requested_bytes == startup + size,
+            "memory target was not retained"
+        );
+        let actual = state.plugged_bytes.context("plugged size unavailable")?;
+        if actual == startup + size {
             return Ok(());
         }
         anyhow::ensure!(
@@ -129,6 +140,8 @@ async fn virtio_mem_multinode(
         })
         .modify_backend(|backend| {
             backend.without_save_restore().with_custom_config(|config| {
+                config.dynamic_memory =
+                    Some(openvmm_defs::config::DynamicMemoryTechnology::VirtioMem);
                 let boot = config.numa.nodes[0].mem.as_mut().unwrap();
                 boot.max_mem_size = Some(boot.mem_size + 512 * MB);
                 let growth = openvmm_defs::config::MemoryConfig {
@@ -171,9 +184,9 @@ async fn virtio_mem_multinode(
         "dynamic windows did not start unplugged"
     );
     let baseline = super::numa::guest_node_mem_bytes(&agent, 0).await?;
-    resize(&vm, first, TARGET, &driver).await?;
+    resize(&mut vm, 0, 1024 * MB, TARGET, &driver).await?;
     wait_for_node_memory(&agent, 0, baseline + TARGET / 2, &driver).await?;
-    resize(&vm, second, 2 * TARGET, &driver).await?;
+    resize(&mut vm, 1, 0, 2 * TARGET, &driver).await?;
     wait_for_node_memory(&agent, 1, TARGET, &driver).await?;
     let shell = agent.unix_shell();
     cmd!(shell, "mkdir -p /mnt/virtio-mem").run().await?;
@@ -189,14 +202,14 @@ async fn virtio_mem_multinode(
     let expected = cmd!(shell, "sha256sum /mnt/virtio-mem/sentinel")
         .read()
         .await?;
-    resize(&vm, second, 0, &driver).await?;
+    resize(&mut vm, 1, 0, 0, &driver).await?;
     anyhow::ensure!(
         plugged(&vm, first).await? == TARGET,
         "node 1 shrink changed node 0"
     );
-    resize(&vm, second, TARGET, &driver).await?;
+    resize(&mut vm, 1, 0, TARGET, &driver).await?;
     wait_for_node_memory(&agent, 1, TARGET / 2, &driver).await?;
-    resize(&vm, first, 0, &driver).await?;
+    resize(&mut vm, 0, 1024 * MB, 0, &driver).await?;
     anyhow::ensure!(
         plugged(&vm, second).await? == TARGET,
         "node 0 shrink changed node 1"
@@ -219,7 +232,7 @@ async fn virtio_mem_multinode(
     );
     vm.backend().resume().await?;
     let agent = vm.backend().wait_for_agent(false).await?;
-    resize(&vm, second, TARGET, &driver).await?;
+    resize(&mut vm, 1, 0, TARGET, &driver).await?;
     wait_for_node_memory(&agent, 1, TARGET / 2, &driver).await?;
     anyhow::ensure!(
         plugged(&vm, first).await? == 0,
@@ -245,6 +258,8 @@ async fn run_test(
             backend
                 .without_save_restore()
                 .with_custom_config(move |config| {
+                    config.dynamic_memory =
+                        Some(openvmm_defs::config::DynamicMemoryTechnology::VirtioMem);
                     let boot = config.numa.nodes[0].mem.as_mut().unwrap();
                     boot.max_mem_size = Some(boot.mem_size + 1024 * MB);
                     boot.private_memory = private;
@@ -274,7 +289,18 @@ async fn run_test(
         "initial target should be empty"
     );
     let baseline = total_memory(&cmd!(shell, "cat /proc/meminfo").read().await?)?;
-    resize(&vm, &transport, TARGET, &driver).await?;
+    for (node, size) in [
+        (0, 1024 * MB - 1),
+        (0, 2048 * MB + 2 * MB),
+        (0, 1024 * MB + 1),
+        (1, TARGET),
+    ] {
+        anyhow::ensure!(
+            vm.backend().resize_ram(node, size).await.is_err(),
+            "invalid target accepted"
+        );
+    }
+    resize(&mut vm, 0, 1024 * MB, TARGET, &driver).await?;
     let dump = tempfile::NamedTempFile::new()?;
     let error = vm
         .backend()
@@ -317,7 +343,7 @@ async fn run_test(
         .read()
         .await?;
     for size in [2 * TARGET, TARGET, 0, TARGET, 0] {
-        resize(&vm, &transport, size, &driver).await?;
+        resize(&mut vm, 0, 1024 * MB, size, &driver).await?;
         let actual = cmd!(shell, "sha256sum /mnt/virtio-mem/sentinel")
             .read()
             .await?;
@@ -345,7 +371,7 @@ async fn run_test(
     agent
         .write_file("/sys/bus/virtio/drivers/virtio_mem/bind", device.as_bytes())
         .await?;
-    resize(&vm, &transport, TARGET, &driver).await?;
+    resize(&mut vm, 0, 1024 * MB, TARGET, &driver).await?;
     let actual = cmd!(shell, "sha256sum /mnt/virtio-mem/sentinel")
         .read()
         .await?;
@@ -369,7 +395,7 @@ async fn run_test(
         );
         vm.backend().resume().await?;
         let agent = vm.backend().wait_for_agent(false).await?;
-        resize(&vm, &transport, TARGET, &driver).await?;
+        resize(&mut vm, 0, 1024 * MB, TARGET, &driver).await?;
         agent
     } else {
         agent
