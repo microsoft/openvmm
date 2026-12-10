@@ -26,6 +26,7 @@ use pal_async::DefaultDriver;
 use pal_async::async_test;
 use pci_core::test_helpers::TestPciInterruptController;
 use std::panic::Location;
+use test_with_tracing::test;
 use user_driver::backoff::Backoff;
 use vmcore::device_state::ChangeDeviceState;
 use zerocopy::FromZeros;
