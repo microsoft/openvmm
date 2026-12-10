@@ -292,15 +292,12 @@ impl<'a> ArtifactResolver<'a> {
     /// Set `PETRI_REMOTE_ARTIFACTS=0` to force all artifacts to be resolved
     /// locally, even if `RemoteAccess::Allow` is specified per-call or per-test.
     pub fn set_remote_policy(&mut self, test_policy: RemoteAccess) {
-        self.remote_policy = if matches!(test_policy, RemoteAccess::LocalOnly)
-            || matches!(
-                std::env::var(env::PETRI_REMOTE_ARTIFACTS).as_deref(),
-                Ok("0") | Ok("false")
-            ) {
-            RemoteAccess::LocalOnly
-        } else {
-            RemoteAccess::Allow
-        };
+        self.remote_policy =
+            if matches!(test_policy, RemoteAccess::LocalOnly) || env::remote_artifacts_disabled() {
+                RemoteAccess::LocalOnly
+            } else {
+                RemoteAccess::Allow
+            };
     }
 
     /// Returns a resolver to collect requirements; the artifact objects returned by
@@ -430,7 +427,7 @@ enum ArtifactResolverInner<'a> {
 
 /// A type-erased handle to a particular Artifact, with no information as to
 /// what exactly the artifact is.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Eq)]
 pub struct ErasedArtifactHandle {
     artifact_id_str: &'static str,
     filename: &'static str,
@@ -450,8 +447,6 @@ impl PartialEq<ErasedArtifactHandle> for ErasedArtifactHandle {
         self.artifact_id_str == other.artifact_id_str
     }
 }
-
-impl Eq for ErasedArtifactHandle {}
 
 impl PartialOrd for ErasedArtifactHandle {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -503,12 +498,10 @@ impl std::fmt::Debug for ErasedArtifactHandle {
         // generate an artifact_id_str based on the artifact's crate + module
         // path. To avoid collisions, the mod is named `TYPE_NAME__ty`, but to
         // make it easier to parse output, we strip the `__ty`.
-        write!(
-            f,
-            "{}",
+        f.pad(
             self.artifact_id_str
                 .strip_suffix("__ty")
-                .unwrap_or(self.artifact_id_str)
+                .unwrap_or(self.artifact_id_str),
         )
     }
 }
@@ -973,6 +966,15 @@ pub mod env {
     pub const PETRI_REMOTE_ARTIFACTS: &str = "PETRI_REMOTE_ARTIFACTS";
     /// Whether petri should return success if an unstable test fails
     pub const PETRI_IGNORE_UNSTABLE_FAILURES: &str = "PETRI_IGNORE_UNSTABLE_FAILURES";
+
+    /// Returns whether [`PETRI_REMOTE_ARTIFACTS`] forces all artifacts to be
+    /// resolved locally.
+    pub fn remote_artifacts_disabled() -> bool {
+        matches!(
+            std::env::var(PETRI_REMOTE_ARTIFACTS).as_deref(),
+            Ok("0") | Ok("false")
+        )
+    }
 }
 /// Artifact tag trait declarations
 pub mod tags {

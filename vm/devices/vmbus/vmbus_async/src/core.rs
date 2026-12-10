@@ -17,19 +17,16 @@ use vmbus_ring::OutgoingOffset;
 use vmbus_ring::OutgoingRing;
 use vmbus_ring::RingMem;
 
+#[derive(Inspect)]
 pub struct Core<M: RingMem> {
+    #[inspect(skip)]
     signal: Box<dyn SignalVmbusChannel>,
+    #[inspect(skip)]
     multi_waker: MultiWaker<2>,
+    #[inspect(rename = "incoming_ring")]
     in_ring: IncomingRing<M>,
+    #[inspect(rename = "outgoing_ring")]
     out_ring: OutgoingRing<M>,
-}
-
-impl<M: RingMem> Inspect for Core<M> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.respond()
-            .field("incoming_ring", &self.in_ring)
-            .field("outgoing_ring", &self.out_ring);
-    }
 }
 
 impl<M: RingMem> Core<M> {

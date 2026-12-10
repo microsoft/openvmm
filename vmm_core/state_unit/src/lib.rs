@@ -30,6 +30,8 @@
 
 #![forbid(unsafe_code)]
 
+mod quiesce;
+
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::join_all;
@@ -75,6 +77,18 @@ pub enum StateRequest {
     /// Stop asynchronous operations.
     Stop(Rpc<(), ()>),
 
+    /// Stop accepting new host input, such as console or network input,
+    /// before a snapshot vCPU boundary.
+    ///
+    /// Unlike [`StateRequest::Stop`], this does not change the unit's state,
+    /// and the vCPUs may run while it is handled. The input stays stopped
+    /// until a [`StateRequest::ResumeInput`].
+    QuiesceInput(FailableRpc<(), ()>),
+
+    /// Resume the host input that [`StateRequest::QuiesceInput`] stopped,
+    /// after a failed snapshot transaction.
+    ResumeInput(FailableRpc<(), ()>),
+
     /// Reset a stopped unit to initial state.
     Reset(FailableRpc<(), ()>),
 
@@ -100,6 +114,20 @@ pub trait StateUnit: InspectMut {
 
     /// Stop asynchronous processing.
     async fn stop(&mut self);
+
+    /// Stops accepting new host input while preserving runtime state.
+    ///
+    /// Unlike [`StateUnit::stop`], this does not change the unit's state, and
+    /// the vCPUs may run meanwhile.
+    async fn quiesce_input(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Resumes the host input that [`StateUnit::quiesce_input`] stopped, after
+    /// a failed snapshot transaction.
+    async fn resume_input(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Reset to initial state.
     ///
@@ -166,6 +194,8 @@ impl StateRequest {
 
             StateRequest::Start(_)
             | StateRequest::Stop(_)
+            | StateRequest::QuiesceInput(_)
+            | StateRequest::ResumeInput(_)
             | StateRequest::Reset(_)
             | StateRequest::Save(_)
             | StateRequest::Restore(_) => {
@@ -194,6 +224,14 @@ impl StateRequest {
         match self {
             StateRequest::Start(rpc) => rpc.handle(async |()| unit.start().await).await,
             StateRequest::Stop(rpc) => rpc.handle(async |()| unit.stop().await).await,
+            StateRequest::QuiesceInput(rpc) => {
+                rpc.handle_failable(async |()| unit.quiesce_input().await)
+                    .await
+            }
+            StateRequest::ResumeInput(rpc) => {
+                rpc.handle_failable(async |()| unit.resume_input().await)
+                    .await
+            }
             StateRequest::Reset(rpc) => rpc.handle_failable(async |()| unit.reset().await).await,
             StateRequest::Save(rpc) => rpc.handle_failable(async |()| unit.save().await).await,
             StateRequest::Restore(rpc) => {
@@ -206,10 +244,13 @@ impl StateRequest {
 }
 
 /// A set of state units.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(transparent)]
 pub struct StateUnits {
     inner: Arc<Mutex<Inner>>,
+    #[inspect(skip)]
     running: bool,
+    #[inspect(skip)]
     restore_allowed: bool,
 }
 
@@ -319,12 +360,6 @@ pub struct StateUnitsInspector {
     inner: Weak<Mutex<Inner>>,
 }
 
-impl Inspect for StateUnits {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.inner.lock().inspect(req);
-    }
-}
-
 impl Inspect for StateUnitsInspector {
     fn inspect(&self, req: inspect::Request<'_>) {
         if let Some(inner) = self.inner.upgrade() {
@@ -428,7 +463,7 @@ fn check<E: Into<anyhow::Error>>(
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 struct UnitErrorSet(Vec<(Arc<str>, anyhow::Error)>);
 
 impl Display for UnitErrorSet {
@@ -440,8 +475,6 @@ impl Display for UnitErrorSet {
         map.finish()
     }
 }
-
-impl std::error::Error for UnitErrorSet {}
 
 impl StateUnits {
     /// Creates a new instance with no initial units.
@@ -992,15 +1025,6 @@ pub struct SpawnedUnit<T> {
     task: Task<T>,
 }
 
-impl<T> Debug for SpawnedUnit<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpawnedUnit")
-            .field("handle", &self.handle)
-            .field("task", &self.task)
-            .finish()
-    }
-}
-
 impl<T> SpawnedUnit<T> {
     /// Removes the unit and returns it.
     pub async fn remove(self) -> T {
@@ -1047,6 +1071,8 @@ impl Ready {
 
 #[cfg(test)]
 mod tests {
+    mod quiesce;
+
     use super::StateTransitionErrorKind;
     use super::StateUnit;
     use super::StateUnits;

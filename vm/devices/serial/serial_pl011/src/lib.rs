@@ -997,6 +997,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::future::poll_fn;
     use std::io;
+    use std::io::Read as _;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::Context;
@@ -1006,14 +1007,6 @@ mod tests {
     use vmcore::line_interrupt::LineInterrupt;
 
     const PL011_SERIAL0_BASE: u64 = 0xEFFEC000;
-
-    const UARTCR_TXE: u16 = 0x0100;
-    const UARTCR_RXE: u16 = 0x0200;
-    const UARTCR_UARTEN: u16 = 0x0001;
-
-    const UARTLCR_H_FIFO_ENABLE: u16 = 0x0010;
-    const UARTLCR_H_8BITS: u16 = 0x0060;
-    const UARTINT_TX: u16 = 0x0020;
 
     // This is a "loopback" kind of io, where a write to the serial port will appear in the read queue
     #[derive(InspectMut)]
@@ -1046,10 +1039,8 @@ mod tests {
             if self.data.is_empty() {
                 return Poll::Ready(Err(ErrorKind::ConnectionAborted.into()));
             }
-            let n = buf.len().min(self.data.len());
-            for (s, d) in self.data.drain(..n).zip(buf) {
-                *d = s;
-            }
+            let n = self.data.as_slice().read(buf)?;
+            self.data.drain(..n);
             Poll::Ready(Ok(n))
         }
     }
@@ -1364,7 +1355,14 @@ mod tests {
 
         // Leave Rx and Tx enabled to drain FIFOs, wait a bit,
         // and then disable Rx, Tx, and UART.
-        write(&mut serial, Register::UARTCR, UARTCR_RXE | UARTCR_TXE);
+        write(
+            &mut serial,
+            Register::UARTCR,
+            ControlRegister::new()
+                .with_rxe(true)
+                .with_txe(true)
+                .into_bits(),
+        );
         read(&mut serial, Register::UARTCR);
         read(&mut serial, Register::UARTCR);
         write(&mut serial, Register::UARTCR, 0x0000);
@@ -1379,17 +1377,33 @@ mod tests {
         write(
             &mut serial,
             Register::UARTLCR_H,
-            UARTLCR_H_FIFO_ENABLE | UARTLCR_H_8BITS,
+            u16::from(
+                LineControlRegister::new()
+                    .with_enable_fifos(true)
+                    .with_word_length(0b11)
+                    .into_bits(),
+            ),
         );
 
         // Enable Tx and Rx, wait a bit, and then enable UART
-        write(&mut serial, Register::UARTCR, UARTCR_RXE | UARTCR_TXE);
+        write(
+            &mut serial,
+            Register::UARTCR,
+            ControlRegister::new()
+                .with_rxe(true)
+                .with_txe(true)
+                .into_bits(),
+        );
         read(&mut serial, Register::UARTCR);
         read(&mut serial, Register::UARTCR);
         write(
             &mut serial,
             Register::UARTCR,
-            UARTCR_RXE | UARTCR_TXE | UARTCR_UARTEN,
+            ControlRegister::new()
+                .with_rxe(true)
+                .with_txe(true)
+                .with_enabled(true)
+                .into_bits(),
         );
     }
 
@@ -1405,7 +1419,14 @@ mod tests {
         )
         .unwrap();
 
-        write(&mut serial, Register::UARTCR, 0x400 | 0x800); // UARTCR_DTR | UARTCR_RTS
+        write(
+            &mut serial,
+            Register::UARTCR,
+            ControlRegister::new()
+                .with_dtr(true)
+                .with_rts(true)
+                .into_bits(),
+        );
 
         for n in 1..FIFO_SIZE as u16 {
             write(&mut serial, Register::UARTDR, n);
@@ -1438,14 +1459,18 @@ mod tests {
         // short batch, and waits for TX-idle before submitting more. With a
         // fast backend, that batch can drain without ever exceeding the FIFO
         // trigger level.
-        write(&mut serial, Register::UARTIMSC, UARTINT_TX);
+        write(
+            &mut serial,
+            Register::UARTIMSC,
+            InterruptRegister::new().with_tx(true).into_bits(),
+        );
         write(&mut serial, Register::UARTICR, 0x7ff);
         write(&mut serial, Register::UARTDR, b'x'.into());
 
         serial.poll_device(&mut Context::from_waker(Waker::noop()));
 
         assert!(serial.state.tx_buffer.is_empty());
-        assert_ne!(read(&mut serial, Register::UARTMIS) & UARTINT_TX, 0);
+        assert!(InterruptRegister::from(read(&mut serial, Register::UARTMIS)).tx());
     }
 
     #[test]
@@ -1460,14 +1485,18 @@ mod tests {
         )
         .unwrap();
 
-        write(&mut serial, Register::UARTIMSC, UARTINT_TX);
+        write(
+            &mut serial,
+            Register::UARTIMSC,
+            InterruptRegister::new().with_tx(true).into_bits(),
+        );
         write(&mut serial, Register::UARTICR, 0x7ff);
         write(&mut serial, Register::UARTDR, b'x'.into());
 
         serial.poll_device(&mut Context::from_waker(Waker::noop()));
 
         assert!(serial.state.tx_buffer.is_empty());
-        assert_ne!(read(&mut serial, Register::UARTMIS) & UARTINT_TX, 0);
+        assert!(InterruptRegister::from(read(&mut serial, Register::UARTMIS)).tx());
     }
 
     #[test]
@@ -1528,6 +1557,8 @@ mod tests {
         assert_eq!(u16::from(serial.state.ris), 0b10000100001);
     }
 
+    #[derive(InspectMut)]
+    #[inspect(skip)]
     struct DebuggerBackend {
         state: Arc<Mutex<DebuggerBackendState>>,
     }
@@ -1565,12 +1596,6 @@ mod tests {
         }
     }
 
-    impl InspectMut for DebuggerBackend {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
-    }
-
     impl SerialIo for DebuggerBackend {
         fn is_connected(&self) -> bool {
             true
@@ -1598,9 +1623,7 @@ mod tests {
             }
 
             let n = buf.len().min(state.rx.len());
-            for (dst, src) in buf.iter_mut().zip(state.rx.drain(..n)) {
-                *dst = src;
-            }
+            state.rx.read_exact(&mut buf[..n])?;
             if let Some(waker) = state.wait_waker.take() {
                 waker.wake();
             }
@@ -1732,14 +1755,13 @@ mod tests {
             poll_serial(&mut serial).await;
             let mut progressed = false;
             loop {
-                let fr = read(&mut serial, Register::UARTFR);
-                if fr & 0x0010 != 0 {
-                    // RXFE set: receive FIFO empty.
+                let fr = spec::FlagRegister::from(read(&mut serial, Register::UARTFR));
+                if fr.rxfe() {
                     break;
                 }
                 // Overrun must never be visible to the guest.
-                let ris = read(&mut serial, Register::UARTRIS);
-                assert_eq!(ris & 0x0400, 0, "debugger relay overflow must not set OE");
+                let ris = InterruptRegister::from(read(&mut serial, Register::UARTRIS));
+                assert!(!ris.oe(), "debugger relay overflow must not set OE");
                 delivered.push(read(&mut serial, Register::UARTDR) as u8);
                 progressed = true;
             }
@@ -1772,17 +1794,9 @@ mod tests {
         }
         poll_serial(&mut serial).await;
 
-        let fr = read(&mut serial, Register::UARTFR);
-        assert_eq!(
-            fr & 0x0008,
-            0,
-            "UART should not be busy with debugger relay"
-        );
-        assert_ne!(
-            fr & 0x0080,
-            0,
-            "TX FIFO should be empty with debugger relay"
-        );
+        let fr = spec::FlagRegister::from(read(&mut serial, Register::UARTFR));
+        assert!(!fr.busy(), "UART should not be busy with debugger relay");
+        assert!(fr.txfe(), "TX FIFO should be empty with debugger relay");
     }
 
     fn new_throttle_serial(driver: DefaultDriver, backend: DebuggerBackend) -> SerialPl011 {
@@ -1823,8 +1837,8 @@ mod tests {
 
         // The first reads of the empty FIFO are answered immediately.
         for _ in 0..DEBUGGER_EMPTY_POLL_THRESHOLD {
-            let fr = read(&mut serial, Register::UARTFR);
-            assert_ne!(fr & 0x0010, 0, "RXFE should be set (FIFO empty)");
+            let fr = spec::FlagRegister::from(read(&mut serial, Register::UARTFR));
+            assert!(fr.rxfe(), "RXFE should be set (FIFO empty)");
         }
 
         // The next poll of the still-empty FIFO is throttled: the read is
@@ -1837,8 +1851,8 @@ mod tests {
 
         // But it still completes, with the (still empty) FR value.
         let out = complete_deferred(&mut serial, token, 2).await;
-        let fr = u16::from_ne_bytes(out[..2].try_into().unwrap());
-        assert_ne!(fr & 0x0010, 0, "RXFE should still be set");
+        let fr = spec::FlagRegister::from(u16::from_ne_bytes(out[..2].try_into().unwrap()));
+        assert!(fr.rxfe(), "RXFE should still be set");
     }
 
     /// A guest-controlled read wider than the deferred-read mechanism supports
@@ -1884,8 +1898,8 @@ mod tests {
 
         // The deferred FR read completes reporting data-ready (RXFE clear)...
         let out = complete_deferred(&mut serial, token, 2).await;
-        let fr = u16::from_ne_bytes(out[..2].try_into().unwrap());
-        assert_eq!(fr & 0x0010, 0, "RXFE should be clear: data ready");
+        let fr = spec::FlagRegister::from(u16::from_ne_bytes(out[..2].try_into().unwrap()));
+        assert!(!fr.rxfe(), "RXFE should be clear: data ready");
         // ...and the byte is now readable by the guest.
         poll_serial(&mut serial).await;
         assert_eq!(read(&mut serial, Register::UARTDR) as u8, b'K');

@@ -186,7 +186,7 @@ pub struct Call<T>(mesh::OneshotReceiver<Result<T, Status>>);
 
 impl<T> std::fmt::Debug for Call<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("CallFuture").field(&self.0).finish()
+        f.debug_tuple("Call").field(&self.0).finish()
     }
 }
 

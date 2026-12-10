@@ -4,7 +4,11 @@
 //! Writing VM snapshots to a directory.
 
 use super::SnapshotManifest;
+use super::file::MANIFEST_FILE;
+use super::file::STATE_FILE;
 use anyhow::Context;
+use mesh::payload::NoResources;
+use mesh::payload::protobuf::Encoder;
 use std::io;
 use std::io::Write;
 use std::path::Path;
@@ -70,6 +74,15 @@ fn write_synced(cleanup: &mut SnapshotCleanup, path: &Path, data: &[u8]) -> anyh
     Ok(())
 }
 
+/// Check both output sizes before allocating the encoded manifest or creating
+/// anything at the destination.
+fn prepare_manifest(manifest: &SnapshotManifest, state_len: usize) -> anyhow::Result<Vec<u8>> {
+    STATE_FILE.check_len(state_len as u64)?;
+    let encoder = Encoder::<_, _, NoResources>::new(manifest.clone());
+    MANIFEST_FILE.check_len(encoder.len() as u64)?;
+    Ok(encoder.encode().0)
+}
+
 /// Write a snapshot to the given directory.
 ///
 /// The directory must not exist; it is created by this call, along with any
@@ -89,6 +102,7 @@ pub fn write_snapshot(
     memory_file_path: &Path,
 ) -> anyhow::Result<()> {
     check_snapshot_destination(dir)?;
+    let manifest_bytes = prepare_manifest(manifest, saved_state_bytes.len())?;
     if let Some(parent) = dir.parent() {
         fs_err::create_dir_all(parent)?;
     }
@@ -101,7 +115,7 @@ pub fn write_snapshot(
     };
 
     // Write device state.
-    write_synced(&mut cleanup, &dir.join("state.bin"), saved_state_bytes)
+    write_synced(&mut cleanup, &dir.join(STATE_FILE.name), saved_state_bytes)
         .context("failed to write state.bin")?;
 
     // Hard-link memory.bin to the backing file.
@@ -127,10 +141,12 @@ pub fn write_snapshot(
     cleanup.files.push(memory_bin_path);
 
     // Write the manifest last.
-    let manifest_bytes = mesh::payload::encode(manifest.clone());
-    write_synced(&mut cleanup, &dir.join("manifest.bin"), &manifest_bytes)
+    write_synced(&mut cleanup, &dir.join(MANIFEST_FILE.name), &manifest_bytes)
         .context("failed to write manifest.bin")?;
 
     cleanup.disarm();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
