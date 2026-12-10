@@ -526,7 +526,9 @@ fn handle_syscall_exit(
     let entry = pending
         .take()
         .ok_or_else(|| io::Error::other("syscall exit stop has no pending seccomp event"))?;
-    let opens_file = is_open_syscall(entry.sys_nr) || entry.sys_nr == libc::SYS_openat as u64;
+    let opens_file = is_open_syscall(entry.sys_nr)
+        || entry.sys_nr == libc::SYS_openat as u64
+        || entry.sys_nr == libc::SYS_openat2 as u64;
     let success = exit.is_error == 0 && exit.sval >= 0;
     let path_metadata = success
         .then(|| {
@@ -650,6 +652,7 @@ fn decode_args(tid: i32, sys_nr: u64, syscall_args: [u64; 6]) -> Value {
     let (path_address, dirfd) = if is_open_syscall(sys_nr) {
         (Some(syscall_args[0]), libc::AT_FDCWD as i64 as u64)
     } else if sys_nr == libc::SYS_openat as u64
+        || sys_nr == libc::SYS_openat2 as u64
         || sys_nr == libc::SYS_newfstatat as u64
         || sys_nr == libc::SYS_statx as u64
         || sys_nr == libc::SYS_readlinkat as u64
@@ -672,10 +675,14 @@ fn decode_args(tid: i32, sys_nr: u64, syscall_args: [u64; 6]) -> Value {
             } else {
                 sys_nr == libc::SYS_readlinkat as u64
             };
-        return json!({
+        let mut decoded = json!({
             "path_base": path_base(tid, dirfd, Some(&path), uses_descriptor),
             "path": path,
         });
+        if sys_nr == libc::SYS_openat2 as u64 {
+            decoded["flags"] = json!(read_openat2_flags(tid, syscall_args[2], syscall_args[3]));
+        }
+        return decoded;
     }
 
     let socket_address = if sys_nr == libc::SYS_bind as u64 || sys_nr == libc::SYS_connect as u64 {
@@ -763,6 +770,19 @@ fn parse_socket_address(bytes: &[u8]) -> Option<(&'static str, String, u16)> {
     } else {
         None
     }
+}
+
+fn read_openat2_flags(tid: i32, address: u64, size: u64) -> Option<u64> {
+    // Read only the original open_how layout, even if a future caller supplies more.
+    const OPEN_HOW_SIZE: usize = size_of::<[u64; 3]>();
+    if size < OPEN_HOW_SIZE as u64 {
+        return None;
+    }
+    let how: [u8; OPEN_HOW_SIZE] = read_process_memory(tid, address, OPEN_HOW_SIZE)
+        .ok()?
+        .try_into()
+        .ok()?;
+    Some(u64::from_ne_bytes(how[..size_of::<u64>()].try_into().ok()?))
 }
 
 fn read_c_string(tid: i32, address: u64) -> io::Result<String> {
@@ -1075,6 +1095,93 @@ mod tests {
             assert_eq!(decoded["path"], path.to_str().unwrap());
             assert!(decoded["path_base"].is_null());
         }
+    }
+
+    #[test]
+    fn decodes_openat2_path_and_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = File::open(dir.path()).unwrap();
+        let tid = std::process::id() as i32;
+        let path = c"relative/data";
+        let how = [(libc::O_RDWR | libc::O_CREAT) as u64, 0o640, 0];
+        for size in [size_of_val(&how) as u64, u64::MAX] {
+            let decoded = decode_args(
+                tid,
+                libc::SYS_openat2 as u64,
+                [
+                    directory.as_raw_fd() as u64,
+                    path.as_ptr() as u64,
+                    how.as_ptr() as u64,
+                    size,
+                    0,
+                    0,
+                ],
+            );
+            assert_eq!(decoded["path"], "relative/data");
+            assert_eq!(
+                decoded["path_base"],
+                fs_err::canonicalize(dir.path()).unwrap().to_str().unwrap()
+            );
+            assert_eq!(decoded["flags"], how[0]);
+        }
+    }
+
+    #[test]
+    fn openat2_invalid_how_preserves_path_without_flags() {
+        let tid = std::process::id() as i32;
+        let how = [libc::O_RDWR as u64, 0, 0];
+        for (address, size) in [
+            (how.as_ptr() as u64, 0),
+            (how.as_ptr() as u64, 7),
+            (how.as_ptr() as u64, 23),
+            (0, 24),
+            (1, 24),
+        ] {
+            let decoded = decode_args(
+                tid,
+                libc::SYS_openat2 as u64,
+                [
+                    libc::AT_FDCWD as i64 as u64,
+                    c"/example".as_ptr() as u64,
+                    address,
+                    size,
+                    0,
+                    0,
+                ],
+            );
+            assert_eq!(decoded["path"], "/example");
+            assert!(decoded["flags"].is_null());
+        }
+    }
+
+    #[test]
+    fn openat2_partial_how_is_not_decoded() {
+        // SAFETY: sysconf has no pointer arguments.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        // SAFETY: request a private anonymous allocation owned by this test.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_size * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        // SAFETY: the second page is aligned and belongs to this allocation.
+        let result =
+            unsafe { libc::mprotect(mapping.byte_add(page_size), page_size, libc::PROT_NONE) };
+        assert_eq!(result, 0);
+        let flags = read_openat2_flags(
+            std::process::id() as i32,
+            mapping as u64 + page_size as u64 - 16,
+            24,
+        );
+        // SAFETY: release exactly the allocation made above.
+        assert_eq!(unsafe { libc::munmap(mapping, page_size * 2) }, 0);
+        assert!(flags.is_none());
     }
 
     #[test]
@@ -1486,6 +1593,122 @@ mod tests {
             if succeeds {
                 assert!(fd >= 0);
                 // SAFETY: open returned a new descriptor owned by this test.
+                drop(unsafe { File::from_raw_fd(fd as i32) });
+            } else {
+                assert_eq!(fd, -1);
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENOENT)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn traces_openat2_to_json_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs_err::write(&target, b"data").unwrap();
+        fs_err::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("target", dir.path().join("alias")).unwrap();
+        let config = TraceConfig::new(
+            dir.path().to_path_buf(),
+            "worker",
+            crate::get_syscalls_to_trace().unwrap(),
+        );
+        let mut command = pal::unix::process::Builder::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "ptrace::tests::helper_openat2_syscall",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("PAL_TRACER_OPENAT2_DIR", dir.path());
+        command.set_trace_seccomp_filter(build_seccomp_filter(&config).unwrap());
+        let child = command.spawn().unwrap();
+        let pid = child.id();
+        let mut traced = TracedChild::start(child, "test-worker", config).unwrap();
+        assert!(
+            futures::executor::block_on(traced.wait())
+                .unwrap()
+                .success()
+        );
+        let contents =
+            fs_err::read_to_string(dir.path().join(format!("worker-test-worker.{pid}.jsonl")))
+                .unwrap();
+        let events = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["syscall"] == "openat2")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 3);
+        let base = fs_err::canonicalize(dir.path()).unwrap();
+        for event in &events {
+            assert_eq!(event["sys_nr"], libc::SYS_openat2);
+            assert_eq!(event["decoded_args"]["path_base"], base.to_str().unwrap());
+            assert_ne!(event["args"][2], event["decoded_args"]["flags"]);
+        }
+        let opened = events
+            .iter()
+            .find(|event| event["decoded_args"]["path"] == "alias")
+            .unwrap();
+        assert!(opened["result"].as_i64().unwrap() >= 0);
+        assert_eq!(opened["decoded_args"]["flags"], libc::O_RDONLY);
+        assert_eq!(
+            opened["path_metadata"]["path"],
+            base.join("target").to_str().unwrap()
+        );
+        assert_eq!(opened["path_metadata"]["type"], "regular_file");
+        assert_eq!(opened["path_metadata"]["is_exec"], false);
+        let created = events
+            .iter()
+            .find(|event| event["decoded_args"]["path"] == "created")
+            .unwrap();
+        assert!(created["result"].as_i64().unwrap() >= 0);
+        assert_eq!(
+            created["decoded_args"]["flags"],
+            libc::O_RDWR | libc::O_CREAT
+        );
+        assert_eq!(
+            created["path_metadata"]["path"],
+            base.join("created").to_str().unwrap()
+        );
+        let failed = events
+            .iter()
+            .find(|event| event["decoded_args"]["path"] == "missing")
+            .unwrap();
+        assert_eq!(failed["result"], -(libc::ENOENT as i64));
+        assert_eq!(failed["errno"], libc::ENOENT);
+        assert_eq!(failed["decoded_args"]["flags"], libc::O_RDONLY);
+        assert!(failed["path_metadata"].is_null());
+    }
+
+    #[test]
+    #[ignore]
+    fn helper_openat2_syscall() {
+        use std::os::fd::FromRawFd;
+
+        let directory = File::open(std::env::var("PAL_TRACER_OPENAT2_DIR").unwrap()).unwrap();
+        for (path, flags, mode, succeeds) in [
+            (c"alias", libc::O_RDONLY, 0, true),
+            (c"created", libc::O_RDWR | libc::O_CREAT, 0o640, true),
+            (c"missing", libc::O_RDONLY, 0, false),
+        ] {
+            let how = [flags as u64, mode, 0];
+            // SAFETY: the directory FD, pathname, and open_how buffer are valid.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    directory.as_raw_fd(),
+                    path.as_ptr(),
+                    how.as_ptr(),
+                    size_of_val(&how),
+                )
+            };
+            if succeeds {
+                assert!(fd >= 0, "{}", io::Error::last_os_error());
+                // SAFETY: openat2 returned a new descriptor owned by this test.
                 drop(unsafe { File::from_raw_fd(fd as i32) });
             } else {
                 assert_eq!(fd, -1);

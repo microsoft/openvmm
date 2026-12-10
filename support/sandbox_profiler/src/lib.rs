@@ -363,7 +363,7 @@ fn track_filesystem_access(
     let path_metadata = retval
         .filter(|retval| *retval >= 0)
         .and(event.get("path_metadata"));
-    let is_write = is_path_writable(syscall, syscall_args);
+    let is_write = is_path_writable(syscall, syscall_args, decoded_args);
     let access = if is_write { "RW" } else { "RO" };
     let file_type = path_metadata.and_then(|path_metadata| path_metadata["type"].as_str());
     let is_exec = path_metadata.and_then(|path_metadata| path_metadata["is_exec"].as_bool());
@@ -649,21 +649,22 @@ fn normalize_path(path: &Path) -> PathBuf {
         .collect()
 }
 
-// Identify write access from open/openat's access mode and creation flags, or from
+// Identify write access from open/openat/openat2's access mode and creation flags, or from
 // directory creation, removal, and rename operations.
-fn is_path_writable(syscall: &str, syscall_args: [u64; 6]) -> bool {
-    match syscall {
-        "open" | "openat" => {
-            let flags = syscall_args[if syscall == "open" { 1 } else { 2 }];
-            matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR)
-                || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0
-                || flags & O_TMPFILE == O_TMPFILE
-        }
-
-        "mkdirat" | "unlinkat" => true,
-
-        _ => false,
-    }
+fn is_path_writable(syscall: &str, syscall_args: [u64; 6], decoded_args: Option<&Value>) -> bool {
+    let flags = match syscall {
+        "open" => Some(syscall_args[1]),
+        "openat" => Some(syscall_args[2]),
+        "openat2" => decoded_args.and_then(|args| args["flags"].as_u64()),
+        "mkdirat" | "unlinkat" => return true,
+        _ => return false,
+    };
+    // Missing flags must not downgrade a potentially writable open to read-only.
+    flags.is_none_or(|flags| {
+        matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR)
+            || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0
+            || flags & O_TMPFILE == O_TMPFILE
+    })
 }
 
 // Determine whether a read grant permits execution using captured file modes
@@ -1156,6 +1157,7 @@ fn rust_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     #[derive(Default)]
     struct FilePath<'a> {
@@ -2144,6 +2146,73 @@ mod tests {
             "device",
             "/captured-only/device"
         ));
+    }
+
+    #[test]
+    fn tracks_openat2_flags_and_relative_paths() {
+        for (relpath, flags, retval, writable) in [
+            ("read", 0, 5, false),
+            ("read-write", O_RDWR, 6, true),
+            ("write", O_WRONLY, 7, true),
+            ("create", O_CREAT, 8, true),
+            ("append", O_APPEND, 9, true),
+            ("truncate", O_TRUNC, 10, true),
+            ("temporary", O_TMPFILE, 11, true),
+            ("failed", O_WRONLY, -13, true),
+        ] {
+            let mut analysis = analyze_events(&[serde_json::json!({
+                "event": "syscall", "syscall": "openat2",
+                "args": [7, 0, 12345, 24, 0, 0], "result": retval,
+                "errno": if retval < 0 { Some(13) } else { None },
+                "decoded_args": {
+                    "path_base": "/captured-only", "path": relpath, "flags": flags
+                },
+                "path_metadata": if retval >= 0 {
+                    serde_json::json!({
+                        "path": format!("/captured-only/{relpath}"),
+                        "type": "regular_file", "is_exec": false
+                    })
+                } else {
+                    Value::Null
+                }
+            })]);
+            normalize_filesystem_grants(&mut analysis);
+            let source = render_profile("vm", "vm_worker", &analysis, &[]);
+            assert!(
+                has_generated_grant(
+                    &source,
+                    if writable { "read_write" } else { "read" },
+                    &format!("/captured-only/{relpath}"),
+                ),
+                "{source}"
+            );
+            assert!(analysis.observed_filesystem_paths.contains(&format!(
+                "/captured-only/{relpath}, {}, {}",
+                if writable { "RW" } else { "RO" },
+                if retval >= 0 { "SUCCESS" } else { "EACCES" }
+            )));
+        }
+    }
+
+    #[test]
+    fn openat2_unknown_flags_do_not_infer_read_only() {
+        for flags in [None, Some(Value::Null), Some(serde_json::json!("invalid"))] {
+            let mut decoded = serde_json::json!({"path": "/captured-only/unknown"});
+            if let Some(flags) = flags {
+                decoded["flags"] = flags;
+            }
+            let mut analysis = analyze_events(&[serde_json::json!({
+                "event": "syscall", "syscall": "openat2",
+                "args": [AT_FDCWD, 0, 0, 24, 0, 0], "result": -14,
+                "errno": 14, "decoded_args": decoded,
+            })]);
+            normalize_filesystem_grants(&mut analysis);
+            let source = render_profile("vm", "vm_worker", &analysis, &[]);
+            assert!(
+                has_generated_grant(&source, "read_write", "/captured-only/unknown"),
+                "{source}"
+            );
+        }
     }
 
     #[test]

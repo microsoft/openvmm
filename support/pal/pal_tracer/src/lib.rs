@@ -22,6 +22,7 @@ pub const RESOURCE_ACCESS_SYSCALLS: &[&str] = &[
     // Filesystem access
     "open",           // int open(const char *path, int flags, mode_t mode)
     "openat",         // int openat(int dirfd, const char *path, int flags, mode_t mode)
+    "openat2",        // int openat2(int dirfd, const char *path, struct open_how *how, size_t size)
     "newfstatat",     // int newfstatat(int dirfd, const char *path, struct stat *statbuf, int flags)
     "statx",          // int statx(int dirfd, const char *path, int flags, unsigned int mask, struct statx *statxbuf)
     "readlinkat",     // ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz)
