@@ -1309,3 +1309,59 @@ impl InspectTask<AdminState> for AdminHandler {
         req.respond().merge(self).merge(state);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use pal_async::timer::PolledTimer;
+    use std::time::Duration;
+    use vmcore::vm_task::SingleDriverBackend;
+
+    #[async_test]
+    async fn drain_polls_io_across_completion_queues(driver: DefaultDriver) {
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+        let mem = GuestMemory::allocate(0x6000);
+        let doorbells = Arc::new(RwLock::new(DoorbellMemory::new(6)));
+        let handler = AdminHandler::new(
+            driver_source.simple(),
+            AdminConfig {
+                driver_source,
+                mem: mem.clone(),
+                interrupts: vec![Interrupt::null()],
+                doorbells: doorbells.clone(),
+                subsystem_id: Guid::ZERO,
+                max_sqs: 2,
+                max_cqs: 2,
+                qe_sizes: Default::default(),
+            },
+        );
+        let mut admin = AdminState::new(&handler, 0, 2, 0x1000, 2);
+        let (release, blocked) = mesh::oneshot();
+        let (finished, completion) = mesh::oneshot();
+
+        let first = &mut admin.io_cqs[0];
+        let mut state = IoState::new(&mem, doorbells.clone(), 0x2000, 2, 1, None, BTreeMap::new());
+        let sq = state.create_sq(1, 0x3000, 2);
+        state.push_test_io(sq, async move {
+            blocked.await.unwrap();
+            finished.send(());
+        });
+        first.task.insert(&first.driver, "nvme-test-io", state);
+
+        let second = &mut admin.io_cqs[1];
+        let mut state = IoState::new(&mem, doorbells, 0x4000, 2, 2, None, BTreeMap::new());
+        let sq = state.create_sq(2, 0x5000, 2);
+        state.push_test_io(sq, async move { release.send(()) });
+        second.task.insert(&second.driver, "nvme-test-io", state);
+
+        let mut timer = PolledTimer::new(&driver);
+        futures::select! {
+            () = admin.drain().fuse() => {},
+            _ = timer.sleep(Duration::from_secs(2)).fuse() => panic!("draining NVMe I/O deadlocked"),
+        }
+        completion.await.unwrap();
+        assert!(admin.io_cqs.iter().all(|cq| !cq.task.has_state()));
+    }
+}

@@ -30,6 +30,7 @@ use pci_core::dma::DmaTarget;
 use pci_core::msi::MsiConnection;
 use pci_core::test_helpers::TestPciInterruptController;
 use user_driver::backoff::Backoff;
+use vmcore::device_state::ChangeDeviceState;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromZeros;
@@ -59,6 +60,24 @@ fn instantiate_controller(
         msi_conn.connect(intc.signal_msi());
     }
     controller
+}
+
+#[async_test]
+async fn teardown_closes_namespace_requests_with_live_client(driver: DefaultDriver) {
+    let controller = instantiate_controller(driver, &test_memory(), None);
+    let client = controller.client();
+    client
+        .add_namespace(1, ram_disk(1 << 20, false).unwrap())
+        .await
+        .unwrap();
+    controller.teardown().await;
+    assert!(client.remove_namespace(1).await.is_err());
+    assert!(matches!(
+        client
+            .add_namespace(1, ram_disk(1 << 20, false).unwrap())
+            .await,
+        Err(AddNamespaceError::ControllerStopped(_))
+    ));
 }
 
 fn write_msix_table_entry(
