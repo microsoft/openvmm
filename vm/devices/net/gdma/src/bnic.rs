@@ -771,13 +771,23 @@ impl AsyncRun<TxRxTask> for TxRxState {
 mod tests {
     use super::*;
     use crate::test_helpers as helper;
+    use async_trait::async_trait;
+    use chipset_device::mmio::ExternallyManagedMmioIntercepts;
     use gdma_defs::Cqe;
     use gdma_defs::WqDoorbellValue;
+    use net_backend::RssConfig;
     use net_backend::TxError;
     use pal_async::DefaultPool;
     use parking_lot::Mutex;
+    use pci_core::msi::MsiTarget;
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::task::Context;
     use test_with_tracing::test;
+    use vmcore::device_state::ChangeDeviceState;
+    use vmcore::vm_task::SingleDriverBackend;
+    use vmcore::vm_task::VmTaskDriverSource;
 
     #[derive(Default)]
     struct BackendState {
@@ -909,6 +919,69 @@ mod tests {
             .gm
             .read_plain(helper::CQ + index * size_of::<Cqe>() as u64)
             .unwrap()
+    }
+
+    #[derive(InspectMut)]
+    #[inspect(skip)]
+    struct TeardownEndpoint {
+        queue_state: Weak<Mutex<BackendState>>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Endpoint for TeardownEndpoint {
+        fn endpoint_type(&self) -> &'static str {
+            "test"
+        }
+
+        async fn get_queues(
+            &mut self,
+            _: Vec<QueueConfig>,
+            _: Option<&RssConfig<'_>>,
+            _: &mut Vec<Box<dyn Queue>>,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("the test installs the queue directly")
+        }
+
+        async fn stop(&mut self) {
+            assert!(self.queue_state.upgrade().is_none());
+            assert!(!self.stopped.swap(true, Ordering::SeqCst));
+        }
+
+        fn is_ordered(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn teardown_stops_active_endpoint_after_releasing_queue() {
+        let mut pool = DefaultPool::new();
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(pool.driver()));
+        let queue = backend();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut device = crate::GdmaDevice::new(
+            &driver_source,
+            GuestMemory::allocate(0x10000),
+            &MsiTarget::disconnected(),
+            vec![VportConfig {
+                mac_address: MacAddress::new([0; 6]),
+                endpoint: Box::new(TeardownEndpoint {
+                    queue_state: Arc::downgrade(&queue.state),
+                    stopped: stopped.clone(),
+                }),
+            }],
+            &mut ExternallyManagedMmioIntercepts,
+        );
+        let vport = &mut device.hwc.task_mut().bnic.vports[0];
+        vport.task.insert(
+            pool.driver(),
+            "gdma-teardown",
+            task(device.queues.clone(), queue),
+        );
+        assert!(vport.task.start());
+
+        pool.run_until(device.teardown());
+        assert!(stopped.load(Ordering::SeqCst));
     }
 
     #[test]
