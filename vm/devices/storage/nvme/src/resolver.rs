@@ -105,7 +105,7 @@ impl AsyncResolveResource<PciDeviceHandleKind, NvmeControllerHandle> for NvmeCon
             controller.set_request_task(task);
         }
 
-        Ok(controller.into())
+        Ok(ResolvedPciDevice::from(controller).with_forced_removal())
     }
 }
 

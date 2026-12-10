@@ -6138,7 +6138,6 @@ dependencies = [
  "framebuffer",
  "futures",
  "futures-concurrency",
- "gdma_resources",
  "get_resources",
  "getrandom 0.4.2",
  "guestmem",
