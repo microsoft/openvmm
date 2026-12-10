@@ -1,4 +1,3 @@
----
 name: Code Review Metrics
 
 on:
@@ -28,32 +27,30 @@ jobs:
 
       - name: Calculate Date Range
         id: date-range
+        env:
+          DAYS: ${{ github.event.inputs.days || '30' }}
         run: |
-          days="${{ github.event.inputs.days || '30' }}"
-          start_date=$(date -d "$days days ago" +%Y-%m-%d)
+          start_date=$(date -d "$DAYS days ago" +%Y-%m-%d)
           echo "start_date=$start_date" >> $GITHUB_OUTPUT
 
       - name: Collect Code Review Metrics
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          START_DATE: ${{ steps.date-range.outputs.start_date }}
         run: |
-          # Authenticate with GitHub CLI
-          echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token
-
-          # Get PR data for the specified period
-          start_date="${{ steps.date-range.outputs.start_date }}"
-          days="${{ github.event.inputs.days || '30' }}"
-          
-          echo "Collecting review data for PRs created since: $start_date"
+          echo "Collecting review data for PRs created since: $START_DATE"
           
           # Create output files
           mkdir -p review-data
           
           # Get PRs and their reviews (filtering will be done in Python for better control)
           gh pr list \
-            --repo "${{ github.repository }}" \
+            --repo "$GITHUB_REPOSITORY" \
             --state all \
             --limit 1000 \
             --json number,title,author,createdAt,mergedAt,reviews,reviewRequests \
-            --jq ".[] | select(.createdAt >= \"$start_date\")" \
+            --jq ".[] | select(.createdAt >= \"$START_DATE\")" \
             > review-data/prs.json
 
           # Process review data to generate metrics focused on who is reviewing and review counts
@@ -260,10 +257,11 @@ jobs:
           retention-days: 90
 
       - name: Job Summary
+        env:
+          DAYS: ${{ github.event.inputs.days || '30' }}
         run: |
           echo "# Code Review Metrics Generated 📊" >> $GITHUB_STEP_SUMMARY
-          days="${{ github.event.inputs.days || '30' }}"
-          echo "Period: ${days} days" >> $GITHUB_STEP_SUMMARY
+          echo "Period: ${DAYS} days" >> $GITHUB_STEP_SUMMARY
           echo "Focus: Who is reviewing code and review volume per reviewer" >> $GITHUB_STEP_SUMMARY
           echo "Report artifacts uploaded with 90-day retention" >> $GITHUB_STEP_SUMMARY
           

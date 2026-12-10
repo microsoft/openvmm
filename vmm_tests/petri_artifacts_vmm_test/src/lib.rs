@@ -26,7 +26,7 @@ pub mod env {
 
 /// A type-erased artifact that holds references to information about a certain
 /// test image that implements `IsHostedOnHvliteAzureBlobStore`
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Eq)]
 pub struct ErasedVmmTestImage {
     artifact_id_str: &'static str,
     filename: &'static str,
@@ -37,7 +37,7 @@ pub struct ErasedVmmTestImage {
 
 impl std::fmt::Debug for ErasedVmmTestImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.global_unique_id())
+        f.pad(self.global_unique_id())
     }
 }
 
@@ -87,8 +87,6 @@ impl Ord for ErasedVmmTestImage {
         self.artifact_id_str.cmp(other.artifact_id_str)
     }
 }
-
-impl Eq for ErasedVmmTestImage {}
 
 impl ErasedVmmTestImage {
     /// used to serialize the artifact handle when querying petri for test requirements
@@ -523,7 +521,7 @@ pub mod artifacts {
             /// OpenHCL IGVM (standard)
             LATEST_STANDARD_X64("openhcl-x64.bin", X64),
             /// OpenHCL IGVM last release (standard)
-            LATEST_RELEASE_STANDARD_X64("release-2511-x64-openhcl.bin", X64),
+            LATEST_RELEASE_STANDARD_X64("release-x64-openhcl.bin", X64),
             /// OpenHCL IGVM (standard, with VTL2 dev kernel)
             LATEST_STANDARD_DEV_KERNEL_X64("openhcl-x64-devkern.bin", X64),
             /// OpenHCL IGVM (for CVM)
@@ -533,11 +531,11 @@ pub mod artifacts {
             /// OpenHCL IGVM with a measured SIVM policy requiring secure boot.
             LATEST_SIVM_TEST_X64("openhcl-x64-test-sivm.bin", X64),
             /// OpenHCL IGVM last release (using a linux direct-boot test image instead of UEFI)
-            LATEST_RELEASE_LINUX_DIRECT_X64("release-2511-x64-direct-openhcl.bin", X64),
+            LATEST_RELEASE_LINUX_DIRECT_X64("release-x64-direct-openhcl.bin", X64),
             /// OpenHCL IGVM (standard AARCH64)
             LATEST_STANDARD_AARCH64("openhcl-aarch64.bin", AARCH64),
             /// OpenHCL IGVM last release (standard AARCH64)
-            LATEST_RELEASE_STANDARD_AARCH64("release-2511-aarch64-openhcl.bin", AARCH64),
+            LATEST_RELEASE_STANDARD_AARCH64("release-aarch64-openhcl.bin", AARCH64),
             /// OpenHCL IGVM (standard AARCH64, with VTL2 dev kernel)
             LATEST_STANDARD_DEV_KERNEL_AARCH64("openhcl-aarch64-devkern.bin", AARCH64),
         }

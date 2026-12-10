@@ -15,6 +15,7 @@ guestmem.workspace = true
 vmcore.workspace = true
 memory_range.workspace = true
 
+bitfield-struct.workspace = true
 inspect = { workspace = true, features = ["std"] }
 open_enum.workspace = true
 pal_async.workspace = true
@@ -24,5 +25,10 @@ parking_lot.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
+
+[dev-dependencies]
+sparse_mmap.workspace = true
+test_with_tracing.workspace = true
+
 [lints]
 workspace = true

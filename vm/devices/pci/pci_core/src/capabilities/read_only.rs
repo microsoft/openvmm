@@ -14,10 +14,13 @@ use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
 /// Helper to define a read-only [`PciCapability`] from an [`IntoBytes`] type.
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(bound = "T: Debug")]
 pub struct ReadOnlyCapability<T> {
     label: String,
+    #[inspect(with = "|x| format!(\"0x{:02X}\", x.0)")]
     capability_id: CapabilityId,
+    #[inspect(debug)]
     data: T,
 }
 
@@ -42,15 +45,6 @@ impl<T: IntoBytes + Immutable + KnownLayout> ReadOnlyCapability<T> {
             capability_id,
             data,
         }
-    }
-}
-
-impl<T: Debug> Inspect for ReadOnlyCapability<T> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.respond()
-            .field("label", &self.label)
-            .field("capability_id", format!("0x{:02X}", self.capability_id.0))
-            .display_debug("data", &self.data);
     }
 }
 
@@ -109,6 +103,45 @@ mod save_restore {
 
         fn restore(&mut self, NoSavedState: Self::SavedState) -> Result<(), RestoreError> {
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inspect::Node;
+    use inspect::SensitivityLevel;
+    use inspect::Value;
+    use test_with_tracing::test;
+
+    #[repr(transparent)]
+    #[derive(Debug, IntoBytes, Immutable, KnownLayout)]
+    struct Payload(u32);
+
+    #[test]
+    fn inspection_preserves_capability_metadata() {
+        let capability = ReadOnlyCapability::new_with_capability_id(
+            "test capability",
+            CapabilityId(0xab),
+            Payload(4660),
+        );
+        let Node::Dir(entries) = inspect::inspect("", &capability).results() else {
+            panic!("capability inspection must be a directory");
+        };
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["capability_id", "data", "label"]
+        );
+        for (entry, expected) in entries
+            .iter()
+            .zip(["0xAB", "Payload(4660)", "test capability"])
+        {
+            assert_eq!(entry.node, Node::Value(Value::new(expected)));
+            assert_eq!(entry.sensitivity, SensitivityLevel::Unspecified);
         }
     }
 }
