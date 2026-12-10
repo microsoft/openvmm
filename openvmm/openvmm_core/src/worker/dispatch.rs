@@ -21,6 +21,8 @@ use crate::emuplat;
 use crate::partition::BindHvliteVp;
 use crate::partition::HvlitePartition;
 use crate::vmgs_non_volatile_store::HvLiteVmgsNonVolatileStore;
+use crate::worker::memory::BuiltMemory;
+use crate::worker::memory::RamPlan;
 use crate::worker::memory_layout::ACPI_HOTPLUG_MMIO_SIZE_PER_SLOT;
 use crate::worker::memory_layout::ChipsetMmioRanges;
 use crate::worker::memory_layout::MemoryLayoutInput;
@@ -59,10 +61,8 @@ use ide_resources::IdeDeviceConfig;
 use igvm::IgvmFile;
 use input_core::InputData;
 use input_core::MultiplexedInputHandle;
-use membacking::FileMappingMode;
 use membacking::GuestMemoryBuilder;
 use membacking::GuestMemoryManager;
-use membacking::Mappable;
 use membacking::SharedMemoryBacking;
 use memory_range::MemoryRange;
 use mesh::MeshPayload;
@@ -460,7 +460,7 @@ pub(crate) struct InitializedVm {
     gm: GuestMemory,
     cfg: Manifest,
     mem_layout: MemoryLayout,
-    dynamic_ram: Option<super::dynamic_ram::NumaRamControlResolver>,
+    ram_control: Option<super::memory::NumaRamControlResolver>,
     resolved_pcie_root_complex_ranges: Vec<ResolvedPcieRootComplexRanges>,
     virtio_mmio_devices: Vec<VirtioMmioResource>,
     pcie_hotplug_mmio: Option<MemoryRange>,
@@ -1133,28 +1133,9 @@ impl InitializedVm {
     {
         let acpi_hotplug_port_count =
             pcie_topology::acpi_hotplug_port_count(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
-        let windows = super::memory_layout::virtio_mem_windows(
-            &cfg.numa,
-            &cfg.hypervisor,
-            guest_ram.is_some(),
-        )?;
-        let acpi_memory = matches!(
-            &cfg.load_mode,
-            LoadMode::Linux {
-                boot_mode: openvmm_defs::config::LinuxDirectBootMode::Acpi,
-                ..
-            } | LoadMode::Uefi { .. }
-        );
-        anyhow::ensure!(
-            windows.is_empty() || cfg.numa.nodes.len() == 1 || acpi_memory,
-            "multi-node virtio-mem requires ACPI Linux direct boot or UEFI"
-        );
-        let node_mem_sizes: Vec<u64> = cfg
-            .numa
-            .nodes
-            .iter()
-            .map(|n| n.mem.as_ref().map_or(0, |m| m.mem_size))
-            .collect();
+        let ram_plan = RamPlan::new(&cfg.numa, &cfg.hypervisor, &cfg.load_mode, guest_ram)?;
+        let node_mem_sizes = ram_plan.boot_ram_sizes();
+        let hotplug_requests = ram_plan.hotplug_requests();
 
         let vmtime_keeper = VmTimeKeeper::new(&driver_source.simple(), VmTime::from_100ns(0));
         let vmtime_source = vmtime_keeper
@@ -1366,7 +1347,7 @@ impl InitializedVm {
             ram_start_address,
             vtl2_framebuffer_size,
             physical_address_size,
-            virtio_mem_windows: &windows,
+            hotplug_ram: &hotplug_requests,
         })
         .context("invalid memory configuration")?;
         let mem_layout = resolved_layout.memory_layout;
@@ -1391,7 +1372,6 @@ impl InitializedVm {
             })
             .collect::<Vec<_>>();
         let chipset_mmio = resolved_layout.chipset_mmio;
-        let hotplug_ram = mem_layout.hotplug_ram();
 
         // Combine the IOMMU RC configs with the MMIO ranges from the layout
         // engine into the resolved per-instance resources. A VM has at most one
@@ -1470,44 +1450,6 @@ impl InitializedVm {
             }
         }
 
-        // Build per-node RAM backing requests. Each NUMA node with memory
-        // gets its own backing (memfd), enabling per-node hugepage settings
-        // and host NUMA binding.
-        let num_nodes = cfg.numa.nodes.len();
-
-        // Group RAM ranges by vnode.
-        let mut ranges_by_node: Vec<Vec<MemoryRange>> = vec![Vec::new(); num_nodes];
-        for r in mem_layout.ram() {
-            ranges_by_node[r.vnode as usize].push(r.range);
-        }
-
-        // VTL2 memory goes on the first node with memory.
-        if let Some(vtl2_range) = mem_layout.vtl2_range() {
-            let first_mem_node = cfg
-                .numa
-                .nodes
-                .iter()
-                .position(|n| n.mem.is_some())
-                .unwrap_or(0);
-            ranges_by_node[first_mem_node].push(vtl2_range);
-        }
-
-        // A guest RAM source can only be applied to single-node
-        // configurations.
-        let nodes_with_ranges = ranges_by_node.iter().filter(|r| !r.is_empty()).count();
-        if guest_ram.is_some() && nodes_with_ranges > 1 {
-            anyhow::bail!("guest RAM source not supported with {nodes_with_ranges} memory nodes");
-        }
-        let mut existing_mappable = match guest_ram {
-            None => None,
-            Some(GuestRamSource::MapShared(fd)) => {
-                Some((Mappable::from(fd), FileMappingMode::Shared))
-            }
-            Some(GuestRamSource::MapPrivate(fd)) => {
-                Some((Mappable::from(fd), FileMappingMode::CopyOnWrite))
-            }
-        };
-
         let mut memory_builder = GuestMemoryBuilder::new();
         memory_builder = memory_builder
             .supports_locking(
@@ -1518,57 +1460,6 @@ impl InitializedVm {
             .x86_legacy_support(
                 matches!(cfg.load_mode, LoadMode::Pcat { .. }) || cfg.chipset.with_hyperv_vga,
             );
-
-        for (vnode, ranges) in ranges_by_node.into_iter().enumerate() {
-            if ranges.is_empty() {
-                continue;
-            }
-            let mem = cfg.numa.nodes[vnode]
-                .mem
-                .as_ref()
-                .with_context(|| format!("node {vnode} has RAM ranges but no memory config"))?;
-
-            if let Some(size) = mem.hugepage_size
-                && !mem.hugepages
-            {
-                anyhow::bail!("node {vnode}: hugepage_size={size} requires hugepages=on");
-            }
-
-            let mut backing = membacking::RamBackingRequest::new(ranges)
-                .prefetch(mem.prefetch_memory)
-                .private_memory(mem.private_memory)
-                .transparent_hugepages(mem.transparent_hugepages)
-                .host_numa_node(mem.host_numa_node);
-            if mem.hugepages {
-                backing = backing.hugepages(mem.hugepage_size);
-            }
-            if let Some((mappable, file_mapping_mode)) = existing_mappable.take() {
-                backing = backing
-                    .existing_mappable(mappable)
-                    .file_mapping_mode(file_mapping_mode);
-            }
-
-            memory_builder = memory_builder.add_backing(backing);
-        }
-
-        if !windows.is_empty() {
-            let granule = windows.iter().map(|w| w.block_size).min().unwrap();
-            memory_builder =
-                memory_builder.ram_reclaim(granule, hotplug_ram.iter().map(|r| r.range).collect());
-        }
-        for range in hotplug_ram {
-            let memory = cfg.numa.nodes[range.vnode as usize]
-                .mem
-                .expect("window has node memory");
-            let mut backing = membacking::RamBackingRequest::new(vec![range.range])
-                .private_memory(memory.private_memory)
-                .transparent_hugepages(memory.transparent_hugepages)
-                .host_numa_node(memory.host_numa_node);
-            if memory.hugepages {
-                backing = backing.hugepages(memory.hugepage_size);
-            }
-            memory_builder = memory_builder.add_backing(backing);
-        }
 
         #[cfg(all(windows, feature = "virt_whp"))]
         if !cfg.vpci_resources.is_empty() {
@@ -1589,14 +1480,10 @@ impl InitializedVm {
             _ => None,
         };
 
-        let max_addr = mem_layout
-            .end_of_layout()
-            .max(mem_layout.vtl2_range().map_or(0, |r| r.end()));
-
-        let mut memory_manager = memory_builder
-            .build(max_addr)
-            .await
-            .context("failed to build guest memory")?;
+        let BuiltMemory {
+            manager: mut memory_manager,
+            ram_control,
+        } = ram_plan.build(memory_builder, &mem_layout).await?;
         let gm = memory_manager
             .client()
             .guest_memory()
@@ -1662,23 +1549,6 @@ impl InitializedVm {
                 .context("failed to attach memory to VTL2")?;
         }
 
-        let dynamic_ram = memory_manager.dynamic_ram().map(|client| {
-            super::dynamic_ram::NumaRamControlResolver {
-                client: client.clone(),
-                // Post-MMIO allocation preserves request order.
-                windows: hotplug_ram
-                    .iter()
-                    .cloned()
-                    .zip(&windows)
-                    .map(|(range, window)| super::dynamic_ram::RamWindow {
-                        range,
-                        block_size: window.block_size,
-                        max_plugged_size: window.max_plugged_size,
-                    })
-                    .collect(),
-                with_acpi: acpi_memory,
-            }
-        });
         Ok(Self {
             partition,
             vps,
@@ -1688,7 +1558,7 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
-            dynamic_ram,
+            ram_control,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             pcie_hotplug_mmio: resolved_layout.pcie_hotplug_mmio,
@@ -1723,7 +1593,7 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
-            dynamic_ram,
+            ram_control,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             pcie_hotplug_mmio,
@@ -1739,7 +1609,7 @@ impl InitializedVm {
 
         let mut resolver = ResourceResolver::new();
 
-        if let Some(memory) = &dynamic_ram {
+        if let Some(memory) = &ram_control {
             resolver.add_resolver(memory.clone());
         }
 
@@ -1805,7 +1675,7 @@ impl InitializedVm {
             chipset_device_worker::resolver::RemoteChipsetDeviceResolver(
                 OpenVmmRemoteDynamicResolvers {
                     vmgs: vmgs_client.clone(),
-                    dynamic_ram,
+                    ram_control,
                 },
             ),
         );
@@ -4790,14 +4660,7 @@ impl LoadedVm {
         let resume = self.pause().await;
 
         self.state_units.reset().await?;
-        if let Err(error) = self.inner.memory_manager.reset_dynamic_ram().await {
-            let context = if matches!(error, membacking::RamError::Failed(_)) {
-                "dynamic RAM backing failed; recreate the VM"
-            } else {
-                "failed to reset dynamic RAM"
-            };
-            return Err(error).context(context);
-        }
+        super::memory::reset(&self.inner.memory_manager).await?;
         // TODO: _vmnic
         // TODO: gdb?
 
@@ -5094,7 +4957,7 @@ impl WatchdogCallback for WatchdogTimeout {
 #[derive(MeshPayload, Clone)]
 struct OpenVmmRemoteDynamicResolvers {
     vmgs: Option<vmgs_broker::VmgsClient>,
-    dynamic_ram: Option<super::dynamic_ram::NumaRamControlResolver>,
+    ram_control: Option<super::memory::NumaRamControlResolver>,
 }
 
 impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResolvers {
@@ -5107,7 +4970,7 @@ impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResol
         if let Some(vmgs) = self.vmgs {
             resolver.add_resolver(vmgs);
         }
-        if let Some(memory) = self.dynamic_ram {
+        if let Some(memory) = self.ram_control {
             resolver.add_resolver(memory);
         }
         Ok(())
