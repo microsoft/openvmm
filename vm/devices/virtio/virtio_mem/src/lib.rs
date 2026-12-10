@@ -16,62 +16,17 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use task_control::{AsyncRun, Cancelled, InspectTaskMut, StopTask, TaskControl};
 use virtio::queue::QueueState;
+use virtio::spec::mem::{
+    ACK, ACPI_PXM, BUSY, Config, ERROR, NACK, Request, RequestType, Response, State,
+    UNPLUGGED_INACCESSIBLE,
+};
 use virtio::spec::{VirtioDeviceFeatures, VirtioDeviceType};
 use virtio::{
     ConfigRevision, DeviceTraits, QueueResources, VirtioDevice, VirtioDeviceControl, VirtioQueue,
 };
 use vmcore::ram_control::{RamControl, RamError, RamState, ResolvedRamControl};
 use vmcore::vm_task::{VmTaskDriver, VmTaskDriverSource};
-use zerocopy::byteorder::{LittleEndian, U16, U64};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
-
-const UNPLUGGED_INACCESSIBLE: u32 = 1 << 1;
-const ACPI_PXM: u32 = 1;
-const ACK: u16 = 0;
-const NACK: u16 = 1;
-const BUSY: u16 = 2;
-const ERROR: u16 = 3;
-
-#[repr(C)]
-#[derive(Default, FromBytes, IntoBytes, KnownLayout, Immutable)]
-struct Request {
-    kind: U16<LittleEndian>,
-    padding: [u8; 6],
-    address: U64<LittleEndian>,
-    blocks: U16<LittleEndian>,
-    padding2: [u8; 6],
-}
-
-#[repr(C)]
-#[derive(IntoBytes, Immutable, KnownLayout)]
-struct Response {
-    status: U16<LittleEndian>,
-    padding: [u8; 6],
-    state: U16<LittleEndian>,
-}
-
-impl Response {
-    fn new(status: u16) -> Self {
-        Self {
-            status: status.into(),
-            padding: [0; 6],
-            state: 0.into(),
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(IntoBytes, Immutable, KnownLayout)]
-struct Config {
-    block_size: U64<LittleEndian>,
-    node_id: U16<LittleEndian>,
-    padding: [u8; 6],
-    address: U64<LittleEndian>,
-    region_size: U64<LittleEndian>,
-    usable_region_size: U64<LittleEndian>,
-    plugged_size: U64<LittleEndian>,
-    requested_size: U64<LittleEndian>,
-}
+use zerocopy::IntoBytes;
 
 struct Policy {
     max_plugged_size: u64,
@@ -356,11 +311,14 @@ impl Worker {
                 return Response::new(ERROR);
             }
         }
-        let kind = request.kind.get();
-        if kind > 3 {
+        let kind = RequestType(request.kind.get());
+        if !matches!(
+            kind,
+            RequestType::PLUG | RequestType::UNPLUG | RequestType::UNPLUG_ALL | RequestType::STATE
+        ) {
             return Response::new(ERROR);
         }
-        let result = if kind == 2 {
+        let result = if kind == RequestType::UNPLUG_ALL {
             self.memory.unplug_all().await.map(|()| None)
         } else {
             let address = request.address.get();
@@ -381,7 +339,7 @@ impl Worker {
                 return Response::new(ERROR);
             }
             match kind {
-                0 => {
+                RequestType::PLUG => {
                     match self.memory.state(address, len).await {
                         Ok(RamState::Unplugged) => {}
                         Ok(_) => return Response::new(ERROR),
@@ -401,8 +359,8 @@ impl Worker {
                     }
                     self.memory.plug(address, len).await.map(|()| None)
                 }
-                1 => self.memory.unplug(address, len).await.map(|()| None),
-                3 => self.memory.state(address, len).await.map(Some),
+                RequestType::UNPLUG => self.memory.unplug(address, len).await.map(|()| None),
+                RequestType::STATE => self.memory.state(address, len).await.map(Some),
                 _ => return Response::new(ERROR),
             }
         };
@@ -413,9 +371,9 @@ impl Worker {
                 }
                 let mut response = Response::new(ACK);
                 response.state = match state {
-                    Some(RamState::Plugged) => 0,
-                    Some(RamState::Unplugged) => 1,
-                    Some(RamState::Mixed) => 2,
+                    Some(RamState::Plugged) => State::PLUGGED.0,
+                    Some(RamState::Unplugged) => State::UNPLUGGED.0,
+                    Some(RamState::Mixed) => State::MIXED.0,
                     None => 0,
                 }
                 .into();
