@@ -1824,6 +1824,8 @@ pub(super) async fn verify_igvm_loaded_from_vmgs(
     vmid: &Guid,
     start_time: &Timestamp,
 ) -> anyhow::Result<()> {
+    const VMGS_SOURCE: &str = "Loading IGVM file from VMGS file.";
+
     // Both channels must be readable since a partial result could omit a guest-initiated reset
     let events = run_get_winevent_with_error_action(
         &[HYPERV_WORKER_TABLE, HYPERV_WORKER_OPERATIONAL_TABLE],
@@ -1841,16 +1843,16 @@ pub(super) async fn verify_igvm_loaded_from_vmgs(
         .filter(|e| HALT_EVENT_IDS.contains(&e.id))
         .map(|e| e.time_created)
         .max();
-    let source = events
+    let (_, source) = events
         .iter()
-        .rev()
         .filter(|e| e.id == WORKER_TRACE_MESSAGE && last_halt.is_none_or(|t| e.time_created > t))
-        .filter_map(|e| e.properties.first())
-        .find(|message| message.starts_with("Loading IGVM file "))
+        .filter_map(|e| Some((e.time_created, e.properties.first()?.as_str())))
+        .filter(|(_, message)| message.starts_with("Loading IGVM file "))
+        .max_by_key(|(time, message)| (*time, *message != VMGS_SOURCE))
         .with_context(|| format!("no IGVM source event for the current boot of VM {vmid}"))?;
     anyhow::ensure!(
-        source == "Loading IGVM file from VMGS file.",
-        "VM {vmid} did not load its IGVM from VMGS: {source}"
+        source == VMGS_SOURCE,
+        "latest IGVM source event for VM {vmid} did not confirm a VMGS load: {source}"
     );
     Ok(())
 }
