@@ -162,7 +162,7 @@ async fn vmgstool_create<T: PetriVmmBackend>(
     Ok(())
 }
 
-/// Verify that the running OpenHCL image matches the IGVM copied into VMGS.
+/// Verify that Hyper-V loads the expected OpenHCL IGVM from VMGS.
 #[cfg(windows)]
 #[vmm_test(
     hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped))[
@@ -172,8 +172,8 @@ async fn vmgstool_create<T: PetriVmmBackend>(
         VMGSTOOL_NATIVE, CVM_FIRMWARE_DLL, CVM_IGVM, TPM_GUEST_TESTS_WINDOWS_X64
     ],
 )]
-async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
-    config: PetriVmBuilder<T>,
+async fn vmgstool_copy_igvmfile(
+    config: PetriVmBuilder<HyperVPetriBackend>,
     (vmgstool, firmware_dll, igvm, tpm_guest_tests): (
         ResolvedArtifact<impl IsVmgsTool>,
         ResolvedArtifact<CVM_FIRMWARE_DLL>,
@@ -196,16 +196,13 @@ async fn vmgstool_copy_igvmfile<T: PetriVmmBackend>(
         FirmwareIdentity::from_igvm(&igvm, config.isolation())?
     };
 
-    let (vm, agent) = boot_and_verify_firmware(
+    boot_and_verify_firmware(
         config.with_openhcl_from_vmgs(),
         &vmgs_path,
         expected,
         tpm_guest_tests.get(),
     )
-    .await?;
-    agent.power_off().await?;
-    vm.wait_for_clean_teardown().await?;
-    Ok(())
+    .await
 }
 
 /// Verify that Hyper-V uses VMGS even when the in-box DLL contains the same image.
@@ -234,12 +231,7 @@ async fn vmgstool_copy_igvmfile_legacy_hcl(
     create_vmgs_with_igvm(vmgstool.get(), &vmgs_path, &dll, "SNP", &igvm).await?;
     let expected = FirmwareIdentity::from_legacy_snp_igvm(igvm)?;
 
-    let (mut vm, agent) =
-        boot_and_verify_firmware(config, &vmgs_path, expected, tpm_guest_tests.get()).await?;
-    vm.backend().verify_igvm_loaded_from_vmgs().await?;
-    agent.power_off().await?;
-    vm.wait_for_clean_teardown().await?;
-    Ok(())
+    boot_and_verify_firmware(config, &vmgs_path, expected, tpm_guest_tests.get()).await
 }
 
 #[cfg(windows)]
@@ -262,13 +254,13 @@ fn read_legacy_snp_igvm(dll: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-async fn boot_and_verify_firmware<T: PetriVmmBackend>(
-    config: PetriVmBuilder<T>,
+async fn boot_and_verify_firmware(
+    config: PetriVmBuilder<HyperVPetriBackend>,
     vmgs_path: &Path,
     expected: FirmwareIdentity,
     tpm_guest_tests: &Path,
-) -> anyhow::Result<(petri::PetriVm<T>, pipette_client::PipetteClient)> {
-    let (vm, agent) = config
+) -> anyhow::Result<()> {
+    let (mut vm, agent) = config
         .with_tpm(true)
         .with_tpm_state_persistence(true)
         .with_guest_state_lifetime(PetriGuestStateLifetime::Disk)
@@ -282,7 +274,10 @@ async fn boot_and_verify_firmware<T: PetriVmmBackend>(
         expected,
         "running firmware identity does not match the VMGS image"
     );
-    Ok((vm, agent))
+    vm.backend().verify_igvm_loaded_from_vmgs().await?;
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
 }
 
 #[cfg(windows)]

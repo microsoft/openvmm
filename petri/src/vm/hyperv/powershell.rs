@@ -1603,6 +1603,18 @@ pub async fn run_get_winevent(
     find: Option<&str>,
     ids: &[u32],
 ) -> anyhow::Result<Vec<WinEvent>> {
+    run_get_winevent_with_error_action(log_name, provider_name, start_time, find, ids, "Continue")
+        .await
+}
+
+async fn run_get_winevent_with_error_action(
+    log_name: &[&str],
+    provider_name: &[&str],
+    start_time: Option<&Timestamp>,
+    find: Option<&str>,
+    ids: &[u32],
+    error_action: &str,
+) -> anyhow::Result<Vec<WinEvent>> {
     let mut filter = Vec::new();
     if !log_name.is_empty() {
         filter.push(("LogName", ps::Value::new(ps::Array::new(log_name))));
@@ -1627,6 +1639,7 @@ pub async fn run_get_winevent(
         .cmdlet_to_var("Get-WinEvent", &output_var)
         .flag("Oldest")
         .arg("FilterHashtable", filter)
+        .arg("ErrorAction", error_action)
         .pipeline();
 
     if let Some(find) = find {
@@ -1805,25 +1818,36 @@ define_winevents!(
     )
 );
 
+const WORKER_TRACE_MESSAGE: u32 = 1820;
+
 pub(super) async fn verify_igvm_loaded_from_vmgs(
     vmid: &Guid,
     start_time: &Timestamp,
 ) -> anyhow::Result<()> {
-    // Check event 1820  worker messages for proof that the IGVM was loaded from VMGS
-    let events = run_get_winevent(
-        &[HYPERV_WORKER_OPERATIONAL_TABLE],
+    // Both channels must be readable since a partial result could omit a guest-initiated reset
+    let events = run_get_winevent_with_error_action(
+        &[HYPERV_WORKER_TABLE, HYPERV_WORKER_OPERATIONAL_TABLE],
         &["Microsoft-Windows-Hyper-V-Worker"],
         Some(start_time),
         Some(&vmid.to_string()),
-        &[1820],
+        &[HALT_EVENT_IDS, &[WORKER_TRACE_MESSAGE]].concat(),
+        "Stop",
     )
-    .await?;
+    .await
+    .with_context(|| format!("reading Hyper-V worker events for VM {vmid}"))?;
+
+    let last_halt = events
+        .iter()
+        .filter(|e| HALT_EVENT_IDS.contains(&e.id))
+        .map(|e| e.time_created)
+        .max();
     let source = events
         .iter()
         .rev()
+        .filter(|e| e.id == WORKER_TRACE_MESSAGE && last_halt.is_none_or(|t| e.time_created > t))
         .filter_map(|e| e.properties.first())
         .find(|message| message.starts_with("Loading IGVM file "))
-        .with_context(|| format!("no IGVM source event for VM {vmid} since {start_time}"))?;
+        .with_context(|| format!("no IGVM source event for the current boot of VM {vmid}"))?;
     anyhow::ensure!(
         source == "Loading IGVM file from VMGS file.",
         "VM {vmid} did not load its IGVM from VMGS: {source}"
