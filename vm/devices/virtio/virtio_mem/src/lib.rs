@@ -7,28 +7,51 @@
 
 pub mod resolver;
 
+#[cfg(test)]
+mod tests;
+
 use anyhow::Context;
 use futures::StreamExt;
 use guestmem::GuestMemory;
 use inspect::InspectMut;
-use pal_async::task::{Spawn, Task};
+use pal_async::task::Spawn;
+use pal_async::task::Task;
 use pal_async::wait::PolledWait;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use task_control::{AsyncRun, Cancelled, InspectTaskMut, StopTask, TaskControl};
+use task_control::AsyncRun;
+use task_control::Cancelled;
+use task_control::InspectTaskMut;
+use task_control::StopTask;
+use task_control::TaskControl;
+use virtio::ConfigRevision;
+use virtio::DeviceTraits;
+use virtio::QueueResources;
+use virtio::VirtioDevice;
+use virtio::VirtioDeviceControl;
+use virtio::VirtioQueue;
 use virtio::queue::QueueState;
-use virtio::spec::mem::{
-    ACK, ACPI_PXM, BUSY, Config, ERROR, NACK, Request, RequestType, Response, State,
-    UNPLUGGED_INACCESSIBLE,
-};
-use virtio::spec::{VirtioDeviceFeatures, VirtioDeviceType};
-use virtio::{
-    ConfigRevision, DeviceTraits, QueueResources, VirtioDevice, VirtioDeviceControl, VirtioQueue,
-};
-use vmcore::ram_control::{
-    RamControl, RamError, RamState, RamTargetRequest, RamTargetState, ResolvedRamControl,
-};
-use vmcore::vm_task::{VmTaskDriver, VmTaskDriverSource};
+use virtio::spec::VirtioDeviceFeatures;
+use virtio::spec::VirtioDeviceType;
+use virtio::spec::mem::ACK;
+use virtio::spec::mem::ACPI_PXM;
+use virtio::spec::mem::BUSY;
+use virtio::spec::mem::Config;
+use virtio::spec::mem::ERROR;
+use virtio::spec::mem::NACK;
+use virtio::spec::mem::Request;
+use virtio::spec::mem::RequestType;
+use virtio::spec::mem::Response;
+use virtio::spec::mem::State;
+use virtio::spec::mem::UNPLUGGED_INACCESSIBLE;
+use vmcore::ram_control::RamControl;
+use vmcore::ram_control::RamError;
+use vmcore::ram_control::RamState;
+use vmcore::ram_control::RamTargetRequest;
+use vmcore::ram_control::RamTargetState;
+use vmcore::ram_control::ResolvedRamControl;
+use vmcore::vm_task::VmTaskDriver;
+use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::IntoBytes;
 
 struct Policy {
@@ -474,6 +497,3 @@ impl AsyncRun<MemQueue> for Worker {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

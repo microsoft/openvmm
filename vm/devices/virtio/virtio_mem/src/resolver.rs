@@ -4,10 +4,13 @@
 //! Resource resolution for virtio-mem.
 
 use async_trait::async_trait;
-use virtio::resolve::{ResolvedVirtioDevice, VirtioResolveInput};
+use virtio::resolve::ResolvedVirtioDevice;
+use virtio::resolve::VirtioResolveInput;
 use virtio_resources::mem::VirtioMemHandle;
+use vm_resource::AsyncResolveResource;
+use vm_resource::ResourceResolver;
+use vm_resource::declare_static_async_resolver;
 use vm_resource::kind::VirtioDeviceHandle;
-use vm_resource::{AsyncResolveResource, ResourceResolver, declare_static_async_resolver};
 
 /// Resolves a manager-owned RAM capability into a virtio-mem device.
 pub struct VirtioMemResolver;
