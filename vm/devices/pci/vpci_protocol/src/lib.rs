@@ -808,6 +808,18 @@ open_enum! {
     }
 }
 
+/// Message to complete the pending ejection of a device.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct DeviceEjectComplete {
+    /// Type of message (must be DEVICE_EJECT_COMPLETE)
+    pub message_type: MessageType,
+    /// PCI slot number of the target device
+    pub slot: SlotNumber,
+    /// Completion status of the ejection operation
+    pub status: Status,
+}
+
 /// Base message format for PDO (Physical Device Object) operations.
 ///
 /// Used for operations like release resources.
