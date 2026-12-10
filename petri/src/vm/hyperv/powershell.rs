@@ -1719,6 +1719,8 @@ const HYPERV_VMMS_OPERATIONAL_TABLE: &str = "Microsoft-Windows-Hyper-V-VMMS-Oper
 const HYPERV_WORKER_ANALYTIC_TABLE: &str = "Microsoft-Windows-Hyper-V-Worker-Analytic";
 const HYPERV_WORKER_VDEV_ANALYTIC_TABLE: &str = "Microsoft-Windows-Hyper-V-Worker-VDev-Analytic";
 const HYPERV_VMMS_ANALYTIC_TABLE: &str = "Microsoft-Windows-Hyper-V-VMMS-Analytic";
+const HYPERV_WORKER_PROVIDER: &str = "Microsoft-Windows-Hyper-V-Worker";
+const HYPERV_VMMS_PROVIDER: &str = "Microsoft-Windows-Hyper-V-VMMS";
 
 /// Providers that report a process fault to Windows Error Reporting and the
 /// Azure Watson agent.
@@ -1827,19 +1829,29 @@ pub(super) async fn vmgs_igvm_load_record_id(
     vmid: &Guid,
     start_time: &Timestamp,
 ) -> anyhow::Result<u64> {
-    const VMGS_SOURCE: &str = "Loading IGVM file from VMGS file.";
-
-    // Both channels must be readable since a partial result could omit a guest-initiated reset
+    // All channels must be readable: a missing reset or worker termination
+    // could make a previous boot's source event look current.
     let events = run_get_winevent_with_error_action(
-        &[HYPERV_WORKER_TABLE, HYPERV_WORKER_OPERATIONAL_TABLE],
-        &["Microsoft-Windows-Hyper-V-Worker"],
+        &[
+            HYPERV_WORKER_TABLE,
+            HYPERV_WORKER_OPERATIONAL_TABLE,
+            HYPERV_VMMS_TABLE,
+        ],
+        &[HYPERV_WORKER_PROVIDER, HYPERV_VMMS_PROVIDER],
         Some(start_time),
         Some(&vmid.to_string()),
         &[HALT_EVENT_IDS, &[WORKER_TRACE_MESSAGE]].concat(),
         "Stop",
     )
     .await
-    .with_context(|| format!("reading Hyper-V worker events for VM {vmid}"))?;
+    .with_context(|| format!("reading Hyper-V boot events for VM {vmid}"))?;
+
+    find_vmgs_igvm_load_record_id(&events)
+        .with_context(|| format!("checking the IGVM source for VM {vmid}"))
+}
+
+fn find_vmgs_igvm_load_record_id(events: &[WinEvent]) -> anyhow::Result<u64> {
+    const VMGS_SOURCE: &str = "Loading IGVM file from VMGS file.";
 
     let last_halt = events
         .iter()
@@ -1848,14 +1860,18 @@ pub(super) async fn vmgs_igvm_load_record_id(
         .max();
     let (event, source) = events
         .iter()
-        .filter(|e| e.id == WORKER_TRACE_MESSAGE && last_halt.is_none_or(|t| e.time_created > t))
+        .filter(|e| {
+            e.provider_name == HYPERV_WORKER_PROVIDER
+                && e.id == WORKER_TRACE_MESSAGE
+                && last_halt.is_none_or(|t| e.time_created > t)
+        })
         .filter_map(|e| Some((e, e.properties.first()?.as_str())))
         .filter(|(_, message)| message.starts_with("Loading IGVM file "))
         .max_by_key(|(e, message)| (e.time_created, *message != VMGS_SOURCE, e.record_id))
-        .with_context(|| format!("no IGVM source event for the current boot of VM {vmid}"))?;
+        .context("no IGVM source event for the current boot")?;
     anyhow::ensure!(
         source == VMGS_SOURCE,
-        "latest IGVM source event for VM {vmid} did not confirm a VMGS load: {source}"
+        "latest IGVM source event did not confirm a VMGS load: {source}"
     );
     event.record_id.context("VMGS load event has no record ID")
 }
@@ -2364,4 +2380,85 @@ pub async fn run_disable_vmtpm(vmid: &Guid) -> anyhow::Result<()> {
     .await
     .map(|_| ())
     .context("run_disable_vmtpm")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    fn event(id: u32, time_us: i64, record_id: u64) -> WinEvent {
+        WinEvent {
+            time_created: Timestamp::from_microsecond(time_us).unwrap(),
+            provider_name: HYPERV_WORKER_PROVIDER.into(),
+            level: 4,
+            id,
+            record_id: Some(record_id),
+            message: String::new(),
+            properties: Vec::new(),
+        }
+    }
+
+    fn vmgs_load_event(time_us: i64, record_id: u64) -> WinEvent {
+        WinEvent {
+            properties: vec!["Loading IGVM file from VMGS file.".into()],
+            ..event(WORKER_TRACE_MESSAGE, time_us, record_id)
+        }
+    }
+
+    #[test]
+    fn vmgs_igvm_load_follows_boot_boundaries() {
+        for (provider, id) in [
+            (HYPERV_WORKER_PROVIDER, MSVM_HOST_RESET_SUCCESS),
+            (HYPERV_WORKER_PROVIDER, MSVM_GUEST_RESET_SUCCESS),
+            (HYPERV_VMMS_PROVIDER, MSVM_VMMS_VM_TERMINATE_ERROR),
+        ] {
+            let mut events = vec![vmgs_load_event(1000, 1)];
+            assert_eq!(find_vmgs_igvm_load_record_id(&events).unwrap(), 1);
+            events.push(WinEvent {
+                provider_name: provider.into(),
+                ..event(id, 2000, 2)
+            });
+            assert!(find_vmgs_igvm_load_record_id(&events).is_err());
+
+            // The new load can precede both the reset observation's 1ms
+            // cutoff and the return from a host-initiated reset.
+            events.push(vmgs_load_event(2001, 3));
+            assert_eq!(find_vmgs_igvm_load_record_id(&events).unwrap(), 3);
+        }
+    }
+
+    #[test]
+    fn vmgs_igvm_load_ignores_vmms_source_events() {
+        let mut events = vec![
+            vmgs_load_event(1000, 1),
+            WinEvent {
+                provider_name: HYPERV_VMMS_PROVIDER.into(),
+                ..event(MSVM_VMMS_VM_TERMINATE_ERROR, 2000, 2)
+            },
+            WinEvent {
+                provider_name: HYPERV_VMMS_PROVIDER.into(),
+                ..vmgs_load_event(2001, 3)
+            },
+        ];
+        assert!(find_vmgs_igvm_load_record_id(&events).is_err());
+
+        events.push(vmgs_load_event(2002, 4));
+        assert_eq!(find_vmgs_igvm_load_record_id(&events).unwrap(), 4);
+    }
+
+    #[test]
+    fn vmgs_igvm_load_rejects_inbox_fallback() {
+        for fallback_time in [1000, 2000] {
+            let events = [
+                vmgs_load_event(1000, 1),
+                WinEvent {
+                    properties: vec!["Loading IGVM file from vmfirmwarehcl.dll.".into()],
+                    ..event(WORKER_TRACE_MESSAGE, fallback_time, 2)
+                },
+            ];
+            let error = find_vmgs_igvm_load_record_id(&events).unwrap_err();
+            assert!(error.to_string().contains("did not confirm a VMGS load"));
+        }
+    }
 }

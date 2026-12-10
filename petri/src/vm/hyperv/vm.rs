@@ -134,7 +134,11 @@ impl HyperVVM {
         &self.vmid
     }
 
-    pub(super) fn last_boot_time(&self) -> &Timestamp {
+    pub(super) fn create_time(&self) -> &Timestamp {
+        &self.create_time
+    }
+
+    fn last_boot_time(&self) -> &Timestamp {
         self.last_start_time.as_ref().unwrap_or(&self.create_time)
     }
 
