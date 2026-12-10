@@ -357,12 +357,8 @@ impl RamPlan<'_> {
                 .mem
                 .as_ref()
                 .with_context(|| format!("node {vnode} has RAM ranges but no memory config"))?;
-            if let Some(size) = memory.hugepage_size
-                && !memory.hugepages
-            {
-                anyhow::bail!("node {vnode}: hugepage_size={size} requires hugepages=on");
-            }
-            let mut backing = backing_request(memory, ranges).prefetch(memory.prefetch_memory);
+            let mut backing = backing_request(memory, ranges)
+                .with_context(|| format!("invalid RAM backing for node {vnode}"))?;
             if let Some((mappable, mode)) = existing_mappable.take() {
                 backing = backing.existing_mappable(mappable).file_mapping_mode(mode);
             }
@@ -379,7 +375,11 @@ impl RamPlan<'_> {
                 .mem
                 .as_ref()
                 .context("hotplug RAM node has no memory config")?;
-            builder = builder.add_backing(backing_request(memory, vec![window.range.range]));
+            builder = builder.add_backing(
+                backing_request(memory, vec![window.range.range]).with_context(|| {
+                    format!("invalid RAM backing for node {}", window.range.vnode)
+                })?,
+            );
         }
         let max_addr = layout
             .end_of_layout()
@@ -406,15 +406,24 @@ impl RamPlan<'_> {
     }
 }
 
-fn backing_request(memory: &MemoryConfig, ranges: Vec<MemoryRange>) -> RamBackingRequest {
+fn backing_request(
+    memory: &MemoryConfig,
+    ranges: Vec<MemoryRange>,
+) -> anyhow::Result<RamBackingRequest> {
+    if let Some(size) = memory.hugepage_size
+        && !memory.hugepages
+    {
+        anyhow::bail!("hugepage_size={size} requires hugepages=on");
+    }
     let mut backing = RamBackingRequest::new(ranges)
+        .prefetch(memory.prefetch_memory)
         .private_memory(memory.private_memory)
         .transparent_hugepages(memory.transparent_hugepages)
         .host_numa_node(memory.host_numa_node);
     if memory.hugepages {
         backing = backing.hugepages(memory.hugepage_size);
     }
-    backing
+    Ok(backing)
 }
 
 pub(super) async fn reset(manager: &GuestMemoryManager) -> anyhow::Result<()> {
@@ -883,6 +892,71 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{error:#}").contains("RAM reclaim is VM-wide"));
+    }
+
+    fn growth_layout(vnode: u32) -> MemoryLayout {
+        MemoryLayout::new_from_resolved_ranges(
+            vec![MemoryRangeWithNode {
+                range: MemoryRange::new(0..RAM_PLUG_GRANULE),
+                vnode: 0,
+            }],
+            vec![MemoryRangeWithNode {
+                range: MemoryRange::new(LINUX_HOTPLUG_ALIGNMENT..2 * LINUX_HOTPLUG_ALIGNMENT),
+                vnode,
+            }],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap()
+    }
+
+    #[async_test]
+    async fn reclaim_rejects_prefetch_on_boot_growth_and_fixed_nodes(
+        driver: pal_async::DefaultDriver,
+    ) {
+        for (growth_node, prefetch_node) in [(0, 0), (1, 1), (1, 0)] {
+            let mut memories = vec![memory(RAM_PLUG_GRANULE, None), memory(0, None)];
+            memories[growth_node].max_mem_size =
+                Some(memories[growth_node].mem_size + RAM_PLUG_GRANULE);
+            memories[prefetch_node].prefetch_memory = true;
+            let numa = topology(memories);
+            let plan = RamPlan::new(&numa, None, true).unwrap();
+            let error = plan
+                .build(
+                    GuestMemoryBuilder::new(),
+                    &growth_layout(growth_node as u32),
+                    &driver,
+                )
+                .await
+                .err()
+                .expect("reclaim accepted prefetch");
+            assert!(format!("{error:#}").contains("RAM reclaim is VM-wide"));
+        }
+    }
+
+    #[async_test]
+    async fn hugepage_size_requires_hugepages_on_boot_and_growth_only_nodes(
+        driver: pal_async::DefaultDriver,
+    ) {
+        for vnode in [0, 1] {
+            let mut memories = vec![memory(RAM_PLUG_GRANULE, None), memory(0, None)];
+            memories[vnode].max_mem_size = Some(memories[vnode].mem_size + RAM_PLUG_GRANULE);
+            memories[vnode].hugepage_size = Some(RAM_PLUG_GRANULE);
+            let numa = topology(memories);
+            let plan = RamPlan::new(&numa, None, true).unwrap();
+            let error = plan
+                .build(
+                    GuestMemoryBuilder::new(),
+                    &growth_layout(vnode as u32),
+                    &driver,
+                )
+                .await
+                .err()
+                .expect("accepted hugepage size without hugepages");
+            assert!(format!("{error:#}").contains("requires hugepages=on"));
+        }
     }
 
     fn target_input() -> RamControlInput {
