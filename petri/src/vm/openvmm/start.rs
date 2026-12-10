@@ -11,6 +11,7 @@ use crate::PetriLogFile;
 use crate::PetriVmRuntimeConfig;
 use crate::worker::Worker;
 use anyhow::Context;
+use mesh::payload::message::ProtobufMessage;
 use mesh_process::Mesh;
 use mesh_process::ProcessConfig;
 use mesh_worker::WorkerHost;
@@ -25,8 +26,31 @@ use std::io::Write;
 use std::sync::Arc;
 use vm_resource::IntoResource;
 
+fn pcie_device_supports_save_restore(id: &str) -> bool {
+    !matches!(id, "nvme" | "gdma" | "usb_xhci" | "usb_xhci_config")
+}
+
 impl PetriVmConfigOpenVmm {
-    async fn run_core(self) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
+    pub(super) async fn run_core(self) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
+        self.run_core_inner(None).await
+    }
+
+    /// Launch a fresh worker that restores from `saved_state`, mirroring
+    /// production `--restore-snapshot`. Exercises the path the in-process
+    /// pulse (`verify_save_restore`) cannot reach.
+    pub(crate) async fn run_restore(
+        self,
+        saved_state: &[u8],
+    ) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
+        let saved_state: ProtobufMessage = mesh::payload::decode(saved_state)
+            .context("failed to decode serialized saved state")?;
+        self.run_core_inner(Some(saved_state)).await
+    }
+
+    async fn run_core_inner(
+        self,
+        saved_state: Option<ProtobufMessage>,
+    ) -> anyhow::Result<(PetriVmOpenVmm, PetriVmRuntimeConfig)> {
         let has_guest_shares = !self.guest_shares.is_empty();
         let Self {
             guest_shares: _,
@@ -83,14 +107,14 @@ impl PetriVmConfigOpenVmm {
         // TODO: OpenHCL needs virt_whp support
         // TODO: PCAT needs vga device support
         // TODO: arm64 is broken?
-        // TODO: VPCI and some PCIe endpoints (NVMe/GDMA) don't support
+        // TODO: VPCI and some PCIe endpoints (NVMe/GDMA/USB) don't support
         // TODO: virtio vsock and console don't support save/restore yet
         // TODO: 9p shares don't support save/restore yet
         // TODO: nested virt doesn't support save/restore yet
         let has_unsupported_pcie_save_restore_device = config
             .pcie_devices
             .iter()
-            .any(|device| matches!(device.resource.id(), "nvme" | "gdma"));
+            .any(|device| !pcie_device_supports_save_restore(device.resource.id()));
         let supports_save_restore = !skip_save_restore
             && !resources.properties.is_openhcl
             && !resources.properties.is_isolated
@@ -173,7 +197,7 @@ impl PetriVmConfigOpenVmm {
             );
         }
 
-        let (worker, halt_notif) = Worker::launch(&host, config, shared_memory)
+        let (worker, halt_notif) = Worker::launch(&host, config, shared_memory, saved_state)
             .await
             .context("failed to launch vm worker")?;
 
@@ -209,7 +233,8 @@ impl PetriVmConfigOpenVmm {
         tracing::info!("Resuming VM");
         vm.resume().await?;
 
-        // Run basic save/restore test if it is supported
+        // Run the basic save/restore pulse if supported. This also verifies
+        // that a restored VM can be saved and restored again.
         if supports_save_restore && !is_minimal {
             tracing::info!("Testing save/restore");
             vm.verify_save_restore().await?;
@@ -269,15 +294,12 @@ impl PetriVmConfigOpenVmm {
     ) -> anyhow::Result<(WorkerHost, i32)> {
         // Copy the child's stderr to this process's, since internally this is
         // wrapped by the test harness.
-        let (stderr_read, stderr_write) = pal::pipe_pair()?;
+        let (stderr_read, stderr_write) = std::io::pipe()?;
+        let stderr_read = PolledPipe::new(&resources.driver, stderr_read)
+            .context("failed to create polled pipe")?;
         let task = resources.driver.spawn(
             "serial log",
-            crate::log_task(
-                log_file,
-                PolledPipe::new(&resources.driver, stderr_read)
-                    .context("failed to create polled pipe")?,
-                "openvmm stderr",
-            ),
+            crate::log_task(log_file, stderr_read, "openvmm stderr"),
         );
         resources.log_stream_tasks.push(task);
 
@@ -286,11 +308,25 @@ impl PetriVmConfigOpenVmm {
             .launch_host(
                 ProcessConfig::new("vmm")
                     .process_name(&resources.openvmm_path)
-                    .stderr(Some(stderr_write))
+                    .stderr(Some(pipe_to_file(stderr_write)))
                     .env(vmm_env),
                 openvmm_defs::entrypoint::MeshHostParams { runner },
             )
             .await?;
         Ok((host, pid))
     }
+}
+
+/// Converts an owned pipe end into a [`std::fs::File`], for APIs such as
+/// [`ProcessConfig::stderr`] that require one.
+#[cfg(unix)]
+fn pipe_to_file(pipe: impl Into<std::os::unix::io::OwnedFd>) -> std::fs::File {
+    std::fs::File::from(pipe.into())
+}
+
+/// Converts an owned pipe end into a [`std::fs::File`], for APIs such as
+/// [`ProcessConfig::stderr`] that require one.
+#[cfg(windows)]
+fn pipe_to_file(pipe: impl Into<std::os::windows::io::OwnedHandle>) -> std::fs::File {
+    std::fs::File::from(pipe.into())
 }

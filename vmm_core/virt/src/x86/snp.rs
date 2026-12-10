@@ -83,7 +83,9 @@ pub fn vmsa_from_initial_regs(initial: &X86InitialRegs, config: SnpVmsaConfig) -
     vmsa_from_state(&SnpVmsaState {
         registers: initial.registers,
         pat: initial.pat.value,
-        xcr0: x86defs::xsave::XFEATURE_X87,
+        xcr0: x86defs::xsave::XsaveFeatures::new()
+            .with_x87(true)
+            .into_bits(),
         restricted_injection: config.restricted_injection,
     })
 }
@@ -125,7 +127,7 @@ pub fn state_from_vmsa(vmsa: &SevVmsa) -> Result<SnpVmsaState, SnpVmsaError> {
             cr3: vmsa.cr3,
             cr4: vmsa.cr4,
             cr8: 0,
-            efer: vmsa.efer & !x86defs::X64_EFER_SVME,
+            efer: x86defs::Efer::from(vmsa.efer).with_svme(false).into_bits(),
         },
         pat: vmsa.pat,
         xcr0: vmsa.xcr0,
@@ -154,7 +156,9 @@ fn vmsa_from_state(state: &SnpVmsaState) -> SevVmsa {
     vmsa.idtr = table_to_vmsa(registers.idtr);
     vmsa.tr = segment_to_vmsa(registers.tr);
     vmsa.cpl = SegmentAttributes::from(registers.cs.attributes).descriptor_privilege_level();
-    vmsa.efer = registers.efer | x86defs::X64_EFER_SVME;
+    vmsa.efer = x86defs::Efer::from(registers.efer)
+        .with_svme(true)
+        .into_bits();
     vmsa.cr4 = registers.cr4;
     vmsa.cr3 = registers.cr3;
     vmsa.cr0 = registers.cr0;
@@ -333,7 +337,10 @@ mod tests {
                     limit: u32::MAX,
                     base: 0,
                 },
-                efer: x86defs::X64_EFER_LME | x86defs::X64_EFER_LMA,
+                efer: x86defs::Efer::new()
+                    .with_lme(true)
+                    .with_lma(true)
+                    .into_bits(),
                 ..Default::default()
             },
             mtrrs: Default::default(),
@@ -347,9 +354,14 @@ mod tests {
 
         assert_eq!(state.registers, initial.registers);
         assert_eq!(state.pat, initial.pat.value);
-        assert_eq!(state.xcr0, x86defs::xsave::XFEATURE_X87);
+        assert_eq!(
+            state.xcr0,
+            x86defs::xsave::XsaveFeatures::new()
+                .with_x87(true)
+                .into_bits()
+        );
         assert!(vmsa.sev_features.snp());
-        assert_ne!(vmsa.efer & x86defs::X64_EFER_SVME, 0);
+        assert!(x86defs::Efer::from(vmsa.efer).svme());
     }
 
     #[test]

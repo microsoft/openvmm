@@ -281,6 +281,7 @@ mod tests {
                 segment: index as u16,
                 start_bus: 0,
                 end_bus: 255,
+                legacy_pci_config_io: false,
                 low_mmio: PcieMmioRangeConfig::Dynamic { size: 0 },
                 high_mmio: PcieMmioRangeConfig::Dynamic { size: 0 },
                 ports: Vec::new(),
@@ -301,6 +302,8 @@ mod tests {
             gic_nr_irqs: 256,
             v2m_spi_count: None,
             smmu_count: 2,
+            virtio_mmio_count: 0,
+            acpi_hotplug_port_count: 0,
         })
         .unwrap();
         let resolved = resolve_smmu_resources(&root_complexes, &ranges, &spi_layout, None);

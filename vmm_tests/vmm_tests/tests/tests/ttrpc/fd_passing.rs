@@ -4,31 +4,36 @@
 //! Integration test for OpenVMM's fd-passing protocol on the TTRPC endpoint.
 //!
 //! This boots a real `openvmm --rpc` process and drives the bespoke
-//! fd-passing protocol (see `openvmm_ttrpc_vmservice/src/fd_passing.md`) over
+//! fd-passing protocol (see `openvmm_ttrpc_vmservice/src/resource_passing.md`) over
 //! the same Unix socket, then confirms that a descriptor registered on the
 //! fd-passing connection is resolvable by name from a *separate* TTRPC
 //! `CreateVm` connection via a `TapBackend { fd_name }` NIC.
+//! It also boots a pmem device from a passed backing file and checks guest I/O
+//! after deregistering the file.
 //!
 //! The feature is UNIX-only and tap `fd_name` resolution is Linux-only, so this
 //! test is gated to `target_os = "linux"` where it is declared in the parent
 //! `ttrpc` module.
 
 use anyhow::Context;
-use futures::AsyncReadExt as _;
 use futures::AsyncWriteExt as _;
 use guid::Guid;
+use mesh::CancelContext;
 use openvmm_ttrpc_vmservice as vmservice;
 use pal_async::DefaultDriver;
 use pal_async::interest::InterestSlot;
 use pal_async::interest::PollEvents;
 use pal_async::socket::AsSockRef;
 use pal_async::socket::PolledSocket;
+use pal_async::task::Spawn;
 use petri::ResolvedArtifact;
 use petri_artifacts_vmm_test::artifacts;
 use std::future::poll_fn;
 use std::io::IoSlice;
+use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
+use std::time::Duration;
 use unix_socket::UnixStream;
 
 /// The 4-byte fd-passing handshake magic: `0xFD 'F' 'D' 0x01`.
@@ -36,31 +41,36 @@ const HANDSHAKE_MAGIC: [u8; 4] = [0xFD, b'F', b'D', 0x01];
 
 const OPCODE_REGISTER: u8 = 1;
 const OPCODE_DEREGISTER: u8 = 2;
+const PMEM_NAME: &str = "pmem";
 
 petri::test!(fd_passing_tap, |resolver| {
-    // Only supported on x86_64 for now (matches the TTRPC interface test).
-    if petri_artifacts_common::tags::MachineArch::host()
-        != petri_artifacts_common::tags::MachineArch::X86_64
-    {
-        return None;
-    }
     let openvmm = resolver.require(artifacts::OPENVMM_NATIVE);
     let kernel = resolver.require(artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE);
     let initrd = resolver.require(artifacts::loadable::LINUX_DIRECT_TEST_INITRD_NATIVE);
-    Some([openvmm.erase(), kernel.erase(), initrd.erase()])
+    let pipette = super::require_pipette(resolver);
+    Some([openvmm.erase(), kernel.erase(), initrd.erase(), pipette])
 });
 
 async fn fd_passing_tap(
     params: petri::PetriTestParams<'_>,
     driver: DefaultDriver,
-    [openvmm, kernel_path, initrd_path]: [ResolvedArtifact; 3],
+    [openvmm, kernel_path, initrd_path, pipette_path]: [ResolvedArtifact; 4],
 ) -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let socket_path = tempdir.path().join("ttrpc.sock");
     let pidfile_path = tempdir.path().join("openvmm.pid");
+    let hvsocket_path = tempdir.path().join("hvsocket");
+    let com1_path = tempdir.path().join("com1.sock");
+    let pipette_initrd_file = super::pipette_initrd(tempdir.path(), &initrd_path, &pipette_path)?;
 
-    let (mut child, client, _stderr_task) =
-        super::launch_openvmm(&driver, &params, &openvmm, &socket_path, &pidfile_path).await?;
+    let (mut child, client, stderr_task) = super::launch_openvmm(
+        &driver,
+        params.log_source,
+        &openvmm,
+        &socket_path,
+        &pidfile_path,
+    )
+    .await?;
 
     // Open a dedicated fd-passing connection and exercise the wire protocol
     // against the live server. Async IO keeps the single-threaded executor
@@ -68,7 +78,7 @@ async fn fd_passing_tap(
     let mut fd_conn = PolledSocket::connect_unix(&driver, &socket_path)
         .await
         .context("connecting fd-passing socket")?;
-    handshake(&mut fd_conn)
+    super::resource_passing_handshake(&mut fd_conn, HANDSHAKE_MAGIC)
         .await
         .context("fd-passing handshake")?;
 
@@ -97,7 +107,7 @@ async fn fd_passing_tap(
     anyhow::ensure!(status == 0, "deregister 't0' failed");
     let (status, msg) = register(&mut fd_conn, "t0", registered_fd).await?;
     anyhow::ensure!(status == 0, "re-register 't0' failed: {msg}");
-    // NOTE: `fd_conn` is intentionally kept open for the rest of the test:
+    // Keep `fd_conn` open until the devices have resolved their resources:
     // names are dropped when the registering connection closes.
 
     // Negative case: an unregistered `fd_name` fails to resolve during
@@ -140,11 +150,118 @@ async fn fd_passing_tap(
         ),
     }
 
-    // Shut down openvmm and confirm a clean exit.
-    let _ = client.call().start(vmservice::Vm::Quit, ()).await;
+    let request = super::create_vm_request(
+        &kernel_path,
+        pipette_initrd_file.path(),
+        format!(
+            "console={} rdinit=/pipette panic=-1 initcall_blacklist=virtio_vsock_init",
+            super::linux_console()
+        ),
+        vmservice::VmConfig {
+            pcie: Some(vmservice::PcieTopologyConfig {
+                root_complexes: vec![vmservice::PcieRootComplex {
+                    name: "rc0".into(),
+                    end_bus: 255,
+                    low_mmio: 64 * 1024 * 1024,
+                    high_mmio: 1024 * 1024 * 1024,
+                    root_ports: vec![super::pcie_root_port(
+                        "pmem",
+                        false,
+                        Some(super::attachment_device(super::virtio_device(super::pmem(
+                            vmservice::pmem_backend::Kind::ResourceName(PMEM_NAME.into()),
+                        )))),
+                    )],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            serial_config: Some(vmservice::SerialConfig {
+                ports: vec![vmservice::serial_config::Config {
+                    port: 0,
+                    socket_path: com1_path.to_string_lossy().into(),
+                    connect: false,
+                }],
+            }),
+            hvsocket_config: Some(vmservice::HvSocketConfig {
+                path: hvsocket_path.to_string_lossy().into(),
+            }),
+            ..Default::default()
+        },
+    );
+    let err = client
+        .call()
+        .start(vmservice::Vm::CreateVm, request.clone())
+        .await
+        .unwrap_err();
+    anyhow::ensure!(
+        err.message.contains("failed to resolve pmem backing file"),
+        "expected resource lookup failure, got: {}",
+        err.message
+    );
+
+    let pmem_path = tempdir.path().join("pmem.img");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&pmem_path)?;
+    file.set_len(super::PMEM_SIZE)?;
+    file.write_all(super::PMEM_HOST_MARKER.as_bytes())?;
+    let (status, msg) = register(&mut fd_conn, PMEM_NAME, file.as_fd()).await?;
+    anyhow::ensure!(status == 0, "register '{PMEM_NAME}' failed: {msg}");
+    drop(file);
+
+    let mut pipette_listener = super::listen_for_pipette(&driver, &hvsocket_path)?;
+    client
+        .call()
+        .start(vmservice::Vm::CreateVm, request)
+        .await
+        .map_err(|err| anyhow::anyhow!("CreateVm failed: {}", err.message))?;
+    let (status, msg) = deregister(&mut fd_conn, PMEM_NAME).await?;
+    anyhow::ensure!(status == 0, "deregister '{PMEM_NAME}' failed: {msg}");
     drop(fd_conn);
 
+    let _com1_task = driver.spawn(
+        "com1",
+        petri::log_task(
+            params.log_source.log_file("linux")?,
+            PolledSocket::new(&driver, UnixStream::connect(&com1_path)?)?,
+            "linux com1",
+        ),
+    );
+    let waiter = client.call().start(vmservice::Vm::WaitVm, ());
+    client
+        .call()
+        .start(vmservice::Vm::ResumeVm, ())
+        .await
+        .map_err(|err| anyhow::anyhow!("ResumeVm failed: {}", err.message))?;
+    let agent = super::accept_pipette(
+        &driver,
+        &params,
+        &mut pipette_listener,
+        Duration::from_mins(2),
+    )
+    .await?;
+    super::wait_for_block_device(&agent, "pmem0").await?;
+    super::validate_pmem(&agent, &pmem_path, "pmem0").await?;
+    agent.power_off().await?;
+    CancelContext::new()
+        .with_timeout(Duration::from_mins(1))
+        .until_cancelled(waiter)
+        .await
+        .context("timed out waiting for guest poweroff")?
+        .map_err(|err| anyhow::anyhow!("WaitVm failed: {}", err.message))?;
+    client
+        .call()
+        .start(vmservice::Vm::TeardownVm, ())
+        .await
+        .map_err(|err| anyhow::anyhow!("TeardownVm failed: {}", err.message))?;
+
+    // Shut down openvmm and confirm a clean exit.
+    let _ = client.call().start(vmservice::Vm::Quit, ()).await;
+
     let exit_status = child.wait().await?;
+    stderr_task.await?;
     tracing::info!(?exit_status, "openvmm exited");
     assert!(
         exit_status.success(),
@@ -153,21 +270,6 @@ async fn fd_passing_tap(
     assert!(
         !pidfile_path.exists(),
         "pidfile should be removed after exit"
-    );
-    Ok(())
-}
-
-/// Sends the client handshake and validates the server's reply.
-async fn handshake(sock: &mut PolledSocket<UnixStream>) -> anyhow::Result<()> {
-    let mut client_handshake = [0u8; 8];
-    client_handshake[..4].copy_from_slice(&HANDSHAKE_MAGIC);
-    sock.write_all(&client_handshake).await?;
-    let mut server_handshake = [0u8; 8];
-    sock.read_exact(&mut server_handshake).await?;
-    anyhow::ensure!(
-        server_handshake[..4] == HANDSHAKE_MAGIC,
-        "bad server handshake magic: {:x?}",
-        &server_handshake[..4]
     );
     Ok(())
 }
@@ -181,7 +283,7 @@ async fn register(
     let mut frame = vec![OPCODE_REGISTER, name.len() as u8];
     frame.extend_from_slice(name.as_bytes());
     send_frame(sock, &frame, &[fd]).await?;
-    read_response(sock).await
+    super::read_resource_passing_response(sock).await
 }
 
 /// Sends a `Register` request with no attached descriptor (an error case).
@@ -192,7 +294,7 @@ async fn register_without_fd(
     let mut frame = vec![OPCODE_REGISTER, name.len() as u8];
     frame.extend_from_slice(name.as_bytes());
     sock.write_all(&frame).await?;
-    read_response(sock).await
+    super::read_resource_passing_response(sock).await
 }
 
 /// Sends a `Deregister` request and returns the response.
@@ -203,7 +305,7 @@ async fn deregister(
     let mut frame = vec![OPCODE_DEREGISTER, name.len() as u8];
     frame.extend_from_slice(name.as_bytes());
     sock.write_all(&frame).await?;
-    read_response(sock).await
+    super::read_resource_passing_response(sock).await
 }
 
 /// Sends `frame` with `fds` attached, awaiting write readiness so the executor
@@ -238,17 +340,6 @@ async fn send_frame(
     Ok(())
 }
 
-/// Reads one response frame: `status: u8`, `msg_len: u16` (LE), `msg`.
-async fn read_response(sock: &mut PolledSocket<UnixStream>) -> anyhow::Result<(u8, String)> {
-    let mut hdr = [0u8; 3];
-    sock.read_exact(&mut hdr).await?;
-    let status = hdr[0];
-    let msg_len = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;
-    let mut msg = vec![0u8; msg_len];
-    sock.read_exact(&mut msg).await?;
-    Ok((status, String::from_utf8_lossy(&msg).into_owned()))
-}
-
 /// Builds a minimal direct-boot `CreateVm` request with a single tap NIC whose
 /// backing descriptor is resolved by `fd_name`.
 fn create_vm_request(
@@ -256,24 +347,14 @@ fn create_vm_request(
     initrd_path: &ResolvedArtifact,
     fd_name: &str,
 ) -> vmservice::CreateVmRequest {
-    vmservice::CreateVmRequest {
-        config: Some(vmservice::VmConfig {
-            memory_config: Some(vmservice::MemoryConfig {
-                memory_mb: 256,
-                ..Default::default()
-            }),
-            processor_config: Some(vmservice::ProcessorConfig {
-                processor_count: 1,
-                ..Default::default()
-            }),
-            boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
-                vmservice::DirectBoot {
-                    kernel_path: kernel_path.get().to_string_lossy().to_string(),
-                    initrd_path: initrd_path.get().to_string_lossy().to_string(),
-                    kernel_cmdline: "console=ttyS0 rdinit=/bin/busybox panic=-1 -- poweroff -f"
-                        .to_string(),
-                },
-            )),
+    super::create_vm_request(
+        kernel_path,
+        initrd_path.get(),
+        format!(
+            "console={} rdinit=/bin/busybox panic=-1 -- poweroff -f",
+            super::linux_console()
+        ),
+        vmservice::VmConfig {
             devices_config: Some(vmservice::DevicesConfig {
                 nic_config: vec![vmservice::NicConfig {
                     nic_id: Guid::new_random().to_string(),
@@ -286,7 +367,6 @@ fn create_vm_request(
                 ..Default::default()
             }),
             ..Default::default()
-        }),
-        log_id: String::new(),
-    }
+        },
+    )
 }

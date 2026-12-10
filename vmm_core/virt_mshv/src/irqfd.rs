@@ -6,6 +6,10 @@
 //! This module implements [`IrqFd`] and [`IrqFdRoute`] for mshv, allowing
 //! eventfds to be registered with the mshv kernel module for direct MSI
 //! injection into the guest without a userspace transition.
+//!
+//! On x86 the kernel MSI-routing ABI supports only 8-bit APIC destinations.
+//! Wider destinations require direct interrupt injection; this module does not
+//! provide a userspace event-delivery fallback.
 
 // UNSAFETY: Calling mshv ioctls for irqfd and MSI routing.
 #![expect(unsafe_code)]
@@ -43,6 +47,14 @@ pub(crate) struct MsiRoute {
     address_lo: u32,
     address_hi: u32,
     data: u32,
+}
+
+#[cfg(guest_arch = "x86_64")]
+fn kernel_supports_msi_address(address: u64) -> bool {
+    address >> 32 == 0
+        && (vmcore::msi::MsiMessage { address, data: 0 })
+            .decode_x86()
+            .is_some_and(|interrupt| interrupt.destination <= u32::from(u8::MAX))
 }
 
 impl MshvPartitionInner {
@@ -240,6 +252,16 @@ impl IrqFdRoute for MshvIrqFdRoute {
     }
 
     fn enable(&self, address: u64, data: u32, _devid: Option<u32>) {
+        #[cfg(guest_arch = "x86_64")]
+        if !kernel_supports_msi_address(address) {
+            self.disable();
+            tracelimit::warn_ratelimited!(
+                address,
+                gsi = self.gsi,
+                "MSHV kernel irqfd routing cannot represent this APIC destination"
+            );
+            return;
+        }
         let mut armed = self.armed.lock();
         let route = MsiRoute {
             address_lo: address as u32,
@@ -250,6 +272,7 @@ impl IrqFdRoute for MshvIrqFdRoute {
             tracelimit::warn_ratelimited!(error = ?e, gsi = self.gsi, "failed to set GSI route");
             return;
         }
+
         if !*armed {
             // SAFETY: `self.event` is owned by this struct and will outlive
             // the registration (unregistered in `disarm` or `Drop`).
@@ -322,4 +345,25 @@ fn set_msi_routing_ioctl(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, guest_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+    use x86defs::msi::MsiAddress;
+
+    #[test]
+    fn kernel_irqfd_routing_rejects_unrepresentable_destinations() {
+        for destination in [0, 0xff, 0x100, 0x7fff] {
+            let address = u64::from(
+                MsiAddress::new()
+                    .with_address(x86defs::msi::MSI_ADDRESS)
+                    .with_virt_destination(destination)
+                    .into_bits(),
+            );
+            assert_eq!(kernel_supports_msi_address(address), destination <= 0xff);
+            assert!(!kernel_supports_msi_address(address | (1 << 32)));
+        }
+    }
 }

@@ -34,7 +34,7 @@ pub struct KmsgStream {
 impl KmsgStream {
     /// Opens `/dev/kmsg`.
     pub fn new(driver: &(impl Driver + ?Sized)) -> std::io::Result<Self> {
-        let kmsg = fs_err::File::open("/dev/kmsg")?.into();
+        let kmsg = fs_err::File::open("/dev/kmsg")?;
 
         let kmsg_stream = KmsgStream {
             pipe: PolledPipe::new(driver, kmsg)?,
@@ -57,11 +57,7 @@ struct SaturatingWriter<'a>(&'a mut [u8]);
 
 impl Write for SaturatingWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let len = buf.len().min(self.0.len());
-        let (this, rest) = std::mem::take(&mut self.0).split_at_mut(len);
-        this.copy_from_slice(&buf[..len]);
-        self.0 = rest;
-        Ok(buf.len())
+        self.0.write(buf).map(|_| buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -188,5 +184,25 @@ impl Stream for KmsgStream {
             }
         };
         Poll::Ready(Some(item))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SaturatingWriter;
+    use std::io::Write;
+    use test_with_tracing::test;
+
+    #[test]
+    fn saturating_writer_consumes_excess_without_overwriting_prefix() {
+        for capacity in [0, 5] {
+            let mut buf = [0; 5];
+            let mut writer = SaturatingWriter(&mut buf[..capacity]);
+            assert_eq!(writer.write(b"ab").unwrap(), 2);
+            assert_eq!(writer.write(b"cdef").unwrap(), 4);
+            assert_eq!(writer.write(b"gh").unwrap(), 2);
+            writer.write_all(b"ij").unwrap();
+            assert_eq!(&buf[..capacity], &b"abcdefghij"[..capacity]);
+        }
     }
 }

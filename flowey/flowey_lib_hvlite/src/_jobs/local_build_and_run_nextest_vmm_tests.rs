@@ -46,10 +46,9 @@ pub struct VmmTestSelections {
     // Relative paths to artifacts used by the pipeline
     pub flowey_hvlite_path: Option<PathBuf>,
 
-    // TODO: refactor these last two to use one artifact per arch so that
-    // they can be part of `VmmTestsPreBuiltArtifactsSelections`.
+    // TODO: use one virtio-win artifact per arch so that it can be part of
+    // `VmmTestsPreBuiltArtifactsSelections`.
     pub needs_virtio_win_drivers: bool,
-    pub needs_release_igvm: bool,
 }
 
 flowey_request! {
@@ -101,6 +100,8 @@ impl SimpleFlowNode for Node {
 
     fn imports(ctx: &mut ImportCtx<'_>) {
         ctx.import::<crate::build_guest_test_uefi::Node>();
+        ctx.import::<crate::build_mshv_host_boot::Node>();
+        ctx.import::<crate::resolve_mshv_boot_artifacts::Node>();
         ctx.import::<crate::build_nextest_vmm_tests::Node>();
         ctx.import::<crate::build_openhcl_igvm_from_recipe::Node>();
         ctx.import::<crate::build_openvmm::Node>();
@@ -188,7 +189,6 @@ impl SimpleFlowNode for Node {
             external_deps,
             flowey_hvlite_path,
             needs_virtio_win_drivers,
-            needs_release_igvm,
         } = selections;
 
         let openvmm_hcl_profile = if release {
@@ -270,6 +270,9 @@ impl SimpleFlowNode for Node {
         let openhcl_linux_direct_x64 = build
             .openhcl_linux_direct_x64
             .then(|| build_openhcl(OpenhclIgvmRecipe::X64TestLinuxDirect));
+        let openhcl_sivm_x64 = build
+            .openhcl_sivm_x64
+            .then(|| build_openhcl(OpenhclIgvmRecipe::X64TestSivm));
         let snp_linux_direct_igvm_x64 = build.snp_linux_direct_igvm_x64.then(|| {
             ctx.reqv(|v| crate::build_snp_linux_direct_igvm::Request {
                 snp_linux_direct_igvm: v,
@@ -420,6 +423,18 @@ impl SimpleFlowNode for Node {
         let guest_test_uefi_aarch64 = build
             .guest_test_uefi_aarch64
             .then(|| build_guest_test_uefi(CommonArch::Aarch64));
+        let mshv_host_boot_x64 = build.mshv_host_boot_x64.then(|| {
+            ctx.reqv(|host_boot| crate::build_mshv_host_boot::Request {
+                profile: CommonProfile::from_release(release),
+                host_boot,
+            })
+        });
+        let mshv_boot_artifacts_x64 = build.mshv_boot_artifacts_x64.then(|| {
+            ctx.reqv(|artifacts| crate::resolve_mshv_boot_artifacts::Request {
+                arch: CommonArch::X86_64,
+                artifacts,
+            })
+        });
 
         let mut build_tmks = |arch| {
             let output = ctx.reqv(|v| crate::build_tmks::Request {
@@ -694,6 +709,8 @@ impl SimpleFlowNode for Node {
             pipette_linux_musl_x64,
             pipette_linux_musl_aarch64,
             guest_test_uefi_x64,
+            mshv_host_boot_x64,
+            mshv_boot_artifacts_x64,
             guest_test_uefi_aarch64,
             openhcl_standard_x64,
             openhcl_standard_aarch64,
@@ -702,6 +719,7 @@ impl SimpleFlowNode for Node {
             openhcl_cvm_x64,
             vmfirmwareigvm_cvm_x64,
             openhcl_linux_direct_x64,
+            openhcl_sivm_x64,
             snp_linux_direct_igvm_x64,
             tmks_x64,
             tmks_aarch64,
@@ -759,13 +777,11 @@ impl SimpleFlowNode for Node {
         if build_only {
             let initialized = ctx.reqv(|v| crate::init_vmm_tests_content_dir::Request {
                 test_content_dir: ReadVar::from_static(test_content_dir.clone()),
-                vmm_tests_target: target_triple.clone(),
                 built_artifacts,
                 prebuilt_artifacts,
                 uefi_firmware_flavor: None,
                 is_repo_root: true,
                 needs_virtio_win_drivers,
-                needs_release_igvm,
                 done: v,
             });
 
@@ -899,7 +915,6 @@ impl SimpleFlowNode for Node {
                 prebuilt_artifacts,
                 uefi_firmware_flavor: None,
                 needs_virtio_win_drivers,
-                needs_release_igvm,
             };
 
             side_effects.push(ctx.reqv(|v| {

@@ -14,15 +14,15 @@ use std::path::Path;
 
 // Update the version and all hashes together when refreshing the archives
 // published to the public VMM.Perf runtime source below.
-const VMM_PERF_RUNTIME_VERSION: &str = "20261008.1";
+const VMM_PERF_RUNTIME_VERSION: &str = "20261209.1";
 const VMM_PERF_RUNTIME_LINUX_X64_SHA256: &str =
-    "7a1b7d45f23c595a157d74ad152e25769241737a370c0dd16e03813da9eebf8b";
+    "6dcdd3518f8556d490cfbac3d14cc22175e566a86c159803dd7112c3316de6b7";
 const VMM_PERF_RUNTIME_LINUX_ARM64_SHA256: &str =
-    "f3471f563d437a257a9a6f7b58be396ad4f280d6d5c4ebf23bfcdc8e7e9d0697";
+    "633b4e2fae8b4a6d3a9292673f3015660ad857fad83670d00060e5b1d242dcc6";
 const VMM_PERF_RUNTIME_WINDOWS_X64_SHA256: &str =
-    "7a54f2210c51d2a471c72fbc2e98c9d4438a6e74b405a2f7ec76dbb6242da555";
+    "2550b88ac5db779adb638fe9f3c4fd9ab5dee28ae154e53b830f318687cf2912";
 const VMM_PERF_RUNTIME_WINDOWS_ARM64_SHA256: &str =
-    "2def83be1b1c5da5f6cd7dffb0a454859136187241c670261e6bccc4a104a517";
+    "bc1c4f35e47f96a8412c1b72d388385b62f294ec551a00902bb13765b7fc831d";
 
 flowey_request! {
     pub enum Request {

@@ -35,7 +35,7 @@ pub struct InitialLoad<R> {
     pub page_imports: Vec<InitialPageImport>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Eq)]
 struct RangeInfo {
     tag: &'static str,
     acceptance: BootPageAcceptance,
@@ -53,8 +53,6 @@ impl PartialEq for RangeInfo {
         self.tag == other.tag && self.acceptance == other.acceptance
     }
 }
-
-impl Eq for RangeInfo {}
 
 #[derive(Debug)]
 pub struct Loader<'a, R> {

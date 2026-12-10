@@ -12,7 +12,11 @@ use crate::mapping_manager::MappingBacking;
 use crate::mapping_manager::MappingManagerClient;
 use crate::mapping_manager::MappingParams;
 use crate::mapping_manager::MemoryPolicy;
+use crate::mapping_manager::RamPlugState;
 use crate::mapping_manager::VaMapper;
+use crate::memory_manager::dynamic_ram::DynamicRam;
+use crate::memory_manager::dynamic_ram::RamPart;
+use crate::memory_manager::dynamic_ram::RamRequest;
 use crate::partition_mapper::PartitionMapper;
 use anyhow::Context as _;
 use futures::StreamExt;
@@ -286,6 +290,7 @@ struct RegionManagerTaskInner {
     dma_mappers: Vec<DmaMapper>,
     next_dma_mapper_id: u64,
     mapping_manager: MappingManagerClient,
+    dynamic_ram: Option<DynamicRam>,
 }
 
 #[derive(MeshPayload)]
@@ -295,6 +300,7 @@ enum RegionRequest {
     MapRegion(FailableRpc<(RegionId, MapParams), ()>),
     UnmapRegion(Rpc<RegionId, ()>),
     AddMapping(FailableRpc<(RegionId, RegionMappingParams), ()>),
+    Ram(RamRequest),
     RemoveMappings(Rpc<(RegionId, MemoryRange), ()>),
     AddPartition(
         LocalOnly<Rpc<PartitionMapper, Result<(), crate::partition_mapper::PartitionMapperError>>>,
@@ -306,6 +312,8 @@ enum RegionRequest {
 
 struct RegionMapping {
     params: RegionMappingParams,
+    /// State of the logical mapping, independent of temporary VA overlays.
+    ram: Option<RamPlugState>,
 }
 
 #[derive(MeshPayload)]
@@ -332,7 +340,7 @@ pub enum AddRegionError {
 }
 
 impl RegionManagerTask {
-    fn new(mapping_manager: MappingManagerClient) -> Self {
+    fn new(mapping_manager: MappingManagerClient, dynamic_ram: Option<DynamicRam>) -> Self {
         Self {
             regions: Vec::new(),
             next_region_id: 1,
@@ -341,6 +349,7 @@ impl RegionManagerTask {
                 partitions: Vec::new(),
                 dma_mappers: Vec::new(),
                 next_dma_mapper_id: 0,
+                dynamic_ram,
             },
         }
     }
@@ -348,6 +357,28 @@ impl RegionManagerTask {
     async fn run(&mut self, req_recv: &mut mesh::Receiver<RegionRequest>) {
         while let Some(req) = req_recv.next().await {
             match req {
+                RegionRequest::Ram(request) => {
+                    if let Some(ram) = &mut self.inner.dynamic_ram {
+                        let parts = self
+                            .regions
+                            .iter_mut()
+                            .flat_map(|region| {
+                                let range = region.params.range;
+                                region.mappings.iter_mut().filter_map(move |m| {
+                                    Some(RamPart {
+                                        range: range_within(range, m.params.range_in_region),
+                                        backing: &m.params.backing,
+                                        state: m.ram.as_mut()?,
+                                    })
+                                })
+                            })
+                            .collect();
+                        ram.handle(&self.inner.mapping_manager, parts, request)
+                            .await;
+                    } else {
+                        tracing::error!("RAM control request without reclaim support");
+                    }
+                }
                 RegionRequest::AddMapping(rpc) => {
                     rpc.handle_failable(async |(id, params)| self.add_mapping(id, params).await)
                         .await
@@ -392,12 +423,21 @@ impl RegionManagerTask {
         &mut self,
         partition: PartitionMapper,
     ) -> Result<(), crate::partition_mapper::PartitionMapperError> {
+        // Include inactive regions: they may be scheduled beneath an overlay.
+        for region in &self.regions {
+            partition.validate_region(region.params.range, region.params.mapping_type)?;
+        }
+
         // Map existing regions. On failure, all regions will be unmapped by the
         // region mapper's drop impl, so don't worry about that.
         for region in &self.regions {
             if region.is_active {
                 partition
-                    .map_region(region.params.range, region.map_params.unwrap())
+                    .map_region(
+                        region.params.range,
+                        region.map_params.unwrap(),
+                        region.params.mapping_type,
+                    )
                     .await?;
             }
         }
@@ -410,6 +450,10 @@ impl RegionManagerTask {
         target: Arc<dyn DmaTarget>,
         needs_fd: bool,
     ) -> anyhow::Result<DmaMapperId> {
+        anyhow::ensure!(
+            self.inner.dynamic_ram.is_none(),
+            "device assignment is incompatible with dynamic RAM"
+        );
         // A host VA is always available and free to hand out, so always
         // maintain an eager VaMapper for this target.
         let va_mapper = self.inner.mapping_manager.new_mapper(true).await?;
@@ -572,6 +616,8 @@ impl RegionManagerTask {
         let region = &mut self.regions[index];
         let range = region.params.range;
         let priority = region.params.priority;
+        self.inner
+            .validate_region(range, region.params.mapping_type)?;
         if region.map_params == Some(map_params) {
             return Ok(());
         }
@@ -668,22 +714,24 @@ impl RegionManagerTask {
                 .any(|m| m.params.range_in_region.overlaps(&params.range_in_region))
         );
 
+        let ram = match (&self.inner.dynamic_ram, region.params.mapping_type) {
+            (Some(owner), MappingType::Ram) => {
+                anyhow::ensure!(
+                    !matches!(params.backing, MappingBacking::CopyOnWriteFile { .. }),
+                    "cannot reclaim copy-on-write RAM"
+                );
+                Some(owner.initial_state(range_within(region.params.range, params.range_in_region)))
+            }
+            _ => None,
+        };
+        let mapping = RegionMapping { params, ram };
+        let params = &mapping.params;
+
         if let Some(region_range) = region.active_range() {
             let range = range_within(region_range, params.range_in_region);
             let writable = params.writable && region.map_params.unwrap().writable;
-            // Register the mapping with the mapping manager. File-backed RAM is
-            // mmap'd; private/anonymous RAM has its anonymous pages committed
-            // directly. Either way the eager VaMapper ends up with backed pages
-            // that drive the DMA targets below by host VA.
             self.inner
-                .mapping_manager
-                .add_mapping(MappingParams {
-                    range,
-                    backing: params.backing.clone(),
-                    writable,
-                    mapping_type: region.params.mapping_type,
-                    policy: params.policy,
-                })
+                .install_view(&region.params, &mapping, writable)
                 .await?;
 
             for (dma_idx, dma_mapper) in self.inner.dma_mappers.iter().enumerate() {
@@ -704,7 +752,7 @@ impl RegionManagerTask {
             }
         }
 
-        region.mappings.push(RegionMapping { params });
+        region.mappings.push(mapping);
         Ok(())
     }
 
@@ -713,34 +761,25 @@ impl RegionManagerTask {
         let region = &mut self.regions[index];
         let active_range = region.active_range();
 
-        // Collect absolute GPA ranges of mappings being removed (before
-        // mutating the vec) so we can notify DMA mappers.
-        let removed_ranges: Vec<MemoryRange> = if active_range.is_some() {
-            let region_range = region.params.range;
-            region
-                .mappings
-                .iter()
-                .filter(|m| range_in_region.contains(&m.params.range_in_region))
-                .map(|m| range_within(region_range, m.params.range_in_region))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        region.mappings.retain_mut(|mapping| {
-            if !range_in_region.contains(&mapping.params.range_in_region) {
+        let removed_ranges: Vec<MemoryRange> = region
+            .mappings
+            .extract_if(.., |mapping| {
+                if range_in_region.contains(&mapping.params.range_in_region) {
+                    return true;
+                }
                 assert!(
                     !range_in_region.overlaps(&mapping.params.range_in_region),
                     "no partial unmappings allowed"
                 );
-                return true;
-            }
-            false
-        });
+                false
+            })
+            .map(|mapping| mapping.params.range_in_region)
+            .collect();
         if let Some(region_range) = active_range {
             // Unmap DMA mappers first — IOMMU entries must be removed before
             // the VA mappings are torn down (same ordering as disable_region).
             for &removed in &removed_ranges {
+                let removed = range_within(region_range, removed);
                 for dma_mapper in &self.inner.dma_mappers {
                     dma_mapper.unmap_dma(removed);
                 }
@@ -759,8 +798,40 @@ impl RegionManagerTask {
 }
 
 impl RegionManagerTaskInner {
+    async fn install_view(
+        &self,
+        region: &RegionParams,
+        mapping: &RegionMapping,
+        writable: bool,
+    ) -> anyhow::Result<()> {
+        if mapping.ram.is_some()
+            && let Some(owner) = &self.dynamic_ram
+        {
+            owner.check_failed()?;
+        }
+        let range = range_within(region.range, mapping.params.range_in_region);
+        self.mapping_manager
+            .add_mapping(MappingParams {
+                range,
+                backing: mapping.params.backing.clone(),
+                writable,
+                mapping_type: region.mapping_type,
+                policy: mapping.params.policy,
+                ram: mapping.ram.clone(),
+            })
+            .await
+    }
+
+    fn validate_region(&self, range: MemoryRange, mapping_type: MappingType) -> anyhow::Result<()> {
+        for partition in &self.partitions {
+            partition.validate_region(range, mapping_type)?;
+        }
+        Ok(())
+    }
+
     async fn enable_region(&mut self, region: &mut Region) -> anyhow::Result<()> {
         assert!(!region.is_active);
+        self.validate_region(region.params.range, region.params.mapping_type)?;
         let map_params = region.map_params.unwrap();
 
         tracing::debug!(
@@ -773,19 +844,12 @@ impl RegionManagerTaskInner {
         // Add the mappings for the region. On failure, roll back any
         // sub-mappings that were successfully added.
         for (mapped_count, mapping) in region.mappings.iter().enumerate() {
-            // Register the mapping with the mapping manager. File-backed RAM is
-            // mmap'd; private/anonymous RAM has its anonymous pages committed
-            // directly. Either way the eager VaMapper ends up with backed pages
-            // that drive the DMA targets below by host VA.
             if let Err(e) = self
-                .mapping_manager
-                .add_mapping(MappingParams {
-                    range: range_within(region.params.range, mapping.params.range_in_region),
-                    backing: mapping.params.backing.clone(),
-                    writable: mapping.params.writable && map_params.writable,
-                    mapping_type: region.params.mapping_type,
-                    policy: mapping.params.policy,
-                })
+                .install_view(
+                    &region.params,
+                    mapping,
+                    mapping.params.writable && map_params.writable,
+                )
                 .await
             {
                 // Roll back: remove sub-mappings that were already added.
@@ -839,9 +903,12 @@ impl RegionManagerTaskInner {
         }
 
         // Map the region into the partitions.
+        // TODO: Recover mapping failures by unwinding partition, DMA, and
+        // backing changes and restoring region selection, or stop the VM if
+        // recovery cannot restore safe state.
         for partition in &mut self.partitions {
             partition
-                .map_region(region.params.range, map_params)
+                .map_region(region.params.range, map_params, region.params.mapping_type)
                 .await
                 .expect("cannot recover from failed mapping");
         }
@@ -898,11 +965,17 @@ impl RegionManagerTaskInner {
 
 impl RegionManager {
     /// Returns a new region manager that sends mappings to `mapping_manager`.
-    pub fn new(spawn: impl Spawn, mapping_manager: MappingManagerClient) -> Self {
+    /// With a plug granule, all ordinary RAM participates in reclaim.
+    /// Device assignment remains disabled until reclaim can withdraw DMA.
+    pub fn new(
+        spawn: impl Spawn,
+        mapping_manager: MappingManagerClient,
+        dynamic_ram: Option<DynamicRam>,
+    ) -> Self {
         let (req_send, mut req_recv) = mesh::mpsc_channel();
         spawn
             .spawn("region_manager", {
-                let mut task = RegionManagerTask::new(mapping_manager);
+                let mut task = RegionManagerTask::new(mapping_manager, dynamic_ram);
                 async move {
                     task.run(&mut req_recv).await;
                 }
@@ -920,6 +993,10 @@ impl RegionManager {
 }
 
 impl RegionManagerClient {
+    pub(crate) fn send_ram(&self, request: RamRequest) {
+        self.req_send.send(RegionRequest::Ram(request));
+    }
+
     /// Adds a partition mapper.
     ///
     /// This may only be called in the same process as the region manager.
@@ -1086,19 +1163,14 @@ impl RegionHandle {
         writable: bool,
         policy: MemoryPolicy,
     ) -> Result<(), RemoteError> {
+        let params = RegionMappingParams {
+            range_in_region,
+            backing,
+            writable,
+            policy,
+        };
         self.req_send
-            .call(
-                RegionRequest::AddMapping,
-                (
-                    self.id.unwrap(),
-                    RegionMappingParams {
-                        range_in_region,
-                        backing,
-                        writable,
-                        policy,
-                    },
-                ),
-            )
+            .call(RegionRequest::AddMapping, (self.id.unwrap(), params))
             .await
             .map_err(RemoteError::new)?
     }
@@ -1139,6 +1211,9 @@ mod tests {
     use crate::mapping_manager::MappingBacking;
     use crate::mapping_manager::MappingManager;
     use crate::mapping_manager::MemoryPolicy;
+    use crate::partition_mapper::PartitionMapper;
+    use crate::partition_mapper::PartitionMapperError;
+    use crate::partition_mapper::PartitionMapperOptions;
     use crate::region_manager::AddRegionError;
     use crate::region_manager::DmaMapRequest;
     use crate::region_manager::DmaTarget;
@@ -1152,6 +1227,281 @@ mod tests {
     use parking_lot::Mutex;
     use std::ops::Range;
     use std::sync::Arc;
+    use test_with_tracing::test;
+    use virt::PartitionMemoryMap;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum PartitionEvent {
+        Map(MemoryRange),
+        Pin(MemoryRange),
+        Unmap(MemoryRange),
+    }
+
+    struct RecordingPartition {
+        events: Mutex<Vec<PartitionEvent>>,
+    }
+
+    impl PartitionMemoryMap for RecordingPartition {
+        unsafe fn map_range(
+            &self,
+            _data: *mut u8,
+            size: usize,
+            addr: u64,
+            _writable: bool,
+            _exec: bool,
+        ) -> anyhow::Result<()> {
+            self.events
+                .lock()
+                .push(PartitionEvent::Map(MemoryRange::new(
+                    addr..addr + size as u64,
+                )));
+            Ok(())
+        }
+
+        fn pin_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
+            self.events
+                .lock()
+                .push(PartitionEvent::Pin(MemoryRange::new(addr..addr + size)));
+            Ok(())
+        }
+
+        fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
+            self.events
+                .lock()
+                .push(PartitionEvent::Unmap(MemoryRange::new(addr..addr + size)));
+            Ok(())
+        }
+
+        #[cfg(windows)]
+        unsafe fn map_remote_range(
+            &self,
+            _process: std::os::windows::io::BorrowedHandle<'_>,
+            _data: *mut u8,
+            _size: usize,
+            _addr: u64,
+            _writable: bool,
+            _exec: bool,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[async_test]
+    async fn device_rejection_preserves_ram_overlay_and_dma(spawn: impl Spawn) {
+        let mut t = DmaTestTask::new(&spawn);
+        let range = MemoryRange::new(0x1000..0x2000);
+        let params = MapParams {
+            writable: true,
+            executable: true,
+            prefetch: false,
+        };
+        let ram = t
+            .task
+            .add_region(RegionParams {
+                name: "ram".into(),
+                range,
+                priority: 0,
+                mapping_type: MappingType::Ram,
+            })
+            .unwrap();
+        t.add_private_mapping(ram, 0..0x1000).await;
+        t.task.map_region(ram, params).await.unwrap();
+        let dma = Arc::new(RecordingDmaTarget::default());
+        t.task.add_dma_mapper(dma.clone(), false).await.unwrap();
+        dma.take_events();
+        let backend = Arc::new(RecordingPartition {
+            events: Mutex::new(Vec::new()),
+        });
+        let partition: Arc<dyn PartitionMemoryMap> = backend.clone();
+        let mapper = t.task.inner.mapping_manager.new_mapper(true).await.unwrap();
+        let offset = 0x1_0000_0000;
+        t.task
+            .add_partition(PartitionMapper::new(
+                &partition,
+                mapper,
+                offset,
+                PartitionMapperOptions {
+                    pin_mappings: true,
+                    supports_device_memory: false,
+                },
+            ))
+            .await
+            .unwrap();
+        backend.events.lock().clear();
+        let device = t
+            .task
+            .add_region(RegionParams {
+                name: "device-overlay".into(),
+                range,
+                priority: 1,
+                mapping_type: MappingType::Device,
+            })
+            .unwrap();
+        let error = t.task.map_region(device, params).await.unwrap_err();
+        assert!(format!("{error:#}").contains("does not support device memory"));
+        assert!(backend.events.lock().is_empty());
+        assert!(dma.take_events().is_empty());
+        assert!(t.task.regions[t.task.region_index(ram)].is_active);
+        let device_region = &t.task.regions[t.task.region_index(device)];
+        assert!(!device_region.is_active);
+        assert_eq!(device_region.map_params, None);
+        t.task.unmap_region(device, true).await;
+        assert!(t.task.regions[t.task.region_index(ram)].is_active);
+        assert!(dma.take_events().is_empty());
+    }
+
+    #[async_test]
+    async fn partition_preflight_rejects_inactive_device_regions_before_ram_map(spawn: impl Spawn) {
+        for scheduled in [false, true] {
+            let mut t = DmaTestTask::new(&spawn);
+            let range = MemoryRange::new(0x1000..0x2000);
+            let params = MapParams {
+                writable: true,
+                executable: true,
+                prefetch: false,
+            };
+            let ram = t
+                .task
+                .add_region(RegionParams {
+                    name: "ram".into(),
+                    range,
+                    priority: 1,
+                    mapping_type: MappingType::Ram,
+                })
+                .unwrap();
+            t.task.map_region(ram, params).await.unwrap();
+            let device = t
+                .task
+                .add_region(RegionParams {
+                    name: "inactive-device".into(),
+                    range,
+                    priority: 0,
+                    mapping_type: MappingType::Device,
+                })
+                .unwrap();
+            if scheduled {
+                t.task.map_region(device, params).await.unwrap();
+            }
+            assert!(!t.task.regions[t.task.region_index(device)].is_active);
+            let backend = Arc::new(RecordingPartition {
+                events: Mutex::new(Vec::new()),
+            });
+            let partition: Arc<dyn PartitionMemoryMap> = backend.clone();
+            let mapper = t.task.inner.mapping_manager.new_mapper(true).await.unwrap();
+            let error = t
+                .task
+                .add_partition(PartitionMapper::new(
+                    &partition,
+                    mapper,
+                    0,
+                    PartitionMapperOptions {
+                        pin_mappings: true,
+                        supports_device_memory: false,
+                    },
+                ))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, PartitionMapperError::DeviceMemory(_)));
+            assert!(
+                !backend
+                    .events
+                    .lock()
+                    .iter()
+                    .any(|event| matches!(event, PartitionEvent::Map(_) | PartitionEvent::Pin(_)))
+            );
+            assert!(t.task.inner.partitions.is_empty());
+            assert!(t.task.regions[t.task.region_index(ram)].is_active);
+        }
+    }
+
+    #[async_test]
+    async fn accepted_device_overlay_reenables_ram(spawn: impl Spawn) {
+        let mut t = DmaTestTask::new(&spawn);
+        let range = MemoryRange::new(0x1000..0x2000);
+        let params = MapParams {
+            writable: true,
+            executable: true,
+            prefetch: false,
+        };
+        let ram = t
+            .task
+            .add_region(RegionParams {
+                name: "ram".into(),
+                range,
+                priority: 0,
+                mapping_type: MappingType::Ram,
+            })
+            .unwrap();
+        t.add_mapping(ram, 0..0x1000).await;
+        t.task.map_region(ram, params).await.unwrap();
+        let backend = Arc::new(RecordingPartition {
+            events: Mutex::new(Vec::new()),
+        });
+        let partition: Arc<dyn PartitionMemoryMap> = backend.clone();
+        let mapper = t.task.inner.mapping_manager.new_mapper(true).await.unwrap();
+        t.task
+            .add_partition(PartitionMapper::new(
+                &partition,
+                mapper,
+                0,
+                PartitionMapperOptions {
+                    pin_mappings: true,
+                    supports_device_memory: true,
+                },
+            ))
+            .await
+            .unwrap();
+        let device = t
+            .task
+            .add_region(RegionParams {
+                name: "device-overlay".into(),
+                range,
+                priority: 1,
+                mapping_type: MappingType::Device,
+            })
+            .unwrap();
+        t.add_mapping(device, 0..0x1000).await;
+        t.task.map_region(device, params).await.unwrap();
+        assert!(t.task.regions[t.task.region_index(device)].is_active);
+        assert!(!t.task.regions[t.task.region_index(ram)].is_active);
+        backend.events.lock().clear();
+        t.task.unmap_region(device, true).await;
+        assert!(t.task.regions[t.task.region_index(ram)].is_active);
+        assert!(backend.events.lock().contains(&PartitionEvent::Map(range)));
+        assert!(backend.events.lock().contains(&PartitionEvent::Pin(range)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn dynamic_ram_rejects_external_dma(_spawn: impl Spawn) {
+        let manager = crate::GuestMemoryBuilder::new()
+            .ram_reclaim(0x200000, vec![])
+            .add_backing(crate::RamBackingRequest::new(vec![MemoryRange::new(
+                0..0x200000,
+            )]))
+            .build(0x200000)
+            .await
+            .unwrap();
+        let target = Arc::new(RecordingDmaTarget::default());
+        assert!(
+            manager
+                .dma_mapper_client()
+                .unwrap()
+                .add_dma_mapper(target.clone(), false)
+                .await
+                .is_err()
+        );
+        assert!(target.events.lock().is_empty());
+        assert!(
+            manager
+                .client()
+                .guest_memory()
+                .await
+                .unwrap()
+                .sharing()
+                .is_none()
+        );
+    }
 
     /// Records map/unmap calls for test assertions.
     #[derive(Default)]
@@ -1235,7 +1585,7 @@ mod tests {
         }
 
         let mm = MappingManager::new_without_primary(spawn, 0x200000, None);
-        let mut task = TestTask(RegionManagerTask::new(mm.client().clone()));
+        let mut task = TestTask(RegionManagerTask::new(mm.client().clone(), None));
 
         let high = task.add(1, 0x1000..0x3000).await.unwrap();
 
@@ -1267,7 +1617,7 @@ mod tests {
         fn new(spawn: impl Spawn) -> Self {
             let mm = MappingManager::new_without_primary(spawn, 0x200000, None);
             Self {
-                task: RegionManagerTask::new(mm.client().clone()),
+                task: RegionManagerTask::new(mm.client().clone(), None),
                 mappable: test_mappable(),
             }
         }

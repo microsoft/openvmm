@@ -257,6 +257,7 @@ enum PacketData {
     QueryRelations,
     EjectComplete {
         slot: SlotNumber,
+        status: protocol::Status,
     },
     DeviceRequest {
         slot: SlotNumber,
@@ -476,10 +477,13 @@ fn parse_packet<T: RingMem>(packet: &queue::DataPacket<'_, T>) -> Result<PacketD
         protocol::MessageType::FDO_D0_EXIT => PacketData::FdoD0Exit,
         protocol::MessageType::QUERY_BUS_RELATIONS => PacketData::QueryRelations,
         protocol::MessageType::EJECT_COMPLETE => {
-            let msg = protocol::PdoMessage::read_from_prefix(buf)
+            let msg = protocol::DeviceEjectComplete::read_from_prefix(buf)
                 .map_err(|_| PacketError::PacketTooSmall("eject complete"))?
                 .0;
-            PacketData::EjectComplete { slot: msg.slot }
+            PacketData::EjectComplete {
+                slot: msg.slot,
+                status: msg.status,
+            }
         }
         protocol::MessageType::QUERY_PROTOCOL_VERSION => {
             let msg = protocol::QueryProtocolVersion::read_from_prefix(buf)
@@ -694,7 +698,11 @@ impl<T: RingMem> VpciChannelState<T> {
                             | protocol::ProtocolVersion::FE
                             | protocol::ProtocolVersion::GE
                             | protocol::ProtocolVersion::DT
-                            | protocol::ProtocolVersion::RB => protocol::Status::SUCCESS,
+                            | protocol::ProtocolVersion::RB
+                                if version <= dev.max_protocol_version =>
+                            {
+                                protocol::Status::SUCCESS
+                            }
                             _ => protocol::Status::REVISION_MISMATCH,
                         };
 
@@ -927,9 +935,12 @@ impl ReadyState {
                 // buffer packet.
                 conn.send_completion(transaction_id, &(), &[])?;
             }
-            PacketData::EjectComplete { slot } => {
+            PacketData::EjectComplete { slot, status } => {
                 if slot != SlotNumber::new() {
                     return Err(PacketError::InvalidSlot(slot).into());
+                }
+                if status != protocol::Status::SUCCESS {
+                    tracelimit::warn_ratelimited!("VPCI eject failed with status: {:?}", status);
                 }
                 self.pending_eject
                     .take()
@@ -1469,6 +1480,9 @@ pub struct VpciChannel {
     bar_masks: [u32; 6],
     /// NUMA node affinity reported to the guest in `DeviceDescription2`.
     vnode: Option<u16>,
+    /// The newest protocol version the guest may negotiate.
+    #[inspect(debug)]
+    max_protocol_version: protocol::ProtocolVersion,
 
     // The underlying device.
     #[inspect(skip)]
@@ -1603,6 +1617,7 @@ impl VpciChannel {
             hardware_ids,
             bar_masks,
             vnode,
+            max_protocol_version: protocol::ProtocolVersion::RB,
             device: device.clone(),
             bars_set: false,
             interrupts: Vec::new(),
@@ -1612,6 +1627,15 @@ impl VpciChannel {
 
     pub(crate) fn eject_control(&self) -> VpciBusEject {
         self.eject.clone()
+    }
+
+    /// Limits the protocol versions the guest may negotiate so the bus can
+    /// present as an older host. A guest that asks for a newer version is
+    /// told the version is not supported.
+    ///
+    /// * `version` - The newest protocol version to accept.
+    pub fn set_max_protocol_version(&mut self, version: protocol::ProtocolVersion) {
+        self.max_protocol_version = version;
     }
 }
 
@@ -1809,6 +1833,7 @@ mod tests {
             hardware_ids,
             bar_masks,
             vnode: None,
+            max_protocol_version: protocol::ProtocolVersion::RB,
             device,
             bars_set: false,
             interrupts: Vec::new(),
@@ -2161,20 +2186,10 @@ mod tests {
         }
     }
 
+    #[derive(Inspect, InspectMut)]
+    #[inspect(skip)]
     struct NullDevice {
         config_space: ConfigSpaceType0Emulator,
-    }
-
-    impl Inspect for NullDevice {
-        fn inspect(&self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
-    }
-
-    impl InspectMut for NullDevice {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
     }
 
     impl ChipsetDevice for NullDevice {
@@ -2234,6 +2249,35 @@ mod tests {
     }
 
     #[async_test]
+    async fn eject_complete_requires_status() {
+        let (mut host, mut guest) = connected_queues(16384);
+        let message = protocol::PdoMessage {
+            message_type: protocol::MessageType::EJECT_COMPLETE,
+            slot: SlotNumber::new(),
+        };
+        guest
+            .split()
+            .1
+            .write(OutgoingPacket {
+                transaction_id: 0,
+                packet_type: OutgoingPacketType::InBandNoCompletion,
+                payload: &[message.as_bytes()],
+            })
+            .await
+            .unwrap();
+
+        let mut reader = host.split().0;
+        let packet = reader.read().await.unwrap();
+        let IncomingPacket::Data(packet) = &*packet else {
+            panic!("expected an in-band packet");
+        };
+        assert!(matches!(
+            super::parse_packet(packet),
+            Err(super::PacketError::PacketTooSmall("eject complete"))
+        ));
+    }
+
+    #[async_test]
     async fn eject_waits_for_guest_completion(driver: DefaultDriver) {
         let msi_controller = TestVpciInterruptController::new();
         let pci_config = HardwareIds {
@@ -2272,9 +2316,10 @@ mod tests {
         guest_driver
             .write_packet(
                 None,
-                &protocol::PdoMessage {
+                &protocol::DeviceEjectComplete {
                     message_type: protocol::MessageType::EJECT_COMPLETE,
                     slot: SlotNumber::new(),
+                    status: protocol::Status::SUCCESS,
                 },
             )
             .await
@@ -2602,6 +2647,8 @@ mod tests {
         assert_eq!(value, 0x20);
     }
 
+    #[derive(Inspect, InspectMut)]
+    #[inspect(skip)]
     struct TestDevice {
         config_space: ConfigSpaceType0Emulator,
         tdisp_interface: TdispHostDeviceTargetEmulator,
@@ -2673,18 +2720,6 @@ mod tests {
             } else {
                 panic!("Unexpected address {}/{:#x}", bar, offset);
             }
-        }
-    }
-
-    impl InspectMut for TestDevice {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
-    }
-
-    impl Inspect for TestDevice {
-        fn inspect(&self, req: inspect::Request<'_>) {
-            req.ignore();
         }
     }
 

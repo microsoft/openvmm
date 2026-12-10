@@ -33,17 +33,35 @@ open_enum! {
         EXCL_LIMIT          = 0x0028,
         /// Extended Feature Register (64-bit, RO).
         EXT_FEAT            = 0x0030,
-        /// General XT Interrupt Control Register (64-bit). §3.4.8.
+        /// MSI Vector Register 0 (32-bit, RO). §3.4.8.
+        MSI_VECTOR_0        = 0x0150,
+        /// MSI Vector Register 1 (32-bit). §3.4.8.
+        MSI_VECTOR_1        = 0x0154,
+        /// MSI Capability Header Register (32-bit). §3.4.8.
+        MSI_CAP_HEADER      = 0x0158,
+        /// MSI Address Low Register (32-bit). §3.4.8.
+        MSI_ADDR_LOW        = 0x015C,
+        /// MSI Address High Register (32-bit). §3.4.8.
+        MSI_ADDR_HIGH       = 0x0160,
+        /// MSI Data Register (32-bit). §3.4.8.
+        MSI_DATA            = 0x0164,
+        /// MSI Mapping Capability Header Register (32-bit, RO). §3.4.8.
+        MSI_MAP_CAP_HEADER  = 0x0168,
+        /// Performance Optimization Control Register (32-bit). §3.4.9.
+        PERF_OPT_CTRL       = 0x016C,
+        /// General XT Interrupt Control Register (64-bit). §3.4.10.
         ///
         /// IOMMU's own MSI destination in X2APIC (XT) format. Used when
         /// `IntCapXTEn=1` for the event log / IOMMU general interrupt,
         /// replacing the legacy MSI capability registers at 0x158..0x164.
         GEN_XT_INT_CTRL     = 0x0170,
-        /// PPR XT Interrupt Control Register (64-bit). §3.4.8.
+        /// PPR XT Interrupt Control Register (64-bit). §3.4.10.
         ///
         /// IOMMU's own MSI destination in X2APIC (XT) format for the PPR
         /// log interrupt. Used when `IntCapXTEn=1`.
         PPR_XT_INT_CTRL     = 0x0178,
+        /// GA Log XT Interrupt Control Register (64-bit). §3.4.10.
+        GA_XT_INT_CTRL      = 0x0180,
         /// Command Buffer Head Pointer (64-bit).
         CMD_BUF_HEAD        = 0x2000,
         /// Command Buffer Tail Pointer (64-bit).
@@ -383,17 +401,102 @@ pub struct ExtFeat {
     pub snp_sup: bool,
 }
 
-/// XT Interrupt Control Register (MMIO offsets 0x0170, 0x0178, 64-bit).
+/// MSI Vector Register 0 (MMIO offset 0x0150, 32-bit, RO). §3.4.8.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiVector0 {
+    /// Event log and completion-wait MSI message number.
+    #[bits(5)]
+    pub msi_num: u8,
+    #[bits(22)]
+    _reserved: u32,
+    /// PPR log MSI message number.
+    #[bits(5)]
+    pub msi_num_ppr: u8,
+}
+
+/// MSI Capability Header Register (MMIO offset 0x0158, 32-bit). §3.4.8.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiCapHeader {
+    /// MSI capability ID (RO).
+    #[bits(8)]
+    pub msi_cap_id: u8,
+    #[bits(8)]
+    _reserved1: u32,
+    /// MSI enable (RW).
+    pub msi_en: bool,
+    /// Log2 of the number of supported MSI messages (RO).
+    #[bits(3)]
+    pub msi_mult_mess_cap: u8,
+    /// Log2 of the number of enabled MSI messages (RW).
+    #[bits(3)]
+    pub msi_mult_mess_en: u8,
+    /// 64-bit MSI address support (RO, always set).
+    pub msi_64bit_en: bool,
+    #[bits(8)]
+    _reserved2: u32,
+}
+
+/// MSI Address Low Register (MMIO offset 0x015C, 32-bit). §3.4.8.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiAddressLow {
+    #[bits(2)]
+    _reserved: u32,
+    /// MSI address bits [31:2].
+    #[bits(30)]
+    pub msi_addr: u32,
+}
+
+/// MSI Data Register (MMIO offset 0x0164, 32-bit). §3.4.8.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiData {
+    /// MSI message data.
+    pub msi_data: u16,
+    #[bits(16)]
+    _reserved: u32,
+}
+
+/// Capability ID for the MSI mapping capability (§3.4.8).
+pub const MSI_MAP_CAP_ID: u8 = 0x08;
+
+/// Capability type for the MSI mapping capability (§3.4.8).
+pub const MSI_MAP_CAP_TYPE: u8 = 0x15;
+
+/// MSI Mapping Capability Header Register (MMIO offset 0x0168, 32-bit, RO).
 ///
-/// §3.4.13. Specifies the IOMMU's own MSI destination in x2APIC format,
+/// §3.4.8. The mapping is always enabled and uses a fixed address range.
+#[bitfield(u32)]
+#[derive(Inspect)]
+#[rustfmt::skip]
+pub struct MsiMappingCapHeader {
+    /// Mapping capability ID.
+    #[bits(8)]
+    pub msi_map_cap_id: u8,
+    #[bits(8)]
+    _reserved1: u32,
+    /// MSI mapping enable (always set).
+    pub msi_map_en: bool,
+    /// Fixed MSI mapping range (always set).
+    pub msi_map_fixd: bool,
+    #[bits(9)]
+    _reserved2: u32,
+    /// Mapping capability type.
+    #[bits(5)]
+    pub msi_map_cap_type: u8,
+}
+
+/// XT Interrupt Control Register (MMIO offsets 0x0170, 0x0178, 0x0180).
+///
+/// §3.4.10. Specifies the IOMMU's own interrupt destination in x2APIC format,
 /// used when `CONTROL[IntCapXTEn]=1`. Implemented when `EFR[XTSup]=1`. There
-/// are two instances with the same layout: `GEN_XT_INT_CTRL` (0x0170) for
-/// the event log / general interrupt and `PPR_XT_INT_CTRL` (0x0178) for the
-/// PPR log interrupt.
-///
-/// The emulator stores writes to these registers verbatim but does not source
-/// MSIs from them, because IOMMU-internal interrupts are not delivered to the
-/// guest (events are surfaced through `IOMMU_STATUS` only).
+/// are three instances: General (event-log and completion-wait), PPR, and GA Log.
 #[bitfield(u64)]
 #[derive(Inspect)]
 #[rustfmt::skip]
@@ -410,7 +513,7 @@ pub struct XtIntCtrl {
     /// Interrupt vector.
     #[bits(8)]
     pub xt_int_vector: u8,
-    /// Delivery mode (0 = fixed, etc.; AMD reuses APIC encoding).
+    /// Delivery mode (0 = fixed, 1 = arbitrated).
     pub xt_int_dm: bool,
     #[bits(15)]
     _reserved3: u64,

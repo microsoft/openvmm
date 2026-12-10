@@ -4,7 +4,7 @@
 //! PCI transport for virtio devices
 
 use self::capabilities::*;
-use super::StalledIo;
+use super::core::QueueDoorbell;
 use super::core::TransportOps;
 use super::core::VirtioTransportCore;
 use super::task::ConfigReadCompletion;
@@ -21,6 +21,8 @@ use crate::spec::pci::VirtioPciCommonCfg;
 use chipset_device::ChipsetDevice;
 use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
+use chipset_device::io::deferred::DeferredRead;
+use chipset_device::io::deferred::DeferredWrite;
 use chipset_device::io::deferred::defer_read;
 use chipset_device::io::deferred::defer_write;
 use chipset_device::mmio::MmioIntercept;
@@ -54,6 +56,7 @@ use pci_core::spec::hwid::ClassCode;
 use pci_core::spec::hwid::HardwareIds;
 use pci_core::spec::hwid::ProgrammingInterface;
 use pci_core::spec::hwid::Subclass;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
@@ -73,13 +76,37 @@ enum InterruptKind {
     IntX(Arc<IntxInterrupt>),
 }
 
-/// BAR0 layout: common cfg is at offset 0, followed by notify, ISR, and
-/// device-specific config regions.
+#[derive(Clone, Copy)]
+enum AccessPath {
+    Mmio { bar_base: u64 },
+    ConfigWindow,
+}
+
+enum StalledOperation {
+    Read {
+        len: usize,
+        deferred: DeferredRead,
+    },
+    Write {
+        data: Box<[u8]>,
+        deferred: DeferredWrite,
+    },
+}
+
+struct StalledAccess {
+    path: AccessPath,
+    offset: u16,
+    op: StalledOperation,
+}
+
+/// BAR0 layout: common cfg, a reserved dword, ISR, device-specific config,
+/// then four-byte notification slots for each queue.
 const BAR0_NOTIFY_OFFSET: u16 = VIRTIO_PCI_COMMON_CFG_SIZE;
 const BAR0_NOTIFY_SIZE: u16 = 4;
 const BAR0_ISR_OFFSET: u16 = BAR0_NOTIFY_OFFSET + BAR0_NOTIFY_SIZE;
 const BAR0_ISR_SIZE: u16 = 4;
 const BAR0_DEVICE_CFG_OFFSET: u16 = BAR0_ISR_OFFSET + BAR0_ISR_SIZE;
+const NOTIFY_OFFSET_MULTIPLIER: u32 = 4;
 
 /// Map a virtio device type to its PCI class/subclass.
 ///
@@ -148,6 +175,9 @@ struct PciTransport {
     /// bound `pci_cfg_data` accesses.
     #[inspect(hex)]
     device_register_length: u32,
+    #[inspect(hex)]
+    notify_offset: u32,
+    notify_length: u32,
 }
 
 impl TransportOps for PciTransport {
@@ -192,10 +222,15 @@ impl TransportOps for PciTransport {
         self.msix_config_vector = 0;
     }
 
-    fn doorbell_region(&mut self) -> Option<(u64, u32)> {
-        self.config_space
-            .bar_address(0)
-            .map(|base| (base + BAR0_NOTIFY_OFFSET as u64, 2))
+    fn queue_doorbell(&mut self, index: u16) -> Option<QueueDoorbell> {
+        self.config_space.bar_address(0).map(|base| QueueDoorbell {
+            // Dedicated addresses need no access-size or value decoding.
+            address: base
+                + u64::from(self.notify_offset)
+                + u64::from(index) * u64::from(NOTIFY_OFFSET_MULTIPLIER),
+            value: None,
+            length: None,
+        })
     }
 }
 
@@ -206,11 +241,27 @@ pub struct VirtioPciDevice {
     core: VirtioTransportCore,
     #[inspect(flatten)]
     pci: PciTransport,
+    #[inspect(skip)]
+    stalled_io: VecDeque<StalledAccess>,
 }
 
 impl VirtioPciDevice {
+    fn update_config_space<T>(
+        &mut self,
+        update: impl FnOnce(&mut ConfigSpaceType0Emulator) -> T,
+    ) -> T {
+        let before = self.pci.config_space.bar_address(4);
+        let result = update(&mut self.pci.config_space);
+        let after = self.pci.config_space.bar_address(4);
+        if before != after {
+            self.core.set_shared_memory_address(after);
+        }
+        result
+    }
+
     pub fn new(
         mut device: Box<dyn DynVirtioDevice>,
+        control: crate::VirtioDeviceControl,
         driver: &impl Spawn,
         guest_memory: GuestMemory,
         interrupt_model: PciInterruptModel<'_>,
@@ -219,6 +270,20 @@ impl VirtioPciDevice {
         shared_mem_mapper: Option<&dyn MemoryMapper>,
     ) -> io::Result<Self> {
         let traits = device.traits();
+        let shared_memory_mapper = if traits.shared_memory.size != 0 {
+            Some(shared_mem_mapper.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "virtio PCI shared memory requires a mapper",
+                )
+            })?)
+        } else {
+            None
+        };
+        let notify_offset =
+            (u32::from(BAR0_DEVICE_CFG_OFFSET) + traits.device_register_length).next_multiple_of(4);
+        let notify_length = u32::from(traits.max_queues) * NOTIFY_OFFSET_MULTIPLIER;
+        let bar0_length = u64::from(notify_offset) + u64::from(notify_length);
 
         let (base_class, sub_class) = virtio_class_code(traits.device_id);
         let hardware_ids = HardwareIds {
@@ -246,10 +311,10 @@ impl VirtioPciDevice {
             Box::new(ReadOnlyCapability::new(
                 "virtio-notify",
                 VirtioNotifyCapability::new(
+                    NOTIFY_OFFSET_MULTIPLIER,
                     0,
-                    0,
-                    BAR0_NOTIFY_OFFSET as u32,
-                    BAR0_NOTIFY_SIZE as u32,
+                    notify_offset,
+                    notify_length,
                 ),
             )),
             Box::new(ReadOnlyCapability::new(
@@ -284,11 +349,8 @@ impl VirtioPciDevice {
         }
 
         let mut bars = DeviceBars::new().bar0(
-            BAR0_DEVICE_CFG_OFFSET as u64 + traits.device_register_length as u64,
-            BarMemoryKind::Intercept(mmio_registration.new_io_region(
-                "config",
-                BAR0_DEVICE_CFG_OFFSET as u64 + traits.device_register_length as u64,
-            )),
+            bar0_length,
+            BarMemoryKind::Intercept(mmio_registration.new_io_region("config", bar0_length)),
         );
 
         let msix: Option<MsixEmulator> = if let PciInterruptModel::Msix(msi_target) =
@@ -306,13 +368,16 @@ impl VirtioPciDevice {
         };
 
         let shared_memory_size = traits.shared_memory.size;
-        if shared_memory_size > 0 {
-            let (control, region) = shared_mem_mapper
-                .expect("must provide mapper for shmem")
-                .new_region(
-                    shared_memory_size.try_into().expect("region too big"),
-                    "virtio-pci-shmem".into(),
-                )?;
+        if let Some(mapper) = shared_memory_mapper {
+            // A PCI BAR must be a power of two, but the usable length of the
+            // shared memory region need not be. Round the BAR up and report the
+            // real length through the capability so that the guest does not
+            // access the unbacked tail of the BAR.
+            let bar_size = shared_memory_size.next_power_of_two();
+            let (control, region) = mapper.new_region(
+                bar_size.try_into().expect("region too big"),
+                "virtio-pci-shmem".into(),
+            )?;
 
             caps.push(Box::new(ReadOnlyCapability::new(
                 "virtio-pci-shm",
@@ -325,7 +390,7 @@ impl VirtioPciDevice {
                 ),
             )));
 
-            bars = bars.bar4(shared_memory_size, BarMemoryKind::SharedMem(control));
+            bars = bars.bar4(bar_size, BarMemoryKind::SharedMem(control));
 
             device
                 .set_shared_memory_region(&region)
@@ -359,10 +424,12 @@ impl VirtioPciDevice {
             }
         };
 
-        let core = VirtioTransportCore::new(device, driver, guest_memory, doorbell_registration)?;
+        let core =
+            VirtioTransportCore::new(device, control, driver, guest_memory, doorbell_registration)?;
 
         Ok(VirtioPciDevice {
             core,
+            stalled_io: VecDeque::new(),
             pci: PciTransport {
                 config_space,
                 interrupt_kind,
@@ -372,6 +439,8 @@ impl VirtioPciDevice {
                 pci_cfg_access,
                 pci_cfg_data_offset,
                 device_register_length: traits.device_register_length,
+                notify_offset,
+                notify_length,
             },
         })
     }
@@ -396,8 +465,8 @@ impl VirtioPciDevice {
             }
             VirtioPciCommonCfg::DEVICE_STATUS => {
                 self.core.queue_select << 16
-                    | self.core.config_generation << 8
-                    | self.core.device_status.as_u32()
+                    | (self.core.config_generation() & 0xff) << 8
+                    | self.core.status().as_u32()
             }
             VirtioPciCommonCfg::QUEUE_SIZE => {
                 let size = self
@@ -413,10 +482,9 @@ impl VirtioPciDevice {
                 (msix_vector as u32) << 16 | size as u32
             }
             VirtioPciCommonCfg::QUEUE_ENABLE => {
-                self.core
-                    .queues
-                    .get(queue_select)
-                    .is_some_and(|qd| qd.params.enable) as u32
+                self.core.queues.get(queue_select).map_or(0, |qd| {
+                    (self.core.queue_select << 16) | u32::from(qd.params.enable)
+                })
             }
             VirtioPciCommonCfg::QUEUE_DESC_LO => self
                 .core
@@ -567,6 +635,38 @@ impl VirtioPciDevice {
         });
     }
 
+    fn notification_index(&self, offset: u64, length: usize) -> Result<u32, IoError> {
+        if !matches!(length, 2 | 4) {
+            return Err(IoError::InvalidAccessSize);
+        }
+        let relative = offset
+            .checked_sub(u64::from(self.pci.notify_offset))
+            .ok_or(IoError::InvalidRegister)?;
+        if !relative.is_multiple_of(u64::from(NOTIFY_OFFSET_MULTIPLIER)) {
+            return Err(IoError::UnalignedAccess);
+        }
+        if relative >= u64::from(self.pci.notify_length) {
+            return Err(IoError::InvalidRegister);
+        }
+        Ok((relative / u64::from(NOTIFY_OFFSET_MULTIPLIER)) as u32)
+    }
+
+    fn read_notification(&self, offset: u64, data: &mut [u8]) -> IoResult {
+        if let Err(err) = self.notification_index(offset, data.len()) {
+            return IoResult::Err(err);
+        }
+        data.fill(0);
+        IoResult::Ok
+    }
+
+    fn write_notification(&mut self, offset: u64, data: &[u8]) -> IoResult {
+        match self.notification_index(offset, data.len()) {
+            Ok(index) => self.core.notify_queue(index),
+            Err(err) => return IoResult::Err(err),
+        }
+        IoResult::Ok
+    }
+
     /// Validate a guest-programmed `pci_cfg_data` access against the selected
     /// BAR, returning the offset as a `u16`, or `None` if `bar`, `offset`, and
     /// `length` do not address `length` bytes within a reachable BAR.
@@ -609,6 +709,14 @@ impl VirtioPciDevice {
         if !offset.is_multiple_of(length) {
             return IoResult::Err(IoError::UnalignedAccess);
         }
+        if bar == 0 && offset >= self.pci.notify_offset {
+            let mut buf = [0; 4];
+            let result = self.read_notification(offset.into(), &mut buf[..length as usize]);
+            if let IoResult::Ok = result {
+                *value = u32::from_le_bytes(buf);
+            }
+            return result;
+        }
         // Reject accesses that do not address `length` bytes within the
         // selected BAR.
         let Some(offset) = self.pci_cfg_bar_offset(bar, offset, length) else {
@@ -625,14 +733,14 @@ impl VirtioPciDevice {
             return defer_config_read(
                 &self.core.device_sender,
                 dev_offset,
-                len as u8,
+                len,
                 ConfigReadCompletion::LeftAlignedDword,
             );
         }
         // Store the accessed bytes in the first `cap.length` bytes of
         // `pci_cfg_data`, as required by the spec.
         let mut buf = [0u8; 4];
-        let result = self.read_pci_cfg_bar(bar, offset, &mut buf[..len]);
+        let result = self.read_bar(bar, offset, &mut buf[..len], AccessPath::ConfigWindow);
         if let IoResult::Ok = result {
             *value = u32::from_le_bytes(buf);
         }
@@ -651,6 +759,9 @@ impl VirtioPciDevice {
         if !offset.is_multiple_of(length) {
             return IoResult::Err(IoError::UnalignedAccess);
         }
+        if bar == 0 && offset >= self.pci.notify_offset {
+            return self.write_notification(offset.into(), &value.to_le_bytes()[..length as usize]);
+        }
         // Reject accesses that do not address `length` bytes within the
         // selected BAR (see `read_pci_cfg_data`).
         let Some(offset) = self.pci_cfg_bar_offset(bar, offset, length) else {
@@ -668,14 +779,23 @@ impl VirtioPciDevice {
                 data,
             );
         }
-        self.write_pci_cfg_bar(bar, offset, data)
+        self.write_bar(bar, offset, data, AccessPath::ConfigWindow)
     }
 
-    /// Read `data.len()` bytes from a synchronous BAR region (BAR0 transport or
-    /// BAR2 MSI-X) on behalf of a `pci_cfg_data` access. The device-config
-    /// region must be handled separately via deferral by the caller.
-    fn read_pci_cfg_bar(&mut self, bar: u8, offset: u16, data: &mut [u8]) -> IoResult {
+    fn read_bar(&mut self, bar: u8, offset: u16, data: &mut [u8], path: AccessPath) -> IoResult {
         match bar {
+            0 if self.core.state.is_busy() => {
+                let (deferred, token) = defer_read();
+                self.stalled_io.push_back(StalledAccess {
+                    path,
+                    offset,
+                    op: StalledOperation::Read {
+                        len: data.len(),
+                        deferred,
+                    },
+                });
+                return IoResult::Defer(token);
+            }
             0 => self.read_transport(offset, data),
             2 => read_as_u32_chunks(offset, data, |offset| {
                 if let InterruptKind::Msix(msix) = &self.pci.interrupt_kind {
@@ -689,12 +809,28 @@ impl VirtioPciDevice {
         IoResult::Ok
     }
 
-    /// Write `data` to a synchronous BAR region (BAR0 transport or BAR2 MSI-X)
-    /// on behalf of a `pci_cfg_data` access. The device-config region must be
-    /// handled separately via deferral by the caller.
-    fn write_pci_cfg_bar(&mut self, bar: u8, offset: u16, data: &[u8]) -> IoResult {
+    fn write_bar(&mut self, bar: u8, offset: u16, data: &[u8], path: AccessPath) -> IoResult {
         match bar {
-            0 => self.write_transport(offset, data),
+            0 if self.core.state.is_busy() => {
+                let (deferred, token) = defer_write();
+                self.stalled_io.push_back(StalledAccess {
+                    path,
+                    offset,
+                    op: StalledOperation::Write {
+                        data: data.into(),
+                        deferred,
+                    },
+                });
+                return IoResult::Defer(token);
+            }
+            0 => {
+                self.write_transport(offset, data);
+                if self.core.state.is_busy() {
+                    let (deferred, token) = defer_write();
+                    self.core.pending_status_deferred = Some(deferred);
+                    return IoResult::Defer(token);
+                }
+            }
             2 => {
                 write_as_u32_chunks(offset, data, |offset, request_type| match request_type {
                     ReadWriteRequestType::Write(value) => {
@@ -717,47 +853,43 @@ impl VirtioPciDevice {
         IoResult::Ok
     }
 
-    /// Replay MMIO accesses that were stalled while the transport was busy.
+    /// Replay accesses through either interface in submission order. A config
+    /// window access captures its offset and length regardless of later writes
+    /// to the window or BAR mapping.
     fn replay_stalled_io(&mut self) {
-        let stalled = std::mem::take(&mut self.core.stalled_io);
-        let mut iter = stalled.into_iter();
-        for io in &mut iter {
-            match io {
-                StalledIo::Read {
-                    address,
-                    len,
-                    deferred,
-                } => {
-                    if let Some((_, offset)) = self.pci.config_space.find_bar(address) {
-                        let mut buf = vec![0u8; len];
-                        self.read_transport(offset as u16, &mut buf);
-                        deferred.complete(&buf);
-                    } else {
-                        // BAR was remapped via PCI config write while
-                        // the IO was stalled.
+        while !self.core.state.is_busy() {
+            let Some(access) = self.stalled_io.pop_front() else {
+                break;
+            };
+            let remapped = matches!(access.path, AccessPath::Mmio { bar_base } if self.pci.config_space.bar_address(0) != Some(bar_base));
+            match access.op {
+                StalledOperation::Read { len, deferred } => {
+                    if remapped {
                         deferred.complete_error(IoError::InvalidRegister);
+                    } else {
+                        let completion_len = match access.path {
+                            AccessPath::Mmio { .. } => len,
+                            AccessPath::ConfigWindow => 4,
+                        };
+                        let mut buf = vec![0u8; completion_len];
+                        self.read_transport(access.offset, &mut buf[..len]);
+                        deferred.complete(&buf);
                     }
                 }
-                StalledIo::Write {
-                    address,
-                    data,
-                    len,
-                    deferred,
-                } => {
-                    if let Some((_, offset)) = self.pci.config_space.find_bar(address) {
-                        self.write_transport(offset as u16, &data[..len]);
+                StalledOperation::Write { data, deferred } => {
+                    if remapped {
+                        deferred.complete_error(IoError::InvalidRegister);
+                    } else {
+                        self.write_transport(access.offset, &data);
                         if self.core.state.is_busy() {
                             self.core.pending_status_deferred = Some(deferred);
                             break;
                         }
                         deferred.complete();
-                    } else {
-                        deferred.complete_error(IoError::InvalidRegister);
                     }
                 }
             }
         }
-        self.core.stalled_io = iter.collect();
     }
 
     #[cfg(test)]
@@ -777,12 +909,18 @@ impl ChangeDeviceState for VirtioPciDevice {
     }
 
     async fn stop(&mut self) {
+        self.stalled_io.clear();
         self.core.stop(&mut self.pci).await;
     }
 
     async fn reset(&mut self) {
+        self.stalled_io.clear();
         self.core.reset(&mut self.pci).await;
-        self.pci.config_space.reset();
+        self.update_config_space(|config| config.reset());
+    }
+
+    async fn teardown(self) {
+        self.core.teardown().await;
     }
 }
 
@@ -790,9 +928,7 @@ impl PollDevice for VirtioPciDevice {
     fn poll_device(&mut self, cx: &mut std::task::Context<'_>) {
         self.core.poll_device(&mut self.pci, cx);
         // Replay any stalled IO after the state machine advances.
-        if !self.core.stalled_io.is_empty() && !self.core.state.is_busy() {
-            self.replay_stalled_io();
-        }
+        self.replay_stalled_io();
     }
 }
 
@@ -891,26 +1027,30 @@ mod saved_state {
             // that host pre-assigned BARs are preserved across the cycle.
             //
             // This has to come before `restore_common`, which reinstalls the
-            // queue doorbells: `doorbell_region` reads `bar_address(0)`, and a
+            // queue doorbells: `queue_doorbell` reads `bar_address(0)`, and a
             // BAR address only becomes active once the config space brings it
-            // back. If restored the other way round, `doorbell_region` answers
+            // back. If restored the other way round, `queue_doorbell` answers
             // `None` at that moment and no doorbell is installed. The only other
             // place they go in is the guest writing DRIVER_OK, which a guest
             // resumed mid-flight never does again, so the omission lasts for the
             // life of the VM and every queue kick takes an MMIO exit instead of
             // the registered doorbell. Nothing in `restore_common` reads the
             // interrupt state restored below.
-            SaveRestore::restore(&mut self.pci.config_space, state.cfg_space)?;
+            // Queue the restored shared-memory address before restoring the
+            // accepted features and rebasing the device config revision.
+            self.update_config_space(|config| SaveRestore::restore(config, state.cfg_space))?;
 
-            self.core.restore_common(
-                &mut self.pci,
-                &state.common,
-                state
-                    .queues
-                    .into_iter()
-                    .map(|sq| (sq.common, sq.msix_vector)),
-                saved_queue_count,
-            )?;
+            self.core
+                .restore_common(
+                    &mut self.pci,
+                    &state.common,
+                    state
+                        .queues
+                        .into_iter()
+                        .map(|sq| (sq.common, sq.msix_vector)),
+                    saved_queue_count,
+                )
+                .await?;
 
             // Restore PCI-specific interrupt state.
             *self.pci.interrupt_status.lock() = state.interrupt_status;
@@ -955,42 +1095,35 @@ impl MmioIntercept for VirtioPciDevice {
         let Some((bar, offset)) = self.pci.config_space.find_bar(address) else {
             return IoResult::Err(IoError::InvalidRegister);
         };
+        if bar == 0 && offset >= u64::from(self.pci.notify_offset) {
+            return self.read_notification(offset, data);
+        }
         let offset = offset as u16;
         if bar == 0 && offset >= BAR0_DEVICE_CFG_OFFSET {
             return defer_config_read(
                 &self.core.device_sender,
                 offset - BAR0_DEVICE_CFG_OFFSET,
-                data.len() as u8,
+                data.len(),
                 ConfigReadCompletion::Exact,
             );
         }
-        if bar == 0 && self.core.state.is_busy() {
-            let (deferred, token) = defer_read();
-            self.core.stalled_io.push(StalledIo::Read {
-                address,
-                len: data.len(),
-                deferred,
-            });
-            return IoResult::Defer(token);
-        }
-        match bar {
-            0 => self.read_transport(offset, data),
-            2 => read_as_u32_chunks(offset, data, |offset| {
-                if let InterruptKind::Msix(msix) = &self.pci.interrupt_kind {
-                    msix.read_u32(offset as u64)
-                } else {
-                    !0
-                }
-            }),
-            _ => return IoResult::Err(IoError::InvalidRegister),
-        }
-        IoResult::Ok
+        self.read_bar(
+            bar,
+            offset,
+            data,
+            AccessPath::Mmio {
+                bar_base: address - u64::from(offset),
+            },
+        )
     }
 
     fn mmio_write(&mut self, address: u64, data: &[u8]) -> IoResult {
         let Some((bar, offset)) = self.pci.config_space.find_bar(address) else {
             return IoResult::Err(IoError::InvalidRegister);
         };
+        if bar == 0 && offset >= u64::from(self.pci.notify_offset) {
+            return self.write_notification(offset, data);
+        }
         let offset = offset as u16;
         if bar == 0 && offset >= BAR0_DEVICE_CFG_OFFSET {
             return defer_config_write(
@@ -999,45 +1132,14 @@ impl MmioIntercept for VirtioPciDevice {
                 data,
             );
         }
-        if bar == 0 && self.core.state.is_busy() {
-            let (deferred, token) = defer_write();
-            let mut buf = [0u8; 8];
-            buf[..data.len()].copy_from_slice(data);
-            self.core.stalled_io.push(StalledIo::Write {
-                address,
-                data: buf,
-                len: data.len(),
-                deferred,
-            });
-            return IoResult::Defer(token);
-        }
-        match bar {
-            0 => self.write_transport(offset, data),
-            2 => {
-                write_as_u32_chunks(offset, data, |offset, request_type| match request_type {
-                    ReadWriteRequestType::Write(value) => {
-                        if let InterruptKind::Msix(msix) = &mut self.pci.interrupt_kind {
-                            msix.write_u32(offset as u64, value)
-                        }
-                        None
-                    }
-                    ReadWriteRequestType::Read => {
-                        if let InterruptKind::Msix(msix) = &self.pci.interrupt_kind {
-                            Some(msix.read_u32(offset as u64))
-                        } else {
-                            Some(!0)
-                        }
-                    }
-                });
-            }
-            _ => return IoResult::Err(IoError::InvalidRegister),
-        }
-        if bar == 0 && self.core.state.is_busy() {
-            let (deferred, token) = defer_write();
-            self.core.pending_status_deferred = Some(deferred);
-            return IoResult::Defer(token);
-        }
-        IoResult::Ok
+        self.write_bar(
+            bar,
+            offset,
+            data,
+            AccessPath::Mmio {
+                bar_base: address - u64::from(offset),
+            },
+        )
     }
 }
 
@@ -1058,7 +1160,7 @@ impl PciConfigSpace for VirtioPciDevice {
         if offset == self.pci.pci_cfg_data_offset {
             return self.write_pci_cfg_data(value.merge(0));
         }
-        self.pci.config_space.write_byte_enabled(offset, value)
+        self.update_config_space(|config| config.write_byte_enabled(offset, value))
     }
 }
 
