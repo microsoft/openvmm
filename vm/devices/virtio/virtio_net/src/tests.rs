@@ -396,6 +396,7 @@ fn new_mock_queue() -> (MockQueue, MockQueueHandle) {
 #[derive(InspectMut)]
 #[inspect(skip)]
 struct MockEndpoint {
+    fail_queue_creation: Arc<Mutex<bool>>,
     queue_tx: mesh::Sender<MockQueueHandle>,
     queue_config_tx: mesh::Sender<RxOffloadSupport>,
     endpoint_action_rx: mesh::Receiver<EndpointAction>,
@@ -414,6 +415,10 @@ impl Endpoint for MockEndpoint {
         _rss: Option<&RssConfig<'_>>,
         queues: &mut Vec<Box<dyn net_backend::Queue>>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !*self.fail_queue_creation.lock(),
+            "injected endpoint queue failure"
+        );
         assert_eq!(config.len(), 1);
         self.queue_config_tx.send(config[0].enabled_rx_offloads);
         let (queue, handle) = new_mock_queue();
@@ -491,6 +496,7 @@ fn post_tx_packet(
 // --- Test Harness ---
 
 struct TestHarness {
+    fail_queue_creation: Arc<Mutex<bool>>,
     device: Device,
     mem: GuestMemory,
     driver: DefaultDriver,
@@ -526,7 +532,9 @@ impl TestHarness {
         let (queue_tx, queue_handle_rx) = mesh::channel();
         let (queue_config_tx, queue_config_rx) = mesh::channel();
         let (endpoint_action_tx, endpoint_action_rx) = mesh::channel();
+        let fail_queue_creation = Arc::new(Mutex::new(false));
         let endpoint = MockEndpoint {
+            fail_queue_creation: fail_queue_creation.clone(),
             queue_tx,
             queue_config_tx,
             endpoint_action_rx,
@@ -546,6 +554,7 @@ impl TestHarness {
         let tx_interrupt_event = Event::new();
 
         Self {
+            fail_queue_creation,
             device,
             mem,
             driver: driver.clone(),
@@ -570,17 +579,13 @@ impl TestHarness {
             .await
     }
 
-    /// Enable the device with specific negotiated features.
-    async fn enable_and_get_handle_with_features(
-        &mut self,
-        features: VirtioDeviceFeatures,
-    ) -> MockQueueHandle {
+    async fn configure_queues(&mut self, features: VirtioDeviceFeatures) -> anyhow::Result<()> {
         let rx_interrupt = Interrupt::from_event(self.rx_interrupt_event.clone());
         let tx_interrupt = Interrupt::from_event(self.tx_interrupt_event.clone());
 
         // Queue 0: RX
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -597,12 +602,11 @@ impl TestHarness {
                 &features,
                 None,
             )
-            .await
-            .unwrap();
+            .await?;
 
         // Queue 1: TX
         self.device
-            .start_queue(
+            .configure_queue(
                 1,
                 QueueResources {
                     params: QueueParams {
@@ -619,8 +623,18 @@ impl TestHarness {
                 &features,
                 None,
             )
-            .await
-            .unwrap();
+            .await?;
+        Ok(())
+    }
+
+    /// Enable the device with specific negotiated features.
+    async fn enable_and_get_handle_with_features(
+        &mut self,
+        features: VirtioDeviceFeatures,
+    ) -> MockQueueHandle {
+        self.configure_queues(features).await.unwrap();
+        self.device.start_queue(0).await;
+        self.device.start_queue(1).await;
 
         // Wait for the mock endpoint to provide a queue handle
         mesh::CancelContext::new()
@@ -795,6 +809,23 @@ impl TestHarness {
 }
 
 // --- Tests ---
+
+#[async_test]
+async fn endpoint_failure_is_reported_by_configuration(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    *harness.fail_queue_creation.lock() = true;
+    let error = harness
+        .configure_queues(VirtioDeviceFeatures::new())
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("injected endpoint queue failure"));
+    assert!(!harness.device.coordinator.has_state());
+    *harness.fail_queue_creation.lock() = false;
+    let queue = harness.enable_and_get_handle().await;
+    harness.post_tx_and_signal(0, 64);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+}
 
 use futures::StreamExt;
 
@@ -1024,6 +1055,7 @@ async fn unordered_backend_rejected(driver: DefaultDriver) {
     let (queue_config_tx, _queue_config_rx) = mesh::channel();
     let (_endpoint_action_tx, endpoint_action_rx) = mesh::channel();
     let endpoint = MockEndpoint {
+        fail_queue_creation: Default::default(),
         queue_tx,
         queue_config_tx,
         endpoint_action_rx,

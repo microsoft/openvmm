@@ -257,7 +257,7 @@ impl TestHarness {
         states.try_into().unwrap()
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         index: u16,
         initial_state: Option<virtio::queue::QueueState>,
@@ -287,7 +287,7 @@ impl TestHarness {
             _ => unreachable!(),
         };
         self.device
-            .start_queue(
+            .configure_queue(
                 index,
                 QueueResources {
                     params: QueueParams {
@@ -304,7 +304,11 @@ impl TestHarness {
                 &VirtioDeviceFeatures::new(),
                 initial_state,
             )
-            .await
+            .await?;
+        if index == 2 {
+            self.device.start_queue(index).await;
+        }
+        Ok(())
     }
 
     fn reset_rings(&mut self) {
@@ -328,10 +332,11 @@ impl TestHarness {
     async fn verify_fresh_reset(&mut self, listener: &mut PolledSocket<UnixListener>, port: u32) {
         use futures::AsyncReadExt;
 
+        self.device.reset().await;
         self.reset_rings();
-        self.start_queue(0, None).await.unwrap();
-        self.start_queue(1, None).await.unwrap();
-        self.start_queue(2, None).await.unwrap();
+        self.configure_queue(0, None).await.unwrap();
+        self.configure_queue(1, None).await.unwrap();
+        self.configure_queue(2, None).await.unwrap();
         let stream = self.connect_guest_to_host(listener, 1024, port).await;
         let mut stream = PolledSocket::new(&self.driver, stream).unwrap();
         let data = b"fresh stream";
@@ -415,7 +420,7 @@ impl TestHarness {
         // Start rx queue (index 0)
         let rx_interrupt = Interrupt::from_event(self.rx_interrupt_event.clone());
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -438,7 +443,7 @@ impl TestHarness {
         // Start tx queue (index 1)
         let tx_interrupt = Interrupt::from_event(self.tx_interrupt_event.clone());
         self.device
-            .start_queue(
+            .configure_queue(
                 1,
                 QueueResources {
                     params: QueueParams {
@@ -462,7 +467,7 @@ impl TestHarness {
         // actively monitor events in these tests.
         let event_interrupt = Interrupt::from_event(Event::new());
         self.device
-            .start_queue(
+            .configure_queue(
                 2,
                 QueueResources {
                     params: QueueParams {
@@ -481,6 +486,9 @@ impl TestHarness {
             )
             .await
             .unwrap();
+        for idx in 0..3 {
+            self.device.start_queue(idx).await;
+        }
     }
 
     /// Allocate a data region in guest memory and return its GPA.
@@ -726,11 +734,8 @@ async fn stop_resume_preserves_queue_cursors_without_replay(
     for index in 1..3 {
         states.push(harness.device.stop_queue(index).await.unwrap());
     }
-    for (index, state) in states.into_iter().enumerate() {
-        harness
-            .start_queue(index as u16, Some(state))
-            .await
-            .unwrap();
+    for (index, _) in states.into_iter().enumerate() {
+        harness.device.start_queue(index as u16).await;
     }
     // A replayed REQUEST would consume this response slot and fail the new
     // handshake before its REQUEST is processed.
@@ -810,6 +815,7 @@ async fn rx_copy_faults_close_socket_without_replay(driver: DefaultDriver) {
             .await
             .unwrap();
         let states = harness.stop_queues().await;
+        harness.device.reset().await;
         assert_eq!(states[0].avail_index, 2);
         assert_eq!(states[0].used_index, 2);
         if failure != "short" {
@@ -997,6 +1003,7 @@ async fn malformed_tx_allows_fresh_guest_reset(driver: DefaultDriver) {
         }
         assert_eq!(harness.wait_for_tx_used().await.1, 0);
         let states = harness.stop_queues().await;
+        harness.device.reset().await;
         CancelContext::new()
             .with_timeout(Duration::from_secs(5))
             .until_cancelled(async {

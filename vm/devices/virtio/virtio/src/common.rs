@@ -513,6 +513,7 @@ pub struct DeviceTraits {
     pub shared_memory: DeviceTraitsSharedMemory,
 }
 
+#[derive(Clone)]
 pub struct QueueResources {
     pub params: QueueParams,
     pub notify: Interrupt,

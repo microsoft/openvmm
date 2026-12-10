@@ -356,7 +356,7 @@ impl VirtioMmioDevice {
 
 impl ChangeDeviceState for VirtioMmioDevice {
     fn start(&mut self) {
-        self.core.start(&mut self.mmio);
+        self.core.start();
     }
 
     async fn stop(&mut self) {
@@ -456,7 +456,7 @@ mod saved_state {
                 is.interrupt.set_level(is.status != 0);
             }
 
-            Ok(())
+            self.core.restore_queues(&mut self.mmio).await
         }
     }
 }

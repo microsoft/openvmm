@@ -242,7 +242,7 @@ pub struct Device {
     pairs: Vec<QueuePairState>,
 }
 
-/// Tracks the state of a queue pair through the start_queue lifecycle.
+/// Tracks the state of a queue pair through the configure_queue lifecycle.
 #[expect(clippy::large_enum_variant)]
 enum QueuePairState {
     /// No queues started for this pair.
@@ -255,8 +255,8 @@ enum QueuePairState {
         /// true if this is the RX queue (even index), false if TX (odd).
         is_rx: bool,
     },
-    /// Both queues started, worker running.
-    Active,
+    /// Both queues configured; the coordinator owns their retained workers.
+    Configured,
 }
 
 impl VirtioDevice for Device {
@@ -314,7 +314,7 @@ impl VirtioDevice for Device {
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -324,6 +324,13 @@ impl VirtioDevice for Device {
         let pair_idx = (idx / 2) as usize;
         let is_rx = idx.is_multiple_of(2);
 
+        if matches!(self.pairs.get(pair_idx), Some(QueuePairState::Configured)) {
+            anyhow::ensure!(
+                !self.coordinator.is_running(),
+                "cannot reconfigure a running queue pair"
+            );
+            self.clear_queues();
+        }
         match &self.pairs[pair_idx] {
             QueuePairState::Empty => {
                 // First queue of the pair — buffer it.
@@ -389,9 +396,9 @@ impl VirtioDevice for Device {
                 let first_pair = !self
                     .pairs
                     .iter()
-                    .any(|p| matches!(p, QueuePairState::Active));
+                    .any(|p| matches!(p, QueuePairState::Configured));
 
-                let prev = std::mem::replace(&mut self.pairs[pair_idx], QueuePairState::Active);
+                let prev = std::mem::replace(&mut self.pairs[pair_idx], QueuePairState::Configured);
                 let QueuePairState::HalfOpen {
                     driver,
                     queue: pending_queue,
@@ -433,14 +440,31 @@ impl VirtioDevice for Device {
                 );
 
                 if first_pair {
-                    self.coordinator.start();
+                    let result = {
+                        let (state, coordinator) = self.coordinator.get_mut();
+                        let coordinator = coordinator.expect("coordinator inserted");
+                        coordinator
+                            .restart_queues(state)
+                            .await
+                            .map(|()| coordinator.restart = false)
+                    };
+                    if let Err(error) = result {
+                        self.clear_queues();
+                        return Err(error.into());
+                    }
                 }
             }
-            QueuePairState::Active => {
+            QueuePairState::Configured => {
                 anyhow::bail!("queue pair {pair_idx} already active");
             }
         }
         Ok(())
+    }
+
+    async fn start_queue(&mut self, _idx: u16) {
+        if self.coordinator.has_state() {
+            self.coordinator.start();
+        }
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -454,9 +478,7 @@ impl VirtioDevice for Device {
                     // leave the pending half intact.
                     return None;
                 }
-                // Drop the pending half-open queue.
-                self.pairs[pair_idx] = QueuePairState::Empty;
-            } else if matches!(self.pairs[pair_idx], QueuePairState::Active) {
+            } else if matches!(self.pairs[pair_idx], QueuePairState::Configured) {
                 // Stop the coordinator (which stops all workers).
                 self.coordinator.stop().await;
                 if let Some(coordinator) = self.coordinator.state_mut() {
@@ -464,8 +486,6 @@ impl VirtioDevice for Device {
                         worker.stop().await;
                     }
                 }
-                let _ = self.coordinator.remove();
-                self.pairs[pair_idx] = QueuePairState::Empty;
             }
         }
 
@@ -474,7 +494,7 @@ impl VirtioDevice for Device {
     }
 
     async fn reset(&mut self) {
-        self.pairs.fill_with(|| QueuePairState::Empty);
+        self.clear_queues();
     }
 
     fn supports_save_restore(&self) -> bool {
@@ -659,6 +679,19 @@ fn negotiated_rx_offload_support(features: NetworkFeaturesBank0) -> RxOffloadSup
 }
 
 impl Device {
+    fn clear_queues(&mut self) {
+        if self.coordinator.has_state() {
+            for worker in &mut self.coordinator.state_mut().unwrap().workers {
+                worker.task_mut().state.take();
+                if worker.has_state() {
+                    worker.remove();
+                }
+            }
+            self.coordinator.remove();
+        }
+        self.pairs.fill_with(|| QueuePairState::Empty);
+    }
+
     pub fn builder() -> NicBuilder {
         NicBuilder {
             max_queue_pairs: !0,
@@ -716,7 +749,6 @@ impl Device {
         let coordinator = self.coordinator.state_mut().unwrap();
         let worker_task = &mut coordinator.workers[idx];
         worker_task.insert(&driver, "virtio-net".to_string(), worker);
-        worker_task.start();
     }
 }
 

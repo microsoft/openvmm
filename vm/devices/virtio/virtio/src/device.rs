@@ -115,7 +115,7 @@ pub trait VirtioDevice: InspectMut + Send {
 
     /// Provide the shared memory region to the device.
     ///
-    /// Called before `start_queue` when the device advertises a shared
+    /// Called before `configure_queue` when the device advertises a shared
     /// memory region (e.g., virtio-pmem, virtio-fs with DAX). Corresponds
     /// to `VHOST_USER_GET_SHARED_MEMORY_REGIONS` in the vhost-user protocol.
     ///
@@ -127,11 +127,11 @@ pub trait VirtioDevice: InspectMut + Send {
         Ok(())
     }
 
-    /// Start a single queue.
+    /// Configure a stopped queue without processing guest requests.
     ///
-    /// Called when a queue becomes active — either because the guest set
-    /// DRIVER_OK (transport starts all enabled queues), or a vhost-user
-    /// frontend activated a specific queue.
+    /// Called during guest enable, restore, or vhost-user queue configuration.
+    /// Acquire resources and validate restored progress here, so configuration
+    /// errors are reported before a later VM resume.
     ///
     /// `idx` is in `0..DeviceTraits::max_queues`. The caller will never
     /// pass an index outside that range.
@@ -139,7 +139,7 @@ pub trait VirtioDevice: InspectMut + Send {
     /// `initial_state` provides restored queue indices for save/restore
     /// or vhost-user `SET_VRING_BASE`. If `None`, the queue starts fresh
     /// (indices at 0).
-    fn start_queue(
+    fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -147,18 +147,26 @@ pub trait VirtioDevice: InspectMut + Send {
         initial_state: Option<QueueState>,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// Activate a configured queue without allocating or rebuilding it.
+    ///
+    /// Backend activation failures are runtime device failures, reported through
+    /// device control rather than VM resume.
+    fn start_queue(&mut self, _idx: u16) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     /// Stop a single queue and return its state.
     ///
     /// `idx` is in `0..DeviceTraits::max_queues`. The caller will never
     /// pass an index outside that range.
     ///
     /// Returns the queue's `QueueState` on completion, or `None` if the
-    /// queue was not active.
+    /// queue has no progress to report. Keep configured queue resources for
+    /// the next start; reset releases the configuration.
     ///
-    /// This must be idempotent: calling it on a queue that was never
-    /// started (or has already been stopped) must return `None`
-    /// immediately. Transports rely on this during reset/disable by
-    /// iterating all queue indices, not just active ones.
+    /// This must be idempotent, including for configured queues that have not
+    /// yet started. An unconfigured queue returns `None`. Transports rely on
+    /// this during reset/disable by iterating all queue indices.
     fn stop_queue(&mut self, idx: u16) -> impl Future<Output = Option<QueueState>> + Send;
 
     /// Reset device-internal state to initial values.
@@ -221,14 +229,17 @@ pub trait DynVirtioDevice: InspectMut + Send {
         region: &Arc<dyn MappedMemoryRegion>,
     ) -> anyhow::Result<()>;
 
-    /// Start a single queue.
-    fn start_queue<'a>(
+    /// Configure a stopped queue.
+    fn configure_queue<'a>(
         &'a mut self,
         idx: u16,
         resources: QueueResources,
         features: &'a VirtioDeviceFeatures,
         initial_state: Option<QueueState>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+
+    /// Activate a configured queue.
+    fn start_queue(&mut self, idx: u16) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 
     /// Stop a single queue and return its state.
     fn stop_queue(
@@ -290,14 +301,14 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
         VirtioDevice::set_shared_memory_region(self, region)
     }
 
-    fn start_queue<'a>(
+    fn configure_queue<'a>(
         &'a mut self,
         idx: u16,
         resources: QueueResources,
         features: &'a VirtioDeviceFeatures,
         initial_state: Option<QueueState>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(VirtioDevice::start_queue(
+        Box::pin(VirtioDevice::configure_queue(
             self,
             idx,
             resources,
@@ -311,6 +322,10 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
         idx: u16,
     ) -> Pin<Box<dyn Future<Output = Option<QueueState>> + Send + '_>> {
         Box::pin(VirtioDevice::stop_queue(self, idx))
+    }
+
+    fn start_queue(&mut self, idx: u16) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(VirtioDevice::start_queue(self, idx))
     }
 
     fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {

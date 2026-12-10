@@ -435,7 +435,7 @@ impl VirtioDevice for VirtioBlkDevice {
         // Config space is read-only for virtio-blk.
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -450,10 +450,9 @@ impl VirtioDevice for VirtioBlkDevice {
             .workers
             .get_mut(usize::from(idx))
             .context("invalid virtio-blk queue index")?;
-        anyhow::ensure!(
-            !worker.worker.has_state(),
-            "virtio-blk queue already started"
-        );
+        if worker.worker.has_state() {
+            worker.worker.remove();
+        }
         let queue_event = PolledWait::new(&worker.driver, resources.event)
             .context("failed to create queue event")?;
 
@@ -480,8 +479,11 @@ impl VirtioDevice for VirtioBlkDevice {
                 },
             },
         );
-        worker.worker.start();
         Ok(())
+    }
+
+    async fn start_queue(&mut self, idx: u16) {
+        self.workers[usize::from(idx)].worker.start();
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
@@ -497,9 +499,16 @@ impl VirtioDevice for VirtioBlkDevice {
         let (state, queue_state) = worker.worker.get_mut();
         let queue = &mut queue_state.expect("state exists after stop").queue;
         poll_fn(|cx| state.poll_drain(queue, cx)).await;
-        // Remove the queue state (drops VirtioQueue).
-        let state = worker.worker.remove().queue.queue_state();
+        let state = worker.worker.state().unwrap().queue.queue_state();
         Some(state)
+    }
+
+    async fn reset(&mut self) {
+        for worker in &mut self.workers {
+            if worker.worker.has_state() {
+                worker.worker.remove();
+            }
+        }
     }
 
     fn supports_save_restore(&self) -> bool {
