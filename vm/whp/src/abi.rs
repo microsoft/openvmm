@@ -157,14 +157,8 @@ impl WHV_CAPABILITY_PROCESSOR_FREQUENCY_CAP {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct WHV_PARTITION_HANDLE(pub isize);
-
-impl Debug for WHV_PARTITION_HANDLE {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WHV_PARTITION_HANDLE").finish()
-    }
-}
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

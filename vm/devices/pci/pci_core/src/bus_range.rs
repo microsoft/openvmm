@@ -27,12 +27,6 @@ use std::sync::atomic::Ordering;
 #[derive(Clone, Debug)]
 pub struct AssignedBusRange(Arc<AtomicU16>);
 
-impl Default for AssignedBusRange {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl AssignedBusRange {
     /// Creates a new bus range initialized to zero.
     pub fn new() -> Self {

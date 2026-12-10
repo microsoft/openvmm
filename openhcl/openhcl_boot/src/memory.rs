@@ -451,12 +451,11 @@ impl AddressSpaceManager {
             alignment: Option<u64>,
         ) -> Option<usize> {
             iter.find_map(|(index, range)| {
-                let is_aligned: bool = alignment.is_none()
-                    || (alignment.is_some()
-                        && range.range.aligned_subrange(alignment.unwrap()).len() >= len);
+                let is_aligned = alignment
+                    .is_none_or(|alignment| range.range.aligned_subrange(alignment).len() >= len);
                 if range.usage == AddressUsage::Free
                     && range.range.len() >= len
-                    && preferred_vnode.map(|pv| pv == range.vnode).unwrap_or(true)
+                    && preferred_vnode.is_none_or(|pv| pv == range.vnode)
                     && is_aligned
                 {
                     Some(index)

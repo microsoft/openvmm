@@ -14,5 +14,6 @@ pub mod protocol;
 pub mod socket;
 
 pub use protocol::*;
+pub use socket::IncomingMessage;
 pub use socket::SocketError;
 pub use socket::VhostUserSocket;

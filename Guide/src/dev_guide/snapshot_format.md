@@ -14,6 +14,11 @@ snapshot-dir/
 └── memory.bin     # Hard link to the guest memory backing file
 ```
 
+The encoded `manifest.bin` can be at most 1 MiB and `state.bin` at most
+256 MiB. Save checks both sizes before creating the snapshot directory.
+Restore rejects larger files, including those written by earlier builds.
+These limits do not apply to `memory.bin`.
+
 ## Manifest format
 
 The manifest is a protobuf message defined as

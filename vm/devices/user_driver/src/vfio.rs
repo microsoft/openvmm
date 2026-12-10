@@ -522,7 +522,7 @@ impl MappedRegionWithFallback {
             offset <= self.mapping.len() - size_of::<T>() && offset.is_multiple_of(align_of::<T>())
         );
         if cfg!(feature = "mmio_simulate_fallback") {
-            return std::ptr::NonNull::dangling().as_ptr();
+            return std::ptr::dangling_mut();
         }
         // SAFETY: the offset is validated to be in bounds.
         unsafe { self.mapping.as_ptr().byte_add(offset).cast() }

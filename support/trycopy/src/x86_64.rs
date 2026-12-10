@@ -279,7 +279,7 @@ pub(crate) unsafe fn try_memmove(
     src: *const u8,
     length: usize,
 ) -> Result<(), Fault> {
-    if (dest as usize).wrapping_sub(src as usize) >= length {
+    if dest.addr().wrapping_sub(src.addr()) >= length {
         // SAFETY: caller ensured.
         unsafe { try_copy_forward(dest, src, length) }
     } else {
@@ -397,6 +397,7 @@ macro_rules! try_read {
     ($vis:vis $func:ident, $ty:ty, $asm:expr) => {
         /// # Safety
         /// `src` must be an address that's reserved.
+        #[inline]
         $vis unsafe fn $func(src: *const $ty) -> Result<$ty, Fault> {
             // SAFETY: caller ensured.
             unsafe {
@@ -449,6 +450,7 @@ macro_rules! try_write {
         /// # Safety
         /// `dest` must be an address that's reserved and can be written to
         /// without violating Rust's aliasing rules.
+        #[inline]
         $vis unsafe fn $func(dest: *mut $ty, val: $ty) -> Result<(), Fault> {
             // SAFETY: caller ensured.
             unsafe {
