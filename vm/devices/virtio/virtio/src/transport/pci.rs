@@ -963,7 +963,7 @@ impl VirtioPciDevice {
 
 impl ChangeDeviceState for VirtioPciDevice {
     fn start(&mut self) {
-        self.core.start(&mut self.pci);
+        self.core.start();
     }
 
     async fn stop(&mut self) {
@@ -1123,7 +1123,7 @@ mod saved_state {
                 }
             }
 
-            Ok(())
+            self.core.restore_queues(&mut self.pci).await
         }
     }
 

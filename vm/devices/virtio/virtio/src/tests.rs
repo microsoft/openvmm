@@ -6,6 +6,8 @@
 #![expect(unsafe_code)]
 #![cfg(test)]
 
+mod queue_lifecycle;
+
 use crate::DeviceTraits;
 use crate::DynVirtioDevice;
 use crate::PciInterruptModel;
@@ -1325,7 +1327,7 @@ struct VirtioPciTestDevice {
 type TestDeviceQueueWorkFn =
     Arc<dyn Fn(u16, &mut VirtioQueue, VirtioQueueCallbackWork) + Send + Sync>;
 
-/// A minimal VirtioDevice whose start_queue() always returns an error.
+/// A minimal VirtioDevice whose configure_queue() always returns an error.
 /// Used to test that transports correctly handle enable failures.
 #[derive(InspectMut)]
 #[inspect(skip)]
@@ -1340,7 +1342,7 @@ impl VirtioDevice for FailingTestDevice {
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         _idx: u16,
         _resources: QueueResources,
@@ -1459,7 +1461,7 @@ impl VirtioDevice for TestDevice {
         }
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: QueueResources,
@@ -1487,8 +1489,6 @@ impl VirtioDevice for TestDevice {
             "virtio-test-queue",
             TestDeviceQueue { queue },
         );
-        tc.start();
-
         let idx = idx as usize;
         if idx >= self.workers.len() {
             self.workers.resize_with(idx + 1, || {
@@ -1502,6 +1502,10 @@ impl VirtioDevice for TestDevice {
         Ok(())
     }
 
+    async fn start_queue(&mut self, idx: u16) {
+        self.workers[usize::from(idx)].start();
+    }
+
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
         if matches!(self.next_reset_fault, Some(ResetFault::QueueShutdown)) {
             self.next_reset_fault = None;
@@ -1513,7 +1517,7 @@ impl VirtioDevice for TestDevice {
             return None;
         }
         self.workers[idx].stop().await;
-        let state = self.workers[idx].remove().queue.queue_state();
+        let state = self.workers[idx].state().unwrap().queue.queue_state();
         Some(state)
     }
 
@@ -1877,7 +1881,7 @@ impl VirtioDevice for NegotiatingDevice {
 
     async fn write_registers_u32(&mut self, _: u16, _: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         _: u16,
         _: QueueResources,
@@ -1885,8 +1889,11 @@ impl VirtioDevice for NegotiatingDevice {
         _: Option<QueueState>,
     ) -> anyhow::Result<()> {
         assert_eq!(self.accepted, features.bank(0));
-        self.started.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    async fn start_queue(&mut self, _: u16) {
+        self.started.fetch_add(1, Ordering::Relaxed);
     }
 
     async fn stop_queue(&mut self, _: u16) -> Option<QueueState> {
@@ -5423,7 +5430,7 @@ async fn packed_queue_new_with_state_roundtrip(driver: DefaultDriver) {
 // Queue failure / disable tests
 // ---------------------------------------------------------------------------
 
-/// A device where `start_queue` succeeds for indices < `fail_at` and
+/// A device where `configure_queue` succeeds for indices < `fail_at` and
 /// fails at `fail_at`. Tracks start/stop calls for assertions.
 #[derive(InspectMut)]
 #[inspect(skip)]
@@ -5459,7 +5466,7 @@ impl VirtioDevice for PartialFailTestDevice {
         self.traits.clone()
     }
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         _resources: QueueResources,
@@ -7945,7 +7952,7 @@ impl VirtioDevice for DropTrackingDevice {
 
     async fn write_registers_u32(&mut self, _: u16, _: u32) {}
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         _: u16,
         _: QueueResources,

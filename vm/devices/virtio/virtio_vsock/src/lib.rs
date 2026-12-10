@@ -146,13 +146,20 @@ impl VirtioDevice for VirtioVsockDevice {
         tracelimit::warn_ratelimited!(offset, val, "vsock: unexpected config write");
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         idx: u16,
         resources: virtio::QueueResources,
         features: &VirtioDeviceFeatures,
         initial_state: Option<virtio::queue::QueueState>,
     ) -> anyhow::Result<()> {
+        if self.worker.has_state() {
+            let state = self.worker.remove();
+            self.started_queues[RX_QUEUE_INDEX] = Some(state.rx_queue);
+            self.started_queues[TX_QUEUE_INDEX] = Some(state.tx_queue.into_inner());
+            self.started_queues[EVENT_QUEUE_INDEX] = Some(state._event_queue);
+            self.started_queues[usize::from(idx)] = None;
+        }
         if self
             .started_queues
             .get(idx as usize)
@@ -202,28 +209,38 @@ impl VirtioDevice for VirtioVsockDevice {
 
             self.worker
                 .insert(self.driver.clone(), "virtio-vsock-worker", state);
-            self.worker.start();
         }
 
         Ok(())
     }
 
+    async fn start_queue(&mut self, _idx: u16) {
+        if self.worker.has_state() {
+            self.worker.start();
+        }
+    }
+
     async fn stop_queue(&mut self, idx: u16) -> Option<virtio::queue::QueueState> {
         // Stop the worker task (cancels the run loop via until_stopped).
-        if self.worker.stop().await {
-            let state = self.worker.remove();
-
-            // Transfer the queues back, so we can return the state as each one is stopped
-            // individually.
-            self.started_queues[RX_QUEUE_INDEX] = Some(state.rx_queue);
-            self.started_queues[TX_QUEUE_INDEX] = Some(state.tx_queue.into_inner());
-            self.started_queues[EVENT_QUEUE_INDEX] = Some(state._event_queue);
+        self.worker.stop().await;
+        if let Some(state) = self.worker.state() {
+            return Some(match usize::from(idx) {
+                RX_QUEUE_INDEX => state.rx_queue.queue_state(),
+                TX_QUEUE_INDEX => state.tx_queue.get_ref().queue_state(),
+                EVENT_QUEUE_INDEX => state._event_queue.queue_state(),
+                _ => return None,
+            });
         }
-
-        // Remove the queue state (drops VirtioQueue).
         self.started_queues[idx as usize]
-            .take()
+            .as_ref()
             .map(|queue| queue.queue_state())
+    }
+
+    async fn reset(&mut self) {
+        if self.worker.has_state() {
+            self.worker.remove();
+        }
+        self.started_queues.fill_with(|| None);
     }
 }
 

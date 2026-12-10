@@ -332,7 +332,7 @@ impl TestHarness {
 
         // Queue 0: receiveq (host→guest)
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -354,7 +354,7 @@ impl TestHarness {
 
         // Queue 1: transmitq (guest→host)
         self.device
-            .start_queue(
+            .configure_queue(
                 1,
                 QueueResources {
                     params: QueueParams {
@@ -373,6 +373,8 @@ impl TestHarness {
             )
             .await
             .unwrap();
+        self.device.start_queue(0).await;
+        self.device.start_queue(1).await;
     }
 
     /// Allocate a data region in guest memory and return its GPA.
@@ -901,6 +903,22 @@ async fn config_read(driver: DefaultDriver) {
     assert_eq!(bytes, [0x12, 0x78, 0x56, 0]);
 }
 
+#[async_test]
+async fn stopping_rx_keeps_tx_active_and_resume_keeps_progress(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    harness.enable().await;
+    harness.device.stop_queue(0).await.unwrap();
+    harness.post_tx_and_signal(0, b"still running");
+    assert_eq!(harness.wait_for_tx_used().await.0, 0);
+    assert_eq!(harness.handle.take_tx_data(), b"still running");
+    harness.device.stop_queue(1).await.unwrap();
+    harness.post_tx_and_signal(1, b"after resume");
+    harness.device.start_queue(1).await;
+    assert_eq!(harness.wait_for_tx_used().await.0, 1);
+    assert_eq!(harness.handle.take_tx_data(), b"after resume");
+    harness.device.stop_queue(1).await.unwrap();
+}
+
 /// When only the transmitq (queue 1) is enabled, TX should still work.
 #[async_test]
 async fn tx_only_single_queue(driver: DefaultDriver) {
@@ -910,7 +928,7 @@ async fn tx_only_single_queue(driver: DefaultDriver) {
     // Only start queue 1 (transmitq).
     harness
         .device
-        .start_queue(
+        .configure_queue(
             1,
             QueueResources {
                 params: QueueParams {
@@ -930,6 +948,7 @@ async fn tx_only_single_queue(driver: DefaultDriver) {
         .await
         .unwrap();
 
+    harness.device.start_queue(1).await;
     harness.post_tx_and_signal(0, b"tx-only");
     let (used_id, _) = harness.wait_for_tx_used().await;
     assert_eq!(used_id, 0);
@@ -956,7 +975,7 @@ async fn rx_only_single_queue(driver: DefaultDriver) {
     // Only start queue 0 (receiveq).
     harness
         .device
-        .start_queue(
+        .configure_queue(
             0,
             QueueResources {
                 params: QueueParams {
@@ -975,6 +994,7 @@ async fn rx_only_single_queue(driver: DefaultDriver) {
         )
         .await
         .unwrap();
+    harness.device.start_queue(0).await;
 
     let gpa = harness.post_rx_buffer_and_signal(0, 64);
     harness.handle.inject_rx_data(b"rx-only");

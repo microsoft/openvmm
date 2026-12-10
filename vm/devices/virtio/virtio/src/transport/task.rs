@@ -40,10 +40,10 @@ pub enum DeviceCommand {
     /// ChangeDeviceState::stop() — stop queues, return states for resume.
     Stop(Rpc<(), Vec<Option<QueueState>>>),
     /// Reinstate negotiated features on the stopped device before sampling its revision.
-    RestoreConfig(FailableRpc<Option<VirtioDeviceFeatures>, ConfigRevision>),
+    RestoreConfig(FailableRpc<RestoreConfigParams, ConfigRevision>),
     SetSharedMemoryAddress(Option<u64>),
-    /// ChangeDeviceState::start() — restart queues with saved states.
-    Start(FailableRpc<StartParams, ()>),
+    /// ChangeDeviceState::start() — activate retained queues.
+    Start(Rpc<(), ()>),
     /// ChangeDeviceState::reset() — stop queues, reset device.
     Reset(Rpc<(), ()>),
     /// Drop the stopped backend and exit, acknowledging after destruction.
@@ -93,10 +93,10 @@ pub struct EnableParams {
     pub features: VirtioDeviceFeatures,
 }
 
-/// Parameters for the Start command.
-pub struct StartParams {
+/// Stopped device configuration applied during restore.
+pub struct RestoreConfigParams {
     pub queues: Vec<(u16, QueueResources, Option<QueueState>)>,
-    pub features: VirtioDeviceFeatures,
+    pub features: Option<VirtioDeviceFeatures>,
 }
 
 /// Transport-side state machine tracking in-flight device operations.
@@ -202,6 +202,8 @@ struct DeviceTask<'a> {
     control: crate::VirtioDeviceControl,
     max_queues: u16,
     interrupts: &'a [MsixInterrupt],
+    configured: Vec<bool>,
+    started: Vec<bool>,
 }
 
 impl DeviceTask<'_> {
@@ -221,19 +223,20 @@ impl DeviceTask<'_> {
         for (idx, resources) in queues {
             if let Err(err) = self
                 .device
-                .start_queue(idx, resources, &params.features, None)
+                .configure_queue(idx, resources, &params.features, None)
                 .await
             {
                 tracelimit::error_ratelimited!(
                     error = &*err as &dyn std::error::Error,
                     idx,
-                    "virtio device start_queue failed"
+                    "virtio device configure_queue failed"
                 );
                 self.reset().await;
                 return TransportStateResult::Reset;
             }
+            self.configured[usize::from(idx)] = true;
         }
-        self.device.start_device();
+        self.start().await;
         TransportStateResult::Enabled
     }
 
@@ -242,26 +245,19 @@ impl DeviceTask<'_> {
         let mut states = vec![None; self.max_queues as usize];
         for idx in 0..self.max_queues {
             states[idx as usize] = self.device.stop_queue(idx).await;
+            self.started[usize::from(idx)] = false;
         }
         states
     }
 
-    async fn start(&mut self, params: StartParams) -> anyhow::Result<()> {
-        for (idx, resources, initial_state) in params.queues {
-            self.device
-                .start_queue(idx, resources, &params.features, initial_state)
-                .await
-                .map_err(|err| {
-                    tracelimit::error_ratelimited!(
-                        error = &*err as &dyn std::error::Error,
-                        idx,
-                        "virtio device start_queue failed on resume"
-                    );
-                    err
-                })?;
+    async fn start(&mut self) {
+        for idx in 0..self.max_queues {
+            if self.configured[usize::from(idx)] && !self.started[usize::from(idx)] {
+                self.device.start_queue(idx).await;
+                self.started[usize::from(idx)] = true;
+            }
         }
         self.device.start_device();
-        Ok(())
     }
 
     async fn reset(&mut self) {
@@ -279,6 +275,8 @@ impl DeviceTask<'_> {
     async fn stop_all_queues(&mut self) {
         for idx in 0..self.max_queues {
             self.device.stop_queue(idx).await;
+            self.configured[usize::from(idx)] = false;
+            self.started[usize::from(idx)] = false;
         }
     }
 }
@@ -318,8 +316,11 @@ async fn run_device_commands(
     control: crate::VirtioDeviceControl,
     interrupts: &[MsixInterrupt],
 ) {
+    let max_queues = device.traits().max_queues;
     let mut task = DeviceTask {
-        max_queues: device.traits().max_queues,
+        max_queues,
+        configured: vec![false; max_queues.into()],
+        started: vec![false; max_queues.into()],
         control,
         device,
         interrupts,
@@ -344,18 +345,18 @@ async fn run_device_commands(
                 .await;
             }
             DeviceCommand::Start(rpc) => {
-                // Start is used by ChangeDeviceState::start(), which is
-                // sync and uses Rpc::detached() — errors are logged here
-                // but not propagated to the transport.
-                // TODO: update ChangeDeviceState to allow async start()
-                // so failures can be handled by the transport.
-                rpc.handle_failable(async |params| task.start(params).await)
-                    .await;
+                rpc.handle(async |()| task.start().await).await;
             }
             DeviceCommand::RestoreConfig(rpc) => {
-                rpc.handle_failable(async |features| {
-                    if let Some(features) = features {
+                rpc.handle_failable(async |params| {
+                    if let Some(features) = params.features {
                         task.device.accept_features(features).await?;
+                        for (idx, resources, state) in params.queues {
+                            task.device
+                                .configure_queue(idx, resources, &features, state)
+                                .await?;
+                            task.configured[usize::from(idx)] = true;
+                        }
                     }
                     anyhow::Ok(task.device.config_revision())
                 })
@@ -368,7 +369,7 @@ async fn run_device_commands(
                 rpc.handle(async |()| task.reset().await).await;
             }
             DeviceCommand::Teardown(rpc) => {
-                task.device.stop_device().await;
+                task.reset().await;
                 drop(task);
                 rpc.complete(());
                 return;

@@ -522,13 +522,14 @@ impl VhostUserDeviceServer {
                                     "activating queue",
                                 );
                                 self.device
-                                    .start_queue(
+                                    .configure_queue(
                                         idx as u16,
                                         resources,
                                         &features,
                                         Some(queue_state),
                                     )
                                     .await?;
+                                self.device.start_queue(idx as u16).await;
                                 q.set_active();
                             } else {
                                 tracelimit::warn_ratelimited!(
@@ -640,7 +641,7 @@ impl VhostUserDeviceServer {
                 if let Some((resources, _raw_base)) = q.try_activate(self.guest_memory.clone()) {
                     match self
                         .device
-                        .start_queue(
+                        .configure_queue(
                             idx as u16,
                             resources,
                             &state
@@ -651,6 +652,7 @@ impl VhostUserDeviceServer {
                         .await
                     {
                         Ok(()) => {
+                            self.device.start_queue(idx as u16).await;
                             q.set_active();
                         }
                         Err(e) => {
@@ -894,7 +896,7 @@ mod tests {
 
         async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
 
-        async fn start_queue(
+        async fn configure_queue(
             &mut self,
             idx: u16,
             _resources: QueueResources,
@@ -1442,7 +1444,7 @@ mod tests {
                 VirtioDevice::write_registers_u32(&mut self.inner, offset, val).await;
             }
 
-            async fn start_queue(
+            async fn configure_queue(
                 &mut self,
                 idx: u16,
                 resources: QueueResources,
@@ -1450,8 +1452,14 @@ mod tests {
                 initial_state: Option<QueueState>,
             ) -> anyhow::Result<()> {
                 self.log.lock().push("start");
-                VirtioDevice::start_queue(&mut self.inner, idx, resources, features, initial_state)
-                    .await
+                VirtioDevice::configure_queue(
+                    &mut self.inner,
+                    idx,
+                    resources,
+                    features,
+                    initial_state,
+                )
+                .await
             }
 
             async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
