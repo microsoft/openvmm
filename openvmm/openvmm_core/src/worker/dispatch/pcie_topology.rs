@@ -76,21 +76,45 @@ pub(super) fn acpi_hotplug_port_count(
 
 /// Maps each root port configured for orderly removal to its eject timeout.
 ///
-/// Root ports only: runtime hot-add and hot-remove reach root-complex ports, and the
-/// command line refuses `attention_button` on switch downstream ports.
+/// Root ports only: runtime hot-add and hot-remove reach root-complex ports, so a switch
+/// downstream port with an attention button is refused, as the command line and ttrpc
+/// parsers refuse it. Nothing could press that button.
 ///
 /// A timeout above [`PCIE_MAX_EJECT_TIMEOUT`] is refused, not clamped, as the command line
 /// and ttrpc parsers do: a pending removal defers stop, reset and save, so the cap must hold
 /// for every caller that builds a [`PciePortConfig`], not only those going through a parser.
+///
+/// An attention button on the ACPI hotplug port is refused: that port is removed through
+/// the ACPI eject method (`EjectPcieDevice`), not by the native hotplug driver.
 pub(super) fn eject_timeouts(
     root_complexes: &[PcieRootComplexConfig],
+    switches: &[PcieSwitchConfig],
 ) -> anyhow::Result<HashMap<String, Duration>> {
+    for switch in switches {
+        for port in &switch.ports {
+            anyhow::ensure!(
+                port.hotplug
+                    .is_none_or(|hotplug| hotplug.attention_button.is_none()),
+                "invalid PCIe switch downstream port '{}' on '{}': only root ports can have \
+                 an attention button",
+                port.name,
+                switch.name,
+            );
+        }
+    }
     let mut timeouts = HashMap::new();
     for rc in root_complexes {
         for port in &rc.ports {
             let Some(timeout) = port.hotplug.and_then(|hotplug| hotplug.attention_button) else {
                 continue;
             };
+            anyhow::ensure!(
+                !port.acpi_hotplug,
+                "invalid PCIe root port '{}' on '{}': the ACPI hotplug port cannot also have \
+                 an attention button",
+                port.name,
+                rc.name,
+            );
             anyhow::ensure!(
                 timeout <= PCIE_MAX_EJECT_TIMEOUT,
                 "invalid PCIe root port '{}' on '{}': eject timeout {} ms exceeds the maximum of {} ms",
@@ -208,7 +232,7 @@ mod tests {
                 }),
             ),
         ];
-        let timeouts = eject_timeouts(&[rc0]).unwrap();
+        let timeouts = eject_timeouts(&[rc0], &[]).unwrap();
         assert_eq!(timeouts.len(), 1);
         assert_eq!(timeouts["button"], Duration::from_millis(1500));
     }
@@ -223,7 +247,7 @@ mod tests {
         let mut rc0 = rc("rc0", 0, 0, 4);
         rc0.ports = vec![port("max", button(PCIE_MAX_EJECT_TIMEOUT))];
         assert_eq!(
-            eject_timeouts(std::slice::from_ref(&rc0)).unwrap()["max"],
+            eject_timeouts(std::slice::from_ref(&rc0), &[]).unwrap()["max"],
             PCIE_MAX_EJECT_TIMEOUT
         );
 
@@ -231,8 +255,58 @@ mod tests {
             "long",
             button(PCIE_MAX_EJECT_TIMEOUT + Duration::from_millis(1)),
         ));
-        let err = eject_timeouts(&[rc0]).unwrap_err().to_string();
+        let err = eject_timeouts(&[rc0], &[]).unwrap_err().to_string();
         assert!(err.contains("'long'") && err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn eject_timeouts_refuse_a_button_on_the_acpi_hotplug_port() {
+        let mut rc0 = rc("rc0", 0, 0, 4);
+        rc0.ports = vec![PciePortConfig {
+            hotplug: Some(PcieHotplugConfig {
+                attention_button: Some(Duration::from_secs(15)),
+            }),
+            ..acpi_port("acpi")
+        }];
+        let err = eject_timeouts(std::slice::from_ref(&rc0), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("'acpi'") && err.contains("ACPI hotplug"),
+            "{err}"
+        );
+
+        // The ACPI port without a button stays accepted and lists no timeout.
+        rc0.ports = vec![acpi_port("acpi")];
+        assert!(eject_timeouts(&[rc0], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn eject_timeouts_refuse_a_button_on_a_switch_downstream_port() {
+        let switch = |hotplug| PcieSwitchConfig {
+            name: "sw0".into(),
+            parent_port: "rp0".into(),
+            ports: vec![port("dp0", hotplug)],
+        };
+        let err = eject_timeouts(
+            &[],
+            &[switch(Some(PcieHotplugConfig {
+                attention_button: Some(Duration::from_secs(15)),
+            }))],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("'dp0'") && err.contains("only root ports"),
+            "{err}"
+        );
+
+        // Plain hotplug on a switch port stays accepted and lists no timeout.
+        assert!(
+            eject_timeouts(&[], &[switch(Some(PcieHotplugConfig::default()))])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

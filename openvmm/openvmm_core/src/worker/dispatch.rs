@@ -2381,7 +2381,8 @@ impl InitializedVm {
         .into_iter();
         let mut acpi_pcie_hotplug = Vec::new();
         let (send_ejected, acpi_pcie_ejected) = mesh::channel();
-        let pcie_eject_timeouts = pcie_topology::eject_timeouts(&cfg.pcie_root_complexes)?;
+        let pcie_eject_timeouts =
+            pcie_topology::eject_timeouts(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
         let (mut pcie_host_bridges, pcie_root_complexes) = {
             pcie_topology::validate_pcie_root_complexes(&cfg.pcie_root_complexes)?;
             let mut pcie_host_bridges = Vec::new();
