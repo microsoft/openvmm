@@ -545,6 +545,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         // `set_tsc`); without one it is a plain zero through `MSR_IA32_TSC`, and the kernel
         // substitutes the partition's current offset for a host write of zero, which is the
         // offset written here.
+        prime_reference_clock_pairing(&self.vm)?;
         let alignment = align_guest_tsc_to_reference_clock(
             &self.vm,
             bsp_apic_id,
@@ -1146,8 +1147,9 @@ fn sample_reference_clock_against_counter(
 /// the clock is rewound by the time between the read and the write, tens of microseconds -
 /// and that is acceptable at exactly this point and nowhere else: no vp has run, so nothing
 /// has observed the clock, and the counter is then put on whatever the clock reads
-/// AFTERWARDS. On a machine reset the caller has just written the clock anyway, so the
-/// first read here already carries the counter and this returns without a second write.
+/// AFTERWARDS. So only partition creation calls it. By a reset or a restore the guest has
+/// observed the clock, and its vps have serviced the masterclock request, so a pairing
+/// still absent then is one this write could not supply.
 ///
 /// Best effort throughout: if the pairing is still absent the alignment brackets instead,
 /// and its log says which it used.
@@ -1319,8 +1321,6 @@ fn align_guest_tsc_to_reference_clock(
             false
         }
     };
-
-    prime_reference_clock_pairing(vm)?;
 
     let sample =
         sample_reference_clock_against_counter(vm, &bsp, offset, guest_tsc_khz, counter_unscaled)?;
