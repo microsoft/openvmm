@@ -832,9 +832,11 @@ impl PcieDownstreamPort {
     /// Runs on both power transitions. With decode off the card unmaps its BARs, and with
     /// MSI and MSI-X off it raises no interrupt.
     ///
-    /// Two limits:
+    /// Three limits:
     /// * DMA continues. No openvmm device consults Bus Master, so a card with work queued
     ///   can still write guest memory while the slot is off.
+    /// * Functions behind a switch are reached through the bus numbers the guest programmed.
+    ///   A guest that narrows or clears them first leaves the hidden functions enabled.
     /// * Power-on restores only Command and MSI/MSI-X. BAR addresses and the card's internal
     ///   state are not reset, because a card's reset is asynchronous and cannot run from a
     ///   configuration write. A guest powering the slot on re-enumerates the card.
