@@ -142,6 +142,7 @@ mod tests {
                 "unexpected error: {err:#}"
             );
         };
+        // Manifests written before the format identifiers have no magic.
         let mut m = test_manifest();
         m.format_magic.clear();
         reject(m, "format magic");
@@ -151,7 +152,7 @@ mod tests {
         let mut m = test_manifest();
         m.saved_state_root_type = "other.SavedState".into();
         reject(m, "root type");
-        for version in [1, 2, 999] {
+        for version in [0, 2, 999] {
             let mut m = test_manifest();
             m.version = version;
             reject(m, &format!("version {version} is not supported"));

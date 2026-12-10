@@ -7,7 +7,7 @@ use super::MANIFEST_VERSION;
 use super::SnapshotManifest;
 use mesh::payload::Timestamp;
 
-const FORMAT_MAGIC: &[u8] = b"OPENVMM_SNAPSHOT_V3\0";
+const FORMAT_MAGIC: &[u8] = b"OPENVMM_SNAPSHOT_V1\0";
 const SAVED_STATE_SCHEMA_VERSION: u32 = 1;
 const SAVED_STATE_ROOT_TYPE: &str = "openvmm.SavedState";
 

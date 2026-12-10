@@ -16,7 +16,7 @@ pub use publish::write_snapshot;
 pub use restore::read_snapshot;
 
 /// Current manifest format version. Bump when making incompatible changes.
-pub const MANIFEST_VERSION: u32 = 3;
+pub const MANIFEST_VERSION: u32 = 1;
 
 /// Manifest describing a VM snapshot.
 #[derive(Clone, Protobuf)]
@@ -218,11 +218,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let snap_dir = dir.path().join("snap");
         let mut manifest = test_manifest();
-        manifest.version = 1;
+        manifest.version = 2;
         let err =
             write_snapshot(&snap_dir, &manifest, b"state", &dir.path().join("memory")).unwrap_err();
         assert!(
-            err.to_string().contains("version 1 is not supported"),
+            err.to_string().contains("version 2 is not supported"),
             "{err:#}"
         );
         assert!(!snap_dir.exists());
