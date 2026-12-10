@@ -36,6 +36,7 @@ use std::future::Future;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::task::Waker;
 use task_control::StopTask;
 use tdisp::TdispHostDeviceTargetEmulator;
@@ -737,4 +738,81 @@ async fn reset_finishes_writes_issued_after_stop(driver: DefaultDriver) {
     assert!(!mmio_enabled(&relay));
     assert_ne!(relay.device.tdisp().tdi_state().await, TdispTdiState::Run);
     assert_eq!(relay.read(SCRATCH_OFFSET), 0xabcd_0000);
+}
+
+/// The guest closes the VPCI channel while the VM pauses: the close waits for
+/// the device's stop, which finishes an activation, and then turns MMIO off.
+/// That starts a deactivation, and nothing polls the stopped device, so the
+/// close must finish without waiting for it. The deactivation runs once the
+/// device runs again.
+#[async_test]
+async fn channel_close_finishes_while_the_device_is_stopped(driver: DefaultDriver) {
+    let TestRelay {
+        relay,
+        device: vpci_device,
+        _server,
+        client: _client,
+        ..
+    } = connect_relay(&driver, true).await;
+    let device = Arc::new(CloseableMutex::new(relay.into_inner()));
+    let (_bus, mut channel) = VpciBusDevice::new(
+        VpciBusConfig {
+            instance_id: Guid::new_random(),
+            vtom: Some(TEST_VTOM),
+            vnode: None,
+        },
+        device.clone(),
+        &mut ExternallyManagedMmioIntercepts,
+        VpciInterruptMapper::new(TestVpciInterruptController::new()),
+    )
+    .unwrap();
+    let command_mmio_enabled = |device: &CloseableMutex<RelayedVpciDevice>| {
+        let mut value = 0;
+        device
+            .lock()
+            .pci_cfg_read(
+                HeaderType00::STATUS_COMMAND.0,
+                ByteEnabledDwordRead::with_all_bytes_enabled(&mut value),
+            )
+            .unwrap();
+        Command::from((value & 0xffff) as u16).mmio_enabled()
+    };
+
+    let IoResult::Defer(activate) = device.lock().pci_cfg_write(
+        HeaderType00::STATUS_COMMAND.0,
+        ByteEnabledDwordWrite::new(command(true), PciConfigByteEnable::LOW_WORD),
+    ) else {
+        panic!("enabling MMIO did not start an activation");
+    };
+
+    // The device's state unit holds the device closed while it stops it.
+    let mut owner = device.clone().close();
+    let mut close = pin!(<_ as SimpleVmbusDevice>::close(&mut channel));
+    assert!(futures::poll!(close.as_mut()).is_pending());
+    vmcore::device_state::ChangeDeviceState::stop(&mut *owner).await;
+    activate.write_future().await.unwrap();
+    drop(owner);
+
+    assert!(
+        futures::poll!(close.as_mut()).is_ready(),
+        "the close waited for the stopped device"
+    );
+    assert!(device.lock().pending.is_some());
+    assert_eq!(vpci_device.tdisp().tdi_state().await, TdispTdiState::Run);
+
+    // The device runs again and finishes the deactivation and the BAR writes
+    // queued behind it.
+    vmcore::device_state::ChangeDeviceState::start(&mut *device.lock());
+    poll_fn(|cx| {
+        let mut device = device.lock();
+        device.poll_device(cx);
+        if device.pending.is_none() && device.queued.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    assert!(!command_mmio_enabled(&device));
+    assert_ne!(vpci_device.tdisp().tdi_state().await, TdispTdiState::Run);
 }

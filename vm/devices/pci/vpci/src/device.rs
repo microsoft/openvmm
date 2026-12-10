@@ -6,7 +6,9 @@
 use crate::bus::VpciBusEject;
 use async_trait::async_trait;
 use chipset_device::ChipsetDevice;
+use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
+use chipset_device::io::deferred::DeferredToken;
 use chipset_device::mmio::ControlMmioIntercept;
 use chipset_device::pci::ByteEnabledDwordRead;
 use chipset_device::pci::ByteEnabledDwordWrite;
@@ -1347,8 +1349,8 @@ impl VpciChannel {
                 };
                 match result {
                     IoResult::Ok => (),
-                    IoResult::Defer(token) => token
-                        .write_future()
+                    IoResult::Defer(token) => self
+                        .wait_for_write(token)
                         .await
                         .expect("deferred BAR write failed"),
                     IoResult::Err(err) => {
@@ -1364,6 +1366,20 @@ impl VpciChannel {
         }
         self.bars_set = true;
         Ok(())
+    }
+
+    /// Waits for a deferred config space write, unless the channel is
+    /// closing.
+    ///
+    /// The channel can close while the device is stopped, and nothing runs a
+    /// stopped device to finish the write, so waiting would also hold up the
+    /// channel's stop. The device finishes the write, in order with later
+    /// writes, once it runs or resets again.
+    async fn wait_for_write(&self, token: DeferredToken) -> Result<(), IoError> {
+        if self.closing {
+            return Ok(());
+        }
+        token.write_future().await
     }
 
     async fn set_power(&mut self, on: bool) {
@@ -1396,8 +1412,8 @@ impl VpciChannel {
         };
         match result {
             IoResult::Ok => (),
-            IoResult::Defer(token) => token
-                .write_future()
+            IoResult::Defer(token) => self
+                .wait_for_write(token)
                 .await
                 .expect("deferred power state change failed"),
             IoResult::Err(err) => {
@@ -1514,7 +1530,8 @@ pub struct VpciChannel {
     // State.
     bars_set: bool,
     /// Set while `close` runs, the only time the channel waits for a closed
-    /// device instead of requiring it open.
+    /// device instead of requiring it open, and does not wait for a deferred
+    /// write to finish.
     closing: bool,
     #[inspect(iter_by_index)]
     interrupts: Vec<MsiAddressData>,
