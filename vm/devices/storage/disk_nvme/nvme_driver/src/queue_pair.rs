@@ -131,6 +131,7 @@ impl PendingCommands {
             respond,
             submitted_at: (self.qid == 0).then(Instant::now),
             replay_count: 0,
+            restored: false,
         });
     }
 
@@ -208,6 +209,7 @@ impl PendingCommands {
                             respond: Rpc::detached(()),
                             submitted_at: None,
                             replay_count: 0,
+                            restored: true,
                         },
                     )
                 })
@@ -653,10 +655,28 @@ impl<A: AerHandler, D: DeviceBacking> QueuePair<A, D> {
     /// Prepares the paused queue to be recreated on a reset controller. See
     /// `QueueHandler::prepare_reenable`.
     pub fn prepare_reenable(&mut self, max_replays: u8) -> ResetQueueStats {
-        self.task
-            .task_mut()
-            .queue_handler
-            .prepare_reenable(max_replays)
+        let QueueHandlerLoop {
+            queue_handler,
+            recv_cmd,
+            ..
+        } = self.task.task_mut();
+        let mut stats = queue_handler.prepare_reenable(max_replays);
+        if self.qid == 0 {
+            // Admin commands sent before the reset but not yet accepted by
+            // the queue are retired like those already submitted. Otherwise
+            // they would reach the controller ahead of its bring-up, for
+            // example a Create I/O Queue before Set Features (Number of
+            // Queues). Requests buffered for I/O queues are new I/O, which
+            // runs after the reset.
+            while let Ok(cmd) = recv_cmd.try_recv() {
+                if let Cmd::Command(rpc) = cmd {
+                    let (command, respond) = rpc.split();
+                    respond.complete(queue_handler.synthesized_completion(command.cdw0.cid()));
+                    stats.aborted += 1;
+                }
+            }
+        }
+        stats
     }
 
     /// Puts the paused queue into the failed state. See `QueueHandler::fail`.
@@ -1033,6 +1053,11 @@ struct PendingCommand {
     /// Number of times this command has been resubmitted to the controller
     /// after a controller reset.
     replay_count: u8,
+    /// The command was restored from servicing. Its issuer, and the memory
+    /// that its PRPs point to (such as a PRP list or bounce buffer from the
+    /// queue's page allocator), belonged to the previous process, so it is
+    /// never resubmitted after a reset.
+    restored: bool,
 }
 
 /// Diagnostic information about the completion queue state.
@@ -1639,12 +1664,13 @@ impl<A: AerHandler> QueueHandler<A> {
         let mut stats = ResetQueueStats::default();
         self.replay.clear();
         for key in self.commands.keys() {
-            let (opcode, cid, replay_count) = {
+            let (opcode, cid, replay_count, restored) = {
                 let entry = &self.commands.commands[key];
                 (
                     entry.command.cdw0.opcode(),
                     entry.command.cdw0.cid(),
                     entry.replay_count,
+                    entry.restored,
                 )
             };
             if self.qid == 0 {
@@ -1655,6 +1681,13 @@ impl<A: AerHandler> QueueHandler<A> {
                     self.abort_pending(key);
                     stats.aborted += 1;
                 }
+            } else if restored {
+                // The reset dropped the command, and nothing waits for it, so
+                // retire it. Resubmitting it could make the controller read a
+                // PRP list or bounce buffer that this process has since
+                // allocated for other I/O.
+                self.abort_pending(key);
+                stats.aborted += 1;
             } else if is_replayable_io(opcode) && replay_count < max_replays {
                 self.replay.push_back(key);
                 stats.replayed += 1;

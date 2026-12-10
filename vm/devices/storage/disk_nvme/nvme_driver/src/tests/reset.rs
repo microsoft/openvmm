@@ -9,8 +9,15 @@ use crate::NamespaceHandle;
 use crate::NvmeDriver;
 use crate::RequestError;
 use crate::driver::reset_limits;
+use crate::queue_pair::AdminAerHandler;
+use crate::queue_pair::DrainAfterRestoreBuilder;
 use crate::queue_pair::MAX_SQ_ENTRIES;
+use crate::queue_pair::NoOpAerHandler;
+use crate::queue_pair::QueuePair;
 use crate::queue_pair::RESET_ABORT_STATUS;
+use crate::queue_pair::admin_cmd;
+use crate::registers::Bar0;
+use crate::registers::DeviceRegisters;
 use chipset_device::mmio::ExternallyManagedMmioIntercepts;
 use disk_backend::Disk;
 use disk_prwrap::DiskWithReservations;
@@ -34,6 +41,7 @@ use nvme_resources::fault::AsyncEventFaultConfig;
 use nvme_resources::fault::FaultConfiguration;
 use nvme_resources::fault::IoQueueFaultBehavior;
 use nvme_resources::fault::IoQueueFaultConfig;
+use nvme_spec as spec;
 use nvme_spec::AdminOpcode;
 use nvme_spec::AsynchronousEventInformationErrorStatus;
 use nvme_spec::AsynchronousEventRequestDw0;
@@ -63,6 +71,7 @@ use user_driver_emulated_mock::DeviceTestMemory;
 use vmcore::save_restore::SaveRestore;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
+use zerocopy::FromZeros;
 
 type TestDriver = NvmeDriver<NvmeTestEmulatedDevice<NvmeFaultController, PagePoolAllocator>>;
 
@@ -977,4 +986,140 @@ async fn test_save_with_replay_pending(driver: DefaultDriver) {
     f.io_drop.set(false).await;
     f.nvme.update_servicing_flags(false);
     with_timeout(f.nvme.shutdown()).await;
+}
+
+/// Admin commands sent before a controller reset, but not yet accepted by the
+/// paused admin queue, are retired with the abort status. Otherwise they would
+/// reach the controller ahead of its bring-up after the reset.
+#[async_test]
+async fn test_reset_retires_buffered_admin_commands(driver: DefaultDriver) {
+    let memory = DeviceTestMemory::new(1024, true, "nvme_buffered_admin");
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let msi_conn = MsiConnection::new();
+    let controller = NvmeFaultController::new(
+        &driver_source,
+        memory.guest_memory(),
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: 2,
+            max_io_queues: 1,
+            subsystem_id: Guid::new_random(),
+        },
+        FaultConfiguration::new(CellUpdater::new(false).cell()),
+        false,
+    );
+    let mut device = NvmeTestEmulatedDevice::new(controller, msi_conn, memory.dma_client());
+    let registers = Arc::new(DeviceRegisters::new(Bar0(device.map_bar(0).unwrap())));
+    let interrupt = device.map_interrupt(0, 0).unwrap();
+    let mut admin = QueuePair::new(
+        driver.clone(),
+        &device,
+        0,
+        64,
+        64,
+        interrupt,
+        registers,
+        false,
+        AdminAerHandler::new_disabled(),
+        DrainAfterRestoreBuilder::new_no_drain(),
+        false,
+    )
+    .unwrap();
+
+    admin.pause().await;
+    let issuer = admin.issuer().clone();
+    let mut command =
+        std::pin::pin!(issuer.issue_neither(admin_cmd(AdminOpcode::CREATE_IO_COMPLETION_QUEUE)));
+    assert!(
+        futures::poll!(command.as_mut()).is_pending(),
+        "the paused queue cannot accept the command"
+    );
+
+    let stats = admin.prepare_reenable(reset_limits::MAX_REPLAYS);
+    assert_eq!(stats.aborted, 1);
+    assert_reset_aborted(with_timeout(command).await);
+
+    drop(admin.shutdown().await);
+}
+
+/// Commands restored from servicing are retired rather than resubmitted
+/// after a reset: their PRPs may point to queue memory that the restored
+/// process has since allocated for other I/O. Retiring them still releases
+/// the drain-after-restore barrier.
+#[async_test]
+async fn test_reset_retires_restored_commands(driver: DefaultDriver) {
+    let memory = DeviceTestMemory::new(1024, true, "nvme_restored_commands");
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let msi_conn = MsiConnection::new();
+    let controller = NvmeFaultController::new(
+        &driver_source,
+        memory.guest_memory(),
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: 2,
+            max_io_queues: 1,
+            subsystem_id: Guid::new_random(),
+        },
+        FaultConfiguration::new(CellUpdater::new(false).cell()),
+        false,
+    );
+    let mut device = NvmeTestEmulatedDevice::new(controller, msi_conn, memory.dma_client());
+    let registers = Arc::new(DeviceRegisters::new(Bar0(device.map_bar(0).unwrap())));
+
+    // A command pending on an I/O queue at save. The controller is not
+    // enabled, so the command never completes.
+    let interrupt = device.map_interrupt(1, 0).unwrap();
+    let queue = QueuePair::new(
+        driver.clone(),
+        &device,
+        1,
+        64,
+        64,
+        interrupt,
+        registers.clone(),
+        false,
+        NoOpAerHandler,
+        DrainAfterRestoreBuilder::new_no_drain(),
+        false,
+    )
+    .unwrap();
+    let issuer = queue.issuer().clone();
+    let mut flush = std::pin::pin!(issuer.issue_neither(spec::Command {
+        cdw0: spec::Cdw0::new().with_opcode(nvm::NvmOpcode::FLUSH.0),
+        nsid: 1,
+        ..FromZeros::new_zeroed()
+    }));
+    assert!(futures::poll!(flush.as_mut()).is_pending());
+    let saved = with_timeout(queue.save()).await.unwrap();
+    assert_eq!(saved.handler_data.pending_cmds.commands.len(), 1);
+
+    let mem = memory
+        .dma_client()
+        .allocate_dma_buffer(saved.mem_len)
+        .unwrap();
+    let drain = DrainAfterRestoreBuilder::new(1, "test".into());
+    let mut restored = QueuePair::restore(
+        driver.clone(),
+        device.map_interrupt(1, 0).unwrap(),
+        registers,
+        mem,
+        "test",
+        &saved,
+        false,
+        NoOpAerHandler,
+        drain.new_draining(),
+        false,
+    )
+    .unwrap();
+
+    restored.pause().await;
+    let stats = restored.prepare_reenable(reset_limits::MAX_REPLAYS);
+    assert_eq!(stats.replayed, 0);
+    assert_eq!(stats.aborted, 1);
+    assert!(drain.is_drain_complete());
+
+    drop(restored.shutdown().await);
+    drop(queue.shutdown().await);
 }
