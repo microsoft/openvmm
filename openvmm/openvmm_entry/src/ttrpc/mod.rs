@@ -125,6 +125,7 @@ use std::time::Duration;
 use storvsp_resources::ScsiControllerHandle;
 use storvsp_resources::ScsiControllerRequest;
 use storvsp_resources::ScsiDeviceAndPath;
+use unicycle::FuturesUnordered;
 use unix_socket::UnixListener;
 use virtio_resources::VirtioPciDeviceHandle;
 use vm_manifest_builder::VmManifestBuilder;
@@ -408,7 +409,7 @@ impl Worker for TtrpcWorker {
                 lifecycle: VmLifecycle::Uninitialized,
                 snapshot_saved: false,
                 memory_backing_file: None,
-                rpc_tasks: Vec::new(),
+                rpc_tasks: FuturesUnordered::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
             };
@@ -475,6 +476,7 @@ impl VmService {
                 WorkerRpc(Result<WorkerRpc<()>, mesh::RecvError>),
                 ControllerEvent(Option<VmControllerEvent>),
                 WaitVmCancelled(CancelReason),
+                RpcCompleted,
             }
 
             let action = futures::select! { // merge semantics
@@ -483,6 +485,7 @@ impl VmService {
                 r = recv.recv().fuse() => Action::WorkerRpc(r),
                 e = ctrl_fut.fuse() => Action::ControllerEvent(e),
                 reason = wait_cancel_fut.fuse() => Action::WaitVmCancelled(reason.unwrap()),
+                _ = self.rpc_tasks.next() => Action::RpcCompleted,
             };
 
             // Restore controller events (unless the channel closed).
@@ -539,6 +542,7 @@ impl VmService {
                         response.send(Err(grpc_error(anyhow::Error::new(reason))));
                     }
                 }
+                Action::RpcCompleted => {}
             }
         };
 
@@ -558,7 +562,7 @@ impl VmService {
         }
 
         // Drain any remaining RPCs.
-        futures::future::join_all(self.rpc_tasks.drain(..)).await;
+        while self.rpc_tasks.next().await.is_some() {}
         if let Some(vm) = self.vm.take() {
             let _ = Arc::try_unwrap(vm).ok().expect("no more VM references");
         }
@@ -822,7 +826,7 @@ struct VmService {
     /// The current VM's guest memory backing file, if any. SaveVM requires
     /// one.
     memory_backing_file: Option<PathBuf>,
-    rpc_tasks: Vec<Task<()>>,
+    rpc_tasks: FuturesUnordered<Task<()>>,
     transport: ResolvedTransport,
     /// Registry of OS resources passed in over the fd-passing or
     /// handle-passing protocol, resolvable by name (e.g. for tap NIC backends
@@ -3975,10 +3979,95 @@ mod tests {
             lifecycle: VmLifecycle::Running,
             snapshot_saved: false,
             memory_backing_file: None,
-            rpc_tasks: Vec::new(),
+            rpc_tasks: FuturesUnordered::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
         }
+    }
+
+    #[test]
+    fn properties_polling_tasks_are_reaped_without_cancelling_pending_replies() {
+        DefaultPool::run_with(async |driver| {
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, Some(send));
+            let (response, shutdown_result) = mesh::oneshot();
+            service
+                .handle(
+                    mesh::CancelContext::new(),
+                    vmservice::Vm::ShutdownVm(shutdown_request(), response),
+                )
+                .await;
+            let ShutdownRpc::Shutdown(pending) = recv.next().await.unwrap() else {
+                panic!("expected shutdown request");
+            };
+            for _ in 0..64 {
+                let (response, result) = mesh::oneshot();
+                service
+                    .handle(
+                        mesh::CancelContext::new(),
+                        vmservice::Vm::PropertiesVm(
+                            vmservice::PropertiesVmRequest::default(),
+                            response,
+                        ),
+                    )
+                    .await;
+                assert_eq!(
+                    result.await.unwrap().unwrap().state,
+                    vmservice::VmState::Running as i32
+                );
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("rpc.sock")).unwrap();
+            let (_send, worker_recv) = mesh::channel();
+            {
+                let run = std::pin::pin!(service.run(listener, worker_recv));
+                assert!(futures::poll!(run).is_pending());
+            }
+            assert_eq!(
+                service.rpc_tasks.len(),
+                1,
+                "completed status polls must be reaped while idle"
+            );
+            pending.complete(ShutdownResult::Ok);
+            shutdown_result.await.unwrap().unwrap();
+            let listener = UnixListener::bind(dir.path().join("idle.sock")).unwrap();
+            let (_send, worker_recv) = mesh::channel();
+            {
+                let run = std::pin::pin!(service.run(listener, worker_recv));
+                assert!(futures::poll!(run).is_pending());
+            }
+            assert!(service.rpc_tasks.is_empty());
+        });
+    }
+
+    #[test]
+    fn service_shutdown_drains_pending_rpc_replies() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (release, wait) = mesh::oneshot();
+            let (response, mut result) = mesh::oneshot();
+            service.start_rpc(
+                response,
+                Ok(async move {
+                    wait.await?;
+                    Ok::<_, anyhow::Error>(())
+                }),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("rpc.sock")).unwrap();
+            let (send, worker_recv) = mesh::channel();
+            send.send(WorkerRpc::Stop);
+            let (exit, reply) = {
+                let mut run = std::pin::pin!(service.run(listener, worker_recv));
+                assert!(futures::poll!(&mut run).is_pending());
+                assert!(futures::poll!(&mut result).is_pending());
+                release.send(());
+                futures::join!(run, result)
+            };
+            assert_eq!(exit.unwrap(), 0);
+            reply.unwrap().unwrap();
+            assert!(service.rpc_tasks.is_empty());
+        });
     }
 
     fn shutdown_request() -> vmservice::ShutdownVmRequest {
@@ -4483,7 +4572,7 @@ mod tests {
                 assert!(futures::poll!(&mut result).is_pending());
                 rpc.complete(());
                 result.await.unwrap().unwrap();
-                service.rpc_tasks.pop().unwrap().await;
+                service.rpc_tasks.next().await.unwrap();
                 assert!(matches!(service.lifecycle, VmLifecycle::Running));
                 assert!(service.vm.is_some());
                 if with_ic {
@@ -4973,7 +5062,7 @@ mod tests {
                     // rather than a client-side timeout or a closed IC channel.
                     let pending_rpc = recv.next().await.unwrap();
                     assert!(matches!(&pending_rpc, ShutdownRpc::Shutdown(_)));
-                    service.rpc_tasks.pop().unwrap().await;
+                    service.rpc_tasks.next().await.unwrap();
                     let status = request.await.unwrap_err();
                     assert_eq!(status.code, Code::DeadlineExceeded as i32);
                     assert!(
@@ -5170,7 +5259,8 @@ mod tests {
                     lifecycle: VmLifecycle::Running,
                     snapshot_saved: false,
                     memory_backing_file: None,
-                    rpc_tasks: vec![driver.spawn("pending-rpc", std::future::pending())],
+                    rpc_tasks: std::iter::once(driver.spawn("pending-rpc", std::future::pending()))
+                        .collect(),
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),
                 };
