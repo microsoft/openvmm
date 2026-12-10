@@ -31,6 +31,7 @@ use pal_async::socket::PollReadyExt as _;
 use pal_async::socket::PolledSocket;
 use pal_async::task::Spawn as _;
 use pal_async::task::Task;
+use pal_event::Event;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::pin::pin;
@@ -98,6 +99,7 @@ pub struct VhostUserConfig {
 /// Per-queue tracking state.
 struct FrontendQueueState {
     configuration: Option<(QueueResources, VirtioDeviceFeatures, Option<QueueState>)>,
+    call_event: Option<Event>,
     /// The ring may have started, even if later queue setup failed.
     started: bool,
     /// Saved queue params for reading used ring index during stop.
@@ -157,8 +159,9 @@ pub struct VhostUserFrontend {
     /// reset, because the guest memory backing is the same file-backed
     /// allocation for the lifetime of the socket connection.
     mem_table_sent: bool,
+    exported_regions: Option<Vec<ShareableRegion>>,
     queues: Vec<FrontendQueueState>,
-    /// Set on the first activation, used by `stop_queue` to read
+    /// Set during configuration, used by `stop_queue` to read
     /// the used index from the guest-visible used ring.
     guest_memory: Option<GuestMemory>,
 }
@@ -194,26 +197,20 @@ impl VhostUserFrontend {
         // connection-scoped, not device-scoped), and the guest memory
         // backing doesn't change for the lifetime of the connection.
         if !self.mem_table_sent {
-            let sharing = resources.guest_memory.sharing().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "vhost-user requires file-backed guest memory (sharing() returned None)"
-                )
-            })?;
-            let exported_regions = sharing
-                .get_regions()
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
+            let exported_regions = self
+                .exported_regions
+                .as_ref()
+                .expect("memory is configured");
 
             tracing::trace!(region_count = exported_regions.len(), "SET_MEM_TABLE");
             send_set_mem_table(
                 &self.socket,
                 &mut self.receiver,
-                &exported_regions,
+                exported_regions,
                 self.protocol_features.reply_ack(),
             )
             .await?;
             self.mem_table_sent = true;
-            self.guest_memory = Some(resources.guest_memory.clone());
         }
 
         let packed_ring = accepted.ring_packed();
@@ -297,27 +294,23 @@ impl VhostUserFrontend {
         )
         .await?;
 
-        // SET_VRING_CALL — pass an interrupt eventfd to the backend.
-        //
-        // If the transport's interrupt is already event-backed, pass it
-        // directly. Otherwise, create an async proxy that bridges a new
-        // event to Interrupt::deliver() (needed for e.g. MSI-X function-
-        // backed interrupts where the transport has side effects like
-        // updating the ISR register).
-        let (call_event, event_proxy) = resources.notify.event_or_proxy(&self.driver)?;
+        // The event and optional interrupt proxy are retained across stops.
+        let call_event = self.queues[usize::from(idx)]
+            .call_event
+            .as_ref()
+            .expect("interrupt is configured");
         send_vring_fd(
             &self.socket,
             &mut self.receiver,
             VhostUserRequestCode::SET_VRING_CALL,
             idx,
-            Some(&call_event),
+            Some(call_event),
             self.protocol_features.reply_ack(),
         )
         .await?;
 
         if let Some(q) = self.queues.get_mut(idx as usize) {
             q.params = Some(resources.params);
-            q._event_proxy = event_proxy;
         }
         send_vring_state(
             &self.socket,
@@ -514,6 +507,7 @@ impl VhostUserFrontend {
         let queues = (0..max_queues)
             .map(|_| FrontendQueueState {
                 configuration: None,
+                call_event: None,
                 started: false,
                 params: None,
                 _event_proxy: None,
@@ -538,6 +532,7 @@ impl VhostUserFrontend {
             backend_protocol_features: device_features_raw.vhost_user_protocol_features(),
             accepted_features: None,
             mem_table_sent: false,
+            exported_regions: None,
             queues,
             guest_memory: None,
         })
@@ -670,15 +665,41 @@ impl VirtioDevice for VhostUserFrontend {
         initial_state: Option<QueueState>,
     ) -> anyhow::Result<()> {
         self.accepted_queue_features(features)?;
-        resources
-            .guest_memory
-            .sharing()
-            .context("vhost-user requires file-backed guest memory (sharing() returned None)")?;
         let queue = &mut self.queues[usize::from(idx)];
         anyhow::ensure!(
             !queue.started,
             "cannot reconfigure an active vhost-user queue"
         );
+        let exported_regions = if self.exported_regions.is_none() {
+            Some(
+                resources
+                    .guest_memory
+                    .sharing()
+                    .context(
+                        "vhost-user requires file-backed guest memory (sharing() returned None)",
+                    )?
+                    .get_regions()
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))?,
+            )
+        } else {
+            None
+        };
+        if let Some(regions) = &exported_regions {
+            anyhow::ensure!(
+                regions.len() <= VHOST_USER_MAX_FDS,
+                "too many memory regions ({}) for SET_MEM_TABLE (max {})",
+                regions.len(),
+                VHOST_USER_MAX_FDS,
+            );
+        }
+        let (call_event, event_proxy) = resources.notify.event_or_proxy(&self.driver)?;
+        if let Some(regions) = exported_regions {
+            self.exported_regions = Some(regions);
+            self.guest_memory = Some(resources.guest_memory.clone());
+        }
+        queue.call_event = Some(call_event);
+        queue._event_proxy = event_proxy;
         queue.configuration = Some((resources, *features, initial_state));
         Ok(())
     }
@@ -768,7 +789,6 @@ impl VirtioDevice for VhostUserFrontend {
         };
 
         q.params = None;
-        q._event_proxy = None;
         if let Some((_, _, state)) = &mut q.configuration {
             *state = Some(QueueState {
                 avail_index,
@@ -816,10 +836,15 @@ impl VirtioDevice for VhostUserFrontend {
                         self.queues[idx].started = false;
                         self.queues[idx].params = None;
                         self.queues[idx]._event_proxy = None;
+                        self.queues[idx].call_event = None;
                     }
                     Err(e) => {
                         failure.get_or_insert_with(|| e.context(format!("stopping queue {idx}")));
                     }
+                }
+                if !self.queues[idx].started {
+                    self.queues[idx].call_event = None;
+                    self.queues[idx]._event_proxy = None;
                 }
             }
         }
@@ -854,6 +879,7 @@ impl VirtioDevice for VhostUserFrontend {
                     queue.started = false;
                     queue.params = None;
                     queue._event_proxy = None;
+                    queue.call_event = None;
                 }
             }
         }
@@ -1012,13 +1038,6 @@ async fn send_set_mem_table(
     regions: &[ShareableRegion],
     reply_ack: bool,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        regions.len() <= VHOST_USER_MAX_FDS,
-        "too many memory regions ({}) for SET_MEM_TABLE (max {})",
-        regions.len(),
-        VHOST_USER_MAX_FDS,
-    );
-
     // Payload: { nregions: u32, padding: u32, regions: [VhostUserMemoryRegion] }
     let nregions = regions.len() as u32;
     let mut payload = Vec::new();
@@ -1447,6 +1466,9 @@ mod tests {
         mapping: SparseMapping,
         fd: Arc<sparse_mmap::Mappable>,
         size: u64,
+        exports: Arc<AtomicU32>,
+        fail_export: bool,
+        region_count: usize,
     }
 
     impl ShareableGuestMemory {
@@ -1461,6 +1483,9 @@ mod tests {
                 mapping,
                 fd: Arc::new(fd),
                 size: size as u64,
+                exports: Arc::default(),
+                fail_export: false,
+                region_count: 1,
             }
         }
 
@@ -1492,6 +1517,9 @@ mod tests {
             Some(GuestMemorySharing::new(TestRegionProvider {
                 fd: self.fd.clone(),
                 size: self.size,
+                exports: self.exports.clone(),
+                fail_export: self.fail_export,
+                region_count: self.region_count,
             }))
         }
     }
@@ -1499,16 +1527,25 @@ mod tests {
     struct TestRegionProvider {
         fd: Arc<sparse_mmap::Mappable>,
         size: u64,
+        exports: Arc<AtomicU32>,
+        fail_export: bool,
+        region_count: usize,
     }
 
     impl ProvideShareableRegions for TestRegionProvider {
         async fn get_regions(&self) -> Result<Vec<ShareableRegion>, ShareableRegionError> {
-            Ok(vec![ShareableRegion {
-                guest_address: 0,
-                size: self.size,
-                file: self.fd.clone(),
-                file_offset: 0,
-            }])
+            self.exports.fetch_add(1, Ordering::Relaxed);
+            if self.fail_export {
+                return Err(std::io::Error::other("injected memory export failure").into());
+            }
+            Ok((0..self.region_count)
+                .map(|index| ShareableRegion {
+                    guest_address: index as u64 * self.size,
+                    size: self.size,
+                    file: self.fd.clone(),
+                    file_offset: 0,
+                })
+                .collect())
         }
     }
 
@@ -2423,6 +2460,60 @@ mod tests {
         backend_task.await;
     }
 
+    #[async_test]
+    async fn configuration_reports_memory_export_failure(driver: DefaultDriver) {
+        let (mut frontend, _, backend_task) = setup_frontend_backend(&driver).await;
+        let features = VirtioDeviceFeatures::new();
+        frontend.accept_features(features).await.unwrap();
+        for expected in ["injected memory export failure", "too many memory regions"] {
+            let mut memory = ShareableGuestMemory::new(65536);
+            memory.fail_export = expected == "injected memory export failure";
+            memory.region_count = VHOST_USER_MAX_FDS + 1;
+            let error = frontend
+                .configure_queue(
+                    0,
+                    dummy_queue_resources(Interrupt::null(), memory.into_guest_memory()),
+                    &features,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(expected));
+            assert!(!frontend.mem_table_sent);
+            assert!(frontend.queues[0].configuration.is_none());
+        }
+        drop(frontend);
+        backend_task.await;
+    }
+
+    #[async_test]
+    async fn configuration_prepares_memory_once_before_activation(driver: DefaultDriver) {
+        let (mut frontend, _, backend_task) = setup_frontend_backend(&driver).await;
+        let features = VirtioDeviceFeatures::new();
+        frontend.accept_features(features).await.unwrap();
+        let memory = ShareableGuestMemory::new(65536);
+        let exports = memory.exports.clone();
+        frontend
+            .configure_queue(
+                0,
+                dummy_queue_resources(Interrupt::from_fn(|| {}), memory.into_guest_memory()),
+                &features,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exports.load(Ordering::Relaxed), 1);
+        assert!(!frontend.mem_table_sent);
+        assert!(frontend.queues[0]._event_proxy.is_some());
+        for _ in 0..2 {
+            frontend.start_queue(0).await;
+            frontend.stop_queue(0).await.unwrap();
+        }
+        assert_eq!(exports.load(Ordering::Relaxed), 1);
+        drop(frontend);
+        backend_task.await;
+    }
+
     /// Test configure_queue + stop_queue with an event-backed interrupt.
     /// When the interrupt is event-backed, the event is passed directly
     /// to SET_VRING_CALL with no proxy task needed.
@@ -2480,7 +2571,7 @@ mod tests {
             .await
             .expect("configure_queue failed");
 
-        // Stop the queue — this drops the InterruptEvent and its proxy task.
+        // Stop the queue while retaining the interrupt resources for resume.
         let state = frontend.stop_queue(0).await;
         assert!(state.is_some());
 
@@ -2520,8 +2611,25 @@ mod tests {
         let state = frontend.stop_queue(0).await;
         assert!(state.is_some());
 
-        // Proxy should be torn down.
+        assert!(frontend.queues[0]._event_proxy.is_some());
+        let call_event = frontend.queues[0].call_event.as_ref().unwrap().clone();
+        frontend.start_queue(0).await;
+        call_event.signal();
+        mesh::CancelContext::new()
+            .with_timeout(std::time::Duration::from_secs(5))
+            .until_cancelled(async {
+                while counter.load(Ordering::Relaxed) == 0 {
+                    pal_async::timer::PolledTimer::new(&driver)
+                        .sleep(std::time::Duration::from_millis(1))
+                        .await;
+                }
+            })
+            .await
+            .unwrap();
+        frontend.stop_queue(0).await.unwrap();
+        frontend.reset().await;
         assert!(frontend.queues[0]._event_proxy.is_none());
+        assert!(frontend.queues[0].call_event.is_none());
 
         drop(frontend);
         backend_task.await;

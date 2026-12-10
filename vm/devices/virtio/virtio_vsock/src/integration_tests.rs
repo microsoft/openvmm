@@ -305,9 +305,7 @@ impl TestHarness {
                 initial_state,
             )
             .await?;
-        if index == 2 {
-            self.device.start_queue(index).await;
-        }
+        self.device.start_queue(index).await;
         Ok(())
     }
 
@@ -709,6 +707,50 @@ impl TestHarness {
 }
 
 // --- Tests ---
+
+#[async_test]
+async fn reconfigure_and_enable_queues_individually(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
+    let mut listener = harness.create_port_listener(5211);
+    harness.enable().await;
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 1024, 5211)
+        .await;
+    let states = harness.stop_queues().await;
+    for (index, state) in states.into_iter().enumerate() {
+        harness
+            .configure_queue(index as u16, Some(state))
+            .await
+            .unwrap();
+        assert_eq!(harness.device.worker.is_running(), index == 2);
+    }
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 1025, 5211)
+        .await;
+    harness.stop_queues().await;
+    harness.device.start_queue(0).await;
+    assert!(!harness.device.worker.is_running());
+    harness.device.start_queue(1).await;
+    assert!(!harness.device.worker.is_running());
+    harness.device.start_queue(2).await;
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 1026, 5211)
+        .await;
+    harness.stop_queues().await;
+}
+
+#[async_test]
+async fn half_configured_queue_can_be_replaced(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
+    harness.configure_queue(0, None).await.unwrap();
+    let state = harness.device.stop_queue(0).await.unwrap();
+    harness.configure_queue(0, Some(state)).await.unwrap();
+    harness.configure_queue(1, None).await.unwrap();
+    assert!(!harness.device.worker.is_running());
+    harness.configure_queue(2, None).await.unwrap();
+    assert!(harness.device.worker.is_running());
+    harness.stop_queues().await;
+}
 
 #[async_test]
 async fn normal_stop_resume_preserves_queue_cursors_without_replay(driver: DefaultDriver) {
