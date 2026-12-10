@@ -871,6 +871,17 @@ impl PciExpressCapability {
         self.state.lock().slot_powered_off()
     }
 
+    /// Whether the guest has slot power off (Power Controller Control set, PCIe Base
+    /// 7.5.3.10), whatever the power indicator shows. Always false on a port without a
+    /// Power Controller.
+    pub fn slot_power_off(&self) -> bool {
+        self.state
+            .lock()
+            .registers
+            .slot_control
+            .power_controller_control()
+    }
+
     /// Whether an orderly removal request is pending (button pressed, slot not yet off).
     pub fn hotplug_eject_requested(&self) -> bool {
         self.state.lock().eject_requested

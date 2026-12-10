@@ -2901,4 +2901,114 @@ mod tests {
         );
         assert!(controller.get_next_interrupt().is_none());
     }
+
+    /// A card with a fixed Vendor/Device ID that keeps its Command register and counts the
+    /// Command writes it is sent.
+    struct CommandCountingCard {
+        command: u16,
+        command_writes: Arc<Mutex<Vec<u16>>>,
+    }
+
+    impl GenericPciBusDevice for CommandCountingCard {
+        fn pci_cfg_read(
+            &mut self,
+            offset: u16,
+            mut value: ByteEnabledDwordRead<'_>,
+        ) -> Option<IoResult> {
+            value.set(match offset {
+                0x00 => 0x5678_1234,
+                0x04 => self.command.into(),
+                _ => 0,
+            });
+            Some(IoResult::Ok)
+        }
+
+        fn pci_cfg_write(&mut self, offset: u16, value: ByteEnabledDwordWrite) -> Option<IoResult> {
+            if offset == 0x04 && value.valid_mask() & 0xffff != 0 {
+                self.command = value.merge(self.command.into()) as u16;
+                self.command_writes.lock().push(self.command);
+            }
+            Some(IoResult::Ok)
+        }
+    }
+
+    /// The slot-power gate hangs on the root complex routing guest config writes for a
+    /// root port through `PcieDownstreamPort::cfg_write` (the power transition) and requests
+    /// for its secondary bus through `forward_cfg_*_with_routing` (the gate). The port-level
+    /// tests call those methods directly, so this one goes through ECAM like a guest does.
+    #[test]
+    fn test_ecam_slot_power_gates_and_resets_the_card() {
+        let controller = pci_core::test_helpers::TestPciInterruptController::new();
+        let msi_conn = pci_core::msi::MsiConnection::new();
+        msi_conn.connect(controller.signal_msi());
+        let mut register_mmio = TestPcieMmioRegistration {};
+        let mut register_pio = TestPciePioRegistration;
+        let mut rc = GenericPcieRootComplex::builder(
+            &mut register_mmio,
+            &mut register_pio,
+            0..=1,
+            MemoryRange::new(0..ecam_size_from_bus_numbers(0, 1)),
+        )
+        .root_ports(
+            vec![GenericPciePortDefinition {
+                name: "button-port".into(),
+                devfn: None,
+                hotplug: true,
+                settings: PciePortSettings {
+                    attention_button: true,
+                    ..Default::default()
+                },
+            }],
+            &msi_conn.msi_target(AssignedBusRange::new(), 0),
+        )
+        .build()
+        .unwrap();
+        // Secondary and subordinate bus 1, as firmware programs them.
+        rc.mmio_write(0x18, &((1u32 << 16) | (1u32 << 8)).to_le_bytes())
+            .unwrap();
+        let slot_control = ecam_find_cap(&mut rc, 0x10) + 0x18;
+        const CARD: u64 = 1 << 20;
+        const PCC: u32 = 1 << 10;
+        const INDICATOR_ON: u32 = 0b01 << 8;
+
+        let command_writes = Arc::new(Mutex::new(Vec::new()));
+        rc.hotplug_add_device(
+            "button-port",
+            "card",
+            Box::new(CommandCountingCard {
+                command: 0,
+                command_writes: Arc::clone(&command_writes),
+            }),
+        )
+        .unwrap();
+        // An empty attention-button port comes up powered off, so the card added to it
+        // answers nothing until the guest powers the slot on.
+        assert_eq!(ecam_read_u32(&mut rc, CARD), !0);
+
+        rc.mmio_write(slot_control, &INDICATOR_ON.to_le_bytes())
+            .unwrap();
+        assert_eq!(ecam_read_u32(&mut rc, CARD), 0x5678_1234);
+        assert_eq!(*command_writes.lock(), [0], "power on resets Command");
+
+        // The guest enables memory decode and bus mastering, then powers the slot off.
+        rc.mmio_write(CARD + 4, &6u32.to_le_bytes()).unwrap();
+        rc.mmio_write(slot_control, &(INDICATOR_ON | PCC).to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            *command_writes.lock(),
+            [0, 6, 0],
+            "power off resets Command"
+        );
+        assert_eq!(
+            ecam_read_u32(&mut rc, CARD),
+            !0,
+            "an unpowered card reads all-ones"
+        );
+        rc.mmio_write(CARD + 4, &6u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            *command_writes.lock(),
+            [0, 6, 0],
+            "nor takes a config write"
+        );
+    }
 }

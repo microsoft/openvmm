@@ -76,6 +76,12 @@ the call has failed. The caller decides what happens next: retry the
 orderly removal, or remove it with `orderly` unset, which is the surprise
 removal.
 
+While the guest has the slot powered off (Power Controller Control set),
+the device answers no configuration request and its memory decoding and
+MSI/MSI-X are off, until the guest powers the slot on again. That starts
+with the power-off write, before the power indicator is off, so a call
+that times out in between leaves the device attached but off the bus.
+
 Whether a request presses the button follows what the guest shows in Slot
 Control and Slot Status. A retry waits again without pressing while the
 earlier press is still unread or the power indicator blinks, since a

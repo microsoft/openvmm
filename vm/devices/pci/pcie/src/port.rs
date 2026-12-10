@@ -11,6 +11,7 @@ use chipset_device::pci::ByteEnabledDwordRead;
 use chipset_device::pci::ByteEnabledDwordWrite;
 use chipset_device::pci::PciConfigAccessType;
 use chipset_device::pci::PciConfigAddress;
+use chipset_device::pci::PciConfigByteEnable;
 use cxl::CxlComponentRegisters;
 use cxl::CxlFlexBusPortDvsecExtendedCapability;
 use cxl::CxlPortDvsecExtendedCapability;
@@ -31,8 +32,12 @@ use pci_core::cfg_space_emu::BarMemoryKind;
 use pci_core::cfg_space_emu::ConfigSpaceType1Emulator;
 use pci_core::cfg_space_emu::DeviceBars;
 use pci_core::msi::MsiTarget;
+use pci_core::spec::caps::CapabilityHeader;
+use pci_core::spec::caps::CapabilityId;
 use pci_core::spec::caps::pci_express::DevicePortType;
 use pci_core::spec::caps::pci_express::MaxEndEndTlpPrefixes;
+use pci_core::spec::cfg_space::Command;
+use pci_core::spec::cfg_space::HeaderType00;
 use pci_core::spec::hwid::HardwareIds;
 use std::sync::Arc;
 use vmcore::save_restore::RestoreError;
@@ -243,6 +248,103 @@ pub(crate) fn filter_acs_capabilities_for_bridge(
     };
 
     requested & ACS_CAPABILITY_IMPLEMENTED_MASK & type_mask
+}
+
+/// The low two bytes of a configuration dword: Command in the Status/Command dword.
+const LOW_WORD: PciConfigByteEnable = PciConfigByteEnable::new(0b0011).unwrap();
+/// The high two bytes of a configuration dword: Message Control in a capability header.
+const HIGH_WORD: PciConfigByteEnable = PciConfigByteEnable::new(0b1100).unwrap();
+
+/// One function on a bus behind a port, reached without passing the port's slot-power
+/// gate: by Type 0 requests on the port's secondary bus, by Type 1 requests below it.
+///
+/// The header offsets used are the same in a Type 1 header, so the bridges of a switch are
+/// handled like endpoints.
+struct CardFunction<'a> {
+    card: &'a mut dyn GenericPciBusDevice,
+    access: PciConfigAccessType,
+    bus: u8,
+    devfn: u8,
+}
+
+impl CardFunction<'_> {
+    /// One configuration dword; a request the function does not complete reads all-ones.
+    fn read(&mut self, offset: u16) -> u32 {
+        let mut value = !0;
+        let Some(addr) = PciConfigAddress::new(self.bus, self.devfn, offset / 4) else {
+            return !0;
+        };
+        match self.card.pci_cfg_read_with_routing(
+            self.access,
+            addr,
+            ByteEnabledDwordRead::with_all_bytes_enabled(&mut value),
+        ) {
+            Some(IoResult::Ok) => value,
+            _ => !0,
+        }
+    }
+
+    /// The `bytes` of one configuration dword.
+    fn write(&mut self, offset: u16, bytes: PciConfigByteEnable, value: u32) {
+        let Some(addr) = PciConfigAddress::new(self.bus, self.devfn, offset / 4) else {
+            return;
+        };
+        // The write models power loss, which the card cannot refuse, so the result is ignored.
+        let _ = self.card.pci_cfg_write_with_routing(
+            self.access,
+            addr,
+            ByteEnabledDwordWrite::new(value, bytes),
+        );
+    }
+
+    /// Command to its reset value and MSI/MSI-X Enable off; see
+    /// [`PcieDownstreamPort::reset_card_for_slot_power`].
+    fn power_cycle_reset(&mut self) {
+        // Command only: Status in the upper half is RW1C, so writing it would clear events.
+        self.write(
+            HeaderType00::STATUS_COMMAND.0,
+            LOW_WORD,
+            Command::new().into_bits().into(),
+        );
+        // Bits 1:0 of a capability pointer are reserved.
+        const POINTER_MASK: u8 = !0b11;
+        let mut offset = self.read(HeaderType00::RESERVED_CAP_PTR.0) as u8 & POINTER_MASK;
+        // A well-formed list in 0x40..0x100 has at most 48 entries; the bound stops a loop.
+        for _ in 0..48 {
+            if offset == 0 {
+                break;
+            }
+            let header = CapabilityHeader::from(self.read(offset.into()));
+            let id = CapabilityId(header.capability_id());
+            if id == CapabilityId::MSI || id == CapabilityId::MSIX {
+                // Message Control is the upper half of the header dword; 0 is its reset
+                // value, with MSI-X Enable (bit 15) and MSI Enable (bit 0) clear.
+                self.write(offset.into(), HIGH_WORD, 0);
+            }
+            offset = header.next_pointer() & POINTER_MASK;
+        }
+    }
+}
+
+/// Applies [`CardFunction::power_cycle_reset`] to every function on one bus.
+///
+/// Every devfn is probed, not device numbers with the Multi-Function bit: an ARI device's
+/// functions run past 7 and need not be contiguous (PCIe Base 6.13), and slot power reaches
+/// a function whether or not ARI Forwarding is enabled above it.
+fn power_cycle_reset_bus(card: &mut dyn GenericPciBusDevice, access: PciConfigAccessType, bus: u8) {
+    for devfn in 0..=u8::MAX {
+        let mut target = CardFunction {
+            card: &mut *card,
+            access,
+            bus,
+            devfn,
+        };
+        // Vendor ID all-ones: no function at this number.
+        if target.read(HeaderType00::DEVICE_VENDOR.0) & 0xffff == 0xffff {
+            continue;
+        }
+        target.power_cycle_reset();
+    }
 }
 
 /// A common PCIe downstream facing port implementation that handles device connections and configuration forwarding.
@@ -691,10 +793,80 @@ impl PcieDownstreamPort {
     ///
     /// Guest writes must come through here rather than go straight to `cfg_space`, so that a
     /// write enabling the hot-plug interrupt while an event is pending sends that event's MSI.
+    ///
+    /// A write that turns slot power off or on also puts the attached card into the state
+    /// power loss leaves it in; see [`Self::reset_card_for_slot_power`].
     pub fn cfg_write(&mut self, addr: PciConfigAddress, value: ByteEnabledDwordWrite) -> IoResult {
+        let power_was_off = self.slot_power_off();
         let result = self.cfg_space.write(addr, value);
+        if self.slot_power_off() != power_was_off {
+            self.reset_card_for_slot_power();
+        }
         self.notify_hotplug(HotplugNotifyCause::GuestWrite);
         result
+    }
+
+    /// Whether the guest has this slot's power off (Power Controller Control set, PCIe Base
+    /// 7.5.3.10).
+    ///
+    /// While it is, the card stays attached but answers no configuration request: an
+    /// unpowered slot has no link, and a Downstream Port in DL_Down completes a configuration
+    /// request for its secondary side with Unsupported Request (PCIe Base 2.9.1), which the
+    /// CPU reads as all-ones. The card is detached only once the power indicator is off too
+    /// (see [`PciExpressCapability::hotplug_eject_complete`]).
+    ///
+    /// Derived from Slot Control, so a VM saved with the slot off restores with the gate in
+    /// place.
+    fn slot_power_off(&self) -> bool {
+        self.cfg_space
+            .capabilities()
+            .iter()
+            .find_map(|cap| cap.as_pci_express())
+            .is_some_and(|pcie| pcie.slot_power_off())
+    }
+
+    /// Put the attached card into the state a slot power cycle leaves it in, as far as its
+    /// configuration space reaches: Command at its reset value 0 (memory and I/O decode and
+    /// Bus Master off) and MSI and MSI-X disabled, on every function.
+    ///
+    /// Runs on both power transitions. With decode off the card unmaps its BARs, and with
+    /// MSI and MSI-X off it raises no interrupt.
+    ///
+    /// Two limits:
+    /// * DMA continues. No openvmm device consults Bus Master, so a card with work queued
+    ///   can still write guest memory while the slot is off.
+    /// * Power-on restores only Command and MSI/MSI-X. BAR addresses and the card's internal
+    ///   state are not reset, because a card's reset is asynchronous and cannot run from a
+    ///   configuration write. A guest powering the slot on re-enumerates the card.
+    ///
+    /// The writes bypass the slot-power gate and reach every function on every bus behind
+    /// the port, up to the subordinate bus the guest programmed, a switch's downstream
+    /// devices and ARI functions above 7 included.
+    fn reset_card_for_slot_power(&mut self) {
+        let buses = self.cfg_space.assigned_bus_range();
+        let (secondary, subordinate) = (*buses.start(), *buses.end());
+        let Some((_, card)) = &mut self.link else {
+            return;
+        };
+        // All-ones: nothing answered, or the card defers config reads, which this synchronous
+        // path cannot wait for. Such a card is still gated but keeps its decode and interrupts.
+        let function0 = CardFunction {
+            card: card.as_mut(),
+            access: PciConfigAccessType::Type0,
+            bus: secondary,
+            devfn: 0,
+        }
+        .read(HeaderType00::DEVICE_VENDOR.0);
+        if function0 & 0xffff == 0xffff {
+            tracing::debug!("slot power change: card header unreadable, card state not reset");
+            return;
+        }
+        // Only the card sits on the secondary bus; the buses below it are behind the card's
+        // own bridges and take Type 1 requests.
+        power_cycle_reset_bus(card.as_mut(), PciConfigAccessType::Type0, secondary);
+        for bus in (secondary..=subordinate).skip(1) {
+            power_cycle_reset_bus(card.as_mut(), PciConfigAccessType::Type1, bus);
+        }
     }
 
     /// Forward a configuration space read to the connected device.
@@ -733,12 +905,21 @@ impl PcieDownstreamPort {
             .find_map(|cap| cap.as_pci_express())
             .is_some_and(|pcie| pcie.ari_forwarding_enable());
 
+        let slot_power_off = self.slot_power_off();
+
         // If there is no device connected to the port, then we should return all-1s.
         let Some((_, device)) = &mut self.link else {
             tracing::trace!("no device connected to port");
             value.set(!0);
             return IoResult::Ok;
         };
+
+        // An unpowered card answers nothing; see `slot_power_off`.
+        if slot_power_off {
+            tracing::trace!("config read below a powered-off slot");
+            value.set(!0);
+            return IoResult::Ok;
+        }
 
         // Determine how to route the request. If the target bus is this port's secondary
         // bus, the Type 1 access must be turned into a Type 0 access to the connected
@@ -805,11 +986,19 @@ impl PcieDownstreamPort {
             .find_map(|cap| cap.as_pci_express())
             .is_some_and(|pcie| pcie.ari_forwarding_enable());
 
+        let slot_power_off = self.slot_power_off();
+
         // If there is no device connected to the port, then we should just drop the access.
         let Some((_, device)) = &mut self.link else {
             tracelimit::warn_ratelimited!("no device connected to port");
             return IoResult::Ok;
         };
+
+        // An unpowered card takes no write; see `slot_power_off`.
+        if slot_power_off {
+            tracing::trace!("config write below a powered-off slot dropped");
+            return IoResult::Ok;
+        }
 
         // Determine how to route the request. If the target bus is this port's secondary
         // bus, the Type 1 access must be turned into a Type 0 access to the connected
@@ -2086,5 +2275,550 @@ mod tests {
         guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_OFF | PWR_OFF);
         assert_eq!(poll_ready(&mut retry), Some(true));
         port.hotplug_remove_device(true).unwrap();
+    }
+
+    // --- Slot power reaches the card ---
+
+    /// Vendor/Device ID of the recording card's functions.
+    const CARD_ID: u32 = 0x07b0_15ad;
+    /// Offset of function 0's only capability, MSI-X, in the default card.
+    const CARD_MSIX_CAP: u16 = 0x40;
+    /// Command/Status of a function the guest has set up: memory decode and bus mastering on.
+    const CARD_COMMAND_ON: u32 = 0x0010_0006;
+    /// Byte-enable masks of the two halves of a dword, as `valid_mask` reports them.
+    const LOW_HALF: u32 = 0x0000_ffff;
+    const HIGH_HALF: u32 = 0xffff_0000;
+
+    /// One write a card was sent: function, byte offset, written-bit mask, value.
+    type CardWrite = (u8, u16, u32, u32);
+
+    /// A card answering a fixed configuration space per function and recording each write
+    /// it is sent. A function missing from `functions` does not exist (reads all-ones); an
+    /// offset missing from a present function reads zero.
+    struct RecordingCard {
+        functions: Vec<(u8, Vec<(u16, u32)>)>,
+        writes: Arc<Mutex<Vec<CardWrite>>>,
+    }
+
+    impl RecordingCard {
+        /// Single function, memory decode and bus mastering on, MSI-X enabled.
+        fn single_function(writes: Arc<Mutex<Vec<CardWrite>>>) -> Self {
+            Self {
+                functions: vec![(
+                    0,
+                    vec![
+                        (0x00, CARD_ID),
+                        (0x04, CARD_COMMAND_ON),
+                        (0x34, u32::from(CARD_MSIX_CAP)),
+                        (CARD_MSIX_CAP, 0x8000_0011),
+                    ],
+                )],
+                writes,
+            }
+        }
+
+        fn read(&self, function: u8, offset: u16) -> u32 {
+            let Some((_, space)) = self.functions.iter().find(|(f, _)| *f == function) else {
+                return !0;
+            };
+            space
+                .iter()
+                .find(|(o, _)| *o == offset)
+                .map_or(0, |(_, value)| *value)
+        }
+    }
+
+    impl GenericPciBusDevice for RecordingCard {
+        fn pci_cfg_read(
+            &mut self,
+            offset: u16,
+            mut value: ByteEnabledDwordRead<'_>,
+        ) -> Option<IoResult> {
+            value.set(self.read(0, offset));
+            Some(IoResult::Ok)
+        }
+
+        fn pci_cfg_write(&mut self, offset: u16, value: ByteEnabledDwordWrite) -> Option<IoResult> {
+            self.writes
+                .lock()
+                .push((0, offset, value.valid_mask(), value.merge(0)));
+            Some(IoResult::Ok)
+        }
+
+        fn pci_cfg_read_with_routing(
+            &mut self,
+            access_type: PciConfigAccessType,
+            address: PciConfigAddress,
+            mut value: ByteEnabledDwordRead<'_>,
+        ) -> Option<IoResult> {
+            assert!(matches!(access_type, PciConfigAccessType::Type0));
+            value.set(self.read(address.devfn, address.byte_offset()));
+            Some(IoResult::Ok)
+        }
+
+        fn pci_cfg_write_with_routing(
+            &mut self,
+            access_type: PciConfigAccessType,
+            address: PciConfigAddress,
+            value: ByteEnabledDwordWrite,
+        ) -> Option<IoResult> {
+            assert!(matches!(access_type, PciConfigAccessType::Type0));
+            self.writes.lock().push((
+                address.devfn,
+                address.byte_offset(),
+                value.valid_mask(),
+                value.merge(0),
+            ));
+            Some(IoResult::Ok)
+        }
+    }
+
+    /// An attention-button port on secondary bus 1 whose slot the guest has powered off,
+    /// as it stands after a removal.
+    fn attention_port_powered_off() -> (
+        PcieDownstreamPort,
+        pci_core::test_helpers::TestPciInterruptController,
+    ) {
+        let (mut port, controller) = attention_port();
+        port.cfg_space.write_u32(0x18, (1u32 << 16) | (1u32 << 8));
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_OFF | PWR_IND_OFF);
+        (port, controller)
+    }
+
+    /// Play the guest through powering a hot-added card on, as Linux does after the button
+    /// press it gets for a card in a powered-off attention slot, and clear the write log.
+    fn power_on_hot_added_card(
+        port: &mut PcieDownstreamPort,
+        controller: &pci_core::test_helpers::TestPciInterruptController,
+        writes: &Mutex<Vec<CardWrite>>,
+    ) {
+        guest_slot_write(port, LINUX_NOTIFY | PWR_IND_ON | ABP | PDC | DLLSC);
+        guest_slot_write(port, LINUX_NOTIFY | PWR_IND_ON | DLLSC);
+        msi_count(controller);
+        writes.lock().clear();
+    }
+
+    /// An attention-button port on secondary bus 1 with `card` hot-added and powered on,
+    /// the write log cleared.
+    fn attention_port_with_card(
+        card: RecordingCard,
+    ) -> (
+        PcieDownstreamPort,
+        pci_core::test_helpers::TestPciInterruptController,
+    ) {
+        let writes = Arc::clone(&card.writes);
+        let (mut port, controller) = attention_port_powered_off();
+        port.hotplug_add_device("card", Box::new(card)).unwrap();
+        power_on_hot_added_card(&mut port, &controller, &writes);
+        (port, controller)
+    }
+
+    /// [`attention_port_with_card`] with the single-function card.
+    fn attention_port_with_recording_card() -> (
+        PcieDownstreamPort,
+        pci_core::test_helpers::TestPciInterruptController,
+        Arc<Mutex<Vec<CardWrite>>>,
+    ) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (port, controller) =
+            attention_port_with_card(RecordingCard::single_function(Arc::clone(&writes)));
+        (port, controller, writes)
+    }
+
+    fn card_read(port: &mut PcieDownstreamPort, offset: u16) -> u32 {
+        bus_read(port, 1, offset)
+    }
+
+    /// A config read of function 0 on `bus` through the port.
+    fn bus_read(port: &mut PcieDownstreamPort, bus: u8, offset: u16) -> u32 {
+        let mut value = 0;
+        let addr = PciConfigAddress::new(bus, 0, offset / 4).unwrap();
+        let result = port.forward_cfg_read_with_routing(
+            addr,
+            ByteEnabledDwordRead::with_all_bytes_enabled(&mut value),
+        );
+        assert!(matches!(result, IoResult::Ok));
+        value
+    }
+
+    #[test]
+    fn config_reads_below_a_powered_off_slot_return_all_ones() {
+        let (mut port, _controller, writes) = attention_port_with_recording_card();
+        assert_eq!(card_read(&mut port, 0), CARD_ID);
+
+        // Windows powers the slot off with the indicator still on and turns the indicator
+        // off one to three seconds later; only then is the card detached.
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON | PWR_OFF);
+        assert!(port.link.is_some(), "power off is not the detach");
+        assert_eq!(
+            card_read(&mut port, 0),
+            !0,
+            "an unpowered card answers no config read"
+        );
+        writes.lock().clear();
+        let result = port.forward_cfg_write_with_routing(
+            PciConfigAddress::new(1, 0, 1).unwrap(),
+            ByteEnabledDwordWrite::with_all_bytes_enabled(0x6),
+        );
+        assert!(matches!(result, IoResult::Ok));
+        assert!(writes.lock().is_empty(), "nor takes a config write");
+
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON);
+        assert_eq!(card_read(&mut port, 0), CARD_ID, "power on brings it back");
+    }
+
+    #[test]
+    fn powering_the_slot_off_turns_off_the_cards_decode_and_msi() {
+        let (mut port, _controller, writes) = attention_port_with_recording_card();
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON | PWR_OFF);
+        let sent = writes.lock().clone();
+        assert!(
+            sent.contains(&(0, 0x04, LOW_HALF, 0)),
+            "Command: memory/IO decode and bus mastering off: {sent:x?}"
+        );
+        assert!(
+            sent.contains(&(0, CARD_MSIX_CAP, HIGH_HALF, 0)),
+            "MSI-X Enable off: {sent:x?}"
+        );
+
+        writes.lock().clear();
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_OFF | PWR_OFF | DLLSC);
+        assert!(
+            writes.lock().is_empty(),
+            "a slot write that leaves power off sends the card nothing"
+        );
+    }
+
+    #[test]
+    fn powering_the_slot_on_leaves_the_card_as_it_comes_out_of_reset() {
+        let (mut port, _controller, writes) = attention_port_with_recording_card();
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON | PWR_OFF);
+        writes.lock().clear();
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON);
+        let sent = writes.lock().clone();
+        assert!(sent.contains(&(0, 0x04, LOW_HALF, 0)), "{sent:x?}");
+        assert!(
+            sent.contains(&(0, CARD_MSIX_CAP, HIGH_HALF, 0)),
+            "{sent:x?}"
+        );
+    }
+
+    #[test]
+    fn a_card_hot_added_into_a_powered_off_slot_answers_only_once_powered() {
+        // A card plugged into a slot with Power Controller Control set starts gated.
+        let (mut port, controller) = attention_port_powered_off();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        port.hotplug_add_device(
+            "card",
+            Box::new(RecordingCard::single_function(Arc::clone(&writes))),
+        )
+        .unwrap();
+        assert_eq!(card_read(&mut port, 0), !0);
+        assert!(writes.lock().is_empty(), "plugging sends the card nothing");
+        power_on_hot_added_card(&mut port, &controller, &writes);
+        assert_eq!(card_read(&mut port, 0), CARD_ID);
+    }
+
+    #[test]
+    fn a_vm_saved_with_the_slot_off_restores_with_the_card_gated() {
+        let (mut saved_port, _controller, _writes) = attention_port_with_recording_card();
+        guest_slot_write(&mut saved_port, LINUX_NOTIFY | PWR_IND_ON | PWR_OFF);
+        let saved = saved_port.cfg_space.save().expect("save should succeed");
+
+        // The restore target starts with the slot powered, as a freshly built VM does.
+        let (mut port, _controller, writes) = attention_port_with_recording_card();
+        assert_eq!(card_read(&mut port, 0), CARD_ID);
+        port.cfg_space
+            .restore(saved)
+            .expect("restore should succeed");
+        assert_eq!(card_read(&mut port, 0), !0, "the gate comes back with PCC");
+        assert!(
+            writes.lock().is_empty(),
+            "restore sends the card nothing: its own saved state carries Command and MSI"
+        );
+    }
+
+    #[test]
+    fn power_off_reaches_every_present_function_and_both_interrupt_capabilities() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let card = RecordingCard {
+            functions: vec![
+                (
+                    0,
+                    vec![
+                        (0x00, CARD_ID),
+                        (0x04, CARD_COMMAND_ON),
+                        // Multi-function (Header Type bit 7).
+                        (0x0c, 0x0080_0000),
+                        (0x34, 0x50),
+                        // MSI, then a vendor-specific capability, then MSI-X.
+                        (0x50, 0x0081_6005),
+                        (0x60, 0x0000_7009),
+                        (0x70, 0x8000_0011),
+                    ],
+                ),
+                // Function 1 is absent.
+                (
+                    2,
+                    vec![
+                        (0x00, CARD_ID),
+                        (0x04, CARD_COMMAND_ON),
+                        (0x34, 0x40),
+                        (0x40, 0x0001_0005),
+                    ],
+                ),
+            ],
+            writes: Arc::clone(&writes),
+        };
+        let (mut port, _controller) = attention_port_with_card(card);
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON | PWR_OFF);
+        let mut sent = writes.lock().clone();
+        sent.sort();
+        assert_eq!(
+            sent,
+            [
+                (0, 0x04, LOW_HALF, 0),
+                (0, 0x50, HIGH_HALF, 0),
+                (0, 0x70, HIGH_HALF, 0),
+                (2, 0x04, LOW_HALF, 0),
+                (2, 0x40, HIGH_HALF, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn power_off_reaches_ari_functions_above_7() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let function = |extra: Vec<(u16, u32)>| {
+            let mut space = vec![
+                (0x00, CARD_ID),
+                (0x04, CARD_COMMAND_ON),
+                (0x34, u32::from(CARD_MSIX_CAP)),
+                (CARD_MSIX_CAP, 0x8000_0011),
+            ];
+            space.extend(extra);
+            space
+        };
+        // An ARI device: functions 0, 8 and 10, the last two out of reach of device numbers
+        // and the Multi-Function bit.
+        let card = RecordingCard {
+            functions: vec![
+                (0, function(vec![(0x0c, 0x0080_0000)])),
+                (8, function(vec![])),
+                (10, function(vec![])),
+            ],
+            writes: Arc::clone(&writes),
+        };
+        let (mut port, _controller) = attention_port_with_card(card);
+        // ARI Forwarding Enable in Device Control 2, as the guest sets it for an ARI device.
+        let result = port.cfg_write(
+            PciConfigAddress::new(0, 0, 0x68 / 4).unwrap(),
+            ByteEnabledDwordWrite::with_all_bytes_enabled(0x20),
+        );
+        assert!(matches!(result, IoResult::Ok));
+        writes.lock().clear();
+
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON | PWR_OFF);
+        let mut sent = writes.lock().clone();
+        sent.sort();
+        assert_eq!(
+            sent,
+            [
+                (0, 0x04, LOW_HALF, 0),
+                (0, CARD_MSIX_CAP, HIGH_HALF, 0),
+                (8, 0x04, LOW_HALF, 0),
+                (8, CARD_MSIX_CAP, HIGH_HALF, 0),
+                (10, 0x04, LOW_HALF, 0),
+                (10, CARD_MSIX_CAP, HIGH_HALF, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_looping_capability_list_is_walked_a_bounded_number_of_times() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let card = RecordingCard {
+            functions: vec![(
+                0,
+                vec![
+                    (0x00, CARD_ID),
+                    (0x34, 0x40),
+                    // An MSI capability whose next pointer names itself.
+                    (0x40, 0x0000_4005),
+                ],
+            )],
+            writes: Arc::clone(&writes),
+        };
+        let (mut port, _controller) = attention_port_with_card(card);
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON | PWR_OFF);
+        let msi_writes = writes
+            .lock()
+            .iter()
+            .filter(|(_, offset, _, _)| *offset == 0x40)
+            .count();
+        assert_eq!(msi_writes, 48);
+    }
+
+    /// Attaches a [`crate::switch::GenericPcieSwitch`] to a port as its card.
+    struct SwitchCard(crate::switch::GenericPcieSwitch);
+
+    impl GenericPciBusDevice for SwitchCard {
+        fn pci_cfg_read(
+            &mut self,
+            offset: u16,
+            value: ByteEnabledDwordRead<'_>,
+        ) -> Option<IoResult> {
+            Some(chipset_device::pci::PciConfigSpace::pci_cfg_read(
+                &mut self.0,
+                offset,
+                value,
+            ))
+        }
+
+        fn pci_cfg_write(&mut self, offset: u16, value: ByteEnabledDwordWrite) -> Option<IoResult> {
+            Some(chipset_device::pci::PciConfigSpace::pci_cfg_write(
+                &mut self.0,
+                offset,
+                value,
+            ))
+        }
+
+        fn pci_cfg_read_with_routing(
+            &mut self,
+            access_type: PciConfigAccessType,
+            address: PciConfigAddress,
+            value: ByteEnabledDwordRead<'_>,
+        ) -> Option<IoResult> {
+            Some(
+                chipset_device::pci::PciConfigSpace::pci_cfg_read_with_routing(
+                    &mut self.0,
+                    access_type,
+                    address,
+                    value,
+                ),
+            )
+        }
+
+        fn pci_cfg_write_with_routing(
+            &mut self,
+            access_type: PciConfigAccessType,
+            address: PciConfigAddress,
+            value: ByteEnabledDwordWrite,
+        ) -> Option<IoResult> {
+            Some(
+                chipset_device::pci::PciConfigSpace::pci_cfg_write_with_routing(
+                    &mut self.0,
+                    access_type,
+                    address,
+                    value,
+                ),
+            )
+        }
+    }
+
+    /// An attention-button port, powered on, with a switch behind it whose downstream port
+    /// `n` holds a single-function card recording into `writes[n]`. The guest has numbered
+    /// the buses: the port's secondary bus 1 holds the switch's upstream port, bus 2 its
+    /// downstream ports, and bus 3 + `n` the card behind downstream port `n`.
+    fn attention_port_with_switch(
+        writes: &[Arc<Mutex<Vec<CardWrite>>>],
+    ) -> (
+        PcieDownstreamPort,
+        pci_core::test_helpers::TestPciInterruptController,
+    ) {
+        let count = writes.len() as u8;
+        let mut switch =
+            crate::switch::GenericPcieSwitch::new(crate::switch::GenericPcieSwitchDefinition {
+                name: "sw".into(),
+                downstream_ports: (0..count)
+                    .map(|n| GenericPciePortDefinition {
+                        name: format!("sw-dsp{n}").into(),
+                        devfn: Some(n << 3),
+                        hotplug: false,
+                        settings: PciePortSettings::default(),
+                    })
+                    .collect(),
+                msi_target: MsiTarget::disconnected(),
+            })
+            .unwrap();
+        for (n, writes) in (0..count).zip(writes) {
+            switch
+                .add_pcie_device(
+                    n << 3,
+                    "endpoint",
+                    Box::new(RecordingCard::single_function(Arc::clone(writes))),
+                )
+                .unwrap();
+        }
+
+        let last_bus = 2 + u32::from(count);
+        let (mut port, controller) = attention_port_powered_off();
+        port.cfg_space.write_u32(0x18, (last_bus << 16) | (1 << 8));
+        port.hotplug_add_device("switch", Box::new(SwitchCard(switch)))
+            .unwrap();
+        power_on_hot_added_card(&mut port, &controller, &writes[0]);
+
+        let mut bus_write = |bus: u8, devfn: u8, value: u32| {
+            let result = port.forward_cfg_write_with_routing(
+                PciConfigAddress::new(bus, devfn, 0x18 / 4).unwrap(),
+                ByteEnabledDwordWrite::with_all_bytes_enabled(value),
+            );
+            assert!(matches!(result, IoResult::Ok));
+        };
+        bus_write(1, 0, (last_bus << 16) | (2 << 8) | 1);
+        for n in 0..count {
+            let bus = 3 + u32::from(n);
+            bus_write(2, n << 3, (bus << 16) | (bus << 8) | 2);
+        }
+        for (n, writes) in (0..count).zip(writes) {
+            assert_eq!(
+                bus_read(&mut port, 3 + n, 0),
+                CARD_ID,
+                "card {n} is reachable behind the switch"
+            );
+            writes.lock().clear();
+        }
+        (port, controller)
+    }
+
+    fn assert_card_reset(writes: &Mutex<Vec<CardWrite>>, what: &str) {
+        let sent = writes.lock().clone();
+        assert!(
+            sent.contains(&(0, 0x04, LOW_HALF, 0)),
+            "Command off on {what}: {sent:x?}"
+        );
+        assert!(
+            sent.contains(&(0, CARD_MSIX_CAP, HIGH_HALF, 0)),
+            "MSI-X Enable off on {what}: {sent:x?}"
+        );
+    }
+
+    #[test]
+    fn powering_the_slot_off_turns_off_an_endpoint_behind_a_switch() {
+        let writes = [Arc::new(Mutex::new(Vec::new()))];
+        let (mut port, _controller) = attention_port_with_switch(&writes);
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON | PWR_OFF);
+        assert_eq!(
+            bus_read(&mut port, 3, 0),
+            !0,
+            "the card behind the switch is gated"
+        );
+        assert_card_reset(&writes[0], "the card behind the switch");
+
+        writes[0].lock().clear();
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON);
+        assert_card_reset(&writes[0], "the card behind the switch at power on");
+    }
+
+    #[test]
+    fn powering_the_slot_off_turns_off_every_endpoint_behind_a_switch() {
+        let writes = [
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        ];
+        let (mut port, _controller) = attention_port_with_switch(&writes);
+        guest_slot_write(&mut port, LINUX_NOTIFY | PWR_IND_ON | PWR_OFF);
+        assert_card_reset(&writes[0], "the card behind downstream port 0");
+        assert_card_reset(&writes[1], "the card behind downstream port 1");
     }
 }
