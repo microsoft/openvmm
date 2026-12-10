@@ -78,6 +78,8 @@ const DEFAULT_MEMORY_SIZE: u64 = 1024 * 1024 * 1024;
 pub struct MemoryCli {
     /// Guest RAM size. Defaults to [`DEFAULT_MEMORY_SIZE`] when unset.
     pub size: Option<vmm_cli::MemorySize>,
+    /// Maximum total guest RAM, including the startup size.
+    pub max: Option<vmm_cli::MemorySize>,
     /// Whether shared file-backed memory was explicitly requested (tri-state:
     /// unset / `on` / `off`).
     #[kv(flag)]
@@ -101,6 +103,11 @@ pub struct MemoryCli {
 impl MemoryCli {
     /// Validate cross-field constraints shared by `--memory` and `--numa`.
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max
+                .is_none_or(|max| max.0 >= self.size.map_or(DEFAULT_MEMORY_SIZE, |size| size.0)),
+            "memory max must be at least size"
+        );
         if self.hugepage_size.is_some() && !self.hugepages {
             anyhow::bail!("hugepage_size requires hugepages=on");
         }
@@ -179,6 +186,7 @@ Size suffixes accept K, M, G, and T, optionally followed by B.
 
 Options:
     size=<SIZE>              guest RAM size, default 1GB
+    max=<SIZE>               total RAM limit; capacity above size uses virtio-mem
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark guest RAM as THP-eligible (Linux), default on
@@ -209,6 +217,7 @@ Syntax: key=value[,key=value...]
 
 Options:
     size=<SIZE>              RAM for this node (required)
+    max=<SIZE>               total RAM limit for this node; defaults to size
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark node RAM as THP-eligible (Linux), default on
@@ -1563,6 +1572,16 @@ impl Options {
     /// vs. legacy RAM, etc.) are enforced by the membacking builder at VM
     /// build time; those are not duplicated here.
     pub fn validate_memory_options(&self) -> anyhow::Result<()> {
+        if self.memory_backing_file().is_some() || self.restore_snapshot.is_some() {
+            anyhow::ensure!(
+                !std::iter::once(&self.memory)
+                    .chain(self.numa.iter().flatten().map(|n| &n.memory))
+                    .any(|m| m.max.is_some_and(
+                        |max| max.0 > m.size.map_or(DEFAULT_MEMORY_SIZE, |size| size.0)
+                    )),
+                "memory growth does not support existing RAM files or restore"
+            );
+        }
         if self.memory.file.is_some() && self.deprecated_memory_backing_file.is_some() {
             anyhow::bail!("--memory file=... conflicts with --memory-backing-file");
         }
@@ -5890,6 +5909,24 @@ mod tests {
 
     #[test]
     fn test_memory_config_key_value() {
+        assert_eq!(
+            parse_numa_node("size=0,max=1G,vps=[]")
+                .unwrap()
+                .memory
+                .max
+                .unwrap()
+                .0,
+            1 << 30
+        );
+        assert_eq!(
+            parse_memory_config("size=1G,max=2G")
+                .unwrap()
+                .max
+                .unwrap()
+                .0,
+            2 << 30
+        );
+        assert!(parse_memory_config("size=2G,max=1G").is_err());
         assert_eq!(
             parse_memory_config("size=2G,shared=off,prefetch=on,thp=on").unwrap(),
             MemoryCli {

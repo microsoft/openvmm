@@ -23,16 +23,13 @@ fn ram_range(base: u64) -> MemoryRange {
 }
 
 fn ram_control(manager: &GuestMemoryManager, base: u64) -> Arc<dyn RamControl> {
-    use vm_resource::ResolveResource;
-    use vm_resource::kind::RamControlHandle;
-
-    membacking::DynamicRamResolver::new(
-        manager.dynamic_ram().unwrap().clone(),
-        vec![(ram_range(base), BLOCK)],
+    Arc::new(
+        manager
+            .dynamic_ram()
+            .unwrap()
+            .window_control(ram_range(base), BLOCK)
+            .unwrap(),
     )
-    .resolve(RamControlHandle { base }, ())
-    .unwrap()
-    .0
 }
 
 async fn build(driver: &DefaultDriver, target: u64) -> (GuestMemoryManager, GuestMemory, Device) {
@@ -413,14 +410,27 @@ async fn plugged_size_versions_pci_reads_and_requests_without_interrupts(driver:
 async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
     use virtio::resolve::VirtioResolveInput;
     use virtio_resources::mem::VirtioMemHandle;
-    use vm_resource::{IntoResource, ResourceResolver, kind::RamControlHandle};
+    use vm_resource::kind::RamControlHandleKind;
+    use vm_resource::{IntoResource, PlatformResource, ResolveResource, ResourceResolver};
+    use vmcore::ram_control::ResolvedRamControl;
+
+    struct TestRamResolver(Arc<dyn RamControl>);
+
+    impl ResolveResource<RamControlHandleKind, PlatformResource> for TestRamResolver {
+        type Output = ResolvedRamControl;
+        type Error = std::convert::Infallible;
+
+        fn resolve(&self, _: PlatformResource, (): ()) -> Result<Self::Output, Self::Error> {
+            Ok(ResolvedRamControl(self.0.clone()))
+        }
+    }
 
     let (manager, _memory, _device) = build(&driver, BLOCK).await;
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
     let control = VirtioDeviceControl::new();
     let resource = || {
         VirtioMemHandle {
-            memory: RamControlHandle { base: BASE }.into_resource(),
+            memory: PlatformResource.into_resource(),
             proximity_domain: Some(3),
             max_plugged_size: CAPACITY,
             requested_size: BLOCK,
@@ -441,28 +451,7 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
             .await
             .is_err()
     );
-    resolver.add_resolver(membacking::DynamicRamResolver::new(
-        manager.dynamic_ram().unwrap().clone(),
-        vec![(ram_range(BASE), BLOCK)],
-    ));
-    assert!(
-        resolver
-            .resolve(
-                VirtioMemHandle {
-                    memory: RamControlHandle { base: BASE + BLOCK }.into_resource(),
-                    proximity_domain: None,
-                    max_plugged_size: CAPACITY,
-                    requested_size: 0,
-                }
-                .into_resource(),
-                VirtioResolveInput {
-                    driver_source: &source,
-                    control: &control,
-                }
-            )
-            .await
-            .is_err()
-    );
+    resolver.add_resolver(TestRamResolver(ram_control(&manager, BASE)));
     let mut device = resolver
         .resolve(
             resource(),
@@ -1100,7 +1089,9 @@ async fn backing_failure_reports_error_and_preserves_last_config_snapshot(driver
     .unwrap();
     let control = virtio::RemoteDeviceControl::new(device.config.policy.lock().control.clone());
     assert_eq!(config_u64(&mut device, 40).await, BLOCK);
-    assert!(device.config.policy.lock().failed.is_some());
+    let error = device.set_requested_size(0).unwrap_err().to_string();
+    assert!(error.contains("recreate the VM"));
+    assert!(error.contains("test backing failure"));
     assert!(matches!(
         control_request(&control),
         std::task::Poll::Ready(virtio::DeviceControlRequest::NeedsReset)

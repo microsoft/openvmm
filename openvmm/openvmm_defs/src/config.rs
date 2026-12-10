@@ -17,8 +17,10 @@ use net_backend_resources::mac_address::MacAddress;
 use openvmm_pcat_locator::RomFileLocation;
 use std::fs::File;
 use tpm_resources::TpmVersion;
+use vm_resource::IntoResource;
 use vm_resource::Resource;
 use vm_resource::kind::PciDeviceHandleKind;
+use vm_resource::kind::RamControlHandleKind;
 use vm_resource::kind::VirtioDeviceHandle;
 use vm_resource::kind::VmbusDeviceHandleKind;
 use vmgs_resources::VmgsResource;
@@ -497,6 +499,45 @@ pub enum ArchTopologyConfig {
     Aarch64(Aarch64TopologyConfig),
 }
 
+/// An OpenVMM dynamic RAM window declared before guest address placement.
+#[derive(MeshPayload)]
+pub struct NumaRamControlHandle {
+    /// Guest NUMA node index in [`NumaTopology::nodes`].
+    pub vnode: u32,
+}
+
+impl vm_resource::ResourceId<RamControlHandleKind> for NumaRamControlHandle {
+    const ID: &'static str = "numa-ram";
+}
+
+impl Config {
+    pub(crate) fn add_virtio_mem_devices(&mut self) -> anyhow::Result<()> {
+        let acpi = matches!(
+            self.load_mode,
+            LoadMode::Linux {
+                boot_mode: LinuxDirectBootMode::Acpi,
+                ..
+            } | LoadMode::Uefi { .. }
+        );
+        for growth in self.numa.memory_growth() {
+            let (node, max_plugged_size) = growth?;
+            let node = u16::try_from(node)
+                .map_err(|_| anyhow::anyhow!("virtio-mem proximity domain exceeds 16 bits"))?;
+            self.virtio_devices.push((
+                VirtioBus::Mmio,
+                virtio_resources::mem::VirtioMemHandle {
+                    memory: NumaRamControlHandle { vnode: node.into() }.into_resource(),
+                    proximity_domain: acpi.then_some(node),
+                    max_plugged_size,
+                    requested_size: 0,
+                }
+                .into_resource(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Per-node memory allocation configuration.
 #[derive(Debug, Clone, Copy, MeshPayload)]
 pub struct MemoryConfig {
@@ -509,6 +550,8 @@ pub struct MemoryConfig {
     /// Host physical NUMA node to bind this allocation to (Linux:
     /// `mbind(MPOL_BIND)`). `None` means OS default placement.
     pub host_numa_node: Option<u32>,
+    /// Maximum total RAM for this node. None keeps its startup size fixed.
+    pub max_mem_size: Option<u64>,
 }
 
 /// Virtual NUMA topology for the VM.
@@ -519,6 +562,24 @@ pub struct NumaTopology {
     /// Inter-node distances for the SLIT. If empty, defaults are used
     /// (10 for self, 20 for cross-node).
     pub distances: Vec<NumaDistance>,
+}
+
+impl NumaTopology {
+    /// Guest NUMA nodes with memory headroom, paired with the number of
+    /// additional bytes they can take.
+    pub fn memory_growth(&self) -> impl Iterator<Item = anyhow::Result<(usize, u64)>> + '_ {
+        self.nodes.iter().enumerate().filter_map(|(node, config)| {
+            let memory = config.mem?;
+            let max = memory.max_mem_size?;
+            match max.checked_sub(memory.mem_size) {
+                Some(0) => None,
+                Some(headroom) => Some(Ok((node, headroom))),
+                None => Some(Err(anyhow::anyhow!(
+                    "node {node}: maximum RAM is below startup RAM"
+                ))),
+            }
+        })
+    }
 }
 
 /// A single virtual NUMA node.

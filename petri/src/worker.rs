@@ -31,14 +31,14 @@ impl Worker {
         let (vm_rpc, rpc_recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
 
-        let params = VmWorkerParameters {
-            hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
+        let params = VmWorkerParameters::new(
+            openvmm_helpers::hypervisor::choose_hypervisor()?,
             cfg,
             saved_state,
-            guest_ram: shared_memory.map(GuestRamSource::MapShared),
-            rpc: rpc_recv,
-            notify: notify_send,
-        };
+            shared_memory.map(GuestRamSource::MapShared),
+            rpc_recv,
+            notify_send,
+        )?;
         let vm_worker = host.launch_worker(VM_WORKER, params).await?;
 
         Ok((
@@ -183,6 +183,14 @@ impl Worker {
         let mut inspection = inspect::inspect(path, &self.handle);
         inspection.resolve().await;
         inspection.results()
+    }
+
+    pub(crate) async fn inspect_update(
+        &self,
+        path: &str,
+        value: &str,
+    ) -> anyhow::Result<inspect::Value> {
+        Ok(inspect::update(path, value, &self.handle).await?)
     }
 
     pub(crate) async fn shutdown(mut self) -> anyhow::Result<()> {

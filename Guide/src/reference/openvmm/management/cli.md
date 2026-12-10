@@ -35,6 +35,11 @@ describes the source definitions.
   Supported keys:
   * `size=<SIZE>` - guest RAM size. Sizes accept `K`, `M`, `G`, and
     `T` suffixes, optionally followed by `B`.
+  * `max=<SIZE>` - maximum **total** RAM, including `size`. Defaults to
+    `size` (no hotplug device). A larger maximum creates a
+    [virtio-mem](../../devices/virtio/mem.md) window for the difference.
+    For example, `--memory size=2G,max=8G` boots with 2 GiB and can grow by
+    6 GiB. With `--numa`, the limit applies to that node only.
   * `shared[=on|off]` - use shared file-backed guest RAM. The default is
     `on`; `off` uses private anonymous memory.
   * `prefetch[=on|off]` - pre-populate guest RAM mappings up front.

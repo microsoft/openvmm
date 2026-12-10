@@ -26,6 +26,7 @@ serial_uart_resources.workspace = true
 smbios_defs.workspace = true
 tpm_resources.workspace = true
 virt.workspace = true
+virtio_resources.workspace = true
 vmm_core_defs.workspace = true
 
 guid.workspace = true

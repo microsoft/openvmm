@@ -216,6 +216,8 @@ message MemoryConfig {
     // Optional host file used to back guest memory. SaveVM requires
     // file-backed memory. Must not be set for RestoreVM.
     optional string backing_file_path = 10;
+    // Total memory limit in MiB, including memory_mb. Absent means fixed RAM.
+    optional uint64 max_memory_mb = 11;
 }
 
 message MemorySource {
@@ -667,6 +669,8 @@ message NodeMemoryConfig {
     // How RestoreVM uses the snapshot's memory. Defaults to shared-in-place.
     // Must not be set for CreateVM.
     optional MemorySource source = 8;
+    // Total memory limit for this node in MiB, including memory_mb.
+    optional uint64 max_memory_mb = 9;
 }
 
 // An inter-node distance entry for the ACPI SLIT.
