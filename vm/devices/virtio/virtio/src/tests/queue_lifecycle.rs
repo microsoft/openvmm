@@ -65,13 +65,30 @@ impl VirtioDevice for Device {
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
         let idx = usize::from(idx);
         self.running[idx] = false;
-        self.configured[idx].then(|| {
+        let state = self.configured[idx].then(|| {
             let progress = self.probe.progress.lock()[idx];
             QueueState {
                 avail_index: progress,
                 used_index: progress,
             }
-        })
+        });
+        self.configured[idx] = false;
+        state
+    }
+
+    async fn pause_queues(&mut self) -> Vec<Option<QueueState>> {
+        self.running.fill(false);
+        (0..2)
+            .map(|idx| {
+                self.configured[idx].then(|| {
+                    let progress = self.probe.progress.lock()[idx];
+                    QueueState {
+                        avail_index: progress,
+                        used_index: progress,
+                    }
+                })
+            })
+            .collect()
     }
 
     async fn reset(&mut self) {

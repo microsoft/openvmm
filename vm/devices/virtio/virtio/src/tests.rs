@@ -4925,6 +4925,48 @@ async fn split_queue_state_advances_on_pop(driver: DefaultDriver) {
 }
 
 #[async_test]
+async fn rewind_uncompleted_preserves_buffers_and_packed_wrap(driver: DefaultDriver) {
+    for packed in [false, true] {
+        let memory = VirtioTestMemoryAccess::new();
+        let mut guest = if packed {
+            VirtioTestGuest::new_packed(&driver, &memory, 1, 2, true)
+        } else {
+            VirtioTestGuest::new_split(&driver, &memory, 1, 2, true)
+        };
+        let mut queue = VirtioQueue::new(
+            guest.queue_features(),
+            guest.queue_params(0),
+            guest.mem(),
+            Interrupt::null(),
+            PolledWait::new(&driver, Event::new()).unwrap(),
+            None,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            guest.add_to_avail_queue(0);
+            let work = queue.try_next().unwrap().unwrap();
+            queue.complete(work, 16);
+            assert_eq!(guest.get_next_completed(0).unwrap().1, 16);
+        }
+        guest.add_to_avail_queue(0);
+        guest.add_to_avail_queue(0);
+        let first = queue.try_next().unwrap().unwrap();
+        let second = queue.try_next().unwrap().unwrap();
+        let ids = [first.descriptor_index(), second.descriptor_index()];
+        drop((first, second));
+        queue.rewind_uncompleted();
+        assert!(guest.get_next_completed(0).is_none());
+        for id in ids {
+            let work = queue.try_next().unwrap().unwrap();
+            assert_eq!(work.descriptor_index(), id);
+            queue.complete(work, 32);
+            assert_eq!(guest.get_next_completed(0).unwrap(), (id, 32));
+        }
+        assert!(queue.try_next().unwrap().is_none());
+    }
+}
+
+#[async_test]
 async fn split_queue_new_with_state_roundtrip(driver: DefaultDriver) {
     let test_mem = VirtioTestMemoryAccess::new();
     let guest = VirtioTestGuest::new_split(&driver, &test_mem, 1, 4, false);

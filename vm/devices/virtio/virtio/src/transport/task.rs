@@ -232,11 +232,8 @@ impl DeviceTask {
     }
 
     async fn stop(&mut self) -> Vec<Option<QueueState>> {
-        let mut states = vec![None; self.max_queues as usize];
-        for idx in 0..self.max_queues {
-            states[idx as usize] = self.device.stop_queue(idx).await;
-            self.started[usize::from(idx)] = false;
-        }
+        let states = self.device.pause_queues().await;
+        self.started.fill(false);
         states
     }
 

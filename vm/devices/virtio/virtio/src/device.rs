@@ -155,14 +155,31 @@ pub trait VirtioDevice: InspectMut + Send {
         async {}
     }
 
+    /// Pause all queues while retaining work for whole-device resume.
+    ///
+    /// Unlike a per-queue stop for reconfiguration, this need not release
+    /// backend ownership of accepted work. Devices with shared workers may
+    /// override this to retain their backend queues as well.
+    fn pause_queues(&mut self) -> impl Future<Output = Vec<Option<QueueState>>> + Send {
+        async {
+            let mut states = Vec::new();
+            for idx in 0..self.traits().max_queues {
+                states.push(self.stop_queue(idx).await);
+            }
+            states
+        }
+    }
+
     /// Stop a single queue and return its state.
     ///
     /// `idx` is in `0..DeviceTraits::max_queues`. The caller will never
     /// pass an index outside that range.
     ///
     /// Returns the queue's `QueueState` on completion, or `None` if the
-    /// queue has no progress to report. Keep configured queue resources for
-    /// the next start; reset releases the configuration.
+    /// queue has no progress to report. The caller configures it again before
+    /// starting after a per-queue stop. Replacement must preserve other queues'
+    /// configuration. Whole-device pause/resume uses [`Self::pause_queues`].
+    /// Reset releases retained configuration.
     ///
     /// This must be idempotent, including for configured queues that have not
     /// yet started. An unconfigured queue returns `None`. Transports rely on
@@ -240,6 +257,11 @@ pub trait DynVirtioDevice: InspectMut + Send {
 
     /// Activate a configured queue.
     fn start_queue(&mut self, idx: u16) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    /// Pause the whole device, retaining accepted work for resume.
+    fn pause_queues(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Vec<Option<QueueState>>> + Send + '_>>;
 
     /// Stop a single queue and return its state.
     fn stop_queue(
@@ -326,6 +348,12 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
 
     fn start_queue(&mut self, idx: u16) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(VirtioDevice::start_queue(self, idx))
+    }
+
+    fn pause_queues(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Vec<Option<QueueState>>> + Send + '_>> {
+        Box::pin(VirtioDevice::pause_queues(self))
     }
 
     fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {

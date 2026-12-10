@@ -254,6 +254,7 @@ enum QueuePairState {
         queue_size: u16,
         /// true if this is the RX queue (even index), false if TX (odd).
         is_rx: bool,
+        enabled: bool,
     },
     /// Both queues configured; the coordinator owns their retained workers.
     Configured,
@@ -329,7 +330,42 @@ impl VirtioDevice for Device {
                 !self.coordinator.is_running(),
                 "cannot reconfigure a running queue pair"
             );
-            self.clear_queues();
+            let (coordinator_state, coordinator) = self.coordinator.get_mut();
+            let coordinator = coordinator.expect("configured coordinator");
+            let worker = coordinator.workers[pair_idx].state_mut().unwrap();
+            anyhow::ensure!(
+                !worker.virtio_state.enabled[usize::from(!is_rx)],
+                "cannot reconfigure an enabled queue"
+            );
+            let mem = resources.guest_memory.clone();
+            let queue_size = resources.params.size;
+            let queue = VirtioQueue::new(
+                *features,
+                resources.params,
+                resources.guest_memory,
+                resources.notify,
+                PolledWait::new(&worker.driver, resources.event)?,
+                initial_state,
+            )?;
+            coordinator.release_queues(coordinator_state).await;
+            let worker = coordinator.workers[pair_idx].state_mut().unwrap();
+            if is_rx {
+                worker.virtio_state.rx_queue = queue;
+                worker.virtio_state.rx_queue_size = queue_size;
+                worker.virtio_state.rx_in_order = InOrderCompletion::new(queue_size);
+            } else {
+                worker.virtio_state.tx_queue = queue;
+                worker.virtio_state.tx_queue_size = queue_size;
+                worker.virtio_state.tx_in_order = InOrderCompletion::new(queue_size);
+            }
+            worker.active_state = ActiveState::new(
+                mem,
+                worker.virtio_state.rx_queue_size,
+                worker.virtio_state.tx_queue_size,
+            );
+            coordinator.restart_queues(coordinator_state).await?;
+            coordinator.restart = false;
+            return Ok(());
         }
         match &self.pairs[pair_idx] {
             QueuePairState::Empty => {
@@ -364,18 +400,34 @@ impl VirtioDevice for Device {
                     queue,
                     queue_size,
                     is_rx,
+                    enabled: false,
                 };
             }
             QueuePairState::HalfOpen {
                 driver,
                 is_rx: pending_is_rx,
+                enabled,
                 ..
             } => {
                 if *pending_is_rx == is_rx {
-                    anyhow::bail!(
-                        "duplicate {} queue for pair {pair_idx}",
-                        if is_rx { "RX" } else { "TX" }
-                    );
+                    anyhow::ensure!(!enabled, "cannot reconfigure an enabled queue");
+                    let queue_size = resources.params.size;
+                    let queue = VirtioQueue::new(
+                        *features,
+                        resources.params,
+                        resources.guest_memory,
+                        resources.notify,
+                        PolledWait::new(driver, resources.event)?,
+                        initial_state,
+                    )?;
+                    self.pairs[pair_idx] = QueuePairState::HalfOpen {
+                        driver: driver.clone(),
+                        queue,
+                        queue_size,
+                        is_rx,
+                        enabled: false,
+                    };
+                    return Ok(());
                 }
 
                 let guest_memory = resources.guest_memory.clone();
@@ -404,6 +456,7 @@ impl VirtioDevice for Device {
                     queue: pending_queue,
                     queue_size: pending_queue_size,
                     is_rx: pending_is_rx,
+                    enabled: pending_enabled,
                 } = prev
                 else {
                     unreachable!()
@@ -429,6 +482,11 @@ impl VirtioDevice for Device {
                     tx_queue_size,
                     rx_in_order: InOrderCompletion::new(rx_queue_size),
                     tx_in_order: InOrderCompletion::new(tx_queue_size),
+                    enabled: if pending_is_rx {
+                        [pending_enabled, false]
+                    } else {
+                        [false, pending_enabled]
+                    },
                 };
                 self.insert_worker(
                     virtio_state,
@@ -461,31 +519,63 @@ impl VirtioDevice for Device {
         Ok(())
     }
 
-    async fn start_queue(&mut self, _idx: u16) {
-        if self.coordinator.has_state() {
-            self.coordinator.start();
+    async fn start_queue(&mut self, idx: u16) {
+        let pair_idx = usize::from(idx / 2);
+        match &mut self.pairs[pair_idx] {
+            QueuePairState::HalfOpen { enabled, .. } => *enabled = true,
+            QueuePairState::Configured if !self.coordinator.is_running() => {
+                let coordinator = self.coordinator.state_mut().unwrap();
+                let worker = coordinator.workers[pair_idx].state_mut().unwrap();
+                worker.virtio_state.enabled[usize::from(idx % 2)] = true;
+                if worker.virtio_state.enabled.iter().all(|enabled| *enabled) {
+                    self.coordinator.start();
+                }
+            }
+            _ => {}
         }
+    }
+
+    async fn pause_queues(&mut self) -> Vec<Option<QueueState>> {
+        self.coordinator.stop().await;
+        if let Some(coordinator) = self.coordinator.state_mut() {
+            coordinator.stop_workers().await;
+        }
+        // Device-private pending packets are retained, not serialized.
+        vec![None; usize::from(self.traits().max_queues)]
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
         let pair_idx = (idx / 2) as usize;
 
         if pair_idx < self.pairs.len() {
-            if let QueuePairState::HalfOpen { is_rx, .. } = self.pairs[pair_idx] {
+            if let QueuePairState::HalfOpen {
+                is_rx,
+                enabled,
+                queue,
+                ..
+            } = &mut self.pairs[pair_idx]
+            {
                 let stopping_rx = idx.is_multiple_of(2);
-                if is_rx != stopping_rx {
+                if *is_rx != stopping_rx {
                     // The caller is stopping the queue that wasn't started;
                     // leave the pending half intact.
                     return None;
                 }
+                *enabled = false;
+                return Some(queue.queue_state());
             } else if matches!(self.pairs[pair_idx], QueuePairState::Configured) {
-                // Stop the coordinator (which stops all workers).
                 self.coordinator.stop().await;
-                if let Some(coordinator) = self.coordinator.state_mut() {
-                    for worker in &mut coordinator.workers {
-                        worker.stop().await;
-                    }
-                }
+                let (state, coordinator) = self.coordinator.get_mut();
+                let coordinator = coordinator.unwrap();
+                coordinator.stop_workers().await;
+                coordinator.release_queues(state).await;
+                let worker = coordinator.workers[pair_idx].state_mut().unwrap();
+                worker.virtio_state.enabled[usize::from(idx % 2)] = false;
+                return Some(if idx.is_multiple_of(2) {
+                    worker.virtio_state.rx_queue.queue_state()
+                } else {
+                    worker.virtio_state.tx_queue.queue_state()
+                });
             }
         }
 
@@ -801,6 +891,18 @@ impl AsyncRun<Coordinator> for CoordinatorState {
 }
 
 impl Coordinator {
+    async fn release_queues(&mut self, state: &mut CoordinatorState) {
+        for worker in &mut self.workers {
+            worker.task_mut().state = None;
+        }
+        state.endpoint.stop().await;
+        for worker in &mut self.workers {
+            if let Some(worker) = worker.state_mut() {
+                worker.settle_pending();
+            }
+        }
+    }
+
     async fn process(
         &mut self,
         stop: &mut StopTask<'_>,
@@ -900,6 +1002,8 @@ impl AsyncRun<Worker> for NetQueue {
 
 #[derive(Inspect)]
 struct VirtioState {
+    #[inspect(iter_by_index)]
+    enabled: [bool; 2],
     rx_queue: VirtioQueue,
     rx_queue_size: u16,
     tx_queue: VirtioQueue,
@@ -951,6 +1055,25 @@ struct Worker {
 }
 
 impl Worker {
+    fn settle_pending(&mut self) {
+        self.active_state.pending_rx_packets = VirtioWorkPool::new(
+            self.active_state.pending_rx_packets.mem().clone(),
+            self.virtio_state.rx_queue_size,
+        );
+        self.virtio_state.rx_in_order = InOrderCompletion::new(self.virtio_state.rx_queue_size);
+        self.virtio_state.rx_queue.rewind_uncompleted();
+        for packet in &mut self.active_state.pending_tx_packets {
+            if let Some(packet) = packet.take() {
+                self.virtio_state.tx_in_order.complete(
+                    &mut self.virtio_state.tx_queue,
+                    packet.completion,
+                    0,
+                );
+            }
+        }
+        self.active_state.data.tx_segments.clear();
+    }
+
     async fn process(
         &mut self,
         stop: &mut StopTask<'_>,

@@ -515,6 +515,38 @@ struct TestHarness {
 }
 
 impl TestHarness {
+    fn queue_resources(&self, idx: u16) -> QueueResources {
+        let (desc_addr, avail_addr, used_addr, event, interrupt) = match idx {
+            0 => (
+                RX_DESC_ADDR,
+                RX_AVAIL_ADDR,
+                RX_USED_ADDR,
+                &self.rx_event,
+                &self.rx_interrupt_event,
+            ),
+            1 => (
+                TX_DESC_ADDR,
+                TX_AVAIL_ADDR,
+                TX_USED_ADDR,
+                &self.tx_event,
+                &self.tx_interrupt_event,
+            ),
+            _ => unreachable!(),
+        };
+        QueueResources {
+            params: QueueParams {
+                size: QUEUE_SIZE,
+                enable: true,
+                desc_addr,
+                avail_addr,
+                used_addr,
+            },
+            notify: Interrupt::from_event(interrupt.clone()),
+            event: event.clone(),
+            guest_memory: self.mem.clone(),
+        }
+    }
+
     fn new(driver: &DefaultDriver) -> Self {
         Self::with_memory(driver, GuestMemory::allocate(TOTAL_MEM_SIZE))
     }
@@ -809,6 +841,136 @@ impl TestHarness {
 }
 
 // --- Tests ---
+
+#[async_test]
+async fn reconfiguring_rx_preserves_enabled_tx(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let queue = harness.enable_and_get_handle().await;
+    harness.post_tx_and_signal(0, 64);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    let state = harness.device.stop_queue(0).await.unwrap_or_default();
+    let mut invalid = harness.queue_resources(0);
+    invalid.params.size = 3;
+    assert!(
+        harness
+            .device
+            .configure_queue(0, invalid, &VirtioDeviceFeatures::new(), Some(state),)
+            .await
+            .is_err()
+    );
+    harness
+        .device
+        .configure_queue(
+            0,
+            harness.queue_resources(0),
+            &VirtioDeviceFeatures::new(),
+            Some(state),
+        )
+        .await
+        .unwrap();
+    harness.device.start_queue(0).await;
+    let mut queue = harness.wait_for_recreated_queue().await;
+    harness.post_tx_and_signal(2, 64);
+    assert_eq!(harness.wait_for_used().await.0, 2);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    harness.post_rx_buffer_and_signal(0, 128);
+    queue.wait_for_rx_pending().await;
+    queue.inject_rx_packet(&[0x42; 64]);
+    assert_eq!(harness.wait_for_rx_used().await, (0, 64 + NET_HEADER_SIZE));
+    harness.disable().await;
+}
+
+#[async_test]
+async fn half_configured_queue_can_be_replaced(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let features = VirtioDeviceFeatures::new();
+    for _ in 0..2 {
+        harness
+            .device
+            .configure_queue(0, harness.queue_resources(0), &features, None)
+            .await
+            .unwrap();
+        harness.device.start_queue(0).await;
+        harness.device.stop_queue(0).await;
+    }
+    harness
+        .device
+        .configure_queue(0, harness.queue_resources(0), &features, None)
+        .await
+        .unwrap();
+    harness.device.start_queue(0).await;
+    harness
+        .device
+        .configure_queue(1, harness.queue_resources(1), &features, None)
+        .await
+        .unwrap();
+    harness.device.start_queue(1).await;
+    let queue = harness.wait_for_recreated_queue().await;
+    harness.post_tx_and_signal(0, 64);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    harness.disable().await;
+}
+
+#[async_test]
+async fn pause_retains_backend_and_pending_tx(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let mut queue = harness.enable_and_get_handle().await;
+    queue.tx_avail_behavior.lock().sync = false;
+    harness.post_tx_and_signal(0, 64);
+    queue.wait_for_tx_avail().await;
+    harness.device.pause_queues().await;
+    queue.complete_tx(vec![TxId(0)]);
+    harness.device.start_queue(0).await;
+    harness.device.start_queue(1).await;
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    harness.disable().await;
+}
+
+#[async_test]
+async fn replacement_releases_pending_work_and_waits_for_both_enables(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let mut queue = harness.enable_and_get_handle().await;
+    queue.tx_avail_behavior.lock().sync = false;
+    harness.post_tx_and_signal(0, 64);
+    queue.wait_for_tx_avail().await;
+    harness.post_rx_buffer_and_signal(0, 128);
+    queue.wait_for_rx_pending().await;
+    let rx = harness.device.stop_queue(0).await.unwrap();
+    let tx = harness.device.stop_queue(1).await.unwrap();
+    assert_eq!(rx.avail_index, rx.used_index);
+    assert_eq!(tx.avail_index, tx.used_index);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert!(harness.try_read_rx_used().is_none());
+    for (idx, state) in [(0, rx), (1, tx)] {
+        harness
+            .device
+            .configure_queue(
+                idx,
+                harness.queue_resources(idx),
+                &VirtioDeviceFeatures::new(),
+                Some(state),
+            )
+            .await
+            .unwrap();
+        harness.device.start_queue(idx).await;
+        if idx == 0 {
+            assert!(!harness.device.coordinator.is_running());
+        }
+    }
+    // Both configurations prepare a backend; only the last one is activated.
+    let _ = harness.wait_for_recreated_queue().await;
+    let mut queue = harness.wait_for_recreated_queue().await;
+    queue.wait_for_rx_pending().await;
+    queue.inject_rx_packet(&[0x42; 64]);
+    assert_eq!(harness.wait_for_rx_used().await, (0, 64 + NET_HEADER_SIZE));
+    harness.post_tx_and_signal(2, 64);
+    assert_eq!(harness.wait_for_used().await.0, 2);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    harness.disable().await;
+}
 
 #[async_test]
 async fn endpoint_failure_is_reported_by_configuration(driver: DefaultDriver) {
