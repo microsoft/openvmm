@@ -1739,11 +1739,10 @@ impl ZoneEmulationDisk {
                     self.telemetry
                         .zero_filled_bytes
                         .fetch_add(zero_len as u64, Ordering::Relaxed);
-                    let zeroes = vec![0; zero_len];
                     segment
                         .subrange(zero_offset, zero_len)
                         .writer()
-                        .write(&zeroes)?;
+                        .zero(zero_len)?;
                 }
             }
 
@@ -1972,7 +1971,11 @@ impl ZoneEmulationDisk {
                         old_state: *state,
                     });
                     self.release_open_zone();
-                    state.condition = ZoneCondition::Closed;
+                    state.condition = if state.write_pointer == zone.start_lba {
+                        ZoneCondition::Empty
+                    } else {
+                        ZoneCondition::Closed
+                    };
                     return Ok(true);
                 }
             }

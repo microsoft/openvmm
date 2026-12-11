@@ -1408,7 +1408,8 @@ impl WorkerInner {
         let status = convert_srb_status_to_nt_status(result.srb_status);
         let mut payload = [0; 0x14];
         if let Some(sense) = result.sense_data {
-            if let Some(descriptor) = sense.descriptor_bytes() {
+            if sense.information().is_some() {
+                let descriptor = sense.descriptor_bytes();
                 payload.copy_from_slice(&descriptor);
                 tracing::trace!(
                     sense_info = ?payload,

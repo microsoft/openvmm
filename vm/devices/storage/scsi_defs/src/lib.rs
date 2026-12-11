@@ -667,20 +667,21 @@ impl SenseData {
         Some(u64::from_be_bytes(information))
     }
 
-    /// Encodes descriptor-format sense data with an Information descriptor.
-    pub fn descriptor_bytes(&self) -> Option<[u8; 20]> {
-        let information = self.information()?;
+    /// Encodes descriptor-format sense data.
+    pub fn descriptor_bytes(&self) -> [u8; 20] {
         let mut bytes = [0; 20];
         bytes[0] = SenseDataErrorCode::DESCRIPTOR_CURRENT.0;
         bytes[1] = self.header.sense_key.0 & 0x0f;
         bytes[2] = self.additional_sense_code.0;
         bytes[3] = self.additional_sense_code_qualifier;
-        bytes[7] = 12;
-        bytes[8] = 0;
-        bytes[9] = 10;
-        bytes[10] = 0x80;
-        bytes[12..20].copy_from_slice(&information.to_be_bytes());
-        Some(bytes)
+        if let Some(information) = self.information() {
+            bytes[7] = 12;
+            bytes[8] = 0;
+            bytes[9] = 10;
+            bytes[10] = 0x80;
+            bytes[12..20].copy_from_slice(&information.to_be_bytes());
+        }
+        bytes
     }
 }
 

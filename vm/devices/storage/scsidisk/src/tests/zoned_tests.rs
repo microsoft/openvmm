@@ -296,6 +296,17 @@ fn read_capacity16_request(allocation_length: u32) -> Request {
     request_from_bytes(cdb.as_bytes())
 }
 
+fn request_sense_request(descriptor_format: bool, allocation_length: u8) -> Request {
+    let cdb = scsi::CdbRequestSense {
+        operation_code: scsi::ScsiOp::REQUEST_SENSE,
+        desc: descriptor_format.into(),
+        reserved: [0; 2],
+        allocation_length,
+        control: 0,
+    };
+    request_from_bytes(cdb.as_bytes())
+}
+
 fn write16_request(start_lba: u64, sectors: u32) -> Request {
     let cdb = scsi::Cdb16 {
         operation_code: scsi::ScsiOp::WRITE16,
@@ -499,7 +510,7 @@ async fn zoned_disk_open_close_and_reset_transitions() {
             scsi::SERVICE_ACTION_OPEN_ZONE,
             scsi::ZONE_CONDITION_EXPLICITLY_OPENED,
         ),
-        (scsi::SERVICE_ACTION_CLOSE_ZONE, scsi::ZONE_CONDITION_CLOSED),
+        (scsi::SERVICE_ACTION_CLOSE_ZONE, scsi::ZONE_CONDITION_EMPTY),
         (
             scsi::SERVICE_ACTION_RESET_WRITE_POINTER,
             scsi::ZONE_CONDITION_EMPTY,
@@ -513,6 +524,33 @@ async fn zoned_disk_open_close_and_reset_transitions() {
             zone_descriptor(&disk, 1).await.condition >> scsi::ZONE_CONDITION_SHIFT,
             expected_condition
         );
+    }
+
+    #[async_test]
+    async fn zoned_disk_closes_partially_written_zone() {
+        let disk = new_zoned_disk_with(8192, 2);
+        let memory = GuestMemory::allocate(4096);
+        let range = OwnedRequestBuffers::linear(0, 4096, true);
+        memory.write_at(0, &vec![0xa5; 4096]).unwrap();
+
+        let result = disk
+            .execute_scsi(&range.buffer(&memory), &write16_request(16, 8))
+            .await;
+        assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+        let result = disk
+            .execute_scsi(
+                &range.buffer(&memory),
+                &zbc_out_request(scsi::SERVICE_ACTION_CLOSE_ZONE, 16),
+            )
+            .await;
+        assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+        let zone = zone_descriptor(&disk, 1).await;
+        assert_eq!(
+            zone.condition >> scsi::ZONE_CONDITION_SHIFT,
+            scsi::ZONE_CONDITION_CLOSED
+        );
+        assert_eq!(zone.write_pointer_lba.get(), 24);
     }
 
     let zone = zone_descriptor(&disk, 1).await;
@@ -571,9 +609,30 @@ fn zoned_disk_preserves_64_bit_write_pointer_in_sense_information() {
     assert_eq!(result.scsi_status, scsi::ScsiStatus::CHECK_CONDITION);
     let sense = result.sense_data.unwrap();
     assert_eq!(sense.information(), Some(write_pointer));
-    let descriptor = sense.descriptor_bytes().unwrap();
+    let descriptor = sense.descriptor_bytes();
     assert_eq!(
         u64::from_be_bytes(descriptor[12..20].try_into().unwrap()),
+        write_pointer
+    );
+}
+
+#[async_test]
+async fn zoned_disk_returns_64_bit_write_pointer_from_descriptor_request_sense() {
+    let disk = new_zoned_disk();
+    let write_pointer = u64::from(u32::MAX) + 0x1234;
+    let sense = crate::zoned::error_result(
+        ZoneError::UnalignedWrite { write_pointer },
+        scsi::ScsiOp::WRITE16,
+    )
+    .sense_data
+    .unwrap();
+    disk.sense_data.set(Some(&sense));
+
+    let bytes = execute_to_bytes(&disk, &request_sense_request(true, 20)).await;
+    assert_eq!(bytes.len(), 20);
+    assert_eq!(bytes[0], scsi::SenseDataErrorCode::DESCRIPTOR_CURRENT.0);
+    assert_eq!(
+        u64::from_be_bytes(bytes[12..20].try_into().unwrap()),
         write_pointer
     );
 }
@@ -1071,7 +1130,7 @@ async fn zoned_disk_stops_after_partial_checkpoint_write() {
     let reopened = reopen_zoned_disk(state, ZONE_SIZE, 2);
     assert_eq!(
         zone_descriptor(&reopened, 1).await.condition >> scsi::ZONE_CONDITION_SHIFT,
-        scsi::ZONE_CONDITION_CLOSED
+        scsi::ZONE_CONDITION_EMPTY
     );
 }
 

@@ -310,10 +310,10 @@ impl SimpleScsiDisk {
         request: &Request,
         unit_attention: bool,
     ) -> Result<usize, ScsiError> {
-        let cdb = scsi::CdbInquiry::read_from_prefix(&request.cdb[..])
+        let cdb = scsi::CdbRequestSense::read_from_prefix(&request.cdb[..])
             .unwrap()
             .0; // TODO: zerocopy: use-rest-of-range (https://github.com/microsoft/openvmm/issues/759)
-        let allocation_length = cdb.allocation_length.get() as usize;
+        let allocation_length = cdb.allocation_length as usize;
 
         let min = size_of::<scsi::SenseDataHeader>();
         if allocation_length < min || allocation_length > external_data.len() {
@@ -338,11 +338,24 @@ impl SimpleScsiDisk {
             })
         };
 
-        let tx = std::cmp::min(allocation_length, size_of::<scsi::SenseData>());
-        external_data
-            .writer()
-            .write(&sense.as_bytes()[..tx])
-            .map_err(ScsiError::MemoryAccess)?;
+        let descriptor_format = cdb.desc & 1 != 0;
+        let tx = if descriptor_format {
+            let bytes = sense.descriptor_bytes();
+            let descriptor_length = size_of::<scsi::SenseDataHeader>() + bytes[7] as usize;
+            let tx = std::cmp::min(allocation_length, descriptor_length);
+            external_data
+                .writer()
+                .write(&bytes[..tx])
+                .map_err(ScsiError::MemoryAccess)?;
+            tx
+        } else {
+            let tx = std::cmp::min(allocation_length, size_of::<scsi::SenseData>());
+            external_data
+                .writer()
+                .write(&sense.as_bytes()[..tx])
+                .map_err(ScsiError::MemoryAccess)?;
+            tx
+        };
 
         Ok(tx)
     }
