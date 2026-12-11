@@ -186,7 +186,7 @@ Size suffixes accept K, M, G, and T, optionally followed by B.
 
 Options:
     size=<SIZE>              guest RAM size, default 1GB
-    max=<SIZE>               total RAM limit; growth requires an explicit --virtio-mem device
+    max=<SIZE>               total RAM limit; growth requires an explicit memory device
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark guest RAM as THP-eligible (Linux), default on
@@ -210,6 +210,13 @@ Examples:
     /// zero dynamic RAM requested.
     #[clap(long, value_name = "PARAMS")]
     pub virtio_mem: Vec<VirtioMemCli>,
+
+    /// Attach a VM-wide Hyper-V dynamic-memory device for hot-add/remove.
+    ///
+    /// Requires VMBus and a guest with true hot-remove support. Ballooning is
+    /// unsupported. Startup RAM remains the minimum target.
+    #[clap(long, conflicts_with_all = ["virtio_mem", "no_vmbus", "no_hv"])]
+    pub hyperv_dynamic_memory: bool,
 
     /// NUMA node configuration (repeatable, one per node).
     ///
@@ -4329,6 +4336,29 @@ mod tests {
 
     use std::path::Path;
     use test_with_tracing::test;
+
+    #[test]
+    fn hyperv_dynamic_memory_requires_exclusive_vmbus_transport() {
+        assert!(
+            Options::try_parse_from(["openvmm", "--hyperv-dynamic-memory"])
+                .unwrap()
+                .hyperv_dynamic_memory
+        );
+        for conflict in ["--no-vmbus", "--no-hv"] {
+            assert!(
+                Options::try_parse_from(["openvmm", "--hyperv-dynamic-memory", conflict]).is_err()
+            );
+        }
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--hyperv-dynamic-memory",
+                "--virtio-mem",
+                "node=0,bus=mmio",
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn vmgs_provision_conditions() {

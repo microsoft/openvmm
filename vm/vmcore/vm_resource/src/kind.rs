@@ -122,3 +122,10 @@ pub enum RamControlHandleKind {}
 impl ResourceKind for RamControlHandleKind {
     const NAME: &'static str = "ram_control";
 }
+
+/// Resource kind for a controller of all ordinary guest RAM.
+pub enum RamGroupControlHandleKind {}
+
+impl ResourceKind for RamGroupControlHandleKind {
+    const NAME: &'static str = "ram_group_control";
+}

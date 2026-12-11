@@ -74,6 +74,7 @@ impl RamControl for WindowControl {
     fn base(&self) -> u64 {
         self.range.start()
     }
+
     fn size(&self) -> u64 {
         self.range.len()
     }
@@ -125,5 +126,33 @@ impl RamControl for WindowControl {
             .plugged_size(self.base(), self.size())
             .await
             .map_err(translate_error)
+    }
+}
+
+#[async_trait::async_trait]
+impl vmcore::ram_control::RamRangeControl for DynamicRamClient {
+    async fn plug(&self, address: u64, len: u64) -> Result<(), RamError> {
+        DynamicRamClient::plug(self, address, len)
+            .await
+            .map_err(translate_error)
+    }
+
+    async fn unplug(&self, address: u64, len: u64) -> Result<(), RamError> {
+        DynamicRamClient::unplug(self, address, len)
+            .await
+            .map_err(translate_error)
+    }
+
+    async fn state(&self, address: u64, len: u64) -> Result<RamState, RamError> {
+        Ok(
+            match DynamicRamClient::state(self, address, len)
+                .await
+                .map_err(translate_error)?
+            {
+                super::RamRangeState::Plugged => RamState::Plugged,
+                super::RamRangeState::Unplugged => RamState::Unplugged,
+                super::RamRangeState::Mixed => RamState::Mixed,
+            },
+        )
     }
 }

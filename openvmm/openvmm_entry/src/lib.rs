@@ -2071,6 +2071,16 @@ async fn vm_config_from_command_line(
         add_virtio_device(rtc.bus.clone(), resource, &mut pcie_devices);
     }
 
+    if opt.hyperv_dynamic_memory {
+        vmbus_devices.push((
+            DeviceVtl::Vtl0,
+            vmbus_dynmem_resources::DynamicMemoryHandle {
+                memory: openvmm_defs::config::VmRamControlHandle.into_resource(),
+            }
+            .into_resource(),
+        ));
+    }
+
     for memory in &opt.virtio_mem {
         let resource = virtio_resources::mem::VirtioMemHandle {
             memory: openvmm_defs::config::NumaRamControlHandle { vnode: memory.node }

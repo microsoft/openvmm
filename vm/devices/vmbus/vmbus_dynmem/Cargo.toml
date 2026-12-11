@@ -1,0 +1,34 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "vmbus_dynmem"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+guestmem.workspace = true
+guid.workspace = true
+inspect.workspace = true
+memory_range.workspace = true
+mesh.workspace = true
+pal_async.workspace = true
+parking_lot.workspace = true
+task_control.workspace = true
+thiserror.workspace = true
+tracelimit.workspace = true
+tracing.workspace = true
+vm_resource.workspace = true
+vmbus_async.workspace = true
+vmbus_channel.workspace = true
+vmbus_dynmem_resources.workspace = true
+vmcore.workspace = true
+
+[dev-dependencies]
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true

@@ -430,6 +430,8 @@ vmbus_serial_guest = { path = "vm/devices/serial/vmbus_serial_guest" }
 vmbus_serial_host = { path = "vm/devices/serial/vmbus_serial_host" }
 vmbus_serial_protocol = { path = "vm/devices/serial/vmbus_serial_protocol" }
 vmbus_serial_resources = { path = "vm/devices/serial/vmbus_serial_resources" }
+vmbus_dynmem = { path = "vm/devices/vmbus/vmbus_dynmem" }
+vmbus_dynmem_resources = { path = "vm/devices/vmbus/vmbus_dynmem_resources" }
 vmbus_server = { path = "vm/devices/vmbus/vmbus_server" }
 vmbus_user_channel = { path = "vm/devices/vmbus/vmbus_user_channel" }
 hv1_emulator = { path = "vm/hv1/hv1_emulator" }

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Device-neutral control of a dedicated dynamic RAM window.
+//! Device-neutral control of dynamic RAM windows and ordinary guest RAM.
 
 use mesh::MeshPayload;
 use mesh::error::RemoteError;
@@ -121,4 +121,67 @@ pub trait RamControl: inspect::Inspect + Send + Sync {
 
     /// Queries the actual plugged byte count.
     async fn plugged_size(&self) -> Result<u64, RamError>;
+}
+
+/// Ordinary RAM and growth capacity belonging to one guest NUMA node.
+#[derive(Clone, MeshPayload)]
+pub struct RamNode {
+    /// Guest NUMA node index.
+    pub node: u32,
+    /// Startup bytes, also the minimum total target.
+    pub startup_size: u64,
+    /// Maximum total plugged bytes.
+    pub maximum_size: u64,
+    /// Firmware-enumerated startup RAM.
+    pub boot_ranges: Vec<memory_range::MemoryRange>,
+    /// Reserved address space for fresh hot-adds.
+    pub growth_range: Option<memory_range::MemoryRange>,
+}
+
+/// Target requests for a VM-wide controller. All byte counts are node totals.
+#[derive(MeshPayload)]
+pub enum RamNodeTargetRequest {
+    /// Accepts a total target for a guest node.
+    Set(mesh::rpc::FailableRpc<(u32, u64), ()>),
+    /// Queries one node's total target and completed plugged size.
+    Query(mesh::rpc::FailableRpc<u32, RamTargetState>),
+    /// Synchronizes one node after VM reset with guest execution stopped.
+    Reset(mesh::rpc::FailableRpc<(u32, u64), ()>),
+    /// Reports an owner-wide terminal failure.
+    Failed(String),
+}
+
+/// Per-resolution target endpoint for a VM-wide RAM controller.
+pub struct RamGroupControlInput {
+    /// Management endpoint, independent of channel open/close.
+    pub target: mesh::Sender<RamNodeTargetRequest>,
+}
+
+/// Runtime ordinary-RAM control and topology for a VM-wide device.
+pub struct ResolvedRamGroupControl {
+    /// The nodes controlled by this device.
+    pub nodes: Vec<RamNode>,
+    /// Backing transitions shared with other RAM mechanisms.
+    pub control: Arc<dyn RamRangeControl>,
+    /// Required transition alignment in bytes.
+    pub block_size: u64,
+}
+
+impl CanResolveTo<ResolvedRamGroupControl> for vm_resource::kind::RamGroupControlHandleKind {
+    type Input<'a> = RamGroupControlInput;
+}
+
+/// Backing-owner transitions for ordinary RAM, including startup GPAs.
+///
+/// The caller must validate ownership and guest relinquishment before unplug.
+/// The pin, cache retirement, failure, and cancellation contracts of
+/// [`RamControl`] apply equally here.
+#[async_trait::async_trait]
+pub trait RamRangeControl: inspect::Inspect + Send + Sync {
+    /// Makes an unplugged range available before it is returned to the guest.
+    async fn plug(&self, address: u64, len: u64) -> Result<(), RamError>;
+    /// Reclaims a relinquished range, or leaves it unchanged on busy.
+    async fn unplug(&self, address: u64, len: u64) -> Result<(), RamError>;
+    /// Queries the logical state of a range.
+    async fn state(&self, address: u64, len: u64) -> Result<RamState, RamError>;
 }

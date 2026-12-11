@@ -509,6 +509,14 @@ impl vm_resource::ResourceId<RamControlHandleKind> for NumaRamControlHandle {
     const ID: &'static str = "numa-ram";
 }
 
+/// All ordinary RAM controlled through one VM-wide dynamic-memory device.
+#[derive(MeshPayload)]
+pub struct VmRamControlHandle;
+
+impl vm_resource::ResourceId<vm_resource::kind::RamGroupControlHandleKind> for VmRamControlHandle {
+    const ID: &'static str = "vm-ram";
+}
+
 /// Per-node memory allocation configuration.
 #[derive(Debug, Clone, Copy, MeshPayload)]
 pub struct MemoryConfig {

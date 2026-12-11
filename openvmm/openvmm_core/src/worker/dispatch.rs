@@ -1617,7 +1617,7 @@ impl InitializedVm {
         let mut resolver = ResourceResolver::new();
 
         if let Some(memory) = &ram_control {
-            resolver.add_async_resolver(memory.clone());
+            memory.clone().register(&mut resolver);
         }
 
         // Expose the partition reference time source, if available.
@@ -4689,7 +4689,7 @@ impl LoadedVm {
         super::memory::reset(
             &self.inner.memory_manager,
             self.inner.ram_resize.as_ref(),
-            self.inner.mem_layout.hotplug_ram(),
+            &self.inner.mem_layout,
         )
         .await?;
         // TODO: _vmnic
@@ -5002,7 +5002,7 @@ impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResol
             resolver.add_resolver(vmgs);
         }
         if let Some(memory) = self.ram_control {
-            resolver.add_async_resolver(memory);
+            memory.register(resolver);
         }
         Ok(())
     }

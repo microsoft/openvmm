@@ -96,6 +96,7 @@ storvsp.workspace = true
 uidevices.workspace = true
 vmbfs.workspace = true
 vmbus_serial_host.workspace = true
+vmbus_dynmem.workspace = true
 
 # Workers
 debug_worker = { workspace = true, optional = true }
