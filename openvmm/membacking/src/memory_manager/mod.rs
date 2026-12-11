@@ -84,7 +84,7 @@ struct RamBacking {
     /// Host NUMA node for this backing. `None` means OS default placement.
     host_numa_node: Option<u32>,
     /// Explicit Linux hugetlb page size, independent of reclaim.
-    linux_hugepage_size: Option<u64>,
+    hugetlb_page_size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -587,7 +587,7 @@ impl GuestMemoryBuilder {
         let mut backings = Vec::with_capacity(num_backings);
         for (i, req) in backing_requests.into_iter().enumerate() {
             let size: u64 = req.ranges.iter().map(|r| r.len()).sum();
-            let linux_hugepage_size = (cfg!(target_os = "linux") && req.hugepages)
+            let hugetlb_page_size = (cfg!(target_os = "linux") && req.hugepages)
                 .then(|| req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE));
             if req.private_memory {
                 backings.push(RamBacking {
@@ -597,7 +597,7 @@ impl GuestMemoryBuilder {
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
-                    linux_hugepage_size: None,
+                    hugetlb_page_size: None,
                 });
                 continue;
             }
@@ -687,7 +687,7 @@ impl GuestMemoryBuilder {
                         // support MEM_LARGE_PAGES together with the placeholder
                         // reservations that sparse_mmap relies on, so we leave it
                         // out for now.
-                        sparse_mmap::alloc_shared_memory_hugetlb(
+                        sparse_mmap::alloc_shared_memory_large_pages(
                             backing_size,
                             &name,
                             Some(hugepage_size),
@@ -725,7 +725,7 @@ impl GuestMemoryBuilder {
                 // backings are already huge, so suppress THP there.
                 transparent_hugepages: req.transparent_hugepages && !req.hugepages,
                 host_numa_node: req.host_numa_node,
-                linux_hugepage_size,
+                hugetlb_page_size,
             });
         }
 
@@ -811,7 +811,7 @@ impl GuestMemoryBuilder {
                     let backing_kind = match (
                         &backing.mappable,
                         backing.file_mapping_mode,
-                        backing.linux_hugepage_size,
+                        backing.hugetlb_page_size,
                     ) {
                         (Some(mappable), FileMappingMode::Shared, Some(page_size)) => {
                             MappingBacking::Hugetlb {

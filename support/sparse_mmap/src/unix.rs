@@ -573,12 +573,12 @@ pub fn discard_shared_memory(file: impl AsFd, offset: u64, len: u64) -> io::Resu
     Ok(())
 }
 
-/// Allocates a hugetlb mappable shared memory object of `size` bytes.
+/// Allocates shared memory of `size` bytes backed by explicit Linux hugetlb pages.
 ///
 /// If `hugepage_size` is specified, it is encoded in the memfd flags using
 /// the Linux `MFD_HUGE_*` convention.
 #[cfg(target_os = "linux")]
-pub fn alloc_shared_memory_hugetlb(
+pub fn alloc_shared_memory_large_pages(
     size: usize,
     name: &str,
     hugepage_size: Option<usize>,
@@ -699,9 +699,9 @@ pub fn allocate_shared_memory_hugetlb_range(
     }
 }
 
-/// Allocates a hugetlb mappable shared memory object of `size` bytes.
+/// Allocates shared memory backed by explicit large pages.
 #[cfg(not(target_os = "linux"))]
-pub fn alloc_shared_memory_hugetlb(
+pub fn alloc_shared_memory_large_pages(
     _size: usize,
     _name: &str,
     _hugepage_size: Option<usize>,
@@ -709,7 +709,7 @@ pub fn alloc_shared_memory_hugetlb(
 ) -> io::Result<Mappable> {
     Err(Error::new(
         io::ErrorKind::Unsupported,
-        "hugetlb shared memory is only supported on Linux",
+        "large-page shared memory is only supported on Linux and Windows",
     ))
 }
 
