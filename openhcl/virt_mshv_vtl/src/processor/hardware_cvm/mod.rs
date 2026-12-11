@@ -408,7 +408,8 @@ impl<B: HardwareIsolatedBacking> UhHypercallHandler<'_, '_, B> {
             }
             HvX64RegisterName::VsmPartitionStatus
             | HvX64RegisterName::VsmVpStatus
-            | HvX64RegisterName::VsmCapabilities => {
+            | HvX64RegisterName::VsmCapabilities
+            | HvX64RegisterName::VsmVpSecureConfigVtl0 => {
                 if self.intercepted_vtl == GuestVtl::Vtl0
                     && !self.vp.cvm_partition().access_vsm_privilege()
                 {
@@ -507,14 +508,15 @@ impl<B: HardwareIsolatedBacking> UhHypercallHandler<'_, '_, B> {
                 .into())
             }
             HvX64RegisterName::VsmVpStatus => {
-                let active_vtl = self.intercepted_vtl;
-                let active_mbec_enabled = self
-                    .vp
-                    .backing
-                    .cvm_state()
-                    .vtl1
-                    .as_ref()
-                    .is_some_and(|s| s.vp_mbec_enabled);
+                // The returned active VTL is the target VTL in the hypervisor.
+                let active_vtl = vtl;
+                // MBEC enablement is partition-wide and applies only to VTL0.
+                let active_mbec_enabled = if vtl == GuestVtl::Vtl0 {
+                    let guest_vsm = self.vp.cvm_partition().guest_vsm.read();
+                    matches!(&*guest_vsm, GuestVsmState::Enabled { vtl1, .. } if vtl1.mbec_enabled)
+                } else {
+                    false
+                };
                 let mut enabled_vtls = VtlSet::new();
                 enabled_vtls.set(Vtl::Vtl0);
                 if *self
