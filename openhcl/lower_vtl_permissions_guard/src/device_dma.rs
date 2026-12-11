@@ -4,9 +4,8 @@
 //! Implements the [`MappedDmaTarget`] trait for a wrapped [`MemoryBlock`]
 //! returned by [`LowerVtlMemorySpawner`].
 
-// UNSAFETY: No unsafe code here, but required for implementing MappedDmaTarget.
-// The implementation is just forwarding the calls to the underlying wrapped
-// MemoryBlock.
+// UNSAFETY: Implementing the unsafe `MappedDmaTarget` trait by forwarding to
+// the wrapped `MemoryBlock`.
 #![expect(unsafe_code)]
 
 use crate::PagesAccessibleToLowerVtl;
@@ -26,8 +25,8 @@ pub struct LowerVtlDmaBuffer {
     pub(crate) block: MemoryBlock,
 }
 
-// SAFETY: The underlying MemoryBlock is providing the implementation for this
-// trait.
+// SAFETY: `base()` and `len()` describe the mapping of `block`, which is
+// owned by `self`, so it remains mapped for the lifetime of `self`.
 unsafe impl MappedDmaTarget for LowerVtlDmaBuffer {
     fn base(&self) -> *const u8 {
         self.block.base()
