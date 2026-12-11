@@ -1,13 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Host wall-clock time is seeded asynchronously during cold initialization
-//! (or from saved state without waiting on GET during servicing restore when a
-//! saved host timestamp is present), extrapolated locally with monotonic time,
-//! and refreshed asynchronously in the background once a sample is more than
-//! one second old, so [`LocalClock`] methods never block on the GET. Replies are
-//! anchored against their request round-trip window so slow host replies do not
-//! cause jitter or backward steps (bounds uncertainty to the request RTT).
+//! Host wall-clock time is seeded asynchronously during initialization
+//! (including servicing restore, so consumers such as RTC alarm setup never
+//! compute deadlines from a pre-blackout time), extrapolated locally with
+//! monotonic time, and refreshed asynchronously in the background once a
+//! sample is more than one second old, so [`LocalClock`] methods never block
+//! on the GET. Samples conservatively track the lower bound of each reply's
+//! request round-trip window, so slow host replies do not cause jitter or
+//! backward steps (bounds uncertainty to the request RTT).
 //!
 //! Guest RTC updates commonly write several time registers in a batch. Apply
 //! each write immediately in memory anchored to local monotonic time, rather
@@ -116,19 +117,57 @@ struct HostTimeSample {
         with = "|t| inspect::AsDebug(Instant::now().saturating_sub(*t))"
     )]
     sampled_at: Instant,
-    /// Whether this sample came from servicing saved state rather than a fresh
-    /// GET query in this OpenHCL instance.
-    from_saved_state: bool,
 }
 
 impl HostTimeSample {
+    /// Creates a sample from an initial GET reply received at
+    /// `resp_received_at`.
+    ///
+    /// The host sampled its clock at an unknown point during the request, so
+    /// the reply is only a lower bound on host time at `resp_received_at`.
+    /// Anchoring to that lower bound (rather than, e.g., the request midpoint)
+    /// keeps the estimate from running ahead of the host, so later refreshes
+    /// only correct it forward instead of producing spurious backward steps.
+    fn from_reply(reply: &jiff::Zoned, resp_received_at: Instant) -> Self {
+        Self {
+            host_time: LocalClockTime::from(reply.timestamp()),
+            tz_offset_secs: reply.offset().seconds(),
+            sampled_at: resp_received_at,
+        }
+    }
+
+    /// Returns this sample refined by a fresh GET reply for a request sent at
+    /// `req_started_at` and answered at `resp_received_at`.
+    ///
+    /// At `resp_received_at`, the true host time lies in `[reply, reply +
+    /// rtt]`. Clamping the existing extrapolation into that window avoids
+    /// jitter and skew error from delayed replies while still tracking real
+    /// pauses and host clock jumps. Because samples start at a lower bound,
+    /// the extrapolation does not exceed the window unless the host clock
+    /// genuinely moved backward (or drifted relative to local monotonic time).
+    fn refine(
+        &self,
+        reply: &jiff::Zoned,
+        req_started_at: Instant,
+        resp_received_at: Instant,
+    ) -> Self {
+        let rtt = resp_received_at.saturating_sub(req_started_at);
+        let low = LocalClockTime::from(reply.timestamp());
+        let high = add_duration(low, rtt);
+        Self {
+            host_time: self.extrapolate(resp_received_at).clamp(low, high),
+            tz_offset_secs: reply.offset().seconds(),
+            sampled_at: resp_received_at,
+        }
+    }
+
     fn extrapolate(&self, now: Instant) -> LocalClockTime {
         let elapsed = now.saturating_sub(self.sampled_at);
         add_duration(self.host_time, elapsed)
     }
 
     fn is_stale(&self, now: Instant) -> bool {
-        self.from_saved_state || now.saturating_sub(self.sampled_at) >= HOST_TIME_REFRESH_INTERVAL
+        now.saturating_sub(self.sampled_at) >= HOST_TIME_REFRESH_INTERVAL
     }
 }
 
@@ -226,11 +265,10 @@ impl SharedClockState {
 impl UnderhillLocalClock {
     /// Create a new [`UnderhillLocalClock`].
     ///
-    /// When `saved_state` carries a saved host timestamp (normal servicing
-    /// restore), this resolves without waiting for a GET host-time round trip
-    /// and refreshes asynchronously on the first guest clock access after
-    /// resume. Legacy saved states without a saved host timestamp fetch one
-    /// initial host-time sample so the clock never reports the Unix epoch.
+    /// This always waits for one GET host-time sample, including on servicing
+    /// restore, so that consumers reading the clock during restore (such as
+    /// `Rtc::restore` rebuilding its alarm timer) never observe a time from
+    /// before the servicing blackout.
     pub async fn new(
         driver: &(impl Driver + Spawn),
         get: GuestEmulationTransportClient,
@@ -251,86 +289,41 @@ impl UnderhillLocalClock {
             }
         };
 
-        let (initial_sample, initial_offset) = match &saved_state {
-            Some(state) if state.host_time_millis.is_some() => {
-                // Normal servicing restore: avoid a GET round trip during
-                // blackout; `restore()` below seeds the saved host timestamp
-                // and marks it stale for lazy background refresh after resume.
-                let millis = state.host_time_millis.unwrap();
-                (
-                    HostTimeSample {
-                        host_time: LocalClockTime::from_millis_since_unix_epoch(millis),
-                        tz_offset_secs: 0,
-                        sampled_at: Instant::now(),
-                        from_saved_state: true,
-                    },
-                    LocalClockDelta::from_millis(0),
-                )
-            }
-            Some(_) => {
-                // One-time upgrade from legacy saved state without a saved host
-                // timestamp: seed once from GET so callers (including
-                // `Rtc::restore` alarm setup) never observe epoch 1970.
-                let req_started_at = Instant::now();
-                let initial_host_time = get.host_time().await.to_jiff();
-                let resp_received_at = Instant::now();
-                let rtt = resp_received_at.saturating_sub(req_started_at);
-                (
-                    HostTimeSample {
-                        host_time: add_duration(
-                            LocalClockTime::from(initial_host_time.timestamp()),
-                            rtt / 2,
-                        ),
-                        tz_offset_secs: initial_host_time.offset().seconds(),
-                        sampled_at: resp_received_at,
-                        from_saved_state: false,
-                    },
-                    LocalClockDelta::from_millis(0),
-                )
-            }
-            None => {
-                let stored_skew = fetch_skew_from_store(&mut *store).await?;
-                let req_started_at = Instant::now();
-                let initial_host_time = get.host_time().await.to_jiff();
-                let resp_received_at = Instant::now();
-                let rtt = resp_received_at.saturating_sub(req_started_at);
-                let sample = HostTimeSample {
-                    host_time: add_duration(
-                        LocalClockTime::from(initial_host_time.timestamp()),
-                        rtt / 2,
-                    ),
-                    tz_offset_secs: initial_host_time.offset().seconds(),
-                    sampled_at: resp_received_at,
-                    from_saved_state: false,
-                };
+        let stored_skew = if saved_state.is_none() {
+            fetch_skew_from_store(&mut *store).await?
+        } else {
+            None
+        };
+        let initial_sample =
+            HostTimeSample::from_reply(&get.host_time().await.to_jiff(), Instant::now());
 
-                let offset = match stored_skew {
-                    Some(skew) => skew,
-                    None => {
-                        // If there is no existing host time offset, default to using
-                        // the host's provided timezone offset.
-                        //
-                        // Hosts _could_ choose to pass time as UTC, but in Hyper-V,
-                        // this is set to the host's _local_ time, as this allows
-                        // Windows guests to report the correct time on first boot.
-                        // Windows assumes the time stored in the RTC is the machine's
-                        // _local_ time, whereas Linux assume the time stored in the RTC
-                        // stores UTC.
-                        let skew =
-                            LocalClockDelta::from_millis(sample.tz_offset_secs as i64 * 1000);
-                        tracing::info!(
-                            CVM_ALLOWED,
-                            ?skew,
-                            "no saved skew found: defaulting to host local time"
-                        );
-                        skew
-                    }
-                };
-                (
-                    sample,
-                    LocalClockDelta::from_millis(clamp_skew(offset.as_millis())),
-                )
-            }
+        let initial_offset = if saved_state.is_some() {
+            // `restore()` below sets the saved offset.
+            LocalClockDelta::from_millis(0)
+        } else {
+            let offset = match stored_skew {
+                Some(skew) => skew,
+                None => {
+                    // If there is no existing host time offset, default to using
+                    // the host's provided timezone offset.
+                    //
+                    // Hosts _could_ choose to pass time as UTC, but in Hyper-V,
+                    // this is set to the host's _local_ time, as this allows
+                    // Windows guests to report the correct time on first boot.
+                    // Windows assumes the time stored in the RTC is the machine's
+                    // _local_ time, whereas Linux assume the time stored in the RTC
+                    // stores UTC.
+                    let skew =
+                        LocalClockDelta::from_millis(initial_sample.tz_offset_secs as i64 * 1000);
+                    tracing::info!(
+                        CVM_ALLOWED,
+                        ?skew,
+                        "no saved skew found: defaulting to host local time"
+                    );
+                    skew
+                }
+            };
+            LocalClockDelta::from_millis(clamp_skew(offset.as_millis()))
         };
 
         let now = Instant::now();
@@ -570,13 +563,8 @@ async fn host_time_refresh_worker(
     }
 }
 
-/// Fetches a fresh host-time sample and updates the cache.
-///
-/// The reply `H` was sampled by the host at some instant inside
-/// `[req_started_at, resp_received_at]`, so at `resp_received_at` the true
-/// host time lies in `[H, H + rtt]`. Clamping the existing extrapolated host
-/// time to `[H, H + rtt]` avoids jitter, backward steps, and skew error from
-/// delayed host replies while still tracking real pauses and host clock jumps.
+/// Fetches a fresh host-time sample and updates the cache (see
+/// [`HostTimeSample::refine`]).
 ///
 /// Any `pending_set_time` captured *before* initiating the host-time request is
 /// guaranteed to have occurred before the host sampled its clock, so its skew
@@ -600,27 +588,12 @@ async fn fetch_and_apply_host_time(
     };
     let host_time = get.host_time().await.to_jiff();
     let resp_received_at = Instant::now();
-    let rtt = resp_received_at.saturating_sub(req_started_at);
-    let raw_host = LocalClockTime::from(host_time.timestamp());
-    let tz_offset_secs = host_time.offset().seconds();
-    let low = raw_host;
-    let high = add_duration(raw_host, rtt);
 
     let mut state = shared.lock();
-    let anchored_host = if !state.host_sample.from_saved_state {
-        state
-            .host_sample
-            .extrapolate(resp_received_at)
-            .clamp(low, high)
-    } else {
-        add_duration(raw_host, rtt / 2)
-    };
-    state.host_sample = HostTimeSample {
-        host_time: anchored_host,
-        tz_offset_secs,
-        sampled_at: resp_received_at,
-        from_saved_state: false,
-    };
+    state.host_sample = state
+        .host_sample
+        .refine(&host_time, req_started_at, resp_received_at);
+    let anchored_host = state.host_sample.host_time;
 
     let Some(snap) = snapshot else {
         return state.pending_set_time.is_some();
@@ -814,8 +787,6 @@ mod save_restore {
         pub struct SavedState {
             #[mesh(1)]
             pub offset_from_host_time_millis: i64,
-            #[mesh(2)]
-            pub host_time_millis: Option<i64>,
         }
     }
 
@@ -827,15 +798,8 @@ mod save_restore {
             {
                 let state = shared.lock();
                 if state.pending_set_time.is_none() {
-                    let host_time_millis = Some(
-                        state
-                            .host_sample
-                            .extrapolate(Instant::now())
-                            .as_millis_since_unix_epoch(),
-                    );
                     return Ok(state::SavedState {
                         offset_from_host_time_millis: state.offset_from_host_time.as_millis(),
-                        host_time_millis,
                     });
                 }
             }
@@ -852,10 +816,8 @@ mod save_restore {
     ) -> Result<(), RestoreError> {
         let state::SavedState {
             offset_from_host_time_millis,
-            host_time_millis,
         } = state;
 
-        let now = Instant::now();
         let skew = LocalClockDelta::from_millis(offset_from_host_time_millis);
         let notify_persistence = {
             let mut shared = clock.shared.lock();
@@ -865,19 +827,6 @@ mod save_restore {
             shared.set_time_generation = shared.set_time_generation.wrapping_add(1);
             shared.pending_persist = Some(skew);
             shared.last_returned = None;
-            if let Some(millis) = host_time_millis {
-                // Mark stale without eagerly queueing a GET TIME request
-                // during restore so critical-path restore I/O (such as VMGS
-                // reads on GET's primary queue) is not delayed; the first
-                // post-resume clock access triggers the asynchronous
-                // refresh.
-                shared.host_sample = HostTimeSample {
-                    host_time: LocalClockTime::from_millis_since_unix_epoch(millis),
-                    tz_offset_secs: 0,
-                    sampled_at: now,
-                    from_saved_state: true,
-                };
-            }
             was_idle
         };
         if notify_persistence {
@@ -937,7 +886,6 @@ mod tests {
                 host_time: LocalClockTime::from(utc_time(1_700_000_000).timestamp()),
                 tz_offset_secs: 0,
                 sampled_at: Instant::from_nanos(0),
-                from_saved_state: false,
             },
             LocalClockDelta::from_millis(0),
             Instant::from_nanos(0),
@@ -1694,7 +1642,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn restore_with_saved_host_time_and_legacy_restore_seed_properly(driver: DefaultDriver) {
+    async fn restore_seeds_current_host_time(driver: DefaultDriver) {
         let get = guest_emulation_transport::test_utilities::new_transport_pair(
             driver.clone(),
             None,
@@ -1706,81 +1654,66 @@ mod tests {
         type SavedState = <UnderhillLocalClock as AsyncSaveRestore>::SavedState;
         let real_now = LocalClockTime::from(get.client.host_time().await.to_jiff().timestamp());
 
-        // New -> new servicing restore carries host_time_millis: construction
-        // keeps the saved sample marked stale without awaiting GET, then the
-        // first read triggers an async refresh to real host time.
-        {
-            let saved_host_time = add_delta(real_now, LocalClockDelta::from_millis(-300_000));
-            let mut clock = UnderhillLocalClock::new(
-                &driver,
-                get.client.clone(),
-                Box::new(RecordingStore {
-                    writes: Arc::new(Mutex::new(Vec::new())),
-                    completion: None,
-                    attempts: None,
-                }),
-                Some(SavedState {
-                    offset_from_host_time_millis: 5_000,
-                    host_time_millis: Some(saved_host_time.as_millis_since_unix_epoch()),
-                }),
-            )
-            .await
-            .unwrap();
+        // Servicing restore fetches a host-time sample during construction,
+        // so reads during restore (e.g. `Rtc::restore` alarm setup) reflect
+        // the current host time rather than a pre-blackout one, without
+        // waiting on a background refresh.
+        let mut clock = UnderhillLocalClock::new(
+            &driver,
+            get.client.clone(),
+            Box::new(RecordingStore {
+                writes: Arc::new(Mutex::new(Vec::new())),
+                completion: None,
+                attempts: None,
+            }),
+            Some(SavedState {
+                offset_from_host_time_millis: 5_000,
+            }),
+        )
+        .await
+        .unwrap();
 
-            assert!(clock.shared.lock().host_sample.from_saved_state);
-            let initial = clock.get_time();
-            assert!(
-                (initial - add_delta(saved_host_time, LocalClockDelta::from_millis(5_000)))
-                    .as_millis()
-                    .abs()
-                    < 1_000
-            );
+        let time = clock.get_time();
+        assert!(!clock.shared.lock().refresh_queued);
+        assert!(
+            (time - add_delta(real_now, LocalClockDelta::from_millis(5_000)))
+                .as_millis()
+                .abs()
+                < 60_000
+        );
+    }
 
-            let mut timer = PolledTimer::new(&driver);
-            for _ in 0..100 {
-                if !clock.shared.lock().host_sample.from_saved_state {
-                    break;
-                }
-                timer.sleep(Duration::from_millis(5)).await;
-            }
-            assert!(!clock.shared.lock().host_sample.from_saved_state);
-            let refreshed = clock.get_time();
-            assert!(
-                (refreshed - add_delta(real_now, LocalClockDelta::from_millis(5_000)))
-                    .as_millis()
-                    .abs()
-                    < 60_000
-            );
-        }
+    #[test]
+    fn delayed_reply_does_not_cause_backward_correction() {
+        let host = |millis: i64| {
+            jiff::Timestamp::from_millisecond(1_700_000_000_000 + millis)
+                .unwrap()
+                .to_zoned(jiff::tz::TimeZone::UTC)
+        };
+        let t0 = Instant::from_nanos(1_000_000_000);
+        let slow_resp = t0 + Duration::from_secs(10);
+        let fast_resp = slow_resp + Duration::from_millis(1);
 
-        // Legacy servicing restore without host_time_millis fetches one initial
-        // host-time sample during construction so callers never observe 1970.
-        {
-            let mut clock = UnderhillLocalClock::new(
-                &driver,
-                get.client.clone(),
-                Box::new(RecordingStore {
-                    writes: Arc::new(Mutex::new(Vec::new())),
-                    completion: None,
-                    attempts: None,
-                }),
-                Some(SavedState {
-                    offset_from_host_time_millis: 5_000,
-                    host_time_millis: None,
-                }),
-            )
-            .await
-            .unwrap();
+        // The host sampled its clock just before replying to a 10s request.
+        // Seeding must not run ahead of the host, so a fast follow-up refresh
+        // never steps back.
+        let sample = HostTimeSample::from_reply(&host(0), slow_resp);
+        let before = sample.extrapolate(slow_resp);
+        let refreshed = sample.refine(&host(1), slow_resp, fast_resp);
+        assert!(refreshed.host_time >= before);
+        assert_eq!(
+            refreshed.host_time,
+            LocalClockTime::from(host(1).timestamp())
+        );
 
-            assert!(!clock.shared.lock().host_sample.from_saved_state);
-            let time = clock.get_time();
-            assert!(
-                (time - add_delta(real_now, LocalClockDelta::from_millis(5_000)))
-                    .as_millis()
-                    .abs()
-                    < 60_000
-            );
-        }
+        // The host sampled its clock as soon as the 10s request was sent; the
+        // fast refresh corrects the estimate forward to the true host time.
+        let sample = HostTimeSample::from_reply(&host(0), slow_resp);
+        let refreshed = sample.refine(&host(10_001), slow_resp, fast_resp);
+        assert_eq!(
+            refreshed.host_time,
+            LocalClockTime::from(host(10_001).timestamp())
+        );
     }
 
     #[async_test]

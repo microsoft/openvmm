@@ -362,13 +362,12 @@ from the reference-clock choice. The x86 CVM TSC model must not be
 assumed to describe Arm hardware-isolated configurations.
 
 OpenHCL's calendar clock is different again. `UnderhillLocalClock`
-seeds its host-time sample over Guest Emulation Transport at cold boot
-(or from saved state on servicing restore without queueing GET traffic
-on the restore path, falling back to a one-time GET sample only for
-legacy saved states lacking a saved host timestamp), extrapolates
-locally using monotonic time, refreshes asynchronously in the
-background after one second, and adds a guest-programmable offset.
-Replies are clamped to their request round-trip window so delayed host
+seeds its host-time sample over Guest Emulation Transport during
+initialization (including servicing restore, so restored RTC alarms are
+not computed from a pre-blackout time), extrapolates locally using
+monotonic time, refreshes asynchronously in the background after one
+second, and adds a guest-programmable offset. Samples track the lower
+bound of each reply's request round-trip window so delayed host
 responses do not cause backward steps or skew drift. Full guest time
 writes take effect immediately in memory and are resolved against a
 fresh host-time sample before persisting the offset to VMGS so
