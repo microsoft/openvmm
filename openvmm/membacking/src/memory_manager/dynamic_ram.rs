@@ -495,6 +495,50 @@ mod tests {
         manager.reset_dynamic_ram().await.unwrap();
     }
 
+    #[pal_async::async_test]
+    #[ignore = "requires an allocatable 2 MiB hugetlb page, 1 GiB hugetlb support and an empty 1 GiB pool without surplus pages"]
+    async fn hugetlb_plug_rolls_back_an_earlier_backing(_spawn: impl Spawn) {
+        const LARGE: u64 = 1 << 30;
+        let small = MemoryRange::new(LARGE - BLOCK..LARGE);
+        let large = MemoryRange::new(LARGE..2 * LARGE);
+        let manager = GuestMemoryBuilder::new()
+            .ram_reclaim(BLOCK, vec![small, large])
+            .add_backing(RamBackingRequest::new(vec![small]).hugepages(Some(BLOCK)))
+            .add_backing(RamBackingRequest::new(vec![large]).hugepages(Some(LARGE)))
+            .build(large.end())
+            .await
+            .unwrap();
+        let control = manager.dynamic_ram().unwrap();
+        let files = [0, 1].map(|index| {
+            File::from(OwnedFd::from(
+                manager.guest_ram[index].mappable.clone().unwrap(),
+            ))
+        });
+        let blocks = |index: usize| files[index].metadata().unwrap().blocks();
+
+        // Qualify the small backing on this host before exercising rollback.
+        control.plug(small.start(), small.len()).await.unwrap();
+        assert_eq!(blocks(0) * 512, BLOCK);
+        control.unplug(small.start(), small.len()).await.unwrap();
+        assert_eq!(blocks(0), 0);
+
+        let combined = MemoryRange::new(small.start()..large.end());
+        assert!(matches!(
+            control.plug(combined.start(), combined.len()).await,
+            Err(RamError::Busy)
+        ));
+        assert_eq!([blocks(0), blocks(1)], [0, 0]);
+        assert_eq!(
+            control
+                .state(combined.start(), combined.len())
+                .await
+                .unwrap(),
+            RamRangeState::Unplugged
+        );
+        control.plug(small.start(), small.len()).await.unwrap();
+        assert_eq!(blocks(0) * 512, BLOCK);
+    }
+
     async fn check_hugetlb_lifecycle(node: Option<u32>) {
         let boot = MemoryRange::new(0..BLOCK);
         let window = MemoryRange::new(3 * BLOCK..4 * BLOCK);
