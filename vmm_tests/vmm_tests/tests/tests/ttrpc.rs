@@ -1732,28 +1732,40 @@ async fn test_ttrpc_interface(
                     err.message
                 );
 
-                let cow_config = |backing_file_path| {
+                let cow_config = || {
                     let mut config = restore_config.clone().unwrap();
-                    let memory = config.memory_config.as_mut().unwrap();
-                    memory.backing_file_path = backing_file_path;
-                    memory.source = Some(vmservice::MemorySource {
-                        kind: Some(vmservice::memory_source::Kind::Snapshot(
-                            vmservice::SnapshotMemorySource {
-                                population: vmservice::SnapshotMemoryPopulation::CopyOnWrite as i32,
-                            },
-                        )),
+                    let memory = config.memory_config.take().unwrap();
+                    config.numa_config = Some(vmservice::NumaConfig {
+                        nodes: vec![vmservice::NumaNode {
+                            memory: Some(vmservice::NodeMemoryConfig {
+                                memory_mb: memory.memory_mb,
+                                source: Some(vmservice::MemorySource {
+                                    kind: Some(vmservice::memory_source::Kind::Snapshot(
+                                        vmservice::SnapshotMemorySource {
+                                            population:
+                                                vmservice::SnapshotMemoryPopulation::CopyOnWrite
+                                                    as i32,
+                                        },
+                                    )),
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
                     });
                     config
                 };
+                let mut conflicting_config = cow_config();
+                conflicting_config.memory_config =
+                    restore_config.as_ref().unwrap().memory_config.clone();
                 let err = client
                     .call()
                     .start(
                         vmservice::Vm::RestoreVm,
                         vmservice::RestoreVmRequest {
                             source_dir: snapshot_path.to_string_lossy().into_owned(),
-                            config: Some(cow_config(Some(
-                                snapshot_memory_path.to_string_lossy().into_owned(),
-                            ))),
+                            config: Some(conflicting_config),
                             expected_snapshot_id: Some(snapshot_id.clone()),
                             resume: false,
                         },
@@ -1763,7 +1775,7 @@ async fn test_ttrpc_interface(
                 assert_eq!(
                     err.code,
                     mesh_rpc::service::Code::InvalidArgument as i32,
-                    "CoW RestoreVm with a backing file: {}",
+                    "CoW RestoreVm with both memory_config and numa_config: {}",
                     err.message
                 );
 
@@ -1777,7 +1789,7 @@ async fn test_ttrpc_interface(
                             vmservice::Vm::RestoreVm,
                             vmservice::RestoreVmRequest {
                                 source_dir: snapshot_path.to_string_lossy().into_owned(),
-                                config: Some(cow_config(None)),
+                                config: Some(cow_config()),
                                 expected_snapshot_id: Some(snapshot_id.clone()),
                                 resume: false,
                             },

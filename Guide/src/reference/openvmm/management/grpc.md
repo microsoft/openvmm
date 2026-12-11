@@ -60,7 +60,11 @@ complete.
 `RestoreVM` creates a VM from a snapshot directory and a compatible
 `VMConfig`. Device configuration is not stored in the snapshot and must be
 supplied by the caller. `MemoryConfig.backing_file_path` must not be set.
-`MemoryConfig.source` selects how `memory.bin` is used:
+`NodeMemoryConfig.source` in `numa_config.nodes[].memory` selects how
+`memory.bin` is used. Use `numa_config` instead of `memory_config` to select
+a population mode. Snapshot restore currently supports only one
+memory-bearing NUMA node, without private anonymous memory or explicit
+hugepages:
 
 * `SNAPSHOT_MEMORY_POPULATION_SHARED_IN_PLACE` (the default): `memory.bin` is
   used directly as mutable guest memory, so a snapshot can be restored only
@@ -69,6 +73,10 @@ supplied by the caller. `MemoryConfig.backing_file_path` must not be set.
   copy-on-write, so guest writes stay private and the snapshot can be
   restored any number of times. `memory.bin` must not change while the VM
   runs, and the VM can't be saved with `SaveVM`.
+
+Omitting `source` keeps shared-in-place behavior, including for existing
+`memory_config` callers. `source` must not be set for `CreateVM`. Node IDs
+are the indices in `numa_config.nodes`; a single-node restore uses node 0.
 
 If `expected_snapshot_id` is provided, the restore fails
 unless it matches the snapshot ID in `manifest.bin`. An empty value is treated

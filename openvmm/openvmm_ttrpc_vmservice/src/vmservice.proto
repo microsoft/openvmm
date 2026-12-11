@@ -37,7 +37,7 @@ service VM {
 
     // RestoreVM creates a VM from a snapshot directory and the supplied device
     // configuration. The service must not already contain a VM. The VM stays
-    // paused unless resume is set. MemoryConfig.source selects shared-in-place
+    // paused unless resume is set. NodeMemoryConfig.source selects shared-in-place
     // (the default, which modifies the snapshot) or copy-on-write memory.
     rpc RestoreVM(RestoreVMRequest) returns (RestoreVMResponse);
 
@@ -216,9 +216,6 @@ message MemoryConfig {
     // Optional host file used to back guest memory. SaveVM requires
     // file-backed memory. Must not be set for RestoreVM.
     optional string backing_file_path = 10;
-    // How RestoreVM uses the snapshot's memory. Defaults to shared-in-place.
-    // Must not be set for CreateVM.
-    optional MemorySource source = 11;
 }
 
 message MemorySource {
@@ -238,7 +235,6 @@ enum SnapshotMemoryPopulation {
     // Map the snapshot memory copy-on-write, keeping guest writes private.
     // The snapshot must not change while the VM runs. SaveVM is not supported.
     SNAPSHOT_MEMORY_POPULATION_COPY_ON_WRITE = 2;
-    // Keep 3 for future eager-copy and 4 for future on-demand population.
 }
 
 message ProcessorConfig {
@@ -678,6 +674,9 @@ message NodeMemoryConfig {
     bool hugepages             = 6;
     // Hugetlb page size in bytes (requires hugepages). Absent => default.
     optional uint64 hugepage_size_bytes = 7;
+    // How RestoreVM uses the snapshot's memory. Defaults to shared-in-place.
+    // Must not be set for CreateVM.
+    optional MemorySource source = 8;
 }
 
 // An inter-node distance entry for the ACPI SLIT.
