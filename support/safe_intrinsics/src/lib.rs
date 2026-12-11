@@ -19,7 +19,9 @@ pub fn cpuid(eax: u32, ecx: u32) -> core::arch::x86_64::CpuidResult {
 /// Invokes the rdtsc instruction.
 #[cfg(target_arch = "x86_64")]
 pub fn rdtsc() -> u64 {
-    // SAFETY: The tsc is safe to read.
+    // SAFETY: RDTSC is supported by every x86_64 processor and only reads the
+    // timestamp counter; it does not access memory. (If the OS disables it for
+    // user mode, it faults deterministically rather than causing UB.)
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
@@ -27,11 +29,17 @@ pub fn rdtsc() -> u64 {
 pub fn store_fence() {
     cfg_select! {
         target_arch = "x86_64" => {
-            // SAFETY: this instruction has no safety requirements.
+            // SAFETY: `_mm_sfence` requires the `sse` target feature, which
+            // may be disabled for soft-float targets (e.g.
+            // `x86_64-unknown-none`), but SFENCE itself is supported by every
+            // x86_64 processor. It only orders prior stores.
             unsafe { core::arch::x86_64::_mm_sfence() }
         }
         target_arch = "aarch64" => {
-            // SAFETY: this instruction has no safety requirements.
+            // SAFETY: DSB ST is available at all exception levels and only
+            // orders prior stores; it has no operands and does not touch the
+            // stack. Memory is not marked `nomem` so that the compiler treats
+            // it as a barrier.
             unsafe { core::arch::asm!("dsb st", options(nostack)) };
         }
     }
