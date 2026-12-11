@@ -4,12 +4,12 @@
 //! Reading VM snapshots from a directory.
 
 use super::SnapshotManifest;
+use super::file::MANIFEST_FILE;
+use super::file::STATE_FILE;
 use anyhow::Context;
 use std::fs::File;
 use std::path::Path;
 
-const MANIFEST_FILE_NAME: &str = "manifest.bin";
-const STATE_FILE_NAME: &str = "state.bin";
 const MEMORY_FILE_NAME: &str = "memory.bin";
 
 /// A snapshot opened for restore.
@@ -87,13 +87,18 @@ impl OpenedSnapshot {
 /// Returns the decoded manifest and the raw saved-state bytes.
 /// The caller is responsible for opening `memory.bin` separately.
 pub fn read_snapshot(dir: &Path) -> anyhow::Result<(SnapshotManifest, Vec<u8>)> {
-    let manifest_bytes =
-        fs_err::read(dir.join(MANIFEST_FILE_NAME)).context("failed to read manifest.bin")?;
+    let manifest_bytes = MANIFEST_FILE
+        .read(dir)
+        .context("failed to read manifest.bin")?;
     let manifest: SnapshotManifest =
         mesh::payload::decode(&manifest_bytes).context("failed to decode snapshot manifest")?;
 
-    let state_bytes =
-        fs_err::read(dir.join(STATE_FILE_NAME)).context("failed to read state.bin")?;
+    let expected = super::format::validate_header(&manifest)?;
+    let state_bytes = STATE_FILE.read(dir).context("failed to read state.bin")?;
+    anyhow::ensure!(
+        state_bytes.len() as u64 == expected,
+        "state.bin length does not match the manifest ({expected} bytes)"
+    );
 
     Ok((manifest, state_bytes))
 }
@@ -106,6 +111,7 @@ mod tests {
     use std::io::Read;
     use std::io::Write;
     use std::path::PathBuf;
+    use test_with_tracing::test;
 
     /// Writes a snapshot of the test manifest, the saved state `state`, and a
     /// 1024-byte `memory.bin` filled with `fill` to `dir/snap`, and returns the
@@ -126,6 +132,61 @@ mod tests {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn validate_header_before_opening_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let reject = |manifest, reason: &str| {
+            std::fs::write(
+                dir.path().join(MANIFEST_FILE.name),
+                mesh::payload::encode(manifest),
+            )
+            .unwrap();
+            // There is no state.bin; the error must identify the header.
+            let err = read_snapshot(dir.path()).err().unwrap();
+            assert!(
+                err.to_string().contains(reason),
+                "unexpected error: {err:#}"
+            );
+        };
+        // Manifests written before the format identifiers have no magic.
+        let mut m = test_manifest();
+        m.format_magic.clear();
+        reject(m, "format magic");
+        let mut m = test_manifest();
+        m.saved_state_schema_version += 1;
+        reject(m, "schema version");
+        let mut m = test_manifest();
+        m.saved_state_root_type = "other.SavedState".into();
+        reject(m, "root type");
+        for version in [0, 2, 999] {
+            let mut m = test_manifest();
+            m.version = version;
+            reject(m, &format!("version {version} is not supported"));
+        }
+    }
+
+    #[test]
+    fn state_length_must_match_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = write_test_snapshot(dir.path(), b"", 0);
+        assert!(read_snapshot(&snap_dir).unwrap().1.is_empty());
+
+        std::fs::write(snap_dir.join(STATE_FILE.name), b"x").unwrap();
+        // Trailing data for an empty state; truncated state, even for a
+        // declared length that could never be allocated.
+        for expected in [0, 2, u64::MAX] {
+            let mut manifest = test_manifest();
+            manifest.state_size_bytes = expected;
+            std::fs::write(
+                snap_dir.join(MANIFEST_FILE.name),
+                mesh::payload::encode(manifest),
+            )
+            .unwrap();
+            let err = read_snapshot(&snap_dir).err().unwrap();
+            assert!(err.to_string().contains("state.bin length"), "{err:#}");
+        }
     }
 
     #[test]

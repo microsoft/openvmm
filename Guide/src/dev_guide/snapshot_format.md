@@ -14,12 +14,25 @@ snapshot-dir/
 └── memory.bin     # Hard link to the guest memory backing file
 ```
 
+The encoded `manifest.bin` can be at most 1 MiB and `state.bin` at most
+256 MiB. Save checks both sizes before creating the snapshot directory.
+Restore rejects larger files, including those written by earlier builds.
+These limits do not apply to `memory.bin`.
+
 ## Manifest format
 
 The manifest is a protobuf message defined as
 [`SnapshotManifest`](https://openvmm.dev/rustdoc/linux/openvmm_helpers/snapshot/struct.SnapshotManifest.html)
 in `openvmm/openvmm_helpers/src/snapshot.rs`, encoded using the `mesh`
 crate's protobuf encoding.
+
+Snapshots use manifest version 1. Its magic is `OPENVMM_SNAPSHOT_V1`
+followed by a NUL byte. It identifies the `state.bin` protobuf root as
+`openvmm.SavedState`, schema version 1, and records the file's exact byte
+length. Restore accepts only this format: it rejects any other manifest
+version or missing or different format identifiers before reading
+`state.bin`, and rejects both truncated state and trailing bytes. These checks
+don't authenticate the files or detect same-length corruption.
 
 ## Device state (`state.bin`)
 
