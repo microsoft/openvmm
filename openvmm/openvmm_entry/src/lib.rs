@@ -3945,12 +3945,16 @@ mod tests {
             let temp_dir = tempfile::tempdir().unwrap();
             let kernel_path = temp_dir.path().join("kernel");
             File::create(&kernel_path).unwrap();
+            let initrd_path = temp_dir.path().join("initrd");
+            File::create(&initrd_path).unwrap();
             let mesh = VmmMesh::new(&driver, true).unwrap();
             for bus in [None, Some("pcie:mem0"), Some("mmio")] {
                 let mut args = vec![
                     "openvmm",
                     "--kernel",
                     kernel_path.to_str().unwrap(),
+                    "--initrd",
+                    initrd_path.to_str().unwrap(),
                     "--memory",
                     "size=1G,max=2G",
                     "--single-process",
