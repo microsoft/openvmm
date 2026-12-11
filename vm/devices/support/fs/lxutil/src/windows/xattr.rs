@@ -60,7 +60,7 @@ struct FileFullEaInformation {
 }
 
 /// Get the value of the case sensitivity attribute.
-fn get_case_sensitive(handle: &OwnedHandle) -> lx::Result<bool> {
+pub(super) fn get_case_sensitive(handle: &OwnedHandle) -> lx::Result<bool> {
     let case_info: FileSystem::FILE_CASE_SENSITIVE_INFORMATION =
         util::query_information_file(handle)?;
     Ok(case_info.Flags & W32Ss::FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0)

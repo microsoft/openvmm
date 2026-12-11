@@ -226,6 +226,21 @@ impl LxVolume {
         )
     }
 
+    pub fn is_case_sensitive_dir(&self, path: &Path) -> lx::Result<bool> {
+        assert!(path.is_relative());
+        self.check_sandbox_enforcement(path)?;
+        if !self.supports_case_sensitive_dir() {
+            return Ok(false);
+        }
+
+        if path.as_os_str().is_empty() {
+            return xattr::get_case_sensitive(&self.root);
+        }
+
+        let file = self.open_file(path, W32Fs::FILE_READ_ATTRIBUTES, Default::default())?;
+        xattr::get_case_sensitive(&file)
+    }
+
     pub fn set_attr(&self, path: &Path, attr: SetAttributes) -> lx::Result<()> {
         self.set_attr_helper(path, attr, false)?;
         Ok(())
