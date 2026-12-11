@@ -186,7 +186,7 @@ Size suffixes accept K, M, G, and T, optionally followed by B.
 
 Options:
     size=<SIZE>              guest RAM size, default 1GB
-    max=<SIZE>               total RAM limit; growth requires --dynamic-memory
+    max=<SIZE>               total RAM limit; growth requires an explicit --virtio-mem device
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark guest RAM as THP-eligible (Linux), default on
@@ -202,9 +202,13 @@ Examples:
     )]
     pub memory: MemoryCli,
 
-    /// Dynamic-memory technology. Required when a RAM maximum exceeds startup RAM.
-    #[clap(long, value_enum)]
-    pub dynamic_memory: Option<DynamicMemoryCli>,
+    /// Attach virtio-mem to a PCIe port (`node=<INDEX>,port=<NAME>`).
+    ///
+    /// The node must have max greater than size. Declare exactly one device
+    /// for each node with growth capacity, and an existing PCIe port for each
+    /// device. The device starts with zero dynamic RAM requested.
+    #[clap(long, value_name = "PARAMS")]
+    pub virtio_mem: Vec<VirtioMemCli>,
 
     /// NUMA node configuration (repeatable, one per node).
     ///
@@ -1501,9 +1505,10 @@ Syntax: id=<name>
     pub iommu: Vec<IommuCli>,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum DynamicMemoryCli {
-    VirtioMem,
+#[derive(Debug, Clone, PartialEq, Eq, vmm_cli::KeyValueArgs)]
+pub struct VirtioMemCli {
+    pub node: u32,
+    pub port: String,
 }
 
 impl Options {
@@ -5917,22 +5922,38 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_memory_technology_is_an_explicit_vm_option() {
+    fn virtio_mem_requires_explicit_node_and_port() {
         let defaults = Options::try_parse_from(["openvmm", "--memory", "size=1G,max=2G"]).unwrap();
-        assert!(defaults.dynamic_memory.is_none());
+        assert!(defaults.virtio_mem.is_empty());
         let selected = Options::try_parse_from([
             "openvmm",
-            "--dynamic-memory",
-            "virtio-mem",
-            "--memory",
-            "size=1G,max=2G",
+            "--virtio-mem",
+            "node=0,port=mem0",
+            "--virtio-mem",
+            "node=1,port=mem1",
         ])
         .unwrap();
-        assert!(matches!(
-            selected.dynamic_memory,
-            Some(DynamicMemoryCli::VirtioMem)
-        ));
-        assert!(Options::try_parse_from(["openvmm", "--dynamic-memory", "unknown"]).is_err());
+        assert_eq!(
+            selected.virtio_mem,
+            [
+                VirtioMemCli {
+                    node: 0,
+                    port: "mem0".into()
+                },
+                VirtioMemCli {
+                    node: 1,
+                    port: "mem1".into()
+                },
+            ]
+        );
+        for value in [
+            "node=0",
+            "port=mem0",
+            "node=bad,port=mem0",
+            "node=0,port=mem0,bus=mmio",
+        ] {
+            assert!(Options::try_parse_from(["openvmm", "--virtio-mem", value]).is_err());
+        }
     }
 
     #[test]

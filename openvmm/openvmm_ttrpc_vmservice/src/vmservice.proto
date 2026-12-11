@@ -330,7 +330,15 @@ message VirtioDevice {
         VirtioRtc      rtc       = 8;
         // File-backed virtio-pmem device.
         VirtioPmem     pmem      = 9;
+        // Controls the growth capacity of one guest NUMA node.
+        VirtioMem      mem       = 10;
     }
+}
+
+// Boot-time virtio-mem controller, attached through the PCIe topology.
+message VirtioMem {
+    // Guest NUMA node index. Its maximum must exceed its startup RAM.
+    uint32 node = 1;
 }
 
 // virtio-pmem device configuration.
@@ -796,12 +804,6 @@ message PcieAttachment {
 }
 
 message VMConfig {
-    enum DynamicMemoryTechnology {
-        // No technology selected; memory growth is disabled.
-        DYNAMIC_MEMORY_TECHNOLOGY_UNSPECIFIED = 0;
-        DYNAMIC_MEMORY_TECHNOLOGY_VIRTIO_MEM = 1;
-    }
-
     // Action for the VMM to take when the guest triggers a power event.
     enum GuestPowerAction {
         // No action specified. Use the default for this event.
@@ -883,8 +885,8 @@ message VMConfig {
     // Enable the guest watchdog device. Timeout behavior is configured
     // separately by guest_power_actions.watchdog.
     bool guest_watchdog = 22;
-    // Explicit opt-in. Growth maxima belong in numa_config, not memory_config.
-    DynamicMemoryTechnology dynamic_memory = 23;
+    reserved 23;
+    reserved "dynamic_memory";
 }
 
 // WindowsOptions contains virtual machine configurations that are only present on a Windows host.

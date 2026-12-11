@@ -14,7 +14,6 @@ use membacking::RamBackingRequest;
 use memory_range::MemoryRange;
 use mesh::MeshPayload;
 use mesh::rpc::{FailableRpc, RpcSend};
-use openvmm_defs::config::DynamicMemoryTechnology;
 use openvmm_defs::config::HypervisorConfig;
 use openvmm_defs::config::LinuxDirectBootMode;
 use openvmm_defs::config::LoadMode;
@@ -55,6 +54,7 @@ pub(super) struct BuiltMemory {
 #[derive(MeshPayload)]
 enum RamManagementRequest {
     Register(FailableRpc<(u32, mesh::Sender<RamTargetRequest>), ()>),
+    ValidateControllers(FailableRpc<(), ()>),
     Resize(FailableRpc<(u32, u64), ()>),
     Query(FailableRpc<(), Vec<NodeMemoryState>>),
 }
@@ -86,6 +86,15 @@ impl RamResize {
                         let (_, _, endpoint) = nodes.get_mut(vnode as usize).context("unknown NUMA node")?;
                         anyhow::ensure!(endpoint.is_none(), "NUMA node already has a memory target controller");
                         *endpoint = Some(target);
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                    RamManagementRequest::ValidateControllers(rpc) => rpc.handle_failable_sync(|()| {
+                        for (vnode, (startup, maximum, endpoint)) in nodes.iter().enumerate() {
+                            anyhow::ensure!(
+                                startup == maximum || endpoint.is_some(),
+                                "NUMA node {vnode} has RAM growth capacity but no explicit memory controller"
+                            );
+                        }
                         Ok::<_, anyhow::Error>(())
                     }),
                     RamManagementRequest::Resize(rpc) => {
@@ -142,6 +151,13 @@ impl RamResize {
     pub async fn resize(&self, vnode: u32, size: u64) -> anyhow::Result<()> {
         self.sender
             .call_failable(RamManagementRequest::Resize, (vnode, size))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn validate_controllers(&self) -> anyhow::Result<()> {
+        self.sender
+            .call_failable(RamManagementRequest::ValidateControllers, ())
             .await?;
         Ok(())
     }
@@ -220,7 +236,6 @@ impl<'a> RamPlan<'a> {
 
 pub(super) fn prepare<'a>(
     numa: &'a NumaTopology,
-    technology: Option<DynamicMemoryTechnology>,
     hypervisor: &HypervisorConfig,
     load_mode: &LoadMode,
     guest_ram: Option<GuestRamSource>,
@@ -232,13 +247,12 @@ pub(super) fn prepare<'a>(
             ..
         } | LoadMode::Uefi { .. }
     );
-    validate_configuration(numa, technology, hypervisor, with_acpi)?;
+    validate_configuration(numa, hypervisor, with_acpi)?;
     RamPlan::new(numa, guest_ram, with_acpi)
 }
 
 fn validate_configuration(
     numa: &NumaTopology,
-    technology: Option<DynamicMemoryTechnology>,
     hypervisor: &HypervisorConfig,
     with_acpi: bool,
 ) -> anyhow::Result<()> {
@@ -250,20 +264,14 @@ fn validate_configuration(
     if !has_growth {
         return Ok(());
     }
-    let technology =
-        technology.context("memory growth requires an explicit dynamic-memory technology")?;
-    match technology {
-        DynamicMemoryTechnology::VirtioMem => {
-            anyhow::ensure!(
-                hypervisor.with_isolation.is_none() && hypervisor.with_vtl2.is_none(),
-                "virtio-mem does not support isolation or VTL2"
-            );
-            anyhow::ensure!(
-                numa.nodes.len() == 1 || with_acpi,
-                "multi-node virtio-mem requires ACPI Linux direct boot or UEFI"
-            );
-        }
-    }
+    anyhow::ensure!(
+        hypervisor.with_isolation.is_none() && hypervisor.with_vtl2.is_none(),
+        "dynamic RAM does not support isolation or VTL2"
+    );
+    anyhow::ensure!(
+        numa.nodes.len() == 1 || with_acpi,
+        "multi-node dynamic RAM requires ACPI Linux direct boot or UEFI"
+    );
     Ok(())
 }
 
@@ -566,22 +574,19 @@ mod tests {
     }
 
     #[test_with_tracing::test]
-    fn growth_selection_and_firmware_checks_are_configuration_policy() {
+    fn growth_and_firmware_checks_are_configuration_policy() {
         let block = RAM_PLUG_GRANULE;
         let numa = topology(vec![memory(block, Some(2 * block))]);
         let mut hypervisor = HypervisorConfig::default();
-        let technology = Some(DynamicMemoryTechnology::VirtioMem);
-        assert!(validate_configuration(&numa, None, &hypervisor, true).is_err());
-        validate_configuration(&numa, technology, &hypervisor, true).unwrap();
+        validate_configuration(&numa, &hypervisor, true).unwrap();
         hypervisor.with_isolation = Some(openvmm_defs::config::IsolationType::Vbs);
-        assert!(validate_configuration(&numa, technology, &hypervisor, true).is_err());
+        assert!(validate_configuration(&numa, &hypervisor, true).is_err());
         let numa = topology(vec![memory(block, None), memory(0, Some(block))]);
         let hypervisor = HypervisorConfig::default();
-        assert!(validate_configuration(&numa, technology, &hypervisor, false).is_err());
-        validate_configuration(&numa, technology, &hypervisor, true).unwrap();
+        assert!(validate_configuration(&numa, &hypervisor, false).is_err());
+        validate_configuration(&numa, &hypervisor, true).unwrap();
         let fixed = topology(vec![memory(block, Some(block))]);
-        validate_configuration(&fixed, None, &hypervisor, false).unwrap();
-        validate_configuration(&fixed, technology, &hypervisor, false).unwrap();
+        validate_configuration(&fixed, &hypervisor, false).unwrap();
     }
 
     #[async_test]
@@ -591,6 +596,10 @@ mod tests {
         let block = RAM_PLUG_GRANULE;
         let numa = topology(vec![memory(block, Some(3 * block)), memory(block, None)]);
         let resize = RamResize::new(&numa, &driver);
+        assert!(
+            format!("{:#}", resize.validate_controllers().await.unwrap_err())
+                .contains("NUMA node 0 has RAM growth capacity but no explicit memory controller")
+        );
         assert!(resize.resize(0, 2 * block).await.is_err());
         let (target, mut recv) = mesh::channel();
         resize
@@ -598,6 +607,7 @@ mod tests {
             .call_failable(RamManagementRequest::Register, (0, target.clone()))
             .await
             .unwrap();
+        resize.validate_controllers().await.unwrap();
         assert!(
             resize
                 .sender
@@ -683,6 +693,8 @@ mod tests {
             .await
             .unwrap();
         let resolver = built.ram_control.as_ref().unwrap();
+        let resize = built.resize.as_ref().unwrap();
+        assert!(resize.validate_controllers().await.is_err());
         let first_control = resolver
             .resolve(
                 &ResourceResolver::new(),
@@ -691,6 +703,10 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(
+            format!("{:#}", resize.validate_controllers().await.unwrap_err())
+                .contains("NUMA node 1 has RAM growth capacity but no explicit memory controller")
+        );
         let second_control = resolver
             .resolve(
                 &ResourceResolver::new(),
@@ -699,6 +715,7 @@ mod tests {
             )
             .await
             .unwrap();
+        resize.validate_controllers().await.unwrap();
         assert_eq!(first_control.control.base(), first.start());
         assert_eq!(first_control.max_plugged_size, 2 * block);
         assert_eq!(second_control.control.base(), second.start());

@@ -40,8 +40,6 @@ pub struct Config {
     pub pcie_generic_initiators: Vec<PcieGenericInitiatorConfig>,
     pub vpci_devices: Vec<VpciDeviceConfig>,
     pub numa: NumaTopology,
-    /// Explicit dynamic-memory technology. None disables memory growth.
-    pub dynamic_memory: Option<DynamicMemoryTechnology>,
     /// Disable persistent guest-memory locking while keeping CPU copies available.
     /// Host-owned I/O buffers are not restricted.
     pub disable_guest_memory_locking: bool,
@@ -525,12 +523,6 @@ pub struct MemoryConfig {
     pub host_numa_node: Option<u32>,
     /// Maximum total RAM for this node. None keeps its startup size fixed.
     pub max_mem_size: Option<u64>,
-}
-
-/// VM-wide mechanism used to manage dynamic guest memory.
-#[derive(Debug, Clone, Copy, MeshPayload)]
-pub enum DynamicMemoryTechnology {
-    VirtioMem,
 }
 
 /// Virtual NUMA topology for the VM.

@@ -9,10 +9,27 @@ use petri::pipette::cmd;
 use petri::{MemoryConfig, PetriVm, PetriVmBuilder};
 use petri_artifacts_common::tags::MachineArch;
 use std::time::{Duration, Instant};
+use vm_resource::IntoResource;
 use vmm_test_macros::vmm_test_with;
 
 const MB: u64 = 1024 * 1024;
 const TARGET: u64 = 128 * MB;
+
+fn attach_memory(config: &mut openvmm_defs::config::Config, node: u32, port: &str) {
+    config
+        .pcie_devices
+        .push(openvmm_defs::config::PcieDeviceConfig {
+            port_name: port.to_owned(),
+            resource: virtio_resources::VirtioPciDeviceHandle(
+                virtio_resources::mem::VirtioMemHandle {
+                    memory: openvmm_defs::config::NumaRamControlHandle { vnode: node }
+                        .into_resource(),
+                }
+                .into_resource(),
+            )
+            .into_resource(),
+        });
+}
 
 async fn plugged(vm: &PetriVm<OpenVmmPetriBackend>, transport: &str) -> anyhow::Result<u64> {
     inspect_unsigned(vm, &format!("{transport}/device/memory/plugged_size")).await
@@ -139,46 +156,39 @@ async fn virtio_mem_multinode(
             ..Default::default()
         })
         .modify_backend(|backend| {
-            backend.without_save_restore().with_custom_config(|config| {
-                config.dynamic_memory =
-                    Some(openvmm_defs::config::DynamicMemoryTechnology::VirtioMem);
-                let boot = config.numa.nodes[0].mem.as_mut().unwrap();
-                boot.max_mem_size = Some(boot.mem_size + 512 * MB);
-                let growth = openvmm_defs::config::MemoryConfig {
-                    mem_size: 0,
-                    max_mem_size: Some(512 * MB),
-                    private_memory: true,
-                    ..*boot
-                };
-                config.numa.nodes.push(NumaNode {
-                    mem: Some(growth),
-                    vps: VpAssignment::Empty,
-                });
-                if let LoadMode::Linux { cmdline, .. } = &mut config.load_mode {
-                    cmdline.push_str(" memhp_default_state=online_movable");
-                }
-            })
+            backend
+                .without_save_restore()
+                .with_pcie_root_topology(1, 1, 2)
+                .with_custom_config(|config| {
+                    let boot = config.numa.nodes[0].mem.as_mut().unwrap();
+                    boot.max_mem_size = Some(boot.mem_size + 512 * MB);
+                    let growth = openvmm_defs::config::MemoryConfig {
+                        mem_size: 0,
+                        max_mem_size: Some(512 * MB),
+                        private_memory: true,
+                        ..*boot
+                    };
+                    config.numa.nodes.push(NumaNode {
+                        mem: Some(growth),
+                        vps: VpAssignment::Empty,
+                    });
+                    attach_memory(config, 0, "s0rc0rp0");
+                    attach_memory(config, 1, "s0rc0rp1");
+                    if let LoadMode::Linux { cmdline, .. } = &mut config.load_mode {
+                        cmdline.push_str(" memhp_default_state=online_movable");
+                    }
+                })
         })
         .run()
         .await?;
-    let inspect::Node::Dir(entries) = vm.inspect_vmm("").await? else {
-        anyhow::bail!("VMM inspect root is not a directory");
-    };
-    let mut paths = [None, None];
-    for entry in entries
-        .into_iter()
-        .filter(|entry| entry.name.starts_with("virtio-mem-"))
-    {
-        let node =
-            inspect_unsigned(&vm, &format!("{}/device/proximity_domain", entry.name)).await?;
+    let first = "pcie:s0rc0rp0-virtio";
+    let second = "pcie:s0rc0rp1-virtio";
+    for (node, path) in [(0, first), (1, second)] {
         anyhow::ensure!(
-            node < 2 && paths[node as usize].is_none(),
-            "unexpected virtio-mem proximity domain {node}"
+            inspect_unsigned(&vm, &format!("{path}/device/proximity_domain")).await? == node,
+            "unexpected virtio-mem proximity domain on {path}"
         );
-        paths[node as usize] = Some(entry.name);
     }
-    let first = paths[0].as_ref().context("missing node 0 memory device")?;
-    let second = paths[1].as_ref().context("missing node 1 memory device")?;
     anyhow::ensure!(
         plugged(&vm, first).await? == 0 && plugged(&vm, second).await? == 0,
         "dynamic windows did not start unplugged"
@@ -257,13 +267,13 @@ async fn run_test(
         .modify_backend(move |backend| {
             backend
                 .without_save_restore()
+                .with_pcie_root_topology(1, 1, 1)
                 .with_custom_config(move |config| {
-                    config.dynamic_memory =
-                        Some(openvmm_defs::config::DynamicMemoryTechnology::VirtioMem);
                     let boot = config.numa.nodes[0].mem.as_mut().unwrap();
                     boot.max_mem_size = Some(boot.mem_size + 1024 * MB);
                     boot.private_memory = private;
                     boot.transparent_hugepages = private;
+                    attach_memory(config, 0, "s0rc0rp0");
                 })
         })
         .run()
@@ -276,16 +286,9 @@ async fn run_test(
         )
         .await
         .context("guest kernel requires memory-hotplug support")?;
-    let inspect::Node::Dir(entries) = vm.inspect_vmm("").await? else {
-        anyhow::bail!("VMM inspect root is not a directory");
-    };
-    let transport = entries
-        .into_iter()
-        .find(|entry| entry.name.starts_with("virtio-mem-"))
-        .context("virtio-mem MMIO transport missing from inspect")?
-        .name;
+    let transport = "pcie:s0rc0rp0-virtio";
     anyhow::ensure!(
-        plugged(&vm, &transport).await? == 0,
+        plugged(&vm, transport).await? == 0,
         "initial target should be empty"
     );
     let baseline = total_memory(&cmd!(shell, "cat /proc/meminfo").read().await?)?;
@@ -362,6 +365,13 @@ async fn run_test(
         .lines()
         .find(|name| name.starts_with("virtio"))
         .context("guest virtio_mem driver is not bound")?;
+    let path = cmd!(shell, "readlink -f /sys/bus/virtio/devices/{device}")
+        .read()
+        .await?;
+    anyhow::ensure!(
+        path.contains("/pci"),
+        "virtio-mem is not attached through PCI: {path}"
+    );
     agent
         .write_file(
             "/sys/bus/virtio/drivers/virtio_mem/unbind",
@@ -390,7 +400,7 @@ async fn run_test(
         vm.backend().pause().await?;
         vm.backend().reset().await?;
         anyhow::ensure!(
-            plugged(&vm, &transport).await? == 0,
+            plugged(&vm, transport).await? == 0,
             "VM reset retained dynamic RAM"
         );
         vm.backend().resume().await?;

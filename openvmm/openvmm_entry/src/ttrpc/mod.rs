@@ -1371,7 +1371,6 @@ impl VmService {
         let arch = parse_arch_topology_overrides(req_config.processor_config.as_ref())?;
 
         let mut config = Config {
-            dynamic_memory: parse_dynamic_memory(req_config.dynamic_memory)?,
             // TODO: devices, other stuff
             load_mode,
             ide_disks: vec![],
@@ -1586,12 +1585,6 @@ impl VmService {
                 (shared_memory, None, memory_backing_file, None)
             };
 
-        config
-            .virtio_devices
-            .extend(openvmm_helpers::config::dynamic_memory_devices(
-                config.dynamic_memory,
-                &config.numa,
-            )?);
         let worker = vm_host
             .launch_worker(
                 VM_WORKER,
@@ -2644,19 +2637,6 @@ fn build_vm_memory(
     })
 }
 
-fn parse_dynamic_memory(
-    value: i32,
-) -> anyhow::Result<Option<openvmm_defs::config::DynamicMemoryTechnology>> {
-    use vmservice::vm_config::DynamicMemoryTechnology;
-    match DynamicMemoryTechnology::from_i32(value) {
-        Some(DynamicMemoryTechnology::Unspecified) => Ok(None),
-        Some(DynamicMemoryTechnology::VirtioMem) => Ok(Some(
-            openvmm_defs::config::DynamicMemoryTechnology::VirtioMem,
-        )),
-        None => anyhow::bail!("unknown dynamic-memory technology {value}"),
-    }
-}
-
 fn max_memory_bytes(startup_mb: u64, max_mb: Option<u64>) -> anyhow::Result<Option<u64>> {
     max_mb
         .map(|max| {
@@ -3189,6 +3169,10 @@ async fn build_virtio_device(
         Kind::Rtc(vmservice::VirtioRtc {}) => {
             virtio_resources::rtc::VirtioRtcHandle.into_resource()
         }
+        Kind::Mem(vmservice::VirtioMem { node }) => virtio_resources::mem::VirtioMemHandle {
+            memory: openvmm_defs::config::NumaRamControlHandle { vnode: node }.into_resource(),
+        }
+        .into_resource(),
         Kind::Vsock(vmservice::VirtioVsock {
             socket_path,
             guest_cid,
@@ -3696,16 +3680,6 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_memory_requires_a_known_explicit_selection() {
-        assert!(parse_dynamic_memory(0).unwrap().is_none());
-        assert!(matches!(
-            parse_dynamic_memory(1).unwrap(),
-            Some(openvmm_defs::config::DynamicMemoryTechnology::VirtioMem)
-        ));
-        assert!(parse_dynamic_memory(99).is_err());
-    }
-
-    #[test]
     fn node_memory_management_uses_typed_worker_rpcs() {
         DefaultPool::run_with(async |driver| {
             let mut service = service(driver, None);
@@ -3907,6 +3881,41 @@ mod tests {
             .unwrap();
             assert_eq!(resource.num_request_queues, num_queues);
         }
+    }
+
+    #[test]
+    fn virtio_mem_uses_an_explicit_pcie_attachment() {
+        DefaultPool::run_with(async |_| {
+            let topology = build_pcie_topology(
+                vmservice::PcieTopologyConfig {
+                    root_complexes: vec![vmservice::PcieRootComplex {
+                        name: "rc0".into(),
+                        end_bus: 255,
+                        root_ports: vec![vmservice::PciePort {
+                            name: "mem0".into(),
+                            attached: Some(vmservice::PcieAttachment {
+                                kind: Some(vmservice::pcie_attachment::Kind::Device(virtio_pci(
+                                    vmservice::virtio_device::Kind::Mem(vmservice::VirtioMem {
+                                        node: 1,
+                                    }),
+                                ))),
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                &ResourceRegistry::default(),
+                &IommufdContexts::default(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(topology.devices.len(), 1);
+            assert_eq!(topology.devices[0].port_name, "mem0");
+            assert_eq!(topology.devices[0].resource.id(), "virtio");
+        });
     }
 
     #[test]
