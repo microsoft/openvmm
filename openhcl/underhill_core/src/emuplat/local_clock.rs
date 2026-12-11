@@ -272,6 +272,15 @@ impl UnderhillLocalClock {
     pub async fn new(
         driver: &(impl Driver + Spawn),
         get: GuestEmulationTransportClient,
+        store: Box<dyn NonVolatileStore>,
+        saved_state: Option<<Self as AsyncSaveRestore>::SavedState>,
+    ) -> anyhow::Result<Self> {
+        Self::with_host_time_source(driver, get, store, saved_state).await
+    }
+
+    async fn with_host_time_source(
+        driver: &(impl Driver + Spawn),
+        source: impl HostTimeSource,
         mut store: Box<dyn NonVolatileStore>,
         saved_state: Option<<Self as AsyncSaveRestore>::SavedState>,
     ) -> anyhow::Result<Self> {
@@ -294,8 +303,7 @@ impl UnderhillLocalClock {
         } else {
             None
         };
-        let initial_sample =
-            HostTimeSample::from_reply(&get.host_time().await.to_jiff(), Instant::now());
+        let initial_sample = HostTimeSample::from_reply(&source.host_time().await, Instant::now());
 
         let initial_offset = if saved_state.is_some() {
             // `restore()` below sets the saved offset.
@@ -332,9 +340,14 @@ impl UnderhillLocalClock {
             initial_offset,
             now,
         )));
-        let host_time = HostTimeRefresher::new(driver, get, shared.clone());
-        let persistence =
-            SkewPersistence::new(driver, store, shared.clone(), host_time.resolve_sender());
+        let (host_time, host_time_task) = HostTimeRefresher::new(driver, source, shared.clone());
+        let persistence = SkewPersistence::new(
+            driver,
+            store,
+            shared.clone(),
+            host_time.clone(),
+            host_time_task,
+        );
 
         let mut this = Self {
             shared,
@@ -442,42 +455,59 @@ impl LocalClock for UnderhillLocalClock {
     }
 }
 
+/// Source of host wall-clock time samples.
+trait HostTimeSource: 'static + Send + Sync {
+    fn host_time(&self) -> impl Future<Output = jiff::Zoned> + Send;
+}
+
+impl HostTimeSource for GuestEmulationTransportClient {
+    async fn host_time(&self) -> jiff::Zoned {
+        GuestEmulationTransportClient::host_time(self)
+            .await
+            .to_jiff()
+    }
+}
+
+#[derive(Clone)]
 struct HostTimeRefresher {
     refresh_requests: mesh::Sender<()>,
     resolve_requests: mesh::Sender<Rpc<(), LocalClockDelta>>,
-    _task: Task<()>,
 }
 
 impl HostTimeRefresher {
     fn new(
         driver: &(impl Driver + Spawn),
-        get: GuestEmulationTransportClient,
+        source: impl HostTimeSource,
         shared: Arc<Mutex<SharedClockState>>,
-    ) -> Self {
+    ) -> (Self, Task<()>) {
         let (refresh_requests, refresh_recv) = mesh::channel();
         let (resolve_requests, resolve_recv) = mesh::channel();
         let task = driver.spawn(
             "RTC host time refresh",
-            host_time_refresh_worker(get, shared, refresh_recv, resolve_recv),
+            host_time_refresh_worker(source, shared, refresh_recv, resolve_recv),
         );
-        Self {
-            refresh_requests,
-            resolve_requests,
-            _task: task,
-        }
+        (
+            Self {
+                refresh_requests,
+                resolve_requests,
+            },
+            task,
+        )
     }
 
     fn request_refresh(&self) {
         self.refresh_requests.send(());
     }
 
-    fn resolve_sender(&self) -> mesh::Sender<Rpc<(), LocalClockDelta>> {
-        self.resolve_requests.clone()
+    /// Resolves any pending `set_time` against a fresh host-time sample and
+    /// returns the resulting offset from host time.
+    async fn resolve(&self) -> Result<LocalClockDelta, mesh::rpc::RpcError> {
+        self.resolve_requests.call(|rpc| rpc, ()).await
     }
 }
 
 async fn host_time_refresh_worker(
-    get: GuestEmulationTransportClient,
+    source: impl HostTimeSource,
     shared: Arc<Mutex<SharedClockState>>,
     mut refresh_recv: mesh::Receiver<()>,
     mut resolve_recv: mesh::Receiver<Rpc<(), LocalClockDelta>>,
@@ -533,7 +563,7 @@ async fn host_time_refresh_worker(
                     continue;
                 }
 
-                if fetch_and_apply_host_time(&get, &shared, false).await {
+                if fetch_and_apply_host_time(&source, &shared, false).await {
                     let state = shared.lock();
                     let now = Instant::now();
                     if state.pending_set_time.is_some() && state.set_time_limiter.can_refresh(now) {
@@ -554,7 +584,7 @@ async fn host_time_refresh_worker(
                         }
                     };
                     if has_pending {
-                        let _ = fetch_and_apply_host_time(&get, &shared, true).await;
+                        let _ = fetch_and_apply_host_time(&source, &shared, true).await;
                     }
                     // With `commit_stale_snapshot`, this reflects the time
                     // pending when the request started, even if a newer
@@ -582,7 +612,7 @@ async fn host_time_refresh_worker(
 ///
 /// Returns `true` if a newer unresolved `pending_set_time` still remains.
 async fn fetch_and_apply_host_time(
-    get: &GuestEmulationTransportClient,
+    source: &impl HostTimeSource,
     shared: &Mutex<SharedClockState>,
     commit_stale_snapshot: bool,
 ) -> bool {
@@ -590,7 +620,7 @@ async fn fetch_and_apply_host_time(
         let state = shared.lock();
         (state.pending_set_time, Instant::now())
     };
-    let host_time = get.host_time().await.to_jiff();
+    let host_time = source.host_time().await;
     let resp_received_at = Instant::now();
 
     let mut state = shared.lock();
@@ -638,7 +668,8 @@ impl SkewPersistence {
         driver: &(impl Driver + Spawn),
         store: Box<dyn NonVolatileStore>,
         shared: Arc<Mutex<SharedClockState>>,
-        resolve_requests: mesh::Sender<Rpc<(), LocalClockDelta>>,
+        host_time: HostTimeRefresher,
+        host_time_task: Task<()>,
     ) -> Self {
         let (requests, recv) = mesh::channel();
         let task = driver.spawn(
@@ -646,7 +677,8 @@ impl SkewPersistence {
             persist_skew_worker(
                 store,
                 shared,
-                resolve_requests,
+                host_time,
+                host_time_task,
                 recv,
                 PolledTimer::new(driver),
             ),
@@ -666,19 +698,23 @@ impl SkewPersistence {
     }
 }
 
-async fn resolve_if_pending(
-    shared: &Mutex<SharedClockState>,
-    resolve_requests: &mesh::Sender<Rpc<(), LocalClockDelta>>,
-) {
+async fn resolve_if_pending(shared: &Mutex<SharedClockState>, host_time: &HostTimeRefresher) {
     if shared.lock().pending_set_time.is_some() {
-        let _ = resolve_requests.call(|rpc| rpc, ()).await;
+        host_time
+            .resolve()
+            .await
+            .expect("RTC host-time worker unexpectedly stopped");
     }
 }
 
 async fn persist_skew_worker(
     mut store: Box<dyn NonVolatileStore>,
     shared: Arc<Mutex<SharedClockState>>,
-    resolve_requests: mesh::Sender<Rpc<(), LocalClockDelta>>,
+    host_time: HostTimeRefresher,
+    // Owned here (along with senders for both of its channels in
+    // `host_time`) so the host-time worker cannot stop while this worker may
+    // still be waiting on it.
+    _host_time_task: Task<()>,
     mut requests: mesh::Receiver<PersistenceRequest>,
     mut timer: PolledTimer,
 ) {
@@ -696,13 +732,13 @@ async fn persist_skew_worker(
         {
             Some(PersistenceRequest::Dirty) => {}
             Some(PersistenceRequest::Persist) => {
-                resolve_if_pending(&shared, &resolve_requests).await;
+                resolve_if_pending(&shared, &host_time).await;
                 let _ = persist_pending_skew(&mut *store, &shared).await;
                 deadline = idle_deadline;
             }
             Some(PersistenceRequest::Flush(rpc)) => {
                 rpc.handle(async |()| {
-                    resolve_if_pending(&shared, &resolve_requests).await;
+                    resolve_if_pending(&shared, &host_time).await;
                     persist_pending_skew(&mut *store, &shared).await
                 })
                 .await;
@@ -796,7 +832,7 @@ mod save_restore {
 
     async fn save_shared(
         shared: &Mutex<SharedClockState>,
-        resolve_requests: &mesh::Sender<Rpc<(), LocalClockDelta>>,
+        host_time: &HostTimeRefresher,
     ) -> Result<state::SavedState, SaveError> {
         let resolved = {
             let state = shared.lock();
@@ -807,8 +843,8 @@ mod save_restore {
         };
         let offset = match resolved {
             Some(offset) => offset,
-            None => resolve_requests
-                .call(|rpc| rpc, ())
+            None => host_time
+                .resolve()
                 .await
                 .map_err(|err| SaveError::Other(err.into()))?,
         };
@@ -847,8 +883,7 @@ mod save_restore {
         type SavedState = state::SavedState;
 
         async fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-            let resolve_requests = self.host_time.resolve_sender();
-            save_shared(&self.shared, &resolve_requests).await
+            save_shared(&self.shared, &self.host_time).await
         }
 
         async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
@@ -860,11 +895,11 @@ mod save_restore {
         type SavedState = state::SavedState;
 
         async fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-            let (shared, resolve_requests) = {
+            let (shared, host_time) = {
                 let clock = self.0.lock();
-                (clock.shared.clone(), clock.host_time.resolve_sender())
+                (clock.shared.clone(), clock.host_time.clone())
             };
-            save_shared(&shared, &resolve_requests).await
+            save_shared(&shared, &host_time).await
         }
 
         async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
@@ -1030,10 +1065,280 @@ mod tests {
         store: RecordingStore,
     ) -> (SkewPersistence, Arc<Mutex<SharedClockState>>) {
         let shared = test_shared_state(None);
-        let (host_time_requests, _recv) = mesh::channel();
-        let persistence =
-            SkewPersistence::new(driver, Box::new(store), shared.clone(), host_time_requests);
+        // These tests never issue host-time requests, so the host never replies.
+        let (host_requests, _) = mesh::channel();
+        let (host_time, host_time_task) = HostTimeRefresher::new(
+            driver,
+            ControlledHostTime {
+                requests: host_requests,
+            },
+            shared.clone(),
+        );
+        let persistence = SkewPersistence::new(
+            driver,
+            Box::new(store),
+            shared.clone(),
+            host_time,
+            host_time_task,
+        );
         (persistence, shared)
+    }
+
+    /// Host-time source whose replies are released explicitly by the test.
+    struct ControlledHostTime {
+        requests: mesh::Sender<mesh::OneshotSender<jiff::Zoned>>,
+    }
+
+    impl HostTimeSource for ControlledHostTime {
+        async fn host_time(&self) -> jiff::Zoned {
+            let (send, recv) = mesh::oneshot();
+            self.requests.send(send);
+            match recv.await {
+                Ok(time) => time,
+                // The test finished without replying.
+                Err(_) => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Test side of [`ControlledHostTime`]. Host time advances with local
+    /// monotonic time from a fixed base.
+    struct ControlledHost {
+        requests: mesh::Receiver<mesh::OneshotSender<jiff::Zoned>>,
+        start: Instant,
+        request_count: usize,
+    }
+
+    impl ControlledHost {
+        fn now(&self) -> jiff::Zoned {
+            let elapsed = Instant::now().saturating_sub(self.start);
+            (jiff::Timestamp::from_second(1_700_000_000).unwrap()
+                + jiff::SignedDuration::try_from(elapsed).unwrap())
+            .to_zoned(jiff::tz::TimeZone::UTC)
+        }
+
+        fn guest_time(&self, skew_millis: i64) -> LocalClockTime {
+            add_delta(
+                LocalClockTime::from(self.now().timestamp()),
+                LocalClockDelta::from_millis(skew_millis),
+            )
+        }
+
+        /// Waits for the next TIME request, without replying.
+        async fn next_request(
+            &mut self,
+            driver: &DefaultDriver,
+        ) -> mesh::OneshotSender<jiff::Zoned> {
+            let mut timer = PolledTimer::new(driver);
+            let reply = (async { self.requests.next().await.unwrap() }, async {
+                timer.sleep(Duration::from_secs(5)).await;
+                panic!("timed out waiting for TIME request")
+            })
+                .race()
+                .await;
+            self.request_count += 1;
+            reply
+        }
+
+        fn reply(&self, reply: mesh::OneshotSender<jiff::Zoned>) {
+            reply.send(self.now());
+        }
+
+        /// Replies to all further requests immediately.
+        fn auto_reply(mut self, driver: &DefaultDriver) -> Task<()> {
+            driver.spawn("auto-reply TIME", async move {
+                while let Some(reply) = self.requests.next().await {
+                    reply.send(self.now());
+                }
+            })
+        }
+    }
+
+    async fn new_controlled_clock(
+        driver: &DefaultDriver,
+        store: RecordingStore,
+    ) -> (UnderhillLocalClock, ControlledHost) {
+        let (send, recv) = mesh::channel();
+        let mut host = ControlledHost {
+            requests: recv,
+            start: Instant::now(),
+            request_count: 0,
+        };
+        let (clock, ()) = futures::join!(
+            UnderhillLocalClock::with_host_time_source(
+                driver,
+                ControlledHostTime { requests: send },
+                Box::new(store),
+                None,
+            ),
+            async {
+                let reply = host.next_request(driver).await;
+                host.reply(reply);
+            }
+        );
+        host.request_count = 0;
+        (clock.unwrap(), host)
+    }
+
+    fn assert_skew_near(actual_millis: i64, expected_millis: i64) {
+        assert!(
+            (actual_millis - expected_millis).abs() < 500,
+            "expected skew near {expected_millis}ms, got {actual_millis}ms"
+        );
+    }
+
+    #[async_test]
+    async fn newer_set_time_survives_outstanding_time_reply(driver: DefaultDriver) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (mut clock, mut host) = new_controlled_clock(
+            &driver,
+            RecordingStore {
+                writes: writes.clone(),
+                completion: None,
+                attempts: None,
+            },
+        )
+        .await;
+
+        clock.set_time(host.guest_time(10_000));
+        let first = host.next_request(&driver).await;
+
+        // Newer write while the first TIME request is outstanding.
+        let newer = host.guest_time(20_000);
+        clock.set_time(newer);
+        host.reply(first);
+
+        // The worker sends the next request only after applying the first
+        // reply, which must not have resolved or persisted the newer write.
+        let second = host.next_request(&driver).await;
+        {
+            let state = clock.shared.lock();
+            assert_eq!(state.pending_set_time.unwrap().target_time, newer);
+            assert!(state.pending_persist.is_none());
+            assert_eq!(state.offset_from_host_time, LocalClockDelta::ZERO);
+        }
+        assert!(clock.get_time() >= newer);
+        host.reply(second);
+
+        let _host = host.auto_reply(&driver);
+        clock.persistence.request_flush().await.unwrap().unwrap();
+        assert!(clock.shared.lock().pending_set_time.is_none());
+        let writes = writes.lock();
+        assert!(!writes.is_empty());
+        for write in writes.iter() {
+            assert_skew_near(decoded_skew_millis(write), 20_000);
+        }
+    }
+
+    #[async_test]
+    async fn persistence_progresses_with_writes_during_every_time_request(driver: DefaultDriver) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (mut clock, mut host) = new_controlled_clock(
+            &driver,
+            RecordingStore {
+                writes: writes.clone(),
+                completion: None,
+                attempts: None,
+            },
+        )
+        .await;
+
+        let mut timer = PolledTimer::new(&driver);
+        let mut skew = 1_000;
+        clock.set_time(host.guest_time(skew));
+        // Before each delayed reply, the guest writes a newer time, so no
+        // reply can resolve the write that was pending when it was requested.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reply = loop {
+            let reply = host.next_request(&driver).await;
+            if !writes.lock().is_empty() {
+                break reply;
+            }
+            assert!(Instant::now() < deadline, "RTC skew was never persisted");
+            skew += 1_000;
+            clock.set_time(host.guest_time(skew));
+            timer.sleep(Duration::from_millis(20)).await;
+            host.reply(reply);
+        };
+        assert!(host.request_count >= 3);
+        assert!(clock.shared.lock().pending_set_time.is_some());
+        let persisted = decoded_skew_millis(&writes.lock()[0]);
+        assert!(
+            (500..skew).contains(&persisted),
+            "persisted skew {persisted}ms is not from an earlier write"
+        );
+        host.reply(reply);
+
+        let _host = host.auto_reply(&driver);
+        clock.persistence.request_flush().await.unwrap().unwrap();
+        assert_skew_near(decoded_skew_millis(writes.lock().last().unwrap()), skew);
+    }
+
+    #[async_test]
+    async fn exhausted_refresh_burst_still_resolves_final_write(driver: DefaultDriver) {
+        let (send, mut attempts) = mesh::channel();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (mut clock, mut host) = new_controlled_clock(
+            &driver,
+            RecordingStore {
+                writes: writes.clone(),
+                completion: None,
+                attempts: Some(send),
+            },
+        )
+        .await;
+
+        fn write_burst(
+            clock: &mut UnderhillLocalClock,
+            host: &ControlledHost,
+            skew: &mut i64,
+        ) -> LocalClockTime {
+            let mut target = host.guest_time(*skew);
+            for _ in 0..25 {
+                *skew += 1_000;
+                target = host.guest_time(*skew);
+                clock.set_time(target);
+                clock.get_time();
+            }
+            target
+        }
+
+        let mut skew = 0;
+        write_burst(&mut clock, &host, &mut skew);
+        let first = host.next_request(&driver).await;
+        write_burst(&mut clock, &host, &mut skew);
+        host.reply(first);
+        let second = host.next_request(&driver).await;
+        let final_target = write_burst(&mut clock, &host, &mut skew);
+        host.reply(second);
+
+        // With the burst exhausted and no further guest writes, the next
+        // request comes from the persistence timer (or, on a slow run, the
+        // rate-limit window reopening), not immediately. Earlier replies left
+        // the write pending.
+        let third = host.next_request(&driver).await;
+        assert!(
+            Instant::now().saturating_sub(host.start)
+                >= HOST_TIME_REFRESH_INTERVAL.min(RTC_SKEW_PERSIST_DELAY)
+        );
+        assert!(writes.lock().is_empty());
+        assert_eq!(
+            clock.shared.lock().pending_set_time.unwrap().target_time,
+            final_target
+        );
+        host.reply(third);
+
+        assert_skew_near(
+            decoded_skew_millis(&next_attempt(&mut attempts, &driver).await),
+            skew,
+        );
+        clock.persistence.request_flush().await.unwrap().unwrap();
+        assert!(clock.shared.lock().pending_set_time.is_none());
+        assert_eq!(host.request_count, 3);
+        assert!(matches!(
+            host.requests.try_recv(),
+            Err(mesh::TryRecvError::Empty)
+        ));
     }
 
     #[async_test]
