@@ -612,7 +612,7 @@ impl VmController {
     ) -> anyhow::Result<()> {
         let mut not_found = false;
         self.modify_vtl2_settings(|settings| {
-            let dynamic = settings.dynamic.get_or_insert_with(Default::default);
+            let dynamic = settings.dynamic.get_or_insert_default();
 
             let scsi_controller = dynamic.storage_controllers.iter_mut().find(|c| {
                 c.instance_id == params.controller_guid.to_string()

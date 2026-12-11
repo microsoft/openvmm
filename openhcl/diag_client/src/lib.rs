@@ -325,13 +325,9 @@ impl ConnectError {
         let kind = match err.kind() {
             ErrorKind::AddrNotAvailable => ConnectErrorKind::VmNotStarted,
             ErrorKind::TimedOut => ConnectErrorKind::ServerTimedOut,
-            _ => match err.raw_os_error() {
-                #[cfg(windows)]
-                Some(windows_sys::Win32::Networking::WinSock::WSAENETUNREACH) => {
-                    ConnectErrorKind::VmNotStarted
-                }
-                _ => ConnectErrorKind::Other,
-            },
+            #[cfg(windows)]
+            ErrorKind::NetworkUnreachable => ConnectErrorKind::VmNotStarted,
+            _ => ConnectErrorKind::Other,
         };
         Self {
             err: anyhow::Error::from(err).context("failed to connect"),

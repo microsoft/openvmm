@@ -1058,10 +1058,10 @@ mod tests {
                 clones: AtomicUsize::new(0),
                 woken: AtomicBool::new(false),
             });
-            let raw = RawWaker::new(Arc::into_raw(state.clone()).cast(), &Self::VTABLE);
+            let data = Arc::into_raw(state.clone()).cast();
             // SAFETY: the vtable manages the owned Arc and only accesses
             // thread-safe state.
-            (unsafe { Waker::from_raw(raw) }, state)
+            (unsafe { Waker::new(data, &Self::VTABLE) }, state)
         }
 
         /// # Safety
