@@ -253,10 +253,9 @@ impl<'a> RamPlan<'a> {
         let mut windows = Vec::new();
         for (vnode, node) in numa.nodes.iter().enumerate() {
             let Some(memory) = node.mem else { continue };
-            let Some(max) = memory.max_mem_size else {
-                continue;
-            };
-            let max_plugged_size = max
+            let max_plugged_size = memory
+                .max_mem_size
+                .unwrap_or(memory.mem_size)
                 .checked_sub(memory.mem_size)
                 .with_context(|| format!("node {vnode}: maximum RAM is below startup RAM"))?;
             if max_plugged_size == 0 {
@@ -616,16 +615,12 @@ mod tests {
     #[test_with_tracing::test]
     fn only_capacity_above_startup_creates_windows() {
         let mut numa = topology(vec![memory(RAM_PLUG_GRANULE_2M, None)]);
-        let plan = RamPlan::new(&numa, None, false).unwrap();
-        assert_eq!(plan.boot_ram_sizes(), [RAM_PLUG_GRANULE_2M]);
-        assert!(plan.hotplug_requests().is_empty());
-        numa.nodes[0].mem.as_mut().unwrap().max_mem_size = Some(RAM_PLUG_GRANULE_2M);
-        assert!(
-            RamPlan::new(&numa, Some(source()), false)
-                .unwrap()
-                .hotplug_requests()
-                .is_empty()
-        );
+        for maximum in [None, Some(RAM_PLUG_GRANULE_2M)] {
+            numa.nodes[0].mem.as_mut().unwrap().max_mem_size = maximum;
+            let plan = RamPlan::new(&numa, Some(source()), false).unwrap();
+            assert_eq!(plan.boot_ram_sizes(), [RAM_PLUG_GRANULE_2M]);
+            assert!(plan.hotplug_requests().is_empty());
+        }
         numa.nodes[0].mem.as_mut().unwrap().max_mem_size =
             Some(RAM_PLUG_GRANULE_2M + 300 * 1024 * 1024);
         numa.nodes[0].mem.as_mut().unwrap().private_memory = true;
