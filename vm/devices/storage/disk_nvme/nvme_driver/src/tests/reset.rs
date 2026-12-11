@@ -1016,6 +1016,86 @@ async fn test_save_with_replay_pending(driver: DefaultDriver) {
     with_timeout(f.nvme.shutdown()).await;
 }
 
+/// If a reset finds a controller that does not stop, commands still waiting to
+/// be resubmitted after an earlier reset are failed, since that reset stopped
+/// the controller and it has not seen them since. Only the commands the
+/// controller may still be processing stay pending.
+#[async_test]
+async fn test_reset_controller_does_not_stop_with_replay_pending(driver: DefaultDriver) {
+    const BATCH: u64 = 200;
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            cap_to: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let write_buf = OwnedRequestBuffers::linear(0, 512, true);
+    let write_buf = write_buf.buffer(&f.payload_mem);
+    let read_buf = OwnedRequestBuffers::linear(4096, 512, true);
+    let read_buf = read_buf.buffer(&f.payload_mem);
+
+    // More outstanding writes than fit in the SQ, as in
+    // `test_save_with_replay_pending`.
+    f.io_drop.set(true).await;
+    let write = |lba| {
+        Box::pin(
+            f.namespace
+                .write(0, lba, 1, false, &f.payload_mem, write_buf.range()),
+        )
+    };
+    let mut writes: Vec<_> = (0..BATCH).map(write).collect();
+    until_dropped(
+        &mut join_all(writes.iter_mut()),
+        &mut f.dropped,
+        BATCH as usize,
+    )
+    .await;
+    with_timeout(
+        f.namespace
+            .read(0, 1000, 1, &f.payload_mem, read_buf.range()),
+    )
+    .await
+    .unwrap();
+    writes.extend((BATCH..BATCH * 2).map(write));
+    until_dropped(
+        &mut join_all(writes[BATCH as usize..].iter_mut()),
+        &mut f.dropped,
+        BATCH as usize,
+    )
+    .await;
+
+    // The first reset resubmits as many writes as fit in the SQ. Their
+    // completions are dropped, so the rest keep waiting to be resubmitted.
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    let on_controller = usize::from(MAX_SQ_ENTRIES) - 1;
+    until_dropped(
+        &mut join_all(writes.iter_mut()),
+        &mut f.dropped,
+        on_controller,
+    )
+    .await;
+
+    // The second reset finds a controller that does not stop.
+    let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+    *f.mocked_csts.lock() = Some((csts_offset, nvme_spec::Csts::new().with_rdy(true).into()));
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+
+    let mut pending = 0;
+    for write in &mut writes {
+        match write.now_or_never() {
+            Some(r) => assert_reset_aborted(r),
+            None => pending += 1,
+        }
+    }
+    assert_eq!(pending, on_controller);
+
+    *f.mocked_csts.lock() = None;
+    f.io_drop.set(false).await;
+    with_timeout(f.nvme.shutdown()).await;
+}
+
 /// Admin commands sent before a controller reset, but not yet accepted by the
 /// paused admin queue, are retired with the abort status. Otherwise they would
 /// reach the controller ahead of its bring-up after the reset.

@@ -1799,13 +1799,17 @@ impl<A: AerHandler> QueueHandler<A> {
     /// [`RESET_ABORT_STATUS`]. Only do this if the controller is known to have
     /// stopped DMA (`CSTS.RDY == 0`); otherwise the issuers could reuse
     /// buffers the device still writes to, so the commands are left pending.
+    /// Commands still waiting to be resubmitted after an earlier reset are
+    /// completed either way: that reset stopped the controller, which has not
+    /// seen them since.
     fn fail(&mut self, complete_pending: bool) -> usize {
         self.failed = true;
-        self.replay.clear();
-        if !complete_pending {
-            return 0;
-        }
-        let keys = self.commands.keys();
+        let keys = if complete_pending {
+            self.replay.clear();
+            self.commands.keys()
+        } else {
+            std::mem::take(&mut self.replay).into()
+        };
         for &key in &keys {
             self.abort_pending(key);
         }
