@@ -200,6 +200,7 @@ impl state::ScsiRequestSavedState {
         let &ScsiRequestState {
             transaction_id,
             ref request,
+            ..
         } = v;
         Self {
             transaction_id,
@@ -227,6 +228,7 @@ impl state::ScsiRequestSavedState {
             .ok_or(StorvspRestoreError::RangeConflict)?;
 
         Ok(ScsiRequestState {
+            sequence: 0,
             transaction_id: *transaction_id,
             request: Arc::new(ScsiRequestAndRange {
                 external_data,

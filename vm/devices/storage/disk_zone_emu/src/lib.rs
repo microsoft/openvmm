@@ -1539,9 +1539,25 @@ impl ZoneEmulationDisk {
 
         // Keep the data write, zone transition, and journal commit in one
         // transaction so a metadata snapshot cannot mix concurrent states.
+        let queued_write_pointer = zone.state.lock().write_pointer;
+        tracing::info!(
+            start_lba,
+            sector_count,
+            write_pointer = queued_write_pointer,
+            outstanding_io = zone.outstanding_io.load(Ordering::Relaxed),
+            "zoned write queued"
+        );
         let _mutation_guard = self.mutation_lock.lock().await;
         let _guard = zone.lock_io().await;
         self.check_metadata_health()?;
+        let processing_write_pointer = zone.state.lock().write_pointer;
+        tracing::info!(
+            start_lba,
+            sector_count,
+            write_pointer = processing_write_pointer,
+            outstanding_io = zone.outstanding_io.load(Ordering::Relaxed),
+            "zoned write processing"
+        );
         let mut mutations = Vec::with_capacity(2);
         let old_state = self.begin_write(index, start_lba, sector_count, &mut mutations)?;
         match self
@@ -1559,6 +1575,12 @@ impl ZoneEmulationDisk {
                     self.rollback_mutations(&mutations);
                     return Err(err);
                 }
+                tracing::info!(
+                    start_lba,
+                    sector_count,
+                    write_pointer = zone.state.lock().write_pointer,
+                    "zoned write complete"
+                );
                 Ok(())
             }
             Err(err) => {

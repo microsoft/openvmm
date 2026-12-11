@@ -275,6 +275,7 @@ struct WorkerInner {
     scsi_queue: Arc<ScsiCommandQueue>,
     scsi_requests: FuturesUnordered<ScsiRequest>,
     scsi_requests_states: Slab<ScsiRequestState>,
+    next_scsi_sequence: u64,
     full_request_pool: Vec<Arc<ScsiRequestAndRange>>,
     future_pool: Vec<OversizedBox<(), ScsiOpStorage>>,
     channel_control: ChannelControl,
@@ -857,6 +858,7 @@ impl<T: RingMem + 'static> Worker<T> {
                 }),
                 scsi_requests: FuturesUnordered::new(),
                 scsi_requests_states: Slab::with_capacity(max_io_queue_depth),
+                next_scsi_sequence: 0,
                 channel_control,
                 max_io_queue_depth,
                 future_pool: Vec::new(),
@@ -1517,7 +1519,39 @@ impl WorkerInner {
 
     fn push_scsi_request(&mut self, transaction_id: u64, full_request: Arc<ScsiRequestAndRange>) {
         let scsi_queue = self.scsi_queue.clone();
+        let sequence = self.next_scsi_sequence;
+        self.next_scsi_sequence = self.next_scsi_sequence.wrapping_add(1);
+        let request = &full_request.request;
+        let op = ScsiOp(request.payload[0]);
+        let trace_write = matches!(
+            op,
+            ScsiOp::WRITE6
+                | ScsiOp::WRITE
+                | ScsiOp::WRITE12
+                | ScsiOp::WRITE16
+                | ScsiOp::WRITE_SAME
+                | ScsiOp::WRITE_SAME16
+        );
+        let mut cdb = [0; storvsp_protocol::CDB16GENERIC_LENGTH];
+        cdb.copy_from_slice(&request.payload[..storvsp_protocol::CDB16GENERIC_LENGTH]);
+        if trace_write {
+            tracing::info!(
+                sequence,
+                transaction_id,
+                channel_index = self.channel_index,
+                path_id = request.path_id,
+                target_id = request.target_id,
+                lun = request.lun,
+                ?op,
+                queue_tag = request.queue_tag,
+                queue_action = request.queue_action,
+                queue_sort_key = request.queue_sort_key,
+                ?cdb,
+                "SCSI write request received"
+            );
+        }
         let scsi_request_state = ScsiRequestState {
+            sequence,
             transaction_id,
             request: full_request.clone(),
         };
@@ -1527,7 +1561,21 @@ impl WorkerInner {
             .pop()
             .unwrap_or_else(|| OversizedBox::new(()));
         let future = OversizedBox::refill(future, async move {
-            scsi_queue.execute_scsi(full_request.as_ref()).await
+            if trace_write {
+                tracing::info!(sequence, ?op, ?cdb, "SCSI write request dispatch");
+            }
+            let result = scsi_queue.execute_scsi(full_request.as_ref()).await;
+            if trace_write {
+                tracing::info!(
+                    sequence,
+                    ?op,
+                    ?cdb,
+                    scsi_status = result.scsi_status.0,
+                    srb_status = result.srb_status.0,
+                    "SCSI write request complete"
+                );
+            }
+            result
         });
         let request = ScsiRequest::new(request_id, oversized_box::coerce!(future));
         self.scsi_requests.push(request);
@@ -1552,6 +1600,7 @@ pub struct ScsiPathNotInUse(ScsiPath);
 
 #[derive(Clone)]
 struct ScsiRequestState {
+    sequence: u64,
     transaction_id: u64,
     request: Arc<ScsiRequestAndRange>,
 }
@@ -1567,6 +1616,7 @@ struct ScsiRequestAndRange {
 impl Inspect for ScsiRequestState {
     fn inspect(&self, req: inspect::Request<'_>) {
         req.respond()
+            .field("sequence", self.sequence)
             .field("transaction_id", self.transaction_id)
             .display(
                 "address",
@@ -1576,7 +1626,14 @@ impl Inspect for ScsiRequestState {
                     lun: self.request.request.lun,
                 },
             )
-            .display_debug("operation", &ScsiOp(self.request.request.payload[0]));
+            .display_debug("operation", &ScsiOp(self.request.request.payload[0]))
+            .field("queue_tag", self.request.request.queue_tag)
+            .field("queue_action", self.request.request.queue_action)
+            .field("queue_sort_key", self.request.request.queue_sort_key)
+            .display_debug(
+                "cdb",
+                &&self.request.request.payload[..storvsp_protocol::CDB16GENERIC_LENGTH],
+            );
     }
 }
 
