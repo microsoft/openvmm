@@ -395,6 +395,90 @@ fn validate_hugepage_ram_alignment(
     Ok(())
 }
 
+fn allocate_large_page_backing(
+    req: &RamBackingRequest,
+    size: usize,
+    name: &str,
+    reclaim: Option<&dynamic_ram::DynamicRam>,
+) -> Result<Mappable, MemoryBuildError> {
+    let page_size = validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
+    validate_hugepage_ram_alignment(size as u64, &req.ranges, page_size as u64)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use sparse_mmap::HugepageAllocationError;
+
+        let file = sparse_mmap::alloc_shared_memory_hugetlb_sparse(size, name, Some(page_size))
+            .map_err(MemoryBuildError::AllocationFailed)?;
+        let mut file_offset = 0;
+        for &range in &req.ranges {
+            let state = reclaim.map(|reclaim| reclaim.initial_state(range));
+            let runs = state
+                .iter()
+                .flat_map(|state| state.runs(range))
+                .chain(state.is_none().then_some((range, true)));
+            for (run, plugged) in runs {
+                let offset = file_offset + (run.start() - range.start());
+                if !offset.is_multiple_of(page_size as u64)
+                    || !run.len().is_multiple_of(page_size as u64)
+                {
+                    return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                        "initial plug state splits a hugepage at {run}"
+                    )));
+                }
+                if !plugged {
+                    continue;
+                }
+                sparse_mmap::allocate_shared_memory_hugetlb_range(
+                    &file,
+                    offset,
+                    run.len(),
+                    req.host_numa_node,
+                )
+                .map_err(|error| match error {
+                    HugepageAllocationError::Allocation(error) => {
+                        MemoryBuildError::HugepageAllocationFailed {
+                            size: MemorySize(run.len()),
+                            hugepage_size: MemorySize(page_size as u64),
+                            page_count: run.len() as usize / page_size,
+                            error,
+                        }
+                    }
+                    HugepageAllocationError::Setup(error) => {
+                        MemoryBuildError::HugepageAllocationSetup {
+                            range: run,
+                            node: req.host_numa_node,
+                            error,
+                        }
+                    }
+                })?;
+            }
+            file_offset += range.len();
+        }
+        Ok(file.into())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = reclaim;
+        // TODO: Map Windows large-page sections with MEM_LARGE_PAGES when
+        // Windows supports combining it with sparse_mmap's placeholders.
+        sparse_mmap::alloc_shared_memory_large_pages(
+            size,
+            name,
+            Some(page_size),
+            req.host_numa_node,
+        )
+        .map(Mappable::from)
+        .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
+            size: MemorySize(size as u64),
+            hugepage_size: MemorySize(page_size as u64),
+            page_count: size / page_size,
+            error,
+        })
+    }
+}
+
 /// A builder for [`GuestMemoryManager`].
 pub struct GuestMemoryBuilder {
     vtl0_alias_map: Option<u64>,
@@ -615,93 +699,7 @@ impl GuestMemoryBuilder {
                     format!("guest-ram-{i}")
                 };
                 if req.hugepages {
-                    let hugepage_size =
-                        validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
-                    validate_hugepage_ram_alignment(size, &req.ranges, hugepage_size as u64)?;
-                    #[cfg(target_os = "linux")]
-                    let file = {
-                        use sparse_mmap::HugepageAllocationError;
-
-                        let file = sparse_mmap::alloc_shared_memory_hugetlb_sparse(
-                            backing_size,
-                            &name,
-                            Some(hugepage_size),
-                        )
-                        .map_err(MemoryBuildError::AllocationFailed)?;
-                        let mut file_offset = 0;
-                        for &range in &req.ranges {
-                            let state =
-                                reclaim.as_ref().map(|reclaim| reclaim.initial_state(range));
-                            let runs = state
-                                .iter()
-                                .flat_map(|state| state.runs(range))
-                                .chain(state.is_none().then_some((range, true)));
-                            for (run, plugged) in runs {
-                                let offset = file_offset + (run.start() - range.start());
-                                if !offset.is_multiple_of(hugepage_size as u64)
-                                    || !run.len().is_multiple_of(hugepage_size as u64)
-                                {
-                                    return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
-                                        "initial plug state splits a hugepage at {run}"
-                                    )));
-                                }
-                                if plugged {
-                                    sparse_mmap::allocate_shared_memory_hugetlb_range(
-                                        &file,
-                                        offset,
-                                        run.len(),
-                                        req.host_numa_node,
-                                    )
-                                    .map_err(|error| {
-                                        match error {
-                                            HugepageAllocationError::Allocation(error) => {
-                                                MemoryBuildError::HugepageAllocationFailed {
-                                                    size: MemorySize(run.len()),
-                                                    hugepage_size: MemorySize(hugepage_size as u64),
-                                                    page_count: (run.len() / hugepage_size as u64)
-                                                        as usize,
-                                                    error,
-                                                }
-                                            }
-                                            HugepageAllocationError::Setup(error) => {
-                                                MemoryBuildError::HugepageAllocationSetup {
-                                                    range: run,
-                                                    node: req.host_numa_node,
-                                                    error,
-                                                }
-                                            }
-                                        }
-                                    })?;
-                                }
-                            }
-                            file_offset += range.len();
-                        }
-                        Mappable::from(file)
-                    };
-                    #[cfg(not(target_os = "linux"))]
-                    let file = {
-                        // TODO: on Windows, when this large-page (SEC_LARGE_PAGES)
-                        // section is later mapped into the guest VA, we should
-                        // really map it with MEM_LARGE_PAGES so the view itself
-                        // uses large pages. Released versions of Windows don't
-                        // support MEM_LARGE_PAGES together with the placeholder
-                        // reservations that sparse_mmap relies on, so we leave it
-                        // out for now.
-                        sparse_mmap::alloc_shared_memory_large_pages(
-                            backing_size,
-                            &name,
-                            Some(hugepage_size),
-                            req.host_numa_node,
-                        )
-                        .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
-                            size: MemorySize(size),
-                            hugepage_size: MemorySize(hugepage_size as u64),
-                            page_count: backing_size / hugepage_size,
-                            error,
-                        })?
-                        .into()
-                    };
-                    file
+                    allocate_large_page_backing(&req, backing_size, &name, reclaim.as_ref())?
                 } else {
                     sparse_mmap::alloc_shared_memory(backing_size, &name)
                         .map_err(MemoryBuildError::AllocationFailed)?
