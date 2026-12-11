@@ -1653,17 +1653,14 @@ fn validate_response(
     received_size: Option<u32>,
 ) -> Result<(), ResponseValidationError> {
     let header_size = size_of::<GdmaRespHdr>();
-    if let Some(size) = received_size
-        && size as usize > PAGE_SIZE
-    {
+    let received_size = received_size.unwrap_or(PAGE_SIZE as u32);
+    if received_size as usize > PAGE_SIZE {
         return Err(ResponseValidationError::ReceivedTooLarge {
-            size,
+            size: received_size,
             capacity: PAGE_SIZE,
         });
     }
-    if let Some(received_size) = received_size
-        && (received_size as usize) < header_size
-    {
+    if (received_size as usize) < header_size {
         return Err(ResponseValidationError::Truncated {
             received: received_size,
             minimum: header_size,
@@ -1719,9 +1716,7 @@ fn validate_response(
         payload_size
     };
     let min_response_size = size_of::<GdmaRespHdr>() + min_payload_size;
-    if let Some(received_size) = received_size
-        && (received_size as usize) < min_response_size
-    {
+    if (received_size as usize) < min_response_size {
         return Err(ResponseValidationError::Truncated {
             received: received_size,
             minimum: min_response_size,
@@ -1733,18 +1728,16 @@ fn validate_response(
             minimum: min_response_size,
         });
     }
-    if let Some(received) = received_size {
-        // Legacy device-config replies can declare the full layout while only
-        // sending the V1 prefix. No other declared/received mismatch is valid.
-        let legacy_dev_config = is_dev_config
-            && declared_size as usize == header_size + size_of::<ManaQueryDeviceCfgResp>()
-            && received as usize == min_response_size;
-        if declared_size > received && !legacy_dev_config {
-            return Err(ResponseValidationError::DeclaredExceedsReceived {
-                declared: declared_size,
-                received,
-            });
-        }
+    // Older firmware may declare the full device-config size but send only
+    // the V1 fields. Allow that specific mismatch and reject all others.
+    let legacy_dev_config = is_dev_config
+        && declared_size as usize == header_size + size_of::<ManaQueryDeviceCfgResp>()
+        && received_size as usize == min_response_size;
+    if declared_size > received_size && !legacy_dev_config {
+        return Err(ResponseValidationError::DeclaredExceedsReceived {
+            declared: declared_size,
+            received: received_size,
+        });
     }
     Ok(())
 }

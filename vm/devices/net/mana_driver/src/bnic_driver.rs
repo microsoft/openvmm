@@ -346,7 +346,7 @@ fn validate_create_wq_response(
     if resp.wq_obj == u64::MAX {
         return Err(CreateWqResponseValidationError::InvalidWqObjectHandle);
     }
-    // Resource counts are allocation limits, not bounds on queue IDs.
+    // Verify that the queue IDs fit within the 24-bit doorbell field.
     if resp.cq_id > MAX_QUEUE_ID || resp.wq_id > MAX_QUEUE_ID {
         return Err(CreateWqResponseValidationError::QueueIdOutOfRange {
             cq_id: resp.cq_id,
