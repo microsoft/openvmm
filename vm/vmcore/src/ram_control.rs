@@ -67,7 +67,7 @@ pub enum RamTargetRequest {
 pub struct RamTargetState {
     /// Host-accepted dynamic target in bytes.
     pub requested_size: u64,
-    /// Absent if the backing cannot be queried reliably.
+    /// Absent after a terminal RAM operation failure makes the count unreliable.
     pub plugged_size: Option<u64>,
     /// Terminal backing failure, if any.
     pub failure: Option<String>,

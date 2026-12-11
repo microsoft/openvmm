@@ -75,12 +75,11 @@ fn request(kind: u16, address: u64, blocks: u16) -> Request {
 }
 
 async fn handle(device: &Device, request: &Request) -> Response {
-    Worker {
+    let worker = Worker {
         memory: device.memory.clone(),
         config: device.config.clone(),
-    }
-    .handle(request)
-    .await
+    };
+    worker.response(worker.handle(request).await)
 }
 
 async fn config_u64(device: &mut Device, offset: u16) -> u64 {
@@ -245,7 +244,7 @@ async fn reads_and_management_queries_do_not_resample_the_owner(driver: DefaultD
         ),
         (request(2, 0, 0), 0),
     ] {
-        assert_eq!(worker.handle(&request).await.status.get(), ACK);
+        worker.handle(&request).await.unwrap();
         assert_eq!(config_u64(&mut device, 40).await, expected);
         let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
         assert_eq!(state.plugged_size, Some(expected));
@@ -308,7 +307,7 @@ async fn pending_transition_does_not_block_config_or_status_reads(driver: Defaul
         Some(SIZE_BOUNDARY - BLOCK)
     );
     release.send(());
-    assert_eq!(worker.await.status.get(), ACK);
+    worker.await.unwrap();
     assert_eq!(config_u64(&mut device, 40).await, SIZE_BOUNDARY);
     assert_eq!(memory.samples.load(Ordering::Relaxed), 1);
 }
@@ -367,14 +366,10 @@ async fn verify_plugged_size_generation(
         transport_u32(transport, config + 40).await,
         (SIZE_BOUNDARY - BLOCK) as u32
     );
-    assert_eq!(
-        worker
-            .handle(&request(0, BASE + SIZE_BOUNDARY - BLOCK, 1))
-            .await
-            .status
-            .get(),
-        ACK
-    );
+    worker
+        .handle(&request(0, BASE + SIZE_BOUNDARY - BLOCK, 1))
+        .await
+        .unwrap();
     assert_eq!(transport_u32(transport, config + 44).await, 1);
     assert_ne!(
         transport_u32(transport, generation).await >> shift & 0xff,
@@ -393,7 +388,7 @@ async fn verify_plugged_size_generation(
     ] {
         let before = transport_u32(transport, generation).await >> shift & 0xff;
         if let Some(request) = &request {
-            assert_eq!(worker.handle(request).await.status.get(), ACK);
+            worker.handle(request).await.unwrap();
         }
         let low = transport_u32(transport, config + 40).await;
         let high = transport_u32(transport, config + 44).await;
@@ -505,18 +500,20 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
     };
     let mut resolver = ResourceResolver::new();
     resolver.add_async_resolver(resolver::VirtioMemResolver);
-    assert!(
-        resolver
-            .resolve(
-                resource(),
-                VirtioResolveInput {
-                    driver_source: &source,
-                    control: &control,
-                }
-            )
-            .await
-            .is_err()
-    );
+    let error = resolver
+        .resolve(
+            resource(),
+            VirtioResolveInput {
+                driver_source: &source,
+                control: &control,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    let message = format!("{:#}", anyhow::Error::new(error));
+    assert!(message.contains("failed to resolve virtio-mem RAM control"));
+    assert!(message.contains("no resolver for ram_control:platform"));
     let target = Arc::new(Mutex::new(None));
     resolver.add_resolver(TestRamResolver {
         memory: ram_control(&manager, BASE),

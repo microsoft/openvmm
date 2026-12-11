@@ -3,6 +3,7 @@
 
 //! Resource resolution for virtio-mem.
 
+use anyhow::Context;
 use async_trait::async_trait;
 use virtio::resolve::ResolvedVirtioDevice;
 use virtio::resolve::VirtioResolveInput;
@@ -40,7 +41,8 @@ impl AsyncResolveResource<VirtioDeviceHandle, VirtioMemHandle> for VirtioMemReso
                     resource.memory,
                     vmcore::ram_control::RamControlInput { target },
                 )
-                .await?,
+                .await
+                .context("failed to resolve virtio-mem RAM control")?,
         )
         .await?;
         device.start_target_control(receiver);

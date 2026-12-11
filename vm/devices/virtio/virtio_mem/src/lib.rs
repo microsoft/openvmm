@@ -321,6 +321,18 @@ struct Worker {
     config: Arc<SharedConfig>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum RequestError {
+    #[error("invalid virtio-mem request")]
+    InvalidRequest,
+    #[error("virtio-mem plug request exceeds the target")]
+    TargetExceeded,
+    #[error("virtio-mem device has failed")]
+    DeviceFailed,
+    #[error(transparent)]
+    Backing(#[from] RamError),
+}
+
 #[derive(InspectMut)]
 struct MemQueue {
     queue: VirtioQueue,
@@ -349,12 +361,11 @@ impl InspectTaskMut<MemQueue> for Worker {
 }
 
 impl Worker {
-    async fn handle(&self, request: &Request) -> Response {
+    async fn handle(&self, request: &Request) -> Result<Option<RamState>, RequestError> {
         {
             let policy = self.config.policy.lock();
             if policy.failed.is_some() {
-                policy.control.request_reset();
-                return Response::new(ERROR);
+                return Err(RequestError::DeviceFailed);
             }
         }
         let kind = RequestType(request.kind.get());
@@ -362,19 +373,17 @@ impl Worker {
             kind,
             RequestType::PLUG | RequestType::UNPLUG | RequestType::UNPLUG_ALL | RequestType::STATE
         ) {
-            return Response::new(ERROR);
+            return Err(RequestError::InvalidRequest);
         }
         let address = request.address.get();
         let len = if kind == RequestType::UNPLUG_ALL {
             0
         } else {
-            let Some(len) = self
+            let len = self
                 .memory
                 .block_size()
                 .checked_mul(u64::from(request.blocks.get()))
-            else {
-                return Response::new(ERROR);
-            };
+                .ok_or(RequestError::InvalidRequest)?;
             if len == 0
                 || !address.is_multiple_of(self.memory.block_size())
                 || address < self.memory.base()
@@ -382,17 +391,18 @@ impl Worker {
                     .checked_add(len)
                     .is_none_or(|end| end > self.memory.base() + self.memory.size())
             {
-                return Response::new(ERROR);
+                return Err(RequestError::InvalidRequest);
             }
             len
         };
-        let result = match kind {
-            RequestType::UNPLUG_ALL => self.memory.unplug_all().await.map(|()| None),
+        let state = match kind {
+            RequestType::UNPLUG_ALL => {
+                self.memory.unplug_all().await?;
+                None
+            }
             RequestType::PLUG => {
-                match self.memory.state(address, len).await {
-                    Ok(RamState::Unplugged) => {}
-                    Ok(_) => return Response::new(ERROR),
-                    Err(error) => return self.error(error),
+                if self.memory.state(address, len).await? != RamState::Unplugged {
+                    return Err(RequestError::InvalidRequest);
                 }
                 // This check is the admission linearization point relative
                 // to host target changes; the guest may later need to shrink.
@@ -403,28 +413,36 @@ impl Worker {
                         .checked_add(len)
                         .is_none_or(|size| size > policy.requested_size)
                     {
-                        return Response::new(NACK);
+                        return Err(RequestError::TargetExceeded);
                     }
                 }
-                self.memory.plug(address, len).await.map(|()| None)
+                self.memory.plug(address, len).await?;
+                None
             }
-            RequestType::UNPLUG => self.memory.unplug(address, len).await.map(|()| None),
-            RequestType::STATE => self.memory.state(address, len).await.map(Some),
-            _ => return Response::new(ERROR),
+            RequestType::UNPLUG => {
+                self.memory.unplug(address, len).await?;
+                None
+            }
+            RequestType::STATE => Some(self.memory.state(address, len).await?),
+            _ => return Err(RequestError::InvalidRequest),
         };
+        let mut policy = self.config.policy.lock();
+        if policy.failed.is_some() {
+            return Err(RequestError::DeviceFailed);
+        }
+        let plugged = match kind {
+            RequestType::PLUG => policy.plugged_size + len,
+            RequestType::UNPLUG => policy.plugged_size - len,
+            RequestType::UNPLUG_ALL => 0,
+            _ => policy.plugged_size,
+        };
+        policy.set_plugged_size(plugged);
+        Ok(state)
+    }
+
+    fn response(&self, result: Result<Option<RamState>, RequestError>) -> Response {
         match result {
             Ok(state) => {
-                let mut policy = self.config.policy.lock();
-                if policy.failed.is_some() {
-                    return Response::new(ERROR);
-                }
-                let plugged = match kind {
-                    RequestType::PLUG => policy.plugged_size + len,
-                    RequestType::UNPLUG => policy.plugged_size - len,
-                    RequestType::UNPLUG_ALL => 0,
-                    _ => policy.plugged_size,
-                };
-                policy.set_plugged_size(plugged);
                 let mut response = Response::new(ACK);
                 response.state = match state {
                     Some(RamState::Plugged) => State::PLUGGED.0,
@@ -435,22 +453,24 @@ impl Worker {
                 .into();
                 response
             }
-            Err(error) => self.error(error),
-        }
-    }
-
-    fn error(&self, error: RamError) -> Response {
-        Response::new(match error {
-            RamError::Busy => BUSY,
-            RamError::InvalidRange | RamError::WrongState => ERROR,
-            error @ RamError::Failed(_) => {
+            Err(RequestError::TargetExceeded) => Response::new(NACK),
+            Err(RequestError::Backing(RamError::Busy)) => Response::new(BUSY),
+            Err(
+                RequestError::InvalidRequest
+                | RequestError::Backing(RamError::InvalidRange | RamError::WrongState),
+            ) => Response::new(ERROR),
+            Err(RequestError::DeviceFailed) => {
+                self.config.policy.lock().control.request_reset();
+                Response::new(ERROR)
+            }
+            Err(RequestError::Backing(error @ RamError::Failed(_))) => {
                 report_failure(
                     &self.config.policy,
                     format!("{:#}", anyhow::Error::new(error)),
                 );
-                ERROR
+                Response::new(ERROR)
             }
-        })
+        }
     }
 }
 
@@ -473,20 +493,21 @@ impl AsyncRun<MemQueue> for Worker {
                 }
             };
             let mut request = Request::default();
-            let response = if work.get_payload_length(false) != size_of::<Request>() as u64
+            let result = if work.get_payload_length(false) != size_of::<Request>() as u64
                 || work.get_payload_length(true) < size_of::<Response>() as u64
             {
                 tracelimit::warn_ratelimited!("invalid virtio-mem descriptor lengths");
-                Response::new(ERROR)
+                Err(RequestError::InvalidRequest)
             } else {
                 match work.read(&state.memory, request.as_mut_bytes()) {
                     Ok(_) => self.handle(&request).await,
                     Err(error) => {
                         tracelimit::warn_ratelimited!(%error, "failed to read virtio-mem request");
-                        Response::new(ERROR)
+                        Err(RequestError::InvalidRequest)
                     }
                 }
             };
+            let response = self.response(result);
             let written = match work.write(&state.memory, response.as_bytes()) {
                 Ok(()) => size_of::<Response>() as u32,
                 Err(error) => {
