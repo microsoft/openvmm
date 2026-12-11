@@ -200,7 +200,7 @@ describes the source definitions.
   * A fixed VHD1 file with a `.vhd` extension on any supported host
   * A dynamic or differencing VHD1 file with a `.vhd` extension on Windows
   * A VHDX file with a `.vhdx` extension
-  * On Windows, a whole physical disk named `\\.\PhysicalDriveN`, whose size
+  * On Windows, a whole physical disk such as `\\.\PhysicalDriveN`, whose size
     and sector sizes are queried from the device
 
   On Linux, raw files and block devices use the `disk_blockdevice` backend
