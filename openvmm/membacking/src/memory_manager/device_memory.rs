@@ -193,14 +193,16 @@ impl MappedMemoryRegion for DeviceMemoryRegion {
         let range = self.validated_memory_range(offset, len)?;
         let mut state = self.state.lock();
         let survivors = state.split_survivors(range)?;
+
+        if let Some(handle) = &state.handle {
+            if let Err(e) = block_on(handle.remove_mappings(range)) {
+                return Err(io::Error::other(e));
+            }
+        }
         state
             .mappings
             .retain(|mapping| !mapping.range.overlaps(&range));
         state.mappings.extend(survivors);
-
-        if let Some(handle) = &state.handle {
-            block_on(handle.remove_mappings(range));
-        }
         Ok(())
     }
 }

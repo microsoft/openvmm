@@ -335,11 +335,11 @@ impl MappingManagerClient {
     }
 
     /// Removes all mappings in `range`.
-    pub async fn remove_mappings(&self, range: MemoryRange) {
+    pub async fn remove_mappings(&self, range: MemoryRange) -> anyhow::Result<()> {
         self.req_send
-            .call(MappingRequest::RemoveMappings, range)
-            .await
-            .unwrap();
+            .call_failable(MappingRequest::RemoveMappings, range)
+            .await?;
+        Ok(())
     }
 }
 
@@ -363,7 +363,7 @@ pub enum MappingRequest {
     /// mark it for future pushes.
     UpgradeToEager(FailableRpc<MapperId, ()>),
     AddMapping(FailableRpc<MappingParams, ()>),
-    RemoveMappings(Rpc<MemoryRange, ()>),
+    RemoveMappings(FailableRpc<MemoryRange, ()>),
     /// Mark the range as plugged so mappers may grant page pins and direct cached views.
     PlugDynamicRam(FailableRpc<MemoryRange, ()>),
     /// Refuse if pinned; otherwise close admission and drain cached readers
@@ -599,8 +599,13 @@ pub struct MappingParams {
 impl MappingParams {
     /// Slices this mapping to a contained subrange `sub`.
     pub(crate) fn slice_to(&self, sub: MemoryRange) -> anyhow::Result<Self> {
-        if self.ram.is_some() && sub != self.range {
-            anyhow::bail!("cannot split a reclaimable RAM mapping");
+        if sub != self.range {
+            if self.ram.is_some() {
+                anyhow::bail!("cannot split a reclaimable RAM mapping");
+            }
+            if self.policy.transparent_hugepages && self.writable {
+                anyhow::bail!("cannot split a writable transparent-hugepage mapping");
+            }
         }
         Ok(Self {
             range: sub,
@@ -731,7 +736,7 @@ impl MappingManagerTask {
                         .await
                 }
                 MappingRequest::RemoveMappings(rpc) => {
-                    rpc.handle(async |range| self.remove_mappings(range).await)
+                    rpc.handle_failable(async |range| self.remove_mappings(range).await)
                         .await
                 }
                 MappingRequest::PlugDynamicRam(rpc) => {
@@ -1120,25 +1125,30 @@ impl MappingManagerTask {
                 }
                 Ok(Err(e)) => {
                     // Roll back mappers that already succeeded before returning
-                    // the error.
+                    // the error, and restore `old_slices` on the failing mapper
+                    // as well: on Windows, `SparseMapping::map` removes the
+                    // overlapping view before attempting the replacement, so a
+                    // failed replacement leaves the old range unmapped there.
                     let (gaps, old_slices) = self.rollback_plan(params.range);
-                    for &rollback_id in &active_mappers {
+                    for &rollback_id in active_mappers.iter().chain(std::iter::once(&id)) {
                         let Some(mapper) = self.mappers.mappers.get(rollback_id.0) else {
                             continue;
                         };
                         let send = mapper.req_send.clone();
-                        for &gap in &gaps {
-                            let send = send.clone();
-                            if let Err(err) = self
-                                .with_fault_progress(async move {
-                                    send.call(MapperRequest::Unmap, gap).await
-                                })
-                                .await
-                            {
-                                tracing::warn!(
-                                    error = &err as &dyn std::error::Error,
-                                    "mapper dropped unmap during rollback"
-                                );
+                        if rollback_id != id {
+                            for &gap in &gaps {
+                                let send = send.clone();
+                                if let Err(err) = self
+                                    .with_fault_progress(async move {
+                                        send.call(MapperRequest::Unmap, gap).await
+                                    })
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        error = &err as &dyn std::error::Error,
+                                        "mapper dropped unmap during rollback"
+                                    );
+                                }
                             }
                         }
                         for slice in &old_slices {
@@ -1251,10 +1261,28 @@ impl MappingManagerTask {
             .collect()
     }
 
-    async fn remove_mappings(&mut self, range: MemoryRange) {
+    async fn remove_mappings(&mut self, range: MemoryRange) -> anyhow::Result<()> {
         if range.is_empty() {
-            return;
+            return Ok(());
         }
+        // Pre-validate that any partially overlapped mappings can be split
+        // before mutating state or notifying mappers.
+        for mapping in &self.mappings {
+            if !mapping.params.range.overlaps(&range) {
+                continue;
+            }
+            if mapping.params.range.start() < range.start() {
+                mapping.params.slice_to(MemoryRange::new(
+                    mapping.params.range.start()..range.start(),
+                ))?;
+            }
+            if mapping.params.range.end() > range.end() {
+                mapping
+                    .params
+                    .slice_to(MemoryRange::new(range.end()..mapping.params.range.end()))?;
+            }
+        }
+
         let mut survivors = Vec::new();
         let mut mappers = Vec::new();
         for mapping in self
@@ -1274,7 +1302,7 @@ impl MappingManagerTask {
                         .slice_to(MemoryRange::new(
                             mapping.params.range.start()..range.start(),
                         ))
-                        .expect("cannot split copy-on-write mapping"),
+                        .expect("left split validated above"),
                     active_mappers: mapping.active_mappers.clone(),
                 });
             }
@@ -1283,7 +1311,7 @@ impl MappingManagerTask {
                     params: mapping
                         .params
                         .slice_to(MemoryRange::new(range.end()..mapping.params.range.end()))
-                        .expect("cannot split copy-on-write mapping"),
+                        .expect("right split validated above"),
                     active_mappers: mapping.active_mappers,
                 });
             }
@@ -1295,6 +1323,7 @@ impl MappingManagerTask {
             let invalidation = self.mappers.invalidate(&mappers, range);
             self.with_fault_progress(invalidation).await;
         }
+        Ok(())
     }
 }
 
@@ -1797,7 +1826,7 @@ mod tests {
 
         // Remove the mapping — both should get Unmap.
         let remove_future = task.remove_mappings(MemoryRange::new(0..0x10000));
-        let ((), _, _) = futures::join!(
+        let (remove_result, _, _) = futures::join!(
             remove_future,
             async {
                 let msg = eager_recv.recv().await.unwrap();
@@ -1822,6 +1851,7 @@ mod tests {
                 }
             }
         );
+        remove_result.unwrap();
     }
 
     /// Helper: create a task with two mappings for rollback tests.
@@ -2464,7 +2494,7 @@ mod tests {
             MapperRequest::MapLazy(_)
         ));
         drop(recv);
-        task.remove_mappings(range).await;
+        task.remove_mappings(range).await.unwrap();
         let (send, mut live) = mesh::channel();
         task.add_mapper(send, false).await.unwrap();
         let (result, ()) =
@@ -2839,7 +2869,8 @@ mod tests {
         let (removed_send, removed_recv) = mpsc::channel();
         let removal_client = client.clone();
         let removal = std::thread::spawn(move || {
-            futures::executor::block_on(removal_client.remove_mappings(MemoryRange::new(0..4096)));
+            futures::executor::block_on(removal_client.remove_mappings(MemoryRange::new(0..4096)))
+                .unwrap();
             removed_send.send(()).unwrap();
         });
         reader_recv.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3101,7 +3132,8 @@ mod tests {
         // Partially unmap the first page of the remaining 0..0x1000 + 0x1000..0x2000.
         client
             .remove_mappings(MemoryRange::new(0x1000..0x2000))
-            .await;
+            .await
+            .unwrap();
         for mem in [&eager_mem, &lazy_mem] {
             assert_eq!(mem.read_plain::<u8>(0).unwrap(), 0xA0);
             assert!(mem.read_plain::<u8>(0x1000).is_err());
@@ -3325,11 +3357,171 @@ mod tests {
                     }
                     other => panic!("expected MapEager, got {other:?}"),
                 }
+                // Failing mapper also receives old-slice restoration (required on
+                // Windows where SparseMapping tears down overlaps before failing).
+                match recv2.recv().await.unwrap() {
+                    MapperRequest::MapEager(rpc) => {
+                        let (params, rpc) = rpc.split();
+                        assert_eq!(params.range, MemoryRange::new(0x1000..0x2000));
+                        assert_eq!(params.backing.file_offset(), 0x1000);
+                        rpc.complete(Ok(()));
+                    }
+                    other => {
+                        panic!("expected MapEager slice restore on failing mapper, got {other:?}")
+                    }
+                }
             }
         );
         assert!(res.is_err());
         assert_eq!(task.mappings.len(), 1);
         assert_eq!(task.mappings[0].params.range, MemoryRange::new(0..0x2000));
+    }
+
+    #[pal_async::async_test]
+    async fn failed_overlapping_replacement_restores_single_mapper_view(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+
+        let (manager_thread, driver) =
+            pal_async::DefaultPool::spawn_on_thread("failed-replace-restore");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+
+        let mapper = client.new_mapper(true).await.unwrap();
+        let mem = GuestMemory::new("single-mapper", mapper.clone());
+
+        let orig: Mappable = sparse_mmap::alloc_shared_memory(0x3000, "orig")
+            .unwrap()
+            .into();
+        client
+            .add_mapping(MappingParams {
+                range: MemoryRange::new(0..0x3000),
+                ram: None,
+                backing: MappingBacking::File {
+                    mappable: orig,
+                    file_offset: 0,
+                },
+                writable: true,
+                mapping_type: MappingType::Device,
+                policy: MemoryPolicy::none(),
+            })
+            .await
+            .unwrap();
+        mem.write_plain(0, &0x1111_1111u32).unwrap();
+        mem.write_plain(0x1000, &0x2222_2222u32).unwrap();
+        mem.write_plain(0x2000, &0x3333_3333u32).unwrap();
+
+        // A read-only file backing mapped writable fails in the OS mapper
+        // (after Windows SparseMapping has already unmapped the overlapped range).
+        let ro_temp = tempfile::NamedTempFile::new().unwrap();
+        ro_temp.as_file().set_len(0x1000).unwrap();
+        let ro_file = std::fs::File::open(ro_temp.path()).unwrap();
+        let ro_mappable: Mappable = sparse_mmap::new_mappable_from_file(&ro_file, false, false)
+            .unwrap()
+            .into();
+
+        let err = client
+            .add_mapping(MappingParams {
+                range: MemoryRange::new(0x1000..0x2000),
+                ram: None,
+                backing: MappingBacking::File {
+                    mappable: ro_mappable,
+                    file_offset: 0,
+                },
+                writable: true,
+                mapping_type: MappingType::Device,
+                policy: MemoryPolicy::none(),
+            })
+            .await
+            .unwrap_err();
+        let _ = err;
+
+        // The original mapping must remain readable and writable across all three pages.
+        assert_eq!(mem.read_plain::<u32>(0).unwrap(), 0x1111_1111);
+        assert_eq!(mem.read_plain::<u32>(0x1000).unwrap(), 0x2222_2222);
+        assert_eq!(mem.read_plain::<u32>(0x2000).unwrap(), 0x3333_3333);
+        mem.write_plain(0x1000, &0x4444_4444u32).unwrap();
+        assert_eq!(mem.read_plain::<u32>(0x1000).unwrap(), 0x4444_4444);
+
+        drop(mem);
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        manager_thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn splitting_writable_thp_mapping_is_rejected(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+
+        let (manager_thread, driver) =
+            pal_async::DefaultPool::spawn_on_thread("thp-split-rejected");
+        let (manager, primary) = MappingManager::new(
+            &driver,
+            0x10000,
+            None,
+            MappingManagerConfig {
+                supports_memory_fault_resolution: true,
+                supports_locking: true,
+                supports_reclaim: false,
+            },
+        )
+        .await
+        .unwrap();
+        let client = manager.client().clone();
+        let mem = GuestMemory::new("thp-primary", primary.clone());
+
+        let ram: Mappable = sparse_mmap::alloc_shared_memory(0x4000, "thp-ram")
+            .unwrap()
+            .into();
+        client
+            .add_mapping(MappingParams {
+                range: MemoryRange::new(0..0x4000),
+                ram: None,
+                backing: MappingBacking::File {
+                    mappable: ram,
+                    file_offset: 0,
+                },
+                writable: true,
+                mapping_type: MappingType::Ram,
+                policy: MemoryPolicy {
+                    numa_node: None,
+                    transparent_hugepages: true,
+                    prefetch: false,
+                },
+            })
+            .await
+            .unwrap();
+        mem.write_plain(0x1000, &0xCAFE_BABEu32).unwrap();
+
+        // Both partial replacement and partial unmap must fail cleanly without
+        // panicking or tearing down the existing mapping.
+        assert!(
+            client
+                .add_mapping(test_mapping(0x1000, true))
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .remove_mappings(MemoryRange::new(0x1000..0x2000))
+                .await
+                .is_err()
+        );
+        assert_eq!(mem.read_plain::<u32>(0x1000).unwrap(), 0xCAFE_BABE);
+
+        // Whole-range unmap still succeeds.
+        client
+            .remove_mappings(MemoryRange::new(0..0x4000))
+            .await
+            .unwrap();
+
+        drop(mem);
+        drop(primary);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        manager_thread.join().unwrap();
     }
 
     #[pal_async::async_test]

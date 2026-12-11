@@ -551,29 +551,61 @@ mod mapping_state {
         /// guest fault resolution and non-cached accesses continue to see the
         /// still-live VA while RCU readers drain.
         ///
+        /// Rejects partial splits of soft-large-page or reclaimable RAM views
+        /// before mutating admission or any host VA.
+        ///
         /// Returns the bounding range of `range` and all overlapped mappings,
         /// or `None` if no existing mapping overlaps `range`.
-        pub(super) fn begin_transition(&self, range: MemoryRange) -> Option<MemoryRange> {
+        pub(super) fn begin_transition(
+            &self,
+            range: MemoryRange,
+        ) -> Result<Option<MemoryRange>, super::MappingError> {
             if range.is_empty() {
-                return None;
+                return Ok(None);
             }
             let mut mappings = self.mappings.write();
             let mut min_start = range.start();
             let mut max_end = range.end();
             let mut overlapped = false;
+            for (view, props) in &mappings.views {
+                if !view.overlaps(&range) {
+                    continue;
+                }
+                overlapped = true;
+                let partial = view.start() < range.start() || view.end() > range.end();
+                if partial {
+                    if props.soft_lp.is_some() {
+                        return Err(super::MappingError::new(
+                            range,
+                            std::io::Error::new(
+                                std::io::ErrorKind::Unsupported,
+                                "cannot split a soft-large-page mapping",
+                            ),
+                        ));
+                    }
+                    if props.ram.is_some() {
+                        return Err(super::MappingError::new(
+                            range,
+                            std::io::Error::new(
+                                std::io::ErrorKind::Unsupported,
+                                "cannot split a reclaimable RAM mapping",
+                            ),
+                        ));
+                    }
+                }
+                min_start = min_start.min(view.start());
+                max_end = max_end.max(view.end());
+            }
+            if !overlapped {
+                return Ok(None);
+            }
             for (view, props) in &mut mappings.views {
                 if view.overlaps(&range) {
-                    overlapped = true;
-                    min_start = min_start.min(view.start());
-                    max_end = max_end.max(view.end());
                     props.cacheable = false;
                 }
             }
-            if !overlapped {
-                return None;
-            }
             self.invalidation.invalidate();
-            Some(MemoryRange::new(min_start..max_end))
+            Ok(Some(MemoryRange::new(min_start..max_end)))
         }
 
         /// Executes `unmap_va` while holding the mapping index write lock so
@@ -937,11 +969,16 @@ impl MapperTask {
                     );
                     let (range, rpc) = rpc.split();
                     tracing::debug!(%range, "invalidate received");
-                    self.wake_waiters(range, None);
-                    let Some(blocked_range) = self.inner.mappings.begin_transition(range) else {
+                    let Some(blocked_range) =
+                        self.inner.mappings.begin_transition(range).expect(
+                            "unsupported partial unmap should be rejected by mapping manager",
+                        )
+                    else {
+                        self.wake_waiters(range, None);
                         rpc.complete(());
                         continue;
                     };
+                    self.wake_waiters(range, None);
                     if !self.inner.published.load(Ordering::Acquire) {
                         self.inner
                             .mappings
@@ -992,30 +1029,35 @@ impl MapperTask {
                         continue;
                     }
                     tracing::debug!(range = %params.range, "eager mapping received");
-                    if let Some(blocked_range) = self.inner.mappings.begin_transition(params.range)
-                    {
-                        assert!(
-                            pending.is_none(),
-                            "mapping manager serializes overlapping updates"
-                        );
-                        self.wake_waiters(params.range, None);
-                        if !self.inner.published.load(Ordering::Acquire) {
-                            let result = self.apply_map(params, true);
-                            rpc.complete(result.map_err(RemoteError::new));
-                        } else {
-                            // Keep the existing VA live during the RCU grace
-                            // period, then atomically replace it (MAP_FIXED on
-                            // Linux; write-locked split/remap on Windows).
-                            pending = Some(PendingVaOp::new(
-                                self.inner.clone(),
-                                Some(blocked_range),
-                                PendingVaOpKind::ReplaceEager { params, rpc },
-                                &driver,
-                            ));
+                    match self.inner.mappings.begin_transition(params.range) {
+                        Ok(Some(blocked_range)) => {
+                            assert!(
+                                pending.is_none(),
+                                "mapping manager serializes overlapping updates"
+                            );
+                            self.wake_waiters(params.range, None);
+                            if !self.inner.published.load(Ordering::Acquire) {
+                                let result = self.apply_map(params, true);
+                                rpc.complete(result.map_err(RemoteError::new));
+                            } else {
+                                // Keep the existing VA live during the RCU grace
+                                // period, then atomically replace it (MAP_FIXED on
+                                // Linux; write-locked split/remap on Windows).
+                                pending = Some(PendingVaOp::new(
+                                    self.inner.clone(),
+                                    Some(blocked_range),
+                                    PendingVaOpKind::ReplaceEager { params, rpc },
+                                    &driver,
+                                ));
+                            }
                         }
-                    } else {
-                        let result = self.apply_map(params, false);
-                        rpc.complete(result.map_err(RemoteError::new));
+                        Ok(None) => {
+                            let result = self.apply_map(params, false);
+                            rpc.complete(result.map_err(RemoteError::new));
+                        }
+                        Err(err) => {
+                            rpc.complete(Err(RemoteError::new(err)));
+                        }
                     }
                 }
                 MapperRequest::MapLazy(params) => {
@@ -1258,6 +1300,10 @@ impl MapperTask {
                 range.len() as usize,
                 PAGE_READONLY,
             ) {
+                let _ = self
+                    .inner
+                    .mapping
+                    .unmap(range.start() as usize, range.len() as usize);
                 return Err(MappingError::new(range, e));
             }
         }
