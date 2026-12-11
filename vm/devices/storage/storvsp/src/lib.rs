@@ -89,6 +89,7 @@ use scsi_core::ScsiResult;
 use scsi_defs as scsi;
 use scsidisk::illegal_request_sense;
 use slab::Slab;
+use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::collections::hash_map::HashMap;
 use std::fmt::Debug;
@@ -279,11 +280,25 @@ struct WorkerInner {
     scsi_requests_states: Slab<ScsiRequestState>,
     next_scsi_sequence: u64,
     sequential_requests: SequentialRequestSequencer,
+    recent_ingress: VecDeque<IngressCommand>,
     full_request_pool: Vec<Arc<ScsiRequestAndRange>>,
     future_pool: Vec<OversizedBox<(), ScsiOpStorage>>,
     channel_control: ChannelControl,
     max_io_queue_depth: usize,
     stats: WorkerStats,
+}
+
+#[derive(Copy, Clone)]
+struct IngressCommand {
+    sequence: u64,
+    transaction_id: u64,
+    path_id: u8,
+    target_id: u8,
+    lun: u8,
+    opcode: u8,
+    lba: Option<u64>,
+    block_count: Option<u32>,
+    srb_flags: u32,
 }
 
 #[derive(Debug, Default, Inspect)]
@@ -370,20 +385,20 @@ const SCSI_REQUEST_STACK_SIZE: usize = scsi_core::ASYNC_SCSI_DISK_STACK_SIZE + 3
 
 #[derive(Default)]
 struct SequentialRequestSequencer {
-    tail: Option<futures::channel::oneshot::Receiver<()>>,
+    tail: Option<mesh::OneshotReceiver<()>>,
 }
 
 struct SequentialRequestToken {
-    previous: Option<futures::channel::oneshot::Receiver<()>>,
-    completion: Option<futures::channel::oneshot::Sender<()>>,
+    previous: Option<mesh::OneshotReceiver<()>>,
+    completion: Option<mesh::OneshotSender<()>>,
 }
 
-struct SequentialRequestCompletion(Option<futures::channel::oneshot::Sender<()>>);
+struct SequentialRequestCompletion(Option<mesh::OneshotSender<()>>);
 
 impl SequentialRequestSequencer {
     fn next(&mut self, sequential_required: bool) -> SequentialRequestToken {
         if sequential_required {
-            let (completion, tail) = futures::channel::oneshot::channel();
+            let (completion, tail) = mesh::oneshot();
             SequentialRequestToken {
                 previous: self.tail.replace(tail),
                 completion: Some(completion),
@@ -413,7 +428,7 @@ impl SequentialRequestToken {
 impl Drop for SequentialRequestCompletion {
     fn drop(&mut self) {
         if let Some(completion) = self.0.take() {
-            let _ = completion.send(());
+            completion.send(());
         }
     }
 }
@@ -913,6 +928,7 @@ impl<T: RingMem + 'static> Worker<T> {
                 scsi_requests_states: Slab::with_capacity(max_io_queue_depth),
                 next_scsi_sequence: 0,
                 sequential_requests: SequentialRequestSequencer::default(),
+                recent_ingress: VecDeque::with_capacity(32),
                 channel_control,
                 max_io_queue_depth,
                 future_pool: Vec::new(),
@@ -966,6 +982,22 @@ impl InspectTask<Worker> for WorkerState {
                 .field("stats", &worker.inner.stats)
                 .field("ring", &worker.queue)
                 .field("max_io_queue_depth", worker.inner.max_io_queue_depth);
+            resp.child("recent_ingress", |req| {
+                let mut ingress_resp = req.respond();
+                for command in &worker.inner.recent_ingress {
+                    ingress_resp.child(&command.sequence.to_string(), |req| {
+                        req.respond()
+                            .field("transaction_id", command.transaction_id)
+                            .field("path_id", command.path_id)
+                            .field("target_id", command.target_id)
+                            .field("lun", command.lun)
+                            .hex("opcode", command.opcode)
+                            .field("lba", command.lba)
+                            .field("block_count", command.block_count)
+                            .hex("srb_flags", command.srb_flags);
+                    });
+                }
+            });
         }
     }
 }
@@ -1577,33 +1609,21 @@ impl WorkerInner {
         self.next_scsi_sequence = self.next_scsi_sequence.wrapping_add(1);
         let request = &full_request.request;
         let op = ScsiOp(request.payload[0]);
-        let trace_write = matches!(
-            op,
-            ScsiOp::WRITE6
-                | ScsiOp::WRITE
-                | ScsiOp::WRITE12
-                | ScsiOp::WRITE16
-                | ScsiOp::WRITE_SAME
-                | ScsiOp::WRITE_SAME16
-        );
-        let mut cdb = [0; storvsp_protocol::CDB16GENERIC_LENGTH];
-        cdb.copy_from_slice(&request.payload[..storvsp_protocol::CDB16GENERIC_LENGTH]);
-        if trace_write {
-            tracing::info!(
-                sequence,
-                transaction_id,
-                channel_index = self.channel_index,
-                path_id = request.path_id,
-                target_id = request.target_id,
-                lun = request.lun,
-                ?op,
-                queue_tag = request.queue_tag,
-                queue_action = request.queue_action,
-                queue_sort_key = request.queue_sort_key,
-                ?cdb,
-                "SCSI write request received"
-            );
+        let (lba, block_count) = scsi_request_range(request);
+        if self.recent_ingress.len() == 32 {
+            self.recent_ingress.pop_front();
         }
+        self.recent_ingress.push_back(IngressCommand {
+            sequence,
+            transaction_id,
+            path_id: request.path_id,
+            target_id: request.target_id,
+            lun: request.lun,
+            opcode: op.0,
+            lba,
+            block_count,
+            srb_flags: request.srb_flags,
+        });
         let scsi_request_state = ScsiRequestState {
             sequence,
             transaction_id,
@@ -1619,21 +1639,7 @@ impl WorkerInner {
             .next(request.srb_flags & SRB_FLAGS_SEQUENTIAL_REQUIRED != 0);
         let future = OversizedBox::refill(future, async move {
             let _sequential_completion = sequential_request.wait().await;
-            if trace_write {
-                tracing::info!(sequence, ?op, ?cdb, "SCSI write request dispatch");
-            }
-            let result = scsi_queue.execute_scsi(full_request.as_ref()).await;
-            if trace_write {
-                tracing::info!(
-                    sequence,
-                    ?op,
-                    ?cdb,
-                    scsi_status = result.scsi_status.0,
-                    srb_status = result.srb_status.0,
-                    "SCSI write request complete"
-                );
-            }
-            result
+            scsi_queue.execute_scsi(full_request.as_ref()).await
         });
         let request = ScsiRequest::new(request_id, oversized_box::coerce!(future));
         self.scsi_requests.push(request);
@@ -1692,6 +1698,52 @@ impl Inspect for ScsiRequestState {
                 "cdb",
                 &&self.request.request.payload[..storvsp_protocol::CDB16GENERIC_LENGTH],
             );
+    }
+}
+
+fn scsi_request_range(request: &storvsp_protocol::ScsiRequest) -> (Option<u64>, Option<u32>) {
+    match ScsiOp(request.payload[0]) {
+        ScsiOp::READ | ScsiOp::WRITE | ScsiOp::WRITE_SAME => {
+            let cdb = scsi::Cdb10::read_from_prefix(&request.payload).unwrap().0;
+            (
+                Some(cdb.logical_block.get() as u64),
+                Some(cdb.transfer_blocks.get() as u32),
+            )
+        }
+        ScsiOp::READ6 | ScsiOp::WRITE6 => {
+            let cdb = scsi::Cdb6ReadWrite::read_from_prefix(&request.payload)
+                .unwrap()
+                .0;
+            let block_count = if cdb.transfer_blocks == 0 {
+                256
+            } else {
+                cdb.transfer_blocks as u32
+            };
+            (
+                Some(u32::from_be_bytes([
+                    0,
+                    cdb.logical_block[0],
+                    cdb.logical_block[1],
+                    cdb.logical_block[2],
+                ]) as u64),
+                Some(block_count),
+            )
+        }
+        ScsiOp::READ12 | ScsiOp::WRITE12 => {
+            let cdb = scsi::Cdb12::read_from_prefix(&request.payload).unwrap().0;
+            (
+                Some(cdb.logical_block.get() as u64),
+                Some(cdb.transfer_blocks.get()),
+            )
+        }
+        ScsiOp::READ16 | ScsiOp::WRITE16 | ScsiOp::WRITE_SAME16 => {
+            let cdb = scsi::Cdb16::read_from_prefix(&request.payload).unwrap().0;
+            (
+                Some(cdb.logical_block.get()),
+                Some(cdb.transfer_blocks.get()),
+            )
+        }
+        _ => (None, None),
     }
 }
 
@@ -2086,7 +2138,7 @@ mod tests {
 
     struct DelayedScsiDisk {
         started: Arc<Mutex<Vec<u64>>>,
-        wait_for_release: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+        wait_for_release: Mutex<Option<mesh::OneshotReceiver<()>>>,
     }
 
     impl Inspect for DelayedScsiDisk {
@@ -2141,7 +2193,7 @@ mod tests {
     #[test]
     fn test_sequential_request_sequencer_preserves_order() {
         let mut sequencer = SequentialRequestSequencer::default();
-        let (release_first, wait_for_release) = futures::channel::oneshot::channel();
+        let (release_first, wait_for_release) = mesh::oneshot();
         let first_started = Arc::new(AtomicBool::new(false));
         let second_started = Arc::new(AtomicBool::new(false));
 
@@ -2168,12 +2220,11 @@ mod tests {
             3
         };
 
-        futures::pin_mut!(first);
-        futures::pin_mut!(second);
-        futures::pin_mut!(regular);
+        let mut first = std::pin::pin!(first);
+        let mut second = std::pin::pin!(second);
+        let mut regular = std::pin::pin!(regular);
 
-        let waker = futures::task::noop_waker();
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         assert!(second.as_mut().poll(&mut cx).is_pending());
         assert!(!second_started.load(SeqCst));
         assert_eq!(regular.as_mut().poll(&mut cx), Poll::Ready(3));
@@ -2181,7 +2232,7 @@ mod tests {
         assert!(first_started.load(SeqCst));
         assert!(!second_started.load(SeqCst));
 
-        release_first.send(()).unwrap();
+        release_first.send(());
         assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(1));
         assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(2));
         assert!(second_started.load(SeqCst));
@@ -2201,8 +2252,7 @@ mod tests {
             2
         });
 
-        let waker = futures::task::noop_waker();
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         assert!(first.as_mut().poll(&mut cx).is_pending());
         assert!(second.as_mut().poll(&mut cx).is_pending());
         drop(first);
@@ -2216,7 +2266,7 @@ mod tests {
         let guest_mem = GuestMemory::allocate(16 * 1024);
         let controller = ScsiController::new();
         let started = Arc::new(Mutex::new(Vec::new()));
-        let (release_first, wait_for_release) = futures::channel::oneshot::channel();
+        let (release_first, wait_for_release) = mesh::oneshot();
 
         controller
             .attach(
@@ -2269,7 +2319,7 @@ mod tests {
         timer.sleep(Duration::from_millis(10)).await;
         assert_eq!(&*started.lock(), &[1]);
 
-        release_first.send(()).unwrap();
+        release_first.send(());
         guest
             .verify_completion(|packet| {
                 test_helpers::parse_guest_completed_io(packet, SrbStatus::SUCCESS)

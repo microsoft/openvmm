@@ -1858,7 +1858,6 @@ dependencies = [
  "parking_lot",
  "scsi_buffers",
  "thiserror 2.0.16",
- "tracing",
  "vm_resource",
 ]
 
