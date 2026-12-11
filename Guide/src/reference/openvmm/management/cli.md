@@ -38,8 +38,9 @@ describes the source definitions.
   * `max=<SIZE>` - maximum **total** RAM, including `size`. Defaults to
     `    size` (no hotplug device). A larger maximum reserves a
     [virtio-mem](../../devices/virtio/mem.md) window for the difference and
-    requires an explicit `--virtio-mem node=<INDEX>,port=<NAME>` device on a
-    declared PCIe port. For example, `--memory size=2G,max=8G` boots with
+    requires an explicit device, such as
+    `--virtio-mem node=0,bus=pcie:mem0` on a declared PCIe port or
+    `--virtio-mem node=0,bus=mmio`. For example, `--memory size=2G,max=8G` boots with
     2 GiB and reserves capacity to grow by 6 GiB; it does not create a device.
     With `--numa`, the limit applies to that node only.
   * `shared[=on|off]` - use shared file-backed guest RAM. The default is

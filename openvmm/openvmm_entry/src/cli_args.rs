@@ -202,11 +202,12 @@ Examples:
     )]
     pub memory: MemoryCli,
 
-    /// Attach virtio-mem to a PCIe port (`node=<INDEX>,port=<NAME>`).
+    /// Attach virtio-mem (`node=<INDEX>,bus=pcie:<PORT>|mmio|pci|vpci|auto`).
     ///
     /// The node must have max greater than size. Declare exactly one device
-    /// for each node with growth capacity, and an existing PCIe port for each
-    /// device. The device starts with zero dynamic RAM requested.
+    /// for each node with growth capacity and select its transport explicitly.
+    /// PCIe attachments require an existing named port. The device starts with
+    /// zero dynamic RAM requested.
     #[clap(long, value_name = "PARAMS")]
     pub virtio_mem: Vec<VirtioMemCli>,
 
@@ -1508,7 +1509,7 @@ Syntax: id=<name>
 #[derive(Debug, Clone, PartialEq, Eq, vmm_cli::KeyValueArgs)]
 pub struct VirtioMemCli {
     pub node: u32,
-    pub port: String,
+    pub bus: VirtioBusCli,
 }
 
 impl Options {
@@ -5922,15 +5923,15 @@ mod tests {
     }
 
     #[test]
-    fn virtio_mem_requires_explicit_node_and_port() {
+    fn virtio_mem_requires_explicit_node_and_bus() {
         let defaults = Options::try_parse_from(["openvmm", "--memory", "size=1G,max=2G"]).unwrap();
         assert!(defaults.virtio_mem.is_empty());
         let selected = Options::try_parse_from([
             "openvmm",
             "--virtio-mem",
-            "node=0,port=mem0",
+            "node=0,bus=pcie:mem0",
             "--virtio-mem",
-            "node=1,port=mem1",
+            "node=1,bus=mmio",
         ])
         .unwrap();
         assert_eq!(
@@ -5938,19 +5939,21 @@ mod tests {
             [
                 VirtioMemCli {
                     node: 0,
-                    port: "mem0".into()
+                    bus: VirtioBusCli::Pcie("mem0".into())
                 },
                 VirtioMemCli {
                     node: 1,
-                    port: "mem1".into()
+                    bus: VirtioBusCli::Mmio
                 },
             ]
         );
         for value in [
             "node=0",
-            "port=mem0",
-            "node=bad,port=mem0",
-            "node=0,port=mem0,bus=mmio",
+            "bus=mmio",
+            "node=bad,bus=mmio",
+            "node=0,bus=pcie:",
+            "node=0,bus=unknown",
+            "node=0,port=mem0",
         ] {
             assert!(Options::try_parse_from(["openvmm", "--virtio-mem", value]).is_err());
         }

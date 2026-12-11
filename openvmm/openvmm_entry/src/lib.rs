@@ -2072,17 +2072,12 @@ async fn vm_config_from_command_line(
     }
 
     for memory in &opt.virtio_mem {
-        pcie_devices.push(PcieDeviceConfig {
-            port_name: memory.port.clone(),
-            resource: VirtioPciDeviceHandle(
-                virtio_resources::mem::VirtioMemHandle {
-                    memory: openvmm_defs::config::NumaRamControlHandle { vnode: memory.node }
-                        .into_resource(),
-                }
+        let resource = virtio_resources::mem::VirtioMemHandle {
+            memory: openvmm_defs::config::NumaRamControlHandle { vnode: memory.node }
                 .into_resource(),
-            )
-            .into_resource(),
-        });
+        }
+        .into_resource();
+        add_virtio_device(memory.bus.clone(), resource, &mut pcie_devices);
     }
 
     if let Some(backend) = virtio_console_backend {
@@ -3945,13 +3940,13 @@ mod tests {
     }
 
     #[test]
-    fn maps_only_explicit_virtio_mem_to_named_pcie_ports() {
+    fn maps_explicit_virtio_mem_to_the_selected_bus() {
         DefaultPool::run_with(async |driver| {
             let temp_dir = tempfile::tempdir().unwrap();
             let kernel_path = temp_dir.path().join("kernel");
             File::create(&kernel_path).unwrap();
             let mesh = VmmMesh::new(&driver, true).unwrap();
-            for explicit in [false, true] {
+            for bus in [None, Some("pcie:mem0"), Some("mmio")] {
                 let mut args = vec![
                     "openvmm",
                     "--kernel",
@@ -3960,19 +3955,34 @@ mod tests {
                     "size=1G,max=2G",
                     "--single-process",
                 ];
-                if explicit {
-                    args.extend(["--virtio-mem", "node=0,port=mem0"]);
+                let memory = bus.map(|bus| format!("node=0,bus={bus}"));
+                if let Some(memory) = &memory {
+                    args.extend(["--virtio-mem", memory]);
                 }
                 let opt = Options::try_parse_from(args).unwrap();
                 let (config, _resources) = vm_config_from_command_line(driver.clone(), &mesh, &opt)
                     .await
                     .unwrap();
-                assert!(config.virtio_devices.is_empty());
-                assert_eq!(config.pcie_devices.len(), usize::from(explicit));
-                if explicit {
-                    assert_eq!(config.pcie_devices[0].port_name, "mem0");
-                    assert_eq!(config.pcie_devices[0].resource.id(), "virtio");
+                match bus {
+                    Some("pcie:mem0") => {
+                        assert!(config.virtio_devices.is_empty());
+                        assert_eq!(config.pcie_devices.len(), 1);
+                        assert_eq!(config.pcie_devices[0].port_name, "mem0");
+                        assert_eq!(config.pcie_devices[0].resource.id(), "virtio");
+                    }
+                    Some("mmio") => {
+                        assert!(config.pcie_devices.is_empty());
+                        assert_eq!(config.virtio_devices.len(), 1);
+                        assert_eq!(config.virtio_devices[0].0, VirtioBus::Mmio);
+                        assert_eq!(config.virtio_devices[0].1.id(), "virtio-mem");
+                    }
+                    None => {
+                        assert!(config.pcie_devices.is_empty());
+                        assert!(config.virtio_devices.is_empty());
+                    }
+                    _ => unreachable!(),
                 }
+                assert!(config.vpci_devices.is_empty());
             }
             mesh.shutdown().await;
         });

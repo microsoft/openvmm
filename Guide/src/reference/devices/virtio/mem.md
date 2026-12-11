@@ -6,13 +6,13 @@ host control.
 ## Configuration
 
 Set `max` on `--memory` or on an individual `--numa` entry, then explicitly
-attach a virtio-mem device for that node to a named PCIe port:
+attach a virtio-mem device for that node with an explicit transport:
 
 ```bash
 openvmm --kernel path/to/Image --initrd path/to/initrd \
   --memory size=2G,max=8G \
   --pcie-root-complex rc0 --pcie-root-port rc0:mem0 \
-  --virtio-mem node=0,port=mem0
+  --virtio-mem node=0,bus=pcie:mem0
 ```
 
 This VM starts with 2 GiB and reserves a 6 GiB window. `max` is the
@@ -20,8 +20,11 @@ This VM starts with 2 GiB and reserves a 6 GiB window. `max` is the
 to `size` for fixed RAM with no device. Every node with additional capacity
 requires exactly one explicit memory controller; capacity alone never creates
 a device. Unknown nodes, nodes without growth capacity, duplicate controllers,
-and missing controllers are configuration errors. Virtio-mem uses the existing
-PCIe topology; it does not allocate an implicit PCI slot or fall back to MMIO.
+and missing controllers are configuration errors. `bus=pcie:<PORT>` attaches
+through the existing PCIe topology. Use `--virtio-mem node=0,bus=mmio` for
+an explicit virtio-MMIO device without a PCIe port. The standard virtio bus
+choices `pci`, `vpci`, and `auto` are also accepted. Neither `node` nor `bus`
+has a default; a PCIe attachment never silently falls back to MMIO.
 Its window is not boot RAM; the initial target
 and plugged size are both zero. The guest driver chooses which blocks to plug
 after a target increase. Targets apply only to the window, so shrinking to
@@ -61,7 +64,7 @@ openvmm --kernel path/to/Image --initrd path/to/initrd \
   --numa 'size=0,max=4G,vps=[]' \
   --pcie-root-complex rc0 \
   --pcie-root-port rc0:mem0 --pcie-root-port rc0:mem1 \
-  --virtio-mem node=0,port=mem0 --virtio-mem node=1,port=mem1
+  --virtio-mem node=0,bus=pcie:mem0 --virtio-mem node=1,bus=pcie:mem1
 ```
 
 Node 1 has neither boot RAM nor CPUs: its memory is supplied only through
@@ -97,7 +100,8 @@ fabricated count. Query failures are returned as RPC errors.
 
 Use the existing host inspection interface to change the target. Find the
 virtio-mem transport with `inspect -r` in the OpenVMM interactive console.
-The transport node is named `pcie:<PORT>-virtio`. Relative to that node,
+PCIe transport nodes are named `pcie:<PORT>-virtio`; MMIO nodes are named
+`virtio-mem-<BASE>`. Relative to the selected node,
 update `device/worker/requested_size` with a
 decimal byte count and read `device/memory/plugged_size` for the actual count:
 
