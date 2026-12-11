@@ -22,6 +22,7 @@ use memory_range::MemoryRange;
 use serial_16550_resources::ComPort;
 use std::ffi::CString;
 use thiserror::Error;
+use tpm_resources::TpmVersion;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::memory::MemoryRangeWithNode;
 use vm_topology::processor::ProcessorTopology;
@@ -97,8 +98,8 @@ pub struct Config {
     /// A string to append to the current VTL0 command line. Currently only used
     /// when booting linux directly.
     pub cmdline_append: CString,
-    /// Whether UEFI should disable SHA-1 PCR usage.
-    pub disable_sha1_pcr: bool,
+    /// The TPM reference implementation version selected for the device.
+    pub tpm_version: TpmVersion,
 }
 
 /// Load VTL0 based on measured config. Returns any VP state that should be set.
@@ -137,7 +138,7 @@ pub fn load(
                 chipset_capabilities,
                 platform_config,
                 caps,
-                config.disable_sha1_pcr,
+                config.tpm_version,
                 isolated,
                 chipset_mmio,
             )?;
@@ -405,7 +406,7 @@ pub fn write_uefi_config(
     chipset_capabilities: VmChipsetCapabilities,
     platform_config: &DevicePlatformSettings,
     caps: &virt::PartitionCapabilities,
-    disable_sha1_pcr: bool,
+    tpm_version: TpmVersion,
     isolated: bool,
     chipset_mmio: &ChipsetMmioRanges,
 ) -> Result<(), Error> {
@@ -672,7 +673,9 @@ pub fn write_uefi_config(
         flags.set_cxl_memory_enabled(platform_config.general.cxl_memory_enabled);
         flags.set_default_boot_always_attempt(platform_config.general.default_boot_always_attempt);
         flags.set_force_dma_bounce_enabled(platform_config.general.force_dma_bounce_enabled);
-        flags.set_disable_sha1_pcr(disable_sha1_pcr);
+        let tpm_185 = platform_config.general.tpm_enabled && tpm_version >= TpmVersion::V185;
+        flags.set_disable_sha1_pcr(tpm_185);
+        flags.set_tpm_large_buffers_enabled(tpm_185);
 
         // Some settings do not depend on host config
 
