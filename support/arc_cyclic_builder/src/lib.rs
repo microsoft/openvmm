@@ -80,7 +80,10 @@ use std::sync::atomic::Ordering::*;
 //
 // `struct Arc<T>  { ptr: NonNull<ArcInner<T>> }`
 // `struct Weak<T> { ptr: NonNull<ArcInner<T>> }`
-#[repr(C)]
+//
+// (Their remaining fields are zero-sized for the global allocator, and the
+// transmutes below fail to compile if the sizes ever differ.)
+#[repr(C, align(2))]
 struct ArcInner<T> {
     strong: atomic::AtomicUsize,
     weak: atomic::AtomicUsize,
@@ -292,5 +295,59 @@ mod test {
         drop(builder);
         assert!(weak.upgrade().is_none());
         drop(weak);
+    }
+
+    // Test: Build over-aligned, zero-sized, and dropping values, inspecting
+    //       them through std's `Arc`/`Weak` APIs.
+    // Expected: std observes the counts and data address the builder wrote
+    //       (validating the mirrored `ArcInner` layout), the value is dropped
+    //       exactly once when the last strong reference goes away, and an
+    //       unbuilt allocation never drops a value.
+    #[test]
+    fn std_observes_builder_layout_and_drops() {
+        #[repr(align(64))]
+        struct Aligned(#[expect(dead_code)] u8);
+        struct CountDrop(Arc<Mutex<usize>>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() += 1;
+            }
+        }
+
+        fn check<T>(value: T) -> Weak<T> {
+            let builder = Arc::new_cyclic_builder();
+            let weak = builder.weak();
+            assert_eq!(weak.strong_count(), 0);
+            assert_eq!(weak.weak_count(), 0);
+            let weak2 = builder.weak();
+            let arc = builder.build(value);
+            assert_eq!(Arc::strong_count(&arc), 1);
+            assert_eq!(Arc::weak_count(&arc), 2);
+            assert!(ptr::eq(weak.as_ptr(), Arc::as_ptr(&arc)));
+            assert!(Arc::as_ptr(&arc).is_aligned());
+            let upgraded = weak.upgrade().unwrap();
+            assert!(Arc::ptr_eq(&upgraded, &arc));
+            assert_eq!(Arc::strong_count(&arc), 2);
+            drop(upgraded);
+            drop(weak2);
+            assert_eq!(Arc::weak_count(&arc), 1);
+            drop(arc);
+            assert!(weak.upgrade().is_none());
+            weak
+        }
+
+        drop(check(Aligned(1)));
+        drop(check(()));
+        let count = Arc::new(Mutex::new(0));
+        let weak = check(CountDrop(count.clone()));
+        assert_eq!(*count.lock().unwrap(), 1);
+        drop(weak);
+        assert_eq!(*count.lock().unwrap(), 1);
+
+        let builder = Arc::<CountDrop>::new_cyclic_builder();
+        let weak = builder.weak();
+        drop(builder);
+        drop(weak);
+        assert_eq!(*count.lock().unwrap(), 1);
     }
 }
