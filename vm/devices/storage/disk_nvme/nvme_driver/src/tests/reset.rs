@@ -605,7 +605,7 @@ async fn test_persistent_internal_error_during_reset(driver: DefaultDriver) {
 }
 
 /// Waits until the driver has started `n` controller resets in total.
-async fn until_reset_count(driver: &DefaultDriver, nvme: &TestDriver, n: u64) {
+async fn until_reset_count(driver: &DefaultDriver, nvme: &impl Inspect, n: u64) {
     let mut timer = pal_async::timer::PolledTimer::new(driver);
     with_timeout(async {
         loop {
@@ -1272,17 +1272,54 @@ impl DmaClient for SwappableDmaClient {
 /// the restored driver resets it and resumes I/O.
 #[async_test]
 async fn test_failed_controller_save_restore(driver: DefaultDriver) {
-    failed_controller_save_restore(driver, true).await
+    save_restore_needing_reset(driver, SavedNeed::ControllerFailed, true).await
 }
 
 /// A failed controller restored by a driver with controller reset disabled
 /// stays failed: restore succeeds, and requests fail rather than hang.
 #[async_test]
 async fn test_failed_controller_restore_with_reset_disabled(driver: DefaultDriver) {
-    failed_controller_save_restore(driver, false).await
+    save_restore_needing_reset(driver, SavedNeed::ControllerFailed, false).await
 }
 
-async fn failed_controller_save_restore(driver: DefaultDriver, reset_on_restore: bool) {
+/// A controller saved with a requested reset that had not run is reset while
+/// restoring, which retires a command whose completion it lost, and resumes
+/// I/O.
+#[async_test]
+async fn test_pending_reset_save_restore(driver: DefaultDriver) {
+    save_restore_needing_reset(driver, SavedNeed::ResetPending { running: true }, true).await
+}
+
+/// As `test_pending_reset_save_restore`, but the controller has stopped by
+/// the time the driver is restored. Restore must not reject it.
+#[async_test]
+async fn test_pending_reset_restore_with_stopped_controller(driver: DefaultDriver) {
+    save_restore_needing_reset(driver, SavedNeed::ResetPending { running: false }, true).await
+}
+
+/// A controller saved with a requested reset that had not run, restored by a
+/// driver with controller reset disabled, is failed rather than treated as
+/// working: requests fail rather than wait forever behind a command whose
+/// completion the controller lost.
+#[async_test]
+async fn test_pending_reset_restore_with_reset_disabled(driver: DefaultDriver) {
+    save_restore_needing_reset(driver, SavedNeed::ResetPending { running: true }, false).await
+}
+
+/// Why a saved controller needs a reset.
+enum SavedNeed {
+    /// The controller had failed.
+    ControllerFailed,
+    /// The controller had requested a reset that had not run. It is still
+    /// running at restore, or has stopped.
+    ResetPending { running: bool },
+}
+
+async fn save_restore_needing_reset(
+    driver: DefaultDriver,
+    need: SavedNeed,
+    reset_on_restore: bool,
+) {
     const PAGES: u64 = 4096;
     const POOL_NAME: &str = "nvme_failed_restore";
     let mapper = Arc::new(TestMapper::new(PAGES).unwrap());
@@ -1295,6 +1332,8 @@ async fn failed_controller_save_restore(driver: DefaultDriver, reset_on_restore:
         pool.allocator(POOL_NAME.into()).unwrap(),
     ))));
 
+    let mut drop_writes = CellUpdater::new(false);
+    let (dropped_send, mut dropped) = mesh::channel();
     let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
     let msi_conn = MsiConnection::new();
     let controller = NvmeFaultController::new(
@@ -1307,7 +1346,14 @@ async fn failed_controller_save_restore(driver: DefaultDriver, reset_on_restore:
             max_io_queues: 1,
             subsystem_id: Guid::new_random(),
         },
-        FaultConfiguration::new(CellUpdater::new(false).cell()),
+        FaultConfiguration::new(CellUpdater::new(false).cell()).with_io_queue_fault(
+            IoQueueFaultConfig::new(drop_writes.cell()).with_completion_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(nvm::NvmOpcode::WRITE.0)
+                    .build(),
+                IoQueueFaultBehavior::Drop(dropped_send),
+            ),
+        ),
         false,
     );
     controller
@@ -1316,7 +1362,7 @@ async fn failed_controller_save_restore(driver: DefaultDriver, reset_on_restore:
         .await
         .unwrap();
     let device = NvmeTestEmulatedDevice::new(controller, msi_conn, dma_client.clone());
-    let restored_device = NvmeTestEmulatedDevice {
+    let mut restored_device = NvmeTestEmulatedDevice {
         device: device.device.clone(),
         mocked_response_u32: Arc::new(Mutex::new(None)),
         mocked_response_u64: Arc::new(Mutex::new(None)),
@@ -1334,31 +1380,77 @@ async fn failed_controller_save_restore(driver: DefaultDriver, reset_on_restore:
         .await
         .unwrap();
 
-    // Exhaust the reset budget so that the controller fails.
-    for _ in 0..=reset_limits::BUDGET_RESETS {
-        with_timeout(nvme.reset_controller_for_test()).await;
+    match need {
+        SavedNeed::ControllerFailed => {
+            // Exhaust the reset budget so that the controller fails.
+            for _ in 0..=reset_limits::BUDGET_RESETS {
+                with_timeout(nvme.reset_controller_for_test()).await;
+            }
+            assert_reset_aborted(
+                with_timeout(namespace.write(0, 1, 1, false, &payload_mem, buf.range())).await,
+            );
+        }
+        SavedNeed::ResetPending { .. } => {
+            // Keep a write outstanding across servicing: its completion is
+            // lost, so only a reset releases the drain after restore.
+            drop_writes.set(true).await;
+            let mut write = Box::pin(namespace.write(0, 2, 1, false, &payload_mem, buf.range()));
+            until_dropped(&mut write, &mut dropped, 1).await;
+            drop_writes.set(false).await;
+            // In servicing, the old process exits with the write outstanding.
+            drop(write);
+        }
     }
-    assert_reset_aborted(
-        with_timeout(namespace.write(0, 1, 1, false, &payload_mem, buf.range())).await,
-    );
 
     // Service: save the driver and the pool, then restore both.
-    let saved = with_timeout(nvme.save()).await.unwrap();
-    assert!(saved.worker_data.controller_failed);
+    let mut saved = with_timeout(nvme.save()).await.unwrap();
+    match need {
+        SavedNeed::ControllerFailed => assert!(saved.worker_data.controller_failed),
+        SavedNeed::ResetPending { .. } => {
+            // As if a Persistent Internal Error arrived just before save.
+            assert!(!saved.worker_data.controller_failed);
+            let aer = saved
+                .worker_data
+                .admin
+                .as_mut()
+                .unwrap()
+                .handler_data
+                .aer_handler
+                .as_mut()
+                .unwrap();
+            assert!(!aer.reset_pending);
+            aer.reset_pending = true;
+        }
+    }
     let pool_state = pool.save().unwrap();
     drop(namespace);
     // In servicing, the old process exits without touching the controller.
     // Here, shut the old driver down so that it releases its handle to the
-    // emulated controller. That only clears CC.EN, which the failed controller
-    // already has cleared, so the restored driver sees the same device state.
+    // emulated controller. That clears CC.EN, which the failed controller
+    // already has cleared. A controller with a pending reset that is still
+    // running is enabled again (its admin queue registers are unchanged).
     nvme.update_servicing_flags(false);
     with_timeout(nvme.shutdown()).await;
+    if matches!(need, SavedNeed::ResetPending { running: true }) {
+        let bar0 = restored_device.device.map_bar(0).unwrap();
+        let cc_offset = nvme_spec::Register::CC.0 as usize;
+        let cc = nvme_spec::Cc::from(bar0.read_u32(cc_offset)).with_en(true);
+        bar0.write_u32(cc_offset, cc.into());
+        let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+        let mut timer = pal_async::timer::PolledTimer::new(&driver);
+        with_timeout(async {
+            while !nvme_spec::Csts::from(bar0.read_u32(csts_offset)).rdy() {
+                timer.sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
 
     let mut restored_pool = PagePool::new(&pool_ranges, SharedMapper(mapper.clone())).unwrap();
     restored_pool.restore(pool_state).unwrap();
     *dma_client.0.lock() = Arc::new(restored_pool.allocator(POOL_NAME.into()).unwrap());
 
-    if !reset_on_restore {
+    if matches!(need, SavedNeed::ControllerFailed) && !reset_on_restore {
         // Model a controller that failed without stopping, which only a reset
         // could recover. (The emulated controller has actually stopped.)
         let csts_offset = nvme_spec::Register::CSTS.0 as usize;
@@ -1387,6 +1479,9 @@ async fn failed_controller_save_restore(driver: DefaultDriver, reset_on_restore:
         with_timeout(nvme.shutdown()).await;
         return;
     }
+
+    // The restored driver reset the controller (its count starts at zero).
+    until_reset_count(&driver, &nvme, 1).await;
 
     payload_mem.write_at(0, &[0; 512]).unwrap();
     with_timeout(namespace.read(0, 0, 1, &payload_mem, buf.range()))

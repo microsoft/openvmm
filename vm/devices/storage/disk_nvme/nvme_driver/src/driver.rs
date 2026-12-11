@@ -965,22 +965,31 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             .context("failed to map device registers")?;
         let bar0 = Bar0(bar0_mapping);
 
-        // A controller that had failed is reset after its queues are restored.
-        let reset_failed_controller = saved_state.worker_data.controller_failed
-            && controller_reset
-            && !fused_keepalive_device;
-        if saved_state.worker_data.controller_failed {
+        // A controller that had failed, or that had requested a reset that
+        // had not run before save, is reset after its queues are restored.
+        let controller_failed = saved_state.worker_data.controller_failed;
+        let reset_pending = saved_state
+            .worker_data
+            .admin
+            .as_ref()
+            .and_then(|admin| admin.handler_data.aer_handler.as_ref())
+            .is_some_and(|aer| aer.reset_pending);
+        let needs_reset = controller_failed || reset_pending;
+        let reset_on_restore = needs_reset && controller_reset && !fused_keepalive_device;
+        if needs_reset {
             tracing::warn!(
                 ?pci_id,
-                reset_failed_controller,
-                "restoring nvme controller that had failed"
+                controller_failed,
+                reset_pending,
+                reset_on_restore,
+                "restoring nvme controller that needs a reset"
             );
         }
 
         // It is expected for the device to be alive when restoring, unless it
-        // had failed.
+        // needs a reset.
         let csts = bar0.csts();
-        if !csts.rdy() && !saved_state.worker_data.controller_failed {
+        if !csts.rdy() && !needs_reset {
             tracing::error!(
                 csts = u32::from(csts),
                 ?pci_id,
@@ -1490,10 +1499,11 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             this.rescan_notifiers.write().insert(ns.nsid, send);
         }
 
-        if reset_failed_controller {
+        if reset_on_restore {
             // This reset covers any reset requested while restoring, such as
-            // one that was pending at save. Requests made during the reset
-            // stay queued for the worker.
+            // the one the AER handler requests again if it was pending at
+            // save. Requests made during the reset stay queued for the
+            // worker.
             while let Ok(rpc) = worker.reset_recv.try_recv() {
                 rpc.complete(());
             }
@@ -1505,9 +1515,11 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                     reason = "restore"
                 ))
                 .await;
-        } else if saved_state.worker_data.controller_failed {
+        } else if needs_reset {
             // Controller reset is not available to recover the controller,
-            // so it stays failed: new requests fail rather than hang.
+            // so it fails (or stays failed): new requests fail rather than
+            // hang, for example behind outstanding commands whose completions
+            // the controller lost.
             // Outstanding requests are completed only if the controller has
             // stopped, since it may otherwise still use their memory.
             let stopped = !csts.rdy();
