@@ -152,6 +152,10 @@ struct MappingProps {
     /// file/section mapping. This is not SNP guest page visibility.
     private: bool,
     writable: bool,
+    /// Whether new `guestmem::cached` views may be admitted for this entry.
+    /// Cleared while a retiring unmap or overlapping replacement awaits its
+    /// RCU grace period so in-flight cached readers drain before the VA changes.
+    cacheable: bool,
     ram: Option<Box<RamPlugState>>,
     /// General per-mapping fault counters, always present. See [`FaultStats`].
     stats: FaultStats,
@@ -159,6 +163,26 @@ struct MappingProps {
     /// apply (non-primary/device mappers, read-only or non-THP ranges, and every
     /// non-Windows host). See the [`soft_lp`] module.
     soft_lp: Option<SoftLp>,
+}
+
+impl MappingProps {
+    /// Builds properties for a surviving edge created by splitting an existing
+    /// mapping.
+    fn split_survivor(&self) -> Self {
+        assert!(
+            self.soft_lp.is_none(),
+            "cannot split a soft-large-page mapping"
+        );
+        assert!(self.ram.is_none(), "cannot split a reclaimable RAM mapping");
+        Self {
+            private: self.private,
+            writable: self.writable,
+            cacheable: true,
+            ram: None,
+            stats: FaultStats::default(),
+            soft_lp: None,
+        }
+    }
 }
 
 /// Per-mapping fault counters, exposed via `Inspect`.
@@ -300,9 +324,15 @@ mod mapping_state {
     use parking_lot::Mutex;
     use parking_lot::RwLock;
     use parking_lot::RwLockReadGuard;
+    #[cfg(windows)]
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::OnceLock;
+    #[cfg(windows)]
+    use std::sync::atomic::AtomicU64;
+    #[cfg(windows)]
+    use std::sync::atomic::Ordering;
 
     #[derive(Debug, Default)]
     pub(super) struct MappingIndex {
@@ -364,6 +394,49 @@ mod mapping_state {
         invalidation: Arc<CacheInvalidation>,
         /// Weak to avoid a reference cycle with the partition.
         host_access: OnceLock<HostAccess>,
+        /// Incremented on Windows under `mappings.write()` whenever a split or
+        /// overlapping replacement transiently tears down and remaps an
+        /// existing host VA view. Used by eager `page_fault` to retry faults
+        /// caused by that window at most once per transition.
+        #[cfg(windows)]
+        va_transition_gen: AtomicU64,
+    }
+
+    fn split_out(views: &mut Vec<(MemoryRange, MappingProps)>, cut: MemoryRange) {
+        if cut.is_empty() {
+            return;
+        }
+        let start_idx = views.partition_point(|(r, _)| r.end() <= cut.start());
+        let end_idx =
+            start_idx + views[start_idx..].partition_point(|(r, _)| r.start() < cut.end());
+        if start_idx == end_idx {
+            return;
+        }
+        let mut replacements = Vec::new();
+        for (view, props) in views.drain(start_idx..end_idx) {
+            if view.start() < cut.start() {
+                replacements.push((
+                    MemoryRange::new(view.start()..cut.start()),
+                    props.split_survivor(),
+                ));
+            }
+            if view.end() > cut.end() {
+                replacements.push((
+                    MemoryRange::new(cut.end()..view.end()),
+                    props.split_survivor(),
+                ));
+            }
+        }
+        views.splice(start_idx..start_idx, replacements);
+    }
+
+    #[cfg(not(windows))]
+    fn restore_cacheable(views: &mut [(MemoryRange, MappingProps)], range: MemoryRange) {
+        for (view, props) in views {
+            if view.overlaps(&range) {
+                props.cacheable = true;
+            }
+        }
     }
 
     impl MappingState {
@@ -473,6 +546,169 @@ mod mapping_state {
             self.invalidation.invalidate();
         }
 
+        /// Closes `guestmem::cached` admission for every existing mapping that
+        /// overlaps `range`, while keeping the entries present in the index so
+        /// guest fault resolution and non-cached accesses continue to see the
+        /// still-live VA while RCU readers drain.
+        ///
+        /// Returns the bounding range of `range` and all overlapped mappings,
+        /// or `None` if no existing mapping overlaps `range`.
+        pub(super) fn begin_transition(&self, range: MemoryRange) -> Option<MemoryRange> {
+            if range.is_empty() {
+                return None;
+            }
+            let mut mappings = self.mappings.write();
+            let mut min_start = range.start();
+            let mut max_end = range.end();
+            let mut overlapped = false;
+            for (view, props) in &mut mappings.views {
+                if view.overlaps(&range) {
+                    overlapped = true;
+                    min_start = min_start.min(view.start());
+                    max_end = max_end.max(view.end());
+                    props.cacheable = false;
+                }
+            }
+            if !overlapped {
+                return None;
+            }
+            self.invalidation.invalidate();
+            Some(MemoryRange::new(min_start..max_end))
+        }
+
+        /// Executes `unmap_va` while holding the mapping index write lock so
+        /// concurrent fault resolvers wait until any platform VA split/remap
+        /// completes, then removes `range` and preserves surviving split edges.
+        pub(super) fn finish_unmap<E>(
+            &self,
+            range: MemoryRange,
+            unmap_va: impl FnOnce() -> Result<(), E>,
+        ) -> Result<(), E> {
+            if range.is_empty() {
+                return Ok(());
+            }
+            let mut mappings = self.mappings.write();
+            unmap_va()?;
+            split_out(&mut mappings.views, range);
+            #[cfg(windows)]
+            self.va_transition_gen.fetch_add(1, Ordering::Release);
+            self.invalidation.invalidate();
+            Ok(())
+        }
+
+        /// Executes `map_va` while holding the mapping index write lock so
+        /// concurrent fault resolvers wait until any platform VA split/remap
+        /// completes, then installs `props` for `range` while preserving
+        /// surviving split edges.
+        pub(super) fn finish_replace<E>(
+            &self,
+            range: MemoryRange,
+            props: MappingProps,
+            is_overlap: bool,
+            map_va: impl FnOnce() -> Result<(), E>,
+        ) -> Result<(), E> {
+            if range.is_empty() {
+                return Ok(());
+            }
+            let mut mappings = self.mappings.write();
+            match map_va() {
+                Ok(()) => {
+                    split_out(&mut mappings.views, range);
+                    let i = mappings
+                        .views
+                        .partition_point(|(view, _)| view.end() <= range.start());
+                    assert!(
+                        mappings
+                            .views
+                            .get(i)
+                            .is_none_or(|(view, _)| view.start() >= range.end()),
+                        "mapping index range should be clear after split"
+                    );
+                    mappings.views.insert(i, (range, props));
+                    #[cfg(windows)]
+                    if is_overlap {
+                        self.va_transition_gen.fetch_add(1, Ordering::Release);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = is_overlap;
+                    self.invalidation.invalidate();
+                    Ok(())
+                }
+                Err(err) => {
+                    if is_overlap {
+                        // On Windows, `SparseMapping::map` tears down the
+                        // overlapping range before invoking the backing map
+                        // callback, while keeping split edges remapped. Keep
+                        // the index truthful to the actual VA state. On Unix,
+                        // `mmap(MAP_FIXED)` failure leaves prior mappings
+                        // intact, so re-enable caching on them.
+                        #[cfg(windows)]
+                        {
+                            split_out(&mut mappings.views, range);
+                            self.va_transition_gen.fetch_add(1, Ordering::Release);
+                        }
+                        #[cfg(not(windows))]
+                        restore_cacheable(&mut mappings.views, range);
+                        self.invalidation.invalidate();
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        /// On Windows, checks whether an eager host `page_fault` raced with a
+        /// transient `SparseMapping` split/remap window.
+        ///
+        /// Acquiring `self.mappings.read()` blocks until any in-flight VA
+        /// transition completes. Retries at most once per transition generation
+        /// on the current thread so genuine faults (e.g. truncated backing
+        /// files) still fail cleanly instead of looping.
+        #[cfg(windows)]
+        pub(super) fn should_retry_eager_fault(
+            &self,
+            mapper_key: usize,
+            address: u64,
+            len: usize,
+            write: bool,
+        ) -> bool {
+            thread_local! {
+                static LAST_EAGER_RETRY: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
+            }
+            let Some(end) = address.checked_add(len as u64) else {
+                return false;
+            };
+            let mappings = self.mappings.read();
+            let generation = self.va_transition_gen.load(Ordering::Acquire);
+            if generation == 0 {
+                return false;
+            }
+            let mut cursor = address;
+            if len == 0 {
+                let Some((_, props)) = mappings.view(cursor) else {
+                    return false;
+                };
+                if write && !props.writable {
+                    return false;
+                }
+            } else {
+                while cursor < end {
+                    let Some((view, props)) = mappings.view(cursor) else {
+                        return false;
+                    };
+                    if write && !props.writable {
+                        return false;
+                    }
+                    cursor = end.min(view.end());
+                }
+            }
+            if LAST_EAGER_RETRY.get() == (mapper_key, generation) {
+                return false;
+            }
+            LAST_EAGER_RETRY.set((mapper_key, generation));
+            true
+        }
+
+        #[cfg(test)]
         pub(super) fn record(&self, range: MemoryRange, props: MappingProps) {
             if range.is_empty() {
                 return;
@@ -561,31 +797,39 @@ struct MapperTask {
     inner: Arc<MapperInner>,
 }
 
-enum RetirementAction {
-    Unmap,
-    RetainMapping,
-}
-
-struct PendingRetirement {
-    range: MemoryRange,
-    rpc: Rpc<(), ()>,
-    drain: LocalBoxFuture<'static, ()>,
-    action: RetirementAction,
-}
-
-impl PendingRetirement {
-    fn new(
-        inner: Arc<MapperInner>,
+enum PendingVaOpKind {
+    Unmap {
         range: MemoryRange,
         rpc: Rpc<(), ()>,
-        action: RetirementAction,
+    },
+    RetainMapping {
+        rpc: Rpc<(), ()>,
+    },
+    ReplaceEager {
+        params: MappingParams,
+        rpc: Rpc<(), Result<(), RemoteError>>,
+    },
+}
+
+struct PendingVaOp {
+    /// Bounding range of the retiring operation and any overlapped views, or
+    /// `None` when the VA itself is retained (dynamic RAM unplug).
+    blocked_range: Option<MemoryRange>,
+    kind: PendingVaOpKind,
+    drain: LocalBoxFuture<'static, ()>,
+}
+
+impl PendingVaOp {
+    fn new(
+        inner: Arc<MapperInner>,
+        blocked_range: Option<MemoryRange>,
+        kind: PendingVaOpKind,
         driver: &DefaultDriver,
     ) -> Self {
         let mut timer = PolledTimer::new(driver);
         Self {
-            range,
-            rpc,
-            action,
+            blocked_range,
+            kind,
             drain: async move {
                 inner.drain_cached_readers(&mut timer).await;
             }
@@ -598,7 +842,7 @@ impl MapperTask {
     async fn run(mut self, mut req_recv: mesh::Receiver<MapperRequest>, driver: DefaultDriver) {
         // Retirement closes admission first, then keeps servicing requests:
         // an admitted reader may need an unrelated lazy fault before it exits.
-        let mut pending: Option<PendingRetirement> = None;
+        let mut pending: Option<PendingVaOp> = None;
         loop {
             enum Event {
                 Request(Result<MapperRequest, mesh::RecvError>),
@@ -626,16 +870,31 @@ impl MapperTask {
                 Event::Request(Err(_)) => break,
                 Event::Drained => {
                     // No reader can still hold a cached view from before
-                    // invalidation. Dynamic unplug keeps the VA but may
-                    // reclaim the pages behind it once we acknowledge.
+                    // invalidation. Apply any VA mutation under the mapping
+                    // index write lock so concurrent fault resolvers wait for
+                    // Windows split/remap transitions. Dynamic unplug keeps
+                    // the VA but may reclaim pages once we acknowledge.
                     let pending = pending.take().unwrap();
-                    if matches!(pending.action, RetirementAction::Unmap) {
-                        self.inner
-                            .mapping
-                            .unmap(pending.range.start() as usize, pending.range.len() as usize)
-                            .expect("invalidate request should be valid");
+                    match pending.kind {
+                        PendingVaOpKind::Unmap { range, rpc } => {
+                            self.inner
+                                .mappings
+                                .finish_unmap(range, || {
+                                    self.inner
+                                        .mapping
+                                        .unmap(range.start() as usize, range.len() as usize)
+                                })
+                                .expect("invalidate request should be valid");
+                            rpc.complete(());
+                        }
+                        PendingVaOpKind::RetainMapping { rpc } => {
+                            rpc.complete(());
+                        }
+                        PendingVaOpKind::ReplaceEager { params, rpc } => {
+                            let result = self.apply_map(params, true);
+                            rpc.complete(result.map_err(RemoteError::new));
+                        }
                     }
-                    pending.rpc.complete(());
                     continue;
                 }
             };
@@ -678,14 +937,29 @@ impl MapperTask {
                     );
                     let (range, rpc) = rpc.split();
                     tracing::debug!(%range, "invalidate received");
-                    // Retire cached readers, not long-lived page locks.
-                    self.inner.mappings.retire(range);
                     self.wake_waiters(range, None);
-                    pending = Some(PendingRetirement::new(
+                    let Some(blocked_range) = self.inner.mappings.begin_transition(range) else {
+                        rpc.complete(());
+                        continue;
+                    };
+                    if !self.inner.published.load(Ordering::Acquire) {
+                        self.inner
+                            .mappings
+                            .finish_unmap(range, || {
+                                self.inner
+                                    .mapping
+                                    .unmap(range.start() as usize, range.len() as usize)
+                            })
+                            .expect("invalidate request should be valid");
+                        rpc.complete(());
+                        continue;
+                    }
+                    // Retire cached readers, not long-lived page locks, while
+                    // preserving the old VA until readers drain.
+                    pending = Some(PendingVaOp::new(
                         self.inner.clone(),
-                        range,
-                        rpc,
-                        RetirementAction::Unmap,
+                        Some(blocked_range),
+                        PendingVaOpKind::Unmap { range, rpc },
                         &driver,
                     ));
                 }
@@ -696,41 +970,65 @@ impl MapperTask {
                         rpc.complete(());
                     } else {
                         assert!(pending.is_none(), "mapping manager serializes retirement");
-                        pending = Some(PendingRetirement::new(
+                        pending = Some(PendingVaOp::new(
                             self.inner.clone(),
-                            range,
-                            rpc,
-                            RetirementAction::RetainMapping,
+                            None,
+                            PendingVaOpKind::RetainMapping { rpc },
                             &driver,
                         ));
                     }
                 }
                 MapperRequest::MapEager(rpc) => {
-                    rpc.handle_failable_sync(|params| {
-                        // Do not repopulate a retiring range before its readers drain.
-                        if pending.as_ref().is_some_and(|p| {
-                            matches!(p.action, RetirementAction::Unmap)
-                                && p.range.overlaps(&params.range)
-                        }) {
-                            return Err(MappingError::new(
-                                params.range,
-                                std::io::Error::other("mapping is being retired"),
+                    let (params, rpc) = rpc.split();
+                    // Do not repopulate a retiring range before its readers drain.
+                    if pending
+                        .as_ref()
+                        .is_some_and(|p| p.blocked_range.is_some_and(|r| r.overlaps(&params.range)))
+                    {
+                        rpc.complete(Err(RemoteError::new(MappingError::new(
+                            params.range,
+                            std::io::Error::other("mapping is being retired"),
+                        ))));
+                        continue;
+                    }
+                    tracing::debug!(range = %params.range, "eager mapping received");
+                    if let Some(blocked_range) = self.inner.mappings.begin_transition(params.range)
+                    {
+                        assert!(
+                            pending.is_none(),
+                            "mapping manager serializes overlapping updates"
+                        );
+                        self.wake_waiters(params.range, None);
+                        if !self.inner.published.load(Ordering::Acquire) {
+                            let result = self.apply_map(params, true);
+                            rpc.complete(result.map_err(RemoteError::new));
+                        } else {
+                            // Keep the existing VA live during the RCU grace
+                            // period, then atomically replace it (MAP_FIXED on
+                            // Linux; write-locked split/remap on Windows).
+                            pending = Some(PendingVaOp::new(
+                                self.inner.clone(),
+                                Some(blocked_range),
+                                PendingVaOpKind::ReplaceEager { params, rpc },
+                                &driver,
                             ));
                         }
-                        tracing::debug!(range = %params.range, "eager mapping received");
-                        self.map(params)
-                    });
+                    } else {
+                        let result = self.apply_map(params, false);
+                        rpc.complete(result.map_err(RemoteError::new));
+                    }
                 }
                 MapperRequest::MapLazy(params) => {
                     tracing::debug!(range = %params.range, "lazy mapping received");
                     let (range, writable) = (params.range, params.writable);
-                    if pending.as_ref().is_some_and(|p| {
-                        matches!(p.action, RetirementAction::Unmap) && p.range.overlaps(&range)
-                    }) {
+                    if pending
+                        .as_ref()
+                        .is_some_and(|p| p.blocked_range.is_some_and(|r| r.overlaps(&range)))
+                    {
                         self.wake_waiters(range, None);
                         continue;
                     }
-                    match self.map(params) {
+                    match self.map_lazy(params) {
                         Ok(()) => self.wake_waiters(range, Some(writable)),
                         Err(e) => {
                             tracing::error!(
@@ -758,7 +1056,7 @@ impl MapperTask {
         let waiters = self.inner.waiters.lock().take();
         drop(waiters);
         // Channel closure retires the whole reservation, including any pending
-        // unmap. Published handles may still own admitted views.
+        // update. Published handles may still own admitted views.
         self.inner
             .mappings
             .retire(MemoryRange::new(0..self.inner.mapping.len() as u64));
@@ -770,12 +1068,23 @@ impl MapperTask {
             .unmap(0, self.inner.mapping.len())
             .expect("mapper shutdown range should be valid");
         if let Some(pending) = pending {
-            pending.rpc.complete(());
+            match pending.kind {
+                PendingVaOpKind::Unmap { rpc, .. } | PendingVaOpKind::RetainMapping { rpc } => {
+                    rpc.complete(())
+                }
+                PendingVaOpKind::ReplaceEager { params, rpc } => {
+                    rpc.complete(Err(RemoteError::new(MappingError::new(
+                        params.range,
+                        std::io::Error::other("mapper shutting down"),
+                    ))));
+                }
+            }
         }
     }
 
-    /// Establishes a mapping in the VA space, dispatching on how it is backed.
-    fn map(&self, params: MappingParams) -> Result<(), MappingError> {
+    /// Establishes a lazy mapping in the VA space without replacing existing
+    /// distinct mappings.
+    fn map_lazy(&self, params: MappingParams) -> Result<(), MappingError> {
         {
             let mappings = self.inner.mappings.read();
             if mappings
@@ -797,6 +1106,12 @@ impl MapperTask {
                 ));
             }
         }
+        self.apply_map(params, false)
+    }
+
+    /// Establishes a mapping in the VA space under the mapping-index write lock,
+    /// dispatching on how it is backed.
+    fn apply_map(&self, params: MappingParams, is_overlap: bool) -> Result<(), MappingError> {
         // Soft large pages apply only to writable THP-eligible RAM on the primary
         // mapper (Windows); `SoftLp::new` returns `None` otherwise. See the
         // `soft_lp` module. They also depend on the partition delivering write
@@ -821,50 +1136,41 @@ impl MapperTask {
         // the lazy soft-LP path; prefetched ranges are populated read-write
         // eagerly at build time instead.
         let deferred_protect = soft_lp.as_ref().is_some_and(SoftLp::deferred_protect);
+        let private = params.backing.is_private();
+        let props = MappingProps {
+            private,
+            writable: params.writable,
+            cacheable: true,
+            ram: params.ram.clone().map(Box::new),
+            stats: FaultStats::default(),
+            soft_lp,
+        };
 
-        let private = match &params.backing {
-            MappingBacking::File {
-                mappable,
-                file_offset,
-            } => {
-                self.map_file(
+        self.inner
+            .mappings
+            .finish_replace(params.range, props, is_overlap, || match &params.backing {
+                MappingBacking::File {
+                    mappable,
+                    file_offset,
+                } => self.map_file(
                     &params,
                     mappable,
                     *file_offset,
                     FileMappingMode::Shared,
                     deferred_protect,
-                )?;
-                false
-            }
-            MappingBacking::CopyOnWriteFile {
-                mappable,
-                file_offset,
-            } => {
-                self.map_file(
+                ),
+                MappingBacking::CopyOnWriteFile {
+                    mappable,
+                    file_offset,
+                } => self.map_file(
                     &params,
                     mappable,
                     *file_offset,
                     FileMappingMode::CopyOnWrite,
                     deferred_protect,
-                )?;
-                true
-            }
-            MappingBacking::Private => {
-                self.map_private(&params, deferred_protect)?;
-                true
-            }
-        };
-        self.inner.mappings.record(
-            params.range,
-            MappingProps {
-                private,
-                writable: params.writable,
-                ram: params.ram.map(Box::new),
-                stats: FaultStats::default(),
-                soft_lp,
-            },
-        );
-        Ok(())
+                ),
+                MappingBacking::Private => self.map_private(&params, deferred_protect),
+            })
     }
 
     /// Maps a file-backed region into the VA space, shared or copy-on-write
@@ -1440,7 +1746,10 @@ unsafe impl GuestMemoryAccess for VaMapper {
             let part_end = end.min(view.end());
             // Deferred-protect/host-access mappings retain fault resolution
             // until their permission transitions participate in this protocol.
-            if props.soft_lp.is_some()
+            // Retiring mappings also deny new cached views until their RCU
+            // grace period and VA update complete.
+            if !props.cacheable
+                || props.soft_lp.is_some()
                 || props
                     .ram
                     .as_ref()
@@ -1537,6 +1846,20 @@ unsafe impl GuestMemoryAccess for VaMapper {
                 }
             }
 
+            // On Windows, an overlapping map or partial unmap transiently
+            // unmaps and remaps an existing view while holding the mapping
+            // index write lock. Wait for any in-flight transition and retry
+            // once per transition generation if the range is mapped.
+            #[cfg(windows)]
+            if self.inner.mappings.should_retry_eager_fault(
+                self.inner.mapping.as_ptr() as usize,
+                address,
+                len,
+                write,
+            ) {
+                return PageFaultAction::Retry;
+            }
+
             // Eager mapper: file-backed mappings are established proactively.
             // If we get a page fault, the mapping was never set up or was
             // torn down.
@@ -1578,7 +1901,8 @@ impl ResolveMemoryFault for VaMapper {
         &self,
         fault: MemoryRange,
         write: bool,
-    ) -> Result<MemoryRange, GuestMemoryBackingError> {
+        populate: &mut dyn FnMut(MemoryRange),
+    ) -> Result<(), GuestMemoryBackingError> {
         if fault.end() > self.inner.mapping.len() as u64 {
             return Err(GuestMemoryBackingError::new(
                 GuestMemoryErrorKind::OutOfRange,
@@ -1587,9 +1911,11 @@ impl ResolveMemoryFault for VaMapper {
             ));
         }
 
-        // Hold the mapping-index read lock across the fault resolution. This only
-        // blocks a concurrent *writer* (a structural map/unmap), which is rare;
-        // other faulting VPs are readers and proceed in parallel.
+        // Hold the mapping-index read lock across both fault preparation and
+        // `populate`. This blocks a faulting VP while a concurrent Windows
+        // `SparseMapping` split/remap holds the write lock, and prevents a new
+        // VA transition from starting while the partition populates the SLAT.
+        // Other faulting VPs are readers and proceed in parallel.
         let mappings = self.inner.mappings.read();
         let Some((range, props)) = mappings.view(fault.start()) else {
             return Err(GuestMemoryBackingError::new(
@@ -1599,11 +1925,13 @@ impl ResolveMemoryFault for VaMapper {
             ));
         };
         // The trait contract requires the resolved range to stay within the
-        // single uniform RAM region that covers `fault.start()`. Today the only
+        // single uniform mapping that covers `fault.start()`. Today the only
         // caller faults one page at a time, so a fault never spans two mappings;
         // guard against a future caller passing a wider range that starts in this
-        // mapping but extends past its end.
-        if !range.contains(&fault) {
+        // mapping but extends past its end. Also reject writes to read-only
+        // sub-mappings (e.g. read-only files mapped inside a writable device
+        // region).
+        if !range.contains(&fault) || (write && !props.writable) {
             return Err(GuestMemoryBackingError::new(
                 GuestMemoryErrorKind::OutOfRange,
                 fault.start(),
@@ -1616,18 +1944,30 @@ impl ResolveMemoryFault for VaMapper {
         // write and may resolve to the whole window; every other mapping (and
         // every non-Windows host) resolves to the single faulting page.
         match &props.soft_lp {
-            Some(sl) => sl
-                .resolve(
-                    &self.inner.mapping,
-                    fault,
-                    write,
-                    range.start(),
-                    range.end() - 1,
-                )
-                .map_err(|err| {
-                    GuestMemoryBackingError::new(GuestMemoryErrorKind::Other, fault.start(), err)
-                }),
-            None => Ok(fault),
+            Some(sl) => match sl.resolve(
+                &self.inner.mapping,
+                fault,
+                write,
+                range.start(),
+                range.end() - 1,
+            ) {
+                Ok(resolved) => {
+                    populate(resolved);
+                    Ok(())
+                }
+                Err(err) => {
+                    populate(fault);
+                    Err(GuestMemoryBackingError::new(
+                        GuestMemoryErrorKind::Other,
+                        fault.start(),
+                        err,
+                    ))
+                }
+            },
+            None => {
+                populate(fault);
+                Ok(())
+            }
         }
     }
 }
@@ -1758,6 +2098,7 @@ mod tests {
             MappingProps {
                 private: false,
                 writable,
+                cacheable: true,
                 ram: None,
                 stats: FaultStats::default(),
                 soft_lp: None,
@@ -2135,5 +2476,180 @@ mod tests {
         let mut buf = vec![0u8; 64];
         mapping.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, pattern);
+    }
+
+    #[test]
+    fn resolve_stalls_during_va_transition_and_rejects_ro_writes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mapper = test_mapper(true);
+        let page = SparseMapping::page_size() as u64;
+        record(&mapper, 0, 2 * page, true);
+        record(&mapper, 2 * page, 3 * page, false);
+
+        // Read-only sub-mapping rejects writes without invoking `populate`,
+        // while reads invoke `populate`.
+        let mut populated = Vec::new();
+        let err = mapper
+            .resolve(MemoryRange::new(2 * page..3 * page), true, &mut |r| {
+                populated.push(r)
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, GuestMemoryErrorKind::OutOfRange);
+        assert!(populated.is_empty());
+
+        mapper
+            .resolve(MemoryRange::new(2 * page..3 * page), false, &mut |r| {
+                populated.push(r)
+            })
+            .unwrap();
+        assert_eq!(populated, [MemoryRange::new(2 * page..3 * page)]);
+
+        // Unmapped page rejects without invoking `populate`.
+        populated.clear();
+        let err = mapper
+            .resolve(MemoryRange::new(3 * page..4 * page), false, &mut |r| {
+                populated.push(r)
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, GuestMemoryErrorKind::OutOfRange);
+        assert!(populated.is_empty());
+
+        // While a VA transition holds the write lock inside `finish_replace`,
+        // `resolve` must block until the transition completes and then observe
+        // the updated mapping.
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (release_send, release_recv) = mpsc::channel();
+        let (resolved_send, resolved_recv) = mpsc::channel();
+        let mapper_for_update = mapper.mapper.clone();
+        let updater = std::thread::spawn(move || {
+            mapper_for_update
+                .inner
+                .mappings
+                .finish_replace(
+                    MemoryRange::new(page..2 * page),
+                    MappingProps {
+                        private: false,
+                        writable: false,
+                        cacheable: true,
+                        ram: None,
+                        stats: FaultStats::default(),
+                        soft_lp: None,
+                    },
+                    true,
+                    || -> Result<(), ()> {
+                        entered_send.send(()).unwrap();
+                        release_recv.recv().unwrap();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        });
+
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mapper_for_vp = mapper.mapper.clone();
+        let vp = std::thread::spawn(move || {
+            let mut called = false;
+            let res = mapper_for_vp.resolve(MemoryRange::new(page..2 * page), true, &mut |_| {
+                called = true;
+            });
+            resolved_send.send((res.is_ok(), called)).unwrap();
+        });
+
+        // VP must stay blocked while the VA transition is in progress.
+        assert!(
+            resolved_recv
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "resolve did not block while VA transition held write lock"
+        );
+
+        release_send.send(()).unwrap();
+        updater.join().unwrap();
+        let (ok, called) = resolved_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        vp.join().unwrap();
+        // After the transition replaced page 1 with a read-only mapping, the
+        // write fault must see the updated read-only state and not populate.
+        assert!(!ok);
+        assert!(!called);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn eager_page_fault_retries_once_per_va_transition() {
+        let mapper = test_mapper(true);
+        let page = SparseMapping::page_size() as u64;
+        record(&mapper, 0, 2 * page, true);
+
+        // Before any VA transition has happened, eager page faults fail immediately.
+        assert!(matches!(
+            mapper.page_fault(0, 8, false, false),
+            PageFaultAction::Fail(_)
+        ));
+
+        // Simulate an overlapping VA transition bumping va_transition_gen.
+        mapper
+            .inner
+            .mappings
+            .finish_replace(
+                MemoryRange::new(page..2 * page),
+                MappingProps {
+                    private: false,
+                    writable: false,
+                    cacheable: true,
+                    ram: None,
+                    stats: FaultStats::default(),
+                    soft_lp: None,
+                },
+                true,
+                || Ok::<(), ()>(()),
+            )
+            .unwrap();
+
+        // First fault on a mapped range retries once; a second fault at the
+        // same generation fails so real errors (e.g. truncated files) do not loop.
+        assert!(matches!(
+            mapper.page_fault(0, 8, true, false),
+            PageFaultAction::Retry
+        ));
+        assert!(matches!(
+            mapper.page_fault(0, 8, true, false),
+            PageFaultAction::Fail(_)
+        ));
+
+        // Writes to a read-only mapping and accesses to unmapped ranges fail
+        // immediately even after a fresh VA transition.
+        mapper
+            .inner
+            .mappings
+            .finish_replace(
+                MemoryRange::new(page..2 * page),
+                MappingProps {
+                    private: false,
+                    writable: false,
+                    cacheable: true,
+                    ram: None,
+                    stats: FaultStats::default(),
+                    soft_lp: None,
+                },
+                true,
+                || Ok::<(), ()>(()),
+            )
+            .unwrap();
+        assert!(matches!(
+            mapper.page_fault(page, 8, true, false),
+            PageFaultAction::Fail(_)
+        ));
+        assert!(matches!(
+            mapper.page_fault(3 * page, 8, false, false),
+            PageFaultAction::Fail(_)
+        ));
+        // A valid read on the read-only range still gets its one retry.
+        assert!(matches!(
+            mapper.page_fault(page, 8, false, false),
+            PageFaultAction::Retry
+        ));
     }
 }

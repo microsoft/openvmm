@@ -967,6 +967,90 @@ async fn virtio_pmem_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyh
     Ok(())
 }
 
+/// Boot with a Windows `SectionFs` virtio-fs device mounted with `-o dax` and
+/// verify overlapping DAX mappings (read-only → read-write upgrade in place on
+/// the same DAX slot, plus concurrent reads across vCPUs) work end-to-end.
+#[cfg(windows)]
+#[openvmm_test(uefi_x64(vhd(ubuntu_2404_server_x64)))]
+async fn virtio_fs_dax_overlapping_mappings(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+) -> anyhow::Result<()> {
+    use pal::windows::ObjectAttributes;
+    use pal::windows::UnicodeString;
+    use pal::windows::create_object_directory;
+    use virtio_resources::fs::VirtioFsBackend;
+    use virtio_resources::fs::VirtioFsHandle;
+
+    // `DIRECTORY_ALL_ACCESS` (STANDARD_RIGHTS_REQUIRED | 0xF).
+    const DIRECTORY_ALL_ACCESS: u32 = 0x000F_000F;
+    const DAX_TEST_SCRIPT: &[u8] = include_bytes!("../../test_data/virtio_fs_dax_overlap.py");
+
+    let dir_path = format!(r"\BaseNamedObjects\openvmm-dax-test-{}", Guid::new_random());
+    let dir_upath = UnicodeString::try_from(dir_path.as_str())
+        .map_err(|_| anyhow::anyhow!("NT object directory path too long"))?;
+    let mut attr = ObjectAttributes::new();
+    attr.name(&dir_upath);
+    let _dir_handle = create_object_directory(&attr, DIRECTORY_ALL_ACCESS)
+        .context("failed to create NT object directory for SectionFs")?;
+
+    let (vm, agent) = config
+        .with_processor_topology(ProcessorTopology {
+            vp_count: 2,
+            ..Default::default()
+        })
+        .modify_backend(move |b| {
+            b.with_custom_config(|c| {
+                c.vpci_devices.push(VpciDeviceConfig {
+                    vtl: DeviceVtl::Vtl0,
+                    instance_id: Guid::new_random(),
+                    resource: VirtioPciDeviceHandle(
+                        VirtioFsHandle {
+                            tag: "daxfs".to_string(),
+                            fs: VirtioFsBackend::SectionFs {
+                                root_path: dir_path,
+                            },
+                        }
+                        .into_resource(),
+                    )
+                    .into_resource(),
+                    vnode: None,
+                });
+            })
+        })
+        .run()
+        .await?;
+
+    let sh = agent.unix_shell();
+
+    // Wait for the VPCI virtio-fs device to enumerate and mount with DAX.
+    cmd!(
+        sh,
+        "sh -c 'mkdir -p /mnt/dax; i=0; while [ $i -lt 200 ]; do mount -t virtiofs -o dax daxfs /mnt/dax && exit 0; i=$((i + 1)); sleep 0.1; done; exit 1'"
+    )
+    .run()
+    .await
+    .context("failed to mount virtiofs with -o dax")?;
+
+    agent
+        .write_file("/tmp/virtio_fs_dax_overlap.py", DAX_TEST_SCRIPT)
+        .await
+        .context("failed to deploy DAX overlap test script into guest")?;
+
+    cmd!(sh, "python3 /tmp/virtio_fs_dax_overlap.py")
+        .run()
+        .await
+        .context("DAX overlapping mapping workload failed")?;
+
+    cmd!(sh, "umount /mnt/dax")
+        .run()
+        .await
+        .context("failed to unmount /mnt/dax")?;
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
 /// Boot Linux with guest memory backed by a file instead of anonymous RAM.
 ///
 /// This validates that the file-backed memory plumbing through petri works

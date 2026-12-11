@@ -323,10 +323,6 @@ impl MappingManagerClient {
     ///
     /// The mapping is pushed eagerly to all existing VA mappers. Returns an
     /// error if any mapper fails to establish the mapping.
-    ///
-    /// TODO: currently this will panic if the mapping overlaps an existing
-    /// mapping. This needs to be fixed to allow this to overlap existing
-    /// mappings, in which case the old ones will be split and replaced.
     pub async fn add_mapping(&self, params: MappingParams) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.supports_reclaim || params.ram.is_none(),
@@ -339,8 +335,6 @@ impl MappingManagerClient {
     }
 
     /// Removes all mappings in `range`.
-    ///
-    /// TODO: allow this to split existing mappings.
     pub async fn remove_mappings(&self, range: MemoryRange) {
         self.req_send
             .call(MappingRequest::RemoveMappings, range)
@@ -509,6 +503,35 @@ impl MappingBacking {
             MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private
         )
     }
+
+    /// Slices this backing from `full` to a contained subrange `sub`.
+    ///
+    /// Fails if splitting would discard private copy-on-write pages or
+    /// overflow the file offset.
+    pub(crate) fn slice_to(&self, full: MemoryRange, sub: MemoryRange) -> anyhow::Result<Self> {
+        assert!(full.contains(&sub));
+        match self {
+            MappingBacking::File {
+                mappable,
+                file_offset,
+            } => Ok(MappingBacking::File {
+                mappable: mappable.clone(),
+                file_offset: file_offset
+                    .checked_add(sub.start() - full.start())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("file offset overflow when splitting mapping")
+                    })?,
+            }),
+            MappingBacking::Private => Ok(MappingBacking::Private),
+            MappingBacking::CopyOnWriteFile { .. } => {
+                if sub == full {
+                    Ok(self.clone())
+                } else {
+                    anyhow::bail!("cannot split a copy-on-write mapping")
+                }
+            }
+        }
+    }
 }
 
 /// Host-memory policy for a mapping, applied to the mapped VA range after the
@@ -571,6 +594,23 @@ pub struct MappingParams {
     pub mapping_type: MappingType,
     /// Host-memory policy (NUMA node binding, THP eligibility).
     pub policy: MemoryPolicy,
+}
+
+impl MappingParams {
+    /// Slices this mapping to a contained subrange `sub`.
+    pub(crate) fn slice_to(&self, sub: MemoryRange) -> anyhow::Result<Self> {
+        if self.ram.is_some() && sub != self.range {
+            anyhow::bail!("cannot split a reclaimable RAM mapping");
+        }
+        Ok(Self {
+            range: sub,
+            ram: self.ram.clone(),
+            backing: self.backing.slice_to(self.range, sub)?,
+            writable: self.writable,
+            mapping_type: self.mapping_type,
+            policy: self.policy,
+        })
+    }
 }
 
 /// Error from a failed VA mapping operation.
@@ -996,6 +1036,37 @@ impl MappingManagerTask {
         }
     }
 
+    /// Computes the uncovered gaps and overlapping old slices of `self.mappings`
+    /// within `range` so a failed eager update can roll back succeeded mappers.
+    fn rollback_plan(&self, range: MemoryRange) -> (Vec<MemoryRange>, Vec<MappingParams>) {
+        let mut overlaps: Vec<MappingParams> = self
+            .mappings
+            .iter()
+            .filter(|m| m.params.range.overlaps(&range))
+            .map(|m| {
+                let start = m.params.range.start().max(range.start());
+                let end = m.params.range.end().min(range.end());
+                m.params
+                    .slice_to(MemoryRange::new(start..end))
+                    .expect("rollback slice validated before mutation")
+            })
+            .collect();
+        overlaps.sort_by_key(|m| m.range.start());
+
+        let mut gaps = Vec::new();
+        let mut cursor = range.start();
+        for overlap in &overlaps {
+            if cursor < overlap.range.start() {
+                gaps.push(MemoryRange::new(cursor..overlap.range.start()));
+            }
+            cursor = cursor.max(overlap.range.end());
+        }
+        if cursor < range.end() {
+            gaps.push(MemoryRange::new(cursor..range.end()));
+        }
+        (gaps, overlaps)
+    }
+
     async fn add_mapping(&mut self, params: MappingParams) -> anyhow::Result<()> {
         tracing::debug!(range = %params.range, "adding mapping");
 
@@ -1007,45 +1078,92 @@ impl MappingManagerTask {
             anyhow::bail!("cannot add private memory while multiple mappers are present");
         }
 
-        anyhow::ensure!(
-            !self
-                .mappings
-                .iter()
-                .any(|m| m.params.range.overlaps(&params.range)),
-            "overlapping mapping must be removed before replacement"
-        );
-
-        // Push to eager mappers only. Lazy mappers will request on demand.
-        let mut active_mappers = Vec::new();
-        for (i, mapper) in self.mappers.mappers.iter() {
-            if !mapper.eager {
+        // Pre-validate that any partially overlapped mappings can be split
+        // before mutating any mapper.
+        for mapping in &self.mappings {
+            if !mapping.params.range.overlaps(&params.range) {
                 continue;
             }
-            let id = MapperId(i);
-            match mapper
-                .req_send
-                .call(MapperRequest::MapEager, params.clone())
+            if mapping.params.range.start() < params.range.start() {
+                mapping.params.slice_to(MemoryRange::new(
+                    mapping.params.range.start()..params.range.start(),
+                ))?;
+            }
+            if mapping.params.range.end() > params.range.end() {
+                mapping.params.slice_to(MemoryRange::new(
+                    params.range.end()..mapping.params.range.end(),
+                ))?;
+            }
+        }
+
+        // Push to eager mappers only. Lazy mappers will request on demand (and
+        // any lazy mappers with stale overlapped views are invalidated below).
+        let eager_mappers: Vec<(MapperId, mesh::Sender<MapperRequest>)> = self
+            .mappers
+            .mappers
+            .iter()
+            .filter(|(_, m)| m.eager)
+            .map(|(i, m)| (MapperId(i), m.req_send.clone()))
+            .collect();
+
+        let mut active_mappers = Vec::new();
+        for (id, send) in eager_mappers {
+            let map_params = params.clone();
+            match self
+                .with_fault_progress(
+                    async move { send.call(MapperRequest::MapEager, map_params).await },
+                )
                 .await
             {
                 Ok(Ok(())) => {
                     active_mappers.push(id);
                 }
                 Ok(Err(e)) => {
-                    // Unmap from mappers that already succeeded before returning
+                    // Roll back mappers that already succeeded before returning
                     // the error.
+                    let (gaps, old_slices) = self.rollback_plan(params.range);
                     for &rollback_id in &active_mappers {
-                        let send = self.mappers.mappers[rollback_id.0].req_send.clone();
-                        let range = params.range;
-                        if let Err(err) = self
-                            .with_fault_progress(async move {
-                                send.call(MapperRequest::Unmap, range).await
-                            })
-                            .await
-                        {
-                            tracing::warn!(
-                                error = &err as &dyn std::error::Error,
-                                "mapper dropped unmap during rollback"
-                            );
+                        let Some(mapper) = self.mappers.mappers.get(rollback_id.0) else {
+                            continue;
+                        };
+                        let send = mapper.req_send.clone();
+                        for &gap in &gaps {
+                            let send = send.clone();
+                            if let Err(err) = self
+                                .with_fault_progress(async move {
+                                    send.call(MapperRequest::Unmap, gap).await
+                                })
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = &err as &dyn std::error::Error,
+                                    "mapper dropped unmap during rollback"
+                                );
+                            }
+                        }
+                        for slice in &old_slices {
+                            let send = send.clone();
+                            let slice = slice.clone();
+                            match self
+                                .with_fault_progress(async move {
+                                    send.call(MapperRequest::MapEager, slice).await
+                                })
+                                .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    tracing::warn!(
+                                        error = &err as &dyn std::error::Error,
+                                        "mapper failed to restore mapping during rollback"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = &err as &dyn std::error::Error,
+                                        "mapper dropped restore during rollback"
+                                    );
+                                }
+                            }
                         }
                     }
                     return Err(e.into());
@@ -1058,10 +1176,60 @@ impl MappingManagerTask {
             }
         }
 
+        // Split any existing mappings overlapped by `params.range` and collect
+        // lazy mappers that must have the overwritten range invalidated.
+        let mut survivors = Vec::new();
+        let mut affected_lazy = Vec::new();
+        for mapping in self
+            .mappings
+            .extract_if(.., |m| m.params.range.overlaps(&params.range))
+        {
+            for &id in &mapping.active_mappers {
+                if self
+                    .mappers
+                    .mappers
+                    .get(id.0)
+                    .is_some_and(|mapper| !mapper.eager)
+                {
+                    affected_lazy.push(id);
+                }
+            }
+            if mapping.params.range.start() < params.range.start() {
+                survivors.push(Mapping {
+                    params: mapping
+                        .params
+                        .slice_to(MemoryRange::new(
+                            mapping.params.range.start()..params.range.start(),
+                        ))
+                        .expect("left split validated above"),
+                    active_mappers: mapping.active_mappers.clone(),
+                });
+            }
+            if mapping.params.range.end() > params.range.end() {
+                survivors.push(Mapping {
+                    params: mapping
+                        .params
+                        .slice_to(MemoryRange::new(
+                            params.range.end()..mapping.params.range.end(),
+                        ))
+                        .expect("right split validated above"),
+                    active_mappers: mapping.active_mappers,
+                });
+            }
+        }
+        self.mappings.extend(survivors);
+        let replaced_range = params.range;
         self.mappings.push(Mapping {
             params,
             active_mappers,
         });
+
+        affected_lazy.sort();
+        affected_lazy.dedup();
+        if !affected_lazy.is_empty() {
+            let invalidation = self.mappers.invalidate(&affected_lazy, replaced_range);
+            self.with_fault_progress(invalidation).await;
+        }
         Ok(())
     }
 
@@ -1084,27 +1252,49 @@ impl MappingManagerTask {
     }
 
     async fn remove_mappings(&mut self, range: MemoryRange) {
-        let mut mappers: Vec<_> = self
+        if range.is_empty() {
+            return;
+        }
+        let mut survivors = Vec::new();
+        let mut mappers = Vec::new();
+        for mapping in self
             .mappings
-            .extract_if(.., |mapping| {
-                if range.contains(&mapping.params.range) {
-                    return true;
-                }
-                assert!(
-                    !range.overlaps(&mapping.params.range),
-                    "no partial unmappings allowed"
-                );
-                false
-            })
-            .flat_map(|mapping| {
-                tracing::debug!(range = %mapping.params.range, "removing mapping");
-                mapping.active_mappers
-            })
-            .collect();
+            .extract_if(.., |m| m.params.range.overlaps(&range))
+        {
+            tracing::debug!(
+                mapping_range = %mapping.params.range,
+                unmap_range = %range,
+                "removing mapping"
+            );
+            mappers.extend_from_slice(&mapping.active_mappers);
+            if mapping.params.range.start() < range.start() {
+                survivors.push(Mapping {
+                    params: mapping
+                        .params
+                        .slice_to(MemoryRange::new(
+                            mapping.params.range.start()..range.start(),
+                        ))
+                        .expect("cannot split copy-on-write mapping"),
+                    active_mappers: mapping.active_mappers.clone(),
+                });
+            }
+            if mapping.params.range.end() > range.end() {
+                survivors.push(Mapping {
+                    params: mapping
+                        .params
+                        .slice_to(MemoryRange::new(range.end()..mapping.params.range.end()))
+                        .expect("cannot split copy-on-write mapping"),
+                    active_mappers: mapping.active_mappers,
+                });
+            }
+        }
+        self.mappings.extend(survivors);
         mappers.sort();
         mappers.dedup();
-        let invalidation = self.mappers.invalidate(&mappers, range);
-        self.with_fault_progress(invalidation).await;
+        if !mappers.is_empty() {
+            let invalidation = self.mappers.invalidate(&mappers, range);
+            self.with_fault_progress(invalidation).await;
+        }
     }
 }
 
@@ -2818,5 +3008,356 @@ mod tests {
         drop(manager);
         drop(driver);
         manager_thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn overlapping_add_mapping_updates_eager_and_invalidates_lazy(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+        use sparse_mmap::SparseMapping;
+
+        let (manager_thread, driver) =
+            pal_async::DefaultPool::spawn_on_thread("overlap-eager-lazy");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+
+        let file_a = sparse_mmap::alloc_shared_memory(0x3000, "file-a").unwrap();
+        let file_b = sparse_mmap::alloc_shared_memory(0x1000, "file-b").unwrap();
+        {
+            let tmp = SparseMapping::new(0x3000).unwrap();
+            tmp.map_file(0, 0x3000, &file_a, 0, true).unwrap();
+            for page in 0..3usize {
+                tmp.write_at(page * 0x1000, &[0xA0 + page as u8; 8])
+                    .unwrap();
+            }
+        }
+        {
+            let tmp = SparseMapping::new(0x1000).unwrap();
+            tmp.map_file(0, 0x1000, &file_b, 0, true).unwrap();
+            tmp.write_at(0, &[0xBB; 8]).unwrap();
+        }
+
+        let make_mapper = |eager: bool| {
+            VaMapper::new(
+                client.req_send.clone(),
+                client.fault_send.clone(),
+                0x10000,
+                None,
+                None,
+                VaMapperConfig {
+                    eager,
+                    role: MapperRole::Secondary,
+                    supports_locking: true,
+                    supports_reclaim: false,
+                },
+            )
+        };
+        let eager = Arc::new(make_mapper(true).await.unwrap());
+        let lazy = Arc::new(make_mapper(false).await.unwrap());
+        let eager_mem = GuestMemory::new("eager", eager.clone());
+        let lazy_mem = GuestMemory::new("lazy", lazy.clone());
+
+        client
+            .add_mapping(MappingParams {
+                range: MemoryRange::new(0..0x3000),
+                ram: None,
+                backing: MappingBacking::File {
+                    mappable: file_a.into(),
+                    file_offset: 0,
+                },
+                writable: true,
+                mapping_type: MappingType::Device,
+                policy: MemoryPolicy::none(),
+            })
+            .await
+            .unwrap();
+
+        // Fault all three pages into the lazy mapper.
+        assert_eq!(lazy_mem.read_plain::<u8>(0).unwrap(), 0xA0);
+        assert_eq!(lazy_mem.read_plain::<u8>(0x1000).unwrap(), 0xA1);
+        assert_eq!(lazy_mem.read_plain::<u8>(0x2000).unwrap(), 0xA2);
+
+        // Overwrite the middle page with file_b.
+        client
+            .add_mapping(MappingParams {
+                range: MemoryRange::new(0x1000..0x2000),
+                ram: None,
+                backing: MappingBacking::File {
+                    mappable: file_b.into(),
+                    file_offset: 0,
+                },
+                writable: true,
+                mapping_type: MappingType::Device,
+                policy: MemoryPolicy::none(),
+            })
+            .await
+            .unwrap();
+
+        for mem in [&eager_mem, &lazy_mem] {
+            assert_eq!(mem.read_plain::<u8>(0).unwrap(), 0xA0);
+            assert_eq!(mem.read_plain::<u8>(0x1000).unwrap(), 0xBB);
+            assert_eq!(mem.read_plain::<u8>(0x2000).unwrap(), 0xA2);
+        }
+
+        // Partially unmap the first page of the remaining 0..0x1000 + 0x1000..0x2000.
+        client
+            .remove_mappings(MemoryRange::new(0x1000..0x2000))
+            .await;
+        for mem in [&eager_mem, &lazy_mem] {
+            assert_eq!(mem.read_plain::<u8>(0).unwrap(), 0xA0);
+            assert!(mem.read_plain::<u8>(0x1000).is_err());
+            assert_eq!(mem.read_plain::<u8>(0x2000).unwrap(), 0xA2);
+        }
+
+        drop(eager_mem);
+        drop(lazy_mem);
+        drop(eager);
+        drop(lazy);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        manager_thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn overlapping_add_mapping_drains_cached_reader_with_fault_progress(_spawn: impl Spawn) {
+        use guestmem::GuestMemory;
+        use guestmem::cached::with_access;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let (manager_thread, driver) =
+            pal_async::DefaultPool::spawn_on_thread("overlap-cached-drain");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+
+        client.add_mapping(test_mapping(0, true)).await.unwrap();
+        client
+            .add_mapping(test_mapping(0x2000, true))
+            .await
+            .unwrap();
+
+        let eager = Arc::new(
+            VaMapper::new(
+                client.req_send.clone(),
+                client.fault_send.clone(),
+                0x10000,
+                None,
+                None,
+                VaMapperConfig {
+                    eager: true,
+                    role: MapperRole::Secondary,
+                    supports_locking: true,
+                    supports_reclaim: false,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let lazy = Arc::new(
+            VaMapper::new(
+                client.req_send.clone(),
+                client.fault_send.clone(),
+                0x10000,
+                None,
+                None,
+                VaMapperConfig {
+                    eager: false,
+                    role: MapperRole::Secondary,
+                    supports_locking: true,
+                    supports_reclaim: false,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+
+        let eager_mem = GuestMemory::new("eager-cached", eager.clone());
+        let lazy_mem = GuestMemory::new("lazy-fault", lazy.clone());
+        eager_mem.write_plain(0, &111u64).unwrap();
+        eager_mem.write_plain(0x2000, &222u64).unwrap();
+
+        let mut cache = eager_mem.cache_range(0, 64);
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (done_send, done_recv) = mpsc::channel();
+        let reader_eager = eager.clone();
+        let reader_lazy_mem = lazy_mem.clone();
+        let reader = std::thread::spawn(move || {
+            with_access(|scope| {
+                let access = cache.access(scope);
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 111);
+                entered_send.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reader_eager.refresh_cache(scope, 0, 8).is_some() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "overlapping replace did not close cache admission"
+                    );
+                    std::thread::yield_now();
+                }
+                // While the overlapping replace awaits RCU drain on `eager`,
+                // unrelated lazy faults must still be serviced by the manager.
+                assert_eq!(reader_lazy_mem.read_plain::<u64>(0x2000).unwrap(), 222);
+                // The existing cached view must still read the old backing.
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 111);
+            });
+            done_send.send(()).unwrap();
+            cache
+        });
+
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let replacement = test_mapping(0, true);
+        let replace_client = client.clone();
+        let (replaced_send, replaced_recv) = mpsc::channel();
+        let replacer = std::thread::spawn(move || {
+            futures::executor::block_on(replace_client.add_mapping(replacement)).unwrap();
+            replaced_send.send(()).unwrap();
+        });
+
+        done_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut cache = reader.join().unwrap();
+        replaced_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        replacer.join().unwrap();
+
+        // New backing is fresh zeroed memory.
+        with_access(|scope| assert_eq!(cache.access(scope).read_plain::<u64>(0).unwrap(), 0));
+
+        drop(cache);
+        drop(eager_mem);
+        drop(lazy_mem);
+        drop(eager);
+        drop(lazy);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        manager_thread.join().unwrap();
+    }
+
+    #[pal_async::async_test]
+    async fn overlapping_add_mapping_rollback_restores_previous_slices(_spawn: impl Spawn) {
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
+
+        let (send1, mut recv1) = mesh::channel();
+        let _id1 = task.add_mapper(send1, true).await.unwrap();
+        let (send2, mut recv2) = mesh::channel();
+        let _id2 = task.add_mapper(send2, true).await.unwrap();
+
+        let orig_mappable: Mappable = sparse_mmap::alloc_shared_memory(0x2000, "orig")
+            .unwrap()
+            .into();
+        let orig = MappingParams {
+            range: MemoryRange::new(0..0x2000),
+            ram: None,
+            backing: MappingBacking::File {
+                mappable: orig_mappable,
+                file_offset: 0,
+            },
+            writable: true,
+            mapping_type: MappingType::Device,
+            policy: MemoryPolicy::none(),
+        };
+        let (res, _, _) = futures::join!(
+            task.add_mapping(orig),
+            async {
+                match recv1.recv().await.unwrap() {
+                    MapperRequest::MapEager(rpc) => rpc.complete(Ok(())),
+                    other => panic!("unexpected: {other:?}"),
+                }
+            },
+            async {
+                match recv2.recv().await.unwrap() {
+                    MapperRequest::MapEager(rpc) => rpc.complete(Ok(())),
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+        );
+        res.unwrap();
+
+        // Overlapping 0x1000..0x3000: mapper 1 succeeds, mapper 2 fails.
+        // Rollback must unmap uncovered gap 0x2000..0x3000 and restore old slice
+        // 0x1000..0x2000 with file_offset 0x1000 on mapper 1.
+        let new_mappable: Mappable = sparse_mmap::alloc_shared_memory(0x2000, "new")
+            .unwrap()
+            .into();
+        let replacement = MappingParams {
+            range: MemoryRange::new(0x1000..0x3000),
+            ram: None,
+            backing: MappingBacking::File {
+                mappable: new_mappable,
+                file_offset: 0,
+            },
+            writable: true,
+            mapping_type: MappingType::Device,
+            policy: MemoryPolicy::none(),
+        };
+        let (res, _, _) = futures::join!(
+            task.add_mapping(replacement),
+            async {
+                match recv1.recv().await.unwrap() {
+                    MapperRequest::MapEager(rpc) => rpc.complete(Ok(())),
+                    other => panic!("expected MapEager, got {other:?}"),
+                }
+                match recv1.recv().await.unwrap() {
+                    MapperRequest::Unmap(rpc) => {
+                        let (range, rpc) = rpc.split();
+                        assert_eq!(range, MemoryRange::new(0x2000..0x3000));
+                        rpc.complete(());
+                    }
+                    other => panic!("expected Unmap gap rollback, got {other:?}"),
+                }
+                match recv1.recv().await.unwrap() {
+                    MapperRequest::MapEager(rpc) => {
+                        let (params, rpc) = rpc.split();
+                        assert_eq!(params.range, MemoryRange::new(0x1000..0x2000));
+                        assert_eq!(params.backing.file_offset(), 0x1000);
+                        rpc.complete(Ok(()));
+                    }
+                    other => panic!("expected MapEager slice restore, got {other:?}"),
+                }
+            },
+            async {
+                match recv2.recv().await.unwrap() {
+                    MapperRequest::MapEager(rpc) => {
+                        rpc.complete(Err(RemoteError::new(std::io::Error::other(
+                            "simulated failure",
+                        ))));
+                    }
+                    other => panic!("expected MapEager, got {other:?}"),
+                }
+            }
+        );
+        assert!(res.is_err());
+        assert_eq!(task.mappings.len(), 1);
+        assert_eq!(task.mappings[0].params.range, MemoryRange::new(0..0x2000));
+    }
+
+    #[pal_async::async_test]
+    async fn splitting_copy_on_write_mapping_is_rejected(_spawn: impl Spawn) {
+        const SIZE: u64 = 0x4000;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(SIZE).unwrap();
+        let mappable: Mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file)
+            .unwrap()
+            .into();
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
+        task.add_mapping(MappingParams {
+            range: MemoryRange::new(0..SIZE),
+            ram: None,
+            backing: MappingBacking::CopyOnWriteFile {
+                mappable,
+                file_offset: 0,
+            },
+            writable: true,
+            mapping_type: MappingType::Ram,
+            policy: MemoryPolicy::none(),
+        })
+        .await
+        .unwrap();
+
+        let replacement = test_mapping(0x1000, true);
+        assert!(task.add_mapping(replacement).await.is_err());
+        assert_eq!(task.mappings.len(), 1);
+        assert_eq!(task.mappings[0].params.range, MemoryRange::new(0..SIZE));
     }
 }
