@@ -155,6 +155,13 @@ impl Worker {
         Ok(())
     }
 
+    pub(crate) async fn force_remove_pcie_device(&self, port_name: String) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::ForceRemovePcieDevice, port_name)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn add_vpci_device(
         &self,
         instance_id: guid::Guid,

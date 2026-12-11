@@ -21,11 +21,24 @@ impl CanResolveTo<ResolvedPciDevice> for PciDeviceHandleKind {
 }
 
 /// A resolved PCI device.
-pub struct ResolvedPciDevice(pub ErasedChipsetDevice);
+pub struct ResolvedPciDevice(pub ErasedChipsetDevice, bool);
+
+impl ResolvedPciDevice {
+    /// Opts this endpoint into removal without a guest acknowledgment.
+    pub fn with_forced_removal(mut self) -> Self {
+        self.1 = true;
+        self
+    }
+
+    /// Whether this endpoint can be removed without a guest acknowledgment.
+    pub fn supports_forced_removal(&self) -> bool {
+        self.1
+    }
+}
 
 impl<T: Into<ResolvedChipsetDevice>> From<T> for ResolvedPciDevice {
     fn from(value: T) -> Self {
-        Self(value.into().0)
+        Self(value.into().0, false)
     }
 }
 

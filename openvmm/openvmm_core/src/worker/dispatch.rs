@@ -4263,6 +4263,7 @@ impl LoadedVm {
                             );
 
                             let mapper = self.inner.memory_manager.device_memory_mapper();
+                            let mut supports_forced_removal = false;
                             let resolve = async |register_mmio: &mut (dyn chipset_device::mmio::RegisterMmioIntercept + Send)| {
                                     self.inner.resolver
                                         .resolve(
@@ -4281,7 +4282,10 @@ impl LoadedVm {
                                             },
                                         )
                                         .await
-                                        .map(|r| r.0)
+                                        .map(|r| {
+                                            supports_forced_removal = r.supports_forced_removal();
+                                            r.0
+                                        })
                                         .map_err(|e| anyhow::anyhow!(e))
                             };
                             let name = format!("pcie-hotplug:{port_name}");
@@ -4311,7 +4315,7 @@ impl LoadedVm {
                             self.state_units.start_stopped_units().await;
 
                             let result = if let Some((slot, revoker)) = acpi_slot.zip(revoker) {
-                                slot.device.lock().attach(bus_device, revoker)
+                                slot.device.lock().attach(bus_device, revoker, supports_forced_removal)
                             } else {
                                 rc.lock().hotplug_add_device(&port_name, "hotplug-device", bus_device)
                             };
@@ -4337,6 +4341,16 @@ impl LoadedVm {
                             Ok(slot) => slot.device.lock().request_eject(
                                 self.inner.driver_source.simple(), timeout, response,
                             ),
+                            Err(error) => response.complete(Err(RemoteError::new(error))),
+                        }
+                    }
+                    VmRpc::ForceRemovePcieDevice(rpc) => {
+                        let (port, response) = rpc.split();
+                        let result = self.inner.acpi_pcie_hotplug.iter()
+                            .find(|slot| slot.port == port)
+                            .context("port is not managed by ACPI PCIe hotplug");
+                        match result {
+                            Ok(slot) => slot.device.lock().force_remove(response),
                             Err(error) => response.complete(Err(RemoteError::new(error))),
                         }
                     }

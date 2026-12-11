@@ -1819,6 +1819,7 @@ impl VmService {
                             ShutdownParams {
                                 shutdown_type,
                                 force: request.force,
+                                message: Default::default(),
                             },
                         ))
                         .await

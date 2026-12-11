@@ -200,6 +200,8 @@ immediately with a clear error if any active device does not support it.
 
 ## Limitations
 
+- Save and restore reject a `manifest.bin` larger than 1 MiB or a `state.bin`
+  larger than 256 MiB. Neither limit applies to guest RAM (`memory.bin`).
 - Snapshots are **not portable** across architectures (e.g., you cannot
   restore an x86_64 snapshot on aarch64)
 - After restoring, `memory.bin` in the snapshot directory becomes the live
