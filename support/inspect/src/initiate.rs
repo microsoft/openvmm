@@ -114,15 +114,6 @@ impl From<InternalError> for Error {
     }
 }
 
-/// Implement Debug by calling Display.
-struct DebugFromDisplay<T>(T);
-
-impl<T: fmt::Display> fmt::Debug for DebugFromDisplay<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
 impl fmt::Display for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -133,8 +124,8 @@ impl fmt::Display for Node {
                 let mut map = f.debug_map();
                 for entry in children {
                     map.entry(
-                        &DebugFromDisplay(&entry.name),
-                        &DebugFromDisplay(&entry.node),
+                        &fmt::from_fn(|f| fmt::Display::fmt(&entry.name, f)),
+                        &fmt::from_fn(|f| fmt::Display::fmt(&entry.node, f)),
                     );
                 }
                 map.finish()

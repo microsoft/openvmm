@@ -13,15 +13,19 @@ use crate::instr::*;
 use crate::wire;
 
 /// An enumeration of possible decoder errors
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum DecoderError {
     /// A bad magic value for the program header
+    #[error("invalid program header magic: {0:#x}")]
     BadMagic(u64),
     /// The program size is zero
+    #[error("program size is zero")]
     ZeroProgSize,
     /// The program size exceeds the remaining size of the buffer
+    #[error("program size exceeds the remaining buffer")]
     ProgSizeExceedsBuffer,
     /// A truncated read occurred
+    #[error("truncated {context}: expected {expected} bytes, got {got}")]
     TruncRead {
         /// The context of the value being read
         context: &'static str,
@@ -31,14 +35,19 @@ pub enum DecoderError {
         got: usize,
     },
     /// A bad instruction code
+    #[error("invalid instruction code: {0}")]
     BadInstruction(i64),
     /// A bad argument code
+    #[error("invalid argument type: {0}")]
     BadArgType(u64),
     /// The data of an argument is zero size
+    #[error("argument data size is zero")]
     ZeroDataSize,
     /// copy_in: a bitmask is non-zero for string binary format
+    #[error("copy-in bitmask is unsupported for string format")]
     CopyInUnsupportedStringMask,
     /// copy_in: bad size value for a particular binary format
+    #[error("invalid copy-in size {size} for binary format {bf}")]
     CopyInBadSize {
         /// The binary format code
         bf: u64,
@@ -46,19 +55,26 @@ pub enum DecoderError {
         size: u64,
     },
     /// copy_in: bad format type
+    #[error("invalid copy-in format: {0}")]
     CopyInBadFormat(u64),
     /// copy_out: bad size value
+    #[error("invalid copy-out size: {0}")]
     CopyOutBadSize(u64),
     /// A data argument is passed to a function call argument directly
     /// (unsupported)
+    #[error("data arguments cannot be passed directly to function calls")]
     UnsupportedArgData,
     /// The copyout_index overflows/underflows K_MAX_COMMANDS
+    #[error("copy-out index is out of range: {0}")]
     OverflowOutIndex(usize),
     /// Overflowing the data size
+    #[error("data size overflows: {0}")]
     OverflowDataSize(usize),
     /// Too many arguments are passed to a call
+    #[error("too many call arguments: {0}")]
     TooManyArgs(usize),
     /// Some other error not captured here
+    #[error("{0}")]
     Other(String),
 }
 

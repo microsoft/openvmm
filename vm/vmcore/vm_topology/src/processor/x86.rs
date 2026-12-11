@@ -46,25 +46,18 @@ impl ArchTopology for X86Topology {
 }
 
 /// X86-specific [`TopologyBuilder`] state.
+#[derive(Default)]
 pub struct X86TopologyBuilderState {
     apic_id_offset: u32,
     x2apic: X2ApicState,
 }
 
-impl Default for X86TopologyBuilderState {
-    fn default() -> Self {
-        Self {
-            apic_id_offset: 0,
-            x2apic: X2ApicState::Supported,
-        }
-    }
-}
-
 /// X2APIC configuration.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub enum X2ApicState {
     /// Support the X2APIC, and automatically enable it if needed to address all
     /// processors.
+    #[default]
     Supported,
     /// Do not support the X2APIC.
     Unsupported,

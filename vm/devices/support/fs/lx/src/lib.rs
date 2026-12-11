@@ -225,7 +225,7 @@ impl Error {
 
 impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_fmt(format_args!("Error({} ({}))", str_error(self.0), self.0))
+        write!(f, "Error({} ({}))", str_error(self.0), self.0)
     }
 }
 

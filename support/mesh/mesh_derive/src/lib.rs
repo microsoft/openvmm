@@ -902,8 +902,9 @@ fn derive_enum(
                 #variant_destructured_ref => {
                     const NUMBERS: &[u32] = &[#(#field_number,)*];
                     let entries = const { &[#(<#field_encoding as #protobuf_mod::FieldEncode<#field_types, #resource_type>>::ENTRY.erase(),)*] };
-                    // SAFETY: the fields are in the same object as `self`.
-                    let offsets = &[#(unsafe { ::core::ptr::from_ref(#field_idents).byte_offset_from(&self) } as usize,)*];
+                    // SAFETY: the fields are in the same object as `self`, at or
+                    // after its start.
+                    let offsets = &[#(unsafe { ::core::ptr::from_ref(#field_idents).byte_offset_from_unsigned(&self) },)*];
                     writer.field(#variant_index).sequence().field().message(|message| {
                         // SAFETY: the encoders and offsets are correct for this enum variant.
                         unsafe {
@@ -923,8 +924,9 @@ fn derive_enum(
                 &mut #variant_destructured_ref => {
                     const NUMBERS: &[u32] = &[#(#field_number,)*];
                     let entries = const { &[#(<#field_encoding as #protobuf_mod::FieldEncode<#field_types, #resource_type>>::ENTRY.erase(),)*] };
-                    // SAFETY: the fields are in the same object as `self`.
-                    let offsets = &[#(unsafe { ::core::ptr::from_ref(#field_idents).byte_offset_from(self) } as usize,)*];
+                    // SAFETY: the fields are in the same object as `self`, at or
+                    // after its start.
+                    let offsets = &[#(unsafe { ::core::ptr::from_ref(#field_idents).byte_offset_from_unsigned(self) },)*];
                     sizer.field(#variant_index).sequence().field().message(|message| {
                         // SAFETY: the encoders and offsets are correct for this enum variant.
                         unsafe {

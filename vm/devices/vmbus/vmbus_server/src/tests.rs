@@ -124,7 +124,7 @@ impl GuestMessagePort for MockGuestMessagePort {
         // Return pending 25% of the time.
         let mut pending_chance = [0; 1];
         getrandom::fill(&mut pending_chance).unwrap();
-        if pending_chance[0] % 4 == 0 {
+        if pending_chance[0].is_multiple_of(4) {
             let mut timer = PolledTimer::new(&self.spawner);
             let deadline = Instant::now() + Duration::from_millis(10);
             match timer.sleep_until(deadline).poll_unpin(cx) {

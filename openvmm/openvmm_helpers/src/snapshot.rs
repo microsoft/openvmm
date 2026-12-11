@@ -6,6 +6,8 @@
 use mesh::payload::Protobuf;
 use mesh::payload::Timestamp;
 
+mod file;
+mod format;
 pub mod publish;
 pub mod restore;
 
@@ -41,6 +43,18 @@ pub struct SnapshotManifest {
     /// Architecture string ("x86_64" or "aarch64").
     #[mesh(7)]
     pub architecture: String,
+    /// Length of `state.bin` in bytes.
+    #[mesh(8)]
+    pub state_size_bytes: u64,
+    /// Magic identifying the snapshot format.
+    #[mesh(12)]
+    pub format_magic: Vec<u8>,
+    /// Version of the serialized VM saved-state schema.
+    #[mesh(13)]
+    pub saved_state_schema_version: u32,
+    /// Fully qualified protobuf root type stored in `state.bin`.
+    #[mesh(14)]
+    pub saved_state_root_type: String,
     /// Unique snapshot identifier generated at save time. Zero if the manifest
     /// has no snapshot ID.
     #[mesh(18, encoding = "mesh::payload::encoding::ZeroCopyEncoding")]
@@ -51,7 +65,7 @@ pub struct SnapshotManifest {
 
 /// Validate that a snapshot manifest is compatible with the running VM config.
 ///
-/// Checks version, architecture, memory size, VP count, and page size.
+/// Checks the format header, architecture, memory size, VP count, and page size.
 /// Returns `Ok(())` if the manifest matches, or an error describing the
 /// first mismatch found.
 pub fn validate_manifest(
@@ -61,13 +75,7 @@ pub fn validate_manifest(
     expected_vp_count: u32,
     expected_page_size: u32,
 ) -> anyhow::Result<()> {
-    if manifest.version != MANIFEST_VERSION {
-        anyhow::bail!(
-            "snapshot manifest version {} is not supported (expected {})",
-            manifest.version,
-            MANIFEST_VERSION,
-        );
-    }
+    format::validate_header(manifest)?;
 
     if manifest.architecture != expected_arch {
         anyhow::bail!(
@@ -129,14 +137,14 @@ pub fn validate_expectations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     const TEST_ID: guid::Guid = guid::guid!("3099921d-f0e6-48aa-9d58-8fd4811ce4d2");
     const OTHER_ID: guid::Guid = guid::guid!("7b2a8c1e-5f4d-4e3a-9b6c-0d1e2f3a4b5c");
 
     /// Helper: build a test manifest with sensible defaults.
-    fn test_manifest() -> SnapshotManifest {
+    pub(super) fn test_manifest() -> SnapshotManifest {
         SnapshotManifest {
-            version: MANIFEST_VERSION,
             created_at: Timestamp {
                 seconds: 1234567890,
                 nanos: 0,
@@ -147,6 +155,7 @@ mod tests {
             page_size: 4096,
             architecture: "x86_64".to_string(),
             snapshot_id: TEST_ID,
+            ..Default::default()
         }
     }
 
@@ -170,6 +179,7 @@ mod tests {
         assert_eq!(read_manifest.vp_count, manifest.vp_count);
         assert_eq!(read_manifest.architecture, manifest.architecture);
         assert_eq!(read_manifest.snapshot_id, manifest.snapshot_id);
+        assert_eq!(read_manifest.state_size_bytes, state.len() as u64);
         assert_eq!(read_state, state);
 
         // memory.bin should exist in the snapshot directory.
@@ -201,6 +211,21 @@ mod tests {
             err.to_string().contains("version 6 is not supported"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn write_only_the_current_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snap");
+        let mut manifest = test_manifest();
+        manifest.version = 2;
+        let err =
+            write_snapshot(&snap_dir, &manifest, b"state", &dir.path().join("memory")).unwrap_err();
+        assert!(
+            err.to_string().contains("version 2 is not supported"),
+            "{err:#}"
+        );
+        assert!(!snap_dir.exists());
     }
 
     #[test]
