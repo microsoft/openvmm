@@ -4686,7 +4686,12 @@ impl LoadedVm {
         let resume = self.pause().await;
 
         self.state_units.reset().await?;
-        super::memory::reset(&self.inner.memory_manager).await?;
+        super::memory::reset(
+            &self.inner.memory_manager,
+            self.inner.ram_resize.as_ref(),
+            self.inner.mem_layout.hotplug_ram(),
+        )
+        .await?;
         // TODO: _vmnic
         // TODO: gdb?
 

@@ -113,8 +113,9 @@ inspect <DEVICE_PATH>/device/memory/plugged_size
 The target must remain block-aligned and at or below `max - size`. Invalid updates
 leave the old target unchanged. Updates notify an initialized guest, including after
 queue stop/resume; lowering the target does not forcibly unplug memory.
-The plugged count comes from the memory owner, not a device-local bitmap or
-host RSS measurement.
+The plugged count reflects completed backing transitions, not host RSS.
+Configuration reads and management queries do not wait for an in-flight
+plug or unplug operation to finish.
 
 ## Guest behavior and limits
 

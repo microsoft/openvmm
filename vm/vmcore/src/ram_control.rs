@@ -48,16 +48,21 @@ pub struct RamControlInput {
     pub target: mesh::Sender<RamTargetRequest>,
 }
 
-/// Host management requests handled by a dynamic-memory device.
+/// Target control and lifecycle messages handled by a dynamic-memory device.
 #[derive(MeshPayload)]
 pub enum RamTargetRequest {
     /// Changes the dynamic target in bytes.
     Set(mesh::rpc::FailableRpc<u64, ()>),
     /// Samples target and backing state.
     Query(mesh::rpc::Rpc<(), RamTargetState>),
+    /// Synchronizes the count after system reset, with guest execution stopped.
+    /// Does not change the target or recover a terminal backing failure.
+    Reset(mesh::rpc::FailableRpc<u64, ()>),
+    /// Invalidates this window after an owner-wide terminal failure.
+    Failed(String),
 }
 
-/// Dynamic target and authoritative backing observation.
+/// Dynamic target and completed backing state.
 #[derive(MeshPayload)]
 pub struct RamTargetState {
     /// Host-accepted dynamic target in bytes.
@@ -89,6 +94,10 @@ pub struct ResolvedRamControl {
 /// or leave admission temporarily closed without completing or failing the
 /// transition. Callers that accept a guest request must finish the transition
 /// and publish its response before observing cancellation.
+///
+/// A device may maintain its plugged count from successful transitions.
+/// External changes such as system reset must quiesce the device and
+/// synchronize its count before guest execution resumes.
 #[async_trait::async_trait]
 pub trait RamControl: inspect::Inspect + Send + Sync {
     /// The fixed guest-physical base.

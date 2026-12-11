@@ -60,6 +60,7 @@ pub(crate) enum RamRequest {
     Change(Rpc<(u64, u64, Change), Result<(), RamError>>),
     PluggedSize(Rpc<(u64, u64), Result<u64, RamError>>),
     Reset(Rpc<(), Result<(), RamError>>),
+    WatchFailure(Rpc<mesh::Sender<RemoteError>, ()>),
 }
 
 /// Controls ordinary RAM by guest physical address. Requests must cover
@@ -94,6 +95,17 @@ impl DynamicRamClient {
     /// Granularity of plug and unplug operations in bytes.
     pub fn plug_granule(&self) -> u64 {
         self.granule
+    }
+
+    /// Reports the owner's terminal failure, including one that already occurred.
+    /// A closed channel means that the memory owner is no longer available.
+    pub async fn watch_failure(&self) -> Result<mesh::Receiver<RemoteError>, RamError> {
+        let (send, recv) = mesh::channel();
+        self.control
+            .call(RamRequest::WatchFailure, send)
+            .await
+            .map_err(RamError::failed)?;
+        Ok(recv)
     }
 
     /// Makes previously unplugged blocks eligible for direct caching and pinning.

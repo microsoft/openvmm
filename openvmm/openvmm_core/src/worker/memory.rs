@@ -5,6 +5,7 @@
 
 use super::memory_layout::HotplugRamRequest;
 use anyhow::Context;
+use futures::FutureExt;
 use membacking::DynamicRamClient;
 use membacking::FileMappingMode;
 use membacking::GuestMemoryBuilder;
@@ -57,6 +58,7 @@ enum RamManagementRequest {
     ValidateControllers(FailableRpc<(), ()>),
     Resize(FailableRpc<(u32, u64), ()>),
     Query(FailableRpc<(), Vec<NodeMemoryState>>),
+    Reset(FailableRpc<Vec<(u32, u64)>, ()>),
 }
 
 pub(super) struct RamResize {
@@ -65,7 +67,11 @@ pub(super) struct RamResize {
 }
 
 impl RamResize {
-    fn new(numa: &NumaTopology, driver: &impl Spawn) -> Self {
+    fn new(
+        numa: &NumaTopology,
+        driver: &impl Spawn,
+        mut failure_events: mesh::Receiver<mesh::error::RemoteError>,
+    ) -> Self {
         let mut nodes: Vec<_> = numa
             .nodes
             .iter()
@@ -74,17 +80,41 @@ impl RamResize {
                     node.mem.map_or(0, |memory| memory.mem_size),
                     node.mem
                         .map_or(0, |memory| memory.max_mem_size.unwrap_or(memory.mem_size)),
-                    None,
+                    None::<mesh::Sender<RamTargetRequest>>,
                 )
             })
             .collect();
         let (sender, mut receiver) = mesh::channel();
         let task = driver.spawn("ram-management", async move {
-            while let Ok(request) = receiver.recv().await {
+            let mut failure_event = std::pin::pin!(async move { failure_events.recv().await }.fuse());
+            let mut failure = None::<String>;
+            loop {
+                let request = futures::select! {
+                    request = receiver.recv().fuse() => match request {
+                        Ok(request) => request,
+                        Err(_) => break,
+                    },
+                    event = &mut failure_event => {
+                        let cause = match event {
+                            Ok(error) => format!("{error:#}"),
+                            Err(error) => format!("RAM owner unavailable: {error}"),
+                        };
+                        for (_, _, endpoint) in &nodes {
+                            if let Some(endpoint) = endpoint {
+                                endpoint.send(RamTargetRequest::Failed(cause.clone()));
+                            }
+                        }
+                        failure = Some(cause);
+                        continue;
+                    }
+                };
                 match request {
                     RamManagementRequest::Register(rpc) => rpc.handle_failable_sync(|(vnode, target)| {
                         let (_, _, endpoint) = nodes.get_mut(vnode as usize).context("unknown NUMA node")?;
                         anyhow::ensure!(endpoint.is_none(), "NUMA node already has a memory target controller");
+                        if let Some(cause) = &failure {
+                            target.send(RamTargetRequest::Failed(cause.clone()));
+                        }
                         *endpoint = Some(target);
                         Ok::<_, anyhow::Error>(())
                     }),
@@ -139,6 +169,16 @@ impl RamResize {
                             Ok::<_, anyhow::Error>(result)
                         }).await;
                     }
+                    RamManagementRequest::Reset(rpc) => {
+                        rpc.handle_failable(async |counts| {
+                            for (vnode, size) in counts {
+                                let (_, _, endpoint) = nodes.get(vnode as usize).context("unknown NUMA node")?;
+                                let endpoint = endpoint.as_ref().context("NUMA node has no memory controller")?;
+                                endpoint.call_failable(RamTargetRequest::Reset, size).await?;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        }).await;
+                    }
                 }
             }
         });
@@ -167,6 +207,24 @@ impl RamResize {
             .sender
             .call_failable(RamManagementRequest::Query, ())
             .await?)
+    }
+
+    async fn reset_counts(
+        &self,
+        client: &DynamicRamClient,
+        windows: &[MemoryRangeWithNode],
+    ) -> anyhow::Result<()> {
+        let mut counts = Vec::new();
+        for window in windows {
+            let size = client
+                .plugged_size(window.range.start(), window.range.len())
+                .await?;
+            counts.push((window.vnode, size));
+        }
+        self.sender
+            .call_failable(RamManagementRequest::Reset, counts)
+            .await?;
+        Ok(())
     }
 }
 
@@ -396,7 +454,10 @@ impl RamPlan<'_> {
             .build(max_addr)
             .await
             .context("failed to build guest memory")?;
-        let resize = manager.dynamic_ram().map(|_| RamResize::new(numa, driver));
+        let resize = match manager.dynamic_ram() {
+            Some(client) => Some(RamResize::new(numa, driver, client.watch_failure().await?)),
+            None => None,
+        };
         let ram_control = manager
             .dynamic_ram()
             .zip(resize.as_ref())
@@ -434,8 +495,23 @@ fn backing_request(
     Ok(backing)
 }
 
-pub(super) async fn reset(manager: &GuestMemoryManager) -> anyhow::Result<()> {
-    manager.reset_dynamic_ram().await.map_err(|error| {
+pub(super) async fn reset(
+    manager: &GuestMemoryManager,
+    resize: Option<&RamResize>,
+    windows: &[MemoryRangeWithNode],
+) -> anyhow::Result<()> {
+    let result = manager.reset_dynamic_ram().await;
+    // A busy reset may have cleared an earlier window. Synchronize every count
+    // while queues are stopped, even when the whole reset could not finish.
+    if !matches!(&result, Err(membacking::RamError::Failed(_)))
+        && let Some(resize) = resize
+    {
+        let client = manager
+            .dynamic_ram()
+            .context("RAM controller has no backing")?;
+        resize.reset_counts(client, windows).await?;
+    }
+    result.map_err(|error| {
         let context = if matches!(error, membacking::RamError::Failed(_)) {
             "dynamic RAM backing failed; recreate the VM"
         } else {
@@ -595,7 +671,8 @@ mod tests {
     ) {
         let block = RAM_PLUG_GRANULE;
         let numa = topology(vec![memory(block, Some(3 * block)), memory(block, None)]);
-        let resize = RamResize::new(&numa, &driver);
+        let (_failure, events) = mesh::channel();
+        let resize = RamResize::new(&numa, &driver, events);
         assert!(
             format!("{:#}", resize.validate_controllers().await.unwrap_err())
                 .contains("NUMA node 0 has RAM growth capacity but no explicit memory controller")
@@ -634,6 +711,8 @@ mod tests {
                             failure: None,
                         })
                     }
+                    RamTargetRequest::Reset(rpc) => rpc.complete(Ok(())),
+                    RamTargetRequest::Failed(cause) => panic!("unexpected failure: {cause}"),
                 }
             }
         });
@@ -655,6 +734,35 @@ mod tests {
         assert_eq!(nodes[1].plugged_bytes, Some(block));
         drop(device);
         assert!(resize.query().await.is_err());
+    }
+
+    #[async_test]
+    async fn owner_failure_reaches_idle_and_later_controllers(driver: pal_async::DefaultDriver) {
+        let block = RAM_PLUG_GRANULE;
+        let numa = topology(vec![memory(0, Some(block)), memory(0, Some(block))]);
+        let (failure, events) = mesh::channel();
+        let resize = RamResize::new(&numa, &driver, events);
+        let (target, mut recv) = mesh::channel();
+        resize
+            .sender
+            .call_failable(RamManagementRequest::Register, (0, target))
+            .await
+            .unwrap();
+        failure.send(mesh::error::RemoteError::new("RAM discard failed"));
+        let RamTargetRequest::Failed(cause) = recv.recv().await.unwrap() else {
+            panic!("expected owner failure");
+        };
+        assert!(cause.contains("RAM discard failed"));
+        let (target, mut recv) = mesh::channel();
+        resize
+            .sender
+            .call_failable(RamManagementRequest::Register, (1, target))
+            .await
+            .unwrap();
+        let RamTargetRequest::Failed(cause) = recv.recv().await.unwrap() else {
+            panic!("expected replayed owner failure");
+        };
+        assert!(cause.contains("RAM discard failed"));
     }
 
     #[async_test]
@@ -695,11 +803,15 @@ mod tests {
         let resolver = built.ram_control.as_ref().unwrap();
         let resize = built.resize.as_ref().unwrap();
         assert!(resize.validate_controllers().await.is_err());
+        let (first_target, mut first_recv) = mesh::channel();
+        let (second_target, mut second_recv) = mesh::channel();
         let first_control = resolver
             .resolve(
                 &ResourceResolver::new(),
                 NumaRamControlHandle { vnode: 0 },
-                target_input(),
+                RamControlInput {
+                    target: first_target,
+                },
             )
             .await
             .unwrap();
@@ -711,7 +823,9 @@ mod tests {
             .resolve(
                 &ResourceResolver::new(),
                 NumaRamControlHandle { vnode: 1 },
-                target_input(),
+                RamControlInput {
+                    target: second_target,
+                },
             )
             .await
             .unwrap();
@@ -737,7 +851,36 @@ mod tests {
             .unwrap();
         memory.write_plain(first.start(), &456u64).unwrap();
         memory.write_plain(second.start(), &789u64).unwrap();
-        reset(&built.manager).await.unwrap();
+        async fn acknowledge_reset(recv: &mut mesh::Receiver<RamTargetRequest>, expected: u64) {
+            let RamTargetRequest::Reset(rpc) = recv.recv().await.unwrap() else {
+                panic!("expected reset count");
+            };
+            let (size, response) = rpc.split();
+            assert_eq!(size, expected);
+            response.complete(Ok(()));
+        }
+        let held = memory
+            .lock_user_gpns(guestmem::AccessType::Read, &[first.start() / 4096])
+            .unwrap();
+        let (result, ()) = futures::join!(
+            reset(&built.manager, Some(resize), layout.hotplug_ram()),
+            async {
+                acknowledge_reset(&mut second_recv, 0).await;
+                acknowledge_reset(&mut first_recv, block).await;
+            }
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("busy"));
+        assert_eq!(first_control.control.plugged_size().await.unwrap(), block);
+        assert_eq!(second_control.control.plugged_size().await.unwrap(), 0);
+        drop(held);
+        let (result, ()) = futures::join!(
+            reset(&built.manager, Some(resize), layout.hotplug_ram()),
+            async {
+                acknowledge_reset(&mut second_recv, 0).await;
+                acknowledge_reset(&mut first_recv, 0).await;
+            }
+        );
+        result.unwrap();
         assert_eq!(memory.read_plain::<u64>(0).unwrap(), 123);
         assert_eq!(first_control.control.plugged_size().await.unwrap(), 0);
         assert_eq!(second_control.control.plugged_size().await.unwrap(), 0);
@@ -845,7 +988,8 @@ mod tests {
             .await
             .unwrap();
         let mut resolver = ResourceResolver::new();
-        let resize = RamResize::new(&topology(vec![memory(0, None); 4]), &driver);
+        let (_failure, events) = mesh::channel();
+        let resize = RamResize::new(&topology(vec![memory(0, None); 4]), &driver, events);
         let ram_resolver = NumaRamControlResolver {
             client: manager.dynamic_ram().unwrap().clone(),
             windows: vec![RamWindow {
@@ -864,7 +1008,9 @@ mod tests {
         assert_eq!(ram.control.size(), range.len());
         assert_eq!(ram.max_plugged_size, BLOCK);
         assert_eq!(ram.proximity_domain, Some(3));
-        let without_acpi_resize = RamResize::new(&topology(vec![memory(0, None); 4]), &driver);
+        let (_without_acpi_failure, events) = mesh::channel();
+        let without_acpi_resize =
+            RamResize::new(&topology(vec![memory(0, None); 4]), &driver, events);
         let without_acpi = NumaRamControlResolver {
             with_acpi: false,
             management: without_acpi_resize.sender.clone(),
