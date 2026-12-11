@@ -94,9 +94,9 @@ finished resizing; cancelling the RPC does not undo an accepted target.
 Request `Memory` from `PropertiesVM` and read its `memory` list to observe each
 node's startup, maximum, requested, and actually plugged byte counts. These
 are not host RSS or guest-OS onlined-memory measurements. Nodes are sampled
-separately, not as one atomic VM-wide snapshot. A terminal backing failure
-sets `failure` and leaves `plugged_bytes` absent rather than reporting a
-fabricated count. Query failures are returned as RPC errors.
+separately, not as one atomic VM-wide snapshot. Successful queries always
+return definite byte counts. Query failures are returned as RPC errors,
+not encoded as another memory state.
 
 Use the existing host inspection interface to change the target. Find the
 virtio-mem transport with `inspect -r` in the OpenVMM interactive console.

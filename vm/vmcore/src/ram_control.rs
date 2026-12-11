@@ -54,7 +54,7 @@ pub enum RamTargetRequest {
     /// Changes the dynamic target in bytes.
     Set(mesh::rpc::FailableRpc<u64, ()>),
     /// Samples target and backing state.
-    Query(mesh::rpc::Rpc<(), RamTargetState>),
+    Query(mesh::rpc::FailableRpc<(), RamTargetState>),
     /// Synchronizes the count after system reset, with guest execution stopped.
     /// Does not change the target or recover a terminal backing failure.
     Reset(mesh::rpc::FailableRpc<u64, ()>),
@@ -67,10 +67,8 @@ pub enum RamTargetRequest {
 pub struct RamTargetState {
     /// Host-accepted dynamic target in bytes.
     pub requested_size: u64,
-    /// Absent after a terminal RAM operation failure makes the count unreliable.
-    pub plugged_size: Option<u64>,
-    /// Terminal backing failure, if any.
-    pub failure: Option<String>,
+    /// Completed plugged byte count.
+    pub plugged_size: u64,
 }
 
 /// Runtime result of resolving a dynamic RAM resource.

@@ -246,8 +246,11 @@ async fn reads_and_management_queries_do_not_resample_the_owner(driver: DefaultD
     ] {
         worker.handle(&request).await.unwrap();
         assert_eq!(config_u64(&mut device, 40).await, expected);
-        let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
-        assert_eq!(state.plugged_size, Some(expected));
+        let state = target
+            .call_failable(RamTargetRequest::Query, ())
+            .await
+            .unwrap();
+        assert_eq!(state.plugged_size, expected);
         assert_eq!(memory.size.load(Ordering::Relaxed), expected);
     }
     assert_eq!(memory.samples.load(Ordering::Relaxed), 1);
@@ -261,9 +264,12 @@ async fn owner_failure_invalidates_idle_device_state(driver: DefaultDriver) {
     let (target, receiver) = mesh::channel();
     device.start_target_control(receiver);
     target.send(RamTargetRequest::Failed("another RAM window failed".into()));
-    let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
-    assert_eq!(state.plugged_size, None);
-    assert!(state.failure.unwrap().contains("another RAM window failed"));
+    let error = target
+        .call_failable(RamTargetRequest::Query, ())
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{:#}", anyhow::Error::new(error)).contains("another RAM window failed"));
     assert_eq!(config_u64(&mut device, 40).await, SIZE_BOUNDARY - BLOCK);
     assert!(
         target
@@ -300,11 +306,11 @@ async fn pending_transition_does_not_block_config_or_status_reads(driver: Defaul
     assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY - BLOCK);
     assert_eq!(
         target
-            .call(RamTargetRequest::Query, ())
+            .call_failable(RamTargetRequest::Query, ())
             .await
             .unwrap()
             .plugged_size,
-        Some(SIZE_BOUNDARY - BLOCK)
+        SIZE_BOUNDARY - BLOCK
     );
     release.send(());
     worker.await.unwrap();
@@ -544,10 +550,12 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
         .call_failable(RamTargetRequest::Set, BLOCK)
         .await
         .unwrap();
-    let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
+    let state = target
+        .call_failable(RamTargetRequest::Query, ())
+        .await
+        .unwrap();
     assert_eq!(state.requested_size, BLOCK);
-    assert_eq!(state.plugged_size, Some(0));
-    assert!(state.failure.is_none());
+    assert_eq!(state.plugged_size, 0);
     assert!(
         target
             .call_failable(RamTargetRequest::Set, 1)
@@ -556,7 +564,7 @@ async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
     );
     assert_eq!(
         target
-            .call(RamTargetRequest::Query, ())
+            .call_failable(RamTargetRequest::Query, ())
             .await
             .unwrap()
             .requested_size,
@@ -930,11 +938,11 @@ async fn inspect_control_resizes_a_running_queue_and_reports_owner_state(driver:
     assert_eq!(config_u64(&mut device, 40).await, 0);
     assert_eq!(
         target
-            .call(RamTargetRequest::Query, ())
+            .call_failable(RamTargetRequest::Query, ())
             .await
             .unwrap()
             .plugged_size,
-        Some(0)
+        0
     );
     let mut actual = inspect::inspect("memory/plugged_size", &mut device);
     actual.resolve().await;
@@ -1270,9 +1278,12 @@ async fn backing_failure_reports_error_and_preserves_last_config_snapshot(driver
     assert!(error.contains("recreate the VM"));
     assert!(error.contains("test backing failure"));
     use mesh::rpc::RpcSend;
-    let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
-    assert_eq!(state.plugged_size, None);
-    assert!(state.failure.unwrap().contains("test backing failure"));
+    let error = target
+        .call_failable(RamTargetRequest::Query, ())
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{:#}", anyhow::Error::new(error)).contains("test backing failure"));
     assert!(
         target
             .call_failable(RamTargetRequest::Reset, 0)

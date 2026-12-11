@@ -188,14 +188,16 @@ impl Device {
                     RamTargetRequest::Set(rpc) => rpc.handle_failable_sync(|size| {
                         set_target(memory.as_ref(), &mut config.policy.lock(), size)
                     }),
-                    RamTargetRequest::Query(rpc) => {
+                    RamTargetRequest::Query(rpc) => rpc.handle_failable_sync(|()| {
                         let policy = config.policy.lock();
-                        rpc.complete(RamTargetState {
+                        if let Some(cause) = &policy.failed {
+                            anyhow::bail!("virtio-mem backing failed; recreate the VM: {cause}");
+                        }
+                        Ok::<_, anyhow::Error>(RamTargetState {
                             requested_size: policy.requested_size,
-                            plugged_size: policy.failed.is_none().then_some(policy.plugged_size),
-                            failure: policy.failed.clone(),
-                        });
-                    }
+                            plugged_size: policy.plugged_size,
+                        })
+                    }),
                     RamTargetRequest::Reset(rpc) => rpc.handle_failable_sync(|size| {
                         let mut policy = config.policy.lock();
                         validate_target(memory.block_size(), policy.max_plugged_size, size)?;

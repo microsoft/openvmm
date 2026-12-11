@@ -142,14 +142,14 @@ impl RamResize {
                             for (vnode, (startup, maximum, endpoint)) in nodes.iter().enumerate() {
                                 let state = match endpoint {
                                     Some(endpoint) => {
-                                        let state = endpoint.call(RamTargetRequest::Query, ()).await?;
+                                        let state = endpoint.call_failable(RamTargetRequest::Query, ()).await
+                                            .with_context(|| format!("failed to query RAM for NUMA node {vnode}"))?;
                                         NodeMemoryState {
                                             node: vnode as u32,
                                             startup_bytes: *startup,
                                             maximum_bytes: *maximum,
                                             requested_bytes: startup + state.requested_size,
-                                            plugged_bytes: state.plugged_size.map(|size| startup + size),
-                                            failure: state.failure,
+                                            plugged_bytes: startup + state.plugged_size,
                                         }
                                     }
                                     None => {
@@ -159,8 +159,7 @@ impl RamResize {
                                         startup_bytes: *startup,
                                         maximum_bytes: *maximum,
                                         requested_bytes: *startup,
-                                        plugged_bytes: Some(*startup),
-                                        failure: None,
+                                        plugged_bytes: *startup,
                                         }
                                     },
                                 };
@@ -239,8 +238,7 @@ pub(super) fn fixed_memory_state(numa: &NumaTopology) -> Vec<NodeMemoryState> {
                 startup_bytes: size,
                 maximum_bytes: size,
                 requested_bytes: size,
-                plugged_bytes: Some(size),
-                failure: None,
+                plugged_bytes: size,
             }
         })
         .collect()
@@ -671,7 +669,7 @@ mod tests {
     ) {
         let block = RAM_PLUG_GRANULE;
         let numa = topology(vec![memory(block, Some(3 * block)), memory(block, None)]);
-        let (_failure, events) = mesh::channel();
+        let (failure, events) = mesh::channel();
         let resize = RamResize::new(&numa, &driver, events);
         assert!(
             format!("{:#}", resize.validate_controllers().await.unwrap_err())
@@ -692,8 +690,11 @@ mod tests {
                 .await
                 .is_err()
         );
+        let (notified, notice) = mesh::oneshot();
         let device = driver.spawn("test-target", async move {
             let mut requested = 0;
+            let mut failed = None::<String>;
+            let mut notified = Some(notified);
             while let Ok(request) = recv.recv().await {
                 match request {
                     RamTargetRequest::Set(rpc) => rpc.handle_failable_sync(|size| {
@@ -704,15 +705,20 @@ mod tests {
                         requested = size;
                         Ok::<_, anyhow::Error>(())
                     }),
-                    RamTargetRequest::Query(rpc) => {
-                        rpc.complete(vmcore::ram_control::RamTargetState {
+                    RamTargetRequest::Query(rpc) => rpc.handle_failable_sync(|()| {
+                        if let Some(cause) = &failed {
+                            anyhow::bail!("{cause}");
+                        }
+                        Ok::<_, anyhow::Error>(vmcore::ram_control::RamTargetState {
                             requested_size: requested,
-                            plugged_size: Some(0),
-                            failure: None,
+                            plugged_size: 0,
                         })
-                    }
+                    }),
                     RamTargetRequest::Reset(rpc) => rpc.complete(Ok(())),
-                    RamTargetRequest::Failed(cause) => panic!("unexpected failure: {cause}"),
+                    RamTargetRequest::Failed(cause) => {
+                        failed = Some(cause);
+                        notified.take().unwrap().send(());
+                    }
                 }
             }
         });
@@ -728,10 +734,15 @@ mod tests {
         }
         let nodes = resize.query().await.unwrap();
         assert_eq!(nodes[0].requested_bytes, 2 * block);
-        assert_eq!(nodes[0].plugged_bytes, Some(block));
+        assert_eq!(nodes[0].plugged_bytes, block);
         assert_eq!(nodes[0].maximum_bytes, 3 * block);
         assert_eq!(nodes[1].requested_bytes, block);
-        assert_eq!(nodes[1].plugged_bytes, Some(block));
+        assert_eq!(nodes[1].plugged_bytes, block);
+        failure.send(mesh::error::RemoteError::new("RAM owner failed"));
+        notice.await.unwrap();
+        let error = format!("{:#}", resize.query().await.unwrap_err());
+        assert!(error.contains("failed to query RAM for NUMA node 0"));
+        assert!(error.contains("RAM owner failed"));
         drop(device);
         assert!(resize.query().await.is_err());
     }
