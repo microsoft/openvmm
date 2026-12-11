@@ -57,13 +57,17 @@ use page_pool_alloc::PagePoolAllocator;
 use page_pool_alloc::PoolSource;
 use page_pool_alloc::TestMapper;
 use pal_async::DefaultDriver;
+use pal_async::DefaultPool;
 use pal_async::async_test;
+use pal_async::task::Spawn;
 use parking_lot::Mutex;
 use pci_core::msi::MsiConnection;
 use scsi_buffers::OwnedRequestBuffers;
 use sparse_mmap::MappableRef;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use test_with_tracing::test;
 use user_driver::DeviceBacking;
@@ -74,6 +78,7 @@ use user_driver_emulated_mock::DeviceTestMemory;
 use vmcore::save_restore::SaveRestore;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
+use vmcore::vm_task::thread::ThreadDriverBackend;
 use zerocopy::FromZeros;
 
 type TestDriver = NvmeDriver<NvmeTestEmulatedDevice<NvmeFaultController, PagePoolAllocator>>;
@@ -108,6 +113,11 @@ struct FixtureConfig {
     admin_fault: AdminQueueFaultConfig,
     /// PCI faults, active while `Fixture::admin_faults` is set.
     pci_fault: PciFaultConfig,
+    /// Run each of the emulated controller's I/O queues on its own thread.
+    threaded: bool,
+    /// While `io_drop` is set, delay each write completion by this much, so
+    /// that writes are still outstanding when a reset hits.
+    io_delay: Option<Duration>,
 }
 
 impl Default for FixtureConfig {
@@ -118,6 +128,8 @@ impl Default for FixtureConfig {
             cap_to: None,
             admin_fault: AdminQueueFaultConfig::new(),
             pci_fault: PciFaultConfig::new(),
+            threaded: false,
+            io_delay: None,
         }
     }
 }
@@ -212,13 +224,25 @@ async fn test_device(driver: &DefaultDriver, config: FixtureConfig) -> TestDevic
             IoQueueFaultBehavior::Drop(dropped_send.clone()),
         );
     }
+    if let Some(delay) = config.io_delay {
+        io_fault = io_fault.with_completion_queue_fault(
+            CommandMatchBuilder::new()
+                .match_cdw0_opcode(nvm::NvmOpcode::WRITE.0)
+                .build(),
+            IoQueueFaultBehavior::Delay(delay),
+        );
+    }
     let faults = FaultConfiguration::new(admin_faults.cell())
         .with_admin_queue_fault(config.admin_fault)
         .with_pci_fault(config.pci_fault)
         .with_io_queue_fault(io_fault)
         .with_async_event_fault(AsyncEventFaultConfig::new(async_events_recv));
 
-    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let driver_source = if config.threaded {
+        VmTaskDriverSource::new(ThreadDriverBackend::new(driver.clone()))
+    } else {
+        VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()))
+    };
     let msi_conn = MsiConnection::new();
     let controller = NvmeFaultController::new(
         &driver_source,
@@ -888,6 +912,123 @@ async fn test_reset_controller_does_not_stop(driver: DefaultDriver) {
         with_timeout(write).await,
         Err(RequestError::Gone(_))
     ));
+}
+
+/// Resets, both requested directly and by Persistent Internal Errors, while
+/// several threads issue I/O and the emulated controller runs each I/O queue
+/// on its own thread, so that completions race with the reset pausing and
+/// harvesting the queues. Every request succeeds, and every read returns the
+/// data last written.
+#[async_test]
+async fn test_reset_under_concurrent_io(driver: DefaultDriver) {
+    const CPUS: u32 = 4;
+    const ROUNDS: u64 = 3;
+    for round in 0..ROUNDS {
+        let mut f = fixture(
+            &driver,
+            FixtureConfig {
+                cpu_count: CPUS,
+                drop_opcodes: Vec::new(),
+                threaded: true,
+                // Without a delay, commands outstanding at a reset have
+                // mostly completed by the time the controller stops, and are
+                // harvested. With it, most are replayed.
+                io_delay: (round > 0).then_some(Duration::from_millis(2)),
+                ..Default::default()
+            },
+        )
+        .await;
+        f.io_drop.set(true).await;
+        let namespace = Arc::new(f.namespace);
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..CPUS)
+            .map(|cpu| {
+                let (thread, io_driver) = DefaultPool::spawn_on_thread(format!("io-{cpu}"));
+                let task = io_driver.spawn(
+                    "io",
+                    io_until_stopped(namespace.clone(), f.payload_mem.clone(), cpu, stop.clone()),
+                );
+                (thread, io_driver, task)
+            })
+            .collect();
+
+        let mut timer = pal_async::timer::PolledTimer::new(&driver);
+        for reset in 1..=reset_limits::BUDGET_RESETS as u64 {
+            timer.sleep(Duration::from_millis(20)).await;
+            if reset % 2 == 0 {
+                f.async_events
+                    .call(AsyncEventFault::Raise, persistent_internal_error().into())
+                    .await
+                    .unwrap();
+                until_reset_count(&driver, &f.nvme, reset).await;
+            } else {
+                with_timeout(f.nvme.reset_controller_for_test()).await;
+            }
+        }
+        timer.sleep(Duration::from_millis(20)).await;
+        stop.store(true, Ordering::Relaxed);
+
+        for (thread, io_driver, task) in workers {
+            let ios = with_timeout(task).await.unwrap();
+            assert!(ios > 0);
+            drop(io_driver);
+            thread.join().unwrap();
+        }
+        drop(namespace);
+        with_timeout(f.nvme.shutdown()).await;
+    }
+}
+
+/// Repeatedly writes a pattern unique to `cpu` and each write, of varying
+/// size, to a region of the disk used only by `cpu`, and reads it back.
+/// Returns the number of writes.
+async fn io_until_stopped(
+    namespace: Arc<NamespaceHandle>,
+    mem: GuestMemory,
+    cpu: u32,
+    stop: Arc<AtomicBool>,
+) -> Result<u64, String> {
+    // Up to four pages, so that PRP lists are in use when a reset hits.
+    const MAX_BLOCKS: u32 = 32;
+    const MAX_LEN: usize = MAX_BLOCKS as usize * 512;
+    let write_offset = u64::from(cpu) * 2 * MAX_LEN as u64;
+    let read_offset = write_offset + MAX_LEN as u64;
+    let mut n = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        let blocks = [1, 8, MAX_BLOCKS][n as usize % 3];
+        let len = blocks as usize * 512;
+        let lba = u64::from(cpu) * 1024 + (n % 16) * u64::from(MAX_BLOCKS);
+        let data: Vec<u8> = (0..len)
+            .map(|i| (i as u64 ^ n ^ (u64::from(cpu) << 8)) as u8)
+            .collect();
+        mem.write_at(write_offset, &data).unwrap();
+        let write_buf = OwnedRequestBuffers::linear(write_offset, len, true);
+        namespace
+            .write(
+                cpu,
+                lba,
+                blocks,
+                false,
+                &mem,
+                write_buf.buffer(&mem).range(),
+            )
+            .await
+            .map_err(|err| format!("cpu {cpu} write {n} failed: {err:?}"))?;
+
+        mem.fill_at(read_offset, 0, len).unwrap();
+        let read_buf = OwnedRequestBuffers::linear(read_offset, len, false);
+        namespace
+            .read(cpu, lba, blocks, &mem, read_buf.buffer(&mem).range())
+            .await
+            .map_err(|err| format!("cpu {cpu} read {n} failed: {err:?}"))?;
+        let mut read = vec![0; len];
+        mem.read_at(read_offset, &mut read).unwrap();
+        if read != data {
+            return Err(format!("cpu {cpu} read {n} returned the wrong data"));
+        }
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// A reset while the I/O completion queue has wrapped (its expected phase is
