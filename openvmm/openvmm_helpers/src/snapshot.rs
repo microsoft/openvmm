@@ -12,6 +12,7 @@ pub mod publish;
 pub mod restore;
 
 pub use publish::check_snapshot_destination;
+pub use publish::write_materialized_snapshot;
 pub use publish::write_snapshot;
 pub use restore::read_snapshot;
 

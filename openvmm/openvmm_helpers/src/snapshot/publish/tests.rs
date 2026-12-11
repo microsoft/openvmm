@@ -46,3 +46,22 @@ fn encoded_manifest_limit_is_inclusive_and_checked_before_creating_directories()
     assert!(err.to_string().contains("manifest.bin"), "{err:#}");
     assert!(!parent.exists());
 }
+
+#[test]
+fn materialized_snapshot_requires_complete_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let ram = dir.path().join("ram");
+    std::fs::write(&ram, [0; 16]).unwrap();
+    let mut manifest = test_manifest();
+    manifest.memory_size_bytes = 16;
+
+    let snap = dir.path().join("snap");
+    write_materialized_snapshot(&snap, &manifest, b"state", &ram).unwrap();
+    assert_eq!(std::fs::read(snap.join("memory.bin")).unwrap().len(), 16);
+
+    manifest.memory_size_bytes = 17;
+    let err = write_materialized_snapshot(&dir.path().join("snap2"), &manifest, b"state", &ram)
+        .unwrap_err();
+    assert!(err.to_string().contains("does not match manifest length"));
+    assert!(!dir.path().join("snap2").exists());
+}
