@@ -371,7 +371,10 @@ impl IoUringSubmit for AffinitizedThreadpool {
         &self,
         sqe: pal_async::io_uring::Entry,
     ) -> impl Future<Output = io::Result<i32>> + Send + '_ {
-        // SAFETY: caller guarantees the SQE references valid memory.
+        // SAFETY: the caller guarantees that the memory referenced by the SQE
+        // remains valid for the lifetime of the returned future, which is the
+        // same requirement as `IoInitiator::submit`'s, whose future is
+        // returned directly.
         unsafe { self.current_driver().initiator().submit(sqe) }
     }
 }
