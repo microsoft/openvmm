@@ -61,7 +61,14 @@ enum RamManagementRequest {
     ValidateControllers(FailableRpc<(), ()>),
     Resize(FailableRpc<(u32, u64), ()>),
     Query(FailableRpc<(), Vec<NodeMemoryState>>),
-    Reset(FailableRpc<Vec<(u32, u64, u64)>, ()>),
+    Reset(FailableRpc<Vec<RamResetCount>, ()>),
+}
+
+#[derive(MeshPayload)]
+struct RamResetCount {
+    node: u32,
+    window_bytes: u64,
+    total_bytes: u64,
 }
 
 enum NodeController {
@@ -107,16 +114,16 @@ impl NodeController {
         }
     }
 
-    async fn reset(&self, node: u32, dynamic: u64, total: u64) -> anyhow::Result<()> {
+    async fn reset(&self, count: RamResetCount) -> anyhow::Result<()> {
         match self {
             Self::Window(sender) => {
                 sender
-                    .call_failable(RamTargetRequest::Reset, dynamic)
+                    .call_failable(RamTargetRequest::Reset, count.window_bytes)
                     .await?
             }
             Self::Vm(sender) => {
                 sender
-                    .call_failable(RamNodeTargetRequest::Reset, (node, total))
+                    .call_failable(RamNodeTargetRequest::Reset, (count.node, count.total_bytes))
                     .await?
             }
         }
@@ -245,10 +252,11 @@ impl RamResize {
                     }
                     RamManagementRequest::Reset(rpc) => {
                         rpc.handle_failable(async |counts| {
-                            for (vnode, dynamic, total) in counts {
+                            for count in counts {
+                                let vnode = count.node;
                                 let (startup, maximum, endpoint) = nodes.get(vnode as usize).context("unknown NUMA node")?;
                                 if let Some(endpoint) = endpoint {
-                                    endpoint.reset(vnode, dynamic, total).await?;
+                                    endpoint.reset(count).await?;
                                 } else {
                                     anyhow::ensure!(startup == maximum, "NUMA node {vnode} has no memory controller during reset");
                                 }
@@ -303,10 +311,14 @@ impl RamResize {
                     .plugged_size(boot.range.start(), boot.range.len())
                     .await?;
             }
-            counts.push((window.vnode, size, total));
+            counts.push(RamResetCount {
+                node: window.vnode,
+                window_bytes: size,
+                total_bytes: total,
+            });
         }
         for boot in boot_ram {
-            if counts.iter().any(|(node, _, _)| *node == boot.vnode) {
+            if counts.iter().any(|count| count.node == boot.vnode) {
                 continue;
             }
             let mut total = 0;
@@ -315,7 +327,11 @@ impl RamResize {
                     .plugged_size(range.range.start(), range.range.len())
                     .await?;
             }
-            counts.push((boot.vnode, 0, total));
+            counts.push(RamResetCount {
+                node: boot.vnode,
+                window_bytes: 0,
+                total_bytes: total,
+            });
         }
         self.sender
             .call_failable(RamManagementRequest::Reset, counts)

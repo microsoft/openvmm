@@ -39,7 +39,12 @@ impl RamRangeControl for Backing {
     async fn plug(&self, address: u64, len: u64) -> Result<(), RamError> {
         let range = MemoryRange::new(address..address + len);
         self.calls.lock().push(("plug", range));
-        self.unplugged.lock().retain(|&old| !overlaps(old, range));
+        let mut unplugged = self.unplugged.lock();
+        *unplugged = unplugged
+            .iter()
+            .copied()
+            .flat_map(|old| memory_range::subtract_ranges([old], [range]))
+            .collect();
         Ok(())
     }
 
@@ -161,6 +166,26 @@ fn removal(transaction: u32, ranges: &[MemoryRange], more: bool) -> Vec<u8> {
 }
 
 #[async_test]
+async fn blocked_node_does_not_prevent_other_nodes_from_growing(driver: DefaultDriver) {
+    let (mut device, _backing, target) = device(driver);
+    // The guest requires 4 MiB fresh additions. Node 0's 2 MiB target cannot
+    // progress, but node 1 has a satisfiable target.
+    negotiate(&mut device, 0x42 | (2 << 2)).await;
+    for (node, size) in [(0, 5 * LARGE_PAGE), (1, 6 * LARGE_PAGE)] {
+        target
+            .call_failable(RamNodeTargetRequest::Set, (node, size))
+            .await
+            .unwrap();
+    }
+    device.prepare_next().await.unwrap();
+    let (_, body) = outbound(&mut device, HOT_ADD_REQUEST);
+    assert_eq!(
+        decode_range(u64::from_le_bytes(body.try_into().unwrap())).unwrap(),
+        MemoryRange::new(GROWTH * 2..GROWTH * 2 + 2 * LARGE_PAGE)
+    );
+}
+
+#[async_test]
 async fn boot_memory_shrink_then_regrow_uses_readd(driver: DefaultDriver) {
     let (mut device, backing, target) = device(driver);
     negotiate(&mut device, 0x42).await;
@@ -183,26 +208,39 @@ async fn boot_memory_shrink_then_regrow_uses_readd(driver: DefaultDriver) {
         .unwrap();
     assert_eq!(count.plugged_size, 4 * LARGE_PAGE);
     assert_eq!(backing.unplugged.lock().as_slice(), &[removed]);
-    target
-        .call_failable(RamNodeTargetRequest::Set, (0, 6 * LARGE_PAGE))
-        .await
-        .unwrap();
-    device.prepare_next().await.unwrap();
-    assert_eq!(backing.calls.lock().last().unwrap(), &("plug", removed));
-    let (transaction, body) = outbound(&mut device, UNBALLOON_REQUEST);
-    assert_eq!(body.len(), 16);
-    device
-        .receive_guest(&packet(UNBALLOON_RESPONSE, transaction, &[]))
-        .await
-        .unwrap();
-    assert_eq!(
+    for (count, address) in [(5, BOOT), (6, BOOT + LARGE_PAGE)] {
         target
-            .call_failable(RamNodeTargetRequest::Query, 0)
+            .call_failable(RamNodeTargetRequest::Set, (0, count * LARGE_PAGE))
             .await
-            .unwrap()
-            .plugged_size,
-        6 * LARGE_PAGE
-    );
+            .unwrap();
+        device.prepare_next().await.unwrap();
+        let range = MemoryRange::new(address..address + LARGE_PAGE);
+        assert_eq!(backing.calls.lock().last().unwrap(), &("plug", range));
+        let (transaction, body) = outbound(&mut device, UNBALLOON_REQUEST);
+        assert_eq!(body.len(), 16);
+        assert_eq!(
+            decode_range(u64::from_le_bytes(body[8..].try_into().unwrap())).unwrap(),
+            range
+        );
+        device
+            .receive_guest(&packet(UNBALLOON_RESPONSE, transaction, &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            target
+                .call_failable(RamNodeTargetRequest::Query, 0)
+                .await
+                .unwrap()
+                .plugged_size,
+            count * LARGE_PAGE
+        );
+        if count == 5 {
+            assert_eq!(
+                backing.unplugged.lock().as_slice(),
+                &[MemoryRange::new(BOOT + LARGE_PAGE..removed.end())]
+            );
+        }
+    }
     assert!(device.shared.lock().nodes[0].removed.is_empty());
 }
 
@@ -381,7 +419,7 @@ async fn replayed_guest_sequence_excess_counts_and_wrong_state_do_not_reclaim(
 }
 
 #[async_test]
-async fn busy_multipart_return_and_new_target_are_preserved(driver: DefaultDriver) {
+async fn busy_ranges_return_together_and_preserve_new_target(driver: DefaultDriver) {
     let (mut device, backing, target) = device(driver);
     negotiate(&mut device, 0x42).await;
     grow(&mut device, &target, 6 * LARGE_PAGE).await;
@@ -402,17 +440,25 @@ async fn busy_multipart_return_and_new_target_are_preserved(driver: DefaultDrive
         .receive_guest(&removal(transaction, &[a, b], false))
         .await
         .unwrap();
-    let (returned_transaction, body) = outbound(&mut device, UNBALLOON_REQUEST);
-    assert_eq!(u32::from_le_bytes(body[..4].try_into().unwrap()), 1);
+    // An acknowledgement cannot complete a return that has not been sent.
     assert!(
         device
-            .receive_guest(&packet(UNBALLOON_RESPONSE, returned_transaction, &[]))
+            .receive_guest(&packet(UNBALLOON_RESPONSE, 0, &[]))
             .await
             .is_err()
     );
-    let (last_transaction, body) = outbound(&mut device, UNBALLOON_REQUEST);
-    assert_eq!(last_transaction, returned_transaction);
+    let (returned_transaction, body) = outbound(&mut device, UNBALLOON_REQUEST);
     assert_eq!(u32::from_le_bytes(body[..4].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(body[4..8].try_into().unwrap()), 2);
+    assert_eq!(
+        decode_range(u64::from_le_bytes(body[8..16].try_into().unwrap())).unwrap(),
+        a
+    );
+    assert_eq!(
+        decode_range(u64::from_le_bytes(body[16..24].try_into().unwrap())).unwrap(),
+        b
+    );
+    assert!(backing.unplugged.lock().is_empty());
     device
         .receive_guest(&packet(UNBALLOON_RESPONSE, returned_transaction, &[]))
         .await

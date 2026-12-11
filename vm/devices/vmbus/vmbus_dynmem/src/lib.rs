@@ -101,14 +101,33 @@ enum Operation {
         returned: Vec<MemoryRange>,
         bytes: u64,
     },
-    Add {
+    HotAdd {
         node: usize,
         transaction: u32,
         range: MemoryRange,
-        fresh: bool,
-        retained: bool,
         target: u64,
     },
+    Readd {
+        node: usize,
+        transaction: u32,
+        range: MemoryRange,
+    },
+    Return {
+        node: usize,
+        transaction: u32,
+        bytes: u64,
+    },
+}
+
+impl Operation {
+    fn transaction(&self) -> u32 {
+        match self {
+            Self::Remove { transaction, .. }
+            | Self::HotAdd { transaction, .. }
+            | Self::Readd { transaction, .. }
+            | Self::Return { transaction, .. } => *transaction,
+        }
+    }
 }
 
 struct State {
@@ -253,11 +272,7 @@ impl State {
 
     fn fail(&mut self, error: impl std::fmt::Display) {
         if self.failed.is_none() {
-            let transaction = self.operation.as_ref().map(|operation| match operation {
-                Operation::Remove { transaction, .. } | Operation::Add { transaction, .. } => {
-                    *transaction
-                }
-            });
+            let transaction = self.operation.as_ref().map(Operation::transaction);
             tracelimit::error_ratelimited!(
                 error = %error,
                 negotiation = ?self.negotiation,
@@ -320,6 +335,7 @@ impl Device {
         let task = driver.simple().spawn("dynamic-memory-target", async move {
             while let Ok(request) = receiver.recv().await {
                 let mut state = state.lock();
+                let changed = !matches!(&request, RamNodeTargetRequest::Query(_));
                 match request {
                     RamNodeTargetRequest::Set(rpc) => rpc.handle_failable_sync(|(id, size)| {
                         state.check()?;
@@ -352,7 +368,9 @@ impl Device {
                         state.fail(error);
                     }
                 }
-                notify.send(());
+                if changed {
+                    notify.send(());
+                }
             }
         });
         Ok(Self {
@@ -376,75 +394,79 @@ impl Device {
                 return Ok(());
             }
             let now = Instant::now();
-            let Some(index) = state.nodes.iter().position(|node| {
-                !node.stalled
-                    && node.target != node.plugged
-                    && node.retry_at.is_none_or(|deadline| deadline <= now)
-            }) else {
-                return Ok(());
-            };
-            state.nodes[index].retry_at = None;
-            let transaction = state.next_transaction();
-            let node = &state.nodes[index];
-            if node.target < node.plugged {
-                let bytes = (node.plugged - node.target).min(BATCH);
-                let target = node.target;
-                tracing::debug!(
-                    node = node.topology.node,
-                    transaction,
-                    requested_bytes = bytes,
-                    target_bytes = target,
-                    plugged_bytes = node.plugged,
-                    "requesting NUMA-local large-page hot-remove"
-                );
-                let mut body = Vec::new();
-                body.extend(node.topology.node.to_le_bytes());
-                body.extend(((bytes >> 12) as u32).to_le_bytes());
-                body.extend(3u32.to_le_bytes()); // Required large pages and strict NUMA locality.
-                body.extend(0u32.to_le_bytes());
-                state.operation = Some(Operation::Remove {
-                    node: index,
-                    transaction,
-                    requested: bytes,
-                    target,
-                    returned: Vec::new(),
-                    bytes: 0,
-                });
-                state
-                    .outbound
-                    .push_back(packet(REMOVE_REQUEST, transaction, &body));
-                return Ok(());
-            }
-            let wanted = (node.target - node.plugged).min(BATCH);
-            let (range, fresh) = if let Some(&removed) = node.removed.first() {
-                (
-                    MemoryRange::new(removed.start()..removed.start() + wanted.min(removed.len())),
-                    false,
-                )
-            } else {
-                if node.hot_add_failed {
-                    state.nodes[index].stalled = true;
-                    return Ok(());
-                }
-                let Some(growth) = node.topology.growth_range else {
-                    state.nodes[index].stalled = true;
+            loop {
+                let Some(index) = state.nodes.iter().position(|node| {
+                    !node.stalled
+                        && node.target != node.plugged
+                        && node.retry_at.is_none_or(|deadline| deadline <= now)
+                }) else {
                     return Ok(());
                 };
-                let len = wanted.min(growth.end() - node.fresh_end);
-                let len = len / state.alignment * state.alignment;
-                if len == 0 || !node.fresh_end.is_multiple_of(state.alignment) {
-                    state.nodes[index].stalled = true;
+                state.nodes[index].retry_at = None;
+                let transaction = state.next_transaction();
+                let node = &state.nodes[index];
+                if node.target < node.plugged {
+                    let bytes = (node.plugged - node.target).min(BATCH);
+                    let target = node.target;
+                    tracing::debug!(
+                        node = node.topology.node,
+                        transaction,
+                        requested_bytes = bytes,
+                        target_bytes = target,
+                        plugged_bytes = node.plugged,
+                        "requesting NUMA-local large-page hot-remove"
+                    );
+                    let mut body = Vec::new();
+                    body.extend(node.topology.node.to_le_bytes());
+                    body.extend(((bytes >> 12) as u32).to_le_bytes());
+                    body.extend((REMOVE_QOS_LARGE | REMOVE_QOS_LOCAL).to_le_bytes());
+                    body.extend(0u32.to_le_bytes());
+                    state.operation = Some(Operation::Remove {
+                        node: index,
+                        transaction,
+                        requested: bytes,
+                        target,
+                        returned: Vec::new(),
+                        bytes: 0,
+                    });
+                    state
+                        .outbound
+                        .push_back(packet(REMOVE_REQUEST, transaction, &body));
                     return Ok(());
                 }
-                (MemoryRange::new(node.fresh_end..node.fresh_end + len), true)
-            };
-            if (range.end() - 1) >> 12 > state.maximum_page {
-                state.nodes[index].stalled = true;
-                return Ok(());
+                let wanted = (node.target - node.plugged).min(BATCH);
+                let (range, fresh) = if let Some(&removed) = node.removed.first() {
+                    (
+                        MemoryRange::new(
+                            removed.start()..removed.start() + wanted.min(removed.len()),
+                        ),
+                        false,
+                    )
+                } else {
+                    if node.hot_add_failed {
+                        state.nodes[index].stalled = true;
+                        continue;
+                    }
+                    let Some(growth) = node.topology.growth_range else {
+                        state.nodes[index].stalled = true;
+                        continue;
+                    };
+                    let len = wanted.min(growth.end() - node.fresh_end);
+                    let len = len / state.alignment * state.alignment;
+                    if len == 0 || !node.fresh_end.is_multiple_of(state.alignment) {
+                        state.nodes[index].stalled = true;
+                        continue;
+                    }
+                    (MemoryRange::new(node.fresh_end..node.fresh_end + len), true)
+                };
+                if (range.end() - 1) >> 12 > state.maximum_page {
+                    state.nodes[index].stalled = true;
+                    continue;
+                }
+                let target = node.target;
+                state.transition = true;
+                break (index, transaction, range, fresh, target);
             }
-            let target = node.target;
-            state.transition = true;
-            (index, transaction, range, fresh, target)
         };
         // Accepted owner work is deliberately outside any cancellation wrapper.
         let (node, transaction, range, fresh, target) = plan;
@@ -463,15 +485,29 @@ impl Device {
             state.backing_error(&error);
             return Err(error.into());
         }
-        state.operation = Some(Operation::Add {
-            node,
-            transaction,
-            range,
-            fresh,
-            retained: false,
-            target,
+        state.operation = Some(if fresh {
+            Operation::HotAdd {
+                node,
+                transaction,
+                range,
+                target,
+            }
+        } else {
+            Operation::Readd {
+                node,
+                transaction,
+                range,
+            }
         });
-        queue_add(&mut state, transaction, range, fresh);
+        if fresh {
+            state.outbound.push_back(packet(
+                HOT_ADD_REQUEST,
+                transaction,
+                &range_bits(range).to_le_bytes(),
+            ));
+        } else {
+            queue_readd(&mut state, transaction, &[range]);
+        }
         Ok(())
     }
 
@@ -544,7 +580,8 @@ impl Device {
                 if state.negotiation != Negotiation::Capabilities {
                     return Err(ProtocolError::UnexpectedMessage.into());
                 }
-                let accepted = caps & ((1 << 1) | (1 << 6)) == ((1 << 1) | (1 << 6));
+                let required = CAP_HOT_ADD | CAP_HOT_REMOVE;
+                let accepted = caps & required == required;
                 state.capabilities = caps;
                 state.alignment = alignment.max(LARGE_PAGE);
                 state.maximum_page = message.u64(16)?;
@@ -566,7 +603,12 @@ impl Device {
                 state.outbound.push_front(packet(
                     CAPABILITIES_RESPONSE,
                     message.transaction,
-                    &(if accepted { 7u64 } else { 0 }).to_le_bytes(),
+                    &(if accepted {
+                        CAPABILITIES_ACCEPTED | USE_HOT_REMOVE | SUPPRESS_PRESSURE_REPORTS
+                    } else {
+                        0
+                    })
+                    .to_le_bytes(),
                 ));
                 if !accepted {
                     state.fail(ProtocolError::Unsupported);
@@ -716,77 +758,97 @@ impl Device {
         // hot-remove mode's re-add operation, never legacy ballooning.
         if !busy.is_empty() {
             let transaction = state.next_transaction();
-            let first = busy.remove(0);
-            state.operation = Some(Operation::Add {
+            state.operation = Some(Operation::Return {
                 node,
                 transaction,
-                range: first,
-                fresh: false,
-                retained: true,
-                target,
+                bytes: busy.iter().map(|range| range.len()).sum(),
             });
-            queue_add(&mut state, transaction, first, false);
-            // Every range fits in the same bounded transaction. MorePages
-            // suppresses acknowledgement until the last packet.
-            if !busy.is_empty() {
-                if let Some(first) = state.outbound.back_mut() {
-                    first[8..12].copy_from_slice(&1u32.to_le_bytes());
-                }
-                let last = busy.len() - 1;
-                for (index, range) in busy.into_iter().enumerate() {
-                    queue_add(&mut state, transaction, range, false);
-                    if index != last {
-                        state.outbound.back_mut().unwrap()[8..12]
-                            .copy_from_slice(&1u32.to_le_bytes());
-                    }
-                }
-            }
+            // A removal batch has at most BATCH / LARGE_PAGE ranges, which
+            // fit in one re-add message even if every range is busy.
+            queue_readd(&mut state, transaction, &busy);
         }
         Ok(())
     }
 
     async fn add_response(&mut self, message: &Message<'_>) -> anyhow::Result<()> {
-        let (node, range, fresh, retained, target) = {
+        let operation = {
             let state = self.shared.lock();
-            let Some(Operation::Add {
-                node,
-                range,
-                fresh,
-                retained,
-                target,
-                ..
-            }) = state.operation
-            else {
+            if !state.outbound.is_empty() {
                 return Err(ProtocolError::UnexpectedMessage.into());
-            };
-            if message.kind
-                != if fresh {
-                    HOT_ADD_RESPONSE
-                } else {
-                    UNBALLOON_RESPONSE
+            }
+            state
+                .operation
+                .clone()
+                .ok_or(ProtocolError::UnexpectedMessage)?
+        };
+        match (operation, message.kind) {
+            (
+                Operation::HotAdd {
+                    node,
+                    range,
+                    target,
+                    ..
+                },
+                HOT_ADD_RESPONSE,
+            ) => {
+                self.hot_add_response(message, node, range, target).await?;
+            }
+            (Operation::Readd { node, range, .. }, UNBALLOON_RESPONSE) => {
+                message.exact(0)?;
+                let mut state = self.shared.lock();
+                let owner = &mut state.nodes[node];
+                let index = owner
+                    .removed
+                    .iter()
+                    .position(|&removed| contains(removed, range))
+                    .ok_or(ProtocolError::InvalidRanges)?;
+                let old = owner.removed.remove(index);
+                if range.end() < old.end() {
+                    owner.removed.push(MemoryRange::new(range.end()..old.end()));
                 }
-                || !state.outbound.is_empty()
-            {
-                return Err(ProtocolError::UnexpectedMessage.into());
+                owner.plugged += range.len();
+                tracing::debug!(
+                    node = owner.topology.node,
+                    transaction = message.transaction,
+                    address = range.start(),
+                    bytes = range.len(),
+                    plugged_bytes = owner.plugged,
+                    "completed re-addition of removed memory"
+                );
             }
-            (node, range, fresh, retained, target)
-        };
-        let accepted = if fresh {
-            message.exact(8)?;
-            let pages = u64::from(message.u32(0)?);
-            let result = message.u32(4)?;
-            if result > 1
-                || pages > range.len() >> 12
-                || (pages << 12) % LARGE_PAGE != 0
-                || (result == 0 && pages != 0)
-            {
-                return Err(ProtocolError::InvalidMessage.into());
+            (Operation::Return { node, bytes, .. }, UNBALLOON_RESPONSE) => {
+                message.exact(0)?;
+                tracing::debug!(
+                    node = self.shared.lock().nodes[node].topology.node,
+                    transaction = message.transaction,
+                    bytes,
+                    "returned busy memory to the guest"
+                );
             }
-            pages << 12
-        } else {
-            message.exact(0)?;
-            range.len()
-        };
+            _ => return Err(ProtocolError::UnexpectedMessage.into()),
+        }
+        self.shared.lock().operation = None;
+        Ok(())
+    }
+
+    async fn hot_add_response(
+        &mut self,
+        message: &Message<'_>,
+        node: usize,
+        range: MemoryRange,
+        target: u64,
+    ) -> anyhow::Result<()> {
+        message.exact(8)?;
+        let pages = u64::from(message.u32(0)?);
+        let result = message.u32(4)?;
+        if result > 1
+            || pages > range.len() >> 12
+            || (pages << 12) % LARGE_PAGE != 0
+            || (result == 0 && pages != 0)
+        {
+            return Err(ProtocolError::InvalidMessage.into());
+        }
+        let accepted = pages << 12;
         let mut pinned_tail = None;
         if accepted < range.len() {
             self.shared.lock().transition = true;
@@ -811,24 +873,10 @@ impl Device {
         }
         let mut state = self.shared.lock();
         let owner = &mut state.nodes[node];
-        if !retained {
-            owner.plugged += accepted;
-            if fresh {
-                owner.fresh_end += accepted;
-                owner.hot_add_failed = accepted < range.len();
-                owner.stalled = accepted < range.len() && owner.target == target;
-            } else {
-                let index = owner
-                    .removed
-                    .iter()
-                    .position(|&removed| contains(removed, range))
-                    .ok_or(ProtocolError::InvalidRanges)?;
-                let old = owner.removed.remove(index);
-                if range.end() < old.end() {
-                    owner.removed.push(MemoryRange::new(range.end()..old.end()));
-                }
-            }
-        }
+        owner.plugged += accepted;
+        owner.fresh_end += accepted;
+        owner.hot_add_failed = accepted < range.len();
+        owner.stalled = accepted < range.len() && owner.target == target;
         tracing::debug!(
             node = owner.topology.node,
             transaction = message.transaction,
@@ -836,42 +884,33 @@ impl Device {
             requested_bytes = range.len(),
             accepted_bytes = accepted,
             plugged_bytes = owner.plugged,
-            fresh,
-            retained,
-            "completed dynamic memory addition"
+            "completed fresh memory hot-add"
         );
         if let Some(tail) = pinned_tail {
             owner.retained.push(tail);
             state.fail("guest rejected hot-add memory whose backing is still pinned; reset or recreate the VM");
         }
-        state.operation = None;
         Ok(())
     }
 }
 
-fn queue_add(state: &mut State, transaction: u32, range: MemoryRange, fresh: bool) {
+fn queue_readd(state: &mut State, transaction: u32, ranges: &[MemoryRange]) {
+    assert!(!ranges.is_empty() && ranges.len() <= MAX_READD_RANGES);
     tracing::debug!(
         transaction,
-        address = range.start(),
-        bytes = range.len(),
-        fresh,
-        "queuing dynamic memory addition"
+        ranges = ranges.len(),
+        bytes = ranges.iter().map(|range| range.len()).sum::<u64>(),
+        "queuing re-addition of removed memory"
     );
     let mut body = Vec::new();
-    if !fresh {
-        body.extend(0u32.to_le_bytes());
-        body.extend(1u32.to_le_bytes());
+    body.extend(0u32.to_le_bytes());
+    body.extend((ranges.len() as u32).to_le_bytes());
+    for &range in ranges {
+        body.extend(range_bits(range).to_le_bytes());
     }
-    body.extend(range_bits(range).to_le_bytes());
-    state.outbound.push_back(packet(
-        if fresh {
-            HOT_ADD_REQUEST
-        } else {
-            UNBALLOON_REQUEST
-        },
-        transaction,
-        &body,
-    ));
+    state
+        .outbound
+        .push_back(packet(UNBALLOON_REQUEST, transaction, &body));
 }
 
 async fn wait_for_retry(timer: &mut PolledTimer, deadline: Option<Instant>) {
