@@ -3545,6 +3545,7 @@ mod tests {
             page_size: crate::system_page_size(),
             architecture: crate::GUEST_ARCH.into(),
             snapshot_id: Guid::new_random(),
+            ..Default::default()
         };
         let state = mesh::payload::encode(mesh::payload::message::ProtobufMessage::new(()));
         openvmm_helpers::snapshot::write_snapshot(&source_dir, &manifest, &state, &memory_path)
