@@ -3354,6 +3354,7 @@ dependencies = [
 name = "guestmem_core"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -3835,7 +3836,10 @@ name = "hyperv_ic_resources"
 version = "0.0.0"
 dependencies = [
  "mesh",
+ "test_with_tracing",
+ "thiserror 2.0.16",
  "vm_resource",
+ "widestring",
 ]
 
 [[package]]
@@ -6012,6 +6016,7 @@ name = "opentmk_decoder"
 version = "0.0.0"
 dependencies = [
  "bitfield-struct 0.11.0",
+ "thiserror 2.0.16",
  "zerocopy",
 ]
 
@@ -6047,6 +6052,7 @@ dependencies = [
  "opentmk_exec_packet",
  "postcard",
  "spin",
+ "thiserror 2.0.16",
  "uart_16550",
  "uefi",
  "zerocopy",
@@ -6404,6 +6410,7 @@ dependencies = [
  "pal_async",
  "sparse_mmap",
  "tempfile",
+ "test_with_tracing",
  "tracing",
  "vm_resource",
 ]
@@ -8210,6 +8217,7 @@ dependencies = [
  "minimal_rt_build",
  "sidecar_defs",
  "spin",
+ "thiserror 2.0.16",
  "uart_16550",
  "x86defs",
  "zerocopy",
@@ -8944,9 +8952,11 @@ dependencies = [
 name = "tmk_core"
 version = "0.0.0"
 dependencies = [
+ "aarch64defs",
  "arrayvec",
  "minimal_rt",
  "minimal_rt_build",
+ "thiserror 2.0.16",
  "tmk_protocol",
  "x86defs",
 ]

@@ -500,7 +500,6 @@ impl VmController {
         // Build manifest.
         let snapshot_id = Guid::new_random();
         let manifest = openvmm_helpers::snapshot::SnapshotManifest {
-            version: openvmm_helpers::snapshot::MANIFEST_VERSION,
             created_at: std::time::SystemTime::now().into(),
             openvmm_version: env!("CARGO_PKG_VERSION").to_string(),
             memory_size_bytes: self.memory,
@@ -508,6 +507,7 @@ impl VmController {
             page_size: crate::system_page_size(),
             architecture: crate::GUEST_ARCH.to_string(),
             snapshot_id,
+            ..Default::default()
         };
 
         // Write snapshot directory.
