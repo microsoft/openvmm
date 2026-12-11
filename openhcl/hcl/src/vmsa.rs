@@ -164,12 +164,14 @@ impl<T: DerefMut<Target = SevVmsa>> VmsaWrapper<'_, T> {
     /// Atomically test and set the guest busy bit in v_intr_cntrl.
     pub fn guest_busy_bit_test_and_set(&mut self) -> bool {
         const VINTR_GUEST_BUSYBIT_MASK: u64 = 1u64 << 63;
-        // SAFETY: `v_intr_cntrl` is in the per-VP per-VTL VMSA. The `&mut self`
-        // guarantees no other Rust reference to this field exists, and this code
-        // only runs on the owning VP's thread. The atomic is needed because the
-        // untrusted hypervisor's hardware may concurrently access this field via
-        // VMRUN on another physical CPU.
-        let prev = unsafe { &*(core::ptr::from_ref(&self.vmsa.v_intr_cntrl).cast::<AtomicU64>()) }
+        let v_intr_cntrl = (&raw mut self.vmsa.v_intr_cntrl).cast::<u64>();
+        // SAFETY: `v_intr_cntrl` is in the per-VP per-VTL VMSA, and the
+        // pointer is derived from the exclusive borrow of the VMSA held via
+        // `&mut self`, so no other Rust reference to this field exists. The
+        // field is a `u64` bitfield that is suitably aligned for `AtomicU64`.
+        // The atomic is needed because the untrusted hypervisor's hardware may
+        // concurrently access this field via VMRUN on another physical CPU.
+        let prev = unsafe { AtomicU64::from_ptr(v_intr_cntrl) }
             .fetch_or(VINTR_GUEST_BUSYBIT_MASK, Ordering::SeqCst);
         (prev & VINTR_GUEST_BUSYBIT_MASK) != 0
     }
@@ -426,5 +428,22 @@ mod tests {
         let xmm_val = ((nonce as u128) << 64) | nonce as u128;
         assert!(vmsa.rip == nonce);
         assert!(vmsa.xmm_registers[xmm_idx].as_u128() == xmm_val);
+    }
+
+    #[test]
+    fn test_guest_busy_bit_test_and_set() {
+        let mut vmsa: SevVmsa = FromZeros::new_zeroed();
+        vmsa.v_intr_cntrl = SevVirtualInterruptControl::new().with_tpr(5);
+        let bitmap = [0u8; 64];
+        let mut vmsa_wrapper = VmsaWrapper {
+            vmsa: &mut vmsa,
+            bitmap: &bitmap,
+        };
+
+        assert!(!vmsa_wrapper.guest_busy_bit_test_and_set());
+        assert!(vmsa_wrapper.guest_busy_bit_test_and_set());
+
+        let v_intr_cntrl = u64::from(vmsa.v_intr_cntrl);
+        assert_eq!(v_intr_cntrl, (1 << 63) | 5);
     }
 }
