@@ -11,6 +11,7 @@ use crate::RequestError;
 use crate::driver::reset_limits;
 use crate::queue_pair::AdminAerHandler;
 use crate::queue_pair::DrainAfterRestoreBuilder;
+use crate::queue_pair::MAX_CQ_ENTRIES;
 use crate::queue_pair::MAX_SQ_ENTRIES;
 use crate::queue_pair::NoOpAerHandler;
 use crate::queue_pair::QueuePair;
@@ -801,6 +802,82 @@ async fn test_reset_controller_does_not_stop(driver: DefaultDriver) {
         with_timeout(write).await,
         Err(RequestError::Gone(_))
     ));
+}
+
+/// A reset while the I/O completion queue has wrapped (its expected phase is
+/// 0) replays outstanding I/O, and the queue works afterwards, including
+/// after it wraps again over entries posted before the reset.
+#[async_test]
+async fn test_reset_with_wrapped_completion_queue(driver: DefaultDriver) {
+    const OUTSTANDING: u64 = 3;
+    let mut f = fixture(&driver, FixtureConfig::default()).await;
+    let write_buf = OwnedRequestBuffers::linear(0, 512, true);
+    let write_buf = write_buf.buffer(&f.payload_mem);
+    let read_buf = OwnedRequestBuffers::linear(4096, 512, true);
+    let read_buf = read_buf.buffer(&f.payload_mem);
+    let cq_len = u64::from(MAX_CQ_ENTRIES);
+
+    let read_many = async |f: &Fixture, n| {
+        for lba in 0..n {
+            with_timeout(
+                f.namespace
+                    .read(0, 1000 + lba, 1, &f.payload_mem, read_buf.range()),
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    read_many(&f, cq_len + 10).await;
+    assert!(
+        !io_cq_phase(&f.nvme).await,
+        "completion queue has not wrapped"
+    );
+
+    f.payload_mem.write_at(0, &[0x33; 512]).unwrap();
+    f.io_drop.set(true).await;
+    let mut writes = Box::pin(join_all((0..OUTSTANDING).map(|lba| {
+        f.namespace
+            .write(0, lba, 1, false, &f.payload_mem, write_buf.range())
+    })));
+    until_dropped(&mut writes, &mut f.dropped, OUTSTANDING as usize).await;
+    f.io_drop.set(false).await;
+
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    for r in with_timeout(writes).await {
+        r.unwrap();
+    }
+    assert!(io_cq_phase(&f.nvme).await, "completion queue was not reset");
+
+    // Wrap again, past the entries posted before the reset.
+    read_many(&f, cq_len + 10).await;
+    for lba in 0..OUTSTANDING {
+        f.payload_mem.write_at(4096, &[0; 512]).unwrap();
+        with_timeout(
+            f.namespace
+                .read(0, lba, 1, &f.payload_mem, read_buf.range()),
+        )
+        .await
+        .unwrap();
+        let mut data = [0; 512];
+        f.payload_mem.read_at(4096, &mut data).unwrap();
+        assert_eq!(data, [0x33; 512]);
+    }
+
+    f.nvme.shutdown().await;
+}
+
+/// Returns the expected phase of the first I/O queue's completion queue.
+async fn io_cq_phase(nvme: &TestDriver) -> bool {
+    let mut inspection = inspect::inspect("io/0/queue/cq/phase", nvme);
+    with_timeout(inspection.resolve()).await;
+    match inspection.results() {
+        inspect::Node::Value(inspect::Value {
+            kind: inspect::ValueKind::Bool(v),
+            ..
+        }) => v,
+        node => panic!("unexpected phase: {}", node.json()),
+    }
 }
 
 /// A controller that is slow at every step of a reset, though never slow
