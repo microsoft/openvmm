@@ -826,6 +826,11 @@ impl MapperTask {
             MappingBacking::File {
                 mappable,
                 file_offset,
+            }
+            | MappingBacking::Hugetlb {
+                mappable,
+                file_offset,
+                ..
             } => {
                 self.map_file(
                     &params,
@@ -890,6 +895,36 @@ impl MapperTask {
                     prefetch: _,
                 },
         } = params;
+        if matches!(params.backing, MappingBacking::Hugetlb { .. }) {
+            #[cfg(target_os = "linux")]
+            {
+                self.inner
+                    .mapping
+                    .map_file_no_reserve(
+                        range.start() as usize,
+                        range.len() as usize,
+                        mappable,
+                        file_offset,
+                        writable,
+                    )
+                    .map_err(|e| MappingError::new(range, e))?;
+                if let Some(node) = numa_node
+                    && let Err(error) = self.inner.mapping.mbind_at(
+                        range.start() as usize,
+                        range.len() as usize,
+                        node,
+                    )
+                {
+                    tracing::warn!(%range, error = &error as &dyn std::error::Error, "failed to bind hugetlb mapping to host NUMA node");
+                }
+                return Ok(());
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(MappingError::new(
+                range,
+                std::io::ErrorKind::Unsupported.into(),
+            ));
+        }
         // A deferred-protect range is mapped read-write (so the view has write
         // access and its pages can be raised back to read-write on the first
         // write fault) and then immediately protected down to read-only just

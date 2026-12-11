@@ -31,6 +31,11 @@ pub use sys::copy_on_write::new_mappable_from_file_copy_on_write;
 #[cfg(target_os = "linux")]
 pub use sys::discard_shared_memory;
 pub use sys::new_mappable_from_file;
+#[cfg(target_os = "linux")]
+pub use sys::{
+    HugepageAllocationError, alloc_shared_memory_hugetlb_sparse,
+    allocate_shared_memory_hugetlb_range,
+};
 
 use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicU8;

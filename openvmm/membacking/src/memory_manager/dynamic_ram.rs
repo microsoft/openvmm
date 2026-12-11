@@ -34,6 +34,7 @@ pub(crate) struct DynamicRam {
 pub(crate) struct RamPart<'a> {
     pub range: MemoryRange,
     pub backing: &'a MappingBacking,
+    pub numa_node: Option<u32>,
     pub state: &'a mut RamPlugState,
 }
 
@@ -164,6 +165,12 @@ impl DynamicRam {
                 if overlap.start() != cursor {
                     return Err(RamError::InvalidRange);
                 }
+                if let MappingBacking::Hugetlb { page_size, .. } = part.backing
+                    && (!overlap.start().is_multiple_of(*page_size)
+                        || !overlap.len().is_multiple_of(*page_size))
+                {
+                    return Err(RamError::InvalidRange);
+                }
                 cursor = overlap.end();
             }
         }
@@ -201,10 +208,13 @@ impl DynamicRam {
             return Err(RamError::WrongState);
         }
         let result = if plug {
-            mappings
-                .plug_dynamic_ram(range)
-                .await
-                .map_err(RamError::failed)
+            match Self::prepare(mappings, parts, range).await {
+                Ok(()) => mappings
+                    .plug_dynamic_ram(range)
+                    .await
+                    .map_err(RamError::failed),
+                Err(error) => Err(error),
+            }
         } else {
             Self::discard(mappings, parts, range).await
         };
@@ -236,23 +246,35 @@ impl DynamicRam {
             if overlap.is_empty() {
                 continue;
             }
-            match part.backing {
-                MappingBacking::File {
-                    mappable,
-                    file_offset,
-                } => mappable
-                    .discard(
-                        file_offset + (overlap.start() - part.range.start()),
-                        overlap.len(),
-                    )
-                    .map_err(anyhow::Error::from),
-                MappingBacking::Private => mappings.discard_private_ram(overlap).await,
-                MappingBacking::CopyOnWriteFile { .. } => {
-                    unreachable!("reclaim does not support COW")
-                }
+            part.discard(mappings, overlap)
+                .await
+                .with_context(|| format!("failed to discard RAM at {overlap}"))
+                .map_err(RamError::failed)?;
+        }
+        Ok(())
+    }
+
+    async fn prepare(
+        mappings: &MappingManagerClient,
+        parts: &[RamPart<'_>],
+        range: MemoryRange,
+    ) -> Result<(), RamError> {
+        let mut prepared: Vec<(&RamPart<'_>, MemoryRange)> = Vec::new();
+        for part in parts {
+            let overlap = part.range.intersection(&range);
+            if overlap.is_empty() || !matches!(part.backing, MappingBacking::Hugetlb { .. }) {
+                continue;
             }
-            .with_context(|| format!("failed to discard RAM at {overlap}"))
-            .map_err(RamError::failed)?;
+            if let Err(error) = part.prepare_hugetlb(overlap).await {
+                for (part, range) in prepared {
+                    part.discard(mappings, range)
+                        .await
+                        .with_context(|| format!("failed to roll back {range} after {error}"))
+                        .map_err(RamError::failed)?;
+                }
+                return Err(error);
+            }
+            prepared.push((part, overlap));
         }
         Ok(())
     }
@@ -286,6 +308,70 @@ impl DynamicRam {
             self.change(mappings, parts, range, Change::Plug).await?;
         }
         Ok(())
+    }
+}
+
+impl RamPart<'_> {
+    fn file_offset(&self, range: MemoryRange) -> u64 {
+        self.backing.file_offset() + (range.start() - self.range.start())
+    }
+
+    async fn discard(
+        &self,
+        mappings: &MappingManagerClient,
+        range: MemoryRange,
+    ) -> anyhow::Result<()> {
+        if let Some(file) = self.backing.mappable() {
+            file.discard(self.file_offset(range), range.len())?;
+            Ok(())
+        } else {
+            assert!(matches!(self.backing, MappingBacking::Private));
+            mappings.discard_private_ram(range).await
+        }
+    }
+
+    async fn prepare_hugetlb(&self, range: MemoryRange) -> Result<(), RamError> {
+        #[cfg(target_os = "linux")]
+        {
+            let file = self.backing.mappable().unwrap().clone();
+            let offset = self.file_offset(range);
+            let len = range.len();
+            let node = self.numa_node;
+            let alloc_file = file.clone();
+            let result = blocking::unblock(move || {
+                sparse_mmap::allocate_shared_memory_hugetlb_range(&alloc_file, offset, len, node)
+            })
+            .await;
+            match result {
+                Ok(()) => Ok(()),
+                Err(sparse_mmap::HugepageAllocationError::Allocation(error)) => {
+                    file.discard(offset, len)
+                        .with_context(|| {
+                            format!(
+                                "failed to roll back hugetlb allocation of {range} after {error}"
+                            )
+                        })
+                        .map_err(RamError::failed)?;
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::OutOfMemory
+                            | std::io::ErrorKind::StorageFull
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                    ) {
+                        Err(RamError::Busy)
+                    } else {
+                        Err(RamError::failed(error))
+                    }
+                }
+                Err(error) => Err(RamError::failed(error)),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (range, self.numa_node);
+            Err(RamError::failed(std::io::ErrorKind::Unsupported))
+        }
     }
 }
 
@@ -331,6 +417,45 @@ mod tests {
 
     const BLOCK: u64 = 2 * 1024 * 1024;
     const BASE: u64 = BLOCK;
+
+    #[pal_async::async_test]
+    #[ignore = "requires Linux 1 GiB hugetlb support and an empty 1 GiB pool"]
+    async fn hugetlb_capacity_does_not_reserve_pool_pages(_spawn: impl Spawn) {
+        let page = 1 << 30;
+        let range = MemoryRange::new(page..3 * page);
+        let manager = GuestMemoryBuilder::new()
+            .ram_reclaim(BLOCK, vec![range])
+            .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..BLOCK)]))
+            .add_backing(RamBackingRequest::new(vec![range]).hugepages(Some(page)))
+            .build(range.end())
+            .await
+            .unwrap();
+        let control = manager.dynamic_ram().unwrap();
+        let _secondary = manager
+            .mapping_manager
+            .client()
+            .new_uncached_eager_mapper()
+            .await
+            .unwrap();
+        let file = File::from(OwnedFd::from(
+            manager.guest_ram[1].mappable.clone().unwrap(),
+        ));
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+        assert!(matches!(
+            control.plug(page, BLOCK).await,
+            Err(RamError::InvalidRange)
+        ));
+        assert!(matches!(
+            control.plug(page, page).await,
+            Err(RamError::Busy)
+        ));
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+        assert_eq!(
+            control.state(range.start(), range.len()).await.unwrap(),
+            RamRangeState::Unplugged
+        );
+        manager.reset_dynamic_ram().await.unwrap();
+    }
 
     async fn build() -> (GuestMemoryManager, GuestMemory, DynamicRamClient) {
         build_with_private(false).await
@@ -782,6 +907,7 @@ mod tests {
         let mut parts = [RamPart {
             range,
             backing: &bad_file,
+            numa_node: None,
             state: &mut state,
         }];
         let mappings = manager.mapping_manager.client();

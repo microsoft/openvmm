@@ -83,6 +83,7 @@ struct RamBacking {
     transparent_hugepages: bool,
     /// Host NUMA node for this backing. `None` means OS default placement.
     host_numa_node: Option<u32>,
+    reclaim_hugepage_size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -487,10 +488,10 @@ impl GuestMemoryBuilder {
                 || self.pin_mappings
                 || backing_requests
                     .iter()
-                    .any(|r| r.hugepages || r.prefetch || r.existing_mappable.is_some())
+                    .any(|r| r.prefetch || r.existing_mappable.is_some())
             {
                 return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
-                    "RAM reclaim requires ordinary Linux RAM without prefetch, hugepages, aliases, permanent pins or existing backing"
+                    "VM-wide RAM reclaim requires Linux RAM without prefetch, aliases, permanent pins or existing backing"
                 )));
             }
             let ranges = backing_requests
@@ -571,6 +572,8 @@ impl GuestMemoryBuilder {
         let mut backings = Vec::with_capacity(num_backings);
         for (i, req) in backing_requests.into_iter().enumerate() {
             let size: u64 = req.ranges.iter().map(|r| r.len()).sum();
+            let reclaim_hugepage_size = (reclaim.is_some() && req.hugepages)
+                .then(|| req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE));
             if req.private_memory {
                 backings.push(RamBacking {
                     mappable: None,
@@ -579,6 +582,7 @@ impl GuestMemoryBuilder {
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
+                    reclaim_hugepage_size: None,
                 });
                 continue;
             }
@@ -599,26 +603,67 @@ impl GuestMemoryBuilder {
                     let hugepage_size =
                         validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
                     validate_hugepage_ram_alignment(size, &req.ranges, hugepage_size as u64)?;
-                    // TODO: on Windows, when this large-page (SEC_LARGE_PAGES)
-                    // section is later mapped into the guest VA, we should
-                    // really map it with MEM_LARGE_PAGES so the view itself
-                    // uses large pages. Released versions of Windows don't
-                    // support MEM_LARGE_PAGES together with the placeholder
-                    // reservations that sparse_mmap relies on, so we leave it
-                    // out for now.
-                    sparse_mmap::alloc_shared_memory_hugetlb(
-                        backing_size,
-                        &name,
-                        Some(hugepage_size),
-                        req.host_numa_node,
-                    )
-                    .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
-                        size: MemorySize(size),
-                        hugepage_size: MemorySize(hugepage_size as u64),
-                        page_count: backing_size / hugepage_size,
-                        error,
-                    })?
-                    .into()
+                    #[cfg(target_os = "linux")]
+                    let sparse = if let Some(reclaim) = &reclaim {
+                        let file = sparse_mmap::alloc_shared_memory_hugetlb_sparse(
+                            backing_size,
+                            &name,
+                            Some(hugepage_size),
+                        )
+                        .map_err(MemoryBuildError::AllocationFailed)?;
+                        let mut file_offset = 0;
+                        for &range in &req.ranges {
+                            for (run, plugged) in reclaim.initial_state(range).runs(range) {
+                                let offset = file_offset + run.start() - range.start();
+                                if !offset.is_multiple_of(hugepage_size as u64)
+                                    || !run.len().is_multiple_of(hugepage_size as u64)
+                                {
+                                    return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                                        "initial plug state splits a hugepage at {run}"
+                                    )));
+                                }
+                                if plugged {
+                                    sparse_mmap::allocate_shared_memory_hugetlb_range(
+                                        &file,
+                                        offset,
+                                        run.len(),
+                                        req.host_numa_node,
+                                    )
+                                    .map_err(|error| MemoryBuildError::DynamicRam(error.into()))?;
+                                }
+                            }
+                            file_offset += range.len();
+                        }
+                        Some(Mappable::from(file))
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let sparse: Option<Mappable> = None;
+                    if let Some(sparse) = sparse {
+                        sparse
+                    } else {
+                        // TODO: on Windows, when this large-page (SEC_LARGE_PAGES)
+                        // section is later mapped into the guest VA, we should
+                        // really map it with MEM_LARGE_PAGES so the view itself
+                        // uses large pages. Released versions of Windows don't
+                        // support MEM_LARGE_PAGES together with the placeholder
+                        // reservations that sparse_mmap relies on, so we leave it
+                        // out for now.
+                        sparse_mmap::alloc_shared_memory_hugetlb(
+                            backing_size,
+                            &name,
+                            Some(hugepage_size),
+                            req.host_numa_node,
+                        )
+                        .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
+                            size: MemorySize(size),
+                            hugepage_size: MemorySize(hugepage_size as u64),
+                            page_count: backing_size / hugepage_size,
+                            error,
+                        })?
+                        .into()
+                    }
                 } else {
                     sparse_mmap::alloc_shared_memory(backing_size, &name)
                         .map_err(MemoryBuildError::AllocationFailed)?
@@ -642,6 +687,7 @@ impl GuestMemoryBuilder {
                 // backings are already huge, so suppress THP there.
                 transparent_hugepages: req.transparent_hugepages && !req.hugepages,
                 host_numa_node: req.host_numa_node,
+                reclaim_hugepage_size,
             });
         }
 
@@ -725,6 +771,15 @@ impl GuestMemoryBuilder {
                     // this, an assigned device DMAing to private RAM would take
                     // IOMMU faults (silent DMA failure).
                     let backing_kind = match (&backing.mappable, backing.file_mapping_mode) {
+                        (Some(mappable), FileMappingMode::Shared)
+                            if backing.reclaim_hugepage_size.is_some() =>
+                        {
+                            MappingBacking::Hugetlb {
+                                mappable: mappable.clone(),
+                                file_offset,
+                                page_size: backing.reclaim_hugepage_size.unwrap(),
+                            }
+                        }
                         (Some(mappable), FileMappingMode::Shared) => MappingBacking::File {
                             mappable: mappable.clone(),
                             file_offset,

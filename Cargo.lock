@@ -4728,6 +4728,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bitvec",
+ "blocking",
  "futures",
  "getrandom 0.4.2",
  "guestmem",

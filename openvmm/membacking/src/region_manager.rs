@@ -368,6 +368,7 @@ impl RegionManagerTask {
                                     Some(RamPart {
                                         range: range_within(range, m.params.range_in_region),
                                         backing: &m.params.backing,
+                                        numa_node: m.params.policy.numa_node,
                                         state: m.ram.as_mut()?,
                                     })
                                 })
