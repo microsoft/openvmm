@@ -121,6 +121,15 @@ impl LxVolume {
         self.inner.is_sandbox()
     }
 
+    /// Returns whether this volume emulates `set-user-ID`/`set-group-ID`
+    /// clearing in multiple steps during `pwrite` and `set_attr`.
+    ///
+    /// When `true`, callers that allow concurrent writes and attribute updates
+    /// on the same file must serialize them externally.
+    pub fn emulates_kill_priv(&self) -> bool {
+        self.inner.emulates_kill_priv()
+    }
+
     /// Retrieves the attributes of a file. Symlinks are not followed.
     pub fn lstat(&self, path: impl AsRef<Path>) -> lx::Result<lx::Stat> {
         self.inner.lstat(path.as_ref()).map(|x| x.into())

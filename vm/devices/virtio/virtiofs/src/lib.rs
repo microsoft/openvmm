@@ -36,6 +36,7 @@ use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::time::Duration;
 
 // TODO: Make these configurable.
@@ -893,6 +894,11 @@ struct InodeMap {
     /// Maps a [`DedupKey`] to the registered inode and its FUSE node id, so
     /// repeated lookups of one host file share a single node id.
     inodes_by_key: HashMap<DedupKey, (Arc<VirtioFsInode>, u64)>,
+    /// Preserves the per-inode attribute lock across `FORGET` while open
+    /// handles still hold an `Arc<VirtioFsInode>`, so a subsequent `LOOKUP`
+    /// of the same backing file shares the same mutex. Remains empty on
+    /// volumes that do not emulate privilege clearing.
+    attr_locks_by_key: HashMap<DedupKey, Weak<parking_lot::Mutex<()>>>,
     /// When true, node 1 is synthetic and not stored in this map, so node IDs
     /// are allocated starting at 2 and `clear` does not preserve a real root.
     aggregate: bool,
@@ -908,6 +914,7 @@ impl InodeMap {
                 HandleMap::new()
             },
             inodes_by_key: HashMap::new(),
+            attr_locks_by_key: HashMap::new(),
             aggregate,
         }
     }
@@ -929,7 +936,7 @@ impl InodeMap {
     }
 
     /// Insert an inode into the map, returning its node ID.
-    pub fn insert(&mut self, inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
+    pub fn insert(&mut self, mut inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         // Reuse an existing node id for the same host file; see `DedupKey`
         // for how each volume type is keyed.
         match Self::dedup_entry(&mut self.inodes_by_key, &inode) {
@@ -942,6 +949,7 @@ impl InodeMap {
             }
             Entry::Vacant(entry) => {
                 // Inode not found, so insert it into both maps.
+                Self::attach_attr_lock(&mut self.attr_locks_by_key, entry.key(), &mut inode);
                 let inode = Arc::new(inode);
                 let node_id = self
                     .inodes_by_node_id
@@ -957,7 +965,7 @@ impl InodeMap {
     pub fn insert_reserved(
         &mut self,
         reservation: &HandleReservation,
-        inode: VirtioFsInode,
+        mut inode: VirtioFsInode,
     ) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         if !self.inodes_by_node_id.is_current(reservation) {
             return Err(lx::Error::ENOSPC);
@@ -972,6 +980,7 @@ impl InodeMap {
                 Ok((Arc::clone(existing), *existing_node_id))
             }
             Entry::Vacant(entry) => {
+                Self::attach_attr_lock(&mut self.attr_locks_by_key, entry.key(), &mut inode);
                 let inode = Arc::new(inode);
                 self.inodes_by_node_id
                     .insert_reserved(reservation, Arc::clone(&inode))
@@ -979,6 +988,21 @@ impl InodeMap {
                 entry.insert((Arc::clone(&inode), reservation.handle));
                 Ok((inode, reservation.handle))
             }
+        }
+    }
+
+    fn attach_attr_lock(
+        attr_locks_by_key: &mut HashMap<DedupKey, Weak<parking_lot::Mutex<()>>>,
+        key: &DedupKey,
+        inode: &mut VirtioFsInode,
+    ) {
+        let Some(lock) = inode.attr_lock() else {
+            return;
+        };
+        if let Some(existing) = attr_locks_by_key.get(key).and_then(Weak::upgrade) {
+            inode.set_attr_lock(existing);
+        } else {
+            attr_locks_by_key.insert(key.clone(), Arc::downgrade(lock));
         }
     }
 
@@ -1007,13 +1031,22 @@ impl InodeMap {
         let Some(inode) = self.inodes_by_node_id.remove(node_id) else {
             return;
         };
+        let key = inode.dedup_key();
         // Only drop the by-key entry if it still points at THIS node: on
         // path-keyed volumes the path may have been repointed to a newer inode
         // (via delete+recreate or `evict_dedup_key`), which must not be lost.
-        if let Entry::Occupied(entry) = self.inodes_by_key.entry(inode.dedup_key()) {
+        if let Entry::Occupied(entry) = self.inodes_by_key.entry(key.clone()) {
             if entry.get().1 == node_id {
                 entry.remove();
             }
+        }
+        drop(inode);
+        if self
+            .attr_locks_by_key
+            .get(&key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            self.attr_locks_by_key.remove(&key);
         }
     }
 
@@ -1026,6 +1059,8 @@ impl InodeMap {
 
     /// Clears the map, preserving the root inode.
     pub fn clear(&mut self) {
+        self.attr_locks_by_key
+            .retain(|_, weak| weak.strong_count() > 0);
         if self.aggregate {
             // Node 1 is synthetic and not stored here; drop everything and resume
             // allocating node IDs after the reserved root id.

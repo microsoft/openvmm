@@ -103,10 +103,11 @@ pub struct VirtioFsInode {
     pub(crate) volume: Arc<VirtioFsVolume>,
     path: RwLock<PathBuf>,
     /// Serializes writes and attribute updates on this inode across open
-    /// handles and hard-link aliases so multi-step metadata emulation (such as
-    /// Windows `FUSE_HANDLE_KILLPRIV` clearing `S_ISUID`/`S_ISGID` on write)
-    /// cannot race with concurrent `set_attr` calls.
-    attr_lock: Mutex<()>,
+    /// handles and hard-link aliases when the underlying volume emulates
+    /// `FUSE_HANDLE_KILLPRIV` in multiple steps. `None` when the host OS
+    /// handles privilege clearing atomically or metadata is disabled. Shared
+    /// via `Arc` so it survives `FORGET` while open handles remain.
+    attr_lock: Option<Arc<Mutex<()>>>,
     lookup_count: AtomicU64,
     inode_nr: lx::ino_t,
     file_type: lx::mode_t,
@@ -126,10 +127,13 @@ impl VirtioFsInode {
     /// Create a new inode for the specified path, with previously retrieved attributes.
     pub fn with_attr(volume: Arc<VirtioFsVolume>, path: PathBuf, stat: &lx::Stat) -> Self {
         let guest_inode_nr = volume.map_inode(stat.inode_nr);
+        let attr_lock = volume
+            .emulates_kill_priv()
+            .then(|| Arc::new(Mutex::new(())));
         Self {
             volume,
             path: RwLock::new(path),
-            attr_lock: Mutex::new(()),
+            attr_lock,
             lookup_count: AtomicU64::new(1),
             inode_nr: stat.inode_nr,
             file_type: stat.mode & lx::S_IFMT,
@@ -138,9 +142,21 @@ impl VirtioFsInode {
     }
 
     /// Acquires the per-inode lock that serializes writes and attribute
-    /// updates across open handles and hard-link aliases.
-    pub(crate) fn lock_attr(&self) -> MutexGuard<'_, ()> {
-        self.attr_lock.lock()
+    /// updates when the volume emulates privilege clearing in multiple steps.
+    pub(crate) fn lock_attr(&self) -> Option<MutexGuard<'_, ()>> {
+        self.attr_lock.as_deref().map(Mutex::lock)
+    }
+
+    /// Returns a reference to the shared per-inode attribute lock, if any.
+    pub(crate) fn attr_lock(&self) -> Option<&Arc<Mutex<()>>> {
+        self.attr_lock.as_ref()
+    }
+
+    /// Replaces the attribute lock with an existing lock for the same backing
+    /// file (used when a file is re-looked-up after `FORGET` while open
+    /// handles still exist).
+    pub(crate) fn set_attr_lock(&mut self, lock: Arc<Mutex<()>>) {
+        self.attr_lock = Some(lock);
     }
 
     /// Return the files inode number as reported by the underlying file system.

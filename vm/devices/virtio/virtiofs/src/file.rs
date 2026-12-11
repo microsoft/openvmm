@@ -335,4 +335,59 @@ mod tests {
             assert_eq!(m2 & lx::S_ISUID, 0);
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn attr_lock_survives_forget_while_handle_is_open() {
+        use fuse::protocol::FATTR_MODE;
+        use fuse::protocol::fuse_setattr_in;
+        use zerocopy::FromZeros;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut options = lxutil::LxVolumeOptions::new();
+        options.metadata(true);
+        let fs = VirtioFs::new(root.path(), Some(&options)).unwrap();
+        let root_inode = fs.get_inode(FUSE_ROOT_ID).unwrap();
+
+        std::fs::write(root.path().join("suid"), b"hello").unwrap();
+        let entry1 = fs.lookup_helper(&root_inode, "suid".as_ref()).unwrap();
+        let inode1 = fs.get_inode(entry1.nodeid).unwrap();
+        let file1 = Arc::clone(&inode1).open(lx::O_RDWR).unwrap();
+
+        // Drop the FUSE lookup reference while `file1` remains open, then
+        // re-lookup the same backing file to create a new `VirtioFsInode`.
+        fs.forget(entry1.nodeid, 1);
+        assert!(fs.get_inode(entry1.nodeid).is_err());
+
+        let entry2 = fs.lookup_helper(&root_inode, "suid".as_ref()).unwrap();
+        let inode2 = fs.get_inode(entry2.nodeid).unwrap();
+        assert!(
+            Arc::ptr_eq(inode1.attr_lock().unwrap(), inode2.attr_lock().unwrap()),
+            "re-looked-up inode must share attr_lock with open handle"
+        );
+
+        let mode_attr = |mode: u32| {
+            let mut arg = fuse_setattr_in::new_zeroed();
+            arg.valid = FATTR_MODE;
+            arg.mode = mode;
+            arg
+        };
+
+        for _ in 0..100 {
+            file1.set_attr(&mode_attr(lx::S_IFREG | 0o4755), 0).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    file1.write(b"x", 0, 1000).unwrap();
+                });
+                s.spawn(|| {
+                    barrier.wait();
+                    inode2.set_attr(&mode_attr(lx::S_IFREG | 0o640), 0).unwrap();
+                });
+            });
+            let mode = file1.get_attr().unwrap().mode & 0o7777;
+            assert_eq!(mode, 0o640);
+        }
+    }
 }

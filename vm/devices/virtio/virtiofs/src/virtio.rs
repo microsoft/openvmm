@@ -12,6 +12,8 @@ use pal_async::wait::PolledWait;
 use std::io;
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 use task_control::AsyncRun;
 use task_control::Cancelled;
 use task_control::StopTask;
@@ -46,6 +48,10 @@ const DEFAULT_NUM_REQUEST_QUEUES: u32 = 2;
 /// hash-based queue selection has diminishing returns, and each extra queue
 /// costs a guest MSI-X vector plus a kernel worker thread.
 const MAX_REQUEST_QUEUES: u32 = 8;
+
+/// Static busy-poll duration before arming guest->host kick notifications and
+/// sleeping.
+const POLL_DURATION: Duration = Duration::from_micros(100);
 
 /// PCI configuration space values for virtio-fs devices.
 #[repr(C)]
@@ -277,8 +283,10 @@ impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
         stop: &mut StopTask<'_>,
         state: &mut VirtioFsQueue,
     ) -> Result<(), Cancelled> {
+        let check = stop.check_handle()?;
         loop {
-            let work = stop.until_stopped(state.queue.next()).await?;
+            check.check()?;
+            let work = next_work(stop, &check, &mut state.queue).await?;
             let Some(work) = work else { break };
             match work {
                 Ok(work) => {
@@ -296,6 +304,32 @@ impl AsyncRun<VirtioFsQueue> for VirtioFsWorker {
         }
         Ok(())
     }
+}
+
+async fn next_work(
+    stop: &mut StopTask<'_>,
+    check: &task_control::StopCheck<'_>,
+    queue: &mut VirtioQueue,
+) -> Result<Option<io::Result<VirtioQueueCallbackWork>>, Cancelled> {
+    if let Some(work) = queue.try_next().transpose() {
+        return Ok(Some(work));
+    }
+
+    // Briefly poll the ring without arming guest->host kicks so bursts on
+    // dedicated queue workers don't bounce into epoll_wait/IOCP on every op.
+    let deadline = Instant::now() + POLL_DURATION;
+    loop {
+        check.check()?;
+        if let Some(work) = queue.try_next().transpose() {
+            return Ok(Some(work));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+
+    stop.until_stopped(queue.next()).await
 }
 
 fn process_virtiofs_request(
