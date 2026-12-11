@@ -48,6 +48,27 @@ use vmcore::ram_control::ResolvedRamGroupControl;
 use vmcore::vm_task::VmTaskDriverSource;
 
 const REMOVE_RETRY_DELAY: Duration = Duration::from_secs(1);
+const LARGE_PAGE: u64 = 2 * 1024 * 1024;
+const BATCH: u64 = 128 * 1024 * 1024;
+const _: () = assert!(BATCH / LARGE_PAGE <= MAX_READD_RANGES as u64);
+
+#[derive(Debug, thiserror::Error)]
+enum DeviceError {
+    #[error("unexpected dynamic memory message or transaction")]
+    UnexpectedMessage,
+    #[error("guest returned invalid, overlapping, nonlocal, or excessive memory ranges")]
+    InvalidRanges,
+    #[error("guest does not support balloon-free dynamic memory 2.0")]
+    Unsupported,
+}
+
+fn decode_range(range: PageRange) -> anyhow::Result<MemoryRange> {
+    let range = MemoryRange::try_from(range)?;
+    if !range.start().is_multiple_of(LARGE_PAGE) || !range.len().is_multiple_of(LARGE_PAGE) {
+        return Err(DeviceError::InvalidRanges.into());
+    }
+    Ok(range)
+}
 
 struct Node {
     topology: RamNode,
@@ -66,7 +87,7 @@ impl Node {
         self.topology
             .boot_ranges
             .iter()
-            .any(|&boot| contains(boot, range))
+            .any(|boot| boot.contains(&range))
             || self.topology.growth_range.is_some_and(|growth| {
                 growth.start() <= range.start() && range.end() <= self.fresh_end
             })
@@ -139,7 +160,7 @@ struct State {
     transaction: u32,
     guest_transaction: Option<u32>,
     operation: Option<Operation>,
-    outbound: VecDeque<Vec<u8>>,
+    outbound: VecDeque<OutgoingMessage>,
     transition: bool,
     failed: Option<String>,
     backing_failed: bool,
@@ -183,8 +204,8 @@ impl State {
                     !range.is_empty()
                         && range.start().is_multiple_of(LARGE_PAGE)
                         && range.len().is_multiple_of(LARGE_PAGE)
-                        && range.end() <= (1 << 52)
-                        && !all_ranges.iter().any(|&other| overlaps(range, other)),
+                        && range.end() <= MAX_ADDRESS
+                        && !all_ranges.iter().any(|other| range.overlaps(other)),
                     "invalid or overlapping dynamic memory topology"
                 );
                 all_ranges.push(range);
@@ -416,11 +437,13 @@ impl Device {
                         plugged_bytes = node.plugged,
                         "requesting NUMA-local large-page hot-remove"
                     );
-                    let mut body = Vec::new();
-                    body.extend(node.topology.node.to_le_bytes());
-                    body.extend(((bytes >> 12) as u32).to_le_bytes());
-                    body.extend((REMOVE_QOS_LARGE | REMOVE_QOS_LOCAL).to_le_bytes());
-                    body.extend(0u32.to_le_bytes());
+                    let request = RemoveRequest {
+                        virtual_node: node.topology.node,
+                        page_count: (bytes / PAGE_SIZE) as u32,
+                        qos: RemoveQos::new().with_large(true).with_local(true),
+                        reserved: 0,
+                    }
+                    .encode(transaction)?;
                     state.operation = Some(Operation::Remove {
                         node: index,
                         transaction,
@@ -429,9 +452,7 @@ impl Device {
                         returned: Vec::new(),
                         bytes: 0,
                     });
-                    state
-                        .outbound
-                        .push_back(packet(REMOVE_REQUEST, transaction, &body));
+                    state.outbound.push_back(request);
                     return Ok(());
                 }
                 let wanted = (node.target - node.plugged).min(BATCH);
@@ -459,7 +480,7 @@ impl Device {
                     }
                     (MemoryRange::new(node.fresh_end..node.fresh_end + len), true)
                 };
-                if (range.end() - 1) >> 12 > state.maximum_page {
+                if (range.end() - 1) / PAGE_SIZE > state.maximum_page {
                     state.nodes[index].stalled = true;
                     continue;
                 }
@@ -500,13 +521,14 @@ impl Device {
             }
         });
         if fresh {
-            state.outbound.push_back(packet(
-                HOT_ADD_REQUEST,
-                transaction,
-                &range_bits(range).to_le_bytes(),
-            ));
+            state.outbound.push_back(
+                HotAddRequest {
+                    range: range.try_into()?,
+                }
+                .encode(transaction)?,
+            );
         } else {
-            queue_readd(&mut state, transaction, &[range]);
+            queue_readd(&mut state, transaction, &[range])?;
         }
         Ok(())
     }
@@ -522,38 +544,38 @@ impl Device {
             .lock()
             .guest_transaction
             .is_some_and(|previous| {
-                let advance = message.transaction.wrapping_sub(previous);
+                let advance = message.header.transaction.wrapping_sub(previous);
                 advance == 0 || advance >= (1 << 31)
             })
         {
-            return Err(ProtocolError::UnexpectedMessage.into());
+            return Err(DeviceError::UnexpectedMessage.into());
         }
-        if message.kind != STATUS_REPORT {
+        if message.header.message_type != MessageType::STATUS_REPORT {
             tracing::debug!(
-                message_type = message.kind,
-                transaction = message.transaction,
+                message_type = ?message.header.message_type,
+                transaction = message.header.transaction,
                 message_size = bytes.len(),
                 "received dynamic memory message"
             );
         }
         if matches!(
-            message.kind,
-            STATUS_REPORT | REMOVE_RESPONSE | HOT_ADD_RESPONSE | UNBALLOON_RESPONSE
+            message.header.message_type,
+            MessageType::STATUS_REPORT
+                | MessageType::REMOVE_RESPONSE
+                | MessageType::HOT_ADD_RESPONSE
+                | MessageType::UNBALLOON_RESPONSE
         ) && self.shared.lock().negotiation != Negotiation::Ready
         {
-            return Err(ProtocolError::UnexpectedMessage.into());
+            return Err(DeviceError::UnexpectedMessage.into());
         }
-        match message.kind {
-            VERSION_REQUEST => {
-                message.exact(8)?;
-                let version = message.u32(0)?;
-                let accepted = version == VERSION;
-                if message.u32(4)? & !1 != 0 {
-                    return Err(ProtocolError::InvalidMessage.into());
-                }
+        match message.header.message_type {
+            MessageType::VERSION_REQUEST => {
+                let request = message.read::<VersionRequest>()?;
+                let version = request.version;
+                let accepted = version == VERSION_2_0;
                 let mut state = self.shared.lock();
                 if state.negotiation != Negotiation::Version {
-                    return Err(ProtocolError::UnexpectedMessage.into());
+                    return Err(DeviceError::UnexpectedMessage.into());
                 }
                 state.negotiation = if accepted {
                     Negotiation::Capabilities
@@ -563,84 +585,82 @@ impl Device {
                 tracelimit::info_ratelimited!(
                     version,
                     accepted,
-                    transaction = message.transaction,
+                    transaction = message.header.transaction,
                     "negotiating dynamic memory protocol"
                 );
-                state.outbound.push_front(packet(
-                    VERSION_RESPONSE,
-                    message.transaction,
-                    &u64::from(accepted).to_le_bytes(),
-                ));
+                state.outbound.push_front(
+                    VersionResponse {
+                        flags: VersionResponseFlags::new().with_accepted(accepted),
+                    }
+                    .encode(message.header.transaction)?,
+                );
             }
-            CAPABILITIES_REPORT => {
-                message.exact(24)?;
-                let caps = message.u64(0)?;
-                let alignment = (1024 * 1024u64) << ((caps >> 2) & 15);
+            MessageType::CAPABILITIES_REPORT => {
+                let report = message.read::<CapabilitiesReport>()?;
+                let caps = report.capabilities;
+                let alignment = caps.hot_add_alignment();
                 let mut state = self.shared.lock();
                 if state.negotiation != Negotiation::Capabilities {
-                    return Err(ProtocolError::UnexpectedMessage.into());
+                    return Err(DeviceError::UnexpectedMessage.into());
                 }
-                let required = CAP_HOT_ADD | CAP_HOT_REMOVE;
-                let accepted = caps & required == required;
-                state.capabilities = caps;
+                let accepted = caps.hot_add() && caps.hot_remove();
+                state.capabilities = caps.into();
                 state.alignment = alignment.max(LARGE_PAGE);
-                state.maximum_page = message.u64(16)?;
+                state.maximum_page = report.maximum_page_number;
                 state.negotiation = if accepted {
                     Negotiation::Ready
                 } else {
                     Negotiation::Rejected
                 };
                 tracelimit::info_ratelimited!(
-                    capabilities = caps,
+                    capabilities = u64::from(caps),
                     accepted,
                     hot_remove = accepted,
                     hot_add_alignment = state.alignment,
                     maximum_page = state.maximum_page,
-                    transaction = message.transaction,
+                    transaction = message.header.transaction,
                     "negotiated dynamic memory capabilities"
                 );
                 // HotRemove is mandatory; pressure reporting is not needed.
-                state.outbound.push_front(packet(
-                    CAPABILITIES_RESPONSE,
-                    message.transaction,
-                    &(if accepted {
-                        CAPABILITIES_ACCEPTED | USE_HOT_REMOVE | SUPPRESS_PRESSURE_REPORTS
-                    } else {
-                        0
-                    })
-                    .to_le_bytes(),
-                ));
+                state.outbound.push_front(
+                    CapabilitiesResponse {
+                        flags: CapabilitiesResponseFlags::new()
+                            .with_accepted(accepted)
+                            .with_hot_remove(accepted)
+                            .with_suppress_pressure_reports(accepted),
+                    }
+                    .encode(message.header.transaction)?,
+                );
                 if !accepted {
-                    state.fail(ProtocolError::Unsupported);
+                    state.fail(DeviceError::Unsupported);
                 }
             }
-            STATUS_REPORT => {
+            MessageType::STATUS_REPORT => {
                 // Pressure does not alter the management-authoritative target.
-                message.exact(40)?;
+                message.read::<StatusReport>()?;
             }
-            REMOVE_RESPONSE => self.remove_response(&message).await?,
-            HOT_ADD_RESPONSE | UNBALLOON_RESPONSE => self.add_response(&message).await?,
-            _ => return Err(ProtocolError::UnexpectedMessage.into()),
+            MessageType::REMOVE_RESPONSE => self.remove_response(&message).await?,
+            MessageType::HOT_ADD_RESPONSE | MessageType::UNBALLOON_RESPONSE => {
+                self.add_response(&message).await?
+            }
+            _ => return Err(DeviceError::UnexpectedMessage.into()),
         }
-        self.shared.lock().guest_transaction = Some(message.transaction);
+        self.shared.lock().guest_transaction = Some(message.header.transaction);
         Ok(())
     }
 
     async fn remove_response(&mut self, message: &Message<'_>) -> anyhow::Result<()> {
-        let result = message.u32(0)?;
-        let count = message.u32(4)? as usize;
-        let more = message.u64(8)?;
-        if more > 1 || count != (message.body.len() - 16) / 8 {
-            return Err(ProtocolError::InvalidMessage.into());
-        }
-        let mut ranges = Vec::with_capacity(count);
-        for index in 0..count {
-            ranges.push(decode_range(message.u64(16 + index * 8)?)?);
-        }
+        let response = message.read_ranges::<RemoveResponse>()?;
+        let more = response.message.flags.more_pages();
+        let ranges = response
+            .ranges
+            .into_iter()
+            .map(decode_range)
+            .collect::<Result<Vec<_>, _>>()?;
         {
             let mut state = self.shared.lock();
             if !state.outbound.is_empty() {
-                return Err(ProtocolError::UnexpectedMessage.into());
+                return Err(DeviceError::UnexpectedMessage.into());
             }
             let Some(Operation::Remove {
                 node,
@@ -650,17 +670,14 @@ impl Device {
                 ..
             }) = state.operation.as_ref()
             else {
-                return Err(ProtocolError::UnexpectedMessage.into());
+                return Err(DeviceError::UnexpectedMessage.into());
             };
-            if result != 0 && (count != 0 || more != 0) {
-                return Err(ProtocolError::UnexpectedMessage.into());
-            }
             let owner = &state.nodes[*node];
             let mut total = *bytes;
             for (index, &range) in ranges.iter().enumerate() {
                 total = total
                     .checked_add(range.len())
-                    .ok_or(ProtocolError::InvalidRanges)?;
+                    .ok_or(DeviceError::InvalidRanges)?;
                 if total > *requested
                     || !owner.owns(range)
                     || owner
@@ -668,31 +685,29 @@ impl Device {
                         .iter()
                         .chain(returned.iter())
                         .chain(ranges[..index].iter())
-                        .any(|&other| overlaps(range, other))
+                        .any(|other| range.overlaps(other))
                 {
-                    return Err(ProtocolError::InvalidRanges.into());
+                    return Err(DeviceError::InvalidRanges.into());
                 }
-            }
-            if more != 0 && count == 0 {
-                return Err(ProtocolError::InvalidRanges.into());
             }
             if let Some(Operation::Remove {
                 returned, bytes, ..
             }) = &mut state.operation
             {
                 *bytes = total;
+                let count = ranges.len();
                 returned.extend(ranges);
                 tracing::debug!(
-                    transaction = message.transaction,
-                    result,
+                    transaction = message.header.transaction,
+                    result = ?response.message.result,
                     fragment_ranges = count,
                     total_ranges = returned.len(),
                     total_bytes = total,
-                    more = more != 0,
+                    more,
                     "validated dynamic memory removal response fragment"
                 );
             }
-            if more != 0 {
+            if more {
                 return Ok(());
             }
             state.transition = true;
@@ -719,7 +734,7 @@ impl Device {
                     self.shared.lock().backing_error(&error);
                     return Err(error.into());
                 }
-                return Err(ProtocolError::InvalidRanges.into());
+                return Err(DeviceError::InvalidRanges.into());
             }
         }
         for range in returned {
@@ -746,7 +761,7 @@ impl Device {
         }
         tracing::debug!(
             node = state.nodes[node].topology.node,
-            transaction = message.transaction,
+            transaction = message.header.transaction,
             requested_bytes = requested,
             returned_bytes = bytes,
             busy_bytes = busy.iter().map(|range| range.len()).sum::<u64>(),
@@ -765,7 +780,7 @@ impl Device {
             });
             // A removal batch has at most BATCH / LARGE_PAGE ranges, which
             // fit in one re-add message even if every range is busy.
-            queue_readd(&mut state, transaction, &busy);
+            queue_readd(&mut state, transaction, &busy)?;
         }
         Ok(())
     }
@@ -774,14 +789,14 @@ impl Device {
         let operation = {
             let state = self.shared.lock();
             if !state.outbound.is_empty() {
-                return Err(ProtocolError::UnexpectedMessage.into());
+                return Err(DeviceError::UnexpectedMessage.into());
             }
             state
                 .operation
                 .clone()
-                .ok_or(ProtocolError::UnexpectedMessage)?
+                .ok_or(DeviceError::UnexpectedMessage)?
         };
-        match (operation, message.kind) {
+        match (operation, message.header.message_type) {
             (
                 Operation::HotAdd {
                     node,
@@ -789,19 +804,19 @@ impl Device {
                     target,
                     ..
                 },
-                HOT_ADD_RESPONSE,
+                MessageType::HOT_ADD_RESPONSE,
             ) => {
                 self.hot_add_response(message, node, range, target).await?;
             }
-            (Operation::Readd { node, range, .. }, UNBALLOON_RESPONSE) => {
-                message.exact(0)?;
+            (Operation::Readd { node, range, .. }, MessageType::UNBALLOON_RESPONSE) => {
+                message.read::<ReaddResponse>()?;
                 let mut state = self.shared.lock();
                 let owner = &mut state.nodes[node];
                 let index = owner
                     .removed
                     .iter()
-                    .position(|&removed| contains(removed, range))
-                    .ok_or(ProtocolError::InvalidRanges)?;
+                    .position(|removed| removed.contains(&range))
+                    .ok_or(DeviceError::InvalidRanges)?;
                 let old = owner.removed.remove(index);
                 if range.end() < old.end() {
                     owner.removed.push(MemoryRange::new(range.end()..old.end()));
@@ -809,23 +824,23 @@ impl Device {
                 owner.plugged += range.len();
                 tracing::debug!(
                     node = owner.topology.node,
-                    transaction = message.transaction,
+                    transaction = message.header.transaction,
                     address = range.start(),
                     bytes = range.len(),
                     plugged_bytes = owner.plugged,
                     "completed re-addition of removed memory"
                 );
             }
-            (Operation::Return { node, bytes, .. }, UNBALLOON_RESPONSE) => {
-                message.exact(0)?;
+            (Operation::Return { node, bytes, .. }, MessageType::UNBALLOON_RESPONSE) => {
+                message.read::<ReaddResponse>()?;
                 tracing::debug!(
                     node = self.shared.lock().nodes[node].topology.node,
-                    transaction = message.transaction,
+                    transaction = message.header.transaction,
                     bytes,
                     "returned busy memory to the guest"
                 );
             }
-            _ => return Err(ProtocolError::UnexpectedMessage.into()),
+            _ => return Err(DeviceError::UnexpectedMessage.into()),
         }
         self.shared.lock().operation = None;
         Ok(())
@@ -838,17 +853,11 @@ impl Device {
         range: MemoryRange,
         target: u64,
     ) -> anyhow::Result<()> {
-        message.exact(8)?;
-        let pages = u64::from(message.u32(0)?);
-        let result = message.u32(4)?;
-        if result > 1
-            || pages > range.len() >> 12
-            || (pages << 12) % LARGE_PAGE != 0
-            || (result == 0 && pages != 0)
-        {
-            return Err(ProtocolError::InvalidMessage.into());
+        let response = message.read::<HotAddResponse>()?;
+        let accepted = u64::from(response.page_count) * PAGE_SIZE;
+        if accepted > range.len() || !accepted.is_multiple_of(LARGE_PAGE) {
+            return Err(DeviceError::InvalidRanges.into());
         }
-        let accepted = pages << 12;
         let mut pinned_tail = None;
         if accepted < range.len() {
             self.shared.lock().transition = true;
@@ -879,7 +888,7 @@ impl Device {
         owner.stalled = accepted < range.len() && owner.target == target;
         tracing::debug!(
             node = owner.topology.node,
-            transaction = message.transaction,
+            transaction = message.header.transaction,
             address = range.start(),
             requested_bytes = range.len(),
             accepted_bytes = accepted,
@@ -894,7 +903,7 @@ impl Device {
     }
 }
 
-fn queue_readd(state: &mut State, transaction: u32, ranges: &[MemoryRange]) {
+fn queue_readd(state: &mut State, transaction: u32, ranges: &[MemoryRange]) -> anyhow::Result<()> {
     assert!(!ranges.is_empty() && ranges.len() <= MAX_READD_RANGES);
     tracing::debug!(
         transaction,
@@ -902,15 +911,19 @@ fn queue_readd(state: &mut State, transaction: u32, ranges: &[MemoryRange]) {
         bytes = ranges.iter().map(|range| range.len()).sum::<u64>(),
         "queuing re-addition of removed memory"
     );
-    let mut body = Vec::new();
-    body.extend(0u32.to_le_bytes());
-    body.extend((ranges.len() as u32).to_le_bytes());
-    for &range in ranges {
-        body.extend(range_bits(range).to_le_bytes());
-    }
-    state
-        .outbound
-        .push_back(packet(UNBALLOON_REQUEST, transaction, &body));
+    let ranges = ranges
+        .iter()
+        .copied()
+        .map(PageRange::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    state.outbound.push_back(
+        ReaddRequest {
+            flags: ReaddFlags::new(),
+            range_count: 0,
+        }
+        .encode(transaction, &ranges)?,
+    );
+    Ok(())
 }
 
 async fn wait_for_retry(timer: &mut PolledTimer, deadline: Option<Instant>) {
@@ -988,7 +1001,10 @@ impl SimpleVmbusDevice for Device {
             "opened dynamic memory channel"
         );
         state.outbound.retain(|packet| {
-            packet[0] != VERSION_RESPONSE as u8 && packet[0] != CAPABILITIES_RESPONSE as u8
+            !matches!(
+                packet.header().message_type,
+                MessageType::VERSION_RESPONSE | MessageType::CAPABILITIES_RESPONSE
+            )
         });
         Ok(Channel {
             pipe: MessagePipe::new_raw(channel)?,
@@ -1012,14 +1028,16 @@ impl SimpleVmbusDevice for Device {
                     .front()
                     .filter(|packet| {
                         state.negotiation == Negotiation::Ready
-                            || packet[0] == VERSION_RESPONSE as u8
-                            || packet[0] == CAPABILITIES_RESPONSE as u8
+                            || matches!(
+                                packet.header().message_type,
+                                MessageType::VERSION_RESPONSE | MessageType::CAPABILITIES_RESPONSE
+                            )
                     })
                     .cloned()
             };
             if let Some(packet) = outbound {
                 match stop
-                    .until_stopped(runner.pipe.wait_write_ready(packet.len()))
+                    .until_stopped(runner.pipe.wait_write_ready(packet.as_bytes().len()))
                     .await?
                 {
                     Ok(()) => {}
@@ -1028,14 +1046,14 @@ impl SimpleVmbusDevice for Device {
                         return Ok(());
                     }
                 }
-                if let Err(error) = runner.pipe.try_send(&packet) {
+                if let Err(error) = runner.pipe.try_send(packet.as_bytes()) {
                     self.shared.lock().fail(error);
                     return Ok(());
                 }
                 tracing::debug!(
-                    message_type = u16::from_le_bytes([packet[0], packet[1]]),
-                    transaction = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]),
-                    message_size = packet.len(),
+                    message_type = ?packet.header().message_type,
+                    transaction = packet.header().transaction,
+                    message_size = packet.as_bytes().len(),
                     "sent dynamic memory message"
                 );
                 self.shared.lock().outbound.pop_front();
@@ -1082,8 +1100,7 @@ impl SimpleVmbusDevice for Device {
                 };
                 if let Err(error) = self.receive(&runner.buffer[..len]).await {
                     self.shared.lock().fail(format_args!(
-                        "processing dynamic memory packet ({len} bytes, header {:?}): {error:#}",
-                        runner.buffer.get(..8)
+                        "processing dynamic memory packet ({len} bytes): {error:#}"
                     ));
                     return Ok(());
                 }

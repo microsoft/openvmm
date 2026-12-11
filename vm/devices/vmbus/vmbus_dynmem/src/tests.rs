@@ -7,6 +7,7 @@ use pal_async::DefaultDriver;
 use pal_async::async_test;
 use test_with_tracing::test;
 use vmcore::vm_task::SingleDriverBackend;
+use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 const BOOT: u64 = 128 * 1024 * 1024;
 const GROWTH: u64 = 1024 * 1024 * 1024;
@@ -18,9 +19,11 @@ impl Device {
             .lock()
             .guest_transaction
             .map_or(1, |previous| previous.wrapping_add(1));
-        let mut packet = packet.to_vec();
-        packet[4..8].copy_from_slice(&transaction.to_le_bytes());
-        self.receive(&packet).await
+        let mut bytes = packet.to_vec();
+        let (mut header, _) = Header::read_from_prefix(packet).unwrap();
+        header.transaction = transaction;
+        header.write_to_prefix(bytes.as_mut_slice()).unwrap();
+        self.receive(&bytes).await
     }
 }
 
@@ -51,7 +54,7 @@ impl RamRangeControl for Backing {
     async fn unplug(&self, address: u64, len: u64) -> Result<(), RamError> {
         let range = MemoryRange::new(address..address + len);
         self.calls.lock().push(("unplug", range));
-        if self.busy.lock().iter().any(|&old| overlaps(old, range)) {
+        if self.busy.lock().iter().any(|old| old.overlaps(&range)) {
             return Err(RamError::Busy);
         }
         self.unplugged.lock().push(range);
@@ -61,12 +64,7 @@ impl RamRangeControl for Backing {
     async fn state(&self, address: u64, len: u64) -> Result<RamState, RamError> {
         let range = MemoryRange::new(address..address + len);
         Ok(
-            if self
-                .unplugged
-                .lock()
-                .iter()
-                .any(|&old| overlaps(old, range))
-            {
+            if self.unplugged.lock().iter().any(|old| old.overlaps(&range)) {
                 RamState::Unplugged
             } else {
                 RamState::Plugged
@@ -102,39 +100,80 @@ fn device(driver: DefaultDriver) -> (Device, Arc<Backing>, mesh::Sender<RamNodeT
 }
 
 async fn negotiate(device: &mut Device, caps: u64) {
-    let mut body = Vec::new();
-    body.extend(VERSION.to_le_bytes());
-    body.extend(0u32.to_le_bytes());
     device
-        .receive_guest(&packet(VERSION_REQUEST, 1, &body))
-        .await
-        .unwrap();
-    assert_eq!(
-        Message::parse(&device.shared.lock().outbound.pop_front().unwrap())
+        .receive_guest(
+            &VersionRequest {
+                version: VERSION_2_0,
+                flags: VersionRequestFlags::new(),
+            }
+            .encode(1)
             .unwrap()
-            .kind,
-        VERSION_RESPONSE
-    );
-    let mut body = Vec::new();
-    body.extend(caps.to_le_bytes());
-    body.extend(0u64.to_le_bytes());
-    body.extend(((1u64 << 40) - 1).to_le_bytes());
-    device
-        .receive_guest(&packet(CAPABILITIES_REPORT, 2, &body))
+            .into_bytes(),
+        )
         .await
         .unwrap();
-    let response = device.shared.lock().outbound.pop_front().unwrap();
-    assert_eq!(
-        Message::parse(&response).unwrap().u64(0).unwrap(),
-        if caps & 0x42 == 0x42 { 7 } else { 0 }
-    );
+    let (_, response) = outbound(device, MessageType::VERSION_RESPONSE);
+    assert!(read::<VersionResponse>(&response).flags.accepted());
+    device
+        .receive_guest(
+            &CapabilitiesReport {
+                capabilities: Capabilities::from(caps),
+                minimum_page_count: 0,
+                maximum_page_number: MAX_PAGE_NUMBER,
+            }
+            .encode(2)
+            .unwrap()
+            .into_bytes(),
+        )
+        .await
+        .unwrap();
+    let (_, response) = outbound(device, MessageType::CAPABILITIES_RESPONSE);
+    let flags = read::<CapabilitiesResponse>(&response).flags;
+    for accepted in [
+        flags.accepted(),
+        flags.hot_remove(),
+        flags.suppress_pressure_reports(),
+    ] {
+        assert_eq!(accepted, caps & 0x42 == 0x42);
+    }
 }
 
-fn outbound(device: &mut Device, kind: u16) -> (u32, Vec<u8>) {
-    let bytes = device.shared.lock().outbound.pop_front().unwrap();
-    let parsed = Message::parse(&bytes).unwrap();
-    assert_eq!(parsed.kind, kind);
-    (parsed.transaction, parsed.body.to_vec())
+fn outbound(device: &mut Device, kind: MessageType) -> (u32, OutgoingMessage) {
+    let packet = device.shared.lock().outbound.pop_front().unwrap();
+    assert_eq!(packet.header().message_type, kind);
+    (packet.header().transaction, packet)
+}
+
+fn read<T: FixedMessage>(packet: &OutgoingMessage) -> T {
+    Message::parse(packet.as_bytes()).unwrap().read().unwrap()
+}
+
+fn read_ranges<T: RangeMessage>(packet: &OutgoingMessage) -> RangedMessage<T> {
+    Message::parse(packet.as_bytes())
+        .unwrap()
+        .read_ranges()
+        .unwrap()
+}
+
+fn added(transaction: u32, bytes: u64, result: HotAddResult) -> Vec<u8> {
+    HotAddResponse {
+        page_count: (bytes / PAGE_SIZE) as u32,
+        result,
+    }
+    .encode(transaction)
+    .unwrap()
+    .into_bytes()
+}
+
+fn readded(transaction: u32) -> Vec<u8> {
+    ReaddResponse {}.encode(transaction).unwrap().into_bytes()
+}
+
+fn status(transaction: u32) -> Vec<u8> {
+    StatusReport::new_zeroed()
+        .encode(transaction)
+        .unwrap()
+        .into_bytes()
 }
 
 async fn grow(device: &mut Device, target: &mesh::Sender<RamNodeTargetRequest>, bytes: u64) {
@@ -143,26 +182,29 @@ async fn grow(device: &mut Device, target: &mesh::Sender<RamNodeTargetRequest>, 
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (transaction, body) = outbound(device, HOT_ADD_REQUEST);
-    let range = decode_range(u64::from_le_bytes(body.try_into().unwrap())).unwrap();
-    let mut response = Vec::new();
-    response.extend(((range.len() >> 12) as u32).to_le_bytes());
-    response.extend(1u32.to_le_bytes());
+    let (transaction, request) = outbound(device, MessageType::HOT_ADD_REQUEST);
+    let range = MemoryRange::try_from(read::<HotAddRequest>(&request).range).unwrap();
     device
-        .receive_guest(&packet(HOT_ADD_RESPONSE, transaction, &response))
+        .receive_guest(&added(transaction, range.len(), HotAddResult::SUCCESS))
         .await
         .unwrap();
 }
 
 fn removal(transaction: u32, ranges: &[MemoryRange], more: bool) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend(0u32.to_le_bytes());
-    body.extend((ranges.len() as u32).to_le_bytes());
-    body.extend(u64::from(more).to_le_bytes());
-    for &range in ranges {
-        body.extend(range_bits(range).to_le_bytes());
+    let ranges = ranges
+        .iter()
+        .copied()
+        .map(PageRange::try_from)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    RemoveResponse {
+        result: RemoveResult::SUCCESS,
+        range_count: 0,
+        flags: RemoveResponseFlags::new().with_more_pages(more),
     }
-    packet(REMOVE_RESPONSE, transaction, &body)
+    .encode(transaction, &ranges)
+    .unwrap()
+    .into_bytes()
 }
 
 #[async_test]
@@ -178,9 +220,9 @@ async fn blocked_node_does_not_prevent_other_nodes_from_growing(driver: DefaultD
             .unwrap();
     }
     device.prepare_next().await.unwrap();
-    let (_, body) = outbound(&mut device, HOT_ADD_REQUEST);
+    let (_, request) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
     assert_eq!(
-        decode_range(u64::from_le_bytes(body.try_into().unwrap())).unwrap(),
+        MemoryRange::try_from(read::<HotAddRequest>(&request).range).unwrap(),
         MemoryRange::new(GROWTH * 2..GROWTH * 2 + 2 * LARGE_PAGE)
     );
 }
@@ -195,8 +237,9 @@ async fn boot_memory_shrink_then_regrow_uses_readd(driver: DefaultDriver) {
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (transaction, body) = outbound(&mut device, REMOVE_REQUEST);
-    assert_eq!(u32::from_le_bytes(body[8..12].try_into().unwrap()), 3);
+    let (transaction, request) = outbound(&mut device, MessageType::REMOVE_REQUEST);
+    let request = read::<RemoveRequest>(&request);
+    assert!(request.qos.large() && request.qos.local() && !request.qos.huge());
     let removed = MemoryRange::new(BOOT..BOOT + 2 * LARGE_PAGE);
     device
         .receive_guest(&removal(transaction, &[removed], false))
@@ -216,16 +259,11 @@ async fn boot_memory_shrink_then_regrow_uses_readd(driver: DefaultDriver) {
         device.prepare_next().await.unwrap();
         let range = MemoryRange::new(address..address + LARGE_PAGE);
         assert_eq!(backing.calls.lock().last().unwrap(), &("plug", range));
-        let (transaction, body) = outbound(&mut device, UNBALLOON_REQUEST);
-        assert_eq!(body.len(), 16);
-        assert_eq!(
-            decode_range(u64::from_le_bytes(body[8..].try_into().unwrap())).unwrap(),
-            range
-        );
-        device
-            .receive_guest(&packet(UNBALLOON_RESPONSE, transaction, &[]))
-            .await
-            .unwrap();
+        let (transaction, request) = outbound(&mut device, MessageType::UNBALLOON_REQUEST);
+        let request = read_ranges::<ReaddRequest>(&request);
+        assert_eq!(request.ranges.len(), 1);
+        assert_eq!(MemoryRange::try_from(request.ranges[0]).unwrap(), range);
+        device.receive_guest(&readded(transaction)).await.unwrap();
         assert_eq!(
             target
                 .call_failable(RamNodeTargetRequest::Query, 0)
@@ -254,7 +292,7 @@ async fn multipart_validation_precedes_reclaim(driver: DefaultDriver) {
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (transaction, _) = outbound(&mut device, REMOVE_REQUEST);
+    let (transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
     let first = MemoryRange::new(BOOT..BOOT + LARGE_PAGE);
     device
         .receive_guest(&removal(transaction, &[first], true))
@@ -294,7 +332,7 @@ async fn busy_removal_retains_and_returns_pages(driver: DefaultDriver) {
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (transaction, _) = outbound(&mut device, REMOVE_REQUEST);
+    let (transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
     let busy = MemoryRange::new(BOOT..BOOT + LARGE_PAGE);
     let reclaimed = MemoryRange::new(BOOT + LARGE_PAGE..BOOT + 2 * LARGE_PAGE);
     backing.busy.lock().push(busy);
@@ -311,11 +349,8 @@ async fn busy_removal_retains_and_returns_pages(driver: DefaultDriver) {
             .plugged_size,
         5 * LARGE_PAGE
     );
-    let (transaction, _) = outbound(&mut device, UNBALLOON_REQUEST);
-    device
-        .receive_guest(&packet(UNBALLOON_RESPONSE, transaction, &[]))
-        .await
-        .unwrap();
+    let (transaction, _) = outbound(&mut device, MessageType::UNBALLOON_REQUEST);
+    device.receive_guest(&readded(transaction)).await.unwrap();
     assert_eq!(
         device.shared.lock().nodes[0].removed.as_slice(),
         &[reclaimed]
@@ -371,8 +406,8 @@ async fn requires_true_hotremove_and_rejects_bad_wire_ranges(driver: DefaultDriv
             .await
             .is_err()
     );
-    assert!(decode_range(1 << 40).is_err());
-    assert!(Message::parse(&packet(VERSION_REQUEST, 0, &[0; 7])).is_err());
+    assert!(decode_range(PageRange::from(1u64 << 40)).is_err());
+    assert!(Message::parse(&[0; 15]).is_err());
 }
 
 #[async_test]
@@ -387,7 +422,7 @@ async fn replayed_guest_sequence_excess_counts_and_wrong_state_do_not_reclaim(
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (transaction, _) = outbound(&mut device, REMOVE_REQUEST);
+    let (transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
     let range = MemoryRange::new(BOOT..BOOT + 2 * LARGE_PAGE);
     let replayed = device.shared.lock().guest_transaction.unwrap();
     assert!(
@@ -404,7 +439,14 @@ async fn replayed_guest_sequence_excess_counts_and_wrong_state_do_not_reclaim(
             .is_err()
     );
     let mut invalid_count = removal(transaction, &[range], false);
-    invalid_count[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    let invalid_prefix = RemoveResponse {
+        result: RemoveResult::SUCCESS,
+        range_count: u32::MAX,
+        flags: RemoveResponseFlags::new(),
+    };
+    invalid_prefix
+        .write_to_prefix(&mut invalid_count[size_of::<Header>()..])
+        .unwrap();
     assert!(device.receive_guest(&invalid_count).await.is_err());
     backing.unplugged.lock().push(range);
     let calls = backing.calls.lock().len();
@@ -428,7 +470,7 @@ async fn busy_ranges_return_together_and_preserve_new_target(driver: DefaultDriv
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (transaction, _) = outbound(&mut device, REMOVE_REQUEST);
+    let (transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
     target
         .call_failable(RamNodeTargetRequest::Set, (0, 8 * LARGE_PAGE))
         .await
@@ -441,31 +483,21 @@ async fn busy_ranges_return_together_and_preserve_new_target(driver: DefaultDriv
         .await
         .unwrap();
     // An acknowledgement cannot complete a return that has not been sent.
-    assert!(
-        device
-            .receive_guest(&packet(UNBALLOON_RESPONSE, 0, &[]))
-            .await
-            .is_err()
-    );
-    let (returned_transaction, body) = outbound(&mut device, UNBALLOON_REQUEST);
-    assert_eq!(u32::from_le_bytes(body[..4].try_into().unwrap()), 0);
-    assert_eq!(u32::from_le_bytes(body[4..8].try_into().unwrap()), 2);
-    assert_eq!(
-        decode_range(u64::from_le_bytes(body[8..16].try_into().unwrap())).unwrap(),
-        a
-    );
-    assert_eq!(
-        decode_range(u64::from_le_bytes(body[16..24].try_into().unwrap())).unwrap(),
-        b
-    );
+    assert!(device.receive_guest(&readded(0)).await.is_err());
+    let (returned_transaction, request) = outbound(&mut device, MessageType::UNBALLOON_REQUEST);
+    let request = read_ranges::<ReaddRequest>(&request);
+    assert!(!request.message.flags.more_pages());
+    assert_eq!(request.ranges.len(), 2);
+    assert_eq!(MemoryRange::try_from(request.ranges[0]).unwrap(), a);
+    assert_eq!(MemoryRange::try_from(request.ranges[1]).unwrap(), b);
     assert!(backing.unplugged.lock().is_empty());
     device
-        .receive_guest(&packet(UNBALLOON_RESPONSE, returned_transaction, &[]))
+        .receive_guest(&readded(returned_transaction))
         .await
         .unwrap();
     assert!(!device.shared.lock().nodes[0].stalled);
     device.prepare_next().await.unwrap();
-    outbound(&mut device, HOT_ADD_REQUEST);
+    outbound(&mut device, MessageType::HOT_ADD_REQUEST);
 }
 
 #[async_test]
@@ -482,12 +514,9 @@ async fn close_preserves_pending_addition_and_prepared_backing(driver: DefaultDr
     assert!(device.shared.lock().operation.is_some());
     // A re-negotiation must send its responses ahead of the pending add.
     negotiate(&mut device, 0x42).await;
-    let (transaction, _) = outbound(&mut device, HOT_ADD_REQUEST);
-    let mut body = Vec::new();
-    body.extend((((2 * LARGE_PAGE) >> 12) as u32).to_le_bytes());
-    body.extend(1u32.to_le_bytes());
+    let (transaction, _) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
     device
-        .receive_guest(&packet(HOT_ADD_RESPONSE, transaction, &body))
+        .receive_guest(&added(transaction, 2 * LARGE_PAGE, HotAddResult::SUCCESS))
         .await
         .unwrap();
     assert_eq!(backing.calls.lock().len(), 1);
@@ -510,12 +539,9 @@ async fn partial_hotadd_rolls_back_tail_and_does_not_retry_new_addresses(driver:
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (transaction, _) = outbound(&mut device, HOT_ADD_REQUEST);
-    let mut body = Vec::new();
-    body.extend(((LARGE_PAGE >> 12) as u32).to_le_bytes());
-    body.extend(1u32.to_le_bytes());
+    let (transaction, _) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
     device
-        .receive_guest(&packet(HOT_ADD_RESPONSE, transaction, &body))
+        .receive_guest(&added(transaction, LARGE_PAGE, HotAddResult::SUCCESS))
         .await
         .unwrap();
     assert_eq!(
@@ -551,7 +577,7 @@ async fn partial_and_busy_removal_retry_without_another_target(driver: DefaultDr
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (transaction, _) = outbound(&mut device, REMOVE_REQUEST);
+    let (transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
     let first = MemoryRange::new(BOOT..BOOT + LARGE_PAGE);
     device
         .receive_guest(&removal(transaction, &[first], false))
@@ -570,10 +596,10 @@ async fn partial_and_busy_removal_retry_without_another_target(driver: DefaultDr
     let deadline = device.shared.lock().next_retry().unwrap();
     wait_for_retry(&mut device.retry_timer, Some(deadline)).await;
     device.prepare_next().await.unwrap();
-    let (transaction, body) = outbound(&mut device, REMOVE_REQUEST);
+    let (transaction, request) = outbound(&mut device, MessageType::REMOVE_REQUEST);
     assert_eq!(
-        u32::from_le_bytes(body[4..8].try_into().unwrap()),
-        (LARGE_PAGE >> 12) as u32
+        read::<RemoveRequest>(&request).page_count,
+        (LARGE_PAGE / PAGE_SIZE) as u32
     );
     let second = MemoryRange::new(BOOT + LARGE_PAGE..BOOT + 2 * LARGE_PAGE);
     backing.busy.lock().push(second);
@@ -583,18 +609,15 @@ async fn partial_and_busy_removal_retry_without_another_target(driver: DefaultDr
         .unwrap();
     // Busy ownership must be returned and acknowledged before another removal.
     assert!(device.shared.lock().next_retry().is_none());
-    let (transaction, _) = outbound(&mut device, UNBALLOON_REQUEST);
-    device
-        .receive_guest(&packet(UNBALLOON_RESPONSE, transaction, &[]))
-        .await
-        .unwrap();
+    let (transaction, _) = outbound(&mut device, MessageType::UNBALLOON_REQUEST);
+    device.receive_guest(&readded(transaction)).await.unwrap();
     backing.busy.lock().clear();
     device.prepare_next().await.unwrap();
     assert!(device.shared.lock().outbound.is_empty());
     let deadline = device.shared.lock().next_retry().unwrap();
     wait_for_retry(&mut device.retry_timer, Some(deadline)).await;
     device.prepare_next().await.unwrap();
-    let (transaction, _) = outbound(&mut device, REMOVE_REQUEST);
+    let (transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
     device
         .receive_guest(&removal(transaction, &[second], false))
         .await
@@ -617,11 +640,11 @@ async fn rejected_hotadd_retains_pinned_backing_in_failure_ledger(driver: Defaul
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (transaction, _) = outbound(&mut device, HOT_ADD_REQUEST);
+    let (transaction, _) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
     let rejected = MemoryRange::new(GROWTH..GROWTH + 2 * LARGE_PAGE);
     backing.busy.lock().push(rejected);
     device
-        .receive_guest(&packet(HOT_ADD_RESPONSE, transaction, &[0; 8]))
+        .receive_guest(&added(transaction, 0, HotAddResult::FAILURE))
         .await
         .unwrap();
     let state = device.shared.lock();
@@ -642,30 +665,24 @@ async fn windows_sender_sequence_is_independent_of_host_transactions(driver: Def
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (host_transaction, _) = outbound(&mut device, HOT_ADD_REQUEST);
+    let (host_transaction, _) = outbound(&mut device, MessageType::HOT_ADD_REQUEST);
     assert_eq!(host_transaction, 1);
-    let mut response = Vec::new();
-    response.extend((((2 * LARGE_PAGE) >> 12) as u32).to_le_bytes());
-    response.extend(1u32.to_le_bytes());
     // Windows sent version/capabilities as 1/2 and stamps its response as 3,
     // despite initially copying the host request's ID in its header helper.
     device
-        .receive(&packet(HOT_ADD_RESPONSE, 3, &response))
+        .receive(&added(3, 2 * LARGE_PAGE, HotAddResult::SUCCESS))
         .await
         .unwrap();
     assert_eq!(device.shared.lock().nodes[0].plugged, 6 * LARGE_PAGE);
     // Status reports also consume sender sequence numbers. Failed nonblocking
     // sends can leave gaps, so sequence advancement need not be exactly one.
-    device
-        .receive(&packet(STATUS_REPORT, 5, &[0; 40]))
-        .await
-        .unwrap();
+    device.receive(&status(5)).await.unwrap();
     target
         .call_failable(RamNodeTargetRequest::Set, (0, 4 * LARGE_PAGE))
         .await
         .unwrap();
     device.prepare_next().await.unwrap();
-    let (host_transaction, _) = outbound(&mut device, REMOVE_REQUEST);
+    let (host_transaction, _) = outbound(&mut device, MessageType::REMOVE_REQUEST);
     assert_eq!(host_transaction, 2);
     let first = MemoryRange::new(BOOT..BOOT + LARGE_PAGE);
     let second = MemoryRange::new(BOOT + LARGE_PAGE..BOOT + 2 * LARGE_PAGE);
@@ -680,28 +697,17 @@ async fn windows_sender_sequence_is_independent_of_host_transactions(driver: Def
         .unwrap();
     for (host_transaction, guest_transaction) in [(3, 8), (4, 9)] {
         device.prepare_next().await.unwrap();
-        assert_eq!(outbound(&mut device, UNBALLOON_REQUEST).0, host_transaction);
-        device
-            .receive(&packet(UNBALLOON_RESPONSE, guest_transaction, &[]))
-            .await
-            .unwrap();
+        assert_eq!(
+            outbound(&mut device, MessageType::UNBALLOON_REQUEST).0,
+            host_transaction
+        );
+        device.receive(&readded(guest_transaction)).await.unwrap();
     }
     assert_eq!(device.shared.lock().nodes[0].plugged, 6 * LARGE_PAGE);
     device.shared.lock().guest_transaction = Some(u32::MAX);
-    device
-        .receive(&packet(STATUS_REPORT, 0, &[0; 40]))
-        .await
-        .unwrap();
-    device
-        .receive(&packet(STATUS_REPORT, 1, &[0; 40]))
-        .await
-        .unwrap();
-    assert!(
-        device
-            .receive(&packet(STATUS_REPORT, u32::MAX, &[0; 40]))
-            .await
-            .is_err()
-    );
+    device.receive(&status(0)).await.unwrap();
+    device.receive(&status(1)).await.unwrap();
+    assert!(device.receive(&status(u32::MAX)).await.is_err());
 }
 
 #[test]
@@ -718,6 +724,236 @@ fn fixed_and_cpu_only_nodes_are_valid_but_overlapping_topology_is_not() {
         State::new(
             vec![node(0, BOOT, GROWTH), node(1, BOOT, GROWTH * 2)],
             LARGE_PAGE
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn typed_wire_messages_match_independent_byte_fixtures() {
+    let version = [1, 0, 16, 0, 0x44, 0x33, 0x22, 0x11, 0, 0, 2, 0, 1, 0, 0, 0];
+    let request = Message::parse(&version)
+        .unwrap()
+        .read::<VersionRequest>()
+        .unwrap();
+    assert_eq!(request.version, 0x0002_0000);
+    assert!(request.flags.last_attempt());
+    assert_eq!(request.encode(0x1122_3344).unwrap().as_bytes(), version);
+    assert!(
+        Message::parse(&version)
+            .unwrap()
+            .read::<HotAddRequest>()
+            .is_err()
+    );
+
+    // The PFN occupies 40 bits and the count occupies the remaining 24.
+    let hot_add = [
+        10, 0, 16, 0, 0x44, 0x33, 0x22, 0x11, 0x9a, 0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab,
+    ];
+    let request = Message::parse(&hot_add)
+        .unwrap()
+        .read::<HotAddRequest>()
+        .unwrap();
+    let range = MemoryRange::try_from(request.range).unwrap();
+    assert_eq!(range.start(), 0x0001_2345_6789_a000);
+    assert_eq!(range.len(), 0x00ab_cdef * 4096);
+    assert_eq!(
+        HotAddRequest {
+            range: range.try_into().unwrap()
+        }
+        .encode(0x1122_3344)
+        .unwrap()
+        .as_bytes(),
+        hot_add
+    );
+
+    // Valid wire ranges can be 4 KiB: 2 MiB is a device policy, not wire layout.
+    let readd = [
+        8, 0, 32, 0, 0x44, 0x33, 0x22, 0x11, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0x10,
+        0, 0, 0, 0, 2, 0, 0,
+    ];
+    let request = Message::parse(&readd)
+        .unwrap()
+        .read_ranges::<ReaddRequest>()
+        .unwrap();
+    assert!(request.message.flags.more_pages());
+    assert_eq!(
+        MemoryRange::try_from(request.ranges[0]).unwrap(),
+        MemoryRange::new(0x1000..0x2000)
+    );
+    assert_eq!(
+        MemoryRange::try_from(request.ranges[1]).unwrap(),
+        MemoryRange::new(0x10000..0x12000)
+    );
+    assert!(decode_range(request.ranges[0]).is_err());
+    assert_eq!(
+        request
+            .message
+            .encode(0x1122_3344, &request.ranges)
+            .unwrap()
+            .as_bytes(),
+        readd
+    );
+}
+
+#[test]
+fn wire_validation_rejects_bad_sizes_reserved_bits_and_range_counts() {
+    let valid = VersionRequest {
+        version: VERSION_2_0,
+        flags: VersionRequestFlags::new(),
+    }
+    .encode(1)
+    .unwrap()
+    .into_bytes();
+    for len in 0..size_of::<Header>() {
+        assert!(Message::parse(&valid[..len]).is_err());
+    }
+    let mut reserved = valid.clone();
+    // Independent malformed fixture: bit 1 of VersionRequest's flags is reserved.
+    reserved[12] = 2;
+    assert!(
+        Message::parse(&reserved)
+            .unwrap()
+            .read::<VersionRequest>()
+            .is_err()
+    );
+
+    let mut trailing = valid;
+    trailing.extend_from_slice(&[0; 8]);
+    let (mut header, _) = Header::read_from_prefix(&trailing).unwrap();
+    header.size = trailing.len() as u16;
+    header.write_to_prefix(trailing.as_mut_slice()).unwrap();
+    assert!(
+        Message::parse(&trailing)
+            .unwrap()
+            .read::<VersionRequest>()
+            .is_err()
+    );
+
+    let range = PageRange::try_from(MemoryRange::new(BOOT..BOOT + LARGE_PAGE)).unwrap();
+    let response = RemoveResponse {
+        result: RemoveResult::SUCCESS,
+        range_count: 0,
+        flags: RemoveResponseFlags::new(),
+    };
+    let mut bytes = response.encode(1, &[range]).unwrap().into_bytes();
+    RemoveResponse {
+        range_count: 2,
+        ..response
+    }
+    .write_to_prefix(&mut bytes[size_of::<Header>()..])
+    .unwrap();
+    assert!(
+        Message::parse(&bytes)
+            .unwrap()
+            .read_ranges::<RemoveResponse>()
+            .is_err()
+    );
+
+    assert!(
+        VersionResponse {
+            flags: VersionResponseFlags::from(2u64),
+        }
+        .encode(1)
+        .is_err()
+    );
+    assert!(
+        CapabilitiesResponse {
+            flags: CapabilitiesResponseFlags::from(8u64),
+        }
+        .encode(1)
+        .is_err()
+    );
+    assert!(
+        RemoveRequest {
+            virtual_node: 0,
+            page_count: 1,
+            qos: RemoveQos::from(8u32),
+            reserved: 0,
+        }
+        .encode(1)
+        .is_err()
+    );
+    assert!(
+        RemoveResponse {
+            flags: RemoveResponseFlags::new().with_more_pages(true),
+            ..response
+        }
+        .encode(1, &[])
+        .is_err()
+    );
+    let empty = response.encode(1, &[]).unwrap();
+    assert!(
+        Message::parse(empty.as_bytes())
+            .unwrap()
+            .read_ranges::<RemoveResponse>()
+            .unwrap()
+            .ranges
+            .is_empty()
+    );
+    for result in [HotAddResult::FAILURE, HotAddResult(2)] {
+        let mut bytes = added(1, PAGE_SIZE, HotAddResult::SUCCESS);
+        HotAddResponse {
+            page_count: 1,
+            result,
+        }
+        .write_to_prefix(&mut bytes[size_of::<Header>()..])
+        .unwrap();
+        assert!(
+            Message::parse(&bytes)
+                .unwrap()
+                .read::<HotAddResponse>()
+                .is_err()
+        );
+    }
+
+    RemoveResponse {
+        range_count: 1,
+        flags: RemoveResponseFlags::from(2u64),
+        ..response
+    }
+    .write_to_prefix(&mut bytes[size_of::<Header>()..])
+    .unwrap();
+    assert!(
+        Message::parse(&bytes)
+            .unwrap()
+            .read_ranges::<RemoveResponse>()
+            .is_err()
+    );
+}
+
+#[test]
+fn range_messages_enforce_the_wire_size_limit() {
+    let ranges: Vec<_> = (0..=MAX_READD_RANGES)
+        .map(|page| {
+            PageRange::new()
+                .with_start_page(page as u64)
+                .with_page_count(1)
+        })
+        .collect();
+    let request = ReaddRequest {
+        flags: ReaddFlags::new(),
+        range_count: 0,
+    };
+    let packet = request.encode(1, &ranges[..MAX_READD_RANGES]).unwrap();
+    assert_eq!(packet.as_bytes().len(), MAX_MESSAGE);
+    assert_eq!(
+        Message::parse(packet.as_bytes())
+            .unwrap()
+            .read_ranges::<ReaddRequest>()
+            .unwrap()
+            .ranges
+            .len(),
+        MAX_READD_RANGES
+    );
+    assert!(request.encode(1, &ranges).is_err());
+    assert!(PageRange::try_from(MemoryRange::EMPTY).is_err());
+    assert!(PageRange::try_from(MemoryRange::new(0..(1 << 24) * PAGE_SIZE)).is_err());
+    assert!(
+        MemoryRange::try_from(
+            PageRange::new()
+                .with_start_page(MAX_PAGE_NUMBER)
+                .with_page_count(2)
         )
         .is_err()
     );
