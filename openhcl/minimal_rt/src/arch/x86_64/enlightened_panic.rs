@@ -20,11 +20,15 @@ const REGS: [u32; 6] = [
     HV_X64_MSR_GUEST_CRASH_CTL,
 ];
 
-/// # Safety
+/// Writes guest crash register `index` (0-4 for P0-P4, 5 for the control
+/// register).
 ///
-/// Caller must ensure that the Hyper-V TLFS contract is followed.
-pub unsafe fn write_crash_reg(index: usize, value: u64) {
-    // SAFETY: Caller guaranteed.
+/// Panics if `index` is out of range.
+pub fn write_crash_reg(index: usize, value: u64) {
+    // SAFETY: The guest crash MSRs only pass values to the hypervisor (the
+    // message buffer, if any, is only read by the host). Writing them does not
+    // modify memory or processor state that Rust code relies on. If the MSRs
+    // are not implemented, `wrmsr` faults rather than continuing.
     unsafe {
         write_msr(REGS[index], value);
     }
