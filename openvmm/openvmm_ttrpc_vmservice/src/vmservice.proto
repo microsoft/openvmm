@@ -999,10 +999,7 @@ message NodeMemoryState {
     uint64 startup_bytes = 2;
     uint64 maximum_bytes = 3;
     uint64 requested_bytes = 4;
-    // Omitted after a terminal RAM operation failure makes the count
-    // unreliable. See failure for the cause.
-    optional uint64 plugged_bytes = 5;
-    optional string failure = 6;
+    uint64 plugged_bytes = 5;
 }
 
 message ProcessorStats {

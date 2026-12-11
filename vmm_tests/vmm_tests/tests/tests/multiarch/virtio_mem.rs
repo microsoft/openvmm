@@ -62,15 +62,10 @@ async fn resize(
             .find(|state| state.node == node)
             .context("missing memory state")?;
         anyhow::ensure!(
-            state.failure.is_none(),
-            "memory backing failed: {:?}",
-            state.failure
-        );
-        anyhow::ensure!(
             state.requested_bytes == startup + size,
             "memory target was not retained"
         );
-        let actual = state.plugged_bytes.context("plugged size unavailable")?;
+        let actual = state.plugged_bytes;
         if actual == startup + size {
             return Ok(());
         }

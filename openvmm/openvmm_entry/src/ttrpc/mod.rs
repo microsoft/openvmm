@@ -1703,7 +1703,6 @@ impl VmService {
                         maximum_bytes: state.maximum_bytes,
                         requested_bytes: state.requested_bytes,
                         plugged_bytes: state.plugged_bytes,
-                        failure: state.failure,
                     })
                     .collect();
                 properties.memory = nodes;
@@ -3718,14 +3717,13 @@ mod tests {
                     startup_bytes: 1024,
                     maximum_bytes: 8192,
                     requested_bytes: 4096,
-                    plugged_bytes: Some(2048),
-                    failure: None,
+                    plugged_bytes: 2048,
                 }]));
             };
             let (result, ()) = futures::join!(properties, worker);
             let nodes = result.unwrap().memory;
             assert_eq!(nodes[0].requested_bytes, 4096);
-            assert_eq!(nodes[0].plugged_bytes, Some(2048));
+            assert_eq!(nodes[0].plugged_bytes, 2048);
 
             let query = service
                 .properties_vm(vmservice::PropertiesVmRequest {

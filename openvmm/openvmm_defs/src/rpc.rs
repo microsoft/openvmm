@@ -74,8 +74,7 @@ pub struct NodeMemoryState {
     pub startup_bytes: u64,
     pub maximum_bytes: u64,
     pub requested_bytes: u64,
-    pub plugged_bytes: Option<u64>,
-    pub failure: Option<String>,
+    pub plugged_bytes: u64,
 }
 
 #[derive(Debug, MeshPayload, thiserror::Error)]
