@@ -1265,3 +1265,151 @@ async fn test_save_rings_sq_doorbell(driver: DefaultDriver) {
 
     drop(queue.shutdown().await);
 }
+
+/// If an admin command times out while bringing the controller back up after
+/// a reset, the controller is failed. Requests outstanding at the reset are
+/// completed if the controller can be stopped, and new requests fail rather
+/// than hang.
+#[async_test]
+async fn test_bring_up_admin_timeout_controller_stops(driver: DefaultDriver) {
+    bring_up_admin_timeout(driver, true).await
+}
+
+/// As above, but the controller cannot be stopped after the timeout. The
+/// timed-out command's memory is kept, since the controller may still use it.
+/// I/O outstanding at the reset is still completed: the controller dropped it
+/// when it first stopped, and the I/O queues were never resumed. New requests
+/// fail rather than hang.
+#[async_test]
+async fn test_bring_up_admin_timeout_controller_does_not_stop(driver: DefaultDriver) {
+    bring_up_admin_timeout(driver, false).await
+}
+
+async fn bring_up_admin_timeout(driver: DefaultDriver, controller_stops: bool) {
+    let (identify_seen_send, identify_seen) = mesh::oneshot();
+    let identify = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::IDENTIFY.0)
+            .build()
+    };
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            cap_to: Some(1),
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    identify(),
+                    AdminQueueFaultBehavior::Verify(Some(identify_seen_send)),
+                )
+                .with_completion_queue_fault(identify(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    // A write outstanding at the reset.
+    f.io_drop.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    until_dropped(&mut write, &mut f.dropped, 1).await;
+    f.io_drop.set(false).await;
+
+    let admin_free_before = admin_free_pages(&f.nvme).await;
+
+    // The reset brings the controller back up, but never gets a completion
+    // for its Identify Controller command.
+    f.admin_faults.set(true).await;
+    let mut reset = Box::pin(f.nvme.reset_controller_for_test());
+    match with_timeout(select(identify_seen, &mut reset)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right(_) => panic!("reset finished without identifying the controller"),
+    }
+    if !controller_stops {
+        // From now on, the controller keeps reporting CSTS.RDY.
+        let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+        *f.mocked_csts.lock() = Some((csts_offset, nvme_spec::Csts::new().with_rdy(true).into()));
+    }
+    with_timeout(reset).await;
+    f.admin_faults.set(false).await;
+
+    // The timed-out Identify stays pending, with its memory, unless the
+    // controller stopped. (A re-armed AER may be pending alongside it.)
+    let mut inspection = inspect::inspect("admin/commands/commands", &f.nvme);
+    with_timeout(inspection.resolve()).await;
+    let pending_opcodes = pending_admin_opcodes(&inspection.results());
+    let identify = AdminOpcode::IDENTIFY.0 as u64;
+    assert_eq!(
+        pending_opcodes.contains(&identify),
+        !controller_stops,
+        "pending admin opcodes: {pending_opcodes:?}"
+    );
+    // Its data page stays allocated, so that it is never reused while the
+    // controller may still write to it.
+    assert_eq!(
+        admin_free_pages(&f.nvme).await,
+        admin_free_before - usize::from(!controller_stops)
+    );
+
+    assert_reset_aborted(with_timeout(write).await);
+    assert_reset_aborted(
+        with_timeout(
+            f.namespace
+                .write(0, 1, 1, false, &f.payload_mem, buf.range()),
+        )
+        .await,
+    );
+    // Admin commands, such as opening another namespace, fail too.
+    assert!(with_timeout(f.nvme.namespace(2)).await.is_err());
+
+    *f.mocked_csts.lock() = None;
+    with_timeout(f.nvme.shutdown()).await;
+}
+
+/// Returns the number of free pages in the admin queue's page allocator.
+async fn admin_free_pages(nvme: &TestDriver) -> usize {
+    let mut inspection = inspect::inspect("alloc/free", nvme.admin_issuer_for_test());
+    with_timeout(inspection.resolve()).await;
+    match inspection.results() {
+        inspect::Node::Value(inspect::Value {
+            kind: inspect::ValueKind::Unsigned(v),
+            ..
+        }) => v as usize,
+        node => panic!("unexpected free page count: {}", node.json()),
+    }
+}
+
+/// Returns the opcodes of the commands in an inspected pending command table.
+fn pending_admin_opcodes(node: &inspect::Node) -> Vec<u64> {
+    fn child<'a>(node: &'a inspect::Node, name: &str) -> &'a inspect::Node {
+        match node {
+            inspect::Node::Dir(entries) => {
+                &entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .unwrap_or_else(|| panic!("missing {name}: {}", node.json()))
+                    .node
+            }
+            node => panic!("expected a directory: {}", node.json()),
+        }
+    }
+    let inspect::Node::Dir(entries) = node else {
+        panic!("expected a directory: {}", node.json());
+    };
+    entries
+        .iter()
+        .map(|e| {
+            let opcode = child(child(&e.node, "command"), "cdw0");
+            match child(opcode, "opcode") {
+                inspect::Node::Value(inspect::Value {
+                    kind: inspect::ValueKind::Unsigned(v),
+                    ..
+                }) => *v,
+                node => panic!("unexpected opcode: {}", node.json()),
+            }
+        })
+        .collect()
+}

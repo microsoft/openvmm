@@ -333,8 +333,12 @@ pub(crate) mod reset_limits {
     /// Upper bound for each `CSTS.RDY` transition, regardless of `CAP.TO`.
     pub const MAX_READY_TIMEOUT: Duration = Duration::from_secs(30);
     /// Timeout for each admin command issued while bringing the controller
-    /// back up.
-    pub const ADMIN_TIMEOUT: Duration = Duration::from_secs(30);
+    /// back up. Shorter in unit tests, so that they can exercise it.
+    pub const ADMIN_TIMEOUT: Duration = if cfg!(test) {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(30)
+    };
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
@@ -849,6 +853,12 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             .call(|rpc| rpc, ResetReason::Test)
             .await
             .unwrap();
+    }
+
+    /// Returns the admin queue's issuer.
+    #[cfg(test)]
+    pub(crate) fn admin_issuer_for_test(&self) -> &Issuer {
+        self.admin.as_ref().unwrap()
     }
 
     /// Saves the NVMe driver state during servicing.
