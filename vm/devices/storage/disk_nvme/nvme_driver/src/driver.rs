@@ -339,6 +339,16 @@ pub(crate) mod reset_limits {
     } else {
         Duration::from_secs(30)
     };
+    /// Time from the start of a reset by which the controller must be back
+    /// up, so that a controller that is slow at every step cannot hold up
+    /// I/O (and servicing, which waits for the reset) indefinitely. Waits
+    /// that decide whether outstanding requests can be completed safely,
+    /// i.e. for the controller to stop, are not cut short by it.
+    pub const RECOVERY_DEADLINE: Duration = if cfg!(test) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_secs(90)
+    };
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
@@ -1660,17 +1670,20 @@ async fn disable_controller<D: DeviceBacking>(
     .await
 }
 
-/// Issues an admin command during reset bring-up, giving up after a timeout.
-/// On timeout, the controller is disabled before the command is dropped
-/// (which frees its buffers).
+/// Issues an admin command during reset bring-up, giving up after a timeout
+/// or once `deadline` passes. On timeout, the controller is disabled before the
+/// command is dropped (which frees its buffers).
 async fn with_admin_timeout<D: DeviceBacking, T>(
     registers: &DeviceRegisters<D>,
     driver: &VmTaskDriver,
+    deadline: Instant,
     fut: impl Future<Output = Result<T, RequestError>>,
 ) -> anyhow::Result<T> {
     let mut fut = Box::pin(fut);
     let mut timer = PolledTimer::new(driver);
-    let sleep = std::pin::pin!(timer.sleep(reset_limits::ADMIN_TIMEOUT));
+    let timeout =
+        reset_limits::ADMIN_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+    let sleep = std::pin::pin!(timer.sleep(timeout));
     match futures::future::select(fut.as_mut(), sleep).await {
         Either::Left((r, _)) => Ok(r?),
         Either::Right(_) => {
@@ -2004,7 +2017,8 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             stats += io.queue.prepare_reenable(reset_limits::MAX_REPLAYS);
         }
 
-        if let Err(err) = self.reenable_controller(state).await {
+        let deadline = start + reset_limits::RECOVERY_DEADLINE;
+        if let Err(err) = self.reenable_controller(state, deadline).await {
             tracing::error!(
                 error = err.as_ref() as &dyn std::error::Error,
                 "failed to reinitialize controller after reset, failing controller"
@@ -2099,7 +2113,11 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
     /// Brings the disabled controller back up, reusing the existing queue
     /// memory, queue IDs, and interrupt vectors. Resumes the admin queue; I/O
     /// queues are recreated on the controller but left paused.
-    async fn reenable_controller(&mut self, state: &mut WorkerState) -> anyhow::Result<()> {
+    async fn reenable_controller(
+        &mut self,
+        state: &mut WorkerState,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
         let admin = self.admin.as_mut().unwrap();
         program_admin_queue(&self.registers, admin);
         self.registers.bar0.set_cc(enabled_controller_config());
@@ -2108,7 +2126,8 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             .wait_ready(
                 &self.driver,
                 true,
-                ready_timeout(self.registers.cap, reset_limits::MAX_READY_TIMEOUT),
+                ready_timeout(self.registers.cap, reset_limits::MAX_READY_TIMEOUT)
+                    .min(deadline.saturating_duration_since(Instant::now())),
             )
             .await
             .context("controller did not become ready")?;
@@ -2121,6 +2140,7 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
         with_admin_timeout(
             &self.registers,
             &self.driver,
+            deadline,
             admin.issue_out(
                 spec::Command {
                     cdw10: spec::Cdw10Identify::new()
@@ -2164,6 +2184,7 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
         let completion = with_admin_timeout(
             &self.registers,
             &self.driver,
+            deadline,
             admin.issue_neither(spec::Command {
                 cdw10: spec::Cdw10SetFeatures::new()
                     .with_fid(spec::Feature::NUMBER_OF_QUEUES.0)
@@ -2222,6 +2243,7 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             with_admin_timeout(
                 &self.registers,
                 &self.driver,
+                deadline,
                 admin.issue_raw(create_io_cq_command(qid, cq_entries, iv, cq_addr)),
             )
             .await
@@ -2229,6 +2251,7 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             with_admin_timeout(
                 &self.registers,
                 &self.driver,
+                deadline,
                 admin.issue_raw(create_io_sq_command(qid, sq_entries, sq_addr)),
             )
             .await

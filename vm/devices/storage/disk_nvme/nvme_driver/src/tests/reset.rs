@@ -803,6 +803,72 @@ async fn test_reset_controller_does_not_stop(driver: DefaultDriver) {
     ));
 }
 
+/// A controller that is slow at every step of a reset, though never slow
+/// enough for any single step to time out, is failed once the recovery
+/// deadline passes, rather than holding up I/O for as long as it likes.
+#[async_test]
+async fn test_reset_recovery_deadline(driver: DefaultDriver) {
+    const CPUS: u32 = 2;
+    // Each queue creation command is slower than nothing but faster than the
+    // admin command timeout. Together they take longer than the deadline.
+    const DELAY: Duration = Duration::from_millis(1500);
+    let create_queue = |opcode: AdminOpcode| {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(opcode.0)
+            .build()
+    };
+    assert!(DELAY < reset_limits::ADMIN_TIMEOUT);
+    assert!(DELAY * 2 * CPUS > reset_limits::RECOVERY_DEADLINE);
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            cpu_count: CPUS,
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    create_queue(AdminOpcode::CREATE_IO_COMPLETION_QUEUE),
+                    AdminQueueFaultBehavior::Delay(DELAY),
+                )
+                .with_submission_queue_fault(
+                    create_queue(AdminOpcode::CREATE_IO_SUBMISSION_QUEUE),
+                    AdminQueueFaultBehavior::Delay(DELAY),
+                ),
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+    for cpu in 0..CPUS {
+        with_timeout(f.namespace.flush(cpu)).await.unwrap();
+    }
+    assert_eq!(f.nvme.fallback_cpu_count(), 0);
+
+    f.io_drop.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    until_dropped(&mut write, &mut f.dropped, 1).await;
+    f.io_drop.set(false).await;
+
+    f.admin_faults.set(true).await;
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    f.admin_faults.set(false).await;
+
+    // The controller stopped when the deadline passed, so the outstanding
+    // write is failed rather than left pending.
+    assert_reset_aborted(with_timeout(write).await);
+    assert_reset_aborted(
+        with_timeout(
+            f.namespace
+                .write(1, 1, 1, false, &f.payload_mem, buf.range()),
+        )
+        .await,
+    );
+
+    f.nvme.shutdown().await;
+}
+
 /// A command that never completes, however often it is replayed, is failed
 /// once it reaches the replay limit. Other I/O keeps working.
 #[async_test]
