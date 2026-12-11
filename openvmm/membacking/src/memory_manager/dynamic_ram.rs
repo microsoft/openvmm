@@ -28,6 +28,7 @@ pub(crate) struct DynamicRam {
     // A lost mapper acknowledgement or failed discard can leave a partial
     // transition. Do not retry it or replay a guess to another view.
     failed: Option<Arc<RemoteError>>,
+    failure_watchers: Vec<mesh::Sender<RemoteError>>,
 }
 
 /// Borrowed from a logical RAM mapping, whether or not its VA is currently
@@ -44,6 +45,7 @@ impl DynamicRam {
             granule,
             initially_unplugged,
             failed: None,
+            failure_watchers: Vec::new(),
         }
     }
 
@@ -152,6 +154,13 @@ impl DynamicRam {
                 rpc.handle(async |()| self.reset(mappings, &mut parts).await)
                     .await
             }
+            RamRequest::WatchFailure(rpc) => rpc.handle_sync(|send| {
+                if let Some(error) = &self.failed {
+                    send.send(RemoteError::new(error.clone()));
+                } else {
+                    self.failure_watchers.push(send);
+                }
+            }),
         }
     }
 
@@ -221,6 +230,9 @@ impl DynamicRam {
         if let Err(RamError::Failed(error)) = result {
             let cause = Arc::new(error);
             self.failed = Some(cause.clone());
+            for watcher in self.failure_watchers.drain(..) {
+                watcher.send(RemoteError::new(cause.clone()));
+            }
             return Err(RamError::failed(cause));
         }
         result?;
@@ -795,6 +807,15 @@ mod tests {
             state: &mut state,
         }];
         let mappings = manager.mapping_manager.client();
+        let (watch, mut failure) = mesh::channel();
+        actor
+            .handle(
+                mappings,
+                Vec::new(),
+                super::RamRequest::WatchFailure(mesh::rpc::Rpc::detached(watch)),
+            )
+            .await;
+        assert!(futures::poll!(std::pin::pin!(failure.recv())).is_pending());
         actor
             .change(mappings, &mut parts, range, Change::Plug)
             .await
@@ -813,6 +834,20 @@ mod tests {
             .change(mappings, &mut parts, range, Change::Unplug)
             .await
             .unwrap_err();
+        let notification = failure.recv().await.unwrap();
+        assert!(format!("{notification:#}").contains("failed to discard RAM"));
+        let (watch, mut late_failure) = mesh::channel();
+        actor
+            .handle(
+                mappings,
+                Vec::new(),
+                super::RamRequest::WatchFailure(mesh::rpc::Rpc::detached(watch)),
+            )
+            .await;
+        assert_eq!(
+            format!("{:#}", late_failure.recv().await.unwrap()),
+            format!("{notification:#}")
+        );
         let next = actor
             .change(mappings, &mut parts, range, Change::Plug)
             .await

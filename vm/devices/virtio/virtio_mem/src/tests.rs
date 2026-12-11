@@ -123,7 +123,8 @@ const SIZE_BOUNDARY: u64 = 1 << 32;
 
 struct ConfigRam {
     size: AtomicU64,
-    delay_next_sample: Mutex<Option<mesh::OneshotReceiver<()>>>,
+    samples: AtomicU64,
+    delay_next_change: Mutex<Option<mesh::OneshotReceiver<()>>>,
 }
 
 impl inspect::Inspect for ConfigRam {
@@ -145,6 +146,10 @@ impl RamControl for ConfigRam {
         BLOCK
     }
     async fn plug(&self, _address: u64, len: u64) -> Result<(), RamError> {
+        let delay = self.delay_next_change.lock().take();
+        if let Some(delay) = delay {
+            delay.await.unwrap();
+        }
         self.size.fetch_add(len, Ordering::Relaxed);
         Ok(())
     }
@@ -167,19 +172,16 @@ impl RamControl for ConfigRam {
         })
     }
     async fn plugged_size(&self) -> Result<u64, RamError> {
-        let size = self.size.load(Ordering::Relaxed);
-        let delay = self.delay_next_sample.lock().take();
-        if let Some(delay) = delay {
-            delay.await.unwrap();
-        }
-        Ok(size)
+        self.samples.fetch_add(1, Ordering::Relaxed);
+        Ok(self.size.load(Ordering::Relaxed))
     }
 }
 
 async fn config_device(driver: &DefaultDriver) -> (Device, Arc<ConfigRam>, Worker) {
     let memory = Arc::new(ConfigRam {
         size: AtomicU64::new(SIZE_BOUNDARY - BLOCK),
-        delay_next_sample: Mutex::new(None),
+        samples: AtomicU64::new(0),
+        delay_next_change: Mutex::new(None),
     });
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
     let mut device = Device::new(
@@ -230,45 +232,85 @@ async fn required_features_are_checked_before_queue_start(driver: DefaultDriver)
 }
 
 #[async_test]
-async fn full_size_read_uses_one_owner_sample(driver: DefaultDriver) {
-    let (mut device, memory, _) = config_device(&driver).await;
-    let (release, delay) = mesh::oneshot();
-    *memory.delay_next_sample.lock() = Some(delay);
-    let mut bytes = [0; 8];
-    {
-        let mut read = std::pin::pin!(device.read_config(40, &mut bytes));
-        assert!(futures::poll!(&mut read).is_pending());
-        memory.size.store(SIZE_BOUNDARY, Ordering::Relaxed);
-        release.send(());
-        assert_eq!(read.await, ConfigRevision::new(1));
+async fn reads_and_management_queries_do_not_resample_the_owner(driver: DefaultDriver) {
+    use mesh::rpc::RpcSend;
+    let (mut device, memory, worker) = config_device(&driver).await;
+    let (target, receiver) = mesh::channel();
+    device.start_target_control(receiver);
+    for (request, expected) in [
+        (request(0, BASE + SIZE_BOUNDARY - BLOCK, 1), SIZE_BOUNDARY),
+        (
+            request(1, BASE + SIZE_BOUNDARY - BLOCK, 1),
+            SIZE_BOUNDARY - BLOCK,
+        ),
+        (request(2, 0, 0), 0),
+    ] {
+        assert_eq!(worker.handle(&request).await.status.get(), ACK);
+        assert_eq!(config_u64(&mut device, 40).await, expected);
+        let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
+        assert_eq!(state.plugged_size, Some(expected));
+        assert_eq!(memory.size.load(Ordering::Relaxed), expected);
     }
-    assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY - BLOCK);
-    assert_eq!(
-        device.read_config(40, &mut bytes).await,
-        ConfigRevision::new(2)
-    );
-    assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY);
+    assert_eq!(memory.samples.load(Ordering::Relaxed), 1);
 }
 
 #[async_test]
-async fn delayed_worker_sample_does_not_overwrite_newer_config(driver: DefaultDriver) {
-    let (mut device, memory, worker) = config_device(&driver).await;
-    let (release, delay) = mesh::oneshot();
-    *memory.delay_next_sample.lock() = Some(delay);
-    let query = request(3, BASE, 1);
-    let mut worker = std::pin::pin!(worker.handle(&query));
-    assert!(futures::poll!(&mut worker).is_pending());
+async fn owner_failure_invalidates_idle_device_state(driver: DefaultDriver) {
+    use mesh::rpc::RpcSend;
+    let (mut device, memory, _) = config_device(&driver).await;
+    let control = virtio::RemoteDeviceControl::new(device.config.policy.lock().control.clone());
+    let (target, receiver) = mesh::channel();
+    device.start_target_control(receiver);
+    target.send(RamTargetRequest::Failed("another RAM window failed".into()));
+    let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
+    assert_eq!(state.plugged_size, None);
+    assert!(state.failure.unwrap().contains("another RAM window failed"));
+    assert_eq!(config_u64(&mut device, 40).await, SIZE_BOUNDARY - BLOCK);
+    assert!(
+        target
+            .call_failable(RamTargetRequest::Reset, 0)
+            .await
+            .is_err()
+    );
+    assert!(
+        target
+            .call_failable(RamTargetRequest::Set, 0)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        control_request(&control),
+        std::task::Poll::Ready(virtio::DeviceControlRequest::NeedsReset)
+    ));
+    assert_eq!(memory.samples.load(Ordering::Relaxed), 1);
+}
 
-    memory.size.store(SIZE_BOUNDARY, Ordering::Relaxed);
+#[async_test]
+async fn pending_transition_does_not_block_config_or_status_reads(driver: DefaultDriver) {
+    use mesh::rpc::RpcSend;
+    let (mut device, memory, worker) = config_device(&driver).await;
+    let (target, receiver) = mesh::channel();
+    device.start_target_control(receiver);
+    let (release, delay) = mesh::oneshot();
+    *memory.delay_next_change.lock() = Some(delay);
+    let plug = request(0, BASE + SIZE_BOUNDARY - BLOCK, 1);
+    let mut worker = std::pin::pin!(worker.handle(&plug));
+    assert!(futures::poll!(&mut worker).is_pending());
     let mut bytes = [0; 8];
-    let (revision, ()) = futures::join!(device.read_config(40, &mut bytes), async {
-        release.send(());
-        assert_eq!(worker.await.status.get(), ACK);
-    });
-    assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY);
-    assert_eq!(revision, ConfigRevision::new(2));
-    assert_eq!(device.read_config(40, &mut bytes).await, revision);
-    assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY);
+    assert!(futures::poll!(std::pin::pin!(device.read_config(40, &mut bytes))).is_ready());
+    assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY - BLOCK);
+    assert_eq!(
+        target
+            .call(RamTargetRequest::Query, ())
+            .await
+            .unwrap()
+            .plugged_size,
+        Some(SIZE_BOUNDARY - BLOCK)
+    );
+    release.send(());
+    assert_eq!(worker.await.status.get(), ACK);
+    assert_eq!(config_u64(&mut device, 40).await, SIZE_BOUNDARY);
+    assert_eq!(memory.samples.load(Ordering::Relaxed), 1);
 }
 
 async fn transport_u32(
@@ -325,12 +367,19 @@ async fn verify_plugged_size_generation(
         transport_u32(transport, config + 40).await,
         (SIZE_BOUNDARY - BLOCK) as u32
     );
-    memory.size.store(SIZE_BOUNDARY, Ordering::Relaxed);
+    assert_eq!(
+        worker
+            .handle(&request(0, BASE + SIZE_BOUNDARY - BLOCK, 1))
+            .await
+            .status
+            .get(),
+        ACK
+    );
     assert_eq!(transport_u32(transport, config + 44).await, 1);
     assert_ne!(
         transport_u32(transport, generation).await >> shift & 0xff,
         before,
-        "a size refresh must invalidate a torn read without transport polling"
+        "a completed transition must invalidate a torn read without transport polling"
     );
 
     for (request, expected) in [
@@ -355,6 +404,7 @@ async fn verify_plugged_size_generation(
         );
     }
     transport.poll_device(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+    assert_eq!(memory.samples.load(Ordering::Relaxed), 1);
 }
 
 #[async_test]
@@ -634,6 +684,7 @@ async fn locked_unplug_returns_busy_without_changing_contents(driver: DefaultDri
 
 #[async_test]
 async fn independent_windows_do_not_share_plug_state_or_reset_effects(driver: DefaultDriver) {
+    use mesh::rpc::RpcSend;
     let other_base = BASE + 8 * BLOCK;
     let manager = GuestMemoryBuilder::new()
         .ram_reclaim(BLOCK, vec![ram_range(BASE), ram_range(other_base)])
@@ -667,6 +718,8 @@ async fn independent_windows_do_not_share_plug_state_or_reset_effects(driver: De
     )
     .await
     .unwrap();
+    let (target, receiver) = mesh::channel();
+    second.start_target_control(receiver);
     first.set_requested_size(BLOCK).unwrap();
     second.set_requested_size(BLOCK).unwrap();
     assert_eq!(handle(&first, &request(0, BASE, 1)).await.status.get(), ACK);
@@ -700,12 +753,19 @@ async fn independent_windows_do_not_share_plug_state_or_reset_effects(driver: De
     assert_eq!(handle(&second, &request(2, 0, 0)).await.status.get(), BUSY);
     drop(held);
     manager.reset_dynamic_ram().await.unwrap();
+    target
+        .call_failable(RamTargetRequest::Reset, 0)
+        .await
+        .unwrap();
     assert_eq!(config_u64(&mut second, 40).await, 0);
 }
 
 #[async_test]
 async fn device_reset_preserves_ram_and_owner_reset_clears_it(driver: DefaultDriver) {
+    use mesh::rpc::RpcSend;
     let (manager, memory, mut device) = build(&driver, BLOCK).await;
+    let (target, receiver) = mesh::channel();
+    device.start_target_control(receiver);
     let control = virtio::RemoteDeviceControl::new(device.config.policy.lock().control.clone());
     assert!(matches!(
         control_request(&control),
@@ -754,6 +814,10 @@ async fn device_reset_preserves_ram_and_owner_reset_clears_it(driver: DefaultDri
     assert!(control_request(&control).is_pending());
 
     manager.reset_dynamic_ram().await.unwrap();
+    target
+        .call_failable(RamTargetRequest::Reset, 0)
+        .await
+        .unwrap();
     assert_eq!(
         sizes(&mut device).await,
         (ConfigRevision::new(4), 0, CAPACITY)
@@ -823,7 +887,10 @@ async fn lower_target_blocks_regrowth_without_forcing_unplug(driver: DefaultDriv
 
 #[async_test]
 async fn inspect_control_resizes_a_running_queue_and_reports_owner_state(driver: DefaultDriver) {
+    use mesh::rpc::RpcSend;
     let (manager, memory, mut device) = build(&driver, 0).await;
+    let (target, receiver) = mesh::channel();
+    device.start_target_control(receiver);
     inspect::update(
         "worker/requested_size",
         &(2 * BLOCK).to_string(),
@@ -859,6 +926,19 @@ async fn inspect_control_resizes_a_running_queue_and_reports_owner_state(driver:
     assert_eq!(actual.results().to_string(), (2 * BLOCK).to_string());
     device.stop_queue(0).await;
     manager.reset_dynamic_ram().await.unwrap();
+    target
+        .call_failable(RamTargetRequest::Reset, 0)
+        .await
+        .unwrap();
+    assert_eq!(config_u64(&mut device, 40).await, 0);
+    assert_eq!(
+        target
+            .call(RamTargetRequest::Query, ())
+            .await
+            .unwrap()
+            .plugged_size,
+        Some(0)
+    );
     let mut actual = inspect::inspect("memory/plugged_size", &mut device);
     actual.resolve().await;
     assert_eq!(actual.results().to_string(), "0");
@@ -1184,6 +1264,10 @@ async fn backing_failure_reports_error_and_preserves_last_config_snapshot(driver
     let control = virtio::RemoteDeviceControl::new(device.config.policy.lock().control.clone());
     let (target, receiver) = mesh::channel();
     device.start_target_control(receiver);
+    assert_eq!(
+        handle(&device, &request(3, BASE, 1)).await.status.get(),
+        ERROR
+    );
     assert_eq!(config_u64(&mut device, 40).await, BLOCK);
     let error = device.set_requested_size(0).unwrap_err().to_string();
     assert!(error.contains("recreate the VM"));
@@ -1192,6 +1276,12 @@ async fn backing_failure_reports_error_and_preserves_last_config_snapshot(driver
     let state = target.call(RamTargetRequest::Query, ()).await.unwrap();
     assert_eq!(state.plugged_size, None);
     assert!(state.failure.unwrap().contains("test backing failure"));
+    assert!(
+        target
+            .call_failable(RamTargetRequest::Reset, 0)
+            .await
+            .is_err()
+    );
     assert!(
         target
             .call_failable(RamTargetRequest::Set, 0)

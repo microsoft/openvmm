@@ -57,7 +57,7 @@ use zerocopy::IntoBytes;
 struct Policy {
     max_plugged_size: u64,
     requested_size: u64,
-    last_plugged_size: u64,
+    plugged_size: u64,
     revision: u64,
     failed: Option<String>,
     control: VirtioDeviceControl,
@@ -65,22 +65,14 @@ struct Policy {
 
 struct SharedConfig {
     policy: Mutex<Policy>,
-    refresh: futures::lock::Mutex<()>,
 }
 
-impl SharedConfig {
-    async fn refresh_plugged_size(&self, memory: &dyn RamControl) -> Result<(), RamError> {
-        // The memory owner can also unplug the window on system reset. Sample
-        // it once per read, and serialize read and worker samples through
-        // publication so a late RPC completion cannot roll the count back.
-        let _refresh = self.refresh.lock().await;
-        let size = memory.plugged_size().await?;
-        let mut policy = self.policy.lock();
-        if policy.last_plugged_size != size {
-            policy.last_plugged_size = size;
-            policy.revision = policy.revision.wrapping_add(1);
+impl Policy {
+    fn set_plugged_size(&mut self, size: u64) {
+        if self.plugged_size != size {
+            self.plugged_size = size;
+            self.revision = self.revision.wrapping_add(1);
         }
-        Ok(())
     }
 }
 
@@ -105,10 +97,9 @@ fn set_target(memory: &dyn RamControl, policy: &mut Policy, size: u64) -> anyhow
     Ok(())
 }
 
-fn report_failure(policy: &Mutex<Policy>, error: RamError) {
+fn report_failure(policy: &Mutex<Policy>, cause: String) {
     let mut policy = policy.lock();
     if policy.failed.is_none() {
-        let cause = format!("{:#}", anyhow::Error::new(error));
         tracelimit::error_ratelimited!(%cause, "virtio-mem backing failed; recreate the VM");
         policy.failed = Some(cause);
     }
@@ -169,12 +160,11 @@ impl Device {
             policy: Mutex::new(Policy {
                 max_plugged_size,
                 requested_size: 0,
-                last_plugged_size: plugged,
+                plugged_size: plugged,
                 revision: 0,
                 failed: None,
                 control,
             }),
-            refresh: futures::lock::Mutex::new(()),
         });
         Ok(Self {
             driver: driver_source.simple(),
@@ -199,19 +189,21 @@ impl Device {
                         set_target(memory.as_ref(), &mut config.policy.lock(), size)
                     }),
                     RamTargetRequest::Query(rpc) => {
-                        if let Err(error) = config.refresh_plugged_size(memory.as_ref()).await {
-                            report_failure(&config.policy, error);
-                        }
                         let policy = config.policy.lock();
                         rpc.complete(RamTargetState {
                             requested_size: policy.requested_size,
-                            plugged_size: policy
-                                .failed
-                                .is_none()
-                                .then_some(policy.last_plugged_size),
+                            plugged_size: policy.failed.is_none().then_some(policy.plugged_size),
                             failure: policy.failed.clone(),
                         });
                     }
+                    RamTargetRequest::Reset(rpc) => rpc.handle_failable_sync(|size| {
+                        let mut policy = config.policy.lock();
+                        validate_target(memory.block_size(), policy.max_plugged_size, size)?;
+                        anyhow::ensure!(policy.failed.is_none(), "backing failed; recreate the VM");
+                        policy.set_plugged_size(size);
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                    RamTargetRequest::Failed(cause) => report_failure(&config.policy, cause),
                 }
             }
         }));
@@ -258,9 +250,6 @@ impl VirtioDevice for Device {
     }
 
     async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> ConfigRevision {
-        if let Err(error) = self.config.refresh_plugged_size(self.memory.as_ref()).await {
-            report_failure(&self.config.policy, error);
-        }
         let policy = self.config.policy.lock();
         // On backing failure retain the last reported count and request reset;
         // never present a fabricated zero as a fresh successful observation.
@@ -271,7 +260,7 @@ impl VirtioDevice for Device {
             address: self.memory.base().into(),
             region_size: self.memory.size().into(),
             usable_region_size: self.memory.size().into(),
-            plugged_size: policy.last_plugged_size.into(),
+            plugged_size: policy.plugged_size.into(),
             requested_size: policy.requested_size.into(),
         };
         virtio::read_config_bytes(config.as_bytes(), offset, dst);
@@ -353,7 +342,7 @@ impl InspectTaskMut<MemQueue> for Worker {
             })
             .field("capacity", self.memory.size())
             .field("max_plugged_size", policy.max_plugged_size)
-            .field("last_config_plugged_size", policy.last_plugged_size)
+            .field("plugged_size", policy.plugged_size)
             .field("failed", &policy.failed)
             .merge(state);
     }
@@ -375,10 +364,10 @@ impl Worker {
         ) {
             return Response::new(ERROR);
         }
-        let result = if kind == RequestType::UNPLUG_ALL {
-            self.memory.unplug_all().await.map(|()| None)
+        let address = request.address.get();
+        let len = if kind == RequestType::UNPLUG_ALL {
+            0
         } else {
-            let address = request.address.get();
             let Some(len) = self
                 .memory
                 .block_size()
@@ -395,37 +384,47 @@ impl Worker {
             {
                 return Response::new(ERROR);
             }
-            match kind {
-                RequestType::PLUG => {
-                    match self.memory.state(address, len).await {
-                        Ok(RamState::Unplugged) => {}
-                        Ok(_) => return Response::new(ERROR),
-                        Err(error) => return self.error(error),
-                    }
-                    let plugged = match self.memory.plugged_size().await {
-                        Ok(size) => size,
-                        Err(error) => return self.error(error),
-                    };
-                    // This check is the admission linearization point relative
-                    // to host target changes; the guest may later need to shrink.
-                    if plugged
+            len
+        };
+        let result = match kind {
+            RequestType::UNPLUG_ALL => self.memory.unplug_all().await.map(|()| None),
+            RequestType::PLUG => {
+                match self.memory.state(address, len).await {
+                    Ok(RamState::Unplugged) => {}
+                    Ok(_) => return Response::new(ERROR),
+                    Err(error) => return self.error(error),
+                }
+                // This check is the admission linearization point relative
+                // to host target changes; the guest may later need to shrink.
+                {
+                    let policy = self.config.policy.lock();
+                    if policy
+                        .plugged_size
                         .checked_add(len)
-                        .is_none_or(|size| size > self.config.policy.lock().requested_size)
+                        .is_none_or(|size| size > policy.requested_size)
                     {
                         return Response::new(NACK);
                     }
-                    self.memory.plug(address, len).await.map(|()| None)
                 }
-                RequestType::UNPLUG => self.memory.unplug(address, len).await.map(|()| None),
-                RequestType::STATE => self.memory.state(address, len).await.map(Some),
-                _ => return Response::new(ERROR),
+                self.memory.plug(address, len).await.map(|()| None)
             }
+            RequestType::UNPLUG => self.memory.unplug(address, len).await.map(|()| None),
+            RequestType::STATE => self.memory.state(address, len).await.map(Some),
+            _ => return Response::new(ERROR),
         };
         match result {
             Ok(state) => {
-                if let Err(error) = self.config.refresh_plugged_size(self.memory.as_ref()).await {
-                    return self.error(error);
+                let mut policy = self.config.policy.lock();
+                if policy.failed.is_some() {
+                    return Response::new(ERROR);
                 }
+                let plugged = match kind {
+                    RequestType::PLUG => policy.plugged_size + len,
+                    RequestType::UNPLUG => policy.plugged_size - len,
+                    RequestType::UNPLUG_ALL => 0,
+                    _ => policy.plugged_size,
+                };
+                policy.set_plugged_size(plugged);
                 let mut response = Response::new(ACK);
                 response.state = match state {
                     Some(RamState::Plugged) => State::PLUGGED.0,
@@ -445,7 +444,10 @@ impl Worker {
             RamError::Busy => BUSY,
             RamError::InvalidRange | RamError::WrongState => ERROR,
             error @ RamError::Failed(_) => {
-                report_failure(&self.config.policy, error);
+                report_failure(
+                    &self.config.policy,
+                    format!("{:#}", anyhow::Error::new(error)),
+                );
                 ERROR
             }
         })
