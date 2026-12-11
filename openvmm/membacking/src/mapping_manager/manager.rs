@@ -506,8 +506,8 @@ impl MappingBacking {
 
     /// Slices this backing from `full` to a contained subrange `sub`.
     ///
-    /// Fails if splitting would discard private copy-on-write pages or
-    /// overflow the file offset.
+    /// Fails if splitting would discard private (anonymous or copy-on-write)
+    /// pages or overflow the file offset.
     pub(crate) fn slice_to(&self, full: MemoryRange, sub: MemoryRange) -> anyhow::Result<Self> {
         assert!(full.contains(&sub));
         match self {
@@ -522,12 +522,11 @@ impl MappingBacking {
                         anyhow::anyhow!("file offset overflow when splitting mapping")
                     })?,
             }),
-            MappingBacking::Private => Ok(MappingBacking::Private),
-            MappingBacking::CopyOnWriteFile { .. } => {
+            MappingBacking::Private | MappingBacking::CopyOnWriteFile { .. } => {
                 if sub == full {
                     Ok(self.clone())
                 } else {
-                    anyhow::bail!("cannot split a copy-on-write mapping")
+                    anyhow::bail!("cannot split a private mapping")
                 }
             }
         }
@@ -1041,9 +1040,9 @@ impl MappingManagerTask {
         }
     }
 
-    /// Computes the uncovered gaps and overlapping old slices of `self.mappings`
-    /// within `range` so a failed eager update can roll back succeeded mappers.
-    fn rollback_plan(&self, range: MemoryRange) -> (Vec<MemoryRange>, Vec<MappingParams>) {
+    /// Computes the overlapping old slices of `self.mappings` within `range`
+    /// so a failed eager update can restore previous mappings.
+    fn overlapped_slices(&self, range: MemoryRange) -> Vec<MappingParams> {
         let mut overlaps: Vec<MappingParams> = self
             .mappings
             .iter()
@@ -1057,19 +1056,7 @@ impl MappingManagerTask {
             })
             .collect();
         overlaps.sort_by_key(|m| m.range.start());
-
-        let mut gaps = Vec::new();
-        let mut cursor = range.start();
-        for overlap in &overlaps {
-            if cursor < overlap.range.start() {
-                gaps.push(MemoryRange::new(cursor..overlap.range.start()));
-            }
-            cursor = cursor.max(overlap.range.end());
-        }
-        if cursor < range.end() {
-            gaps.push(MemoryRange::new(cursor..range.end()));
-        }
-        (gaps, overlaps)
+        overlaps
     }
 
     async fn add_mapping(&mut self, params: MappingParams) -> anyhow::Result<()> {
@@ -1083,11 +1070,16 @@ impl MappingManagerTask {
             anyhow::bail!("cannot add private memory while multiple mappers are present");
         }
 
-        // Pre-validate that any partially overlapped mappings can be split
-        // before mutating any mapper.
+        // Pre-validate that any overlapped mappings can be safely replaced and
+        // split before mutating any mapper. Private backings cannot be replaced
+        // in place because their pages live only in the VA and cannot be
+        // restored if a later mapper or DMA step fails.
         for mapping in &self.mappings {
             if !mapping.params.range.overlaps(&params.range) {
                 continue;
+            }
+            if mapping.params.backing.is_private() {
+                anyhow::bail!("cannot replace a private mapping in place");
             }
             if mapping.params.range.start() < params.range.start() {
                 mapping.params.slice_to(MemoryRange::new(
@@ -1124,31 +1116,32 @@ impl MappingManagerTask {
                     active_mappers.push(id);
                 }
                 Ok(Err(e)) => {
-                    // Roll back mappers that already succeeded before returning
-                    // the error, and restore `old_slices` on the failing mapper
-                    // as well: on Windows, `SparseMapping::map` removes the
-                    // overlapping view before attempting the replacement, so a
-                    // failed replacement leaves the old range unmapped there.
-                    let (gaps, old_slices) = self.rollback_plan(params.range);
-                    for &rollback_id in active_mappers.iter().chain(std::iter::once(&id)) {
+                    // Roll back mappers that already succeeded: unmap the whole
+                    // replacement range first (so a larger THP replacement is
+                    // never partially unmapped), then restore `old_slices`.
+                    // On Windows, also restore `old_slices` on the failing
+                    // mapper because `SparseMapping::map` removes overlapped
+                    // views before attempting the replacement.
+                    let old_slices = self.overlapped_slices(params.range);
+                    let failing_restore = cfg!(windows).then_some(id);
+                    for &rollback_id in active_mappers.iter().chain(failing_restore.iter()) {
                         let Some(mapper) = self.mappers.mappers.get(rollback_id.0) else {
                             continue;
                         };
                         let send = mapper.req_send.clone();
                         if rollback_id != id {
-                            for &gap in &gaps {
-                                let send = send.clone();
-                                if let Err(err) = self
-                                    .with_fault_progress(async move {
-                                        send.call(MapperRequest::Unmap, gap).await
-                                    })
-                                    .await
-                                {
-                                    tracing::warn!(
-                                        error = &err as &dyn std::error::Error,
-                                        "mapper dropped unmap during rollback"
-                                    );
-                                }
+                            let send = send.clone();
+                            let range = params.range;
+                            if let Err(err) = self
+                                .with_fault_progress(async move {
+                                    send.call(MapperRequest::Unmap, range).await
+                                })
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = &err as &dyn std::error::Error,
+                                    "mapper dropped unmap during rollback"
+                                );
                             }
                         }
                         for slice in &old_slices {
@@ -3307,8 +3300,8 @@ mod tests {
         res.unwrap();
 
         // Overlapping 0x1000..0x3000: mapper 1 succeeds, mapper 2 fails.
-        // Rollback must unmap uncovered gap 0x2000..0x3000 and restore old slice
-        // 0x1000..0x2000 with file_offset 0x1000 on mapper 1.
+        // Rollback must unmap the whole replacement 0x1000..0x3000 and restore
+        // old slice 0x1000..0x2000 with file_offset 0x1000 on mapper 1.
         let new_mappable: Mappable = sparse_mmap::alloc_shared_memory(0x2000, "new")
             .unwrap()
             .into();
@@ -3333,10 +3326,10 @@ mod tests {
                 match recv1.recv().await.unwrap() {
                     MapperRequest::Unmap(rpc) => {
                         let (range, rpc) = rpc.split();
-                        assert_eq!(range, MemoryRange::new(0x2000..0x3000));
+                        assert_eq!(range, MemoryRange::new(0x1000..0x3000));
                         rpc.complete(());
                     }
-                    other => panic!("expected Unmap gap rollback, got {other:?}"),
+                    other => panic!("expected Unmap full rollback, got {other:?}"),
                 }
                 match recv1.recv().await.unwrap() {
                     MapperRequest::MapEager(rpc) => {
@@ -3357,8 +3350,10 @@ mod tests {
                     }
                     other => panic!("expected MapEager, got {other:?}"),
                 }
-                // Failing mapper also receives old-slice restoration (required on
-                // Windows where SparseMapping tears down overlaps before failing).
+                // On Windows, the failing mapper also receives old-slice
+                // restoration because SparseMapping tears down overlaps before
+                // failing. On Unix, mmap(MAP_FIXED) leaves prior VMAs intact.
+                #[cfg(windows)]
                 match recv2.recv().await.unwrap() {
                     MapperRequest::MapEager(rpc) => {
                         let (params, rpc) = rpc.split();
@@ -3525,31 +3520,46 @@ mod tests {
     }
 
     #[pal_async::async_test]
-    async fn splitting_copy_on_write_mapping_is_rejected(_spawn: impl Spawn) {
+    async fn overlapping_or_splitting_private_mapping_is_rejected(_spawn: impl Spawn) {
         const SIZE: u64 = 0x4000;
         let file = tempfile::tempfile().unwrap();
         file.set_len(SIZE).unwrap();
         let mappable: Mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file)
             .unwrap()
             .into();
-        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
-        task.add_mapping(MappingParams {
-            range: MemoryRange::new(0..SIZE),
-            ram: None,
-            backing: MappingBacking::CopyOnWriteFile {
+        for backing in [
+            MappingBacking::Private,
+            MappingBacking::CopyOnWriteFile {
                 mappable,
                 file_offset: 0,
             },
-            writable: true,
-            mapping_type: MappingType::Ram,
-            policy: MemoryPolicy::none(),
-        })
-        .await
-        .unwrap();
+        ] {
+            let mut task = MappingManagerTask::new(mesh::mpsc_channel().1, false);
+            task.add_mapping(MappingParams {
+                range: MemoryRange::new(0..SIZE),
+                ram: None,
+                backing,
+                writable: true,
+                mapping_type: MappingType::Ram,
+                policy: MemoryPolicy::none(),
+            })
+            .await
+            .unwrap();
 
-        let replacement = test_mapping(0x1000, true);
-        assert!(task.add_mapping(replacement).await.is_err());
-        assert_eq!(task.mappings.len(), 1);
-        assert_eq!(task.mappings[0].params.range, MemoryRange::new(0..SIZE));
+            assert!(task.add_mapping(test_mapping(0x1000, true)).await.is_err());
+            assert!(
+                task.remove_mappings(MemoryRange::new(0x1000..0x2000))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(task.mappings.len(), 1);
+            assert_eq!(task.mappings[0].params.range, MemoryRange::new(0..SIZE));
+
+            // Whole-range unmap still succeeds.
+            task.remove_mappings(MemoryRange::new(0..SIZE))
+                .await
+                .unwrap();
+            assert!(task.mappings.is_empty());
+        }
     }
 }

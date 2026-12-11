@@ -736,13 +736,18 @@ impl RegionManagerTask {
         let mapping_type = region.params.mapping_type;
 
         // Pre-compute overlapped old mappings and their surviving split edges
-        // before mutating any downstream mapper.
+        // before mutating any downstream mapper. Private backings cannot be
+        // replaced in place because their pages live only in the VA and cannot
+        // be restored on rollback.
         let mut overlapped_old = Vec::new();
         let mut survivors = Vec::new();
         for existing in &region.mappings {
             let old_range = existing.params.range_in_region;
             if !old_range.overlaps(&params.range_in_region) {
                 continue;
+            }
+            if existing.params.backing.is_private() {
+                anyhow::bail!("cannot replace a private mapping in place");
             }
             if old_range.start() < params.range_in_region.start() {
                 survivors.push(existing.slice_to(MemoryRange::new(
@@ -833,50 +838,29 @@ impl RegionManagerTask {
                 for (dma_idx, entry_gpa) in mapped_dma {
                     self.inner.dma_mappers[dma_idx].unmap_dma(entry_gpa);
                 }
-                // Roll back MappingManager to the previous state within `range`.
-                let mut old_slices: Vec<(MemoryRange, RegionMapping)> = overlapped_old
-                    .iter()
-                    .map(|old| {
-                        let start = old
-                            .params
-                            .range_in_region
-                            .start()
-                            .max(mapping.params.range_in_region.start());
-                        let end = old
-                            .params
-                            .range_in_region
-                            .end()
-                            .min(mapping.params.range_in_region.end());
-                        let sub = MemoryRange::new(start..end);
-                        let sliced = old.slice_to(sub).expect("rollback slice validated above");
-                        (range_within(region_range, sub), sliced)
-                    })
-                    .collect();
-                old_slices.sort_by_key(|(r, _)| r.start());
-                let mut cursor = range.start();
-                for (slice_gpa, _) in &old_slices {
-                    if cursor < slice_gpa.start() {
-                        let _ = self
-                            .inner
-                            .mapping_manager
-                            .remove_mappings(MemoryRange::new(cursor..slice_gpa.start()))
-                            .await;
-                    }
-                    cursor = cursor.max(slice_gpa.end());
-                }
-                if cursor < range.end() {
-                    let _ = self
-                        .inner
-                        .mapping_manager
-                        .remove_mappings(MemoryRange::new(cursor..range.end()))
-                        .await;
-                }
-                for (_, slice) in &old_slices {
+                // Roll back MappingManager: remove the whole replacement range
+                // first (so a larger THP replacement is never partially
+                // unmapped), then reinstall the previous slices.
+                let _ = self.inner.mapping_manager.remove_mappings(range).await;
+                for old in &overlapped_old {
+                    let start = old
+                        .params
+                        .range_in_region
+                        .start()
+                        .max(mapping.params.range_in_region.start());
+                    let end = old
+                        .params
+                        .range_in_region
+                        .end()
+                        .min(mapping.params.range_in_region.end());
+                    let slice = old
+                        .slice_to(MemoryRange::new(start..end))
+                        .expect("rollback slice validated above");
                     let _ = self
                         .inner
                         .install_view(
                             &region.params,
-                            slice,
+                            &slice,
                             slice.params.writable && region_writable,
                         )
                         .await;
