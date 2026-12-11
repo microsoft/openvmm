@@ -592,9 +592,9 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             .identify
             .insert(Arc::new(spec::IdentifyController::new_zeroed()));
 
-        admin
-            .issuer()
-            .issue_out(
+        init_admin_command(
+            &mut worker.reset_recv,
+            admin.issuer().issue_out(
                 spec::Command {
                     cdw10: spec::Cdw10Identify::new()
                         .with_cns(spec::Cns::CONTROLLER.0)
@@ -602,9 +602,10 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                     ..admin_cmd(spec::AdminOpcode::IDENTIFY)
                 },
                 Arc::get_mut(identify).unwrap().as_mut_bytes(),
-            )
-            .await
-            .context("failed to identify controller")?;
+            ),
+        )
+        .await
+        .context("failed to identify controller")?;
         worker.identify = Some(identify.clone());
 
         // Configure the number of IO queues.
@@ -627,9 +628,9 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             requested_io_queue_count
         };
 
-        let completion = admin
-            .issuer()
-            .issue_neither(spec::Command {
+        let completion = init_admin_command(
+            &mut worker.reset_recv,
+            admin.issuer().issue_neither(spec::Command {
                 cdw10: spec::Cdw10SetFeatures::new()
                     .with_fid(spec::Feature::NUMBER_OF_QUEUES.0)
                     .into(),
@@ -638,9 +639,10 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                     .with_nsq_z(requested_io_queue_count - 1)
                     .into(),
                 ..admin_cmd(spec::AdminOpcode::SET_FEATURES)
-            })
-            .await
-            .context("failed to set number of queues")?;
+            }),
+        )
+        .await
+        .context("failed to set number of queues")?;
 
         // See how many queues are actually available.
         let (sq_count, cq_count) = granted_io_queue_counts(completion.dw0);
@@ -1616,6 +1618,30 @@ async fn next_reset_request(recv: &mut mesh::Receiver<ResetRequest>) -> ResetReq
     match recv.next().await {
         Some(rpc) => rpc,
         None => std::future::pending().await,
+    }
+}
+
+/// Waits for an admin command issued while the driver initializes the
+/// controller.
+///
+/// The worker cannot reset the controller yet, so if the controller needs a
+/// reset first (for example, because it reported a Persistent Internal Error),
+/// initialization fails rather than waiting for a command that may never
+/// complete. Shutting down the driver then resets the controller before its
+/// memory is freed, and loading the driver again starts from a reset
+/// controller.
+async fn init_admin_command<T>(
+    reset_recv: &mut mesh::Receiver<ResetRequest>,
+    fut: impl Future<Output = Result<T, RequestError>>,
+) -> anyhow::Result<T> {
+    let fut = std::pin::pin!(fut);
+    match futures::future::select(fut, std::pin::pin!(next_reset_request(reset_recv))).await {
+        Either::Left((r, _)) => Ok(r?),
+        Either::Right((rpc, _)) => {
+            let (reason, respond) = rpc.split();
+            respond.complete(());
+            anyhow::bail!("controller needs a reset during initialization: {reason:?}")
+        }
     }
 }
 

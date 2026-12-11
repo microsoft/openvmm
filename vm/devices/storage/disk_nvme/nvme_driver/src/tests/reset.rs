@@ -136,7 +136,57 @@ fn persistent_internal_error() -> AsynchronousEventRequestDw0 {
         .with_log_page_identifier(nvme_spec::LogPageIdentifier::ERROR_INFORMATION.0)
 }
 
+/// An emulated controller with fault injection, before a driver is created.
+struct TestDevice {
+    device: NvmeTestEmulatedDevice<NvmeFaultController, PagePoolAllocator>,
+    driver_source: VmTaskDriverSource,
+    cpu_count: u32,
+    payload_mem: GuestMemory,
+    io_drop: CellUpdater<bool>,
+    dropped: mesh::Receiver<()>,
+    admin_faults: CellUpdater<bool>,
+    async_events: mesh::Sender<AsyncEventFault>,
+    registers: NvmeTestMapping<NvmeFaultController>,
+    memory: DeviceTestMemory,
+}
+
+impl TestDevice {
+    /// Returns another handle to the same emulated controller.
+    fn device(&self) -> NvmeTestEmulatedDevice<NvmeFaultController, PagePoolAllocator> {
+        NvmeTestEmulatedDevice {
+            device: self.device.device.clone(),
+            mocked_response_u32: self.device.mocked_response_u32.clone(),
+            mocked_response_u64: self.device.mocked_response_u64.clone(),
+        }
+    }
+}
+
 async fn fixture(driver: &DefaultDriver, config: FixtureConfig) -> Fixture {
+    fixture_with_device(test_device(driver, config).await).await
+}
+
+async fn fixture_with_device(d: TestDevice) -> Fixture {
+    let mocked_csts = d.device.mocked_response_u32.clone();
+    let mut nvme = NvmeDriver::new(&d.driver_source, d.cpu_count, d.device, false, false, true)
+        .await
+        .unwrap();
+    let namespace = nvme.namespace(1).await.unwrap();
+
+    Fixture {
+        nvme,
+        namespace,
+        payload_mem: d.payload_mem,
+        io_drop: d.io_drop,
+        dropped: d.dropped,
+        admin_faults: d.admin_faults,
+        async_events: d.async_events,
+        registers: d.registers,
+        mocked_csts,
+        _memory: d.memory,
+    }
+}
+
+async fn test_device(driver: &DefaultDriver, config: FixtureConfig) -> TestDevice {
     let memory = DeviceTestMemory::new(4096, true, "nvme_controller_reset");
     let guest_mem = memory.guest_memory();
     let payload_mem = memory.payload_mem();
@@ -197,23 +247,17 @@ async fn fixture(driver: &DefaultDriver, config: FixtureConfig) -> Fixture {
         let cap = nvme_spec::Cap::from(registers.read_u64(cap_offset)).with_to(to);
         device.set_mock_response_u64(Some((cap_offset, cap.into())));
     }
-    let mocked_csts = device.mocked_response_u32.clone();
-    let mut nvme = NvmeDriver::new(&driver_source, config.cpu_count, device, false, false, true)
-        .await
-        .unwrap();
-    let namespace = nvme.namespace(1).await.unwrap();
-
-    Fixture {
-        nvme,
-        namespace,
+    TestDevice {
+        device,
+        driver_source,
+        cpu_count: config.cpu_count,
         payload_mem,
         io_drop,
         dropped,
         admin_faults,
         async_events,
         registers,
-        mocked_csts,
-        _memory: memory,
+        memory,
     }
 }
 
@@ -1446,6 +1490,73 @@ async fn bring_up_admin_timeout(driver: DefaultDriver, controller_stops: bool) {
     assert!(with_timeout(f.nvme.namespace(2)).await.is_err());
 
     *f.mocked_csts.lock() = None;
+    with_timeout(f.nvme.shutdown()).await;
+}
+
+/// A Persistent Internal Error reported while the Identify Controller command
+/// of the driver's initialization is stuck fails initialization rather than
+/// hanging, since the worker cannot reset the controller yet. Loading the
+/// driver again recovers.
+#[async_test]
+async fn test_persistent_internal_error_during_init(driver: DefaultDriver) {
+    let (identify_seen_send, identify_seen) = mesh::oneshot();
+    let identify = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::IDENTIFY.0)
+            .build()
+    };
+    let mut d = test_device(
+        &driver,
+        FixtureConfig {
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    identify(),
+                    AdminQueueFaultBehavior::Verify(Some(identify_seen_send)),
+                )
+                .with_completion_queue_fault(identify(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    d.admin_faults.set(true).await;
+    let mut init = Box::pin(NvmeDriver::new(
+        &d.driver_source,
+        d.cpu_count,
+        d.device(),
+        false,
+        false,
+        true,
+    ));
+    match with_timeout(select(identify_seen, &mut init)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right(_) => panic!("initialization finished without identifying the controller"),
+    }
+    let (raised, init) = with_timeout(join(
+        d.async_events
+            .call(AsyncEventFault::Raise, persistent_internal_error().into()),
+        init,
+    ))
+    .await;
+    raised.unwrap();
+    let Err(err) = init else {
+        panic!("initialization succeeded without an Identify Controller completion");
+    };
+    assert!(
+        format!("{err:#}").contains("needs a reset"),
+        "unexpected error: {err:#}"
+    );
+    d.admin_faults.set(false).await;
+
+    let f = fixture_with_device(d).await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+    with_timeout(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    )
+    .await
+    .unwrap();
     with_timeout(f.nvme.shutdown()).await;
 }
 
