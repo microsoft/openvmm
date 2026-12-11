@@ -41,6 +41,7 @@ use crate::serial_io::connect_serial;
 use crate::serial_io::file_serial;
 use crate::vm_controller::GuestPowerActions;
 use crate::vm_controller::InspectTarget;
+use crate::vm_controller::SaveSnapshotParams;
 use crate::vm_controller::VmController;
 use crate::vm_controller::VmControllerEvent;
 use crate::vm_controller::VmControllerRpc;
@@ -2031,7 +2032,10 @@ impl VmService {
         self.lifecycle = VmLifecycle::Paused;
 
         let result = controller
-            .call(VmControllerRpc::SaveSnapshot, request.destination_dir)
+            .call(
+                VmControllerRpc::SaveSnapshot,
+                SaveSnapshotParams::link(request.destination_dir),
+            )
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r.map_err(anyhow::Error::from));

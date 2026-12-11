@@ -14,6 +14,7 @@ use crate::vm_controller::AddVtl0ScsiDiskParams;
 use crate::vm_controller::InspectTarget;
 use crate::vm_controller::RemoveVtl0ScsiDiskByNvmeNsidParams;
 use crate::vm_controller::RemoveVtl0ScsiDiskParams;
+use crate::vm_controller::SaveSnapshotParams;
 use crate::vm_controller::ServiceVtl2Params;
 use crate::vm_controller::VmControllerEvent;
 use crate::vm_controller::VmControllerRpc;
@@ -918,7 +919,7 @@ pub(crate) async fn run_repl(
                 match vm_controller
                     .call(
                         VmControllerRpc::SaveSnapshot,
-                        dir.to_string_lossy().into_owned(),
+                        SaveSnapshotParams::link(dir.to_string_lossy().into_owned()),
                     )
                     .await
                     .map_err(anyhow::Error::from)
