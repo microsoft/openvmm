@@ -210,7 +210,6 @@ impl Manifest {
             vpci_devices: config.vpci_devices,
             hypervisor: config.hypervisor,
             numa: config.numa,
-            dynamic_memory: config.dynamic_memory,
             disable_guest_memory_locking: config.disable_guest_memory_locking,
             processor_topology: config.processor_topology,
             chipset: config.chipset,
@@ -255,7 +254,6 @@ pub struct Manifest {
     pcie_generic_initiators: Vec<openvmm_defs::config::PcieGenericInitiatorConfig>,
     vpci_devices: Vec<VpciDeviceConfig>,
     numa: NumaTopology,
-    dynamic_memory: Option<openvmm_defs::config::DynamicMemoryTechnology>,
     disable_guest_memory_locking: bool,
     processor_topology: ProcessorTopologyConfig,
     hypervisor: HypervisorConfig,
@@ -915,7 +913,6 @@ struct LoadedVmInner {
     #[cfg(windows)]
     _kernel_vmnics: Vec<vmswitch::kernel::KernelVmNic>,
     numa_cfg: NumaTopology,
-    dynamic_memory: Option<openvmm_defs::config::DynamicMemoryTechnology>,
     mem_layout: MemoryLayout,
     processor_topology: ProcessorTopology,
     hypervisor_cfg: HypervisorConfig,
@@ -1137,13 +1134,8 @@ impl InitializedVm {
     {
         let acpi_hotplug_port_count =
             pcie_topology::acpi_hotplug_port_count(&cfg.pcie_root_complexes, &cfg.pcie_switches)?;
-        let ram_plan = super::memory::prepare(
-            &cfg.numa,
-            cfg.dynamic_memory,
-            &cfg.hypervisor,
-            &cfg.load_mode,
-            guest_ram,
-        )?;
+        let ram_plan =
+            super::memory::prepare(&cfg.numa, &cfg.hypervisor, &cfg.load_mode, guest_ram)?;
         let node_mem_sizes = ram_plan.boot_ram_sizes();
         let hotplug_requests = ram_plan.hotplug_requests();
 
@@ -3218,6 +3210,9 @@ impl InitializedVm {
             }
         }
 
+        if let Some(resize) = &ram_resize {
+            resize.validate_controllers().await?;
+        }
         let (chipset, devices) = chipset_builder.build()?;
         let (fatal_error_send, _fatal_error_recv) = mesh::channel();
         let chipset = vmm_core::vmotherboard_adapter::AdaptedChipset::new(
@@ -3304,7 +3299,6 @@ impl InitializedVm {
                 hypervisor_cfg: cfg.hypervisor,
                 disable_guest_memory_locking: cfg.disable_guest_memory_locking,
                 numa_cfg: cfg.numa,
-                dynamic_memory: cfg.dynamic_memory,
                 mem_layout,
                 processor_topology,
                 vmbus_redirect,
@@ -4645,7 +4639,6 @@ impl LoadedVm {
             pcie_generic_initiators: vec![], // TODO
             vpci_devices: vec![],            // TODO
             numa: self.inner.numa_cfg,
-            dynamic_memory: self.inner.dynamic_memory,
             disable_guest_memory_locking: self.inner.disable_guest_memory_locking,
             processor_topology: self.inner.processor_topology.to_config(),
             chipset: self.inner.chipset_cfg,

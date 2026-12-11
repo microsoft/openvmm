@@ -5,19 +5,24 @@ host control.
 
 ## Configuration
 
-Select `--dynamic-memory virtio-mem` for the VM, then set `max` on `--memory`
-or on an individual `--numa` entry:
+Set `max` on `--memory` or on an individual `--numa` entry, then explicitly
+attach a virtio-mem device for that node to a named PCIe port:
 
 ```bash
 openvmm --kernel path/to/Image --initrd path/to/initrd \
-  --dynamic-memory virtio-mem --memory size=2G,max=8G
+  --memory size=2G,max=8G \
+  --pcie-root-complex rc0 --pcie-root-port rc0:mem0 \
+  --virtio-mem node=0,port=mem0
 ```
 
 This VM starts with 2 GiB and reserves a 6 GiB window. `max` is the
 **total** limit and cannot be smaller than `size`. Omit `max` or set it equal
-to `size` for fixed RAM with no device. A larger maximum without an explicit
-dynamic-memory technology is an error. Each node with additional capacity
-gets one virtio-MMIO device. Its window is not boot RAM; the initial target
+to `size` for fixed RAM with no device. Every node with additional capacity
+requires exactly one explicit memory controller; capacity alone never creates
+a device. Unknown nodes, nodes without growth capacity, duplicate controllers,
+and missing controllers are configuration errors. Virtio-mem uses the existing
+PCIe topology; it does not allocate an implicit PCI slot or fall back to MMIO.
+Its window is not boot RAM; the initial target
 and plugged size are both zero. The guest driver chooses which blocks to plug
 after a target increase. Targets apply only to the window, so shrinking to
 zero never removes startup RAM.
@@ -48,16 +53,21 @@ not change the reserved layout.
 
 ### Multiple windows and guest NUMA nodes
 
-Set a maximum on each node that should have a window:
+Set a maximum and attach a device for each node that should have a window:
 
 ```bash
 openvmm --kernel path/to/Image --initrd path/to/initrd \
-  --dynamic-memory virtio-mem --processors 4 --numa 'size=2G,max=6G,vps=[0-3]' \
-  --numa 'size=0,max=4G,vps=[]'
+  --processors 4 --numa 'size=2G,max=6G,vps=[0-3]' \
+  --numa 'size=0,max=4G,vps=[]' \
+  --pcie-root-complex rc0 \
+  --pcie-root-port rc0:mem0 --pcie-root-port rc0:mem1 \
+  --virtio-mem node=0,port=mem0 --virtio-mem node=1,port=mem1
 ```
 
 Node 1 has neither boot RAM nor CPUs: its memory is supplied only through
 virtio-mem. Each device has its own target, state and runtime inspect path.
+There is one growth window and one controller per node. Devices are attached
+at VM creation; runtime resizing changes the target, not the PCI topology.
 
 Multi-node virtio-mem requires ACPI Linux direct boot or UEFI. The device
 advertises `VIRTIO_MEM_F_ACPI_PXM`, with `node_id` set to the allocation's ACPI
@@ -87,7 +97,8 @@ fabricated count. Query failures are returned as RPC errors.
 
 Use the existing host inspection interface to change the target. Find the
 virtio-mem transport with `inspect -r` in the OpenVMM interactive console.
-Relative to that transport node, update `device/worker/requested_size` with a
+The transport node is named `pcie:<PORT>-virtio`. Relative to that node,
+update `device/worker/requested_size` with a
 decimal byte count and read `device/memory/plugged_size` for the actual count:
 
 ```text
@@ -135,8 +146,8 @@ External RAM files and snapshot restore cannot be combined with growth.
 Isolation/VTL2, assigned devices, external vhost-user memory sharing,
 `dump-state`, save/restore, and servicing are not supported. Persistent suspend
 is not advertised.
-RPC clients select `VMConfig.dynamic_memory =
-DYNAMIC_MEMORY_TECHNOLOGY_VIRTIO_MEM` and set `max_memory_mb` alongside
+RPC clients attach `VirtioDevice.mem = VirtioMem { node: ... }` through
+`VMConfig.pcie`, and set `max_memory_mb` alongside
 `memory_mb` in `VMConfig.numa_config.nodes[].memory`. Both configuration
 sizes are in MiB; runtime resize and query sizes are in bytes. Omitting the
 maximum means fixed RAM. The legacy `VMConfig.memory_config` has no maximum
