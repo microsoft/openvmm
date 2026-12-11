@@ -526,39 +526,39 @@ async fn zoned_disk_open_close_and_reset_transitions() {
         );
     }
 
-    #[async_test]
-    async fn zoned_disk_closes_partially_written_zone() {
-        let disk = new_zoned_disk_with(8192, 2);
-        let memory = GuestMemory::allocate(4096);
-        let range = OwnedRequestBuffers::linear(0, 4096, true);
-        memory.write_at(0, &vec![0xa5; 4096]).unwrap();
-
-        let result = disk
-            .execute_scsi(&range.buffer(&memory), &write16_request(16, 8))
-            .await;
-        assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
-
-        let result = disk
-            .execute_scsi(
-                &range.buffer(&memory),
-                &zbc_out_request(scsi::SERVICE_ACTION_CLOSE_ZONE, 16),
-            )
-            .await;
-        assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
-        let zone = zone_descriptor(&disk, 1).await;
-        assert_eq!(
-            zone.condition >> scsi::ZONE_CONDITION_SHIFT,
-            scsi::ZONE_CONDITION_CLOSED
-        );
-        assert_eq!(zone.write_pointer_lba.get(), 24);
-    }
-
     let zone = zone_descriptor(&disk, 1).await;
     assert_eq!(
         zone.condition >> scsi::ZONE_CONDITION_SHIFT,
         scsi::ZONE_CONDITION_EMPTY
     );
     assert_eq!(zone.write_pointer_lba.get(), 8);
+}
+
+#[async_test]
+async fn zoned_disk_closes_partially_written_zone() {
+    let disk = new_zoned_disk_with(8192, 2);
+    let memory = GuestMemory::allocate(4096);
+    let range = OwnedRequestBuffers::linear(0, 4096, true);
+    memory.write_at(0, &vec![0xa5; 4096]).unwrap();
+
+    let result = disk
+        .execute_scsi(&range.buffer(&memory), &write16_request(16, 8))
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+    let result = disk
+        .execute_scsi(
+            &range.buffer(&memory),
+            &zbc_out_request(scsi::SERVICE_ACTION_CLOSE_ZONE, 16),
+        )
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+    let zone = zone_descriptor(&disk, 1).await;
+    assert_eq!(
+        zone.condition >> scsi::ZONE_CONDITION_SHIFT,
+        scsi::ZONE_CONDITION_CLOSED
+    );
+    assert_eq!(zone.write_pointer_lba.get(), 24);
 }
 
 #[async_test]
