@@ -229,8 +229,6 @@ message MemoryConfig {
     // Optional host file used to back guest memory. SaveVM requires
     // file-backed memory. Must not be set for RestoreVM.
     optional string backing_file_path = 10;
-    reserved 11;
-    reserved "max_memory_mb";
 }
 
 message ProcessorConfig {
@@ -885,8 +883,6 @@ message VMConfig {
     // Enable the guest watchdog device. Timeout behavior is configured
     // separately by guest_power_actions.watchdog.
     bool guest_watchdog = 22;
-    reserved 23;
-    reserved "dynamic_memory";
 }
 
 // WindowsOptions contains virtual machine configurations that are only present on a Windows host.
@@ -1003,7 +999,8 @@ message NodeMemoryState {
     uint64 startup_bytes = 2;
     uint64 maximum_bytes = 3;
     uint64 requested_bytes = 4;
-    // Absent if the backing is in a failed state.
+    // Omitted after a terminal RAM operation failure makes the count
+    // unreliable. See failure for the cause.
     optional uint64 plugged_bytes = 5;
     optional string failure = 6;
 }

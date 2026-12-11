@@ -14,6 +14,7 @@ mesh.workspace = true
 vmcore.workspace = true
 vm_resource.workspace = true
 task_control.workspace = true
+thiserror.workspace = true
 pal_async.workspace = true
 inspect.workspace = true
 anyhow.workspace = true
