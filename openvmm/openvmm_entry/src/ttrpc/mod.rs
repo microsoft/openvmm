@@ -897,8 +897,8 @@ struct VmService {
     wait_vm_response: Option<(mesh::CancelContext, mesh::OneshotSender<Result<(), Status>>)>,
     lifecycle: VmLifecycle,
     snapshot_saved: bool,
-    /// The current VM's guest memory backing file, if any. SaveVM requires
-    /// one.
+    /// The current VM's guest memory backing file, if any. LINK SaveVM
+    /// requests require one.
     memory_backing_file: Option<PathBuf>,
     rpc_tasks: FuturesUnordered<Task<()>>,
     transport: ResolvedTransport,
@@ -2004,8 +2004,12 @@ impl VmService {
                 anyhow!(Code::FailedPrecondition).context("SaveVM requires a running or paused VM")
             );
         }
-        // The snapshot shares the VM's memory backing file, so only one
-        // snapshot per VM is allowed.
+        let memory_mode = vmservice::SaveMemoryMode::from_i32(request.memory_mode)
+            .ok_or_else(|| anyhow!(Code::InvalidArgument))
+            .with_context(|| format!("unknown SaveVM memory mode {}", request.memory_mode))?;
+
+        // A successful SaveVM cannot be followed by ResumeVM, so reject another
+        // save regardless of memory publication mode.
         if self.snapshot_saved {
             return Err(anyhow!(Code::FailedPrecondition)
                 .context("VM already saved; tear down the VM or restore the snapshot"));
@@ -2014,28 +2018,36 @@ impl VmService {
             .vm_controller
             .clone()
             .ok_or_else(|| anyhow!(Code::FailedPrecondition).context("VM not created yet"))?;
-        if self.memory_backing_file.is_none() {
+        if matches!(
+            memory_mode,
+            vmservice::SaveMemoryMode::Unspecified | vmservice::SaveMemoryMode::Link
+        ) && self.memory_backing_file.is_none()
+        {
             return Err(anyhow!(Code::FailedPrecondition)
-                .context("SaveVM requires MemoryConfig.backing_file_path"));
+                .context("LINK SaveVM requires MemoryConfig.backing_file_path"));
         }
         // Check the destination before the controller pauses the VM, so a
         // rejected destination leaves the VM untouched.
         openvmm_helpers::snapshot::check_snapshot_destination(Path::new(&request.destination_dir))
             .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
 
-        // The controller pauses the VM and then writes the snapshot, which
-        // hard-links the guest memory backing file. Record that before
-        // awaiting: if this future is dropped (the client cancelled), the
-        // controller still finishes the save, and resuming would then write
-        // guest memory into the snapshot.
+        // Record the terminal snapshot lifecycle before awaiting. If this
+        // future is dropped (the client cancelled), the controller still
+        // finishes the save. This is essential for LINK mode, where resuming
+        // would mutate the published memory, and keeps both modes consistent.
         self.snapshot_saved = true;
         self.lifecycle = VmLifecycle::Paused;
 
+        let save_params = match memory_mode {
+            vmservice::SaveMemoryMode::Unspecified | vmservice::SaveMemoryMode::Link => {
+                SaveSnapshotParams::link(request.destination_dir)
+            }
+            vmservice::SaveMemoryMode::Materialize => {
+                SaveSnapshotParams::materialize(request.destination_dir)
+            }
+        };
         let result = controller
-            .call(
-                VmControllerRpc::SaveSnapshot,
-                SaveSnapshotParams::link(request.destination_dir),
-            )
+            .call(VmControllerRpc::SaveSnapshot, save_params)
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r.map_err(anyhow::Error::from));
@@ -2044,10 +2056,9 @@ impl VmService {
                 snapshot_id: snapshot_id.to_string(),
             }),
             Err(err) => {
-                // On failure the controller removes the files it created, so
-                // no snapshot references guest memory and the VM may be
-                // resumed. The prechecks above ensure the controller paused
-                // the VM before failing, so the VM stays paused.
+                // On failure the controller removes files it created and its
+                // temporary materialized memory is dropped, so the VM may be
+                // resumed. The controller keeps the VM paused on failure.
                 self.snapshot_saved = false;
                 Err(err).context("snapshot failed")
             }

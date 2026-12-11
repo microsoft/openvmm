@@ -100,6 +100,13 @@ impl SaveSnapshotParams {
             memory_mode: SaveSnapshotMemoryMode::Link,
         }
     }
+
+    pub fn materialize(dir: String) -> Self {
+        Self {
+            dir,
+            memory_mode: SaveSnapshotMemoryMode::Materialize,
+        }
+    }
 }
 
 #[derive(Clone, Copy, mesh::MeshPayload)]

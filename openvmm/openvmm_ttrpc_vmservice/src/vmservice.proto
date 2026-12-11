@@ -34,10 +34,9 @@ service VM {
 
     // SaveVM captures the VM's memory, device state, and processor state into
     // a new snapshot directory and returns a unique snapshot ID, which is also
-    // stored in the snapshot manifest. The current implementation hard-links
-    // the guest memory backing file into the snapshot, so after a successful
-    // save the VM can't be resumed and should be torn down. Cancelling the
-    // call only stops the caller from waiting; the save may still complete.
+    // stored in the snapshot manifest. After a successful save the VM remains
+    // paused and should be torn down. Cancelling the call only stops the caller
+    // from waiting; the save may still complete.
     rpc SaveVM(SaveVMRequest) returns (SaveVMResponse);
 
     // RestoreVM creates a VM from a snapshot directory and the supplied device
@@ -226,8 +225,8 @@ message MemoryConfig {
     uint64 low_mmio_gap_in_mb = 7;
     uint64 high_mmio_base_in_mb = 8;
     uint64 high_mmio_gap_in_mb = 9;
-    // Optional host file used to back guest memory. SaveVM requires
-    // file-backed memory. Must not be set for RestoreVM.
+    // Optional host file used to back guest memory. LINK SaveVM requests
+    // require file-backed memory. Must not be set for RestoreVM.
     optional string backing_file_path = 10;
 }
 
@@ -983,8 +982,19 @@ message CreateVMRequest {
     string log_id = 2;
 }
 
+enum SaveMemoryMode {
+    // Preserve the legacy hard-link behavior when omitted.
+    SAVE_MEMORY_MODE_UNSPECIFIED = 0;
+    // Publish memory.bin as a hard link to the VM's memory backing file.
+    SAVE_MEMORY_MODE_LINK = 1;
+    // Copy logical guest RAM into an independent memory.bin file.
+    SAVE_MEMORY_MODE_MATERIALIZE = 2;
+}
+
 message SaveVMRequest {
     string destination_dir = 1;
+    // Controls how guest RAM is published into the snapshot. Omitted means LINK.
+    SaveMemoryMode memory_mode = 2;
 }
 
 message SaveVMResponse {

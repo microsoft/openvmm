@@ -1598,6 +1598,7 @@ async fn test_ttrpc_interface(
                         vmservice::Vm::SaveVm,
                         vmservice::SaveVmRequest {
                             destination_dir: snapshot_path.to_string_lossy().into_owned(),
+                            memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
                         },
                     )
                     .await
@@ -1626,6 +1627,7 @@ async fn test_ttrpc_interface(
                         vmservice::Vm::SaveVm,
                         vmservice::SaveVmRequest {
                             destination_dir: snapshot_path.to_string_lossy().into_owned(),
+                            memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
                         },
                     )
                     .await
@@ -1665,6 +1667,7 @@ async fn test_ttrpc_interface(
                         vmservice::Vm::SaveVm,
                         vmservice::SaveVmRequest {
                             destination_dir: second_snapshot_path.to_string_lossy().into_owned(),
+                            memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
                         },
                     )
                     .await
@@ -1925,6 +1928,7 @@ async fn test_ttrpc_interface(
                                 destination_dir: second_snapshot_path
                                     .to_string_lossy()
                                     .into_owned(),
+                                memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
                             },
                         )
                         .await
