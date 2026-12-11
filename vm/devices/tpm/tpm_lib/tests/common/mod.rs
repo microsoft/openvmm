@@ -45,6 +45,10 @@ impl TpmEngine for TestTpmPlatform {
             .map_err(TpmEngineError::from_error)
     }
 
+    fn command_response_buffer_size(&self) -> usize {
+        test_tpm::BUFFER_SIZE
+    }
+
     fn max_nv_index_size(&self) -> u16 {
         test_tpm::MAX_NV_INDEX_SIZE
     }
@@ -88,10 +92,7 @@ fn create_tpm_engine_helper() -> TpmEngineHelper<TestTpmPlatform> {
     )
     .expect("failed to initialize TPM test backend");
 
-    TpmEngineHelper {
-        tpm_engine,
-        reply_buffer: [0u8; 4096],
-    }
+    TpmEngineHelper::new(tpm_engine)
 }
 
 fn restart_tpm_engine(
@@ -372,6 +373,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: false,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -415,6 +417,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: false,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -476,6 +479,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: false,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -548,6 +552,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: false,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -609,6 +614,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: true,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -692,6 +698,7 @@ fn test_allocate_guest_attestation_nv_indices() {
                 support_attestation_report: true,
                 mitigate_legacy_akcert: false,
                 create_if_missing: true,
+                recovered: false,
             },
         );
         assert!(result.is_ok());
@@ -722,6 +729,7 @@ fn test_read_write_guest_attestation_indices() {
             support_attestation_report: true,
             mitigate_legacy_akcert: false,
             create_if_missing: true,
+            recovered: false,
         },
     );
     assert!(result.is_ok());
@@ -952,6 +960,7 @@ fn test_with_pre_provisioned_state() {
             support_attestation_report: false,
             mitigate_legacy_akcert: false,
             create_if_missing: true,
+            recovered: false,
         },
     );
     assert!(result.is_ok());
@@ -1843,6 +1852,7 @@ fn test_restore_owner_defined() {
             support_attestation_report: true,
             mitigate_legacy_akcert: false,
             create_if_missing: true,
+            recovered: true,
         },
     );
     assert!(result.is_ok());
@@ -1871,6 +1881,7 @@ fn test_restore_owner_defined() {
             support_attestation_report: true,
             mitigate_legacy_akcert: true,
             create_if_missing: true,
+            recovered: true,
         },
     );
     assert!(result.is_ok());
@@ -1916,6 +1927,7 @@ fn test_oversized_platform_ak_cert_index() {
             support_attestation_report: true,
             mitigate_legacy_akcert: false,
             create_if_missing: true,
+            recovered: false,
         },
     );
     assert!(result.is_ok(), "{result:?}");

@@ -32,3 +32,6 @@ x86_64 = { workspace = true, features = ["instructions"] }
 workspace = true
 
 [build-dependencies]
+
+[dev-dependencies]
+test_with_tracing.workspace = true
