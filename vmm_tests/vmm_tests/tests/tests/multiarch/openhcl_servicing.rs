@@ -21,6 +21,8 @@ use nvme_resources::NvmeControllerHandle;
 use nvme_resources::NvmeFaultControllerHandle;
 use nvme_resources::fault::AdminQueueFaultBehavior;
 use nvme_resources::fault::AdminQueueFaultConfig;
+use nvme_resources::fault::AsyncEventFault;
+use nvme_resources::fault::AsyncEventFaultConfig;
 use nvme_resources::fault::FaultConfiguration;
 use nvme_resources::fault::HardwareConfigFaultConfig;
 use nvme_resources::fault::IoQueueFaultBehavior;
@@ -548,7 +550,7 @@ async fn nvme_controller_reset_on_persistent_internal_error(
     const IO_SIZE: usize = 4096;
     let mut drop_writes = CellUpdater::new(false);
     let (dropped_send, mut dropped_recv) = mesh::channel::<()>();
-    let (aen_send, aen_recv) = mesh::channel::<NamespaceChange>();
+    let (events, recv_events) = mesh::channel();
     let persistent_error = nvme_spec::AsynchronousEventRequestDw0::new()
         .with_event_type(nvme_spec::AsynchronousEventType::ERROR_STATUS.0)
         .with_information(
@@ -556,20 +558,10 @@ async fn nvme_controller_reset_on_persistent_internal_error(
         )
         .with_log_page_identifier(nvme_spec::LogPageIdentifier::ERROR_INFORMATION.0);
 
-    // The emulator can only raise an asynchronous event on demand as a
-    // namespace change notification. The always-active admin fault turns it
-    // into a Persistent Internal Error. Write completions are dropped (after
-    // the write executes) only while `drop_writes` is set.
+    // Write completions are dropped (after the write executes) only while
+    // `drop_writes` is set.
     let fault_configuration = FaultConfiguration::new(CellUpdater::new(true).cell())
-        .with_namespace_fault(NamespaceFaultConfig::new(aen_recv))
-        .with_admin_queue_fault(
-            AdminQueueFaultConfig::new().with_completion_queue_fault(
-                CommandMatchBuilder::new()
-                    .match_cdw0_opcode(nvme_spec::AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0)
-                    .build(),
-                AdminQueueFaultBehavior::CompletionDword0(persistent_error.into()),
-            ),
-        )
+        .with_async_event_fault(AsyncEventFaultConfig::new(recv_events))
         .with_io_queue_fault(
             IoQueueFaultConfig::new(drop_writes.cell()).with_completion_queue_fault(
                 CommandMatchBuilder::new()
@@ -633,8 +625,8 @@ async fn nvme_controller_reset_on_persistent_internal_error(
 
     // Report a Persistent Internal Error. Without a controller reset that
     // replays it, the write never completes.
-    aen_send
-        .call(NamespaceChange::ChangeNotification, KEEPALIVE_VTL2_NSID)
+    events
+        .call(AsyncEventFault::Raise, persistent_error.into())
         .await?;
     let status = CancelContext::new()
         .with_timeout(Duration::from_secs(60))

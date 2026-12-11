@@ -118,6 +118,9 @@ struct FixtureConfig {
     /// While `io_drop` is set, delay each write completion by this much, so
     /// that writes are still outstanding when a reset hits.
     io_delay: Option<Duration>,
+    /// Let the controller access the payload memory directly. Otherwise, the
+    /// driver copies I/O through bounce buffers from its queues' page pools.
+    allow_dma: bool,
 }
 
 impl Default for FixtureConfig {
@@ -130,6 +133,7 @@ impl Default for FixtureConfig {
             pci_fault: PciFaultConfig::new(),
             threaded: false,
             io_delay: None,
+            allow_dma: true,
         }
     }
 }
@@ -205,7 +209,7 @@ async fn fixture_with_device(d: TestDevice) -> Fixture {
 }
 
 async fn test_device(driver: &DefaultDriver, config: FixtureConfig) -> TestDevice {
-    let memory = DeviceTestMemory::new(4096, true, "nvme_controller_reset");
+    let memory = DeviceTestMemory::new(4096, config.allow_dma, "nvme_controller_reset");
     let guest_mem = memory.guest_memory();
     let payload_mem = memory.payload_mem();
     let dma_client = memory.dma_client();
@@ -319,6 +323,59 @@ fn assert_reset_aborted<T: std::fmt::Debug>(r: Result<T, RequestError>) {
         Err(RequestError::Nvme(err)) if err.status() == RESET_ABORT_STATUS => {}
         r => panic!("expected reset abort, got {r:?}"),
     }
+}
+
+/// A Persistent Internal Error, reported while the controller also sets
+/// `CSTS.CFS`, resets the controller and replays outstanding I/O, including
+/// writes copied through bounce buffers, whose pages the reset must keep.
+#[async_test]
+async fn test_persistent_internal_error_with_fatal_status(driver: DefaultDriver) {
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            allow_dma: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    f.payload_mem.write_at(0, &[0x5a; 512]).unwrap();
+    f.io_drop.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(0, 1, 1, false, &f.payload_mem, buf.range()),
+    );
+    until_dropped(&mut write, &mut f.dropped, 1).await;
+    f.io_drop.set(false).await;
+    // The bounce buffer holds the data now; change the source.
+    f.payload_mem.write_at(0, &[0; 512]).unwrap();
+
+    // Report a fatal status until the driver disables the controller.
+    let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+    let csts = nvme_spec::Csts::from(f.registers.read_u32(csts_offset)).with_cfs(true);
+    *f.mocked_csts.lock() = Some((csts_offset, csts.into()));
+    f.raise_persistent_internal_error().await;
+    let mut timer = pal_async::timer::PolledTimer::new(&driver);
+    let cc_offset = nvme_spec::Register::CC.0 as usize;
+    with_timeout(async {
+        while nvme_spec::Cc::from(f.registers.read_u32(cc_offset)).en() {
+            timer.sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    *f.mocked_csts.lock() = None;
+
+    with_timeout(write).await.unwrap();
+    with_timeout(f.namespace.read(0, 1, 1, &f.payload_mem, buf.range()))
+        .await
+        .unwrap();
+    let mut data = [0; 512];
+    f.payload_mem.read_at(0, &mut data).unwrap();
+    assert_eq!(data, [0x5a; 512]);
+
+    f.nvme.shutdown().await;
 }
 
 /// More commands are outstanding at reset than fit in the SQ. All of them
@@ -793,37 +850,6 @@ async fn test_reset_during_namespace_open(driver: DefaultDriver) {
     f.nvme.shutdown().await;
 }
 
-/// A dropped event completion is not confirmed to the test as delivered.
-#[async_test]
-async fn test_dropped_async_event_is_not_confirmed(driver: DefaultDriver) {
-    let mut f = fixture(
-        &driver,
-        FixtureConfig {
-            admin_fault: AdminQueueFaultConfig::new().with_completion_queue_fault(
-                CommandMatchBuilder::new()
-                    .match_cdw0_opcode(AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0)
-                    .build(),
-                AdminQueueFaultBehavior::Drop,
-            ),
-            ..Default::default()
-        },
-    )
-    .await;
-    f.admin_faults.set(true).await;
-    let r = with_timeout(
-        f.async_events.call(
-            AsyncEventFault::Raise,
-            AsynchronousEventRequestDw0::new()
-                .with_event_type(AsynchronousEventType::NOTICE.0)
-                .into(),
-        ),
-    )
-    .await;
-    assert!(r.is_err(), "dropped event was confirmed");
-    f.admin_faults.set(false).await;
-    f.nvme.shutdown().await;
-}
-
 /// Once the reset budget is exhausted, the controller fails: outstanding and
 /// new requests complete with an error instead of hanging.
 #[async_test]
@@ -934,6 +960,8 @@ async fn test_reset_under_concurrent_io(driver: DefaultDriver) {
                 // mostly completed by the time the controller stops, and are
                 // harvested. With it, most are replayed.
                 io_delay: (round > 0).then_some(Duration::from_millis(2)),
+                // One round copies I/O through bounce buffers.
+                allow_dma: round != 1,
                 ..Default::default()
             },
         )

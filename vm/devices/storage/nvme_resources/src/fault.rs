@@ -31,9 +31,6 @@ pub enum AdminQueueFaultBehavior<T> {
     CustomPayload(Vec<u8>),
     /// Verify that a command was seen.
     Verify(Option<OneshotSender<()>>),
-    /// Replace completion DW0 without changing its CID, queue position, or status.
-    /// Not supported for submission queue faults.
-    CompletionDword0(u32),
 }
 
 /// Supported fault behaviour for NVMe IO queues

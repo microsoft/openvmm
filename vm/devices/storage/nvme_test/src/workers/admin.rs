@@ -689,11 +689,6 @@ impl AdminHandler {
                                 send.send(());
                             }
                         }
-                        AdminQueueFaultBehavior::CompletionDword0(_) => {
-                            panic!(
-                                "bad fault configuration: completion DW0 requires a completion queue fault"
-                            );
-                        }
                     }
                 }
 
@@ -877,13 +872,6 @@ impl AdminHandler {
                     if let Some(send) = send.take() {
                         send.send(());
                     }
-                }
-                AdminQueueFaultBehavior::CompletionDword0(dw0) => {
-                    tracing::info!(dw0, "configured fault: replacing admin completion DW0");
-                    updated_completion = Some(spec::Completion {
-                        dw0: *dw0,
-                        ..*completion
-                    });
                 }
             }
         }
