@@ -491,7 +491,11 @@ impl VpciRelay {
 
         let interrupt_mapper = VpciInterruptMapper::new(vpci_device.clone());
 
-        let (bus_unit, _) = {
+        // Offer the bus's channel to the guest only once the bus's unit has
+        // started: the guest can open a channel as soon as it is offered, and
+        // the channel must be running by then.
+        let mut pending_offer = None;
+        let (bus_unit, vpci_bus) = {
             let vpci_bus_name = format!("vpci:{instance_id}");
             chipset
                 .add_dyn_device(
@@ -499,8 +503,7 @@ impl VpciRelay {
                     state_units,
                     vpci_bus_name,
                     async |mmio| {
-                        let bus = vpci::bus::VpciBus::new(
-                            &self.driver_source,
+                        let (bus, offer) = vpci::bus::VpciBus::new_unoffered(
                             vpci::bus::VpciBusConfig {
                                 instance_id,
                                 vtom: self.vtom,
@@ -508,16 +511,15 @@ impl VpciRelay {
                             },
                             device,
                             mmio,
-                            self.vmbus.as_ref(),
                             interrupt_mapper,
-                        )
-                        .await?;
-
+                        )?;
+                        pending_offer = Some(offer);
                         anyhow::Ok(bus)
                     },
                 )
                 .await?
         };
+        let pending_offer = pending_offer.context("missing deferred VPCI channel offer")?;
 
         let device = RelayedDevice {
             bus_instance_id: instance_id,
@@ -531,6 +533,18 @@ impl VpciRelay {
         };
 
         if let Err(error) = state_units.start_stopped_units().await {
+            device.remove().await;
+            return Err(error);
+        }
+        if let Err(error) = pending_offer
+            .offer_registered(
+                &vpci_bus,
+                &self.driver_source,
+                self.vmbus.as_ref(),
+                state_units.is_running(),
+            )
+            .await
+        {
             device.remove().await;
             return Err(error);
         }
