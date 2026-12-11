@@ -7,9 +7,7 @@ use hvdef::HV_CPUID_FUNCTION_MS_HV_HARDWARE_FEATURES;
 use hvdef::VIRTUALIZATION_STACK_CPUID_INTERFACE;
 use hvdef::VIRTUALIZATION_STACK_CPUID_PROPERTIES;
 use hvdef::VIRTUALIZATION_STACK_CPUID_VENDOR;
-use hvdef::VS1_PARTITION_PROPERTIES_EAX_CONFIDENTIAL_VMBUS_AVAILABLE;
-use hvdef::VS1_PARTITION_PROPERTIES_EAX_EXTENDED_IOAPIC_RTE;
-use hvdef::VS1_PARTITION_PROPERTIES_EAX_IS_PORTABLE;
+use hvdef::Vs1PartitionPropertiesEax;
 use virt::CpuidLeaf;
 use x86defs::cpuid::CpuidFunction;
 
@@ -54,17 +52,11 @@ pub fn hyperv_cpuid_leaves(
         CpuidLeaf::new(
             VIRTUALIZATION_STACK_CPUID_PROPERTIES,
             [
-                VS1_PARTITION_PROPERTIES_EAX_IS_PORTABLE
-                    | if extended_ioapic_rte {
-                        VS1_PARTITION_PROPERTIES_EAX_EXTENDED_IOAPIC_RTE
-                    } else {
-                        0
-                    }
-                    | if confidential_vmbus {
-                        VS1_PARTITION_PROPERTIES_EAX_CONFIDENTIAL_VMBUS_AVAILABLE
-                    } else {
-                        0
-                    },
+                Vs1PartitionPropertiesEax::new()
+                    .with_is_portable(true)
+                    .with_extended_ioapic_rte(extended_ioapic_rte)
+                    .with_confidential_vmbus_available(confidential_vmbus)
+                    .into_bits(),
                 0,
                 0,
                 0,

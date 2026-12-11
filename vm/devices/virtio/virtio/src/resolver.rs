@@ -11,8 +11,11 @@ use pci_resources::ResolvePciDeviceHandleParams;
 use pci_resources::ResolvedPciDevice;
 use thiserror::Error;
 use virtio_resources::VirtioPciDeviceHandle;
+use virtio_resources::blk::VirtioBlkHandle;
+use virtio_resources::pmem::VirtioPmemHandle;
 use vm_resource::AsyncResolveResource;
 use vm_resource::ResolveError;
+use vm_resource::ResourceId;
 use vm_resource::ResourceResolver;
 use vm_resource::declare_static_async_resolver;
 use vm_resource::kind::PciDeviceHandleKind;
@@ -27,6 +30,8 @@ pub struct VirtioPciResolver;
 
 #[derive(Debug, Error)]
 pub enum ResolveVirtioPciError {
+    #[error("virtio-pmem requires a PCI shared memory mapper")]
+    PmemRequiresMapper,
     #[error("failed to resolve virtio device")]
     Virtio(#[source] ResolveError),
     #[error("failed to create PCI device")]
@@ -44,11 +49,17 @@ impl AsyncResolveResource<PciDeviceHandleKind, VirtioPciDeviceHandle> for Virtio
         resource: VirtioPciDeviceHandle,
         input: ResolvePciDeviceHandleParams<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        if input.shared_mem_mapper.is_none() && resource.0.id() == VirtioPmemHandle::ID {
+            return Err(ResolveVirtioPciError::PmemRequiresMapper);
+        }
+        let supports_forced_removal = resource.0.id() == VirtioBlkHandle::ID;
+        let control = crate::VirtioDeviceControl::new();
         let inner = resolver
             .resolve(
                 resource.0,
                 VirtioResolveInput {
                     driver_source: input.driver_source,
+                    control: &control,
                 },
             )
             .await
@@ -56,6 +67,7 @@ impl AsyncResolveResource<PciDeviceHandleKind, VirtioPciDeviceHandle> for Virtio
 
         let device = VirtioPciDevice::new(
             inner.0,
+            control,
             &input.driver_source.simple(),
             input.dma_target.guest_memory().clone(),
             PciInterruptModel::Msix(input.dma_target.msi_target()),
@@ -65,6 +77,11 @@ impl AsyncResolveResource<PciDeviceHandleKind, VirtioPciDeviceHandle> for Virtio
         )
         .map_err(ResolveVirtioPciError::Pci)?;
 
-        Ok(device.into())
+        let device = ResolvedPciDevice::from(device);
+        Ok(if supports_forced_removal {
+            device.with_forced_removal()
+        } else {
+            device
+        })
     }
 }

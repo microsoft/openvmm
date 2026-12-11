@@ -292,48 +292,55 @@ pub fn error_result(error: ZoneError, op: scsi::ScsiOp) -> scsi_core::ScsiResult
     use scsi::SenseKey;
     use scsi::srb::SrbStatus;
 
-    let (srb_status, sense_key, sense_code, qualifier) = match error {
+    let (srb_status, sense_key, sense_code, qualifier, information) = match error {
         ZoneError::LogicalBlockAddressOutOfRange => (
             SrbStatus::ERROR,
             SenseKey::ILLEGAL_REQUEST,
             AdditionalSenseCode::ILLEGAL_BLOCK,
             scsi::SCSI_SENSEQ_LOGICAL_ADDRESS_OUT_OF_RANGE,
+            None,
         ),
-        ZoneError::WriteBoundaryViolation => (
+        ZoneError::WriteBoundaryViolation { write_pointer } => (
             SrbStatus::ERROR,
             SenseKey::ILLEGAL_REQUEST,
             AdditionalSenseCode::ILLEGAL_BLOCK,
             scsi::SCSI_SENSEQ_WRITE_BOUNDARY_VIOLATION,
+            Some(write_pointer),
         ),
-        ZoneError::UnalignedWrite => (
+        ZoneError::UnalignedWrite { write_pointer } => (
             SrbStatus::ERROR,
             SenseKey::ILLEGAL_REQUEST,
             AdditionalSenseCode::ILLEGAL_BLOCK,
             scsi::SCSI_SENSEQ_UNALIGNED_WRITE,
+            Some(write_pointer),
         ),
         ZoneError::ReadBoundaryViolation => (
             SrbStatus::ERROR,
             SenseKey::ILLEGAL_REQUEST,
             AdditionalSenseCode::ILLEGAL_BLOCK,
             scsi::SCSI_SENSEQ_READ_BOUNDARY_VIOLATION,
+            None,
         ),
         ZoneError::ReadInvalidData => (
             SrbStatus::ERROR,
             SenseKey::ILLEGAL_REQUEST,
             AdditionalSenseCode::ILLEGAL_BLOCK,
             scsi::SCSI_SENSEQ_READ_INVALID_DATA,
+            None,
         ),
         ZoneError::InsufficientResources => (
             SrbStatus::ERROR,
             SenseKey::DATA_PROTECT,
             AdditionalSenseCode::RESOURCE_FAILURE,
             scsi::SCSI_SENSEQ_INSUFFICIENT_ZONE_RESOURCES,
+            None,
         ),
         ZoneError::ReadOnly => (
             SrbStatus::ERROR,
             SenseKey::DATA_PROTECT,
             AdditionalSenseCode::WRITE_PROTECT,
             scsi::SCSI_SENSEQ_ZONE_IS_READ_ONLY,
+            None,
         ),
         ZoneError::Offline => (
             SrbStatus::ERROR,
@@ -344,24 +351,33 @@ pub fn error_result(error: ZoneError, op: scsi::ScsiOp) -> scsi_core::ScsiResult
             },
             AdditionalSenseCode::COMMAND_SEQUENCE_ERROR,
             scsi::SCSI_SENSEQ_ZONE_IS_OFFLINE,
+            None,
         ),
         ZoneError::InvalidOperation => (
             SrbStatus::INVALID_REQUEST,
             SenseKey::ILLEGAL_REQUEST,
             AdditionalSenseCode::INVALID_CDB,
             0,
+            None,
         ),
         ZoneError::InternalFailure => (
             SrbStatus::ERROR,
             SenseKey::HARDWARE_ERROR,
             AdditionalSenseCode::INTERNAL_TARGET_FAILURE,
             0,
+            None,
         ),
     };
+    let sense_data = information.map_or_else(
+        || scsi::SenseData::new(sense_key, sense_code, qualifier),
+        |information| {
+            scsi::SenseData::new_with_information(sense_key, sense_code, qualifier, information)
+        },
+    );
     scsi_core::ScsiResult {
         scsi_status: ScsiStatus::CHECK_CONDITION,
         srb_status,
         tx: 0,
-        sense_data: Some(scsi::SenseData::new(sense_key, sense_code, qualifier)),
+        sense_data: Some(sense_data),
     }
 }

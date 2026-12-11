@@ -8,6 +8,7 @@ use super::test_helpers::TestDiskWriteBlocker;
 use crate::SimpleScsiDisk;
 use crate::scsi;
 use disk_backend::Disk;
+use disk_backend::zoned::ZoneError;
 use disk_backend_resources::ZoneEmulationParameters;
 use disk_zone_emu::ZoneEmulationDisk;
 use guestmem::GuestMemory;
@@ -60,8 +61,14 @@ fn zoned_parameters(zone_size_bytes: u64, max_open_zones: u32) -> ZoneEmulationP
 }
 
 fn new_scsi_zoned_disk(disk: Disk, zone_size_bytes: u64, max_open_zones: u32) -> SimpleScsiDisk {
-    let disk =
-        ZoneEmulationDisk::new(disk, zoned_parameters(zone_size_bytes, max_open_zones)).unwrap();
+    new_scsi_zoned_disk_with_parameters(disk, zoned_parameters(zone_size_bytes, max_open_zones))
+}
+
+fn new_scsi_zoned_disk_with_parameters(
+    disk: Disk,
+    parameters: ZoneEmulationParameters,
+) -> SimpleScsiDisk {
+    let disk = ZoneEmulationDisk::new(disk, parameters).unwrap();
     SimpleScsiDisk::new(Disk::new(disk).unwrap(), Default::default())
 }
 
@@ -301,6 +308,18 @@ fn write16_request(start_lba: u64, sectors: u32) -> Request {
     request_from_bytes(cdb.as_bytes())
 }
 
+fn write_same16_request(start_lba: u64, sectors: u32) -> Request {
+    let cdb = scsi::Cdb16 {
+        operation_code: scsi::ScsiOp::WRITE_SAME16,
+        flags: scsi::Cdb16Flags::new(),
+        logical_block: start_lba.into(),
+        transfer_blocks: sectors.into(),
+        reserved2: 0,
+        control: 0,
+    };
+    request_from_bytes(cdb.as_bytes())
+}
+
 fn read16_request(start_lba: u64, sectors: u32) -> Request {
     let cdb = scsi::Cdb16 {
         operation_code: scsi::ScsiOp::READ16,
@@ -520,6 +539,7 @@ async fn zoned_disk_rejects_cross_zone_and_misordered_writes() {
         sense.additional_sense_code_qualifier,
         scsi::SCSI_SENSEQ_WRITE_BOUNDARY_VIOLATION
     );
+    assert_eq!(sense.information(), Some(8));
 
     let result = disk
         .execute_scsi(&range.buffer(&memory), &write16_request(12, 4))
@@ -530,6 +550,7 @@ async fn zoned_disk_rejects_cross_zone_and_misordered_writes() {
         sense.additional_sense_code_qualifier,
         scsi::SCSI_SENSEQ_UNALIGNED_WRITE
     );
+    assert_eq!(sense.information(), Some(8));
 
     let zone = zone_descriptor(&disk, 1).await;
     assert_eq!(
@@ -537,6 +558,66 @@ async fn zoned_disk_rejects_cross_zone_and_misordered_writes() {
         scsi::ZONE_CONDITION_EMPTY
     );
     assert_eq!(zone.write_pointer_lba.get(), 8);
+}
+
+#[test]
+fn zoned_disk_preserves_64_bit_write_pointer_in_sense_information() {
+    let write_pointer = u64::from(u32::MAX) + 0x1234;
+    assert!(write_pointer > u64::from(u32::MAX));
+    let result = crate::zoned::error_result(
+        ZoneError::UnalignedWrite { write_pointer },
+        scsi::ScsiOp::WRITE16,
+    );
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::CHECK_CONDITION);
+    let sense = result.sense_data.unwrap();
+    assert_eq!(sense.information(), Some(write_pointer));
+    let descriptor = sense.descriptor_bytes().unwrap();
+    assert_eq!(
+        u64::from_be_bytes(descriptor[12..20].try_into().unwrap()),
+        write_pointer
+    );
+}
+
+#[async_test]
+async fn zoned_disk_allows_writes_across_conventional_zones() {
+    let (backing, _) = TestDisk::new(SECTOR_SIZE, PHYSICAL_SECTOR_SIZE, SECTOR_COUNT, false, true);
+    let disk = new_scsi_zoned_disk_with_parameters(
+        Disk::new(backing).unwrap(),
+        ZoneEmulationParameters {
+            zone_size_bytes: ZONE_SIZE,
+            conventional_zone_count: 2,
+            max_open_zones: 2,
+            unrestricted_read: true,
+        },
+    );
+    let memory = GuestMemory::allocate(4096);
+    memory.write_at(0, &vec![0xa5; 4096]).unwrap();
+    let range = OwnedRequestBuffers::linear(0, 4096, true);
+
+    let result = disk
+        .execute_scsi(&range.buffer(&memory), &write16_request(4, 8))
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+    let pattern_memory = GuestMemory::allocate(512);
+    pattern_memory.write_at(0, &vec![0x5a; 512]).unwrap();
+    let pattern = OwnedRequestBuffers::linear(0, 512, true);
+    let result = disk
+        .execute_scsi(
+            &pattern.buffer(&pattern_memory),
+            &write_same16_request(4, 8),
+        )
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+    memory.write_at(0, &vec![0; 4096]).unwrap();
+    let result = disk
+        .execute_scsi(&range.buffer(&memory), &read16_request(4, 8))
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+    let mut bytes = vec![0; 4096];
+    memory.read_at(0, &mut bytes).unwrap();
+    assert!(bytes.iter().all(|byte| *byte == 0x5a));
 }
 
 #[async_test]
@@ -1034,6 +1115,69 @@ async fn zoned_disk_does_not_replay_stale_log_after_checkpoint_fallback() {
         scsi::ZONE_CONDITION_EMPTY
     );
     assert_eq!(zone.write_pointer_lba.get(), 8);
+}
+
+#[async_test]
+async fn zoned_disk_rotates_after_discarding_corrupt_log_suffix() {
+    let (disk, state) = new_zoned_disk_with_backing_sector_count(4096, ZONE_SIZE, 2);
+    let memory = GuestMemory::allocate(4096);
+    let range = OwnedRequestBuffers::linear(0, 4096, true);
+
+    let open = zbc_out_request(scsi::SERVICE_ACTION_OPEN_ZONE, 8);
+    let reset = zbc_out_request(scsi::SERVICE_ACTION_RESET_WRITE_POINTER, 8);
+    assert_eq!(
+        disk.execute_scsi(&range.buffer(&memory), &open)
+            .await
+            .scsi_status,
+        scsi::ScsiStatus::GOOD
+    );
+    assert_eq!(
+        disk.execute_scsi(&range.buffer(&memory), &reset)
+            .await
+            .scsi_status,
+        scsi::ScsiStatus::GOOD
+    );
+    drop(disk);
+
+    let first_delta_sector = state
+        .lock()
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            TestDiskOperation::Write { sector, .. } => Some(*sector),
+            TestDiskOperation::Sync => None,
+        })
+        .nth(2)
+        .unwrap();
+    let first_delta_offset = (first_delta_sector * u64::from(SECTOR_SIZE)) as usize;
+    state.lock().storage[first_delta_offset..first_delta_offset + PHYSICAL_SECTOR_SIZE as usize]
+        .fill(0);
+
+    let reopened = reopen_zoned_disk(state.clone(), ZONE_SIZE, 2);
+    assert_eq!(
+        zone_descriptor(&reopened, 1).await.condition >> scsi::ZONE_CONDITION_SHIFT,
+        scsi::ZONE_CONDITION_EMPTY
+    );
+    memory.write_at(0, &vec![0xa5; 4096]).unwrap();
+    let result = reopened
+        .execute_scsi(&range.buffer(&memory), &write16_request(8, 8))
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+    drop(reopened);
+
+    let reopened = reopen_zoned_disk(state, ZONE_SIZE, 2);
+    assert_eq!(
+        zone_descriptor(&reopened, 1).await.condition >> scsi::ZONE_CONDITION_SHIFT,
+        scsi::ZONE_CONDITION_FULL
+    );
+    memory.write_at(0, &vec![0; 4096]).unwrap();
+    let result = reopened
+        .execute_scsi(&range.buffer(&memory), &read16_request(8, 8))
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+    let mut bytes = vec![0; 4096];
+    memory.read_at(0, &mut bytes).unwrap();
+    assert!(bytes.iter().all(|byte| *byte == 0xa5));
 }
 
 #[async_test]

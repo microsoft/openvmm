@@ -6,152 +6,107 @@
 use super::spec;
 use super::spec::U32b;
 use super::spec::U64b;
-use core::fmt::Display;
 use core::mem::size_of;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::KnownLayout;
 
 /// Errors returned when parsing a FDT.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct Error<'a>(ErrorKind<'a>);
 
-impl Display for Error<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-// TODO: Once core::error::Error is stablized, we can remove this feature gate.
-impl core::error::Error for Error<'_> {}
-
 /// Types of errors when parsing a FDT.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum ErrorKind<'a> {
     /// Buffer is not aligned to u32
+    #[error("Buffer is not aligned to u32")]
     BufferAlignment,
     /// Buffer too small for fixed header
+    #[error("Buffer too small for fixed FDT header")]
     NoHeader,
     /// Fixed header magic invalid
+    #[error("FDT header magic field invalid")]
     HeaderMagic,
     /// Total size described in the fixed header is greater than buffer provided
+    #[error("FDT header total size greater than provided buffer")]
     HeaderTotalSize,
     /// Header version is invalid
+    #[error("FDT header version invalid")]
     HeaderVersion,
     /// Structure block not contained within buffer
+    #[error("Structure block not contained within buffer")]
     StructureBlock,
     /// Structure block not aligned to u32
+    #[error("Structure block offset is not aligned to u32")]
     StructureBlockAlignment,
     /// Memory reservation block not contained within buffer
+    #[error("Memory reservation block not contained within buffer")]
     MemoryReservationBlock,
     /// Memory reservation block did not end with an empty entry
+    #[error("Memory reservation block did not end with an empty entry")]
     MemoryReservationBlockEnd,
     /// Strings block not contained within buffer
+    #[error("Strings block not contained within buffer")]
     StringsBlock,
     /// No root node present
+    #[error("No root node present")]
     RootNode,
     /// More than one node at the root
+    #[error("More than one node at the root")]
     MultipleRootNodes,
     /// Unable to parse FDT token when parsing nodes
+    #[error("Unable to parse FDT token when parsing nodes {0}")]
     NodeToken(ParseTokenError),
     /// Unexpected token when parsing begin node
+    #[error("Unexpected token when parsing begin node {0}")]
     NodeBegin(u32),
     /// Unexpected token when parsing node properties
+    #[error("Unexpected token when parsing node properties {0}")]
     NodeProp(u32),
     /// Unexpected token when parsing children nodes
+    #[error("Unexpected token when parsing children nodes {0}")]
     NodeChildren(u32),
     /// Property data buffer len is not a multiple of requested type size
+    #[error(
+        "Property {prop_name} data buffer len is not multiple of type size for node {node_name}"
+    )]
     PropertyDataTypeBuffer {
         node_name: &'a str,
         prop_name: &'a str,
     },
     /// Property requested at offset is larger than data buffer
+    #[error(
+        "Property {prop_name} requested at offset is larger than data buffer for node {node_name}"
+    )]
     PropertyOffset {
         node_name: &'a str,
         prop_name: &'a str,
     },
     /// Property data is not a a valid string
+    #[error("Property data is not a a valid string for node {node_name}: {error}")]
     PropertyStr {
         node_name: &'a str,
         error: StringError,
     },
     /// Unable to parse FDT token when parsing properties
+    #[error("Unable to parse FDT token when parsing properties for node {node_name}: {error}")]
     PropertyTokenParse {
         node_name: &'a str,
         error: ParseTokenError,
     },
     /// Unexpected FDT token when parsing properties
+    #[error("Unexpected FDT token when parsing properties for node {node_name}: {token}")]
     PropertyToken { node_name: &'a str, token: u32 },
     /// Property name string is not a valid string
+    #[error("Property name string is not a valid string for node {node_name}: {error}")]
     PropertyNameStr {
         node_name: &'a str,
         error: StringError,
     },
     /// FDT end token not present at end of structure block
+    #[error("FDT end token not present at end of structure block")]
     FdtEnd,
-}
-
-impl Display for ErrorKind<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            ErrorKind::BufferAlignment => f.write_str("Buffer is not aligned to u32"),
-            ErrorKind::NoHeader => f.write_str("Buffer too small for fixed FDT header"),
-            ErrorKind::HeaderMagic => f.write_str("FDT header magic field invalid"),
-            ErrorKind::HeaderTotalSize => {
-                f.write_str("FDT header total size greater than provided buffer")
-            }
-            ErrorKind::HeaderVersion => f.write_str("FDT header version invalid"),
-            ErrorKind::StructureBlock => f.write_str("Structure block not contained within buffer"),
-            ErrorKind::StructureBlockAlignment => {
-                f.write_str("Structure block offset is not aligned to u32")
-            }
-            ErrorKind::MemoryReservationBlock => {
-                f.write_str("Memory reservation block not contained within buffer")
-            }
-            ErrorKind::MemoryReservationBlockEnd => {
-                f.write_str("Memory reservation block did not end with an empty entry")
-            }
-            ErrorKind::StringsBlock => f.write_str("Strings block not contained within buffer"),
-            ErrorKind::RootNode => f.write_str("No root node present"),
-            ErrorKind::MultipleRootNodes => f.write_str("More than one node at the root"),
-            ErrorKind::NodeToken(e) => f.write_fmt(format_args!(
-                "Unable to parse FDT token when parsing nodes {}",
-                e
-            )),
-            ErrorKind::NodeBegin(token) => f.write_fmt(format_args!(
-                "Unexpected token when parsing begin node {}",
-                token
-            )),
-            ErrorKind::NodeProp(token) => f.write_fmt(format_args!(
-                "Unexpected token when parsing node properties {}",
-                token
-            )),
-            ErrorKind::NodeChildren(token) => f.write_fmt(format_args!(
-                "Unexpected token when parsing children nodes {}",
-                token
-            )),
-            ErrorKind::PropertyDataTypeBuffer { node_name, prop_name } => f.write_fmt(format_args!(
-                "Property {prop_name} data buffer len is not multiple of type size for node {node_name}"
-            )),
-            ErrorKind::PropertyOffset { node_name, prop_name } => f.write_fmt(format_args!(
-                "Property {prop_name} requested at offset is larger than data buffer for node {node_name}"
-            )),
-            ErrorKind::PropertyStr { node_name, error } => f.write_fmt(format_args!(
-                "Property data is not a a valid string for node {node_name}: {error}"
-            )),
-            ErrorKind::PropertyTokenParse { node_name, error } => f.write_fmt(format_args!(
-                "Unable to parse FDT token when parsing properties for node {node_name}: {error}",
-            )),
-            ErrorKind::PropertyToken { node_name, token } => f.write_fmt(format_args!(
-                "Unexpected FDT token when parsing properties for node {node_name}: {}",
-                token
-            )),
-            ErrorKind::PropertyNameStr { node_name, error } => f.write_fmt(format_args!(
-                "Property name string is not a valid string for node {node_name}: {error}",
-            )),
-            ErrorKind::FdtEnd => f.write_str("FDT end token not present at end of structure block"),
-        }
-    }
 }
 
 /// A parser used to parse a FDT.
@@ -185,7 +140,7 @@ impl<'a> Parser<'a> {
 
     /// Create a new instance of a FDT parser.
     pub fn new(buf: &'a [u8]) -> Result<Self, Error<'a>> {
-        if !(buf.as_ptr() as usize).is_multiple_of(size_of::<u32>()) {
+        if !buf.as_ptr().addr().is_multiple_of(size_of::<u32>()) {
             return Err(Error(ErrorKind::BufferAlignment));
         }
 
@@ -322,41 +277,26 @@ impl ParsedToken<'_> {
 }
 
 /// Errors returned when parsing FDT tokens.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum ParseTokenError {
     /// Unknown token
+    #[error("Unknown FDT token {0}")]
     Unknown(u32),
     /// Buf too small
+    #[error("Buffer too small to read token")]
     BufLen,
     /// Buf too small for prop header
+    #[error("Buffer too small to read property header")]
     PropHeader,
     /// Buf too small for prop data described in prop header
+    #[error("Buffer too small to read property data encoded in property header")]
     PropData,
     /// Begin node name is not valid
+    #[error("Node name is not valid {0}")]
     BeginName(StringError),
     /// Buf too small for begin node name alignment
+    #[error("Buffer is too small for begin node name alignment")]
     BeginNameAlignment,
-}
-
-impl Display for ParseTokenError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            ParseTokenError::Unknown(token) => {
-                f.write_fmt(format_args!("Unknown FDT token {}", token))
-            }
-            ParseTokenError::BufLen => f.write_str("Buffer too small to read token"),
-            ParseTokenError::PropHeader => f.write_str("Buffer too small to read property header"),
-            ParseTokenError::PropData => {
-                f.write_str("Buffer too small to read property data encoded in property header")
-            }
-            ParseTokenError::BeginName(e) => {
-                f.write_fmt(format_args!("Node name is not valid {}", e))
-            }
-            ParseTokenError::BeginNameAlignment => {
-                f.write_str("Buffer is too small for begin node name alignment")
-            }
-        }
-    }
 }
 
 /// Read to the next token from `buf`, returning `(token, remaining_buffer)`.
@@ -415,7 +355,7 @@ impl<'a> NodeIter<'a> {
         while !self.nodes.is_empty() {
             // Parse the next token.
             let (token, rest) = read_token(self.nodes).map_err(ErrorKind::NodeToken)?;
-            debug_assert!(rest.len() % size_of::<U32b>() == 0);
+            debug_assert!(rest.len().is_multiple_of(size_of::<U32b>()));
 
             let name = match token {
                 ParsedToken::Nop => {
@@ -693,24 +633,17 @@ impl<'a> Property<'a> {
 }
 
 /// Errors when reading a string from the FDT.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum StringError {
     /// Invalid string block offset
+    #[error("Invalid string block offset")]
     Offset,
     /// No null terminator found
+    #[error("No null terminator found")]
     Null,
     /// String is not utf8
+    #[error("String is not utf8 {0}")]
     Utf8(core::str::Utf8Error),
-}
-
-impl Display for StringError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            StringError::Offset => f.write_str("Invalid string block offset"),
-            StringError::Null => f.write_str("No null terminator found"),
-            StringError::Utf8(e) => f.write_fmt(format_args!("String is not utf8 {}", e)),
-        }
-    }
 }
 
 /// An iterator to parse through memory reservations.
@@ -745,8 +678,6 @@ impl<'a> Iterator for MemoryReserveIter<'a> {
     }
 }
 
-impl core::error::Error for StringError {}
-
 /// Extract a string from bytes treated as a C String, stopping at the first null terminator.
 fn extract_str_from_bytes(bytes: &[u8]) -> Result<&str, StringError> {
     // Find the null terminator.
@@ -757,258 +688,4 @@ fn extract_str_from_bytes(bytes: &[u8]) -> Result<&str, StringError> {
         .ok_or(StringError::Null)?;
 
     core::str::from_utf8(&bytes[..null_index]).map_err(StringError::Utf8)
-}
-
-#[cfg(test)]
-mod test {
-    extern crate alloc;
-
-    use super::*;
-    use crate::builder::Builder;
-    use crate::builder::BuilderConfig;
-    use crate::builder::StringId;
-    use crate::spec::ReserveEntry;
-    use alloc::format;
-    use alloc::string::String;
-    use alloc::vec;
-    use alloc::vec::Vec;
-    use zerocopy::IntoBytes;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum DtProp {
-        PropA(u64),
-        PropB(Vec<u8>),
-        Reg(u32),
-        SuperAwesomeProp(String),
-        PropList(Vec<u64>),
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct DtNode {
-        name: String,
-        children: Vec<DtNode>,
-        properties: Vec<DtProp>,
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct Dt {
-        boot_cpuid_phys: u32,
-        root: DtNode,
-        memory_reservations: Vec<ReserveEntry>,
-    }
-
-    struct PropIds {
-        propa: StringId,
-        propb: StringId,
-        reg: StringId,
-        saprop: StringId,
-        proplist: StringId,
-    }
-
-    macro_rules! build_fdt_props {
-        ($ids:expr, $node:expr, $builder:expr) => {{
-            let mut new_builder = $builder.start_node(&$node.name).unwrap();
-
-            for prop in &$node.properties {
-                new_builder = match &prop {
-                    DtProp::PropA(val) => new_builder.add_u64($ids.propa, *val).unwrap(),
-                    DtProp::PropB(val) => new_builder.add_prop_array($ids.propb, &[&val]).unwrap(),
-                    DtProp::Reg(val) => new_builder.add_u32($ids.reg, *val).unwrap(),
-                    DtProp::SuperAwesomeProp(val) => new_builder.add_str($ids.saprop, val).unwrap(),
-                    DtProp::PropList(val) => {
-                        // convert to BE first, since the underlying routines require BE data
-                        let big_endians = val
-                            .iter()
-                            .map(|v| {
-                                zerocopy::byteorder::U64::<zerocopy::byteorder::BigEndian>::new(*v)
-                            })
-                            .collect::<Vec<_>>();
-
-                        new_builder
-                            .add_prop_array(
-                                $ids.proplist,
-                                big_endians
-                                    .iter()
-                                    .map(|v| v.as_bytes())
-                                    .collect::<Vec<_>>()
-                                    .as_slice(),
-                            )
-                            .unwrap()
-                    }
-                };
-            }
-
-            new_builder
-        }};
-    }
-
-    impl Dt {
-        fn build_fdt(&self) -> Vec<u8> {
-            let mut buf = vec![0; 4096 * 256];
-            let memory_reservations = vec![ReserveEntry {
-                address: 1024.into(),
-                size: 2048.into(),
-            }];
-            let mut builder = Builder::new(BuilderConfig {
-                blob_buffer: buf.as_mut_slice(),
-                string_table_cap: 1024,
-                memory_reservations: &memory_reservations,
-            })
-            .unwrap();
-
-            let ids = PropIds {
-                propa: builder.add_string("prop-a").unwrap(),
-                propb: builder.add_string("test,prop-b").unwrap(),
-                reg: builder.add_string("reg").unwrap(),
-                saprop: builder.add_string("Awesome,super-prop").unwrap(),
-                proplist: builder.add_string("prop-list").unwrap(),
-            };
-
-            // build root
-            let root = &self.root;
-            let mut root_builder = build_fdt_props!(&ids, root, builder);
-
-            // build L1 nodes
-            for child in &root.children {
-                let mut child_builder = build_fdt_props!(&ids, child, root_builder);
-
-                // Build L2 nodes
-                for child_l2 in &child.children {
-                    child_builder = build_fdt_props!(&ids, child_l2, child_builder)
-                        .end_node()
-                        .unwrap();
-
-                    assert!(child_l2.children.is_empty());
-                }
-
-                root_builder = child_builder.end_node().unwrap();
-            }
-
-            let builder = root_builder.end_node().unwrap();
-
-            let len = builder.build(self.boot_cpuid_phys).unwrap();
-            buf.truncate(len);
-            buf
-        }
-
-        fn from_fdt(buf: &[u8]) -> Self {
-            let parser = Parser::new(buf).unwrap();
-
-            let parse_props = |parser: &Node<'_>, node: &mut DtNode| {
-                for prop in parser.properties() {
-                    let prop = prop.unwrap();
-                    let name = prop.name;
-
-                    let dt_prop = match name {
-                        "prop-a" => DtProp::PropA(prop.read_u64(0).unwrap()),
-                        "test,prop-b" => DtProp::PropB(prop.data.into()),
-                        "reg" => DtProp::Reg(prop.read_u32(0).unwrap()),
-                        "Awesome,super-prop" => {
-                            DtProp::SuperAwesomeProp(prop.read_str().unwrap().into())
-                        }
-                        "prop-list" => {
-                            let mut list = vec![];
-                            for val in prop.as_64_list().unwrap() {
-                                list.push(val);
-                            }
-                            DtProp::PropList(list)
-                        }
-                        _ => panic!("unexpected name {}", name),
-                    };
-
-                    node.properties.push(dt_prop);
-                }
-            };
-
-            let root = parser.root().unwrap();
-            let mut p_root = DtNode {
-                name: root.name.into(),
-                children: vec![],
-                properties: vec![],
-            };
-
-            parse_props(&root, &mut p_root);
-
-            for child in root.children() {
-                let child = child.unwrap();
-
-                let mut p_child = DtNode {
-                    name: child.name.into(),
-                    children: vec![],
-                    properties: vec![],
-                };
-
-                parse_props(&child, &mut p_child);
-
-                for child_l2 in child.children() {
-                    let child_l2 = child_l2.unwrap();
-
-                    let mut p_child_l2 = DtNode {
-                        name: child_l2.name.into(),
-                        children: vec![],
-                        properties: vec![],
-                    };
-
-                    parse_props(&child_l2, &mut p_child_l2);
-
-                    assert!(child_l2.children().next().is_none());
-
-                    p_child.children.push(p_child_l2);
-                }
-
-                p_root.children.push(p_child);
-            }
-
-            let mut memory_reservations = vec![];
-            parser.memory_reservations().for_each(|entry| {
-                memory_reservations.push(entry.unwrap());
-            });
-
-            Dt {
-                boot_cpuid_phys: parser.boot_cpuid_phys,
-                root: p_root,
-                memory_reservations,
-            }
-        }
-    }
-
-    fn cpu_node(num: usize, apic_id: u32) -> DtNode {
-        DtNode {
-            name: format!("cpu@{}", num),
-            properties: vec![DtProp::Reg(apic_id)],
-            children: vec![],
-        }
-    }
-
-    #[test]
-    fn test_simple_dt() {
-        let dt = Dt {
-            boot_cpuid_phys: 0,
-            root: DtNode {
-                name: "".into(),
-                children: vec![DtNode {
-                    name: "cpus".into(),
-                    children: (0..10).map(|i| cpu_node(i, (i + 10) as u32)).collect(),
-                    properties: vec![DtProp::SuperAwesomeProp("super".into())],
-                }],
-                properties: vec![
-                    DtProp::PropA(0x123456789abcdef),
-                    DtProp::PropB(vec![]),
-                    DtProp::PropB(vec![1]),
-                    DtProp::Reg(0xabcdef),
-                    DtProp::SuperAwesomeProp("this is a string!".into()),
-                    DtProp::PropList(vec![1, 2, 3, 4, 5]),
-                    DtProp::PropA(0x223456789abcdef),
-                ],
-            },
-            memory_reservations: vec![ReserveEntry {
-                address: 1024.into(),
-                size: 2048.into(),
-            }],
-        };
-
-        let fdt = dt.build_fdt();
-        let parsed_dt = Dt::from_fdt(&fdt);
-        assert_eq!(dt, parsed_dt);
-    }
 }

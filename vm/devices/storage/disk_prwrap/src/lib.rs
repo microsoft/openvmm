@@ -245,8 +245,9 @@ impl pr::PersistentReservation for DiskWithReservations {
 
     async fn reserve(&self, key: u64, reservation_type: ReservationType) -> Result<(), DiskError> {
         let mut state = self.state.lock();
-        if state.registered_key.is_none()
-            || state.registered_key != NonZeroU64::new(key)
+        if state
+            .registered_key
+            .is_none_or(|registered| registered.get() != key)
             || (state.reservation_type.is_some()
                 && state.reservation_type != Some(reservation_type))
         {
@@ -258,7 +259,10 @@ impl pr::PersistentReservation for DiskWithReservations {
 
     async fn release(&self, key: u64, reservation_type: ReservationType) -> Result<(), DiskError> {
         let mut state = self.state.lock();
-        if state.registered_key.is_none() || state.registered_key != NonZeroU64::new(key) {
+        if state
+            .registered_key
+            .is_none_or(|registered| registered.get() != key)
+        {
             return Err(DiskError::ReservationConflict);
         }
 
@@ -273,7 +277,10 @@ impl pr::PersistentReservation for DiskWithReservations {
 
     async fn clear(&self, key: u64) -> Result<(), DiskError> {
         let mut state = self.state.lock();
-        if state.registered_key.is_none() || state.registered_key != NonZeroU64::new(key) {
+        if state
+            .registered_key
+            .is_none_or(|registered| registered.get() != key)
+        {
             return Err(DiskError::ReservationConflict);
         }
         state.registered_key = None;
@@ -290,7 +297,10 @@ impl pr::PersistentReservation for DiskWithReservations {
         _abort: bool,
     ) -> Result<(), DiskError> {
         let mut state = self.state.lock();
-        if state.registered_key.is_none() || state.registered_key != NonZeroU64::new(current_key) {
+        if state
+            .registered_key
+            .is_none_or(|registered| registered.get() != current_key)
+        {
             return Err(DiskError::ReservationConflict);
         }
         if state.registered_key != NonZeroU64::new(preempt_key)

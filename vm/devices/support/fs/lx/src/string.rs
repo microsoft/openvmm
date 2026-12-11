@@ -251,15 +251,23 @@ impl PartialEq<str> for LxStr {
 
 impl fmt::Debug for LxStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // This isn't quite identical to how Debug works on OsStr, but that requires the use of
-        // Utf8Lossy which is not stable.
-        let value = self.to_string_lossy();
-        f.write_str("\"")?;
-        for c in value.chars().flat_map(|c| c.escape_debug()) {
-            f.write_char(c)?
+        // Format like `OsStr` on Unix: escape valid UTF-8 as `str` does and
+        // show invalid bytes as hex escapes.
+        f.write_char('"')?;
+        for chunk in self.bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                // `str`'s Debug impl does not escape single quotes.
+                if c == '\'' {
+                    f.write_char(c)?;
+                } else {
+                    write!(f, "{}", c.escape_debug())?;
+                }
+            }
+            for b in chunk.invalid() {
+                write!(f, "\\x{b:02X}")?;
+            }
         }
-
-        f.write_str("\"")
+        f.write_char('"')
     }
 }
 
@@ -402,6 +410,9 @@ mod tests {
     fn lx_str_debug() {
         let s = LxStr::new("foo\\bar");
         let debug = format!("{:?}", s);
-        assert_eq!(debug, r#""foo\\bar""#)
+        assert_eq!(debug, r#""foo\\bar""#);
+
+        let s = LxStr::from_bytes(b"it's\n\xfe\xffok");
+        assert_eq!(format!("{s:?}"), r#""it's\n\xFE\xFFok""#);
     }
 }

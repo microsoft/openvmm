@@ -247,6 +247,7 @@ struct MetadataState {
     checkpoint_generation: u64,
     active_slot: usize,
     log_sectors_used: u64,
+    log_requires_rotation: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -277,6 +278,7 @@ struct RecoveredMetadata {
     states: Vec<ZoneState>,
     active_slot: usize,
     log_sectors_used: u64,
+    log_requires_rotation: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -522,6 +524,7 @@ impl ZoneEmulationDisk {
                 checkpoint_generation: 0,
                 active_slot: 1,
                 log_sectors_used: 0,
+                log_requires_rotation: false,
             }),
             metadata_failed: AtomicBool::new(false),
             open_zone_count: Mutex::new(0),
@@ -551,8 +554,10 @@ impl ZoneEmulationDisk {
                 DiskError::Zone(error) => {
                     last.result = "zone_error";
                     match error {
-                        ZoneError::UnalignedWrite => &self.telemetry.unaligned_write_errors,
-                        ZoneError::WriteBoundaryViolation => &self.telemetry.write_boundary_errors,
+                        ZoneError::UnalignedWrite { .. } => &self.telemetry.unaligned_write_errors,
+                        ZoneError::WriteBoundaryViolation { .. } => {
+                            &self.telemetry.write_boundary_errors
+                        }
                         ZoneError::ReadBoundaryViolation => &self.telemetry.read_boundary_errors,
                         ZoneError::ReadInvalidData => &self.telemetry.read_invalid_data_errors,
                         ZoneError::LogicalBlockAddressOutOfRange => {
@@ -876,10 +881,11 @@ impl ZoneEmulationDisk {
         checkpoint_generation: u64,
         mut generation: u64,
         states: &mut [ZoneState],
-    ) -> (u64, u64) {
+    ) -> (u64, u64, bool) {
         let sector_size = self.inner.sector_size() as usize;
         let physical_bytes = self.inner.physical_sector_size() as usize;
         let mut offset = 0usize;
+        let mut discarded_suffix = false;
         let mut open_zone_count = states
             .iter()
             .filter(|state| state.condition.is_open())
@@ -891,6 +897,9 @@ impl ZoneEmulationDisk {
                 .iter()
                 .all(|byte| *byte == 0)
             {
+                discarded_suffix = remaining[physical_bytes.min(remaining.len())..]
+                    .iter()
+                    .any(|byte| *byte != 0);
                 break;
             }
             if &remaining[0..8] != DELTA_MAGIC
@@ -898,6 +907,7 @@ impl ZoneEmulationDisk {
                 || u32::from_le_bytes(remaining[12..16].try_into().unwrap())
                     != DELTA_HEADER_SIZE as u32
             {
+                discarded_suffix = true;
                 break;
             }
 
@@ -909,6 +919,7 @@ impl ZoneEmulationDisk {
                 .checked_mul(DELTA_RECORD_SIZE)
                 .and_then(|bytes| bytes.checked_add(DELTA_HEADER_SIZE))
             else {
+                discarded_suffix = true;
                 break;
             };
             let record_bytes = raw_bytes.div_ceil(physical_bytes) * physical_bytes;
@@ -917,6 +928,7 @@ impl ZoneEmulationDisk {
                 || record_checkpoint_generation != checkpoint_generation
                 || record_generation != generation.wrapping_add(1)
             {
+                discarded_suffix = true;
                 break;
             }
 
@@ -931,6 +943,7 @@ impl ZoneEmulationDisk {
             hasher.update(&[0; 4]);
             hasher.update(&record[DELTA_HEADER_SIZE..]);
             if hasher.finalize() != expected_checksum {
+                discarded_suffix = true;
                 break;
             }
 
@@ -967,6 +980,7 @@ impl ZoneEmulationDisk {
                 updates.push((zone_index, state));
             }
             if !valid || new_open_zone_count > self.parameters.max_open_zones as usize {
+                discarded_suffix = true;
                 break;
             }
 
@@ -978,7 +992,7 @@ impl ZoneEmulationDisk {
             offset += record_bytes;
         }
 
-        (generation, (offset / sector_size) as u64)
+        (generation, (offset / sector_size) as u64, discarded_suffix)
     }
 
     async fn recover_metadata(&self) -> Result<(Option<RecoveredMetadata>, bool), DiskError> {
@@ -1000,7 +1014,7 @@ impl ZoneEmulationDisk {
                 continue;
             };
             let checkpoint_generation = generation;
-            let (generation, log_sectors_used) =
+            let (generation, log_sectors_used, log_requires_rotation) =
                 self.recover_metadata_log(&log, checkpoint_generation, generation, &mut states);
             if newest
                 .as_ref()
@@ -1012,6 +1026,7 @@ impl ZoneEmulationDisk {
                     states,
                     active_slot: slot,
                     log_sectors_used,
+                    log_requires_rotation,
                 });
             }
         }
@@ -1082,6 +1097,7 @@ impl ZoneEmulationDisk {
             metadata.checkpoint_generation = recovered.checkpoint_generation;
             metadata.active_slot = recovered.active_slot;
             metadata.log_sectors_used = recovered.log_sectors_used;
+            metadata.log_requires_rotation = recovered.log_requires_rotation;
             self.telemetry
                 .metadata_recoveries
                 .fetch_add(1, Ordering::Relaxed);
@@ -1208,6 +1224,7 @@ impl ZoneEmulationDisk {
         metadata.checkpoint_generation = generation;
         metadata.active_slot = slot;
         metadata.log_sectors_used = 0;
+        metadata.log_requires_rotation = false;
         self.telemetry
             .metadata_generation
             .store(generation, Ordering::Relaxed);
@@ -1264,7 +1281,9 @@ impl ZoneEmulationDisk {
         let delta =
             self.encode_metadata_delta(generation, metadata.checkpoint_generation, mutations)?;
         let delta_sectors = (delta.len() / self.inner.sector_size() as usize) as u64;
-        if delta_sectors <= self.metadata_slot_sectors - metadata.log_sectors_used {
+        if !metadata.log_requires_rotation
+            && delta_sectors <= self.metadata_slot_sectors - metadata.log_sectors_used
+        {
             let lba = self.metadata_log_lba(metadata.active_slot) + metadata.log_sectors_used;
             if let Err(err) = self.write_sectors(lba, &delta).await {
                 self.mark_metadata_failed();
@@ -1304,6 +1323,18 @@ impl ZoneEmulationDisk {
     fn zone_index_for_start(&self, lba: u64) -> Option<usize> {
         let index = self.zone_index(lba)?;
         (self.zones[index].start_lba == lba).then_some(index)
+    }
+
+    fn conventional_end_lba(&self) -> u64 {
+        u64::from(self.parameters.conventional_zone_count) * self.zone_size_sectors
+    }
+
+    fn conventional_boundary_error(&self) -> DiskError {
+        let index = self.parameters.conventional_zone_count as usize;
+        ZoneError::WriteBoundaryViolation {
+            write_pointer: self.zones[index].state.lock().write_pointer,
+        }
+        .into()
     }
 
     fn insufficient_zone_resources() -> DiskError {
@@ -1370,19 +1401,31 @@ impl ZoneEmulationDisk {
         start_lba: u64,
         sector_count: u64,
     ) -> Result<bool, DiskError> {
-        let end_lba = start_lba
-            .checked_add(sector_count)
-            .ok_or(ZoneError::WriteBoundaryViolation)?;
+        let end_lba =
+            start_lba
+                .checked_add(sector_count)
+                .ok_or(ZoneError::WriteBoundaryViolation {
+                    write_pointer: state.write_pointer,
+                })?;
         if end_lba > zone.start_lba + zone.length {
-            return Err(ZoneError::WriteBoundaryViolation.into());
+            return Err(ZoneError::WriteBoundaryViolation {
+                write_pointer: state.write_pointer,
+            }
+            .into());
         }
         if start_lba != state.write_pointer || end_lba % self.physical_sector_count != 0 {
-            return Err(ZoneError::UnalignedWrite.into());
+            return Err(ZoneError::UnalignedWrite {
+                write_pointer: state.write_pointer,
+            }
+            .into());
         }
         match state.condition {
             ZoneCondition::ReadOnly => Err(Self::zone_read_only()),
             ZoneCondition::Offline => Err(Self::zone_offline()),
-            ZoneCondition::Full => Err(ZoneError::UnalignedWrite.into()),
+            ZoneCondition::Full => Err(ZoneError::UnalignedWrite {
+                write_pointer: state.write_pointer,
+            }
+            .into()),
             ZoneCondition::Empty | ZoneCondition::Closed => Ok(true),
             ZoneCondition::ImplicitlyOpened | ZoneCondition::ExplicitlyOpened => Ok(false),
             ZoneCondition::NotWritePointer => unreachable!(),
@@ -1478,11 +1521,15 @@ impl ZoneEmulationDisk {
         if zone.zone_type == ZoneType::Conventional {
             let end_lba = start_lba
                 .checked_add(sector_count)
-                .ok_or(ZoneError::WriteBoundaryViolation)?;
-            if end_lba > zone.start_lba + zone.length {
-                return Err(ZoneError::WriteBoundaryViolation.into());
+                .ok_or_else(|| self.conventional_boundary_error())?;
+            if end_lba > self.conventional_end_lba() {
+                return Err(self.conventional_boundary_error());
             }
-            let _outstanding = zone.begin_io();
+            let last_index = self.zone_index(end_lba.saturating_sub(1)).unwrap_or(index);
+            let _outstanding: Vec<_> = self.zones[index..=last_index]
+                .iter()
+                .map(Zone::begin_io)
+                .collect();
             self.check_metadata_health()?;
             return self
                 .inner
@@ -1561,11 +1608,15 @@ impl ZoneEmulationDisk {
         if zone.zone_type == ZoneType::Conventional {
             let end_lba = start_lba
                 .checked_add(sector_count)
-                .ok_or(ZoneError::WriteBoundaryViolation)?;
-            if end_lba > zone.start_lba + zone.length {
-                return Err(ZoneError::WriteBoundaryViolation.into());
+                .ok_or_else(|| self.conventional_boundary_error())?;
+            if end_lba > self.conventional_end_lba() {
+                return Err(self.conventional_boundary_error());
             }
-            let _outstanding = zone.begin_io();
+            let last_index = self.zone_index(end_lba.saturating_sub(1)).unwrap_or(index);
+            let _outstanding: Vec<_> = self.zones[index..=last_index]
+                .iter()
+                .map(Zone::begin_io)
+                .collect();
             self.check_metadata_health()?;
             for lba in start_lba..end_lba {
                 self.inner
@@ -2526,6 +2577,9 @@ mod inspect_tests {
             .write_vectored(&buffers.buffer(&memory), 8, false)
             .await
             .unwrap_err();
-        assert!(matches!(error, DiskError::Zone(ZoneError::UnalignedWrite)));
+        assert!(matches!(
+            error,
+            DiskError::Zone(ZoneError::UnalignedWrite { write_pointer: 16 })
+        ));
     }
 }

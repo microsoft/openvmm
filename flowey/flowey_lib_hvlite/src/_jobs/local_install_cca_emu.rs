@@ -337,7 +337,7 @@ impl SimpleFlowNode for Node {
 
                 sync_shrinkwrap_overlay_assets(&openvmm_root, &shrinkwrap_dir)?;
 
-                let home_dir = env::var("HOME").map(PathBuf::from).expect("HOME not set");
+                let home_dir = env::home_dir().context("could not determine home directory")?;
                 let rootfs_file = home_dir.join(".shrinkwrap/package/cca-3world/rootfs.ext2");
                 if rootfs_file.exists() {
                     log::info!(

@@ -14,6 +14,7 @@ use petri_artifacts_vmm_test::artifacts::virtio_win::VIRTIO_WINDOWS_DRIVERS;
 use pipette_client::PipetteClient;
 use std::fmt;
 use std::time::Duration;
+use vm_resource::IntoResource;
 use vmm_test_macros::openvmm_test;
 use vmm_test_macros::vmm_test_with;
 
@@ -413,6 +414,386 @@ async fn pcie_hotplug(
         timer.sleep(Duration::from_millis(500)).await;
     }
     assert!(removed, "expected endpoint to disappear after hot-remove");
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
+#[vmm_test_with(
+    openvmm,
+    configs(
+        linux_direct_x64,
+        linux_direct_aarch64,
+        uefi_x64(vhd(ubuntu_2404_server_x64)),
+        uefi_aarch64(vhd(ubuntu_2404_server_aarch64)),
+    )
+)]
+async fn pcie_acpi_eject(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    pcie_acpi_removal(config, driver, AcpiRemoval::Orderly).await
+}
+
+#[vmm_test_with(
+    openvmm,
+    configs(linux_direct_x64, uefi_x64(vhd(ubuntu_2404_server_x64)))
+)]
+async fn pcie_acpi_force_remove(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    pcie_acpi_removal(config, driver, AcpiRemoval::Forced).await
+}
+
+#[vmm_test_with(openvmm, configs(linux_direct_x64))]
+async fn pcie_acpi_force_remove_with_pending_write(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    pcie_acpi_removal(config, driver, AcpiRemoval::PendingWrite).await
+}
+
+enum AcpiRemoval {
+    Orderly,
+    Forced,
+    PendingWrite,
+}
+
+async fn pcie_acpi_removal(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    driver: DefaultDriver,
+    removal: AcpiRemoval,
+) -> anyhow::Result<()> {
+    use disk_backend_resources::LayeredDiskHandle;
+    use disk_backend_resources::layer::RamDiskLayerHandle;
+    use virtio_resources::VirtioPciDeviceHandle;
+    use virtio_resources::blk::VirtioBlkHandle;
+
+    const PORT: &str = "s0rc0rp0";
+    const PEER_PORT: &str = "s0rc0rp1";
+    const PEER_SERIAL: &str = "acpi_eject_peer";
+    let os_flavor = config.os_flavor();
+    let (mut vm, agent) = config
+        .modify_backend(|b| {
+            b.with_pcie_root_topology(1, 1, 2)
+                .with_pcie_acpi_hotplug_port(PORT)
+                .with_pcie_acpi_hotplug_port(PEER_PORT)
+        })
+        .run()
+        .await?;
+    let sh = agent.unix_shell();
+    let kernel_config = cmd!(
+        sh,
+        "sh -c 'if test -r /proc/config.gz; then zcat /proc/config.gz; else cat /boot/config-$(uname -r); fi'"
+    )
+    .read()
+    .await
+    .context("reading guest kernel config")?;
+    if !kernel_config
+        .lines()
+        .any(|line| line == "CONFIG_HOTPLUG_PCI_ACPI=y")
+    {
+        anyhow::ensure!(
+            !matches!(removal, AcpiRemoval::PendingWrite),
+            "pending write test requires CONFIG_HOTPLUG_PCI_ACPI=y"
+        );
+        tracing::warn!("skipping ACPI PCI eject: guest kernel lacks CONFIG_HOTPLUG_PCI_ACPI=y");
+        agent.power_off().await?;
+        vm.wait_for_clean_teardown().await?;
+        return Ok(());
+    }
+
+    let root_port_count = |devices: &[ParsedPciDevice]| {
+        devices
+            .iter()
+            .filter(|d| d.vendor_id == 0x1414 && d.device_id == 0xc030 && d.class_code == 0x060400)
+            .count()
+    };
+    let initial = parse_guest_pci_devices(os_flavor, &agent).await?;
+    assert_eq!(root_port_count(&initial), 2);
+
+    let virtio_disk = |serial: &str, disk| {
+        VirtioPciDeviceHandle(
+            VirtioBlkHandle {
+                disk,
+                read_only: false,
+                serial: Some(serial.into()),
+                options: Default::default(),
+            }
+            .into_resource(),
+        )
+        .into_resource()
+    };
+    let endpoint = |serial: &str| {
+        virtio_disk(
+            serial,
+            LayeredDiskHandle::single_layer(RamDiskLayerHandle {
+                len: Some(8 * 1024 * 1024),
+                sector_size: None,
+            })
+            .into_resource(),
+        )
+    };
+
+    let wait_for_disk = async |serial: &str| {
+        let script = r#"
+for path in /sys/block/vd*/serial; do
+    [ -r "$path" ] || continue
+    [ "$(cat "$path")" = "$1" ] || continue
+    disk=${path%/serial}
+    disk=/dev/${disk##*/}
+    if [ -b "$disk" ]; then
+        printf '%s\n' "$disk"
+        break
+    fi
+done
+"#;
+        let mut timer = PolledTimer::new(&driver);
+        for _ in 0..60 {
+            let disk = cmd!(sh, "sh -c {script} sh {serial}").read().await?;
+            // The block device node can appear before the disk accepts I/O.
+            if !disk.is_empty()
+                && cmd!(sh, "dd if={disk} of=/dev/null bs=512 count=1 iflag=direct")
+                    .run()
+                    .await
+                    .is_ok()
+            {
+                return Ok(disk);
+            }
+            timer.sleep(Duration::from_millis(250)).await;
+        }
+        anyhow::bail!("virtio-blk disk '{serial}' did not become ready after ACPI Bus Check")
+    };
+    let write_marker = async |disk: &str, marker: &str| {
+        cmd!(
+            sh,
+            "sh -c 'printf \"%s\" \"$1\" | dd of=\"$2\" bs=512 count=1 oflag=direct conv=sync,fsync' sh {marker} {disk}"
+        )
+        .run()
+        .await
+    };
+    let read_marker = async |disk: &str, marker: &str| -> anyhow::Result<()> {
+        let len = marker.len().to_string();
+        let read = cmd!(
+            sh,
+            "sh -c 'dd if=\"$2\" bs=512 count=1 iflag=direct | head -c \"$1\"' sh {len} {disk}"
+        )
+        .read()
+        .await?;
+        assert_eq!(read, marker);
+        Ok(())
+    };
+
+    vm.add_pcie_device(PEER_PORT.into(), endpoint(PEER_SERIAL))
+        .await?;
+    let peer = wait_for_disk(PEER_SERIAL).await?;
+    write_marker(&peer, PEER_SERIAL).await?;
+    if !matches!(removal, AcpiRemoval::Orderly) {
+        let serial = "acpi_force_remove";
+        let backing = if matches!(removal, AcpiRemoval::PendingWrite) {
+            let file = tempfile::tempfile()?;
+            file.set_len(8 * 1024 * 1024)?;
+            let (delay, delay_cell) = mesh::cell(Duration::ZERO);
+            let disk = disk_backend_resources::DelayDiskHandle {
+                disk: disk_backend_resources::FileDiskHandle(file.try_clone()?).into_resource(),
+                delay: delay_cell,
+            };
+            vm.add_pcie_device(PORT.into(), virtio_disk(serial, disk.into_resource()))
+                .await?;
+            Some((file, delay))
+        } else {
+            vm.add_pcie_device(PORT.into(), endpoint(serial)).await?;
+            None
+        };
+        let disk = wait_for_disk(serial).await?;
+        if backing.is_none() {
+            write_marker(&disk, serial).await?;
+        }
+
+        let error = vm
+            .backend()
+            .force_remove_pcie_device(PORT.into())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("requires a timed out orderly ACPI PCIe eject"));
+
+        // Linux GED numbering can vary.
+        let unbind_target_ged = r#"
+set -e
+driver=/sys/bus/platform/drivers/acpi-ged
+for device in "$driver"/ACPI0013:*; do
+    [ -r "$device/firmware_node/path" ] || continue
+    [ "$(cat "$device/firmware_node/path")" = '\_SB_.PHPE' ] || continue
+    printf '%s' "${device##*/}" > "$driver/unbind"
+    exit 0
+done
+echo 'target PCIe hotplug GED not bound to acpi-ged' >&2
+exit 1
+"#;
+        cmd!(sh, "sh -c {unbind_target_ged}")
+            .run()
+            .await
+            .context("disabling ACPI hotplug notifications for the target slot")?;
+        let error = vm
+            .backend()
+            .eject_pcie_device(PORT.into(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("timed out waiting for guest ACPI PCIe eject"));
+        if let Some((backing, mut delay)) = backing {
+            delay.set(Duration::from_secs(10)).await;
+            force_remove_with_pending_write(&driver, &mut vm, &agent, PORT, &disk, backing).await?;
+        } else {
+            read_marker(&disk, serial).await?;
+            vm.backend().force_remove_pcie_device(PORT.into()).await?;
+        }
+        vm.add_pcie_device(PORT.into(), endpoint("acpi_replacement"))
+            .await?;
+        read_marker(&peer, PEER_SERIAL).await?;
+        vm.backend()
+            .eject_pcie_device(PEER_PORT.into(), Duration::from_secs(15))
+            .await?;
+        cmd!(sh, "test ! -e {peer}").run().await?;
+        tracing::info!("completed forced ACPI PCIe removal with peer I/O and eject intact");
+
+        // Guest shutdown can hang flushing the removed disk.
+        return vm.teardown().await;
+    }
+
+    async fn force_remove_with_pending_write(
+        driver: &DefaultDriver,
+        vm: &mut petri::PetriVm<OpenVmmPetriBackend>,
+        agent: &PipetteClient,
+        port: &str,
+        disk: &str,
+        mut backing: std::fs::File,
+    ) -> anyhow::Result<()> {
+        use futures::FutureExt;
+        use std::io::Read;
+        use std::io::Seek;
+
+        const MARKER: &str = "write_before_forced_removal";
+        let sh = agent.unix_shell();
+        let sysfs_disk = format!("/sys/class/block/{}", disk.trim_start_matches("/dev/"));
+        let config = cmd!(sh, "readlink -f {sysfs_disk}/../../../config")
+            .read()
+            .await?;
+        let read_id = async || cmd!(sh, "od -An -tx1 -N4 {config}").read().await;
+        assert!(
+            read_id()
+                .await?
+                .split_whitespace()
+                .eq(["f4", "1a", "42", "10"])
+        );
+        let read_backing = |file: &mut std::fs::File| -> anyhow::Result<_> {
+            file.seek(std::io::SeekFrom::Start(64 * 512))?;
+            let mut bytes = [0; 512];
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        };
+        let pending_io = async || -> anyhow::Result<u64> {
+            let path = format!("pcie-hotplug:{port}");
+            let node = vm.inspect_vmm(&path).await?;
+            let value: serde_json::Value = serde_json::from_str(&node.json().to_string())?;
+            value["device"]["workers"]["0"]["ios"]
+                .as_u64()
+                .with_context(|| format!("missing virtio-blk queue I/O count: {node}"))
+        };
+        assert_eq!(pending_io().await?, 0);
+
+        let write = cmd!(
+            sh,
+            "sh -c 'printf \"%s\" \"$1\" | dd of=\"$2\" bs=512 seek=64 count=1 oflag=direct conv=sync' sh {MARKER} {disk}"
+        );
+        let mut write = std::pin::pin!(write.run().fuse());
+        let accepted = async {
+            let mut timer = PolledTimer::new(driver);
+            while pending_io().await? == 0 {
+                timer.sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        };
+        let mut timer = PolledTimer::new(driver);
+        futures::select_biased! {
+            result = accepted.fuse() => result?,
+            result = write => {
+                result?;
+                anyhow::bail!("guest write completed before the worker reported it in flight");
+            }
+            _ = timer.sleep(Duration::from_secs(5)).fuse() => {
+                anyhow::bail!("virtio-blk did not report the guest write in flight");
+            }
+        }
+
+        let backend = vm.backend();
+        let mut force = std::pin::pin!(backend.force_remove_pcie_device(port.into()).fuse());
+        let disconnected = async {
+            let mut timer = PolledTimer::new(driver);
+            while !read_id().await?.split_whitespace().eq(["ff"; 4]) {
+                timer.sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        };
+        futures::select_biased! {
+            result = force => {
+                result?;
+                anyhow::bail!("forced removal completed before observing the pending write");
+            }
+            result = disconnected.fuse() => result?,
+            _ = timer.sleep(Duration::from_secs(5)).fuse() => {
+                anyhow::bail!("forced removal did not disconnect the endpoint");
+            }
+        }
+        assert_eq!(read_backing(&mut backing)?, [0; 512]);
+        assert!(force.as_mut().now_or_never().is_none());
+        futures::select_biased! {
+            result = force => result?,
+            _ = timer.sleep(Duration::from_secs(15)).fuse() => {
+                anyhow::bail!("forced removal did not finish after the delayed write");
+            }
+        }
+        assert!(read_backing(&mut backing)?.starts_with(MARKER.as_bytes()));
+        tracing::info!("forced ACPI PCIe removal drained the pending write");
+        Ok(())
+    }
+
+    for marker in ["acpi_eject_first", "acpi_eject_second"] {
+        vm.add_pcie_device(PORT.into(), endpoint(marker)).await?;
+        let disk = wait_for_disk(marker).await?;
+        assert_ne!(disk, peer);
+        let attached = parse_guest_pci_devices(os_flavor, &agent).await?;
+        assert_eq!(attached.len(), initial.len() + 2);
+        write_marker(&disk, marker).await?;
+        read_marker(&disk, marker).await?;
+        let error = vm.remove_pcie_device(PORT.into()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("use orderly eject"));
+        cmd!(sh, "test -b {disk}").run().await?;
+
+        vm.backend()
+            .eject_pcie_device(PORT.into(), Duration::from_secs(15))
+            .await?;
+        cmd!(sh, "test ! -e {disk}").run().await?;
+        let remaining = parse_guest_pci_devices(os_flavor, &agent).await?;
+        assert_eq!(remaining.len(), initial.len() + 1);
+        assert_eq!(root_port_count(&remaining), 2);
+        read_marker(&peer, PEER_SERIAL).await?;
+    }
+
+    let error = vm.remove_pcie_device(PEER_PORT.into()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("use orderly eject"));
+    vm.backend()
+        .eject_pcie_device(PEER_PORT.into(), Duration::from_secs(15))
+        .await?;
+    cmd!(sh, "test ! -e {peer}").run().await?;
+    let remaining = parse_guest_pci_devices(os_flavor, &agent).await?;
+    assert_eq!(remaining.len(), initial.len());
+    assert_eq!(root_port_count(&remaining), 2);
+    tracing::info!("completed ACPI eject cycles with two independent ports");
 
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;

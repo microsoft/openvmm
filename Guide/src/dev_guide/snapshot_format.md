@@ -14,12 +14,25 @@ snapshot-dir/
 └── memory.bin     # Hard link to the guest memory backing file
 ```
 
+The encoded `manifest.bin` can be at most 1 MiB and `state.bin` at most
+256 MiB. Save checks both sizes before creating the snapshot directory.
+Restore rejects larger files, including those written by earlier builds.
+These limits do not apply to `memory.bin`.
+
 ## Manifest format
 
 The manifest is a protobuf message defined as
 [`SnapshotManifest`](https://openvmm.dev/rustdoc/linux/openvmm_helpers/snapshot/struct.SnapshotManifest.html)
 in `openvmm/openvmm_helpers/src/snapshot.rs`, encoded using the `mesh`
 crate's protobuf encoding.
+
+Snapshots use manifest version 1. Its magic is `OPENVMM_SNAPSHOT_V1`
+followed by a NUL byte. It identifies the `state.bin` protobuf root as
+`openvmm.SavedState`, schema version 1, and records the file's exact byte
+length. Restore accepts only this format: it rejects any other manifest
+version or missing or different format identifiers before reading
+`state.bin`, and rejects both truncated state and trailing bytes. These checks
+don't authenticate the files or detect same-length corruption.
 
 ## Device state (`state.bin`)
 
@@ -42,9 +55,19 @@ must reside on the same filesystem. If they are on different filesystems,
 The snapshot directory must not exist before the save, so the memory backing
 file can't be placed inside it.
 
+## Restore
+
+Restore reads `manifest.bin` and `state.bin` and opens `memory.bin`, once
+each, and maps that opened `memory.bin` as guest RAM after checking that it
+has the length that the manifest records. Restore doesn't detect other changes
+to the snapshot, so nothing else may modify or replace its files while a
+restore is in progress.
+
 ## Code references
 
 - Manifest type and I/O: `openvmm/openvmm_helpers/src/snapshot.rs`
+- Restore-side file access: `OpenedSnapshot` in
+  `openvmm/openvmm_helpers/src/snapshot/restore.rs`
 - Restore entry point: `prepare_snapshot_restore()` in
   `openvmm/openvmm_entry/src/lib.rs`
 - File-backed memory: `SharedMemoryFd` type alias in

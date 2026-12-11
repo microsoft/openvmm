@@ -272,8 +272,6 @@ pub struct InquiryFlags {
     pub reserved: u8,
 }
 
-pub const INQUIRY_ENABLE_VPD: u8 = 0x1;
-pub const INQUIRY_COMMAND_SUPPORT_DATA: u8 = 0x2;
 pub const T10_VERSION_SPC3: u8 = 0x05;
 pub const T10_RESPONSE_DATA_SPC3: u8 = 0x02;
 
@@ -631,6 +629,59 @@ impl SenseData {
             sense_key_specific: [0; 3],
         }
     }
+
+    /// Creates sense data carrying a 64-bit information value.
+    ///
+    /// The fixed-format fields retain the low and high halves so existing
+    /// consumers can preserve the value internally. Transports that support
+    /// descriptor-format sense data can use [`SenseData::descriptor_bytes`] to
+    /// return the complete value.
+    pub fn new_with_information(
+        sense_key: SenseKey,
+        additional_sense_code: AdditionalSenseCode,
+        additional_sense_code_qualifier: u8,
+        information: u64,
+    ) -> Self {
+        let mut sense = Self::new(
+            sense_key,
+            additional_sense_code,
+            additional_sense_code_qualifier,
+        );
+        let information = information.to_be_bytes();
+        sense.header.error_code = SenseDataErrorCode(SenseDataErrorCode::FIXED_CURRENT.0 | 0x80);
+        sense
+            .command_specific_information
+            .copy_from_slice(&information[..4]);
+        sense.header.information.copy_from_slice(&information[4..]);
+        sense
+    }
+
+    /// Returns the 64-bit information value, if one is present.
+    pub fn information(&self) -> Option<u64> {
+        if self.header.error_code.0 & 0x80 == 0 {
+            return None;
+        }
+        let mut information = [0; 8];
+        information[..4].copy_from_slice(&self.command_specific_information);
+        information[4..].copy_from_slice(&self.header.information);
+        Some(u64::from_be_bytes(information))
+    }
+
+    /// Encodes descriptor-format sense data with an Information descriptor.
+    pub fn descriptor_bytes(&self) -> Option<[u8; 20]> {
+        let information = self.information()?;
+        let mut bytes = [0; 20];
+        bytes[0] = SenseDataErrorCode::DESCRIPTOR_CURRENT.0;
+        bytes[1] = self.header.sense_key.0 & 0x0f;
+        bytes[2] = self.additional_sense_code.0;
+        bytes[3] = self.additional_sense_code_qualifier;
+        bytes[7] = 12;
+        bytes[8] = 0;
+        bytes[9] = 10;
+        bytes[10] = 0x80;
+        bytes[12..20].copy_from_slice(&information.to_be_bytes());
+        Some(bytes)
+    }
 }
 
 open_enum! {
@@ -982,7 +1033,7 @@ pub const MODE_SENSE_RETURN_ALL: u8 = 0x3f;
 pub struct ModeParameterHeader {
     pub mode_data_length: u8,
     pub medium_type: u8,
-    pub device_specific_parameter: u8,
+    pub device_specific_parameter: ModeDeviceSpecificParameter,
     pub block_descriptor_length: u8,
 }
 
@@ -991,7 +1042,7 @@ pub struct ModeParameterHeader {
 pub struct ModeParameterHeader10 {
     pub mode_data_length: U16BE,
     pub medium_type: u8,
-    pub device_specific_parameter: u8,
+    pub device_specific_parameter: ModeDeviceSpecificParameter,
     pub reserved: [u8; 2],
     pub block_descriptor_length: U16BE,
 }
@@ -1006,13 +1057,7 @@ pub struct ModeCachingPage {
      */
     pub page_code: u8,
     pub page_length: u8,
-    /*
-    UCHAR ReadDisableCache : 1;
-    UCHAR MultiplicationFactor : 1;
-    UCHAR WriteCacheEnable : 1;
-    UCHAR Reserved2 : 5;
-     */
-    pub flags: u8,
+    pub flags: ModeCachingFlags,
     /*
     UCHAR WriteRetensionPriority : 4;
     UCHAR ReadRetensionPriority : 4;
@@ -1024,11 +1069,30 @@ pub struct ModeCachingPage {
     pub maximum_prefetch_ceiling: [u8; 2],
 }
 
-pub const MODE_CACHING_WRITE_CACHE_ENABLE: u8 = 0x4;
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct ModeCachingFlags {
+    pub read_disable_cache: bool,
+    pub multiplication_factor: bool,
+    pub write_cache_enable: bool,
+    #[bits(5)]
+    _reserved: u8,
+}
+
 pub const WRITE_CACHE_ENABLE_BYTE_OFFSET: usize = 3;
 
-pub const MODE_DSP_FUA_SUPPORTED: u8 = 0x10;
-pub const MODE_DSP_WRITE_PROTECT: u8 = 0x80;
+/// Device-specific parameter byte of the mode parameter header for
+/// direct-access block devices.
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct ModeDeviceSpecificParameter {
+    #[bits(4)]
+    _reserved0: u8,
+    pub dpo_fua_supported: bool,
+    #[bits(2)]
+    _reserved1: u8,
+    pub write_protect: bool,
+}
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, Immutable, KnownLayout, FromBytes)]
@@ -1238,19 +1302,22 @@ pub struct ReadCapacity16Data {
     UCHAR ProtectionInfoExponent : 4;
      */
     pub exponents: u8, // low: logical per physical, high: protection info
-    /*
-    UCHAR LowestAlignedBlock_MSB : 6;
-    UCHAR LBPRZ : 1;
-    UCHAR LBPME : 1;
-    UCHAR LowestAlignedBlock_LSB;
-    */
-    pub lowest_aligned_block_msb: u8,
+    pub lbp_flags: ReadCapacity16LbpFlags,
     pub lowest_aligned_block_lsb: u8,
     pub reserved: [u8; 16],
 }
 
-pub const READ_CAPACITY16_LBPRZ: u8 = 1 << 6;
-pub const READ_CAPACITY16_LBPME: u8 = 1 << 7;
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct ReadCapacity16LbpFlags {
+    #[bits(6)]
+    pub lowest_aligned_block_msb: u8,
+    /// Logical block provisioning read zeros.
+    pub lbprz: bool,
+    /// Logical block provisioning management enabled.
+    pub lbpme: bool,
+}
+
 pub const READ_CAPACITY16_RC_BASIS_LAST_LBA: u8 = 1 << 4;
 
 // This flag indicates that there is some special behavior required for the
@@ -1652,7 +1719,7 @@ pub struct CdbGetEventStatusNotification {
     pub operation_code: ScsiOp,
     pub flags: GetEventStatusFlags,
     pub reserved: [u8; 2],
-    pub notification_class_request: u8,
+    pub notification_class_request: NotificationEventClasses,
     pub reserved2: [u8; 2],
     pub event_list_length: U16BE,
     pub control: u8,
@@ -1670,12 +1737,18 @@ pub struct GetEventStatusFlags {
 }
 
 // GET_EVENT_STATUS_NOTIFICATION
-pub const NOTIFICATION_OPERATIONAL_CHANGE_CLASS_MASK: u8 = 0x02;
-pub const NOTIFICATION_POWER_MANAGEMENT_CLASS_MASK: u8 = 0x04;
-pub const NOTIFICATION_EXTERNAL_REQUEST_CLASS_MASK: u8 = 0x08;
-pub const NOTIFICATION_MEDIA_STATUS_CLASS_MASK: u8 = 0x10;
-pub const NOTIFICATION_MULTI_HOST_CLASS_MASK: u8 = 0x20;
-pub const NOTIFICATION_DEVICE_BUSY_CLASS_MASK: u8 = 0x40;
+#[bitfield(u8)]
+#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct NotificationEventClasses {
+    _reserved0: bool,
+    pub operational_change: bool,
+    pub power_management: bool,
+    pub external_request: bool,
+    pub media_status: bool,
+    pub multi_host: bool,
+    pub device_busy: bool,
+    _reserved1: bool,
+}
 pub const NOTIFICATION_NO_CLASS_EVENTS: u8 = 0x0;
 pub const NOTIFICATION_OPERATIONAL_CHANGE_CLASS_EVENTS: u8 = 0x1;
 pub const NOTIFICATION_POWER_MANAGEMENT_CLASS_EVENTS: u8 = 0x2;
@@ -1735,7 +1808,7 @@ pub struct MediaFlags {
 pub struct NotificationEventStatusHeader {
     pub event_data_length: U16BE,
     pub flags: EventStatusFlags,
-    pub supported_event_classes: u8,
+    pub supported_event_classes: NotificationEventClasses,
 }
 
 #[bitfield(u8)]

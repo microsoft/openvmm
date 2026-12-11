@@ -1408,8 +1408,23 @@ impl WorkerInner {
         let status = convert_srb_status_to_nt_status(result.srb_status);
         let mut payload = [0; 0x14];
         if let Some(sense) = result.sense_data {
-            payload[..size_of_val(&sense)].copy_from_slice(sense.as_bytes());
-            tracing::trace!(sense_info = ?payload, sense_key = payload[2], asc = payload[12], "execute_scsi");
+            if let Some(descriptor) = sense.descriptor_bytes() {
+                payload.copy_from_slice(&descriptor);
+                tracing::trace!(
+                    sense_info = ?payload,
+                    sense_key = payload[1],
+                    asc = payload[2],
+                    "execute_scsi"
+                );
+            } else {
+                payload[..size_of_val(&sense)].copy_from_slice(sense.as_bytes());
+                tracing::trace!(
+                    sense_info = ?payload,
+                    sense_key = payload[2],
+                    asc = payload[12],
+                    "execute_scsi"
+                );
+            }
         };
         let response = storvsp_protocol::ScsiRequest {
             length: size_of::<storvsp_protocol::ScsiRequest>() as u16,
@@ -1742,6 +1757,8 @@ impl ScsiControllerState {
     }
 }
 
+// Keep Clone test-only; production callers should not duplicate the controller.
+#[cfg_attr(test, derive(Clone))]
 pub struct ScsiController {
     state: Arc<ScsiControllerState>,
 }
@@ -1946,17 +1963,6 @@ mod tests {
     use vmbus_channel::connected_async_channels;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
-
-    // Discourage `Clone` for `ScsiController` outside the crate, but it is
-    // necessary for testing. The fuzzer also uses `TestWorker`, which needs
-    // a `clone` of the inner state, but is not in this crate.
-    impl Clone for ScsiController {
-        fn clone(&self) -> Self {
-            ScsiController {
-                state: self.state.clone(),
-            }
-        }
-    }
 
     #[test]
     fn test_rescan_notification_latches_coalesces_and_resets() {

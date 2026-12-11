@@ -434,7 +434,8 @@ impl<'scope> Scope<'scope, '_> {
 }
 
 /// A general protection fault occurred.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("general protection fault")]
 pub struct Gpf;
 
 #[must_use]

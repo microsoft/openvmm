@@ -151,11 +151,17 @@ pub enum ZoneError {
     #[error("logical block address out of range")]
     LogicalBlockAddressOutOfRange,
     /// A write crossed a zone boundary.
-    #[error("write boundary violation")]
-    WriteBoundaryViolation,
+    #[error("write boundary violation at write pointer {write_pointer}")]
+    WriteBoundaryViolation {
+        /// The current write pointer of the affected zone.
+        write_pointer: u64,
+    },
     /// A write did not begin at the write pointer or meet alignment requirements.
-    #[error("unaligned write command")]
-    UnalignedWrite,
+    #[error("unaligned write command at write pointer {write_pointer}")]
+    UnalignedWrite {
+        /// The current write pointer of the affected zone.
+        write_pointer: u64,
+    },
     /// A read crossed a prohibited zone boundary.
     #[error("read boundary violation")]
     ReadBoundaryViolation,
