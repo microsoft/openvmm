@@ -50,6 +50,7 @@ pub(super) fn filter(message: VmRpc, boundary_active: bool) -> Option<VmRpc> {
         VmRpc::AddPcieDevice(rpc) => reject(rpc, "AddPcieDevice"),
         VmRpc::RemovePcieDevice(rpc) => reject(rpc, "RemovePcieDevice"),
         VmRpc::EjectPcieDevice(rpc) => reject(rpc, "EjectPcieDevice"),
+        VmRpc::ForceRemovePcieDevice(rpc) => reject(rpc, "ForceRemovePcieDevice"),
         VmRpc::AddVpciDevice(rpc) => reject(rpc, "AddVpciDevice"),
         VmRpc::RemoveVpciDevice(rpc) => reject(rpc, "RemoveVpciDevice"),
         VmRpc::DumpState(rpc) => reject(rpc, "DumpState"),
@@ -209,11 +210,17 @@ mod tests {
         let resume = send.call(VmRpc::Resume, ());
         let pause = send.call(VmRpc::Pause, ());
         let remove = send.call(VmRpc::RemovePcieDevice, "port".to_owned());
+        let force_remove = send.call(VmRpc::ForceRemovePcieDevice, "port".to_owned());
 
-        for _ in 0..5 {
+        for _ in 0..6 {
             assert!(filter(recv.try_recv().unwrap(), true).is_none());
         }
-        for result in [block_on(write), block_on(reset), block_on(remove)] {
+        for result in [
+            block_on(write),
+            block_on(reset),
+            block_on(remove),
+            block_on(force_remove),
+        ] {
             let error = result.unwrap().unwrap_err();
             assert!(error.to_string().contains("snapshot boundary is active"));
         }
