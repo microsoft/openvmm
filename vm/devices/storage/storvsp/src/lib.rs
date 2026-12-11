@@ -149,6 +149,8 @@ use zerocopy::KnownLayout;
 /// new IO requests.
 const DEFAULT_POLL_MODE_QUEUE_DEPTH: u32 = 1;
 
+const SRB_FLAGS_SEQUENTIAL_REQUIRED: u32 = 0x0000_1000;
+
 pub struct StorageDevice {
     instance_id: Guid,
     ide_path: Option<ScsiPath>,
@@ -276,6 +278,7 @@ struct WorkerInner {
     scsi_requests: FuturesUnordered<ScsiRequest>,
     scsi_requests_states: Slab<ScsiRequestState>,
     next_scsi_sequence: u64,
+    sequential_requests: SequentialRequestSequencer,
     full_request_pool: Vec<Arc<ScsiRequestAndRange>>,
     future_pool: Vec<OversizedBox<(), ScsiOpStorage>>,
     channel_control: ChannelControl,
@@ -363,7 +366,57 @@ type ScsiOpFuture = Pin<OversizedBox<dyn Future<Output = ScsiResult> + Send, Scs
 ///
 /// This was chosen by running `cargo test -p storvsp -- --no-capture` and looking at the required
 /// size that was given in the failure message
-const SCSI_REQUEST_STACK_SIZE: usize = scsi_core::ASYNC_SCSI_DISK_STACK_SIZE + 272;
+const SCSI_REQUEST_STACK_SIZE: usize = scsi_core::ASYNC_SCSI_DISK_STACK_SIZE + 336;
+
+#[derive(Default)]
+struct SequentialRequestSequencer {
+    tail: Option<futures::channel::oneshot::Receiver<()>>,
+}
+
+struct SequentialRequestToken {
+    previous: Option<futures::channel::oneshot::Receiver<()>>,
+    completion: Option<futures::channel::oneshot::Sender<()>>,
+}
+
+struct SequentialRequestCompletion(Option<futures::channel::oneshot::Sender<()>>);
+
+impl SequentialRequestSequencer {
+    fn next(&mut self, sequential_required: bool) -> SequentialRequestToken {
+        if sequential_required {
+            let (completion, tail) = futures::channel::oneshot::channel();
+            SequentialRequestToken {
+                previous: self.tail.replace(tail),
+                completion: Some(completion),
+            }
+        } else {
+            SequentialRequestToken {
+                previous: None,
+                completion: None,
+            }
+        }
+    }
+}
+
+impl SequentialRequestToken {
+    async fn wait(self) -> SequentialRequestCompletion {
+        let Self {
+            previous,
+            completion,
+        } = self;
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        SequentialRequestCompletion(completion)
+    }
+}
+
+impl Drop for SequentialRequestCompletion {
+    fn drop(&mut self) {
+        if let Some(completion) = self.0.take() {
+            let _ = completion.send(());
+        }
+    }
+}
 
 struct ScsiRequest {
     request_id: usize,
@@ -859,6 +912,7 @@ impl<T: RingMem + 'static> Worker<T> {
                 scsi_requests: FuturesUnordered::new(),
                 scsi_requests_states: Slab::with_capacity(max_io_queue_depth),
                 next_scsi_sequence: 0,
+                sequential_requests: SequentialRequestSequencer::default(),
                 channel_control,
                 max_io_queue_depth,
                 future_pool: Vec::new(),
@@ -1560,7 +1614,11 @@ impl WorkerInner {
             .future_pool
             .pop()
             .unwrap_or_else(|| OversizedBox::new(()));
+        let sequential_request = self
+            .sequential_requests
+            .next(request.srb_flags & SRB_FLAGS_SEQUENTIAL_REQUIRED != 0);
         let future = OversizedBox::refill(future, async move {
+            let _sequential_completion = sequential_request.wait().await;
             if trace_write {
                 tracing::info!(sequence, ?op, ?cdb, "SCSI write request dispatch");
             }
@@ -2014,13 +2072,216 @@ mod tests {
     use crate::test_helpers::parse_guest_completion_check_flags_status;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use pal_async::timer::PolledTimer;
     use scsi::srb::SrbStatus;
     use scsi_buffers::OwnedRequestBuffers;
+    use stackfuture::StackFuture;
+    use std::sync::atomic::Ordering::SeqCst;
     use std::task::Wake;
+    use std::time::Duration;
     use test_with_tracing::test;
     use vmbus_channel::connected_async_channels;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
+
+    struct DelayedScsiDisk {
+        started: Arc<Mutex<Vec<u64>>>,
+        wait_for_release: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    }
+
+    impl Inspect for DelayedScsiDisk {
+        fn inspect(&self, req: inspect::Request<'_>) {
+            req.respond();
+        }
+    }
+
+    impl scsi_core::ScsiSaveRestore for DelayedScsiDisk {
+        fn save(&self) -> Result<Option<scsi_core::save_restore::ScsiSavedState>, SaveError> {
+            Ok(None)
+        }
+
+        fn restore(
+            &self,
+            _state: &scsi_core::save_restore::ScsiSavedState,
+        ) -> Result<(), RestoreError> {
+            Ok(())
+        }
+    }
+
+    impl AsyncScsiDisk for DelayedScsiDisk {
+        fn execute_scsi<'a>(
+            &'a self,
+            external_data: &'a RequestBuffers<'a>,
+            request: &'a Request,
+        ) -> StackFuture<'a, ScsiResult, { scsi_core::ASYNC_SCSI_DISK_STACK_SIZE }> {
+            let cdb = scsi::Cdb10::read_from_prefix(&request.cdb).unwrap().0;
+            let lba = cdb.logical_block.get() as u64;
+            let tx = external_data.len();
+            let wait_for_release = if lba == 1 {
+                self.wait_for_release.lock().take()
+            } else {
+                None
+            };
+
+            StackFuture::from_or_box(async move {
+                self.started.lock().push(lba);
+                if let Some(wait_for_release) = wait_for_release {
+                    let _ = wait_for_release.await;
+                }
+                ScsiResult {
+                    scsi_status: ScsiStatus::GOOD,
+                    srb_status: SrbStatus::SUCCESS,
+                    tx,
+                    sense_data: None,
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn test_sequential_request_sequencer_preserves_order() {
+        let mut sequencer = SequentialRequestSequencer::default();
+        let (release_first, wait_for_release) = futures::channel::oneshot::channel();
+        let first_started = Arc::new(AtomicBool::new(false));
+        let second_started = Arc::new(AtomicBool::new(false));
+
+        let first_started_for_future = first_started.clone();
+        let first_token = sequencer.next(true);
+        let first = async move {
+            let _completion = first_token.wait().await;
+            first_started_for_future.store(true, SeqCst);
+            let _ = wait_for_release.await;
+            1
+        };
+
+        let second_started_for_future = second_started.clone();
+        let second_token = sequencer.next(true);
+        let second = async move {
+            let _completion = second_token.wait().await;
+            second_started_for_future.store(true, SeqCst);
+            2
+        };
+
+        let regular_token = sequencer.next(false);
+        let regular = async move {
+            let _completion = regular_token.wait().await;
+            3
+        };
+
+        futures::pin_mut!(first);
+        futures::pin_mut!(second);
+        futures::pin_mut!(regular);
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert!(!second_started.load(SeqCst));
+        assert_eq!(regular.as_mut().poll(&mut cx), Poll::Ready(3));
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(first_started.load(SeqCst));
+        assert!(!second_started.load(SeqCst));
+
+        release_first.send(()).unwrap();
+        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(1));
+        assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(2));
+        assert!(second_started.load(SeqCst));
+    }
+
+    #[test]
+    fn test_sequential_request_sequencer_releases_after_cancellation() {
+        let mut sequencer = SequentialRequestSequencer::default();
+        let first_token = sequencer.next(true);
+        let mut first = Box::pin(async move {
+            let _completion = first_token.wait().await;
+            std::future::pending::<()>().await
+        });
+        let second_token = sequencer.next(true);
+        let mut second = Box::pin(async move {
+            let _completion = second_token.wait().await;
+            2
+        });
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        drop(first);
+        assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(2));
+    }
+
+    #[async_test]
+    async fn test_sequential_required_srb_executes_in_ingress_order(driver: DefaultDriver) {
+        let (host, guest_channel) = connected_async_channels(16 * 1024);
+        let guest_queue = Queue::new(guest_channel).unwrap();
+        let guest_mem = GuestMemory::allocate(16 * 1024);
+        let controller = ScsiController::new();
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let (release_first, wait_for_release) = futures::channel::oneshot::channel();
+
+        controller
+            .attach(
+                ScsiPath::default(),
+                ScsiControllerDisk::new(Arc::new(DelayedScsiDisk {
+                    started: started.clone(),
+                    wait_for_release: Mutex::new(Some(wait_for_release)),
+                })),
+            )
+            .unwrap();
+
+        let _test_worker =
+            TestWorker::start(controller, driver.clone(), guest_mem.clone(), host, None);
+        let mut guest = test_helpers::TestGuest {
+            queue: guest_queue,
+            transaction_id: 0,
+        };
+        guest.perform_protocol_negotiation().await;
+
+        const IO_LEN: usize = 512;
+        let write_buf = [7u8; IO_LEN];
+        guest_mem.write_at(4096, &write_buf).unwrap();
+        guest_mem.write_at(8192, &write_buf).unwrap();
+        guest
+            .send_write_packet_with_flags(
+                ScsiPath::default(),
+                4096,
+                1,
+                IO_LEN,
+                SRB_FLAGS_SEQUENTIAL_REQUIRED,
+            )
+            .await;
+        guest
+            .send_write_packet_with_flags(
+                ScsiPath::default(),
+                8192,
+                2,
+                IO_LEN,
+                SRB_FLAGS_SEQUENTIAL_REQUIRED,
+            )
+            .await;
+
+        let mut timer = PolledTimer::new(&driver);
+        for _ in 0..100 {
+            if !started.lock().is_empty() {
+                break;
+            }
+            timer.sleep(Duration::from_millis(10)).await;
+        }
+        timer.sleep(Duration::from_millis(10)).await;
+        assert_eq!(&*started.lock(), &[1]);
+
+        release_first.send(()).unwrap();
+        guest
+            .verify_completion(|packet| {
+                test_helpers::parse_guest_completed_io(packet, SrbStatus::SUCCESS)
+            })
+            .await;
+        guest
+            .verify_completion(|packet| {
+                test_helpers::parse_guest_completed_io(packet, SrbStatus::SUCCESS)
+            })
+            .await;
+        assert_eq!(&*started.lock(), &[1, 2]);
+    }
 
     #[test]
     fn test_rescan_notification_latches_coalesces_and_resets() {

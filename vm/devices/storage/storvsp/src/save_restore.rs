@@ -298,11 +298,16 @@ impl StorageDevice {
         for task in &self.workers[..subchannel_count as usize + 1] {
             if let Some(worker) = task.worker.state() {
                 let state = {
-                    let scsi_requests = worker
+                    let mut pending_requests: Vec<_> = worker
                         .inner
                         .scsi_requests_states
                         .iter()
-                        .map(|(_, req)| state::ScsiRequestSavedState::save(req))
+                        .map(|(_, req)| req)
+                        .collect();
+                    pending_requests.sort_by_key(|req| req.sequence);
+                    let scsi_requests = pending_requests
+                        .into_iter()
+                        .map(state::ScsiRequestSavedState::save)
                         .collect();
 
                     state::WorkerSavedState { scsi_requests }

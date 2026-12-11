@@ -245,6 +245,19 @@ impl TestGuest {
         block: u32,
         byte_len: usize,
     ) {
+        self.send_write_packet_with_flags(path, buf_gpa, block, byte_len, 0)
+            .await;
+    }
+
+    // This function assumes the sector size is 512.
+    pub async fn send_write_packet_with_flags(
+        &mut self,
+        path: ScsiPath,
+        buf_gpa: u64,
+        block: u32,
+        byte_len: usize,
+        srb_flags: u32,
+    ) {
         let write_packet = storvsp_protocol::Packet {
             operation: storvsp_protocol::Operation::EXECUTE_SRB,
             flags: 0,
@@ -265,6 +278,7 @@ impl TestGuest {
             length: storvsp_protocol::SCSI_REQUEST_LEN_V2 as u16,
             cdb_length: size_of::<scsi::Cdb10>() as u8,
             data_transfer_length: byte_len as u32,
+            srb_flags,
             ..FromZeros::new_zeroed()
         };
 
