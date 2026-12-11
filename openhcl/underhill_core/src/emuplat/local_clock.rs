@@ -444,7 +444,7 @@ impl LocalClock for UnderhillLocalClock {
 
 struct HostTimeRefresher {
     refresh_requests: mesh::Sender<()>,
-    resolve_requests: mesh::Sender<Rpc<(), ()>>,
+    resolve_requests: mesh::Sender<Rpc<(), LocalClockDelta>>,
     _task: Task<()>,
 }
 
@@ -471,7 +471,7 @@ impl HostTimeRefresher {
         self.refresh_requests.send(());
     }
 
-    fn resolve_sender(&self) -> mesh::Sender<Rpc<(), ()>> {
+    fn resolve_sender(&self) -> mesh::Sender<Rpc<(), LocalClockDelta>> {
         self.resolve_requests.clone()
     }
 }
@@ -480,12 +480,12 @@ async fn host_time_refresh_worker(
     get: GuestEmulationTransportClient,
     shared: Arc<Mutex<SharedClockState>>,
     mut refresh_recv: mesh::Receiver<()>,
-    mut resolve_recv: mesh::Receiver<Rpc<(), ()>>,
+    mut resolve_recv: mesh::Receiver<Rpc<(), LocalClockDelta>>,
 ) {
     let mut retry_pending = false;
     loop {
         enum Event {
-            Resolve(Rpc<(), ()>),
+            Resolve(Rpc<(), LocalClockDelta>),
             Refresh,
         }
 
@@ -556,6 +556,10 @@ async fn host_time_refresh_worker(
                     if has_pending {
                         let _ = fetch_and_apply_host_time(&get, &shared, true).await;
                     }
+                    // With `commit_stale_snapshot`, this reflects the time
+                    // pending when the request started, even if a newer
+                    // `set_time` arrived while the GET request was in flight.
+                    shared.lock().offset_from_host_time
                 })
                 .await;
             }
@@ -634,7 +638,7 @@ impl SkewPersistence {
         driver: &(impl Driver + Spawn),
         store: Box<dyn NonVolatileStore>,
         shared: Arc<Mutex<SharedClockState>>,
-        resolve_requests: mesh::Sender<Rpc<(), ()>>,
+        resolve_requests: mesh::Sender<Rpc<(), LocalClockDelta>>,
     ) -> Self {
         let (requests, recv) = mesh::channel();
         let task = driver.spawn(
@@ -664,7 +668,7 @@ impl SkewPersistence {
 
 async fn resolve_if_pending(
     shared: &Mutex<SharedClockState>,
-    resolve_requests: &mesh::Sender<Rpc<(), ()>>,
+    resolve_requests: &mesh::Sender<Rpc<(), LocalClockDelta>>,
 ) {
     if shared.lock().pending_set_time.is_some() {
         let _ = resolve_requests.call(|rpc| rpc, ()).await;
@@ -674,7 +678,7 @@ async fn resolve_if_pending(
 async fn persist_skew_worker(
     mut store: Box<dyn NonVolatileStore>,
     shared: Arc<Mutex<SharedClockState>>,
-    resolve_requests: mesh::Sender<Rpc<(), ()>>,
+    resolve_requests: mesh::Sender<Rpc<(), LocalClockDelta>>,
     mut requests: mesh::Receiver<PersistenceRequest>,
     mut timer: PolledTimer,
 ) {
@@ -792,22 +796,25 @@ mod save_restore {
 
     async fn save_shared(
         shared: &Mutex<SharedClockState>,
-        resolve_requests: &mesh::Sender<Rpc<(), ()>>,
+        resolve_requests: &mesh::Sender<Rpc<(), LocalClockDelta>>,
     ) -> Result<state::SavedState, SaveError> {
-        loop {
-            {
-                let state = shared.lock();
-                if state.pending_set_time.is_none() {
-                    return Ok(state::SavedState {
-                        offset_from_host_time_millis: state.offset_from_host_time.as_millis(),
-                    });
-                }
-            }
-            resolve_requests
+        let resolved = {
+            let state = shared.lock();
+            state
+                .pending_set_time
+                .is_none()
+                .then_some(state.offset_from_host_time)
+        };
+        let offset = match resolved {
+            Some(offset) => offset,
+            None => resolve_requests
                 .call(|rpc| rpc, ())
                 .await
-                .map_err(|err| SaveError::Other(err.into()))?;
-        }
+                .map_err(|err| SaveError::Other(err.into()))?,
+        };
+        Ok(state::SavedState {
+            offset_from_host_time_millis: offset.as_millis(),
+        })
     }
 
     fn restore_clock(
