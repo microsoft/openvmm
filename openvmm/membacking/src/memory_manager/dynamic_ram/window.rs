@@ -14,19 +14,16 @@ impl DynamicRamClient {
         range: MemoryRange,
         block_size: u64,
     ) -> Result<impl RamControl + use<>, RamError> {
-        if block_size == 0
-            || !block_size.is_multiple_of(self.plug_granule())
-            || range.is_empty()
-            || !range.start().is_multiple_of(block_size)
-            || !range.len().is_multiple_of(block_size)
-        {
+        if block_size == 0 || !block_size.is_multiple_of(self.plug_granule()) {
             return Err(RamError::InvalidRange);
         }
-        Ok(WindowControl {
+        let control = WindowControl {
             range,
             block_size,
             client: self.clone(),
-        })
+        };
+        control.validate(range.start(), range.len())?;
+        Ok(control)
     }
 }
 

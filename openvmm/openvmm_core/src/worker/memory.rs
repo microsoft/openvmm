@@ -31,8 +31,8 @@ use vm_topology::memory::MemoryLayout;
 use vm_topology::memory::MemoryRangeWithNode;
 use vmcore::ram_control::{RamTargetRequest, ResolvedRamControl};
 
-const RAM_PLUG_GRANULE: u64 = 2 * 1024 * 1024;
-const LINUX_HOTPLUG_ALIGNMENT: u64 = 128 * 1024 * 1024;
+const RAM_PLUG_GRANULE_2M: u64 = 2 * 1024 * 1024;
+const LINUX_HOTPLUG_ALIGNMENT_128M: u64 = 128 * 1024 * 1024;
 
 struct HotplugRamPlan {
     request: HotplugRamRequest,
@@ -263,12 +263,12 @@ impl<'a> RamPlan<'a> {
                 continue;
             }
             anyhow::ensure!(
-                max_plugged_size.is_multiple_of(RAM_PLUG_GRANULE),
-                "node {vnode}: max minus size must be a multiple of {RAM_PLUG_GRANULE} bytes"
+                max_plugged_size.is_multiple_of(RAM_PLUG_GRANULE_2M),
+                "node {vnode}: max minus size must be a multiple of {RAM_PLUG_GRANULE_2M} bytes"
             );
             let size = max_plugged_size
-                .checked_add(LINUX_HOTPLUG_ALIGNMENT - 1)
-                .map(|size| size & !(LINUX_HOTPLUG_ALIGNMENT - 1))
+                .checked_add(LINUX_HOTPLUG_ALIGNMENT_128M - 1)
+                .map(|size| size & !(LINUX_HOTPLUG_ALIGNMENT_128M - 1))
                 .with_context(|| format!("node {vnode}: hotplug RAM window size overflows"))?;
             windows.push(HotplugRamPlan {
                 request: HotplugRamRequest {
@@ -276,7 +276,7 @@ impl<'a> RamPlan<'a> {
                         .try_into()
                         .context("guest NUMA node index exceeds 32 bits")?,
                     size,
-                    alignment: LINUX_HOTPLUG_ALIGNMENT,
+                    alignment: LINUX_HOTPLUG_ALIGNMENT_128M,
                 },
                 max_plugged_size,
             });
@@ -378,7 +378,7 @@ impl RamPlan<'_> {
                 );
                 Ok(RamWindow {
                     range: range.clone(),
-                    block_size: RAM_PLUG_GRANULE,
+                    block_size: RAM_PLUG_GRANULE_2M,
                     max_plugged_size: window.max_plugged_size,
                 })
             })
@@ -430,7 +430,7 @@ impl RamPlan<'_> {
         }
         if !windows.is_empty() {
             builder = builder.ram_reclaim(
-                RAM_PLUG_GRANULE,
+                RAM_PLUG_GRANULE_2M,
                 windows.iter().map(|window| window.range.range).collect(),
             );
         }
@@ -615,11 +615,11 @@ mod tests {
 
     #[test_with_tracing::test]
     fn only_capacity_above_startup_creates_windows() {
-        let mut numa = topology(vec![memory(RAM_PLUG_GRANULE, None)]);
+        let mut numa = topology(vec![memory(RAM_PLUG_GRANULE_2M, None)]);
         let plan = RamPlan::new(&numa, None, false).unwrap();
-        assert_eq!(plan.boot_ram_sizes(), [RAM_PLUG_GRANULE]);
+        assert_eq!(plan.boot_ram_sizes(), [RAM_PLUG_GRANULE_2M]);
         assert!(plan.hotplug_requests().is_empty());
-        numa.nodes[0].mem.as_mut().unwrap().max_mem_size = Some(RAM_PLUG_GRANULE);
+        numa.nodes[0].mem.as_mut().unwrap().max_mem_size = Some(RAM_PLUG_GRANULE_2M);
         assert!(
             RamPlan::new(&numa, Some(source()), false)
                 .unwrap()
@@ -627,10 +627,10 @@ mod tests {
                 .is_empty()
         );
         numa.nodes[0].mem.as_mut().unwrap().max_mem_size =
-            Some(RAM_PLUG_GRANULE + 300 * 1024 * 1024);
+            Some(RAM_PLUG_GRANULE_2M + 300 * 1024 * 1024);
         numa.nodes[0].mem.as_mut().unwrap().private_memory = true;
         let plan = RamPlan::new(&numa, None, false).unwrap();
-        assert_eq!(plan.boot_ram_sizes(), [RAM_PLUG_GRANULE]);
+        assert_eq!(plan.boot_ram_sizes(), [RAM_PLUG_GRANULE_2M]);
         assert_eq!(plan.hotplug_requests()[0].size, 384 * 1024 * 1024);
         assert_eq!(plan.windows[0].max_plugged_size, 300 * 1024 * 1024);
     }
@@ -638,18 +638,18 @@ mod tests {
     #[test_with_tracing::test]
     fn invalid_headroom_and_window_overflow_are_rejected() {
         for max in [
-            RAM_PLUG_GRANULE - 1,
-            RAM_PLUG_GRANULE + 1,
-            u64::MAX - (RAM_PLUG_GRANULE - 1),
+            RAM_PLUG_GRANULE_2M - 1,
+            RAM_PLUG_GRANULE_2M + 1,
+            u64::MAX - (RAM_PLUG_GRANULE_2M - 1),
         ] {
-            let numa = topology(vec![memory(RAM_PLUG_GRANULE, Some(max))]);
+            let numa = topology(vec![memory(RAM_PLUG_GRANULE_2M, Some(max))]);
             assert!(RamPlan::new(&numa, None, false).is_err());
         }
     }
 
     #[test_with_tracing::test]
     fn growth_and_firmware_checks_are_configuration_policy() {
-        let block = RAM_PLUG_GRANULE;
+        let block = RAM_PLUG_GRANULE_2M;
         let numa = topology(vec![memory(block, Some(2 * block))]);
         let mut hypervisor = HypervisorConfig::default();
         validate_configuration(&numa, &hypervisor, true).unwrap();
@@ -667,7 +667,7 @@ mod tests {
     async fn resize_routes_total_targets_without_waiting_for_plugging(
         driver: pal_async::DefaultDriver,
     ) {
-        let block = RAM_PLUG_GRANULE;
+        let block = RAM_PLUG_GRANULE_2M;
         let numa = topology(vec![memory(block, Some(3 * block)), memory(block, None)]);
         let (failure, events) = mesh::channel();
         let resize = RamResize::new(&numa, &driver, events);
@@ -749,7 +749,7 @@ mod tests {
 
     #[async_test]
     async fn owner_failure_reaches_idle_and_later_controllers(driver: pal_async::DefaultDriver) {
-        let block = RAM_PLUG_GRANULE;
+        let block = RAM_PLUG_GRANULE_2M;
         let numa = topology(vec![memory(0, Some(block)), memory(0, Some(block))]);
         let (failure, events) = mesh::channel();
         let resize = RamResize::new(&numa, &driver, events);
@@ -780,12 +780,14 @@ mod tests {
     async fn mixed_ram_uses_node_identity_and_reset_preserves_boot_contents(
         driver: pal_async::DefaultDriver,
     ) {
-        let block = RAM_PLUG_GRANULE;
+        let block = RAM_PLUG_GRANULE_2M;
         let mut numa = topology(vec![memory(block, Some(3 * block)), memory(0, Some(block))]);
         numa.nodes[1].mem.as_mut().unwrap().private_memory = true;
         let plan = RamPlan::new(&numa, None, true).unwrap();
-        let first = MemoryRange::new(4 * LINUX_HOTPLUG_ALIGNMENT..5 * LINUX_HOTPLUG_ALIGNMENT);
-        let second = MemoryRange::new(2 * LINUX_HOTPLUG_ALIGNMENT..3 * LINUX_HOTPLUG_ALIGNMENT);
+        let first =
+            MemoryRange::new(4 * LINUX_HOTPLUG_ALIGNMENT_128M..5 * LINUX_HOTPLUG_ALIGNMENT_128M);
+        let second =
+            MemoryRange::new(2 * LINUX_HOTPLUG_ALIGNMENT_128M..3 * LINUX_HOTPLUG_ALIGNMENT_128M);
         let layout = MemoryLayout::new_from_resolved_ranges(
             vec![MemoryRangeWithNode {
                 range: MemoryRange::new(0..block),
@@ -905,7 +907,7 @@ mod tests {
 
     #[async_test]
     async fn existing_ram_retains_shared_and_copy_on_write_modes(driver: pal_async::DefaultDriver) {
-        let block = RAM_PLUG_GRANULE;
+        let block = RAM_PLUG_GRANULE_2M;
         let numa = topology(vec![memory(block, None)]);
         let layout = MemoryLayout::new(block, &[], &[], &[], None).unwrap();
         for private in [false, true] {
@@ -935,7 +937,7 @@ mod tests {
 
     #[async_test]
     async fn vtl2_backing_uses_the_first_memory_node(driver: pal_async::DefaultDriver) {
-        let block = RAM_PLUG_GRANULE;
+        let block = RAM_PLUG_GRANULE_2M;
         let mut numa = topology(vec![memory(block, None)]);
         numa.nodes.insert(
             0,
@@ -972,7 +974,7 @@ mod tests {
 
     #[async_test]
     async fn existing_ram_source_rejects_multiple_memory_nodes(driver: pal_async::DefaultDriver) {
-        let block = RAM_PLUG_GRANULE;
+        let block = RAM_PLUG_GRANULE_2M;
         let numa = topology(vec![memory(block, None), memory(block, None)]);
         let layout = MemoryLayout::new_with_numa(&[block, block], &[], &[], &[], None).unwrap();
         let plan = RamPlan::new(&numa, Some(source()), false).unwrap();
@@ -1042,7 +1044,7 @@ mod tests {
 
     #[async_test]
     async fn backing_layer_rejects_existing_ram_with_growth(driver: pal_async::DefaultDriver) {
-        let block = RAM_PLUG_GRANULE;
+        let block = RAM_PLUG_GRANULE_2M;
         let numa = topology(vec![memory(block, Some(2 * block))]);
         let plan = RamPlan::new(&numa, Some(source()), false).unwrap();
         let layout = MemoryLayout::new_from_resolved_ranges(
@@ -1051,7 +1053,9 @@ mod tests {
                 vnode: 0,
             }],
             vec![MemoryRangeWithNode {
-                range: MemoryRange::new(LINUX_HOTPLUG_ALIGNMENT..2 * LINUX_HOTPLUG_ALIGNMENT),
+                range: MemoryRange::new(
+                    LINUX_HOTPLUG_ALIGNMENT_128M..2 * LINUX_HOTPLUG_ALIGNMENT_128M,
+                ),
                 vnode: 0,
             }],
             vec![],
@@ -1071,11 +1075,13 @@ mod tests {
     fn growth_layout(vnode: u32) -> MemoryLayout {
         MemoryLayout::new_from_resolved_ranges(
             vec![MemoryRangeWithNode {
-                range: MemoryRange::new(0..RAM_PLUG_GRANULE),
+                range: MemoryRange::new(0..RAM_PLUG_GRANULE_2M),
                 vnode: 0,
             }],
             vec![MemoryRangeWithNode {
-                range: MemoryRange::new(LINUX_HOTPLUG_ALIGNMENT..2 * LINUX_HOTPLUG_ALIGNMENT),
+                range: MemoryRange::new(
+                    LINUX_HOTPLUG_ALIGNMENT_128M..2 * LINUX_HOTPLUG_ALIGNMENT_128M,
+                ),
                 vnode,
             }],
             vec![],
@@ -1091,9 +1097,9 @@ mod tests {
         driver: pal_async::DefaultDriver,
     ) {
         for (growth_node, prefetch_node) in [(0, 0), (1, 1), (1, 0)] {
-            let mut memories = vec![memory(RAM_PLUG_GRANULE, None), memory(0, None)];
+            let mut memories = vec![memory(RAM_PLUG_GRANULE_2M, None), memory(0, None)];
             memories[growth_node].max_mem_size =
-                Some(memories[growth_node].mem_size + RAM_PLUG_GRANULE);
+                Some(memories[growth_node].mem_size + RAM_PLUG_GRANULE_2M);
             memories[prefetch_node].prefetch_memory = true;
             let numa = topology(memories);
             let plan = RamPlan::new(&numa, None, true).unwrap();
@@ -1115,9 +1121,9 @@ mod tests {
         driver: pal_async::DefaultDriver,
     ) {
         for vnode in [0, 1] {
-            let mut memories = vec![memory(RAM_PLUG_GRANULE, None), memory(0, None)];
-            memories[vnode].max_mem_size = Some(memories[vnode].mem_size + RAM_PLUG_GRANULE);
-            memories[vnode].hugepage_size = Some(RAM_PLUG_GRANULE);
+            let mut memories = vec![memory(RAM_PLUG_GRANULE_2M, None), memory(0, None)];
+            memories[vnode].max_mem_size = Some(memories[vnode].mem_size + RAM_PLUG_GRANULE_2M);
+            memories[vnode].hugepage_size = Some(RAM_PLUG_GRANULE_2M);
             let numa = topology(memories);
             let plan = RamPlan::new(&numa, None, true).unwrap();
             let error = plan
