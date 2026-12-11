@@ -370,7 +370,9 @@ impl RamPart<'_> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (range, self.numa_node);
-            Err(RamError::failed(std::io::ErrorKind::Unsupported))
+            Err(RamError::failed(std::io::Error::from(
+                std::io::ErrorKind::Unsupported,
+            )))
         }
     }
 }
@@ -419,14 +421,50 @@ mod tests {
     const BASE: u64 = BLOCK;
 
     #[pal_async::async_test]
+    #[ignore = "requires Linux 2 MiB hugetlb memfd support; no pool pages needed"]
+    async fn static_and_reclaimable_hugetlb_surface_allocation_setup_failure(_spawn: impl Spawn) {
+        let range = MemoryRange::new(0..BLOCK);
+        for reclaim in [false, true] {
+            let mut builder = GuestMemoryBuilder::new().add_backing(
+                RamBackingRequest::new(vec![range])
+                    .hugepages(Some(BLOCK))
+                    .host_numa_node(Some(u32::MAX)),
+            );
+            if reclaim {
+                builder = builder.ram_reclaim(BLOCK, vec![]);
+            }
+            let error = builder.build(range.end()).await.unwrap_err();
+            assert!(matches!(
+                error,
+                MemoryBuildError::HugepageAllocationSetup {
+                    node: Some(u32::MAX),
+                    ref error,
+                    ..
+                } if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
+        }
+    }
+
+    #[pal_async::async_test]
     #[ignore = "requires Linux 1 GiB hugetlb support and an empty 1 GiB pool"]
     async fn hugetlb_capacity_does_not_reserve_pool_pages(_spawn: impl Spawn) {
         let page = 1 << 30;
         let range = MemoryRange::new(page..3 * page);
+        let backing = || RamBackingRequest::new(vec![range]).hugepages(Some(page));
+        let error = GuestMemoryBuilder::new()
+            .add_backing(backing())
+            .build(range.end())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            MemoryBuildError::HugepageAllocationFailed { page_count: 2, .. }
+        ));
+
         let manager = GuestMemoryBuilder::new()
             .ram_reclaim(BLOCK, vec![range])
             .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..BLOCK)]))
-            .add_backing(RamBackingRequest::new(vec![range]).hugepages(Some(page)))
+            .add_backing(backing())
             .build(range.end())
             .await
             .unwrap();
@@ -455,6 +493,79 @@ mod tests {
             RamRangeState::Unplugged
         );
         manager.reset_dynamic_ram().await.unwrap();
+    }
+
+    async fn check_hugetlb_lifecycle(node: Option<u32>) {
+        let boot = MemoryRange::new(0..BLOCK);
+        let window = MemoryRange::new(3 * BLOCK..4 * BLOCK);
+        let backing = || {
+            RamBackingRequest::new(vec![boot, window])
+                .hugepages(Some(BLOCK))
+                .host_numa_node(node)
+        };
+        for reclaim in [false, true] {
+            let mut builder = GuestMemoryBuilder::new().add_backing(backing());
+            if reclaim {
+                builder = builder.ram_reclaim(BLOCK, vec![window]);
+            }
+            let manager = builder.build(window.end()).await.unwrap();
+            let gm = manager.client().guest_memory().await.unwrap();
+            let fd = OwnedFd::from(manager.guest_ram[0].mappable.clone().unwrap());
+            let file = File::from(fd);
+            let allocated = || file.metadata().unwrap().blocks() * 512;
+            assert_eq!(allocated(), if reclaim { BLOCK } else { 2 * BLOCK });
+            gm.write_at(boot.start(), &[0x12]).unwrap();
+
+            let control = manager.dynamic_ram();
+            if let Some(control) = control {
+                control.plug(window.start(), window.len()).await.unwrap();
+                assert_eq!(allocated(), 2 * BLOCK);
+            }
+            gm.write_at(window.start(), &[0x34]).unwrap();
+            // Read the allocated file ranges through an independent mapping,
+            // without a NUMA policy of its own.
+            for (offset, expected) in [(0, 0x12), (BLOCK, 0x34)] {
+                let mapping = sparse_mmap::SparseMapping::new_with_minimum_alignment(
+                    BLOCK as usize,
+                    BLOCK as usize,
+                )
+                .unwrap();
+                mapping
+                    .map_file_no_reserve(0, BLOCK as usize, &file, offset, false)
+                    .unwrap();
+                assert_eq!(mapping.read_plain::<u8>(0).unwrap(), expected);
+                if let Some(node) = node {
+                    let prefix = format!("{:x} ", mapping.as_ptr() as usize);
+                    let maps = std::fs::read_to_string("/proc/self/numa_maps").unwrap();
+                    let entry = maps.lines().find(|line| line.starts_with(&prefix)).unwrap();
+                    assert!(
+                        entry
+                            .split_whitespace()
+                            .any(|word| word == format!("N{node}=1")),
+                        "{entry}"
+                    );
+                }
+            }
+            if let Some(control) = control {
+                control.unplug(window.start(), window.len()).await.unwrap();
+                assert_eq!(allocated(), BLOCK);
+                control.plug(window.start(), window.len()).await.unwrap();
+                assert_eq!(gm.read_plain::<u8>(window.start()).unwrap(), 0);
+                assert_eq!(gm.read_plain::<u8>(boot.start()).unwrap(), 0x12);
+            }
+        }
+    }
+
+    #[pal_async::async_test]
+    #[ignore = "requires two free 2 MiB Linux hugetlb pages"]
+    async fn hugetlb_static_and_reclaimable_backing_lifecycle(_spawn: impl Spawn) {
+        check_hugetlb_lifecycle(None).await;
+    }
+
+    #[pal_async::async_test]
+    #[ignore = "requires two free 2 MiB hugetlb pages on allowed host NUMA node 0 and set_mempolicy access"]
+    async fn hugetlb_allocates_on_requested_host_node(_spawn: impl Spawn) {
+        check_hugetlb_lifecycle(Some(0)).await;
     }
 
     async fn build() -> (GuestMemoryManager, GuestMemory, DynamicRamClient) {

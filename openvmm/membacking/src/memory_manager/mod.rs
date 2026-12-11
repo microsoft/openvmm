@@ -83,7 +83,8 @@ struct RamBacking {
     transparent_hugepages: bool,
     /// Host NUMA node for this backing. `None` means OS default placement.
     host_numa_node: Option<u32>,
-    reclaim_hugepage_size: Option<u64>,
+    /// Explicit Linux hugetlb page size, independent of reclaim.
+    linux_hugepage_size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -127,6 +128,20 @@ pub enum MemoryBuildError {
         /// Number of hugepages required.
         page_count: usize,
         /// The allocation error.
+        #[source]
+        error: io::Error,
+    },
+    /// Couldn't establish the policy for a Linux hugetlb allocation.
+    #[cfg(target_os = "linux")]
+    #[error(
+        "failed to prepare hugetlb allocation for RAM range {range} on host NUMA node {node:?}"
+    )]
+    HugepageAllocationSetup {
+        /// The guest range being allocated.
+        range: MemoryRange,
+        /// Requested host NUMA node, if any.
+        node: Option<u32>,
+        /// The setup error.
         #[source]
         error: io::Error,
     },
@@ -572,7 +587,7 @@ impl GuestMemoryBuilder {
         let mut backings = Vec::with_capacity(num_backings);
         for (i, req) in backing_requests.into_iter().enumerate() {
             let size: u64 = req.ranges.iter().map(|r| r.len()).sum();
-            let reclaim_hugepage_size = (reclaim.is_some() && req.hugepages)
+            let linux_hugepage_size = (cfg!(target_os = "linux") && req.hugepages)
                 .then(|| req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE));
             if req.private_memory {
                 backings.push(RamBacking {
@@ -582,7 +597,7 @@ impl GuestMemoryBuilder {
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
-                    reclaim_hugepage_size: None,
+                    linux_hugepage_size: None,
                 });
                 continue;
             }
@@ -604,7 +619,9 @@ impl GuestMemoryBuilder {
                         validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
                     validate_hugepage_ram_alignment(size, &req.ranges, hugepage_size as u64)?;
                     #[cfg(target_os = "linux")]
-                    let sparse = if let Some(reclaim) = &reclaim {
+                    let file = {
+                        use sparse_mmap::HugepageAllocationError;
+
                         let file = sparse_mmap::alloc_shared_memory_hugetlb_sparse(
                             backing_size,
                             &name,
@@ -613,8 +630,14 @@ impl GuestMemoryBuilder {
                         .map_err(MemoryBuildError::AllocationFailed)?;
                         let mut file_offset = 0;
                         for &range in &req.ranges {
-                            for (run, plugged) in reclaim.initial_state(range).runs(range) {
-                                let offset = file_offset + run.start() - range.start();
+                            let state =
+                                reclaim.as_ref().map(|reclaim| reclaim.initial_state(range));
+                            let runs = state
+                                .iter()
+                                .flat_map(|state| state.runs(range))
+                                .chain(state.is_none().then_some((range, true)));
+                            for (run, plugged) in runs {
+                                let offset = file_offset + (run.start() - range.start());
                                 if !offset.is_multiple_of(hugepage_size as u64)
                                     || !run.len().is_multiple_of(hugepage_size as u64)
                                 {
@@ -629,20 +652,34 @@ impl GuestMemoryBuilder {
                                         run.len(),
                                         req.host_numa_node,
                                     )
-                                    .map_err(|error| MemoryBuildError::DynamicRam(error.into()))?;
+                                    .map_err(|error| {
+                                        match error {
+                                            HugepageAllocationError::Allocation(error) => {
+                                                MemoryBuildError::HugepageAllocationFailed {
+                                                    size: MemorySize(run.len()),
+                                                    hugepage_size: MemorySize(hugepage_size as u64),
+                                                    page_count: (run.len() / hugepage_size as u64)
+                                                        as usize,
+                                                    error,
+                                                }
+                                            }
+                                            HugepageAllocationError::Setup(error) => {
+                                                MemoryBuildError::HugepageAllocationSetup {
+                                                    range: run,
+                                                    node: req.host_numa_node,
+                                                    error,
+                                                }
+                                            }
+                                        }
+                                    })?;
                                 }
                             }
                             file_offset += range.len();
                         }
-                        Some(Mappable::from(file))
-                    } else {
-                        None
+                        Mappable::from(file)
                     };
                     #[cfg(not(target_os = "linux"))]
-                    let sparse: Option<Mappable> = None;
-                    if let Some(sparse) = sparse {
-                        sparse
-                    } else {
+                    let file = {
                         // TODO: on Windows, when this large-page (SEC_LARGE_PAGES)
                         // section is later mapped into the guest VA, we should
                         // really map it with MEM_LARGE_PAGES so the view itself
@@ -663,7 +700,8 @@ impl GuestMemoryBuilder {
                             error,
                         })?
                         .into()
-                    }
+                    };
+                    file
                 } else {
                     sparse_mmap::alloc_shared_memory(backing_size, &name)
                         .map_err(MemoryBuildError::AllocationFailed)?
@@ -687,7 +725,7 @@ impl GuestMemoryBuilder {
                 // backings are already huge, so suppress THP there.
                 transparent_hugepages: req.transparent_hugepages && !req.hugepages,
                 host_numa_node: req.host_numa_node,
-                reclaim_hugepage_size,
+                linux_hugepage_size,
             });
         }
 
@@ -770,27 +808,29 @@ impl GuestMemoryBuilder {
                     // region-driven DMA machinery (mapped by host VA). Without
                     // this, an assigned device DMAing to private RAM would take
                     // IOMMU faults (silent DMA failure).
-                    let backing_kind = match (&backing.mappable, backing.file_mapping_mode) {
-                        (Some(mappable), FileMappingMode::Shared)
-                            if backing.reclaim_hugepage_size.is_some() =>
-                        {
+                    let backing_kind = match (
+                        &backing.mappable,
+                        backing.file_mapping_mode,
+                        backing.linux_hugepage_size,
+                    ) {
+                        (Some(mappable), FileMappingMode::Shared, Some(page_size)) => {
                             MappingBacking::Hugetlb {
                                 mappable: mappable.clone(),
                                 file_offset,
-                                page_size: backing.reclaim_hugepage_size.unwrap(),
+                                page_size,
                             }
                         }
-                        (Some(mappable), FileMappingMode::Shared) => MappingBacking::File {
+                        (Some(mappable), FileMappingMode::Shared, None) => MappingBacking::File {
                             mappable: mappable.clone(),
                             file_offset,
                         },
-                        (Some(mappable), FileMappingMode::CopyOnWrite) => {
+                        (Some(mappable), FileMappingMode::CopyOnWrite, _) => {
                             MappingBacking::CopyOnWriteFile {
                                 mappable: mappable.clone(),
                                 file_offset,
                             }
                         }
-                        (None, _) => MappingBacking::Private,
+                        (None, _, _) => MappingBacking::Private,
                     };
                     region
                         .add_mapping(

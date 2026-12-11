@@ -44,7 +44,8 @@ describes the source definitions.
     opt out.
   * `hugepages[=on|off]` - allocate guest RAM from explicit large/huge pages
     (Linux hugetlb pages or a Windows `SEC_LARGE_PAGES` section). Requires
-    shared memory.
+    shared memory. On Linux, fixed RAM is allocated from the hugetlb pool at
+    startup; VM creation fails if the pool cannot satisfy the request.
   * `hugepage_size=<SIZE>` - request a specific large-page size, such
     as `2MB` or `1GB`. Requires `hugepages=on`; defaults to 2 MB. On
     Windows only 2 MB is supported.
@@ -211,7 +212,9 @@ describes the source definitions.
   guest NUMA node with its own memory backing and optional VP assignment.
 
   Supported keys (in addition to all `--memory` keys except `file`):
-  * `host_numa_node=<N>` - bind memory allocation to host NUMA node N
+  * `host_numa_node=<N>` - bind memory allocation to host NUMA node N. For
+    explicit Linux hugetlb RAM, OpenVMM applies the policy before allocating
+    pages; failure to establish the policy fails the allocation.
   * `vps=<LIST>` - explicit VP indices for this node. Uses bracket syntax
     with comma-separated indices and dash ranges: `vps=[0,1]`,
     `vps=[0-3]`, `vps=[0,1,4-5]`. When omitted, VPs are assigned by

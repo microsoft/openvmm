@@ -895,36 +895,8 @@ impl MapperTask {
                     prefetch: _,
                 },
         } = params;
-        if matches!(params.backing, MappingBacking::Hugetlb { .. }) {
-            #[cfg(target_os = "linux")]
-            {
-                self.inner
-                    .mapping
-                    .map_file_no_reserve(
-                        range.start() as usize,
-                        range.len() as usize,
-                        mappable,
-                        file_offset,
-                        writable,
-                    )
-                    .map_err(|e| MappingError::new(range, e))?;
-                if let Some(node) = numa_node
-                    && let Err(error) = self.inner.mapping.mbind_at(
-                        range.start() as usize,
-                        range.len() as usize,
-                        node,
-                    )
-                {
-                    tracing::warn!(%range, error = &error as &dyn std::error::Error, "failed to bind hugetlb mapping to host NUMA node");
-                }
-                return Ok(());
-            }
-            #[cfg(not(target_os = "linux"))]
-            return Err(MappingError::new(
-                range,
-                std::io::ErrorKind::Unsupported.into(),
-            ));
-        }
+        #[cfg(target_os = "linux")]
+        let hugetlb = matches!(params.backing, MappingBacking::Hugetlb { .. });
         // A deferred-protect range is mapped read-write (so the view has write
         // access and its pages can be raised back to read-write on the first
         // write fault) and then immediately protected down to read-only just
@@ -956,6 +928,15 @@ impl MapperTask {
                 numa_node,
             ),
             _ => match mode {
+                #[cfg(target_os = "linux")]
+                FileMappingMode::Shared if hugetlb =>
+                    self.inner.mapping.map_file_no_reserve(
+                        range.start() as usize,
+                        range.len() as usize,
+                        mappable,
+                        file_offset,
+                        writable,
+                    ),
                 FileMappingMode::Shared => self.inner.mapping.map_file(
                     range.start() as usize,
                     range.len() as usize,
@@ -998,7 +979,7 @@ impl MapperTask {
         // advice failures are logged but do not fail the mapping.
         cfg_select! {
             target_os = "linux" => {
-                if transparent_hugepages {
+                if transparent_hugepages && !hugetlb {
                     if let Err(e) = self
                         .inner
                         .mapping
@@ -1019,7 +1000,8 @@ impl MapperTask {
 
         cfg_select! {
             target_os = "linux" => {
-                if let Some(node) = numa_node {
+                // Explicit hugetlb pages use allocation-time policy.
+                if !hugetlb && let Some(node) = numa_node {
                     if let Err(e) = self.inner.mapping.mbind_at(
                         range.start() as usize,
                         range.len() as usize,

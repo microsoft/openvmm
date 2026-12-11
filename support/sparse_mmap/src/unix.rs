@@ -582,12 +582,15 @@ pub fn alloc_shared_memory_hugetlb(
     size: usize,
     name: &str,
     hugepage_size: Option<usize>,
-    _numa_node: Option<u32>,
+    numa_node: Option<u32>,
 ) -> io::Result<Mappable> {
     let fd = alloc_shared_memory_hugetlb_sparse(size, name, hugepage_size)?;
-    let size = libc::off_t::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?;
-    // SAFETY: fallocate borrows the fd and does not access userspace pointers.
-    unsafe { libc::fallocate(fd.as_raw_fd(), 0, 0, size).syscall_result()? };
+    allocate_shared_memory_hugetlb_range(&fd, 0, size as u64, numa_node).map_err(|error| {
+        match error {
+            HugepageAllocationError::Allocation(error) => error,
+            error @ HugepageAllocationError::Setup(_) => Error::other(error),
+        }
+    })?;
     Ok(fd)
 }
 
