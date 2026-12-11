@@ -1078,8 +1078,8 @@ impl MappingManagerTask {
             if !mapping.params.range.overlaps(&params.range) {
                 continue;
             }
-            if mapping.params.backing.is_private() {
-                anyhow::bail!("cannot replace a private mapping in place");
+            if params.backing.is_private() || mapping.params.backing.is_private() {
+                anyhow::bail!("cannot overlap or replace a private mapping");
             }
             if mapping.params.range.start() < params.range.start() {
                 mapping.params.slice_to(MemoryRange::new(

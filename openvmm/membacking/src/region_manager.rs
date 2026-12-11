@@ -746,8 +746,8 @@ impl RegionManagerTask {
             if !old_range.overlaps(&params.range_in_region) {
                 continue;
             }
-            if existing.params.backing.is_private() {
-                anyhow::bail!("cannot replace a private mapping in place");
+            if params.backing.is_private() || existing.params.backing.is_private() {
+                anyhow::bail!("cannot overlap or replace a private mapping");
             }
             if old_range.start() < params.range_in_region.start() {
                 survivors.push(existing.slice_to(MemoryRange::new(
@@ -928,6 +928,9 @@ impl RegionManagerTask {
                 );
             }
             overlapped_old.push(existing.clone());
+        }
+        if !survivors.is_empty() && overlapped_old.iter().any(|m| m.params.backing.is_private()) {
+            anyhow::bail!("cannot combine removing a private mapping with a partial unmap");
         }
 
         if let Some(region_range) = active_range {
