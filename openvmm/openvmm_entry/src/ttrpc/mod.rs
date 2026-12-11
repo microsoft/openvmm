@@ -973,7 +973,7 @@ impl VmService {
                 self.start_rpc(response, r);
             }
             vmservice::Vm::ResizeRam(request, response) => {
-                let r = self.resize_ram(request);
+                let r = self.resize_ram(ctx, request);
                 self.start_rpc(response, r);
             }
         }
@@ -1999,15 +1999,20 @@ impl VmService {
 
     fn resize_ram(
         &self,
+        mut ctx: mesh::CancelContext,
         request: vmservice::ResizeRamRequest,
     ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
-        let recv = self
-            .vm
-            .as_ref()
-            .context("VM not created yet")?
-            .worker_rpc
-            .call_failable(VmRpc::ResizeRam, (request.node, request.memory_bytes));
-        Ok(async move { recv.await.map_err(anyhow::Error::from) })
+        let worker_rpc = &self.vm.as_ref().context("VM not created yet")?.worker_rpc;
+        if let Some(reason) = ctx.cancelled().now_or_never() {
+            return Err(anyhow!(reason).context("RAM resize request cancelled or timed out"));
+        }
+        let recv = worker_rpc.call_failable(VmRpc::ResizeRam, (request.node, request.memory_bytes));
+        Ok(async move {
+            ctx.until_cancelled(recv)
+                .await
+                .context("RAM resize request cancelled or timed out")?
+                .map_err(anyhow::Error::from)
+        })
     }
 
     fn add_pcie_device(
@@ -3678,6 +3683,131 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ttrpc")]
+    #[test]
+    fn resize_ram_deadline_over_ttrpc() {
+        DefaultPool::run_with(async |driver| {
+            mesh::CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(async {
+                    let (client_socket, server_socket) = unix_socket::UnixStream::pair().unwrap();
+                    let mut server = mesh_rpc::Server::new();
+                    let mut requests = server.add_service::<vmservice::Vm>();
+                    let server_driver = driver.clone();
+                    let server_task = driver.spawn("resize-test-server", async move {
+                        server.run_single(&server_driver, server_socket).await
+                    });
+                    let client = mesh_rpc::Client::new(
+                        &driver,
+                        mesh_rpc::client::ExistingConnection::new(
+                            pal_async::socket::PolledSocket::new(&driver, client_socket).unwrap(),
+                        ),
+                    );
+                    let (send, mut recv) = mesh::channel();
+                    let mut service = service(driver.clone(), None);
+                    Arc::get_mut(service.vm.as_mut().unwrap())
+                        .unwrap()
+                        .worker_rpc = send;
+                    let request = client.call().timeout(Some(Duration::from_secs(1))).start(
+                        vmservice::Vm::ResizeRam,
+                        vmservice::ResizeRamRequest {
+                            node: 3,
+                            memory_bytes: 4096,
+                        },
+                    );
+                    let (ctx, rpc) = requests.next().await.unwrap();
+                    service.handle(ctx, rpc).await;
+                    let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
+                        panic!("expected resize RPC");
+                    };
+                    let (input, response) = rpc.split();
+                    assert_eq!(input, (3, 4096));
+
+                    // Retain the worker reply so only the server deadline can
+                    // finish the call.
+                    service.rpc_tasks.next().await.unwrap();
+                    let status = request.await.unwrap_err();
+                    assert_eq!(status.code, Code::DeadlineExceeded as i32);
+                    assert!(
+                        status
+                            .message
+                            .contains("RAM resize request cancelled or timed out")
+                    );
+                    response.complete(Ok(()));
+                    client.shutdown().await;
+                    server_task.await.unwrap();
+                })
+                .await
+                .expect("ResizeRAM did not honor the one-second RPC deadline");
+        });
+    }
+
+    #[test]
+    fn resize_ram_cancellation_does_not_retract_dispatched_request() {
+        DefaultPool::run_with(async |driver| {
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, None);
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let (ctx, mut cancel) = mesh::CancelContext::new().with_cancel();
+            let mut resize = std::pin::pin!(
+                service
+                    .resize_ram(
+                        ctx,
+                        vmservice::ResizeRamRequest {
+                            node: 3,
+                            memory_bytes: 4096,
+                        }
+                    )
+                    .unwrap()
+            );
+            assert!(futures::poll!(&mut resize).is_pending());
+            let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
+                panic!("expected resize RPC");
+            };
+            let (input, response) = rpc.split();
+            assert_eq!(input, (3, 4096));
+            cancel.cancel();
+            let error = mesh::CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(resize)
+                .await
+                .expect("ResizeRAM did not honor cancellation")
+                .unwrap_err();
+            assert_eq!(grpc_error(error).code, Code::Cancelled as i32);
+            response.complete(Ok(()));
+            assert!(recv.next().now_or_never().is_none());
+        });
+    }
+
+    #[test]
+    fn resize_ram_cancelled_before_dispatch_does_not_send() {
+        DefaultPool::run_with(async |driver| {
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, None);
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let (ctx, mut cancel) = mesh::CancelContext::new().with_cancel();
+            cancel.cancel();
+            for (ctx, code) in [
+                (ctx, Code::Cancelled),
+                (
+                    mesh::CancelContext::new().with_timeout(Duration::ZERO),
+                    Code::DeadlineExceeded,
+                ),
+            ] {
+                let error = service
+                    .resize_ram(ctx, vmservice::ResizeRamRequest::default())
+                    .err()
+                    .unwrap();
+                assert_eq!(grpc_error(error).code, code as i32);
+                assert!(recv.next().now_or_never().is_none());
+            }
+        });
+    }
+
     #[test]
     fn node_memory_management_uses_typed_worker_rpcs() {
         DefaultPool::run_with(async |driver| {
@@ -3687,10 +3817,13 @@ mod tests {
                 .unwrap()
                 .worker_rpc = send;
             let resize = service
-                .resize_ram(vmservice::ResizeRamRequest {
-                    node: 3,
-                    memory_bytes: 4096,
-                })
+                .resize_ram(
+                    mesh::CancelContext::new(),
+                    vmservice::ResizeRamRequest {
+                        node: 3,
+                        memory_bytes: 4096,
+                    },
+                )
                 .unwrap();
             let worker = async {
                 let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
@@ -3741,7 +3874,10 @@ mod tests {
             service.vm = None;
             assert!(
                 service
-                    .resize_ram(vmservice::ResizeRamRequest::default())
+                    .resize_ram(
+                        mesh::CancelContext::new(),
+                        vmservice::ResizeRamRequest::default()
+                    )
                     .is_err()
             );
         });
