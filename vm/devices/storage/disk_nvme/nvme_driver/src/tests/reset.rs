@@ -42,6 +42,8 @@ use nvme_resources::fault::AsyncEventFaultConfig;
 use nvme_resources::fault::FaultConfiguration;
 use nvme_resources::fault::IoQueueFaultBehavior;
 use nvme_resources::fault::IoQueueFaultConfig;
+use nvme_resources::fault::PciFaultBehavior;
+use nvme_resources::fault::PciFaultConfig;
 use nvme_spec as spec;
 use nvme_spec::AdminOpcode;
 use nvme_spec::AsynchronousEventInformationErrorStatus;
@@ -104,6 +106,8 @@ struct FixtureConfig {
     cap_to: Option<u8>,
     /// Admin queue faults, active while `Fixture::admin_faults` is set.
     admin_fault: AdminQueueFaultConfig,
+    /// PCI faults, active while `Fixture::admin_faults` is set.
+    pci_fault: PciFaultConfig,
 }
 
 impl Default for FixtureConfig {
@@ -113,6 +117,7 @@ impl Default for FixtureConfig {
             drop_opcodes: vec![nvm::NvmOpcode::WRITE],
             cap_to: None,
             admin_fault: AdminQueueFaultConfig::new(),
+            pci_fault: PciFaultConfig::new(),
         }
     }
 }
@@ -209,6 +214,7 @@ async fn test_device(driver: &DefaultDriver, config: FixtureConfig) -> TestDevic
     }
     let faults = FaultConfiguration::new(admin_faults.cell())
         .with_admin_queue_fault(config.admin_fault)
+        .with_pci_fault(config.pci_fault)
         .with_io_queue_fault(io_fault)
         .with_async_event_fault(AsyncEventFaultConfig::new(async_events_recv));
 
@@ -456,6 +462,86 @@ async fn test_reset_rearms_aer(driver: DefaultDriver) {
     }
 
     f.nvme.shutdown().await;
+}
+
+/// A Persistent Internal Error reported while a reset brings the controller
+/// back up (the AER is re-armed as soon as the admin queue resumes) causes
+/// another reset once the first one finishes, after which AERs are re-armed.
+#[async_test]
+async fn test_persistent_internal_error_during_reset(driver: DefaultDriver) {
+    let (enable_seen_send, enable_seen) = mesh::oneshot();
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            pci_fault: PciFaultConfig::new()
+                .with_cc_enable_fault(PciFaultBehavior::Verify(Some(enable_seen_send))),
+            // Hold the bring-up until the event has been raised.
+            admin_fault: AdminQueueFaultConfig::new().with_submission_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(AdminOpcode::IDENTIFY.0)
+                    .build(),
+                AdminQueueFaultBehavior::Delay(Duration::from_millis(200)),
+            ),
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    f.io_drop.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    until_dropped(&mut write, &mut f.dropped, 1).await;
+    f.io_drop.set(false).await;
+
+    // Raise the event once the reset enables the controller again. The
+    // controller reports it on the first AER of the bring-up, ahead of the
+    // completions the bring-up waits for.
+    f.admin_faults.set(true).await;
+    let mut reset = Box::pin(f.nvme.reset_controller_for_test());
+    match with_timeout(select(enable_seen, &mut reset)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right(_) => panic!("reset finished without enabling the controller"),
+    }
+    let (_, ()) = with_timeout(join(f.raise_persistent_internal_error(), reset)).await;
+    f.admin_faults.set(false).await;
+    until_reset_count(&driver, &f.nvme, 2).await;
+    with_timeout(write).await.unwrap();
+
+    f.raise_persistent_internal_error().await;
+    until_reset_count(&driver, &f.nvme, 3).await;
+    with_timeout(
+        f.namespace
+            .write(0, 1, 1, false, &f.payload_mem, buf.range()),
+    )
+    .await
+    .unwrap();
+
+    f.nvme.shutdown().await;
+}
+
+/// Waits until the driver has started `n` controller resets in total.
+async fn until_reset_count(driver: &DefaultDriver, nvme: &TestDriver, n: u64) {
+    let mut timer = pal_async::timer::PolledTimer::new(driver);
+    with_timeout(async {
+        loop {
+            let mut inspection = inspect::inspect("controller_reset/reset_count", nvme);
+            inspection.resolve().await;
+            match inspection.results() {
+                inspect::Node::Value(inspect::Value {
+                    kind: inspect::ValueKind::Unsigned(count),
+                    ..
+                }) if count >= n => break,
+                inspect::Node::Value(_) => {}
+                node => panic!("unexpected reset count: {}", node.json()),
+            }
+            timer.sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
 }
 
 /// A Persistent Internal Error is handled even while the read of the changed
