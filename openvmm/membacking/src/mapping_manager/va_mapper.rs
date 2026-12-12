@@ -107,6 +107,10 @@ use windows_sys::Win32::System::Memory::SECTION_MAP_WRITE;
 #[error("unexpected page fault")]
 struct UnexpectedPageFault;
 
+#[derive(Debug, Error)]
+#[error("hugetlb RAM is unplugged")]
+struct UnpluggedHugetlb;
+
 /// The role of a [`VaMapper`].
 ///
 /// Exactly one mapper per VM is [`Primary`](Self::Primary): the loader's write
@@ -152,6 +156,7 @@ struct MappingProps {
     /// file/section mapping. This is not SNP guest page visibility.
     private: bool,
     writable: bool,
+    hugetlb: bool,
     ram: Option<Box<RamPlugState>>,
     /// General per-mapping fault counters, always present. See [`FaultStats`].
     stats: FaultStats,
@@ -342,6 +347,16 @@ mod mapping_state {
             self.views
                 .get(i)
                 .filter(|(range, _)| range.contains_addr(address))
+        }
+
+        pub(super) fn is_unplugged_hugetlb(&self, address: u64) -> bool {
+            self.view(address).is_some_and(|(_, props)| {
+                props.hugetlb
+                    && props
+                        .ram
+                        .as_ref()
+                        .is_some_and(|ram| !ram.is_plugged(address))
+            })
         }
 
         pub(super) fn first_unknown(&self, gpns: &[u64]) -> Option<usize> {
@@ -826,6 +841,11 @@ impl MapperTask {
             MappingBacking::File {
                 mappable,
                 file_offset,
+            }
+            | MappingBacking::Hugetlb {
+                mappable,
+                file_offset,
+                ..
             } => {
                 self.map_file(
                     &params,
@@ -859,6 +879,7 @@ impl MapperTask {
             MappingProps {
                 private,
                 writable: params.writable,
+                hugetlb: matches!(params.backing, MappingBacking::Hugetlb { .. }),
                 ram: params.ram.map(Box::new),
                 stats: FaultStats::default(),
                 soft_lp,
@@ -890,6 +911,8 @@ impl MapperTask {
                     prefetch: _,
                 },
         } = params;
+        #[cfg(target_os = "linux")]
+        let hugetlb = matches!(params.backing, MappingBacking::Hugetlb { .. });
         // A deferred-protect range is mapped read-write (so the view has write
         // access and its pages can be raised back to read-write on the first
         // write fault) and then immediately protected down to read-only just
@@ -921,6 +944,15 @@ impl MapperTask {
                 numa_node,
             ),
             _ => match mode {
+                #[cfg(target_os = "linux")]
+                FileMappingMode::Shared if hugetlb =>
+                    self.inner.mapping.map_file_no_reserve(
+                        range.start() as usize,
+                        range.len() as usize,
+                        mappable,
+                        file_offset,
+                        writable,
+                    ),
                 FileMappingMode::Shared => self.inner.mapping.map_file(
                     range.start() as usize,
                     range.len() as usize,
@@ -963,7 +995,7 @@ impl MapperTask {
         // advice failures are logged but do not fail the mapping.
         cfg_select! {
             target_os = "linux" => {
-                if transparent_hugepages {
+                if transparent_hugepages && !hugetlb {
                     if let Err(e) = self
                         .inner
                         .mapping
@@ -984,6 +1016,9 @@ impl MapperTask {
 
         cfg_select! {
             target_os = "linux" => {
+                // Hugetlb startup and plug allocations use the allocating
+                // thread's NUMA policy. This binding is for faults through
+                // the mapping, not those explicit allocations.
                 if let Some(node) = numa_node {
                     if let Err(e) = self.inner.mapping.mbind_at(
                         range.start() as usize,
@@ -994,7 +1029,7 @@ impl MapperTask {
                             error = &e as &dyn std::error::Error,
                             %range,
                             node,
-                            "NUMA binding failed, using default placement"
+                            "failed to bind shared RAM mapping to host NUMA node"
                         );
                     }
                 }
@@ -1147,6 +1182,19 @@ impl MapperInner {
         match recv.await {
             Ok(true) => Ok(()),
             Ok(false) | Err(_) => Err(NoMapping(range)),
+        }
+    }
+
+    fn lazy_fault_action(&self, address: u64) -> PageFaultAction {
+        // Replay can install a hugetlb view without allocating its pages.
+        // Retrying the fault on an unplugged block need not make progress.
+        if self.mappings.read().is_unplugged_hugetlb(address) {
+            PageFaultAction::Fail(PageFaultError::new(
+                GuestMemoryErrorKind::OutOfRange,
+                UnpluggedHugetlb,
+            ))
+        } else {
+            PageFaultAction::Retry
         }
     }
 
@@ -1554,7 +1602,7 @@ unsafe impl GuestMemoryAccess for VaMapper {
                 err,
             ));
         }
-        PageFaultAction::Retry
+        self.inner.lazy_fault_action(address)
     }
 
     fn sharing(&self) -> Option<GuestMemorySharing> {
@@ -1758,11 +1806,46 @@ mod tests {
             MappingProps {
                 private: false,
                 writable,
+                hugetlb: false,
                 ram: None,
                 stats: FaultStats::default(),
                 soft_lp: None,
             },
         );
+    }
+
+    #[test]
+    fn hugetlb_fault_admission_tracks_committed_plug_state() {
+        let page = SparseMapping::page_size() as u64;
+        let range = MemoryRange::new(0..2 * page);
+        let unplugged = MemoryRange::new(page..2 * page);
+        let mapper = test_mapper(false);
+        let mut ram = RamPlugState::new(range, page, true);
+        ram.set_plugged(unplugged, false);
+        mapper.inner.mappings.record(
+            range,
+            MappingProps {
+                private: false,
+                writable: true,
+                hugetlb: true,
+                ram: Some(Box::new(ram)),
+                stats: FaultStats::default(),
+                soft_lp: None,
+            },
+        );
+        assert!(matches!(
+            mapper.inner.lazy_fault_action(0),
+            PageFaultAction::Retry
+        ));
+        assert!(matches!(
+            mapper.inner.lazy_fault_action(page),
+            PageFaultAction::Fail(_)
+        ));
+        mapper.inner.mappings.set_ram_plugged(unplugged, true);
+        assert!(matches!(
+            mapper.inner.lazy_fault_action(page),
+            PageFaultAction::Retry
+        ));
     }
 
     fn install_test_host(mapper: &TestMapper) -> Arc<TestHost> {

@@ -247,6 +247,45 @@ impl SparseMapping {
         file_offset: u64,
         writable: bool,
     ) -> Result<(), Error> {
+        self.map_file_with_flags(
+            offset,
+            len,
+            file_mapping,
+            file_offset,
+            writable,
+            libc::MAP_SHARED,
+        )
+    }
+
+    /// Maps shared file backing without reserving unpopulated hugetlb pages.
+    #[cfg(target_os = "linux")]
+    pub fn map_file_no_reserve(
+        &self,
+        offset: usize,
+        len: usize,
+        file_mapping: impl AsFd,
+        file_offset: u64,
+        writable: bool,
+    ) -> Result<(), Error> {
+        self.map_file_with_flags(
+            offset,
+            len,
+            file_mapping,
+            file_offset,
+            writable,
+            libc::MAP_SHARED | libc::MAP_NORESERVE,
+        )
+    }
+
+    fn map_file_with_flags(
+        &self,
+        offset: usize,
+        len: usize,
+        file_mapping: impl AsFd,
+        file_offset: u64,
+        writable: bool,
+        flags: i32,
+    ) -> Result<(), Error> {
         let prot = if writable {
             libc::PROT_READ | libc::PROT_WRITE
         } else {
@@ -259,7 +298,7 @@ impl SparseMapping {
                 offset,
                 len,
                 prot,
-                libc::MAP_SHARED,
+                flags,
                 file_mapping.as_fd(),
                 file_offset as i64,
             )
@@ -534,17 +573,34 @@ pub fn discard_shared_memory(file: impl AsFd, offset: u64, len: u64) -> io::Resu
     Ok(())
 }
 
-/// Allocates a hugetlb mappable shared memory object of `size` bytes.
+/// Allocates shared memory of `size` bytes backed by explicit Linux hugetlb pages.
 ///
 /// If `hugepage_size` is specified, it is encoded in the memfd flags using
 /// the Linux `MFD_HUGE_*` convention.
 #[cfg(target_os = "linux")]
-pub fn alloc_shared_memory_hugetlb(
+pub fn alloc_shared_memory_large_pages(
     size: usize,
     name: &str,
     hugepage_size: Option<usize>,
-    _numa_node: Option<u32>,
+    numa_node: Option<u32>,
 ) -> io::Result<Mappable> {
+    let fd = alloc_shared_memory_hugetlb_sparse(size, name, hugepage_size)?;
+    allocate_shared_memory_hugetlb_range(&fd, 0, size as u64, numa_node).map_err(|error| {
+        match error {
+            HugepageAllocationError::Allocation(error) => error,
+            error @ HugepageAllocationError::Setup(_) => Error::other(error),
+        }
+    })?;
+    Ok(fd)
+}
+
+/// Creates a sized hugetlb backing without allocating its capacity.
+#[cfg(target_os = "linux")]
+pub fn alloc_shared_memory_hugetlb_sparse(
+    size: usize,
+    name: &str,
+    hugepage_size: Option<usize>,
+) -> io::Result<OwnedFd> {
     const MFD_HUGE_SHIFT: libc::c_uint = 26;
 
     let mut flags = libc::MFD_CLOEXEC | libc::MFD_HUGETLB;
@@ -566,16 +622,86 @@ pub fn alloc_shared_memory_hugetlb(
         )
     })?;
 
-    // Unlike ftruncate, fallocate forces hugetlb page reservation now, so
-    // insufficient hugepage pools fail during guest RAM allocation instead of
-    // later when the lazy VA mapper first mmaps the memfd.
-    unsafe { libc::fallocate(fd.as_raw_fd(), 0, 0, size).syscall_result()? };
+    // SAFETY: ftruncate borrows the fd and does not access userspace pointers.
+    unsafe { libc::ftruncate(fd.as_raw_fd(), size).syscall_result()? };
     Ok(fd.into())
 }
 
-/// Allocates a hugetlb mappable shared memory object of `size` bytes.
+/// Distinguishes allocation pressure from failure to establish host policy.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+pub enum HugepageAllocationError {
+    /// A range allocation failed and may have made partial progress.
+    #[error("hugetlb range allocation failed")]
+    Allocation(#[source] Error),
+    /// Host placement or the isolated allocation worker could not be established.
+    #[error("hugetlb allocation setup failed")]
+    Setup(#[source] Error),
+}
+
+/// Allocates backing before exposing a hugetlb range. Node policy is confined
+/// to a short-lived native thread, never the calling executor or blocking pool.
+#[cfg(target_os = "linux")]
+pub fn allocate_shared_memory_hugetlb_range(
+    file: impl AsFd + Sync,
+    offset: u64,
+    len: u64,
+    numa_node: Option<u32>,
+) -> Result<(), HugepageAllocationError> {
+    use HugepageAllocationError::{Allocation, Setup};
+    let offset =
+        libc::off_t::try_from(offset).map_err(|_| Setup(io::ErrorKind::InvalidInput.into()))?;
+    let len = libc::off_t::try_from(len).map_err(|_| Setup(io::ErrorKind::InvalidInput.into()))?;
+    offset
+        .checked_add(len)
+        .ok_or_else(|| Setup(io::ErrorKind::InvalidInput.into()))?;
+    let allocate = || {
+        // SAFETY: fallocate borrows the fd and does not access userspace pointers.
+        unsafe {
+            libc::fallocate(
+                file.as_fd().as_raw_fd(),
+                libc::FALLOC_FL_KEEP_SIZE,
+                offset,
+                len,
+            )
+            .syscall_result()
+            .map(|_| ())
+            .map_err(|error| Allocation(error.into()))
+        }
+    };
+    if let Some(node) = numa_node {
+        let (mask, maxnode) = numa_node_mask(node).map_err(Setup)?;
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("hugetlb-allocate".into())
+                .spawn_scoped(scope, || {
+                    // SAFETY: the live nodemask covers maxnode bits. This changes
+                    // only this isolated thread's policy, which ends with the thread.
+                    let result = unsafe {
+                        libc::syscall(
+                            libc::SYS_set_mempolicy,
+                            libc::MPOL_BIND,
+                            mask.as_ptr(),
+                            maxnode,
+                        )
+                    };
+                    if result == -1 {
+                        return Err(Setup(Error::last_os_error()));
+                    }
+                    allocate()
+                })
+                .map_err(Setup)?
+                .join()
+                .map_err(|_| Setup(Error::other("hugetlb allocation worker panicked")))?
+        })
+    } else {
+        allocate()
+    }
+}
+
+/// Allocates shared memory backed by explicit large pages.
 #[cfg(not(target_os = "linux"))]
-pub fn alloc_shared_memory_hugetlb(
+pub fn alloc_shared_memory_large_pages(
     _size: usize,
     _name: &str,
     _hugepage_size: Option<usize>,
@@ -583,7 +709,7 @@ pub fn alloc_shared_memory_hugetlb(
 ) -> io::Result<Mappable> {
     Err(Error::new(
         io::ErrorKind::Unsupported,
-        "hugetlb shared memory is only supported on Linux",
+        "large-page shared memory is only supported on Linux and Windows",
     ))
 }
 
@@ -595,6 +721,27 @@ pub fn alloc_shared_memory_hugetlb(
 /// `addr` must point to a valid mapped region of at least `len` bytes.
 #[cfg(target_os = "linux")]
 unsafe fn mbind_range(addr: *mut c_void, len: usize, numa_node: u32) -> io::Result<()> {
+    let (nodemask, maxnode) = numa_node_mask(numa_node)?;
+    // SAFETY: the caller supplies a mapped range; the nodemask covers maxnode.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_mbind,
+            addr,
+            len,
+            libc::MPOL_BIND,
+            nodemask.as_ptr(),
+            maxnode,
+            0,
+        )
+    };
+    if result == -1 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn numa_node_mask(numa_node: u32) -> io::Result<(Vec<libc::c_ulong>, usize)> {
     // Cap the node ID to prevent accidental large allocations for the
     // nodemask bitmask below.
     if numa_node > 0xffff {
@@ -618,23 +765,5 @@ unsafe fn mbind_range(addr: *mut c_void, len: usize, numa_node: u32) -> io::Resu
     let mut nodemask = vec![0 as libc::c_ulong; num_words];
     nodemask[numa_node as usize / word_bits] = 1 << (numa_node as usize % word_bits);
 
-    // Use flags = 0: just set the NUMA policy for future page faults.
-    // The memory was just mapped, so there are no resident pages to move.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_mbind,
-            addr,
-            len,
-            libc::MPOL_BIND,
-            nodemask.as_ptr(),
-            maxnode,
-            0,
-        )
-    };
-
-    if result == -1 {
-        return Err(Error::last_os_error());
-    }
-
-    Ok(())
+    Ok((nodemask, maxnode))
 }
