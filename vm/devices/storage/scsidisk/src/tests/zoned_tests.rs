@@ -1415,6 +1415,179 @@ async fn zoned_disk_flushes_data_before_committing_metadata() {
 }
 
 #[async_test]
+async fn zoned_disk_rolls_back_cancelled_write_before_metadata_commit() {
+    let (mut backing, state) =
+        TestDisk::new(SECTOR_SIZE, PHYSICAL_SECTOR_SIZE, SECTOR_COUNT, false, true);
+    let (entered_send, entered_recv) = mesh::oneshot();
+    let (_release_send, release_recv) = mesh::oneshot();
+    backing.write_blocker = Some(Arc::new(TestDiskWriteBlocker {
+        sector: DATA_START_LBA + 8,
+        entered: Mutex::new(Some(entered_send)),
+        release: Mutex::new(Some(release_recv)),
+    }));
+    let disk = new_scsi_zoned_disk(Disk::new(backing).unwrap(), ZONE_SIZE, 2);
+    let memory = GuestMemory::allocate(4096);
+    memory.write_at(0, &vec![0xa5; 4096]).unwrap();
+    let range = OwnedRequestBuffers::linear(0, 4096, true);
+    let buffer = range.buffer(&memory);
+
+    let result = disk.execute_scsi(&buffer, &report_zones_request()).await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+    let request = write16_request(8, 8);
+    let mut write = Box::pin(disk.execute_scsi(&buffer, &request));
+    assert!(futures::poll!(write.as_mut()).is_pending());
+    entered_recv.await.unwrap();
+    drop(write);
+
+    let zone = zone_descriptor(&disk, 1).await;
+    assert_eq!(
+        zone.condition >> scsi::ZONE_CONDITION_SHIFT,
+        scsi::ZONE_CONDITION_EMPTY
+    );
+    drop(disk);
+
+    let reopened = reopen_zoned_disk(state, ZONE_SIZE, 2);
+    assert_eq!(
+        zone_descriptor(&reopened, 1).await.condition >> scsi::ZONE_CONDITION_SHIFT,
+        scsi::ZONE_CONDITION_EMPTY
+    );
+}
+
+#[async_test]
+async fn zoned_disk_fail_stops_after_cancelled_write_metadata_commit() {
+    let (mut backing, state) =
+        TestDisk::new(SECTOR_SIZE, PHYSICAL_SECTOR_SIZE, SECTOR_COUNT, false, true);
+    let (entered_send, entered_recv) = mesh::oneshot();
+    let (_release_send, release_recv) = mesh::oneshot();
+    backing.write_blocker = Some(Arc::new(TestDiskWriteBlocker {
+        sector: METADATA_START_LBA + METADATA_SLOT_SECTORS,
+        entered: Mutex::new(Some(entered_send)),
+        release: Mutex::new(Some(release_recv)),
+    }));
+    let disk = new_scsi_zoned_disk(Disk::new(backing).unwrap(), ZONE_SIZE, 2);
+    let memory = GuestMemory::allocate(4096);
+    memory.write_at(0, &vec![0xa5; 4096]).unwrap();
+    let range = OwnedRequestBuffers::linear(0, 4096, true);
+
+    let result = disk
+        .execute_scsi(&range.buffer(&memory), &report_zones_request())
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+    let buffer = range.buffer(&memory);
+    let request = write16_request(8, 8);
+    let mut write = Box::pin(disk.execute_scsi(&buffer, &request));
+    assert!(futures::poll!(write.as_mut()).is_pending());
+    entered_recv.await.unwrap();
+    drop(write);
+
+    let finish = zbc_out_request(scsi::SERVICE_ACTION_FINISH_ZONE, 8);
+    let result = disk.execute_scsi(&buffer, &finish).await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::CHECK_CONDITION);
+    assert_eq!(
+        result.sense_data.unwrap().additional_sense_code,
+        scsi::AdditionalSenseCode::INTERNAL_TARGET_FAILURE
+    );
+    drop(disk);
+
+    let reopened = reopen_zoned_disk(state, ZONE_SIZE, 2);
+    assert_eq!(
+        zone_descriptor(&reopened, 1).await.condition >> scsi::ZONE_CONDITION_SHIFT,
+        scsi::ZONE_CONDITION_EMPTY
+    );
+}
+
+#[async_test]
+async fn zoned_disk_fail_stops_after_cancelled_write_same_metadata_commit() {
+    let (mut backing, state) =
+        TestDisk::new(SECTOR_SIZE, PHYSICAL_SECTOR_SIZE, SECTOR_COUNT, false, true);
+    let (entered_send, entered_recv) = mesh::oneshot();
+    let (_release_send, release_recv) = mesh::oneshot();
+    backing.write_blocker = Some(Arc::new(TestDiskWriteBlocker {
+        sector: METADATA_START_LBA + METADATA_SLOT_SECTORS,
+        entered: Mutex::new(Some(entered_send)),
+        release: Mutex::new(Some(release_recv)),
+    }));
+    let disk = new_scsi_zoned_disk(Disk::new(backing).unwrap(), ZONE_SIZE, 2);
+    let memory = GuestMemory::allocate(4096);
+    memory.write_at(0, &vec![0x5a; 512]).unwrap();
+    let report_range = OwnedRequestBuffers::linear(0, 4096, true);
+    let range = OwnedRequestBuffers::linear(0, 512, true);
+
+    let result = disk
+        .execute_scsi(&report_range.buffer(&memory), &report_zones_request())
+        .await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+    let buffer = range.buffer(&memory);
+    let request = write_same16_request(8, 8);
+    let mut write = Box::pin(disk.execute_scsi(&buffer, &request));
+    assert!(futures::poll!(write.as_mut()).is_pending());
+    entered_recv.await.unwrap();
+    drop(write);
+
+    let finish = zbc_out_request(scsi::SERVICE_ACTION_FINISH_ZONE, 8);
+    let result = disk.execute_scsi(&buffer, &finish).await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::CHECK_CONDITION);
+    assert_eq!(
+        result.sense_data.unwrap().additional_sense_code,
+        scsi::AdditionalSenseCode::INTERNAL_TARGET_FAILURE
+    );
+    drop(disk);
+
+    let reopened = reopen_zoned_disk(state, ZONE_SIZE, 2);
+    assert_eq!(
+        zone_descriptor(&reopened, 1).await.condition >> scsi::ZONE_CONDITION_SHIFT,
+        scsi::ZONE_CONDITION_EMPTY
+    );
+}
+
+#[async_test]
+async fn zoned_disk_fail_stops_after_cancelled_checkpoint_rotation() {
+    let (mut backing, state) =
+        TestDisk::new(SECTOR_SIZE, PHYSICAL_SECTOR_SIZE, SECTOR_COUNT, false, true);
+    let (entered_send, entered_recv) = mesh::oneshot();
+    let (_release_send, release_recv) = mesh::oneshot();
+    backing.write_blocker = Some(Arc::new(TestDiskWriteBlocker {
+        sector: METADATA_START_LBA + METADATA_SLOT_SECTORS * 3,
+        entered: Mutex::new(Some(entered_send)),
+        release: Mutex::new(Some(release_recv)),
+    }));
+    let disk = new_scsi_zoned_disk(Disk::new(backing).unwrap(), ZONE_SIZE, 2);
+    let memory = GuestMemory::allocate(4096);
+    let range = OwnedRequestBuffers::linear(0, 4096, true);
+    let buffer = range.buffer(&memory);
+
+    let result = disk.execute_scsi(&buffer, &report_zones_request()).await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+    let open = zbc_out_request(scsi::SERVICE_ACTION_OPEN_ZONE, 8);
+    let result = disk.execute_scsi(&buffer, &open).await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+    let close = zbc_out_request(scsi::SERVICE_ACTION_CLOSE_ZONE, 8);
+    let mut close_request = Box::pin(disk.execute_scsi(&buffer, &close));
+    assert!(futures::poll!(close_request.as_mut()).is_pending());
+    entered_recv.await.unwrap();
+    drop(close_request);
+
+    let finish = zbc_out_request(scsi::SERVICE_ACTION_FINISH_ZONE, 8);
+    let result = disk.execute_scsi(&buffer, &finish).await;
+    assert_eq!(result.scsi_status, scsi::ScsiStatus::CHECK_CONDITION);
+    assert_eq!(
+        result.sense_data.unwrap().additional_sense_code,
+        scsi::AdditionalSenseCode::INTERNAL_TARGET_FAILURE
+    );
+    drop(disk);
+
+    let reopened = reopen_zoned_disk(state, ZONE_SIZE, 2);
+    assert_eq!(
+        zone_descriptor(&reopened, 1).await.condition >> scsi::ZONE_CONDITION_SHIFT,
+        scsi::ZONE_CONDITION_EXPLICITLY_OPENED
+    );
+}
+
+#[async_test]
 async fn zoned_disk_retries_management_action_after_metadata_write_failure() {
     let (disk, state) = new_zoned_disk_with_state(ZONE_SIZE, 2);
     let memory = GuestMemory::allocate(4096);

@@ -256,6 +256,64 @@ struct ZoneMutation {
     old_state: ZoneState,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum MutationPhase {
+    Pending,
+    Persisting,
+    Complete,
+}
+
+struct ZoneMutationTransaction<'a> {
+    disk: &'a ZoneEmulationDisk,
+    mutations: Vec<ZoneMutation>,
+    phase: MutationPhase,
+}
+
+impl<'a> ZoneMutationTransaction<'a> {
+    fn new(disk: &'a ZoneEmulationDisk, capacity: usize) -> Self {
+        Self {
+            disk,
+            mutations: Vec::with_capacity(capacity),
+            phase: MutationPhase::Pending,
+        }
+    }
+
+    fn mutations(&self) -> &[ZoneMutation] {
+        &self.mutations
+    }
+
+    fn mutations_mut(&mut self) -> &mut Vec<ZoneMutation> {
+        &mut self.mutations
+    }
+
+    fn begin_persistence(&mut self) {
+        assert!(self.phase == MutationPhase::Pending);
+        self.phase = MutationPhase::Persisting;
+    }
+
+    fn commit(mut self) {
+        self.phase = MutationPhase::Complete;
+    }
+
+    fn rollback(mut self) {
+        self.disk.rollback_mutations(&self.mutations);
+        self.phase = MutationPhase::Complete;
+    }
+}
+
+impl Drop for ZoneMutationTransaction<'_> {
+    fn drop(&mut self) {
+        // Before metadata submission, cancellation can safely restore the old
+        // in-memory state. After submission starts, the durable state is
+        // uncertain, so stop further I/O until the disk is reopened.
+        match self.phase {
+            MutationPhase::Pending => self.disk.rollback_mutations(&self.mutations),
+            MutationPhase::Persisting => self.disk.mark_metadata_failed(),
+            MutationPhase::Complete => {}
+        }
+    }
+}
+
 enum DecodedMetadata {
     Empty,
     Invalid,
@@ -1273,18 +1331,25 @@ impl ZoneEmulationDisk {
         Ok(bytes)
     }
 
-    async fn persist_metadata(&self, mutations: &[ZoneMutation]) -> Result<(), DiskError> {
+    async fn persist_metadata(
+        &self,
+        transaction: &mut ZoneMutationTransaction<'_>,
+    ) -> Result<(), DiskError> {
         let mut metadata = self.metadata.lock().await;
         self.check_metadata_health()?;
 
         let generation = metadata.generation.wrapping_add(1);
-        let delta =
-            self.encode_metadata_delta(generation, metadata.checkpoint_generation, mutations)?;
+        let delta = self.encode_metadata_delta(
+            generation,
+            metadata.checkpoint_generation,
+            transaction.mutations(),
+        )?;
         let delta_sectors = (delta.len() / self.inner.sector_size() as usize) as u64;
         if !metadata.log_requires_rotation
             && delta_sectors <= self.metadata_slot_sectors - metadata.log_sectors_used
         {
             let lba = self.metadata_log_lba(metadata.active_slot) + metadata.log_sectors_used;
+            transaction.begin_persistence();
             if let Err(err) = self.write_sectors(lba, &delta).await {
                 self.mark_metadata_failed();
                 return Err(err);
@@ -1308,6 +1373,7 @@ impl ZoneEmulationDisk {
         }
 
         let slot = metadata.active_slot ^ 1;
+        transaction.begin_persistence();
         self.write_metadata_checkpoint(&mut metadata, slot, generation, true)
             .await
     }
@@ -1542,8 +1608,9 @@ impl ZoneEmulationDisk {
         let _mutation_guard = self.mutation_lock.lock().await;
         let _guard = zone.lock_io().await;
         self.check_metadata_health()?;
-        let mut mutations = Vec::with_capacity(2);
-        let old_state = self.begin_write(index, start_lba, sector_count, &mut mutations)?;
+        let mut transaction = ZoneMutationTransaction::new(self, 2);
+        let old_state =
+            self.begin_write(index, start_lba, sector_count, transaction.mutations_mut())?;
         match self
             .inner
             .write_vectored(buffers, self.inner_lba(start_lba), fua)
@@ -1551,18 +1618,19 @@ impl ZoneEmulationDisk {
         {
             Ok(()) => {
                 if let Err(err) = self.make_data_durable(fua).await {
-                    self.rollback_mutations(&mutations);
+                    transaction.rollback();
                     return Err(err);
                 }
                 self.complete_write(zone, old_state, sector_count);
-                if let Err(err) = self.persist_metadata(&mutations).await {
-                    self.rollback_mutations(&mutations);
+                if let Err(err) = self.persist_metadata(&mut transaction).await {
+                    transaction.rollback();
                     return Err(err);
                 }
+                transaction.commit();
                 Ok(())
             }
             Err(err) => {
-                self.rollback_mutations(&mutations);
+                transaction.rollback();
                 Err(err)
             }
         }
@@ -1629,8 +1697,9 @@ impl ZoneEmulationDisk {
         let _mutation_guard = self.mutation_lock.lock().await;
         let _guard = zone.lock_io().await;
         self.check_metadata_health()?;
-        let mut mutations = Vec::with_capacity(2);
-        let old_state = self.begin_write(index, start_lba, sector_count, &mut mutations)?;
+        let mut transaction = ZoneMutationTransaction::new(self, 2);
+        let old_state =
+            self.begin_write(index, start_lba, sector_count, transaction.mutations_mut())?;
         let end_lba = start_lba + sector_count;
         for lba in start_lba..end_lba {
             if let Err(err) = self
@@ -1638,19 +1707,20 @@ impl ZoneEmulationDisk {
                 .write_vectored(buffer, self.inner_lba(lba), fua)
                 .await
             {
-                self.rollback_mutations(&mutations);
+                transaction.rollback();
                 return Err(err);
             }
         }
         if let Err(err) = self.make_data_durable(fua).await {
-            self.rollback_mutations(&mutations);
+            transaction.rollback();
             return Err(err);
         }
         self.complete_write(zone, old_state, sector_count);
-        if let Err(err) = self.persist_metadata(&mutations).await {
-            self.rollback_mutations(&mutations);
+        if let Err(err) = self.persist_metadata(&mut transaction).await {
+            transaction.rollback();
             return Err(err);
         }
+        transaction.commit();
         Ok(())
     }
 
@@ -1898,7 +1968,7 @@ impl ZoneEmulationDisk {
         self.ensure_metadata_loaded().await?;
         let _mutation_guard = self.mutation_lock.lock().await;
         self.check_metadata_health()?;
-        let mut mutations = Vec::new();
+        let mut transaction = ZoneMutationTransaction::new(self, 0);
         let mut changed = false;
         match zone_id {
             None => {
@@ -1920,14 +1990,11 @@ impl ZoneEmulationDisk {
                     .collect::<Vec<_>>();
                 for index in target_indices {
                     match self
-                        .apply_action(index, operation, true, &mut mutations)
+                        .apply_action(index, operation, true, transaction.mutations_mut())
                         .await
                     {
                         Ok(zone_changed) => changed |= zone_changed,
-                        Err(err) => {
-                            self.rollback_mutations(&mutations);
-                            return Err(err);
-                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -1940,24 +2007,22 @@ impl ZoneEmulationDisk {
                     return Err(ZoneError::InvalidOperation.into());
                 }
                 changed = match self
-                    .apply_action(index, operation, false, &mut mutations)
+                    .apply_action(index, operation, false, transaction.mutations_mut())
                     .await
                 {
                     Ok(changed) => changed,
-                    Err(err) => {
-                        self.rollback_mutations(&mutations);
-                        return Err(err);
-                    }
+                    Err(err) => return Err(err),
                 };
             }
         }
         if changed {
-            if let Err(err) = self.persist_metadata(&mutations).await {
-                self.rollback_mutations(&mutations);
+            if let Err(err) = self.persist_metadata(&mut transaction).await {
+                transaction.rollback();
                 return Err(err);
             }
         }
 
+        transaction.commit();
         Ok(())
     }
 
