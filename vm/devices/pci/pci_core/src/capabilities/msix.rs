@@ -182,19 +182,20 @@ impl MsiInterrupt {
 
     pub fn enable(&self, address: u64, data: u32, set_pending: bool) {
         let mut state = self.0.lock();
-        state.pending |= set_pending;
+        let pending = std::mem::take(&mut state.pending) || set_pending;
         state.address = address;
         state.data = data;
         state.enabled = true;
 
-        // Program the kernel route if present.
         if let Some(route) = &state.route {
+            // An irqfd replays its pending event on enable. Put the software
+            // latch on that same event so both masked sources deliver one MSI.
+            if pending {
+                route.event().signal();
+            }
             state.enable_route(route);
-        }
-
-        if state.pending {
+        } else if pending {
             state.signal_msi();
-            state.pending = false;
         }
     }
 
@@ -559,15 +560,16 @@ mod save_restore {
         type SavedState = state::SavedState;
 
         fn save(&mut self) -> Result<Self::SavedState, SaveError> {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             let enabled = state.enabled;
             let saved_state = state::SavedState {
                 enabled,
                 vectors: {
                     state
                         .vectors
-                        .iter()
+                        .iter_mut()
                         .map(|vec| {
+                            vec.check_is_pending(enabled);
                             let EntryState {
                                 address,
                                 data,
@@ -601,6 +603,8 @@ mod save_restore {
 
             state.enabled = enabled;
             for (new_vec, vec) in vectors.into_iter().zip(state.vectors.iter_mut()) {
+                vec.msi.disable();
+                vec.msi.drain_pending();
                 vec.state = EntryState {
                     address: new_vec.address,
                     data: new_vec.data,
@@ -608,7 +612,9 @@ mod save_restore {
                     is_pending: new_vec.is_pending,
                 };
                 if vec.is_enabled(enabled) {
-                    vec.msi.enable(vec.state.address, vec.state.data, false);
+                    vec.msi
+                        .enable(vec.state.address, vec.state.data, vec.state.is_pending);
+                    vec.state.is_pending = false;
                 }
             }
 
@@ -621,9 +627,11 @@ mod save_restore {
 mod tests {
     use super::*;
     use crate::msi::MsiConnection;
+    use crate::msi::SignalMsi;
     use crate::test_helpers::TestPciInterruptController;
     use crate::test_helpers::read_cap_u32;
     use crate::test_helpers::write_cap_u32;
+    use test_with_tracing::test;
     use vmcore::save_restore::ProtobufSaveRestore;
 
     #[test]
@@ -713,12 +721,11 @@ mod tests {
         for global_enabled in [false, true] {
             for use_irqfd in [false, true] {
                 let msi_conn = MsiConnection::new();
+                let controller = TestPciInterruptController::new();
                 if use_irqfd {
-                    let (irqfd, _) = mock_irqfd(1);
-                    msi_conn.connect_irqfd(irqfd);
+                    connect_mock_irqfd(&msi_conn, &controller, 2);
                 }
                 let (mut msix, mut cap) = MsixEmulator::new(2, 1, &msi_conn.target());
-                let controller = TestPciInterruptController::new();
                 msi_conn.connect(controller.signal_msi());
                 write_cap_u32(&mut cap, 0, u32::from(global_enabled) << 31);
                 msix.write_u32(0, 0xfee00000);
@@ -732,6 +739,9 @@ mod tests {
                 let saved = cap.save().unwrap();
                 let (mut restored, mut restored_cap) = MsixEmulator::new(2, 1, &msi_conn.target());
                 restored_cap.restore(saved).unwrap();
+                if use_irqfd {
+                    restored.interrupt(0).unwrap().event().unwrap();
+                }
                 assert_eq!(controller.get_next_interrupt(), None);
                 assert_eq!(restored.read_u32(16), 1);
 
@@ -749,6 +759,77 @@ mod tests {
                 assert_eq!(controller.get_next_interrupt(), None);
             }
         }
+    }
+
+    #[test]
+    fn msix_save_preserves_runtime_masked_pending() {
+        for global_enabled in [false, true] {
+            let connection = MsiConnection::new();
+            let controller = TestPciInterruptController::new();
+            connection.connect(controller.signal_msi());
+            let (mut source, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+            write_cap_u32(&mut cap, 0, u32::from(global_enabled) << 31);
+            source.write_u32(0, 0xfee00000);
+            source.write_u32(8, 0x42);
+            source.write_u32(12, u32::from(global_enabled));
+            source.interrupt(0).unwrap().deliver();
+            assert_eq!(controller.get_next_interrupt(), None);
+
+            let saved = cap.save().unwrap();
+            let (mut restored, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+            cap.restore(saved).unwrap();
+            assert_eq!(restored.read_u32(16), 1);
+            if global_enabled {
+                restored.write_u32(12, 0);
+            } else {
+                write_cap_u32(&mut cap, 0, 0x80000000);
+            }
+            assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x42)));
+            assert_eq!(controller.get_next_interrupt(), None);
+            assert_eq!(restored.read_u32(16), 0);
+        }
+    }
+
+    #[test]
+    fn msix_restore_discards_newer_pending() {
+        let connection = MsiConnection::new();
+        let controller = TestPciInterruptController::new();
+        connection.connect(controller.signal_msi());
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        msix.write_u32(0, 0xfee00000);
+        msix.write_u32(8, 0x42);
+        let saved = cap.save().unwrap();
+        let interrupt = msix.interrupt(0).unwrap();
+        interrupt.deliver();
+
+        cap.restore(saved).unwrap();
+        msix.write_u32(12, 0);
+        assert_eq!(controller.get_next_interrupt(), None);
+        assert_eq!(msix.read_u32(16), 0);
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x42)));
+    }
+
+    #[test]
+    fn msix_restore_disables_newer_delivery() {
+        let connection = MsiConnection::new();
+        let controller = TestPciInterruptController::new();
+        connection.connect(controller.signal_msi());
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &connection.target());
+        let saved = cap.save().unwrap();
+        write_cap_u32(&mut cap, 0, 0x80000000);
+        msix.write_u32(0, 0xfee00000);
+        msix.write_u32(8, 0x42);
+        msix.write_u32(12, 0);
+        let interrupt = msix.interrupt(0).unwrap();
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), Some((0xfee00000, 0x42)));
+
+        cap.restore(saved).unwrap();
+        interrupt.deliver();
+        assert_eq!(controller.get_next_interrupt(), None);
+        assert_eq!(msix.read_u32(16), 1);
     }
 
     #[test]
@@ -783,10 +864,11 @@ mod tests {
         ClearMsi,
     }
 
-    /// Mock IrqFdRoute implementation that records calls.
+    /// Records route programming and delivers a pending event when armed.
     struct MockIrqFdRoute {
         event: Event,
         calls: Arc<Mutex<Vec<RouteCall>>>,
+        target: Arc<dyn SignalMsi>,
     }
 
     impl vmcore::irqfd::IrqFdRoute for MockIrqFdRoute {
@@ -794,8 +876,11 @@ mod tests {
             &self.event
         }
 
-        fn enable(&self, address: u64, data: u32, _devid: Option<u32>) {
+        fn enable(&self, address: u64, data: u32, devid: Option<u32>) {
             self.calls.lock().push(RouteCall::SetMsi { address, data });
+            if self.event.try_wait() {
+                self.target.signal_msi(devid, address, data);
+            }
         }
 
         fn disable(&self) {
@@ -803,23 +888,14 @@ mod tests {
         }
     }
 
-    /// Build a mock IrqFd and shared call logs.
-    fn mock_irqfd(
+    fn connect_mock_irqfd(
+        conn: &MsiConnection,
+        controller: &TestPciInterruptController,
         count: usize,
-    ) -> (
-        Arc<dyn vmcore::irqfd::IrqFd>,
-        Vec<Arc<Mutex<Vec<RouteCall>>>>,
-    ) {
-        let mut call_logs = Vec::new();
-        let route_params = Arc::new(Mutex::new(Vec::new()));
-        for _ in 0..count {
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            call_logs.push(calls.clone());
-            route_params.lock().push(calls);
-        }
-
+    ) -> Vec<Arc<Mutex<Vec<RouteCall>>>> {
         struct MockIrqFd {
             routes: Mutex<Vec<Arc<Mutex<Vec<RouteCall>>>>>,
+            target: Arc<dyn SignalMsi>,
         }
         impl vmcore::irqfd::IrqFd for MockIrqFd {
             fn new_irqfd_route(&self) -> anyhow::Result<Box<dyn vmcore::irqfd::IrqFdRoute>> {
@@ -827,24 +903,78 @@ mod tests {
                 Ok(Box::new(MockIrqFdRoute {
                     event: Event::new(),
                     calls,
+                    target: self.target.clone(),
                 }))
             }
         }
 
-        (
-            Arc::new(MockIrqFd {
-                routes: Mutex::new(call_logs.clone()),
-            }),
-            call_logs,
-        )
+        let call_logs: Vec<_> = (0..count)
+            .map(|_| Arc::new(Mutex::new(Vec::new())))
+            .collect();
+        conn.connect_irqfd(Arc::new(MockIrqFd {
+            routes: Mutex::new(call_logs.clone()),
+            target: controller.signal_msi(),
+        }));
+        call_logs
+    }
+
+    fn check_irqfd_save_resume(global_mask: bool) {
+        let conn = MsiConnection::new();
+        let controller = TestPciInterruptController::new();
+        conn.connect(controller.signal_msi());
+        connect_mock_irqfd(&conn, &controller, 1);
+        let (mut msix, mut cap) = MsixEmulator::new(2, 1, &conn.target());
+        msix.write_u32(0, 0xfee00000);
+        msix.write_u32(8, 0x42);
+        msix.write_u32(12, 0);
+        write_cap_u32(&mut cap, 0, 1 << 31);
+        let event = msix.interrupt(0).unwrap().event().unwrap().clone();
+
+        for (before_save, after_save) in
+            [(true, false), (false, true), (true, true), (false, false)]
+        {
+            if global_mask {
+                write_cap_u32(&mut cap, 0, 0);
+            } else {
+                msix.write_u32(12, 1);
+            }
+            if before_save {
+                event.signal();
+            }
+            // Continue on the same emulator: a save must not split one
+            // vector's masked notifications into two deliveries.
+            let _snapshot = cap.save().unwrap();
+            if after_save {
+                event.signal();
+            }
+            assert_eq!(controller.get_next_interrupt(), None);
+            if global_mask {
+                write_cap_u32(&mut cap, 0, 1 << 31);
+            } else {
+                msix.write_u32(12, 0);
+            }
+            let expected = (before_save || after_save).then_some((0xfee00000, 0x42));
+            assert_eq!(controller.get_next_interrupt(), expected);
+            assert_eq!(controller.get_next_interrupt(), None);
+            assert_eq!(msix.read_u32(16), 0);
+        }
+    }
+
+    #[test]
+    fn irqfd_save_resume_coalesces_on_vector_unmask() {
+        check_irqfd_save_resume(false);
+    }
+
+    #[test]
+    fn irqfd_save_resume_coalesces_on_global_enable() {
+        check_irqfd_save_resume(true);
     }
 
     #[test]
     fn msix_restore_routes() {
         for global_enabled in [false, true] {
-            let (irqfd, calls) = mock_irqfd(2);
             let msi_conn = MsiConnection::new();
-            msi_conn.connect_irqfd(irqfd);
+            let calls = connect_mock_irqfd(&msi_conn, &TestPciInterruptController::new(), 2);
             let (mut msix, mut cap) = MsixEmulator::new(2, 2, &msi_conn.target());
             write_cap_u32(&mut cap, 0, u32::from(global_enabled) << 31);
             for v in 0..2 {
@@ -886,11 +1016,10 @@ mod tests {
 
     #[test]
     fn route_set_msi_on_unmask() {
-        let (irqfd, calls) = mock_irqfd(2);
         let msi_conn = MsiConnection::new();
-        msi_conn.connect_irqfd(irqfd);
         let (mut msix, mut cap) = MsixEmulator::new(2, 2, &msi_conn.target());
         let msi_controller = TestPciInterruptController::new();
+        let calls = connect_mock_irqfd(&msi_conn, &msi_controller, 2);
         msi_conn.connect(msi_controller.signal_msi());
 
         // Trigger lazy irqfd route creation for all vectors.
@@ -928,11 +1057,10 @@ mod tests {
 
     #[test]
     fn route_mask_on_vector_mask() {
-        let (irqfd, calls) = mock_irqfd(2);
         let msi_conn = MsiConnection::new();
-        msi_conn.connect_irqfd(irqfd);
         let (mut msix, mut cap) = MsixEmulator::new(2, 2, &msi_conn.target());
         let msi_controller = TestPciInterruptController::new();
+        let calls = connect_mock_irqfd(&msi_conn, &msi_controller, 2);
         msi_conn.connect(msi_controller.signal_msi());
 
         // Trigger lazy irqfd route creation for all vectors.
@@ -957,11 +1085,10 @@ mod tests {
 
     #[test]
     fn route_global_disable_masks_all() {
-        let (irqfd, calls) = mock_irqfd(2);
         let msi_conn = MsiConnection::new();
-        msi_conn.connect_irqfd(irqfd);
         let (mut msix, mut cap) = MsixEmulator::new(2, 2, &msi_conn.target());
         let msi_controller = TestPciInterruptController::new();
+        let calls = connect_mock_irqfd(&msi_conn, &msi_controller, 2);
         msi_conn.connect(msi_controller.signal_msi());
 
         // Trigger lazy irqfd route creation for all vectors.
@@ -989,11 +1116,10 @@ mod tests {
 
     #[test]
     fn route_consume_pending_on_pba_read() {
-        let (irqfd, _calls) = mock_irqfd(2);
         let msi_conn = MsiConnection::new();
-        msi_conn.connect_irqfd(irqfd);
         let (msix, mut cap) = MsixEmulator::new(2, 2, &msi_conn.target());
         let msi_controller = TestPciInterruptController::new();
+        connect_mock_irqfd(&msi_conn, &msi_controller, 2);
         msi_conn.connect(msi_controller.signal_msi());
 
         // Trigger lazy irqfd route creation for all vectors.
@@ -1016,11 +1142,10 @@ mod tests {
 
     #[test]
     fn route_set_msi_on_addr_data_change_while_unmasked() {
-        let (irqfd, calls) = mock_irqfd(1);
         let msi_conn = MsiConnection::new();
-        msi_conn.connect_irqfd(irqfd);
         let (mut msix, mut cap) = MsixEmulator::new(2, 1, &msi_conn.target());
         let msi_controller = TestPciInterruptController::new();
+        let calls = connect_mock_irqfd(&msi_conn, &msi_controller, 1);
         msi_conn.connect(msi_controller.signal_msi());
 
         // Trigger lazy irqfd route creation.

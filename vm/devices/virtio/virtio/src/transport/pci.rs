@@ -237,7 +237,7 @@ impl TransportOps for PciTransport {
 /// Run a virtio device over PCI
 #[derive(InspectMut)]
 pub struct VirtioPciDevice {
-    #[inspect(flatten)]
+    #[inspect(flatten, mut)]
     core: VirtioTransportCore,
     #[inspect(flatten)]
     pci: PciTransport,
@@ -1021,6 +1021,12 @@ mod saved_state {
         }
 
         async fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
+            self.core.check_restore_allowed()?;
+            self.core
+                .device_task
+                .state_mut()
+                .expect("device state exists")
+                .prepare_restore();
             let saved_queue_count = state.queues.len();
 
             // Restore the PCI config space (BARs, command register, etc.) so
@@ -1036,7 +1042,7 @@ mod saved_state {
             // life of the VM and every queue kick takes an MMIO exit instead of
             // the registered doorbell. Nothing in `restore_common` reads the
             // interrupt state restored below.
-            // Queue the restored shared-memory address before restoring the
+            // Apply the restored shared-memory address before restoring the
             // accepted features and rebasing the device config revision.
             self.update_config_space(|config| SaveRestore::restore(config, state.cfg_space))?;
 

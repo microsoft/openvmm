@@ -206,6 +206,8 @@ impl PetriVmmBackend for OpenVmmPetriBackend {
 /// multiple worker processes.
 pub struct OpenVmmRelaunchConfig {
     builder: crate::PetriVmBuilder<OpenVmmPetriBackend>,
+    modify_vmm_config:
+        Option<Box<dyn Fn(PetriVmConfigOpenVmm) -> PetriVmConfigOpenVmm + Send + Sync>>,
     /// Holds the disk write files shared by all launched workers.
     _diff_dir: tempfile::TempDir,
     /// Bounds the entire recipe, including time between worker launches.
@@ -271,6 +273,7 @@ impl crate::PetriVmBuilder<OpenVmmPetriBackend> {
             Self::start_watchdog_timer(&builder.resources.driver, builder.watchdog_timeout);
         Ok(OpenVmmRelaunchConfig {
             builder,
+            modify_vmm_config: None,
             _diff_dir: diff_dir,
             _watchdog_task: watchdog_task,
         })
@@ -278,18 +281,40 @@ impl crate::PetriVmBuilder<OpenVmmPetriBackend> {
 }
 
 impl OpenVmmRelaunchConfig {
+    /// Customize every worker with a reusable callback that creates fresh
+    /// backend resources on each invocation. Configure shared differencing
+    /// disks on the builder before preparing the relaunch configuration.
+    pub fn modify_backend(
+        mut self,
+        modify: impl Fn(PetriVmConfigOpenVmm) -> PetriVmConfigOpenVmm + Send + Sync + 'static,
+    ) -> Self {
+        let previous = self.modify_vmm_config.take();
+        self.modify_vmm_config = Some(Box::new(move |config| {
+            let config = match &previous {
+                Some(previous) => previous(config),
+                None => config,
+            };
+            modify(config)
+        }));
+        self
+    }
+
     async fn config(
         &self,
         memory_backing_file: impl Into<PathBuf>,
     ) -> anyhow::Result<PetriVmConfigOpenVmm> {
-        Ok(PetriVmConfigOpenVmm::new(
+        let config = PetriVmConfigOpenVmm::new(
             &self.builder.backend.openvmm_path,
             self.builder.config.clone(),
             &self.builder.resources,
             &self.builder.properties(),
         )
-        .await?
-        .with_memory_backing_file(memory_backing_file))
+        .await?;
+        let config = match &self.modify_vmm_config {
+            Some(modify) => modify(config),
+            None => config,
+        };
+        Ok(config.with_memory_backing_file(memory_backing_file))
     }
 
     /// Launch a new worker using this VM recipe and file-backed guest memory.

@@ -9,7 +9,10 @@
 //! are present.
 
 use guestmem::GuestMemory;
+use pal_async::driver::Driver;
+use pal_async::wait::PolledWait;
 use pal_event::Event;
+use std::task::{Context, Poll};
 use virtio::QueueResources;
 use virtio::queue::QueueParams;
 use virtio::queue::QueueState;
@@ -23,7 +26,8 @@ pub struct QueueSetup {
     addrs: Option<QueueAddrs>,
     /// Kick eventfd from SET_VRING_KICK.
     kick: Option<Event>,
-    /// Call interrupt from SET_VRING_CALL.
+    kick_wait: Option<PolledWait<Event>>,
+    /// `None` until SET_VRING_CALL; explicit NOFD installs a null interrupt.
     call: Option<Interrupt>,
     /// Raw value from SET_VRING_BASE.
     ///
@@ -35,6 +39,9 @@ pub struct QueueSetup {
     started: bool,
     /// Whether the device's queue worker is currently active.
     active: bool,
+    pub enabled: bool,
+    /// The data plane has seen its first kick since GET_VRING_BASE.
+    kicked: bool,
     /// Queue state saved when the queue was stopped via
     /// SET_VRING_ENABLE(0). GET_VRING_BASE returns this if the queue
     /// has already been stopped.
@@ -54,10 +61,13 @@ impl QueueSetup {
             size: None,
             addrs: None,
             kick: None,
+            kick_wait: None,
             call: None,
             base: 0,
             started: false,
             active: false,
+            enabled: false,
+            kicked: false,
             saved_state: None,
         }
     }
@@ -90,6 +100,47 @@ impl QueueSetup {
     /// Stop the protocol vring (from GET_VRING_BASE).
     pub fn set_stopped(&mut self) {
         self.started = false;
+        self.kicked = false;
+    }
+
+    pub fn watch_kick(&mut self, driver: &(impl Driver + ?Sized)) -> std::io::Result<()> {
+        self.kick_wait = self
+            .kick
+            .as_ref()
+            .map(|event| PolledWait::new(driver, event.clone()))
+            .transpose()?;
+        Ok(())
+    }
+
+    pub fn poll_start(
+        &mut self,
+        cx: &mut Context<'_>,
+        process_disabled: bool,
+    ) -> Poll<std::io::Result<()>> {
+        if self.active {
+            return Poll::Pending;
+        }
+        if !self.kicked {
+            let Some(wait) = &mut self.kick_wait else {
+                return Poll::Pending;
+            };
+            std::task::ready!(wait.poll_wait(cx))?;
+            self.kicked = true;
+        }
+        if (self.enabled || process_disabled) && self.ready_after_kick() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    pub fn ready_after_kick(&self) -> bool {
+        !self.active
+            && self.kicked
+            && self.size.is_some()
+            && self.addrs.is_some()
+            && self.kick.is_some()
+            && self.call.is_some()
     }
 
     /// Store the call interrupt (from SET_VRING_CALL).
@@ -103,6 +154,19 @@ impl QueueSetup {
     /// For packed ring, bits 0-15 = avail state, bits 16-31 = used state.
     pub fn set_base(&mut self, base: u32) {
         self.base = base;
+        self.saved_state = None;
+    }
+
+    pub fn base(&self) -> u32 {
+        self.base
+    }
+
+    pub fn stop(&mut self) {
+        self.set_stopped();
+        self.set_inactive();
+        self.kick_wait = None;
+        self.kick = None;
+        self.call = None;
     }
 
     /// Whether the device's queue worker is currently active.
@@ -125,17 +189,17 @@ impl QueueSetup {
     pub fn set_inactive_with_state(&mut self, state: QueueState) {
         self.active = false;
         self.saved_state = Some(state);
+        self.base = state.avail_index as u32 | ((state.used_index as u32) << 16);
     }
 
     /// Take the saved queue state (from a prior SET_VRING_ENABLE(0)).
-    pub fn take_saved_state(&mut self) -> Option<QueueState> {
-        self.saved_state.take()
+    pub fn saved_state(&self) -> Option<QueueState> {
+        self.saved_state
     }
 
     /// Try to build `QueueResources` for activation.
     ///
-    /// Returns `Some((resources, raw_base))` if size, addrs, and kick are all set.
-    /// If call was not set, uses `Interrupt::null()`.
+    /// Returns `Some((resources, raw_base))` if size, addrs, kick, and call are all set.
     ///
     /// The caller must split `raw_base` into `QueueState` based on the
     /// negotiated features (split vs packed ring).
@@ -146,8 +210,7 @@ impl QueueSetup {
         let size = self.size?;
         let addrs = self.addrs.as_ref()?;
         let kick = self.kick.as_ref()?.clone();
-
-        let notify = self.call.clone().unwrap_or_else(Interrupt::null);
+        let notify = self.call.clone()?;
 
         let resources = QueueResources {
             params: QueueParams {
@@ -170,10 +233,13 @@ impl QueueSetup {
         self.size = None;
         self.addrs = None;
         self.kick = None;
+        self.kick_wait = None;
         self.call = None;
         self.base = 0;
         self.started = false;
         self.active = false;
+        self.enabled = false;
+        self.kicked = false;
         self.saved_state = None;
     }
 }
@@ -219,15 +285,69 @@ mod tests {
     }
 
     #[test]
-    fn activate_without_call_uses_null_interrupt() {
+    fn activation_distinguishes_missing_call_from_explicit_nofd() {
         let mut q = QueueSetup::new();
         q.set_num(128);
         q.set_addr(0x1000, 0x2000, 0x3000);
         q.set_kick(Some(Event::new()));
-        // No set_call.
 
-        let (resources, _raw_base) = q.try_activate(test_mem()).unwrap();
-        assert_eq!(resources.params.size, 128);
+        assert!(q.try_activate(test_mem()).is_none());
+        q.set_call(Interrupt::null());
+        assert!(q.try_activate(test_mem()).is_some());
+    }
+
+    #[pal_async::async_test]
+    async fn early_kick_waits_for_call_and_delivers_completion(driver: pal_async::DefaultDriver) {
+        use std::future::poll_fn;
+        use virtio::VirtioQueue;
+        use virtio::spec::VirtioDeviceFeatures;
+        use virtio::spec::queue::DescriptorFlags;
+        use virtio::test_helpers::{make_available, read_used, write_descriptor};
+
+        let mem = GuestMemory::allocate(0x4000);
+        let mut q = QueueSetup::new();
+        q.set_num(8);
+        q.set_addr(0, 0x1000, 0x2000);
+        q.enabled = true;
+        write_descriptor(&mem, 0, 3, 0x3000, 16, DescriptorFlags::new(), 0);
+        make_available(&mem, 0x1000, 8, 3, &mut 0);
+
+        let kick = Event::new();
+        kick.signal();
+        q.set_kick(Some(kick));
+        q.watch_kick(&driver).unwrap();
+        poll_fn(|cx| {
+            assert!(q.poll_start(cx, false).is_pending(), "started before CALL");
+            if q.kicked {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+
+        // The first kick has been consumed. Installing CALL must be enough.
+        let call = Event::new();
+        q.set_call(Interrupt::from_event(call.clone()));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(q.poll_start(&mut cx, false), Poll::Ready(Ok(()))));
+        let (resources, _) = q.try_activate(mem.clone()).unwrap();
+        let mut queue = VirtioQueue::new(
+            VirtioDeviceFeatures::new(),
+            resources.params,
+            resources.guest_memory,
+            resources.notify,
+            PolledWait::new(&driver, resources.event).unwrap(),
+            None,
+        )
+        .unwrap();
+        let work = queue.try_next().unwrap().unwrap();
+        queue.complete(work, 0);
+        assert_eq!(read_used(&mem, 0x2000, 8, &mut 0), Some((3, 0)));
+        assert!(
+            call.try_wait(),
+            "completion did not signal the installed CALL"
+        );
     }
 
     #[test]
