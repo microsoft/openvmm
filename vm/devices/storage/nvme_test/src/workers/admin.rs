@@ -494,9 +494,8 @@ impl AdminHandler {
             // command or the completed sq deletion.
             poll_fn(|cx| state.admin_cq.poll_ready(cx)).await?;
 
-            if !state.pending_async_events.is_empty() {
-                if let Some(command) = state.asynchronous_event_requests.pop() {
-                    let (dw0, confirm) = state.pending_async_events.pop_front().unwrap();
+            if let Some(&(dw0, _)) = state.pending_async_events.front() {
+                if let Some(&command) = state.asynchronous_event_requests.last() {
                     let completion = spec::Completion {
                         dw0,
                         dw1: 0,
@@ -505,12 +504,18 @@ impl AdminHandler {
                         cid: command.cdw0.cid(),
                         status: spec::CompletionStatus::new(),
                     };
+                    // A fault may delay the completion, and the worker may be
+                    // stopped meanwhile (for example, to add a namespace).
+                    // Only consume the event and the request once the fault
+                    // is applied, so that the delivery is retried instead.
+                    let completion = self
+                        .apply_completion_queue_fault(&command, &completion)
+                        .await;
+                    state.asynchronous_event_requests.pop();
+                    let (_, confirm) = state.pending_async_events.pop_front().unwrap();
                     // If a fault drops the completion, drop the confirmation
                     // too, so that the test sees the event was not delivered.
-                    if let Some(completion) = self
-                        .apply_completion_queue_fault(&command, &completion)
-                        .await
-                    {
+                    if let Some(completion) = completion {
                         let posted = state.admin_cq.write(completion)?;
                         assert!(posted, "{ADMIN_CQ_SLOT_RESERVED}");
                         confirm.complete(());
