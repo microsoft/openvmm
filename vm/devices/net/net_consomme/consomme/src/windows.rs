@@ -124,6 +124,43 @@ pub fn set_udp_gso_size(socket: &UdpSocket, size: u16) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Disables `WSAECONNRESET` errors on `recv_from` caused by ICMP Port
+/// Unreachable responses to prior `send_to` calls.
+pub fn disable_udp_connreset(socket: &UdpSocket) -> std::io::Result<()> {
+    let enable: u32 = 0;
+    let mut bytes_returned = 0;
+    // SAFETY: Calling WSAIoctl with SIO_UDP_CONNRESET and a valid BOOL input
+    // buffer per MSDN documentation.
+    let ret = unsafe {
+        WinSock::WSAIoctl(
+            socket.as_raw_socket() as WinSock::SOCKET,
+            WinSock::SIO_UDP_CONNRESET,
+            std::ptr::from_ref(&enable).cast::<core::ffi::c_void>(),
+            size_of::<u32>() as u32,
+            null_mut(),
+            0,
+            &mut bytes_returned,
+            null_mut(),
+            None,
+        )
+    };
+    if ret == WinSock::SOCKET_ERROR {
+        return Err(std::io::Error::from_raw_os_error(
+            // SAFETY: WSAGetLastError is safe to call after a socket error.
+            unsafe { WinSock::WSAGetLastError() },
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` for per-datagram receive errors that do not invalidate the socket.
+pub fn is_transient_udp_recv_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
+    ) || err.raw_os_error() == Some(WinSock::WSAEMSGSIZE)
+}
+
 /// Send `data` to `dst` via `socket`.
 pub fn send_to(
     socket: &UdpSocket,
