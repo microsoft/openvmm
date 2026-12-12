@@ -46,6 +46,9 @@ pub enum IoQueueFaultBehavior {
     /// Delay. Note: This delay is not asynchronously applied. i.e. Subsequent
     /// commands will be processed until the delay is over.
     Delay(Duration),
+    /// Drop a completion after executing the command and notify the test.
+    /// This models a lost completion, not an unexecuted command.
+    Drop(mesh::Sender<()>),
 }
 
 /// Supported fault behaviour for PCI faults
@@ -58,6 +61,32 @@ pub enum PciFaultBehavior {
     Default,
     /// Verify that the fault was triggered.
     Verify(Option<OneshotSender<()>>),
+}
+
+/// A test request to raise an asynchronous event.
+#[derive(MeshPayload)]
+pub enum AsyncEventFault {
+    /// Input: the Asynchronous Event Request completion DW0, Output: empty
+    /// confirmation, sent once the event has been posted to the completion
+    /// queue (which waits for an Asynchronous Event Request to be pending).
+    /// If a completion queue fault drops the event, the confirmation is
+    /// dropped too.
+    Raise(Rpc<u32, ()>),
+}
+
+/// A fault configuration to raise asynchronous events on demand, with any
+/// event type and information.
+#[derive(MeshPayload)]
+pub struct AsyncEventFaultConfig {
+    /// Receiver for asynchronous events to raise.
+    pub recv_async_event: mesh::Receiver<AsyncEventFault>,
+}
+
+impl AsyncEventFaultConfig {
+    /// Creates a new configuration that raises events sent to `recv_async_event`.
+    pub fn new(recv_async_event: mesh::Receiver<AsyncEventFault>) -> Self {
+        Self { recv_async_event }
+    }
 }
 
 /// A notification to the test confirming namespace change processing.
@@ -424,6 +453,8 @@ pub struct FaultConfiguration {
     pub pci_fault: Option<PciFaultConfig>,
     /// Fault for test triggered namespace change notifications
     pub namespace_fault: NamespaceFaultConfig,
+    /// Fault for test triggered asynchronous events
+    pub async_event_fault: AsyncEventFaultConfig,
     /// Fault to apply to all IO queues
     pub io_fault: Arc<IoQueueFaultConfig>,
     /// Fault to apply to the Hardware Configuration
@@ -441,6 +472,7 @@ impl FaultConfiguration {
             admin_fault: AdminQueueFaultConfig::new(),
             pci_fault: Some(PciFaultConfig::new()),
             namespace_fault: NamespaceFaultConfig::new(mesh::channel().1),
+            async_event_fault: AsyncEventFaultConfig::new(mesh::channel().1),
             io_fault: Arc::new(IoQueueFaultConfig::new(fault_active)),
             hardware_config_fault: None,
         }
@@ -467,6 +499,12 @@ impl FaultConfiguration {
     /// Add a namespace fault configuration to the fault configuration
     pub fn with_namespace_fault(mut self, namespace_fault: NamespaceFaultConfig) -> Self {
         self.namespace_fault = namespace_fault;
+        self
+    }
+
+    /// Add an asynchronous event fault configuration to the fault configuration
+    pub fn with_async_event_fault(mut self, async_event_fault: AsyncEventFaultConfig) -> Self {
+        self.async_event_fault = async_event_fault;
         self
     }
 

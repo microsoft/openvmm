@@ -24,8 +24,11 @@ use disklayer_ram::ram_disk;
 use guestmem::GuestMemory;
 use guid::Guid;
 use mesh::CellUpdater;
+use mesh::rpc::RpcSend;
 use nvme_resources::fault::AdminQueueFaultBehavior;
 use nvme_resources::fault::AdminQueueFaultConfig;
+use nvme_resources::fault::AsyncEventFault;
+use nvme_resources::fault::AsyncEventFaultConfig;
 use nvme_resources::fault::FaultConfiguration;
 use nvme_spec::Command;
 use nvme_spec::Completion;
@@ -411,6 +414,126 @@ async fn test_send_identify_with_sq_fault(driver: DefaultDriver) {
 
     assert_eq!(cqe.status.status(), spec::Status::SUCCESS.0);
     assert_eq!(cqe.cid, 10); // The CID should have been overwritten by the fault.
+}
+
+/// An event raised through the asynchronous event fault completes a pending
+/// Asynchronous Event Request with the given DW0, and is confirmed to the test
+/// only once posted. An event whose completion a fault drops is not confirmed.
+#[async_test]
+async fn test_async_event_fault(driver: DefaultDriver) {
+    let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
+    let asq = PrpRange::new(vec![0x1000], 0, PAGE_SIZE64).unwrap();
+    let gm = test_memory();
+    let int_controller = TestPciInterruptController::new();
+    let mut fault_active = CellUpdater::new(true);
+    let (events, recv_events) = mesh::channel();
+    let fault_configuration = FaultConfiguration::new(fault_active.cell())
+        .with_admin_queue_fault(
+            AdminQueueFaultConfig::new().with_completion_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(spec::AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0)
+                    .build(),
+                AdminQueueFaultBehavior::Drop,
+            ),
+        )
+        .with_async_event_fault(AsyncEventFaultConfig::new(recv_events));
+    let mut nvmec = instantiate_and_build_admin_queue(
+        &acq,
+        64,
+        &asq,
+        64,
+        true,
+        Some(&int_controller),
+        driver.clone(),
+        &gm,
+        fault_configuration,
+    )
+    .await;
+
+    let mut aer = Command::new_zeroed();
+    aer.cdw0
+        .set_opcode(spec::AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0);
+
+    // The first event's completion is dropped, so it is not confirmed.
+    aer.cdw0.set_cid(1);
+    write_command_to_queue(&gm, &asq, 0, &aer);
+    nvmec.write_bar0(0x1000, 1u32.as_bytes()).unwrap();
+    let dropped = events.call(AsyncEventFault::Raise, 0x10300).await;
+    assert!(dropped.is_err(), "dropped event was confirmed");
+    assert!(int_controller.get_next_interrupt().is_none());
+
+    // The second event is posted, as the first completion in the queue.
+    fault_active.set(false).await;
+    aer.cdw0.set_cid(2);
+    write_command_to_queue(&gm, &asq, 1, &aer);
+    nvmec.write_bar0(0x1000, 2u32.as_bytes()).unwrap();
+    events
+        .call(AsyncEventFault::Raise, 0x20400)
+        .await
+        .expect("posted event is confirmed");
+    wait_for_msi(driver, &int_controller, 1000, 0xfeed0000, 0x1111).await;
+    let cqe = read_completion_from_queue(&gm, &acq, 0);
+    assert_eq!(cqe.cid, 2);
+    assert_eq!(cqe.dw0, 0x20400);
+    assert_eq!(cqe.status.status(), spec::Status::SUCCESS.0);
+}
+
+/// An event whose delivery is interrupted, because the admin worker is
+/// stopped while a fault delays the completion (here, to add a namespace), is
+/// delivered once the worker runs again rather than lost.
+#[async_test]
+async fn test_async_event_survives_admin_worker_stop(driver: DefaultDriver) {
+    let acq = PrpRange::new(vec![0], 0, PAGE_SIZE64).unwrap();
+    let asq = PrpRange::new(vec![0x1000], 0, PAGE_SIZE64).unwrap();
+    let gm = test_memory();
+    let int_controller = TestPciInterruptController::new();
+    let (events, recv_events) = mesh::channel();
+    let fault_configuration = FaultConfiguration::new(CellUpdater::new(true).cell())
+        .with_admin_queue_fault(
+            AdminQueueFaultConfig::new().with_completion_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(spec::AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0)
+                    .build(),
+                AdminQueueFaultBehavior::Delay(Duration::from_millis(300)),
+            ),
+        )
+        .with_async_event_fault(AsyncEventFaultConfig::new(recv_events));
+    let mut nvmec = instantiate_and_build_admin_queue(
+        &acq,
+        64,
+        &asq,
+        64,
+        true,
+        Some(&int_controller),
+        driver.clone(),
+        &gm,
+        fault_configuration,
+    )
+    .await;
+
+    let mut aer = Command::new_zeroed();
+    aer.cdw0
+        .set_opcode(spec::AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST.0);
+    aer.cdw0.set_cid(1);
+    write_command_to_queue(&gm, &asq, 0, &aer);
+    nvmec.write_bar0(0x1000, 1u32.as_bytes()).unwrap();
+    let raised = events.call(AsyncEventFault::Raise, 0x10300);
+
+    // Stop the admin worker while the completion is delayed.
+    PolledTimer::new(&driver)
+        .sleep(Duration::from_millis(50))
+        .await;
+    nvmec
+        .client()
+        .add_namespace(1, ram_disk(1 << 20, false).unwrap())
+        .await
+        .unwrap();
+
+    raised.await.expect("event was not delivered");
+    wait_for_msi(driver, &int_controller, 1000, 0xfeed0000, 0x1111).await;
+    let cqe = read_completion_from_queue(&gm, &acq, 0);
+    assert_eq!(cqe.cid, 1);
+    assert_eq!(cqe.dw0, 0x10300);
 }
 
 /// Doorbell offset for SQ `qid`. NVMe doorbell stride is 4 bytes and the

@@ -4,6 +4,8 @@
 //! Implementation of an admin or IO queue pair.
 
 use super::spec;
+use crate::driver::ResetReason;
+use crate::driver::ResetRequest;
 use crate::driver::save_restore::AerHandlerSavedState;
 use crate::driver::save_restore::Error;
 use crate::driver::save_restore::PendingCommandSavedState;
@@ -14,7 +16,9 @@ use crate::queues::CompletionQueue;
 use crate::queues::SubmissionQueue;
 use crate::registers::DeviceRegisters;
 use anyhow::Context;
+use futures::FutureExt;
 use futures::StreamExt;
+use futures::future::Either;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
 use guestmem::ranges::PagedRange;
@@ -27,9 +31,12 @@ use nvme_spec::AsynchronousEventRequestDw0;
 use pal_async::driver::SpawnDriver;
 use safeatomic::AtomicSliceOps;
 use slab::Slab;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::num::Wrapping;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
@@ -43,6 +50,7 @@ use user_driver::interrupt::DeviceInterruptSource;
 use user_driver::memory::MemoryBlock;
 use user_driver::memory::PAGE_SIZE;
 use user_driver::memory::PAGE_SIZE64;
+use user_driver::page_allocator::PageAllocationError;
 use user_driver::page_allocator::PageAllocator;
 use user_driver::page_allocator::ScopedPages;
 use zerocopy::FromZeros;
@@ -126,7 +134,19 @@ impl PendingCommands {
             command: *command,
             respond,
             submitted_at: (self.qid == 0).then(Instant::now),
+            replay_count: 0,
+            restored: false,
         });
+    }
+
+    /// Removes the command at `key` without checking a CID. Used on the
+    /// controller reset path, where commands are retired without a CQE.
+    fn remove_by_key(&mut self, key: usize) -> PendingCommand {
+        self.commands.remove(key)
+    }
+
+    fn keys(&self) -> Vec<usize> {
+        self.commands.iter().map(|(key, _)| key).collect()
     }
 
     fn remove(&mut self, cid: u16) -> Rpc<(), spec::Completion> {
@@ -192,6 +212,8 @@ impl PendingCommands {
                             command: state.command,
                             respond: Rpc::detached(()),
                             submitted_at: None,
+                            replay_count: 0,
+                            restored: true,
                         },
                     )
                 })
@@ -531,6 +553,8 @@ impl<A: AerHandler, D: DeviceBacking> QueuePair<A, D> {
                     device_id: device_id.into(),
                     qid,
                     commands_forbidden,
+                    replay: VecDeque::new(),
+                    failed: false,
                 }
             }
         };
@@ -578,6 +602,10 @@ impl<A: AerHandler, D: DeviceBacking> QueuePair<A, D> {
                 send_req,
                 send_cmd,
                 alloc,
+                failed: FailedSignal {
+                    failed: AtomicBool::new(false),
+                    source: DeviceInterruptSource::new(),
+                },
             }),
             mem,
             device_id: device_id.into(),
@@ -609,6 +637,66 @@ impl<A: AerHandler, D: DeviceBacking> QueuePair<A, D> {
 
     pub fn issuer(&self) -> &Arc<Issuer> {
         &self.issuer
+    }
+
+    pub fn qid(&self) -> u16 {
+        self.qid
+    }
+
+    /// Stops the queue handler so that the queue can be manipulated for a
+    /// controller reset. Requests sent to the queue while paused are held.
+    pub async fn pause(&mut self) {
+        self.task.stop().await;
+    }
+
+    /// Resumes the queue handler after [`Self::pause`].
+    pub fn resume(&mut self) {
+        self.task.start();
+    }
+
+    /// Processes completions posted before the controller was disabled. The
+    /// queue must be paused, and the controller must report `CSTS.RDY == 0`.
+    pub fn harvest(&mut self) -> usize {
+        self.task.task_mut().queue_handler.harvest()
+    }
+
+    /// Prepares the paused queue to be recreated on a reset controller. See
+    /// `QueueHandler::prepare_reenable`.
+    pub fn prepare_reenable(&mut self, max_replays: u8) -> ResetQueueStats {
+        let QueueHandlerLoop {
+            queue_handler,
+            recv_cmd,
+            ..
+        } = self.task.task_mut();
+        // Admin commands sent before the reset but not yet accepted by the
+        // queue are retired like those already submitted. Otherwise they
+        // would reach the controller ahead of its bring-up, for example a
+        // Create I/O Queue before Set Features (Number of Queues). Requests
+        // buffered for I/O queues are new I/O, which runs after the reset.
+        //
+        // Take them before completing anything: an issuer may retry a
+        // retired command right away, and the retry must not be retired too.
+        let mut buffered = Vec::new();
+        if self.qid == 0 {
+            while let Ok(cmd) = recv_cmd.try_recv() {
+                buffered.push(cmd);
+            }
+        }
+        let mut stats = queue_handler.prepare_reenable(max_replays);
+        for cmd in buffered {
+            if let Cmd::Command(rpc) = cmd {
+                let (command, respond) = rpc.split();
+                respond.complete(queue_handler.synthesized_completion(command.cdw0.cid()));
+                stats.aborted += 1;
+            }
+        }
+        stats
+    }
+
+    /// Puts the paused queue into the failed state. See `QueueHandler::fail`.
+    pub fn fail(&mut self, complete_pending: bool) -> usize {
+        self.issuer.fail();
+        self.task.task_mut().queue_handler.fail(complete_pending)
     }
 
     pub async fn shutdown(mut self) -> impl Send {
@@ -756,9 +844,67 @@ pub struct Issuer {
     #[inspect(skip)]
     send_req: mesh::Sender<Req>,
     alloc: PageAllocator,
+    #[inspect(skip)]
+    failed: FailedSignal,
+}
+
+/// Signals that a queue has failed, so that requests waiting to allocate
+/// pages fail instead of waiting forever: if the controller did not stop,
+/// outstanding requests keep their pages, since it may still use them.
+struct FailedSignal {
+    failed: AtomicBool,
+    source: DeviceInterruptSource,
+}
+
+impl std::fmt::Debug for FailedSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FailedSignal")
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The error for a request to a failed queue, matching the status of
+/// commands the failed queue completes.
+fn queue_failed_error() -> RequestError {
+    RequestError::Nvme(NvmeError(RESET_ABORT_STATUS))
 }
 
 impl Issuer {
+    fn fail(&self) {
+        self.failed.failed.store(true, Ordering::Release);
+        self.failed.source.signal_uncached();
+    }
+
+    /// Allocates pages from the queue's pool, failing if the queue fails.
+    async fn alloc_bytes(&self, n: usize) -> Result<ScopedPages<'_>, AllocError> {
+        // Once the queue has failed, never allocate: the controller may still
+        // use pages that the allocator considers free, such as those of
+        // commands restored from before servicing, and the caller would write
+        // into them.
+        if self.failed.failed.load(Ordering::Acquire) {
+            return Err(AllocError::QueueFailed);
+        }
+        // Pages are normally available. Only a request that has to wait for
+        // them also waits for the queue to fail, which costs an allocation
+        // and a lock.
+        if let Some(r) = self.alloc.alloc_bytes(n).now_or_never() {
+            return r.map_err(AllocError::TooLarge);
+        }
+        let mut failed = self.failed.source.new_target();
+        // Check after registering the waiter, so that a failure in between
+        // is not missed.
+        if self.failed.failed.load(Ordering::Acquire) {
+            return Err(AllocError::QueueFailed);
+        }
+        let alloc = std::pin::pin!(self.alloc.alloc_bytes(n));
+        let failed = std::pin::pin!(failed.wait());
+        match futures::future::select(alloc, failed).await {
+            Either::Left((r, _)) => r.map_err(AllocError::TooLarge),
+            Either::Right(_) => Err(AllocError::QueueFailed),
+        }
+    }
+
     pub async fn issue_raw(
         &self,
         command: spec::Command,
@@ -817,17 +963,16 @@ impl Issuer {
                     .iter()
                     .map(|&gpn| guest_memory.iova(gpn * PAGE_SIZE64).unwrap()),
             )
-            .await
+            .await?
         } else {
             tracing::debug!(opcode = opcode.0, size = mem.len(), "double buffering");
 
             // Guest memory is not accessible by the device. Double buffer
             // through an allocation.
             let double_buffer_pages = double_buffer_pages.insert(
-                self.alloc
-                    .alloc_bytes(mem.len())
+                self.alloc_bytes(mem.len())
                     .await
-                    .map_err(|_| RequestError::TooLarge)?,
+                    .map_err(AllocError::into_request_error)?,
             );
 
             if opcode.transfer_host_to_controller() {
@@ -841,7 +986,7 @@ impl Issuer {
                 (0..double_buffer_pages.page_count())
                     .map(|i| double_buffer_pages.physical_address(i)),
             )
-            .await
+            .await?
         };
 
         command.dptr = prp.dptr;
@@ -860,7 +1005,7 @@ impl Issuer {
         &self,
         offset: u64,
         mut iovas: impl ExactSizeIterator<Item = u64>,
-    ) -> Prp<'_> {
+    ) -> Result<Prp<'_>, RequestError> {
         let mut prp_pages = None;
         let dptr = match iovas.len() {
             0 => [INVALID_PAGE_ADDR; 2],
@@ -869,11 +1014,11 @@ impl Issuer {
             _ => {
                 let a = iovas.next().unwrap();
                 assert!(iovas.len() <= 4096);
-                let prp = self
-                    .alloc
-                    .alloc_pages(1)
-                    .await
-                    .expect("pool capacity is >= 1 page");
+                let prp = match self.alloc_bytes(PAGE_SIZE).await {
+                    Ok(prp) => prp,
+                    Err(AllocError::QueueFailed) => return Err(queue_failed_error()),
+                    Err(AllocError::TooLarge(_)) => panic!("pool capacity is >= 1 page"),
+                };
 
                 let prp_addr = prp.physical_address(0);
                 let page = prp.page_as_slice(0);
@@ -884,10 +1029,10 @@ impl Issuer {
                 [a + offset, prp_addr]
             }
         };
-        Prp {
+        Ok(Prp {
             dptr,
             _pages: prp_pages,
-        }
+        })
     }
 
     pub async fn issue_neither(
@@ -903,13 +1048,15 @@ impl Issuer {
         mut command: spec::Command,
         data: &[u8],
     ) -> Result<spec::Completion, RequestError> {
-        let mem = self.alloc.alloc_bytes(data.len()).await.map_err(|e| {
-            tracelimit::warn_ratelimited!(
-                requested_pages = e.requested,
-                max_pages = e.max,
-                "Insufficient memory to complete issue in request"
-            );
-            RequestError::TooLarge
+        let mem = self.alloc_bytes(data.len()).await.map_err(|e| {
+            if let AllocError::TooLarge(e) = &e {
+                tracelimit::warn_ratelimited!(
+                    requested_pages = e.requested,
+                    max_pages = e.max,
+                    "Insufficient memory to complete issue in request"
+                );
+            }
+            e.into_request_error()
         })?;
 
         mem.write(data);
@@ -931,18 +1078,20 @@ impl Issuer {
         mut command: spec::Command,
         data: &mut [u8],
     ) -> Result<spec::Completion, RequestError> {
-        let mem = self.alloc.alloc_bytes(data.len()).await.map_err(|e| {
-            tracelimit::warn_ratelimited!(
-                requested_pages = e.requested,
-                max_pages = e.max,
-                "Insufficient memory to complete issue out request"
-            );
-            RequestError::TooLarge
+        let mem = self.alloc_bytes(data.len()).await.map_err(|e| {
+            if let AllocError::TooLarge(e) = &e {
+                tracelimit::warn_ratelimited!(
+                    requested_pages = e.requested,
+                    max_pages = e.max,
+                    "Insufficient memory to complete issue out request"
+                );
+            }
+            e.into_request_error()
         })?;
 
         let prp = self
             .make_prp(0, (0..mem.page_count()).map(|i| mem.physical_address(i)))
-            .await;
+            .await?;
 
         command.dptr = prp.dptr;
         let completion = self.issue_raw(command).await;
@@ -954,6 +1103,20 @@ impl Issuer {
 struct Prp<'a> {
     dptr: [u64; 2],
     _pages: Option<ScopedPages<'a>>,
+}
+
+enum AllocError {
+    TooLarge(PageAllocationError),
+    QueueFailed,
+}
+
+impl AllocError {
+    fn into_request_error(self) -> RequestError {
+        match self {
+            AllocError::TooLarge(_) => RequestError::TooLarge,
+            AllocError::QueueFailed => queue_failed_error(),
+        }
+    }
 }
 
 #[derive(Inspect)]
@@ -977,6 +1140,14 @@ struct PendingCommand {
     /// When the command was submitted to the queue. Used only for the admin queue
     #[inspect(with = "|x| x.map(|submitted_at| submitted_at.elapsed().as_millis() as u64)")]
     submitted_at: Option<Instant>,
+    /// Number of times this command has been resubmitted to the controller
+    /// after a controller reset.
+    replay_count: u8,
+    /// The command was restored from servicing. Its issuer, and the memory
+    /// that its PRPs point to (such as a PRP list or bounce buffer from the
+    /// queue's page allocator), belonged to the previous process, so it is
+    /// never resubmitted after a reset.
+    restored: bool,
 }
 
 /// Diagnostic information about the completion queue state.
@@ -1045,6 +1216,9 @@ pub trait AerHandler: Send + Sync + 'static {
         None
     }
     fn restore(&mut self, _state: &Option<AerHandlerSavedState>) {}
+    /// Forget any outstanding AER after a controller reset, which aborts it
+    /// without a completion. A new AER will be issued once the queue resumes.
+    fn reset_outstanding(&mut self) {}
 }
 
 /// Admin queue AER handler. Ensures a single outstanding AER and persists state
@@ -1057,6 +1231,15 @@ pub struct AdminAerHandler {
     /// When true, no AER commands will be issued. Used for fused keepalive
     /// devices where admin commands must never be issued after initialization.
     disabled: bool,
+    /// Requests a controller reset when the controller reports a Persistent
+    /// Internal Error. This is done here, rather than by the driver's event
+    /// task, so that the reset cannot wait behind an admin command that the
+    /// failed controller never completes.
+    reset_send: Option<mesh::Sender<ResetRequest>>,
+    /// A reset was requested and has not run yet. No AER is issued
+    /// meanwhile, so that the controller cannot request another reset for
+    /// the same failure.
+    reset_pending: bool,
 }
 
 impl AdminAerHandler {
@@ -1067,7 +1250,16 @@ impl AdminAerHandler {
             send_aen: None,
             failed_status: None,
             disabled: false,
+            reset_send: None,
+            reset_pending: false,
         }
+    }
+
+    /// Requests controller resets on `reset_send` for Persistent Internal
+    /// Errors, instead of reporting them as events.
+    pub fn with_reset(mut self, reset_send: mesh::Sender<ResetRequest>) -> Self {
+        self.reset_send = Some(reset_send);
+        self
     }
 
     /// Creates a handler that never issues AER commands. Used for fused
@@ -1079,6 +1271,8 @@ impl AdminAerHandler {
             send_aen: None,
             failed_status: None,
             disabled: true,
+            reset_send: None,
+            reset_pending: false,
         }
     }
 }
@@ -1101,8 +1295,24 @@ impl AerHandler for AdminAerHandler {
                 }
                 return;
             }
-            // Complete the AEN or pend it.
             let aen = AsynchronousEventRequestDw0::from_bits(completion.dw0);
+            if let Some(reset_send) = &self.reset_send
+                && spec::AsynchronousEventType(aen.event_type())
+                    == spec::AsynchronousEventType::ERROR_STATUS
+                && spec::AsynchronousEventInformationErrorStatus(aen.information())
+                    == spec::AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR
+            {
+                tracing::error!(
+                    log_page_identifier = aen.log_page_identifier(),
+                    "persistent internal error reported by controller, resetting controller"
+                );
+                reset_send.send(Rpc::detached(ResetReason::AsyncEvent {
+                    dw0: completion.dw0,
+                }));
+                self.reset_pending = true;
+                return;
+            }
+            // Complete the AEN or pend it.
             if let Some(send_aen) = self.send_aen.take() {
                 send_aen.complete(Ok(aen));
             } else {
@@ -1125,7 +1335,10 @@ impl AerHandler for AdminAerHandler {
     }
 
     fn poll_send_aer(&self) -> bool {
-        !self.disabled && self.await_aen_cid.is_none() && self.failed_status.is_none()
+        !self.disabled
+            && !self.reset_pending
+            && self.await_aen_cid.is_none()
+            && self.failed_status.is_none()
     }
 
     fn update_awaiting_cid(&mut self, cid: u16) {
@@ -1139,6 +1352,8 @@ impl AerHandler for AdminAerHandler {
         Some(AerHandlerSavedState {
             last_aen: self.last_aen.map(AsynchronousEventRequestDw0::into_bits), // Save as u32
             await_aen_cid: self.await_aen_cid,
+            // A reset requested during save is not run by the saving driver.
+            reset_pending: self.reset_pending,
         })
     }
 
@@ -1147,10 +1362,25 @@ impl AerHandler for AdminAerHandler {
             let AerHandlerSavedState {
                 last_aen,
                 await_aen_cid,
+                reset_pending,
             } = state;
             self.last_aen = last_aen.map(AsynchronousEventRequestDw0::from_bits); // Restore from u32
             self.await_aen_cid = *await_aen_cid;
+            if *reset_pending && let Some(reset_send) = &self.reset_send {
+                tracing::warn!("requesting controller reset that was pending at save");
+                reset_send.send(Rpc::detached(ResetReason::Restore));
+                self.reset_pending = true;
+            }
         }
+    }
+
+    fn reset_outstanding(&mut self) {
+        // Keep `last_aen` and `send_aen` (the driver waiting for the next
+        // event). Clear the failure and pending reset state so that AERs are
+        // re-armed after the reset.
+        self.await_aen_cid = None;
+        self.failed_status = None;
+        self.reset_pending = false;
     }
 }
 
@@ -1185,6 +1415,13 @@ struct QueueHandler<A: AerHandler> {
     device_id: String,
     qid: u16,
     commands_forbidden: bool,
+    /// Pending commands (by table key) to resubmit after a controller reset,
+    /// ahead of any new commands.
+    #[inspect(with = "VecDeque::len")]
+    replay: VecDeque<usize>,
+    /// The controller could not be recovered. New commands are failed
+    /// immediately and nothing is submitted to the device.
+    failed: bool,
 }
 
 #[derive(Inspect, Default)]
@@ -1192,6 +1429,49 @@ struct QueueStats {
     issued: Counter,
     completed: Counter,
     interrupts: Counter,
+    replayed: Counter,
+    aborted: Counter,
+}
+
+/// Status used to complete commands that the driver retires itself because
+/// of a controller reset, without a completion from the controller.
+///
+/// The driver never sends an Abort command, so a real controller never
+/// returns this status to it. That lets callers tell a reset-aborted command
+/// apart from one the controller failed.
+pub(crate) const RESET_ABORT_STATUS: spec::Status = spec::Status::COMMAND_ABORT_REQUESTED;
+
+/// Counts of how outstanding commands were handled on a queue during a
+/// controller reset.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ResetQueueStats {
+    pub replayed: usize,
+    pub aborted: usize,
+    pub dropped_aers: usize,
+}
+
+impl std::ops::AddAssign for ResetQueueStats {
+    fn add_assign(&mut self, rhs: Self) {
+        self.replayed += rhs.replayed;
+        self.aborted += rhs.aborted;
+        self.dropped_aers += rhs.dropped_aers;
+    }
+}
+
+/// Returns whether an I/O command is safe to resubmit after a controller
+/// reset, i.e. whether executing it twice has the same effect as once.
+fn is_replayable_io(opcode: u8) -> bool {
+    match spec::nvm::NvmOpcode(opcode) {
+        spec::nvm::NvmOpcode::READ
+        | spec::nvm::NvmOpcode::WRITE
+        | spec::nvm::NvmOpcode::FLUSH
+        | spec::nvm::NvmOpcode::DSM
+        | spec::nvm::NvmOpcode::RESERVATION_REPORT => true,
+        // Reservation register/acquire/release change reservation state and
+        // may already have executed. Anything else is not issued by this
+        // driver; fail it rather than guess.
+        _ => false,
+    }
 }
 
 impl<A: AerHandler> QueueHandler<A> {
@@ -1220,21 +1500,41 @@ impl<A: AerHandler> QueueHandler<A> {
                 Request(Req),
                 Command(Cmd),
                 Completion(spec::Completion),
+                Replay,
                 DrainComplete,
                 Cancelled(task_control::Cancelled),
             }
 
-            let event = if matches!(self.drain_after_restore, DrainAfterRestore::AllDrained) {
+            let event = if self.failed {
+                // The controller is gone. Accept requests only to fail them.
+                poll_fn(|cx| {
+                    if let Poll::Ready(Some(req)) = recv_req.poll_next_unpin(cx) {
+                        return Event::Request(req).into();
+                    }
+                    if let Poll::Ready(Some(cmd)) = recv_cmd.poll_next_unpin(cx) {
+                        return Event::Command(cmd).into();
+                    }
+                    Poll::Pending
+                })
+                .await
+            } else if matches!(self.drain_after_restore, DrainAfterRestore::AllDrained) {
                 // Normal processing of the requests and completions.
                 poll_fn(|cx| {
                     // Look for NVME commands
-                    if !self.sq.is_full() && !self.commands.is_full() {
-                        // Prioritize sending AERs to keep the cycle going
-                        if self.aer_handler.poll_send_aer() {
-                            return Event::Command(Cmd::SendAer()).into();
+                    if !self.sq.is_full() {
+                        // Commands replayed after a controller reset go
+                        // ahead of everything else.
+                        if !self.replay.is_empty() {
+                            return Event::Replay.into();
                         }
-                        if let Poll::Ready(Some(cmd)) = recv_cmd.poll_next_unpin(cx) {
-                            return Event::Command(cmd).into();
+                        if !self.commands.is_full() {
+                            // Prioritize sending AERs to keep the cycle going
+                            if self.aer_handler.poll_send_aer() {
+                                return Event::Command(Cmd::SendAer()).into();
+                            }
+                            if let Poll::Ready(Some(cmd)) = recv_cmd.poll_next_unpin(cx) {
+                                return Event::Command(cmd).into();
+                            }
                         }
                     }
                     // Look for control plane requests like Save/Inspect
@@ -1260,8 +1560,13 @@ impl<A: AerHandler> QueueHandler<A> {
                 })
                 .await
             } else {
-                // Only process in-flight completions.
+                // Only process in-flight completions (and resubmit in-flight
+                // commands after a controller reset).
                 poll_fn(|cx| {
+                    if !self.replay.is_empty() && !self.sq.is_full() {
+                        return Event::Replay.into();
+                    }
+
                     // Look for control plane requests like Save/Inspect
                     if let Poll::Ready(Some(req)) = recv_req.poll_next_unpin(cx) {
                         return Event::Request(req).into();
@@ -1286,6 +1591,7 @@ impl<A: AerHandler> QueueHandler<A> {
                         }
                         self.stats.interrupts.increment();
                     }
+                    self.sq.commit(registers);
                     self.cq.commit(registers);
                     Poll::Pending
                 })
@@ -1301,6 +1607,11 @@ impl<A: AerHandler> QueueHandler<A> {
                 Event::Request(req) => match req {
                     Req::Save(queue_state) => {
                         tracing::info!(pci_id = ?self.device_id, qid = ?self.qid, "received save request, shutting down ...");
+                        // Hand every command saved as outstanding to the
+                        // controller now. Otherwise the restored driver would
+                        // submit commands whose PRP lists or bounce buffers
+                        // belonged to this process.
+                        self.sq.commit(registers);
                         queue_state.complete(self.save().await);
                         // Do not allow any more processing after save completed.
                         break;
@@ -1324,6 +1635,11 @@ impl<A: AerHandler> QueueHandler<A> {
                     }
                 },
                 Event::Command(cmd) => match cmd {
+                    Cmd::Command(rpc) if self.failed => {
+                        let (command, respond) = rpc.split();
+                        respond.complete(self.synthesized_completion(command.cdw0.cid()));
+                        self.stats.aborted.increment();
+                    }
                     Cmd::Command(rpc) => {
                         if self.commands_forbidden {
                             panic!(
@@ -1345,21 +1661,18 @@ impl<A: AerHandler> QueueHandler<A> {
                     }
                 },
                 Event::Completion(completion) => {
-                    assert_eq!(completion.sqid, self.sq.id());
-                    let respond = self.commands.remove(completion.cid);
-                    if matches!(
-                        &self.drain_after_restore,
-                        DrainAfterRestore::Draining { .. }
-                    ) && self.commands.is_empty()
-                    {
-                        // Switch to normal processing mode once all in-flight commands completed.
-                        tracing::info!(pci_id = ?self.device_id, qid = ?self.qid, "done with drain-after-restore");
-                        self.drain_after_restore.mark_drained();
-                    }
-                    self.sq.update_head(completion.sqhd);
-                    self.aer_handler.handle_completion(&completion);
-                    respond.complete(completion);
-                    self.stats.completed.increment();
+                    self.handle_completion(completion);
+                }
+                Event::Replay => {
+                    let key = self.replay.pop_front().unwrap();
+                    // Nothing can complete a command before it is resubmitted,
+                    // so the entry must still be present.
+                    let entry = &mut self.commands.commands[key];
+                    self.sq.write(entry.command).unwrap();
+                    // Count only actual resubmissions, so that a command
+                    // still in the backlog at a second reset is not charged.
+                    entry.replay_count += 1;
+                    self.stats.replayed.increment();
                 }
                 Event::DrainComplete => {
                     // No-op event to trigger marking all queues as drained.
@@ -1368,6 +1681,154 @@ impl<A: AerHandler> QueueHandler<A> {
             }
         }
         Ok(())
+    }
+
+    fn handle_completion(&mut self, completion: spec::Completion) {
+        assert_eq!(completion.sqid, self.sq.id());
+        let respond = self.commands.remove(completion.cid);
+        if matches!(
+            &self.drain_after_restore,
+            DrainAfterRestore::Draining { .. }
+        ) && self.commands.is_empty()
+        {
+            // Switch to normal processing mode once all in-flight commands completed.
+            tracing::info!(pci_id = ?self.device_id, qid = ?self.qid, "done with drain-after-restore");
+            self.drain_after_restore.mark_drained();
+        }
+        self.sq.update_head(completion.sqhd);
+        self.aer_handler.handle_completion(&completion);
+        respond.complete(completion);
+        self.stats.completed.increment();
+    }
+
+    fn synthesized_completion(&self, cid: u16) -> spec::Completion {
+        spec::Completion {
+            dw0: 0,
+            dw1: 0,
+            sqhd: 0,
+            sqid: self.qid,
+            cid,
+            status: spec::CompletionStatus::new().with_status(RESET_ABORT_STATUS.0),
+        }
+    }
+
+    /// Completes the pending command at `key` with [`RESET_ABORT_STATUS`].
+    fn abort_pending(&mut self, key: usize) {
+        let command = self.commands.remove_by_key(key);
+        let completion = self.synthesized_completion(command.command.cdw0.cid());
+        self.aer_handler.handle_completion(&completion);
+        command.respond.complete(completion);
+        self.stats.aborted.increment();
+    }
+
+    fn mark_drained_if_empty(&mut self) {
+        if matches!(
+            &self.drain_after_restore,
+            DrainAfterRestore::Draining { .. }
+        ) && self.commands.is_empty()
+        {
+            tracing::info!(pci_id = ?self.device_id, qid = ?self.qid, "done with drain-after-restore (commands retired by reset)");
+            self.drain_after_restore.mark_drained();
+        }
+    }
+
+    /// Processes every completion the controller posted before it was
+    /// disabled. Doorbells are not written.
+    ///
+    /// Must only be called once the controller reports `CSTS.RDY == 0`, so
+    /// that the completion queue memory is no longer changing.
+    fn harvest(&mut self) -> usize {
+        let mut count = 0;
+        while let Some(completion) = self.cq.read() {
+            self.handle_completion(completion);
+            count += 1;
+        }
+        count
+    }
+
+    /// After the controller has been disabled and its completions harvested,
+    /// decides what to do with each remaining outstanding command and resets
+    /// the host-side queue state to match a newly created queue.
+    ///
+    /// On the admin queue, outstanding AERs are dropped (they are re-armed
+    /// once the queue resumes) and other commands are completed with
+    /// [`RESET_ABORT_STATUS`]. On I/O queues, idempotent commands are queued
+    /// for replay with their original CID, unless they have already been
+    /// replayed `max_replays` times; everything else is aborted.
+    fn prepare_reenable(&mut self, max_replays: u8) -> ResetQueueStats {
+        let mut stats = ResetQueueStats::default();
+        self.replay.clear();
+        for key in self.commands.keys() {
+            let (opcode, cid, replay_count, restored) = {
+                let entry = &self.commands.commands[key];
+                (
+                    entry.command.cdw0.opcode(),
+                    entry.command.cdw0.cid(),
+                    entry.replay_count,
+                    entry.restored,
+                )
+            };
+            if self.qid == 0 {
+                if spec::AdminOpcode(opcode) == spec::AdminOpcode::ASYNCHRONOUS_EVENT_REQUEST {
+                    self.commands.remove_by_key(key);
+                    stats.dropped_aers += 1;
+                } else {
+                    self.abort_pending(key);
+                    stats.aborted += 1;
+                }
+            } else if restored {
+                // The reset dropped the command, and nothing waits for it, so
+                // retire it. Resubmitting it could make the controller read a
+                // PRP list or bounce buffer that this process has since
+                // allocated for other I/O.
+                self.abort_pending(key);
+                stats.aborted += 1;
+            } else if is_replayable_io(opcode) && replay_count < max_replays {
+                self.replay.push_back(key);
+                stats.replayed += 1;
+            } else {
+                tracelimit::warn_ratelimited!(
+                    pci_id = ?self.device_id,
+                    qid = self.qid,
+                    cid,
+                    opcode,
+                    replay_count,
+                    "failing outstanding command after controller reset"
+                );
+                self.abort_pending(key);
+                stats.aborted += 1;
+            }
+        }
+        self.aer_handler.reset_outstanding();
+        self.mark_drained_if_empty();
+        self.sq.reset();
+        self.cq.reset();
+        stats
+    }
+
+    /// Puts the queue into the failed state: new commands are failed
+    /// immediately.
+    ///
+    /// If `complete_pending`, outstanding commands are completed with
+    /// [`RESET_ABORT_STATUS`]. Only do this if the controller is known to have
+    /// stopped DMA (`CSTS.RDY == 0`); otherwise the issuers could reuse
+    /// buffers the device still writes to, so the commands are left pending.
+    /// Commands still waiting to be resubmitted after an earlier reset are
+    /// completed either way: that reset stopped the controller, which has not
+    /// seen them since.
+    fn fail(&mut self, complete_pending: bool) -> usize {
+        self.failed = true;
+        let keys = if complete_pending {
+            self.replay.clear();
+            self.commands.keys()
+        } else {
+            std::mem::take(&mut self.replay).into()
+        };
+        for &key in &keys {
+            self.abort_pending(key);
+        }
+        self.mark_drained_if_empty();
+        keys.len()
     }
 
     /// Save queue data for servicing.
@@ -1390,11 +1851,29 @@ impl<A: AerHandler> QueueHandler<A> {
             }
         }
 
+        // Commands still waiting to be resubmitted after a controller reset
+        // are not on the controller (the reset dropped them), so the restored
+        // driver must not wait for them. Like other commands pending at save,
+        // their issuers do not survive servicing. Saving does not wait for
+        // them to be resubmitted, since the controller may stop making
+        // progress again.
+        let mut pending_cmds = self.commands.save();
+        if !self.replay.is_empty() {
+            let not_on_controller: HashSet<u16> = self
+                .replay
+                .iter()
+                .map(|&key| self.commands.commands[key].command.cdw0.cid())
+                .collect();
+            pending_cmds
+                .commands
+                .retain(|cmd| !not_on_controller.contains(&cmd.command.cdw0.cid()));
+        }
+
         // The data is collected from both QueuePair and QueueHandler.
         Ok(QueueHandlerSavedState {
             sq_state: self.sq.save(),
             cq_state: self.cq.save(),
-            pending_cmds: self.commands.save(),
+            pending_cmds,
             aer_handler: self.aer_handler.save(),
         })
     }
@@ -1431,6 +1910,8 @@ impl<A: AerHandler> QueueHandler<A> {
             device_id: device_id.into(),
             qid,
             commands_forbidden,
+            replay: VecDeque::new(),
+            failed: false,
         })
     }
 }
@@ -1440,4 +1921,33 @@ pub(crate) fn admin_cmd(opcode: spec::AdminOpcode) -> spec::Command {
         cdw0: spec::Cdw0::new().with_opcode(opcode.0),
         ..FromZeros::new_zeroed()
     }
+}
+
+/// Resets the saved state of a queue pair that has no outstanding commands
+/// and no running handler (a prototype queue from a previous servicing), so
+/// that it matches a queue newly created on a reset controller. Returns the
+/// queue's `(sq_addr, cq_addr)`.
+pub(crate) fn reset_saved_queue_pair(
+    saved_state: &mut QueuePairSavedState,
+    mem: &MemoryBlock,
+) -> (u64, u64) {
+    let handler = &mut saved_state.handler_data;
+    assert!(
+        handler.pending_cmds.commands.is_empty(),
+        "prototype queue {} has pending commands",
+        saved_state.qid
+    );
+    handler.sq_state.head = 0;
+    handler.sq_state.tail = 0;
+    handler.sq_state.committed_tail = 0;
+    handler.cq_state.head = 0;
+    handler.cq_state.committed_head = 0;
+    handler.cq_state.phase = true;
+    let sq_mem = mem.subblock(0, SQ_SIZE);
+    let cq_mem = mem.subblock(SQ_SIZE, CQ_SIZE);
+    cq_mem.write_zeros(0, cq_mem.len());
+    (
+        sq_mem.pfns()[0] * PAGE_SIZE64,
+        cq_mem.pfns()[0] * PAGE_SIZE64,
+    )
 }
