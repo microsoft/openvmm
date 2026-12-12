@@ -4742,6 +4742,7 @@ name = "membacking"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bitvec",
  "futures",
  "getrandom 0.4.2",
@@ -6519,6 +6520,7 @@ dependencies = [
  "virtio",
  "virtio_blk",
  "virtio_console",
+ "virtio_mem",
  "virtio_net",
  "virtio_p9",
  "virtio_pmem",
@@ -10589,6 +10591,33 @@ dependencies = [
  "virtio_resources",
  "vm_resource",
  "vmcore",
+]
+
+[[package]]
+name = "virtio_mem"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chipset_device",
+ "futures",
+ "guestmem",
+ "inspect",
+ "membacking",
+ "memory_range",
+ "mesh",
+ "pal_async",
+ "pal_event",
+ "parking_lot",
+ "pci_core",
+ "task_control",
+ "thiserror 2.0.16",
+ "tracelimit",
+ "virtio",
+ "virtio_resources",
+ "vm_resource",
+ "vmcore",
+ "zerocopy",
 ]
 
 [[package]]

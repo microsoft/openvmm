@@ -33,6 +33,8 @@ impl core::fmt::Display for MemoryRangeWithNode {
 pub struct MemoryLayout {
     #[cfg_attr(feature = "inspect", inspect(with = "inspect_ranges_with_metadata"))]
     ram: Vec<MemoryRangeWithNode>,
+    #[cfg_attr(feature = "inspect", inspect(with = "inspect_ranges_with_metadata"))]
+    hotplug_ram: Vec<MemoryRangeWithNode>,
     #[cfg_attr(feature = "inspect", inspect(with = "inspect_ranges"))]
     mmio: Vec<MemoryRange>,
     #[cfg_attr(feature = "inspect", inspect(with = "inspect_ranges"))]
@@ -122,6 +124,8 @@ fn validate_ranges_core<T>(ranges: &[T], getter: impl Fn(&T) -> &MemoryRange) ->
 pub enum AddressType {
     /// The address describes ram.
     Ram,
+    /// The address is reserved for hotpluggable RAM.
+    HotplugRam,
     /// The address describes mmio.
     Mmio,
     /// The address describes PCI ECAM.
@@ -248,6 +252,7 @@ impl MemoryLayout {
 
         Self::build(
             ram,
+            vec![],
             mmio_gaps.to_vec(),
             pci_ecam_gaps.to_vec(),
             pci_mmio_gaps.to_vec(),
@@ -266,7 +271,7 @@ impl MemoryLayout {
     ) -> Result<Self, Error> {
         validate_ranges_with_metadata(memory)?;
         validate_ranges(gaps)?;
-        Self::build(memory.to_vec(), gaps.to_vec(), vec![], vec![], None)
+        Self::build(memory.to_vec(), vec![], gaps.to_vec(), vec![], vec![], None)
     }
 
     /// Makes a new memory layout from already-resolved RAM and fixed ranges.
@@ -280,12 +285,14 @@ impl MemoryLayout {
     /// for overlaps, including the optional VTL2 range.
     pub fn new_from_resolved_ranges(
         ram: Vec<MemoryRangeWithNode>,
+        hotplug_ram: Vec<MemoryRangeWithNode>,
         mmio_gaps: Vec<MemoryRange>,
         pci_ecam_gaps: Vec<MemoryRange>,
         pci_mmio_gaps: Vec<MemoryRange>,
         vtl2_range: Option<MemoryRange>,
     ) -> Result<Self, Error> {
         validate_ranges_with_metadata(&ram)?;
+        validate_ranges_with_metadata(&hotplug_ram)?;
         // MMIO gaps may include empty placeholders for positional indexing;
         // validate only the non-empty entries.
         let non_empty_mmio: Vec<_> = mmio_gaps
@@ -297,7 +304,14 @@ impl MemoryLayout {
         validate_ranges(&pci_ecam_gaps)?;
         validate_ranges(&pci_mmio_gaps)?;
 
-        Self::build(ram, mmio_gaps, pci_ecam_gaps, pci_mmio_gaps, vtl2_range)
+        Self::build(
+            ram,
+            hotplug_ram,
+            mmio_gaps,
+            pci_ecam_gaps,
+            pci_mmio_gaps,
+            vtl2_range,
+        )
     }
 
     /// Builds the memory layout.
@@ -305,6 +319,7 @@ impl MemoryLayout {
     /// `ram` must already be known to be sorted.
     fn build(
         ram: Vec<MemoryRangeWithNode>,
+        hotplug_ram: Vec<MemoryRangeWithNode>,
         mmio: Vec<MemoryRange>,
         pci_ecam: Vec<MemoryRange>,
         pci_mmio: Vec<MemoryRange>,
@@ -315,6 +330,7 @@ impl MemoryLayout {
         // positional indexing in the stored mmio vector.
         let mut all_ranges = ram
             .iter()
+            .chain(&hotplug_ram)
             .map(|x| &x.range)
             .chain(&mmio)
             .chain(&vtl2_range)
@@ -342,6 +358,7 @@ impl MemoryLayout {
 
         Ok(Self {
             ram,
+            hotplug_ram,
             mmio,
             pci_ecam,
             pci_mmio,
@@ -354,9 +371,14 @@ impl MemoryLayout {
         &self.mmio
     }
 
-    /// The populated RAM ranges. This does not include the vtl2_range.
+    /// The boot RAM ranges, excluding hotplug RAM and the VTL2 range.
     pub fn ram(&self) -> &[MemoryRangeWithNode] {
         &self.ram
+    }
+
+    /// Guest address ranges reserved for hotpluggable RAM, with NUMA affinity.
+    pub fn hotplug_ram(&self) -> &[MemoryRangeWithNode] {
+        &self.hotplug_ram
     }
 
     /// A special memory range for VTL2, if any. This memory range is treated
@@ -366,12 +388,12 @@ impl MemoryLayout {
         self.vtl2_range
     }
 
-    /// The total RAM size in bytes. This is not contiguous.
+    /// The total boot RAM size in bytes. This is not contiguous.
     pub fn ram_size(&self) -> u64 {
         self.ram.iter().map(|r| r.range.len()).sum()
     }
 
-    /// One past the last byte of RAM.
+    /// One past the last byte of boot RAM.
     pub fn end_of_ram(&self) -> u64 {
         // always at least one RAM range
         self.ram.last().expect("mmio set").range.end()
@@ -391,7 +413,7 @@ impl MemoryLayout {
         )
     }
 
-    /// One past the last byte of RAM, MMIO, PCI ECAM, or PCI MMIO.
+    /// One past the last byte of boot RAM, hotplug RAM, MMIO, PCI ECAM, or PCI MMIO.
     pub fn end_of_layout(&self) -> u64 {
         [
             self.mmio
@@ -401,6 +423,7 @@ impl MemoryLayout {
                 .max()
                 .unwrap_or(0),
             self.end_of_ram(),
+            self.hotplug_ram.last().map(|r| r.range.end()).unwrap_or(0),
             self.pci_ecam.last().map(|r| r.end()).unwrap_or(0),
             self.pci_mmio.last().map(|r| r.end()).unwrap_or(0),
         ]
@@ -419,6 +442,11 @@ impl MemoryLayout {
             .ram
             .iter()
             .map(|r| (&r.range, AddressType::Ram))
+            .chain(
+                self.hotplug_ram
+                    .iter()
+                    .map(|r| (&r.range, AddressType::HotplugRam)),
+            )
             .chain(self.mmio.iter().map(|r| (r, AddressType::Mmio)))
             .chain(self.pci_ecam.iter().map(|r| (r, AddressType::PciEcam)))
             .chain(self.pci_mmio.iter().map(|r| (r, AddressType::PciMmio)));
@@ -574,6 +602,7 @@ mod tests {
 
         let layout = MemoryLayout::new_from_resolved_ranges(
             ram.clone(),
+            vec![],
             mmio.clone(),
             pci_ecam.clone(),
             pci_mmio.clone(),
@@ -595,7 +624,33 @@ mod tests {
         }];
         let mmio = vec![MemoryRange::new(GB..2 * GB)];
 
-        assert!(MemoryLayout::new_from_resolved_ranges(ram, mmio, vec![], vec![], None).is_err());
+        assert!(
+            MemoryLayout::new_from_resolved_ranges(ram, vec![], mmio, vec![], vec![], None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn hotplug_ram_cannot_overlap_boot_ram_or_mmio() {
+        let ram = vec![MemoryRangeWithNode {
+            range: MemoryRange::new(0..GB),
+            vnode: 0,
+        }];
+        let mmio = vec![MemoryRange::new(GB..2 * GB)];
+        for range in [ram[0].range, mmio[0]] {
+            let hotplug_ram = vec![MemoryRangeWithNode { range, vnode: 1 }];
+            assert!(matches!(
+                MemoryLayout::new_from_resolved_ranges(
+                    ram.clone(),
+                    hotplug_ram,
+                    mmio.clone(),
+                    vec![],
+                    vec![],
+                    None
+                ),
+                Err(Error::BadMemoryRanges)
+            ));
+        }
     }
 
     #[test]
@@ -614,7 +669,14 @@ mod tests {
         let vtl2_range = MemoryRange::new(2 * GB..2 * GB + MB);
 
         assert!(matches!(
-            MemoryLayout::new_from_resolved_ranges(ram, mmio, vec![], vec![], Some(vtl2_range)),
+            MemoryLayout::new_from_resolved_ranges(
+                ram,
+                vec![],
+                mmio,
+                vec![],
+                vec![],
+                Some(vtl2_range)
+            ),
             Err(Error::Vtl2RangeBeforeEndOfRam)
         ));
     }

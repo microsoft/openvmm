@@ -125,6 +125,7 @@ use std::time::Duration;
 use storvsp_resources::ScsiControllerHandle;
 use storvsp_resources::ScsiControllerRequest;
 use storvsp_resources::ScsiDeviceAndPath;
+use unicycle::FuturesUnordered;
 use unix_socket::UnixListener;
 use virtio_resources::VirtioPciDeviceHandle;
 use vm_manifest_builder::VmManifestBuilder;
@@ -408,7 +409,7 @@ impl Worker for TtrpcWorker {
                 lifecycle: VmLifecycle::Uninitialized,
                 snapshot_saved: false,
                 memory_backing_file: None,
-                rpc_tasks: Vec::new(),
+                rpc_tasks: FuturesUnordered::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
             };
@@ -475,6 +476,7 @@ impl VmService {
                 WorkerRpc(Result<WorkerRpc<()>, mesh::RecvError>),
                 ControllerEvent(Option<VmControllerEvent>),
                 WaitVmCancelled(CancelReason),
+                RpcCompleted,
             }
 
             let action = futures::select! { // merge semantics
@@ -483,6 +485,7 @@ impl VmService {
                 r = recv.recv().fuse() => Action::WorkerRpc(r),
                 e = ctrl_fut.fuse() => Action::ControllerEvent(e),
                 reason = wait_cancel_fut.fuse() => Action::WaitVmCancelled(reason.unwrap()),
+                _ = self.rpc_tasks.next() => Action::RpcCompleted,
             };
 
             // Restore controller events (unless the channel closed).
@@ -539,6 +542,7 @@ impl VmService {
                         response.send(Err(grpc_error(anyhow::Error::new(reason))));
                     }
                 }
+                Action::RpcCompleted => {}
             }
         };
 
@@ -558,7 +562,7 @@ impl VmService {
         }
 
         // Drain any remaining RPCs.
-        futures::future::join_all(self.rpc_tasks.drain(..)).await;
+        while self.rpc_tasks.next().await.is_some() {}
         if let Some(vm) = self.vm.take() {
             let _ = Arc::try_unwrap(vm).ok().expect("no more VM references");
         }
@@ -822,7 +826,7 @@ struct VmService {
     /// The current VM's guest memory backing file, if any. SaveVM requires
     /// one.
     memory_backing_file: Option<PathBuf>,
-    rpc_tasks: Vec<Task<()>>,
+    rpc_tasks: FuturesUnordered<Task<()>>,
     transport: ResolvedTransport,
     /// Registry of OS resources passed in over the fd-passing or
     /// handle-passing protocol, resolvable by name (e.g. for tap NIC backends
@@ -889,8 +893,9 @@ impl VmService {
             vmservice::Vm::CapabilitiesVm((), response) => {
                 response.send(Ok(self.build_capabilities()));
             }
-            vmservice::Vm::PropertiesVm(_request, response) => {
-                response.send(Ok(self.build_properties()));
+            vmservice::Vm::PropertiesVm(request, response) => {
+                let r = self.properties_vm(request);
+                self.start_rpc(response, r);
             }
             vmservice::Vm::PauseVm((), response) => {
                 response.send(map_grpc(self.pause_vm().await));
@@ -965,6 +970,10 @@ impl VmService {
             }
             vmservice::Vm::RemoveVpciDevice(request, response) => {
                 let r = self.remove_vpci_device(request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::ResizeRam(request, response) => {
+                let r = self.resize_ram(ctx, request);
                 self.start_rpc(response, r);
             }
         }
@@ -1339,36 +1348,20 @@ impl VmService {
                 .context("memory backing file cannot be specified when restoring a snapshot"));
         }
 
-        let (numa, config_mem_size) = if let Some(numa_config) = req_config.numa_config.take() {
-            if req_config.memory_config.is_some() {
-                bail!("memory_config and numa_config are mutually exclusive");
-            }
-            build_numa_topology(numa_config)?
-        } else {
-            let mem_size = req_config
-                .memory_config
-                .as_ref()
-                .context("missing memory configuration")?
-                .memory_mb
-                .checked_mul(0x100000)
-                .context("invalid memory configuration")?;
-            let numa = NumaTopology {
-                nodes: vec![NumaNode {
-                    mem: Some(MemoryConfig {
-                        mem_size,
-                        prefetch_memory: false,
-                        private_memory: false,
-                        transparent_hugepages: true,
-                        hugepages: false,
-                        hugepage_size: None,
-                        host_numa_node: None,
-                    }),
-                    vps: VpAssignment::FromTopology,
-                }],
-                distances: vec![],
-            };
-            (numa, mem_size)
-        };
+        let (numa, config_mem_size) = build_vm_memory(
+            req_config.memory_config.as_ref(),
+            req_config.numa_config.take(),
+        )?;
+        if restore.is_some() || memory_backing_file.is_some() {
+            anyhow::ensure!(
+                !numa
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.mem)
+                    .any(|m| m.max_mem_size.is_some_and(|max| max > m.mem_size)),
+                "memory growth does not support existing RAM files or restore"
+            );
+        }
 
         let config_proc_count = req_config
             .processor_config
@@ -1679,6 +1672,45 @@ impl VmService {
         Ok(())
     }
 
+    fn properties_vm(
+        &self,
+        request: vmservice::PropertiesVmRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::PropertiesVmResponse>> + use<>>
+    {
+        let mut properties = self.build_properties();
+        let memory = if request
+            .types
+            .contains(&(vmservice::properties_vm_request::PropertiesType::Memory as i32))
+        {
+            Some(
+                self.vm
+                    .as_ref()
+                    .context("VM not created yet")?
+                    .worker_rpc
+                    .call_failable(VmRpc::QueryMemory, ()),
+            )
+        } else {
+            None
+        };
+        Ok(async move {
+            if let Some(memory) = memory {
+                let nodes = memory
+                    .await?
+                    .into_iter()
+                    .map(|state| vmservice::NodeMemoryState {
+                        node: state.node,
+                        startup_bytes: state.startup_bytes,
+                        maximum_bytes: state.maximum_bytes,
+                        requested_bytes: state.requested_bytes,
+                        plugged_bytes: state.plugged_bytes,
+                    })
+                    .collect();
+                properties.memory = nodes;
+            }
+            Ok(properties)
+        })
+    }
+
     fn build_properties(&self) -> vmservice::PropertiesVmResponse {
         let halt_reason = match &self.lifecycle {
             VmLifecycle::Halted(reason) => Some(reason.clone()),
@@ -1689,6 +1721,7 @@ impl VmService {
             processor_stats: None,
             state: vmservice::VmState::from(&self.lifecycle) as i32,
             halt_reason,
+            memory: vec![],
         }
     }
 
@@ -1962,6 +1995,24 @@ impl VmService {
             }
         }
         None
+    }
+
+    fn resize_ram(
+        &self,
+        mut ctx: mesh::CancelContext,
+        request: vmservice::ResizeRamRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
+        let worker_rpc = &self.vm.as_ref().context("VM not created yet")?.worker_rpc;
+        if let Some(reason) = ctx.cancelled().now_or_never() {
+            return Err(anyhow!(reason).context("RAM resize request cancelled or timed out"));
+        }
+        let recv = worker_rpc.call_failable(VmRpc::ResizeRam, (request.node, request.memory_bytes));
+        Ok(async move {
+            ctx.until_cancelled(recv)
+                .await
+                .context("RAM resize request cancelled or timed out")?
+                .map_err(anyhow::Error::from)
+        })
     }
 
     fn add_pcie_device(
@@ -2566,6 +2617,43 @@ fn apply_mmio_overrides(
     Ok(layout)
 }
 
+fn build_vm_memory(
+    memory: Option<&vmservice::MemoryConfig>,
+    numa: Option<vmservice::NumaConfig>,
+) -> anyhow::Result<(NumaTopology, u64)> {
+    if let Some(numa) = numa {
+        anyhow::ensure!(
+            memory.is_none(),
+            "memory_config and numa_config are mutually exclusive"
+        );
+        return build_numa_topology(numa);
+    }
+    let memory = memory.context("missing memory configuration")?;
+    build_numa_topology(vmservice::NumaConfig {
+        nodes: vec![vmservice::NumaNode {
+            memory: Some(vmservice::NodeMemoryConfig {
+                memory_mb: memory.memory_mb,
+                ..Default::default()
+            }),
+            vps: None,
+        }],
+        distances: vec![],
+    })
+}
+
+fn max_memory_bytes(startup_mb: u64, max_mb: Option<u64>) -> anyhow::Result<Option<u64>> {
+    max_mb
+        .map(|max| {
+            anyhow::ensure!(
+                max >= startup_mb,
+                "max_memory_mb must be at least memory_mb"
+            );
+            max.checked_mul(0x100000)
+                .context("maximum memory size overflows")
+        })
+        .transpose()
+}
+
 /// Builds a [`NumaTopology`] from the proto `NumaConfig`, returning the
 /// topology and the total guest memory in bytes (summed across the nodes).
 fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopology, u64)> {
@@ -2580,6 +2668,7 @@ fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopol
         let mem = if let Some(mem) = memory {
             let vmservice::NodeMemoryConfig {
                 memory_mb,
+                max_memory_mb,
                 host_numa_node,
                 prefetch,
                 private_memory,
@@ -2595,6 +2684,7 @@ fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopol
                 .context("total memory overflow")?;
             Some(MemoryConfig {
                 mem_size,
+                max_mem_size: max_memory_bytes(memory_mb, max_memory_mb)?,
                 prefetch_memory: prefetch,
                 private_memory,
                 transparent_hugepages: transparent_hugepages.unwrap_or(true),
@@ -3083,6 +3173,10 @@ async fn build_virtio_device(
         Kind::Rtc(vmservice::VirtioRtc {}) => {
             virtio_resources::rtc::VirtioRtcHandle.into_resource()
         }
+        Kind::Mem(vmservice::VirtioMem { node }) => virtio_resources::mem::VirtioMemHandle {
+            memory: openvmm_defs::config::NumaRamControlHandle { vnode: node }.into_resource(),
+        }
+        .into_resource(),
         Kind::Vsock(vmservice::VirtioVsock {
             socket_path,
             guest_cid,
@@ -3556,6 +3650,240 @@ mod tests {
     }
 
     #[test]
+    fn maximum_ram_does_not_inflate_rpc_startup_memory() {
+        let memory = vmservice::MemoryConfig {
+            memory_mb: 512,
+            ..Default::default()
+        };
+        let (topology, boot) = build_vm_memory(Some(&memory), None).unwrap();
+        assert_eq!(boot, 512 << 20);
+        assert_eq!(topology.nodes[0].mem.unwrap().max_mem_size, None);
+        let node = |size, max| vmservice::NumaNode {
+            memory: Some(vmservice::NodeMemoryConfig {
+                memory_mb: size,
+                max_memory_mb: max,
+                ..Default::default()
+            }),
+            vps: None,
+        };
+        let numa = |nodes| vmservice::NumaConfig {
+            nodes,
+            distances: vec![],
+        };
+        let (topology, boot) =
+            build_vm_memory(None, Some(numa(vec![node(512, None), node(0, Some(1024))]))).unwrap();
+        assert_eq!(boot, 512 << 20);
+        assert_eq!(topology.nodes[0].mem.unwrap().max_mem_size, None);
+        assert_eq!(
+            topology.nodes[1].mem.unwrap().max_mem_size,
+            Some(1024 << 20)
+        );
+        for max in [511, u64::MAX] {
+            assert!(build_vm_memory(None, Some(numa(vec![node(512, Some(max))]))).is_err());
+        }
+    }
+
+    #[cfg(feature = "ttrpc")]
+    #[test]
+    fn resize_ram_deadline_over_ttrpc() {
+        DefaultPool::run_with(async |driver| {
+            mesh::CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(async {
+                    let (client_socket, server_socket) = unix_socket::UnixStream::pair().unwrap();
+                    let mut server = mesh_rpc::Server::new();
+                    let mut requests = server.add_service::<vmservice::Vm>();
+                    let server_driver = driver.clone();
+                    let server_task = driver.spawn("resize-test-server", async move {
+                        server.run_single(&server_driver, server_socket).await
+                    });
+                    let client = mesh_rpc::Client::new(
+                        &driver,
+                        mesh_rpc::client::ExistingConnection::new(
+                            pal_async::socket::PolledSocket::new(&driver, client_socket).unwrap(),
+                        ),
+                    );
+                    let (send, mut recv) = mesh::channel();
+                    let mut service = service(driver.clone(), None);
+                    Arc::get_mut(service.vm.as_mut().unwrap())
+                        .unwrap()
+                        .worker_rpc = send;
+                    let request = client.call().timeout(Some(Duration::from_secs(1))).start(
+                        vmservice::Vm::ResizeRam,
+                        vmservice::ResizeRamRequest {
+                            node: 3,
+                            memory_bytes: 4096,
+                        },
+                    );
+                    let (ctx, rpc) = requests.next().await.unwrap();
+                    service.handle(ctx, rpc).await;
+                    let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
+                        panic!("expected resize RPC");
+                    };
+                    let (input, response) = rpc.split();
+                    assert_eq!(input, (3, 4096));
+
+                    // Retain the worker reply so only the server deadline can
+                    // finish the call.
+                    service.rpc_tasks.next().await.unwrap();
+                    let status = request.await.unwrap_err();
+                    assert_eq!(status.code, Code::DeadlineExceeded as i32);
+                    assert!(
+                        status
+                            .message
+                            .contains("RAM resize request cancelled or timed out")
+                    );
+                    response.complete(Ok(()));
+                    client.shutdown().await;
+                    server_task.await.unwrap();
+                })
+                .await
+                .expect("ResizeRAM did not honor the one-second RPC deadline");
+        });
+    }
+
+    #[test]
+    fn resize_ram_cancellation_does_not_retract_dispatched_request() {
+        DefaultPool::run_with(async |driver| {
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, None);
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let (ctx, mut cancel) = mesh::CancelContext::new().with_cancel();
+            let mut resize = std::pin::pin!(
+                service
+                    .resize_ram(
+                        ctx,
+                        vmservice::ResizeRamRequest {
+                            node: 3,
+                            memory_bytes: 4096,
+                        }
+                    )
+                    .unwrap()
+            );
+            assert!(futures::poll!(&mut resize).is_pending());
+            let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
+                panic!("expected resize RPC");
+            };
+            let (input, response) = rpc.split();
+            assert_eq!(input, (3, 4096));
+            cancel.cancel();
+            let error = mesh::CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(resize)
+                .await
+                .expect("ResizeRAM did not honor cancellation")
+                .unwrap_err();
+            assert_eq!(grpc_error(error).code, Code::Cancelled as i32);
+            response.complete(Ok(()));
+            assert!(recv.next().now_or_never().is_none());
+        });
+    }
+
+    #[test]
+    fn resize_ram_cancelled_before_dispatch_does_not_send() {
+        DefaultPool::run_with(async |driver| {
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, None);
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let (ctx, mut cancel) = mesh::CancelContext::new().with_cancel();
+            cancel.cancel();
+            for (ctx, code) in [
+                (ctx, Code::Cancelled),
+                (
+                    mesh::CancelContext::new().with_timeout(Duration::ZERO),
+                    Code::DeadlineExceeded,
+                ),
+            ] {
+                let error = service
+                    .resize_ram(ctx, vmservice::ResizeRamRequest::default())
+                    .err()
+                    .unwrap();
+                assert_eq!(grpc_error(error).code, code as i32);
+                assert!(recv.next().now_or_never().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn node_memory_management_uses_typed_worker_rpcs() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (send, mut recv) = mesh::channel();
+            Arc::get_mut(service.vm.as_mut().unwrap())
+                .unwrap()
+                .worker_rpc = send;
+            let resize = service
+                .resize_ram(
+                    mesh::CancelContext::new(),
+                    vmservice::ResizeRamRequest {
+                        node: 3,
+                        memory_bytes: 4096,
+                    },
+                )
+                .unwrap();
+            let worker = async {
+                let VmRpc::ResizeRam(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected resize RPC")
+                };
+                let (input, response) = rpc.split();
+                assert_eq!(input, (3, 4096));
+                response.complete(Ok(()));
+            };
+            let (result, ()) = futures::join!(resize, worker);
+            result.unwrap();
+
+            let properties = service
+                .properties_vm(vmservice::PropertiesVmRequest {
+                    types: vec![vmservice::properties_vm_request::PropertiesType::Memory as i32],
+                })
+                .unwrap();
+            let worker = async {
+                let VmRpc::QueryMemory(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected memory query RPC")
+                };
+                rpc.complete(Ok(vec![openvmm_defs::rpc::NodeMemoryState {
+                    node: 3,
+                    startup_bytes: 1024,
+                    maximum_bytes: 8192,
+                    requested_bytes: 4096,
+                    plugged_bytes: 2048,
+                }]));
+            };
+            let (result, ()) = futures::join!(properties, worker);
+            let nodes = result.unwrap().memory;
+            assert_eq!(nodes[0].requested_bytes, 4096);
+            assert_eq!(nodes[0].plugged_bytes, 2048);
+
+            let query = service
+                .properties_vm(vmservice::PropertiesVmRequest {
+                    types: vec![vmservice::properties_vm_request::PropertiesType::Memory as i32],
+                })
+                .unwrap();
+            let worker = async {
+                let VmRpc::QueryMemory(rpc) = recv.recv().await.unwrap() else {
+                    panic!("expected memory query RPC")
+                };
+                rpc.complete(Err(RemoteError::new("backing service failed")));
+            };
+            let (result, ()) = futures::join!(query, worker);
+            assert!(result.is_err());
+            service.vm = None;
+            assert!(
+                service
+                    .resize_ram(
+                        mesh::CancelContext::new(),
+                        vmservice::ResizeRamRequest::default()
+                    )
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
     fn pmem_registered_backends() {
         use std::io::{Read, Seek, Write};
 
@@ -3690,6 +4018,41 @@ mod tests {
     }
 
     #[test]
+    fn virtio_mem_uses_an_explicit_pcie_attachment() {
+        DefaultPool::run_with(async |_| {
+            let topology = build_pcie_topology(
+                vmservice::PcieTopologyConfig {
+                    root_complexes: vec![vmservice::PcieRootComplex {
+                        name: "rc0".into(),
+                        end_bus: 255,
+                        root_ports: vec![vmservice::PciePort {
+                            name: "mem0".into(),
+                            attached: Some(vmservice::PcieAttachment {
+                                kind: Some(vmservice::pcie_attachment::Kind::Device(virtio_pci(
+                                    vmservice::virtio_device::Kind::Mem(vmservice::VirtioMem {
+                                        node: 1,
+                                    }),
+                                ))),
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                &ResourceRegistry::default(),
+                &IommufdContexts::default(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(topology.devices.len(), 1);
+            assert_eq!(topology.devices[0].port_name, "mem0");
+            assert_eq!(topology.devices[0].resource.id(), "virtio");
+        });
+    }
+
+    #[test]
     fn virtio_vsock_reuses_socket_path() {
         DefaultPool::run_with(async |_| {
             let dir = tempfile::tempdir().unwrap();
@@ -3759,10 +4122,95 @@ mod tests {
             lifecycle: VmLifecycle::Running,
             snapshot_saved: false,
             memory_backing_file: None,
-            rpc_tasks: Vec::new(),
+            rpc_tasks: FuturesUnordered::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
         }
+    }
+
+    #[test]
+    fn properties_polling_tasks_are_reaped_without_cancelling_pending_replies() {
+        DefaultPool::run_with(async |driver| {
+            let (send, mut recv) = mesh::channel();
+            let mut service = service(driver, Some(send));
+            let (response, shutdown_result) = mesh::oneshot();
+            service
+                .handle(
+                    mesh::CancelContext::new(),
+                    vmservice::Vm::ShutdownVm(shutdown_request(), response),
+                )
+                .await;
+            let ShutdownRpc::Shutdown(pending) = recv.next().await.unwrap() else {
+                panic!("expected shutdown request");
+            };
+            for _ in 0..64 {
+                let (response, result) = mesh::oneshot();
+                service
+                    .handle(
+                        mesh::CancelContext::new(),
+                        vmservice::Vm::PropertiesVm(
+                            vmservice::PropertiesVmRequest::default(),
+                            response,
+                        ),
+                    )
+                    .await;
+                assert_eq!(
+                    result.await.unwrap().unwrap().state,
+                    vmservice::VmState::Running as i32
+                );
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("rpc.sock")).unwrap();
+            let (_send, worker_recv) = mesh::channel();
+            {
+                let run = std::pin::pin!(service.run(listener, worker_recv));
+                assert!(futures::poll!(run).is_pending());
+            }
+            assert_eq!(
+                service.rpc_tasks.len(),
+                1,
+                "completed status polls must be reaped while idle"
+            );
+            pending.complete(ShutdownResult::Ok);
+            shutdown_result.await.unwrap().unwrap();
+            let listener = UnixListener::bind(dir.path().join("idle.sock")).unwrap();
+            let (_send, worker_recv) = mesh::channel();
+            {
+                let run = std::pin::pin!(service.run(listener, worker_recv));
+                assert!(futures::poll!(run).is_pending());
+            }
+            assert!(service.rpc_tasks.is_empty());
+        });
+    }
+
+    #[test]
+    fn service_shutdown_drains_pending_rpc_replies() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            let (release, wait) = mesh::oneshot();
+            let (response, mut result) = mesh::oneshot();
+            service.start_rpc(
+                response,
+                Ok(async move {
+                    wait.await?;
+                    Ok::<_, anyhow::Error>(())
+                }),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("rpc.sock")).unwrap();
+            let (send, worker_recv) = mesh::channel();
+            send.send(WorkerRpc::Stop);
+            let (exit, reply) = {
+                let mut run = std::pin::pin!(service.run(listener, worker_recv));
+                assert!(futures::poll!(&mut run).is_pending());
+                assert!(futures::poll!(&mut result).is_pending());
+                release.send(());
+                futures::join!(run, result)
+            };
+            assert_eq!(exit.unwrap(), 0);
+            reply.unwrap().unwrap();
+            assert!(service.rpc_tasks.is_empty());
+        });
     }
 
     fn shutdown_request() -> vmservice::ShutdownVmRequest {
@@ -4267,7 +4715,7 @@ mod tests {
                 assert!(futures::poll!(&mut result).is_pending());
                 rpc.complete(());
                 result.await.unwrap().unwrap();
-                service.rpc_tasks.pop().unwrap().await;
+                service.rpc_tasks.next().await.unwrap();
                 assert!(matches!(service.lifecycle, VmLifecycle::Running));
                 assert!(service.vm.is_some());
                 if with_ic {
@@ -4757,7 +5205,7 @@ mod tests {
                     // rather than a client-side timeout or a closed IC channel.
                     let pending_rpc = recv.next().await.unwrap();
                     assert!(matches!(&pending_rpc, ShutdownRpc::Shutdown(_)));
-                    service.rpc_tasks.pop().unwrap().await;
+                    service.rpc_tasks.next().await.unwrap();
                     let status = request.await.unwrap_err();
                     assert_eq!(status.code, Code::DeadlineExceeded as i32);
                     assert!(
@@ -4954,7 +5402,8 @@ mod tests {
                     lifecycle: VmLifecycle::Running,
                     snapshot_saved: false,
                     memory_backing_file: None,
-                    rpc_tasks: vec![driver.spawn("pending-rpc", std::future::pending())],
+                    rpc_tasks: std::iter::once(driver.spawn("pending-rpc", std::future::pending()))
+                        .collect(),
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),
                 };

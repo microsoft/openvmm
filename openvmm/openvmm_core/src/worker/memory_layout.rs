@@ -149,6 +149,15 @@ pub(super) struct MemoryLayoutInput<'a> {
     /// Host-supported physical address width used only after allocation. The
     /// allocator computes the smallest layout it can; host fit is validation.
     pub physical_address_size: u8,
+    /// Contiguous growth windows to place immediately after their node's boot RAM.
+    pub hotplug_ram: &'a [HotplugRamRequest],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HotplugRamRequest {
+    pub vnode: u32,
+    pub size: u64,
+    pub alignment: u64,
 }
 
 /// Architectural reserved zone: LAPIC, IOAPIC, battery, TPM on x86_64;
@@ -378,22 +387,40 @@ pub(super) fn resolve_memory_layout(
         );
     }
 
-    // RAM request order is part of the NUMA compatibility contract: the first
-    // request maps to vnode 0, the second to vnode 1, and so on. Memory-less
-    // nodes (size 0) are skipped so the layout allocator never sees a
-    // zero-size request. For GB-sized nodes, use GB alignment so holes do not
-    // create sub-GB RAM chunks. For sub-GB nodes, use 2 MB alignment to avoid
-    // wasting a full GB of address space per small node.
-    for (vnode, (ram_ranges, &ram_size)) in ram_ranges_by_node
+    let mut hotplug_by_node = vec![None; input.node_mem_sizes.len()];
+    for window in input.hotplug_ram {
+        let slot = hotplug_by_node
+            .get_mut(window.vnode as usize)
+            .context("hotplug RAM references an unknown NUMA node")?;
+        anyhow::ensure!(slot.is_none(), "multiple hotplug windows for one NUMA node");
+        *slot = Some(window);
+    }
+    let mut hotplug_ram: Vec<_> = (0..input.node_mem_sizes.len())
+        .map(|vnode| MemoryRangeWithNode {
+            range: MemoryRange::EMPTY,
+            vnode: vnode as u32,
+        })
+        .collect();
+    // Keep each node's boot RAM and reserved growth together. Boot RAM can
+    // split around holes; a growth window must fit in one aligned extent.
+    for (vnode, ((ram_ranges, &ram_size), growth)) in ram_ranges_by_node
         .iter_mut()
         .zip(input.node_mem_sizes)
+        .zip(&mut hotplug_ram)
         .enumerate()
     {
-        if ram_size == 0 {
-            continue;
+        if ram_size != 0 {
+            let ram_alignment = if ram_size < GB { TWO_MB } else { GB };
+            builder.ram(format!("ram{vnode}"), ram_ranges, ram_size, ram_alignment);
         }
-        let ram_alignment = if ram_size < GB { TWO_MB } else { GB };
-        builder.ram(format!("ram{vnode}"), ram_ranges, ram_size, ram_alignment);
+        if let Some(window) = hotplug_by_node[vnode] {
+            builder.contiguous_ram(
+                format!("hotplug-ram{vnode}"),
+                &mut growth.range,
+                window.size,
+                window.alignment,
+            );
+        }
     }
 
     // VTL2 chipset MMIO is implementation-private — placed after all
@@ -530,6 +557,10 @@ pub(super) fn resolve_memory_layout(
 
     let memory_layout = MemoryLayout::new_from_resolved_ranges(
         ram,
+        hotplug_ram
+            .into_iter()
+            .filter(|range| !range.range.is_empty())
+            .collect(),
         mmio_gaps,
         pci_ecam_gaps,
         pci_mmio_gaps,
@@ -644,6 +675,158 @@ mod tests {
         vtl2_chipset_mmio_size: 0,
     };
 
+    #[test]
+    fn hotplug_ram_is_separate_from_boot_ram_and_mmio() {
+        let baseline = resolve_memory_layout(input(&[GB], None)).unwrap();
+        let mut request = input(&[GB], None);
+        let windows = [window(300 * 1024 * 1024)];
+        request.hotplug_ram = &windows;
+        let resolved = resolve_memory_layout(request).unwrap();
+        let window = resolved.memory_layout.hotplug_ram()[0].range;
+        assert_eq!(window.len(), 300 * 1024 * 1024);
+        assert!(window.start().is_multiple_of(TWO_MB));
+        assert_eq!(resolved.memory_layout.ram(), baseline.memory_layout.ram());
+        assert_eq!(resolved.memory_layout.mmio(), baseline.memory_layout.mmio());
+        for range in resolved.memory_layout.ram() {
+            assert!(!range.range.overlaps(&window));
+        }
+        for range in resolved.memory_layout.mmio() {
+            assert!(!range.overlaps(&window));
+        }
+        assert!(resolved.memory_layout.end_of_layout() >= window.end());
+        assert_eq!(resolved.memory_layout.ram_size(), GB);
+        assert_eq!(
+            resolved.memory_layout.probe_address(window.start()),
+            Some(AddressType::HotplugRam)
+        );
+        assert!(baseline.memory_layout.hotplug_ram().is_empty());
+    }
+
+    #[test]
+    fn each_node_growth_precedes_the_next_node_and_high_mmio() {
+        let mut request = input(&[2 * GB, GB], None);
+        let growth = [
+            HotplugRamRequest {
+                vnode: 1,
+                size: GB,
+                alignment: GB,
+            },
+            HotplugRamRequest {
+                vnode: 0,
+                size: GB,
+                alignment: GB,
+            },
+        ];
+        request.hotplug_ram = &growth;
+        let layout = resolve_memory_layout(request).unwrap().memory_layout;
+        let first = &layout.hotplug_ram()[0];
+        let second = &layout.hotplug_ram()[1];
+        let first_boot_end = layout
+            .ram()
+            .iter()
+            .filter(|range| range.vnode == 0)
+            .map(|range| range.range.end())
+            .max()
+            .unwrap();
+        let second_boot_start = layout
+            .ram()
+            .iter()
+            .find(|range| range.vnode == 1)
+            .unwrap()
+            .range
+            .start();
+        let second_boot_end = layout
+            .ram()
+            .iter()
+            .filter(|range| range.vnode == 1)
+            .map(|range| range.range.end())
+            .max()
+            .unwrap();
+        assert_eq!([first.vnode, second.vnode], [0, 1]);
+        assert!(first.range.start() >= first_boot_end);
+        assert!(second_boot_start >= first.range.end());
+        assert!(second.range.start() >= second_boot_end);
+        assert!(layout.mmio()[1].start() >= second.range.end());
+    }
+
+    #[test]
+    fn hotplug_ram_participates_in_address_width_validation() {
+        let mut request = input(&[GB], None);
+        request.physical_address_size = 33;
+        assert!(resolve_memory_layout(request).is_ok());
+        let mut request = input(&[GB], None);
+        request.physical_address_size = 33;
+        let windows = [window(8 * GB)];
+        request.hotplug_ram = &windows;
+        assert!(resolve_memory_layout(request).is_err());
+        let mut request = input(&[GB], None);
+        let windows = [window(1)];
+        request.hotplug_ram = &windows;
+        assert!(resolve_memory_layout(request).is_err());
+        let mut request = input(&[GB], None);
+        let windows = [window(u64::MAX - (TWO_MB - 1))];
+        request.hotplug_ram = &windows;
+        assert!(resolve_memory_layout(request).is_err());
+        let mut request = input(&[GB], None);
+        request.physical_address_size = 33;
+        let windows = [window(2 * GB), window(2 * GB)];
+        request.hotplug_ram = &windows;
+        assert!(resolve_memory_layout(request).is_err());
+    }
+
+    #[test]
+    fn hotplug_ram_respects_requested_alignment() {
+        let mut request = input(&[GB], None);
+        let windows = [HotplugRamRequest {
+            size: 2 * GB,
+            alignment: GB,
+            vnode: 0,
+        }];
+        request.hotplug_ram = &windows;
+        let resolved = resolve_memory_layout(request).unwrap();
+        let range = resolved.memory_layout.hotplug_ram()[0].range;
+        assert!(range.start().is_multiple_of(GB));
+        assert_eq!(range.len(), 2 * GB);
+    }
+
+    #[test]
+    fn multiple_dynamic_windows_are_disjoint_and_outside_boot_ram() {
+        let mut request = input(&[GB, 0], None);
+        let windows = [
+            window(GB),
+            HotplugRamRequest {
+                vnode: 1,
+                ..window(2 * GB)
+            },
+        ];
+        request.hotplug_ram = &windows;
+        let resolved = resolve_memory_layout(request).unwrap();
+        let windows = resolved.memory_layout.hotplug_ram();
+        assert_eq!(windows.len(), 2);
+        assert!(!windows[0].range.overlaps(&windows[1].range));
+        assert_eq!(windows[0].range.len(), GB);
+        assert_eq!(windows[1].range.len(), 2 * GB);
+        assert_eq!([windows[0].vnode, windows[1].vnode], [0, 1]);
+        for window in windows {
+            let window = &window.range;
+            assert!(window.start().is_multiple_of(TWO_MB));
+            assert!(
+                resolved
+                    .memory_layout
+                    .ram()
+                    .iter()
+                    .all(|ram| !ram.range.overlaps(window))
+            );
+            assert!(
+                resolved
+                    .memory_layout
+                    .mmio()
+                    .iter()
+                    .all(|mmio| !mmio.overlaps(window))
+            );
+        }
+    }
+
     fn input(
         node_mem_sizes: &[u64],
         vtl2_layout: Option<Vtl2MemoryLayoutRequest>,
@@ -659,11 +842,20 @@ mod tests {
             ram_start_address: 0,
             vtl2_framebuffer_size: 0,
             physical_address_size: 46,
+            hotplug_ram: &[],
         }
     }
 
     fn resolve(input: MemoryLayoutInput<'_>) -> MemoryLayout {
         resolve_memory_layout(input).unwrap().memory_layout
+    }
+
+    fn window(size: u64) -> HotplugRamRequest {
+        HotplugRamRequest {
+            size,
+            vnode: 0,
+            alignment: TWO_MB,
+        }
     }
 
     fn vtl2_layout(size: u64) -> Vtl2MemoryLayoutRequest {

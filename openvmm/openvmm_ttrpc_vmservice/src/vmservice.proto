@@ -27,6 +27,11 @@ service VM {
     // has had PauseVM called on it, or to start a VM that was created with CreateVM.
     rpc ResumeVM(google.protobuf.Empty) returns (google.protobuf.Empty);
 
+    // Sets a node's desired total RAM, including its fixed startup RAM.
+    // Success means the target was accepted, not that the guest has converged.
+    // Cancellation stops waiting but an accepted target may still take effect.
+    rpc ResizeRAM(ResizeRAMRequest) returns (google.protobuf.Empty);
+
     // SaveVM captures the VM's memory, device state, and processor state into
     // a new snapshot directory and returns a unique snapshot ID, which is also
     // stored in the snapshot manifest. The current implementation hard-links
@@ -120,6 +125,14 @@ message ShutdownVMRequest {
     // ACPI supports only power-off. Reboot and hibernate require Hyper-V IC
     // protocol versions 3.1 and 3.2 respectively. Unknown values are invalid.
     Operation operation = 3;
+}
+
+message ResizeRAMRequest {
+    // Guest NUMA node index, not a host NUMA node or guest OS node number.
+    uint32 node = 1;
+    // Total target in bytes. Must be between startup and maximum RAM, with
+    // dynamic capacity aligned to the selected technology's granularity.
+    uint64 memory_bytes = 2;
 }
 
 message DirectBoot {
@@ -315,7 +328,15 @@ message VirtioDevice {
         VirtioRtc      rtc       = 8;
         // File-backed virtio-pmem device.
         VirtioPmem     pmem      = 9;
+        // Controls the growth capacity of one guest NUMA node.
+        VirtioMem      mem       = 10;
     }
+}
+
+// Boot-time virtio-mem controller, attached through the PCIe topology.
+message VirtioMem {
+    // Guest NUMA node index. Its maximum must exceed its startup RAM.
+    uint32 node = 1;
 }
 
 // virtio-pmem device configuration.
@@ -645,6 +666,8 @@ message NodeMemoryConfig {
     bool hugepages             = 6;
     // Hugetlb page size in bytes (requires hugepages). Absent => default.
     optional uint64 hugepage_size_bytes = 7;
+    // Total memory limit for this node in MiB, including memory_mb.
+    optional uint64 max_memory_mb = 8;
 }
 
 // An inter-node distance entry for the ACPI SLIT.
@@ -971,6 +994,14 @@ message MemoryStats {
     uint64 assigned_memory = 4;
 }
 
+message NodeMemoryState {
+    uint32 node = 1;
+    uint64 startup_bytes = 2;
+    uint64 maximum_bytes = 3;
+    uint64 requested_bytes = 4;
+    uint64 plugged_bytes = 5;
+}
+
 message ProcessorStats {
     uint64 total_runtime_ns = 1;
 }
@@ -996,6 +1027,9 @@ message PropertiesVMResponse {
     VmState state = 3;
     // Set when state is Halted.
     optional string halt_reason = 4;
+    // Included when Memory is requested. Not host commitment/RSS or guest-OS
+    // onlined-memory measurements. Each node is sampled separately.
+    repeated NodeMemoryState memory = 5;
 }
 
 message CapabilitiesVMResponse {

@@ -79,6 +79,7 @@ virtio_blk.workspace = true
 virtio_console.workspace = true
 virtiofs.workspace = true
 virtio_net.workspace = true
+virtio_mem.workspace = true
 virtio_p9.workspace = true
 virtio_pmem.workspace = true
 virtio_rng.workspace = true

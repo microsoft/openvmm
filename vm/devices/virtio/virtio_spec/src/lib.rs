@@ -11,6 +11,7 @@
 
 pub mod blk;
 pub mod fs;
+pub mod mem;
 
 use bitfield_struct::bitfield;
 use inspect::Inspect;
@@ -120,6 +121,7 @@ open_enum::open_enum! {
         P9 = 9,
         RTC = 17,
         VSOCK = 19,
+        MEM = 24,
         FS = 26,
         PMEM = 27,
     }

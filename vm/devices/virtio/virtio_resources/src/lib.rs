@@ -116,6 +116,26 @@ pub mod pmem {
     }
 }
 
+/// Memory hotplug over a capability resolved from the RAM owner.
+pub mod mem {
+    use mesh::MeshPayload;
+    use vm_resource::{
+        Resource, ResourceId,
+        kind::{RamControlHandleKind, VirtioDeviceHandle},
+    };
+
+    /// A dynamic RAM window with an initially zero host target.
+    #[derive(MeshPayload)]
+    pub struct VirtioMemHandle {
+        /// Identifies manager-owned RAM, resolved when constructing the device.
+        pub memory: Resource<RamControlHandleKind>,
+    }
+
+    impl ResourceId<VirtioDeviceHandle> for VirtioMemHandle {
+        const ID: &'static str = "virtio-mem";
+    }
+}
+
 pub mod rng {
     use mesh::MeshPayload;
     use vm_resource::ResourceId;

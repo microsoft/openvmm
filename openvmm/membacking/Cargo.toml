@@ -20,6 +20,7 @@ pal_async.workspace = true
 sparse_mmap.workspace = true
 
 anyhow.workspace = true
+async-trait.workspace = true
 bitvec.workspace = true
 futures.workspace = true
 getrandom.workspace = true

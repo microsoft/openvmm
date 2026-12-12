@@ -2412,6 +2412,21 @@ impl<T: PetriVmmBackend> PetriVm<T> {
         inspector.inspect(path).await
     }
 
+    /// Updates a mutable field through the VMM's inspection interface.
+    pub async fn inspect_update_vmm(
+        &self,
+        path: &str,
+        value: &str,
+    ) -> anyhow::Result<inspect::Value> {
+        use anyhow::Context;
+
+        self.runtime
+            .inspector()
+            .context("this VMM backend does not support inspect")?
+            .update(path, value)
+            .await
+    }
+
     /// Wait for VTL 2 to report that it is ready to respond to commands.
     /// Will fail if the VM is not running OpenHCL.
     ///
@@ -2948,6 +2963,11 @@ pub trait PetriVmInspector: Send + Sync + 'static {
     /// Get information about the state of the VM at the given inspect `path`.
     /// Pass `""` to inspect the entire tree.
     async fn inspect(&self, path: &str) -> anyhow::Result<inspect::Node>;
+
+    /// Updates a mutable field, or reports that mutation is unsupported.
+    async fn update(&self, _path: &str, _value: &str) -> anyhow::Result<inspect::Value> {
+        anyhow::bail!("this VMM inspector does not support updates")
+    }
 }
 
 /// Use this for the associated type if not supported
