@@ -26,6 +26,7 @@ use net_backend::TxSegmentType;
 use net_backend_resources::mac_address::MacAddress;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
+use pal_async::wait::PolledWait;
 use pal_event::Event;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -39,12 +40,15 @@ use test_with_tracing::test;
 use virtio::QueueResources;
 use virtio::VirtioDevice;
 use virtio::queue::QueueParams;
+use virtio::queue::QueueState;
 use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::queue::DescriptorFlags;
+use virtio::spec::queue::PackedDescriptor;
 use virtio::test_helpers::init_avail_ring;
 use virtio::test_helpers::init_used_ring;
 use virtio::test_helpers::make_available;
 use virtio::test_helpers::read_used;
+use virtio::test_helpers::read_used_idx;
 use virtio::test_helpers::wait_for_used;
 use virtio::test_helpers::write_descriptor;
 use vmcore::interrupt::Interrupt;
@@ -575,6 +579,14 @@ impl TestHarness {
         &mut self,
         features: VirtioDeviceFeatures,
     ) -> MockQueueHandle {
+        self.start_and_get_handle(features, [None; 2]).await
+    }
+
+    async fn start_and_get_handle(
+        &mut self,
+        features: VirtioDeviceFeatures,
+        states: [Option<QueueState>; 2],
+    ) -> MockQueueHandle {
         let rx_interrupt = Interrupt::from_event(self.rx_interrupt_event.clone());
         let tx_interrupt = Interrupt::from_event(self.tx_interrupt_event.clone());
 
@@ -595,7 +607,7 @@ impl TestHarness {
                     guest_memory: self.mem.clone(),
                 },
                 &features,
-                None,
+                states[0],
             )
             .await
             .unwrap();
@@ -617,7 +629,7 @@ impl TestHarness {
                     guest_memory: self.mem.clone(),
                 },
                 &features,
-                None,
+                states[1],
             )
             .await
             .unwrap();
@@ -1624,6 +1636,195 @@ async fn disable_and_reenable(driver: DefaultDriver) {
     let (used_id, _) = harness.wait_for_used().await;
     assert_eq!(used_id, 0);
     drop(handle);
+}
+
+#[async_test]
+async fn queue_progress_survives_stop_and_start(driver: DefaultDriver) {
+    for stop_order in [[0, 1], [1, 0]] {
+        let mut harness = TestHarness::new(&driver);
+        let mut handle = harness.enable_and_get_handle().await;
+
+        for _ in 0..=QUEUE_SIZE {
+            harness.post_tx_and_signal(0, 64);
+            assert_eq!(harness.wait_for_used().await, (0, 0));
+            harness.post_rx_buffer_and_signal(0, 1500);
+            handle.wait_for_rx_pending().await;
+            handle.inject_rx_packet(b"before pause");
+            assert_eq!(
+                harness.wait_for_rx_used().await,
+                (0, NET_HEADER_SIZE + b"before pause".len() as u32)
+            );
+        }
+
+        let mut states = [None; 2];
+        for idx in stop_order {
+            states[idx as usize] = harness.device.stop_queue(idx).await;
+            assert_eq!(harness.device.stop_queue(idx).await, None);
+        }
+        drop(handle);
+        handle = harness
+            .start_and_get_handle(VirtioDeviceFeatures::new(), states)
+            .await;
+        harness.settle().await;
+
+        assert_eq!(read_used_idx(&harness.mem, TX_USED_ADDR), QUEUE_SIZE + 1);
+        assert_eq!(read_used_idx(&harness.mem, RX_USED_ADDR), QUEUE_SIZE + 1);
+        assert!(
+            handle.take_tx_avail_log().is_empty(),
+            "completed transmits must not be replayed"
+        );
+        assert!(
+            handle.rx_pending.lock().is_empty(),
+            "completed receive buffers must not be reposted"
+        );
+
+        harness.post_tx_and_signal(2, 64);
+        assert_eq!(harness.wait_for_used().await, (2, 0));
+        assert_eq!(read_used_idx(&harness.mem, TX_USED_ADDR), QUEUE_SIZE + 2);
+
+        let gpa = harness.post_rx_buffer_and_signal(1, 1500);
+        handle.wait_for_rx_pending().await;
+        handle.inject_rx_packet(b"after resume");
+        assert_eq!(
+            harness.wait_for_rx_used().await,
+            (1, NET_HEADER_SIZE + b"after resume".len() as u32)
+        );
+        assert_eq!(read_used_idx(&harness.mem, RX_USED_ADDR), QUEUE_SIZE + 2);
+        assert_rx_payload(&harness.mem, gpa, b"after resume");
+        harness.disable().await;
+    }
+}
+
+#[async_test]
+async fn pending_packets_survive_stop_and_start(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let mut handle = harness.enable_and_get_handle().await;
+
+    harness.post_tx_and_signal(0, 64);
+    assert_eq!(harness.wait_for_used().await, (0, 0));
+    handle.wait_for_tx_avail().await;
+    harness.post_rx_buffer_and_signal(0, 1500);
+    handle.wait_for_rx_pending().await;
+    handle.inject_rx_packet(b"before pause");
+    assert_eq!(
+        harness.wait_for_rx_used().await,
+        (0, NET_HEADER_SIZE + b"before pause".len() as u32)
+    );
+
+    handle.tx_avail_behavior.lock().sync = false;
+    harness.post_tx_and_signal(2, 64);
+    handle.wait_for_tx_avail().await;
+    let gpa = harness.post_rx_buffer_and_signal(1, 1500);
+    handle.wait_for_rx_pending().await;
+    harness.post_rx_buffer_and_signal(2, NET_HEADER_SIZE + ETHERNET_HEADER_LEN - 1);
+    harness.settle().await;
+    assert_eq!(harness.try_read_tx_used(), None);
+    assert_eq!(harness.try_read_rx_used(), None);
+
+    let states = [
+        harness.device.stop_queue(0).await,
+        harness.device.stop_queue(1).await,
+    ];
+    drop(handle);
+    let mut handle = harness
+        .start_and_get_handle(VirtioDeviceFeatures::new(), states)
+        .await;
+
+    assert_eq!(harness.wait_for_used().await, (2, 0));
+    assert_eq!(read_used_idx(&harness.mem, TX_USED_ADDR), 2);
+    let log = handle.take_tx_avail_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].len(), 1);
+    assert_eq!(log[0][0].tx_id, Some(2));
+
+    handle.wait_for_rx_pending().await;
+    handle.inject_rx_packet(b"after resume");
+    assert_eq!(
+        harness.wait_for_rx_used().await,
+        (1, NET_HEADER_SIZE + b"after resume".len() as u32)
+    );
+    assert_eq!(harness.wait_for_rx_used().await, (2, 0));
+    assert_eq!(read_used_idx(&harness.mem, RX_USED_ADDR), 3);
+    assert_rx_payload(&harness.mem, gpa, b"after resume");
+    harness.disable().await;
+}
+
+#[async_test]
+async fn packed_queue_progress_survives_stop_and_start(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let features = VirtioDeviceFeatures::new().with_ring_packed(true);
+    let initial = QueueState {
+        avail_index: 0x8000 | (QUEUE_SIZE - 1),
+        used_index: 0x8000 | (QUEUE_SIZE - 1),
+    };
+    let mut handle = harness
+        .start_and_get_handle(features, [Some(initial); 2])
+        .await;
+
+    for (index, wrap) in [(QUEUE_SIZE - 1, true), (0, false)] {
+        let tx_gpa = harness.alloc_data(NET_HEADER_SIZE + 64);
+        let rx_gpa = harness.alloc_data(1500);
+        let tx_addr = TX_DESC_ADDR + u64::from(index) * size_of::<PackedDescriptor>() as u64;
+        let rx_addr = RX_DESC_ADDR + u64::from(index) * size_of::<PackedDescriptor>() as u64;
+        let flags = DescriptorFlags::new().with_available(wrap).with_used(!wrap);
+        let tx_desc = PackedDescriptor {
+            address: tx_gpa.into(),
+            length: (NET_HEADER_SIZE + 64).into(),
+            buffer_id: index.into(),
+            flags_raw: flags.into_bits().into(),
+        };
+        let rx_desc = PackedDescriptor {
+            address: rx_gpa.into(),
+            length: 1500.into(),
+            buffer_id: index.into(),
+            flags_raw: flags.with_write(true).into_bits().into(),
+        };
+        harness.mem.write_at(tx_addr, tx_desc.as_bytes()).unwrap();
+        harness.mem.write_at(rx_addr, rx_desc.as_bytes()).unwrap();
+        harness.tx_event.signal();
+        harness.rx_event.signal();
+        handle.wait_for_rx_pending().await;
+        handle.inject_rx_packet(b"packed packet");
+
+        for event in [&harness.tx_interrupt_event, &harness.rx_interrupt_event] {
+            let mut wait = PolledWait::new(&driver, event.clone()).unwrap();
+            mesh::CancelContext::new()
+                .with_timeout(Duration::from_secs(5))
+                .until_cancelled(wait.wait())
+                .await
+                .expect("timed out waiting for packed completion")
+                .unwrap();
+        }
+
+        let mut bytes = [0; size_of::<PackedDescriptor>()];
+        harness.mem.read_at(tx_addr, &mut bytes).unwrap();
+        let completed = PackedDescriptor::read_from_bytes(&bytes).unwrap();
+        assert_eq!(completed.flags().used(), wrap);
+        assert_eq!(completed.buffer_id.get(), index);
+        harness.mem.read_at(rx_addr, &mut bytes).unwrap();
+        let completed = PackedDescriptor::read_from_bytes(&bytes).unwrap();
+        assert_eq!(completed.flags().used(), wrap);
+        assert_eq!(completed.buffer_id.get(), index);
+        assert_eq!(
+            completed.length.get(),
+            NET_HEADER_SIZE + b"packed packet".len() as u32
+        );
+        assert_rx_payload(&harness.mem, rx_gpa, b"packed packet");
+        let log = handle.take_tx_avail_log();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].len(), 1);
+        assert_eq!(log[0][0].tx_id, Some(u32::from(index)));
+
+        if wrap {
+            let states = [
+                harness.device.stop_queue(0).await,
+                harness.device.stop_queue(1).await,
+            ];
+            drop(handle);
+            handle = harness.start_and_get_handle(features, states).await;
+        }
+    }
+    harness.disable().await;
 }
 
 /// Queue recreation must reuse the receive-offload policy negotiated when the

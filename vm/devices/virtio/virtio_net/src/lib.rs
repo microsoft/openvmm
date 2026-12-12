@@ -257,6 +257,11 @@ enum QueuePairState {
     },
     /// Both queues started, worker running.
     Active,
+    /// Worker removed, with queue states awaiting collection.
+    Stopped {
+        rx_state: Option<QueueState>,
+        tx_state: Option<QueueState>,
+    },
 }
 
 impl VirtioDevice for Device {
@@ -439,38 +444,58 @@ impl VirtioDevice for Device {
             QueuePairState::Active => {
                 anyhow::bail!("queue pair {pair_idx} already active");
             }
+            QueuePairState::Stopped { .. } => {
+                anyhow::bail!("queue pair {pair_idx} has not finished stopping");
+            }
         }
         Ok(())
     }
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
         let pair_idx = (idx / 2) as usize;
+        let is_rx = idx.is_multiple_of(2);
 
-        if pair_idx < self.pairs.len() {
-            if let QueuePairState::HalfOpen { is_rx, .. } = self.pairs[pair_idx] {
-                let stopping_rx = idx.is_multiple_of(2);
-                if is_rx != stopping_rx {
-                    // The caller is stopping the queue that wasn't started;
-                    // leave the pending half intact.
-                    return None;
-                }
-                // Drop the pending half-open queue.
-                self.pairs[pair_idx] = QueuePairState::Empty;
-            } else if matches!(self.pairs[pair_idx], QueuePairState::Active) {
-                // Stop the coordinator (which stops all workers).
-                self.coordinator.stop().await;
-                if let Some(coordinator) = self.coordinator.state_mut() {
-                    for worker in &mut coordinator.workers {
-                        worker.stop().await;
-                    }
-                }
-                let _ = self.coordinator.remove();
-                self.pairs[pair_idx] = QueuePairState::Empty;
-            }
+        if matches!(self.pairs.get(pair_idx)?, QueuePairState::Active) {
+            self.coordinator.stop().await;
+            self.coordinator.state_mut().unwrap().stop_workers().await;
+            let mut coordinator = self.coordinator.remove();
+            let worker = coordinator.workers[pair_idx].remove();
+            let mut rx_state = worker.virtio_state.rx_queue.queue_state();
+            let mut tx_state = worker.virtio_state.tx_queue.queue_state();
+
+            // Resume at `used_index` because completions are published in order.
+            rx_state.avail_index = rx_state.used_index;
+            tx_state.avail_index = tx_state.used_index;
+            self.pairs[pair_idx] = QueuePairState::Stopped {
+                rx_state: Some(rx_state),
+                tx_state: Some(tx_state),
+            };
         }
 
-        // We don't support save/restore of virtio-net queue state yet.
-        None
+        let pair = &mut self.pairs[pair_idx];
+        match pair {
+            QueuePairState::HalfOpen {
+                queue,
+                is_rx: pending_is_rx,
+                ..
+            } if *pending_is_rx == is_rx => {
+                let state = queue.queue_state();
+                *pair = QueuePairState::Empty;
+                Some(state)
+            }
+            QueuePairState::Stopped { rx_state, tx_state } => {
+                let state = if is_rx {
+                    rx_state.take()
+                } else {
+                    tx_state.take()
+                };
+                if rx_state.is_none() && tx_state.is_none() {
+                    *pair = QueuePairState::Empty;
+                }
+                state
+            }
+            _ => None,
+        }
     }
 
     async fn reset(&mut self) {
