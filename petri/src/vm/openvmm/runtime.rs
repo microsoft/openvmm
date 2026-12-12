@@ -935,6 +935,10 @@ impl PetriVmInspector for OpenVmmInspector {
     async fn inspect(&self, path: &str) -> anyhow::Result<inspect::Node> {
         Ok(self.worker.inspect(path).await)
     }
+
+    async fn inspect_update(&self, path: &str, value: &str) -> anyhow::Result<inspect::Value> {
+        self.worker.inspect_update(path, value).await
+    }
 }
 
 /// Interface to the OpenVMM framebuffer
