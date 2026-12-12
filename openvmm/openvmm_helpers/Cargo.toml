@@ -27,6 +27,7 @@ tracing.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+disk_physical.workspace = true
 disk_vhdmp.workspace = true
 sparse_mmap.workspace = true
 
