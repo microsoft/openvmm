@@ -124,7 +124,15 @@ existing-mount use.
 Repository workloads additionally take `--fixture /path/to/local/mirror.git`
 on the payload or `--filesystem-fixture` on Burette. Preparation clones/checks out
 the pinned commit outside measured intervals, with matching Git conversion
-settings. No fixture or application is downloaded automatically. The checked-in
+settings. Checkouts use LF (`core.eol=lf`) and explicit case, symlink, and
+file-mode policy. Status uses `core.checkStat=minimal` and `core.trustctime=false`
+so a Git-for-Windows index does not force content rehashing merely because Linux
+reports different inode/ctime details. Preparation waits one second after checkout,
+then refreshes the status index on the preparing host outside measurement to
+avoid racily-clean entries. `status_first` is the first measured status after
+that preparation, not a cold checkout/index-conversion benchmark. Windows fixtures
+with symlinks require the normal Windows symlink permission or Developer Mode.
+No fixture or application is downloaded automatically. The checked-in
 `filesystem-posthog.json` identifies the PostHog commit and exact expected search
 output used during development; obtain its mirror separately or supply your own
 profile:
@@ -157,6 +165,13 @@ standalone runner writes a report plus a sibling `.artifacts` directory containi
 raw stdout/stderr; failure reports are explicit and commands have a bounded
 `--timeout-secs` (Burette: `--filesystem-timeout-secs`). Linux timeout handling
 terminates the owned command process group, including its subprocesses.
+
+The payload also records guest `/proc/meminfo` and scratch-filesystem capacity.
+A supplied tools rootfs is unpacked into guest tmpfs, so its resident size and
+captured output compete with the guest page cache. Keep the same runtime and
+guest memory when comparing warm-cache results; use the recorded capacity and
+memory information when interpreting them. Host preparation/execution supports
+Linux and Windows; other host platforms are explicitly rejected.
 
 These are fresh-path measurements with unchanged host caches, not guaranteed
 cold-cache results. WSL and Burette can differ in kernel, resources, mount options

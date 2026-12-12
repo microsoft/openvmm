@@ -205,9 +205,46 @@ pub fn hash_file(path: &Path) -> anyhow::Result<String> {
     Ok(hex)
 }
 
-struct OwnedProcess(Child);
+struct OwnedProcess(Child, #[cfg(windows)] pal::windows::job::Job);
 
 impl OwnedProcess {
+    fn spawn(command: &mut Command) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsHandle, AsRawHandle};
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+            let job = pal::windows::job::Job::new()?;
+            job.set_terminate_on_close()?;
+            command.creation_flags(windows::Win32::System::Threading::CREATE_SUSPENDED.0);
+            let mut child = Self(command.spawn()?, job);
+            // UNSAFETY: Assigning and resuming the suspended child process we own.
+            #[expect(unsafe_code)]
+            // SAFETY: Both handles are live; no child code runs before job assignment.
+            let result = unsafe {
+                AssignProcessToJobObject(
+                    HANDLE(child.1.as_handle().as_raw_handle()),
+                    HANDLE(child.0.as_raw_handle()),
+                )
+                .map_err(anyhow::Error::from)
+                .and_then(|()| {
+                    let status = ntapi::ntpsapi::NtResumeProcess(child.0.as_raw_handle().cast());
+                    anyhow::ensure!(status >= 0, "NtResumeProcess failed: {status:#x}");
+                    Ok(())
+                })
+            };
+            if let Err(error) = result {
+                child.0.kill()?;
+                child.stop()?;
+                return Err(error);
+            }
+            Ok(child)
+        }
+        #[cfg(not(windows))]
+        Ok(Self(command.spawn()?))
+    }
+
     fn stop(&mut self) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -222,8 +259,98 @@ impl OwnedProcess {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        self.0.kill()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows::Win32::Foundation::{
+                ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, WAIT_OBJECT_0,
+            };
+            use windows::Win32::System::JobObjects::{
+                IsProcessInJob, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+                JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicAccountingInformation,
+                JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
+            };
+            use windows::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            };
+            let job = HANDLE(self.1.as_handle().as_raw_handle());
+            // UNSAFETY: Terminating and querying this command's private job object.
+            #[expect(unsafe_code)]
+            // SAFETY: The job handle and accounting output buffer remain valid throughout.
+            unsafe {
+                let mut ids = vec![0usize; 128];
+                loop {
+                    match QueryInformationJobObject(
+                        Some(job),
+                        JobObjectBasicProcessIdList,
+                        ids.as_mut_ptr().cast(),
+                        (ids.len() * size_of::<usize>()) as u32,
+                        None,
+                    ) {
+                        Ok(()) => break,
+                        Err(error)
+                            if error.code() == ERROR_MORE_DATA.to_hresult()
+                                && ids.len() < 65536 =>
+                        {
+                            ids.resize(ids.len() * 2, 0);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                let list = &*ids.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+                let process_ids = std::slice::from_raw_parts(
+                    list.ProcessIdList.as_ptr(),
+                    list.NumberOfProcessIdsInList as usize,
+                );
+                let mut processes = Vec::new();
+                for id in process_ids {
+                    match OpenProcess(
+                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        false,
+                        *id as u32,
+                    ) {
+                        Ok(handle) => {
+                            let owned = OwnedHandle::from_raw_handle(handle.0);
+                            let mut member = windows::core::BOOL::default();
+                            IsProcessInJob(handle, Some(job), &mut member)?;
+                            if member.as_bool() {
+                                processes.push(owned);
+                            }
+                        }
+                        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                TerminateJobObject(job, 1)?;
+                for process in processes {
+                    if WaitForSingleObject(HANDLE(process.as_raw_handle()), 5000) != WAIT_OBJECT_0 {
+                        return Err(std::io::Error::other("benchmark descendant did not exit"));
+                    }
+                }
+                let start = Instant::now();
+                loop {
+                    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                    QueryInformationJobObject(
+                        Some(job),
+                        JobObjectBasicAccountingInformation,
+                        std::ptr::from_mut(&mut info).cast(),
+                        size_of_val(&info) as u32,
+                        None,
+                    )?;
+                    if info.ActiveProcesses == 0 {
+                        break;
+                    }
+                    if start.elapsed() >= Duration::from_secs(5) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "benchmark process tree did not terminate",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
         self.0.wait()?;
         Ok(())
     }
@@ -231,6 +358,11 @@ impl OwnedProcess {
 
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Err(error) = self.stop() {
+            eprintln!("filesystem benchmark command-tree cleanup failed: {error}");
+        }
+        #[cfg(not(windows))]
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
             if let Err(error) = self.stop() {
                 eprintln!("filesystem benchmark child cleanup failed: {error}");
@@ -245,6 +377,20 @@ fn execute(
     stdout: &Path,
     stderr: &Path,
 ) -> anyhow::Result<Duration> {
+    execute_with_codes(command, timeout, stdout, stderr, &[])
+}
+
+fn execute_with_codes(
+    command: &mut Command,
+    timeout: Duration,
+    stdout: &Path,
+    stderr: &Path,
+    accepted: &[i32],
+) -> anyhow::Result<Duration> {
+    anyhow::ensure!(
+        cfg!(any(target_os = "linux", windows)),
+        "filesystem workloads support Linux and Windows hosts only"
+    );
     command
         .stdin(Stdio::null())
         .stdout(fs_err::File::create(stdout)?.into_file())
@@ -255,11 +401,7 @@ fn execute(
         command.process_group(0);
     }
     let start = Instant::now();
-    let mut child = OwnedProcess(
-        command
-            .spawn()
-            .with_context(|| format!("spawn {command:?}"))?,
-    );
+    let mut child = OwnedProcess::spawn(command).with_context(|| format!("spawn {command:?}"))?;
     #[cfg(target_os = "linux")]
     {
         use parking_lot::{Condvar, Mutex};
@@ -292,20 +434,40 @@ fn execute(
             }
             Ok(true)
         });
-        let status = child.0.wait();
+        // Observe exit without reaping: the PID/PGID stays owned until the watchdog joins.
+        // UNSAFETY: Waiting on this command's live child with a valid siginfo buffer.
+        #[expect(unsafe_code)]
+        // SAFETY: WNOWAIT preserves the child for the later Child::wait call.
+        let exited = unsafe {
+            loop {
+                let mut info = std::mem::zeroed::<libc::siginfo_t>();
+                if libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) == 0 {
+                    break Ok(());
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    break Err(error);
+                }
+            }
+        };
         let elapsed = start.elapsed();
         *finished.0.lock() = true;
         finished.1.notify_all();
         let timed_out = timer
             .join()
             .map_err(|_| anyhow::anyhow!("benchmark watchdog panicked"))??;
+        exited?;
+        // The unreaped leader still reserves the group ID while leftover helpers are killed.
+        child
+            .stop()
+            .context("failed to clean benchmark process group")?;
+        let status = child.0.wait()?;
         anyhow::ensure!(
             !timed_out,
             "command {command:?} timed out after {timeout:?}"
         );
-        let status = status?;
         anyhow::ensure!(
-            status.success(),
+            status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
             "command {command:?} exited {status}: {}",
             fs_err::read_to_string(stderr)?
         );
@@ -315,8 +477,11 @@ fn execute(
     loop {
         if let Some(status) = child.0.try_wait()? {
             let elapsed = start.elapsed();
+            child
+                .stop()
+                .context("failed to clean benchmark command tree")?;
             anyhow::ensure!(
-                status.success(),
+                status.success() || status.code().is_some_and(|code| accepted.contains(&code)),
                 "command {command:?} exited {status}: {}",
                 fs_err::read_to_string(stderr)?
             );
@@ -392,21 +557,53 @@ pub fn prepare(
             &scratch.path().join("checkout.stdout"),
             &scratch.path().join("checkout.stderr"),
         )?;
+        if kind == "status" {
+            // Separate index write time from checkout timestamps before the host refresh.
+            std::thread::sleep(Duration::from_secs(1));
+            let mut refresh = Command::new(git);
+            configure(&mut refresh, scratch.path());
+            refresh.arg("-C").arg(&destination).args([
+                "update-index",
+                "--really-refresh",
+                "--force-write-index",
+            ]);
+            execute(
+                &mut refresh,
+                timeout,
+                &scratch.path().join("refresh.stdout"),
+                &scratch.path().join("refresh.stderr"),
+            )?;
+        }
     }
     Ok(())
 }
 
 fn configure(command: &mut Command, scratch: &Path) {
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-    ] {
-        command.env_remove(name);
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            command.env_remove(name);
+        }
+    }
+    let git_config = [
+        ("core.autocrlf", "false"),
+        ("core.eol", "lf"),
+        ("core.checkStat", "minimal"),
+        ("core.trustctime", "false"),
+        ("core.ignorecase", "false"),
+        ("core.filemode", "false"),
+        ("core.symlinks", "true"),
+        ("core.fsmonitor", "false"),
+        ("core.untrackedCache", "false"),
+    ];
+    command.env("GIT_CONFIG_COUNT", git_config.len().to_string());
+    for (index, (key, value)) in git_config.iter().enumerate() {
+        command
+            .env(format!("GIT_CONFIG_KEY_{index}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{index}"), value);
     }
     command
         .env("LC_ALL", "C")
@@ -517,6 +714,31 @@ pub mod payload {
             "logical_cpus".into(),
             std::thread::available_parallelism()?.to_string(),
         );
+        report
+            .environment
+            .insert("meminfo".into(), fs_err::read_to_string("/proc/meminfo")?);
+        // UNSAFETY: Querying filesystem capacity with live C-string and statvfs buffers.
+        #[expect(unsafe_code)]
+        // SAFETY: Both pointers remain valid for the duration of statvfs.
+        let scratch_capacity = unsafe {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::CString::new(scratch.as_os_str().as_bytes())?;
+            let mut stats = std::mem::zeroed::<libc::statvfs>();
+            anyhow::ensure!(
+                libc::statvfs(path.as_ptr(), &mut stats) == 0,
+                "statvfs scratch failed: {}",
+                std::io::Error::last_os_error()
+            );
+            format!(
+                "block_size={} blocks={} free={} available={}",
+                stats.f_frsize, stats.f_blocks, stats.f_bfree, stats.f_bavail
+            )
+        };
+        report
+            .environment
+            .insert("scratch_capacity".into(), scratch_capacity);
+        report.environment.insert("git_policy".into(),
+            "LF checkout; checkStat=minimal; trustctime=false; ignorecase=false; filemode=false; symlinks=true; fsmonitor/untrackedCache=false; host-refreshed status index".into());
         {
             let mut command = Command::new(&paths["uname"]);
             command.arg("-a");
@@ -579,11 +801,16 @@ pub mod payload {
         let mut measure = |name: &str, command: &mut Command| -> anyhow::Result<PathBuf> {
             configure(command, scratch);
             let stdout = scratch.join(format!("{name}.stdout"));
-            let elapsed = execute(
+            let elapsed = execute_with_codes(
                 command,
                 timeout,
                 &stdout,
                 &scratch.join(format!("{name}.stderr")),
+                if matches!(name, "search_first" | "search_repeat") {
+                    &[1]
+                } else {
+                    &[]
+                },
             )?;
             let ns = u64::try_from(elapsed.as_nanos()).context("duration overflow")?;
             report.phases.push(Phase {
@@ -712,6 +939,7 @@ pub mod payload {
                 let mut rg = Command::new(&paths["rg"]);
                 rg.current_dir(repo.join(&profile.search_path)).args([
                     "--no-config",
+                    "--no-ignore-parent",
                     "--hidden",
                     "--glob",
                     "!.git/**",
@@ -814,6 +1042,80 @@ mod tests {
         assert!(report.validate(Case::Small).is_err());
     }
 
+    #[test]
+    fn fixture_checkout_uses_lf_even_with_text_attributes_and_host_crlf_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("source");
+        fs_err::create_dir(&repo).unwrap();
+        let git = if cfg!(windows) { "git.exe" } else { "git" };
+        fs_err::write(repo.join(".gitattributes"), "*.txt text\n").unwrap();
+        fs_err::write(repo.join("file.txt"), b"one\ntwo\n").unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["config", "core.eol", "crlf"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            let mut command = Command::new(git);
+            configure(&mut command, tmp.path());
+            command.current_dir(&repo).args(args);
+            execute(
+                &mut command,
+                Duration::from_secs(30),
+                &tmp.path().join("out"),
+                &tmp.path().join("err"),
+            )
+            .unwrap();
+        }
+        let revision = Command::new(git)
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let mut p = profile();
+        p.fixture_commit = Some(
+            String::from_utf8(revision.stdout)
+                .unwrap()
+                .trim()
+                .to_owned(),
+        );
+        let destination = tmp.path().join("sample");
+        fs_err::create_dir(&destination).unwrap();
+        prepare(
+            &destination,
+            &repo,
+            &p,
+            Case::Status,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(
+            fs_err::read(destination.join("status/repo/file.txt")).unwrap(),
+            b"one\ntwo\n"
+        );
+        let checkout = destination.join("status/repo");
+        assert!(
+            fs_err::metadata(checkout.join(".git/index"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                > fs_err::metadata(checkout.join("file.txt"))
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn timeout_terminates_the_owned_process_group() {
@@ -828,5 +1130,70 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("timed out"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn immediate_child_exit_disarms_watchdog_before_reaping() {
+        let tmp = tempfile::tempdir().unwrap();
+        for _ in 0..10 {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exit 0"]);
+            execute(
+                &mut command,
+                Duration::from_secs(2),
+                &tmp.path().join("out"),
+                &tmp.path().join("err"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_releases_descendant_files_on_timeout_and_parent_exit() {
+        for parent_exits in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let script = tmp.path().join("tree.ps1");
+            let locked = tmp.path().join("locked");
+            let ready = tmp.path().join("ready");
+            fs_err::write(&script, r#"
+$ErrorActionPreference = 'Stop'
+if ($env:FSBENCH_TEST_CHILD -eq '1') {
+    $stream = [IO.File]::Open($env:FSBENCH_TEST_LOCK, 'OpenOrCreate', 'ReadWrite', 'None')
+    Set-Content -LiteralPath $env:FSBENCH_TEST_READY -Value $PID
+    Start-Sleep -Seconds 60
+    exit
+}
+$env:FSBENCH_TEST_CHILD = '1'
+Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-File', ('"' + $PSCommandPath + '"'))
+while (-not (Test-Path -LiteralPath $env:FSBENCH_TEST_READY)) { Start-Sleep -Milliseconds 10 }
+if ($env:FSBENCH_TEST_EXIT -eq '1') { exit }
+Start-Sleep -Seconds 60
+"#).unwrap();
+            let mut command = Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(&script)
+                .env("FSBENCH_TEST_LOCK", &locked)
+                .env("FSBENCH_TEST_READY", &ready)
+                .env("FSBENCH_TEST_EXIT", if parent_exits { "1" } else { "0" })
+                .env_remove("FSBENCH_TEST_CHILD");
+            let result = execute(
+                &mut command,
+                Duration::from_secs(5),
+                &tmp.path().join("out"),
+                &tmp.path().join("err"),
+            );
+            assert!(ready.is_file(), "{result:?}");
+            assert_eq!(result.is_ok(), parent_exits, "{result:?}");
+            // An orphaned helper would still hold this file with no sharing.
+            fs_err::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&locked)
+                .unwrap();
+            tmp.close().unwrap();
+        }
     }
 }

@@ -42,7 +42,10 @@ net_tap.workspace = true
 netvsp_resources.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+pal.workspace = true
+ntapi.workspace = true
 windows = { workspace = true, features = [
+    "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",

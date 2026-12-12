@@ -320,8 +320,17 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
     }
 
     async fn teardown(&self, state: VirtioFsTestState) -> anyhow::Result<()> {
-        state.agent.power_off().await?;
-        state.vm.wait_for_clean_teardown().await?;
+        let shutdown = state.agent.power_off().await;
+        // Always await VM exit before removing the exported samples.
+        let stopped = state.vm.wait_for_clean_teardown().await;
+        let root = state._vfs_root.path().to_owned();
+        let cleanup = state
+            ._vfs_root
+            .close()
+            .with_context(|| format!("failed to remove owned export {}", root.display()));
+        shutdown?;
+        stopped?;
+        cleanup?;
         Ok(())
     }
 }
