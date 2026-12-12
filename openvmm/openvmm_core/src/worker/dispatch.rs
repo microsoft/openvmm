@@ -3,6 +3,7 @@
 
 mod acpi_pcie;
 mod amd_iommu_wiring;
+mod cpu_profile;
 mod device_removal;
 mod dump;
 mod ecam_config_access;
@@ -356,7 +357,7 @@ impl Worker for VmWorker {
         #[cfg(guest_arch = "x86_64")]
         if let Some(input) = &restore_params.state.time_abi {
             manifest.microvm.restored_host_profile =
-                time_abi::restored_host_profile(&input.cpu_profile);
+                cpu_profile::restored_host_profile(&input.cpu_profile);
         }
 
         // A cold boot whose CPU profile this host cannot boot names the host
@@ -371,7 +372,7 @@ impl Worker for VmWorker {
                 .map(|time_abi| (time_abi.cpu_profile.clone(), time_abi.hooks.clone()));
             let restoring = parameters.saved_state.is_some();
             move |err| {
-                time_abi::hint_cold_boot(
+                cpu_profile::hint_cold_boot(
                     err,
                     requested
                         .as_ref()
@@ -1353,7 +1354,7 @@ impl InitializedVm {
         let (time_abi_partition, time_abi_config, cpu_profile_config) = match &cfg.microvm.time_abi
         {
             Some(parameters) if cfg.machine_profile == MachineProfile::Microvm => {
-                let profile = time_abi::select_cpu_profile(
+                let profile = cpu_profile::select_cpu_profile(
                     &parameters.cpu_profile,
                     &cfg.microvm.hypervisor_id,
                     cfg.microvm.restored_host_profile.as_ref(),
@@ -1367,7 +1368,8 @@ impl InitializedVm {
                     ),
                 )?);
                 let (msrs, config) = time_abi::partition_config();
-                let cpu_profile_config = time_abi::cpu_profile_config(&profile, &effective_cpuid);
+                let cpu_profile_config =
+                    cpu_profile::cpu_profile_config(&profile, &effective_cpuid);
                 (
                     Some(time_abi::PartitionTimeAbi {
                         msrs,
@@ -2104,7 +2106,7 @@ impl InitializedVm {
                         input.cpu_profile.id
                     );
                 }
-                time_abi::check_cpu_profile(
+                cpu_profile::check_cpu_profile(
                     partition.as_ref(),
                     hypervisor,
                     &profile,
