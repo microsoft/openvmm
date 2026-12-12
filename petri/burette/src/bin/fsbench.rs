@@ -126,19 +126,101 @@ fn main() -> anyhow::Result<()> {
     if let Err(error) = &result {
         report.status = "failed".into();
         report.error = Some(format!("{error:#}"));
+    } else {
+        report.status = "running".into();
     }
     fs_err::write(&args.output, serde_json::to_vec_pretty(&report)?)?;
-    fs_err::create_dir(&artifacts)?;
-    for entry in fs_err::read_dir(scratch.path())? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            fs_err::copy(entry.path(), artifacts.join(entry.file_name()))?;
+    let scratch_path = scratch.path().to_owned();
+    let copy_artifacts = || -> anyhow::Result<()> {
+        fs_err::create_dir(&artifacts)?;
+        for entry in fs_err::read_dir(&scratch_path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                fs_err::copy(entry.path(), artifacts.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
+    };
+    finish(&mut report, &args.output, result, copy_artifacts, || {
+        if let Some(sample) = sample {
+            sample.close().context("failed to clean benchmark sample")?;
+        }
+        scratch.close().context("failed to clean benchmark scratch")
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn finish(
+    report: &mut filesystem::RunReport,
+    output: &std::path::Path,
+    mut result: anyhow::Result<()>,
+    copy_artifacts: impl FnOnce() -> anyhow::Result<()>,
+    cleanup: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for finalization in [copy_artifacts(), cleanup()] {
+        if let Err(error) = finalization {
+            result = Err(match result {
+                Ok(()) => error,
+                Err(previous) => previous.context(format!("finalization also failed: {error:#}")),
+            });
         }
     }
-    if let Some(sample) = sample {
-        sample.close().context("failed to clean benchmark sample")?;
+    match &result {
+        Ok(()) => {
+            report.status = "passed".into();
+            report.error = None;
+        }
+        Err(error) => {
+            report.status = "failed".into();
+            report.error = Some(format!("{error:#}"));
+        }
     }
+    fs_err::write(output, serde_json::to_vec_pretty(report)?)?;
     result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalization_failures_are_reported_and_do_not_skip_cleanup() {
+        for fail_copy in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut report: filesystem::RunReport = serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "status": "running", "error": null, "case": "small",
+                "profile": {"small_files": 3}, "environment": {}, "input_sha256": {},
+                "phases": [], "metrics_ms": {}
+            }))
+            .unwrap();
+            let cleaned = std::cell::Cell::new(false);
+            let output = tmp.path().join("report.json");
+            let result = finish(
+                &mut report,
+                &output,
+                Ok(()),
+                || {
+                    anyhow::ensure!(!fail_copy, "artifact copy failed");
+                    Ok(())
+                },
+                || {
+                    cleaned.set(true);
+                    anyhow::ensure!(fail_copy, "sample cleanup failed");
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert!(cleaned.get());
+            let saved: filesystem::RunReport =
+                serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+            assert_eq!(saved.status, "failed");
+            assert!(saved.error.unwrap().contains(if fail_copy {
+                "artifact copy failed"
+            } else {
+                "sample cleanup failed"
+            }));
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

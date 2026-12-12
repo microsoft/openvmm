@@ -461,9 +461,13 @@ pub mod payload {
                 report.error = Some(format!("{error:#}"));
             }
         }
+        if result.is_ok() {
+            report.validate(case)?;
+            report.status = "running".into();
+        }
         fs_err::write(output, serde_json::to_vec_pretty(&report)?)?;
         result?;
-        report.validate(case)
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -700,7 +704,7 @@ pub mod payload {
             } else {
                 vec!["search_first", "search_repeat"]
             };
-            let mut output = None;
+            let mut outputs = Vec::new();
             for name in names {
                 let mut rg = Command::new(&paths["rg"]);
                 rg.current_dir(repo.join(&profile.search_path)).args([
@@ -716,36 +720,43 @@ pub mod payload {
                 rg.arg("--")
                     .arg(profile.search_pattern.as_ref().context("missing pattern")?)
                     .arg(".");
-                output = Some(measure(name, &mut rg)?);
+                outputs.push((name, measure(name, &mut rg)?));
             }
-            let output = output.context("missing search output")?;
-            let data = fs_err::read(&output)?;
-            anyhow::ensure!(
-                data.iter().filter(|b| **b == b'\n').count() as u64
-                    == profile.search_lines.context("missing lines")?,
-                "search line count mismatch"
-            );
-            let mut file = fs_err::File::create(scratch.join("normalized.txt"))?;
-            use std::io::Write;
-            for line in data.split_inclusive(|b| *b == b'\n') {
-                let line = line.strip_suffix(b"\n").unwrap_or(line);
-                file.write_all(line.strip_suffix(b"\r").unwrap_or(line))?;
-                file.write_all(b"\n")?;
+            // Validate only after both runs so validation cannot warm the repeat.
+            for (name, output) in outputs {
+                (|| -> anyhow::Result<()> {
+                    let data = fs_err::read(&output)?;
+                    anyhow::ensure!(
+                        data.iter().filter(|b| **b == b'\n').count() as u64
+                            == profile.search_lines.context("missing lines")?,
+                        "search line count mismatch"
+                    );
+                    let mut file = fs_err::File::create(scratch.join("normalized.txt"))?;
+                    use std::io::Write;
+                    for line in data.split_inclusive(|b| *b == b'\n') {
+                        let line = line.strip_suffix(b"\n").unwrap_or(line);
+                        file.write_all(line.strip_suffix(b"\r").unwrap_or(line))?;
+                        file.write_all(b"\n")?;
+                    }
+                    drop(file);
+                    let mut sort = Command::new(&paths["sort"]);
+                    configure(&mut sort, scratch);
+                    sort.arg(scratch.join("normalized.txt"));
+                    let sorted = scratch.join("sorted.txt");
+                    execute(&mut sort, timeout, &sorted, &scratch.join("sort.stderr"))?;
+                    anyhow::ensure!(
+                        hash_file(&sorted)?
+                            == profile
+                                .search_digest
+                                .as_deref()
+                                .context("missing digest")?
+                                .to_ascii_lowercase(),
+                        "search digest mismatch"
+                    );
+                    Ok(())
+                })()
+                .with_context(|| format!("{name} validation failed"))?;
             }
-            drop(file);
-            let mut sort = Command::new(&paths["sort"]);
-            configure(&mut sort, scratch);
-            sort.arg(scratch.join("normalized.txt"));
-            let sorted = scratch.join("sorted.txt");
-            execute(&mut sort, timeout, &sorted, &scratch.join("sort.stderr"))?;
-            anyhow::ensure!(
-                hash_file(&sorted)?
-                    == profile
-                        .search_digest
-                        .context("missing digest")?
-                        .to_ascii_lowercase(),
-                "search digest mismatch"
-            );
         }
         for (path, digest) in &report.input_sha256 {
             anyhow::ensure!(

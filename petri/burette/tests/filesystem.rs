@@ -175,6 +175,27 @@ fn search_validation_failure_is_reported_with_raw_output() {
         b"./file.txt:needle\n"
     );
 
+    // Both timed searches must finish before either capture is validated.
+    let tools = tmp.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let marker = tmp.path().join("first-search-ran");
+    let fake_rg = tools.join("rg");
+    std::fs::write(
+        &fake_rg,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo test-rg; exit 0; fi
+if [ ! -e "$FSBENCH_TEST_MARKER" ]; then
+    : > "$FSBENCH_TEST_MARKER"
+    printf './file.txt:wrong\n'
+else
+    printf './file.txt:needle\n'
+fi
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake_rg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(b"./file.txt:needle\n")
         .iter()
@@ -190,6 +211,45 @@ fn search_validation_failure_is_reported_with_raw_output() {
         .unwrap(),
     )
     .unwrap();
+    let bad_first = tmp.path().join("bad-first.json");
+    let result = Command::new(env!("CARGO_BIN_EXE_fsbench"))
+        .arg("--root")
+        .arg(&root)
+        .arg("--scratch")
+        .arg(tmp.path())
+        .arg("--profile")
+        .arg(&profile)
+        .arg("--output")
+        .arg(&bad_first)
+        .args(["--case", "search", "--prepared"])
+        .env("FSBENCH_TEST_MARKER", &marker)
+        .env(
+            "PATH",
+            format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
+        )
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&bad_first).unwrap()).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("search_first validation")
+    );
+    assert_eq!(report["phases"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        std::fs::read(
+            bad_first
+                .with_extension("artifacts")
+                .join("search_repeat.stdout")
+        )
+        .unwrap(),
+        b"./file.txt:needle\n"
+    );
+
     let fresh = tmp.path().join("fresh-mount");
     std::fs::create_dir(&fresh).unwrap();
     let output = tmp.path().join("all.json");
