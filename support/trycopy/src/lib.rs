@@ -4,8 +4,8 @@
 //! Safe memory operations across trust boundaries with fault recovery.
 //!
 //! This crate provides memory access primitives (copy, read, write,
-//! compare-exchange) that can safely handle access violations without
-//! panicking. It's designed for scenarios where you need to access memory that
+//! compare-exchange) that can safely handle access violations and Windows
+//! in-page I/O errors without panicking. It's designed for accessing memory that
 //! may not be properly mapped or protected, such as guest VM memory in a VMM.
 //!
 //! # Use Case
@@ -437,6 +437,9 @@ enum AccessError {
     #[cfg(windows)]
     #[error("access violation")]
     AccessViolation,
+    #[cfg(windows)]
+    #[error("in-page I/O error (NTSTATUS {status:#x})")]
+    InPageError { status: u32 },
     #[cfg(unix)]
     #[error(transparent)]
     Os(OsAccessError),
@@ -534,7 +537,10 @@ impl MemoryError {
             })
         };
         let source = cfg_select! {
-            windows => AccessError::AccessViolation,
+            windows => match failure.in_page_error {
+                Some(status) => AccessError::InPageError { status },
+                None => AccessError::AccessViolation,
+            },
             unix => AccessError::Os(OsAccessError {
                 signal: failure.si_signo,
                 si_code: failure.si_code,
@@ -570,6 +576,8 @@ struct AccessFailure {
     /// None when the platform does not report an access direction.
     is_write: Option<bool>,
     access: FaultingAccess,
+    #[cfg(windows)]
+    in_page_error: Option<u32>,
     #[cfg(unix)]
     si_signo: i32,
     #[cfg(unix)]
@@ -591,6 +599,8 @@ impl AccessFailure {
                 kind: AccessKind::Read,
                 copy_dest: 0,
             },
+            #[cfg(windows)]
+            in_page_error: None,
             #[cfg(unix)]
             si_signo: 0,
             #[cfg(unix)]
@@ -757,6 +767,7 @@ where
 #[cfg(windows)]
 unsafe fn install_signal_handlers() {
     use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::Foundation::EXCEPTION_IN_PAGE_ERROR;
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_EXECUTION;
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
@@ -770,9 +781,13 @@ unsafe fn install_signal_handlers() {
             record = &*pointers.ExceptionRecord;
             context = &mut *pointers.ContextRecord;
         }
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
+        let in_page_error = match record.ExceptionCode {
+            EXCEPTION_ACCESS_VIOLATION if record.NumberParameters >= 2 => None,
+            EXCEPTION_IN_PAGE_ERROR if record.NumberParameters >= 3 => {
+                Some(record.ExceptionInformation[2] as u32)
+            }
+            _ => return EXCEPTION_CONTINUE_SEARCH,
+        };
 
         let failure = AccessFailure {
             address: record.ExceptionInformation[1] as *mut u8,
@@ -782,6 +797,7 @@ unsafe fn install_signal_handlers() {
                 _ => None,
             },
             access: AccessFailure::empty().access,
+            in_page_error,
         };
         let recovered = recover(context, failure);
         if recovered {
@@ -1121,6 +1137,9 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     #![expect(clippy::undocumented_unsafe_blocks)]
+
+    #[cfg(windows)]
+    mod in_page_error;
 
     use crate::AccessFailure;
     use crate::LAST_ACCESS_FAILURE;
