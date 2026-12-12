@@ -155,6 +155,7 @@
 - [Architecture](./reference/architecture.md)
   - [Timekeeping](./reference/architecture/timekeeping.md)
   - [Worker Sandboxing](./reference/architecture/sandbox.md)
+  - [Sandbox Profiling](./reference/architecture/sandbox_profiler.md)
   - [OpenVMM Architecture](./reference/architecture/openvmm.md)
     - [Memory Layout](./reference/architecture/openvmm/memory-layout.md)
     - [Memory Backing](./reference/architecture/openvmm/memory-backing.md)
