@@ -1772,6 +1772,86 @@ async fn test_reset_retires_restored_commands(driver: DefaultDriver) {
     drop(queue.shutdown().await);
 }
 
+/// A request to a queue that failed while the controller may still be running
+/// never writes the queue's memory. After servicing, the restored driver's
+/// page allocator considers free the pages that commands from before
+/// servicing may still use, such as a bounce buffer the controller is still
+/// reading.
+#[async_test]
+async fn test_failed_queue_does_not_touch_queue_memory(driver: DefaultDriver) {
+    const PAGES: u64 = 256;
+    let memory = DeviceTestMemory::new(PAGES, false, "nvme_failed_queue_memory");
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let msi_conn = MsiConnection::new();
+    let controller = NvmeFaultController::new(
+        &driver_source,
+        memory.guest_memory(),
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: 2,
+            max_io_queues: 1,
+            subsystem_id: Guid::new_random(),
+        },
+        FaultConfiguration::new(CellUpdater::new(false).cell()),
+        false,
+    );
+    let mut device = NvmeTestEmulatedDevice::new(controller, msi_conn, memory.dma_client());
+    let registers = Arc::new(DeviceRegisters::new(Bar0(device.map_bar(0).unwrap())));
+    let interrupt = device.map_interrupt(1, 0).unwrap();
+    let mut queue = QueuePair::new(
+        driver.clone(),
+        &device,
+        1,
+        64,
+        64,
+        interrupt,
+        registers,
+        false,
+        NoOpAerHandler,
+        DrainAfterRestoreBuilder::new_no_drain(),
+        false,
+    )
+    .unwrap();
+
+    // Fail the queue as a restored driver does for a controller that may
+    // still be running.
+    queue.pause().await;
+    queue.fail(false);
+    queue.resume();
+
+    // The payload memory is not accessible to the device, so a write would
+    // copy it through a bounce buffer from the queue's pool.
+    const PATTERN: u8 = 0xb7;
+    let payload = memory.payload_mem();
+    payload.write_at(0, &[PATTERN; 4096]).unwrap();
+    let buf = OwnedRequestBuffers::linear(0, 4096, true);
+    assert_reset_aborted(
+        with_timeout(queue.issuer().issue_external(
+            spec::Command {
+                cdw0: spec::Cdw0::new().with_opcode(nvm::NvmOpcode::WRITE.0),
+                nsid: 1,
+                ..FromZeros::new_zeroed()
+            },
+            &payload,
+            buf.buffer(&payload).range(),
+        ))
+        .await,
+    );
+
+    // The device-accessible half of memory holds the queue memory.
+    let mut dma_mem = vec![0; (PAGES / 2 * 4096) as usize];
+    memory.guest_memory().read_at(0, &mut dma_mem).unwrap();
+    assert!(
+        !dma_mem
+            .chunks_exact(64)
+            .any(|chunk| chunk.iter().all(|&b| b == PATTERN)),
+        "a request to the failed queue wrote the queue's memory"
+    );
+
+    drop(queue.shutdown().await);
+}
+
 /// If the controller fails without stopping, outstanding requests keep their
 /// pages from the queue's pool, since the controller may still use them. New
 /// requests that need pages from the exhausted pool fail instead of waiting

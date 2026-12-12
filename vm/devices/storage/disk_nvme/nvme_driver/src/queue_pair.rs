@@ -878,10 +878,16 @@ impl Issuer {
 
     /// Allocates pages from the queue's pool, failing if the queue fails.
     async fn alloc_bytes(&self, n: usize) -> Result<ScopedPages<'_>, AllocError> {
+        // Once the queue has failed, never allocate: the controller may still
+        // use pages that the allocator considers free, such as those of
+        // commands restored from before servicing, and the caller would write
+        // into them.
+        if self.failed.failed.load(Ordering::Acquire) {
+            return Err(AllocError::QueueFailed);
+        }
         // Pages are normally available. Only a request that has to wait for
         // them also waits for the queue to fail, which costs an allocation
-        // and a lock. (If the queue has failed, a request that gets its pages
-        // here is failed by the queue instead.)
+        // and a lock.
         if let Some(r) = self.alloc.alloc_bytes(n).now_or_never() {
             return r.map_err(AllocError::TooLarge);
         }
