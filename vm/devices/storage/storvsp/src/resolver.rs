@@ -46,12 +46,38 @@ declare_static_async_resolver! {
 pub enum Error {
     #[error(transparent)]
     ScsiPathInUse(ScsiPathInUse),
+    #[error(transparent)]
+    ZonedDeviceWithSubchannels(#[from] ZonedDeviceWithSubchannels),
     #[error("failed to resolve scsi device at {path}")]
     Device {
         path: ScsiPath,
         #[source]
         source: ResolveError,
     },
+}
+
+#[derive(Debug, Error)]
+#[error(
+    "zoned SCSI device at {path} requires a controller with no subchannels \
+     (configured maximum: {max_sub_channel_count})"
+)]
+pub struct ZonedDeviceWithSubchannels {
+    path: ScsiPath,
+    max_sub_channel_count: u16,
+}
+
+fn validate_subchannel_configuration(
+    path: ScsiPath,
+    is_zoned: bool,
+    max_sub_channel_count: u16,
+) -> Result<(), ZonedDeviceWithSubchannels> {
+    if is_zoned && max_sub_channel_count != 0 {
+        return Err(ZonedDeviceWithSubchannels {
+            path,
+            max_sub_channel_count,
+        });
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -86,6 +112,11 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, ScsiControllerHandle> for Storv
                 .await
                 .map_err(|err| Error::Device { path, source: err })?;
 
+            validate_subchannel_configuration(
+                path,
+                device.0.is_zoned(),
+                resource.max_sub_channel_count,
+            )?;
             controller
                 .attach(path, ScsiControllerDisk { disk: device.0 })
                 .map_err(Error::ScsiPathInUse)?;
@@ -100,6 +131,7 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, ScsiControllerHandle> for Storv
                         input.driver_source.clone(),
                         Arc::downgrade(&controller.state),
                         resolver.clone(),
+                        resource.max_sub_channel_count,
                         requests,
                     ),
                 )
@@ -114,6 +146,7 @@ async fn handle_requests(
     driver_source: VmTaskDriverSource,
     state: Weak<ScsiControllerState>,
     resolver: ResourceResolver,
+    max_sub_channel_count: u16,
     mut requests: mesh::Receiver<ScsiControllerRequest>,
 ) {
     while let Some(req) = requests.next().await {
@@ -130,6 +163,11 @@ async fn handle_requests(
                         .await
                         .context("failed to resolve media")?;
 
+                    validate_subchannel_configuration(
+                        path,
+                        device.0.is_zoned(),
+                        max_sub_channel_count,
+                    )?;
                     if let Some(state) = state.upgrade() {
                         ScsiController { state }
                             .attach(path, ScsiControllerDisk::new(device.0))
@@ -148,6 +186,19 @@ async fn handle_requests(
                 anyhow::Ok(())
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoned_devices_require_single_channel_controllers() {
+        let path = ScsiPath::default();
+        assert!(validate_subchannel_configuration(path, true, 1).is_err());
+        assert!(validate_subchannel_configuration(path, true, 0).is_ok());
+        assert!(validate_subchannel_configuration(path, false, 1).is_ok());
     }
 }
 

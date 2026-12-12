@@ -1603,7 +1603,9 @@ dependencies = [
  "async-trait",
  "crypto",
  "disk_backend",
+ "disk_backend_resources",
  "disk_crypt_resources",
+ "disk_zone_emu",
  "disklayer_ram",
  "guestmem",
  "inspect",
@@ -1630,7 +1632,9 @@ dependencies = [
  "async-trait",
  "disk_backend",
  "disk_backend_resources",
+ "disk_zone_emu",
  "disklayer_ram",
+ "guestmem",
  "inspect",
  "mesh",
  "pal_async",
@@ -1750,7 +1754,9 @@ dependencies = [
  "async-trait",
  "disk_backend",
  "disk_backend_resources",
+ "disk_zone_emu",
  "disklayer_ram",
+ "guestmem",
  "inspect",
  "pal_async",
  "parking_lot",
@@ -1848,6 +1854,25 @@ dependencies = [
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
+ "vm_resource",
+]
+
+[[package]]
+name = "disk_zone_emu"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "crc32fast",
+ "disk_backend",
+ "disk_backend_resources",
+ "disklayer_ram",
+ "futures",
+ "guestmem",
+ "inspect",
+ "pal_async",
+ "parking_lot",
+ "scsi_buffers",
+ "thiserror 2.0.16",
  "vm_resource",
 ]
 
@@ -6480,6 +6505,7 @@ dependencies = [
  "disk_vhd1",
  "disk_vhdmp",
  "disk_vmdk",
+ "disk_zone_emu",
  "disklayer_ram",
  "disklayer_sqlite",
  "disklayer_vhdx",
@@ -7839,8 +7865,10 @@ dependencies = [
 name = "scsi_core"
 version = "0.0.0"
 dependencies = [
+ "event-listener",
  "inspect",
  "mesh",
+ "parking_lot",
  "scsi_buffers",
  "scsi_defs",
  "stackfuture",
@@ -7865,8 +7893,10 @@ dependencies = [
  "anyhow",
  "async-trait",
  "disk_backend",
+ "disk_backend_resources",
  "disk_hook",
  "disk_prwrap",
+ "disk_zone_emu",
  "futures",
  "getrandom 0.4.2",
  "guestmem",
@@ -8592,6 +8622,7 @@ dependencies = [
  "scsi_defs",
  "scsidisk",
  "slab",
+ "stackfuture",
  "storvsp_protocol",
  "storvsp_resources",
  "task_control",

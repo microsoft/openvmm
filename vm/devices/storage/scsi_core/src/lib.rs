@@ -13,13 +13,17 @@
 
 #![forbid(unsafe_code)]
 
+use event_listener::Event;
 use inspect::Inspect;
+use parking_lot::Mutex;
 use scsi_buffers::RequestBuffers;
 use scsi_defs::ScsiOp;
 use scsi_defs::ScsiStatus;
 use scsi_defs::srb::SrbStatus;
 use stackfuture::StackFuture;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 use vm_resource::CanResolveTo;
 use vm_resource::kind::ScsiDeviceHandleKind;
 use vmcore::save_restore::RestoreError;
@@ -51,14 +55,142 @@ pub struct ResolveScsiDeviceHandleParams<'a> {
 /// size that was given in the failure message
 pub const ASYNC_SCSI_DISK_STACK_SIZE: usize = 1256 + 336;
 
+/// Orders requests whose transport submission order must be preserved.
+#[derive(Default)]
+pub struct ScsiRequestSequencer {
+    tail: Option<Arc<ScsiRequestNode>>,
+}
+
+/// An admission token reserved synchronously before a request is scheduled.
+#[derive(Default)]
+pub struct ScsiRequestToken {
+    node: Option<Arc<ScsiRequestNode>>,
+}
+
+/// Releases the next ordered request when dropped.
+#[derive(Default)]
+pub struct ScsiRequestCompletion(Option<Arc<ScsiRequestNode>>);
+
+struct PendingScsiRequest(Option<Arc<ScsiRequestNode>>);
+
+struct ScsiRequestNode {
+    previous: Mutex<Option<Arc<ScsiRequestNode>>>,
+    state: AtomicU8,
+    changed: Event,
+}
+
+const REQUEST_PENDING: u8 = 0;
+const REQUEST_CANCELLED: u8 = 1;
+const REQUEST_COMPLETE: u8 = 2;
+
+impl ScsiRequestNode {
+    fn new(previous: Option<Arc<Self>>) -> Self {
+        Self {
+            previous: Mutex::new(previous),
+            state: AtomicU8::new(REQUEST_PENDING),
+            changed: Event::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.state.store(REQUEST_CANCELLED, Ordering::Release);
+        self.changed.notify(usize::MAX);
+    }
+
+    fn complete(&self) {
+        self.previous.lock().take();
+        self.state.store(REQUEST_COMPLETE, Ordering::Release);
+        self.changed.notify(usize::MAX);
+    }
+}
+
+impl ScsiRequestSequencer {
+    /// Returns a token chained after earlier ordered requests.
+    pub fn next(&mut self, ordered: bool) -> ScsiRequestToken {
+        if ordered {
+            let node = Arc::new(ScsiRequestNode::new(self.tail.take()));
+            self.tail = Some(node.clone());
+            ScsiRequestToken { node: Some(node) }
+        } else {
+            ScsiRequestToken::default()
+        }
+    }
+}
+
+impl ScsiRequestToken {
+    /// Waits for earlier requests and returns a completion guard.
+    pub async fn wait(mut self) -> ScsiRequestCompletion {
+        let Some(node) = self.node.take() else {
+            return ScsiRequestCompletion::default();
+        };
+        let mut pending = PendingScsiRequest(Some(node.clone()));
+        let mut previous = node.previous.lock().clone();
+        while let Some(predecessor) = previous {
+            match predecessor.state.load(Ordering::Acquire) {
+                REQUEST_COMPLETE => break,
+                REQUEST_CANCELLED => {
+                    previous = predecessor.previous.lock().clone();
+                }
+                REQUEST_PENDING => {
+                    let listener = predecessor.changed.listen();
+                    if predecessor.state.load(Ordering::Acquire) == REQUEST_PENDING {
+                        listener.await;
+                    }
+                    previous = Some(predecessor);
+                }
+                _ => unreachable!(),
+            }
+        }
+        pending.0.take();
+        ScsiRequestCompletion(Some(node))
+    }
+}
+
+impl Drop for ScsiRequestToken {
+    fn drop(&mut self) {
+        if let Some(node) = self.node.take() {
+            node.cancel();
+        }
+    }
+}
+
+impl Drop for PendingScsiRequest {
+    fn drop(&mut self) {
+        if let Some(node) = self.0.take() {
+            node.cancel();
+        }
+    }
+}
+
+impl Drop for ScsiRequestCompletion {
+    fn drop(&mut self) {
+        if let Some(node) = self.0.take() {
+            node.complete();
+        }
+    }
+}
+
 /// Trait for issuing SCSI device requests.
 pub trait AsyncScsiDisk: Send + Sync + Inspect + ScsiSaveRestore {
+    /// Reserves request ordering before the transport schedules the operation.
+    ///
+    /// Transports must call this synchronously in submission order and retain
+    /// the returned token until [`execute_scsi`](Self::execute_scsi) completes.
+    fn request_token(&self, _request: &Request) -> ScsiRequestToken {
+        ScsiRequestToken::default()
+    }
+
     /// Executes a SCSI request.
     fn execute_scsi<'a>(
         &'a self,
         external_data: &'a RequestBuffers<'a>,
         request: &'a Request,
     ) -> StackFuture<'a, ScsiResult, { ASYNC_SCSI_DISK_STACK_SIZE }>;
+
+    /// Returns whether this device exposes zoned media semantics.
+    fn is_zoned(&self) -> bool {
+        false
+    }
 
     /// Drops the state that belongs to the initiator, called when the I_T nexus
     /// is lost.
@@ -76,14 +208,15 @@ pub trait AsyncScsiDisk: Send + Sync + Inspect + ScsiSaveRestore {
     fn clear_nexus_state(&self) {}
 }
 
+/// Indicates that a request targets a sequential-write-required zone.
+pub const SRB_FLAGS_SEQUENTIAL_REQUIRED: u32 = 0x0000_1000;
+
 /// A SCSI request.
 #[derive(Debug)]
 pub struct Request {
     /// The SCSI CDB (Command Descriptor Block).
     pub cdb: [u8; 0x10],
     /// Additional flags from the SCSI request block.
-    ///
-    /// TODO: interpret these OOB flags in storvsp, not in the SCSI implementations.
     pub srb_flags: u32,
 }
 

@@ -14,6 +14,8 @@ vmcore.workspace = true
 
 inspect.workspace = true
 mesh.workspace = true
+event-listener.workspace = true
+parking_lot.workspace = true
 
 stackfuture.workspace = true
 
