@@ -10546,6 +10546,7 @@ dependencies = [
  "chipset_device",
  "disk_backend",
  "disk_hook",
+ "disklayer_ram",
  "futures",
  "guestmem",
  "inspect",

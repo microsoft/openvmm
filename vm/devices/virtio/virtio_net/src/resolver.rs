@@ -33,7 +33,7 @@ impl AsyncResolveResource<VirtioDeviceHandle, VirtioNetHandle> for VirtioNetReso
         resource: VirtioNetHandle,
         input: VirtioResolveInput<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        let mut builder = Device::builder();
+        let mut builder = Device::builder().control(input.control.clone());
         if let Some(max_queues) = resource.max_queues {
             builder = builder.max_queues(max_queues);
         }

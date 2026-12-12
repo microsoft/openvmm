@@ -41,6 +41,7 @@ use virtio::VirtioDevice;
 use virtio::queue::QueueParams;
 use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::queue::DescriptorFlags;
+use virtio::test_helpers::ConfigInterrupt;
 use virtio::test_helpers::init_avail_ring;
 use virtio::test_helpers::init_used_ring;
 use virtio::test_helpers::make_available;
@@ -492,6 +493,7 @@ fn post_tx_packet(
 
 struct TestHarness {
     device: Device,
+    control: virtio::VirtioDeviceControl,
     mem: GuestMemory,
     driver: DefaultDriver,
     queue_handle_rx: mesh::Receiver<MockQueueHandle>,
@@ -535,7 +537,9 @@ impl TestHarness {
 
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
         let mac = MacAddress::new([0x00, 0x15, 0x5d, 0xaa, 0xbb, 0xcc]);
+        let control = virtio::VirtioDeviceControl::new();
         let device = Device::builder()
+            .control(control.clone())
             .enable_rx_gso(true)
             .build(&driver_source, Box::new(endpoint), mac)
             .unwrap();
@@ -547,6 +551,7 @@ impl TestHarness {
 
         Self {
             device,
+            control,
             mem,
             driver: driver.clone(),
             queue_handle_rx,
@@ -1654,6 +1659,19 @@ async fn rx_offload_policy_survives_queue_recreation(driver: DefaultDriver) {
     assert!(!recreated.tcpv6_gso);
 }
 
+#[async_test]
+async fn endpoint_link_status_updates_config(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let _queue = harness.enable_and_get_handle().await;
+    let mut config = ConfigInterrupt::new(&driver, harness.device, harness.control).await;
+    for (link_up, expected) in [(false, 0), (true, 1)] {
+        harness
+            .endpoint_action_tx
+            .send(EndpointAction::LinkStatusNotify(link_up));
+        assert_eq!(config.next(4).await >> 16, expected);
+    }
+}
+
 // --- TX Offload Parsing Tests ---
 
 use net_backend::TxFlags;
@@ -2612,13 +2630,17 @@ async fn link_speed_boundaries(driver: DefaultDriver) {
     assert_eq!(
         build_device(max_valid_speed * BITS_PER_MEGABIT)
             .registers
-            .speed,
+            .lock()
+            .speed
+            .get(),
         max_valid_speed as u32
     );
     assert_eq!(
         build_device((max_valid_speed + 1) * BITS_PER_MEGABIT)
             .registers
-            .speed,
+            .lock()
+            .speed
+            .get(),
         u32::MAX
     );
 }

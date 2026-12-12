@@ -38,6 +38,7 @@ use net_backend::TxSegment;
 use net_backend::TxSegmentType;
 use net_backend_resources::mac_address::MacAddress;
 use pal_async::wait::PolledWait;
+use parking_lot::Mutex;
 use std::future::pending;
 use std::mem::offset_of;
 use std::sync::Arc;
@@ -47,10 +48,12 @@ use task_control::InspectTaskMut;
 use task_control::StopTask;
 use task_control::TaskControl;
 use thiserror::Error;
+use virtio::ConfigRevision;
 use virtio::DeviceTraits;
 use virtio::DeviceTraitsSharedMemory;
 use virtio::QueueResources;
 use virtio::VirtioDevice;
+use virtio::VirtioDeviceControl;
 use virtio::VirtioQueue;
 use virtio::VirtioQueueCallbackWork;
 use virtio::in_order::InOrderCompletion;
@@ -234,7 +237,7 @@ struct Adapter {
 }
 
 pub struct Device {
-    registers: NetConfig,
+    registers: Arc<Mutex<NetConfig>>,
     coordinator: TaskControl<CoordinatorState, Coordinator>,
     adapter: Arc<Adapter>,
     driver_source: VmTaskDriverSource,
@@ -301,15 +304,20 @@ impl VirtioDevice for Device {
                 // don't yet take advantage of the ability to do batched
                 // completions, but we may in the future.
                 .with_in_order(true),
-            max_queues: 2 * self.registers.max_virtqueue_pairs.get(),
+            max_queues: 2 * self.registers.lock().max_virtqueue_pairs.get(),
             device_register_length: size_of::<NetConfig>() as u32,
             shared_memory: DeviceTraitsSharedMemory { id: 0, size: 0 },
         }
     }
 
-    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
-        virtio::read_config_bytes(self.registers.as_bytes(), offset, dst);
-        virtio::ConfigRevision::FIXED
+    fn config_revision(&self) -> ConfigRevision {
+        ConfigRevision::new(self.registers.lock().status.get().into())
+    }
+
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> ConfigRevision {
+        let registers = self.registers.lock();
+        virtio::read_config_bytes(registers.as_bytes(), offset, dst);
+        ConfigRevision::new(registers.status.get().into())
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}
@@ -561,9 +569,16 @@ struct PendingTxPacket {
 pub struct NicBuilder {
     max_queue_pairs: u16,
     enable_rx_gso: bool,
+    control: VirtioDeviceControl,
 }
 
 impl NicBuilder {
+    /// Attach the transport control used for config notifications.
+    pub fn control(mut self, control: VirtioDeviceControl) -> Self {
+        self.control = control;
+        self
+    }
+
     pub fn max_queues(mut self, max_queue_pairs: u16) -> Self {
         self.max_queue_pairs = max_queue_pairs;
         self
@@ -618,11 +633,6 @@ impl NicBuilder {
             enable_rx_gso: self.enable_rx_gso,
         });
 
-        let coordinator = TaskControl::new(CoordinatorState {
-            endpoint,
-            adapter: adapter.clone(),
-        });
-
         let registers = NetConfig {
             mac: mac_address.to_bytes(),
             status: NetStatus::new().with_link_up(true).into_bits().into(),
@@ -634,6 +644,13 @@ impl NicBuilder {
             rss_max_indirection_table_length: U16::ZERO,
             supported_hash_types: U32::ZERO,
         };
+        let registers = Arc::new(Mutex::new(registers));
+        let coordinator = TaskControl::new(CoordinatorState {
+            endpoint,
+            adapter: adapter.clone(),
+            registers: registers.clone(),
+            control: self.control,
+        });
 
         Ok(Device {
             registers,
@@ -663,6 +680,7 @@ impl Device {
         NicBuilder {
             max_queue_pairs: !0,
             enable_rx_gso: false,
+            control: VirtioDeviceControl::new(),
         }
     }
 }
@@ -730,6 +748,22 @@ struct Coordinator {
 struct CoordinatorState {
     endpoint: Box<dyn Endpoint>,
     adapter: Arc<Adapter>,
+    registers: Arc<Mutex<NetConfig>>,
+    control: VirtioDeviceControl,
+}
+
+impl CoordinatorState {
+    fn set_link_up(&self, link_up: bool) {
+        let changed = {
+            let mut registers = self.registers.lock();
+            let status = NetStatus::from_bits(registers.status.get());
+            registers.status = status.with_link_up(link_up).into_bits().into();
+            status.link_up() != link_up
+        };
+        if changed {
+            self.control.notify_config();
+        }
+    }
 }
 
 impl InspectTaskMut<Coordinator> for CoordinatorState {
@@ -793,9 +827,7 @@ impl Coordinator {
                 .await?
             {
                 EndpointAction::RestartRequired => self.restart = true,
-                EndpointAction::LinkStatusNotify(_) => {
-                    tracing::error!("unexpected link status notification")
-                }
+                EndpointAction::LinkStatusNotify(link_up) => state.set_link_up(link_up),
             }
         }
     }
