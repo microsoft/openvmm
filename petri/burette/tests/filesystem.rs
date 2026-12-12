@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! End-to-end validation of the portable existing-mount filesystem runner.
+//! Focused runner regressions; real repository workloads are validated by VM smoke tests.
 
 #![cfg(target_os = "linux")]
 
@@ -98,15 +98,11 @@ fn invalid_profile_and_nested_scratch_do_not_create_samples() {
 }
 
 #[test]
-fn search_validation_failure_is_reported_with_raw_output() {
+fn search_runner_validates_both_captures_and_distinguishes_empty_results_from_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let tools = tmp.path().join("tools");
     std::fs::create_dir(&tools).unwrap();
     let fake_rg = tools.join("rg");
-    let search_tool = "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo test-rg; exit 0; fi\ncase \"$*\" in *no-such-pattern*) exit 1;; esac\nprintf './file.txt:needle\\n'\n";
-    std::fs::write(&fake_rg, search_tool).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&fake_rg, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
     let root = tmp.path().join("mount");
     let repo = root.join("search/repo");
@@ -140,51 +136,11 @@ fn search_validation_failure_is_reported_with_raw_output() {
         .args(["rev-parse", "HEAD"])
         .output()
         .unwrap();
+    let revision = String::from_utf8(revision.stdout)
+        .unwrap()
+        .trim()
+        .to_ascii_uppercase();
     let profile = tmp.path().join("profile.json");
-    std::fs::write(
-        &profile,
-        serde_json::to_vec(&serde_json::json!({
-            "fixture_commit": String::from_utf8(revision.stdout).unwrap().trim().to_ascii_uppercase(),
-            "search_pattern": "needle", "search_lines": 1, "search_digest": "0".repeat(64)
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let output = tmp.path().join("report.json");
-    let result = Command::new(env!("CARGO_BIN_EXE_fsbench"))
-        .arg("--root")
-        .arg(&root)
-        .arg("--scratch")
-        .arg(tmp.path())
-        .arg("--profile")
-        .arg(&profile)
-        .arg("--output")
-        .arg(&output)
-        .args(["--case", "search-first", "--prepared"])
-        .env("PATH", &path)
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
-    assert_eq!(report["status"], "failed");
-    assert!(
-        report["error"]
-            .as_str()
-            .unwrap()
-            .contains("digest mismatch"),
-        "unexpected payload error: {}",
-        report["error"]
-    );
-    assert_eq!(
-        std::fs::read(
-            output
-                .with_extension("artifacts")
-                .join("search_first.stdout")
-        )
-        .unwrap(),
-        b"./file.txt:needle\n"
-    );
 
     // Both timed searches must finish before either capture is validated.
     let marker = tmp.path().join("first-search-ran");
@@ -201,6 +157,8 @@ fi
 "#,
     )
     .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake_rg, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(b"./file.txt:needle\n")
@@ -210,8 +168,7 @@ fi
     std::fs::write(
         &profile,
         serde_json::to_vec(&serde_json::json!({
-            "fixture_commit": Command::new("git").current_dir(&repo).args(["rev-parse", "HEAD"])
-                .output().map(|o| String::from_utf8(o.stdout).unwrap().trim().to_ascii_uppercase()).unwrap(),
+            "fixture_commit": revision,
             "search_pattern": "needle", "search_lines": 1, "search_digest": digest, "small_files": 3
         }))
         .unwrap(),
@@ -243,7 +200,9 @@ fi
         report["error"]
             .as_str()
             .unwrap()
-            .contains("search_first validation")
+            .contains("search_first validation"),
+        "unexpected payload error: {}",
+        report["error"]
     );
     assert_eq!(report["phases"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -256,42 +215,11 @@ fi
         b"./file.txt:needle\n"
     );
 
-    std::fs::write(&fake_rg, search_tool).unwrap();
-    let fresh = tmp.path().join("fresh-mount");
-    std::fs::create_dir(&fresh).unwrap();
-    let output = tmp.path().join("all.json");
-    let result = Command::new(env!("CARGO_BIN_EXE_fsbench"))
-        .arg("--root")
-        .arg(&fresh)
-        .arg("--scratch")
-        .arg(tmp.path())
-        .arg("--profile")
-        .arg(&profile)
-        .arg("--output")
-        .arg(&output)
-        .arg("--fixture")
-        .arg(&repo)
-        .args(["--case", "all"])
-        .env("PATH", &path)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
-    assert_eq!(report["status"], "passed");
-    assert_eq!(report["metrics_ms"].as_object().unwrap().len(), 9);
-    assert!(std::fs::read_dir(fresh).unwrap().next().is_none());
-
-    let revision = Command::new("git")
-        .current_dir(&repo)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
+    std::fs::write(
+        &fake_rg,
+        "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo test-rg; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
     let empty_digest = Sha256::digest(b"")
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -299,7 +227,7 @@ fi
     std::fs::write(
         &profile,
         serde_json::to_vec(&serde_json::json!({
-            "fixture_commit": String::from_utf8(revision.stdout).unwrap().trim(),
+            "fixture_commit": revision,
             "search_pattern": "no-such-pattern", "search_lines": 0, "search_digest": empty_digest
         }))
         .unwrap(),
