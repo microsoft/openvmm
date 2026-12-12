@@ -461,8 +461,11 @@ fn allocate_large_page_backing(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = reclaim;
-        // TODO: Map Windows large-page sections with MEM_LARGE_PAGES when
-        // Windows supports combining it with sparse_mmap's placeholders.
+        // TODO: When mapping this SEC_LARGE_PAGES section into the guest VA,
+        // use MEM_LARGE_PAGES so the view itself uses large pages. Released
+        // versions of Windows do not support combining MEM_LARGE_PAGES with
+        // the placeholder reservations that sparse_mmap relies on, so the
+        // mapping omits the flag for now.
         sparse_mmap::alloc_shared_memory_large_pages(
             size,
             name,
