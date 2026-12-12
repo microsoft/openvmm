@@ -16,6 +16,7 @@ use crate::queues::CompletionQueue;
 use crate::queues::SubmissionQueue;
 use crate::registers::DeviceRegisters;
 use anyhow::Context;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::Either;
 use guestmem::GuestMemory;
@@ -877,6 +878,13 @@ impl Issuer {
 
     /// Allocates pages from the queue's pool, failing if the queue fails.
     async fn alloc_bytes(&self, n: usize) -> Result<ScopedPages<'_>, AllocError> {
+        // Pages are normally available. Only a request that has to wait for
+        // them also waits for the queue to fail, which costs an allocation
+        // and a lock. (If the queue has failed, a request that gets its pages
+        // here is failed by the queue instead.)
+        if let Some(r) = self.alloc.alloc_bytes(n).now_or_never() {
+            return r.map_err(AllocError::TooLarge);
+        }
         let mut failed = self.failed.source.new_target();
         // Check after registering the waiter, so that a failure in between
         // is not missed.
