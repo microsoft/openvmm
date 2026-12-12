@@ -210,14 +210,24 @@ impl TimerState {
 
     /// Returns the timestamp corresponding to the given VM time.
     ///
-    /// If the VM time is before the last start time, then the timestamp is at
-    /// the host time when the VM last started.
+    /// If the VM time is in the past and before the last start time, then the
+    /// timestamp is at the host time when the VM last started. If the VM time
+    /// is in the future, beyond what the host clock can represent, then the
+    /// timestamp is at the host clock's latest time.
     fn timestamp(&self, time: VmTime) -> Option<Timestamp> {
         let start_time = self.time.start_time()?;
-        let since = time
-            .checked_sub(start_time.vmtime)
-            .unwrap_or(Duration::ZERO);
-        Some(Timestamp::new(time, start_time.os_time() + since))
+        let os_time = if let Some(since) = time.checked_sub(start_time.vmtime) {
+            start_time.os_time().saturating_add(since)
+        } else if time.is_after(self.now(Instant::now()).vmtime) {
+            // Once VM time has run since the start, a time nearly half the ring
+            // after now is more than half the ring after the start, which VM
+            // time's circular order puts before it. Such a time is still in
+            // the future, far beyond the host clock.
+            Instant::from_nanos(u64::MAX)
+        } else {
+            start_time.os_time()
+        };
+        Some(Timestamp::new(time, os_time))
     }
 
     /// Returns the current guest time given a host time.
@@ -844,10 +854,12 @@ impl VmTimeAccess {
         self.state.read().now(now).vmtime
     }
 
-    /// Returns the host time corresponding to a guest time.
+    /// Returns the host time corresponding to a VM time.
     ///
-    /// If the guest time is before the VM last resumed, then returns the time
-    /// the VM last resumed.
+    /// If the VM time is in the past and before the VM last resumed, then
+    /// returns the time the VM last resumed. If the VM time is in the future,
+    /// beyond what the host clock can represent, then returns the host clock's
+    /// latest time.
     ///
     /// If the VM is not running, returns `None`.
     pub fn host_time(&self, time: VmTime) -> Option<Instant> {
@@ -1036,6 +1048,8 @@ impl VmTimerPeriodic {
 
 #[cfg(test)]
 mod tests {
+    mod host_time;
+
     use super::VmTime;
     use super::VmTimeKeeper;
     use futures::FutureExt;
