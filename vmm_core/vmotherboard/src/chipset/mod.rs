@@ -491,7 +491,9 @@ pub(crate) mod tests {
     struct NoopUnit;
 
     impl state_unit::StateUnit for NoopUnit {
-        async fn start(&mut self) {}
+        async fn start(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
 
         async fn stop(&mut self) {}
 
@@ -1485,7 +1487,7 @@ pub(crate) mod tests {
             events
         };
 
-        fixture.units.start().await;
+        fixture.units.start().await.unwrap();
         assert_eq!(take_events(), ["omitted:start", "saved:start"]);
         fixture.units.stop().await;
         assert_eq!(take_events(), ["omitted:stop", "saved:stop"]);
@@ -1498,7 +1500,7 @@ pub(crate) mod tests {
         fixture.units.reset().await.unwrap();
         assert_eq!(take_events(), ["omitted:reset", "saved:reset"]);
         fixture.units.restore(saved).await.unwrap();
-        fixture.units.start().await;
+        fixture.units.start().await.unwrap();
         assert_eq!(take_events(), ["omitted:start", "saved:start"]);
 
         let mut data = [0; 4];

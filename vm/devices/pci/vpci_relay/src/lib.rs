@@ -519,6 +519,12 @@ impl VpciRelay {
                 .await?
         };
 
+        if let Err(error) = state_units.start_stopped_units().await {
+            device_unit.remove().await;
+            bus_unit.remove().await;
+            return Err(error.into());
+        }
+
         entry.insert(RelayedDevice {
             bus_instance_id: instance_id,
             bus_client: vpci_client,
@@ -530,7 +536,6 @@ impl VpciRelay {
             ready_to_remove: false,
         });
 
-        state_units.start_stopped_units().await;
         Ok(())
     }
 }
