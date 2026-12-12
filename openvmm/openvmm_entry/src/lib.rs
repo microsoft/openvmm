@@ -1983,6 +1983,7 @@ async fn vm_config_from_command_line(
                 mount_options: args.options.clone(),
                 windows_options: None,
             },
+            num_request_queues: args.num_queues,
         }
         .into_resource();
         if let Some(pcie_port) = &args.pcie_port {
@@ -2001,6 +2002,7 @@ async fn vm_config_from_command_line(
             fs: virtio_resources::fs::VirtioFsBackend::SectionFs {
                 root_path: args.path.clone(),
             },
+            num_request_queues: None,
         }
         .into_resource();
         if let Some(pcie_port) = &args.pcie_port {

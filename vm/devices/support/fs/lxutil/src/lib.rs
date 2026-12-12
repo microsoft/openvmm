@@ -121,6 +121,15 @@ impl LxVolume {
         self.inner.is_sandbox()
     }
 
+    /// Returns whether this volume emulates `set-user-ID`/`set-group-ID`
+    /// clearing in multiple steps during `pwrite` and `set_attr`.
+    ///
+    /// When `true`, callers that allow concurrent writes and attribute updates
+    /// on the same file must serialize them externally.
+    pub fn emulates_kill_priv(&self) -> bool {
+        self.inner.emulates_kill_priv()
+    }
+
     /// Retrieves the attributes of a file. Symlinks are not followed.
     pub fn lstat(&self, path: impl AsRef<Path>) -> lx::Result<lx::Stat> {
         self.inner.lstat(path.as_ref()).map(|x| x.into())
@@ -157,6 +166,13 @@ impl LxVolume {
     ///
     /// If `SetAttributes::ctime` is set, the ctime is set to the current time rather than the
     /// specified value.
+    ///
+    /// # Synchronization
+    ///
+    /// On Windows with metadata enabled, attribute updates and non-root [`LxFile::pwrite`] calls
+    /// emulate `set-user-ID`/`set-group-ID` clearing in multiple steps and are not internally
+    /// serialized. Callers that allow concurrent writes and attribute updates on the same file
+    /// must serialize them externally.
     pub fn set_attr(&self, path: impl AsRef<Path>, attr: SetAttributes) -> lx::Result<()> {
         self.inner.set_attr(path.as_ref(), attr)
     }
@@ -621,6 +637,13 @@ impl LxFile {
     ///
     /// If `SetAttributes::ctime` is set, the ctime is set to the current time rather than the
     /// specified value.
+    ///
+    /// # Synchronization
+    ///
+    /// On Windows with metadata enabled, attribute updates and non-root [`Self::pwrite`] calls
+    /// emulate `set-user-ID`/`set-group-ID` clearing in multiple steps and are not internally
+    /// serialized. Callers that allow concurrent writes and attribute updates on the same file
+    /// must serialize them externally.
     pub fn set_attr(&self, attr: SetAttributes) -> lx::Result<()> {
         self.inner.set_attr(attr)
     }
@@ -699,6 +722,10 @@ impl LxFile {
     ///
     /// The `thread_uid` argument is used to determine whether or not the set-user-ID and
     /// set-group-ID bits should be cleared. This is ignored if metadata is disabled.
+    ///
+    /// Privilege clearing is not internally serialized against concurrent `pwrite` or `set_attr`
+    /// calls on the same file; callers must serialize concurrent writes and attribute updates
+    /// externally when metadata is enabled.
     ///
     /// # Unix
     ///

@@ -5,7 +5,6 @@
 
 use crate::VirtioFs;
 use crate::virtio::VirtioFsDevice;
-#[cfg(windows)]
 use crate::virtio::VirtioFsDeviceOptions;
 use anyhow::Context as _;
 use lxutil::LxVolumeOptions;
@@ -27,6 +26,7 @@ const SECTION_FS_SHARED_MEMORY_SIZE: u64 = 8 * 1024 * 1024 * 1024;
 struct ParsedVirtioFs {
     tag: String,
     backend: ParsedVirtioFsBackend,
+    num_request_queues: Option<u32>,
 }
 
 enum ParsedVirtioFsBackend {
@@ -44,7 +44,11 @@ enum ParsedVirtioFsBackend {
 
 impl ParsedVirtioFs {
     fn parse(resource: VirtioFsHandle) -> anyhow::Result<Self> {
-        let VirtioFsHandle { tag, fs } = resource;
+        let VirtioFsHandle {
+            tag,
+            fs,
+            num_request_queues,
+        } = resource;
         anyhow::ensure!(!tag.is_empty(), "virtio-fs tag must not be empty");
         anyhow::ensure!(
             !tag.contains('\0'),
@@ -90,7 +94,11 @@ impl ParsedVirtioFs {
             }
         };
 
-        Ok(Self { tag, backend })
+        Ok(Self {
+            tag,
+            backend,
+            num_request_queues,
+        })
     }
 }
 
@@ -151,7 +159,11 @@ impl ResolveResource<VirtioDeviceHandle, VirtioFsHandle> for VirtioFsResolver {
         resource: VirtioFsHandle,
         input: VirtioResolveInput<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        let ParsedVirtioFs { tag, backend } = ParsedVirtioFs::parse(resource)?;
+        let ParsedVirtioFs {
+            tag,
+            backend,
+            num_request_queues,
+        } = ParsedVirtioFs::parse(resource)?;
         let device = match backend {
             ParsedVirtioFsBackend::HostFs {
                 root_path,
@@ -159,8 +171,15 @@ impl ResolveResource<VirtioDeviceHandle, VirtioFsHandle> for VirtioFsResolver {
                 platform,
             } => {
                 let fs = platform.open_fs(&root_path, &mount_options)?;
-                let driver_source = platform.driver_source(input.driver_source, &tag)?;
-                VirtioFsDevice::new(&driver_source, &tag, fs, Default::default())
+                platform.new_device(
+                    input.driver_source,
+                    &tag,
+                    fs,
+                    VirtioFsDeviceOptions {
+                        num_request_queues,
+                        ..Default::default()
+                    },
+                )?
             }
             #[cfg(windows)]
             ParsedVirtioFsBackend::SectionFs { root_path } => VirtioFsDevice::new(
@@ -169,6 +188,7 @@ impl ResolveResource<VirtioDeviceHandle, VirtioFsHandle> for VirtioFsResolver {
                 crate::SectionFs::new(&root_path)?,
                 VirtioFsDeviceOptions {
                     shared_memory_size: SECTION_FS_SHARED_MEMORY_SIZE,
+                    num_request_queues,
                     ..Default::default()
                 },
             ),
@@ -187,7 +207,15 @@ impl ResolveResource<VirtioDeviceHandle, VirtioFsHandle> for VirtioFsResolver {
                         )
                     })?;
                 }
-                VirtioFsDevice::new(input.driver_source, &tag, fs, Default::default())
+                VirtioFsDevice::new(
+                    input.driver_source,
+                    &tag,
+                    fs,
+                    VirtioFsDeviceOptions {
+                        num_request_queues,
+                        ..Default::default()
+                    },
+                )
             }
         };
         Ok(device.into())
@@ -196,12 +224,19 @@ impl ResolveResource<VirtioDeviceHandle, VirtioFsHandle> for VirtioFsResolver {
 
 cfg_select! {
     windows => {
+        use inspect::Inspect;
         use pal::windows::security::RevertToSelfGuard;
         use pal::windows::security::duplicate_impersonation_token;
+        use pal_async::DefaultDriver;
         use pal_async::DefaultPool;
+        use pal_async::driver::Driver;
+        use pal_async::task::Spawn;
+        use parking_lot::Mutex;
         use std::os::windows::io::AsHandle;
         use std::os::windows::io::OwnedHandle;
-        use vmcore::vm_task::SingleDriverBackend;
+        use std::sync::Arc;
+        use vmcore::vm_task::BuildVmTaskDriver;
+        use vmcore::vm_task::TargetedDriver;
 
         struct ParsedHostFsPlatform {
             user_token: Option<OwnedHandle>,
@@ -232,27 +267,74 @@ cfg_select! {
                 Ok(VirtioFs::new(root_path, Some(mount_options))?)
             }
 
-            fn driver_source(
+            /// Creates the device for this share. With a user token, its queues
+            /// run on threads that impersonate the token.
+            fn new_device(
                 self,
                 driver_source: &VmTaskDriverSource,
                 tag: &str,
-            ) -> anyhow::Result<VmTaskDriverSource> {
-                match self.user_token {
-                    Some(token) => impersonating_driver_source(format!("virtiofs-{tag}"), token),
-                    None => Ok(driver_source.clone()),
-                }
+                fs: VirtioFs,
+                options: VirtioFsDeviceOptions,
+            ) -> anyhow::Result<VirtioFsDevice> {
+                let Some(token) = self.user_token else {
+                    return Ok(VirtioFsDevice::new(driver_source, tag, fs, options));
+                };
+                let source = ImpersonatingDriverSource::new(format!("virtiofs-{tag}"), token)?;
+                let device = VirtioFsDevice::new(source.driver_source(), tag, fs, options);
+                // The device builds its queue drivers as it's created.
+                source.check()?;
+                Ok(device)
             }
         }
 
-        /// Returns a driver source whose tasks and IO run on a new IOCP thread
-        /// that impersonates `token` for the thread's lifetime.
+        /// A driver source whose tasks and IO run on IOCP threads that
+        /// impersonate a user token for their lifetime.
         ///
         /// This avoids setting and reverting the thread token for every FUSE
-        /// request. The thread exits once the last driver is dropped.
-        pub(crate) fn impersonating_driver_source(
+        /// request. Drivers that target a VP, such as per-queue workers, each
+        /// get a dedicated thread; all others share one. Each thread exits once
+        /// its last driver is dropped.
+        pub(crate) struct ImpersonatingDriverSource {
+            driver_source: VmTaskDriverSource,
+            spawn_error: Arc<Mutex<Option<anyhow::Error>>>,
+        }
+
+        impl ImpersonatingDriverSource {
+            pub(crate) fn new(name: String, token: OwnedHandle) -> anyhow::Result<Self> {
+                let shared = spawn_impersonating_thread(name, &token)?;
+                let spawn_error = Arc::default();
+                let driver_source = VmTaskDriverSource::new(ImpersonatingThreadBackend {
+                    token,
+                    shared,
+                    spawn_error: Arc::clone(&spawn_error),
+                });
+                Ok(Self {
+                    driver_source,
+                    spawn_error,
+                })
+            }
+
+            pub(crate) fn driver_source(&self) -> &VmTaskDriverSource {
+                &self.driver_source
+            }
+
+            /// Returns the first failure to start a dedicated thread. Building
+            /// a driver can't fail, so check this after building drivers, and
+            /// discard anything built from this source if it fails.
+            pub(crate) fn check(&self) -> anyhow::Result<()> {
+                self.spawn_error.lock().take().map_or(Ok(()), Err)
+            }
+        }
+
+        /// Spawns an IOCP thread that impersonates `token`, returning its
+        /// driver once the thread is impersonating.
+        fn spawn_impersonating_thread(
             name: String,
-            token: OwnedHandle,
-        ) -> anyhow::Result<VmTaskDriverSource> {
+            token: &OwnedHandle,
+        ) -> anyhow::Result<DefaultDriver> {
+            let token = token
+                .try_clone()
+                .context("failed to duplicate virtio-fs user token")?;
             let pool = DefaultPool::new();
             let driver = pool.driver();
             let (send, recv) = std::sync::mpsc::sync_channel(1);
@@ -273,7 +355,56 @@ cfg_select! {
             recv.recv()
                 .context("virtio-fs impersonation thread exited")?
                 .context("failed to impersonate virtio-fs user token")?;
-            Ok(VmTaskDriverSource::new(SingleDriverBackend::new(driver)))
+            Ok(driver)
+        }
+
+        struct ImpersonatingThreadBackend {
+            token: OwnedHandle,
+            shared: DefaultDriver,
+            spawn_error: Arc<Mutex<Option<anyhow::Error>>>,
+        }
+
+        impl BuildVmTaskDriver for ImpersonatingThreadBackend {
+            type Driver = ImpersonatingDriver;
+            type CurrentDriver = ImpersonatingDriver;
+
+            fn build(
+                &self,
+                name: String,
+                target_vp: Option<u32>,
+                _run_on_target: bool,
+            ) -> Self::Driver {
+                if target_vp.is_none() {
+                    return ImpersonatingDriver(self.shared.clone());
+                }
+                let driver = spawn_impersonating_thread(name, &self.token).unwrap_or_else(|err| {
+                    // The owner fails when it checks for this error, so the
+                    // shared thread only stands in until then.
+                    self.spawn_error.lock().get_or_insert(err);
+                    self.shared.clone()
+                });
+                ImpersonatingDriver(driver)
+            }
+
+            fn build_current(&self) -> Self::CurrentDriver {
+                ImpersonatingDriver(self.shared.clone())
+            }
+        }
+
+        #[derive(Inspect)]
+        #[inspect(skip)]
+        struct ImpersonatingDriver(DefaultDriver);
+
+        impl TargetedDriver for ImpersonatingDriver {
+            fn spawner(&self) -> &dyn Spawn {
+                &self.0
+            }
+
+            fn driver(&self) -> &dyn Driver {
+                &self.0
+            }
+
+            fn retarget_vp(&self, _target_vp: u32) {}
         }
     }
     _ => {
@@ -294,12 +425,14 @@ cfg_select! {
                 Ok(VirtioFs::new(root_path, Some(mount_options))?)
             }
 
-            fn driver_source(
+            fn new_device(
                 self,
                 driver_source: &VmTaskDriverSource,
-                _tag: &str,
-            ) -> anyhow::Result<VmTaskDriverSource> {
-                Ok(driver_source.clone())
+                tag: &str,
+                fs: VirtioFs,
+                options: VirtioFsDeviceOptions,
+            ) -> anyhow::Result<VirtioFsDevice> {
+                Ok(VirtioFsDevice::new(driver_source, tag, fs, options))
             }
         }
     }
@@ -309,10 +442,17 @@ cfg_select! {
 mod tests {
     use super::ParsedVirtioFs;
     use super::ParsedVirtioFsBackend;
+    use super::VirtioFsResolver;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
     use test_with_tracing::test;
+    use virtio::resolve::VirtioResolveInput;
     use virtio_resources::fs::VirtioFsBackend;
     use virtio_resources::fs::VirtioFsHandle;
     use virtio_resources::fs::VirtioFsWindowsOptions;
+    use vm_resource::ResolveResource;
+    use vmcore::vm_task::SingleDriverBackend;
+    use vmcore::vm_task::VmTaskDriverSource;
 
     fn host_fs(tag: &str, root_path: &str, mount_options: &str) -> VirtioFsHandle {
         VirtioFsHandle {
@@ -322,6 +462,7 @@ mod tests {
                 mount_options: mount_options.to_owned(),
                 windows_options: None,
             },
+            num_request_queues: None,
         }
     }
 
@@ -346,6 +487,30 @@ mod tests {
         assert!(ParsedVirtioFs::parse(host_fs("", "root", "")).is_err());
         assert!(ParsedVirtioFs::parse(host_fs("tag", "", "")).is_err());
         assert!(ParsedVirtioFs::parse(host_fs("tag", "root\0path", "")).is_err());
+    }
+
+    #[async_test]
+    async fn request_queue_count_sizes_the_device(driver: DefaultDriver) {
+        let root = tempfile::tempdir().unwrap();
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        let resolve = |num_request_queues| {
+            let mut resource = host_fs("tag", root.path().to_str().unwrap(), "");
+            resource.num_request_queues = num_request_queues;
+            VirtioFsResolver.resolve(
+                resource,
+                VirtioResolveInput {
+                    driver_source: &driver_source,
+                    control: &virtio::VirtioDeviceControl::new(),
+                },
+            )
+        };
+
+        // The high-priority queue plus the request queues. The device owns the
+        // valid range.
+        for (num_request_queues, max_queues) in [(None, 3), (Some(1), 2), (Some(4), 5)] {
+            let device = resolve(num_request_queues).unwrap();
+            assert_eq!(device.0.traits().max_queues, max_queues);
+        }
     }
 
     #[test]
@@ -418,11 +583,42 @@ mod tests {
             fs: VirtioFsBackend::SectionFs {
                 root_path: "root".to_owned(),
             },
+            num_request_queues: None,
         };
         let error = ParsedVirtioFs::parse(resource).err().unwrap();
         assert_eq!(
             error.to_string(),
             "section fs not supported on this platform"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_queue_thread_fails_device_creation() {
+        use super::ImpersonatingDriverSource;
+        use super::ImpersonatingThreadBackend;
+        use crate::VirtioFs;
+        use crate::virtio::VirtioFsDevice;
+        use std::sync::Arc;
+
+        // A file handle can't be impersonated, so no queue thread can start.
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let spawn_error = Arc::default();
+        let source = ImpersonatingDriverSource {
+            driver_source: VmTaskDriverSource::new(ImpersonatingThreadBackend {
+                token: file.into(),
+                shared: pal_async::DefaultPool::new().driver(),
+                spawn_error: Arc::clone(&spawn_error),
+            }),
+            spawn_error,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let fs = VirtioFs::new(root.path(), None).unwrap();
+        let _device = VirtioFsDevice::new(source.driver_source(), "tag", fs, Default::default());
+        let error = source.check().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("failed to impersonate virtio-fs user token"),
+            "{error:#}"
         );
     }
 
