@@ -301,7 +301,7 @@ enum RegionRequest {
     UnmapRegion(Rpc<RegionId, ()>),
     AddMapping(FailableRpc<(RegionId, RegionMappingParams), ()>),
     Ram(RamRequest),
-    RemoveMappings(Rpc<(RegionId, MemoryRange), ()>),
+    RemoveMappings(FailableRpc<(RegionId, MemoryRange), ()>),
     AddPartition(
         LocalOnly<Rpc<PartitionMapper, Result<(), crate::partition_mapper::PartitionMapperError>>>,
     ),
@@ -310,13 +310,26 @@ enum RegionRequest {
     Inspect(inspect::Deferred),
 }
 
+#[derive(Clone)]
 struct RegionMapping {
     params: RegionMappingParams,
     /// State of the logical mapping, independent of temporary VA overlays.
     ram: Option<RamPlugState>,
 }
 
-#[derive(MeshPayload)]
+impl RegionMapping {
+    fn slice_to(&self, sub: MemoryRange) -> anyhow::Result<Self> {
+        if self.ram.is_some() && sub != self.params.range_in_region {
+            anyhow::bail!("cannot split a reclaimable RAM mapping");
+        }
+        Ok(Self {
+            params: self.params.slice_to(sub)?,
+            ram: self.ram.clone(),
+        })
+    }
+}
+
+#[derive(Clone, MeshPayload)]
 struct RegionMappingParams {
     range_in_region: MemoryRange,
     /// How the mapping is backed by host memory. File-backed RAM carries a
@@ -326,6 +339,20 @@ struct RegionMappingParams {
     backing: MappingBacking,
     writable: bool,
     policy: MemoryPolicy,
+}
+
+impl RegionMappingParams {
+    fn slice_to(&self, sub: MemoryRange) -> anyhow::Result<Self> {
+        if sub != self.range_in_region && self.policy.transparent_hugepages && self.writable {
+            anyhow::bail!("cannot split a writable transparent-hugepage mapping");
+        }
+        Ok(Self {
+            range_in_region: sub,
+            backing: self.backing.slice_to(self.range_in_region, sub)?,
+            writable: self.writable,
+            policy: self.policy,
+        })
+    }
 }
 
 fn range_within(outer: MemoryRange, inner: MemoryRange) -> MemoryRange {
@@ -384,7 +411,7 @@ impl RegionManagerTask {
                         .await
                 }
                 RegionRequest::RemoveMappings(rpc) => {
-                    rpc.handle(async |(id, range)| self.remove_mappings(id, range).await)
+                    rpc.handle_failable(async |(id, range)| self.remove_mappings(id, range).await)
                         .await
                 }
                 RegionRequest::AddPartition(LocalOnly(rpc)) => {
@@ -703,18 +730,45 @@ impl RegionManagerTask {
         }
 
         let index = self.region_index(id);
-        let region = &mut self.regions[index];
+        let region = &self.regions[index];
+        let active_range = region.active_range();
+        let region_writable = region.map_params.is_some_and(|p| p.writable);
+        let mapping_type = region.params.mapping_type;
 
-        // TODO: split and remove existing mappings, atomically. This is
-        // technically required by virtiofs DAX support.
-        assert!(
-            !region
-                .mappings
-                .iter()
-                .any(|m| m.params.range_in_region.overlaps(&params.range_in_region))
-        );
+        let mut has_overlap = false;
+        let mut survivors = Vec::new();
+        for existing in &region.mappings {
+            let old_range = existing.params.range_in_region;
+            if !old_range.overlaps(&params.range_in_region) {
+                continue;
+            }
+            has_overlap = true;
+            anyhow::ensure!(
+                self.inner.dma_mappers.is_empty(),
+                "overlapping mappings are not supported while DMA mappers are registered"
+            );
+            anyhow::ensure!(
+                mapping_type == MappingType::Device
+                    && !params.backing.is_private()
+                    && !params.policy.transparent_hugepages
+                    && !existing.params.backing.is_private()
+                    && !existing.params.policy.transparent_hugepages
+                    && existing.ram.is_none(),
+                "overlapping mappings are only supported for shared device memory"
+            );
+            if old_range.start() < params.range_in_region.start() {
+                survivors.push(existing.slice_to(MemoryRange::new(
+                    old_range.start()..params.range_in_region.start(),
+                ))?);
+            }
+            if old_range.end() > params.range_in_region.end() {
+                survivors.push(existing.slice_to(MemoryRange::new(
+                    params.range_in_region.end()..old_range.end(),
+                ))?);
+            }
+        }
 
-        let ram = match (&self.inner.dynamic_ram, region.params.mapping_type) {
+        let ram = match (&self.inner.dynamic_ram, mapping_type) {
             (Some(owner), MappingType::Ram) => {
                 anyhow::ensure!(
                     !matches!(params.backing, MappingBacking::CopyOnWriteFile { .. }),
@@ -725,59 +779,107 @@ impl RegionManagerTask {
             _ => None,
         };
         let mapping = RegionMapping { params, ram };
-        let params = &mapping.params;
 
-        if let Some(region_range) = region.active_range() {
-            let range = range_within(region_range, params.range_in_region);
-            let writable = params.writable && region.map_params.unwrap().writable;
+        if let Some(region_range) = active_range {
+            let range = range_within(region_range, mapping.params.range_in_region);
+            let writable = mapping.params.writable && region_writable;
+
             self.inner
                 .install_view(&region.params, &mapping, writable)
                 .await?;
 
+            // Overlapping mappings are rejected above when any DMA mapper is
+            // registered, so this loop only runs for disjoint mappings.
             for (dma_idx, dma_mapper) in self.inner.dma_mappers.iter().enumerate() {
+                assert!(!has_overlap);
                 if let Err(e) = dma_mapper.map_dma(SubMapping {
                     range,
-                    backing: &params.backing,
+                    backing: &mapping.params.backing,
                     writable,
-                    mapping_type: region.params.mapping_type,
+                    mapping_type,
                 }) {
-                    // Roll back: unmap from DMA mappers that already
-                    // succeeded, then remove the VA mapping.
                     for dm in &self.inner.dma_mappers[..dma_idx] {
                         dm.unmap_dma(range);
                     }
-                    self.inner.mapping_manager.remove_mappings(range).await;
+                    self.inner
+                        .mapping_manager
+                        .remove_mappings(range)
+                        .await
+                        .expect(
+                            "cannot recover: failed to remove disjoint mapping during rollback",
+                        );
                     return Err(e);
                 }
             }
         }
 
+        let region = &mut self.regions[index];
+        region.mappings.retain(|m| {
+            !m.params
+                .range_in_region
+                .overlaps(&mapping.params.range_in_region)
+        });
+        region.mappings.extend(survivors);
         region.mappings.push(mapping);
         Ok(())
     }
 
-    async fn remove_mappings(&mut self, id: RegionId, range_in_region: MemoryRange) {
+    async fn remove_mappings(
+        &mut self,
+        id: RegionId,
+        range_in_region: MemoryRange,
+    ) -> anyhow::Result<()> {
+        if range_in_region.is_empty() {
+            return Ok(());
+        }
         let index = self.region_index(id);
-        let region = &mut self.regions[index];
+        let region = &self.regions[index];
         let active_range = region.active_range();
+        let mapping_type = region.params.mapping_type;
 
-        let removed_ranges: Vec<MemoryRange> = region
-            .mappings
-            .extract_if(.., |mapping| {
-                if range_in_region.contains(&mapping.params.range_in_region) {
-                    return true;
-                }
-                assert!(
-                    !range_in_region.overlaps(&mapping.params.range_in_region),
-                    "no partial unmappings allowed"
+        // Pre-compute overlapped old mappings and their surviving split edges
+        // before mutating region state or any downstream mapper.
+        let mut removed_ranges = Vec::new();
+        let mut survivors = Vec::new();
+        for existing in &region.mappings {
+            let old_range = existing.params.range_in_region;
+            if !old_range.overlaps(&range_in_region) {
+                continue;
+            }
+            if old_range.start() < range_in_region.start()
+                || old_range.end() > range_in_region.end()
+            {
+                anyhow::ensure!(
+                    self.inner.dma_mappers.is_empty(),
+                    "partial unmaps are not supported while DMA mappers are registered"
                 );
-                false
-            })
-            .map(|mapping| mapping.params.range_in_region)
-            .collect();
+                anyhow::ensure!(
+                    mapping_type == MappingType::Device
+                        && !existing.params.backing.is_private()
+                        && !existing.params.policy.transparent_hugepages
+                        && existing.ram.is_none(),
+                    "partial unmaps are only supported for shared device memory"
+                );
+            }
+            if old_range.start() < range_in_region.start() {
+                survivors.push(
+                    existing
+                        .slice_to(MemoryRange::new(old_range.start()..range_in_region.start()))?,
+                );
+            }
+            if old_range.end() > range_in_region.end() {
+                survivors.push(
+                    existing.slice_to(MemoryRange::new(range_in_region.end()..old_range.end()))?,
+                );
+            }
+            removed_ranges.push(old_range);
+        }
+
         if let Some(region_range) = active_range {
             // Unmap DMA mappers first — IOMMU entries must be removed before
-            // the VA mappings are torn down (same ordering as disable_region).
+            // VA mappings are torn down. Partial unmaps are rejected above
+            // while any DMA mapper is registered, so every entry in
+            // `removed_ranges` is a whole mapping.
             for &removed in &removed_ranges {
                 let removed = range_within(region_range, removed);
                 for dma_mapper in &self.inner.dma_mappers {
@@ -788,12 +890,19 @@ impl RegionManagerTask {
             self.inner
                 .mapping_manager
                 .remove_mappings(range_within(region_range, range_in_region))
-                .await;
+                .await?;
 
             // Currently there is no need to tell the partitions about the
             // removed mappings; they will find out when the underlying VA is
             // invalidated by the kernel.
         }
+
+        let region = &mut self.regions[index];
+        region
+            .mappings
+            .retain(|m| !m.params.range_in_region.overlaps(&range_in_region));
+        region.mappings.extend(survivors);
+        Ok(())
     }
 }
 
@@ -861,7 +970,8 @@ impl RegionManagerTaskInner {
                 }
                 self.mapping_manager
                     .remove_mappings(region.params.range)
-                    .await;
+                    .await
+                    .expect("whole-region unmap cannot fail");
                 return Err(e).context(format!(
                     "failed to map {} during region enable",
                     range_within(region.params.range, mapping.params.range_in_region),
@@ -894,7 +1004,8 @@ impl RegionManagerTaskInner {
                     }
                     self.mapping_manager
                         .remove_mappings(region.params.range)
-                        .await;
+                        .await
+                        .expect("whole-region unmap cannot fail");
                     return Err(e).context(format!(
                         "DMA mapper failed to map {range} during region enable"
                     ));
@@ -958,7 +1069,10 @@ impl RegionManagerTaskInner {
         for partition in &mut self.partitions {
             partition.unmap_region(region_range);
         }
-        self.mapping_manager.remove_mappings(region_range).await;
+        self.mapping_manager
+            .remove_mappings(region_range)
+            .await
+            .expect("whole-region unmap cannot fail");
         region.is_active = false;
     }
 }
@@ -1145,7 +1259,8 @@ impl RegionHandle {
             .await;
     }
 
-    /// Adds a mapping to the region.
+    /// Adds a mapping to the region, splitting and replacing any overlapping
+    /// mappings.
     ///
     /// `backing` describes how the mapping is backed by host memory:
     /// [`MappingBacking::File`] for file/shared-memory-backed RAM (mmap'd by
@@ -1154,8 +1269,6 @@ impl RegionHandle {
     /// mapping manager establishes the backing on the eager `VaMapper`; private
     /// mappings additionally drive DMA targets only by host VA, since they have
     /// no backing fd.
-    ///
-    /// TODO: allow this to split+overwrite existing mappings.
     pub async fn add_mapping(
         &self,
         range_in_region: MemoryRange,
@@ -1175,14 +1288,13 @@ impl RegionHandle {
             .map_err(RemoteError::new)?
     }
 
-    /// Removes the mappings in `range` within this region.
-    ///
-    /// TODO: allow this to split mappings.
-    pub async fn remove_mappings(&self, range: MemoryRange) {
-        let _ = self
-            .req_send
+    /// Removes the mappings (or portions of mappings) in `range` within this
+    /// region, splitting any partially overlapped mappings.
+    pub async fn remove_mappings(&self, range: MemoryRange) -> Result<(), RemoteError> {
+        self.req_send
             .call(RegionRequest::RemoveMappings, (self.id.unwrap(), range))
-            .await;
+            .await
+            .map_err(RemoteError::new)?
     }
 
     /// Tears the region down, waiting for all mappings to be unreferenced.
@@ -1723,7 +1835,8 @@ mod tests {
         // Removing the mapping should unmap it.
         t.task
             .remove_mappings(r, MemoryRange::new(0x0..0x4000))
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             target.take_events(),
             vec![DmaEvent::Unmap(MemoryRange::new(0x0..0x4000))]
@@ -2064,5 +2177,68 @@ mod tests {
             ],
             "successful DMA sub-mappings should be rolled back exactly once"
         );
+    }
+
+    #[async_test]
+    async fn test_overlapping_map_and_partial_unmap_rejected_with_dma_mapper(spawn: impl Spawn) {
+        let mut t = DmaTestTask::new(&spawn);
+        let r = t.add_region(0x10000..0x18000).await;
+        t.add_mapping(r, 0x0..0x4000).await;
+
+        let target = Arc::new(RecordingDmaTarget::default());
+        let id = t.task.add_dma_mapper(target.clone(), false).await.unwrap();
+        target.take_events();
+
+        // Both overlapping add_mapping and partial remove_mappings must be
+        // rejected without disturbing existing DMA or region mappings.
+        let err = t
+            .task
+            .add_mapping(
+                r,
+                RegionMappingParams {
+                    range_in_region: MemoryRange::new(0x1000..0x3000),
+                    backing: MappingBacking::File {
+                        mappable: t.mappable.clone(),
+                        file_offset: 0,
+                    },
+                    writable: true,
+                    policy: MemoryPolicy::none(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("DMA mappers"));
+
+        let err = t
+            .task
+            .remove_mappings(r, MemoryRange::new(0x1000..0x2000))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("DMA mappers"));
+        assert!(target.take_events().is_empty());
+
+        // Removing the DMA mapper re-enables overlapping device-memory splits
+        // and partial unmaps with adjusted file offsets.
+        t.task.remove_dma_mapper(id);
+        t.add_mapping(r, 0x1000..0x3000).await;
+        let region = &t.task.regions[t.task.region_index(r)];
+        let right = region
+            .mappings
+            .iter()
+            .find(|m| m.params.range_in_region == MemoryRange::new(0x3000..0x4000))
+            .expect("right split survivor must exist");
+        assert_eq!(right.params.backing.file_offset(), 0x3000);
+
+        t.task
+            .remove_mappings(r, MemoryRange::new(0x1000..0x2000))
+            .await
+            .unwrap();
+        let region = &t.task.regions[t.task.region_index(r)];
+        let remapped = region
+            .mappings
+            .iter()
+            .find(|m| m.params.range_in_region == MemoryRange::new(0x2000..0x3000))
+            .expect("surviving suffix must exist");
+        assert_eq!(remapped.params.backing.file_offset(), 0x1000);
     }
 }
