@@ -21,12 +21,12 @@ fn panic_handler(panic: &core::panic::PanicInfo<'_>) -> ! {
 
     println!("Could not shut down... falling back to invoking an undefined instruction");
 
-    // SAFETY: the undefined instruction trap handler in `guest_test_uefi` will not return
+    // SAFETY: These instructions raise a fatal exception, and the firmware's
+    // exception handler does not return to this code.
     unsafe {
         cfg_select! {
-            target_arch = "x86_64" => core::arch::asm!("ud2"),
-            target_arch = "aarch64" => core::arch::asm!("brk #0"),
-        };
-        core::hint::unreachable_unchecked();
+            target_arch = "x86_64" => core::arch::asm!("ud2", options(noreturn)),
+            target_arch = "aarch64" => core::arch::asm!("brk #0", options(noreturn)),
+        }
     }
 }
