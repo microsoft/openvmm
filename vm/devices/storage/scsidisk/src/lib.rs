@@ -61,6 +61,9 @@ use scsi_buffers::RequestBuffers;
 use scsi_core::ASYNC_SCSI_DISK_STACK_SIZE;
 use scsi_core::AsyncScsiDisk;
 use scsi_core::Request;
+use scsi_core::SRB_FLAGS_SEQUENTIAL_REQUIRED;
+use scsi_core::ScsiRequestSequencer;
+use scsi_core::ScsiRequestToken;
 use scsi_core::ScsiResult;
 use scsi_core::ScsiSaveRestore;
 use scsi_core::save_restore::SavedSenseData;
@@ -144,6 +147,7 @@ pub struct SimpleScsiDisk {
     sense_data: SenseDataSlot,
     scsi_parameters: ScsiParameters,
     zoned_scsi_telemetry: Option<zoned::ScsiTelemetry>,
+    sequential_requests: Mutex<ScsiRequestSequencer>,
     support_pr: bool,
     last_sector_count: AtomicU64,
 }
@@ -239,6 +243,7 @@ impl SimpleScsiDisk {
             sense_data: Default::default(),
             scsi_parameters,
             zoned_scsi_telemetry: is_zoned.then(zoned::ScsiTelemetry::new),
+            sequential_requests: Default::default(),
             support_pr,
             last_sector_count: AtomicU64::new(sector_count),
         }
@@ -1276,6 +1281,16 @@ impl SimpleScsiDisk {
 }
 
 impl AsyncScsiDisk for SimpleScsiDisk {
+    fn request_token(&self, request: &Request) -> ScsiRequestToken {
+        self.sequential_requests
+            .lock()
+            .next(request.srb_flags & SRB_FLAGS_SEQUENTIAL_REQUIRED != 0)
+    }
+
+    fn is_zoned(&self) -> bool {
+        self.disk.zoned().is_some()
+    }
+
     fn clear_nexus_state(&self) {
         // last_sector_count is deliberately left alone. It latches a capacity
         // change so the unit attention is reported once; re-latching it here
@@ -1289,7 +1304,7 @@ impl AsyncScsiDisk for SimpleScsiDisk {
         request: &'a Request,
     ) -> StackFuture<'a, ScsiResult, { ASYNC_SCSI_DISK_STACK_SIZE }> {
         let op = request.scsiop();
-        StackFuture::from_or_box(async move {
+        let future = async move {
             let sector_count = match self.get_and_update_sector_count(op) {
                 Ok(c) => c,
                 Err(_) => {
@@ -1359,7 +1374,14 @@ impl AsyncScsiDisk for SimpleScsiDisk {
                 telemetry.record(op, &result);
             }
             result
-        })
+        };
+        debug_assert!(
+            StackFuture::<ScsiResult, { ASYNC_SCSI_DISK_STACK_SIZE }>::has_space_for_val(&future),
+            "SCSI future requires {} bytes, but only {} are reserved",
+            size_of_val(&future),
+            ASYNC_SCSI_DISK_STACK_SIZE
+        );
+        StackFuture::from_or_box(future)
     }
 }
 

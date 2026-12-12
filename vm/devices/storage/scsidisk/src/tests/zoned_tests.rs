@@ -370,6 +370,7 @@ async fn zone_descriptor(disk: &SimpleScsiDisk, index: usize) -> scsi::ZoneDescr
 #[async_test]
 async fn zoned_disk_reports_host_managed_identity_and_geometry() {
     let disk = new_zoned_disk();
+    assert!(disk.is_zoned());
 
     let inquiry = execute_to_bytes(&disk, &inquiry_request(false, 0, 104)).await;
     assert_eq!(inquiry[0] & 0x1f, scsi::HOST_MANAGED_ZONED_BLOCK_DEVICE);

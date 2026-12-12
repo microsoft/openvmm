@@ -85,6 +85,7 @@ use scsi::srb::SrbStatusAndFlags;
 use scsi_buffers::RequestBuffers;
 use scsi_core::AsyncScsiDisk;
 use scsi_core::Request;
+use scsi_core::ScsiRequestToken;
 use scsi_core::ScsiResult;
 use scsi_defs as scsi;
 use scsidisk::illegal_request_sense;
@@ -149,8 +150,6 @@ use zerocopy::KnownLayout;
 /// relying on (typically-interrupt-driven) IO completions to drive polling for
 /// new IO requests.
 const DEFAULT_POLL_MODE_QUEUE_DEPTH: u32 = 1;
-
-const SRB_FLAGS_SEQUENTIAL_REQUIRED: u32 = 0x0000_1000;
 
 pub struct StorageDevice {
     instance_id: Guid,
@@ -279,7 +278,6 @@ struct WorkerInner {
     scsi_requests: FuturesUnordered<ScsiRequest>,
     scsi_requests_states: Slab<ScsiRequestState>,
     next_scsi_sequence: u64,
-    sequential_requests: SequentialRequestSequencer,
     recent_ingress: VecDeque<IngressCommand>,
     full_request_pool: Vec<Arc<ScsiRequestAndRange>>,
     future_pool: Vec<OversizedBox<(), ScsiOpStorage>>,
@@ -382,56 +380,6 @@ type ScsiOpFuture = Pin<OversizedBox<dyn Future<Output = ScsiResult> + Send, Scs
 /// This was chosen by running `cargo test -p storvsp -- --no-capture` and looking at the required
 /// size that was given in the failure message
 const SCSI_REQUEST_STACK_SIZE: usize = scsi_core::ASYNC_SCSI_DISK_STACK_SIZE + 336;
-
-#[derive(Default)]
-struct SequentialRequestSequencer {
-    tail: Option<mesh::OneshotReceiver<()>>,
-}
-
-struct SequentialRequestToken {
-    previous: Option<mesh::OneshotReceiver<()>>,
-    completion: Option<mesh::OneshotSender<()>>,
-}
-
-struct SequentialRequestCompletion(Option<mesh::OneshotSender<()>>);
-
-impl SequentialRequestSequencer {
-    fn next(&mut self, sequential_required: bool) -> SequentialRequestToken {
-        if sequential_required {
-            let (completion, tail) = mesh::oneshot();
-            SequentialRequestToken {
-                previous: self.tail.replace(tail),
-                completion: Some(completion),
-            }
-        } else {
-            SequentialRequestToken {
-                previous: None,
-                completion: None,
-            }
-        }
-    }
-}
-
-impl SequentialRequestToken {
-    async fn wait(self) -> SequentialRequestCompletion {
-        let Self {
-            previous,
-            completion,
-        } = self;
-        if let Some(previous) = previous {
-            let _ = previous.await;
-        }
-        SequentialRequestCompletion(completion)
-    }
-}
-
-impl Drop for SequentialRequestCompletion {
-    fn drop(&mut self) {
-        if let Some(completion) = self.0.take() {
-            completion.send(());
-        }
-    }
-}
 
 struct ScsiRequest {
     request_id: usize,
@@ -718,6 +666,29 @@ struct ScsiCommandQueue {
 }
 
 impl ScsiCommandQueue {
+    fn request_token(&self, request: &storvsp_protocol::ScsiRequest) -> ScsiRequestToken {
+        let path_id = self.force_path_id.unwrap_or(request.path_id);
+        let controller_disk = self
+            .controller
+            .disks
+            .read()
+            .get(&ScsiPath {
+                path: path_id,
+                target: request.target_id,
+                lun: request.lun,
+            })
+            .cloned();
+
+        controller_disk.map_or_else(ScsiRequestToken::default, |controller_disk| {
+            let mut cdb = [0; 16];
+            cdb.copy_from_slice(&request.payload[0..storvsp_protocol::CDB16GENERIC_LENGTH]);
+            controller_disk.disk.request_token(&Request {
+                cdb,
+                srb_flags: request.srb_flags,
+            })
+        })
+    }
+
     async fn execute_scsi(&self, full_request: &ScsiRequestAndRange) -> ScsiResult {
         let request = &full_request.request;
         let op = ScsiOp(request.payload[0]);
@@ -927,7 +898,6 @@ impl<T: RingMem + 'static> Worker<T> {
                 scsi_requests: FuturesUnordered::new(),
                 scsi_requests_states: Slab::with_capacity(max_io_queue_depth),
                 next_scsi_sequence: 0,
-                sequential_requests: SequentialRequestSequencer::default(),
                 recent_ingress: VecDeque::with_capacity(32),
                 channel_control,
                 max_io_queue_depth,
@@ -1608,6 +1578,7 @@ impl WorkerInner {
         let sequence = self.next_scsi_sequence;
         self.next_scsi_sequence = self.next_scsi_sequence.wrapping_add(1);
         let request = &full_request.request;
+        let request_token = scsi_queue.request_token(request);
         let op = ScsiOp(request.payload[0]);
         let (lba, block_count) = scsi_request_range(request);
         if self.recent_ingress.len() == 32 {
@@ -1634,11 +1605,8 @@ impl WorkerInner {
             .future_pool
             .pop()
             .unwrap_or_else(|| OversizedBox::new(()));
-        let sequential_request = self
-            .sequential_requests
-            .next(request.srb_flags & SRB_FLAGS_SEQUENTIAL_REQUIRED != 0);
         let future = OversizedBox::refill(future, async move {
-            let _sequential_completion = sequential_request.wait().await;
+            let _completion = request_token.wait().await;
             scsi_queue.execute_scsi(full_request.as_ref()).await
         });
         let request = ScsiRequest::new(request_id, oversized_box::coerce!(future));
@@ -2127,8 +2095,9 @@ mod tests {
     use pal_async::timer::PolledTimer;
     use scsi::srb::SrbStatus;
     use scsi_buffers::OwnedRequestBuffers;
+    use scsi_core::SRB_FLAGS_SEQUENTIAL_REQUIRED;
+    use scsi_core::ScsiRequestSequencer;
     use stackfuture::StackFuture;
-    use std::sync::atomic::Ordering::SeqCst;
     use std::task::Wake;
     use std::time::Duration;
     use test_with_tracing::test;
@@ -2139,6 +2108,7 @@ mod tests {
     struct DelayedScsiDisk {
         started: Arc<Mutex<Vec<u64>>>,
         wait_for_release: Mutex<Option<mesh::OneshotReceiver<()>>>,
+        sequential_requests: Mutex<ScsiRequestSequencer>,
     }
 
     impl Inspect for DelayedScsiDisk {
@@ -2161,6 +2131,12 @@ mod tests {
     }
 
     impl AsyncScsiDisk for DelayedScsiDisk {
+        fn request_token(&self, request: &Request) -> ScsiRequestToken {
+            self.sequential_requests
+                .lock()
+                .next(request.srb_flags & SRB_FLAGS_SEQUENTIAL_REQUIRED != 0)
+        }
+
         fn execute_scsi<'a>(
             &'a self,
             external_data: &'a RequestBuffers<'a>,
@@ -2190,75 +2166,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_sequential_request_sequencer_preserves_order() {
-        let mut sequencer = SequentialRequestSequencer::default();
-        let (release_first, wait_for_release) = mesh::oneshot();
-        let first_started = Arc::new(AtomicBool::new(false));
-        let second_started = Arc::new(AtomicBool::new(false));
-
-        let first_started_for_future = first_started.clone();
-        let first_token = sequencer.next(true);
-        let first = async move {
-            let _completion = first_token.wait().await;
-            first_started_for_future.store(true, SeqCst);
-            let _ = wait_for_release.await;
-            1
-        };
-
-        let second_started_for_future = second_started.clone();
-        let second_token = sequencer.next(true);
-        let second = async move {
-            let _completion = second_token.wait().await;
-            second_started_for_future.store(true, SeqCst);
-            2
-        };
-
-        let regular_token = sequencer.next(false);
-        let regular = async move {
-            let _completion = regular_token.wait().await;
-            3
-        };
-
-        let mut first = std::pin::pin!(first);
-        let mut second = std::pin::pin!(second);
-        let mut regular = std::pin::pin!(regular);
-
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(second.as_mut().poll(&mut cx).is_pending());
-        assert!(!second_started.load(SeqCst));
-        assert_eq!(regular.as_mut().poll(&mut cx), Poll::Ready(3));
-        assert!(first.as_mut().poll(&mut cx).is_pending());
-        assert!(first_started.load(SeqCst));
-        assert!(!second_started.load(SeqCst));
-
-        release_first.send(());
-        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(1));
-        assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(2));
-        assert!(second_started.load(SeqCst));
-    }
-
-    #[test]
-    fn test_sequential_request_sequencer_releases_after_cancellation() {
-        let mut sequencer = SequentialRequestSequencer::default();
-        let first_token = sequencer.next(true);
-        let mut first = Box::pin(async move {
-            let _completion = first_token.wait().await;
-            std::future::pending::<()>().await
-        });
-        let second_token = sequencer.next(true);
-        let mut second = Box::pin(async move {
-            let _completion = second_token.wait().await;
-            2
-        });
-
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(first.as_mut().poll(&mut cx).is_pending());
-        assert!(second.as_mut().poll(&mut cx).is_pending());
-        drop(first);
-        assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(2));
-    }
-
     #[async_test]
     async fn test_sequential_required_srb_executes_in_ingress_order(driver: DefaultDriver) {
         let (host, guest_channel) = connected_async_channels(16 * 1024);
@@ -2274,6 +2181,7 @@ mod tests {
                 ScsiControllerDisk::new(Arc::new(DelayedScsiDisk {
                     started: started.clone(),
                     wait_for_release: Mutex::new(Some(wait_for_release)),
+                    sequential_requests: Default::default(),
                 })),
             )
             .unwrap();

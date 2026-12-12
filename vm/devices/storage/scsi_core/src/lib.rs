@@ -51,14 +51,80 @@ pub struct ResolveScsiDeviceHandleParams<'a> {
 /// size that was given in the failure message
 pub const ASYNC_SCSI_DISK_STACK_SIZE: usize = 1256 + 336;
 
+/// Orders requests whose transport submission order must be preserved.
+#[derive(Default)]
+pub struct ScsiRequestSequencer {
+    tail: Option<mesh::OneshotReceiver<()>>,
+}
+
+/// An admission token reserved synchronously before a request is scheduled.
+#[derive(Default)]
+pub struct ScsiRequestToken {
+    previous: Option<mesh::OneshotReceiver<()>>,
+    completion: Option<mesh::OneshotSender<()>>,
+}
+
+/// Releases the next ordered request when dropped.
+pub struct ScsiRequestCompletion(Option<mesh::OneshotSender<()>>);
+
+impl ScsiRequestSequencer {
+    /// Returns a token chained after earlier ordered requests.
+    pub fn next(&mut self, ordered: bool) -> ScsiRequestToken {
+        if ordered {
+            let (completion, tail) = mesh::oneshot();
+            ScsiRequestToken {
+                previous: self.tail.replace(tail),
+                completion: Some(completion),
+            }
+        } else {
+            ScsiRequestToken::default()
+        }
+    }
+}
+
+impl ScsiRequestToken {
+    /// Waits for earlier requests and returns a completion guard.
+    pub async fn wait(self) -> ScsiRequestCompletion {
+        let Self {
+            previous,
+            completion,
+        } = self;
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        ScsiRequestCompletion(completion)
+    }
+}
+
+impl Drop for ScsiRequestCompletion {
+    fn drop(&mut self) {
+        if let Some(completion) = self.0.take() {
+            completion.send(());
+        }
+    }
+}
+
 /// Trait for issuing SCSI device requests.
 pub trait AsyncScsiDisk: Send + Sync + Inspect + ScsiSaveRestore {
+    /// Reserves request ordering before the transport schedules the operation.
+    ///
+    /// Transports must call this synchronously in submission order and retain
+    /// the returned token until [`execute_scsi`](Self::execute_scsi) completes.
+    fn request_token(&self, _request: &Request) -> ScsiRequestToken {
+        ScsiRequestToken::default()
+    }
+
     /// Executes a SCSI request.
     fn execute_scsi<'a>(
         &'a self,
         external_data: &'a RequestBuffers<'a>,
         request: &'a Request,
     ) -> StackFuture<'a, ScsiResult, { ASYNC_SCSI_DISK_STACK_SIZE }>;
+
+    /// Returns whether this device exposes zoned media semantics.
+    fn is_zoned(&self) -> bool {
+        false
+    }
 
     /// Drops the state that belongs to the initiator, called when the I_T nexus
     /// is lost.
@@ -76,14 +142,15 @@ pub trait AsyncScsiDisk: Send + Sync + Inspect + ScsiSaveRestore {
     fn clear_nexus_state(&self) {}
 }
 
+/// Indicates that a request targets a sequential-write-required zone.
+pub const SRB_FLAGS_SEQUENTIAL_REQUIRED: u32 = 0x0000_1000;
+
 /// A SCSI request.
 #[derive(Debug)]
 pub struct Request {
     /// The SCSI CDB (Command Descriptor Block).
     pub cdb: [u8; 0x10],
     /// Additional flags from the SCSI request block.
-    ///
-    /// TODO: interpret these OOB flags in storvsp, not in the SCSI implementations.
     pub srb_flags: u32,
 }
 
