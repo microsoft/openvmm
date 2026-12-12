@@ -162,6 +162,7 @@ impl VirtioDevice for VirtioConsoleDevice {
             state.partial_transmit = 0;
         }
         self.stopped_queues[usize::from(idx)] = Some(queue);
+        self.worker.rearm();
         if running {
             self.worker.start();
         }
