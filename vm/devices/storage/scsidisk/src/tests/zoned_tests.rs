@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use scsi_buffers::OwnedRequestBuffers;
 use scsi_core::AsyncScsiDisk;
 use scsi_core::Request;
+use scsi_core::SRB_FLAGS_SEQUENTIAL_REQUIRED;
 use scsi_core::ScsiSaveRestore;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -37,6 +38,41 @@ const LARGE_ZONE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
 
 fn new_zoned_disk() -> SimpleScsiDisk {
     new_zoned_disk_with(ZONE_SIZE, 2)
+}
+
+#[async_test]
+async fn zoned_request_middle_cancellation_preserves_predecessor() {
+    let disk = new_zoned_disk();
+    let mut request = write16_request(8, 8);
+    request.srb_flags = SRB_FLAGS_SEQUENTIAL_REQUIRED;
+    let first_token = disk.request_token(&request);
+    let second_token = disk.request_token(&request);
+    let third_token = disk.request_token(&request);
+    let (release_first, wait_for_release) = mesh::oneshot();
+
+    let mut first = Box::pin(async move {
+        let _completion = first_token.wait().await;
+        let _ = wait_for_release.await;
+        1
+    });
+    let mut second = Box::pin(async move {
+        let _completion = second_token.wait().await;
+        2
+    });
+    let mut third = Box::pin(async move {
+        let _completion = third_token.wait().await;
+        3
+    });
+
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    assert!(futures::poll!(third.as_mut()).is_pending());
+    drop(second);
+    assert!(futures::poll!(third.as_mut()).is_pending());
+
+    release_first.send(());
+    assert_eq!(first.await, 1);
+    assert_eq!(third.await, 3);
 }
 
 #[test]

@@ -13,13 +13,17 @@
 
 #![forbid(unsafe_code)]
 
+use event_listener::Event;
 use inspect::Inspect;
+use parking_lot::Mutex;
 use scsi_buffers::RequestBuffers;
 use scsi_defs::ScsiOp;
 use scsi_defs::ScsiStatus;
 use scsi_defs::srb::SrbStatus;
 use stackfuture::StackFuture;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 use vm_resource::CanResolveTo;
 use vm_resource::kind::ScsiDeviceHandleKind;
 use vmcore::save_restore::RestoreError;
@@ -54,28 +58,59 @@ pub const ASYNC_SCSI_DISK_STACK_SIZE: usize = 1256 + 336;
 /// Orders requests whose transport submission order must be preserved.
 #[derive(Default)]
 pub struct ScsiRequestSequencer {
-    tail: Option<mesh::OneshotReceiver<()>>,
+    tail: Option<Arc<ScsiRequestNode>>,
 }
 
 /// An admission token reserved synchronously before a request is scheduled.
 #[derive(Default)]
 pub struct ScsiRequestToken {
-    previous: Option<mesh::OneshotReceiver<()>>,
-    completion: Option<mesh::OneshotSender<()>>,
+    node: Option<Arc<ScsiRequestNode>>,
 }
 
 /// Releases the next ordered request when dropped.
-pub struct ScsiRequestCompletion(Option<mesh::OneshotSender<()>>);
+#[derive(Default)]
+pub struct ScsiRequestCompletion(Option<Arc<ScsiRequestNode>>);
+
+struct PendingScsiRequest(Option<Arc<ScsiRequestNode>>);
+
+struct ScsiRequestNode {
+    previous: Mutex<Option<Arc<ScsiRequestNode>>>,
+    state: AtomicU8,
+    changed: Event,
+}
+
+const REQUEST_PENDING: u8 = 0;
+const REQUEST_CANCELLED: u8 = 1;
+const REQUEST_COMPLETE: u8 = 2;
+
+impl ScsiRequestNode {
+    fn new(previous: Option<Arc<Self>>) -> Self {
+        Self {
+            previous: Mutex::new(previous),
+            state: AtomicU8::new(REQUEST_PENDING),
+            changed: Event::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.state.store(REQUEST_CANCELLED, Ordering::Release);
+        self.changed.notify(usize::MAX);
+    }
+
+    fn complete(&self) {
+        self.previous.lock().take();
+        self.state.store(REQUEST_COMPLETE, Ordering::Release);
+        self.changed.notify(usize::MAX);
+    }
+}
 
 impl ScsiRequestSequencer {
     /// Returns a token chained after earlier ordered requests.
     pub fn next(&mut self, ordered: bool) -> ScsiRequestToken {
         if ordered {
-            let (completion, tail) = mesh::oneshot();
-            ScsiRequestToken {
-                previous: self.tail.replace(tail),
-                completion: Some(completion),
-            }
+            let node = Arc::new(ScsiRequestNode::new(self.tail.take()));
+            self.tail = Some(node.clone());
+            ScsiRequestToken { node: Some(node) }
         } else {
             ScsiRequestToken::default()
         }
@@ -84,22 +119,53 @@ impl ScsiRequestSequencer {
 
 impl ScsiRequestToken {
     /// Waits for earlier requests and returns a completion guard.
-    pub async fn wait(self) -> ScsiRequestCompletion {
-        let Self {
-            previous,
-            completion,
-        } = self;
-        if let Some(previous) = previous {
-            let _ = previous.await;
+    pub async fn wait(mut self) -> ScsiRequestCompletion {
+        let Some(node) = self.node.take() else {
+            return ScsiRequestCompletion::default();
+        };
+        let mut pending = PendingScsiRequest(Some(node.clone()));
+        let mut previous = node.previous.lock().clone();
+        while let Some(predecessor) = previous {
+            match predecessor.state.load(Ordering::Acquire) {
+                REQUEST_COMPLETE => break,
+                REQUEST_CANCELLED => {
+                    previous = predecessor.previous.lock().take();
+                }
+                REQUEST_PENDING => {
+                    let listener = predecessor.changed.listen();
+                    if predecessor.state.load(Ordering::Acquire) == REQUEST_PENDING {
+                        listener.await;
+                    }
+                    previous = Some(predecessor);
+                }
+                _ => unreachable!(),
+            }
         }
-        ScsiRequestCompletion(completion)
+        pending.0.take();
+        ScsiRequestCompletion(Some(node))
+    }
+}
+
+impl Drop for ScsiRequestToken {
+    fn drop(&mut self) {
+        if let Some(node) = self.node.take() {
+            node.cancel();
+        }
+    }
+}
+
+impl Drop for PendingScsiRequest {
+    fn drop(&mut self) {
+        if let Some(node) = self.0.take() {
+            node.cancel();
+        }
     }
 }
 
 impl Drop for ScsiRequestCompletion {
     fn drop(&mut self) {
-        if let Some(completion) = self.0.take() {
-            completion.send(());
+        if let Some(node) = self.0.take() {
+            node.complete();
         }
     }
 }

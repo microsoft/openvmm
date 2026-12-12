@@ -203,7 +203,10 @@ describes the source definitions.
   Add `zoned` to present a writable SCSI disk as a host-managed zoned
   block device. Zoned disks must be attached to a SCSI controller and
   cannot be read-only, relayed through OpenHCL, or used with IDE, NVMe,
-  or virtio-blk transports. Optional parameters are:
+  or virtio-blk transports. The controller must use `sub_channels=0`
+  (the default); OpenVMM rejects zoned LUNs on multichannel controllers.
+  Zoned disks also do not support VM save/restore, including checkpoints.
+  Optional parameters are:
   * `zone_size=<SIZE>` - zone size; defaults to 256 MB
   * `conventional_zones=<COUNT>` - conventional zones at the beginning
     of the disk; defaults to 1

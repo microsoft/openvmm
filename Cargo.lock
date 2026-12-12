@@ -7847,8 +7847,10 @@ dependencies = [
 name = "scsi_core"
 version = "0.0.0"
 dependencies = [
+ "event-listener",
  "inspect",
  "mesh",
+ "parking_lot",
  "scsi_buffers",
  "scsi_defs",
  "stackfuture",

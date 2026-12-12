@@ -40,11 +40,12 @@ use scsi_core::save_restore::ScsiSavedState;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
 
 #[async_test]
-async fn sequential_required_requests_execute_in_call_order() {
+async fn sequential_required_flag_does_not_serialize_non_zoned_disk() {
     let (mut backing, state) = TestDisk::new(512, 512, 64, false, true);
     let (entered_send, entered_recv) = mesh::oneshot();
     let (release_send, release_recv) = mesh::oneshot();
@@ -77,67 +78,11 @@ async fn sequential_required_requests_execute_in_call_order() {
         let _completion = second_token.wait().await;
         disk.execute_scsi(&second_buffer, &second_request).await
     });
-    assert!(futures::poll!(second.as_mut()).is_pending());
-    assert!(state.lock().operations.is_empty());
-
-    release_send.send(());
-    assert_eq!(first.await.scsi_status, ScsiStatus::GOOD);
-    assert_eq!(second.await.scsi_status, ScsiStatus::GOOD);
-    assert_eq!(
-        state.lock().operations,
-        [
-            TestDiskOperation::Write {
-                sector: 1,
-                bytes: 512,
-                fua: false,
-            },
-            TestDiskOperation::Write {
-                sector: 2,
-                bytes: 512,
-                fua: false,
-            },
-        ]
-    );
-}
-
-#[async_test]
-async fn sequential_required_request_cancellation_releases_successor() {
-    let (mut backing, state) = TestDisk::new(512, 512, 64, false, true);
-    let (entered_send, entered_recv) = mesh::oneshot();
-    let (_release_send, release_recv) = mesh::oneshot();
-    backing.write_blocker = Some(Arc::new(TestDiskWriteBlocker {
-        sector: 1,
-        entered: Mutex::new(Some(entered_send)),
-        release: Mutex::new(Some(release_recv)),
-    }));
-    let disk = SimpleScsiDisk::new(Disk::new(backing).unwrap(), Default::default());
-    let memory = GuestMemory::allocate(1024);
-    let first_range = OwnedRequestBuffers::linear(0, 512, true);
-    let second_range = OwnedRequestBuffers::linear(512, 512, true);
-    let first_buffer = first_range.buffer(&memory);
-    let second_buffer = second_range.buffer(&memory);
-    let mut first_request = make_cdb16_request(ScsiOp::WRITE16, false, 1, 1);
-    first_request.srb_flags = SRB_FLAGS_SEQUENTIAL_REQUIRED;
-    let mut second_request = make_cdb16_request(ScsiOp::WRITE16, false, 2, 1);
-    second_request.srb_flags = SRB_FLAGS_SEQUENTIAL_REQUIRED;
-
-    let first_token = disk.request_token(&first_request);
-    let mut first = Box::pin(async {
-        let _completion = first_token.wait().await;
-        disk.execute_scsi(&first_buffer, &first_request).await
-    });
-    assert!(futures::poll!(first.as_mut()).is_pending());
-    entered_recv.await.unwrap();
-
-    let second_token = disk.request_token(&second_request);
-    let mut second = Box::pin(async {
-        let _completion = second_token.wait().await;
-        disk.execute_scsi(&second_buffer, &second_request).await
-    });
-    assert!(futures::poll!(second.as_mut()).is_pending());
-    drop(first);
-
-    assert_eq!(second.await.scsi_status, ScsiStatus::GOOD);
+    let second_result = match futures::poll!(second.as_mut()) {
+        Poll::Ready(result) => result,
+        Poll::Pending => panic!("non-zoned request was unexpectedly serialized"),
+    };
+    assert_eq!(second_result.scsi_status, ScsiStatus::GOOD);
     assert_eq!(
         state.lock().operations,
         [TestDiskOperation::Write {
@@ -145,6 +90,24 @@ async fn sequential_required_request_cancellation_releases_successor() {
             bytes: 512,
             fua: false,
         }]
+    );
+
+    release_send.send(());
+    assert_eq!(first.await.scsi_status, ScsiStatus::GOOD);
+    assert_eq!(
+        state.lock().operations,
+        [
+            TestDiskOperation::Write {
+                sector: 2,
+                bytes: 512,
+                fua: false,
+            },
+            TestDiskOperation::Write {
+                sector: 1,
+                bytes: 512,
+                fua: false,
+            },
+        ]
     );
 }
 

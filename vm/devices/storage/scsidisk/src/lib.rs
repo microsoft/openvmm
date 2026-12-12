@@ -1282,9 +1282,9 @@ impl SimpleScsiDisk {
 
 impl AsyncScsiDisk for SimpleScsiDisk {
     fn request_token(&self, request: &Request) -> ScsiRequestToken {
-        self.sequential_requests
-            .lock()
-            .next(request.srb_flags & SRB_FLAGS_SEQUENTIAL_REQUIRED != 0)
+        self.sequential_requests.lock().next(
+            self.disk.zoned().is_some() && request.srb_flags & SRB_FLAGS_SEQUENTIAL_REQUIRED != 0,
+        )
     }
 
     fn is_zoned(&self) -> bool {
