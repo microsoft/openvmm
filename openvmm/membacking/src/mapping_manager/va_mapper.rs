@@ -382,6 +382,13 @@ mod mapping_state {
         }
     }
 
+    /// Incremented on Windows under `mappings.write()` whenever a split or
+    /// overlapping replacement transiently tears down and remaps an existing
+    /// host VA view. Monotonic process-wide so recycled VA reservations cannot
+    /// collide with a prior mapper's generation in `LAST_EAGER_RETRY`.
+    #[cfg(windows)]
+    static VA_TRANSITION_GEN: AtomicU64 = AtomicU64::new(0);
+
     /// Committed plug changes invalidate the cache. Retiring old cached
     /// views still requires a separate RCU grace period.
     #[derive(Debug, Default)]
@@ -394,12 +401,6 @@ mod mapping_state {
         invalidation: Arc<CacheInvalidation>,
         /// Weak to avoid a reference cycle with the partition.
         host_access: OnceLock<HostAccess>,
-        /// Incremented on Windows under `mappings.write()` whenever a split or
-        /// overlapping replacement transiently tears down and remaps an
-        /// existing host VA view. Used by eager `page_fault` to retry faults
-        /// caused by that window at most once per transition.
-        #[cfg(windows)]
-        va_transition_gen: AtomicU64,
     }
 
     fn split_out(views: &mut Vec<(MemoryRange, MappingProps)>, cut: MemoryRange) {
@@ -623,7 +624,7 @@ mod mapping_state {
             unmap_va()?;
             split_out(&mut mappings.views, range);
             #[cfg(windows)]
-            self.va_transition_gen.fetch_add(1, Ordering::Release);
+            VA_TRANSITION_GEN.fetch_add(1, Ordering::Release);
             self.invalidation.invalidate();
             Ok(())
         }
@@ -659,7 +660,7 @@ mod mapping_state {
                     mappings.views.insert(i, (range, props));
                     #[cfg(windows)]
                     if is_overlap {
-                        self.va_transition_gen.fetch_add(1, Ordering::Release);
+                        VA_TRANSITION_GEN.fetch_add(1, Ordering::Release);
                     }
                     #[cfg(not(windows))]
                     let _ = is_overlap;
@@ -677,7 +678,7 @@ mod mapping_state {
                         #[cfg(windows)]
                         {
                             split_out(&mut mappings.views, range);
-                            self.va_transition_gen.fetch_add(1, Ordering::Release);
+                            VA_TRANSITION_GEN.fetch_add(1, Ordering::Release);
                         }
                         #[cfg(not(windows))]
                         restore_cacheable(&mut mappings.views, range);
@@ -698,19 +699,18 @@ mod mapping_state {
         #[cfg(windows)]
         pub(super) fn should_retry_eager_fault(
             &self,
-            mapper_key: usize,
             address: u64,
             len: usize,
             write: bool,
         ) -> bool {
             thread_local! {
-                static LAST_EAGER_RETRY: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
+                static LAST_EAGER_RETRY: Cell<u64> = const { Cell::new(0) };
             }
             let Some(end) = address.checked_add(len as u64) else {
                 return false;
             };
             let mappings = self.mappings.read();
-            let generation = self.va_transition_gen.load(Ordering::Acquire);
+            let generation = VA_TRANSITION_GEN.load(Ordering::Acquire);
             if generation == 0 {
                 return false;
             }
@@ -733,10 +733,10 @@ mod mapping_state {
                     cursor = end.min(view.end());
                 }
             }
-            if LAST_EAGER_RETRY.get() == (mapper_key, generation) {
+            if LAST_EAGER_RETRY.get() == generation {
                 return false;
             }
-            LAST_EAGER_RETRY.set((mapper_key, generation));
+            LAST_EAGER_RETRY.set(generation);
             true
         }
 
@@ -1897,12 +1897,11 @@ unsafe impl GuestMemoryAccess for VaMapper {
             // index write lock. Wait for any in-flight transition and retry
             // once per transition generation if the range is mapped.
             #[cfg(windows)]
-            if self.inner.mappings.should_retry_eager_fault(
-                self.inner.mapping.as_ptr() as usize,
-                address,
-                len,
-                write,
-            ) {
+            if self
+                .inner
+                .mappings
+                .should_retry_eager_fault(address, len, write)
+            {
                 return PageFaultAction::Retry;
             }
 

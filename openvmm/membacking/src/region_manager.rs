@@ -735,10 +735,6 @@ impl RegionManagerTask {
         let region_writable = region.map_params.is_some_and(|p| p.writable);
         let mapping_type = region.params.mapping_type;
 
-        // Pre-compute overlapped old mappings and their surviving split edges
-        // before mutating any downstream mapper. Private backings cannot be
-        // replaced in place because their pages live only in the VA and cannot
-        // be restored on rollback.
         let mut overlapped_old = Vec::new();
         let mut survivors = Vec::new();
         for existing in &region.mappings {
@@ -746,9 +742,15 @@ impl RegionManagerTask {
             if !old_range.overlaps(&params.range_in_region) {
                 continue;
             }
-            if params.backing.is_private() || existing.params.backing.is_private() {
-                anyhow::bail!("cannot overlap or replace a private mapping");
-            }
+            anyhow::ensure!(
+                mapping_type == MappingType::Device
+                    && !params.backing.is_private()
+                    && !params.policy.transparent_hugepages
+                    && !existing.params.backing.is_private()
+                    && !existing.params.policy.transparent_hugepages
+                    && existing.ram.is_none(),
+                "overlapping mappings are only supported for shared device memory"
+            );
             if old_range.start() < params.range_in_region.start() {
                 survivors.push(existing.slice_to(MemoryRange::new(
                     old_range.start()..params.range_in_region.start(),
@@ -839,9 +841,13 @@ impl RegionManagerTask {
                     self.inner.dma_mappers[dma_idx].unmap_dma(entry_gpa);
                 }
                 // Roll back MappingManager: remove the whole replacement range
-                // first (so a larger THP replacement is never partially
-                // unmapped), then reinstall the previous slices.
-                let _ = self.inner.mapping_manager.remove_mappings(range).await;
+                // first, then reinstall the previous slices before restoring
+                // DMA mappings so `map_dma` is never called on unbacked memory.
+                self.inner
+                    .mapping_manager
+                    .remove_mappings(range)
+                    .await
+                    .expect("cannot recover: failed to remove replacement mapping during rollback");
                 for old in &overlapped_old {
                     let start = old
                         .params
@@ -856,14 +862,14 @@ impl RegionManagerTask {
                     let slice = old
                         .slice_to(MemoryRange::new(start..end))
                         .expect("rollback slice validated above");
-                    let _ = self
-                        .inner
+                    self.inner
                         .install_view(
                             &region.params,
                             &slice,
                             slice.params.writable && region_writable,
                         )
-                        .await;
+                        .await
+                        .expect("cannot recover: failed to restore VA slice during rollback");
                 }
                 // Restore the original whole DMA mappings.
                 for old in &overlapped_old {
@@ -915,6 +921,17 @@ impl RegionManagerTask {
             let old_range = existing.params.range_in_region;
             if !old_range.overlaps(&range_in_region) {
                 continue;
+            }
+            if old_range.start() < range_in_region.start()
+                || old_range.end() > range_in_region.end()
+            {
+                anyhow::ensure!(
+                    mapping_type == MappingType::Device
+                        && !existing.params.backing.is_private()
+                        && !existing.params.policy.transparent_hugepages
+                        && existing.ram.is_none(),
+                    "partial unmaps are only supported for shared device memory"
+                );
             }
             if old_range.start() < range_in_region.start() {
                 survivors.push(
@@ -1000,21 +1017,16 @@ impl RegionManagerTask {
                     let slice = old
                         .slice_to(MemoryRange::new(start..end))
                         .expect("rollback slice validated above");
-                    if let Err(err) = self
-                        .inner
+                    self.inner
                         .install_view(
                             &region.params,
                             &slice,
                             slice.params.writable && region_writable,
                         )
                         .await
-                    {
-                        tracing::warn!(
-                            error = err.as_ref() as &dyn std::error::Error,
-                            range = %range_within(region_range, slice.params.range_in_region),
-                            "failed to restore VA slice during partial unmap rollback"
+                        .expect(
+                            "cannot recover: failed to restore VA slice during partial unmap rollback",
                         );
-                    }
                 }
                 for old in &overlapped_old {
                     let old_gpa = range_within(region_range, old.params.range_in_region);

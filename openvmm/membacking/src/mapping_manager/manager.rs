@@ -596,15 +596,23 @@ pub struct MappingParams {
 }
 
 impl MappingParams {
+    /// Validates that this mapping supports overlapping replacement and partial
+    /// unmaps (shared, file-backed `MappingType::Device` memory only).
+    fn ensure_supports_overlap(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.mapping_type == MappingType::Device
+                && !self.backing.is_private()
+                && self.ram.is_none()
+                && !self.policy.transparent_hugepages,
+            "overlapping mappings and partial unmaps are only supported for shared device memory"
+        );
+        Ok(())
+    }
+
     /// Slices this mapping to a contained subrange `sub`.
     pub(crate) fn slice_to(&self, sub: MemoryRange) -> anyhow::Result<Self> {
         if sub != self.range {
-            if self.ram.is_some() {
-                anyhow::bail!("cannot split a reclaimable RAM mapping");
-            }
-            if self.policy.transparent_hugepages && self.writable {
-                anyhow::bail!("cannot split a writable transparent-hugepage mapping");
-            }
+            self.ensure_supports_overlap()?;
         }
         Ok(Self {
             range: sub,
@@ -1070,17 +1078,15 @@ impl MappingManagerTask {
             anyhow::bail!("cannot add private memory while multiple mappers are present");
         }
 
-        // Pre-validate that any overlapped mappings can be safely replaced and
-        // split before mutating any mapper. Private backings cannot be replaced
-        // in place because their pages live only in the VA and cannot be
-        // restored if a later mapper or DMA step fails.
+        // Overlapping replacement is only supported for shared device memory
+        // (`MappingType::Device`). Pre-validate every overlapped mapping and
+        // split before mutating any mapper.
         for mapping in &self.mappings {
             if !mapping.params.range.overlaps(&params.range) {
                 continue;
             }
-            if params.backing.is_private() || mapping.params.backing.is_private() {
-                anyhow::bail!("cannot overlap or replace a private mapping");
-            }
+            params.ensure_supports_overlap()?;
+            mapping.params.ensure_supports_overlap()?;
             if mapping.params.range.start() < params.range.start() {
                 mapping.params.slice_to(MemoryRange::new(
                     mapping.params.range.start()..params.range.start(),
@@ -1155,9 +1161,8 @@ impl MappingManagerTask {
                             {
                                 Ok(Ok(())) => {}
                                 Ok(Err(err)) => {
-                                    tracing::warn!(
-                                        error = &err as &dyn std::error::Error,
-                                        "mapper failed to restore mapping during rollback"
+                                    panic!(
+                                        "cannot recover: failed to restore previous mapping during rollback: {err}"
                                     );
                                 }
                                 Err(err) => {
@@ -3160,11 +3165,12 @@ mod tests {
         let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
         let client = manager.client().clone();
 
-        client.add_mapping(test_mapping(0, true)).await.unwrap();
-        client
-            .add_mapping(test_mapping(0x2000, true))
-            .await
-            .unwrap();
+        let device_mapping = |start| MappingParams {
+            mapping_type: MappingType::Device,
+            ..test_mapping(start, true)
+        };
+        client.add_mapping(device_mapping(0)).await.unwrap();
+        client.add_mapping(device_mapping(0x2000)).await.unwrap();
 
         let eager = Arc::new(
             VaMapper::new(
@@ -3236,7 +3242,10 @@ mod tests {
 
         entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        let replacement = test_mapping(0, true);
+        let replacement = MappingParams {
+            mapping_type: MappingType::Device,
+            ..test_mapping(0, true)
+        };
         let replace_client = client.clone();
         let (replaced_send, replaced_recv) = mpsc::channel();
         let replacer = std::thread::spawn(move || {
@@ -3576,7 +3585,11 @@ mod tests {
         let (lazy_send, mut lazy_recv) = mesh::channel();
         let lazy_id = task.add_mapper(lazy_send, false).await.unwrap();
 
-        task.add_mapping(test_mapping(0, true)).await.unwrap();
+        let device_mapping = || MappingParams {
+            mapping_type: MappingType::Device,
+            ..test_mapping(0, true)
+        };
+        task.add_mapping(device_mapping()).await.unwrap();
         task.send_mappings(lazy_id, MemoryRange::new(0..4096));
         assert!(matches!(
             lazy_recv.recv().await.unwrap(),
@@ -3586,7 +3599,7 @@ mod tests {
         // Replace 0..4096 while the lazy mapper faults on 0..4096 during its
         // pending Unmap. The manager must reply NoMapping (not mark the new
         // mapping active) so a subsequent upgrade_to_eager replays it.
-        let replacement = test_mapping(0, true);
+        let replacement = device_mapping();
         let (add_res, ()) = futures::join!(task.add_mapping(replacement), async {
             let MapperRequest::Unmap(unmap_rpc) = lazy_recv.recv().await.unwrap() else {
                 panic!("expected Unmap for overlapped lazy mapper");
