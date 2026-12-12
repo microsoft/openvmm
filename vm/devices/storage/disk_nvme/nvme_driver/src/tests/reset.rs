@@ -1026,8 +1026,11 @@ async fn io_until_stopped(
         let blocks = [1, 8, MAX_BLOCKS][n as usize % 3];
         let len = blocks as usize * 512;
         let lba = u64::from(cpu) * 1024 + (n % 16) * u64::from(MAX_BLOCKS);
-        let data: Vec<u8> = (0..len)
-            .map(|i| (i as u64 ^ n ^ (u64::from(cpu) << 8)) as u8)
+        // Every 8 bytes identify the CPU, the write, and their position, so
+        // that data from another CPU, an earlier write, or another offset
+        // (such as a misordered page) is detected.
+        let data: Vec<u8> = (0..len as u64 / 8)
+            .flat_map(|word| ((u64::from(cpu) << 56) | (n << 16) | word).to_le_bytes())
             .collect();
         mem.write_at(write_offset, &data).unwrap();
         let write_buf = OwnedRequestBuffers::linear(write_offset, len, true);
