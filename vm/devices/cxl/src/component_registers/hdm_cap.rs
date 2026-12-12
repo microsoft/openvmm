@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 //! CXL HDM Decoder component capability implementation.
+//!
+//! Reset restores each decoder's configured initial state, including fixed
+//! committed ranges, and disables global decoding.
 
 use super::CxlComponentRegister;
 use cxl_spec::CXL_HPA_ALIGNMENT;
@@ -116,6 +119,8 @@ pub struct CxlHdmDecoderCapability {
     global_control: CxlHdmDecoderGlobalControlRegister,
     #[inspect(skip)]
     decoders: Vec<CxlHdmDecoderRegisterBlock>,
+    #[inspect(skip)]
+    initial_decoders: Vec<CxlHdmDecoderRegisterBlock>,
 }
 
 impl CxlHdmDecoderCapability {
@@ -142,6 +147,7 @@ impl CxlHdmDecoderCapability {
                 .with_poison_on_decode_error_enable(false)
                 .with_hdm_decoder_enable(false),
             decoders: Vec::new(),
+            initial_decoders: Vec::new(),
         };
         Ok(this)
     }
@@ -156,6 +162,7 @@ impl CxlHdmDecoderCapability {
 
         self.capability = self.capability.with_decoder_count(decoder_count_encoding);
         self.decoders.push(block);
+        self.initial_decoders.push(block);
         Ok(())
     }
 
@@ -457,6 +464,7 @@ impl CxlComponentRegister for CxlHdmDecoderCapability {
         self.global_control = CxlHdmDecoderGlobalControlRegister::new()
             .with_poison_on_decode_error_enable(false)
             .with_hdm_decoder_enable(false);
+        self.decoders.clone_from(&self.initial_decoders);
     }
 }
 
@@ -552,6 +560,7 @@ mod save_restore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
     use vmcore::save_restore::SaveRestore;
 
     fn fixed_config() -> CxlHdmDecoderFixedConfig {
@@ -666,6 +675,86 @@ mod tests {
         assert_eq!(cap.find_enabled_decoder_for_access(0x1000_0100, 4), None);
 
         assert!(cap.write_u32(CXL_HDM_DECODER_GLOBAL_CONTROL_OFFSET, 1u32 << 1));
+        assert_eq!(
+            cap.find_enabled_decoder_for_access(0x1000_0100, 4),
+            Some((0, 0x100))
+        );
+    }
+
+    #[test]
+    fn reset_unlocks_programmable_decoder_and_restores_initial_registers() {
+        let mut cap = CxlHdmDecoderCapability::new().unwrap();
+        cap.with_decoder_slot(
+            CxlHdmDecoderInterleaveGranularity::Bytes512,
+            CxlHdmDecoderInterleaveWays::Way2,
+        )
+        .unwrap();
+        let initial: Vec<_> = (0..cap.len())
+            .step_by(4)
+            .map(|offset| cap.read_u32(offset))
+            .collect();
+        let decoder = CXL_HDM_DECODER_BASE_OFFSET;
+        let control_offset = decoder + CxlHdmDecoderRegisterOffset::CONTROL;
+        for (offset, value) in [
+            (CxlHdmDecoderRegisterOffset::BASE_LOW, 0x1000_0000),
+            (CxlHdmDecoderRegisterOffset::BASE_HIGH, 1),
+            (CxlHdmDecoderRegisterOffset::SIZE_LOW, 0x1000_0000),
+            (CxlHdmDecoderRegisterOffset::SIZE_HIGH, 2),
+            (CxlHdmDecoderRegisterOffset::DPA_SKIP_LOW, 0x1000_0000),
+            (CxlHdmDecoderRegisterOffset::DPA_SKIP_HIGH, 3),
+        ] {
+            assert!(cap.write_u32(decoder + offset, value));
+        }
+        assert!(
+            cap.write_u32(
+                control_offset,
+                CxlHdmDecoderControlRegister::new()
+                    .with_commit(true)
+                    .into_bits(),
+            )
+        );
+        assert!(cap.write_u32(CXL_HDM_DECODER_GLOBAL_CONTROL_OFFSET, 3));
+        assert!(!cap.write_u32(decoder + CxlHdmDecoderRegisterOffset::BASE_HIGH, 4));
+
+        cap.reset();
+        assert_eq!(
+            (0..cap.len())
+                .step_by(4)
+                .map(|offset| cap.read_u32(offset))
+                .collect::<Vec<_>>(),
+            initial,
+        );
+        assert_eq!(cap.find_enabled_decoder_for_access(0x1_1000_0000, 4), None);
+        assert!(cap.write_u32(decoder + CxlHdmDecoderRegisterOffset::BASE_HIGH, 4));
+        assert!(cap.write_u32(decoder + CxlHdmDecoderRegisterOffset::SIZE_LOW, 0x1000_0000));
+        assert!(
+            cap.write_u32(
+                control_offset,
+                CxlHdmDecoderControlRegister::new()
+                    .with_commit(true)
+                    .into_bits(),
+            )
+        );
+        assert!(cap.write_u32(CXL_HDM_DECODER_GLOBAL_CONTROL_OFFSET, 2));
+        assert_eq!(
+            cap.find_enabled_decoder_for_access(0x4_0000_0100, 4),
+            Some((0, 0x100))
+        );
+    }
+
+    #[test]
+    fn reset_preserves_fixed_decoder_configuration() {
+        let mut cap = CxlHdmDecoderCapability::new().unwrap();
+        cap.with_hdm(fixed_config()).unwrap();
+        assert!(cap.write_u32(CXL_HDM_DECODER_GLOBAL_CONTROL_OFFSET, 3));
+        cap.reset();
+        assert_eq!(cap.read_u32(CXL_HDM_DECODER_GLOBAL_CONTROL_OFFSET), Some(0));
+        assert_eq!(cap.find_enabled_decoder_for_access(0x1000_0100, 4), None);
+        assert!(!cap.write_u32(
+            CXL_HDM_DECODER_BASE_OFFSET + CxlHdmDecoderRegisterOffset::BASE_HIGH,
+            1,
+        ));
+        assert!(cap.write_u32(CXL_HDM_DECODER_GLOBAL_CONTROL_OFFSET, 2));
         assert_eq!(
             cap.find_enabled_decoder_for_access(0x1000_0100, 4),
             Some((0, 0x100))
