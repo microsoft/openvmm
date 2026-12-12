@@ -3387,7 +3387,7 @@ pub enum Firmware {
         /// The guest OS the VM will boot into.
         guest: UefiGuest,
         /// The firmware to use.
-        uefi_firmware: ResolvedArtifact,
+        uefi_firmware: UefiFirmware,
         /// UEFI configuration
         uefi_config: UefiConfig,
     },
@@ -3403,6 +3403,18 @@ pub enum Firmware {
         uefi_config: UefiConfig,
         /// OpenHCL configuration
         openhcl_config: OpenHclConfig,
+    },
+}
+
+/// Firmware source for a UEFI VM without OpenHCL.
+#[derive(Debug, Clone)]
+pub enum UefiFirmware {
+    /// Standard UEFI firmware image.
+    File(ResolvedArtifact),
+    /// Hyper-V legacy HCL, loaded from VMGS or the host's firmware.
+    LegacyHcl {
+        /// The isolation type requested for the VM.
+        isolation: IsolationType,
     },
 }
 
@@ -3570,7 +3582,16 @@ impl Firmware {
         };
         Firmware::Uefi {
             guest,
-            uefi_firmware,
+            uefi_firmware: UefiFirmware::File(uefi_firmware),
+            uefi_config: Default::default(),
+        }
+    }
+
+    /// Constructs a Hyper-V UEFI configuration using legacy HCL.
+    pub fn legacy_hcl_uefi(guest: UefiGuest, isolation: IsolationType) -> Self {
+        Firmware::Uefi {
+            guest,
+            uefi_firmware: UefiFirmware::LegacyHcl { isolation },
             uefi_config: Default::default(),
         }
     }
@@ -3611,7 +3632,11 @@ impl Firmware {
 
     fn isolation(&self) -> Option<IsolationType> {
         match self {
-            Firmware::IgvmLinuxDirect { isolation, .. } => Some(*isolation),
+            Firmware::Uefi {
+                uefi_firmware: UefiFirmware::LegacyHcl { isolation },
+                ..
+            }
+            | Firmware::IgvmLinuxDirect { isolation, .. } => Some(*isolation),
             Firmware::OpenhclUefi { isolation, .. } => *isolation,
             Firmware::LinuxDirect { .. }
             | Firmware::Pcat { .. }
@@ -3623,7 +3648,7 @@ impl Firmware {
 
     /// Isolated guest with no paravisor
     fn is_isolated_without_paravisor(&self) -> bool {
-        self.isolation().is_some() && !self.is_openhcl()
+        matches!(self, Firmware::IgvmLinuxDirect { .. })
     }
 
     fn is_linux_direct(&self) -> bool {

@@ -82,6 +82,14 @@ pub struct HyperVPetriRuntime {
     properties: PetriVmProperties,
 }
 
+impl HyperVPetriRuntime {
+    /// Return the worker event's record ID if the current boot loaded its IGVM from VMGS
+    pub async fn vmgs_igvm_load_record_id(&self) -> anyhow::Result<u64> {
+        // IGVM loading can precede the reset's boot-result cutoff.
+        powershell::vmgs_igvm_load_record_id(self.vm.vmid(), self.vm.create_time()).await
+    }
+}
+
 #[async_trait]
 impl PetriVmmBackend for HyperVPetriBackend {
     type VmmConfig = ();

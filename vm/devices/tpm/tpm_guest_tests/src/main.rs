@@ -66,6 +66,7 @@ struct Config {
     ak_cert_output_file: Option<PathBuf>,
     ak_cert_retry_attempts: u32,
     report: bool,
+    report_output_file: Option<PathBuf>,
     user_data: Option<Vec<u8>>,
     show_runtime_claims: bool,
     nv_define: Option<NvDefineConfig>,
@@ -144,6 +145,10 @@ struct AkCertArgs {
 
 #[derive(Args, Debug, Default)]
 struct ReportArgs {
+    /// Save the complete guest attestation report NV contents
+    #[arg(long, value_name = "PATH")]
+    output_file: Option<PathBuf>,
+
     /// Guest attestation input payload (UTF-8)
     #[arg(long, value_name = "TEXT", conflicts_with = "user_data_hex")]
     user_data: Option<String>,
@@ -238,6 +243,9 @@ fn run(config: &Config) -> Result<(), Box<dyn Error>> {
         let payload = build_guest_input_payload(config.user_data.as_deref())?;
         let att_report = handle_report(&mut helper, &payload)?;
         print_snp_id_key_digest(&att_report)?;
+        if let Some(path) = &config.report_output_file {
+            std::fs::write(path, &att_report)?;
+        }
         if config.show_runtime_claims {
             print_runtime_claims(&att_report)?;
         }
@@ -342,6 +350,7 @@ fn config_from_cli(cli: Cli) -> Result<Config, String> {
         }
         Command::Report(args) => {
             config.report = true;
+            config.report_output_file = args.output_file;
             config.show_runtime_claims = args.show_runtime_claims;
 
             if let Some(data) = args.user_data {
@@ -948,5 +957,14 @@ mod tests {
             Some(PathBuf::from("ak-cert.bin"))
         );
         assert!(config.ak_cert_expected.is_none());
+    }
+
+    #[test]
+    fn cli_report_output_file_parses() {
+        let cli = Cli::try_parse_from(["tpm_guest_tests", "report", "--output-file", "report.bin"])
+            .expect("parse CLI");
+        let config = config_from_cli(cli).expect("build config");
+        assert_eq!(config.report_output_file, Some(PathBuf::from("report.bin")));
+        assert!(config.report);
     }
 }

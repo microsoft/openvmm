@@ -1031,6 +1031,9 @@ impl PetriVmConfigSetupCore<'_> {
                         },
                 },
             ) => {
+                let crate::UefiFirmware::File(firmware) = firmware else {
+                    anyhow::bail!("legacy HCL requires Hyper-V");
+                };
                 let firmware = File::open(firmware.clone())
                     .context("Failed to open uefi firmware file")?
                     .into();
