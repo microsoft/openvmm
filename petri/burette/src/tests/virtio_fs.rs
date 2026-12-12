@@ -40,6 +40,26 @@ const TEST_FILE_MIB: u64 = 512;
 /// guest.
 const VFS_TAG: &str = "perf_vfs";
 
+fn finish_export(
+    root: tempfile::TempDir,
+    backend_stopped: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match backend_stopped {
+        Ok(()) => {
+            let path = root.path().to_owned();
+            root.close()
+                .with_context(|| format!("failed to remove owned export {}", path.display()))
+        }
+        Err(error) => {
+            let path = root.keep();
+            Err(error.context(format!(
+                "backend teardown not confirmed; owned export retained at {}",
+                path.display()
+            )))
+        }
+    }
+}
+
 /// virtio-fs perf test.
 pub struct VirtioFsTest {
     /// Print guest diagnostics.
@@ -221,12 +241,21 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
             builder = builder.with_serial_output();
         }
 
-        let (vm, agent) = if self.developer.is_some() {
+        let boot = if self.developer.is_some() {
             developer::bounded(driver, std::time::Duration::from_secs(600), builder.run()).await
         } else {
             builder.run().await
-        }
-        .context("failed to boot minimal VM")?;
+        };
+        let (vm, agent) = match boot {
+            Ok(boot) => boot,
+            Err(error) => {
+                let path = vfs_root.keep();
+                return Err(error.context(format!(
+                    "VM boot did not complete; owned export retained at {}",
+                    path.display()
+                )));
+            }
+        };
 
         let setup = async {
             // Mount the erofs image at /perf so we can run fio.
@@ -262,8 +291,10 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
         if let Err(error) = setup {
             let stopped =
                 developer::bounded(driver, std::time::Duration::from_secs(30), vm.teardown()).await;
-            let cleanup = vfs_root.close();
-            return Err(error.context(format!("setup cleanup: VM={stopped:?}, export={cleanup:?}")));
+            return match finish_export(vfs_root, stopped) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(error.context(format!("setup cleanup failed: {cleanup:#}"))),
+            };
         }
 
         if self.developer.is_some() {
@@ -281,13 +312,21 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
         let size_mib = self.file_size_mib;
         let sh = agent.unix_shell();
         let count = size_mib.to_string();
-        cmd!(
+        let allocation = cmd!(
             sh,
             "dd if=/dev/zero of=/perf/tmp/vfs/test.dat bs=1048576 count={count} conv=fsync"
         )
         .read()
         .await
-        .with_context(|| format!("failed to pre-allocate {size_mib} MiB test file"))?;
+        .with_context(|| format!("failed to pre-allocate {size_mib} MiB test file"));
+        if let Err(error) = allocation {
+            let stopped =
+                developer::bounded(driver, std::time::Duration::from_secs(30), vm.teardown()).await;
+            return match finish_export(vfs_root, stopped) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(error.context(format!("setup cleanup failed: {cleanup:#}"))),
+            };
+        }
 
         tracing::info!(size_mib, "virtio-fs test file allocated");
 
@@ -356,20 +395,18 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
     async fn teardown(&self, state: VirtioFsTestState) -> anyhow::Result<()> {
         let deadline = std::time::Duration::from_secs(30);
         let shutdown = developer::bounded(&state.driver, deadline, state.agent.power_off()).await;
-        // Always await VM exit before removing the exported samples.
-        let stopped = if shutdown.is_ok() {
-            developer::bounded(&state.driver, deadline, state.vm.wait_for_clean_teardown()).await
+        let mut vm = state.vm;
+        // Borrow during the halt wait so a timeout cannot consume the backend owner.
+        let halted = if shutdown.is_ok() {
+            developer::bounded(&state.driver, deadline, vm.wait_for_clean_shutdown()).await
         } else {
-            developer::bounded(&state.driver, deadline, state.vm.teardown()).await
+            Ok(())
         };
-        let root = state._vfs_root.path().to_owned();
-        let cleanup = state
-            ._vfs_root
-            .close()
-            .with_context(|| format!("failed to remove owned export {}", root.display()));
+        // Explicit backend teardown is required even if shutdown or the halt wait failed.
+        let stopped = developer::bounded(&state.driver, deadline, vm.teardown()).await;
+        finish_export(state._vfs_root, stopped)?;
         shutdown?;
-        stopped?;
-        cleanup?;
+        halted?;
         Ok(())
     }
 }
@@ -445,4 +482,27 @@ fn parse_fio_iops(json: &str, metric_name: &str, field: &str) -> anyhow::Result<
         unit: "IOPS".to_string(),
         value: iops,
     })
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn exports_are_deleted_only_after_confirmed_backend_teardown() {
+        let stopped = tempfile::tempdir().unwrap();
+        let deleted = stopped.path().to_owned();
+        finish_export(stopped, Ok(())).unwrap();
+        assert!(!deleted.exists());
+
+        let uncertain = tempfile::tempdir().unwrap();
+        let retained = uncertain.path().to_owned();
+        fs_err::write(retained.join("sample"), b"keep").unwrap();
+        let error =
+            finish_export(uncertain, Err(anyhow::anyhow!("teardown timed out"))).unwrap_err();
+        assert!(format!("{error:#}").contains(&retained.display().to_string()));
+        assert!(format!("{error:#}").contains("teardown timed out"));
+        assert_eq!(fs_err::read(retained.join("sample")).unwrap(), b"keep");
+        fs_err::remove_dir_all(retained).unwrap();
+    }
 }

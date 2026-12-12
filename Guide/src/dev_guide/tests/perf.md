@@ -103,6 +103,9 @@ On Windows use native Windows paths for these arguments. The host creates unique
 sample directories beneath `--virtiofs-root`; it does not use or delete existing
 user files. Samples remain until clean VM teardown so Windows handle lifetime
 does not race per-iteration deletion. Workload failure still tears down the VM.
+If backend teardown fails or times out, the export is retained rather than
+deleted; the error reports its path for later cleanup after the VM has exited.
+This also applies to failed VM setup.
 Fio remains the default when `--filesystem-profile` is absent.
 
 Run the identical payload in WSL (or directly on a native Linux filesystem):

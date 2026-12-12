@@ -149,10 +149,21 @@ impl Config {
             ),
         ]);
         if self.fixture.is_some() {
-            let git = if cfg!(windows) { "git.exe" } else { "git" };
-            let output = std::process::Command::new(git).arg("--version").output()?;
-            anyhow::ensure!(output.status.success(), "host git --version failed");
-            environment.insert("fixture_git", String::from_utf8(output.stdout)?);
+            let timeout = Duration::from_secs(self.timeout_secs.min(30));
+            let (send, receive) = mesh::oneshot();
+            std::thread::Builder::new()
+                .name("fsbench-git-version".into())
+                .spawn(move || {
+                    let result = (|| {
+                        let scratch = tempfile::tempdir()?;
+                        crate::filesystem::git_version(scratch.path(), timeout)
+                    })();
+                    send.send(result);
+                })?;
+            environment.insert(
+                "fixture_git",
+                receive.await.context("host Git version worker stopped")??,
+            );
         }
         fs_err::write(
             self.output_dir.join("host-environment.json"),
