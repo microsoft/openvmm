@@ -1900,18 +1900,31 @@ impl ZoneEmulationDisk {
         let mut changed = false;
         match zone_id {
             None => {
-                for index in 0..self.zones.len() {
-                    let zone = &self.zones[index];
-                    if zone.zone_type == ZoneType::SequentialWriteRequired {
-                        match self
-                            .apply_action(index, operation, true, &mut mutations)
-                            .await
+                let target_indices = self
+                    .zones
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, zone)| {
+                        if zone.zone_type != ZoneType::SequentialWriteRequired {
+                            return None;
+                        }
+                        if operation == ZoneOperation::Open
+                            && zone.state.lock().condition != ZoneCondition::Closed
                         {
-                            Ok(zone_changed) => changed |= zone_changed,
-                            Err(err) => {
-                                self.rollback_mutations(&mutations);
-                                return Err(err);
-                            }
+                            return None;
+                        }
+                        Some(index)
+                    })
+                    .collect::<Vec<_>>();
+                for index in target_indices {
+                    match self
+                        .apply_action(index, operation, true, &mut mutations)
+                        .await
+                    {
+                        Ok(zone_changed) => changed |= zone_changed,
+                        Err(err) => {
+                            self.rollback_mutations(&mutations);
+                            return Err(err);
                         }
                     }
                 }

@@ -284,6 +284,18 @@ fn zbc_out_request(service_action: u8, zone_id: u64) -> Request {
     request_from_bytes(cdb.as_bytes())
 }
 
+fn zbc_out_all_request(service_action: u8) -> Request {
+    let cdb = scsi::ZbcOut {
+        operation_code: scsi::ScsiOp::ZBC_OUT,
+        service_action,
+        zone_id: 0u64.into(),
+        reserved: [0; 4],
+        flags: scsi::ZBC_OUT_ALL,
+        control: 0,
+    };
+    request_from_bytes(cdb.as_bytes())
+}
+
 fn read_capacity16_request(allocation_length: u32) -> Request {
     let cdb = scsi::ServiceActionIn16 {
         operation_code: scsi::ScsiOp::READ_CAPACITY16,
@@ -728,6 +740,81 @@ async fn zoned_disk_enforces_open_zone_limit_and_releases_closed_zone() {
         )
         .await;
     assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+}
+
+#[async_test]
+async fn zoned_disk_open_all_uses_initial_closed_zone_set() {
+    for closed_zone_index in [1usize, 3] {
+        let disk = new_zoned_disk_with(8192, 2);
+        let memory = GuestMemory::allocate(4096);
+        memory.write_at(0, &[0xa5; 4096]).unwrap();
+        let range = OwnedRequestBuffers::linear(0, 4096, true);
+
+        let closed_zone_lba = closed_zone_index as u64 * 16;
+        let result = disk
+            .execute_scsi(&range.buffer(&memory), &write16_request(closed_zone_lba, 8))
+            .await;
+        assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+        let result = disk
+            .execute_scsi(
+                &range.buffer(&memory),
+                &zbc_out_request(scsi::SERVICE_ACTION_CLOSE_ZONE, closed_zone_lba),
+            )
+            .await;
+        assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+        for zone_index in [1, 2, 3] {
+            if zone_index == closed_zone_index {
+                continue;
+            }
+            let result = disk
+                .execute_scsi(
+                    &range.buffer(&memory),
+                    &write16_request(zone_index as u64 * 16, 8),
+                )
+                .await;
+            assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+        }
+
+        let result = disk
+            .execute_scsi(
+                &range.buffer(&memory),
+                &zbc_out_all_request(scsi::SERVICE_ACTION_OPEN_ZONE),
+            )
+            .await;
+        assert_eq!(result.scsi_status, scsi::ScsiStatus::GOOD, "{result:?}");
+
+        let conditions = futures::future::join_all(
+            [1, 2, 3]
+                .into_iter()
+                .map(|index| zone_descriptor(&disk, index)),
+        )
+        .await
+        .into_iter()
+        .map(|zone| zone.condition >> scsi::ZONE_CONDITION_SHIFT)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            conditions
+                .iter()
+                .filter(|&&condition| condition == scsi::ZONE_CONDITION_EXPLICITLY_OPENED)
+                .count(),
+            1
+        );
+        assert_eq!(
+            conditions
+                .iter()
+                .filter(|&&condition| condition == scsi::ZONE_CONDITION_IMPLICITLY_OPENED)
+                .count(),
+            1
+        );
+        assert_eq!(
+            conditions
+                .iter()
+                .filter(|&&condition| condition == scsi::ZONE_CONDITION_CLOSED)
+                .count(),
+            1
+        );
+    }
 }
 
 #[async_test]
