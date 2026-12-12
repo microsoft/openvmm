@@ -103,6 +103,7 @@ struct TxAvailBehavior {
     sync: bool,
     consume_all: bool,
     consume_count: Option<usize>,
+    fail: bool,
 }
 
 impl Default for TxAvailBehavior {
@@ -111,6 +112,7 @@ impl Default for TxAvailBehavior {
             sync: true,
             consume_all: true,
             consume_count: None,
+            fail: false,
         }
     }
 }
@@ -207,6 +209,7 @@ impl net_backend::Queue for MockQueue {
         self.tx_avail_notify.send(());
 
         let behavior = self.tx_avail_behavior.lock();
+        anyhow::ensure!(!behavior.fail, "injected transmit failure");
         let consumed = if behavior.consume_all {
             segments.len()
         } else if let Some(count) = behavior.consume_count {
@@ -396,6 +399,7 @@ fn new_mock_queue() -> (MockQueue, MockQueueHandle) {
 #[derive(InspectMut)]
 #[inspect(skip)]
 struct MockEndpoint {
+    fail_queue_creation: Arc<Mutex<bool>>,
     queue_tx: mesh::Sender<MockQueueHandle>,
     queue_config_tx: mesh::Sender<RxOffloadSupport>,
     endpoint_action_rx: mesh::Receiver<EndpointAction>,
@@ -414,6 +418,10 @@ impl Endpoint for MockEndpoint {
         _rss: Option<&RssConfig<'_>>,
         queues: &mut Vec<Box<dyn net_backend::Queue>>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !*self.fail_queue_creation.lock(),
+            "injected endpoint queue failure"
+        );
         assert_eq!(config.len(), 1);
         self.queue_config_tx.send(config[0].enabled_rx_offloads);
         let (queue, handle) = new_mock_queue();
@@ -491,6 +499,7 @@ fn post_tx_packet(
 // --- Test Harness ---
 
 struct TestHarness {
+    fail_queue_creation: Arc<Mutex<bool>>,
     device: Device,
     mem: GuestMemory,
     driver: DefaultDriver,
@@ -509,6 +518,38 @@ struct TestHarness {
 }
 
 impl TestHarness {
+    fn queue_resources(&self, idx: u16) -> QueueResources {
+        let (desc_addr, avail_addr, used_addr, event, interrupt) = match idx {
+            0 => (
+                RX_DESC_ADDR,
+                RX_AVAIL_ADDR,
+                RX_USED_ADDR,
+                &self.rx_event,
+                &self.rx_interrupt_event,
+            ),
+            1 => (
+                TX_DESC_ADDR,
+                TX_AVAIL_ADDR,
+                TX_USED_ADDR,
+                &self.tx_event,
+                &self.tx_interrupt_event,
+            ),
+            _ => unreachable!(),
+        };
+        QueueResources {
+            params: QueueParams {
+                size: QUEUE_SIZE,
+                enable: true,
+                desc_addr,
+                avail_addr,
+                used_addr,
+            },
+            notify: Interrupt::from_event(interrupt.clone()),
+            event: event.clone(),
+            guest_memory: self.mem.clone(),
+        }
+    }
+
     fn new(driver: &DefaultDriver) -> Self {
         Self::with_memory(driver, GuestMemory::allocate(TOTAL_MEM_SIZE))
     }
@@ -526,7 +567,9 @@ impl TestHarness {
         let (queue_tx, queue_handle_rx) = mesh::channel();
         let (queue_config_tx, queue_config_rx) = mesh::channel();
         let (endpoint_action_tx, endpoint_action_rx) = mesh::channel();
+        let fail_queue_creation = Arc::new(Mutex::new(false));
         let endpoint = MockEndpoint {
+            fail_queue_creation: fail_queue_creation.clone(),
             queue_tx,
             queue_config_tx,
             endpoint_action_rx,
@@ -546,6 +589,7 @@ impl TestHarness {
         let tx_interrupt_event = Event::new();
 
         Self {
+            fail_queue_creation,
             device,
             mem,
             driver: driver.clone(),
@@ -570,17 +614,13 @@ impl TestHarness {
             .await
     }
 
-    /// Enable the device with specific negotiated features.
-    async fn enable_and_get_handle_with_features(
-        &mut self,
-        features: VirtioDeviceFeatures,
-    ) -> MockQueueHandle {
+    async fn configure_queues(&mut self, features: VirtioDeviceFeatures) -> anyhow::Result<()> {
         let rx_interrupt = Interrupt::from_event(self.rx_interrupt_event.clone());
         let tx_interrupt = Interrupt::from_event(self.tx_interrupt_event.clone());
 
         // Queue 0: RX
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -597,12 +637,11 @@ impl TestHarness {
                 &features,
                 None,
             )
-            .await
-            .unwrap();
+            .await?;
 
         // Queue 1: TX
         self.device
-            .start_queue(
+            .configure_queue(
                 1,
                 QueueResources {
                     params: QueueParams {
@@ -619,8 +658,18 @@ impl TestHarness {
                 &features,
                 None,
             )
-            .await
-            .unwrap();
+            .await?;
+        Ok(())
+    }
+
+    /// Enable the device with specific negotiated features.
+    async fn enable_and_get_handle_with_features(
+        &mut self,
+        features: VirtioDeviceFeatures,
+    ) -> MockQueueHandle {
+        self.configure_queues(features).await.unwrap();
+        self.device.start_queue(0).await;
+        self.device.start_queue(1).await;
 
         // Wait for the mock endpoint to provide a queue handle
         mesh::CancelContext::new()
@@ -795,6 +844,213 @@ impl TestHarness {
 }
 
 // --- Tests ---
+
+#[async_test]
+async fn reconfiguration_recovers_completed_worker_after_error(driver: DefaultDriver) {
+    for endpoint_error in [false, true] {
+        let mut harness = TestHarness::new(&driver);
+        let mut original = harness.enable_and_get_handle().await;
+        if endpoint_error {
+            original.tx_avail_behavior.lock().fail = true;
+            harness.post_tx_and_signal(0, 64);
+            original.wait_for_tx_avail().await;
+        } else {
+            make_available(
+                &harness.mem,
+                TX_AVAIL_ADDR,
+                QUEUE_SIZE,
+                QUEUE_SIZE,
+                &mut harness.tx_avail_idx,
+            );
+            harness.tx_event.signal();
+        }
+        harness.settle().await;
+        harness.device.coordinator.stop().await;
+        let worker = &mut harness.device.coordinator.state_mut().unwrap().workers[0];
+        assert!(!worker.stop().await);
+        original.tx_avail_behavior.lock().fail = false;
+        harness.device.pause_queues().await;
+        harness.device.start_queue(0).await;
+        harness.device.start_queue(1).await;
+        harness.settle().await;
+        harness.device.coordinator.stop().await;
+        let worker = &mut harness.device.coordinator.state_mut().unwrap().workers[0];
+        assert!(!worker.stop().await);
+        assert!(harness.try_read_tx_used().is_none());
+        harness.device.stop_queue(1).await.unwrap();
+
+        init_avail_ring(&harness.mem, TX_AVAIL_ADDR);
+        init_used_ring(&harness.mem, TX_USED_ADDR);
+        harness.tx_avail_idx = 0;
+        harness
+            .device
+            .configure_queue(
+                1,
+                harness.queue_resources(1),
+                &VirtioDeviceFeatures::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        harness.device.start_queue(1).await;
+        let mut queue = harness.wait_for_recreated_queue().await;
+        harness.post_tx_and_signal(0, 64);
+        assert_eq!(harness.wait_for_used().await.0, 0);
+        assert_eq!(queue.take_tx_avail_log().len(), 1);
+        harness.post_rx_buffer_and_signal(0, 128);
+        queue.wait_for_rx_pending().await;
+        queue.inject_rx_packet(&[0x42; 64]);
+        assert_eq!(harness.wait_for_rx_used().await, (0, 64 + NET_HEADER_SIZE));
+        harness.disable().await;
+    }
+}
+
+#[async_test]
+async fn reconfiguring_rx_preserves_enabled_tx(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let queue = harness.enable_and_get_handle().await;
+    harness.post_tx_and_signal(0, 64);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    let state = harness.device.stop_queue(0).await.unwrap_or_default();
+    let mut invalid = harness.queue_resources(0);
+    invalid.params.size = 3;
+    assert!(
+        harness
+            .device
+            .configure_queue(0, invalid, &VirtioDeviceFeatures::new(), Some(state),)
+            .await
+            .is_err()
+    );
+    harness
+        .device
+        .configure_queue(
+            0,
+            harness.queue_resources(0),
+            &VirtioDeviceFeatures::new(),
+            Some(state),
+        )
+        .await
+        .unwrap();
+    harness.device.start_queue(0).await;
+    let mut queue = harness.wait_for_recreated_queue().await;
+    harness.post_tx_and_signal(2, 64);
+    assert_eq!(harness.wait_for_used().await.0, 2);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    harness.post_rx_buffer_and_signal(0, 128);
+    queue.wait_for_rx_pending().await;
+    queue.inject_rx_packet(&[0x42; 64]);
+    assert_eq!(harness.wait_for_rx_used().await, (0, 64 + NET_HEADER_SIZE));
+    harness.disable().await;
+}
+
+#[async_test]
+async fn half_configured_queue_can_be_replaced(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let features = VirtioDeviceFeatures::new();
+    for _ in 0..2 {
+        harness
+            .device
+            .configure_queue(0, harness.queue_resources(0), &features, None)
+            .await
+            .unwrap();
+        harness.device.start_queue(0).await;
+        harness.device.stop_queue(0).await;
+    }
+    harness
+        .device
+        .configure_queue(0, harness.queue_resources(0), &features, None)
+        .await
+        .unwrap();
+    harness.device.start_queue(0).await;
+    harness
+        .device
+        .configure_queue(1, harness.queue_resources(1), &features, None)
+        .await
+        .unwrap();
+    harness.device.start_queue(1).await;
+    let queue = harness.wait_for_recreated_queue().await;
+    harness.post_tx_and_signal(0, 64);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    harness.disable().await;
+}
+
+#[async_test]
+async fn pause_retains_backend_and_pending_tx(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let mut queue = harness.enable_and_get_handle().await;
+    queue.tx_avail_behavior.lock().sync = false;
+    harness.post_tx_and_signal(0, 64);
+    queue.wait_for_tx_avail().await;
+    harness.device.pause_queues().await;
+    queue.complete_tx(vec![TxId(0)]);
+    harness.device.start_queue(0).await;
+    harness.device.start_queue(1).await;
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    harness.disable().await;
+}
+
+#[async_test]
+async fn replacement_releases_pending_work_and_waits_for_both_enables(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    let mut queue = harness.enable_and_get_handle().await;
+    queue.tx_avail_behavior.lock().sync = false;
+    harness.post_tx_and_signal(0, 64);
+    queue.wait_for_tx_avail().await;
+    harness.post_rx_buffer_and_signal(0, 128);
+    queue.wait_for_rx_pending().await;
+    let rx = harness.device.stop_queue(0).await.unwrap();
+    let tx = harness.device.stop_queue(1).await.unwrap();
+    assert_eq!(rx.avail_index, rx.used_index);
+    assert_eq!(tx.avail_index, tx.used_index);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert!(harness.try_read_rx_used().is_none());
+    for (idx, state) in [(0, rx), (1, tx)] {
+        harness
+            .device
+            .configure_queue(
+                idx,
+                harness.queue_resources(idx),
+                &VirtioDeviceFeatures::new(),
+                Some(state),
+            )
+            .await
+            .unwrap();
+        harness.device.start_queue(idx).await;
+        if idx == 0 {
+            assert!(!harness.device.coordinator.is_running());
+        }
+    }
+    // Both configurations prepare a backend; only the last one is activated.
+    let _ = harness.wait_for_recreated_queue().await;
+    let mut queue = harness.wait_for_recreated_queue().await;
+    queue.wait_for_rx_pending().await;
+    queue.inject_rx_packet(&[0x42; 64]);
+    assert_eq!(harness.wait_for_rx_used().await, (0, 64 + NET_HEADER_SIZE));
+    harness.post_tx_and_signal(2, 64);
+    assert_eq!(harness.wait_for_used().await.0, 2);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+    harness.disable().await;
+}
+
+#[async_test]
+async fn endpoint_failure_is_reported_by_configuration(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    *harness.fail_queue_creation.lock() = true;
+    let error = harness
+        .configure_queues(VirtioDeviceFeatures::new())
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("injected endpoint queue failure"));
+    assert!(!harness.device.coordinator.has_state());
+    *harness.fail_queue_creation.lock() = false;
+    let queue = harness.enable_and_get_handle().await;
+    harness.post_tx_and_signal(0, 64);
+    assert_eq!(harness.wait_for_used().await.0, 0);
+    assert_eq!(queue.take_tx_avail_log().len(), 1);
+}
 
 use futures::StreamExt;
 
@@ -1024,6 +1280,7 @@ async fn unordered_backend_rejected(driver: DefaultDriver) {
     let (queue_config_tx, _queue_config_rx) = mesh::channel();
     let (_endpoint_action_tx, endpoint_action_rx) = mesh::channel();
     let endpoint = MockEndpoint {
+        fail_queue_creation: Default::default(),
         queue_tx,
         queue_config_tx,
         endpoint_action_rx,

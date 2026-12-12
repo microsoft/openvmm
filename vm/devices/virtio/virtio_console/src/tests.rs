@@ -332,7 +332,7 @@ impl TestHarness {
 
         // Queue 0: receiveq (host→guest)
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -354,7 +354,7 @@ impl TestHarness {
 
         // Queue 1: transmitq (guest→host)
         self.device
-            .start_queue(
+            .configure_queue(
                 1,
                 QueueResources {
                     params: QueueParams {
@@ -373,6 +373,8 @@ impl TestHarness {
             )
             .await
             .unwrap();
+        self.device.start_queue(0).await;
+        self.device.start_queue(1).await;
     }
 
     /// Allocate a data region in guest memory and return its GPA.
@@ -514,7 +516,72 @@ impl TestHarness {
 // --- Tests ---
 
 #[async_test]
+async fn reconfiguration_recovers_completed_worker_after_descriptor_error(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    harness.enable().await;
+    harness.post_tx_and_signal(0, b"before");
+    harness.wait_for_tx_used().await;
+    assert_eq!(harness.handle.take_tx_data(), b"before");
+    make_available(
+        &harness.mem,
+        RX_AVAIL_ADDR,
+        QUEUE_SIZE,
+        QUEUE_SIZE,
+        &mut harness.rx_avail_idx,
+    );
+    harness.rx_event.signal();
+    PolledTimer::new(&driver)
+        .sleep(Duration::from_millis(250))
+        .await;
+    assert!(!harness.device.worker.stop().await);
+    harness.device.pause_queues().await;
+    harness.device.start_queue(0).await;
+    harness.device.start_queue(1).await;
+    assert!(!harness.device.worker.stop().await);
+    harness.device.stop_queue(0).await.unwrap();
+
+    init_avail_ring(&harness.mem, RX_AVAIL_ADDR);
+    init_used_ring(&harness.mem, RX_USED_ADDR);
+    harness.rx_avail_idx = 0;
+    harness
+        .device
+        .configure_queue(
+            0,
+            QueueResources {
+                params: QueueParams {
+                    size: QUEUE_SIZE,
+                    enable: true,
+                    desc_addr: RX_DESC_ADDR,
+                    avail_addr: RX_AVAIL_ADDR,
+                    used_addr: RX_USED_ADDR,
+                },
+                notify: Interrupt::from_event(harness.rx_interrupt_event.clone()),
+                event: harness.rx_event.clone(),
+                guest_memory: harness.mem.clone(),
+            },
+            &VirtioDeviceFeatures::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    harness.device.start_queue(0).await;
+    harness.post_tx_and_signal(1, b"after");
+    assert_eq!(harness.wait_for_tx_used().await, (1, 0));
+    assert_eq!(harness.handle.take_tx_data(), b"after");
+    harness.disable().await;
+}
+
+#[async_test]
 async fn stop_between_tx_chunks_preserves_partial_write_on_resume(driver: DefaultDriver) {
+    restart_after_partial_tx(driver, false).await;
+}
+
+#[async_test]
+async fn replacing_tx_queue_discards_old_partial_write_offset(driver: DefaultDriver) {
+    restart_after_partial_tx(driver, true).await;
+}
+
+async fn restart_after_partial_tx(driver: DefaultDriver, replace_queue: bool) {
     async fn stop(h: &mut TestHarness, driver: &DefaultDriver) {
         let mut timer = PolledTimer::new(driver);
         match futures::future::select(
@@ -543,6 +610,17 @@ async fn stop_between_tx_chunks_preserves_partial_write_on_resume(driver: Defaul
     stop(&mut h, &driver).await;
     assert_eq!(h.device.worker.state().unwrap().partial_transmit, 4096);
     assert_eq!(h.handle.take_tx_data(), data[..4096]);
+    if replace_queue {
+        h.device.stop_queue(0).await.unwrap();
+        h.device.stop_queue(1).await.unwrap();
+        h.reset_rings();
+        h.enable().await;
+        h.post_tx_and_signal(0, b"new");
+        assert_eq!(h.wait_for_tx_used().await, (0, 0));
+        stop(&mut h, &driver).await;
+        assert_eq!(h.handle.take_tx_data(), b"new");
+        return;
+    }
     assert!(h.device.worker.start());
     let (id, len) = h.wait_for_tx_used().await;
     assert_eq!(id, 0);
@@ -901,6 +979,22 @@ async fn config_read(driver: DefaultDriver) {
     assert_eq!(bytes, [0x12, 0x78, 0x56, 0]);
 }
 
+#[async_test]
+async fn stopping_rx_keeps_tx_active_and_resume_keeps_progress(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    harness.enable().await;
+    harness.device.stop_queue(0).await.unwrap();
+    harness.post_tx_and_signal(0, b"still running");
+    assert_eq!(harness.wait_for_tx_used().await.0, 0);
+    assert_eq!(harness.handle.take_tx_data(), b"still running");
+    harness.device.stop_queue(1).await.unwrap();
+    harness.post_tx_and_signal(1, b"after resume");
+    harness.device.start_queue(1).await;
+    assert_eq!(harness.wait_for_tx_used().await.0, 1);
+    assert_eq!(harness.handle.take_tx_data(), b"after resume");
+    harness.device.stop_queue(1).await.unwrap();
+}
+
 /// When only the transmitq (queue 1) is enabled, TX should still work.
 #[async_test]
 async fn tx_only_single_queue(driver: DefaultDriver) {
@@ -910,7 +1004,7 @@ async fn tx_only_single_queue(driver: DefaultDriver) {
     // Only start queue 1 (transmitq).
     harness
         .device
-        .start_queue(
+        .configure_queue(
             1,
             QueueResources {
                 params: QueueParams {
@@ -930,6 +1024,7 @@ async fn tx_only_single_queue(driver: DefaultDriver) {
         .await
         .unwrap();
 
+    harness.device.start_queue(1).await;
     harness.post_tx_and_signal(0, b"tx-only");
     let (used_id, _) = harness.wait_for_tx_used().await;
     assert_eq!(used_id, 0);
@@ -956,7 +1051,7 @@ async fn rx_only_single_queue(driver: DefaultDriver) {
     // Only start queue 0 (receiveq).
     harness
         .device
-        .start_queue(
+        .configure_queue(
             0,
             QueueResources {
                 params: QueueParams {
@@ -975,6 +1070,7 @@ async fn rx_only_single_queue(driver: DefaultDriver) {
         )
         .await
         .unwrap();
+    harness.device.start_queue(0).await;
 
     let gpa = harness.post_rx_buffer_and_signal(0, 64);
     harness.handle.inject_rx_data(b"rx-only");

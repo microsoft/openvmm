@@ -257,7 +257,7 @@ impl TestHarness {
         states.try_into().unwrap()
     }
 
-    async fn start_queue(
+    async fn configure_queue(
         &mut self,
         index: u16,
         initial_state: Option<virtio::queue::QueueState>,
@@ -287,7 +287,7 @@ impl TestHarness {
             _ => unreachable!(),
         };
         self.device
-            .start_queue(
+            .configure_queue(
                 index,
                 QueueResources {
                     params: QueueParams {
@@ -304,7 +304,9 @@ impl TestHarness {
                 &VirtioDeviceFeatures::new(),
                 initial_state,
             )
-            .await
+            .await?;
+        self.device.start_queue(index).await;
+        Ok(())
     }
 
     fn reset_rings(&mut self) {
@@ -328,10 +330,11 @@ impl TestHarness {
     async fn verify_fresh_reset(&mut self, listener: &mut PolledSocket<UnixListener>, port: u32) {
         use futures::AsyncReadExt;
 
+        self.device.reset().await;
         self.reset_rings();
-        self.start_queue(0, None).await.unwrap();
-        self.start_queue(1, None).await.unwrap();
-        self.start_queue(2, None).await.unwrap();
+        self.configure_queue(0, None).await.unwrap();
+        self.configure_queue(1, None).await.unwrap();
+        self.configure_queue(2, None).await.unwrap();
         let stream = self.connect_guest_to_host(listener, 1024, port).await;
         let mut stream = PolledSocket::new(&self.driver, stream).unwrap();
         let data = b"fresh stream";
@@ -415,7 +418,7 @@ impl TestHarness {
         // Start rx queue (index 0)
         let rx_interrupt = Interrupt::from_event(self.rx_interrupt_event.clone());
         self.device
-            .start_queue(
+            .configure_queue(
                 0,
                 QueueResources {
                     params: QueueParams {
@@ -438,7 +441,7 @@ impl TestHarness {
         // Start tx queue (index 1)
         let tx_interrupt = Interrupt::from_event(self.tx_interrupt_event.clone());
         self.device
-            .start_queue(
+            .configure_queue(
                 1,
                 QueueResources {
                     params: QueueParams {
@@ -462,7 +465,7 @@ impl TestHarness {
         // actively monitor events in these tests.
         let event_interrupt = Interrupt::from_event(Event::new());
         self.device
-            .start_queue(
+            .configure_queue(
                 2,
                 QueueResources {
                     params: QueueParams {
@@ -481,6 +484,9 @@ impl TestHarness {
             )
             .await
             .unwrap();
+        for idx in 0..3 {
+            self.device.start_queue(idx).await;
+        }
     }
 
     /// Allocate a data region in guest memory and return its GPA.
@@ -703,6 +709,102 @@ impl TestHarness {
 // --- Tests ---
 
 #[async_test]
+async fn reconfiguration_recovers_completed_worker_and_connection(driver: DefaultDriver) {
+    use futures::AsyncReadExt;
+
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
+    let mut listener = harness.create_port_listener(5212);
+    harness.enable().await;
+    let stream = harness
+        .connect_guest_to_host(&mut listener, 1024, 5212)
+        .await;
+    let mut stream = PolledSocket::new(&driver, stream).unwrap();
+    make_available(
+        &harness.mem,
+        RX_AVAIL_ADDR,
+        QUEUE_SIZE,
+        QUEUE_SIZE,
+        &mut harness.rx_avail_idx,
+    );
+    harness.rx_queue_event.signal();
+    pal_async::timer::PolledTimer::new(&driver)
+        .sleep(Duration::from_millis(250))
+        .await;
+    assert!(!harness.device.worker.stop().await);
+    harness.device.pause_queues().await;
+    for idx in 0..3 {
+        harness.device.start_queue(idx).await;
+    }
+    assert!(!harness.device.worker.stop().await);
+    harness.device.stop_queue(0).await.unwrap();
+
+    init_avail_ring(&harness.mem, RX_AVAIL_ADDR);
+    init_used_ring(&harness.mem, RX_USED_ADDR);
+    harness.rx_avail_idx = 0;
+    harness.rx_used_idx = 0;
+    harness.configure_queue(0, None).await.unwrap();
+    let data = b"existing connection after reconfiguration";
+    harness.post_tx_packet(
+        &harness.guest_header(1024, 5212, Operation::RW, data.len() as u32, 0),
+        data,
+    );
+    harness.wait_for_tx_used().await;
+    let mut received = vec![0; data.len()];
+    CancelContext::new()
+        .with_timeout(Duration::from_secs(5))
+        .until_cancelled(stream.read_exact(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, data);
+    harness.stop_queues().await;
+}
+
+#[async_test]
+async fn reconfigure_and_enable_queues_individually(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
+    let mut listener = harness.create_port_listener(5211);
+    harness.enable().await;
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 1024, 5211)
+        .await;
+    let states = harness.stop_queues().await;
+    for (index, state) in states.into_iter().enumerate() {
+        harness
+            .configure_queue(index as u16, Some(state))
+            .await
+            .unwrap();
+        assert_eq!(harness.device.worker.is_running(), index == 2);
+    }
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 1025, 5211)
+        .await;
+    harness.stop_queues().await;
+    harness.device.start_queue(0).await;
+    assert!(!harness.device.worker.is_running());
+    harness.device.start_queue(1).await;
+    assert!(!harness.device.worker.is_running());
+    harness.device.start_queue(2).await;
+    let _stream = harness
+        .connect_guest_to_host(&mut listener, 1026, 5211)
+        .await;
+    harness.stop_queues().await;
+}
+
+#[async_test]
+async fn half_configured_queue_can_be_replaced(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
+    harness.configure_queue(0, None).await.unwrap();
+    let state = harness.device.stop_queue(0).await.unwrap();
+    harness.configure_queue(0, Some(state)).await.unwrap();
+    harness.configure_queue(1, None).await.unwrap();
+    assert!(!harness.device.worker.is_running());
+    harness.configure_queue(2, None).await.unwrap();
+    assert!(harness.device.worker.is_running());
+    harness.stop_queues().await;
+}
+
+#[async_test]
 async fn normal_stop_resume_preserves_queue_cursors_without_replay(driver: DefaultDriver) {
     stop_resume_preserves_queue_cursors_without_replay(driver, TestMemoryMode::Mapped).await;
 }
@@ -726,11 +828,8 @@ async fn stop_resume_preserves_queue_cursors_without_replay(
     for index in 1..3 {
         states.push(harness.device.stop_queue(index).await.unwrap());
     }
-    for (index, state) in states.into_iter().enumerate() {
-        harness
-            .start_queue(index as u16, Some(state))
-            .await
-            .unwrap();
+    for (index, _) in states.into_iter().enumerate() {
+        harness.device.start_queue(index as u16).await;
     }
     // A replayed REQUEST would consume this response slot and fail the new
     // handshake before its REQUEST is processed.
@@ -810,6 +909,7 @@ async fn rx_copy_faults_close_socket_without_replay(driver: DefaultDriver) {
             .await
             .unwrap();
         let states = harness.stop_queues().await;
+        harness.device.reset().await;
         assert_eq!(states[0].avail_index, 2);
         assert_eq!(states[0].used_index, 2);
         if failure != "short" {
@@ -997,6 +1097,7 @@ async fn malformed_tx_allows_fresh_guest_reset(driver: DefaultDriver) {
         }
         assert_eq!(harness.wait_for_tx_used().await.1, 0);
         let states = harness.stop_queues().await;
+        harness.device.reset().await;
         CancelContext::new()
             .with_timeout(Duration::from_secs(5))
             .until_cancelled(async {

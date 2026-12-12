@@ -6,7 +6,7 @@
 use super::StalledIo;
 use super::task::DeviceCommand;
 use super::task::EnableParams;
-use super::task::StartParams;
+use super::task::RestoreConfigParams;
 use super::task::TransportState;
 use super::task::TransportStateResult;
 use super::task::run_device_task;
@@ -425,46 +425,46 @@ impl VirtioTransportCore {
     }
 
     /// `ChangeDeviceState::start()` implementation.
-    pub fn start(&mut self, ops: &mut dyn TransportOps) {
-        if self.device_status.driver_ok() {
-            let features = self.driver_feature;
-            let mut queues = Vec::new();
-            for (i, qd) in self.queues.iter_mut().enumerate() {
-                if !qd.params.enable {
-                    continue;
-                }
-                let initial_state = qd.saved_state.take();
-                queues.push((
-                    i,
-                    qd.params,
-                    qd.msix_vector,
-                    qd.event.clone(),
-                    initial_state,
-                ));
-            }
-            let queues: Vec<_> = queues
-                .into_iter()
-                .map(|(i, params, msix_vector, event, initial_state)| {
-                    let notify = ops.create_queue_interrupt(i, msix_vector);
+    pub fn start(&mut self) {
+        self.device_sender
+            .send(DeviceCommand::Start(Rpc::detached(())));
+    }
+
+    /// Prepares stopped queues after transport-specific state has restored.
+    pub async fn restore_queues(&mut self, ops: &mut dyn TransportOps) -> Result<(), RestoreError> {
+        let features = (self.device_status.features_ok() || self.device_status.driver_ok())
+            .then_some(self.driver_feature);
+        let queues = if self.device_status.driver_ok() {
+            self.queues
+                .iter()
+                .enumerate()
+                .filter(|(_, queue)| queue.params.enable)
+                .map(|(i, queue)| {
                     (
                         i as u16,
                         QueueResources {
-                            params,
-                            notify,
-                            event,
+                            params: queue.params,
+                            notify: ops.create_queue_interrupt(i, queue.msix_vector),
+                            event: queue.event.clone(),
                             guest_memory: self.guest_memory.clone(),
                         },
-                        initial_state,
+                        queue.saved_state,
                     )
                 })
-                .collect();
-
-            let params = StartParams { queues, features };
-
-            // Fire and forget — start() is sync, can't await.
-            self.device_sender
-                .send(DeviceCommand::Start(Rpc::detached(params)));
-        }
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let revision = self
+            .device_sender
+            .call_failable(
+                DeviceCommand::RestoreConfig,
+                RestoreConfigParams { queues, features },
+            )
+            .await
+            .map_err(|error| RestoreError::Other(error.into()))?;
+        self.config_cursor.lock().observed = revision.is_fixed().then_some(revision);
+        Ok(())
     }
 
     /// `ChangeDeviceState::stop()` implementation.
@@ -481,7 +481,9 @@ impl VirtioTransportCore {
             .await
             .expect("device task is gone");
         for (i, state) in states.into_iter().enumerate() {
-            self.queues[i].saved_state = state;
+            if let Some(state) = state {
+                self.queues[i].saved_state = Some(state);
+            }
         }
     }
 
@@ -607,22 +609,13 @@ impl VirtioTransportCore {
         }
 
         self.device_status = VirtioDeviceStatus::from(common.device_status);
-        let revision = self
-            .device_sender
-            .call_failable(
-                DeviceCommand::RestoreConfig,
-                (self.device_status.features_ok() || self.device_status.driver_ok())
-                    .then_some(self.driver_feature),
-            )
-            .await
-            .map_err(|err| RestoreError::Other(err.into()))?;
         self.control
             .restore(self.device_status, common.config_notify_pending);
         {
             let mut cursor = self.config_cursor.lock();
             cursor.generation = common.config_generation;
             // Local revision tokens cannot establish continuity across restore.
-            cursor.observed = revision.is_fixed().then_some(revision);
+            cursor.observed = None;
         }
 
         // Verify ephemeral runtime state.
