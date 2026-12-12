@@ -62,22 +62,48 @@ fn main() -> anyhow::Result<()> {
         !scratch_parent.starts_with(&root),
         "scratch must be outside the benchmark root"
     );
-    anyhow::ensure!(!args.output.exists(), "output already exists");
     let artifacts = args.output.with_extension("artifacts");
-    anyhow::ensure!(!artifacts.exists(), "artifact directory already exists");
-    let sample = if args.prepared {
-        None
-    } else {
-        Some(
-            tempfile::Builder::new()
-                .prefix("fsbench-")
-                .tempdir_in(&root)?,
-        )
+    let _reservation = reserve_output(&args.output, &artifacts)?;
+    let mut initial_report = filesystem::RunReport {
+        schema_version: 1,
+        status: "running".into(),
+        error: None,
+        case: args.case,
+        profile: profile.clone(),
+        environment: Default::default(),
+        input_sha256: Default::default(),
+        phases: Vec::new(),
+        metrics_ms: Default::default(),
+    };
+    initial_report
+        .input_sha256
+        .insert(args.profile.display().to_string(), profile_hash.clone());
+    fs_err::write(&args.output, serde_json::to_vec_pretty(&initial_report)?)?;
+    let directories = (|| -> anyhow::Result<_> {
+        let sample = if args.prepared {
+            None
+        } else {
+            Some(
+                tempfile::Builder::new()
+                    .prefix("fsbench-")
+                    .tempdir_in(&root)?,
+            )
+        };
+        let scratch = tempfile::Builder::new()
+            .prefix("fsbench-")
+            .tempdir_in(scratch_parent)?;
+        Ok((sample, scratch))
+    })();
+    let (sample, scratch) = match directories {
+        Ok(directories) => directories,
+        Err(error) => {
+            initial_report.status = "failed".into();
+            initial_report.error = Some(format!("{error:#}"));
+            fs_err::write(&args.output, serde_json::to_vec_pretty(&initial_report)?)?;
+            return Err(error);
+        }
     };
     let sample_root = sample.as_ref().map_or(root.as_path(), |s| s.path());
-    let scratch = tempfile::Builder::new()
-        .prefix("fsbench-")
-        .tempdir_in(scratch_parent)?;
     let timeout = Duration::from_secs(args.timeout_secs);
     let result = (|| {
         if !args.prepared && args.case != filesystem::Case::Small {
@@ -105,20 +131,10 @@ fn main() -> anyhow::Result<()> {
         );
         Ok(())
     })();
-    let mut report = if args.output.exists() {
+    let mut report = if fs_err::metadata(&args.output)?.len() != 0 {
         serde_json::from_slice::<filesystem::RunReport>(&fs_err::read(&args.output)?)?
     } else {
-        filesystem::RunReport {
-            schema_version: 1,
-            status: "failed".into(),
-            error: None,
-            case: args.case,
-            profile,
-            environment: Default::default(),
-            input_sha256: Default::default(),
-            phases: Vec::new(),
-            metrics_ms: Default::default(),
-        }
+        initial_report
     };
     report
         .input_sha256
@@ -132,7 +148,6 @@ fn main() -> anyhow::Result<()> {
     fs_err::write(&args.output, serde_json::to_vec_pretty(&report)?)?;
     let scratch_path = scratch.path().to_owned();
     let copy_artifacts = || -> anyhow::Result<()> {
-        fs_err::create_dir(&artifacts)?;
         for entry in fs_err::read_dir(&scratch_path)? {
             let entry = entry?;
             if entry.file_type()?.is_file() {
@@ -147,6 +162,25 @@ fn main() -> anyhow::Result<()> {
         }
         scratch.close().context("failed to clean benchmark scratch")
     })
+}
+
+#[cfg(target_os = "linux")]
+fn reserve_output(
+    output: &std::path::Path,
+    artifacts: &std::path::Path,
+) -> anyhow::Result<fs_err::File> {
+    use anyhow::Context as _;
+    let report = fs_err::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .context("cannot reserve report: output must not already exist")?;
+    if let Err(error) = fs_err::create_dir(artifacts) {
+        drop(report);
+        fs_err::remove_file(output).context("failed to release owned report reservation")?;
+        return Err(error).context("cannot reserve artifact directory");
+    }
+    Ok(report)
 }
 
 #[cfg(target_os = "linux")]
@@ -182,6 +216,49 @@ fn finish(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_output_reservation_has_one_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let report = tmp.path().join("report.json");
+        let artifacts = report.with_extension("artifacts");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let results = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                reserve_output(&report, &artifacts)
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                reserve_output(&report, &artifacts)
+            });
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        fs_err::write(&report, "owner report").unwrap();
+        fs_err::write(artifacts.join("output"), "owner output").unwrap();
+        assert!(reserve_output(&report, &artifacts).is_err());
+        assert_eq!(fs_err::read_to_string(&report).unwrap(), "owner report");
+        assert_eq!(
+            fs_err::read_to_string(artifacts.join("output")).unwrap(),
+            "owner output"
+        );
+    }
+
+    #[test]
+    fn existing_artifacts_are_preserved_and_failed_reservation_is_released() {
+        let tmp = tempfile::tempdir().unwrap();
+        let report = tmp.path().join("report.json");
+        let artifacts = report.with_extension("artifacts");
+        fs_err::create_dir(&artifacts).unwrap();
+        fs_err::write(artifacts.join("output"), "previous").unwrap();
+        assert!(reserve_output(&report, &artifacts).is_err());
+        assert!(!report.exists());
+        assert_eq!(
+            fs_err::read_to_string(artifacts.join("output")).unwrap(),
+            "previous"
+        );
+    }
 
     #[test]
     fn finalization_failures_are_reported_and_do_not_skip_cleanup() {

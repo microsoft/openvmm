@@ -74,6 +74,7 @@ pub struct VirtioFsTestState {
     /// the lifetime of the test; deleted on Drop.
     _vfs_root: tempfile::TempDir,
     developer_iteration: u32,
+    driver: pal_async::DefaultDriver,
 }
 
 fn build_firmware(resolver: &petri::ArtifactResolver<'_>) -> petri::Firmware {
@@ -163,6 +164,11 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
                     startup_bytes: 1024 * 1024 * 1024, // 1 GB
                     ..Default::default()
                 });
+        if self.developer.is_some() {
+            // Developer runs own per-operation deadlines; Petri's shared panic timer
+            // must not truncate valid long commands or multiple iterations.
+            builder = builder.with_watchdog_timeout(None);
+        }
 
         // Attach erofs (port 0) + virtio-fs (port 1) and a NIC. Only one
         // modify_backend() call is allowed, so combine all PCIe device setup
@@ -215,33 +221,58 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
             builder = builder.with_serial_output();
         }
 
-        let (vm, agent) = builder.run().await.context("failed to boot minimal VM")?;
+        let (vm, agent) = if self.developer.is_some() {
+            developer::bounded(driver, std::time::Duration::from_secs(600), builder.run()).await
+        } else {
+            builder.run().await
+        }
+        .context("failed to boot minimal VM")?;
 
-        // Mount the erofs image at /perf so we can run fio.
-        agent
-            .mount("/dev/vda", "/perf", "erofs", 1 /* MS_RDONLY */, true)
-            .await
-            .context("failed to mount erofs on /dev/vda")?;
-        // prepare_chroot also mounts a writable tmpfs at /perf/tmp.
-        agent
-            .prepare_chroot("/perf")
-            .await
-            .context("failed to prepare chroot at /perf")?;
+        let setup = async {
+            // Mount the erofs image at /perf so we can run fio.
+            agent
+                .mount("/dev/vda", "/perf", "erofs", 1 /* MS_RDONLY */, true)
+                .await
+                .context("failed to mount erofs on /dev/vda")?;
+            // prepare_chroot also mounts a writable tmpfs at /perf/tmp.
+            agent
+                .prepare_chroot("/perf")
+                .await
+                .context("failed to prepare chroot at /perf")?;
 
-        // Mount the virtio-fs over /perf/tmp/vfs. The underlying /perf/tmp is
-        // tmpfs (writable) so mkdir_target works.
-        agent
-            .mount(VFS_TAG, "/perf/tmp/vfs", "virtiofs", 0, true)
-            .await
-            .context("failed to mount virtio-fs — is CONFIG_VIRTIO_FS=y in the guest kernel?")?;
+            // Mount the virtio-fs over /perf/tmp/vfs. The underlying /perf/tmp is
+            // tmpfs (writable) so mkdir_target works.
+            agent
+                .mount(VFS_TAG, "/perf/tmp/vfs", "virtiofs", 0, true)
+                .await
+                .context(
+                    "failed to mount virtio-fs — is CONFIG_VIRTIO_FS=y in the guest kernel?",
+                )?;
 
-        if let Some(config) = &self.developer {
-            config.setup(&agent, vfs_root.path()).await?;
+            if let Some(config) = &self.developer {
+                config.setup(&agent, vfs_root.path()).await?;
+            }
+            Ok(())
+        };
+        let setup = if self.developer.is_some() {
+            developer::bounded(driver, std::time::Duration::from_secs(600), setup).await
+        } else {
+            setup.await
+        };
+        if let Err(error) = setup {
+            let stopped =
+                developer::bounded(driver, std::time::Duration::from_secs(30), vm.teardown()).await;
+            let cleanup = vfs_root.close();
+            return Err(error.context(format!("setup cleanup: VM={stopped:?}, export={cleanup:?}")));
+        }
+
+        if self.developer.is_some() {
             return Ok(VirtioFsTestState {
                 vm,
                 agent,
                 _vfs_root: vfs_root,
                 developer_iteration: 0,
+                driver: driver.clone(),
             });
         }
 
@@ -265,12 +296,15 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
             agent,
             _vfs_root: vfs_root,
             developer_iteration: 0,
+            driver: driver.clone(),
         })
     }
 
     async fn run_once(&self, state: &mut VirtioFsTestState) -> anyhow::Result<Vec<MetricResult>> {
         if let Some(config) = &self.developer {
-            return config.run(state).await;
+            let driver = state.driver.clone();
+            return developer::bounded(&driver, config.iteration_timeout()?, config.run(state))
+                .await;
         }
         let mut metrics = Vec::new();
         let pid = state.vm.backend().pid();
@@ -320,9 +354,14 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
     }
 
     async fn teardown(&self, state: VirtioFsTestState) -> anyhow::Result<()> {
-        let shutdown = state.agent.power_off().await;
+        let deadline = std::time::Duration::from_secs(30);
+        let shutdown = developer::bounded(&state.driver, deadline, state.agent.power_off()).await;
         // Always await VM exit before removing the exported samples.
-        let stopped = state.vm.wait_for_clean_teardown().await;
+        let stopped = if shutdown.is_ok() {
+            developer::bounded(&state.driver, deadline, state.vm.wait_for_clean_teardown()).await
+        } else {
+            developer::bounded(&state.driver, deadline, state.vm.teardown()).await
+        };
         let root = state._vfs_root.path().to_owned();
         let cleanup = state
             ._vfs_root

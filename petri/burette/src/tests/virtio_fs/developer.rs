@@ -11,6 +11,28 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub async fn bounded<T>(
+    driver: &pal_async::DefaultDriver,
+    timeout: Duration,
+    operation: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let mut timer = pal_async::timer::PolledTimer::new(driver);
+    match futures::future::select(Box::pin(operation), Box::pin(timer.sleep(timeout))).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(_) => {
+            anyhow::bail!("filesystem VM operation timed out after {timeout:?}")
+        }
+    }
+}
+
+fn iteration_timeout(case: Case, command_secs: u64) -> anyhow::Result<Duration> {
+    // Include preparation, environment/revision probes, measured phases and validation.
+    // Each phase has at most three commands; fixed probes/preparation need at most ten.
+    Duration::from_secs(command_secs)
+        .checked_mul(10 + 3 * case.metrics().len() as u32)
+        .context("filesystem iteration timeout overflow")
+}
+
 pub fn output_directory(log_dir: &Path) -> anyhow::Result<PathBuf> {
     let parent = log_dir.join("filesystem");
     fs_err::create_dir_all(&parent)?;
@@ -23,6 +45,22 @@ pub fn output_directory(log_dir: &Path) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_commands_get_an_iteration_budget_not_a_shared_ten_minute_watchdog() {
+        let timeout = iteration_timeout(Case::All, 900).unwrap();
+        assert!(timeout > Duration::from_secs(900));
+        assert!(iteration_timeout(Case::Small, 900).unwrap() < timeout);
+    }
+
+    #[test]
+    fn controlled_timeout_returns_an_error_without_panicking() {
+        pal_async::DefaultPool::run_with(async |driver| {
+            let result =
+                bounded::<()>(&driver, Duration::from_millis(5), std::future::pending()).await;
+            assert!(result.unwrap_err().to_string().contains("timed out"));
+        });
+    }
 
     #[test]
     fn reusing_log_directory_preserves_paired_reports_and_artifacts() {
@@ -61,6 +99,9 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn iteration_timeout(&self) -> anyhow::Result<Duration> {
+        iteration_timeout(self.case, self.timeout_secs)
+    }
     pub fn validate(&self) -> anyhow::Result<()> {
         Profile::read(&self.profile, self.case)?;
         anyhow::ensure!(self.payload.is_file(), "filesystem payload does not exist");

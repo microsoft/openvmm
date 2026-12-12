@@ -117,7 +117,9 @@ target/release/fsbench --root /mnt/c/benchmarks/fsbench --scratch /tmp \
 `--root` and `--scratch` must already exist. Scratch must be outside the benchmark
 root; keep it on a local Linux filesystem so output capture does not add traffic
 to the filesystem under test. Each invocation creates and cleans a unique sample;
-use a new output path for each repetition. Existing reports are never overwritten.
+use a new output path for each repetition. Report and artifact paths are reserved
+before work begins, so concurrent invocations cannot share the same output.
+Existing reports and artifact directories are never overwritten.
 `--prepared` is for adapters supplying an already prepared sample, not normal
 existing-mount use.
 
@@ -131,6 +133,7 @@ reports different inode/ctime details. Preparation waits one second after checko
 then refreshes the status index on the preparing host outside measurement to
 avoid racily-clean entries. `status_first` is the first measured status after
 that preparation, not a cold checkout/index-conversion benchmark. Windows fixtures
+use `core.longpaths=true` for every Git command, including that refresh. Fixtures
 with symlinks require the normal Windows symlink permission or Developer Mode.
 No fixture or application is downloaded automatically. The checked-in
 `filesystem-posthog.json` identifies the PostHog commit and exact expected search
@@ -165,6 +168,14 @@ standalone runner writes a report plus a sibling `.artifacts` directory containi
 raw stdout/stderr; failure reports are explicit and commands have a bounded
 `--timeout-secs` (Burette: `--filesystem-timeout-secs`). Linux timeout handling
 terminates the owned command process group, including its subprocesses.
+
+Developer runs replace Petri's shared ten-minute panic watchdog with controlled
+deadlines: ten minutes each for boot and guest setup, a fresh iteration budget
+derived from the selected phases and per-command timeout, and thirty seconds for
+each teardown operation. An iteration timeout returns an error through the normal
+VM teardown path rather than panicking; additional iterations do not consume a
+shared VM-wide deadline. Command watchdog threads are created outside measured
+phase intervals.
 
 The payload also records guest `/proc/meminfo` and scratch-filesystem capacity.
 A supplied tools rootfs is unpacked into guest tmpfs, so its resident size and

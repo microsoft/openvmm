@@ -400,16 +400,17 @@ fn execute_with_codes(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let start = Instant::now();
-    let mut child = OwnedProcess::spawn(command).with_context(|| format!("spawn {command:?}"))?;
     #[cfg(target_os = "linux")]
-    {
+    let (finished, launch, timer) = {
         use parking_lot::{Condvar, Mutex};
         use std::sync::Arc;
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let watchdog = Arc::clone(&finished);
-        let pid = child.0.id();
+        let (launch, ready) = std::sync::mpsc::channel::<(u32, Instant)>();
         let timer = std::thread::spawn(move || -> std::io::Result<bool> {
+            let Ok((pid, start)) = ready.recv() else {
+                return Ok(false);
+            };
             let (lock, wake) = &*watchdog;
             let mut done = lock.lock();
             while !*done {
@@ -434,6 +435,16 @@ fn execute_with_codes(
             }
             Ok(true)
         });
+        (finished, launch, timer)
+    };
+    let start = Instant::now();
+    let mut child = OwnedProcess::spawn(command).with_context(|| format!("spawn {command:?}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        let pid = child.0.id();
+        launch
+            .send((pid, start))
+            .map_err(|_| anyhow::anyhow!("benchmark watchdog stopped before launch"))?;
         // Observe exit without reaping: the PID/PGID stays owned until the watchdog joins.
         // UNSAFETY: Waiting on this command's live child with a valid siginfo buffer.
         #[expect(unsafe_code)]
@@ -596,6 +607,7 @@ fn configure(command: &mut Command, scratch: &Path) {
         ("core.ignorecase", "false"),
         ("core.filemode", "false"),
         ("core.symlinks", "true"),
+        ("core.longpaths", "true"),
         ("core.fsmonitor", "false"),
         ("core.untrackedCache", "false"),
     ];
@@ -1050,6 +1062,16 @@ mod tests {
         let git = if cfg!(windows) { "git.exe" } else { "git" };
         fs_err::write(repo.join(".gitattributes"), "*.txt text\n").unwrap();
         fs_err::write(repo.join("file.txt"), b"one\ntwo\n").unwrap();
+        let long_path = Path::new("long-component-for-benchmark-fixture")
+            .join("long-component-for-benchmark-fixture")
+            .join("long-component-for-benchmark-fixture")
+            .join("long-component-for-benchmark-fixture")
+            .join("long-component-for-benchmark-fixture")
+            .join("long-component-for-benchmark-fixture")
+            .join("long-component-for-benchmark-fixture")
+            .join("file.txt");
+        fs_err::create_dir_all(repo.join(long_path.parent().unwrap())).unwrap();
+        fs_err::write(repo.join(&long_path), b"long path\n").unwrap();
         for args in [
             vec!["init", "--quiet"],
             vec!["config", "core.eol", "crlf"],
@@ -1102,6 +1124,10 @@ mod tests {
         assert_eq!(
             fs_err::read(destination.join("status/repo/file.txt")).unwrap(),
             b"one\ntwo\n"
+        );
+        assert_eq!(
+            fs_err::read(destination.join("status/repo").join(long_path)).unwrap(),
+            b"long path\n"
         );
         let checkout = destination.join("status/repo");
         assert!(

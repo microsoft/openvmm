@@ -98,6 +98,28 @@ fn invalid_profile_and_nested_scratch_do_not_create_samples() {
 }
 
 #[test]
+fn directory_creation_failure_leaves_an_explicit_failed_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("mount");
+    std::fs::create_dir(&root).unwrap();
+    let scratch_file = tmp.path().join("not-a-directory");
+    std::fs::write(&scratch_file, "").unwrap();
+    let profile = tmp.path().join("profile.json");
+    std::fs::write(&profile, r#"{"small_files":3}"#).unwrap();
+    let output = tmp.path().join("report.json");
+    assert!(
+        !invoke(&root, &scratch_file, &profile, &output, "small")
+            .status
+            .success()
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert!(!report["error"].as_str().unwrap().is_empty());
+    assert!(std::fs::read_dir(root).unwrap().next().is_none());
+}
+
+#[test]
 fn search_runner_validates_both_captures_and_distinguishes_empty_results_from_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let tools = tmp.path().join("tools");
