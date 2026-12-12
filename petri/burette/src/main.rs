@@ -451,6 +451,11 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<()> {
                 all_stats.extend(stats);
             }
             TestName::VirtioFs => {
+                let filesystem_output = if args.filesystem_profile.is_some() {
+                    tests::virtio_fs::developer::output_directory(&args.log_dir)?
+                } else {
+                    args.log_dir.join("filesystem")
+                };
                 let test = tests::virtio_fs::VirtioFsTest {
                     diag: args.diag,
                     perf_dir: args.perf_dir.clone(),
@@ -466,7 +471,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<()> {
                             fixture: args.filesystem_fixture.clone(),
                             case: args.filesystem_case,
                             timeout_secs: args.filesystem_timeout_secs,
-                            output_dir: args.log_dir.join("filesystem"),
+                            output_dir: filesystem_output,
                         }
                     }),
                     export_parent: args.virtiofs_root.clone(),

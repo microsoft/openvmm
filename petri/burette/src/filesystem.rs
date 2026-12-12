@@ -80,9 +80,12 @@ fn default_count() -> u32 {
 
 impl Profile {
     pub fn read(path: &Path, case: Case) -> anyhow::Result<Self> {
-        let profile: Self = serde_json::from_slice(&fs_err::read(path)?)
+        let mut profile: Self = serde_json::from_slice(&fs_err::read(path)?)
             .context("invalid filesystem workload profile")?;
         profile.validate(case)?;
+        if let Some(commit) = &mut profile.fixture_commit {
+            commit.make_ascii_lowercase();
+        }
         Ok(profile)
     }
 

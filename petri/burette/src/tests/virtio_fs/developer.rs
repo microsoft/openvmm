@@ -11,6 +11,44 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub fn output_directory(log_dir: &Path) -> anyhow::Result<PathBuf> {
+    let parent = log_dir.join("filesystem");
+    fs_err::create_dir_all(&parent)?;
+    Ok(tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(parent)?
+        .keep())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusing_log_directory_preserves_paired_reports_and_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = output_directory(tmp.path()).unwrap();
+        fs_err::write(first.join("sample-000.json"), b"original report").unwrap();
+        fs_err::create_dir(first.join("sample-000.artifacts")).unwrap();
+        fs_err::write(
+            first.join("sample-000.artifacts/output"),
+            b"original output",
+        )
+        .unwrap();
+        let second = output_directory(tmp.path()).unwrap();
+        assert_ne!(first, second);
+        assert!(fs_err::read_dir(second).unwrap().next().is_none());
+        assert_eq!(
+            fs_err::read(first.join("sample-000.json")).unwrap(),
+            b"original report"
+        );
+        assert_eq!(
+            fs_err::read(first.join("sample-000.artifacts/output")).unwrap(),
+            b"original output"
+        );
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub profile: PathBuf,

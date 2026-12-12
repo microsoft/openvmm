@@ -150,7 +150,9 @@ The example strings must be replaced with actual hexadecimal identities.
 Results include monotonic nanosecond phase durations, millisecond metrics,
 validation status, profile, tool hashes/versions, CPU availability and Linux
 mount information. Burette adds `filesystem_*` metrics to its ordinary report
-and keeps payload reports/raw output beneath `<log-dir>/filesystem`. The
+and keeps payload reports/raw output in a unique
+`<log-dir>/filesystem/run-*` directory per invocation, preserving previous
+samples when the log directory is reused. The
 standalone runner writes a report plus a sibling `.artifacts` directory containing
 raw stdout/stderr; failure reports are explicit and commands have a bounded
 `--timeout-secs` (Burette: `--filesystem-timeout-secs`). Linux timeout handling

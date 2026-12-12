@@ -136,7 +136,7 @@ fn search_validation_failure_is_reported_with_raw_output() {
     std::fs::write(
         &profile,
         serde_json::to_vec(&serde_json::json!({
-            "fixture_commit": String::from_utf8(revision.stdout).unwrap().trim(),
+            "fixture_commit": String::from_utf8(revision.stdout).unwrap().trim().to_ascii_uppercase(),
             "search_pattern": "needle", "search_lines": 1, "search_digest": "0".repeat(64)
         }))
         .unwrap(),
@@ -205,7 +205,7 @@ fi
         &profile,
         serde_json::to_vec(&serde_json::json!({
             "fixture_commit": Command::new("git").current_dir(&repo).args(["rev-parse", "HEAD"])
-                .output().map(|o| String::from_utf8(o.stdout).unwrap().trim().to_owned()).unwrap(),
+                .output().map(|o| String::from_utf8(o.stdout).unwrap().trim().to_ascii_uppercase()).unwrap(),
             "search_pattern": "needle", "search_lines": 1, "search_digest": digest, "small_files": 3
         }))
         .unwrap(),
