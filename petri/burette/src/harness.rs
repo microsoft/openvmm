@@ -288,10 +288,19 @@ pub async fn run_warm_test(
 
         tracing::info!(test = test.name(), label, "running");
         let start = Instant::now();
-        let results = test
+        let result = test
             .run_once(&mut state)
             .await
-            .with_context(|| format!("{}: {label}", test.name()))?;
+            .with_context(|| format!("{}: {label}", test.name()));
+        let results = match result {
+            Ok(results) => results,
+            Err(error) => {
+                if let Err(cleanup) = test.teardown(state).await {
+                    return Err(error.context(format!("VM teardown also failed: {cleanup:#}")));
+                }
+                return Err(error);
+            }
+        };
         let elapsed = start.elapsed();
 
         if is_warmup {

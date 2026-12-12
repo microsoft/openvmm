@@ -21,6 +21,8 @@
 //! After `chroot /perf`, the guest sees the mount at `/tmp/vfs` and fio
 //! reads/writes `/tmp/vfs/test.dat`.
 
+pub mod developer;
+
 use crate::report::MetricResult;
 use anyhow::Context as _;
 use petri::pipette::cmd;
@@ -46,6 +48,10 @@ pub struct VirtioFsTest {
     pub perf_dir: Option<PathBuf>,
     /// Test file size in MiB. Default: [`TEST_FILE_MIB`].
     pub file_size_mib: u64,
+    /// Optional portable developer-workload configuration; fio remains the default.
+    pub developer: Option<developer::Config>,
+    /// Optional parent for owned samples on the host filesystem under test.
+    pub export_parent: Option<PathBuf>,
 }
 
 impl Default for VirtioFsTest {
@@ -54,6 +60,8 @@ impl Default for VirtioFsTest {
             diag: false,
             perf_dir: None,
             file_size_mib: TEST_FILE_MIB,
+            developer: None,
+            export_parent: None,
         }
     }
 }
@@ -65,6 +73,7 @@ pub struct VirtioFsTestState {
     /// Host tempdir backing the virtio-fs mount. Held to keep it alive for
     /// the lifetime of the test; deleted on Drop.
     _vfs_root: tempfile::TempDir,
+    developer_iteration: u32,
 }
 
 fn build_firmware(resolver: &petri::ArtifactResolver<'_>) -> petri::Firmware {
@@ -101,7 +110,7 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
     }
 
     fn warmup_iterations(&self) -> u32 {
-        1
+        if self.developer.is_some() { 0 } else { 1 }
     }
 
     async fn setup(
@@ -113,6 +122,9 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
             self.file_size_mib > 0,
             "file_size_mib must be greater than 0"
         );
+        if let Some(config) = &self.developer {
+            config.validate()?;
+        }
 
         let firmware = build_firmware(resolver);
 
@@ -131,10 +143,13 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
         let erofs_file = fs_err::File::open(&erofs_path)?;
 
         // Host directory backing the virtio-fs mount.
-        let vfs_root = tempfile::Builder::new()
-            .prefix("burette-virtiofs-")
-            .tempdir()
-            .context("failed to create host vfs tempdir")?;
+        let mut temporary = tempfile::Builder::new();
+        temporary.prefix("burette-virtiofs-");
+        let vfs_root = match &self.export_parent {
+            Some(parent) => temporary.tempdir_in(parent),
+            None => temporary.tempdir(),
+        }
+        .context("failed to create host vfs tempdir")?;
         let vfs_root_path = vfs_root.path().to_string_lossy().into_owned();
         tracing::info!(host_path = %vfs_root_path, "virtio-fs host root");
 
@@ -220,6 +235,16 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
             .await
             .context("failed to mount virtio-fs — is CONFIG_VIRTIO_FS=y in the guest kernel?")?;
 
+        if let Some(config) = &self.developer {
+            config.setup(&agent, vfs_root.path()).await?;
+            return Ok(VirtioFsTestState {
+                vm,
+                agent,
+                _vfs_root: vfs_root,
+                developer_iteration: 0,
+            });
+        }
+
         // Pre-allocate the test file on virtio-fs so read tests don't race
         // ahead of the file's existence. Use dd with bs=1M for clarity.
         let size_mib = self.file_size_mib;
@@ -239,10 +264,14 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
             vm,
             agent,
             _vfs_root: vfs_root,
+            developer_iteration: 0,
         })
     }
 
     async fn run_once(&self, state: &mut VirtioFsTestState) -> anyhow::Result<Vec<MetricResult>> {
+        if let Some(config) = &self.developer {
+            return config.run(state).await;
+        }
         let mut metrics = Vec::new();
         let pid = state.vm.backend().pid();
         let mut recorder = crate::harness::PerfRecorder::new(self.perf_dir.as_deref(), pid)?;
