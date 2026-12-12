@@ -139,7 +139,7 @@ impl Config {
             self.output_dir.join("host-inputs.json"),
             serde_json::to_vec_pretty(&inputs)?,
         )?;
-        let mut environment = BTreeMap::from([
+        let environment = BTreeMap::from([
             ("host_os", std::env::consts::OS.to_owned()),
             ("host_arch", std::env::consts::ARCH.to_owned()),
             ("host_cache", "unchanged".to_owned()),
@@ -148,23 +148,6 @@ impl Config {
                 "fresh paths; no global cache drop".to_owned(),
             ),
         ]);
-        if self.fixture.is_some() {
-            let timeout = Duration::from_secs(self.timeout_secs.min(30));
-            let (send, receive) = mesh::oneshot();
-            std::thread::Builder::new()
-                .name("fsbench-git-version".into())
-                .spawn(move || {
-                    let result = (|| {
-                        let scratch = tempfile::tempdir()?;
-                        crate::filesystem::git_version(scratch.path(), timeout)
-                    })();
-                    send.send(result);
-                })?;
-            environment.insert(
-                "fixture_git",
-                receive.await.context("host Git version worker stopped")??,
-            );
-        }
         fs_err::write(
             self.output_dir.join("host-environment.json"),
             serde_json::to_vec_pretty(&environment)?,

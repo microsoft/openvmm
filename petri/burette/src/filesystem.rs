@@ -508,20 +508,6 @@ fn execute_with_codes(
     }
 }
 
-pub fn git_version(scratch: &Path, timeout: Duration) -> anyhow::Result<String> {
-    let mut command = Command::new(if cfg!(windows) { "git.exe" } else { "git" });
-    configure(&mut command, scratch);
-    command.arg("--version");
-    let output = scratch.join("git-version.stdout");
-    execute(
-        &mut command,
-        timeout,
-        &output,
-        &scratch.join("git-version.stderr"),
-    )?;
-    Ok(fs_err::read_to_string(output)?)
-}
-
 pub fn prepare(
     root: &Path,
     mirror: &Path,
@@ -781,12 +767,6 @@ pub mod payload {
         }
         for tool in ["git", "rg"] {
             if let Some(path) = paths.get(tool) {
-                if tool == "git" {
-                    report
-                        .environment
-                        .insert(tool.into(), git_version(scratch, timeout)?);
-                    continue;
-                }
                 let mut command = Command::new(path);
                 command.arg("--version");
                 execute(
