@@ -203,6 +203,21 @@ pub const KVM_SEV_SNP_PAGE_TYPE_SECRETS_UAPI: u8 = KVM_SEV_SNP_PAGE_TYPE_SECRETS
 #[cfg(target_arch = "x86_64")]
 pub const KVM_SEV_SNP_PAGE_TYPE_CPUID_UAPI: u8 = KVM_SEV_SNP_PAGE_TYPE_CPUID as u8;
 
+/// `KVM_X2APIC_DISABLE_SUPPRESS_EOI_BROADCAST`, not yet in kvm-bindings.
+#[cfg(target_arch = "x86_64")]
+const KVM_X2APIC_DISABLE_SUPPRESS_EOI_BROADCAST: u32 = 1 << 3;
+
+/// Whether the guest's local APIC advertises Suppress EOI Broadcast.
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum SuppressEoiBroadcast {
+    /// Not advertised.
+    NotAdvertised,
+    /// Advertised, but every EOI is still forwarded to the userspace IO-APIC.
+    /// The kernel is too old to turn it off.
+    Advertised,
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum VmType {
     Default,
@@ -802,10 +817,26 @@ impl Partition {
         Ok(())
     }
 
-    /// Enable X2APIC IDs in interrupt and LAPIC APIs.
+    /// Enable X2APIC IDs in interrupt and LAPIC APIs, and stop advertising
+    /// Suppress EOI Broadcast where the kernel supports that.
+    ///
+    /// The userspace IO-APIC has no EOI register, so the guest must not be
+    /// told it can suppress the EOI broadcast.
     #[cfg(target_arch = "x86_64")]
-    pub fn enable_x2apic_api(&self) -> Result<()> {
-        let flags = KVM_X2APIC_API_USE_32BIT_IDS;
+    pub fn enable_x2apic_api(&self) -> Result<SuppressEoiBroadcast> {
+        let supported = self.check_extension(KVM_CAP_X2APIC_API).unwrap_or(0) as u32;
+        let (flags, suppress_eoi_broadcast) =
+            if supported & KVM_X2APIC_DISABLE_SUPPRESS_EOI_BROADCAST != 0 {
+                (
+                    KVM_X2APIC_API_USE_32BIT_IDS | KVM_X2APIC_DISABLE_SUPPRESS_EOI_BROADCAST,
+                    SuppressEoiBroadcast::NotAdvertised,
+                )
+            } else {
+                (
+                    KVM_X2APIC_API_USE_32BIT_IDS,
+                    SuppressEoiBroadcast::Advertised,
+                )
+            };
         // SAFETY: Calling IOCTL as documented, with no special requirements.
         unsafe {
             ioctl::kvm_enable_cap(
@@ -818,7 +849,7 @@ impl Partition {
             )
             .map_err(|err| Error::EnableCap("x2apic_api", err))?;
         }
-        Ok(())
+        Ok(suppress_eoi_broadcast)
     }
 
     pub fn enable_unknown_msr_exits(&self) -> Result<()> {
