@@ -103,6 +103,7 @@ struct TxAvailBehavior {
     sync: bool,
     consume_all: bool,
     consume_count: Option<usize>,
+    fail: bool,
 }
 
 impl Default for TxAvailBehavior {
@@ -111,6 +112,7 @@ impl Default for TxAvailBehavior {
             sync: true,
             consume_all: true,
             consume_count: None,
+            fail: false,
         }
     }
 }
@@ -207,6 +209,7 @@ impl net_backend::Queue for MockQueue {
         self.tx_avail_notify.send(());
 
         let behavior = self.tx_avail_behavior.lock();
+        anyhow::ensure!(!behavior.fail, "injected transmit failure");
         let consumed = if behavior.consume_all {
             segments.len()
         } else if let Some(count) = behavior.consume_count {
@@ -841,6 +844,66 @@ impl TestHarness {
 }
 
 // --- Tests ---
+
+#[async_test]
+async fn reconfiguration_recovers_completed_worker_after_error(driver: DefaultDriver) {
+    for endpoint_error in [false, true] {
+        let mut harness = TestHarness::new(&driver);
+        let mut original = harness.enable_and_get_handle().await;
+        if endpoint_error {
+            original.tx_avail_behavior.lock().fail = true;
+            harness.post_tx_and_signal(0, 64);
+            original.wait_for_tx_avail().await;
+        } else {
+            make_available(
+                &harness.mem,
+                TX_AVAIL_ADDR,
+                QUEUE_SIZE,
+                QUEUE_SIZE,
+                &mut harness.tx_avail_idx,
+            );
+            harness.tx_event.signal();
+        }
+        harness.settle().await;
+        harness.device.coordinator.stop().await;
+        let worker = &mut harness.device.coordinator.state_mut().unwrap().workers[0];
+        assert!(!worker.stop().await);
+        original.tx_avail_behavior.lock().fail = false;
+        harness.device.pause_queues().await;
+        harness.device.start_queue(0).await;
+        harness.device.start_queue(1).await;
+        harness.settle().await;
+        harness.device.coordinator.stop().await;
+        let worker = &mut harness.device.coordinator.state_mut().unwrap().workers[0];
+        assert!(!worker.stop().await);
+        assert!(harness.try_read_tx_used().is_none());
+        harness.device.stop_queue(1).await.unwrap();
+
+        init_avail_ring(&harness.mem, TX_AVAIL_ADDR);
+        init_used_ring(&harness.mem, TX_USED_ADDR);
+        harness.tx_avail_idx = 0;
+        harness
+            .device
+            .configure_queue(
+                1,
+                harness.queue_resources(1),
+                &VirtioDeviceFeatures::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        harness.device.start_queue(1).await;
+        let mut queue = harness.wait_for_recreated_queue().await;
+        harness.post_tx_and_signal(0, 64);
+        assert_eq!(harness.wait_for_used().await.0, 0);
+        assert_eq!(queue.take_tx_avail_log().len(), 1);
+        harness.post_rx_buffer_and_signal(0, 128);
+        queue.wait_for_rx_pending().await;
+        queue.inject_rx_packet(&[0x42; 64]);
+        assert_eq!(harness.wait_for_rx_used().await, (0, 64 + NET_HEADER_SIZE));
+        harness.disable().await;
+    }
+}
 
 #[async_test]
 async fn reconfiguring_rx_preserves_enabled_tx(driver: DefaultDriver) {

@@ -709,6 +709,58 @@ impl TestHarness {
 // --- Tests ---
 
 #[async_test]
+async fn reconfiguration_recovers_completed_worker_and_connection(driver: DefaultDriver) {
+    use futures::AsyncReadExt;
+
+    let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
+    let mut listener = harness.create_port_listener(5212);
+    harness.enable().await;
+    let stream = harness
+        .connect_guest_to_host(&mut listener, 1024, 5212)
+        .await;
+    let mut stream = PolledSocket::new(&driver, stream).unwrap();
+    make_available(
+        &harness.mem,
+        RX_AVAIL_ADDR,
+        QUEUE_SIZE,
+        QUEUE_SIZE,
+        &mut harness.rx_avail_idx,
+    );
+    harness.rx_queue_event.signal();
+    pal_async::timer::PolledTimer::new(&driver)
+        .sleep(Duration::from_millis(250))
+        .await;
+    assert!(!harness.device.worker.stop().await);
+    harness.device.pause_queues().await;
+    for idx in 0..3 {
+        harness.device.start_queue(idx).await;
+    }
+    assert!(!harness.device.worker.stop().await);
+    harness.device.stop_queue(0).await.unwrap();
+
+    init_avail_ring(&harness.mem, RX_AVAIL_ADDR);
+    init_used_ring(&harness.mem, RX_USED_ADDR);
+    harness.rx_avail_idx = 0;
+    harness.rx_used_idx = 0;
+    harness.configure_queue(0, None).await.unwrap();
+    let data = b"existing connection after reconfiguration";
+    harness.post_tx_packet(
+        &harness.guest_header(1024, 5212, Operation::RW, data.len() as u32, 0),
+        data,
+    );
+    harness.wait_for_tx_used().await;
+    let mut received = vec![0; data.len()];
+    CancelContext::new()
+        .with_timeout(Duration::from_secs(5))
+        .until_cancelled(stream.read_exact(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, data);
+    harness.stop_queues().await;
+}
+
+#[async_test]
 async fn reconfigure_and_enable_queues_individually(driver: DefaultDriver) {
     let mut harness = TestHarness::new(&driver, tempfile::tempdir_in(".").unwrap());
     let mut listener = harness.create_port_listener(5211);

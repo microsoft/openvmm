@@ -192,6 +192,7 @@ impl VirtioDevice for VirtioVsockDevice {
                 _ => unreachable!(),
             }
             state.memory = resources.guest_memory;
+            self.worker.rearm();
             return Ok(());
         }
         self.configured_queues[index] = Some(queue);

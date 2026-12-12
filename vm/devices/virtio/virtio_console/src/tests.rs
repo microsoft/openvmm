@@ -516,6 +516,62 @@ impl TestHarness {
 // --- Tests ---
 
 #[async_test]
+async fn reconfiguration_recovers_completed_worker_after_descriptor_error(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    harness.enable().await;
+    harness.post_tx_and_signal(0, b"before");
+    harness.wait_for_tx_used().await;
+    assert_eq!(harness.handle.take_tx_data(), b"before");
+    make_available(
+        &harness.mem,
+        RX_AVAIL_ADDR,
+        QUEUE_SIZE,
+        QUEUE_SIZE,
+        &mut harness.rx_avail_idx,
+    );
+    harness.rx_event.signal();
+    PolledTimer::new(&driver)
+        .sleep(Duration::from_millis(250))
+        .await;
+    assert!(!harness.device.worker.stop().await);
+    harness.device.pause_queues().await;
+    harness.device.start_queue(0).await;
+    harness.device.start_queue(1).await;
+    assert!(!harness.device.worker.stop().await);
+    harness.device.stop_queue(0).await.unwrap();
+
+    init_avail_ring(&harness.mem, RX_AVAIL_ADDR);
+    init_used_ring(&harness.mem, RX_USED_ADDR);
+    harness.rx_avail_idx = 0;
+    harness
+        .device
+        .configure_queue(
+            0,
+            QueueResources {
+                params: QueueParams {
+                    size: QUEUE_SIZE,
+                    enable: true,
+                    desc_addr: RX_DESC_ADDR,
+                    avail_addr: RX_AVAIL_ADDR,
+                    used_addr: RX_USED_ADDR,
+                },
+                notify: Interrupt::from_event(harness.rx_interrupt_event.clone()),
+                event: harness.rx_event.clone(),
+                guest_memory: harness.mem.clone(),
+            },
+            &VirtioDeviceFeatures::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    harness.device.start_queue(0).await;
+    harness.post_tx_and_signal(1, b"after");
+    assert_eq!(harness.wait_for_tx_used().await, (1, 0));
+    assert_eq!(harness.handle.take_tx_data(), b"after");
+    harness.disable().await;
+}
+
+#[async_test]
 async fn stop_between_tx_chunks_preserves_partial_write_on_resume(driver: DefaultDriver) {
     restart_after_partial_tx(driver, false).await;
 }

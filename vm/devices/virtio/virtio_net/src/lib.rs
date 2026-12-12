@@ -365,6 +365,7 @@ impl VirtioDevice for Device {
             );
             coordinator.restart_queues(coordinator_state).await?;
             coordinator.restart = false;
+            coordinator.workers[pair_idx].rearm();
             return Ok(());
         }
         match &self.pairs[pair_idx] {
