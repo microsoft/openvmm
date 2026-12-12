@@ -6,5 +6,8 @@ name = "minimal_rt_reloc"
 edition.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+open_enum.workspace = true
+
 [lints]
 workspace = true

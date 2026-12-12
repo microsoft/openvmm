@@ -8,6 +8,9 @@
 unsafe extern "C" {
     /// The hypercall page. The actual hypercall page must be mapped on top of
     /// this page before it is used.
+    ///
+    /// This is overlaid by the hypervisor, so Rust code should only use its
+    /// address and must not create references to it.
     pub static mut HYPERCALL_PAGE: [u8; 4096];
 }
 
@@ -35,7 +38,13 @@ pub unsafe fn invoke_hypercall(
     output_gpa_or_fast2: u64,
 ) -> hvdef::hypercall::HypercallOutput {
     let output: u64;
-    // SAFETY: the caller guarantees the safety of this operation.
+    // SAFETY: The hypercall page code (once mapped by the hypervisor) issues
+    // the hypercall with the control in RCX and the inputs in RDX and R8, and
+    // returns the status in RAX. RCX is declared clobbered; the caller
+    // guarantees there is no register output, so other registers are
+    // preserved. The `call` uses the stack, which is allowed since `nostack`
+    // is not specified. The caller guarantees that the hypercall and its
+    // accesses to the input/output pages are safe.
     unsafe {
         core::arch::asm! {
             "call {hypercall_page}",
