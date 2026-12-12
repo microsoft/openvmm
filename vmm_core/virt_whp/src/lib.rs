@@ -1173,6 +1173,24 @@ impl WhpPartitionInner {
                         .map(|(f, v)| virt::CpuidLeaf::new(f.0, [v.eax, v.ebx, v.ecx, v.edx])),
                     );
                     hv1_emulator::cpuid::process_hv_cpuid_leaves(&mut cpuid, false, [0; 4]);
+                } else {
+                    // WORKAROUND: With enlightenments offloaded, WHP can pass
+                    // the L0 hypervisor's UseGpaPinningHypercall enlightenment
+                    // through to the guest. UEFI treats it as a requirement
+                    // for an IOMMU protocol built on the GPA pin and unpin
+                    // hypercalls, which OpenVMM does not implement, and then
+                    // fails to boot from NVMe on emulated PCIe. Mask only that
+                    // enlightenment so that UEFI uses its bounce-buffer IOMMU
+                    // path instead.
+                    let gpa_pinning_mask = hvdef::HvEnlightenmentInformation::new()
+                        .with_use_gpa_pinning_hypercall(true);
+                    cpuid.push(
+                        virt::CpuidLeaf::new(
+                            hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
+                            [0; 4],
+                        )
+                        .masked(gpa_pinning_mask.into_cpuid()),
+                    );
                 }
             }
 
