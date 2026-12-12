@@ -158,6 +158,14 @@ impl TryFrom<&Path> for HostDisk {
             }
             _ => {}
         }
+        anyhow::ensure!(
+            !matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("vmdk" | "vmgs" | "iso")
+            ),
+            "unsupported data disk format at {}",
+            path.display()
+        );
         Ok(Self(Box::new(RawDisk)))
     }
 }

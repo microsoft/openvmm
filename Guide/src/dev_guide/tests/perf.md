@@ -168,7 +168,7 @@ burette run --test disk-io --data-disk path/to/test.raw --disk-direct --disk-io-
 burette run --test disk-io --data-disk path/to/test.vhdx --data-disk-size-gib 8 --disk-direct
 
 # Windows physical disk passthrough (--disk-reuse skips full-disk pre-write)
-burette run --test disk-io --data-disk \\.\PhysicalDrive1 --disk-reuse
+burette run --test disk-io --data-disk '\\.\PhysicalDrive1' --disk-reuse
 ```
 
 The data file is created or truncated, and the entire data disk is written and
