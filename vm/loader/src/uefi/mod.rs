@@ -17,7 +17,19 @@ cfg_select! {
 
 pub use arch::CONFIG_BLOB_GPA_BASE;
 pub use arch::IMAGE_SIZE;
+pub use arch::image_layout;
 pub use arch::load;
+
+/// Where `load` places a UEFI image in guest memory and where it starts
+/// executing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageLayout {
+    /// The guest physical address the image is loaded at.
+    pub base_gpa: u64,
+    /// The offset of the entry point from `base_gpa`, or zero where the entry
+    /// point is fixed (aarch64).
+    pub entry_offset: u64,
+}
 
 use thiserror::Error;
 use uefi_specs::uefi::firmware_volume;
@@ -156,19 +168,21 @@ fn pe_get_entry_point_offset(pe32_data: &[u8]) -> Option<u32> {
         0
     };
 
-    let signature = u32::read_from_prefix(&pe32_data[nt_headers_offset..])
+    let signature = u32::read_from_prefix(pe32_data.get(nt_headers_offset..)?)
         .ok()?
         .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
 
     // Calculate the entry point relative to the start of the image.
     // AddressOfEntryPoint is common for PE32 & PE32+
     if signature as u16 == TE_IMAGE_HEADER_SIGNATURE {
-        let te = TeImageHeader::read_from_prefix(&pe32_data[nt_headers_offset..])
+        let te = TeImageHeader::read_from_prefix(pe32_data.get(nt_headers_offset..)?)
             .ok()?
             .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
-        Some(te.address_of_entry_point + size_of_val(&te) as u32 - te.stripped_size as u32)
+        te.address_of_entry_point
+            .checked_add(size_of_val(&te) as u32)?
+            .checked_sub(te.stripped_size as u32)
     } else if signature == IMAGE_NT_SIGNATURE {
-        let pe = ImageNtHeaders32::read_from_prefix(&pe32_data[nt_headers_offset..])
+        let pe = ImageNtHeaders32::read_from_prefix(pe32_data.get(nt_headers_offset..)?)
             .ok()?
             .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
         Some(pe.optional_header.address_of_entry_point)
@@ -177,16 +191,18 @@ fn pe_get_entry_point_offset(pe32_data: &[u8]) -> Option<u32> {
     }
 }
 
-/// Get the SEC entry point offset from the firmware base.
+/// Get the SEC entry point offset from the firmware base, or `None` if the
+/// image is malformed.
 fn get_sec_entry_point_offset(image: &[u8]) -> Option<u64> {
     // Skip to SEC volume start.
     let mut image_offset = SEC_FIRMWARE_VOLUME_OFFSET;
 
     // Expect a firmware volume header for SEC volume.
-    let fvh =
-        firmware_volume::FirmwareVolumeHeader::read_from_prefix(&image[image_offset as usize..])
-            .ok()?
-            .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+    let fvh = firmware_volume::FirmwareVolumeHeader::read_from_prefix(
+        image.get(image_offset as usize..)?,
+    )
+    .ok()?
+    .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
     if fvh.signature != firmware_volume::FV_SIGNATURE {
         return None;
     }
@@ -203,16 +219,21 @@ fn get_sec_entry_point_offset(image: &[u8]) -> Option<u64> {
             image_offset += new_volume_offset - volume_offset;
             volume_offset = new_volume_offset;
         }
-        let fh = firmware_volume::FfsFileHeader::read_from_prefix(&image[image_offset as usize..])
-            .ok()?
-            .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+        let fh =
+            firmware_volume::FfsFileHeader::read_from_prefix(image.get(image_offset as usize..)?)
+                .ok()?
+                .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
         if fh.file_type == firmware_volume::FILETYPE_SECURITY_CORE {
             sec_core_file_header = Some(fh);
             break;
         }
 
-        image_offset += expand_3byte_integer(fh.size);
-        volume_offset += expand_3byte_integer(fh.size);
+        let file_size = expand_3byte_integer(fh.size);
+        if file_size == 0 {
+            return None;
+        }
+        image_offset += file_size;
+        volume_offset += file_size;
     }
 
     // There should always be a Security Core file.
@@ -235,23 +256,124 @@ fn get_sec_entry_point_offset(image: &[u8]) -> Option<u64> {
             file_offset += new_file_offset - file_offset;
         }
 
-        let sh =
-            firmware_volume::CommonSectionHeader::read_from_prefix(&image[image_offset as usize..])
-                .ok()?
-                .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
+        let sh = firmware_volume::CommonSectionHeader::read_from_prefix(
+            image.get(image_offset as usize..)?,
+        )
+        .ok()?
+        .0; // TODO: zerocopy: use-rest-of-range, option-to-error (https://github.com/microsoft/openvmm/issues/759)
         if sh.section_type == firmware_volume::SECTION_PE32 {
-            let pe_offset = pe_get_entry_point_offset(
-                &image[image_offset as usize + size_of::<firmware_volume::CommonSectionHeader>()..],
-            )?;
+            let pe_offset = pe_get_entry_point_offset(image.get(
+                image_offset as usize + size_of::<firmware_volume::CommonSectionHeader>()..,
+            )?)?;
             image_offset +=
                 size_of::<firmware_volume::CommonSectionHeader>() as u64 + pe_offset as u64;
-            break;
+            return (image_offset < image.len() as u64).then_some(image_offset);
         }
-        image_offset += expand_3byte_integer(sh.size);
-        file_offset += expand_3byte_integer(sh.size);
+        let section_size = expand_3byte_integer(sh.size);
+        if section_size == 0 {
+            return None;
+        }
+        image_offset += section_size;
+        file_offset += section_size;
     }
 
-    Some(image_offset)
+    // The Security Core file has no PE section.
+    None
+}
+
+const FIRMWARE_INTERFACE_MINIMUM_MAJOR: u16 = 1;
+const FIRMWARE_INTERFACE_MAXIMUM_MAJOR: u16 = 2;
+const FIRMWARE_INTERFACE_MINIMUM_MINOR: u16 = 0;
+
+fn firmware_interface_is_compatible(major: u16, minor: u16) -> bool {
+    (FIRMWARE_INTERFACE_MINIMUM_MAJOR..=FIRMWARE_INTERFACE_MAXIMUM_MAJOR).contains(&major)
+        && minor
+            .checked_sub(FIRMWARE_INTERFACE_MINIMUM_MINOR)
+            .is_some()
+}
+
+/// Validates the image's firmware version record, located with `find` for the
+/// image's architecture. A missing record only warns; `allow_incompatible`
+/// turns a malformed record or an unsupported interface version into a
+/// warning too.
+fn check_firmware_version(
+    image: &[u8],
+    find: fn(
+        &[u8],
+    )
+        -> Result<Option<firmware_version::MsvmFirmwareVersion<'_>>, firmware_version::Error>,
+    allow_incompatible: bool,
+) -> Result<(), Error> {
+    let version = match find(image) {
+        Ok(Some(version)) => version,
+        Ok(None) => {
+            tracing::warn!("UEFI firmware does not contain version information");
+            return Ok(());
+        }
+        Err(error) if allow_incompatible => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "UEFI firmware version information is invalid; continuing because incompatible firmware is allowed"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(Error::FirmwareVersion(error)),
+    };
+
+    tracing::info!(
+        release = version.base_version,
+        interface = format_args!(
+            "{}.{}",
+            version.interface_version_major, version.interface_version_minor
+        ),
+        commit = format_args!(
+            "{}{}",
+            version.git_commit,
+            if version.flags & uefi_specs::hyperv::firmware_version::FLAG_DIRTY != 0 {
+                "-dirty"
+            } else {
+                ""
+            },
+        ),
+        official = version.flags & uefi_specs::hyperv::firmware_version::FLAG_OFFICIAL != 0,
+        "mu_msvm UEFI firmware version",
+    );
+    tracing::debug!(
+        struct_version = version.struct_version,
+        header_size = version.header_size,
+        flags = version.flags,
+        "UEFI firmware version record"
+    );
+
+    if !firmware_interface_is_compatible(
+        version.interface_version_major,
+        version.interface_version_minor,
+    ) {
+        if allow_incompatible {
+            tracing::warn!(
+                actual_interface = format_args!(
+                    "{}.{}",
+                    version.interface_version_major, version.interface_version_minor
+                ),
+                required_interface = format_args!(
+                    "major {}..={}, minor {}+",
+                    FIRMWARE_INTERFACE_MINIMUM_MAJOR,
+                    FIRMWARE_INTERFACE_MAXIMUM_MAJOR,
+                    FIRMWARE_INTERFACE_MINIMUM_MINOR
+                ),
+                "UEFI firmware interface is incompatible; continuing because incompatible firmware is allowed"
+            );
+        } else {
+            return Err(Error::IncompatibleFirmwareVersion {
+                actual_major: version.interface_version_major,
+                actual_minor: version.interface_version_minor,
+                minimum_major: FIRMWARE_INTERFACE_MINIMUM_MAJOR,
+                maximum_major: FIRMWARE_INTERFACE_MAXIMUM_MAJOR,
+                minimum_minor: FIRMWARE_INTERFACE_MINIMUM_MINOR,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Definitions shared by UEFI and the loader when loaded with parameters passed in IGVM format.
@@ -300,6 +422,18 @@ pub enum Error {
     Importer(#[source] anyhow::Error),
     #[error("PageTableBuilder: {0}")]
     PageTableBuilder(#[from] page_table::Error),
+    #[error("invalid UEFI firmware version information")]
+    FirmwareVersion(#[source] firmware_version::Error),
+    #[error(
+        "incompatible UEFI firmware interface version {actual_major}.{actual_minor}; expected major {minimum_major} through {maximum_major}, minor {minimum_minor} or newer"
+    )]
+    IncompatibleFirmwareVersion {
+        actual_major: u16,
+        actual_minor: u16,
+        minimum_major: u16,
+        maximum_major: u16,
+        minimum_minor: u16,
+    },
 }
 
 #[derive(Debug)]
@@ -334,6 +468,7 @@ pub mod x86_64 {
     use crate::importer::StartupMemoryType;
     use crate::importer::X86Register;
     use crate::uefi::SEC_FIRMWARE_VOLUME_OFFSET;
+    use crate::uefi::firmware_version::find_in_x86_64_image;
     use crate::uefi::get_sec_entry_point_offset;
     use hvdef::HV_PAGE_SIZE;
     use page_table::IdentityMapSize;
@@ -354,20 +489,38 @@ pub mod x86_64 {
     const MISC_PAGES_SIZE: u64 = HV_PAGE_SIZE * 2;
     pub const CONFIG_BLOB_GPA_BASE: u64 = MISC_PAGES_GPA_BASE + MISC_PAGES_SIZE; // 0x709000
 
+    /// Returns where [`load`] places `image` and its entry point.
+    pub fn image_layout(image: &[u8]) -> Result<super::ImageLayout, Error> {
+        if image.len() != IMAGE_SIZE as usize {
+            return Err(Error::InvalidImageSize);
+        }
+        super::check_firmware_version(image, find_in_x86_64_image, false)?;
+        let entry_offset = get_sec_entry_point_offset(image).ok_or(Error::NoSecEntryPoint)?;
+        Ok(super::ImageLayout {
+            base_gpa: IMAGE_GPA_BASE,
+            entry_offset,
+        })
+    }
+
     /// Load a UEFI image with the provided config type.
     ///
     /// Hyper-V enlightenments do not affect the X64 SEC register handoff.
     /// Unenlightened firmware requires the corresponding configuration flags
     /// and timer information in the configuration blob.
+    /// `allow_incompatible_firmware` loads an image whose version record is
+    /// malformed or declares an unsupported interface.
     pub fn load(
         importer: &mut dyn ImageLoad<X86Register>,
         image: &[u8],
         config: ConfigType,
         _hv_enabled: bool,
+        allow_incompatible_firmware: bool,
     ) -> Result<LoadInfo, Error> {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
+
+        super::check_firmware_version(image, find_in_x86_64_image, allow_incompatible_firmware)?;
 
         let sec_entry_point = get_sec_entry_point_offset(image).ok_or(Error::NoSecEntryPoint)?;
 
@@ -843,6 +996,7 @@ pub mod aarch64 {
     use super::ConfigType;
     use super::Error;
     use super::LoadInfo;
+    use super::firmware_version::find_in_aarch64_image;
     use crate::importer::Aarch64Register;
     use crate::importer::BootPageAcceptance;
     use crate::importer::ImageLoad;
@@ -858,20 +1012,37 @@ pub mod aarch64 {
     pub const IMAGE_SIZE: u64 = 0x800000;
     pub const CONFIG_BLOB_GPA_BASE: u64 = 0x824000;
 
+    /// Returns where [`load`] places `image` and its entry point.
+    pub fn image_layout(image: &[u8]) -> Result<super::ImageLayout, Error> {
+        if image.len() != IMAGE_SIZE as usize {
+            return Err(Error::InvalidImageSize);
+        }
+        super::check_firmware_version(image, find_in_aarch64_image, false)?;
+        Ok(super::ImageLayout {
+            base_gpa: 0,
+            // TODO: report the 0x1000 entry offset once OpenHCL accepts a non-zero offset on aarch64.
+            entry_offset: 0,
+        })
+    }
+
     /// Load a UEFI image with the provided config type.
     ///
     /// `hv_enabled` selects the SEC platform type passed to the firmware in
     /// `x2`: Hyper-V when enlightenments are exposed, or generic when they are
-    /// not.
+    /// not. `allow_incompatible_firmware` loads an image whose version record
+    /// is malformed or declares an unsupported interface.
     pub fn load(
         importer: &mut dyn ImageLoad<Aarch64Register>,
         image: &[u8],
         config: ConfigType,
         hv_enabled: bool,
+        allow_incompatible_firmware: bool,
     ) -> Result<LoadInfo, Error> {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
+
+        super::check_firmware_version(image, find_in_aarch64_image, allow_incompatible_firmware)?;
 
         const BYTES_2MB: u64 = 0x200000;
 
@@ -1131,5 +1302,172 @@ pub mod aarch64 {
         }
 
         buffer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use super::SEC_FIRMWARE_VOLUME_OFFSET;
+    use super::firmware_interface_is_compatible;
+    use super::get_sec_entry_point_offset;
+    use test_with_tracing::test;
+    use uefi_specs::hyperv::firmware_version;
+    use uefi_specs::uefi::firmware_volume;
+
+    fn check_firmware_version(image: &[u8], allow_incompatible: bool) -> Result<(), Error> {
+        super::check_firmware_version(
+            image,
+            super::firmware_version::find_in_firmware_image,
+            allow_incompatible,
+        )
+    }
+    use zerocopy::IntoBytes;
+
+    const IMAGE_SIZE: usize = 0x600000;
+    const FV_HEADER_LENGTH: u16 = 56;
+
+    /// An image whose SEC volume has one non-SEC file of `file_size` bytes.
+    fn image_with_file(file_size: u32) -> Vec<u8> {
+        let mut image = vec![0; IMAGE_SIZE];
+        let fv = SEC_FIRMWARE_VOLUME_OFFSET as usize;
+        image[fv + 32..fv + 40].copy_from_slice(&0x20000u64.to_le_bytes());
+        image[fv + 40..fv + 44].copy_from_slice(&firmware_volume::FV_SIGNATURE.to_le_bytes());
+        image[fv + 48..fv + 50].copy_from_slice(&FV_HEADER_LENGTH.to_le_bytes());
+        let file = fv + FV_HEADER_LENGTH as usize;
+        image[file + 18] = firmware_volume::FILETYPE_SECURITY_CORE.wrapping_add(1);
+        image[file + 20..file + 23].copy_from_slice(&file_size.to_le_bytes()[..3]);
+        image
+    }
+
+    #[test]
+    fn sec_entry_point_rejects_file_past_image_end() {
+        assert_eq!(get_sec_entry_point_offset(&image_with_file(0x1fff0)), None);
+    }
+
+    #[test]
+    fn sec_entry_point_rejects_zero_size_file() {
+        assert_eq!(get_sec_entry_point_offset(&image_with_file(0)), None);
+    }
+
+    const FIRMWARE_VOLUME_OFFSET: usize = cfg_select! {
+        guest_arch = "x86_64" => 0,
+        guest_arch = "aarch64" => 0x1000,
+    };
+
+    fn size24(value: usize) -> [u8; 3] {
+        let value = (value as u32).to_le_bytes();
+        [value[0], value[1], value[2]]
+    }
+
+    fn firmware_image(interface: Option<(u16, u16)>) -> Vec<u8> {
+        let mut image = vec![0; FIRMWARE_VOLUME_OFFSET];
+        let mut fv = vec![0xff; 0x1000];
+        let fv_length = fv.len() as u64;
+        fv[32..40].copy_from_slice(&fv_length.to_le_bytes());
+        fv[40..44].copy_from_slice(b"_FVH");
+        fv[48..50].copy_from_slice(
+            &(size_of::<firmware_volume::FirmwareVolumeHeader>() as u16).to_le_bytes(),
+        );
+
+        if let Some((major, minor)) = interface {
+            let mut record = [0; firmware_version::HEADER_SIZE];
+            record[0..4].copy_from_slice(firmware_version::SIGNATURE);
+            record[4..6].copy_from_slice(&firmware_version::STRUCT_VERSION.to_le_bytes());
+            record[6..8].copy_from_slice(&(firmware_version::HEADER_SIZE as u16).to_le_bytes());
+            record[12..14].copy_from_slice(&major.to_le_bytes());
+            record[14..16].copy_from_slice(&minor.to_le_bytes());
+            record[16] = 0;
+            record[32] = 0;
+
+            let section_size = size_of::<firmware_volume::CommonSectionHeader>() + record.len();
+            let file_size = size_of::<firmware_volume::FfsFileHeader>() + section_size;
+            let file_offset =
+                size_of::<firmware_volume::FirmwareVolumeHeader>().next_multiple_of(8);
+            fv[file_offset..file_offset + 16]
+                .copy_from_slice(firmware_version::FILE_GUID.as_bytes());
+            fv[file_offset + 20..file_offset + 23].copy_from_slice(&size24(file_size));
+            let section_offset = file_offset + size_of::<firmware_volume::FfsFileHeader>();
+            fv[section_offset..section_offset + 3].copy_from_slice(&size24(section_size));
+            fv[section_offset + 3] = firmware_volume::SECTION_RAW;
+            fv[section_offset + size_of::<firmware_volume::CommonSectionHeader>()
+                ..file_offset + file_size]
+                .copy_from_slice(&record);
+        }
+
+        image.extend_from_slice(&fv);
+        image
+    }
+
+    #[test]
+    fn firmware_interface_compatibility() {
+        assert!(firmware_interface_is_compatible(1, 0));
+        assert!(firmware_interface_is_compatible(1, 1));
+        assert!(!firmware_interface_is_compatible(0, 0));
+        assert!(firmware_interface_is_compatible(2, 0));
+        assert!(firmware_interface_is_compatible(2, 1));
+        assert!(firmware_interface_is_compatible(1, u16::MAX));
+        assert!(firmware_interface_is_compatible(2, u16::MAX));
+        assert!(!firmware_interface_is_compatible(3, 0));
+        assert!(!firmware_interface_is_compatible(u16::MAX, 0));
+    }
+
+    #[test]
+    fn firmware_version_validation_policy() {
+        assert!(check_firmware_version(&firmware_image(Some((1, 0))), false).is_ok());
+        assert!(check_firmware_version(&firmware_image(Some((2, 0))), false).is_ok());
+        assert!(check_firmware_version(&firmware_image(Some((2, 1))), false).is_ok());
+
+        let incompatible = firmware_image(Some((3, 0)));
+        assert!(matches!(
+            check_firmware_version(&incompatible, false),
+            Err(Error::IncompatibleFirmwareVersion {
+                actual_major: 3,
+                actual_minor: 0,
+                minimum_major: 1,
+                maximum_major: 2,
+                minimum_minor: 0,
+            })
+        ));
+        assert!(check_firmware_version(&incompatible, true).is_ok());
+
+        let mut malformed = firmware_image(Some((1, 0)));
+        let signature_offset = FIRMWARE_VOLUME_OFFSET
+            + size_of::<firmware_volume::FirmwareVolumeHeader>().next_multiple_of(8)
+            + size_of::<firmware_volume::FfsFileHeader>()
+            + size_of::<firmware_volume::CommonSectionHeader>();
+        malformed[signature_offset] = 0;
+        assert!(matches!(
+            check_firmware_version(&malformed, false),
+            Err(Error::FirmwareVersion(
+                super::firmware_version::Error::InvalidSignature
+            ))
+        ));
+        assert!(check_firmware_version(&malformed, true).is_ok());
+
+        let missing = firmware_image(None);
+        assert!(check_firmware_version(&missing, false).is_ok());
+        assert!(check_firmware_version(&missing, true).is_ok());
+    }
+
+    #[test]
+    #[cfg(guest_arch = "aarch64")]
+    fn firmware_version_validation_in_split_layout() {
+        for (interface, compatible) in [(None, true), (Some((1, 0)), true), (Some((3, 0)), false)] {
+            let mut image = firmware_image(None);
+            image.resize(0x200000, 0xff);
+            image[0x1000 + 32..0x1000 + 40].copy_from_slice(&0x1ff000_u64.to_le_bytes());
+            image.extend_from_slice(&firmware_image(interface)[0x1000..]);
+            let result = check_firmware_version(&image, false);
+            if compatible {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::IncompatibleFirmwareVersion { .. })
+                ));
+            }
+            assert!(check_firmware_version(&image, true).is_ok());
+        }
     }
 }
