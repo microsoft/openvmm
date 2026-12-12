@@ -4,22 +4,16 @@
 //! The NVX time ABI on KVM.
 //!
 //! Active only for partitions built with
-//! [`ProtoPartitionConfig::time_abi`](virt::ProtoPartitionConfig::time_abi).
-//! It meets the time ABI's backend obligations with these KVM mechanisms:
+//! [`ProtoPartitionConfig::time_abi`](virt::ProtoPartitionConfig::time_abi),
+//! which have a CPU profile too: [`super::cpu_profile`] programs the CPUID,
+//! the identity leaves included, and pins the profile's MSRs. It meets the
+//! time ABI's backend obligations with these KVM mechanisms:
 //!
-//! - **CPUID and the CPU profile.** The partition's CPUID is the CPU
-//!   profile's complete effective CPUID, programmed verbatim with
-//!   `KVM_SET_CPUID2` (each vCPU gets its own APIC identity), so no KVM leaf
-//!   remains and the guest sees the Hyper-V frequency identity instead of
-//!   KVM's signature. Without a KVM signature the guest has no KVM
+//! - **Identity.** The CPUID has no KVM signature, so the guest has no KVM
 //!   paravirtual feature, and `KVM_CAP_ENFORCE_PV_FEATURE_CPUID` makes their
-//!   MSRs (kvmclock and the others) raise #GP. Every vCPU presents the
-//!   profile's `IA32_ARCH_CAPABILITIES` in the bits the profile pins, and
-//!   KVM's own value in the others. KVM's supported CPUID and
-//!   `IA32_ARCH_CAPABILITIES` feature MSR form the surface for the profile's
-//!   support check. The partition capabilities come from the CPUID with the
-//!   hypervisor range masked, so the partition does not model Hyper-V
-//!   (`hv1`).
+//!   MSRs (kvmclock and the others) raise #GP. The partition capabilities
+//!   come from the CPUID with the hypervisor range masked, so the partition
+//!   does not model Hyper-V (`hv1`).
 //! - **Identity MSRs.** An MSR filter denies `0x40000000..=0x400001ff`,
 //!   `IA32_TSC_ADJUST`, `IA32_TSC_DEADLINE`, and the legacy P6 L2-cache MSRs,
 //!   and `KVM_MSR_EXIT_REASON_FILTER` delivers every guest access to OpenVMM:
@@ -28,20 +22,8 @@
 //!   and would read `IA32_TSC_DEADLINE` as 0 and ignore writes; KVM serves
 //!   reads of `MSR_IA32_BBL_CR_CTL3`, and OpenVMM stubs the other L2-cache
 //!   MSRs for the PCAT BIOS). KVM checks the filter before its in-kernel
-//!   Hyper-V MSRs, so those never see a guest access. Under an AMD CPU
-//!   profile, the filter also denies HWCR and DE_CFG, which OpenVMM serves
-//!   with the time ABI's fixed values
-//!   ([`AMD_CONFIG_MSRS`](virt::time_abi::msr::AMD_CONFIG_MSRS)) instead of
-//!   KVM's own (HWCR reading 0), and AMD's legacy performance counters
-//!   ([`AMD_LEGACY_PMU_MSRS`]), which raise #GP: the CPU time bits give the
-//!   guest no PMU, but a KVM whose virtual PMU is on serves the counters to
-//!   any AMD guest whatever its CPUID says, and keeps their state in the
-//!   vCPU, which a snapshot does not hold. Under an Intel CPU profile, the
-//!   filter denies HWCR too, and OpenVMM raises #GP, as an Intel CPU does:
-//!   KVM would otherwise accept the guest's writes of HWCR's `McStatusWrEn`
-//!   and `TscFreqSel` bits and read them back, although no element of the
-//!   saved state holds them. KVM does not know DE_CFG on an Intel host, so an
-//!   access to it exits as one to an unknown MSR, which raises #GP as well.
+//!   Hyper-V MSRs, so those never see a guest access. The same filter denies
+//!   the MSRs that the CPU profile pins.
 //! - **Invariant TSC.** With `"Hv#1"` and `AccessTscInvariantControls` in
 //!   CPUID, KVM (Linux 6.3 and later) hides the invariant-TSC bit of CPUID
 //!   `0x80000007` until its own copy of `HV_X64_MSR_TSC_INVARIANT_CONTROL` is
@@ -73,13 +55,9 @@
 
 use super::KvmPartitionInner;
 use crate::KvmError;
-use cpu_profile::CpuProfile;
-use cpu_profile::CpuVendor;
 use parking_lot::Mutex;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use virt::CpuidLeaf;
-use virt::CpuidLeafSet;
 use virt::VpIndex;
 use virt::time_abi::BackendPreflight;
 use virt::time_abi::HostTimeSample;
@@ -93,24 +71,14 @@ use virt::time_abi::TscAnchor;
 use virt::time_abi::TscSetReport;
 use virt::time_abi::TscSyncMethod;
 use virt::time_abi::host::sample_host_time;
-use virt::time_abi::msr::AMD_CONFIG_MSRS;
 use virt::time_abi::msr::IDENTITY_MSR_RANGE;
-use virt::time_abi::msr::MSR_AMD_HWCR;
 use virt::time_abi::msr::MSR_TSC_INVARIANT_CONTROL;
-use virt::time_abi::msr::amd_config_msr_read;
-use virt::time_abi::msr::amd_config_msr_write;
 use virt::time_abi::publish::NativeRateBasis;
 use virt::time_abi::rate::LAPIC_HZ_KVM;
-use virt::time_abi::surface::SupportedCpuSurface;
-use virt::time_abi::surface::SupportedMsrValue;
 use virt::time_abi::tsc::GuestTscOffset;
 use virt::time_abi::tsc::HostTscBracket;
 use virt::time_abi::tsc::pair_host_sample;
 use virt::x86::MsrError;
-use x86defs::cpuid::CpuidFunction;
-
-/// `IA32_ARCH_CAPABILITIES`, which the CPU profile pins.
-pub(crate) const MSR_IA32_ARCH_CAPABILITIES: u32 = 0x10a;
 
 /// `IA32_TSC_ADJUST`, which the time ABI hides.
 const MSR_IA32_TSC_ADJUST: u32 = 0x3b;
@@ -138,22 +106,6 @@ fn is_hidden_msr(msr: u32) -> bool {
             .any(|range| range.contains(&msr))
 }
 
-/// AMD's legacy performance counters, which a time ABI partition with an AMD
-/// CPU profile hides: `PerfEvtSel0` through `PerfEvtSel3`
-/// (`0xc0010000..=0xc0010003`) and `PerfCtr0` through `PerfCtr3`
-/// (`0xc0010004..=0xc0010007`).
-///
-/// A guest has no PMU: the CPU time bits clear CPUID leaf `0xa`, and the
-/// profiles clear `PerfCtrExtCore`. A KVM whose virtual PMU is on, as on a
-/// bare-metal AMD host, still serves these four counters to every AMD guest,
-/// whatever its CPUID says, and keeps their values in the vCPU, where no
-/// element of the saved state reaches them, so a restore would drop a guest's
-/// programming. Where the virtual PMU is off, KVM reads them as 0 and ignores
-/// writes. They raise #GP instead, as an MSR that the guest's CPU lacks does;
-/// Linux finds no counter and uses its software events only.
-pub(crate) const AMD_LEGACY_PMU_MSRS: RangeInclusive<u32> =
-    x86defs::X86X_AMD_MSR_PERF_EVT_SEL0..=x86defs::X86X_AMD_MSR_PERF_CTR3;
-
 /// Pairing attempts before an anchor fails: an attempt only misses
 /// [`MAX_ANCHOR_PAIRING_NS`] when the thread is interrupted between the two
 /// TSC reads around the host sample.
@@ -175,35 +127,15 @@ pub(crate) fn identity_msr_filter() -> [kvm::MsrFilterRange; 7] {
     ]
 }
 
-/// Returns the MSR filter ranges of a time ABI partition whose CPU profile is
-/// of `vendor`: [`identity_msr_filter`], and for AMD also AMD's
-/// configuration MSRs ([`AMD_CONFIG_MSRS`]), which KVM would otherwise
-/// serve itself (HWCR reading 0, and DE_CFG reading what the VMM last set),
-/// and its legacy performance counters ([`AMD_LEGACY_PMU_MSRS`]). For Intel,
-/// which does not define HWCR, the filter also denies HWCR, which KVM would
-/// otherwise keep for the guest without saving it.
-pub(crate) fn time_abi_msr_filter(vendor: CpuVendor) -> Vec<kvm::MsrFilterRange> {
-    let mut ranges = identity_msr_filter().to_vec();
-    match vendor {
-        CpuVendor::Amd => {
-            ranges.extend(
-                AMD_CONFIG_MSRS
-                    .iter()
-                    .map(|&(msr, _)| kvm::MsrFilterRange::deny(msr..=msr)),
-            );
-            ranges.push(kvm::MsrFilterRange::deny(AMD_LEGACY_PMU_MSRS));
-        }
-        CpuVendor::Intel => ranges.push(kvm::MsrFilterRange::deny(MSR_AMD_HWCR..=MSR_AMD_HWCR)),
-    }
-    ranges
-}
-
 /// Routes the time ABI's MSRs to user space: user-space exits for unknown
-/// and filtered MSRs, and the [`time_abi_msr_filter`] of a CPU profile of
-/// `vendor` (every other MSR keeps its in-kernel handling).
+/// and filtered MSRs, and one MSR filter that denies the
+/// [`identity_msr_filter`] ranges and `profile`, the ranges of the MSRs that
+/// the CPU profile pins
+/// ([`profile_msr_filter`](super::cpu_profile::profile_msr_filter)). Every
+/// other MSR keeps its in-kernel handling.
 pub(crate) fn install_identity_msr_filter(
     vm: &kvm::Partition,
-    vendor: CpuVendor,
+    profile: &[kvm::MsrFilterRange],
 ) -> Result<(), TimeAbiError> {
     for (name, cap) in [
         (
@@ -220,87 +152,11 @@ pub(crate) fn install_identity_msr_filter(
     }
     vm.enable_msr_exits(kvm::KVM_MSR_EXIT_REASON_UNKNOWN | kvm::KVM_MSR_EXIT_REASON_FILTER)
         .map_err(|err| routing_error(format!("cannot enable user-space MSR exits: {err:#}")))?;
-    vm.set_msr_filter(true, &time_abi_msr_filter(vendor))
+    let mut ranges = identity_msr_filter().to_vec();
+    ranges.extend_from_slice(profile);
+    vm.set_msr_filter(true, &ranges)
         .map_err(|err| routing_error(format!("cannot install the MSR filter: {err:#}")))?;
     Ok(())
-}
-
-/// Returns the partition CPUID: the time ABI CPUID verbatim. It is the CPU
-/// profile's complete effective CPUID (the profile's leaves, OpenVMM's
-/// topology leaves and APIC mode, and the identity and explicit zero leaves),
-/// so neither KVM's supported CPUID nor any other source adds a leaf or a
-/// bit. `bind` sets each vCPU's own APIC identity in the per-VP fields.
-pub(crate) fn partition_cpuid(time_abi: &CpuidLeafSet) -> CpuidLeafSet {
-    CpuidLeafSet::new(time_abi.leaves().to_vec())
-}
-
-/// Returns the CPU surface KVM supports on this host, for the CPU profile's
-/// support check (`E_PROFILE_UNSUPPORTED`): `supported` is
-/// `KVM_GET_SUPPORTED_CPUID` as the partition queries it (without permission
-/// for dynamically enabled XSAVE features), the physical address width is
-/// the one it reports, and `arch_capabilities` is KVM's
-/// `IA32_ARCH_CAPABILITIES` feature MSR, any bit of which the VMM may present
-/// clear. AMD's PSFD is cleared where KVM advertises it without the
-/// SPEC_CTRL access that a guest needs to use it (see `strip_psfd_leaf`), so
-/// a profile that sets it fails the check instead of losing it silently.
-pub(crate) fn supported_surface(
-    supported: &[kvm::kvm_cpuid_entry2],
-    arch_capabilities: u64,
-) -> SupportedCpuSurface {
-    let mut cpuid = cpuid_leaves(supported);
-    if let Some(psfd_fixup) = super::strip_psfd_leaf(&CpuidLeafSet::new(cpuid.clone())) {
-        for leaf in cpuid
-            .iter_mut()
-            .filter(|leaf| leaf.function == psfd_fixup.function)
-        {
-            psfd_fixup.apply(&mut leaf.result);
-        }
-    }
-    let physical_address_width = cpuid
-        .iter()
-        .find(|leaf| leaf.function == CpuidFunction::ExtendedAddressSpaceSizes.0)
-        .map_or(0, |leaf| leaf.result[0] as u8);
-    SupportedCpuSurface {
-        cpuid,
-        physical_address_width,
-        msrs: vec![SupportedMsrValue {
-            index: MSR_IA32_ARCH_CAPABILITIES,
-            supported: arch_capabilities,
-            controllable: !0,
-        }],
-    }
-}
-
-/// Returns the `IA32_ARCH_CAPABILITIES` value that every vCPU presents under
-/// `profile`: the profile's pinned bits, and KVM's own value (`supported`) in
-/// the bits it leaves to the backend. `None` when the profile pins no value
-/// or its CPUID (`cpuid`) does not enumerate the MSR, which then raises #GP
-/// and keeps KVM's default.
-pub(crate) fn profile_arch_capabilities(
-    profile: &CpuProfile,
-    supported: u64,
-    cpuid: &CpuidLeafSet,
-) -> Option<u64> {
-    let (value, mask) = profile.msr(MSR_IA32_ARCH_CAPABILITIES)?;
-    let leaf7_edx = cpuid.result(CpuidFunction::ExtendedFeatures.0, 0, &[0; 4])[3];
-    let enumerated =
-        x86defs::cpuid::ExtendedFeatureSubleaf0Edx::from(leaf7_edx).arch_capabilities();
-    enumerated.then_some((value & mask) | (supported & !mask))
-}
-
-/// Converts the KVM CPUID entries programmed for a VP to CPUID leaves.
-pub(crate) fn cpuid_leaves(entries: &[kvm::kvm_cpuid_entry2]) -> Vec<CpuidLeaf> {
-    entries
-        .iter()
-        .map(|entry| {
-            let leaf = CpuidLeaf::new(entry.function, [entry.eax, entry.ebx, entry.ecx, entry.edx]);
-            if entry.flags & kvm::KVM_CPUID_FLAG_SIGNIFCANT_INDEX != 0 {
-                leaf.indexed(entry.index)
-            } else {
-                leaf
-            }
-        })
-        .collect()
 }
 
 fn routing_error(message: impl Into<String>) -> TimeAbiError {
@@ -395,31 +251,16 @@ pub(crate) struct KvmTimeAbi {
     /// Hyper-V emulation), in which case KVM does not hide invariant TSC
     /// either.
     kvm_invariant_control: Option<Mutex<u64>>,
-    /// The CPU surface KVM supports, taken when the partition was created.
-    surface: SupportedCpuSurface,
-    /// The `IA32_ARCH_CAPABILITIES` value of every vCPU, from the CPU
-    /// profile ([`profile_arch_capabilities`]).
-    arch_capabilities: Option<u64>,
-    /// Whether the CPU profile is AMD's, so that OpenVMM serves AMD's
-    /// configuration MSRs, which [`time_abi_msr_filter`] routes to it, and
-    /// raises #GP for AMD's legacy performance counters, which it routes
-    /// there too. Under another vendor's, HWCR raises #GP instead.
-    amd_config_msrs: bool,
 }
 
 impl KvmTimeAbi {
     /// Sets up the vCPUs of a new partition for the time ABI: KVM's
     /// paravirtual MSRs raise #GP, and KVM's copy of
-    /// `HV_X64_MSR_TSC_INVARIANT_CONTROL` is probed. `surface`,
-    /// `arch_capabilities`, and `vendor` come from the partition's CPU
-    /// profile.
+    /// `HV_X64_MSR_TSC_INVARIANT_CONTROL` is probed.
     pub(crate) fn new(
         vm: &kvm::Partition,
         vcpus: &[u32],
         msrs: Arc<TimeAbiMsrs>,
-        surface: SupportedCpuSurface,
-        arch_capabilities: Option<u64>,
-        vendor: CpuVendor,
     ) -> Result<Self, TimeAbiError> {
         for &vcpu in vcpus {
             vm.vp(vcpu)
@@ -451,56 +292,15 @@ impl KvmTimeAbi {
         Ok(Self {
             msrs,
             kvm_invariant_control,
-            surface,
-            arch_capabilities,
-            amd_config_msrs: vendor == CpuVendor::Amd,
         })
-    }
-
-    /// Presents the CPU profile's `IA32_ARCH_CAPABILITIES` on `vp`, with a
-    /// host-initiated write after its CPUID is set: KVM accepts the MSR only
-    /// for a vCPU whose CPUID enumerates it, and keeps the value across
-    /// resets.
-    pub(crate) fn set_arch_capabilities(
-        &self,
-        vp: &kvm::Processor<'_>,
-    ) -> Result<(), TimeAbiError> {
-        let Some(value) = self.arch_capabilities else {
-            return Ok(());
-        };
-        vp.set_msrs(&[(MSR_IA32_ARCH_CAPABILITIES, value)])
-            .map_err(|err| {
-                TimeAbiError::new(
-                    TimeAbiCode::ProfileUnsupported,
-                    format!(
-                        "KVM cannot present the CPU profile's IA32_ARCH_CAPABILITIES {value:#x}: \
-                         {err:#}"
-                    ),
-                )
-            })
-    }
-
-    /// Whether a guest access to `msr` raises #GP: an MSR that every time ABI
-    /// partition hides ([`is_hidden_msr`]), AMD's legacy performance counters
-    /// under an AMD CPU profile, or HWCR under another vendor's, whose CPU
-    /// does not define it.
-    fn hides_msr(&self, msr: u32) -> bool {
-        is_hidden_msr(msr)
-            || (self.amd_config_msrs && AMD_LEGACY_PMU_MSRS.contains(&msr))
-            || (!self.amd_config_msrs && msr == MSR_AMD_HWCR)
     }
 
     /// Handles a guest read of `msr` that exited to user space. `None` means
     /// the MSR is not the time ABI's.
     pub(crate) fn read_msr(&self, vp: VpIndex, msr: u32) -> Option<Result<u64, MsrError>> {
-        if self.hides_msr(msr) {
+        if is_hidden_msr(msr) {
             tracelimit::info_ratelimited!(vp = vp.index(), msr, "hidden MSR read raises #GP");
             return Some(Err(MsrError::InvalidAccess));
-        }
-        if self.amd_config_msrs
-            && let Some(value) = amd_config_msr_read(msr)
-        {
-            return Some(Ok(value));
         }
         self.msrs.read(vp, msr)
     }
@@ -517,7 +317,7 @@ impl KvmTimeAbi {
         msr: u32,
         value: u64,
     ) -> Option<Result<(), MsrError>> {
-        if self.hides_msr(msr) {
+        if is_hidden_msr(msr) {
             tracelimit::info_ratelimited!(
                 vp = vp.index(),
                 msr,
@@ -525,11 +325,6 @@ impl KvmTimeAbi {
                 "hidden MSR write raises #GP"
             );
             return Some(Err(MsrError::InvalidAccess));
-        }
-        if self.amd_config_msrs
-            && let Some(result) = amd_config_msr_write(msr, value)
-        {
-            return Some(result);
         }
         self.msrs.write(vp, msr, value)
     }
@@ -674,17 +469,6 @@ impl TimeAbiBackend for KvmPartitionInner {
         })
     }
 
-    fn effective_cpuid(&self) -> Result<Vec<CpuidLeaf>, TimeAbiError> {
-        Ok(cpuid_leaves(&self.bsp_cpuid))
-    }
-
-    fn supported_cpu_surface(&self) -> Result<Option<SupportedCpuSurface>, TimeAbiError> {
-        Ok(self
-            .time_abi
-            .as_ref()
-            .map(|time_abi| time_abi.surface.clone()))
-    }
-
     fn capture_anchor(&self) -> Result<TscAnchor, TimeAbiError> {
         let tsc_hz = self.native_tsc_hz()?;
         // With every VP stopped, VP 0's TSC is the host TSC plus its offset
@@ -815,15 +599,13 @@ pub(crate) fn check_capabilities(caps: &virt::PartitionCapabilities) -> Result<(
 mod tests {
     use super::*;
     use virt::time_abi::DeclaredRates;
-    use virt::time_abi::identity::HYPERVISOR_CPUID_RANGE;
-    use virt::time_abi::identity::time_abi_cpuid;
     use virt::time_abi::msr::MSR_APIC_FREQUENCY;
     use virt::time_abi::msr::MSR_TSC_FREQUENCY;
     use virt::time_abi::msr::MSR_VP_INDEX;
 
     #[test]
     fn filter_denies_exactly_the_owned_msrs() {
-        let identity = [
+        let owned = [
             (0x4000_0000, 0x4000_01ff),
             (0x3b, 0x3b),
             (0x6e0, 0x6e0),
@@ -832,24 +614,13 @@ mod tests {
             (0x118, 0x11b),
             (0x11e, 0x11e),
         ];
-        let amd = [
-            (0xc001_0015, 0xc001_0015),
-            (0xc001_1029, 0xc001_1029),
-            (0xc001_0000, 0xc001_0007),
-        ];
-        for (vendor, owned) in [
-            // HWCR is the first of AMD's ranges.
-            (CpuVendor::Intel, [identity.as_slice(), &amd[..1]].concat()),
-            (CpuVendor::Amd, [identity.as_slice(), &amd].concat()),
-        ] {
-            let filter = time_abi_msr_filter(vendor);
-            assert_eq!(filter.len(), owned.len(), "{vendor}");
-            for (range, (first, last)) in filter.iter().zip(owned) {
-                assert_eq!(range.base, first, "{vendor}");
-                assert_eq!(range.base + range.nmsrs - 1, last, "{vendor}");
-                assert!(range.read && range.write, "{vendor}");
-                assert!(range.bitmap.iter().all(|&byte| byte == 0), "{vendor}");
-            }
+        let filter = identity_msr_filter();
+        assert_eq!(filter.len(), owned.len());
+        for (range, (first, last)) in filter.iter().zip(owned) {
+            assert_eq!(range.base, first);
+            assert_eq!(range.base + range.nmsrs - 1, last);
+            assert!(range.read && range.write);
+            assert!(range.bitmap.iter().all(|&byte| byte == 0));
         }
     }
 
@@ -857,213 +628,6 @@ mod tests {
     fn legacy_l2_cache_msrs_are_the_legacy_stubs() {
         let hidden: Vec<u32> = LEGACY_L2_CACHE_MSRS.into_iter().flatten().collect();
         assert_eq!(hidden, super::super::MYSTERY_MSRS);
-    }
-
-    fn kvm_entry(function: u32, index: Option<u32>, result: [u32; 4]) -> kvm::kvm_cpuid_entry2 {
-        kvm::kvm_cpuid_entry2 {
-            function,
-            index: index.unwrap_or(0),
-            flags: if index.is_some() {
-                kvm::KVM_CPUID_FLAG_SIGNIFCANT_INDEX
-            } else {
-                0
-            },
-            eax: result[0],
-            ebx: result[1],
-            ecx: result[2],
-            edx: result[3],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn supported_surface_is_kvms_cpuid_width_and_arch_capabilities() {
-        let supported = [
-            kvm_entry(0, None, [0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
-            kvm_entry(7, Some(0), [0, 0xd19f_4fbb, 0, 0xbc00_0400]),
-            // A 46-bit physical address width.
-            kvm_entry(0x8000_0008, None, [0x302e, 0, 0, 0]),
-        ];
-        let surface = supported_surface(&supported, 0x4000_0000_0c00_00eb);
-        let leaves: Vec<_> = surface
-            .cpuid
-            .iter()
-            .map(|leaf| (leaf.function, leaf.index, leaf.result))
-            .collect();
-        assert_eq!(
-            leaves,
-            [
-                (0, None, [0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
-                (7, Some(0), [0, 0xd19f_4fbb, 0, 0xbc00_0400]),
-                (0x8000_0008, None, [0x302e, 0, 0, 0]),
-            ]
-        );
-        assert_eq!(surface.physical_address_width, 46);
-        let msrs: Vec<_> = surface
-            .msrs
-            .iter()
-            .map(|msr| (msr.index, msr.supported, msr.controllable))
-            .collect();
-        assert_eq!(msrs, [(0x10a, 0x4000_0000_0c00_00eb, !0)]);
-    }
-
-    #[test]
-    fn supported_surface_clears_psfd_without_spec_ctrl() {
-        // AMD's PSFD (0x80000008 EBX[28]) without IBRS, STIBP, or SSBD: KVM
-        // would not let the guest write SPEC_CTRL to use it.
-        let psfd = 1 << 28;
-        let lone = [kvm_entry(0x8000_0008, None, [0x30, psfd, 0, 0])];
-        assert_eq!(supported_surface(&lone, 0).cpuid[0].result[1], 0);
-        // With SSBD (bit 24), SPEC_CTRL is the guest's, and PSFD stays.
-        let ssbd = 1 << 24;
-        let with_ssbd = [kvm_entry(0x8000_0008, None, [0x30, psfd | ssbd, 0, 0])];
-        assert_eq!(
-            supported_surface(&with_ssbd, 0).cpuid[0].result[1],
-            psfd | ssbd
-        );
-    }
-
-    #[test]
-    fn arch_capabilities_follow_the_profile() {
-        // KVM 7.0 on a Skylake-SP host presents ITS_NO (bit 62), RFDS_NO
-        // (27), SKIP_L1DFL_VMENTRY (3), and IF_PSCHANGE_MC_NO (6).
-        let supported = (1 << 62) | (1 << 27) | (1 << 3) | (1 << 6);
-        let enumerated = CpuidLeafSet::new(vec![CpuidLeaf::new(7, [0, 0, 0, 1 << 29]).indexed(0)]);
-        // The Skylake profile pins its whole mask clear, ITS_NO included;
-        // outside it, KVM's own value stays.
-        let skylake = cpu_profile::pinned("intel.skylake-sp.v1").unwrap();
-        assert_eq!(
-            profile_arch_capabilities(skylake, supported, &enumerated),
-            Some(1 << 6)
-        );
-        // The Ice Lake profile pins RDCL_NO, MDS_NO, TAA_NO, and RFDS_NO set.
-        let icelake = cpu_profile::pinned("intel.icelake-sp.v1").unwrap();
-        assert_eq!(
-            profile_arch_capabilities(icelake, supported, &enumerated),
-            Some(0x0800_0121 | (1 << 6))
-        );
-        // Without the CPUID enumeration the guest's reads raise #GP, and KVM
-        // would refuse the write: nothing is presented.
-        assert_eq!(
-            profile_arch_capabilities(skylake, supported, &CpuidLeafSet::new(Vec::new())),
-            None
-        );
-    }
-
-    fn kvm_like_base() -> Vec<CpuidLeaf> {
-        vec![
-            CpuidLeaf::new(0, [0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
-            CpuidLeaf::new(
-                1,
-                [
-                    0x0005_0654,
-                    0x0010_0800,
-                    0xfffa_3203 | (1 << 24),
-                    0x0f8b_fbff,
-                ],
-            ),
-            CpuidLeaf::new(6, [0x4, 0, 0, 0]),
-            CpuidLeaf::new(7, [0, 0xd19f_4fbb | (1 << 1), 0, 0]).indexed(0),
-            CpuidLeaf::new(0xa, [0x0740_4f04, 0, 0, 0x603]),
-            CpuidLeaf::new(0x15, [2, 0xd4, 0x017d_7840, 0]),
-            // KVM's signature and features, and a stray leaf at another
-            // hypervisor base.
-            CpuidLeaf::new(0x4000_0000, [0x4000_0001, 0x4b4d_564b, 0x564b_4d56, 0x4d]),
-            CpuidLeaf::new(0x4000_0001, [0x0100_8efb, 0, 0, 0]),
-            CpuidLeaf::new(0x4000_0100, [0x4000_0101, 0x4b4d_564b, 0x564b_4d56, 0x4d]),
-            CpuidLeaf::new(0x8000_0000, [0x8000_0008, 0, 0, 0]),
-            CpuidLeaf::new(0x8000_0001, [0, 0, 0x121, 0x2c10_0800]),
-            CpuidLeaf::new(0x8000_0007, [0, 0, 0, 0x100]),
-        ]
-    }
-
-    /// An effective CPUID shaped like a CPU profile's: the CPU's leaves
-    /// without a hypervisor leaf, and the time ABI's identity, zero, and time
-    /// leaves.
-    fn effective_like(vp_count: u32) -> CpuidLeafSet {
-        let mut leaves: Vec<_> = kvm_like_base()
-            .into_iter()
-            .filter(|leaf| !HYPERVISOR_CPUID_RANGE.contains(&leaf.function))
-            .collect();
-        leaves.extend(time_abi_cpuid(vp_count, true).leaves().iter().copied());
-        CpuidLeafSet::new(leaves)
-    }
-
-    #[test]
-    fn partition_cpuid_is_the_time_abi_cpuid_verbatim() {
-        let time_abi = effective_like(4);
-        let cpuid = partition_cpuid(&time_abi);
-        let leaves = |set: &CpuidLeafSet| -> Vec<_> {
-            set.leaves()
-                .iter()
-                .map(|leaf| (leaf.function, leaf.index, leaf.result, leaf.mask))
-                .collect()
-        };
-        assert_eq!(leaves(&cpuid), leaves(&time_abi));
-        let mut lookup = |leaf, subleaf| cpuid.result(leaf, subleaf, &[0; 4]);
-        virt::time_abi::identity::check_identity(&mut lookup, 4).unwrap();
-        virt::time_abi::identity::check_time_bits(&mut lookup, true).unwrap();
-        // No KVM signature at any base, and a leaf the table does not list
-        // reads zero.
-        assert_eq!(cpuid.result(0x4000_0100, 0, &[0; 4]), [0; 4]);
-        assert_eq!(cpuid.result(0x8000_001f, 0, &[0; 4]), [0; 4]);
-    }
-
-    #[test]
-    fn capabilities_of_the_partition_cpuid_exclude_hv1() {
-        let topology = vm_topology::processor::TopologyBuilder::new_x86()
-            .build(2)
-            .unwrap();
-        let cpuid = partition_cpuid(&effective_like(2));
-        let mut lookup = |leaf, subleaf| {
-            let mut result = cpuid.result(leaf, subleaf, &[0; 4]);
-            if leaf == 1 {
-                // Match the topology's APIC mode and drop XSAVE, which the
-                // fake CPUID does not describe.
-                result[2] &= !((1 << 21) | (1 << 26) | (1 << 27));
-                if topology.apic_mode() != vm_topology::processor::x86::ApicMode::XApic {
-                    result[2] |= 1 << 21;
-                }
-            }
-            result
-        };
-        let caps = virt::PartitionCapabilities::from_cpuid(
-            &topology,
-            &mut virt::time_abi::identity::capabilities_cpuid(&mut lookup),
-        )
-        .unwrap();
-        check_capabilities(&caps).unwrap();
-        let unmasked = virt::PartitionCapabilities::from_cpuid(&topology, &mut lookup).unwrap();
-        assert!(check_capabilities(&unmasked).is_err());
-    }
-
-    #[test]
-    fn cpuid_leaves_keep_significant_indices() {
-        let entries = [
-            kvm::kvm_cpuid_entry2 {
-                function: 7,
-                index: 0,
-                flags: kvm::KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
-                ebx: 0x1234,
-                ..Default::default()
-            },
-            kvm::kvm_cpuid_entry2 {
-                function: 0x4000_0001,
-                index: 0,
-                flags: 0,
-                eax: 0x3123_7648,
-                ..Default::default()
-            },
-        ];
-        let leaves = cpuid_leaves(&entries);
-        assert_eq!(
-            (leaves[0].function, leaves[0].index, leaves[0].result),
-            (7, Some(0), [0, 0x1234, 0, 0])
-        );
-        assert_eq!(
-            (leaves[1].function, leaves[1].index, leaves[1].result),
-            (0x4000_0001, None, [0x3123_7648, 0, 0, 0])
-        );
     }
 
     #[test]
@@ -1244,13 +808,10 @@ mod tests {
         assert!(error.message.contains("VP 3: 0x9"), "{}", error.message);
     }
 
-    fn time_abi(msrs: Arc<TimeAbiMsrs>, vendor: CpuVendor) -> KvmTimeAbi {
+    fn time_abi(msrs: Arc<TimeAbiMsrs>) -> KvmTimeAbi {
         KvmTimeAbi {
             msrs,
             kvm_invariant_control: None,
-            surface: SupportedCpuSurface::default(),
-            arch_capabilities: None,
-            amd_config_msrs: vendor == CpuVendor::Amd,
         }
     }
 
@@ -1270,7 +831,7 @@ mod tests {
             apic_hz: LAPIC_HZ_KVM,
         })
         .unwrap();
-        let time_abi = time_abi(msrs.clone(), CpuVendor::Intel);
+        let time_abi = time_abi(msrs.clone());
         let vp = VpIndex::new(2);
         let read = |msr| outcome(time_abi.read_msr(vp, msr));
         let write = |msr, value| outcome(time_abi.write_msr(vp, msr, value));
@@ -1297,10 +858,10 @@ mod tests {
             assert_eq!(read(msr), Some(Err(())), "{msr:#x}");
             assert_eq!(write(msr, 0), Some(Err(())), "{msr:#x}");
         }
-        // Other unknown MSRs keep their existing handling, and so do AMD's
-        // DE_CFG and legacy performance counters under an Intel profile, which
-        // the filter does not route here. KVM does not know DE_CFG on an Intel
-        // host: its exit as an unknown MSR raises #GP.
+        // Other unknown MSRs keep their existing handling, and the time ABI
+        // leaves AMD's DE_CFG and legacy performance counters to the CPU
+        // profile. KVM does not know DE_CFG on an Intel host: its exit as an
+        // unknown MSR raises #GP.
         for msr in [
             0x87,
             0x8b,
@@ -1321,79 +882,15 @@ mod tests {
         assert_eq!(msrs.tsc_invariant_control(), 1);
         assert_eq!(read(MSR_TSC_INVARIANT_CONTROL), Some(Ok(1)));
     }
-
-    /// Under an Intel profile, HWCR, which an Intel CPU does not define,
-    /// raises #GP: KVM would otherwise keep what the guest writes to it,
-    /// which no element of the saved state holds.
-    #[test]
-    fn msr_exits_reject_hwcr_under_an_intel_profile() {
-        let time_abi = time_abi(Arc::new(TimeAbiMsrs::new()), CpuVendor::Intel);
-        let vp = VpIndex::new(0);
-        assert_eq!(outcome(time_abi.read_msr(vp, MSR_AMD_HWCR)), Some(Err(())));
-        for value in [0, 1 << 24, 1 << 24 | 1 << 18, u64::MAX] {
-            assert_eq!(
-                outcome(time_abi.write_msr(vp, MSR_AMD_HWCR, value)),
-                Some(Err(())),
-                "{value:#x}"
-            );
-        }
-    }
-
-    /// Under an AMD profile, the filter routes HWCR and DE_CFG to OpenVMM,
-    /// which serves the time ABI's fixed values.
-    #[test]
-    fn msr_exits_serve_amd_config_msrs_under_an_amd_profile() {
-        let time_abi = time_abi(Arc::new(TimeAbiMsrs::new()), CpuVendor::Amd);
-        let vp = VpIndex::new(1);
-        let read = |msr| outcome(time_abi.read_msr(vp, msr));
-        let write = |msr, value| outcome(time_abi.write_msr(vp, msr, value));
-        assert_eq!(read(0xc001_0015), Some(Ok(1 << 24)));
-        assert_eq!(read(0xc001_1029), Some(Ok(1 << 1)));
-        assert_eq!(write(0xc001_0015, 1 << 24), Some(Ok(())));
-        assert_eq!(write(0xc001_0015, 1 << 24 | 1 << 30), Some(Err(())));
-        assert_eq!(write(0xc001_1029, 0), Some(Err(())));
-        assert_eq!(read(MSR_VP_INDEX), Some(Ok(1)));
-        assert_eq!(read(MSR_IA32_TSC_ADJUST), Some(Err(())));
-        assert_eq!(read(0xc001_0010), None);
-    }
-
-    /// Under an AMD profile, the filter routes AMD's legacy performance
-    /// counters to OpenVMM, which raises #GP, and nothing around them.
-    #[test]
-    fn msr_exits_hide_the_legacy_pmu_under_an_amd_profile() {
-        let time_abi = time_abi(Arc::new(TimeAbiMsrs::new()), CpuVendor::Amd);
-        let vp = VpIndex::new(0);
-        let read = |msr| outcome(time_abi.read_msr(vp, msr));
-        let write = |msr, value| outcome(time_abi.write_msr(vp, msr, value));
-        // PerfEvtSel0-3 and PerfCtr0-3, whatever a guest writes.
-        for msr in 0xc001_0000..=0xc001_0007 {
-            assert_eq!(read(msr), Some(Err(())), "{msr:#x}");
-            assert_eq!(write(msr, 0), Some(Err(())), "{msr:#x}");
-            assert_eq!(write(msr, 0x0053_0076), Some(Err(())), "{msr:#x}");
-        }
-        // The registers on both sides of them are not hidden: PERF_CTL0, the
-        // first of the extended core counters, and the system configuration.
-        for msr in [
-            0xbfff_ffff,
-            0xc000_ffff,
-            0xc001_0008,
-            0xc001_0010,
-            0xc001_0200,
-        ] {
-            assert_eq!(read(msr), None, "{msr:#x}");
-            assert_eq!(write(msr, 0), None, "{msr:#x}");
-        }
-    }
 }
 
 /// Tests against the host's KVM.
 #[cfg(test)]
 mod kvm_tests {
     use super::*;
-    use crate::arch::x86_64::test_guest::GuestRam;
-    use kvm::Exit;
+    use super::super::cpu_profile::profile_msr_filter;
+    use cpu_profile::CpuVendor;
     use test_with_tracing::test;
-    use virt::time_abi::msr::MSR_AMD_DE_CFG;
 
     fn partition(vp_count: u32) -> kvm::Partition {
         let kvm = kvm::Kvm::new().unwrap();
@@ -1408,200 +905,14 @@ mod kvm_tests {
     #[ignore = "requires /dev/kvm"]
     fn identity_msr_filter_installs() {
         let vm = partition(1);
-        install_identity_msr_filter(&vm, CpuVendor::Amd).unwrap();
-        install_identity_msr_filter(&vm, CpuVendor::Intel).unwrap();
+        for vendor in [CpuVendor::Amd, CpuVendor::Intel] {
+            install_identity_msr_filter(&vm, &profile_msr_filter(vendor)).unwrap();
+        }
         // Host-initiated accesses bypass the filter.
         let mut value = [0];
         vm.vp(0)
             .get_msrs(&[x86defs::X86X_MSR_TSC], &mut value)
             .unwrap();
-    }
-
-    const CODE_GPA: u64 = 0x1000;
-    const HANDLER_GPA: u64 = 0x2000;
-    /// The guest's data: the MSR that it accesses, the value that it writes,
-    /// and the value that its read returns.
-    const MSR_GPA: u64 = 0x3000;
-    const WRITE_GPA: u64 = 0x3008;
-    const READ_GPA: u64 = 0x3010;
-    /// The ports that the guest reports to: its #GP handler ran, its WRMSR
-    /// finished, with a fault or without one, and the guest is done.
-    const FAULT_PORT: u8 = 0x82;
-    const WROTE_PORT: u8 = 0x81;
-    const DONE_PORT: u8 = 0x80;
-    const GP_VECTOR: u64 = 13;
-    /// The bits of HWCR that KVM accepts: `McStatusWrEn` and `TscFreqSel`.
-    const HWCR_KVM_BITS: u64 = (1 << 18) | (1 << 24);
-
-    /// What a real-mode guest saw when it wrote a value to an MSR and read it.
-    struct MsrAccess {
-        /// What the guest reported, in order.
-        reports: Vec<u8>,
-        /// The accesses that exited to OpenVMM, writes as `true`.
-        exits: Vec<(bool, u32)>,
-        /// What its RDMSR returned: 0 if it faulted.
-        read: u64,
-        /// The MSR as KVM itself holds it, which no element of a VP's saved
-        /// state holds, or `None` if KVM does not know the MSR.
-        kvm_value: Option<u64>,
-    }
-
-    /// Runs a real-mode guest in a VM with the MSR filter and the MSR exit
-    /// handling of a time ABI partition of a CPU profile of `vendor`. The
-    /// guest writes `value` to `msr` and reads `msr`, and its #GP handler
-    /// skips the two-byte WRMSR or RDMSR that faulted.
-    fn access_msr(vendor: CpuVendor, msr: u32, value: u64) -> MsrAccess {
-        kvm::init();
-        let vm = partition(1);
-        install_identity_msr_filter(&vm, vendor).unwrap();
-        let time_abi = KvmTimeAbi::new(
-            &vm,
-            &[0],
-            Arc::new(TimeAbiMsrs::new()),
-            SupportedCpuSurface::default(),
-            None,
-            vendor,
-        )
-        .unwrap();
-
-        let ram = GuestRam::new(&vm, 0x10000);
-        ram.write(
-            GP_VECTOR * 4,
-            &[HANDLER_GPA as u8, (HANDLER_GPA >> 8) as u8, 0, 0],
-        );
-        ram.write(
-            CODE_GPA,
-            &[
-                0x66, 0x8b, 0x0e, 0x00, 0x30, // mov ecx, [MSR_GPA]
-                0x66, 0xa1, 0x08, 0x30, // mov eax, [WRITE_GPA]
-                0x66, 0x8b, 0x16, 0x0c, 0x30, // mov edx, [WRITE_GPA + 4]
-                0x0f, 0x30, // wrmsr
-                0xe6, WROTE_PORT, // out WROTE_PORT, al
-                0x66, 0x8b, 0x0e, 0x00, 0x30, // mov ecx, [MSR_GPA]
-                0x66, 0x31, 0xc0, // xor eax, eax
-                0x66, 0x31, 0xd2, // xor edx, edx
-                0x0f, 0x32, // rdmsr
-                0x66, 0xa3, 0x10, 0x30, // mov [READ_GPA], eax
-                0x66, 0x89, 0x16, 0x14, 0x30, // mov [READ_GPA + 4], edx
-                0xe6, DONE_PORT, // out DONE_PORT, al
-                0xeb, 0xfe, // jmp $
-            ],
-        );
-        ram.write(
-            HANDLER_GPA,
-            &[
-                0xe6, FAULT_PORT, // out FAULT_PORT, al
-                0x89, 0xe5, // mov bp, sp
-                0x83, 0x46, 0x00, 0x02, // add word [bp], 2
-                0xcf, // iret
-            ],
-        );
-        ram.write(MSR_GPA, &u64::from(msr).to_le_bytes());
-        ram.write(WRITE_GPA, &value.to_le_bytes());
-
-        let vp = vm.vp(0);
-        let mut sregs = vp.get_sregs().unwrap();
-        sregs.cs.selector = 0;
-        sregs.cs.base = 0;
-        vp.set_sregs(&sregs).unwrap();
-        vp.set_regs(&kvm::kvm_regs {
-            rip: CODE_GPA,
-            rsp: 0x8000,
-            rflags: 2,
-            ..Default::default()
-        })
-        .unwrap();
-
-        let mut reports = Vec::new();
-        let mut exits = Vec::new();
-        let mut runner = vp.runner();
-        while reports.last() != Some(&DONE_PORT) {
-            assert!(reports.len() < 16, "the guest runs away: {reports:x?}");
-            // As the VP's run loop handles the exits: an MSR that the time ABI
-            // does not handle is unrecognized, and raises #GP.
-            match runner.run().unwrap() {
-                Exit::IoOut { port, .. } => reports.push(port.try_into().unwrap()),
-                Exit::MsrRead { index, data, error } => {
-                    exits.push((false, index));
-                    match time_abi.read_msr(VpIndex::BSP, index) {
-                        Some(Ok(value)) => *data = value,
-                        _ => *error = 1,
-                    }
-                }
-                Exit::MsrWrite { index, data, error } => {
-                    exits.push((true, index));
-                    if !matches!(time_abi.write_msr(VpIndex::BSP, index, data), Some(Ok(()))) {
-                        *error = 1;
-                    }
-                }
-                exit => panic!("unexpected exit: {exit:?}"),
-            }
-        }
-        let mut held = [0];
-        let kvm_value = vp.get_msrs(&[msr], &mut held).ok().map(|()| held[0]);
-        MsrAccess {
-            reports,
-            exits,
-            read: ram.read_u64(READ_GPA),
-            kvm_value,
-        }
-    }
-
-    /// An Intel CPU does not define HWCR, so its access raises #GP, rather
-    /// than reach KVM, which keeps the McStatusWrEn and TscFreqSel bits that
-    /// the guest writes for it to read, although a save does not hold them.
-    #[test]
-    #[ignore = "requires /dev/kvm"]
-    fn hwcr_raises_gp_under_an_intel_profile() {
-        let access = access_msr(CpuVendor::Intel, MSR_AMD_HWCR, HWCR_KVM_BITS);
-        assert_eq!(
-            access.reports,
-            [FAULT_PORT, WROTE_PORT, FAULT_PORT, DONE_PORT]
-        );
-        assert_eq!(access.exits, [(true, MSR_AMD_HWCR), (false, MSR_AMD_HWCR)]);
-        assert_eq!(access.read, 0);
-        assert_eq!(access.kvm_value, Some(0), "KVM holds the guest's write");
-    }
-
-    /// DE_CFG is SVM's on KVM, so on an Intel host it is unknown to KVM, and
-    /// its access exits as one to an unknown MSR, which raises #GP.
-    #[test]
-    #[ignore = "requires /dev/kvm"]
-    fn de_cfg_raises_gp_under_an_intel_profile() {
-        let leaf = safe_intrinsics::cpuid(0, 0);
-        if [leaf.ebx, leaf.edx, leaf.ecx] != [0x756e_6547, 0x4965_6e69, 0x6c65_746e] {
-            tracing::info!("the host is not Intel's, so KVM serves DE_CFG itself");
-            return;
-        }
-        let access = access_msr(CpuVendor::Intel, MSR_AMD_DE_CFG, 1 << 1);
-        assert_eq!(
-            access.reports,
-            [FAULT_PORT, WROTE_PORT, FAULT_PORT, DONE_PORT]
-        );
-        assert_eq!(access.read, 0);
-    }
-
-    /// An AMD profile keeps the time ABI's fixed values, whatever KVM would
-    /// hold: a write of the value that a read returns changes nothing, and any
-    /// other value raises #GP.
-    #[test]
-    #[ignore = "requires /dev/kvm"]
-    fn amd_config_msrs_read_their_fixed_values_under_an_amd_profile() {
-        for (msr, fixed) in AMD_CONFIG_MSRS {
-            for (value, reports) in [
-                (fixed, vec![WROTE_PORT, DONE_PORT]),
-                (fixed ^ (1 << 18), vec![FAULT_PORT, WROTE_PORT, DONE_PORT]),
-            ] {
-                let access = access_msr(CpuVendor::Amd, msr, value);
-                assert_eq!(access.reports, reports, "{msr:#x} {value:#x}");
-                assert_eq!(
-                    access.exits,
-                    [(true, msr), (false, msr)],
-                    "{msr:#x} {value:#x}"
-                );
-                assert_eq!(access.read, fixed, "{msr:#x} {value:#x}");
-            }
-        }
     }
 
     #[test]
@@ -1662,15 +973,7 @@ mod kvm_tests {
     fn invariant_control_mirror_reaches_kvm() {
         let vm = partition(2);
         let msrs = Arc::new(TimeAbiMsrs::new());
-        let time_abi = KvmTimeAbi::new(
-            &vm,
-            &[0, 1],
-            msrs.clone(),
-            SupportedCpuSurface::default(),
-            None,
-            CpuVendor::Intel,
-        )
-        .unwrap();
+        let time_abi = KvmTimeAbi::new(&vm, &[0, 1], msrs.clone()).unwrap();
         if time_abi.kvm_invariant_control.is_none() {
             tracing::info!("KVM does not implement HV_X64_MSR_TSC_INVARIANT_CONTROL");
             return;
@@ -1692,50 +995,5 @@ mod kvm_tests {
             .get_msrs(&[MSR_TSC_INVARIANT_CONTROL], &mut value)
             .unwrap();
         assert_eq!(value[0], 0);
-    }
-
-    #[test]
-    #[ignore = "requires /dev/kvm"]
-    fn profile_arch_capabilities_reach_the_vcpu() {
-        let kvm = kvm::Kvm::new().unwrap();
-        let surface = supported_surface(
-            &kvm.supported_cpuid().unwrap(),
-            kvm.feature_msr(MSR_IA32_ARCH_CAPABILITIES).unwrap(),
-        );
-        assert!(surface.physical_address_width >= 36);
-        let supported = surface.msrs[0].supported;
-        tracing::info!(
-            supported = format_args!("{supported:#x}"),
-            "KVM's ARCH_CAPABILITIES"
-        );
-        let vm = partition(1);
-        // KVM accepts the MSR once the vCPU's CPUID enumerates it.
-        let enumerated = CpuidLeafSet::new(vec![CpuidLeaf::new(7, [0, 0, 0, 1 << 29]).indexed(0)]);
-        vm.vp(0)
-            .set_cpuid(&[kvm::kvm_cpuid_entry2 {
-                function: 7,
-                flags: kvm::KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
-                edx: 1 << 29,
-                ..Default::default()
-            }])
-            .unwrap();
-        let profile = cpu_profile::pinned("intel.skylake-sp.v1").unwrap();
-        let value = profile_arch_capabilities(profile, supported, &enumerated).unwrap();
-        let time_abi = KvmTimeAbi::new(
-            &vm,
-            &[0],
-            Arc::new(TimeAbiMsrs::new()),
-            surface,
-            Some(value),
-            profile.cpu_vendor(),
-        )
-        .unwrap();
-        time_abi.set_arch_capabilities(&vm.vp(0)).unwrap();
-        let mut read = [0];
-        vm.vp(0)
-            .get_msrs(&[MSR_IA32_ARCH_CAPABILITIES], &mut read)
-            .unwrap();
-        assert_eq!(read[0], value);
-        assert_eq!(read[0] & (1 << 62), 0, "ITS_NO is pinned clear");
     }
 }

@@ -2016,6 +2016,7 @@ mod mp_state_kvm_tests {
                     user_mode_memory_faults: false,
                     lazy_memory_registration: false,
                     time_abi: None,
+                    cpu_profile: None,
                 })
                 .unwrap()
                 .build(PartitionConfig {
@@ -2130,6 +2131,7 @@ mod nmi_shadow_kvm_tests {
                     user_mode_memory_faults: false,
                     lazy_memory_registration: false,
                     time_abi: None,
+                    cpu_profile: None,
                 })
                 .unwrap()
                 .build(PartitionConfig {

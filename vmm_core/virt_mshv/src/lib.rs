@@ -232,7 +232,7 @@ impl<'a> MshvProtoPartition<'a> {
             #[cfg(guest_arch = "x86_64")]
             isolation: arch::MshvProtoPartitionIsolation::None,
             #[cfg(guest_arch = "x86_64")]
-            time_abi_host: None,
+            cpu_profile_host: None,
             vmfd,
             vps,
             #[cfg(guest_arch = "aarch64")]
@@ -307,9 +307,9 @@ pub struct MshvProtoPartition<'a> {
     #[cfg(guest_arch = "x86_64")]
     isolation: arch::MshvProtoPartitionIsolation,
     /// The processor features the host partition offered, read when the
-    /// partition carries the time ABI.
+    /// partition has a CPU profile.
     #[cfg(guest_arch = "x86_64")]
-    time_abi_host: Option<cpu_profile::hv_banks::HvFeatures>,
+    cpu_profile_host: Option<cpu_profile::hv_banks::HvFeatures>,
     vmfd: VmFd,
     vps: Vec<MshvVpInner>,
     #[cfg(guest_arch = "aarch64")]
@@ -424,6 +424,10 @@ struct MshvPartitionInner {
     /// Whether the current partition reset scrubbed hypervisor-managed state.
     /// Published before per-VP reset requests are dispatched.
     reset_with_scrub: AtomicBool,
+    /// The CPU profile state, for a partition built with one.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    cpu_profile: Option<arch::cpu_profile::MshvCpuProfile>,
     /// The NVX time ABI state, for a partition built with it.
     #[cfg(guest_arch = "x86_64")]
     time_abi: Option<arch::time_abi::MshvTimeAbi>,
@@ -558,6 +562,8 @@ impl virt::ResetPartition for MshvPartition {
             isolation: _,
             time_frozen,
             reset_with_scrub,
+            #[cfg(guest_arch = "x86_64")]
+                cpu_profile: _,
             #[cfg(guest_arch = "x86_64")]
                 time_abi: _,
             #[cfg(guest_arch = "aarch64")]

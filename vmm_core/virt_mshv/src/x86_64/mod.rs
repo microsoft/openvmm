@@ -3,6 +3,7 @@
 
 //! x86_64-specific implementation of the mshv hypervisor backend.
 
+pub(crate) mod cpu_profile;
 mod extint;
 pub(crate) mod finalize;
 mod fingerprint;
@@ -139,11 +140,11 @@ impl virt::Hypervisor for LinuxMshv {
                 nested: config.nested_virt,
             },
         )?;
-        let (create_args, time_abi_host) = match &config.time_abi {
-            Some(time_abi) => {
+        let (create_args, cpu_profile_host) = match &config.cpu_profile {
+            Some(profile_config) => {
                 let host = profile_features::host_features(&self.mshv)?;
-                let features = time_abi::partition_features(&time_abi.cpu_profile, host)?;
-                (time_abi::with_features(create_args, features), Some(host))
+                let features = cpu_profile::partition_features(&profile_config.profile, host)?;
+                (cpu_profile::with_features(create_args, features), Some(host))
             }
             None => (tsc::with_features1(create_args), None),
         };
@@ -190,8 +191,11 @@ impl virt::Hypervisor for LinuxMshv {
             .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
         }
 
-        if let Some(time_abi) = &config.time_abi {
-            time_abi::route_identity_msrs(&vmfd, time_abi.cpu_profile.cpu_vendor())?;
+        if config.time_abi.is_some() {
+            time_abi::route_identity_msrs(&vmfd)?;
+        }
+        if let Some(profile_config) = &config.cpu_profile {
+            cpu_profile::route_profile_msrs(&vmfd, profile_config.profile.cpu_vendor())?;
         }
 
         if snp {
@@ -256,7 +260,7 @@ impl virt::Hypervisor for LinuxMshv {
         };
         let mut proto = MshvProtoPartition::new(config, vmfd)?;
         proto.isolation = isolation;
-        proto.time_abi_host = time_abi_host;
+        proto.cpu_profile_host = cpu_profile_host;
         Ok(proto)
     }
 
@@ -608,30 +612,30 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                 cpuid.extend(snp_hv_cpuid_overrides(native_max_leaf));
             }
         }
-        let cpuid = match &self.config.time_abi {
-            Some(time_abi) => time_abi::partition_cpuid(&time_abi.cpuid),
+        let cpuid = match &self.config.cpu_profile {
+            Some(profile_config) => cpu_profile::partition_cpuid(&profile_config.cpuid),
             None => virt::CpuidLeafSet::new(cpuid),
         };
 
-        // A time ABI partition reads the host's CPUID once, on another thread,
-        // which also finds the CPU profile's unlisted candidates in it: its
-        // supported CPU surface derives from the table, and its effective
-        // CPUID report covers the candidates (`E_CPU_UNLISTED`), both after
-        // guest memory registration. Those entries need no results of their
-        // own: the hypervisor's guest view reads zero there, as the CPUID
-        // sweep hardware test checks.
+        // A partition with a CPU profile reads the host's CPUID once, on
+        // another thread, which also finds the CPU profile's unlisted
+        // candidates in it: its supported CPU surface derives from the table,
+        // and its effective CPUID report covers the candidates
+        // (`E_CPU_UNLISTED`), both after guest memory registration. Those
+        // entries need no results of their own: the hypervisor's guest view
+        // reads zero there, as the CPUID sweep hardware test checks.
         let spawned = std::time::Instant::now();
         let host_cpuid = self
             .config
-            .time_abi
+            .cpu_profile
             .as_ref()
-            .map(|config| time_abi::HostCpuidSource::spawn(&config.cpu_profile));
+            .map(|config| cpu_profile::HostCpuidSource::spawn(&config.profile));
         let host_cpuid_spawn_us = spawned.elapsed().as_micros() as u64;
 
-        // Apply CPUID overrides partition-wide. A time ABI partition registers
-        // its results once VP 0 exists, only where VP 0's own view differs
-        // (see `MshvTimeAbi::register_cpuid`).
-        if self.config.time_abi.is_none() {
+        // Apply CPUID overrides partition-wide. A partition with a CPU profile
+        // registers its results once VP 0 exists, only where VP 0's own view
+        // differs (see `MshvCpuProfile::register_cpuid`).
+        if self.config.cpu_profile.is_none() {
             let started = std::time::Instant::now();
             for leaf in cpuid.leaves() {
                 register_cpuid_result(&self.vmfd, leaf)?;
@@ -642,16 +646,21 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                 "registered MSHV CPUID results"
             );
         }
-        let time_abi = self.config.time_abi.as_ref().map(|config| {
-            time_abi::MshvTimeAbi::new(
+        let cpu_profile = self.config.cpu_profile.as_ref().map(|config| {
+            cpu_profile::MshvCpuProfile::new(
                 config,
                 &cpuid,
-                self.time_abi_host
-                    .expect("a time ABI partition reads the host's features"),
-                host_cpuid.expect("started for a time ABI partition"),
+                self.cpu_profile_host
+                    .expect("a partition with a CPU profile reads the host's features"),
+                host_cpuid.expect("started for a partition with a CPU profile"),
                 host_cpuid_spawn_us,
             )
         });
+        let time_abi = self
+            .config
+            .time_abi
+            .as_ref()
+            .map(time_abi::MshvTimeAbi::new);
 
         let apic_id_map = self
             .config
@@ -687,6 +696,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             isolation,
             time_frozen: Mutex::new(true),
             reset_with_scrub: false.into(),
+            cpu_profile,
             time_abi,
         });
         inner.add_snp_vmsa_mapping()?;
@@ -742,6 +752,10 @@ impl virt::Partition for MshvPartition {
 
     fn time_abi(&self) -> Option<&dyn virt::time_abi::TimeAbiBackend> {
         self.inner.time_abi.as_ref().map(|_| self as _)
+    }
+
+    fn cpu_profile(&self) -> Option<&dyn virt::cpu_profile::CpuProfileBackend> {
+        self.inner.cpu_profile.as_ref().map(|_| self as _)
     }
 
     fn supports_initial_page_acceptance(
@@ -914,7 +928,7 @@ impl MshvPartitionInner {
                 u8::try_from(vp_index.index()).expect("VP count validated at partition creation"),
             )
             .map_err(|e| ErrorInner::CreateVcpu(e.into()))?;
-        if self.time_abi.is_some() {
+        if self.cpu_profile.is_some() {
             let apic_id = self.vp(vp_index).vp_info.apic_id;
             let reserved_vps_per_socket = self.config.processor_topology.reserved_vps_per_socket();
             for leaf in self
@@ -922,12 +936,12 @@ impl MshvPartitionInner {
                 .cpuid
                 .leaves()
                 .iter()
-                .filter(|leaf| time_abi::is_per_vp_leaf(leaf.function))
+                .filter(|leaf| cpu_profile::is_per_vp_leaf(leaf.function))
             {
                 register_cpuid_result_for(
                     &self.vmfd,
                     vp_index.index(),
-                    &time_abi::with_vp_identity(leaf, apic_id, reserved_vps_per_socket),
+                    &cpu_profile::with_vp_identity(leaf, apic_id, reserved_vps_per_socket),
                 )?;
             }
         }
@@ -1104,13 +1118,15 @@ impl MshvProcessor<'_> {
             HvMessageType::HvMessageTypeX64InterruptionDeliverable => {
                 self.handle_interrupt_deliverable(exit, dev);
             }
-            // Only a time ABI partition installs MSR intercepts.
+            // Only a time ABI partition, with the MSRs that its CPU profile
+            // pins, installs MSR intercepts.
             HvMessageType::HvMessageTypeMsrIntercept => {
                 let partition = self.partition;
                 let Some(time_abi) = &partition.time_abi else {
                     panic!("Unhandled vcpu exit code {:?}", exit.header.typ);
                 };
-                self.handle_time_abi_msr_intercept(time_abi, exit);
+                let vendor = partition.cpu_profile.as_ref().map(|cpu_profile| cpu_profile.vendor());
+                self.handle_time_abi_msr_intercept(time_abi, vendor, exit);
             }
             exit_type => {
                 panic!("Unhandled vcpu exit code {exit_type:?}");

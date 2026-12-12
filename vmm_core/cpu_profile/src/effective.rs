@@ -313,7 +313,7 @@ impl CpuProfile {
     /// Builds the effective guest CPUID of a VM that uses this profile.
     ///
     /// OpenVMM assembles the inputs from a VM's topology in one place,
-    /// `virt::time_abi::cpuid::effective_cpuid`, which core, the backends, and
+    /// `virt::cpu_profile::cpuid::effective_cpuid`, which core, the backends, and
     /// their tests share.
     ///
     /// `vm` holds the results that the VM configuration defines: the topology

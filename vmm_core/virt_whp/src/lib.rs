@@ -9,6 +9,8 @@
 #![expect(unsafe_code)]
 #![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
 
+#[cfg(guest_arch = "x86_64")]
+mod cpu_profile;
 pub mod device;
 mod hypercalls;
 mod memory;
@@ -143,6 +145,9 @@ struct WhpPartitionInner {
     #[cfg(guest_arch = "x86_64")]
     #[inspect(flatten)]
     cpuid_topology: cpu_contract::CpuidTopology,
+    /// The CPU profile state, for a partition built with one.
+    #[cfg(guest_arch = "x86_64")]
+    cpu_profile: Option<cpu_profile::WhpCpuProfile>,
     /// The NVX time ABI state, for a partition built with it.
     #[cfg(guest_arch = "x86_64")]
     time_abi: Option<time_abi::WhpTimeAbi>,
@@ -184,6 +189,12 @@ struct VtlPartition {
     #[cfg(guest_arch = "x86_64")]
     #[inspect(with = "Option::is_some")]
     native_cpuid_leaves: Option<native_cpuid::NativeCpuidLeaves>,
+
+    /// The CPU profile state this partition was configured with, until the
+    /// partition build moves it to [`WhpPartitionInner`].
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    cpu_profile: Option<cpu_profile::WhpCpuProfile>,
 
     /// The NVX time ABI state this partition was configured with, until the
     /// partition build moves it to [`WhpPartitionInner`].
@@ -677,6 +688,11 @@ impl virt::Partition for WhpPartition {
     #[cfg(guest_arch = "x86_64")]
     fn time_abi(&self) -> Option<&dyn virt::time_abi::TimeAbiBackend> {
         self.inner.time_abi.as_ref().map(|_| &*self.inner as _)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn cpu_profile(&self) -> Option<&dyn virt::cpu_profile::CpuProfileBackend> {
+        self.inner.cpu_profile.as_ref().map(|_| &*self.inner as _)
     }
 
     fn supports_reset(&self) -> Option<&dyn virt::ResetPartition<Error = Error>> {
@@ -1243,10 +1259,11 @@ impl WhpPartitionInner {
         #[cfg(guest_arch = "x86_64")]
         let tsc_frequency = vtl0.whp.tsc_frequency().for_op("get tsc frequency")?;
         #[cfg(guest_arch = "x86_64")]
-        let (vtl0, time_abi) = {
+        let (vtl0, cpu_profile, time_abi) = {
             let mut vtl0 = vtl0;
+            let cpu_profile = vtl0.cpu_profile.take();
             let time_abi = vtl0.time_abi.take();
-            (vtl0, time_abi)
+            (vtl0, cpu_profile, time_abi)
         };
 
         // FUTURE: register cpuid results with the hypervisor, and register
@@ -1323,10 +1340,11 @@ impl WhpPartitionInner {
             )
             .map_err(Error::TopologyCpuid)?;
 
-            match &time_abi {
-                // The time ABI declares the TSC rate through its identity
-                // MSRs; leaf 0x15 stays zero.
-                Some(time_abi) => time_abi.partition_cpuid(cpuid)?,
+            match &cpu_profile {
+                // The effective CPUID governs leaves 0x15 and 0x16: the time
+                // ABI declares the TSC rate through its identity MSRs, so leaf
+                // 0x15 stays zero.
+                Some(cpu_profile) => cpu_profile.partition_cpuid(cpuid)?,
                 None => {
                     let cpuid = tsc::add_frequency_leaves(cpuid, tsc_frequency, &vtl0)?;
                     virt::CpuidLeafSet::new(cpuid)
@@ -1507,10 +1525,12 @@ impl WhpPartitionInner {
             #[cfg(guest_arch = "x86_64")]
             cpuid,
             #[cfg(guest_arch = "x86_64")]
-            cpuid_topology: match &time_abi {
-                Some(time_abi) => time_abi.cpuid_topology(proto_config.processor_topology),
+            cpuid_topology: match &cpu_profile {
+                Some(cpu_profile) => cpu_profile.cpuid_topology(proto_config.processor_topology),
                 None => cpu_contract::CpuidTopology::new(proto_config.processor_topology),
             },
+            #[cfg(guest_arch = "x86_64")]
+            cpu_profile,
             #[cfg(guest_arch = "x86_64")]
             time_abi,
             vtl0_alias_map_offset,
@@ -1675,6 +1695,18 @@ impl VtlPartition {
             ))
             .for_op("set processor count")?;
 
+        #[cfg(guest_arch = "x86_64")]
+        let cpu_profile = config
+            .cpu_profile
+            .as_ref()
+            .map(|cpu_profile| {
+                cpu_profile::WhpCpuProfile::configure(
+                    cpu_profile,
+                    &mut whp_config,
+                    &mut extended_exits,
+                )
+            })
+            .transpose()?;
         #[cfg(guest_arch = "x86_64")]
         let time_abi = config
             .time_abi
@@ -1899,7 +1931,7 @@ impl VtlPartition {
                     && hv_config.vtl2.is_none()
                     && !nested_virt
                     && !config.isolation.is_isolated()
-                    && time_abi.is_none()
+                    && cpu_profile.is_none()
                 {
                     native_cpuid_leaves = native_cpuid::NativeCpuidLeaves::configure(
                         config.processor_topology,
@@ -2002,6 +2034,8 @@ impl VtlPartition {
             hypervisor_enlightened,
             #[cfg(guest_arch = "x86_64")]
             native_cpuid_leaves,
+            #[cfg(guest_arch = "x86_64")]
+            cpu_profile,
             #[cfg(guest_arch = "x86_64")]
             time_abi,
         })

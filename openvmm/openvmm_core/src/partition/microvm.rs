@@ -16,6 +16,11 @@ pub trait MicrovmPartition: Send + Sync {
     /// time ABI configuration.
     #[cfg(guest_arch = "x86_64")]
     fn time_abi(&self) -> Option<&dyn virt::time_abi::TimeAbiBackend>;
+
+    /// Returns the CPU profile primitives, if the partition was built with a
+    /// CPU profile configuration.
+    #[cfg(guest_arch = "x86_64")]
+    fn cpu_profile(&self) -> Option<&dyn virt::cpu_profile::CpuProfileBackend>;
 }
 
 impl<T> MicrovmPartition for T
@@ -25,5 +30,10 @@ where
     #[cfg(guest_arch = "x86_64")]
     fn time_abi(&self) -> Option<&dyn virt::time_abi::TimeAbiBackend> {
         Partition::time_abi(self)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn cpu_profile(&self) -> Option<&dyn virt::cpu_profile::CpuProfileBackend> {
+        Partition::cpu_profile(self)
     }
 }

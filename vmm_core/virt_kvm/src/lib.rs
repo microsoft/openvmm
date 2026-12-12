@@ -238,6 +238,11 @@ struct KvmPartitionInner {
     gic_nr_irqs: u32,
     #[cfg(guest_arch = "x86_64")]
     synic_ports: virt::synic::SynicPortMap,
+    /// The CPU profile state, for a partition built with a CPU profile
+    /// configuration.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    cpu_profile: Option<arch::KvmCpuProfile>,
     /// The NVX time ABI state, for a partition built with a time ABI
     /// configuration.
     #[cfg(guest_arch = "x86_64")]

@@ -38,8 +38,8 @@ use mshv_ioctls::Mshv;
 use virt::CpuidLeaf;
 use virt::time_abi::TimeAbiCode;
 use virt::time_abi::TimeAbiError;
-use virt::time_abi::surface::SupportedCpuSurface;
-use virt::time_abi::surface::SupportedMsrValue;
+use virt::cpu_profile::surface::SupportedCpuSurface;
+use virt::cpu_profile::surface::SupportedMsrValue;
 
 /// Returns the features of OpenVMM's supported lists, which every MSHV
 /// partition without the time ABI enables.
@@ -95,7 +95,7 @@ pub(crate) fn time_abi_features(
     let mut features = hv_banks::profile_features(profile, start)
         .map_err(|error| TimeAbiError::new(TimeAbiCode::ProfileUnsupported, error.message))?;
     features.banks[1] =
-        super::time_abi::processor_features1(Bank1::from_bits(features.banks[1])).into_bits();
+        super::cpu_profile::processor_features1(Bank1::from_bits(features.banks[1])).into_bits();
     Ok(features)
 }
 
@@ -455,7 +455,7 @@ mod hw {
     }
 
     fn probe_partition(mshv: &Mshv, features: HvFeatures) -> Result<Probe, String> {
-        let args = super::super::time_abi::with_features(
+        let args = super::super::cpu_profile::with_features(
             super::super::partition_create_args(
                 &virt::ProtoPartitionIsolation::None,
                 super::super::PartitionCreateOptions::default(),

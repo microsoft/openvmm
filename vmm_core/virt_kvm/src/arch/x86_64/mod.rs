@@ -4,6 +4,7 @@
 //! This module implements support for KVM on x86_64.
 
 mod cpu_contract;
+mod cpu_profile;
 mod extint;
 mod fingerprint;
 mod gif;
@@ -23,6 +24,7 @@ mod vm_state;
 mod vp_state;
 mod xsave;
 
+pub(crate) use cpu_profile::KvmCpuProfile;
 pub(crate) use time_abi::KvmTimeAbi;
 pub(crate) use vp_state::seg_reg;
 pub(crate) use vp_state::table_reg;
@@ -201,11 +203,11 @@ impl virt::Hypervisor for Kvm {
         let supported_cpuid = self.kvm.supported_cpuid()?;
         // The CPU surface for the profile's support check: this supported
         // CPUID and KVM's IA32_ARCH_CAPABILITIES.
-        let cpu_surface = match &config.time_abi {
+        let cpu_surface = match &config.cpu_profile {
             Some(_) => {
                 let arch_capabilities = self
                     .kvm
-                    .feature_msr(time_abi::MSR_IA32_ARCH_CAPABILITIES)
+                    .feature_msr(cpu_profile::MSR_IA32_ARCH_CAPABILITIES)
                     .map_err(|err| {
                         virt::time_abi::TimeAbiError::new(
                             virt::time_abi::TimeAbiCode::ProfileUnsupported,
@@ -214,7 +216,7 @@ impl virt::Hypervisor for Kvm {
                             ),
                         )
                     })?;
-                Some(time_abi::supported_surface(
+                Some(cpu_profile::supported_surface(
                     &supported_cpuid,
                     arch_capabilities,
                 ))
@@ -501,8 +503,16 @@ impl virt::Hypervisor for Kvm {
         vm.enable_split_irqchip(virt::irqcon::IRQ_LINES as u32)?;
         vm.enable_x2apic_api()?;
         vm.enable_unknown_msr_exits()?;
-        if let Some(time_abi) = &config.time_abi {
-            time_abi::install_identity_msr_filter(&vm, time_abi.cpu_profile.cpu_vendor())?;
+        if config.time_abi.is_some() {
+            // One MSR filter routes the time ABI's MSRs and those that the CPU
+            // profile pins.
+            let profile = config
+                .cpu_profile
+                .as_ref()
+                .map_or_else(Vec::new, |profile_config| {
+                    cpu_profile::profile_msr_filter(profile_config.profile.cpu_vendor())
+                });
+            time_abi::install_identity_msr_filter(&vm, &profile)?;
         }
 
         if let Some(sev) = &sev {
@@ -540,8 +550,8 @@ pub struct KvmProtoPartition<'a> {
     /// The MSRs that KVM can save and restore for a vCPU, from
     /// `KVM_GET_MSR_INDEX_LIST`.
     msr_index_list: Vec<u32>,
-    /// The CPU surface KVM supports, for the time ABI's CPU profile.
-    cpu_surface: Option<virt::time_abi::surface::SupportedCpuSurface>,
+    /// The CPU surface KVM supports, for the CPU profile.
+    cpu_surface: Option<virt::cpu_profile::surface::SupportedCpuSurface>,
 }
 
 impl ProtoPartition for KvmProtoPartition<'_> {
@@ -550,10 +560,10 @@ impl ProtoPartition for KvmProtoPartition<'_> {
     type ProcessorBinder = KvmProcessorBinder;
 
     fn max_physical_address_size(&self) -> u8 {
-        match &self.config.time_abi {
+        match &self.config.cpu_profile {
             // The guest sees the CPU profile's width.
-            Some(time_abi) => max_physical_address_size_from_cpuid(&|eax, ecx| {
-                time_abi.cpuid.result(eax, ecx, &[0; 4])
+            Some(cpu_profile) => max_physical_address_size_from_cpuid(&|eax, ecx| {
+                cpu_profile.cpuid.result(eax, ecx, &[0; 4])
             }),
             None => max_physical_address_size_from_cpuid(&|eax, ecx| {
                 self.cpuid.result(eax, ecx, &[0; 4])
@@ -577,8 +587,8 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             self.cpuid.result(leaf, subleaf, &[0; 4])
         });
 
-        let cpuid = match &self.config.time_abi {
-            Some(time_abi) => time_abi::partition_cpuid(&time_abi.cpuid),
+        let cpuid = match &self.config.cpu_profile {
+            Some(config) => cpu_profile::partition_cpuid(&config.cpuid),
             None => {
                 // Build topology leaves using the base cpuid before consuming
                 // it.
@@ -649,26 +659,22 @@ impl ProtoPartition for KvmProtoPartition<'_> {
                     .vps_arch()
                     .map(|vp_info| vp_info.apic_id)
                     .collect();
-                let surface = self.cpu_surface.take().unwrap_or_default();
-                let profile = &config.cpu_profile;
-                let supported = surface
-                    .msrs
-                    .iter()
-                    .find(|msr| msr.index == time_abi::MSR_IA32_ARCH_CAPABILITIES)
-                    .map_or(0, |msr| msr.supported);
-                let arch_capabilities =
-                    time_abi::profile_arch_capabilities(profile, supported, &cpuid);
-                Some(KvmTimeAbi::new(
-                    &self.vm,
-                    &vcpus,
-                    config.msrs.clone(),
-                    surface,
-                    arch_capabilities,
-                    profile.cpu_vendor(),
-                )?)
+                Some(KvmTimeAbi::new(&self.vm, &vcpus, config.msrs.clone())?)
             }
             None => None,
         };
+        let cpu_profile = self.config.cpu_profile.as_ref().map(|config| {
+            let surface = self.cpu_surface.take().unwrap_or_default();
+            let profile = &config.profile;
+            let supported = surface
+                .msrs
+                .iter()
+                .find(|msr| msr.index == cpu_profile::MSR_IA32_ARCH_CAPABILITIES)
+                .map_or(0, |msr| msr.supported);
+            let arch_capabilities =
+                cpu_profile::profile_arch_capabilities(profile, supported, &cpuid);
+            KvmCpuProfile::new(surface, arch_capabilities, profile.cpu_vendor())
+        });
 
         caps.can_freeze_time = false;
         caps.nested_virt = self.nested_virt;
@@ -762,6 +768,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             lapic_preemption_timer: lapic_timer::kvm_may_use_preemption_timer(),
             smm_address_space,
             synic_ports: Default::default(),
+            cpu_profile,
             time_abi,
         });
 
@@ -862,7 +869,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
 /// check. PSFD is architecturally controlled via the SPEC_CTRL MSR, so a
 /// guest that sees PSFD and infers SPEC_CTRL MSR support (as Hyper-V
 /// does) will #GP when writing the MSR. AMD CPU profiles keep PSFD under
-/// the same condition (`cpu_profile::derive::has_spec_ctrl_control`).
+/// the same condition (`::cpu_profile::derive::has_spec_ctrl_control`).
 ///
 /// Returns a leaf that strips PSFD when it should not be advertised.
 fn strip_psfd_leaf(cpuid: &CpuidLeafSet) -> Option<CpuidLeaf> {
@@ -874,7 +881,7 @@ fn strip_psfd_leaf(cpuid: &CpuidLeafSet) -> Option<CpuidLeaf> {
     let ebx = ExtendedAddressSpaceSizesEbx::from(leaf80000008[1]);
 
     // Mirror KVM's guest_has_spec_ctrl_msr() check.
-    let has_spec_ctrl_msr = cpu_profile::derive::has_spec_ctrl_control(leaf7[3], leaf80000008[1]);
+    let has_spec_ctrl_msr = ::cpu_profile::derive::has_spec_ctrl_control(leaf7[3], leaf80000008[1]);
     if !has_spec_ctrl_msr && ebx.psfd() {
         let psfd_mask = ExtendedAddressSpaceSizesEbx::new().with_psfd(true);
         Some(
@@ -1003,6 +1010,13 @@ impl Partition for KvmPartition {
             .time_abi
             .is_some()
             .then_some(&*self.inner as &dyn virt::time_abi::TimeAbiBackend)
+    }
+
+    fn cpu_profile(&self) -> Option<&dyn virt::cpu_profile::CpuProfileBackend> {
+        self.inner
+            .cpu_profile
+            .is_some()
+            .then_some(&*self.inner as &dyn virt::cpu_profile::CpuProfileBackend)
     }
 
     fn supports_reset(&self) -> Option<&dyn ResetPartition<Error = Self::Error>> {
@@ -1254,8 +1268,8 @@ impl virt::BindProcessor for KvmProcessorBinder {
             .collect::<Vec<_>>();
 
         kvm.set_cpuid(&cpuid_entries)?;
-        if let Some(time_abi) = &self.partition.time_abi {
-            time_abi.set_arch_capabilities(&kvm)?;
+        if let Some(cpu_profile) = &self.partition.cpu_profile {
+            cpu_profile.set_arch_capabilities(&kvm)?;
         }
 
         // KVM gives the vCPU OSVW values that it derives from the host's, and
@@ -2060,6 +2074,11 @@ impl<'p> Processor for KvmProcessor<'p> {
                             .time_abi
                             .as_ref()
                             .and_then(|time_abi| time_abi.read_msr(self.vpindex, index))
+                            .or_else(|| {
+                                self.partition.cpu_profile.as_ref().and_then(|cpu_profile| {
+                                    cpu_profile.read_msr(self.vpindex, index)
+                                })
+                            })
                         {
                             match result {
                                 Ok(value) => *data = value,
@@ -2088,6 +2107,12 @@ impl<'p> Processor for KvmProcessor<'p> {
                                 }
                                 Ok(()) => {}
                                 Err(_) => *error = 1,
+                            }
+                        } else if let Some(cpu_profile) = &self.partition.cpu_profile
+                            && let Some(result) = cpu_profile.write_msr(self.vpindex, index, data)
+                        {
+                            if result.is_err() {
+                                *error = 1;
                             }
                         } else if MYSTERY_MSRS.contains(&index) {
                             tracelimit::warn_ratelimited!(index, "stubbed out mystery MSR write");
@@ -2551,9 +2576,14 @@ mod tests {
             .x2apic(X2ApicState::Supported)
             .build(1)
             .unwrap();
-        for profile in cpu_profile::pinned_profiles() {
-            let effective = virt::time_abi::cpuid::effective_cpuid(profile, &topology).unwrap();
-            let cpuid = virt::time_abi::cpuid::backend_cpuid(&effective);
+        for profile in ::cpu_profile::pinned_profiles() {
+            let effective = virt::cpu_profile::cpuid::effective_cpuid(
+                profile,
+                &topology,
+                &virt::time_abi::identity::hypervisor_cpuid_leaves(topology.vp_count()),
+            )
+            .unwrap();
+            let cpuid = virt::cpu_profile::cpuid::backend_cpuid(&effective);
             partition_capabilities(&topology, &cpuid, true)
                 .unwrap_or_else(|error| panic!("{}: {error}", profile.id()));
         }
@@ -2968,6 +2998,7 @@ mod vendor_kvm_tests {
                     user_mode_memory_faults: false,
                     lazy_memory_registration: false,
                     time_abi: None,
+                    cpu_profile: None,
                 })
                 .unwrap()
                 .build(PartitionConfig {

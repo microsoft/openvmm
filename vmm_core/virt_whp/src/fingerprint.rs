@@ -6,11 +6,11 @@
 
 use crate::Error;
 use crate::WhpResultExt;
+use crate::cpu_profile::host_cpuid;
+use crate::cpu_profile::processor_features;
+use crate::cpu_profile::unlisted_cpuid;
 use crate::profile_features::WhpFeatures;
 use crate::profile_features::profile_features;
-use crate::time_abi::host_cpuid;
-use crate::time_abi::processor_features;
-use crate::time_abi::unlisted_cpuid;
 use cpu_profile::CpuProfile;
 use cpu_profile::cpuid::CpuidEntry;
 use cpu_profile::fingerprint::BackendFingerprint;
@@ -166,8 +166,8 @@ pub fn cpu_fingerprint() -> Result<BackendFingerprint, Error> {
 ///
 /// It measures what a time ABI cold boot checks on VP 0 of its partition.
 /// The probe partition's processor feature banks and XSAVE features derive
-/// from the profile as `WhpTimeAbi::configure` derives them, without the
-/// features that the time ABI hides, so that, unlike [`cpu_fingerprint`]'s
+/// from the profile as `WhpCpuProfile::configure` derives them, without the
+/// features that the CPU time bits hide, so that, unlike [`cpu_fingerprint`]'s
 /// probe partition with every available feature, it does not present the
 /// XSAVE components of features that no profile enables, such as CET's. It
 /// programs no CPUID results, which cover only the profile's own entries.
@@ -397,7 +397,7 @@ fn probe_tsc_scaling(host_frequency_hz: u64, fingerprint: &mut BackendFingerprin
 mod tests {
     use super::cpu_fingerprint;
     use super::profile_unlisted_cpuid;
-    use crate::time_abi::host_cpuid;
+    use crate::cpu_profile::host_cpuid;
     use cpu_profile::cpuid;
     use test_with_tracing::test;
 
