@@ -58,7 +58,7 @@ impl AsyncResolveResource<PciDeviceHandleKind, NvmeControllerHandle> for NvmeCon
         resource: NvmeControllerHandle,
         input: ResolvePciDeviceHandleParams<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        let controller = NvmeController::new(
+        let mut controller = NvmeController::new(
             input.driver_source,
             input.dma_target,
             input.register_mmio,
@@ -93,20 +93,19 @@ impl AsyncResolveResource<PciDeviceHandleKind, NvmeControllerHandle> for NvmeCon
 
         if let Some(requests) = resource.requests {
             let driver = input.driver_source.simple();
-            driver
-                .spawn(
-                    "nvme-requests",
-                    handle_requests(
-                        input.driver_source.clone(),
-                        controller.client(),
-                        resolver.clone(),
-                        requests,
-                    ),
-                )
-                .detach();
+            let task = driver.spawn(
+                "nvme-requests",
+                handle_requests(
+                    input.driver_source.clone(),
+                    controller.client(),
+                    resolver.clone(),
+                    requests,
+                ),
+            );
+            controller.set_request_task(task);
         }
 
-        Ok(controller.into())
+        Ok(ResolvedPciDevice::from(controller).with_forced_removal())
     }
 }
 
@@ -148,7 +147,10 @@ async fn handle_requests(
             }
             NvmeControllerRequest::RemoveNamespace(rpc) => {
                 rpc.handle_failable(async |nsid| {
-                    let removed = client.remove_namespace(nsid).await;
+                    let removed = client
+                        .remove_namespace(nsid)
+                        .await
+                        .context("failed to remove namespace")?;
                     if !removed {
                         anyhow::bail!("namespace {nsid} not found");
                     }

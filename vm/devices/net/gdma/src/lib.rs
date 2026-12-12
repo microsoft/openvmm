@@ -382,6 +382,14 @@ impl ChangeDeviceState for GdmaDevice {
     async fn stop(&mut self) {}
 
     async fn reset(&mut self) {}
+
+    async fn teardown(mut self) {
+        self.hwc.stop().await;
+        if self.hwc.has_state() {
+            self.hwc.remove();
+        }
+        self.hwc.task_mut().bnic.teardown().await;
+    }
 }
 
 impl ChipsetDevice for GdmaDevice {
