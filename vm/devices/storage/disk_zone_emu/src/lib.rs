@@ -1707,7 +1707,9 @@ impl ZoneEmulationDisk {
                 self.telemetry
                     .sequential_read_segments
                     .fetch_add(1, Ordering::Relaxed);
-                if !self.parameters.unrestricted_read && end_lba > zone_end {
+                if !self.parameters.unrestricted_read
+                    && (start_lba < zone.start_lba || end_lba > zone_end)
+                {
                     return Err(ZoneError::ReadBoundaryViolation.into());
                 }
 
@@ -2596,6 +2598,38 @@ mod inspect_tests {
         assert!(matches!(
             error,
             DiskError::Zone(ZoneError::UnalignedWrite { write_pointer: 16 })
+        ));
+    }
+
+    #[async_test]
+    async fn restricted_read_rejects_crossing_from_conventional_zone() {
+        let inner = disklayer_ram::ram_disk(128 * 512, false).unwrap();
+        let emulated = ZoneEmulationDisk::new(
+            inner,
+            ZoneEmulationParameters {
+                zone_size_bytes: 4096,
+                conventional_zone_count: 1,
+                max_open_zones: 2,
+                unrestricted_read: false,
+            },
+        )
+        .unwrap();
+        let disk = Disk::new(emulated).unwrap();
+
+        let memory = GuestMemory::allocate(4096);
+        memory.write_at(0, &[0xa5; 4096]).unwrap();
+        let buffers = OwnedRequestBuffers::linear(0, 4096, true);
+        disk.write_vectored(&buffers.buffer(&memory), 8, false)
+            .await
+            .unwrap();
+
+        let error = disk
+            .read_vectored(&buffers.buffer(&memory), 4)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DiskError::Zone(ZoneError::ReadBoundaryViolation)
         ));
     }
 }
