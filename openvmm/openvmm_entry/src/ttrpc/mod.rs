@@ -760,10 +760,18 @@ struct RestoreParameters {
     /// The opened snapshot, whose manifest was already validated against the
     /// caller's expectations.
     snapshot: openvmm_helpers::snapshot::restore::OpenedSnapshot,
+    population: RestoreMemoryPopulation,
+}
+
+#[derive(Clone, Copy)]
+enum RestoreMemoryPopulation {
+    SharedInPlace,
+    CopyOnWrite,
 }
 
 struct PreparedRestore {
-    shared_memory: openvmm_defs::worker::SharedMemoryFd,
+    guest_ram: GuestRamSource,
+    active_memory_backing_file: Option<PathBuf>,
     saved_state: mesh::payload::message::ProtobufMessage,
     snapshot_id: Guid,
 }
@@ -789,14 +797,79 @@ fn prepare_snapshot_restore(
     let memory_file = snapshot
         .duplicate_memory_file()
         .map_err(|err| anyhow!(Code::FailedPrecondition).context(format!("{err:#}")))?;
-    let shared_memory = openvmm_helpers::shared_memory::file_to_shared_memory_fd(memory_file)?;
+    let (guest_ram, active_memory_backing_file) = match restore.population {
+        RestoreMemoryPopulation::SharedInPlace => (
+            GuestRamSource::MapShared(openvmm_helpers::shared_memory::file_to_shared_memory_fd(
+                memory_file,
+            )?),
+            Some(restore.source_dir.join("memory.bin")),
+        ),
+        RestoreMemoryPopulation::CopyOnWrite => (
+            GuestRamSource::MapPrivate(
+                openvmm_helpers::shared_memory::file_to_copy_on_write_memory_fd(memory_file)?,
+            ),
+            // memory.bin lacks the VM's private writes, so SaveVM can't use it.
+            None,
+        ),
+    };
     let saved_state = mesh::payload::decode(snapshot.state_bytes())
         .context("failed to decode saved state from snapshot")?;
     Ok(PreparedRestore {
-        shared_memory,
+        guest_ram,
+        active_memory_backing_file,
         saved_state,
         snapshot_id: manifest.snapshot_id,
     })
+}
+
+fn parse_restore_memory_population(
+    config: &mut vmservice::VmConfig,
+) -> anyhow::Result<RestoreMemoryPopulation> {
+    let Some(numa) = &mut config.numa_config else {
+        return Ok(RestoreMemoryPopulation::SharedInPlace);
+    };
+    if config.memory_config.is_some() {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("memory_config and numa_config are mutually exclusive"));
+    }
+    let mut memory_nodes = numa
+        .nodes
+        .iter_mut()
+        .filter_map(|node| node.memory.as_mut())
+        .filter(|memory| memory.memory_mb != 0 || memory.source.is_some());
+    let Some(memory) = memory_nodes.next() else {
+        return Ok(RestoreMemoryPopulation::SharedInPlace);
+    };
+    if memory_nodes.next().is_some() {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("snapshot restore supports only one memory-bearing NUMA node"));
+    }
+    if memory.memory_mb == 0 {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("snapshot memory source requires a non-zero node memory size"));
+    }
+    if memory.private_memory || memory.hugepages || memory.hugepage_size_bytes.is_some() {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("snapshot memory is incompatible with private memory or explicit hugepages"));
+    }
+    let Some(source) = memory.source.take() else {
+        return Ok(RestoreMemoryPopulation::SharedInPlace);
+    };
+    let vmservice::memory_source::Kind::Snapshot(snapshot) = source
+        .kind
+        .ok_or_else(|| anyhow!(Code::InvalidArgument).context("missing memory source kind"))?;
+    match snapshot.population {
+        value if value == vmservice::SnapshotMemoryPopulation::SharedInPlace as i32 => {
+            Ok(RestoreMemoryPopulation::SharedInPlace)
+        }
+        value if value == vmservice::SnapshotMemoryPopulation::CopyOnWrite as i32 => {
+            Ok(RestoreMemoryPopulation::CopyOnWrite)
+        }
+        _ => Err(anyhow!(Code::InvalidArgument).context(format!(
+            "invalid snapshot memory population {}",
+            snapshot.population
+        ))),
+    }
 }
 
 impl From<&VmLifecycle> for vmservice::VmState {
@@ -1054,17 +1127,25 @@ impl VmService {
                 })
             })
             .transpose()?;
-        let config = request
+        let mut config = request
             .config
             .ok_or_else(|| anyhow!(Code::InvalidArgument).context("missing configuration"))?;
         if self.vm.is_some() {
             return Err(anyhow!(Code::FailedPrecondition).context("VM already created"));
         }
+        let population = parse_restore_memory_population(&mut config)?;
 
         // Open the snapshot and check its ID before doing any expensive VM
         // construction, so a wrong snapshot fails fast. The rest of the
         // manifest is validated against the VM configuration later.
-        let snapshot = openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?;
+        let snapshot = match population {
+            RestoreMemoryPopulation::SharedInPlace => {
+                openvmm_helpers::snapshot::restore::OpenedSnapshot::open(&source_dir)?
+            }
+            RestoreMemoryPopulation::CopyOnWrite => {
+                openvmm_helpers::snapshot::restore::OpenedSnapshot::open_read_only(&source_dir)?
+            }
+        };
         openvmm_helpers::snapshot::validate_expectations(
             snapshot.manifest(),
             &openvmm_helpers::snapshot::SnapshotExpectations {
@@ -1079,6 +1160,7 @@ impl VmService {
                 Some(RestoreParameters {
                     source_dir,
                     snapshot,
+                    population,
                 }),
             )
             .await?
@@ -1100,6 +1182,18 @@ impl VmService {
         }
 
         validate_platform_config(&req_config)?;
+
+        // RestoreVM consumes the memory source before calling here.
+        if req_config.numa_config.as_ref().is_some_and(|numa| {
+            numa.nodes
+                .iter()
+                .filter_map(|node| node.memory.as_ref())
+                .any(|memory| memory.source.is_some())
+        }) {
+            return Err(
+                anyhow!(Code::InvalidArgument).context("memory source is only valid for RestoreVM")
+            );
+        }
 
         let vmgs = build_vmgs(req_config.vmgs.take()).await?;
         let iommufds = IommufdContexts::new(std::mem::take(&mut req_config.iommufds))?;
@@ -1569,27 +1663,28 @@ impl VmService {
             .await
             .context("spawning vm process failed")?;
 
-        let (shared_memory, saved_state, active_memory_backing_file, snapshot_id) =
+        let (guest_ram, saved_state, active_memory_backing_file, snapshot_id) =
             if let Some(restore) = &restore {
                 let prepared =
                     prepare_snapshot_restore(restore, config_mem_size, config_proc_count)?;
                 (
-                    Some(prepared.shared_memory),
+                    Some(prepared.guest_ram),
                     Some(prepared.saved_state),
-                    Some(restore.source_dir.join("memory.bin")),
+                    prepared.active_memory_backing_file,
                     Some(prepared.snapshot_id),
                 )
             } else {
-                let shared_memory = memory_backing_file
+                let guest_ram = memory_backing_file
                     .as_ref()
                     .map(|path| {
                         openvmm_helpers::shared_memory::open_memory_backing_file(
                             path,
                             config_mem_size,
                         )
+                        .map(GuestRamSource::MapShared)
                     })
                     .transpose()?;
-                (shared_memory, None, memory_backing_file, None)
+                (guest_ram, None, memory_backing_file, None)
             };
 
         let worker = vm_host
@@ -1599,7 +1694,7 @@ impl VmService {
                     hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
                     cfg: config,
                     saved_state,
-                    guest_ram: shared_memory.map(GuestRamSource::MapShared),
+                    guest_ram,
                     rpc: recv,
                     notify: notify_send,
                 },
@@ -2586,7 +2681,12 @@ fn build_numa_topology(numa: vmservice::NumaConfig) -> anyhow::Result<(NumaTopol
                 transparent_hugepages,
                 hugepages,
                 hugepage_size_bytes,
+                source,
             } = mem;
+            if source.is_some() {
+                return Err(anyhow!(Code::InvalidArgument)
+                    .context("memory source is only valid for RestoreVM"));
+            }
             let mem_size = memory_mb
                 .checked_mul(0x100000)
                 .context("invalid node memory size")?;
@@ -3516,6 +3616,251 @@ mod tests {
     use vfio_assigned_device_resources::BarAddressConfig;
     #[cfg(target_os = "linux")]
     use vmservice::vfio_bar_address::Source;
+
+    fn numa_restore_config(source: Option<vmservice::MemorySource>) -> vmservice::VmConfig {
+        vmservice::VmConfig {
+            numa_config: Some(vmservice::NumaConfig {
+                nodes: vec![vmservice::NumaNode {
+                    memory: Some(vmservice::NodeMemoryConfig {
+                        memory_mb: 256,
+                        source,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn snapshot_memory_source(population: i32) -> vmservice::MemorySource {
+        vmservice::MemorySource {
+            kind: Some(vmservice::memory_source::Kind::Snapshot(
+                vmservice::SnapshotMemorySource { population },
+            )),
+        }
+    }
+
+    #[test]
+    fn restore_memory_population_uses_numa_source() {
+        let mut flat = vmservice::VmConfig {
+            memory_config: Some(vmservice::MemoryConfig::default()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            parse_restore_memory_population(&mut flat).unwrap(),
+            RestoreMemoryPopulation::SharedInPlace
+        ));
+        for (population, copy_on_write) in [
+            (None, false),
+            (
+                Some(vmservice::SnapshotMemoryPopulation::SharedInPlace as i32),
+                false,
+            ),
+            (
+                Some(vmservice::SnapshotMemoryPopulation::CopyOnWrite as i32),
+                true,
+            ),
+        ] {
+            let mut config = numa_restore_config(population.map(snapshot_memory_source));
+            // A CPU-only node must not be mistaken for the memory source.
+            config
+                .numa_config
+                .as_mut()
+                .unwrap()
+                .nodes
+                .insert(0, vmservice::NumaNode::default());
+            assert_eq!(
+                matches!(
+                    parse_restore_memory_population(&mut config).unwrap(),
+                    RestoreMemoryPopulation::CopyOnWrite
+                ),
+                copy_on_write
+            );
+            let (topology, size) = build_numa_topology(config.numa_config.unwrap()).unwrap();
+            assert_eq!(size, 256 * 1024 * 1024);
+            assert!(topology.nodes[0].mem.is_none());
+            assert_eq!(topology.nodes[1].mem.as_ref().unwrap().mem_size, size);
+        }
+    }
+
+    #[test]
+    fn prepared_copy_on_write_restore_maps_snapshot_privately() {
+        use openvmm_helpers::snapshot::restore::OpenedSnapshot;
+        use sparse_mmap::SparseMapping;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source_dir = dir.path().join("snapshot");
+        let page_size = SparseMapping::page_size();
+        let original = vec![0x5a; page_size];
+        let memory_path = dir.path().join("memory.bin");
+        std::fs::write(&memory_path, &original).unwrap();
+        let manifest = openvmm_helpers::snapshot::SnapshotManifest {
+            version: openvmm_helpers::snapshot::MANIFEST_VERSION,
+            created_at: mesh::payload::Timestamp {
+                seconds: 0,
+                nanos: 0,
+            },
+            openvmm_version: "test".into(),
+            memory_size_bytes: page_size as u64,
+            vp_count: 1,
+            page_size: crate::system_page_size(),
+            architecture: crate::GUEST_ARCH.into(),
+            snapshot_id: Guid::new_random(),
+            ..Default::default()
+        };
+        let state = mesh::payload::encode(mesh::payload::message::ProtobufMessage::new(()));
+        openvmm_helpers::snapshot::write_snapshot(&source_dir, &manifest, &state, &memory_path)
+            .unwrap();
+
+        let restore = RestoreParameters {
+            snapshot: OpenedSnapshot::open_read_only(&source_dir).unwrap(),
+            source_dir: source_dir.clone(),
+            population: RestoreMemoryPopulation::CopyOnWrite,
+        };
+        let prepared = prepare_snapshot_restore(&restore, page_size as u64, 1).unwrap();
+        // SaveVM must not use memory.bin, which lacks the VM's writes.
+        assert!(prepared.active_memory_backing_file.is_none());
+        let GuestRamSource::MapPrivate(fd) = prepared.guest_ram else {
+            panic!("expected copy-on-write guest RAM");
+        };
+        let mapping = SparseMapping::new(page_size).unwrap();
+        mapping
+            .map_file_copy_on_write(0, page_size, &fd, 0, true)
+            .unwrap();
+        let mut bytes = vec![0; page_size];
+        mapping.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, original);
+        mapping.fill_at(0, 0xa5, page_size).unwrap();
+        assert_eq!(
+            std::fs::read(source_dir.join("memory.bin")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn restore_rejects_invalid_snapshot_memory_source() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            service.vm = None;
+            let dir = tempfile::tempdir().unwrap();
+            // The source is validated before the snapshot is opened, so a
+            // missing snapshot directory would fail differently if a malformed
+            // source fell back to shared-in-place restore.
+            for source in [
+                vmservice::MemorySource::default(),
+                snapshot_memory_source(vmservice::SnapshotMemoryPopulation::Unspecified as i32),
+                snapshot_memory_source(3),
+                snapshot_memory_source(-1),
+            ] {
+                let error = service
+                    .restore_vm(vmservice::RestoreVmRequest {
+                        source_dir: dir.path().join("missing").to_string_lossy().into_owned(),
+                        config: Some(numa_restore_config(Some(source))),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref::<Code>(), Some(&Code::InvalidArgument));
+            }
+        });
+    }
+
+    #[test]
+    fn restore_rejects_unsupported_numa_snapshot_configurations() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            service.vm = None;
+            let dir = tempfile::tempdir().unwrap();
+            let base = numa_restore_config(Some(snapshot_memory_source(
+                vmservice::SnapshotMemoryPopulation::CopyOnWrite as i32,
+            )));
+            let mut multiple = base.clone();
+            multiple
+                .numa_config
+                .as_mut()
+                .unwrap()
+                .nodes
+                .push(vmservice::NumaNode {
+                    memory: Some(vmservice::NodeMemoryConfig {
+                        memory_mb: 256,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            let mut conflicting = base.clone();
+            conflicting.memory_config = Some(vmservice::MemoryConfig::default());
+            let mut invalid = vec![
+                (multiple, "only one memory-bearing NUMA node"),
+                (conflicting, "mutually exclusive"),
+            ];
+            for setting in 0..4 {
+                let mut config = base.clone();
+                let memory = config.numa_config.as_mut().unwrap().nodes[0]
+                    .memory
+                    .as_mut()
+                    .unwrap();
+                let expected = match setting {
+                    0 => {
+                        memory.private_memory = true;
+                        "incompatible with private memory or explicit hugepages"
+                    }
+                    1 => {
+                        memory.hugepages = true;
+                        "incompatible with private memory or explicit hugepages"
+                    }
+                    2 => {
+                        memory.hugepage_size_bytes = Some(2 * 1024 * 1024);
+                        "incompatible with private memory or explicit hugepages"
+                    }
+                    _ => {
+                        memory.memory_mb = 0;
+                        "non-zero node memory size"
+                    }
+                };
+                invalid.push((config, expected));
+            }
+            for (config, expected) in invalid {
+                let error = service
+                    .restore_vm(vmservice::RestoreVmRequest {
+                        source_dir: dir.path().join("missing").to_string_lossy().into_owned(),
+                        config: Some(config),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.downcast_ref::<Code>(), Some(&Code::InvalidArgument));
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            }
+        });
+    }
+
+    #[test]
+    fn create_rejects_snapshot_source_on_any_numa_node() {
+        DefaultPool::run_with(async |driver| {
+            let mut service = service(driver, None);
+            service.vm = None;
+            let mut config = numa_restore_config(Some(snapshot_memory_source(
+                vmservice::SnapshotMemoryPopulation::CopyOnWrite as i32,
+            )));
+            config
+                .numa_config
+                .as_mut()
+                .unwrap()
+                .nodes
+                .insert(0, vmservice::NumaNode::default());
+            let error = service
+                .create_vm(vmservice::CreateVmRequest {
+                    config: Some(config),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast_ref::<Code>(), Some(&Code::InvalidArgument));
+            assert!(format!("{error:#}").contains("memory source is only valid for RestoreVM"));
+        });
+    }
 
     fn pmem_config(kind: vmservice::pmem_backend::Kind, read_only: bool) -> vmservice::VirtioPmem {
         vmservice::VirtioPmem {
