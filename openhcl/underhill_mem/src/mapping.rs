@@ -111,8 +111,12 @@ enum BitmapFailure {
     Vtl1ProtectionsViolation,
 }
 
-/// SAFETY: Implementing the `GuestMemoryAccess` contract, including the
-/// size and lifetime of the mappings and bitmaps.
+// SAFETY: `mapping` is the base of a `SparseMapping` reservation of exactly
+// `max_address` bytes, and the bitmaps are `SparseMapping`s with at least one
+// bit per page of that range (asserted in `GuestMemoryMappingBuilder::build`).
+// The bitmaps are fully mapped when created. All are owned by the
+// `GuestMemoryMapping` (or the `GuestValidMemory` it holds), which `self` keeps
+// alive, so they stay reserved and readable for the lifetime of `self`.
 unsafe impl GuestMemoryAccess for GuestMemoryView {
     fn mapping(&self) -> Option<NonNull<u8>> {
         NonNull::new(self.memory_mapping.mapping.as_ptr().cast())
@@ -514,6 +518,13 @@ impl GuestMemoryBitmap {
     fn as_ptr(&self) -> *mut u8 {
         self.bitmap.as_ptr().cast()
     }
+
+    /// Returns whether the bitmap has a bit for every page of an address
+    /// space of `address_space_size` bytes.
+    fn covers(&self, address_space_size: u64) -> bool {
+        self.bitmap.len() as u64 * Self::PAGES_PER_CHUNK
+            >= address_space_size.div_ceil(PAGE_SIZE as u64)
+    }
 }
 
 /// Error constructing a [`GuestMemoryMapping`].
@@ -729,6 +740,23 @@ impl GuestMemoryMappingBuilder {
             None
         };
 
+        // The bitmaps must cover the whole mapping, as required by
+        // `GuestMemoryAccess::access_bitmap`. The valid memory bitmap may have
+        // been created for a different memory layout.
+        if let Some(valid_memory) = &self.valid_memory {
+            assert!(valid_memory.valid_bitmap.covers(address_space_size));
+        }
+        if let Some(bitmaps) = &permission_bitmaps {
+            for bitmap in [
+                &bitmaps.read_bitmap,
+                &bitmaps.write_bitmap,
+                &bitmaps.kernel_execute_bitmap,
+                &bitmaps.user_execute_bitmap,
+            ] {
+                assert!(bitmap.covers(address_space_size));
+            }
+        }
+
         Ok(GuestMemoryMapping {
             mapping,
             iova_offset: self.dma_base_address,
@@ -833,6 +861,17 @@ mod tests {
     use test_with_tracing::test;
     use vm_topology::memory::MemoryLayout;
     use vm_topology::memory::MemoryRangeWithNode;
+
+    #[test]
+    fn bitmap_covers_address_space() {
+        let bitmap = GuestMemoryBitmap::new(8 * PAGE_SIZE).unwrap();
+        let covered_pages = bitmap.bitmap.len() as u64 * GuestMemoryBitmap::PAGES_PER_CHUNK;
+        assert!(covered_pages >= 8);
+        assert!(bitmap.covers(0));
+        assert!(bitmap.covers(covered_pages * PAGE_SIZE as u64));
+        // A partial page beyond the bitmap still needs a bit.
+        assert!(!bitmap.covers(covered_pages * PAGE_SIZE as u64 + 1));
+    }
 
     fn test_mapping(
         memory_type: GuestValidMemoryType,
