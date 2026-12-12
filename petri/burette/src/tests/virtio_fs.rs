@@ -21,6 +21,8 @@
 //! After `chroot /perf`, the guest sees the mount at `/tmp/vfs` and fio
 //! reads/writes `/tmp/vfs/test.dat`.
 
+pub mod developer;
+
 use crate::report::MetricResult;
 use anyhow::Context as _;
 use petri::pipette::cmd;
@@ -38,6 +40,26 @@ const TEST_FILE_MIB: u64 = 512;
 /// guest.
 const VFS_TAG: &str = "perf_vfs";
 
+fn finish_export(
+    root: tempfile::TempDir,
+    backend_stopped: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match backend_stopped {
+        Ok(()) => {
+            let path = root.path().to_owned();
+            root.close()
+                .with_context(|| format!("failed to remove owned export {}", path.display()))
+        }
+        Err(error) => {
+            let path = root.keep();
+            Err(error.context(format!(
+                "backend teardown not confirmed; owned export retained at {}",
+                path.display()
+            )))
+        }
+    }
+}
+
 /// virtio-fs perf test.
 pub struct VirtioFsTest {
     /// Print guest diagnostics.
@@ -46,6 +68,10 @@ pub struct VirtioFsTest {
     pub perf_dir: Option<PathBuf>,
     /// Test file size in MiB. Default: [`TEST_FILE_MIB`].
     pub file_size_mib: u64,
+    /// Optional portable developer-workload configuration; fio remains the default.
+    pub developer: Option<developer::Config>,
+    /// Optional parent for owned samples on the host filesystem under test.
+    pub export_parent: Option<PathBuf>,
 }
 
 impl Default for VirtioFsTest {
@@ -54,6 +80,8 @@ impl Default for VirtioFsTest {
             diag: false,
             perf_dir: None,
             file_size_mib: TEST_FILE_MIB,
+            developer: None,
+            export_parent: None,
         }
     }
 }
@@ -65,6 +93,8 @@ pub struct VirtioFsTestState {
     /// Host tempdir backing the virtio-fs mount. Held to keep it alive for
     /// the lifetime of the test; deleted on Drop.
     _vfs_root: tempfile::TempDir,
+    developer_iteration: u32,
+    driver: pal_async::DefaultDriver,
 }
 
 fn build_firmware(resolver: &petri::ArtifactResolver<'_>) -> petri::Firmware {
@@ -101,7 +131,7 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
     }
 
     fn warmup_iterations(&self) -> u32 {
-        1
+        if self.developer.is_some() { 0 } else { 1 }
     }
 
     async fn setup(
@@ -113,6 +143,9 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
             self.file_size_mib > 0,
             "file_size_mib must be greater than 0"
         );
+        if let Some(config) = &self.developer {
+            config.validate()?;
+        }
 
         let firmware = build_firmware(resolver);
 
@@ -131,10 +164,13 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
         let erofs_file = fs_err::File::open(&erofs_path)?;
 
         // Host directory backing the virtio-fs mount.
-        let vfs_root = tempfile::Builder::new()
-            .prefix("burette-virtiofs-")
-            .tempdir()
-            .context("failed to create host vfs tempdir")?;
+        let mut temporary = tempfile::Builder::new();
+        temporary.prefix("burette-virtiofs-");
+        let vfs_root = match &self.export_parent {
+            Some(parent) => temporary.tempdir_in(parent),
+            None => temporary.tempdir(),
+        }
+        .context("failed to create host vfs tempdir")?;
         let vfs_root_path = vfs_root.path().to_string_lossy().into_owned();
         tracing::info!(host_path = %vfs_root_path, "virtio-fs host root");
 
@@ -148,6 +184,11 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
                     startup_bytes: 1024 * 1024 * 1024, // 1 GB
                     ..Default::default()
                 });
+        if self.developer.is_some() {
+            // Developer runs own per-operation deadlines; Petri's shared panic timer
+            // must not truncate valid long commands or multiple iterations.
+            builder = builder.with_watchdog_timeout(None);
+        }
 
         // Attach erofs (port 0) + virtio-fs (port 1) and a NIC. Only one
         // modify_backend() call is allowed, so combine all PCIe device setup
@@ -201,38 +242,92 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
             builder = builder.with_serial_output();
         }
 
-        let (vm, agent) = builder.run().await.context("failed to boot minimal VM")?;
+        let boot = if self.developer.is_some() {
+            developer::bounded(driver, std::time::Duration::from_secs(600), builder.run()).await
+        } else {
+            builder.run().await
+        };
+        let (vm, agent) = match boot {
+            Ok(boot) => boot,
+            Err(error) => {
+                let path = vfs_root.keep();
+                return Err(error.context(format!(
+                    "VM boot did not complete; owned export retained at {}",
+                    path.display()
+                )));
+            }
+        };
 
-        // Mount the erofs image at /perf so we can run fio.
-        agent
-            .mount("/dev/vda", "/perf", "erofs", 1 /* MS_RDONLY */, true)
-            .await
-            .context("failed to mount erofs on /dev/vda")?;
-        // prepare_chroot also mounts a writable tmpfs at /perf/tmp.
-        agent
-            .prepare_chroot("/perf")
-            .await
-            .context("failed to prepare chroot at /perf")?;
+        let setup = async {
+            // Mount the erofs image at /perf so we can run fio.
+            agent
+                .mount("/dev/vda", "/perf", "erofs", 1 /* MS_RDONLY */, true)
+                .await
+                .context("failed to mount erofs on /dev/vda")?;
+            // prepare_chroot also mounts a writable tmpfs at /perf/tmp.
+            agent
+                .prepare_chroot("/perf")
+                .await
+                .context("failed to prepare chroot at /perf")?;
 
-        // Mount the virtio-fs over /perf/tmp/vfs. The underlying /perf/tmp is
-        // tmpfs (writable) so mkdir_target works.
-        agent
-            .mount(VFS_TAG, "/perf/tmp/vfs", "virtiofs", 0, true)
-            .await
-            .context("failed to mount virtio-fs — is CONFIG_VIRTIO_FS=y in the guest kernel?")?;
+            // Mount the virtio-fs over /perf/tmp/vfs. The underlying /perf/tmp is
+            // tmpfs (writable) so mkdir_target works.
+            agent
+                .mount(VFS_TAG, "/perf/tmp/vfs", "virtiofs", 0, true)
+                .await
+                .context(
+                    "failed to mount virtio-fs — is CONFIG_VIRTIO_FS=y in the guest kernel?",
+                )?;
+
+            if let Some(config) = &self.developer {
+                config.setup(&agent, vfs_root.path()).await?;
+            }
+            Ok(())
+        };
+        let setup = if self.developer.is_some() {
+            developer::bounded(driver, std::time::Duration::from_secs(600), setup).await
+        } else {
+            setup.await
+        };
+        if let Err(error) = setup {
+            let stopped =
+                developer::bounded(driver, std::time::Duration::from_secs(30), vm.teardown()).await;
+            return match finish_export(vfs_root, stopped) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(error.context(format!("setup cleanup failed: {cleanup:#}"))),
+            };
+        }
+
+        if self.developer.is_some() {
+            return Ok(VirtioFsTestState {
+                vm,
+                agent,
+                _vfs_root: vfs_root,
+                developer_iteration: 0,
+                driver: driver.clone(),
+            });
+        }
 
         // Pre-allocate the test file on virtio-fs so read tests don't race
         // ahead of the file's existence. Use dd with bs=1M for clarity.
         let size_mib = self.file_size_mib;
         let sh = agent.unix_shell();
         let count = size_mib.to_string();
-        cmd!(
+        let allocation = cmd!(
             sh,
             "dd if=/dev/zero of=/perf/tmp/vfs/test.dat bs=1048576 count={count} conv=fsync"
         )
         .read()
         .await
-        .with_context(|| format!("failed to pre-allocate {size_mib} MiB test file"))?;
+        .with_context(|| format!("failed to pre-allocate {size_mib} MiB test file"));
+        if let Err(error) = allocation {
+            let stopped =
+                developer::bounded(driver, std::time::Duration::from_secs(30), vm.teardown()).await;
+            return match finish_export(vfs_root, stopped) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(error.context(format!("setup cleanup failed: {cleanup:#}"))),
+            };
+        }
 
         tracing::info!(size_mib, "virtio-fs test file allocated");
 
@@ -240,10 +335,17 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
             vm,
             agent,
             _vfs_root: vfs_root,
+            developer_iteration: 0,
+            driver: driver.clone(),
         })
     }
 
     async fn run_once(&self, state: &mut VirtioFsTestState) -> anyhow::Result<Vec<MetricResult>> {
+        if let Some(config) = &self.developer {
+            let driver = state.driver.clone();
+            return developer::bounded(&driver, config.iteration_timeout()?, config.run(state))
+                .await;
+        }
         let mut metrics = Vec::new();
         let pid = state.vm.backend().pid();
         let mut recorder = crate::harness::PerfRecorder::new(self.perf_dir.as_deref(), pid)?;
@@ -292,8 +394,20 @@ impl crate::harness::WarmPerfTest for VirtioFsTest {
     }
 
     async fn teardown(&self, state: VirtioFsTestState) -> anyhow::Result<()> {
-        state.agent.power_off().await?;
-        state.vm.wait_for_clean_teardown().await?;
+        let deadline = std::time::Duration::from_secs(30);
+        let shutdown = developer::bounded(&state.driver, deadline, state.agent.power_off()).await;
+        let mut vm = state.vm;
+        // Borrow during the halt wait so a timeout cannot consume the backend owner.
+        let halted = if shutdown.is_ok() {
+            developer::bounded(&state.driver, deadline, vm.wait_for_clean_shutdown()).await
+        } else {
+            Ok(())
+        };
+        // Explicit backend teardown is required even if shutdown or the halt wait failed.
+        let stopped = developer::bounded(&state.driver, deadline, vm.teardown()).await;
+        finish_export(state._vfs_root, stopped)?;
+        shutdown?;
+        halted?;
         Ok(())
     }
 }
@@ -369,4 +483,27 @@ fn parse_fio_iops(json: &str, metric_name: &str, field: &str) -> anyhow::Result<
         unit: "IOPS".to_string(),
         value: iops,
     })
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn exports_are_deleted_only_after_confirmed_backend_teardown() {
+        let stopped = tempfile::tempdir().unwrap();
+        let deleted = stopped.path().to_owned();
+        finish_export(stopped, Ok(())).unwrap();
+        assert!(!deleted.exists());
+
+        let uncertain = tempfile::tempdir().unwrap();
+        let retained = uncertain.path().to_owned();
+        fs_err::write(retained.join("sample"), b"keep").unwrap();
+        let error =
+            finish_export(uncertain, Err(anyhow::anyhow!("teardown timed out"))).unwrap_err();
+        assert!(format!("{error:#}").contains(&retained.display().to_string()));
+        assert!(format!("{error:#}").contains("teardown timed out"));
+        assert_eq!(fs_err::read(retained.join("sample")).unwrap(), b"keep");
+        fs_err::remove_dir_all(retained).unwrap();
+    }
 }

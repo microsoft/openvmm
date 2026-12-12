@@ -28,6 +28,14 @@
 //! burette compare baseline.json candidate.json
 //! ```
 
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        dead_code,
+        reason = "host adapter uses shared contracts but executes the payload in its guest"
+    )
+)]
+mod filesystem;
 mod harness;
 mod iperf_helper;
 mod report;
@@ -83,7 +91,7 @@ struct Cli {
 #[derive(clap::Subcommand)]
 enum Command {
     /// Run performance benchmarks.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Compare two JSON performance reports.
     Compare(CompareArgs),
     /// Package binaries and artifacts into a self-contained tarball
@@ -203,6 +211,25 @@ struct RunArgs {
     /// Test file size in MiB for the virtio_fs test.
     #[arg(long, default_value = "512")]
     virtiofs_file_size_mib: u64,
+    /// Profile selecting pinned filesystem fixture, expected output and file count.
+    #[arg(long, requires = "filesystem_payload")]
+    filesystem_profile: Option<PathBuf>,
+    /// Linux fsbench executable, built for the guest architecture.
+    #[arg(long, requires = "filesystem_profile")]
+    filesystem_payload: Option<PathBuf>,
+    /// Optional tar rootfs with git, rg and core utilities; otherwise use petritools.
+    #[arg(long, requires = "filesystem_profile")]
+    filesystem_tools: Option<PathBuf>,
+    /// Local Git mirror used to prepare repository workload samples.
+    #[arg(long, requires = "filesystem_profile")]
+    filesystem_fixture: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "all")]
+    filesystem_case: filesystem::Case,
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+    filesystem_timeout_secs: u64,
+    /// Existing directory on the host filesystem under test.
+    #[arg(long)]
+    virtiofs_root: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -228,6 +255,12 @@ struct PackageArgs {
     /// enables `perf report` symbol resolution).
     #[arg(long)]
     no_strip: bool,
+    /// Include a Linux fsbench payload under filesystem/fsbench.
+    #[arg(long)]
+    filesystem_payload: Option<PathBuf>,
+    /// Include an optional tools rootfs under filesystem/tools.tar.
+    #[arg(long, requires = "filesystem_payload")]
+    filesystem_tools: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -249,7 +282,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Run(args) => cmd_run(args),
+        Command::Run(args) => cmd_run(*args),
         Command::Compare(args) => cmd_compare(args),
         Command::Package(args) => cmd_package(args),
     }
@@ -282,6 +315,10 @@ fn resolve_artifacts(
 }
 
 fn cmd_run(args: RunArgs) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        args.filesystem_profile.is_none() || args.test == Some(TestName::VirtioFs),
+        "filesystem workloads require --test virtio-fs"
+    );
     // Set up logging.
     std::fs::create_dir_all(&args.log_dir)
         .with_context(|| format!("failed to create log dir: {}", args.log_dir.display()))?;
@@ -414,11 +451,34 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<()> {
                 all_stats.extend(stats);
             }
             TestName::VirtioFs => {
+                let filesystem_output = if args.filesystem_profile.is_some() {
+                    tests::virtio_fs::developer::output_directory(&args.log_dir)?
+                } else {
+                    args.log_dir.join("filesystem")
+                };
                 let test = tests::virtio_fs::VirtioFsTest {
                     diag: args.diag,
                     perf_dir: args.perf_dir.clone(),
                     file_size_mib: args.virtiofs_file_size_mib,
+                    developer: args.filesystem_profile.as_ref().map(|profile| {
+                        tests::virtio_fs::developer::Config {
+                            profile: profile.clone(),
+                            payload: args
+                                .filesystem_payload
+                                .clone()
+                                .expect("clap requires payload"),
+                            tools: args.filesystem_tools.clone(),
+                            fixture: args.filesystem_fixture.clone(),
+                            case: args.filesystem_case,
+                            timeout_secs: args.filesystem_timeout_secs,
+                            output_dir: filesystem_output,
+                        }
+                    }),
+                    export_parent: args.virtiofs_root.clone(),
                 };
+                if let Some(config) = &test.developer {
+                    config.validate()?;
+                }
 
                 let artifacts = resolve_artifacts(tests::virtio_fs::register_artifacts)?;
                 let resolver = petri::ArtifactResolver::resolver(&artifacts);
@@ -488,6 +548,12 @@ fn cmd_package(args: PackageArgs) -> anyhow::Result<()> {
         petri_artifact_resolver_openvmm_known_paths::get_executable_path_relative("burette")
             .context("failed to find burette binary")?;
     files.push((burette_path, "burette".into()));
+    if let Some(payload) = &args.filesystem_payload {
+        files.push((payload.clone(), "filesystem/fsbench".into()));
+    }
+    if let Some(tools) = &args.filesystem_tools {
+        files.push((tools.clone(), "filesystem/tools.tar".into()));
+    }
 
     // Build the file list from resolved artifacts.
     for id in artifact_ids {
@@ -514,7 +580,7 @@ fn cmd_package(args: PackageArgs) -> anyhow::Result<()> {
         if !args.no_strip
             && matches!(
                 name.iter().next_back().and_then(|n| n.to_str()),
-                Some("burette") | Some("openvmm") | Some("pipette")
+                Some("burette") | Some("openvmm") | Some("pipette") | Some("fsbench")
             )
         {
             let _ = std::process::Command::new("strip").arg(&dest).status();
@@ -580,4 +646,45 @@ fn cmd_compare(args: CompareArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn fio_remains_default_and_payload_requires_profile() {
+        let cli = Cli::try_parse_from(["burette", "run", "--test", "virtio-fs"]).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected run")
+        };
+        assert!(args.filesystem_profile.is_none());
+        assert!(args.filesystem_payload.is_none());
+        assert_eq!(args.virtiofs_file_size_mib, 512);
+        assert!(
+            Cli::try_parse_from(["burette", "run", "--filesystem-payload", "fsbench"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["burette", "run", "--filesystem-profile", "profile.json"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn packaging_accepts_optional_portable_payload() {
+        let cli = Cli::try_parse_from([
+            "burette",
+            "package",
+            "--filesystem-payload",
+            "fsbench",
+            "--filesystem-tools",
+            "runtime.tar",
+        ])
+        .unwrap();
+        let Command::Package(args) = cli.command else {
+            panic!("expected package")
+        };
+        assert_eq!(args.filesystem_payload.unwrap(), PathBuf::from("fsbench"));
+        assert_eq!(args.filesystem_tools.unwrap(), PathBuf::from("runtime.tar"));
+    }
 }
