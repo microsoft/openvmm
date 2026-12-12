@@ -728,7 +728,7 @@ impl
         Ok(ResolvedRamGroupControl {
             nodes: self.nodes.clone(),
             control: std::sync::Arc::new(self.client.clone()),
-            block_size: RAM_PLUG_GRANULE,
+            block_size: RAM_PLUG_GRANULE_2M,
         })
     }
 }
@@ -1053,7 +1053,7 @@ mod tests {
     async fn owner_failure_reaches_vm_controller_across_registration(
         driver: pal_async::DefaultDriver,
     ) {
-        let numa = topology(vec![memory(0, Some(RAM_PLUG_GRANULE))]);
+        let numa = topology(vec![memory(0, Some(RAM_PLUG_GRANULE_2M))]);
         for fail_before_registration in [false, true] {
             let (failure, events) = mesh::channel();
             let resize = RamResize::new(&numa, &driver, events);
@@ -1391,7 +1391,7 @@ mod tests {
     async fn vm_controller_uses_total_counts_and_can_reclaim_startup_gpas(
         driver: pal_async::DefaultDriver,
     ) {
-        let block = RAM_PLUG_GRANULE;
+        let block = RAM_PLUG_GRANULE_2M;
         let numa = topology(vec![memory(block, Some(3 * block))]);
         let layout = growth_layout(0);
         let built = RamPlan::new(&numa, None, true)
