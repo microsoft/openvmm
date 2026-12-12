@@ -1221,18 +1221,22 @@ impl MappingManagerTask {
             }
         }
         self.mappings.extend(survivors);
-        let replaced_range = params.range;
+
+        // Invalidate affected lazy mappers before publishing the replacement
+        // into `self.mappings`, so a lazy fault on `params.range` during RCU
+        // drain cannot mark the replacement active while VaMapper drops the
+        // `MapLazy` request.
+        affected_lazy.sort();
+        affected_lazy.dedup();
+        if !affected_lazy.is_empty() {
+            let invalidation = self.mappers.invalidate(&affected_lazy, params.range);
+            self.with_fault_progress(invalidation).await;
+        }
+
         self.mappings.push(Mapping {
             params,
             active_mappers,
         });
-
-        affected_lazy.sort();
-        affected_lazy.dedup();
-        if !affected_lazy.is_empty() {
-            let invalidation = self.mappers.invalidate(&affected_lazy, replaced_range);
-            self.with_fault_progress(invalidation).await;
-        }
         Ok(())
     }
 
@@ -3561,5 +3565,54 @@ mod tests {
                 .unwrap();
             assert!(task.mappings.is_empty());
         }
+    }
+
+    #[pal_async::async_test]
+    async fn lazy_fault_during_overlap_invalidation_still_replays_on_eager_upgrade(
+        _spawn: impl Spawn,
+    ) {
+        let (fault_send, fault_recv) = mesh::mpsc_channel();
+        let mut task = MappingManagerTask::new(fault_recv, false);
+        let (lazy_send, mut lazy_recv) = mesh::channel();
+        let lazy_id = task.add_mapper(lazy_send, false).await.unwrap();
+
+        task.add_mapping(test_mapping(0, true)).await.unwrap();
+        task.send_mappings(lazy_id, MemoryRange::new(0..4096));
+        assert!(matches!(
+            lazy_recv.recv().await.unwrap(),
+            MapperRequest::MapLazy(_)
+        ));
+
+        // Replace 0..4096 while the lazy mapper faults on 0..4096 during its
+        // pending Unmap. The manager must reply NoMapping (not mark the new
+        // mapping active) so a subsequent upgrade_to_eager replays it.
+        let replacement = test_mapping(0, true);
+        let (add_res, ()) = futures::join!(task.add_mapping(replacement), async {
+            let MapperRequest::Unmap(unmap_rpc) = lazy_recv.recv().await.unwrap() else {
+                panic!("expected Unmap for overlapped lazy mapper");
+            };
+            fault_send.send((lazy_id, MemoryRange::new(0..4096)));
+            match lazy_recv.recv().await.unwrap() {
+                MapperRequest::NoMapping(range) => assert_eq!(range, MemoryRange::new(0..4096)),
+                other => panic!("expected NoMapping during invalidation, got {other:?}"),
+            }
+            unmap_rpc.complete(());
+        });
+        add_res.unwrap();
+
+        let (upgrade_res, ()) = futures::join!(task.upgrade_to_eager(lazy_id), async {
+            match lazy_recv.recv().await.unwrap() {
+                MapperRequest::MapEager(rpc) => {
+                    assert_eq!(rpc.input().range, MemoryRange::new(0..4096));
+                    rpc.complete(Ok(()));
+                }
+                other => panic!("expected MapEager replay on upgrade, got {other:?}"),
+            }
+            match lazy_recv.recv().await.unwrap() {
+                MapperRequest::SetEager(rpc) => rpc.complete(()),
+                other => panic!("expected SetEager, got {other:?}"),
+            }
+        });
+        upgrade_res.unwrap();
     }
 }
