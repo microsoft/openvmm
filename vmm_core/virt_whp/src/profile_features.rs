@@ -28,10 +28,10 @@ use cpu_profile::hv_banks;
 use cpu_profile::hv_banks::HvFeatures;
 use hvdef::HvX64PartitionProcessorFeatures1 as Bank1;
 use hvdef::HvX64PartitionProcessorXsaveFeatures as XsaveBank;
+use virt::cpu_profile::surface::SupportedCpuSurface;
+use virt::cpu_profile::surface::SupportedMsrValue;
 use virt::time_abi::TimeAbiCode;
 use virt::time_abi::TimeAbiError;
-use virt::time_abi::surface::SupportedCpuSurface;
-use virt::time_abi::surface::SupportedMsrValue;
 
 /// `IA32_ARCH_CAPABILITIES`.
 #[cfg(test)]
@@ -645,7 +645,7 @@ mod whp_tests {
         let probe = cpu_profile::HostCpuSurface::from_fingerprint(&fingerprint);
         let started = std::time::Instant::now();
         let cheap = supported_surface(
-            crate::time_abi::host_cpuid(),
+            crate::cpu_profile::host_cpuid(),
             available(),
             probe.physical_address_width,
         );

@@ -166,8 +166,8 @@ impl MshvPartitionInner {
                 "MSHV_CREATE_VCPU completed"
             );
             let bsp_vcpufd = result?;
-            if let Some(time_abi) = &self.time_abi {
-                time_abi.register_cpuid(&self.vmfd, &bsp_vcpufd, &self.config.cpuid)?;
+            if let Some(cpu_profile) = &self.cpu_profile {
+                cpu_profile.register_cpuid(&self.vmfd, &bsp_vcpufd, &self.config.cpuid)?;
             }
             let caps = self.build_caps(&bsp_vcpufd)?;
             Ok(MshvFinalizedPartition { bsp_vcpufd, caps })
@@ -179,7 +179,7 @@ impl MshvPartitionInner {
         // one hypercall each (about 15 of them, 9 us apiece on bare metal);
         // any other entry falls back to a single read.
         let prefetched =
-            super::time_abi::vp_cpuid_many(bsp, VpIndex::BSP.index(), &CAPS_CPUID_ENTRIES)
+            super::cpu_profile::vp_cpuid_many(bsp, VpIndex::BSP.index(), &CAPS_CPUID_ENTRIES)
                 .inspect_err(|error| {
                     tracing::debug!(
                         error = error as &dyn std::error::Error,

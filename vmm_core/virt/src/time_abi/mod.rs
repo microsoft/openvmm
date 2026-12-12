@@ -13,8 +13,6 @@
 
 #[cfg(guest_arch = "x86_64")]
 pub mod backend;
-#[cfg(guest_arch = "x86_64")]
-pub mod cpuid;
 pub mod downtime;
 pub mod host;
 #[cfg(guest_arch = "x86_64")]
@@ -24,7 +22,6 @@ pub mod msr;
 #[cfg(guest_arch = "x86_64")]
 pub mod publish;
 pub mod rate;
-pub mod surface;
 pub mod tsc;
 
 #[cfg(guest_arch = "x86_64")]
@@ -454,30 +451,19 @@ pub fn check_command_line_clock_tokens(cmdline: &str) -> Result<(), TimeAbiError
 /// Time ABI configuration of a partition, set in
 /// [`ProtoPartitionConfig::time_abi`](crate::ProtoPartitionConfig::time_abi).
 ///
-/// A backend that receives it must program `cpuid` after every other CPUID
-/// source, remove every hypervisor-range leaf of its own, derive its
-/// processor features from the CPU profile, route the identity MSR range to
-/// `msrs`, derive its partition capabilities through
+/// A partition has it exactly when it has a
+/// [`CpuProfileConfig`](crate::cpu_profile::CpuProfileConfig), whose
+/// effective CPUID carries the identity leaves
+/// ([`identity::hypervisor_cpuid_leaves`]). A backend that receives it must
+/// remove every hypervisor-range leaf of its own, route the identity MSR range
+/// to `msrs`, derive its partition capabilities through
 /// [`identity::capabilities_cpuid`], and implement [`TimeAbiBackend`].
 #[cfg(guest_arch = "x86_64")]
 #[derive(Debug, Clone)]
 pub struct TimeAbiConfig {
-    /// The complete CPUID of the partition, which the backend programs on
-    /// every VP: the effective CPUID of the CPU profile (every leaf and
-    /// subleaf of the profile, the topology leaves, and the identity and
-    /// explicit zero leaves). Bits it leaves unmasked are not the profile's:
-    /// the runtime-owned bits, and the per-VP fields (the initial APIC ID in
-    /// leaf 1, the x2APIC IDs in leaves 0xB and 0x1F, and the IDs in leaf
-    /// 0x8000001E), which the backend sets for each VP.
-    pub cpuid: std::sync::Arc<crate::CpuidLeafSet>,
     /// The identity MSR handler, shared with the worker's `time-abi` state
     /// unit.
     pub msrs: std::sync::Arc<TimeAbiMsrs>,
-    /// The partition's CPU profile, selected or restored before the partition
-    /// is created: a pinned profile or a host profile, from which a backend
-    /// derives its processor features. Only the partitions that use a host
-    /// profile hold it.
-    pub cpu_profile: cpu_profile::PartitionProfile,
 }
 
 /// Returns the microseconds from `start` to `end`, two readings of the

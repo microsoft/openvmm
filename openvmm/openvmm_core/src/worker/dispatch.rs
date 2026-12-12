@@ -1350,7 +1350,8 @@ impl InitializedVm {
         let user_mode_memory_faults = !lazy_memory_registration;
 
         #[cfg(guest_arch = "x86_64")]
-        let (time_abi_partition, time_abi_config) = match &cfg.microvm.time_abi {
+        let (time_abi_partition, time_abi_config, cpu_profile_config) = match &cfg.microvm.time_abi
+        {
             Some(parameters) if cfg.machine_profile == MachineProfile::Microvm => {
                 let profile = time_abi::select_cpu_profile(
                     &parameters.cpu_profile,
@@ -1358,11 +1359,15 @@ impl InitializedVm {
                     cfg.microvm.restored_host_profile.as_ref(),
                     &parameters.hooks,
                 )?;
-                let effective_cpuid = Arc::new(virt::time_abi::cpuid::effective_cpuid(
+                let effective_cpuid = Arc::new(virt::cpu_profile::cpuid::effective_cpuid(
                     &profile,
                     &processor_topology,
+                    &virt::time_abi::identity::hypervisor_cpuid_leaves(
+                        processor_topology.vp_count(),
+                    ),
                 )?);
-                let (msrs, config) = time_abi::partition_config(&profile, &effective_cpuid);
+                let (msrs, config) = time_abi::partition_config();
+                let cpu_profile_config = time_abi::cpu_profile_config(&profile, &effective_cpuid);
                 (
                     Some(time_abi::PartitionTimeAbi {
                         msrs,
@@ -1370,9 +1375,10 @@ impl InitializedVm {
                         effective_cpuid,
                     }),
                     Some(config),
+                    Some(cpu_profile_config),
                 )
             }
-            _ => (None, None),
+            _ => (None, None, None),
         };
 
         let partition_prototype = openvmm_defs::profile::ProfileSpan::start();
@@ -1389,6 +1395,8 @@ impl InitializedVm {
                 lazy_memory_registration,
                 #[cfg(guest_arch = "x86_64")]
                 time_abi: time_abi_config,
+                #[cfg(guest_arch = "x86_64")]
+                cpu_profile: cpu_profile_config,
             })
             .context("failed to create the prototype partition")?;
         partition_prototype.complete("startup", "partition_prototype", Default::default());

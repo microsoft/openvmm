@@ -1241,6 +1241,9 @@ mod x86 {
             if self
                 .handle_time_abi_msr(info, exit)
                 .map_err(|error| dev.fatal_error(error.into()))?
+                || self
+                    .handle_cpu_profile_msr(info, exit)
+                    .map_err(|error| dev.fatal_error(error.into()))?
             {
                 return Ok(());
             }

@@ -51,6 +51,8 @@ impl RunContext<'_> {
                 lazy_memory_registration: false,
                 #[cfg(guest_arch = "x86_64")]
                 time_abi: None,
+                #[cfg(guest_arch = "x86_64")]
+                cpu_profile: None,
             })
             .context("failed to create proto partition")?;
 

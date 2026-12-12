@@ -44,6 +44,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use virt::CpuidLeaf;
 use virt::CpuidLeafSet;
+use virt::cpu_profile::CpuProfileBackend;
+use virt::cpu_profile::CpuProfileConfig;
+use virt::cpu_profile::surface::SupportedCpuSurface;
 use virt::time_abi::DeclaredRates;
 use virt::time_abi::DowntimeSource;
 use virt::time_abi::IdentityMsrRoute;
@@ -63,7 +66,6 @@ use virt::time_abi::publish::HostClockPublisher;
 use virt::time_abi::publish::NativeRateBasis;
 use virt::time_abi::publish::PublishedSample;
 use virt::time_abi::publish::SampleRates;
-use virt::time_abi::surface::SupportedCpuSurface;
 use virt::time_abi::tsc::GuestTscOffset;
 use vm_resource::PlatformResource;
 use vm_resource::ResolveResource;
@@ -127,18 +129,23 @@ pub(super) struct PartitionTimeAbi {
 }
 
 /// Returns the identity MSR handler and the time ABI configuration of a new
-/// partition with the CPU profile `profile` and its effective CPUID.
-pub(super) fn partition_config(
+/// partition.
+pub(super) fn partition_config() -> (Arc<TimeAbiMsrs>, TimeAbiConfig) {
+    let msrs = Arc::new(TimeAbiMsrs::new());
+    let config = TimeAbiConfig { msrs: msrs.clone() };
+    (msrs, config)
+}
+
+/// Returns the CPU profile configuration of a new partition with the CPU
+/// profile `profile` and its effective CPUID.
+pub(super) fn cpu_profile_config(
     profile: &PartitionProfile,
     effective_cpuid: &EffectiveCpuid,
-) -> (Arc<TimeAbiMsrs>, TimeAbiConfig) {
-    let msrs = Arc::new(TimeAbiMsrs::new());
-    let config = TimeAbiConfig {
-        cpuid: Arc::new(virt::time_abi::cpuid::backend_cpuid(effective_cpuid)),
-        msrs: msrs.clone(),
-        cpu_profile: profile.clone(),
-    };
-    (msrs, config)
+) -> CpuProfileConfig {
+    CpuProfileConfig {
+        cpuid: Arc::new(virt::cpu_profile::cpuid::backend_cpuid(effective_cpuid)),
+        profile: profile.clone(),
+    }
 }
 
 /// Selects the CPU profile of a new partition before it is created.
@@ -601,6 +608,20 @@ fn backend<'a>(
     })
 }
 
+/// Returns the partition's CPU profile backend (`E_TSC_SYNC_UNSUPPORTED` if
+/// the backend does not implement CPU profiles).
+fn cpu_profile_backend<'a>(
+    partition: &'a dyn HvlitePartition,
+    hypervisor: &str,
+) -> Result<&'a dyn CpuProfileBackend, TimeAbiError> {
+    partition.cpu_profile().ok_or_else(|| {
+        TimeAbiError::new(
+            TimeAbiCode::TscSyncUnsupported,
+            format!("the {hypervisor} backend does not implement CPU profiles"),
+        )
+    })
+}
+
 /// Measures the guest TSC's offset from the host TSC, with every VP
 /// stopped.
 pub(super) fn guest_tsc_offset(
@@ -691,7 +712,7 @@ pub(super) fn check_cpu_profile(
     record: Option<&SnapshotCpuProfile>,
 ) -> anyhow::Result<()> {
     check_cpu_profile_with(
-        backend(partition, hypervisor),
+        cpu_profile_backend(partition, hypervisor),
         hypervisor,
         profile,
         effective_cpuid,
@@ -700,10 +721,10 @@ pub(super) fn check_cpu_profile(
 }
 
 /// Runs the checks of [`check_cpu_profile`] with `backend`, the partition's
-/// time ABI backend, or the failure of a partition without one, which fails
-/// both of the backend's checks at once.
+/// CPU profile backend, or the failure of a partition without one, which
+/// fails both of the backend's checks at once.
 fn check_cpu_profile_with(
-    backend: Result<&dyn TimeAbiBackend, TimeAbiError>,
+    backend: Result<&dyn CpuProfileBackend, TimeAbiError>,
     hypervisor: &str,
     profile: &CpuProfile,
     effective_cpuid: &EffectiveCpuid,
@@ -881,7 +902,7 @@ fn recorded_cpuid_differences(
 /// non-zero entry outside the profile's tables. A report whose only
 /// violations are such entries fails with `E_CPU_UNLISTED`.
 fn check_presented_cpuid(
-    backend: &dyn TimeAbiBackend,
+    backend: &dyn CpuProfileBackend,
     profile: &CpuProfile,
     effective_cpuid: &EffectiveCpuid,
 ) -> anyhow::Result<()> {
@@ -961,7 +982,7 @@ fn cpuid_differences(presented: &CpuidLeafSet, effective: &EffectiveCpuid) -> Ve
 /// reports (`E_PROFILE_UNSUPPORTED`), at every cold boot and restore. A
 /// backend that reports no surface fails the check.
 fn check_profile_support(
-    backend: &dyn TimeAbiBackend,
+    backend: &dyn CpuProfileBackend,
     hypervisor: &str,
     profile: &CpuProfile,
 ) -> anyhow::Result<()> {
@@ -1054,7 +1075,7 @@ pub(super) fn capture_records(
             sha256: record.digest.to_vec(),
             profile: record.encoding.to_vec(),
             effective_cpuid: encode_effective_cpuid(record_entries(&state.effective_cpuid)),
-            capture_cpu_signature: virt::time_abi::surface::host_cpu_signature().unwrap_or(0),
+            capture_cpu_signature: virt::cpu_profile::surface::host_cpu_signature().unwrap_or(0),
         },
     })
 }
@@ -1477,12 +1498,11 @@ mod tests {
     use openvmm_defs::time_abi::EFFECTIVE_CPUID_ENTRY_BYTES;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
+    use virt::cpu_profile::surface::SupportedMsrValue;
     use virt::time_abi::BackendPreflight;
     use virt::time_abi::HostTimeSample;
     use virt::time_abi::TscAnchor;
-    use virt::time_abi::cpuid::effective_cpuid;
     use virt::time_abi::msr::MSR_TSC_INVARIANT_CONTROL;
-    use virt::time_abi::surface::SupportedMsrValue;
     use vm_topology::processor::ProcessorTopology;
     use vm_topology::processor::TopologyBuilder;
     use vm_topology::processor::VpIndex;
@@ -1554,14 +1574,27 @@ mod tests {
             .unwrap()
     }
 
-    /// Returns the MSR handler, the configuration, and the effective CPUID of
-    /// a partition with `vp_count` VPs and the test profile.
-    fn test_config(vp_count: u32) -> (Arc<TimeAbiMsrs>, TimeAbiConfig, EffectiveCpuid) {
+    /// Builds the effective CPUID of `profile` on `topology` with the time
+    /// ABI's hypervisor leaves, as a cold boot does.
+    fn effective_cpuid(
+        profile: &CpuProfile,
+        topology: &ProcessorTopology,
+    ) -> Result<EffectiveCpuid, TimeAbiError> {
+        virt::cpu_profile::cpuid::effective_cpuid(
+            profile,
+            topology,
+            &virt::time_abi::identity::hypervisor_cpuid_leaves(topology.vp_count()),
+        )
+    }
+
+    /// Returns the CPU profile configuration and the effective CPUID of a
+    /// partition with `vp_count` VPs and the test profile.
+    fn test_profile_config(vp_count: u32) -> (CpuProfileConfig, EffectiveCpuid) {
         let profile = test_profile();
         let effective =
             effective_cpuid(profile, &topology(vp_count, X2ApicState::Supported)).unwrap();
-        let (msrs, config) = partition_config(&partition_profile(profile), &effective);
-        (msrs, config, effective)
+        let config = cpu_profile_config(&partition_profile(profile), &effective);
+        (config, effective)
     }
 
     fn test_report() -> TimeAbiReport {
@@ -1585,7 +1618,7 @@ mod tests {
 
     #[test]
     fn measuring_the_offset_sets_the_offset_that_samples_use() {
-        let (msrs, _, _) = test_config(1);
+        let (msrs, _) = partition_config();
         msrs.declare(DeclaredRates::new(2_100_000_000, 1_000_000_000).unwrap())
             .unwrap();
         let clock = TimeAbiClock::new(msrs, &test_report(), &NO_HOOKS);
@@ -1621,7 +1654,7 @@ mod tests {
 
     #[test]
     fn a_failed_measurement_keeps_the_last_offset() {
-        let (msrs, _, _) = test_config(1);
+        let (msrs, _) = partition_config();
         msrs.declare(DeclaredRates::new(2_100_000_000, 1_000_000_000).unwrap())
             .unwrap();
         let clock = TimeAbiClock::new(msrs, &test_report(), &NO_HOOKS);
@@ -1655,7 +1688,7 @@ mod tests {
     #[test]
     fn unit_saves_restores_and_resets_the_invariant_control() {
         futures::executor::block_on(async {
-            let (msrs, config, _) = test_config(4);
+            let (msrs, config) = partition_config();
             assert!(Arc::ptr_eq(&msrs, &config.msrs));
             msrs.write(VpIndex::BSP, MSR_TSC_INVARIANT_CONTROL, 1)
                 .unwrap()
@@ -1663,7 +1696,7 @@ mod tests {
             let mut unit = test_unit(msrs.clone());
             let saved = unit.save().await.unwrap().unwrap();
 
-            let (restored, _, _) = test_config(4);
+            let (restored, _) = partition_config();
             let mut restored_unit = test_unit(restored.clone());
             restored_unit.restore(saved).await.unwrap();
             assert_eq!(restored.tsc_invariant_control(), 1);
@@ -1675,7 +1708,7 @@ mod tests {
 
     #[test]
     fn unit_inspects_the_report() {
-        let (msrs, _, _) = test_config(1);
+        let (msrs, _) = partition_config();
         let mut unit = test_unit(msrs);
         let mut inspection = inspect::inspect("", &mut unit);
         futures::executor::block_on(inspection.resolve());
@@ -1705,12 +1738,12 @@ mod tests {
             for vp_count in [1, 2, 8] {
                 for x2apic in [X2ApicState::Unsupported, X2ApicState::Supported] {
                     let effective = effective_cpuid(profile, &topology(vp_count, x2apic)).unwrap();
-                    let (_, config) = partition_config(&partition_profile(profile), &effective);
-                    assert_eq!(config.cpu_profile.id(), profile.id());
+                    let config = cpu_profile_config(&partition_profile(profile), &effective);
+                    assert_eq!(config.profile.id(), profile.id());
 
                     let mut cpuid = |leaf, subleaf| config.cpuid.result(leaf, subleaf, &[0; 4]);
                     virt::time_abi::identity::check_identity(&mut cpuid, vp_count).unwrap();
-                    virt::time_abi::identity::check_time_bits(&mut cpuid, true).unwrap();
+                    virt::cpu_profile::time_bits::check_time_bits(&mut cpuid, true).unwrap();
                     assert!(
                         cpuid_differences(&config.cpuid, &effective).is_empty(),
                         "{} at {vp_count} VPs",
@@ -1741,7 +1774,7 @@ mod tests {
             for vp_count in [1, 2, 8, 64] {
                 for x2apic in [X2ApicState::Unsupported, X2ApicState::Supported] {
                     let effective = effective_cpuid(profile, &topology(vp_count, x2apic)).unwrap();
-                    let (_, config) = partition_config(&partition_profile(profile), &effective);
+                    let config = cpu_profile_config(&partition_profile(profile), &effective);
                     check_presented(profile, &effective, config.cpuid.leaves().to_vec())
                         .unwrap_or_else(|err| {
                             panic!("{} with {vp_count} VPs, {x2apic:?}: {err:#}", profile.id())
@@ -1750,7 +1783,7 @@ mod tests {
             }
         }
 
-        let (_, config, effective) = test_config(2);
+        let (config, effective) = test_profile_config(2);
         let profile = test_profile();
         let table = config.cpuid.leaves().to_vec();
 
@@ -1822,7 +1855,7 @@ mod tests {
                     assert!(leaf_1f.is_empty(), "{}: {leaf_1f:x?}", profile.id());
                 }
 
-                let (_, config) = partition_config(&partition_profile(profile), &effective);
+                let config = cpu_profile_config(&partition_profile(profile), &effective);
                 for function in [0xb, 0x1f] {
                     let terminator = config
                         .cpuid
@@ -1842,7 +1875,7 @@ mod tests {
 
     #[test]
     fn presented_cpuid_must_match_under_the_masks() {
-        let (_, config, effective) = test_config(2);
+        let (config, effective) = test_profile_config(2);
         let presented = config.cpuid.leaves().to_vec();
         assert!(cpuid_differences(&CpuidLeafSet::new(presented.clone()), &effective).is_empty());
 
@@ -1880,7 +1913,7 @@ mod tests {
     /// there are, and counts them.
     #[test]
     fn presented_cpuid_names_every_difference() {
-        let (_, _, effective) = test_config(2);
+        let (_, effective) = test_profile_config(2);
         // VP 0 reads each result with the lowest bit of its first masked
         // register flipped.
         let mut expected = Vec::new();
@@ -1924,7 +1957,7 @@ mod tests {
 
     #[test]
     fn recorded_cpuid_must_match() {
-        let (_, _, effective) = test_config(2);
+        let (_, effective) = test_profile_config(2);
         let pinned = cpu_profile::pinned_record(TEST_PROFILE).unwrap();
         let record = SnapshotCpuProfile {
             id: TEST_PROFILE.to_owned(),
@@ -1937,7 +1970,7 @@ mod tests {
 
         // Another topology changes the topology leaves, which are named on
         // one line, with the registers in which they differ.
-        let (_, _, other) = test_config(4);
+        let (_, other) = test_profile_config(4);
         let message = format!("{:#}", check_recorded_cpuid(&other, &record).unwrap_err());
         assert!(message.starts_with("[E_CPU_SURFACE]"), "{message}");
         assert!(message.contains("CPUID 0xb.1 E"), "{message}");
@@ -1995,7 +2028,7 @@ mod tests {
     /// however many there are, and counts them.
     #[test]
     fn recorded_cpuid_names_every_difference() {
-        let (_, _, effective) = test_config(2);
+        let (_, effective) = test_profile_config(2);
         // The snapshot records each entry with the lowest bit of EAX flipped.
         let mut expected = Vec::new();
         let recorded: Vec<_> = record_entries(&effective)
@@ -2044,7 +2077,7 @@ mod tests {
     /// are named with the partition's, in order, then the snapshot's.
     #[test]
     fn recorded_cpuid_names_each_register_in_which_an_entry_differs() {
-        let (_, _, effective) = test_config(2);
+        let (_, effective) = test_profile_config(2);
         let record = test_record(&effective);
         let entries: Vec<_> = record_entries(&effective).collect();
         let message = |recorded: &[EffectiveCpuidEntry]| {
@@ -2166,7 +2199,7 @@ mod tests {
     /// differs.
     #[test]
     fn recorded_cpuid_names_repeated_and_unordered_entries() {
-        let (_, _, effective) = test_config(2);
+        let (_, effective) = test_profile_config(2);
         let record = test_record(&effective);
         let entries: Vec<_> = record_entries(&effective).collect();
         let message = |recorded: &[EffectiveCpuidEntry]| {
@@ -2248,7 +2281,7 @@ mod tests {
         }
     }
 
-    /// A time ABI backend for the CPU checks of a partition: VP 0 reads
+    /// A CPU profile backend for the CPU checks of a partition: VP 0 reads
     /// `presented`, and the backend supports `surface`.
     #[derive(Clone)]
     struct CpuBackend {
@@ -2260,7 +2293,7 @@ mod tests {
         /// Returns a backend whose VP 0 reads the effective CPUID that
         /// `config` programs, as KVM reports it, and that supports exactly
         /// the test profile.
-        fn new(config: &TimeAbiConfig) -> Self {
+        fn new(config: &CpuProfileConfig) -> Self {
             let profile = test_profile();
             let cpuid = profile
                 .cpuid()
@@ -2294,19 +2327,7 @@ mod tests {
         }
     }
 
-    impl TimeAbiBackend for CpuBackend {
-        fn native_tsc_hz(&self) -> Result<u64, TimeAbiError> {
-            unreachable!()
-        }
-
-        fn lapic_hz(&self) -> Result<u64, TimeAbiError> {
-            unreachable!()
-        }
-
-        fn preflight(&self) -> Result<BackendPreflight, TimeAbiError> {
-            unreachable!()
-        }
-
+    impl CpuProfileBackend for CpuBackend {
         fn effective_cpuid(&self) -> Result<Vec<CpuidLeaf>, TimeAbiError> {
             Ok(self.presented.clone())
         }
@@ -2314,27 +2335,12 @@ mod tests {
         fn supported_cpu_surface(&self) -> Result<Option<SupportedCpuSurface>, TimeAbiError> {
             Ok(Some(self.surface.clone()))
         }
-
-        fn capture_anchor(&self) -> Result<TscAnchor, TimeAbiError> {
-            unreachable!()
-        }
-
-        fn set_synchronized_tsc(
-            &self,
-            _target: &mut dyn FnMut(&HostTimeSample) -> Result<u64, TimeAbiError>,
-        ) -> Result<TscSetReport, TimeAbiError> {
-            unreachable!()
-        }
-
-        fn guest_tsc_offset(&self) -> Result<GuestTscOffset, TimeAbiError> {
-            unreachable!()
-        }
     }
 
     /// Runs the CPU checks of a partition of the test profile whose effective
     /// CPUID is `effective`, on `backend`, and on restore of `record`.
     fn check_cpu(
-        backend: Result<&dyn TimeAbiBackend, TimeAbiError>,
+        backend: Result<&dyn CpuProfileBackend, TimeAbiError>,
         effective: &EffectiveCpuid,
         record: Option<&SnapshotCpuProfile>,
     ) -> anyhow::Result<()> {
@@ -2348,7 +2354,7 @@ mod tests {
     /// the error its code, and a failure alone is the check's own error.
     #[test]
     fn cpu_checks_report_every_failure_together() {
-        let (_, config, effective) = test_config(2);
+        let (config, effective) = test_profile_config(2);
         let record = test_record(&effective);
         let backend = CpuBackend::new(&config);
         check_cpu(Ok(&backend), &effective, Some(&record)).unwrap();
@@ -2423,11 +2429,11 @@ mod tests {
             assert_eq!(leading_code(&err), Some(TimeAbiCode::CpuSurface));
         }
 
-        // A partition whose backend does not implement the time ABI fails
+        // A partition whose backend does not implement CPU profiles fails
         // both of the backend's checks at once, after the snapshot's record.
         let missing = TimeAbiError::new(
             TimeAbiCode::TscSyncUnsupported,
-            "the kvm backend does not implement the time ABI",
+            "the kvm backend does not implement CPU profiles",
         );
         let without = |record| {
             format!(
@@ -3197,14 +3203,6 @@ mod tests {
         }
 
         fn preflight(&self) -> Result<BackendPreflight, TimeAbiError> {
-            unreachable!()
-        }
-
-        fn effective_cpuid(&self) -> Result<Vec<CpuidLeaf>, TimeAbiError> {
-            unreachable!()
-        }
-
-        fn supported_cpu_surface(&self) -> Result<Option<SupportedCpuSurface>, TimeAbiError> {
             unreachable!()
         }
 

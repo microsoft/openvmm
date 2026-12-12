@@ -4,6 +4,7 @@
 #![expect(missing_docs)]
 
 pub mod aarch64;
+pub mod cpu_profile;
 mod cpuid;
 mod generic;
 pub mod io;

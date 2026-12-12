@@ -1431,7 +1431,8 @@ pub(crate) mod tests {
     }
 
     /// Returns the ID and partition capabilities of every pinned CPU profile.
-    // The time ABI's CPUID helpers exist only for x86-64 guests.
+    // The CPU profile and time ABI CPUID helpers exist only for x86-64
+    // guests.
     #[cfg(guest_arch = "x86_64")]
     fn pinned_profile_capabilities() -> Vec<(&'static str, X86PartitionCapabilities)> {
         let topology = TopologyBuilder::new_x86()
@@ -1439,11 +1440,13 @@ pub(crate) mod tests {
             .x2apic(X2ApicState::Supported)
             .build(2)
             .unwrap();
+        let hypervisor = crate::time_abi::identity::hypervisor_cpuid_leaves(topology.vp_count());
         cpu_profile::pinned_profiles()
             .iter()
             .map(|profile| {
                 let effective =
-                    crate::time_abi::cpuid::effective_cpuid(profile, &topology).unwrap();
+                    crate::cpu_profile::cpuid::effective_cpuid(profile, &topology, &hypervisor)
+                        .unwrap();
                 let mut lookup = |leaf, subleaf| effective.lookup(leaf, subleaf);
                 let caps = X86PartitionCapabilities::from_cpuid(
                     &topology,

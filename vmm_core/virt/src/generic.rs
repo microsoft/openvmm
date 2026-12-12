@@ -366,9 +366,15 @@ pub struct ProtoPartitionConfig<'a> {
     pub lazy_memory_registration: bool,
     /// The NVX time ABI configuration. A backend that implements the time ABI
     /// returns `Some` from [`Partition::time_abi`] for such a partition; the
-    /// worker rejects one that does not.
+    /// worker rejects one that does not. A partition has it exactly when it
+    /// has [`Self::cpu_profile`].
     #[cfg(guest_arch = "x86_64")]
     pub time_abi: Option<crate::time_abi::TimeAbiConfig>,
+    /// The CPU profile configuration. A backend that implements CPU profiles
+    /// returns `Some` from [`Partition::cpu_profile`] for such a partition;
+    /// the worker rejects one that does not.
+    #[cfg(guest_arch = "x86_64")]
+    pub cpu_profile: Option<crate::cpu_profile::CpuProfileConfig>,
 }
 
 /// Partition creation configuration.
@@ -556,6 +562,13 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
     /// [`ProtoPartitionConfig::time_abi`].
     #[cfg(guest_arch = "x86_64")]
     fn time_abi(&self) -> Option<&dyn crate::time_abi::TimeAbiBackend> {
+        None
+    }
+
+    /// Returns the CPU profile primitives, if the partition was built with
+    /// [`ProtoPartitionConfig::cpu_profile`].
+    #[cfg(guest_arch = "x86_64")]
+    fn cpu_profile(&self) -> Option<&dyn crate::cpu_profile::CpuProfileBackend> {
         None
     }
 

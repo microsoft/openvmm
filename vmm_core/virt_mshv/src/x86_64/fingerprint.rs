@@ -7,7 +7,8 @@
 //! presents.
 
 use super::profile_features;
-use super::time_abi;
+use super::cpu_profile::vp0_cpuid_entries;
+use super::cpu_profile::with_features;
 use crate::Error;
 use crate::ErrorInner;
 use crate::KernelError;
@@ -181,7 +182,7 @@ impl LinuxMshv {
     pub fn profile_unlisted_cpuid(&self, profile: &CpuProfile) -> Result<Vec<CpuidEntry>, Error> {
         let host = profile_features::host_features(&self.mshv)?;
         let features = profile_features::time_abi_features(profile, host)?;
-        let args = time_abi::with_features(
+        let args = with_features(
             super::partition_create_args(
                 &virt::ProtoPartitionIsolation::None,
                 super::PartitionCreateOptions::default(),
@@ -201,7 +202,7 @@ impl LinuxMshv {
             .iter()
             .map(|&(leaf, subleaf)| (leaf, subleaf.unwrap_or(0)))
             .collect();
-        let (values, _) = time_abi::vp0_cpuid_entries(&vp, &reads, TimeAbiCode::CpuUnlisted)?;
+        let (values, _) = vp0_cpuid_entries(&vp, &reads, TimeAbiCode::CpuUnlisted)?;
 
         drop(vp);
         drop(vmfd);

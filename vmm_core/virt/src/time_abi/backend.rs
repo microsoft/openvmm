@@ -11,7 +11,6 @@ use super::TimeAbiTestHooks;
 use super::publish::NativeRateBasis;
 use super::rate;
 use super::tsc::GuestTscOffset;
-use crate::CpuidLeaf;
 use vm_topology::processor::VpIndex;
 
 /// Time ABI primitives of a backend partition, returned by
@@ -39,36 +38,6 @@ pub trait TimeAbiBackend: Send + Sync {
     /// any VP state is restored, so it may briefly stop partition time (MSHV
     /// probes `TimeFreeze`) and read VP 0's reset state.
     fn preflight(&self) -> Result<BackendPreflight, TimeAbiError>;
-
-    /// Returns the CPUID that VP 0 observes for the leaves of
-    /// [`TimeAbiConfig::cpuid`](super::TimeAbiConfig::cpuid), or a superset,
-    /// with VP 0's own APIC identity in the per-VP fields. Core compares it
-    /// with the CPU profile's effective CPUID under its masks
-    /// (`E_CPU_SURFACE`). Fails with `E_CPU_SURFACE`.
-    ///
-    /// A backend whose guests read the hypervisor's own values outside that
-    /// table (MSHV, WHP) also returns VP 0's view at every entry the host's
-    /// CPUID enumerates outside the profile's tables
-    /// (`cpu_profile::unlisted_cpuid_candidates`), at subleaf 0 for a
-    /// subleaf-independent entry. Core requires each to read zero
-    /// (`E_CPU_UNLISTED`), so that no reserved entry exposes a host feature.
-    ///
-    /// Core calls it with all VPs stopped, before any VP runs and before any
-    /// VP state is restored, on cold boot and restore. Core's first call to
-    /// this method or to [`Self::preflight`] comes before any VP runs, so a
-    /// backend that can only read VP 0's live view reads it then and keeps
-    /// it.
-    fn effective_cpuid(&self) -> Result<Vec<CpuidLeaf>, TimeAbiError>;
-
-    /// Returns the CPU surface the backend supports on this host, for the CPU
-    /// profile's support check (`E_PROFILE_UNSUPPORTED`), which core runs at
-    /// every cold boot and restore. It must be cheap: capability queries and
-    /// the host's CPUID, never a probe partition. A backend that cannot report
-    /// its surface returns `None`, which fails every time ABI boot
-    /// (`E_PROFILE_UNSUPPORTED`).
-    fn supported_cpu_surface(
-        &self,
-    ) -> Result<Option<super::surface::SupportedCpuSurface>, TimeAbiError>;
 
     /// Takes the capture anchor: VP 0's TSC paired with
     /// [`sample_host_time`](super::host::sample_host_time). Fails with
@@ -287,16 +256,6 @@ mod tests {
         }
 
         fn preflight(&self) -> Result<BackendPreflight, TimeAbiError> {
-            unreachable!()
-        }
-
-        fn effective_cpuid(&self) -> Result<Vec<CpuidLeaf>, TimeAbiError> {
-            unreachable!()
-        }
-
-        fn supported_cpu_surface(
-            &self,
-        ) -> Result<Option<crate::time_abi::surface::SupportedCpuSurface>, TimeAbiError> {
             unreachable!()
         }
 

@@ -20,7 +20,7 @@ pub fn host_cpu_signature() -> Option<u32> {
 }
 
 /// The CPU surface a backend supports on this host, as
-/// [`TimeAbiBackend::supported_cpu_surface`](super::TimeAbiBackend::supported_cpu_surface)
+/// [`CpuProfileBackend::supported_cpu_surface`](super::CpuProfileBackend::supported_cpu_surface)
 /// reports it: what `cpu_profile::HostCpuSurface` holds, in this crate's
 /// types.
 #[derive(Debug, Clone, Default)]

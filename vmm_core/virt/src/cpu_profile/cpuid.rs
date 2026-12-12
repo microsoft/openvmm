@@ -1,14 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The effective CPUID of a time ABI partition: its CPU profile completed with
-//! OpenVMM's topology leaves, the APIC mode, and the time ABI's identity
-//! leaves. Core, the backends, and their tests all build it here.
+//! The effective CPUID of a partition with a CPU profile: its profile
+//! completed with OpenVMM's topology leaves, the APIC mode, and the
+//! hypervisor leaves of the partition's time contract. Core, the backends,
+//! and their tests all build it here.
 
-use super::TimeAbiCode;
-use super::TimeAbiError;
 use crate::CpuidLeaf;
 use crate::CpuidLeafSet;
+use crate::time_abi::TimeAbiCode;
+use crate::time_abi::TimeAbiError;
 use cpu_profile::CpuProfile;
 use cpu_profile::CpuidResult;
 use cpu_profile::EffectiveCpuid;
@@ -29,12 +30,15 @@ impl From<&CpuidLeaf> for CpuidResult {
 
 /// Builds the effective CPUID of a partition with `profile` and `topology`:
 /// the profile completed with OpenVMM's topology leaves, each extended
-/// topology leaf's terminating subleaf, the APIC mode, and the time ABI's
-/// identity and explicit zero leaves. Fails with `E_CPU_SURFACE` if they do
-/// not complete the profile exactly.
+/// topology leaf's terminating subleaf, the APIC mode, and `hypervisor`, the
+/// hypervisor leaves of the partition's time contract, such as the time ABI's
+/// identity and explicit zero leaves
+/// ([`hypervisor_cpuid_leaves`](crate::time_abi::identity::hypervisor_cpuid_leaves)).
+/// Fails with `E_CPU_SURFACE` if they do not complete the profile exactly.
 pub fn effective_cpuid(
     profile: &CpuProfile,
     topology: &ProcessorTopology<X86Topology>,
+    hypervisor: &[CpuidLeaf],
 ) -> Result<EffectiveCpuid, TimeAbiError> {
     let mut topology_leaves = Vec::new();
     crate::x86::topology::topology_cpuid(
@@ -57,18 +61,14 @@ pub fn effective_cpuid(
         topology.apic_mode(),
         ApicMode::XApic
     )));
-    let identity: Vec<_> = super::identity::identity_cpuid_leaves(topology.vp_count())
-        .iter()
-        .map(CpuidResult::from)
-        .chain(super::identity::identity_zero_cpuid_leaves().map(|leaf| CpuidResult::from(&leaf)))
-        .collect();
-    Ok(profile.effective_cpuid(&vm, &identity)?)
+    let hypervisor: Vec<_> = hypervisor.iter().map(CpuidResult::from).collect();
+    Ok(profile.effective_cpuid(&vm, &hypervisor)?)
 }
 
 /// Returns the CPUID results a backend programs for `effective`
-/// ([`TimeAbiConfig::cpuid`](super::TimeAbiConfig::cpuid)): every result of
-/// the effective CPUID, with the per-VP APIC identity bits unmasked, so that
-/// the backend sets each VP's own.
+/// ([`CpuProfileConfig::cpuid`](super::CpuProfileConfig::cpuid)): every result
+/// of the effective CPUID, with the per-VP APIC identity bits unmasked, so
+/// that the backend sets each VP's own.
 pub fn backend_cpuid(effective: &EffectiveCpuid) -> CpuidLeafSet {
     CpuidLeafSet::new(
         effective
@@ -89,6 +89,7 @@ pub fn backend_cpuid(effective: &EffectiveCpuid) -> CpuidLeafSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu_profile::time_bits;
     use crate::time_abi::identity;
     use cpu_profile::CpuVendor;
     use test_with_tracing::test;
@@ -104,6 +105,19 @@ mod tests {
             .unwrap()
     }
 
+    /// Builds the effective CPUID of `profile` with the time ABI's hypervisor
+    /// leaves.
+    fn time_abi_effective_cpuid(
+        profile: &CpuProfile,
+        topology: &ProcessorTopology,
+    ) -> Result<EffectiveCpuid, TimeAbiError> {
+        effective_cpuid(
+            profile,
+            topology,
+            &identity::hypervisor_cpuid_leaves(topology.vp_count()),
+        )
+    }
+
     /// The contract between OpenVMM and the profiles: OpenVMM's topology
     /// leaves and the time ABI's identity leaves complete every pinned
     /// profile into an effective CPUID that satisfies the CPU time bits and
@@ -113,9 +127,9 @@ mod tests {
         for profile in cpu_profile::pinned_profiles() {
             for vp_count in [1, 2, 8] {
                 for x2apic in [X2ApicState::Unsupported, X2ApicState::Supported] {
-                    let effective = effective_cpuid(profile, &topology(vp_count, x2apic))
+                    let effective = time_abi_effective_cpuid(profile, &topology(vp_count, x2apic))
                         .unwrap_or_else(|error| panic!("{}: {error}", profile.id()));
-                    identity::check_time_bits(
+                    time_bits::check_time_bits(
                         &mut |leaf, subleaf| effective.lookup(leaf, subleaf),
                         true,
                     )
@@ -148,7 +162,7 @@ mod tests {
             for vp_count in [1, 2, 8] {
                 let topology = topology(vp_count, X2ApicState::Supported);
                 let socket = topology.reserved_vps_per_socket();
-                let effective = effective_cpuid(profile, &topology).unwrap();
+                let effective = time_abi_effective_cpuid(profile, &topology).unwrap();
                 let mut levels = Vec::new();
                 for subleaf in 0..16 {
                     let eax = CacheParametersEax::from(effective.lookup(leaf, subleaf)[0]);
@@ -182,7 +196,8 @@ mod tests {
     #[test]
     fn backend_cpuid_unmasks_only_the_per_vp_apic_bits() {
         for profile in cpu_profile::pinned_profiles() {
-            let effective = effective_cpuid(profile, &topology(2, X2ApicState::Supported)).unwrap();
+            let effective =
+                time_abi_effective_cpuid(profile, &topology(2, X2ApicState::Supported)).unwrap();
             let table = backend_cpuid(&effective);
             assert_eq!(
                 table.leaves().len(),
