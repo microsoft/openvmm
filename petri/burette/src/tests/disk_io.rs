@@ -11,10 +11,16 @@
 //!
 //! Supports both virtio-blk and storvsc (synthetic SCSI) disk backends.
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
+
 use crate::report::MetricResult;
 use anyhow::Context as _;
 use petri::pipette::cmd;
 use petri_artifacts_common::tags::MachineArch;
+use std::path::Path;
 use std::path::PathBuf;
 use vm_resource::IntoResource;
 
@@ -65,15 +71,113 @@ fn validate_workloads(workloads: &[DiskWorkload]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Options controlling host data disk preparation before booting the VM.
+#[derive(Debug, Clone, Copy)]
+struct PrepareOptions {
+    size_bytes: u64,
+    reuse: bool,
+    direct: bool,
+}
+
+/// Strategy for preparing a host data disk before booting the VM.
+trait PrepareDisk {
+    fn ensure_direct_supported(&self, reuse: bool) -> anyhow::Result<()>;
+    fn create(&self, path: &Path, size_bytes: u64) -> anyhow::Result<()>;
+    fn validate_existing(&self, path: &Path, expected_size_bytes: u64) -> anyhow::Result<()>;
+
+    fn prepare(&self, path: &Path, options: PrepareOptions) -> anyhow::Result<()> {
+        if options.direct {
+            self.ensure_direct_supported(options.reuse)?;
+        }
+        if options.reuse {
+            self.validate_existing(path, options.size_bytes)
+        } else {
+            self.create(path, options.size_bytes)
+        }
+    }
+}
+
+struct RawDisk;
+
+impl PrepareDisk for RawDisk {
+    fn ensure_direct_supported(&self, _reuse: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cfg!(target_os = "linux"),
+            "direct I/O is only supported on Linux for raw data disks"
+        );
+        Ok(())
+    }
+
+    fn create(&self, path: &Path, size_bytes: u64) -> anyhow::Result<()> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .with_context(|| format!("failed to create data disk at {}", path.display()))?;
+        file.set_len(size_bytes)
+            .with_context(|| format!("failed to set data disk size to {size_bytes} bytes"))
+    }
+
+    fn validate_existing(&self, path: &Path, expected_size_bytes: u64) -> anyhow::Result<()> {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("failed to inspect data disk at {}", path.display()))?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.len() == expected_size_bytes,
+            "reused data disk must be a regular file of {expected_size_bytes} bytes"
+        );
+        Ok(())
+    }
+}
+
+/// Host data disk preparer selected from a file path to match
+/// `openvmm_helpers::disk::open_disk_type`.
+struct HostDisk(Box<dyn PrepareDisk>);
+
+impl TryFrom<&Path> for HostDisk {
+    type Error = anyhow::Error;
+
+    fn try_from(path: &Path) -> anyhow::Result<Self> {
+        #[cfg(not(windows))]
+        if let Some(ext @ ("vhdx" | "vhd")) = path.extension().and_then(|s| s.to_str()) {
+            anyhow::bail!(
+                ".{ext} data disks are only supported on Windows (via Win32 CreateVirtualDisk / VHDMP)"
+            );
+        }
+
+        cfg_select! {
+            windows => {
+                if let Some(disk) = windows::try_from_path(path)? {
+                    return Ok(Self(disk));
+                }
+            }
+            target_os = "linux" => {
+                if let Some(disk) = linux::try_from_path(path)? {
+                    return Ok(Self(disk));
+                }
+            }
+            _ => {}
+        }
+        Ok(Self(Box::new(RawDisk)))
+    }
+}
+
+impl HostDisk {
+    fn prepare(&self, path: &Path, options: PrepareOptions) -> anyhow::Result<()> {
+        self.0.prepare(path, options)
+    }
+}
+
 /// Block I/O test via fio.
 pub struct DiskIoTest {
     /// Print guest diagnostics.
     pub diag: bool,
     /// Which disk backend to test.
     pub backend: DiskBackend,
-    /// Path to a raw data disk file on the host, or `None` for a RAM-backed
-    /// disk. File-backed gives realistic latency on fast storage; RAM-backed
-    /// isolates the virtio/storvsc overhead without host filesystem noise.
+    /// Path to a data disk file on the host (raw file, or `.vhdx`/`.vhd` on
+    /// Windows), or `None` for a RAM-backed disk. File-backed gives realistic
+    /// latency on fast storage; RAM-backed isolates the virtio/storvsc overhead
+    /// without host filesystem noise.
     pub data_disk: Option<PathBuf>,
     /// Data disk size in GiB.
     pub data_disk_size_gib: u64,
@@ -152,38 +256,23 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
             self.data_disk_size_gib > 0,
             "data_disk_size_gib must be greater than 0"
         );
-        let disk_size_bytes = self.data_disk_size_gib * 1024 * 1024 * 1024;
-        anyhow::ensure!(
-            !self.direct || matches!(self.backend, DiskBackend::VirtioBlk),
-            "--disk-direct currently requires --disk-backend virtio-blk"
-        );
+        let disk_size_bytes = self
+            .data_disk_size_gib
+            .checked_mul(1024 * 1024 * 1024)
+            .context("data_disk_size_gib overflow")?;
         validate_workloads(&self.workloads)?;
         std::fs::create_dir_all(&self.fio_output_dir)?;
 
-        // Create the data disk file if using file-backed storage.
+        // Prepare the data disk file if using file-backed storage.
         if let Some(path) = &self.data_disk {
-            if self.reuse {
-                let metadata = std::fs::metadata(path).with_context(|| {
-                    format!("failed to inspect data disk at {}", path.display())
-                })?;
-                anyhow::ensure!(
-                    metadata.is_file() && metadata.len() == disk_size_bytes,
-                    "reused data disk must be a regular file of {disk_size_bytes} bytes"
-                );
-            } else {
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(path)
-                    .with_context(|| format!("failed to create data disk at {}", path.display()))?;
-                file.set_len(disk_size_bytes).with_context(|| {
-                    format!(
-                        "failed to set data disk size to {} GiB",
-                        self.data_disk_size_gib
-                    )
-                })?;
-            }
+            HostDisk::try_from(path.as_path())?.prepare(
+                path,
+                PrepareOptions {
+                    size_bytes: disk_size_bytes,
+                    reuse: self.reuse,
+                    direct: self.direct,
+                },
+            )?;
         } else {
             tracing::info!(
                 size_gib = self.data_disk_size_gib,
@@ -219,15 +308,14 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
                 });
 
         // Attach erofs + data disk and NIC. Only one modify_backend() call is
-        // allowed, so combine all PCIe device setup in a single call.
-        let data_disk_path = self.data_disk.clone();
+        // allowed, so combine all device setup in a single call. Open the data
+        // disk via `open_disk_type` for both transports so virtio-blk and
+        // storvsc mirror OpenVMM's disk configuration (including `--disk-direct`).
+        let disk = make_disk_resource(&self.data_disk, disk_size_bytes, self.direct)
+            .await
+            .context("failed to create data disk resource")?;
         match self.backend {
             DiskBackend::VirtioBlk => {
-                // Build the disk resource before entering the closure (which
-                // can't propagate errors).
-                let disk = make_disk_resource(&data_disk_path, disk_size_bytes, self.direct)
-                    .await
-                    .context("failed to create data disk resource")?;
                 builder = builder.modify_backend(move |b| {
                     b.with_nic()
                         .with_pcie_root_topology(1, 1, 2)
@@ -267,44 +355,59 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
                 });
             }
             DiskBackend::Storvsc => {
-                let disk = match &data_disk_path {
-                    Some(p) => petri::Disk::Persistent(p.clone()),
-                    None => petri::Disk::Memory(disk_size_bytes),
-                };
-                builder = builder
-                    .modify_backend(move |b| {
-                        b.with_nic()
-                            .with_pcie_root_topology(1, 1, 1)
-                            .with_custom_config(|c| {
-                                use disk_backend_resources::FileDiskHandle;
-                                use openvmm_defs::config::PcieDeviceConfig;
+                builder = builder.modify_backend(move |b| {
+                    b.with_nic()
+                        .with_pcie_root_topology(1, 1, 1)
+                        .with_custom_config(|c| {
+                            use disk_backend_resources::FileDiskHandle;
+                            use openvmm_defs::config::DeviceVtl;
+                            use openvmm_defs::config::PcieDeviceConfig;
+                            use scsidisk_resources::SimpleScsiDiskHandle;
+                            use storvsp_resources::ScsiControllerHandle;
+                            use storvsp_resources::ScsiDeviceAndPath;
+                            use storvsp_resources::ScsiPath;
 
-                                // erofs image on a PCIe root port
-                                c.pcie_devices.push(PcieDeviceConfig {
-                                    port_name: "s0rc0rp0".into(),
-                                    resource: virtio_resources::VirtioPciDeviceHandle(
-                                        virtio_resources::blk::VirtioBlkHandle {
-                                            disk: FileDiskHandle(erofs_file.into()).into_resource(),
-                                            read_only: true,
-                                            serial: None,
-                                            options: Default::default(),
+                            // erofs image on a PCIe root port
+                            c.pcie_devices.push(PcieDeviceConfig {
+                                port_name: "s0rc0rp0".into(),
+                                resource: virtio_resources::VirtioPciDeviceHandle(
+                                    virtio_resources::blk::VirtioBlkHandle {
+                                        disk: FileDiskHandle(erofs_file.into()).into_resource(),
+                                        read_only: true,
+                                        serial: None,
+                                        options: Default::default(),
+                                    }
+                                    .into_resource(),
+                                )
+                                .into_resource(),
+                            });
+
+                            c.vmbus_devices.push((
+                                DeviceVtl::Vtl0,
+                                ScsiControllerHandle {
+                                    instance_id: DATA_DISK_SCSI_CONTROLLER,
+                                    max_sub_channel_count: 1,
+                                    io_queue_depth: None,
+                                    devices: vec![ScsiDeviceAndPath {
+                                        path: ScsiPath {
+                                            path: 0,
+                                            target: 0,
+                                            lun: 0,
+                                        },
+                                        device: SimpleScsiDiskHandle {
+                                            disk,
+                                            read_only: false,
+                                            parameters: Default::default(),
                                         }
                                         .into_resource(),
-                                    )
-                                    .into_resource(),
-                                });
-                            })
-                    })
-                    .add_vmbus_storage_controller(
-                        &DATA_DISK_SCSI_CONTROLLER,
-                        petri::Vtl::Vtl0,
-                        petri::VmbusStorageType::Scsi,
-                    )
-                    .add_vmbus_drive(
-                        petri::Drive::new(Some(disk), false),
-                        &DATA_DISK_SCSI_CONTROLLER,
-                        Some(0),
-                    );
+                                    }],
+                                    requests: None,
+                                    poll_mode_queue_depth: None,
+                                }
+                                .into_resource(),
+                            ));
+                        })
+                });
             }
         }
 

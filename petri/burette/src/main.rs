@@ -152,7 +152,8 @@ struct RunArgs {
     #[arg(long, default_value = "virtio-blk")]
     disk_backend: DiskBackend,
 
-    /// Path to raw data disk file for the disk_io test.
+    /// Path to data disk for the disk_io test (raw file, host block device /
+    /// Windows `\\.\PhysicalDriveN`, or `.vhdx`/`.vhd` on Windows).
     /// Must be on fast storage (e.g. NVMe) for meaningful results.
     /// If omitted, uses a RAM-backed disk (measures virtio/storvsc overhead
     /// without host filesystem noise).
@@ -171,7 +172,9 @@ struct RunArgs {
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
     disk_block_size_kib: u32,
 
-    /// Bypass the host page cache for file-backed disk_io tests (Linux only).
+    /// Bypass the host page cache for file-backed disk_io tests (O_DIRECT for
+    /// raw files on Linux; uncached VHDMP I/O for .vhdx and non-fixed .vhd on
+    /// Windows).
     #[arg(long, requires = "data_disk")]
     disk_direct: bool,
 

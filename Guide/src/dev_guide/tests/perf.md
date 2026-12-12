@@ -162,13 +162,28 @@ burette run --test disk-io --disk-backend storvsc -o disk.json
 burette run --test disk-io --data-disk /tmp/test.raw --data-disk-size-gib 8
 
 # Host direct I/O, 4 KiB random/sequential jobs at queue depth 1
-burette run --test disk-io --data-disk /path/to/test.raw --disk-direct --disk-io-depth 1
+burette run --test disk-io --data-disk path/to/test.raw --disk-direct --disk-io-depth 1
+
+# Windows VHDMP fixed VHDX benchmark (cached or uncached with --disk-direct)
+burette run --test disk-io --data-disk path/to/test.vhdx --data-disk-size-gib 8 --disk-direct
+
+# Windows physical disk passthrough (--disk-reuse skips full-disk pre-write)
+burette run --test disk-io --data-disk \\.\PhysicalDrive1 --disk-reuse
 ```
 
 The data file is created or truncated, and the entire data disk is written and
-flushed before measurements to avoid benchmarking sparse holes. Guest fio always
-uses direct I/O; `--disk-direct` additionally bypasses the host page cache on
-Linux with the virtio-blk backend. By default host file I/O is cached.
+flushed before measurements to avoid benchmarking sparse holes. On Windows,
+`.vhdx` and `.vhd` paths create fixed virtual disks via Win32
+`CreateVirtualDisk` (opened through VHDMP for `.vhdx` and non-fixed `.vhd`,
+matching OpenVMM's disk loader), and `--disk-reuse` validates the virtual disk
+capacity rather than host file length. Whole physical disks (`\\.\PhysicalDriveN`
+on Windows, or block devices such as `/dev/nvme0n1` on Linux) are validated in
+place without truncation and ignore `--data-disk-size-gib`; pass `--disk-reuse`
+to skip the full-disk initialization write. Guest fio always uses direct I/O;
+`--disk-direct` additionally bypasses the host page cache for raw files and
+block devices on Linux (`O_DIRECT`) and for VHDMP-backed images on Windows
+(uncached I/O) on both `virtio-blk` and `storvsc`. By default host file I/O is
+cached.
 
 Use `--disk-block-size-kib` (default 4), `--disk-io-depth` (default 32),
 `--disk-runtime-secs` (default 10), and `--disk-ramp-secs` (default 5) to

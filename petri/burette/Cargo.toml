@@ -17,6 +17,8 @@ guid.workspace = true
 openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
 pal_async.workspace = true
+scsidisk_resources.workspace = true
+storvsp_resources.workspace = true
 virtio_resources.workspace = true
 vm_resource.workspace = true
 
@@ -39,6 +41,9 @@ net_tap.workspace = true
 netvsp_resources.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+disk_backend.workspace = true
+disk_physical.workspace = true
+disk_vhdmp.workspace = true
 windows = { workspace = true, features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Diagnostics_ToolHelp",
