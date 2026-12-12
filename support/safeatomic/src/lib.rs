@@ -5,7 +5,6 @@
 #![no_std]
 // UNSAFETY: Manual pointer manipulation and transmutes to/from atomic types.
 #![expect(unsafe_code)]
-#![expect(clippy::undocumented_unsafe_blocks)]
 
 use core::mem;
 use core::sync::atomic;
@@ -20,18 +19,12 @@ use zerocopy::KnownLayout;
 pub trait AsAtomicBytes: IntoBytes + FromBytes + Immutable + KnownLayout {
     /// Casts the type to a slice of atomic bytes.
     fn as_atomic_bytes(&mut self) -> &[AtomicU8] {
-        // SAFETY: IntoBytes guarantees that Self can be cast to a byte slice.
-        // And since we have exclusive ownership of self, it should be safe to
-        // cast to an atomic byte slice (which can then be used by multiple
-        // threads safely).
-        // FromBytes guarantees that any value then assigned to these bytes
-        // is still valid.
-        unsafe {
-            core::slice::from_raw_parts_mut(
-                core::ptr::from_mut(self).cast::<AtomicU8>(),
-                size_of_val(self),
-            )
-        }
+        // `IntoBytes + FromBytes` lets us view (and mutate) `self` as bytes.
+        // Since we have exclusive access to `self` for the returned lifetime,
+        // those bytes can be shared as atomics (which can then be used by
+        // multiple threads safely).
+        let bytes = self.as_mut_bytes();
+        zerocopy::transmute_mut!(bytes)
     }
 }
 
@@ -41,41 +34,49 @@ impl<T> AsAtomicBytes for T where T: IntoBytes + FromBytes + ?Sized + Immutable 
 ///
 /// # Safety
 ///
-/// Must only be implemented for types under [`core::sync::atomic`]
+/// Must only be implemented for the atomic integer types under
+/// [`core::sync::atomic`] (not `AtomicBool` or `AtomicPtr`): types with no
+/// padding for which every bit pattern is valid, that have the same
+/// in-memory representation as the corresponding integer, and that are
+/// interior-mutable across all of their bytes.
 pub unsafe trait Atomic {}
 
-// SAFETY: This type is under core::sync::atomic
+// SAFETY: This is an atomic integer type under core::sync::atomic.
 unsafe impl Atomic for AtomicU8 {}
-// SAFETY: This type is under core::sync::atomic
+// SAFETY: This is an atomic integer type under core::sync::atomic.
 unsafe impl Atomic for atomic::AtomicU16 {}
-// SAFETY: This type is under core::sync::atomic
+// SAFETY: This is an atomic integer type under core::sync::atomic.
 unsafe impl Atomic for atomic::AtomicU32 {}
-// SAFETY: This type is under core::sync::atomic
+// SAFETY: This is an atomic integer type under core::sync::atomic.
 unsafe impl Atomic for atomic::AtomicU64 {}
-// SAFETY: This type is under core::sync::atomic
+// SAFETY: This is an atomic integer type under core::sync::atomic.
 unsafe impl Atomic for atomic::AtomicI8 {}
-// SAFETY: This type is under core::sync::atomic
+// SAFETY: This is an atomic integer type under core::sync::atomic.
 unsafe impl Atomic for atomic::AtomicI16 {}
-// SAFETY: This type is under core::sync::atomic
+// SAFETY: This is an atomic integer type under core::sync::atomic.
 unsafe impl Atomic for atomic::AtomicI32 {}
-// SAFETY: This type is under core::sync::atomic
+// SAFETY: This is an atomic integer type under core::sync::atomic.
 unsafe impl Atomic for atomic::AtomicI64 {}
 
 pub trait AtomicSliceOps {
     /// # Safety
     /// The caller must ensure that `dest..dest+len` is a
-    /// [valid](core::ptr#safety) target for writes.
+    /// [valid](core::ptr#safety) target for writes that does not overlap
+    /// `self`.
     unsafe fn atomic_read_ptr(&self, dest: *mut u8, len: usize);
 
     /// # Safety
-    /// The caller must ensure that `src..src+len` is a [valid](core::ptr#safety) source for reads.
+    /// The caller must ensure that `src..src+len` is a
+    /// [valid](core::ptr#safety) source for reads that does not overlap
+    /// `self`.
     unsafe fn atomic_write_ptr(&self, src: *const u8, len: usize);
 
     /// Reads from the slice into `dest`.
     ///
     /// Panics if the slice is not the same size as `dest`.
     fn atomic_read(&self, dest: &mut [u8]) {
-        // SAFETY: `dest` is a valid target for writes.
+        // SAFETY: `dest` is valid for writes of `dest.len()` bytes, and since
+        // it is a mutable reference it cannot overlap the shared `self`.
         unsafe { self.atomic_read_ptr(dest.as_mut_ptr(), dest.len()) }
     }
 
@@ -84,8 +85,10 @@ pub trait AtomicSliceOps {
     /// Panics if the slice is not the same size as `T`.
     fn atomic_read_obj<T: FromBytes + Immutable + KnownLayout>(&self) -> T {
         let mut obj = mem::MaybeUninit::<T>::uninit();
-        // SAFETY: `obj` is a valid target for writes, and will be initialized by
-        // `atomic_read_ptr`.
+        // SAFETY: `obj` is a local, so it is a valid target for writes that
+        // does not overlap `self`, and it will be fully initialized by
+        // `atomic_read_ptr` (which panics otherwise). `T: FromBytes` means any
+        // initialized bytes are a valid `T`.
         unsafe {
             self.atomic_read_ptr(obj.as_mut_ptr().cast::<u8>(), size_of::<T>());
             obj.assume_init()
@@ -96,7 +99,10 @@ pub trait AtomicSliceOps {
     ///
     /// Panics if the slice is not the same size as `src`.
     fn atomic_write(&self, src: &[u8]) {
-        // SAFETY: `src` is a valid source for reads.
+        // SAFETY: `src` is valid for reads of `src.len()` bytes. It cannot
+        // overlap `self`: `[AtomicU8]` can only be created from exclusively
+        // borrowed memory (e.g. via `as_atomic_bytes`) or from atomics, while
+        // `&[u8]` requires the bytes not to be mutated.
         unsafe { self.atomic_write_ptr(src.as_ptr(), src.len()) }
     }
 
@@ -125,6 +131,13 @@ impl AtomicSliceOps for [AtomicU8] {
         // copy_nonoverlapping technically relies on there being no concurrent
         // mutator of `src`, and there may be here--consider whether calling
         // memcpy directly might be safer.
+        //
+        // SAFETY: `self` is valid for reads of `len` bytes (checked above),
+        // `AtomicU8` has the same layout as `u8`, and the caller guarantees
+        // `dest` is valid for writes of `len` bytes and does not overlap
+        // `self`. Apart from the concurrency caveat above, reading through a
+        // pointer derived from `&[AtomicU8]` is permitted because the bytes
+        // are in an `UnsafeCell`.
         unsafe { core::ptr::copy_nonoverlapping(self.as_ptr().cast::<u8>(), dest, len) }
     }
 
@@ -138,6 +151,13 @@ impl AtomicSliceOps for [AtomicU8] {
         // copy_nonoverlapping technically relies on there being no other
         // concurrent mutator of `dst`, and there may be here--consider whether
         // calling memcpy directly might be safer.
+        //
+        // SAFETY: `self` is valid for `len` bytes (checked above) and its
+        // bytes are in an `UnsafeCell`, so writing through a pointer derived
+        // from `&self` is permitted (modulo the concurrency caveat above).
+        // `AtomicU8` has the same layout as `u8` and all bit patterns are
+        // valid. The caller guarantees `src` is valid for reads of `len` bytes
+        // and does not overlap `self`.
         unsafe { core::ptr::copy_nonoverlapping(src, self.as_ptr() as *mut u8, len) }
     }
 
@@ -146,14 +166,27 @@ impl AtomicSliceOps for [AtomicU8] {
         // technically relies on there being no other concurrent accessor of
         // `dst`, and there may be here--consider whether calling memset might
         // be safer.
+        //
+        // SAFETY: `self` is valid for `self.len()` bytes, its bytes are in an
+        // `UnsafeCell` (so writing through a pointer derived from `&self` is
+        // permitted, modulo the concurrency caveat above), and any byte value
+        // is a valid `AtomicU8`.
         unsafe { core::ptr::write_bytes(self.as_ptr() as *mut u8, value, self.len()) }
     }
 
     fn as_atomic<T: Atomic>(&self) -> Option<&T> {
-        // SAFETY: Per https://github.com/rust-lang/unsafe-code-guidelines/issues/345
-        // it *should* be fine to have mixed-size atomic accesses so long as we
-        // don't do more than 16 bytes at a time. Our largest supported type is
-        // 8 bytes.
+        // SAFETY: per the `Atomic` contract, `T` is an atomic integer: it has
+        // no padding, every bit pattern is valid, and all of its bytes are
+        // interior mutable, just like the `AtomicU8`s being reinterpreted, so
+        // `align_to` produces valid, correctly aligned references with the
+        // same lifetime and permissions.
+        //
+        // Note that the std memory model does not permit *racing* atomic
+        // accesses of different sizes to overlapping memory (see
+        // https://github.com/rust-lang/unsafe-code-guidelines/issues/345),
+        // though such accesses are well-defined on all supported hardware
+        // when no more than 16 bytes are accessed at a time. Our largest
+        // supported type is 8 bytes.
         let (a, b, c) = unsafe { self.align_to() };
         if a.is_empty() && b.len() == 1 && c.is_empty() {
             Some(&b[0])
@@ -163,10 +196,7 @@ impl AtomicSliceOps for [AtomicU8] {
     }
 
     fn as_atomic_slice<T: Atomic>(&self) -> Option<&[T]> {
-        // SAFETY: Per https://github.com/rust-lang/unsafe-code-guidelines/issues/345
-        // it *should* be fine to have mixed-size atomic accesses so long as we
-        // don't do more than 16 bytes at a time. Our largest supported type is
-        // 8 bytes.
+        // SAFETY: see `as_atomic`.
         let (a, b, c) = unsafe { self.align_to() };
         if a.is_empty() && c.is_empty() {
             Some(b)
