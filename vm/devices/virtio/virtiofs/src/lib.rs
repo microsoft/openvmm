@@ -36,7 +36,6 @@ use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Weak;
 use std::time::Duration;
 
 // TODO: Make these configurable.
@@ -882,16 +881,6 @@ impl<T> HandleMap<T> {
     }
 }
 
-/// Entry stored in [`InodeMap::inodes_by_key`].
-enum InodeKeyEntry {
-    /// Active FUSE node registered for this key.
-    Active(Arc<VirtioFsInode>, u64),
-    /// The FUSE node was forgotten while an open handle still references its
-    /// attribute lock, so a subsequent lookup of the same backing file reuses
-    /// that lock.
-    ForgottenLock(Weak<parking_lot::Mutex<()>>),
-}
-
 /// Assigns node IDs to inodes, and keeps track of in-use inodes by their actual inode number.
 ///
 /// We cannot use the real inode number as the FUSE node ID:
@@ -901,9 +890,9 @@ enum InodeKeyEntry {
 ///   globally unique, whereas inode numbers are per-volume.
 struct InodeMap {
     inodes_by_node_id: HandleMap<Arc<VirtioFsInode>>,
-    /// Maps a [`DedupKey`] to its active FUSE node (or a weak attribute lock
-    /// preserved across `FORGET` while open handles remain).
-    inodes_by_key: HashMap<DedupKey, InodeKeyEntry>,
+    /// Maps a [`DedupKey`] to the registered inode and its FUSE node id, so
+    /// repeated lookups of one host file share a single node id.
+    inodes_by_key: HashMap<DedupKey, (Arc<VirtioFsInode>, u64)>,
     /// When true, node 1 is synthetic and not stored in this map, so node IDs
     /// are allocated starting at 2 and `clear` does not preserve a real root.
     aggregate: bool,
@@ -940,41 +929,25 @@ impl InodeMap {
     }
 
     /// Insert an inode into the map, returning its node ID.
-    pub fn insert(&mut self, mut inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
+    pub fn insert(&mut self, inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         // Reuse an existing node id for the same host file; see `DedupKey`
         // for how each volume type is keyed.
-        match self.inodes_by_key.entry(inode.dedup_key()) {
-            Entry::Occupied(mut entry) => {
-                match entry.get() {
-                    InodeKeyEntry::Active(existing, node_id)
-                        if existing.file_type() == inode.file_type() =>
-                    {
-                        let new_path = inode.clone_path();
-                        existing.lookup(new_path);
-                        return Ok((Arc::clone(existing), *node_id));
-                    }
-                    InodeKeyEntry::ForgottenLock(weak) if inode.attr_lock().is_some() => {
-                        if let Some(lock) = weak.upgrade() {
-                            inode.set_attr_lock(lock);
-                        }
-                    }
-                    InodeKeyEntry::Active(..) | InodeKeyEntry::ForgottenLock(_) => {}
-                }
-                let inode = Arc::new(inode);
-                let node_id = self
-                    .inodes_by_node_id
-                    .insert(Arc::clone(&inode))
-                    .ok_or(lx::Error::ENOSPC)?;
-                entry.insert(InodeKeyEntry::Active(Arc::clone(&inode), node_id));
-                Ok((inode, node_id))
+        match Self::dedup_entry(&mut self.inodes_by_key, &inode) {
+            Entry::Occupied(entry) => {
+                // Inode found; increment its count and return the existing FUSE node ID.
+                let new_path = inode.clone_path();
+                let (existing, node_id) = entry.get();
+                existing.lookup(new_path);
+                Ok((Arc::clone(existing), *node_id))
             }
             Entry::Vacant(entry) => {
+                // Inode not found, so insert it into both maps.
                 let inode = Arc::new(inode);
                 let node_id = self
                     .inodes_by_node_id
                     .insert(Arc::clone(&inode))
                     .ok_or(lx::Error::ENOSPC)?;
-                entry.insert(InodeKeyEntry::Active(Arc::clone(&inode), node_id));
+                entry.insert((Arc::clone(&inode), node_id));
                 Ok((inode, node_id))
             }
         }
@@ -984,52 +957,49 @@ impl InodeMap {
     pub fn insert_reserved(
         &mut self,
         reservation: &HandleReservation,
-        mut inode: VirtioFsInode,
+        inode: VirtioFsInode,
     ) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         if !self.inodes_by_node_id.is_current(reservation) {
             return Err(lx::Error::ENOSPC);
         }
 
-        match self.inodes_by_key.entry(inode.dedup_key()) {
-            Entry::Occupied(mut entry) => {
-                match entry.get() {
-                    InodeKeyEntry::Active(existing, existing_node_id)
-                        if existing.file_type() == inode.file_type() =>
-                    {
-                        self.inodes_by_node_id.release_reservation(reservation);
-                        let new_path = inode.clone_path();
-                        existing.lookup(new_path);
-                        return Ok((Arc::clone(existing), *existing_node_id));
-                    }
-                    InodeKeyEntry::ForgottenLock(weak) if inode.attr_lock().is_some() => {
-                        if let Some(lock) = weak.upgrade() {
-                            inode.set_attr_lock(lock);
-                        }
-                    }
-                    InodeKeyEntry::Active(..) | InodeKeyEntry::ForgottenLock(_) => {}
-                }
-                let inode = Arc::new(inode);
-                self.inodes_by_node_id
-                    .insert_reserved(reservation, Arc::clone(&inode))
-                    .map_err(|_| lx::Error::ENOSPC)?;
-                entry.insert(InodeKeyEntry::Active(
-                    Arc::clone(&inode),
-                    reservation.handle,
-                ));
-                Ok((inode, reservation.handle))
+        match Self::dedup_entry(&mut self.inodes_by_key, &inode) {
+            Entry::Occupied(entry) => {
+                self.inodes_by_node_id.release_reservation(reservation);
+                let new_path = inode.clone_path();
+                let (existing, existing_node_id) = entry.get();
+                existing.lookup(new_path);
+                Ok((Arc::clone(existing), *existing_node_id))
             }
             Entry::Vacant(entry) => {
                 let inode = Arc::new(inode);
                 self.inodes_by_node_id
                     .insert_reserved(reservation, Arc::clone(&inode))
                     .map_err(|_| lx::Error::ENOSPC)?;
-                entry.insert(InodeKeyEntry::Active(
-                    Arc::clone(&inode),
-                    reservation.handle,
-                ));
+                entry.insert((Arc::clone(&inode), reservation.handle));
                 Ok((inode, reservation.handle))
             }
         }
+    }
+
+    /// Returns the dedup entry for `inode`, shared by every insertion path.
+    ///
+    /// An existing entry with a different file type is evicted first, so a
+    /// type-replaced host file gets a fresh node id instead of aliasing the
+    /// stale inode. Only `inodes_by_key` is borrowed, so callers can still
+    /// allocate from `inodes_by_node_id` while holding the entry.
+    fn dedup_entry<'a>(
+        inodes_by_key: &'a mut HashMap<DedupKey, (Arc<VirtioFsInode>, u64)>,
+        inode: &VirtioFsInode,
+    ) -> Entry<'a, DedupKey, (Arc<VirtioFsInode>, u64)> {
+        let key = inode.dedup_key();
+        if inodes_by_key
+            .get(&key)
+            .is_some_and(|(existing, _)| existing.file_type() != inode.file_type())
+        {
+            inodes_by_key.remove(&key);
+        }
+        inodes_by_key.entry(key)
     }
 
     /// Remove an inode with the specified FUSE node ID from the map.
@@ -1037,25 +1007,12 @@ impl InodeMap {
         let Some(inode) = self.inodes_by_node_id.remove(node_id) else {
             return;
         };
-        // Only drop or demote the by-key entry if it still points at THIS node:
-        // on path-keyed volumes the path may have been repointed to a newer
-        // inode (via delete+recreate or `evict_dedup_key`), which must not be
-        // lost.
-        if let Entry::Occupied(mut entry) = self.inodes_by_key.entry(inode.dedup_key()) {
-            if matches!(entry.get(), InodeKeyEntry::Active(_, id) if *id == node_id) {
-                // If an open handle still references this inode (strong_count > 2,
-                // since `inode` and `entry` hold the only two map references) or
-                // another live inode shares the same attribute lock
-                // (strong_count > 1), demote the entry to a weak lock so a later
-                // lookup shares the same mutex.
-                if let Some(lock) = inode
-                    .attr_lock()
-                    .filter(|lock| Arc::strong_count(&inode) > 2 || Arc::strong_count(lock) > 1)
-                {
-                    *entry.get_mut() = InodeKeyEntry::ForgottenLock(Arc::downgrade(lock));
-                } else {
-                    entry.remove();
-                }
+        // Only drop the by-key entry if it still points at THIS node: on
+        // path-keyed volumes the path may have been repointed to a newer inode
+        // (via delete+recreate or `evict_dedup_key`), which must not be lost.
+        if let Entry::Occupied(entry) = self.inodes_by_key.entry(inode.dedup_key()) {
+            if entry.get().1 == node_id {
+                entry.remove();
             }
         }
     }
@@ -1095,8 +1052,7 @@ impl InodeMap {
         // Rebuild the dedup map with just the root.
         self.inodes_by_key.clear();
         let key = root_inode.dedup_key();
-        self.inodes_by_key
-            .insert(key, InodeKeyEntry::Active(root_inode, FUSE_ROOT_ID));
+        self.inodes_by_key.insert(key, (root_inode, FUSE_ROOT_ID));
     }
 }
 

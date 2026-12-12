@@ -105,9 +105,8 @@ pub struct VirtioFsInode {
     /// Serializes writes and attribute updates on this inode across open
     /// handles and hard-link aliases when the underlying volume emulates
     /// `FUSE_HANDLE_KILLPRIV` in multiple steps. `None` when the host OS
-    /// handles privilege clearing atomically or metadata is disabled. Shared
-    /// via `Arc` so it survives `FORGET` while open handles remain.
-    attr_lock: Option<Arc<Mutex<()>>>,
+    /// handles privilege clearing atomically or metadata is disabled.
+    attr_lock: Option<Mutex<()>>,
     lookup_count: AtomicU64,
     inode_nr: lx::ino_t,
     file_type: lx::mode_t,
@@ -127,9 +126,7 @@ impl VirtioFsInode {
     /// Create a new inode for the specified path, with previously retrieved attributes.
     pub fn with_attr(volume: Arc<VirtioFsVolume>, path: PathBuf, stat: &lx::Stat) -> Self {
         let guest_inode_nr = volume.map_inode(stat.inode_nr);
-        let attr_lock = volume
-            .emulates_kill_priv()
-            .then(|| Arc::new(Mutex::new(())));
+        let attr_lock = volume.emulates_kill_priv().then(|| Mutex::new(()));
         Self {
             volume,
             path: RwLock::new(path),
@@ -144,19 +141,7 @@ impl VirtioFsInode {
     /// Acquires the per-inode lock that serializes writes and attribute
     /// updates when the volume emulates privilege clearing in multiple steps.
     pub(crate) fn lock_attr(&self) -> Option<MutexGuard<'_, ()>> {
-        self.attr_lock.as_deref().map(Mutex::lock)
-    }
-
-    /// Returns a reference to the shared per-inode attribute lock, if any.
-    pub(crate) fn attr_lock(&self) -> Option<&Arc<Mutex<()>>> {
-        self.attr_lock.as_ref()
-    }
-
-    /// Replaces the attribute lock with an existing lock for the same backing
-    /// file (used when a file is re-looked-up after `FORGET` while open
-    /// handles still exist).
-    pub(crate) fn set_attr_lock(&mut self, lock: Arc<Mutex<()>>) {
-        self.attr_lock = Some(lock);
+        self.attr_lock.as_ref().map(Mutex::lock)
     }
 
     /// Return the files inode number as reported by the underlying file system.
