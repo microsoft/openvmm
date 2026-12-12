@@ -2192,6 +2192,72 @@ async fn test_no_reset_for_fused_keepalive_device(driver: DefaultDriver) {
     with_timeout(nvme.shutdown()).await;
 }
 
+/// If a reset requested while initialization creates the first I/O queue
+/// fails the controller, initialization fails rather than returning a driver
+/// for a failed controller, so that loading the driver can be retried.
+#[async_test]
+async fn test_failed_reset_during_init_fails_init(driver: DefaultDriver) {
+    let (create_cq_seen_send, create_cq_seen) = mesh::oneshot();
+    let create_cq = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::CREATE_IO_COMPLETION_QUEUE.0)
+            .build()
+    };
+    // Every Create I/O Completion Queue command is stuck: the one creating
+    // the first queue, and the one recreating it during the reset, which
+    // times out and fails the controller.
+    let mut d = test_device(
+        &driver,
+        FixtureConfig {
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    create_cq(),
+                    AdminQueueFaultBehavior::Verify(Some(create_cq_seen_send)),
+                )
+                .with_completion_queue_fault(create_cq(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    d.admin_faults.set(true).await;
+    let mut init = Box::pin(NvmeDriver::new(
+        &d.driver_source,
+        d.cpu_count,
+        d.device(),
+        false,
+        false,
+        true,
+    ));
+    match with_timeout(select(create_cq_seen, &mut init)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right(_) => panic!("initialization finished without creating an I/O queue"),
+    }
+    let (raised, init) = with_timeout(join(
+        d.async_events
+            .call(AsyncEventFault::Raise, persistent_internal_error().into()),
+        init,
+    ))
+    .await;
+    raised.unwrap();
+    assert!(
+        init.is_err(),
+        "initialization succeeded with a failed controller"
+    );
+    d.admin_faults.set(false).await;
+
+    let f = fixture_with_device(d).await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+    with_timeout(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    )
+    .await
+    .unwrap();
+    with_timeout(f.nvme.shutdown()).await;
+}
+
 /// Returns the number of free pages in the admin queue's page allocator.
 async fn admin_free_pages(nvme: &TestDriver) -> usize {
     let mut inspection = inspect::inspect("alloc/free", nvme.admin_issuer_for_test());

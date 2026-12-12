@@ -769,6 +769,12 @@ impl<D: DeviceBacking> NvmeDriver<D> {
 
             self.io_issuers.per_cpu[0].set(issuer).unwrap();
         }
+        // A reset requested while creating the queues may have failed the
+        // controller. Fail initialization then, so that loading the driver is
+        // retried, rather than returning a driver that fails every request.
+        if worker.controller_reset.state == ControllerState::Failed {
+            anyhow::bail!("controller failed during initialization");
+        }
         task.insert(&self.driver, "nvme_worker", state);
         task.start();
         Ok(())
