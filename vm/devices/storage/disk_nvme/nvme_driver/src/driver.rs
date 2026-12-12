@@ -374,6 +374,14 @@ struct ControllerResetState {
     recent: VecDeque<Instant>,
 }
 
+/// Returns whether controller reset is enabled for a device: only if it was
+/// requested, and never for a fused keepalive device. Those devices must not
+/// receive admin commands after a servicing restore, but a reset issues
+/// them.
+fn controller_reset_enabled(controller_reset: bool, fused_keepalive_device: bool) -> bool {
+    controller_reset && !fused_keepalive_device
+}
+
 impl ControllerResetState {
     fn new(enabled: bool) -> Self {
         Self {
@@ -497,9 +505,10 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                 reset_recv,
                 rescan_notifiers: rescan_notifiers.clone(),
                 identify: None,
-                controller_reset: ControllerResetState::new(
-                    controller_reset && !fused_keepalive_device,
-                ),
+                controller_reset: ControllerResetState::new(controller_reset_enabled(
+                    controller_reset,
+                    fused_keepalive_device,
+                )),
                 saved: false,
             })),
             admin: None,
@@ -975,7 +984,8 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             .and_then(|admin| admin.handler_data.aer_handler.as_ref())
             .is_some_and(|aer| aer.reset_pending);
         let needs_reset = controller_failed || reset_pending;
-        let reset_on_restore = needs_reset && controller_reset && !fused_keepalive_device;
+        let reset_on_restore =
+            needs_reset && controller_reset_enabled(controller_reset, fused_keepalive_device);
         if needs_reset {
             tracing::warn!(
                 ?pci_id,
@@ -1028,9 +1038,10 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                 reset_recv,
                 rescan_notifiers: rescan_notifiers.clone(),
                 identify: None, // Updated below.
-                controller_reset: ControllerResetState::new(
-                    controller_reset && !fused_keepalive_device,
-                ),
+                controller_reset: ControllerResetState::new(controller_reset_enabled(
+                    controller_reset,
+                    fused_keepalive_device,
+                )),
                 saved: false,
             })),
             admin: None, // Updated below.

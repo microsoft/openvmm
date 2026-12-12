@@ -2056,6 +2056,62 @@ async fn test_persistent_internal_error_during_init(driver: DefaultDriver) {
     with_timeout(f.nvme.shutdown()).await;
 }
 
+/// Controller reset is never enabled for a fused keepalive device, even if
+/// requested: such a device must not receive admin commands after a servicing
+/// restore, and a reset issues them. A reset request is ignored.
+#[async_test]
+async fn test_no_reset_for_fused_keepalive_device(driver: DefaultDriver) {
+    let d = test_device(&driver, FixtureConfig::default()).await;
+    let mut nvme = with_timeout(NvmeDriver::new(
+        &d.driver_source,
+        d.cpu_count,
+        d.device(),
+        false,
+        true,
+        true,
+    ))
+    .await
+    .unwrap();
+    let mut inspection = inspect::inspect("controller_reset/enabled", &nvme);
+    with_timeout(inspection.resolve()).await;
+    assert!(
+        matches!(
+            inspection.results(),
+            inspect::Node::Value(inspect::Value {
+                kind: inspect::ValueKind::Bool(false),
+                ..
+            })
+        ),
+        "controller reset enabled for a fused keepalive device"
+    );
+
+    with_timeout(nvme.reset_controller_for_test()).await;
+    let mut inspection = inspect::inspect("controller_reset/reset_count", &nvme);
+    with_timeout(inspection.resolve()).await;
+    assert!(matches!(
+        inspection.results(),
+        inspect::Node::Value(inspect::Value {
+            kind: inspect::ValueKind::Unsigned(0),
+            ..
+        })
+    ));
+
+    let namespace = with_timeout(nvme.namespace(1)).await.unwrap();
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    with_timeout(namespace.write(
+        0,
+        0,
+        1,
+        false,
+        &d.payload_mem,
+        buf.buffer(&d.payload_mem).range(),
+    ))
+    .await
+    .unwrap();
+    drop(namespace);
+    with_timeout(nvme.shutdown()).await;
+}
+
 /// Returns the number of free pages in the admin queue's page allocator.
 async fn admin_free_pages(nvme: &TestDriver) -> usize {
     let mut inspection = inspect::inspect("alloc/free", nvme.admin_issuer_for_test());
