@@ -22,6 +22,7 @@
 // UNSAFETY: unsafe needed to implement interior mutability to locked values.
 #![expect(unsafe_code)]
 
+use event_listener::Event;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use std::cell::UnsafeCell;
@@ -36,11 +37,14 @@ use std::sync::Arc;
 /// cannot be locked by anyone else.
 pub struct CloseableMutex<T: ?Sized> {
     mutex: Mutex<MutexState>,
+    /// Notified when the mutex reopens.
+    opened: Event,
     value: UnsafeCell<ManuallyDrop<T>>,
 }
 
 struct MutexState {
     closed: bool,
+    permanent: bool,
     taken: bool,
 }
 
@@ -63,8 +67,10 @@ impl<T> CloseableMutex<T> {
         Self {
             mutex: Mutex::new(MutexState {
                 closed: false,
+                permanent: false,
                 taken: false,
             }),
+            opened: Event::new(),
             value: UnsafeCell::new(ManuallyDrop::new(value)),
         }
     }
@@ -95,9 +101,18 @@ impl<T: ?Sized> CloseableMutex<T> {
     /// Other references cannot lock the mutex, even after this guard is dropped.
     /// The returned guard cannot reopen the mutex.
     pub fn close_permanently(self: Arc<Self>) -> PermanentClosedGuard<T> {
-        let mut guard = self.close();
-        guard.reopen = false;
-        PermanentClosedGuard(guard)
+        {
+            // Set both under one lock, so `lock_when_open` never sees the
+            // mutex closed without knowing it is closed for good.
+            let mut state = self.mutex.lock();
+            assert!(!state.closed, "object is already closed");
+            state.closed = true;
+            state.permanent = true;
+        }
+        PermanentClosedGuard(ClosedGuard {
+            mutex: ManuallyDrop::new(self),
+            reopen: false,
+        })
     }
 
     /// If the lock is open, waits for it to become available and returns a
@@ -111,6 +126,27 @@ impl<T: ?Sized> CloseableMutex<T> {
         }
         MutexGuard::leak(closed);
         Some(OpenGuard(self))
+    }
+
+    /// Waits for the mutex to be open and the lock to become available, and
+    /// returns a guard that can be used to access the underlying value.
+    ///
+    /// Returns `None` if the mutex is, or becomes, closed permanently.
+    pub async fn lock_when_open(&self) -> Option<OpenGuard<'_, T>> {
+        loop {
+            let opened = self.opened.listen();
+            {
+                let state = self.mutex.lock();
+                if !state.closed {
+                    MutexGuard::leak(state);
+                    return Some(OpenGuard(self));
+                }
+                if state.permanent {
+                    return None;
+                }
+            }
+            opened.await;
+        }
     }
 
     /// Waits for the lock to become available and returns a guard that can be
@@ -232,6 +268,7 @@ impl<T: ?Sized> ClosedGuard<T> {
                 closed.closed = false;
             }
         }
+        self.mutex.opened.notify(usize::MAX);
         // SAFETY: this is called exactly once.
         unsafe { ManuallyDrop::take(&mut self.mutex) }
     }
@@ -256,7 +293,23 @@ impl<T: ?Sized> DerefMut for ClosedGuard<T> {
 #[cfg(test)]
 mod tests {
     use crate::CloseableMutex;
+    use futures::FutureExt;
+    use futures::executor::block_on;
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
+
+    /// A waker that counts how often it is woken.
+    struct CountWakes(std::sync::atomic::AtomicUsize);
+
+    impl Wake for CountWakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn test_mutex() {
@@ -275,6 +328,71 @@ mod tests {
         // Locks are allowed again.
         assert_eq!(*x.lock_if_open().unwrap(), 7);
         assert_eq!(*x.lock(), 7);
+    }
+
+    #[test]
+    fn lock_when_open_waits_for_reopen() {
+        let x = Arc::new(CloseableMutex::new(0));
+        assert_eq!(*x.lock_when_open().now_or_never().unwrap().unwrap(), 0);
+
+        let closed = x.clone().close();
+        let wakes = Arc::new(CountWakes(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = pin!(x.lock_when_open());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        drop(closed);
+        assert_eq!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "reopening did not wake the waiter"
+        );
+        let Poll::Ready(Some(mut guard)) = wait.as_mut().poll(&mut cx) else {
+            panic!("the mutex reopened, but the waiter did not get the lock");
+        };
+        *guard = 1;
+        drop(guard);
+        assert_eq!(*x.lock(), 1);
+    }
+
+    #[test]
+    fn lock_when_open_gives_up_on_a_permanent_close() {
+        let x = Arc::new(CloseableMutex::new(0));
+        let permanent = x.clone().close_permanently();
+        assert!(block_on(x.lock_when_open()).is_none());
+        drop(permanent);
+        assert!(block_on(x.lock_when_open()).is_none());
+    }
+
+    /// A waiter racing `close_permanently` on another thread never sees the
+    /// mutex closed but not yet closed for good, which would leave it waiting
+    /// for a reopen that never comes.
+    #[test]
+    fn lock_when_open_never_sees_a_half_done_permanent_close() {
+        let (send, recv) = std::sync::mpsc::channel::<Arc<CloseableMutex<u32>>>();
+        let (closed_send, closed_recv) = std::sync::mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            for x in recv {
+                let _permanent = x.close_permanently();
+                closed_send.send(()).unwrap();
+            }
+        });
+        for _ in 0..20_000 {
+            let x = Arc::new(CloseableMutex::new(0));
+            send.send(x.clone()).unwrap();
+            loop {
+                match x.lock_when_open().now_or_never() {
+                    Some(Some(_)) => {}
+                    Some(None) => break,
+                    None => panic!("lock_when_open waited on a permanent close"),
+                }
+            }
+            closed_recv.recv().unwrap();
+        }
+        drop(send);
+        closer.join().unwrap();
     }
 
     #[test]
