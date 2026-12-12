@@ -215,6 +215,7 @@ async fn virtio_blk_file<A>(
                 vmservice::Vm::RemovePcieDevice,
                 vmservice::RemovePcieDeviceRequest {
                     port_name: "hotblk".into(),
+                    orderly: false,
                 },
             )
             .await

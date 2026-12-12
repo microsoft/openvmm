@@ -346,7 +346,7 @@ async fn pcie_device_numa_affinity(
                     ports: vec![PciePortConfig {
                         name: "rp0".to_string(),
                         devfn: None,
-                        hotplug: false,
+                        hotplug: None,
                         acpi_hotplug: false,
                         acs_capabilities_supported: None,
                         cxl: false,
