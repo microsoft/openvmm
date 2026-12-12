@@ -41,13 +41,14 @@ fn new_zoned_disk() -> SimpleScsiDisk {
 }
 
 #[async_test]
-async fn zoned_request_middle_cancellation_preserves_predecessor() {
+async fn zoned_request_cancellation_chain_preserves_predecessor() {
     let disk = new_zoned_disk();
     let mut request = write16_request(8, 8);
     request.srb_flags = SRB_FLAGS_SEQUENTIAL_REQUIRED;
     let first_token = disk.request_token(&request);
     let second_token = disk.request_token(&request);
     let third_token = disk.request_token(&request);
+    let fourth_token = disk.request_token(&request);
     let (release_first, wait_for_release) = mesh::oneshot();
 
     let mut first = Box::pin(async move {
@@ -63,16 +64,23 @@ async fn zoned_request_middle_cancellation_preserves_predecessor() {
         let _completion = third_token.wait().await;
         3
     });
+    let mut fourth = Box::pin(async move {
+        let _completion = fourth_token.wait().await;
+        4
+    });
 
     assert!(futures::poll!(first.as_mut()).is_pending());
     assert!(futures::poll!(second.as_mut()).is_pending());
     assert!(futures::poll!(third.as_mut()).is_pending());
+    assert!(futures::poll!(fourth.as_mut()).is_pending());
     drop(second);
     assert!(futures::poll!(third.as_mut()).is_pending());
+    drop(third);
+    assert!(futures::poll!(fourth.as_mut()).is_pending());
 
     release_first.send(());
     assert_eq!(first.await, 1);
-    assert_eq!(third.await, 3);
+    assert_eq!(fourth.await, 4);
 }
 
 #[test]

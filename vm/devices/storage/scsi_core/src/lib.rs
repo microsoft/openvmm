@@ -129,7 +129,7 @@ impl ScsiRequestToken {
             match predecessor.state.load(Ordering::Acquire) {
                 REQUEST_COMPLETE => break,
                 REQUEST_CANCELLED => {
-                    previous = predecessor.previous.lock().take();
+                    previous = predecessor.previous.lock().clone();
                 }
                 REQUEST_PENDING => {
                     let listener = predecessor.changed.listen();
