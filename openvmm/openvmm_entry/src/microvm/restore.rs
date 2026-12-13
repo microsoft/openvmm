@@ -686,6 +686,9 @@ pub(crate) struct TimeAbiRestoreOptions<'a> {
     pub(crate) cpu_profile: &'a str,
     /// The active test hooks.
     pub(crate) hooks: &'a TimeAbiTestHooks,
+    /// Whether the restore runs in the time ABI's reference-time mode, which
+    /// needs a snapshot that a capture in the mode took.
+    pub(crate) reference_time: bool,
 }
 
 /// A time ABI restore that the controller validated: the time ABI preflight
@@ -802,6 +805,7 @@ fn preflight_time_abi_restore(
     let preflight = openvmm_helpers::snapshot::time::preflight_time_abi_restore(
         contract,
         hypervisor,
+        options.reference_time,
         options.cpu_profile,
         openvmm_helpers::snapshot::time::host_cpu(),
         &destination,
@@ -845,6 +849,7 @@ pub(crate) mod tests {
             host_boot_id: vec![2; 16],
             capture_generation: 0,
             vm_time_cut_to_anchor_ns: 0,
+            reference_time: None,
         }
     }
 
@@ -1272,6 +1277,7 @@ pub(crate) mod tests {
             host_boot_id: vec![2; 16],
             capture_generation,
             vm_time_cut_to_anchor_ns: 0,
+            reference_time: None,
         });
         contract.cpu_profile = Some(SnapshotCpuProfile {
             id: "intel.skylake-sp.v1".to_owned(),

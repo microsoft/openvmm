@@ -315,6 +315,7 @@ pub(super) fn capture_records(
             capture_generation: state.generation,
             // Recorded once the saved state holds the VM-time cut.
             vm_time_cut_to_anchor_ns: 0,
+            reference_time: None,
         },
         cpu_profile: SnapshotCpuProfile {
             id: record.id.to_owned(),
@@ -979,6 +980,7 @@ mod tests {
             host_boot_id: vec![0; 16],
             capture_generation: 1,
             vm_time_cut_to_anchor_ns: 0,
+            reference_time: None,
         }
     }
 

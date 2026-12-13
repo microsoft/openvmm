@@ -17,16 +17,23 @@ use virt::time_abi::TimeAbiTestHooks;
 use virt::time_abi::downtime::MAX_DOWNTIME_NS;
 
 /// The manifest's time contract, recorded at the capture anchor.
+///
+/// A capture in the reference-time mode records `R_c`
+/// ([`Self::reference_time`]), which marks its contract, and 0 in the fields
+/// that only the raw-TSC mode uses: the TSC rate tolerance and the VM-time
+/// cut.
 #[derive(Clone, Debug, PartialEq, Eq, Protobuf)]
 #[mesh(package = "openvmm.snapshot")]
 pub struct SnapshotTimeContract {
     /// The time ABI version: 1.
     #[mesh(1)]
     pub time_abi_version: u32,
-    /// `F_s`, the declared TSC rate of the snapshot lineage, in Hz.
+    /// `F_s`, the declared TSC rate of the snapshot lineage, in Hz. In the
+    /// reference-time mode, the rate that the guest calibrated at its cold
+    /// boot, which serves diagnosis only.
     #[mesh(2)]
     pub tsc_frequency_hz: u64,
-    /// The TSC rate tolerance: 250.
+    /// The TSC rate tolerance: 250, or 0 in the reference-time mode.
     #[mesh(3)]
     pub tsc_tolerance_ppm: u32,
     /// `L_s`, the LAPIC timer rate, in Hz.
@@ -55,9 +62,15 @@ pub struct SnapshotTimeContract {
     #[mesh(11)]
     pub capture_generation: u32,
     /// The host monotonic interval from the saved VM-time cut to the capture
-    /// anchor, on the clock that the anchor samples.
+    /// anchor, on the clock that the anchor samples, or 0 in the
+    /// reference-time mode, whose restore does not advance VM time.
     #[mesh(12)]
     pub vm_time_cut_to_anchor_ns: u64,
+    /// `R_c`, the partition's reference time at the capture anchor, in 100 ns
+    /// units: present exactly in the contract of a capture in the time ABI's
+    /// reference-time mode.
+    #[mesh(13)]
+    pub reference_time: Option<u64>,
 }
 
 impl SnapshotTimeContract {
