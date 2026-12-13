@@ -384,19 +384,29 @@ impl LoadedVm {
                 openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
             })?;
 
-        // The time ABI's capture checks and records: the LAPIC timers, then
-        // the capture anchor and records. The PIT checks itself when saved.
+        // The time ABI's capture checks and records: the LAPIC timers, then,
+        // in the raw-TSC mode, the capture anchor and records. The PIT checks
+        // itself when saved.
         #[cfg_attr(not(guest_arch = "x86_64"), expect(unused_mut))]
         let mut time = self.capture_time_abi().await.map_err(|error| {
             openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
         })?;
 
         let save_state = openvmm_defs::profile::ProfileSpan::start();
-        let saved_state = self.save().await.map_err(|error| {
+        #[cfg_attr(not(guest_arch = "x86_64"), expect(unused_mut))]
+        let mut saved_state = self.save().await.map_err(|error| {
             openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
         })?;
+        // In the reference-time mode, the anchor and the records follow the
+        // processors' save, before the memory's.
         #[cfg(guest_arch = "x86_64")]
-        super::time_abi::record_vm_time_cut(&mut time.time, &saved_state).map_err(|error| {
+        let time = match time.take() {
+            Some(mut time) => {
+                super::time_abi::record_vm_time_cut(&mut time.time, &saved_state).map(|()| time)
+            }
+            None => self.capture_reference_time(&mut saved_state),
+        }
+        .map_err(|error| {
             openvmm_defs::rpc::SnapshotQuiesceError::RollbackSafe(RemoteError::new(error))
         })?;
         save_state.complete("capture", "save_state", Default::default());
@@ -431,13 +441,18 @@ impl LoadedVm {
         })
     }
 
-    /// Takes the time ABI records of a capture: checks the LAPIC timers, then
-    /// takes the capture anchor and records. The reference-time mode cannot
-    /// capture a snapshot yet.
+    /// Takes the time ABI records of a capture that precede the save: checks
+    /// the LAPIC timers, then, in the raw-TSC mode, takes the capture anchor
+    /// and records. The reference-time mode takes them once the processors'
+    /// state is saved ([`Self::capture_reference_time`]), so this returns
+    /// `None` for it.
     #[cfg(guest_arch = "x86_64")]
-    async fn capture_time_abi(&mut self) -> anyhow::Result<openvmm_defs::time_abi::TimeCapture> {
-        if self.inner.reference_time {
-            return Err(super::time_abi::reference_time_capture_unsupported().into());
+    async fn capture_time_abi(
+        &mut self,
+    ) -> anyhow::Result<Option<openvmm_defs::time_abi::TimeCapture>> {
+        if self.inner.reference_time.is_some() {
+            self.inner.partition_unit.check_one_shot_timers().await?;
+            return Ok(None);
         }
         let state = self
             .inner
@@ -445,7 +460,7 @@ impl LoadedVm {
             .as_ref()
             .context("a microVM snapshot requires the time ABI")?;
         self.inner.partition_unit.check_one_shot_timers().await?;
-        super::time_abi::capture_records(self.inner.partition.as_ref(), state)
+        super::time_abi::capture_records(self.inner.partition.as_ref(), state).map(Some)
     }
 
     #[cfg(not(guest_arch = "x86_64"))]
@@ -462,6 +477,10 @@ impl LoadedVm {
     /// without what an ordinary resume does first, such as measuring the time
     /// ABI's guest TSC offset or gating a restored VM's host input.
     ///
+    /// In the time ABI's reference-time mode, a rollback from after the
+    /// capture anchor restarts guest time from the anchor first, so that the
+    /// guest sees the capture as a pause.
+    ///
     /// A unit whose task does not answer leaves the units that did start
     /// stopped again, and fails the rollback. A unit that such a unit depends
     /// on, or that does not answer its stop, stays running instead, and the
@@ -471,6 +490,8 @@ impl LoadedVm {
             self.snapshot_boundary.transaction_complete.is_some(),
             "no active microVM snapshot boundary"
         );
+        #[cfg(guest_arch = "x86_64")]
+        self.roll_back_reference_time().await?;
         self.state_units.start().await?;
         self.running = true;
         self.release_snapshot_boundary().await?;

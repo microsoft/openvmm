@@ -648,10 +648,12 @@ describes the source definitions.
   the reference counter. KVM needs `KVM_CAP_HYPERV_ENFORCE_CPUID` and a
   TSC-stable clock, and WHP the hypervisor's Hyper-V enlightenments; a backend
   without them fails before any vCPU runs (`E_REFTIME_UNSUPPORTED`,
-  `E_REFTIME_CLOCK_UNSTABLE`). Such a microVM publishes no time samples. The
-  option cannot be combined with `--x-time-abi-verify`, whose report is the
-  raw-TSC mode's, or with snapshot capture or restore, which OpenVMM also
-  refuses for such a microVM (`E_REFTIME_UNSUPPORTED`).
+  `E_REFTIME_CLOCK_UNSTABLE`). Its time samples pair host UTC with reference
+  time. A restore needs the option exactly when the snapshot's capture had
+  it (`E_MANIFEST_TIME`); see
+  [The reference-time mode](../../../user_guide/openvmm/snapshots.md#the-reference-time-mode).
+  The option cannot be combined with `--x-time-abi-verify`, whose report is
+  the raw-TSC mode's.
 * `--snapshot-tier <TIER>`: Required for snapshot capture with sandbox blocks. Choose
   `platform`, `workload-start`, or `instance-checkpoint`. The first two are
   reusable clone policies; instance checkpoints use single-use resume policy.

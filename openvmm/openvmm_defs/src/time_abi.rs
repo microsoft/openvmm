@@ -279,8 +279,8 @@ pub struct TimeAbiParameters {
     /// Whether the microVM runs in the time ABI's reference-time mode, an
     /// experimental opt-in: its partition has the Hyper-V guest interface
     /// with the mode's partition profile, and the guest keeps time with the
-    /// Hyper-V reference TSC page. Such a microVM publishes no time samples
-    /// and can neither capture nor restore a snapshot yet.
+    /// Hyper-V reference TSC page. A restore in the mode needs a snapshot
+    /// that a capture in the mode took.
     pub reference_time: bool,
 }
 

@@ -401,7 +401,8 @@ from the data port. Its 24-byte little-endian header holds:
   byte;
 - the generation counter (`u32`), which is 0 at cold boot and one more than
   the snapshot's at each restore;
-- the TSC rate deviation (`i32`, ppm scaled by 2^16); and
+- the TSC rate deviation (`i32`, ppm scaled by 2^16), which is 0 in the time
+  ABI's reference-time mode; and
 - the downtime in nanoseconds (`u64`).
 
 The `(u64 GPA start, u64 length)` memory ranges, 64 bytes of fresh entropy, and
@@ -442,15 +443,17 @@ latches a 48-byte little-endian sample, version 1:
   (0 unknown, 1 synchronized, 2 free-running, 3 unreliable), and a reserved
   zero byte;
 - the generation counter (`u32`);
-- host UTC in nanoseconds since the Unix epoch (`u64`), and the guest TSC at
-  the same instant (`u64`), which OpenVMM pairs on the host;
+- host UTC in nanoseconds since the Unix epoch (`u64`), and the guest clock
+  at the same instant (`u64`), which OpenVMM pairs on the host: the guest
+  TSC, or in the time ABI's reference-time mode, reference time in 100 ns
+  units;
 - the most those two instants can differ, in nanoseconds (`u32`);
 - a disruption counter (`u32`), which changes when host UTC steps, the host
-  resumes from a suspension, or the guest TSC's offset from the host TSC
-  changes;
+  resumes from a suspension, the guest TSC's offset from the host TSC
+  changes, or, in the reference-time mode, a capture rolls back;
 - the host's clock correction (`i64`): how fast host UTC runs against the
-  guest TSC counted at the declared rate, minus one, in ppm scaled by 2^16;
-  and
+  guest clock, the guest TSC counted at the declared rate or reference time,
+  minus one, in ppm scaled by 2^16; and
 - a bound on the error of that correction (`u32`, ppm scaled by 2^16) and
   the time service's bound on the error of host UTC (`u32`, microseconds),
   each `0xffffffff` when unknown.
@@ -691,10 +694,50 @@ be `E_PORT_FORWARD_BIND`, the code of a port forward whose host socket OpenVMM
 cannot bind, as at a restore that installs a new network policy. For host
 qualification, `--x-time-abi-verify` builds the partition, runs these checks
 without starting the guest, prints one `NVX-TIME-ABI-VERIFY:` line, and exits
-with status 0 or 1. A microVM in the time ABI's experimental reference-time
-mode (`--x-time-abi-reftime`), whose guest keeps time with the hypervisor's
-Hyper-V reference TSC page, cannot capture or restore a snapshot yet
-(`E_REFTIME_UNSUPPORTED`).
+with status 0 or 1.
+
+### The reference-time mode
+
+A microVM in the time ABI's experimental reference-time mode
+(`--x-time-abi-reftime`) keeps time with the hypervisor's Hyper-V reference
+TSC page, and its snapshots follow other rules:
+
+- **Capture.** The capture anchor is the instant at which guest time stops.
+  On MSHV and WHP, it is the freeze of partition time that stops the VM,
+  which OpenVMM dates with host clock reads around it. KVM cannot freeze
+  time, so its anchor is a read of KVM's clock once every processor's state
+  is saved, before the memory, and the capture counts each saved LAPIC timer
+  down to it. The time contract records the reference time at the anchor,
+  which marks the snapshot as the mode's, and 0 in the TSC rate tolerance
+  and the VM-time cut, which only the raw-TSC mode uses, so an OpenVMM
+  without the mode refuses the snapshot (`E_MANIFEST_TIME`).
+- **Restore.** A snapshot restores only in the mode of its capture: a
+  restore with `--x-time-abi-reftime` refuses a raw-TSC snapshot, and one
+  without it a reference-time snapshot (`E_MANIFEST_TIME`). It requires the
+  capture's backend, CPU profile, and LAPIC rate, as the raw-TSC mode does,
+  but not its TSC rate, since the destination hypervisor scales the page for
+  its own. The backend restarts reference time from the anchor's, and each
+  TSC from its value at the anchor: MSHV and WHP restore the saved state
+  while time is frozen, the page's sequence number included, and then thaw
+  time; KVM writes one common TSC offset to every VP, and then sets its
+  clock, which rewrites the page. That restart is the restore anchor. Each
+  LAPIC timer resumes with its count at the capture anchor, and VM time and
+  the RTC resume without advancing. A failure to restart reference time
+  fails the restore before any VP runs (`E_REFTIME_SET`).
+- **Downtime.** The downtime, from the capture anchor to the restore
+  anchor, is host monotonic time or host UTC, as in the raw-TSC mode, but
+  has no bounds, since it advances no clock that OpenVMM keeps. The restore
+  packet reports it, or 0 for a negative downtime, and no rate deviation.
+- **Rollback.** A capture that rolls back after its anchor restarts
+  reference time from the anchor, so the guest sees the capture as a pause.
+  A KVM capture that fails before its anchor, at the LAPIC or INIT and SIPI
+  checks or in the processors' save, changed no clock, so the guest sees the
+  quiesce as elapsed time.
+- **Time samples.** Each time sample pairs host UTC with reference time
+  instead of the guest TSC, and its correction is the host clock's alone.
+  KVM reads the two together (`KVM_GET_CLOCK`); MSHV and WHP keep the
+  tightest of up to 16 brackets of host clock reads around a read of
+  reference time. A rollback reports a disruption.
 
 ## Device configuration on restore
 

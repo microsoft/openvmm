@@ -16,6 +16,9 @@ pub use vp_set::RunnerCanceller;
 pub use vp_set::VpRunner;
 pub use vp_set::block_on_vp;
 
+#[cfg(guest_arch = "x86_64")]
+pub use snapshot::TimeAbiRestore;
+
 use self::vp_set::RegisterSetError;
 #[cfg(feature = "dump")]
 use anyhow::Context as _;
@@ -101,10 +104,11 @@ struct PartitionUnitRunner {
     req_recv: Receiver<PartitionRequest>,
     topology: ProcessorTopology,
     initial_regs: Option<Arc<InitialRegs>>,
-    /// Whether restores are NVX time ABI restores, which drop the VPs' saved
-    /// TSC values and take their LAPIC timers out of the restored state.
+    /// How restores restore the VPs' saved state for the NVX time ABI, if
+    /// they do: dropping the VPs' saved TSC values and taking their LAPIC
+    /// timers out of the restored state.
     #[cfg(guest_arch = "x86_64")]
-    time_abi_restore: bool,
+    time_abi_restore: Option<TimeAbiRestore>,
     /// The LAPIC timers that the last time ABI restore took out of the VPs'
     /// restored state, which the LAPIC advance sets again.
     #[cfg(guest_arch = "x86_64")]
@@ -256,7 +260,7 @@ impl PartitionUnit {
             topology: params.processor_topology.clone(),
             initial_regs: None,
             #[cfg(guest_arch = "x86_64")]
-            time_abi_restore: false,
+            time_abi_restore: None,
             #[cfg(guest_arch = "x86_64")]
             restored_timers: Vec::new(),
             #[cfg(feature = "gdb")]
@@ -708,6 +712,28 @@ mod save_restore {
         }
     }
 
+    /// Counts the LAPIC timer of every VP in `blob`, the partition unit's
+    /// saved state, down to the capture anchor of `clock`, in place, and
+    /// returns each VP's APIC state as of the anchor.
+    #[cfg(guest_arch = "x86_64")]
+    pub(super) fn count_down_saved_timers(
+        blob: &mut vmcore::save_restore::SavedStateBlob,
+        clock: &virt::x86::vp::LapicAnchorClock,
+    ) -> anyhow::Result<Vec<(VpIndex, virt::x86::vp::Apic)>> {
+        use anyhow::Context as _;
+        let mut partition: state::Partition = blob
+            .parse()
+            .context("failed to decode the partition's saved state")?;
+        let mut vps: Vec<_> = partition
+            .vps
+            .iter_mut()
+            .map(|vp| (VpIndex::new(vp.vp_index), &mut vp.data))
+            .collect();
+        let anchored = super::snapshot::count_down_saved_timers(&mut vps, clock)?;
+        *blob = vmcore::save_restore::SavedStateBlob::new(partition);
+        Ok(anchored)
+    }
+
     impl PartitionUnitRunner {
         pub async fn save(&mut self) -> Result<state::Partition, SaveError> {
             let partition = self.partition.save()?;
@@ -752,8 +778,8 @@ mod save_restore {
                 .map(|state::Vp { vp_index, data }| {
                     let vp_index = VpIndex::new(vp_index);
                     #[cfg(guest_arch = "x86_64")]
-                    let data = if self.time_abi_restore {
-                        let (data, timer) = super::snapshot::for_time_abi_restore(data)?;
+                    let data = if let Some(mode) = self.time_abi_restore {
+                        let (data, timer) = super::snapshot::for_time_abi_restore(data, mode)?;
                         restored_timers.extend(timer.map(|timer| (vp_index, timer)));
                         data
                     } else {
@@ -885,7 +911,7 @@ mod save_restore {
                 topology: test_topology(),
                 initial_regs: None,
                 #[cfg(guest_arch = "x86_64")]
-                time_abi_restore: false,
+                time_abi_restore: None,
                 #[cfg(guest_arch = "x86_64")]
                 restored_timers: Vec::new(),
                 #[cfg(feature = "gdb")]

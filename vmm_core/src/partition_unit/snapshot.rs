@@ -3,8 +3,8 @@
 
 //! Partition unit support for snapshots: validating the instantiated VP prefix,
 //! stopping VPs at a deferred I/O boundary for capture, the capture's check for
-//! a VP's pending INIT or SIPI, and the NVX time ABI's LAPIC timer checks and
-//! restore advance.
+//! a VP's pending INIT or SIPI, and the NVX time ABI's LAPIC timer checks,
+//! their count-down to a capture anchor, and their restore.
 
 use super::Error;
 use super::PartitionRequest;
@@ -25,19 +25,45 @@ pub(super) enum SnapshotRequest {
     #[cfg(guest_arch = "x86_64")]
     AdvanceLapic(FailableRpc<virt::x86::vp::LapicRestoreClock, ()>),
     #[cfg(guest_arch = "x86_64")]
-    PrepareTimeAbiRestore(mesh::rpc::Rpc<(), ()>),
+    RestoreAnchoredLapics(
+        FailableRpc<
+            (
+                virt::x86::vp::LapicRestoreClock,
+                Vec<(virt::VpIndex, virt::x86::vp::Apic)>,
+            ),
+            (),
+        >,
+    ),
+    #[cfg(guest_arch = "x86_64")]
+    PrepareTimeAbiRestore(mesh::rpc::Rpc<TimeAbiRestore, ()>),
+}
+
+/// How a time ABI restore restores the VPs' saved state.
+#[cfg(guest_arch = "x86_64")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TimeAbiRestore {
+    /// The raw-TSC mode: the restore drops each VP's saved TSC, which the
+    /// synchronized TSC set supersedes, and takes its LAPIC timer out, dated
+    /// by that TSC.
+    RawTsc,
+    /// The reference-time mode on a backend whose time runs (KVM): the
+    /// restore drops each VP's saved TSC, which the restart of reference time
+    /// supersedes, and takes its LAPIC timer out undated, since the snapshot
+    /// holds it as of the capture anchor.
+    ReferenceTime,
 }
 
 /// The LAPIC timers that a time ABI restore took out of the VPs' saved state.
 #[cfg(guest_arch = "x86_64")]
 pub(super) type RestoredTimers = Vec<(virt::VpIndex, virt::x86::vp::SavedOneShotTimer)>;
 
-/// Returns `data`, a VP's saved state, prepared for a time ABI restore:
-/// without its saved TSC, and with its LAPIC timer taken out, which this
-/// returns with the saved TSC that dates its count.
+/// Returns `data`, a VP's saved state, prepared for a time ABI restore of
+/// `mode`: without its saved TSC, and with its LAPIC timer taken out, which
+/// this returns.
 #[cfg(guest_arch = "x86_64")]
 pub(super) fn for_time_abi_restore(
     data: vmcore::save_restore::SavedStateBlob,
+    mode: TimeAbiRestore,
 ) -> Result<
     (
         vmcore::save_restore::SavedStateBlob,
@@ -46,9 +72,34 @@ pub(super) fn for_time_abi_restore(
     vmcore::save_restore::RestoreError,
 > {
     let mut state: virt::vp::VpSavedState = data.parse()?;
-    let timer = state.take_one_shot_timer();
+    let timer = match mode {
+        TimeAbiRestore::RawTsc => state.take_one_shot_timer(),
+        TimeAbiRestore::ReferenceTime => state.take_anchored_timer(),
+    };
     state.clear_tsc();
     Ok((vmcore::save_restore::SavedStateBlob::new(state), timer))
+}
+
+/// Counts the LAPIC timer of every VP's saved state in `vps` down to the
+/// capture anchor of `clock`, and returns each VP's APIC state as of the
+/// anchor.
+#[cfg(guest_arch = "x86_64")]
+pub(super) fn count_down_saved_timers(
+    vps: &mut [(virt::VpIndex, &mut vmcore::save_restore::SavedStateBlob)],
+    clock: &virt::x86::vp::LapicAnchorClock,
+) -> anyhow::Result<Vec<(virt::VpIndex, virt::x86::vp::Apic)>> {
+    use anyhow::Context as _;
+    let mut anchored = Vec::with_capacity(vps.len());
+    for (vp_index, data) in vps {
+        let mut state: virt::vp::VpSavedState = data
+            .parse()
+            .with_context(|| format!("failed to decode vp{}'s saved state", vp_index.index()))?;
+        if let Some(apic) = state.count_down_to_anchor(clock)? {
+            anchored.push((*vp_index, apic));
+        }
+        **data = vmcore::save_restore::SavedStateBlob::new(state);
+    }
+    Ok(anchored)
 }
 
 /// Returns the number of VPs to instantiate, validated against the topology's
@@ -130,20 +181,54 @@ impl PartitionUnit {
         Ok(())
     }
 
-    /// Prepares every later restore for the NVX time ABI: drops the VPs'
-    /// saved TSC values, which the synchronized TSC set supersedes, so no
-    /// backend applies a per-VP TSC write before it, and takes each VP's
-    /// LAPIC timer out of its restored APIC state, so no backend runs the
-    /// timer before [`Self::advance_lapic_timers`] sets it again.
+    /// Sets the LAPIC state of every stopped vCPU to its state as of the
+    /// capture anchor, `states`, with its one-shot timer counted down by the
+    /// time since reference time restarted, by `clock`, for a capture in the
+    /// NVX time ABI's reference-time mode that rolls back from after its
+    /// anchor on a backend whose time runs (KVM).
     #[cfg(guest_arch = "x86_64")]
-    pub async fn prepare_time_abi_restore(&mut self) {
+    pub async fn restore_anchored_lapics(
+        &mut self,
+        clock: virt::x86::vp::LapicRestoreClock,
+        states: Vec<(virt::VpIndex, virt::x86::vp::Apic)>,
+    ) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(
+                |rpc| PartitionRequest::Snapshot(SnapshotRequest::RestoreAnchoredLapics(rpc)),
+                (clock, states),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Prepares every later restore for the NVX time ABI, as `mode` says:
+    /// drops the VPs' saved TSC values, which the synchronized TSC set or the
+    /// restart of reference time supersedes, so no backend applies a per-VP
+    /// TSC write before it, and takes each VP's LAPIC timer out of its
+    /// restored APIC state, so no backend runs the timer before
+    /// [`Self::advance_lapic_timers`] sets it again.
+    #[cfg(guest_arch = "x86_64")]
+    pub async fn prepare_time_abi_restore(&mut self, mode: TimeAbiRestore) {
         self.req_send
             .call(
                 |rpc| PartitionRequest::Snapshot(SnapshotRequest::PrepareTimeAbiRestore(rpc)),
-                (),
+                mode,
             )
             .await
             .unwrap();
+    }
+
+    /// Counts the LAPIC timer of every VP in `state`, the partition unit's
+    /// saved state, down to the capture anchor of `clock`, for a capture in
+    /// the NVX time ABI's reference-time mode whose time ran through the save
+    /// (KVM), so that the snapshot holds every timer as of the anchor. Returns
+    /// each VP's APIC state as of the anchor, which a rollback restores.
+    #[cfg(guest_arch = "x86_64")]
+    pub fn count_down_saved_timers(
+        state: &mut vmcore::save_restore::SavedStateBlob,
+        clock: &virt::x86::vp::LapicAnchorClock,
+    ) -> anyhow::Result<Vec<(virt::VpIndex, virt::x86::vp::Apic)>> {
+        super::save_restore::count_down_saved_timers(state, clock)
     }
 }
 
@@ -181,8 +266,15 @@ impl PartitionUnitRunner {
                 .await
             }
             #[cfg(guest_arch = "x86_64")]
-            SnapshotRequest::PrepareTimeAbiRestore(rpc) => rpc.handle_sync(|()| {
-                self.time_abi_restore = true;
+            SnapshotRequest::RestoreAnchoredLapics(rpc) => {
+                rpc.handle_failable(async |(clock, states)| {
+                    self.vp_set.restore_anchored_lapics(clock, states).await
+                })
+                .await
+            }
+            #[cfg(guest_arch = "x86_64")]
+            SnapshotRequest::PrepareTimeAbiRestore(rpc) => rpc.handle_sync(|mode| {
+                self.time_abi_restore = Some(mode);
             }),
         }
     }

@@ -198,6 +198,8 @@ const PM_BASE: u16 = 0x400;
 #[cfg(guest_arch = "x86_64")]
 const SYSTEM_IRQ_ACPI: u32 = 9;
 const VMTIME_UNIT_NAME: &str = "vmtime";
+/// The name of the partition unit, whose saved state holds the VPs'.
+const PARTITION_UNIT_NAME: &str = "partition";
 
 /// Creates a thread to run low-performance devices on.
 pub fn new_device_thread() -> (JoinHandle<()>, DefaultDriver) {
@@ -967,10 +969,10 @@ struct LoadedVmInner {
     /// raw-TSC mode.
     #[cfg(guest_arch = "x86_64")]
     time_abi: Option<time_abi::TimeAbiState>,
-    /// Whether the partition uses the time ABI in its reference-time mode,
-    /// which keeps no state in the worker yet.
+    /// The reference-time state, when the partition uses the time ABI in its
+    /// reference-time mode.
     #[cfg(guest_arch = "x86_64")]
-    reference_time: bool,
+    reference_time: Option<time_abi::ReferenceTimeState>,
     memory_manager: GuestMemoryManager,
     gm: GuestMemory,
     vtl0_hvsock_relay: Option<HvsockRelay>,
@@ -2094,13 +2096,7 @@ impl InitializedVm {
             .unwrap();
 
         #[cfg(guest_arch = "x86_64")]
-        let reference_time = matches!(
-            time_abi_partition,
-            Some(time_abi::PartitionTimeAbi {
-                mode: time_abi::PartitionTimeMode::ReferenceTime,
-                ..
-            })
-        );
+        let mut reference_time = None;
         #[cfg(guest_arch = "x86_64")]
         let time_abi_state = match time_abi_partition {
             Some(time_abi::PartitionTimeAbi {
@@ -2108,21 +2104,44 @@ impl InitializedVm {
                 profile,
                 effective_cpuid,
             }) => {
+                let parameters = cfg
+                    .microvm
+                    .time_abi
+                    .as_ref()
+                    .context("time ABI parameters are missing")?;
                 let hypervisor = &cfg.microvm.hypervisor_id;
-                let restoring = saved_state.is_some() || snapshot_restore.time_abi.is_some();
+                let restore = snapshot_restore.time_abi.as_ref();
+                anyhow::ensure!(
+                    saved_state.is_some() == restore.is_some(),
+                    "a time ABI restore requires both the saved state and the time ABI restore inputs"
+                );
+                if let Some(input) = restore {
+                    anyhow::ensure!(
+                        input.cpu_profile.id == profile.id(),
+                        "the partition's CPU profile '{}' is not the snapshot's '{}'",
+                        profile.id(),
+                        input.cpu_profile.id
+                    );
+                }
                 cpu_profile::check_cpu_profile(
                     partition.as_ref(),
                     hypervisor,
                     &profile,
                     &effective_cpuid,
-                    None,
+                    restore.map(|input| &input.cpu_profile),
                 )?;
-                time_abi::reference_time_preflight(
-                    partition.reference_time(),
+                let state = time_abi::ReferenceTimeState::new(
+                    &partition,
                     hypervisor,
-                    restoring,
+                    profile,
+                    effective_cpuid,
+                    restore.map(|input| &input.contract),
+                    parameters,
                 )?;
-                resolver.add_resolver(time_abi::NoTimeSamplesResolver);
+                // The portb device takes the host fields of its time samples
+                // from the clock, which pairs host UTC with reference time.
+                resolver.add_resolver(time_abi::TimeSampleSourceResolver(state.clock.clone()));
+                reference_time = Some(state);
                 None
             }
             Some(time_abi::PartitionTimeAbi {
@@ -3610,7 +3629,7 @@ impl InitializedVm {
         let (partition_unit, vp_runners) = PartitionUnit::new(
             driver_source.simple(),
             state_units
-                .add("partition")
+                .add(PARTITION_UNIT_NAME)
                 .depends_on(devices.chipset_unit())
                 .depends_on(vmtime.handle()),
             partition.clone().into_vm_partition(),
