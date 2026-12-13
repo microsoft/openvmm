@@ -428,9 +428,14 @@ struct MshvPartitionInner {
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     cpu_profile: Option<arch::cpu_profile::MshvCpuProfile>,
-    /// The NVX time ABI state, for a partition built with it.
+    /// The NVX time ABI state, for a partition built with it in its raw-TSC
+    /// mode.
     #[cfg(guest_arch = "x86_64")]
     time_abi: Option<arch::time_abi::MshvTimeAbi>,
+    /// Whether the partition was built with the time ABI in its
+    /// reference-time mode, which needs no state of its own.
+    #[cfg(guest_arch = "x86_64")]
+    reference_time: bool,
     /// aarch64 GIC MSI controller config, used to decode PCIe MSIs into SPI
     /// assertions via a v2m frame.
     #[cfg(guest_arch = "aarch64")]
@@ -566,6 +571,8 @@ impl virt::ResetPartition for MshvPartition {
                 cpu_profile: _,
             #[cfg(guest_arch = "x86_64")]
                 time_abi: _,
+            #[cfg(guest_arch = "x86_64")]
+                reference_time: _,
             #[cfg(guest_arch = "aarch64")]
                 gic_msi: _,
         } = inner.as_ref();

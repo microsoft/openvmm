@@ -202,8 +202,9 @@ impl MshvPartitionInner {
                     [0; 4]
                 })
         };
-        // The time ABI identity must not make the partition look like an hv1
-        // or KVM-clock guest, so its capabilities ignore the hypervisor range.
+        // The raw-TSC mode's identity must not make the partition look like
+        // an hv1 or KVM-clock guest, so its capabilities ignore the hypervisor
+        // range. A reference-time partition is hv1.
         let cpuid_caps = if self.time_abi.is_some() {
             virt::PartitionCapabilities::from_cpuid(
                 &self.config.processor_topology,

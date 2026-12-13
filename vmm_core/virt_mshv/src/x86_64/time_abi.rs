@@ -1,12 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The NVX time ABI on MSHV.
+//! The NVX time ABI on MSHV, in its raw-TSC mode.
 //!
-//! A partition built with a [`TimeAbiConfig`], which has a CPU profile too
-//! ([`super::cpu_profile`] presents its CPUID, the identity leaves included,
-//! and its processor features), shows the guest the time ABI's minimal
-//! Hyper-V identity, served by OpenVMM rather than by the hypervisor:
+//! A partition built with
+//! [`TimeAbiConfig::RawTsc`](virt::time_abi::TimeAbiConfig::RawTsc), which
+//! has a CPU profile too ([`super::cpu_profile`] presents its CPUID, the
+//! identity leaves included, and its processor features), shows the guest the
+//! time ABI's minimal Hyper-V identity, served by OpenVMM rather than by the
+//! hypervisor ([`super::reftime`] implements the reference-time mode):
 //!
 //! - The partition has no synthetic processor features, so the hypervisor
 //!   reports no hypervisor CPUID leaves and serves no synthetic MSR itself.
@@ -62,7 +64,6 @@ use virt::time_abi::IdentityMsrRoute;
 use virt::time_abi::MAX_ANCHOR_PAIRING_NS;
 use virt::time_abi::TimeAbiBackend;
 use virt::time_abi::TimeAbiCode;
-use virt::time_abi::TimeAbiConfig;
 use virt::time_abi::TimeAbiError;
 use virt::time_abi::TimeAbiMsrs;
 use virt::time_abi::TscAnchor;
@@ -100,7 +101,7 @@ const ANCHOR_TARGET_PAIRING_NS: u64 = 1_000;
 /// that the zero leaves took effect: the first one past the identity, the
 /// Hyper-V isolation leaf `0x40000081` (where `"VS#1"` would appear), and the
 /// last one, plus three hypervisor signature bases.
-const PREFLIGHT_SENTINEL_LEAVES: [u32; 6] = [
+pub(super) const PREFLIGHT_SENTINEL_LEAVES: [u32; 6] = [
     0x4000_0006,
     0x4000_0081,
     0x4000_00ff,
@@ -131,6 +132,11 @@ impl MshvTimeAbi {
         }
     }
 
+    /// The identity MSR handler.
+    pub(super) fn msrs(&self) -> &TimeAbiMsrs {
+        &self.msrs
+    }
+
     /// Fails with `E_VP_LATE_CREATION` once the synchronized TSC set has run.
     ///
     /// VP creation checks this both before and after it marks a VP created,
@@ -150,22 +156,13 @@ impl MshvTimeAbi {
     }
 }
 
-/// Fails unless the partition can carry the time ABI in `config`'s mode. The
-/// MSHV backend does not build the reference-time mode
-/// (`E_REFTIME_UNSUPPORTED`). A raw-TSC partition must not be isolated and
-/// must not expose the Hyper-V guest interface, whose synthetic processor
-/// features would serve the identity MSRs natively.
+/// Fails unless the partition can carry the time ABI in its raw-TSC mode: it
+/// must not be isolated and must not expose the Hyper-V guest interface,
+/// whose synthetic processor features would serve the identity MSRs natively.
 pub(super) fn validate_partition(
-    config: &TimeAbiConfig,
     isolation: virt::IsolationType,
     hv_configured: bool,
 ) -> Result<(), TimeAbiError> {
-    if matches!(config, TimeAbiConfig::ReferenceTime) {
-        return Err(TimeAbiError::new(
-            TimeAbiCode::ReftimeUnsupported,
-            "the MSHV backend cannot build a reference-time partition",
-        ));
-    }
     if isolation != virt::IsolationType::None {
         return Err(TimeAbiError::new(
             TimeAbiCode::IdentityRouting,
@@ -239,21 +236,24 @@ pub(super) enum MsrOutcome {
 
 /// Serves an intercepted access of a partition whose CPU profile, if any, is
 /// of `vendor`: the MSRs that the CPU profile pins
-/// ([`serve_msr`](super::cpu_profile::serve_msr)), and otherwise the identity
-/// MSRs through their handler.
+/// ([`serve_msr`](super::cpu_profile::serve_msr)), and otherwise, in the
+/// raw-TSC mode, the identity MSRs through their handler `msrs`.
 fn serve_time_abi_msr(
-    msrs: &TimeAbiMsrs,
+    msrs: Option<&TimeAbiMsrs>,
     vendor: Option<CpuVendor>,
     vp: VpIndex,
     msr: u32,
     access: MsrAccess,
 ) -> MsrOutcome {
     let pinned = vendor.and_then(|vendor| super::cpu_profile::serve_msr(vendor, msr, access));
-    let identity = || match access {
-        MsrAccess::Read => msrs.read(vp, msr).map(|r| r.map(MsrOutcome::Read)),
-        MsrAccess::Write(value) => msrs
-            .write(vp, msr, value)
-            .map(|r| r.map(|()| MsrOutcome::Written)),
+    let identity = || {
+        let msrs = msrs?;
+        match access {
+            MsrAccess::Read => msrs.read(vp, msr).map(|r| r.map(MsrOutcome::Read)),
+            MsrAccess::Write(value) => msrs
+                .write(vp, msr, value)
+                .map(|r| r.map(|()| MsrOutcome::Written)),
+        }
     };
     let outcome = pinned.or_else(identity);
     match outcome {
@@ -284,11 +284,12 @@ fn gp_fault_event() -> u128 {
 }
 
 impl MshvProcessor<'_> {
-    /// Completes an intercepted access to a time ABI MSR, or to an MSR that
-    /// the CPU profile of `vendor` pins, or raises #GP.
+    /// Completes an intercepted access to an MSR that the CPU profile of
+    /// `vendor` pins, or to an identity MSR that `msrs` serves in the raw-TSC
+    /// mode, or raises #GP.
     pub(super) fn handle_time_abi_msr_intercept(
         &mut self,
-        time_abi: &MshvTimeAbi,
+        msrs: Option<&TimeAbiMsrs>,
         vendor: Option<CpuVendor>,
         message: &HvMessage,
     ) {
@@ -298,13 +299,7 @@ impl MshvProcessor<'_> {
         } else {
             MsrAccess::Read
         };
-        let outcome = serve_time_abi_msr(
-            &time_abi.msrs,
-            vendor,
-            self.vpindex,
-            info.msr_number,
-            access,
-        );
+        let outcome = serve_time_abi_msr(msrs, vendor, self.vpindex, info.msr_number, access);
         tracing::trace!(
             vp = self.vpindex.index(),
             msr = info.msr_number,
@@ -805,7 +800,7 @@ mod tests {
         msr: u32,
         access: MsrAccess,
     ) -> MsrOutcome {
-        serve_time_abi_msr(msrs, Some(CpuVendor::Intel), vp, msr, access)
+        serve_time_abi_msr(Some(msrs), Some(CpuVendor::Intel), vp, msr, access)
     }
 
     /// An AMD profile also routes HWCR and DE_CFG, which OpenVMM serves with
@@ -814,7 +809,13 @@ mod tests {
     fn amd_profiles_route_and_serve_the_amd_config_msrs() {
         let msrs = declared_msrs();
         let serve = |msr, access| {
-            serve_time_abi_msr(&msrs, Some(CpuVendor::Amd), VpIndex::new(2), msr, access)
+            serve_time_abi_msr(
+                Some(&msrs),
+                Some(CpuVendor::Amd),
+                VpIndex::new(2),
+                msr,
+                access,
+            )
         };
         assert_eq!(
             serve(0xc001_0015, MsrAccess::Read),
@@ -927,6 +928,23 @@ mod tests {
         }
     }
 
+    /// A reference-time partition intercepts only the MSRs that its CPU
+    /// profile pins: the hypervisor serves the identity MSRs.
+    #[test]
+    fn reference_time_partitions_serve_only_the_pinned_msrs() {
+        let serve = |msr, access| {
+            serve_time_abi_msr(None, Some(CpuVendor::Amd), VpIndex::new(2), msr, access)
+        };
+        assert_eq!(
+            serve(0xc001_0015, MsrAccess::Read),
+            MsrOutcome::Read(1 << 24)
+        );
+        assert_eq!(serve(0xc001_1029, MsrAccess::Write(0)), MsrOutcome::Fault);
+        for msr in [MSR_VP_INDEX, MSR_TSC_FREQUENCY, 0x10] {
+            assert_eq!(serve(msr, MsrAccess::Read), MsrOutcome::Fault, "{msr:#x}");
+        }
+    }
+
     #[test]
     fn routed_msrs_are_the_served_identity_msrs() {
         assert_eq!(
@@ -962,18 +980,13 @@ mod tests {
 
     #[test]
     fn time_abi_rejects_isolation_and_the_hyperv_interface() {
-        let raw_tsc = TimeAbiConfig::RawTsc {
-            msrs: Arc::new(TimeAbiMsrs::new()),
-        };
-        validate_partition(&raw_tsc, virt::IsolationType::None, false).unwrap();
+        validate_partition(virt::IsolationType::None, false).unwrap();
         for (isolation, hv) in [
             (virt::IsolationType::Snp, false),
             (virt::IsolationType::None, true),
         ] {
             assert_eq!(
-                validate_partition(&raw_tsc, isolation, hv)
-                    .unwrap_err()
-                    .code,
+                validate_partition(isolation, hv).unwrap_err().code,
                 TimeAbiCode::IdentityRouting
             );
         }
@@ -1113,6 +1126,7 @@ mod hw {
     use virt::PartitionMemoryMapper;
     use virt::ProtoPartition;
     use virt::ProtoPartitionConfig;
+    use virt::time_abi::TimeAbiConfig;
     use super::super::cpu_profile::is_per_vp_leaf;
     use super::super::cpu_profile::partition_features;
     use super::super::cpu_profile::processor_features1;
