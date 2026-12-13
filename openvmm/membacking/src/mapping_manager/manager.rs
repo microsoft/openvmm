@@ -1048,9 +1048,10 @@ impl MappingManagerTask {
         }
     }
 
-    /// Computes the overlapping old slices of `self.mappings` within `range`
-    /// so a failed eager update can restore previous mappings.
-    fn overlapped_slices(&self, range: MemoryRange) -> Vec<MappingParams> {
+    /// Computes the uncovered gaps and overlapping old slices of `self.mappings`
+    /// within `range` so a failed eager update can roll back succeeded mappers
+    /// in place without exposing unmapped holes on previously backed pages.
+    fn rollback_plan(&self, range: MemoryRange) -> (Vec<MemoryRange>, Vec<MappingParams>) {
         let mut overlaps: Vec<MappingParams> = self
             .mappings
             .iter()
@@ -1064,7 +1065,19 @@ impl MappingManagerTask {
             })
             .collect();
         overlaps.sort_by_key(|m| m.range.start());
-        overlaps
+
+        let mut gaps = Vec::new();
+        let mut cursor = range.start();
+        for overlap in &overlaps {
+            if cursor < overlap.range.start() {
+                gaps.push(MemoryRange::new(cursor..overlap.range.start()));
+            }
+            cursor = cursor.max(overlap.range.end());
+        }
+        if cursor < range.end() {
+            gaps.push(MemoryRange::new(cursor..range.end()));
+        }
+        (gaps, overlaps)
     }
 
     async fn add_mapping(&mut self, params: MappingParams) -> anyhow::Result<()> {
@@ -1122,34 +1135,17 @@ impl MappingManagerTask {
                     active_mappers.push(id);
                 }
                 Ok(Err(e)) => {
-                    // Roll back mappers that already succeeded: unmap the whole
-                    // replacement range first (so a larger THP replacement is
-                    // never partially unmapped), then restore `old_slices`.
-                    // On Windows, also restore `old_slices` on the failing
-                    // mapper because `SparseMapping::map` removes overlapped
-                    // views before attempting the replacement.
-                    let old_slices = self.overlapped_slices(params.range);
-                    let failing_restore = cfg!(windows).then_some(id);
-                    for &rollback_id in active_mappers.iter().chain(failing_restore.iter()) {
+                    // Roll back mappers that already succeeded: restore
+                    // `old_slices` in place first (no unmapped hole on
+                    // previously backed pages), then unmap any newly added
+                    // uncovered gaps. The failing mapper `id` already preserved
+                    // or restored its own views under its write lock.
+                    let (gaps, old_slices) = self.rollback_plan(params.range);
+                    for &rollback_id in &active_mappers {
                         let Some(mapper) = self.mappers.mappers.get(rollback_id.0) else {
                             continue;
                         };
                         let send = mapper.req_send.clone();
-                        if rollback_id != id {
-                            let send = send.clone();
-                            let range = params.range;
-                            if let Err(err) = self
-                                .with_fault_progress(async move {
-                                    send.call(MapperRequest::Unmap, range).await
-                                })
-                                .await
-                            {
-                                tracing::warn!(
-                                    error = &err as &dyn std::error::Error,
-                                    "mapper dropped unmap during rollback"
-                                );
-                            }
-                        }
                         for slice in &old_slices {
                             let send = send.clone();
                             let slice = slice.clone();
@@ -1171,6 +1167,20 @@ impl MappingManagerTask {
                                         "mapper dropped restore during rollback"
                                     );
                                 }
+                            }
+                        }
+                        for &gap in &gaps {
+                            let send = send.clone();
+                            if let Err(err) = self
+                                .with_fault_progress(async move {
+                                    send.call(MapperRequest::Unmap, gap).await
+                                })
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = &err as &dyn std::error::Error,
+                                    "mapper dropped unmap during rollback"
+                                );
                             }
                         }
                     }
@@ -3313,8 +3323,9 @@ mod tests {
         res.unwrap();
 
         // Overlapping 0x1000..0x3000: mapper 1 succeeds, mapper 2 fails.
-        // Rollback must unmap the whole replacement 0x1000..0x3000 and restore
-        // old slice 0x1000..0x2000 with file_offset 0x1000 on mapper 1.
+        // Rollback must restore old slice 0x1000..0x2000 in place first (no
+        // unmapped hole on previously backed pages) and then unmap the newly
+        // added gap 0x2000..0x3000 on mapper 1.
         let new_mappable: Mappable = sparse_mmap::alloc_shared_memory(0x2000, "new")
             .unwrap()
             .into();
@@ -3337,21 +3348,21 @@ mod tests {
                     other => panic!("expected MapEager, got {other:?}"),
                 }
                 match recv1.recv().await.unwrap() {
-                    MapperRequest::Unmap(rpc) => {
-                        let (range, rpc) = rpc.split();
-                        assert_eq!(range, MemoryRange::new(0x1000..0x3000));
-                        rpc.complete(());
-                    }
-                    other => panic!("expected Unmap full rollback, got {other:?}"),
-                }
-                match recv1.recv().await.unwrap() {
                     MapperRequest::MapEager(rpc) => {
                         let (params, rpc) = rpc.split();
                         assert_eq!(params.range, MemoryRange::new(0x1000..0x2000));
                         assert_eq!(params.backing.file_offset(), 0x1000);
                         rpc.complete(Ok(()));
                     }
-                    other => panic!("expected MapEager slice restore, got {other:?}"),
+                    other => panic!("expected in-place MapEager slice restore, got {other:?}"),
+                }
+                match recv1.recv().await.unwrap() {
+                    MapperRequest::Unmap(rpc) => {
+                        let (range, rpc) = rpc.split();
+                        assert_eq!(range, MemoryRange::new(0x2000..0x3000));
+                        rpc.complete(());
+                    }
+                    other => panic!("expected Unmap gap rollback, got {other:?}"),
                 }
             },
             async {
@@ -3362,21 +3373,6 @@ mod tests {
                         ))));
                     }
                     other => panic!("expected MapEager, got {other:?}"),
-                }
-                // On Windows, the failing mapper also receives old-slice
-                // restoration because SparseMapping tears down overlaps before
-                // failing. On Unix, mmap(MAP_FIXED) leaves prior VMAs intact.
-                #[cfg(windows)]
-                match recv2.recv().await.unwrap() {
-                    MapperRequest::MapEager(rpc) => {
-                        let (params, rpc) = rpc.split();
-                        assert_eq!(params.range, MemoryRange::new(0x1000..0x2000));
-                        assert_eq!(params.backing.file_offset(), 0x1000);
-                        rpc.complete(Ok(()));
-                    }
-                    other => {
-                        panic!("expected MapEager slice restore on failing mapper, got {other:?}")
-                    }
                 }
             }
         );

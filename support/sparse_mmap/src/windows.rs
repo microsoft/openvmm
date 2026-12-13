@@ -704,6 +704,56 @@ impl SparseMapping {
         Ok(end)
     }
 
+    /// Restores previously saved non-CoW section slices into the placeholder
+    /// gap at `index` after a failed overlapping `map`.
+    fn restore_sections(&self, mappings: &mut MappingList, mut index: usize, saved: Vec<Mapping>) {
+        for slice in saved {
+            let MappingInfo::Section {
+                handle,
+                file_offset,
+                protection,
+                copy_on_write: false,
+            } = &slice.info
+            else {
+                unreachable!("only shared section slices are saved for restore");
+            };
+            let slice_offset = slice.offset;
+            let slice_len = slice.end - slice.offset;
+            let (gap_start, gap_end) = mappings.previous_gap(index, self.len);
+            let slice_addr = self.address.wrapping_add(slice_offset);
+            if slice_offset > gap_start || slice.end < gap_end {
+                // SAFETY: `slice_addr..slice_addr + slice_len` lies within the
+                // single placeholder reservation `gap_start..gap_end`.
+                unsafe {
+                    virtual_free(
+                        self.process.as_ref(),
+                        slice_addr,
+                        slice_len,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                    )
+                    .expect("oom splitting placeholder during restore");
+                }
+            }
+            // SAFETY: restoring a previously active section slice into its
+            // matching placeholder.
+            unsafe {
+                map_view_of_file(
+                    self.process.as_ref(),
+                    handle.as_raw_handle(),
+                    slice_addr,
+                    *file_offset,
+                    slice_len,
+                    MEM_REPLACE_PLACEHOLDER,
+                    *protection,
+                    &mut [],
+                )
+                .expect("failed to restore previous section mapping");
+            }
+            mappings.0.insert(index, slice);
+            index += 1;
+        }
+    }
+
     /// Creates a new mapping. `f` returns whether the mapping should be freed
     /// with `VirtualFree` (false) or `UnmapViewOfFile` (true).
     fn map<F>(&self, offset: usize, len: usize, f: F) -> Result<(), Error>
@@ -714,6 +764,39 @@ impl SparseMapping {
         let mut mappings = self.mappings.lock();
         mappings.check_copy_on_write_split(offset, end)?;
 
+        // Snapshot overlapped shared section slices before unmapping so they
+        // can be restored in place under the lock if the replacement fails.
+        let saved_sections: Vec<Mapping> = {
+            let overlapped = &mappings.0[mappings.overlapping(offset, end)];
+            if overlapped.iter().all(|m| {
+                matches!(
+                    m.info,
+                    MappingInfo::Section {
+                        copy_on_write: false,
+                        ..
+                    }
+                )
+            }) {
+                overlapped
+                    .iter()
+                    .map(|m| {
+                        let mut slice = m.clone();
+                        let slice_start = m.offset.max(offset);
+                        let slice_end = m.end.min(end);
+                        if slice_start > slice.offset {
+                            slice.set_offset(slice_start);
+                        }
+                        if slice_end < slice.end {
+                            slice.set_end(slice_end);
+                        }
+                        slice
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
         // Remove the old mappings first. Note that this means the mapping will
         // briefly be missing entirely; accessors need to handle this by
         // retrying.
@@ -723,13 +806,17 @@ impl SparseMapping {
         let address = self.address.wrapping_add(offset);
         let (previous_end, next_begin) = mappings.previous_gap(index, self.len);
         if offset > previous_end || end < next_begin {
-            unsafe {
+            let split_res = unsafe {
                 virtual_free(
                     self.process.as_ref(),
                     address,
                     len,
                     MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-                )?;
+                )
+            };
+            if let Err(err) = split_res {
+                self.restore_sections(&mut mappings, index, saved_sections);
+                return Err(err);
             }
         }
 
@@ -739,12 +826,12 @@ impl SparseMapping {
                 Ok(())
             }
             Err(err) => {
-                // TODO: try to restore the old mappings (not really possible in the generic case)
-
-                // Undo the placeholder split.
+                // Undo the placeholder split, then restore any previously
+                // mapped shared section slices before releasing the lock.
                 if offset > previous_end || end < next_begin {
                     self.coalesce(previous_end, next_begin);
                 }
+                self.restore_sections(&mut mappings, index, saved_sections);
                 Err(err)
             }
         }

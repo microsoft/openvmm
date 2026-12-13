@@ -708,6 +708,48 @@ mod tests {
     }
 
     #[test]
+    fn test_failed_overlapping_map_file_preserves_existing_sections() {
+        let page_size = SparseMapping::page_size();
+        let mapping = SparseMapping::new(6 * page_size).unwrap();
+        let shmem = alloc_shared_memory(3 * page_size, "orig").unwrap();
+        mapping
+            .map_file(page_size, 3 * page_size, &shmem, 0, true)
+            .unwrap();
+        for i in 0..3usize {
+            mapping
+                .write_at((i + 1) * page_size, &[0xA0 + i as u8; 8])
+                .unwrap();
+        }
+
+        // A read-only file backing mapped writable fails in the OS mapper.
+        let ro_temp = tempfile::NamedTempFile::new().unwrap();
+        ro_temp.as_file().set_len(2 * page_size as u64).unwrap();
+        let ro_file = std::fs::File::open(ro_temp.path()).unwrap();
+        let ro_mappable = new_mappable_from_file(&ro_file, false, false).unwrap();
+
+        // Interior overlap failure (page 2 of pages 1..4).
+        mapping
+            .map_file(2 * page_size, page_size, &ro_mappable, 0, true)
+            .unwrap_err();
+        // Overlap + uncovered trailing gap failure (pages 3..5).
+        mapping
+            .map_file(3 * page_size, 2 * page_size, &ro_mappable, 0, true)
+            .unwrap_err();
+
+        let mut buf = [0u8; 8];
+        for i in 0..3usize {
+            mapping.read_at((i + 1) * page_size, &mut buf).unwrap();
+            assert_eq!(buf, [0xA0 + i as u8; 8]);
+        }
+        // Uncovered gap at page 4 must remain unmapped.
+        assert!(mapping.read_at(4 * page_size, &mut buf).is_err());
+        // Restored views must remain writable.
+        mapping.write_at(2 * page_size, &[0x55; 8]).unwrap();
+        mapping.read_at(2 * page_size, &mut buf).unwrap();
+        assert_eq!(buf, [0x55; 8]);
+    }
+
+    #[test]
     fn test_decommit_zeros_pages() {
         let page_size = SparseMapping::page_size();
         let mapping = SparseMapping::new(4 * page_size).unwrap();

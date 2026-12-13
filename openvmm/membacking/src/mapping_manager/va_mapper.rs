@@ -431,7 +431,6 @@ mod mapping_state {
         views.splice(start_idx..start_idx, replacements);
     }
 
-    #[cfg(not(windows))]
     fn restore_cacheable(views: &mut [(MemoryRange, MappingProps)], range: MemoryRange) {
         for (view, props) in views {
             if view.overlaps(&range) {
@@ -669,19 +668,14 @@ mod mapping_state {
                 }
                 Err(err) => {
                     if is_overlap {
-                        // On Windows, `SparseMapping::map` tears down the
-                        // overlapping range before invoking the backing map
-                        // callback, while keeping split edges remapped. Keep
-                        // the index truthful to the actual VA state. On Unix,
-                        // `mmap(MAP_FIXED)` failure leaves prior mappings
-                        // intact, so re-enable caching on them.
-                        #[cfg(windows)]
-                        {
-                            split_out(&mut mappings.views, range);
-                            VA_TRANSITION_GEN.fetch_add(1, Ordering::Release);
-                        }
-                        #[cfg(not(windows))]
+                        // On Unix, `mmap(MAP_FIXED)` failure leaves prior views
+                        // intact; on Windows, `SparseMapping::map` restores
+                        // overlapped shared section views before returning.
+                        // Either way the prior mappings are live, so re-enable
+                        // caching on them before releasing the write lock.
                         restore_cacheable(&mut mappings.views, range);
+                        #[cfg(windows)]
+                        VA_TRANSITION_GEN.fetch_add(1, Ordering::Release);
                         self.invalidation.invalidate();
                     }
                     Err(err)
