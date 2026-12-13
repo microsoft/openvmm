@@ -1044,13 +1044,19 @@ impl virt::Hypervisor for Whp {
         }
 
         #[cfg(guest_arch = "x86_64")]
-        if config.time_abi.is_some() {
-            time_abi::validate_partition(
-                isolation,
-                config.hv_config.is_some(),
-                nested_virt,
-                user_mode_apic,
-            )?;
+        match &config.time_abi {
+            Some(virt::time_abi::TimeAbiConfig::RawTsc { .. }) => {
+                time_abi::validate_partition(
+                    isolation,
+                    config.hv_config.is_some(),
+                    nested_virt,
+                    user_mode_apic,
+                )?;
+            }
+            Some(virt::time_abi::TimeAbiConfig::ReferenceTime) => {
+                return Err(time_abi::reference_time_unsupported().into());
+            }
+            None => {}
         }
 
         let vtl0 = VtlPartition::new(

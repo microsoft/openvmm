@@ -128,6 +128,9 @@ impl WhpTimeAbi {
         whp_config: &mut whp::PartitionConfig,
         extended_exits: &mut WHV_EXTENDED_VM_EXITS,
     ) -> Result<Self, TimeAbiError> {
+        let TimeAbiConfig::RawTsc { msrs } = config else {
+            return Err(reference_time_unsupported());
+        };
         let available_exits = whp::capabilities::extended_vm_exits()
             .map_err(|err| routing_error(format!("cannot query the extended VM exits: {err}")))?;
         let exits = WHV_EXTENDED_VM_EXITS::X64MsrExit;
@@ -153,15 +156,22 @@ impl WhpTimeAbi {
             ))
             .map_err(|err| routing_error(format!("cannot enable unhandled-MSR exits: {err}")))?;
 
-        Ok(Self {
-            msrs: config.msrs.clone(),
-        })
+        Ok(Self { msrs: msrs.clone() })
     }
 }
 
 /// Returns a time ABI failure to route the identity (`E_IDENTITY_ROUTING`).
 pub(crate) fn routing_error(message: impl Into<String>) -> TimeAbiError {
     TimeAbiError::new(TimeAbiCode::IdentityRouting, message)
+}
+
+/// Returns the failure of a partition in the time ABI's reference-time mode,
+/// which the WHP backend does not build (`E_REFTIME_UNSUPPORTED`).
+pub(crate) fn reference_time_unsupported() -> TimeAbiError {
+    TimeAbiError::new(
+        TimeAbiCode::ReftimeUnsupported,
+        "the WHP backend cannot build a reference-time partition",
+    )
 }
 
 /// Fails unless the partition can carry the time ABI: no isolation, no

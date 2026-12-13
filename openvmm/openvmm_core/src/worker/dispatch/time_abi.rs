@@ -114,10 +114,10 @@ pub(super) struct PartitionTimeAbi {
 }
 
 /// Returns the identity MSR handler and the time ABI configuration of a new
-/// partition.
+/// partition in the raw-TSC mode.
 pub(super) fn partition_config() -> (Arc<TimeAbiMsrs>, TimeAbiConfig) {
     let msrs = Arc::new(TimeAbiMsrs::new());
-    let config = TimeAbiConfig { msrs: msrs.clone() };
+    let config = TimeAbiConfig::RawTsc { msrs: msrs.clone() };
     (msrs, config)
 }
 
@@ -752,7 +752,10 @@ mod tests {
     fn unit_saves_restores_and_resets_the_invariant_control() {
         futures::executor::block_on(async {
             let (msrs, config) = partition_config();
-            assert!(Arc::ptr_eq(&msrs, &config.msrs));
+            let TimeAbiConfig::RawTsc { msrs: configured } = &config else {
+                panic!("a raw-TSC configuration")
+            };
+            assert!(Arc::ptr_eq(&msrs, configured));
             msrs.write(VpIndex::BSP, MSR_TSC_INVARIANT_CONTROL, 1)
                 .unwrap()
                 .unwrap();

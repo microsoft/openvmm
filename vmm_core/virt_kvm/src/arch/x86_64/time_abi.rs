@@ -163,6 +163,15 @@ fn routing_error(message: impl Into<String>) -> TimeAbiError {
     TimeAbiError::new(TimeAbiCode::IdentityRouting, message)
 }
 
+/// Returns the failure of a partition in the time ABI's reference-time mode,
+/// which the KVM backend does not build (`E_REFTIME_UNSUPPORTED`).
+pub(crate) fn reference_time_unsupported() -> TimeAbiError {
+    TimeAbiError::new(
+        TimeAbiCode::ReftimeUnsupported,
+        "the KVM backend cannot build a reference-time partition",
+    )
+}
+
 /// A host time sample paired with the host TSC.
 #[derive(Debug, Clone, Copy)]
 struct PairedSample {

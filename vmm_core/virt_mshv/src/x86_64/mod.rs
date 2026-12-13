@@ -123,8 +123,8 @@ impl virt::Hypervisor for LinuxMshv {
         let isolation = config.isolation.isolation_type();
         validate_snp_cpuid_offload_config(isolation, self.snp_disable_cpuid_offload)?;
         validate_nested_virt_config(config.nested_virt, config.hv_config.as_ref())?;
-        if config.time_abi.is_some() {
-            time_abi::validate_partition(isolation, config.hv_config.is_some())?;
+        if let Some(time_abi) = &config.time_abi {
+            time_abi::validate_partition(time_abi, isolation, config.hv_config.is_some())?;
         }
         let snp = isolation == virt::IsolationType::Snp;
         let x2apic = matches!(
@@ -656,11 +656,13 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                 host_cpuid_spawn_us,
             )
         });
-        let time_abi = self
-            .config
-            .time_abi
-            .as_ref()
-            .map(time_abi::MshvTimeAbi::new);
+        let time_abi = match &self.config.time_abi {
+            Some(virt::time_abi::TimeAbiConfig::RawTsc { msrs }) => {
+                Some(time_abi::MshvTimeAbi::new(msrs.clone()))
+            }
+            // `new_partition` refuses the reference-time mode.
+            Some(virt::time_abi::TimeAbiConfig::ReferenceTime) | None => None,
+        };
 
         let apic_id_map = self
             .config

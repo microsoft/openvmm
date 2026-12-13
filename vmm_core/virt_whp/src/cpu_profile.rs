@@ -1019,7 +1019,7 @@ pub(crate) mod test_cpuid {
             cpuid: Arc::new(virt::cpu_profile::cpuid::backend_cpuid(&effective)),
             profile,
         };
-        let time_abi_config = TimeAbiConfig {
+        let time_abi_config = TimeAbiConfig::RawTsc {
             msrs: Arc::new(TimeAbiMsrs::new()),
         };
         let mut whp_config = whp::PartitionConfig::new().unwrap();

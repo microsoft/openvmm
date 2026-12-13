@@ -192,7 +192,10 @@ impl virt::Hypervisor for Kvm {
         }
 
         let nested_virt = config.nested_virt;
-        if config.time_abi.is_some() {
+        if let Some(time_abi) = &config.time_abi {
+            if matches!(time_abi, virt::time_abi::TimeAbiConfig::ReferenceTime) {
+                return Err(time_abi::reference_time_unsupported().into());
+            }
             if config.hv_config.is_some() {
                 return Err(KvmError::TimeAbiUnsupported("Hyper-V enlightenments"));
             }
@@ -652,6 +655,9 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         }
         let time_abi = match &self.config.time_abi {
             Some(config) => {
+                let virt::time_abi::TimeAbiConfig::RawTsc { msrs } = config else {
+                    return Err(time_abi::reference_time_unsupported().into());
+                };
                 time_abi::check_capabilities(&caps)?;
                 let vcpus: Vec<_> = self
                     .config
@@ -659,7 +665,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
                     .vps_arch()
                     .map(|vp_info| vp_info.apic_id)
                     .collect();
-                Some(KvmTimeAbi::new(&self.vm, &vcpus, config.msrs.clone())?)
+                Some(KvmTimeAbi::new(&self.vm, &vcpus, msrs.clone())?)
             }
             None => None,
         };

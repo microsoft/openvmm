@@ -10,6 +10,12 @@
 //! snapshot restore needs. A host, backend, or snapshot that cannot meet the
 //! contract fails with a stable [`TimeAbiCode`], and nothing falls back to
 //! another behavior.
+//!
+//! The time ABI has two modes ([`TimeAbiConfig`]): the raw-TSC mode, in which
+//! the guest's only clock is the raw invariant TSC, and the reference-time
+//! mode ([`reftime`]), in which it is the hypervisor's Hyper-V reference TSC
+//! page. The reference-time mode builds partitions and boots guests, but
+//! cannot capture or restore them yet.
 
 #[cfg(guest_arch = "x86_64")]
 pub mod backend;
@@ -22,6 +28,8 @@ pub mod msr;
 #[cfg(guest_arch = "x86_64")]
 pub mod publish;
 pub mod rate;
+#[cfg(guest_arch = "x86_64")]
+pub mod reftime;
 pub mod tsc;
 
 #[cfg(guest_arch = "x86_64")]
@@ -158,6 +166,14 @@ time_abi_codes! {
     CmdlineClockToken => "E_CMDLINE_CLOCK_TOKEN",
     /// A test hook is malformed or unknown.
     TestHook => "E_TEST_HOOK",
+    /// The backend cannot build a reference-time partition, or the worker
+    /// cannot yet do what was asked of one.
+    ReftimeUnsupported => "E_REFTIME_UNSUPPORTED",
+    /// The hypervisor presents identity leaves other than the reference-time
+    /// profile's.
+    ReftimeIdentity => "E_REFTIME_IDENTITY",
+    /// The hypervisor does not keep a stable reference time.
+    ReftimeClockUnstable => "E_REFTIME_CLOCK_UNSTABLE",
 }
 
 impl fmt::Display for TimeAbiCode {
@@ -453,17 +469,39 @@ pub fn check_command_line_clock_tokens(cmdline: &str) -> Result<(), TimeAbiError
 ///
 /// A partition has it exactly when it has a
 /// [`CpuProfileConfig`](crate::cpu_profile::CpuProfileConfig), whose
-/// effective CPUID carries the identity leaves
-/// ([`identity::hypervisor_cpuid_leaves`]). A backend that receives it must
-/// remove every hypervisor-range leaf of its own, route the identity MSR range
-/// to `msrs`, derive its partition capabilities through
-/// [`identity::capabilities_cpuid`], and implement [`TimeAbiBackend`].
+/// effective CPUID carries the mode's identity leaves.
 #[cfg(guest_arch = "x86_64")]
 #[derive(Debug, Clone)]
-pub struct TimeAbiConfig {
-    /// The identity MSR handler, shared with the worker's `time-abi` state
-    /// unit.
-    pub msrs: std::sync::Arc<TimeAbiMsrs>,
+pub enum TimeAbiConfig {
+    /// The raw-TSC mode: the guest's clock is the raw invariant TSC, behind
+    /// an identity that OpenVMM serves itself
+    /// ([`identity::hypervisor_cpuid_leaves`]).
+    ///
+    /// The partition has no
+    /// [`hv_config`](crate::ProtoPartitionConfig::hv_config). A backend that
+    /// receives it must remove every hypervisor-range leaf of its own, route
+    /// the identity MSR range to `msrs`, derive its partition capabilities
+    /// through [`identity::capabilities_cpuid`], and implement
+    /// [`TimeAbiBackend`].
+    RawTsc {
+        /// The identity MSR handler, shared with the worker's `time-abi`
+        /// state unit.
+        msrs: std::sync::Arc<TimeAbiMsrs>,
+    },
+    /// The reference-time mode: the guest's clock is the hypervisor's
+    /// reference TSC page, under the profile of [`reftime`], whose identity
+    /// leaves ([`reftime::hypervisor_cpuid_leaves`]) the effective CPUID
+    /// carries.
+    ///
+    /// The partition has an
+    /// [`hv_config`](crate::ProtoPartitionConfig::hv_config). A backend that
+    /// receives it must grant the guest exactly [`reftime::PRIVILEGES`],
+    /// present the effective CPUID's identity leaves in place of its own,
+    /// serve no identity MSR itself, derive its partition capabilities from
+    /// the effective CPUID, so that `hv1` and `hv1_reference_tsc_page` are
+    /// true, and implement [`reftime::ReferenceTimeBackend`]. A backend
+    /// that cannot fails with `E_REFTIME_UNSUPPORTED`.
+    ReferenceTime,
 }
 
 /// Returns the microseconds from `start` to `end`, two readings of the
@@ -529,6 +567,9 @@ mod tests {
                 "E_GENERATION_EXHAUSTED",
                 "E_CMDLINE_CLOCK_TOKEN",
                 "E_TEST_HOOK",
+                "E_REFTIME_UNSUPPORTED",
+                "E_REFTIME_IDENTITY",
+                "E_REFTIME_CLOCK_UNSTABLE",
             ]
         );
     }

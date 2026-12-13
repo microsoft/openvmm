@@ -124,9 +124,9 @@ pub(crate) struct MshvTimeAbi {
 }
 
 impl MshvTimeAbi {
-    pub(super) fn new(config: &TimeAbiConfig) -> Self {
+    pub(super) fn new(msrs: Arc<TimeAbiMsrs>) -> Self {
         Self {
-            msrs: config.msrs.clone(),
+            msrs,
             vp_set_sealed: AtomicBool::new(false),
         }
     }
@@ -150,13 +150,22 @@ impl MshvTimeAbi {
     }
 }
 
-/// Fails unless the partition can carry the time ABI: it must not be isolated
-/// and must not expose the Hyper-V guest interface, whose synthetic processor
+/// Fails unless the partition can carry the time ABI in `config`'s mode. The
+/// MSHV backend does not build the reference-time mode
+/// (`E_REFTIME_UNSUPPORTED`). A raw-TSC partition must not be isolated and
+/// must not expose the Hyper-V guest interface, whose synthetic processor
 /// features would serve the identity MSRs natively.
 pub(super) fn validate_partition(
+    config: &TimeAbiConfig,
     isolation: virt::IsolationType,
     hv_configured: bool,
 ) -> Result<(), TimeAbiError> {
+    if matches!(config, TimeAbiConfig::ReferenceTime) {
+        return Err(TimeAbiError::new(
+            TimeAbiCode::ReftimeUnsupported,
+            "the MSHV backend cannot build a reference-time partition",
+        ));
+    }
     if isolation != virt::IsolationType::None {
         return Err(TimeAbiError::new(
             TimeAbiCode::IdentityRouting,
@@ -953,13 +962,18 @@ mod tests {
 
     #[test]
     fn time_abi_rejects_isolation_and_the_hyperv_interface() {
-        validate_partition(virt::IsolationType::None, false).unwrap();
+        let raw_tsc = TimeAbiConfig::RawTsc {
+            msrs: Arc::new(TimeAbiMsrs::new()),
+        };
+        validate_partition(&raw_tsc, virt::IsolationType::None, false).unwrap();
         for (isolation, hv) in [
             (virt::IsolationType::Snp, false),
             (virt::IsolationType::None, true),
         ] {
             assert_eq!(
-                validate_partition(isolation, hv).unwrap_err().code,
+                validate_partition(&raw_tsc, isolation, hv)
+                    .unwrap_err()
+                    .code,
                 TimeAbiCode::IdentityRouting
             );
         }
@@ -997,9 +1011,7 @@ mod tests {
 
     #[test]
     fn late_vp_creation_fails_after_the_synchronized_set() {
-        let state = MshvTimeAbi::new(&TimeAbiConfig {
-            msrs: Arc::new(TimeAbiMsrs::new()),
-        });
+        let state = MshvTimeAbi::new(Arc::new(TimeAbiMsrs::new()));
         state.check_vp_creation(VpIndex::new(4)).unwrap();
         state.vp_set_sealed.store(true, Ordering::SeqCst);
         let error = state.check_vp_creation(VpIndex::new(4)).unwrap_err();
@@ -1253,7 +1265,7 @@ mod hw {
                     nested_virt: false,
                     user_mode_memory_faults: false,
                     lazy_memory_registration: false,
-                    time_abi: Some(TimeAbiConfig {
+                    time_abi: Some(TimeAbiConfig::RawTsc {
                         msrs: Arc::new(TimeAbiMsrs::new()),
                     }),
                     cpu_profile: Some(CpuProfileConfig {
@@ -1562,7 +1574,7 @@ mod hw {
                 nested_virt: false,
                 user_mode_memory_faults: false,
                 lazy_memory_registration: false,
-                time_abi: Some(TimeAbiConfig {
+                time_abi: Some(TimeAbiConfig::RawTsc {
                     msrs: Arc::new(TimeAbiMsrs::new()),
                 }),
                 cpu_profile: Some(CpuProfileConfig {
@@ -1797,7 +1809,7 @@ mod hw {
                 nested_virt: false,
                 user_mode_memory_faults: false,
                 lazy_memory_registration: false,
-                time_abi: Some(TimeAbiConfig {
+                time_abi: Some(TimeAbiConfig::RawTsc {
                     msrs: Arc::new(TimeAbiMsrs::new()),
                 }),
                 cpu_profile: Some(CpuProfileConfig {

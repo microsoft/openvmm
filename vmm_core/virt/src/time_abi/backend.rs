@@ -15,7 +15,7 @@ use vm_topology::processor::VpIndex;
 
 /// Time ABI primitives of a backend partition, returned by
 /// [`Partition::time_abi`](crate::Partition::time_abi) when the partition
-/// was built with [`TimeAbiConfig`](super::TimeAbiConfig).
+/// was built with [`TimeAbiConfig::RawTsc`](super::TimeAbiConfig::RawTsc).
 ///
 /// Every method is called with all VPs stopped. No method falls back to
 /// another mechanism: a backend that cannot meet an obligation returns the
