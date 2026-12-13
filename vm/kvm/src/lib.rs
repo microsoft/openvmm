@@ -1673,6 +1673,27 @@ impl<'a> Processor<'a> {
         Ok(())
     }
 
+    /// Makes KVM honor the guest's Hyper-V CPUID, so that the Hyper-V MSRs and
+    /// hypercalls that it does not grant raise #GP or fail, as on Hyper-V
+    /// (`KVM_CAP_HYPERV_ENFORCE_CPUID` on the vCPU, Linux 5.14 and later).
+    #[cfg(target_arch = "x86_64")]
+    pub fn enable_hyperv_enforce_cpuid(&self) -> Result<()> {
+        // SAFETY: Calling IOCTL as documented. The capability's only argument
+        // is a flag, which KVM does not dereference.
+        unsafe {
+            ioctl::kvm_enable_cap(
+                self.get().vcpu.as_raw_fd(),
+                &kvm_enable_cap {
+                    cap: KVM_CAP_HYPERV_ENFORCE_CPUID,
+                    args: [1, 0, 0, 0],
+                    ..Default::default()
+                },
+            )
+            .map_err(|err| Error::EnableCap("hyperv_enforce_cpuid", err))?;
+        }
+        Ok(())
+    }
+
     pub fn enable_synic(&self) -> Result<()> {
         // TODO: We are not checking KVM_CAP_ENABLE_CAP_VM first.
         // TODO: We are not calling KVM_CHECK_EXTENSION first.

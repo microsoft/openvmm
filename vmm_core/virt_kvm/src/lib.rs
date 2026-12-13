@@ -181,6 +181,12 @@ struct KvmPartitionInner {
     #[inspect(iter_by_index)]
     ram_ranges: Vec<MemoryRange>,
     hv1_enabled: bool,
+    /// Whether KVM enforces the partition's Hyper-V CPUID
+    /// (`KVM_CAP_HYPERV_ENFORCE_CPUID`), as for a partition in the time ABI's
+    /// reference-time mode, and so serves only the Hyper-V MSRs and
+    /// hypercalls that the CPUID grants.
+    #[cfg(guest_arch = "x86_64")]
+    hyperv_enforce_cpuid: bool,
     gm: GuestMemory,
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
@@ -244,10 +250,15 @@ struct KvmPartitionInner {
     #[inspect(skip)]
     cpu_profile: Option<arch::KvmCpuProfile>,
     /// The NVX time ABI state, for a partition built with a time ABI
-    /// configuration.
+    /// configuration in its raw-TSC mode.
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     time_abi: Option<arch::KvmTimeAbi>,
+    /// The time ABI's reference-time state, for a partition built with a time
+    /// ABI configuration in its reference-time mode.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    reference_time: Option<arch::KvmReferenceTime>,
 }
 
 // TODO: Chunk this up into smaller types.

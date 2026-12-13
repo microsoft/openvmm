@@ -1,13 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The NVX time ABI on KVM.
+//! The NVX time ABI on KVM, in its raw-TSC mode.
 //!
 //! Active only for partitions built with
-//! [`ProtoPartitionConfig::time_abi`](virt::ProtoPartitionConfig::time_abi),
-//! which have a CPU profile too: [`super::cpu_profile`] programs the CPUID,
-//! the identity leaves included, and pins the profile's MSRs. It meets the
-//! time ABI's backend obligations with these KVM mechanisms:
+//! [`TimeAbiConfig::RawTsc`](virt::time_abi::TimeAbiConfig::RawTsc), which
+//! have a CPU profile too: [`super::cpu_profile`] programs the CPUID, the
+//! identity leaves included, and pins the profile's MSRs. [`super::reftime`]
+//! implements the reference-time mode. It meets the time ABI's backend
+//! obligations with these KVM mechanisms:
 //!
 //! - **Identity.** The CPUID has no KVM signature, so the guest has no KVM
 //!   paravirtual feature, and `KVM_CAP_ENFORCE_PV_FEATURE_CPUID` makes their
@@ -99,7 +100,7 @@ const LEGACY_L2_CACHE_MSRS: [RangeInclusive<u32>; 4] =
 
 /// Whether a guest access to `msr` raises #GP on a time ABI partition,
 /// outside the identity range.
-fn is_hidden_msr(msr: u32) -> bool {
+pub(crate) fn is_hidden_msr(msr: u32) -> bool {
     HIDDEN_TSC_MSRS.contains(&msr)
         || LEGACY_L2_CACHE_MSRS
             .iter()
@@ -115,9 +116,24 @@ const ANCHOR_ATTEMPTS: usize = 16;
 /// the identity range, the hidden TSC MSRs, and the legacy L2-cache MSRs, so
 /// they exit to OpenVMM.
 pub(crate) fn identity_msr_filter() -> [kvm::MsrFilterRange; 7] {
-    let [l2_a, l2_b, l2_c, l2_d] = LEGACY_L2_CACHE_MSRS;
+    let [hidden_0, hidden_1, hidden_2, hidden_3, hidden_4, hidden_5] = hidden_msr_filter();
     [
         kvm::MsrFilterRange::deny(IDENTITY_MSR_RANGE),
+        hidden_0,
+        hidden_1,
+        hidden_2,
+        hidden_3,
+        hidden_4,
+        hidden_5,
+    ]
+}
+
+/// Returns the MSR filter ranges that deny every guest access to the hidden
+/// TSC MSRs and the legacy L2-cache MSRs ([`is_hidden_msr`]), in either mode
+/// of the time ABI, so they exit to OpenVMM.
+pub(crate) fn hidden_msr_filter() -> [kvm::MsrFilterRange; 6] {
+    let [l2_a, l2_b, l2_c, l2_d] = LEGACY_L2_CACHE_MSRS;
+    [
         kvm::MsrFilterRange::deny(MSR_IA32_TSC_ADJUST..=MSR_IA32_TSC_ADJUST),
         kvm::MsrFilterRange::deny(MSR_IA32_TSC_DEADLINE..=MSR_IA32_TSC_DEADLINE),
         kvm::MsrFilterRange::deny(l2_a),
@@ -137,6 +153,19 @@ pub(crate) fn install_identity_msr_filter(
     vm: &kvm::Partition,
     profile: &[kvm::MsrFilterRange],
 ) -> Result<(), TimeAbiError> {
+    let mut ranges = identity_msr_filter().to_vec();
+    ranges.extend_from_slice(profile);
+    install_msr_filter(vm, &ranges, routing_error)
+}
+
+/// Routes MSRs to user space: user-space exits for unknown and filtered MSRs,
+/// and one MSR filter that denies `ranges`. Every other MSR keeps its
+/// in-kernel handling. Fails with `error`.
+pub(crate) fn install_msr_filter(
+    vm: &kvm::Partition,
+    ranges: &[kvm::MsrFilterRange],
+    error: fn(String) -> TimeAbiError,
+) -> Result<(), TimeAbiError> {
     for (name, cap) in [
         (
             "KVM_CAP_X86_USER_SPACE_MSR",
@@ -145,31 +174,18 @@ pub(crate) fn install_identity_msr_filter(
         ("KVM_CAP_X86_MSR_FILTER", kvm::KVM_CAP_X86_MSR_FILTER),
     ] {
         if !vm.check_extension(cap).is_ok_and(|value| value > 0) {
-            return Err(routing_error(format!(
-                "KVM lacks {name} (Linux 5.10 or later)"
-            )));
+            return Err(error(format!("KVM lacks {name} (Linux 5.10 or later)")));
         }
     }
     vm.enable_msr_exits(kvm::KVM_MSR_EXIT_REASON_UNKNOWN | kvm::KVM_MSR_EXIT_REASON_FILTER)
-        .map_err(|err| routing_error(format!("cannot enable user-space MSR exits: {err:#}")))?;
-    let mut ranges = identity_msr_filter().to_vec();
-    ranges.extend_from_slice(profile);
-    vm.set_msr_filter(true, &ranges)
-        .map_err(|err| routing_error(format!("cannot install the MSR filter: {err:#}")))?;
+        .map_err(|err| error(format!("cannot enable user-space MSR exits: {err:#}")))?;
+    vm.set_msr_filter(true, ranges)
+        .map_err(|err| error(format!("cannot install the MSR filter: {err:#}")))?;
     Ok(())
 }
 
 fn routing_error(message: impl Into<String>) -> TimeAbiError {
     TimeAbiError::new(TimeAbiCode::IdentityRouting, message)
-}
-
-/// Returns the failure of a partition in the time ABI's reference-time mode,
-/// which the KVM backend does not build (`E_REFTIME_UNSUPPORTED`).
-pub(crate) fn reference_time_unsupported() -> TimeAbiError {
-    TimeAbiError::new(
-        TimeAbiCode::ReftimeUnsupported,
-        "the KVM backend cannot build a reference-time partition",
-    )
 }
 
 /// A host time sample paired with the host TSC.
