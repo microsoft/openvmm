@@ -18,8 +18,11 @@ use virt::Hypervisor;
 use virt::Partition;
 use virt::PartitionAccessState;
 use virt::PartitionMemoryMapper;
+use virt::Processor as _;
 use virt::time_abi::reftime;
+use virt::time_abi::reftime::ResumeFrom;
 use virt::vm::AccessVmState as _;
+use virt::vp::AccessVpState as _;
 
 /// The fixture's RAM: the interrupt vector table, the guest's code, the
 /// reference TSC page, its data, and its stack.
@@ -283,21 +286,279 @@ where
     Ok(())
 }
 
+/// Where the restore test's guest stores what it read, besides its page read
+/// before the capture: the two sequence loads of the read that the capture
+/// tears, and a page read after the restore, as [`read_page`] lays it out.
+const D_TORN_SEQUENCE: u16 = 0x2100;
+const D_TORN_SEQUENCE_AGAIN: u16 = 0x2104;
+const D_AFTER_SEQUENCE: u16 = 0x2108;
+const D_AFTER_TSC: u16 = 0x2110;
+/// How many TSC cycles the restore test's guest spins for after the restore,
+/// before it reads the page, which the test sets.
+const D_SPIN: u16 = 0x2128;
+/// The restore test guest's mark once the capture may stop it, in the middle
+/// of a page read.
+const TORN_MARK: u8 = b'T';
+/// Its mark once it has read the page after the restore.
+const RESTORED_MARK: u8 = b'R';
+
+/// Appends a page read as Linux does it to `code`: the sequence at
+/// `sequence`, the TSC, the scale and the offset at `tsc` and the two
+/// quadwords after it, and the sequence again at `sequence + 4`.
+fn read_page(code: &mut Code, sequence: u16, tsc: u16) {
+    code.copy(PAGE, sequence);
+    code.bytes(&[0x0f, 0x31]); // rdtsc
+    code.store(0x06, tsc);
+    code.store(0x16, tsc + 4);
+    for field in [8, 12, 16, 20] {
+        code.copy(PAGE + field, tsc + field);
+    }
+    code.copy(PAGE, sequence + 4);
+}
+
+/// Returns the restore test's guest code, which starts at [`CODE`]: it
+/// enables the page, reads it, and loads its sequence, then stops for the
+/// capture; after the restore, it loads the sequence again, as the second
+/// load of the read that the capture tore, spins for the TSC cycles at
+/// [`D_SPIN`], and reads the page.
+fn restore_program() -> Vec<u8> {
+    let mut code = Code::default();
+    code.write_msr(hvdef::HV_X64_MSR_REFERENCE_TSC, u32::from(PAGE) | 1);
+    read_page(&mut code, D_SEQUENCE, D_TSC);
+    code.copy(PAGE, D_TORN_SEQUENCE);
+    code.bytes(&[0xb0, TORN_MARK, 0xe6, MARK_PORT]);
+    code.copy(PAGE, D_TORN_SEQUENCE_AGAIN);
+    code.bytes(&[0x0f, 0x31]); // rdtsc
+    code.bytes(&[0x66, 0x89, 0xc6]); // mov esi, eax
+    code.bytes(&[0x0f, 0x31]); // spin: rdtsc
+    code.bytes(&[0x66, 0x29, 0xf0]); // sub eax, esi
+    code.bytes(&[0x66, 0x3b, 0x06]); // cmp eax, [D_SPIN]
+    code.bytes(&D_SPIN.to_le_bytes());
+    code.bytes(&[0x72, 0xf4]); // jb spin
+    read_page(&mut code, D_AFTER_SEQUENCE, D_AFTER_TSC);
+    code.bytes(&[0xb0, RESTORED_MARK, 0xe6, MARK_PORT]);
+    code.bytes(&[0xfa, 0xf4]); // cli; hlt
+    assert!(usize::from(CODE) + code.0.len() <= usize::from(PAGE));
+    code.0
+}
+
+/// A page read that the guest stored: its two sequence loads, the TSC, and
+/// the scale and offset.
+struct PageRead {
+    sequence: u32,
+    sequence_again: u32,
+    tsc: u64,
+    scale: u64,
+    offset: u64,
+}
+
+impl PageRead {
+    fn load(memory: &guestmem::GuestMemory, sequence: u16, tsc: u16) -> anyhow::Result<Self> {
+        Ok(Self {
+            sequence: memory.read_plain(sequence.into())?,
+            sequence_again: memory.read_plain((sequence + 4).into())?,
+            tsc: memory.read_plain(tsc.into())?,
+            scale: memory.read_plain((tsc + 8).into())?,
+            offset: memory.read_plain((tsc + 16).into())?,
+        })
+    }
+
+    /// Returns the reference time that the read gives, if the page was valid
+    /// and unchanged throughout it.
+    fn time(&self) -> Option<u64> {
+        (self.sequence != 0 && self.sequence != u32::MAX && self.sequence == self.sequence_again)
+            .then(|| {
+                (((u128::from(self.tsc) * u128::from(self.scale)) >> 64) as u64)
+                    .wrapping_add(self.offset)
+            })
+    }
+}
+
+// A capture in the time ABI's reference-time mode stops a VP in the middle of
+// a read of the reference TSC page, between its two loads of the page's
+// sequence number, and saves the partition at the capture anchor. A restore
+// into a new partition resumes reference time from the anchor's, `R_c`, and
+// VP 0's TSC from the anchor's, `T_c`, and the reader finds another sequence
+// number than the one that it loaded first, so it retries the read rather
+// than combine the page's old and new contents. The page that it then reads
+// gives the partition's reference time.
+fn reference_time_restore<H: Hypervisor>(fixture: &Fixture, hv: &mut H) -> anyhow::Result<()>
+where
+    H::Partition: Partition + PartitionAccessState + PartitionMemoryMapper,
+{
+    restore_and_read(fixture, hv, 0, Duration::ZERO)
+}
+
+/// Runs the restore test, whose restore runs the guest TSC at the native rate
+/// offset by `tsc_rate_offset_ppm`, and whose guest spins for `spin` after
+/// the restore before it reads the page.
+fn restore_and_read<H: Hypervisor>(
+    fixture: &Fixture,
+    hv: &mut H,
+    tsc_rate_offset_ppm: i32,
+    spin: Duration,
+) -> anyhow::Result<()>
+where
+    H::Partition: Partition + PartitionAccessState + PartitionMemoryMapper,
+{
+    let selected = cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current())
+        .context("no pinned CPU profile serves this host")?;
+    let memory = fixture.memory();
+    memory.write_at(CODE.into(), &restore_program())?;
+
+    let profile = cpu_profile::PartitionProfile::pinned(selected.id())?;
+    let (vm_state, mut vp_state, anchor, freezes_time) = {
+        let (partition, mut binder) = fixture.build_reference_time(hv, profile)?;
+        let backend = partition
+            .reference_time()
+            .context("the partition has no reference-time primitives")?;
+        backend.preflight()?;
+        let mut processor = binder.bind()?;
+        start_real_mode(&mut processor, CODE, STACK)?;
+        let time = partition.supports_time_control();
+        if let Some(time) = time {
+            time.thaw_time();
+        }
+        // Let the page's time and sequence move past their first values.
+        std::thread::sleep(Duration::from_millis(20));
+        let marks = run(&partition, &mut processor, TIMEOUT)?;
+        anyhow::ensure!(
+            marks == [TORN_MARK],
+            "the guest did not stop in its page read: it wrote {marks:x?}"
+        );
+
+        // The capture: the partition unit's stop freezes time where it can,
+        // then the save, then the anchor.
+        if let Some(time) = time {
+            time.freeze_time();
+        }
+        // A hypervisor that keeps the page's sequence number itself, rather
+        // than in guest RAM, freezes time, and the saved state holds the
+        // sequence number.
+        anyhow::ensure!(
+            partition.caps().hv1_reference_tsc_sequence == backend.freezes_time(),
+            "the partition {} the page's sequence number in its saved state",
+            if backend.freezes_time() {
+                "does not hold"
+            } else {
+                "holds"
+            }
+        );
+        let vm_state = partition.access_state(Vtl::Vtl0).save_all()?;
+        let vp_state = processor.access_state(Vtl::Vtl0).save_all()?;
+        let anchor = backend.capture_anchor()?;
+        (vm_state, vp_state, anchor, backend.freezes_time())
+    };
+    let before = PageRead::load(memory, D_SEQUENCE, D_TSC)?;
+    let before_time = before
+        .time()
+        .context("the page was invalid or changed during the read before the capture")?;
+    let torn_sequence: u32 = memory.read_plain(D_TORN_SEQUENCE.into())?;
+    let r_c = anchor.reading.reference_time;
+    anyhow::ensure!(
+        before_time <= r_c,
+        "the guest read reference time {before_time} before the capture anchor's {r_c}"
+    );
+
+    let profile = cpu_profile::PartitionProfile::pinned(selected.id())?;
+    let (partition, mut binder) = fixture.build_reference_time(hv, profile)?;
+    let backend = partition
+        .reference_time()
+        .context("the partition has no reference-time primitives")?;
+    backend.preflight()?;
+    let mut processor = binder.bind()?;
+    partition.access_state(Vtl::Vtl0).restore_all(&vm_state)?;
+    // A backend whose time runs resumes the TSC from the anchor itself.
+    if !freezes_time {
+        vp_state.clear_tsc();
+    }
+    processor.access_state(Vtl::Vtl0).restore_all(&vp_state)?;
+    let resumed = backend.resume_time(&ResumeFrom {
+        reference_time: r_c,
+        tsc: anchor.tsc,
+        tsc_rate_offset_ppm,
+    })?;
+    let spin_cycles =
+        u32::try_from(u128::from(resumed.tsc_hz) * spin.as_nanos() / 1_000_000_000)?;
+    memory.write_plain(D_SPIN.into(), &spin_cycles)?;
+    let marks = run(&partition, &mut processor, TIMEOUT)?;
+    let partition_time = partition.access_state(Vtl::Vtl0).reftime()?.value;
+    let since_resume_ns = virt::time_abi::host::sample_host_time()?
+        .monotonic_ns
+        .saturating_sub(resumed.host.monotonic_ns);
+    anyhow::ensure!(
+        marks == [RESTORED_MARK],
+        "the guest did not finish after the restore: it wrote {marks:x?}"
+    );
+
+    let torn_sequence_again: u32 = memory.read_plain(D_TORN_SEQUENCE_AGAIN.into())?;
+    anyhow::ensure!(
+        torn_sequence_again != torn_sequence && torn_sequence_again != 0,
+        "the reader that the capture tore finds sequence {torn_sequence_again:#x} after the \
+         restore, and {torn_sequence:#x} before it, so it does not retry"
+    );
+    let after = PageRead::load(memory, D_AFTER_SEQUENCE, D_AFTER_TSC)?;
+    let after_time = after
+        .time()
+        .context("the page was invalid or changed during the read after the restore")?;
+    let since_anchor = after_time.wrapping_sub(r_c) as i64;
+    let restore_latency = i64::try_from(since_resume_ns / 100)? + MAX_REFERENCE_LEAD;
+    anyhow::ensure!(
+        (-1..=restore_latency).contains(&since_anchor),
+        "the guest read reference time {after_time} after the restore: {since_anchor} past the \
+         capture anchor's {r_c}, which the time since the restore anchor bounds by \
+         {restore_latency}"
+    );
+    // A page that the hypervisor scaled for another TSC rate than the guest
+    // TSC's would run ahead of, or behind, the partition's reference time.
+    let lag = partition_time.wrapping_sub(after_time) as i64;
+    anyhow::ensure!(
+        (-MAX_REFERENCE_LEAD..=MAX_REFERENCE_LAG).contains(&lag),
+        "the page gave reference time {after_time} after the restore, and the partition then \
+         read {partition_time}"
+    );
+    let tsc_since_anchor = after.tsc.wrapping_sub(anchor.tsc) as i64;
+    let tsc_latency = i64::try_from(
+        u128::from(since_resume_ns + 1_000_000) * u128::from(resumed.tsc_hz) / 1_000_000_000,
+    )?;
+    anyhow::ensure!(
+        (0..=tsc_latency).contains(&tsc_since_anchor),
+        "VP 0's TSC is {} after the restore: {tsc_since_anchor} cycles past the capture \
+         anchor's {}",
+        after.tsc,
+        anchor.tsc
+    );
+    Ok(())
+}
+
 macro_rules! reference_time_test {
     ($backend:ident) => {
-        petri::multitest!(vec![crate::native::$backend::test(
-            concat!(stringify!($backend), "::reference_time_contract"),
-            true,
-            || {
-                // Evaluate the capabilities, as `backend_test!` does, so that
-                // a failed probe fails the test.
-                let _ = crate::native::$backend::capabilities(true);
-                cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current()).is_ok()
-            },
-            async |driver, mut hv| {
-                reference_time_contract(&Fixture::with_ram(driver, RAM_SIZE).await?, &mut hv)
-            },
-        )]);
+        petri::multitest!(vec![
+            crate::native::$backend::test(
+                concat!(stringify!($backend), "::reference_time_contract"),
+                true,
+                || {
+                    // Evaluate the capabilities, as `backend_test!` does, so
+                    // that a failed probe fails the test.
+                    let _ = crate::native::$backend::capabilities(true);
+                    cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current()).is_ok()
+                },
+                async |driver, mut hv| {
+                    reference_time_contract(&Fixture::with_ram(driver, RAM_SIZE).await?, &mut hv)
+                },
+            ),
+            crate::native::$backend::test(
+                concat!(stringify!($backend), "::reference_time_restore"),
+                true,
+                || {
+                    let _ = crate::native::$backend::capabilities(true);
+                    cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current()).is_ok()
+                },
+                async |driver, mut hv| {
+                    reference_time_restore(&Fixture::with_ram(driver, RAM_SIZE).await?, &mut hv)
+                },
+            ),
+        ]);
     };
 }
 
