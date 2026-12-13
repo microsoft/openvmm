@@ -30,15 +30,34 @@
 //!   the hidden ones raise #GP. The filter leaves the Hyper-V range to KVM.
 //! - **LAPIC.** The in-kernel LAPIC timer counts KVM's fixed 1 GHz bus
 //!   clock, which `HV_X64_MSR_APIC_FREQUENCY` reports.
+//! - **Capture and restore.** KVM cannot freeze time, so its clock, the
+//!   TSCs, and the LAPIC timers run through a capture: the capture anchor is
+//!   a read of KVM's clock once the processors' state is saved, and the
+//!   capture counts each saved LAPIC timer down to it. A restore writes one
+//!   common TSC offset that makes every VP's TSC resume from the anchor's, and
+//!   then sets KVM's clock to the anchor's reference time, which recomputes
+//!   the page. The page lies in guest RAM, which the snapshot holds, and KVM
+//!   increments the sequence number that it finds there when it rewrites the
+//!   page, so the partition's saved state does not hold it.
 
 use super::KvmPartitionInner;
+use super::time_abi::check_offset_readback;
 use super::time_abi::hidden_msr_filter;
 use super::time_abi::install_msr_filter;
 use super::time_abi::is_hidden_msr;
 use virt::VpIndex;
+use virt::time_abi::HostTimeSample;
 use virt::time_abi::TimeAbiCode;
 use virt::time_abi::TimeAbiError;
+use virt::time_abi::reftime::HostBracket;
+use virt::time_abi::reftime::REFERENCE_TIME_UNIT_NS;
+use virt::time_abi::reftime::ReferenceTimeAnchor;
 use virt::time_abi::reftime::ReferenceTimeBackend;
+use virt::time_abi::reftime::ReferenceTimeBasis;
+use virt::time_abi::reftime::ReferenceTimeReading;
+use virt::time_abi::reftime::ReferenceTimeResumed;
+use virt::time_abi::reftime::ResumeFrom;
+use virt::time_abi::reftime::set_error;
 use virt::x86::MsrError;
 
 /// Returns a failure to build or check a reference-time partition
@@ -193,8 +212,228 @@ impl ReferenceTimeBackend for KvmPartitionInner {
         check_clock_stable(&self.kvm)
     }
 
+    /// The anchor is the read of KVM's clock, between two host clock reads:
+    /// `R_c` is the clock in 100 ns units, rounded up as the partition's
+    /// saved reference time is, and `T_c` is VP 0's TSC, read right after
+    /// the clock. The TSC follows the clock by a `KVM_GET_MSRS` round trip,
+    /// which no restore can tell from the time that the guest ran before the
+    /// capture, so the anchor need not pair them more closely; the host TSC
+    /// that `KVM_CLOCK_HOST_TSC` pairs with the clock gives the guest TSC
+    /// only while the TSC is unscaled, which a restore at another rate ends.
+    fn capture_anchor(&self) -> Result<ReferenceTimeAnchor, TimeAbiError> {
+        let (clock, bracket) = HostBracket::around(|| self.kvm.get_clock_ns());
+        let clock = clock.map_err(|err| set_error(format!("cannot read KVM's clock: {err:#}")))?;
+        let bracket = bracket?;
+        check_clock_flags(clock.flags, "at the capture anchor")?;
+        let vp0 = self.vp_kvm(VpIndex::BSP);
+        let tsc = guest_tsc(&vp0)?;
+        let (host, pairing_ns) = bracket.midpoint();
+        Ok(ReferenceTimeAnchor {
+            reading: ReferenceTimeReading {
+                reference_time: clock.clock.div_ceil(REFERENCE_TIME_UNIT_NS),
+                host,
+                pairing_ns,
+            },
+            tsc,
+            tsc_hz: vp_tsc_hz(&vp0)?,
+        })
+    }
+
+    /// Writes one common TSC offset that makes every VP's TSC run from `T_c`,
+    /// computed from VP 0's TSC, so that it holds a scaled TSC too, after the
+    /// rate hook's `KVM_SET_TSC_KHZ`, and reads every offset back. Then sets
+    /// KVM's clock to `R_c`, which recomputes the page: that is the restore
+    /// anchor. KVM increments the sequence number of the page that it finds
+    /// in guest RAM when it rewrites it.
+    fn resume_time(&self, from: &ResumeFrom) -> Result<ReferenceTimeResumed, TimeAbiError> {
+        let vp0 = self.vp_kvm(VpIndex::BSP);
+        if from.tsc_rate_offset_ppm != 0 {
+            self.scale_tsc(from.tsc_rate_offset_ppm)?;
+        }
+
+        // The guest TSC is the scaled host TSC plus the offset, so VP 0's
+        // TSC less its offset is the scaled host TSC, as of the read.
+        let previous = vp0
+            .tsc_offset()
+            .map_err(|err| set_error(format!("cannot read VP 0's TSC offset: {err:#}")))?;
+        let scaled_host_tsc = guest_tsc(&vp0)?.wrapping_sub(previous);
+        let offset = from.tsc.wrapping_sub(scaled_host_tsc);
+        let vps = || {
+            self.vps.iter().map(|vp| {
+                (
+                    vp.vp_info().base.vp_index,
+                    self.kvm.vp(vp.vp_info().apic_id),
+                )
+            })
+        };
+        for (vp_index, vp) in vps() {
+            vp.set_tsc_offset(offset).map_err(|err| {
+                set_error(format!(
+                    "cannot set VP {}'s TSC offset to {offset:#x}: {err:#}",
+                    vp_index.index()
+                ))
+            })?;
+        }
+        let readback = vps()
+            .map(|(vp_index, vp)| {
+                vp.tsc_offset().map(|value| (vp_index, value)).map_err(|err| {
+                    set_error(format!(
+                        "cannot read back VP {}'s TSC offset: {err:#}",
+                        vp_index.index()
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        check_offset_readback(offset, &readback)
+            .map_err(|err| set_error(err.message))?;
+
+        let clock_ns = from
+            .reference_time
+            .checked_mul(REFERENCE_TIME_UNIT_NS)
+            .ok_or_else(|| {
+                set_error(format!(
+                    "reference time {} overflows KVM's clock",
+                    from.reference_time
+                ))
+            })?;
+        let (result, bracket) = HostBracket::around(|| self.kvm.set_clock_ns(clock_ns));
+        result.map_err(|err| set_error(format!("cannot set KVM's clock: {err:#}")))?;
+        let bracket = bracket?;
+        let clock = self
+            .kvm
+            .get_clock_ns()
+            .map_err(|err| set_error(format!("cannot read KVM's clock: {err:#}")))?;
+        check_clock_flags(clock.flags, "after the restore")?;
+        let tsc = guest_tsc(&vp0)?;
+        let (host, pairing_ns) = bracket.midpoint();
+        tracing::info!(
+            reference_time = from.reference_time,
+            tsc_target = from.tsc,
+            offset = format_args!("{offset:#x}"),
+            offset_change = offset.wrapping_sub(previous) as i64,
+            vps = readback.len(),
+            "reference time: TSCs and KVM's clock restarted from the capture anchor"
+        );
+        Ok(ReferenceTimeResumed {
+            host,
+            pairing_ns,
+            tsc,
+            tsc_hz: vp_tsc_hz(&vp0)?,
+        })
+    }
+
+    /// Reads KVM's clock with host UTC, which `KVM_GET_CLOCK` pairs with it
+    /// (`KVM_CLOCK_REALTIME`) while the clock is TSC-stable, and with host
+    /// monotonic time, which two reads around it place.
+    fn read_reference_time(&self) -> Result<ReferenceTimeReading, TimeAbiError> {
+        let (clock, bracket) = HostBracket::around(|| self.kvm.get_clock_ns());
+        let clock = clock.map_err(|err| set_error(format!("cannot read KVM's clock: {err:#}")))?;
+        let bracket = bracket?;
+        if clock.flags & kvm::KVM_CLOCK_REALTIME == 0 {
+            return Err(TimeAbiError::new(
+                TimeAbiCode::ReftimeClockUnstable,
+                format!(
+                    "KVM pairs its clock with host UTC only while it is TSC-stable \
+                     (KVM_GET_CLOCK flags {:#x})",
+                    clock.flags
+                ),
+            ));
+        }
+        let (middle, _) = bracket.midpoint();
+        Ok(ReferenceTimeReading {
+            reference_time: clock.clock / REFERENCE_TIME_UNIT_NS,
+            host: HostTimeSample {
+                utc_ns: clock.realtime,
+                monotonic_ns: middle.monotonic_ns,
+            },
+            // Reference time counts KVM's clock in whole units.
+            pairing_ns: REFERENCE_TIME_UNIT_NS,
+        })
+    }
+
+    fn reference_basis(&self) -> Result<ReferenceTimeBasis, TimeAbiError> {
+        Ok(ReferenceTimeBasis::HostRaw)
+    }
+
     fn freezes_time(&self) -> bool {
         false
+    }
+}
+
+impl KvmPartitionInner {
+    /// Runs every vCPU's TSC at VP 0's rate offset by `ppm` ppm, the
+    /// `dest-rate-offset-ppm` test hook, which needs a host that can scale the
+    /// TSC (`E_TEST_HOOK`).
+    fn scale_tsc(&self, ppm: i32) -> Result<(), TimeAbiError> {
+        let hook_error = |message: String| TimeAbiError::new(TimeAbiCode::TestHook, message);
+        if !self
+            .kvm
+            .check_extension(kvm::KVM_CAP_TSC_CONTROL)
+            .is_ok_and(|value| value > 0)
+        {
+            return Err(hook_error(
+                "dest-rate-offset-ppm needs KVM to scale the TSC (KVM_CAP_TSC_CONTROL)".into(),
+            ));
+        }
+        let native_khz = vp_tsc_hz(&self.vp_kvm(VpIndex::BSP))? / 1000;
+        let khz = u32::try_from(
+            i128::from(native_khz) * (1_000_000 + i128::from(ppm)) / 1_000_000,
+        )
+        .map_err(|_| hook_error(format!("a TSC rate of {native_khz} kHz {ppm:+} ppm")))?;
+        for vp in &self.vps {
+            self.kvm
+                .vp(vp.vp_info().apic_id)
+                .set_tsc_frequency_khz(khz)
+                .map_err(|err| {
+                    hook_error(format!(
+                        "cannot run VP {}'s TSC at {khz} kHz: {err:#}",
+                        vp.vp_info().base.vp_index.index()
+                    ))
+                })?;
+        }
+        tracing::warn!(
+            native_khz,
+            khz,
+            ppm,
+            "time ABI test hook: the guest TSC runs at another rate"
+        );
+        Ok(())
+    }
+}
+
+/// Fails with `E_REFTIME_CLOCK_UNSTABLE` unless KVM's clock, whose
+/// `KVM_GET_CLOCK` flags are `flags`, is TSC-stable, which the page needs.
+fn check_clock_flags(flags: u32, when: &str) -> Result<(), TimeAbiError> {
+    if flags & kvm::KVM_CLOCK_TSC_STABLE == 0 {
+        return Err(TimeAbiError::new(
+            TimeAbiCode::ReftimeClockUnstable,
+            format!(
+                "KVM's clock is not TSC-stable {when} (KVM_GET_CLOCK flags {flags:#x}): KVM \
+                 marks the reference TSC page invalid"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads `vp`'s TSC, which KVM computes for the instant of the read
+/// (`E_REFTIME_SET`).
+fn guest_tsc(vp: &kvm::Processor<'_>) -> Result<u64, TimeAbiError> {
+    let mut tsc = [0];
+    vp.get_msrs(&[x86defs::X86X_MSR_TSC], &mut tsc)
+        .map_err(|err| set_error(format!("cannot read VP's TSC: {err:#}")))?;
+    Ok(tsc[0])
+}
+
+/// Returns the rate, in Hz, at which `vp`'s TSC runs (`E_REFTIME_SET`).
+fn vp_tsc_hz(vp: &kvm::Processor<'_>) -> Result<u64, TimeAbiError> {
+    match vp.tsc_frequency() {
+        Ok(Some(hz)) => Ok(hz),
+        Ok(None) => Err(TimeAbiError::new(
+            TimeAbiCode::ReftimeClockUnstable,
+            "KVM reports no TSC frequency: the host TSC is unstable",
+        )),
+        Err(err) => Err(set_error(format!("KVM_GET_TSC_KHZ failed: {err:#}"))),
     }
 }
 

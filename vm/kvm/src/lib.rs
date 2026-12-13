@@ -106,6 +106,8 @@ mod ioctl {
     ioctl_write_ptr!(kvm_set_debugregs, KVMIO, 0xa2, kvm_debugregs);
     ioctl_write_ptr!(kvm_enable_cap, KVMIO, 0xa3, kvm_enable_cap);
     #[cfg(target_arch = "x86_64")]
+    ioctl_write_int_bad!(kvm_set_tsc_khz, request_code_none!(KVMIO, 0xa2));
+    #[cfg(target_arch = "x86_64")]
     ioctl_none!(kvm_get_tsc_khz, KVMIO, 0xa3);
     #[cfg(target_arch = "x86_64")]
     ioctl_read!(kvm_get_xsave, KVMIO, 0xa4, kvm_xsave);
@@ -303,6 +305,8 @@ pub enum Error {
     GetRegs(#[source] nix::Error),
     #[error("GetTscFrequency")]
     GetTscFrequency(#[source] nix::Error),
+    #[error("SetTscFrequency")]
+    SetTscFrequency(#[source] nix::Error),
     #[error("GetSRegs")]
     GetSRegs(#[source] nix::Error),
     #[error("SetRegs")]
@@ -1932,6 +1936,22 @@ impl<'a> Processor<'a> {
             Err(nix::errno::Errno::EIO) => Ok(None),
             Err(err) => Err(Error::GetTscFrequency(err)),
         }
+    }
+
+    /// Sets the vCPU's guest-visible TSC frequency to `khz` kHz
+    /// (`KVM_SET_TSC_KHZ`). KVM scales the guest TSC to a frequency outside
+    /// its tolerance of the host's only where the host supports TSC scaling
+    /// (`KVM_CAP_TSC_CONTROL`), and leaves the guest TSC unscaled within it.
+    #[cfg(target_arch = "x86_64")]
+    pub fn set_tsc_frequency_khz(&self, khz: u32) -> Result<()> {
+        let khz =
+            i32::try_from(khz).map_err(|_| Error::SetTscFrequency(nix::errno::Errno::EINVAL))?;
+        // SAFETY: KVM_SET_TSC_KHZ takes the frequency as its argument.
+        unsafe {
+            ioctl::kvm_set_tsc_khz(self.get().vcpu.as_raw_fd(), khz)
+                .map_err(Error::SetTscFrequency)?;
+        }
+        Ok(())
     }
 
     /// Configures the vCPU's machine-check capability register
