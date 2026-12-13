@@ -5,8 +5,9 @@
 //!
 //! Active only for partitions built with
 //! [`ProtoPartitionConfig::cpu_profile`](virt::ProtoPartitionConfig::cpu_profile),
-//! which have the time ABI too ([`crate::time_abi`]). It programs the profile
-//! with these WHP mechanisms:
+//! which have the time ABI too, in its raw-TSC mode ([`crate::time_abi`]) or
+//! its reference-time mode ([`crate::reftime`]). It programs the profile with
+//! these WHP mechanisms:
 //!
 //! - **Processor features.** Both feature banks and the XSAVE features derive
 //!   from the partition's CPU profile ([`profile_features`]), without the
@@ -18,11 +19,13 @@
 //!   `CpuidResultList2` result, which WHP returns without an exit. Only the
 //!   leaves WHP cannot present that way exit to OpenVMM: the leaves with
 //!   per-VP APIC identity fields (1, `0xB`, `0x1F`, and `0x8000001E`), which
-//!   the exit handler sets for each VP, and the identity leaves. The explicit
-//!   zero leaves of the identity range do not exit: WHP answers the whole
+//!   the exit handler sets for each VP, and the identity leaves. In the
+//!   raw-TSC mode, the explicit zero leaves of the identity range do not
+//!   exit: without synthetic processor features, WHP answers the whole
 //!   hypervisor range with zeros natively, which the time ABI's preflight
-//!   samples. Each exit-list entry costs about 25 µs of partition setup, and
-//!   each native CPUID read about 18 µs.
+//!   samples. In the reference-time mode, WHP answers it with Hyper-V leaves
+//!   of its own, so they exit too. Each exit-list entry costs about 25 µs of
+//!   partition setup, and each native CPUID read about 18 µs.
 //! - **Invariant TSC.** The effective CPUID sets bit 8 of CPUID `0x80000007`
 //!   EDX on every host. Azure's WHP offers no `TscInvariantSupport` to its L1
 //!   partitions, so there the bit comes from the CPUID result alone; host
@@ -105,6 +108,10 @@ pub(crate) struct WhpCpuProfile {
     /// The CPUID exit list.
     #[inspect(with = "|x| format!(\"{x:#x?}\")")]
     cpuid_exits: Vec<u32>,
+    /// Whether WHP answers the hypervisor range with Hyper-V leaves of its
+    /// own, as for a partition with synthetic processor features, so that
+    /// the explicit zero leaves exit too.
+    hyperv_leaves: bool,
     /// Processor feature bank 0.
     #[inspect(hex)]
     features_bank0: u64,
@@ -128,16 +135,20 @@ pub(crate) struct WhpCpuProfile {
 impl WhpCpuProfile {
     /// Programs a new WHP partition for its CPU profile: the CPUID exits, the
     /// processor features, and the CPUID results. The partition must have
-    /// passed [`validate_partition`](crate::time_abi::validate_partition).
+    /// passed [`validate_partition`](crate::time_abi::validate_partition) or
+    /// [`crate::reftime::validate_partition`].
     ///
     /// The processor feature banks and the XSAVE features derive from the
     /// CPU profile `config.profile` ([`profile_features`]), and
     /// `config.cpuid`, the complete effective CPUID, becomes the CPUID results
-    /// ([`cpuid_results`]) and the exits ([`cpuid_exits`]).
+    /// ([`cpuid_results`]) and the exits ([`cpuid_exits`]), with the explicit
+    /// zero leaves among them if WHP answers the hypervisor range with
+    /// Hyper-V leaves of its own (`hyperv_leaves`).
     pub(crate) fn configure(
         config: &CpuProfileConfig,
         whp_config: &mut whp::PartitionConfig,
         extended_exits: &mut WHV_EXTENDED_VM_EXITS,
+        hyperv_leaves: bool,
     ) -> Result<Self, TimeAbiError> {
         let profile = &config.profile;
 
@@ -152,7 +163,7 @@ impl WhpCpuProfile {
         }
         *extended_exits |= exits;
 
-        let cpuid_exits = cpuid_exits(&config.cpuid);
+        let cpuid_exits = cpuid_exits(&config.cpuid, hyperv_leaves);
         whp_config
             .set_property(whp::PartitionProperty::CpuidExitList(&cpuid_exits))
             .map_err(|err| routing_error(format!("cannot set the CPUID exit list: {err}")))?;
@@ -233,6 +244,7 @@ impl WhpCpuProfile {
         Ok(Self {
             cpuid: config.cpuid.clone(),
             cpuid_exits,
+            hyperv_leaves,
             features_bank0: features.bank0.0,
             features_bank1: features.bank1.0,
             features_xsave: xsave,
@@ -250,8 +262,13 @@ impl WhpCpuProfile {
         own: Vec<CpuidLeaf>,
     ) -> Result<CpuidLeafSet, TimeAbiError> {
         let cpuid = partition_cpuid(own, &self.cpuid, &self.cpuid_exits)?;
-        check_cpuid_delivery(&cpuid, &self.cpuid_exits)?;
+        check_cpuid_delivery(&cpuid, &self.cpuid_exits, self.hyperv_leaves)?;
         Ok(cpuid)
+    }
+
+    /// The CPUID exit list, sorted.
+    pub(crate) fn exit_list(&self) -> &[u32] {
+        &self.cpuid_exits
     }
 
     /// Returns the topology parameters of the per-VP CPUID results for
@@ -322,20 +339,22 @@ pub(crate) fn unlisted_cpuid<E>(
 /// Returns whether WHP cannot present `function` through `CpuidResultList2`
 /// alone, so that it must exit to OpenVMM: a leaf with per-VP APIC identity
 /// fields, which the exit handler sets for each VP, or a hypervisor-range
-/// leaf, which WHP does not serve without synthetic features.
+/// leaf, which WHP answers without synthetic processor features only with
+/// zeros, and with them with Hyper-V leaves of its own.
 fn must_exit(function: u32) -> bool {
     per_vp_cpuid_bits(function) != [0; 4] || HYPERVISOR_CPUID_RANGE.contains(&function)
 }
 
 /// Returns the CPUID exit list of a time ABI partition whose effective CPUID
-/// is `config`: every leaf of it that [`must_exit`], except the explicit zero
-/// leaves, sorted and unique. The other leaves are `CpuidResultList2` results
-/// ([`cpuid_results`]).
-pub(crate) fn cpuid_exits(config: &CpuidLeafSet) -> Vec<u32> {
+/// is `config`: every leaf of it that [`must_exit`], sorted and unique,
+/// except the explicit zero leaves, unless WHP answers the hypervisor range
+/// with Hyper-V leaves of its own (`hyperv_leaves`). The other leaves are
+/// `CpuidResultList2` results ([`cpuid_results`]).
+pub(crate) fn cpuid_exits(config: &CpuidLeafSet, hyperv_leaves: bool) -> Vec<u32> {
     let mut exits: Vec<u32> = config
         .leaves()
         .iter()
-        .filter(|leaf| must_exit(leaf.function) && !is_zero_fill(leaf))
+        .filter(|leaf| must_exit(leaf.function) && (hyperv_leaves || !is_zero_fill(leaf)))
         .map(|leaf| leaf.function)
         .collect();
     exits.sort_unstable();
@@ -440,16 +459,18 @@ pub(crate) fn partition_cpuid(
 
 /// Checks that every leaf of `cpuid` reaches the guest: a leaf in the
 /// hypervisor range exits, except the explicit zero leaves, which WHP
-/// answers natively; any other leaf exits or is a `CpuidResultList2` result
-/// ([`cpuid_results`]). Fails with `E_IDENTITY_ROUTING`, naming the first
-/// leaf that would not.
+/// answers natively unless it answers the range with Hyper-V leaves of its
+/// own (`hyperv_leaves`); any other leaf exits or is a `CpuidResultList2`
+/// result ([`cpuid_results`]). Fails with `E_IDENTITY_ROUTING`, naming the
+/// first leaf that would not.
 pub(crate) fn check_cpuid_delivery(
     cpuid: &CpuidLeafSet,
     exits: &[u32],
+    hyperv_leaves: bool,
 ) -> Result<(), TimeAbiError> {
     if let Some(leaf) = cpuid.leaves().iter().find(|leaf| {
         HYPERVISOR_CPUID_RANGE.contains(&leaf.function)
-            && !is_zero_fill(leaf)
+            && (hyperv_leaves || !is_zero_fill(leaf))
             && exits.binary_search(&leaf.function).is_err()
     }) {
         return Err(routing_error(format!(
@@ -763,7 +784,6 @@ pub(crate) mod test_cpuid {
     use virt::CpuidLeaf;
     use virt::CpuidLeafSet;
     use virt::cpu_profile::CpuProfileConfig;
-    use virt::time_abi::TimeAbiConfig;
     use virt::time_abi::TimeAbiMsrs;
     use vm_topology::processor::ProcessorTopology;
     use vm_topology::processor::TopologyBuilder;
@@ -1019,19 +1039,24 @@ pub(crate) mod test_cpuid {
             cpuid: Arc::new(virt::cpu_profile::cpuid::backend_cpuid(&effective)),
             profile,
         };
-        let time_abi_config = TimeAbiConfig::RawTsc {
-            msrs: Arc::new(TimeAbiMsrs::new()),
-        };
         let mut whp_config = whp::PartitionConfig::new().unwrap();
         whp_config
             .set_property(whp::PartitionProperty::ProcessorCount(vp_count))
             .unwrap();
         let mut exits = super::WHV_EXTENDED_VM_EXITS(0);
-        let cpu_profile =
-            super::WhpCpuProfile::configure(&cpu_profile_config, &mut whp_config, &mut exits)
-                .unwrap();
-        crate::time_abi::WhpTimeAbi::configure(&time_abi_config, &mut whp_config, &mut exits)
-            .unwrap();
+        let cpu_profile = super::WhpCpuProfile::configure(
+            &cpu_profile_config,
+            &mut whp_config,
+            &mut exits,
+            false,
+        )
+        .unwrap();
+        crate::time_abi::WhpTimeAbi::configure(
+            &Arc::new(TimeAbiMsrs::new()),
+            &mut whp_config,
+            &mut exits,
+        )
+        .unwrap();
         whp_config
             .set_property(whp::PartitionProperty::LocalApicEmulationMode(
                 whp::abi::WHvX64LocalApicEmulationModeXApic,
@@ -1149,12 +1174,12 @@ mod tests {
             let effective =
                 test_cpuid::build_effective_cpuid(cpu_profile::pinned(profile).unwrap(), &topology);
             let config = virt::cpu_profile::cpuid::backend_cpuid(&effective);
-            let exits = cpuid_exits(&config);
+            let exits = cpuid_exits(&config, false);
             let whp = FakeWhp::new(&config);
             let own =
                 test_cpuid::own_cpuid(&topology, &|function, index| whp.native(function, index));
             let cpuid = partition_cpuid(own, &config, &exits).unwrap();
-            check_cpuid_delivery(&cpuid, &exits).unwrap();
+            check_cpuid_delivery(&cpuid, &exits, false).unwrap();
             let cpuid_topology =
                 CpuidTopology::new(&topology).with_listed_extended_topology(&config);
             Self {
@@ -1610,7 +1635,7 @@ mod tests {
             .copied()
             .filter(|&leaf| leaf != 0x4000_0003)
             .collect();
-        let error = check_cpuid_delivery(&partition.cpuid, &without).unwrap_err();
+        let error = check_cpuid_delivery(&partition.cpuid, &without, false).unwrap_err();
         assert_eq!(error.code, TimeAbiCode::IdentityRouting);
         assert!(error.message.contains("0x40000003"), "{error}");
         // A leaf outside the hypervisor range reaches the guest through
@@ -1621,7 +1646,42 @@ mod tests {
             .copied()
             .filter(|leaf| HYPERVISOR_CPUID_RANGE.contains(leaf))
             .collect();
-        check_cpuid_delivery(&partition.config, &only_identity).unwrap();
+        check_cpuid_delivery(&partition.config, &only_identity, false).unwrap();
+    }
+
+    /// With synthetic processor features, WHP answers the hypervisor range
+    /// with Hyper-V leaves of its own, so a reference-time partition's
+    /// explicit zero leaves exit too, and OpenVMM answers them from the
+    /// effective CPUID.
+    #[test]
+    fn reference_time_partitions_exit_on_every_hypervisor_leaf() {
+        let topology = test_cpuid::topology(VP_COUNT, X2ApicState::Supported);
+        let effective = virt::cpu_profile::cpuid::effective_cpuid(
+            cpu_profile::pinned(test_cpuid::PROFILES[0]).unwrap(),
+            &topology,
+            &virt::time_abi::reftime::hypervisor_cpuid_leaves(VP_COUNT),
+        )
+        .unwrap();
+        let config = virt::cpu_profile::cpuid::backend_cpuid(&effective);
+        let hypervisor: Vec<u32> = config
+            .leaves()
+            .iter()
+            .map(|leaf| leaf.function)
+            .filter(|function| HYPERVISOR_CPUID_RANGE.contains(function))
+            .collect();
+        assert!(hypervisor.contains(&0x4000_0006), "{hypervisor:#x?}");
+        assert!(hypervisor.contains(&0x4000_0081), "{hypervisor:#x?}");
+
+        let exits = cpuid_exits(&config, true);
+        for function in &hypervisor {
+            assert!(exits.binary_search(function).is_ok(), "{function:#x}");
+        }
+        check_cpuid_delivery(&config, &exits, true).unwrap();
+        // The raw-TSC mode's exits, without the explicit zero leaves, would
+        // leave them to WHP.
+        let error = check_cpuid_delivery(&config, &cpuid_exits(&config, false), true).unwrap_err();
+        assert_eq!(error.code, TimeAbiCode::IdentityRouting);
+        assert!(error.message.contains("0x40000006"), "{error}");
     }
 
     #[test]

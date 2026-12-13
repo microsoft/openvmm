@@ -18,6 +18,8 @@ mod memory;
 mod native_cpuid;
 #[cfg(guest_arch = "x86_64")]
 mod profile_features;
+#[cfg(guest_arch = "x86_64")]
+mod reftime;
 mod regs;
 mod synic;
 #[cfg(guest_arch = "x86_64")]
@@ -148,9 +150,14 @@ struct WhpPartitionInner {
     /// The CPU profile state, for a partition built with one.
     #[cfg(guest_arch = "x86_64")]
     cpu_profile: Option<cpu_profile::WhpCpuProfile>,
-    /// The NVX time ABI state, for a partition built with it.
+    /// The NVX time ABI state, for a partition built with it in its raw-TSC
+    /// mode.
     #[cfg(guest_arch = "x86_64")]
     time_abi: Option<time_abi::WhpTimeAbi>,
+    /// Whether the partition was built with the time ABI in its
+    /// reference-time mode, which needs no state of its own.
+    #[cfg(guest_arch = "x86_64")]
+    reference_time: bool,
     vtl0_alias_map_offset: Option<u64>,
     monitor_page: MonitorPage,
     hvstate: Hv1State,
@@ -691,6 +698,13 @@ impl virt::Partition for WhpPartition {
     }
 
     #[cfg(guest_arch = "x86_64")]
+    fn reference_time(&self) -> Option<&dyn virt::time_abi::reftime::ReferenceTimeBackend> {
+        self.inner
+            .reference_time
+            .then_some(&*self.inner as &dyn virt::time_abi::reftime::ReferenceTimeBackend)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
     fn cpu_profile(&self) -> Option<&dyn virt::cpu_profile::CpuProfileBackend> {
         self.inner.cpu_profile.as_ref().map(|_| &*self.inner as _)
     }
@@ -1054,7 +1068,13 @@ impl virt::Hypervisor for Whp {
                 )?;
             }
             Some(virt::time_abi::TimeAbiConfig::ReferenceTime) => {
-                return Err(time_abi::reference_time_unsupported().into());
+                reftime::validate_partition(
+                    isolation,
+                    config.hv_config.as_ref(),
+                    nested_virt,
+                    user_mode_apic,
+                    offload_enlightenments,
+                )?;
             }
             None => {}
         }
@@ -1441,9 +1461,10 @@ impl WhpPartitionInner {
                 let mut lookup =
                     |function, index| cpuid.result(function, index, &vtl0.cpuid(function, index));
                 let caps = if time_abi.is_some() {
-                    // The time ABI identity must not make the partition look like
-                    // an hv1 or KVM-clock guest, so its capabilities ignore the
-                    // hypervisor range.
+                    // The raw-TSC mode's identity must not make the partition
+                    // look like an hv1 or KVM-clock guest, so its capabilities
+                    // ignore the hypervisor range. A reference-time partition
+                    // is hv1.
                     virt::x86::X86PartitionCapabilities::from_cpuid(
                         proto_config.processor_topology,
                         &mut virt::time_abi::identity::capabilities_cpuid(&mut lookup),
@@ -1539,6 +1560,11 @@ impl WhpPartitionInner {
             cpu_profile,
             #[cfg(guest_arch = "x86_64")]
             time_abi,
+            #[cfg(guest_arch = "x86_64")]
+            reference_time: matches!(
+                proto_config.time_abi,
+                Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
+            ),
             vtl0_alias_map_offset,
             monitor_page: MonitorPage::new(),
             hvstate,
@@ -1702,6 +1728,11 @@ impl VtlPartition {
             .for_op("set processor count")?;
 
         #[cfg(guest_arch = "x86_64")]
+        let reference_time = matches!(
+            config.time_abi,
+            Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
+        );
+        #[cfg(guest_arch = "x86_64")]
         let cpu_profile = config
             .cpu_profile
             .as_ref()
@@ -1710,17 +1741,21 @@ impl VtlPartition {
                     cpu_profile,
                     &mut whp_config,
                     &mut extended_exits,
+                    reference_time,
                 )
             })
             .transpose()?;
         #[cfg(guest_arch = "x86_64")]
-        let time_abi = config
-            .time_abi
-            .as_ref()
-            .map(|time_abi| {
-                time_abi::WhpTimeAbi::configure(time_abi, &mut whp_config, &mut extended_exits)
-            })
-            .transpose()?;
+        let time_abi = match &config.time_abi {
+            Some(virt::time_abi::TimeAbiConfig::RawTsc { msrs }) => Some(
+                time_abi::WhpTimeAbi::configure(msrs, &mut whp_config, &mut extended_exits)?,
+            ),
+            Some(virt::time_abi::TimeAbiConfig::ReferenceTime) => {
+                reftime::configure(&mut whp_config, &mut extended_exits)?;
+                None
+            }
+            None => None,
+        };
 
         #[cfg(guest_arch = "x86_64")]
         {
@@ -1921,6 +1956,14 @@ impl VtlPartition {
 
                     features
                 };
+                // A reference-time partition has exactly the features of its
+                // profile's privileges.
+                #[cfg(guest_arch = "x86_64")]
+                let synth_features = if reference_time {
+                    reftime::synthetic_features(supported_synth_features)?
+                } else {
+                    synth_features
+                };
 
                 whp_config
                     .set_property(whp::PartitionProperty::SyntheticProcessorFeatures(
@@ -1945,6 +1988,15 @@ impl VtlPartition {
                     );
                 }
             } else {
+                // Without the hypervisor's enlightenments, OpenVMM would emulate
+                // the interface, the reference counter included.
+                #[cfg(guest_arch = "x86_64")]
+                if reference_time {
+                    return Err(reftime::unsupported(
+                        "WHP does not offer the hypervisor's Hyper-V enlightenments",
+                    )
+                    .into());
+                }
                 with_overlays = hv_config.vtl2.is_none();
             }
 
