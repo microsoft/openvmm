@@ -691,7 +691,10 @@ be `E_PORT_FORWARD_BIND`, the code of a port forward whose host socket OpenVMM
 cannot bind, as at a restore that installs a new network policy. For host
 qualification, `--x-time-abi-verify` builds the partition, runs these checks
 without starting the guest, prints one `NVX-TIME-ABI-VERIFY:` line, and exits
-with status 0 or 1.
+with status 0 or 1. A microVM in the time ABI's experimental reference-time
+mode (`--x-time-abi-reftime`), whose guest keeps time with the hypervisor's
+Hyper-V reference TSC page, cannot capture or restore a snapshot yet
+(`E_REFTIME_UNSUPPORTED`).
 
 ## Device configuration on restore
 

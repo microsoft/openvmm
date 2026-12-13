@@ -811,13 +811,15 @@ impl<'a> MicrovmConfigBuilder<'a> {
                 cpu_profile,
                 generation,
                 hooks,
+                reference_time: opt.microvm.x_time_abi_reftime,
             });
         } else {
             anyhow::ensure!(
                 opt.microvm.cpu_profile.is_none()
                     && opt.microvm.x_time_abi_test_hook.is_empty()
-                    && !opt.microvm.x_time_abi_verify,
-                "--cpu-profile, --x-time-abi-test-hook, and --x-time-abi-verify require the microVM machine profile"
+                    && !opt.microvm.x_time_abi_verify
+                    && !opt.microvm.x_time_abi_reftime,
+                "--cpu-profile, --x-time-abi-test-hook, --x-time-abi-verify, and --x-time-abi-reftime require the microVM machine profile"
             );
         }
 

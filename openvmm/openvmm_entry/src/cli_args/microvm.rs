@@ -631,6 +631,16 @@ pub struct MicrovmCli {
         conflicts_with_all = ["restore_snapshot", "snapshot_destination"]
     )]
     pub x_time_abi_verify: bool,
+
+    /// run the microVM in the time ABI's reference-time mode, on the Hyper-V
+    /// reference TSC page (experimental; no time samples, snapshot capture,
+    /// restore, or time ABI verification)
+    #[clap(
+        long = "x-time-abi-reftime",
+        hide = true,
+        conflicts_with_all = ["restore_snapshot", "snapshot_destination", "x_time_abi_verify"]
+    )]
+    pub x_time_abi_reftime: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1617,6 +1627,26 @@ mod tests {
         ] {
             let options = Options::try_parse_from(args).unwrap();
             assert!(options.validate_microvm_options().is_err());
+        }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    #[test]
+    fn test_microvm_reference_time_takes_no_snapshot_or_verification() {
+        let parse = |extra: &[&str]| {
+            Options::try_parse_from(
+                ["openvmm", "--machine", "microvm", "--x-time-abi-reftime"]
+                    .iter()
+                    .chain(extra),
+            )
+        };
+        assert!(parse(&[]).unwrap().microvm.x_time_abi_reftime);
+        for extra in [
+            &["--snapshot-destination", "snapshot"][..],
+            &["--restore-snapshot", "snapshot"],
+            &["--x-time-abi-verify"],
+        ] {
+            assert!(parse(extra).is_err(), "{extra:?}");
         }
     }
 

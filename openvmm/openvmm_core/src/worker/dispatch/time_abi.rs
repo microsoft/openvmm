@@ -5,7 +5,10 @@
 //! configuration, the backend preflight and rate policy, the `time-abi` state
 //! unit, the guest TSC's offset from the host TSC, which the VM measures at
 //! every start, the source of the host fields of time samples, the capture
-//! records, and the restore clock.
+//! records, and the restore clock. These belong to the raw-TSC mode; a microVM
+//! in the experimental reference-time mode only runs the mode's preflight
+//! ([`reference_time_preflight`]), publishes no time samples, and can neither
+//! capture nor restore a snapshot.
 
 #![cfg(guest_arch = "x86_64")]
 
@@ -54,6 +57,7 @@ use virt::time_abi::publish::HostClockPublisher;
 use virt::time_abi::publish::NativeRateBasis;
 use virt::time_abi::publish::PublishedSample;
 use virt::time_abi::publish::SampleRates;
+use virt::time_abi::reftime::ReferenceTimeBackend;
 use virt::time_abi::tsc::GuestTscOffset;
 use vm_resource::PlatformResource;
 use vm_resource::ResolveResource;
@@ -105,12 +109,21 @@ fn record_offset(clock: &TimeAbiClock, measure: &MeasureOffset) -> Result<(), Ti
 
 /// The time ABI of a new partition, set up before the partition is created.
 pub(super) struct PartitionTimeAbi {
-    /// The identity MSR handler.
-    pub msrs: Arc<TimeAbiMsrs>,
+    /// The time ABI's mode.
+    pub mode: PartitionTimeMode,
     /// The CPU profile.
     pub profile: PartitionProfile,
     /// The effective CPUID of the partition.
     pub effective_cpuid: Arc<EffectiveCpuid>,
+}
+
+/// The mode of the time ABI of a new partition.
+pub(super) enum PartitionTimeMode {
+    /// The raw-TSC mode, with its identity MSR handler.
+    RawTsc(Arc<TimeAbiMsrs>),
+    /// The reference-time mode, an experimental opt-in
+    /// ([`TimeAbiParameters::reference_time`](openvmm_defs::time_abi::TimeAbiParameters::reference_time)).
+    ReferenceTime,
 }
 
 /// Returns the identity MSR handler and the time ABI configuration of a new
@@ -119,6 +132,65 @@ pub(super) fn partition_config() -> (Arc<TimeAbiMsrs>, TimeAbiConfig) {
     let msrs = Arc::new(TimeAbiMsrs::new());
     let config = TimeAbiConfig::RawTsc { msrs: msrs.clone() };
     (msrs, config)
+}
+
+/// Returns the mode, the time ABI configuration, and the hypervisor CPUID
+/// leaves of a new partition of `vp_count` VPs, in the reference-time mode if
+/// `reference_time`, and otherwise in the raw-TSC mode.
+pub(super) fn partition_mode(
+    reference_time: bool,
+    vp_count: u32,
+) -> (PartitionTimeMode, TimeAbiConfig, Vec<virt::CpuidLeaf>) {
+    if reference_time {
+        (
+            PartitionTimeMode::ReferenceTime,
+            TimeAbiConfig::ReferenceTime,
+            virt::time_abi::reftime::hypervisor_cpuid_leaves(vp_count),
+        )
+    } else {
+        let (msrs, config) = partition_config();
+        (
+            PartitionTimeMode::RawTsc(msrs),
+            config,
+            virt::time_abi::identity::hypervisor_cpuid_leaves(vp_count),
+        )
+    }
+}
+
+/// Checks a new partition in the reference-time mode, whose reference-time
+/// primitives are `backend`, before any VP runs: the mode cannot restore a
+/// snapshot yet, so a restore (`restoring`) fails with
+/// `E_REFTIME_UNSUPPORTED`, as does a backend without the mode; then the
+/// backend's preflight runs.
+pub(super) fn reference_time_preflight(
+    backend: Option<&dyn ReferenceTimeBackend>,
+    hypervisor: &str,
+    restoring: bool,
+) -> Result<(), TimeAbiError> {
+    if restoring {
+        return Err(TimeAbiError::new(
+            TimeAbiCode::ReftimeUnsupported,
+            "the reference-time mode cannot restore a snapshot yet",
+        ));
+    }
+    let backend = backend.ok_or_else(|| {
+        TimeAbiError::new(
+            TimeAbiCode::ReftimeUnsupported,
+            format!("the {hypervisor} backend does not implement the reference-time mode"),
+        )
+    })?;
+    backend.preflight()?;
+    tracing::info!(hypervisor, "time ABI reference-time preflight passed");
+    Ok(())
+}
+
+/// Returns the failure of a snapshot capture in the reference-time mode,
+/// which cannot capture one yet (`E_REFTIME_UNSUPPORTED`).
+pub(super) fn reference_time_capture_unsupported() -> TimeAbiError {
+    TimeAbiError::new(
+        TimeAbiCode::ReftimeUnsupported,
+        "the reference-time mode cannot capture a snapshot yet",
+    )
 }
 
 /// Returns the partition's time ABI backend (`E_TSC_SYNC_UNSUPPORTED` if the
@@ -630,6 +702,34 @@ impl ResolveResource<TimeSampleSourceKind, PlatformResource> for TimeSampleSourc
     }
 }
 
+/// The time sample source of the reference-time mode, which publishes no
+/// samples yet: the mode's guest keeps time with the reference TSC page, and
+/// its samples come with capture and restore.
+struct NoTimeSamples;
+
+impl TimeSampleSource for NoTimeSamples {
+    fn sample(&self) -> Option<HostTimeFields> {
+        None
+    }
+}
+
+/// Resolves the platform's time sample source to [`NoTimeSamples`], for a
+/// microVM in the reference-time mode.
+pub(super) struct NoTimeSamplesResolver;
+
+impl ResolveResource<TimeSampleSourceKind, PlatformResource> for NoTimeSamplesResolver {
+    type Output = ResolvedTimeSampleSource;
+    type Error = std::convert::Infallible;
+
+    fn resolve(
+        &self,
+        _resource: PlatformResource,
+        _input: (),
+    ) -> Result<Self::Output, Self::Error> {
+        Ok(ResolvedTimeSampleSource(Arc::new(NoTimeSamples)))
+    }
+}
+
 /// Measures the guest TSC's offset from the host TSC.
 pub(super) type MeasureOffset = Box<dyn Fn() -> Result<GuestTscOffset, TimeAbiError> + Send>;
 
@@ -746,6 +846,72 @@ mod tests {
         });
         assert!(record_offset(&clock, &failing).is_err());
         assert_eq!(clock.sample(), None);
+    }
+
+    /// A reference-time partition takes the mode's identity leaves and serves
+    /// no identity MSR; a raw-TSC one keeps its identity leaves and MSRs.
+    #[test]
+    fn the_mode_decides_the_partition_configuration() {
+        let keyed = |leaves: &[virt::CpuidLeaf]| -> Vec<_> {
+            leaves
+                .iter()
+                .map(|leaf| (leaf.function, leaf.index, leaf.result, leaf.mask))
+                .collect()
+        };
+        let (mode, config, leaves) = partition_mode(true, 4);
+        assert!(matches!(mode, PartitionTimeMode::ReferenceTime));
+        assert!(matches!(config, TimeAbiConfig::ReferenceTime));
+        assert_eq!(
+            keyed(&leaves),
+            keyed(&virt::time_abi::reftime::hypervisor_cpuid_leaves(4))
+        );
+
+        let (mode, config, leaves) = partition_mode(false, 4);
+        let (PartitionTimeMode::RawTsc(msrs), TimeAbiConfig::RawTsc { msrs: configured }) =
+            (&mode, &config)
+        else {
+            panic!("a raw-TSC partition")
+        };
+        assert!(Arc::ptr_eq(msrs, configured));
+        assert_eq!(
+            keyed(&leaves),
+            keyed(&virt::time_abi::identity::hypervisor_cpuid_leaves(4))
+        );
+    }
+
+    /// A reference-time backend whose preflight fails with `failure`, if any.
+    struct ReferenceTimeStub(Option<TimeAbiCode>);
+
+    impl ReferenceTimeBackend for ReferenceTimeStub {
+        fn preflight(&self) -> Result<(), TimeAbiError> {
+            self.0.map_or(Ok(()), |code| {
+                Err(TimeAbiError::new(code, "intentional preflight failure"))
+            })
+        }
+    }
+
+    #[test]
+    fn reference_time_preflight_refuses_restores_and_other_backends() {
+        let passing = ReferenceTimeStub(None);
+        reference_time_preflight(Some(&passing), "kvm", false).unwrap();
+        // A restore fails before the backend's preflight.
+        let failing = ReferenceTimeStub(Some(TimeAbiCode::ReftimeClockUnstable));
+        let error = reference_time_preflight(Some(&failing), "kvm", true).unwrap_err();
+        assert_eq!(error.code, TimeAbiCode::ReftimeUnsupported);
+        assert!(error.message.contains("restore"), "{}", error.message);
+        let error = reference_time_preflight(None, "kvm", false).unwrap_err();
+        assert_eq!(error.code, TimeAbiCode::ReftimeUnsupported);
+        assert!(error.message.contains("kvm backend"), "{}", error.message);
+        let error = reference_time_preflight(Some(&failing), "kvm", false).unwrap_err();
+        assert_eq!(error.code, TimeAbiCode::ReftimeClockUnstable);
+    }
+
+    #[test]
+    fn reference_time_microvms_publish_no_time_samples() {
+        let ResolvedTimeSampleSource(source) = NoTimeSamplesResolver
+            .resolve(PlatformResource, ())
+            .unwrap_or_else(|never| match never {});
+        assert_eq!(source.sample(), None);
     }
 
     #[test]

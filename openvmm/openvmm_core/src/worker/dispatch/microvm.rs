@@ -432,9 +432,13 @@ impl LoadedVm {
     }
 
     /// Takes the time ABI records of a capture: checks the LAPIC timers, then
-    /// takes the capture anchor and records.
+    /// takes the capture anchor and records. The reference-time mode cannot
+    /// capture a snapshot yet.
     #[cfg(guest_arch = "x86_64")]
     async fn capture_time_abi(&mut self) -> anyhow::Result<openvmm_defs::time_abi::TimeCapture> {
+        if self.inner.reference_time {
+            return Err(super::time_abi::reference_time_capture_unsupported().into());
+        }
         let state = self
             .inner
             .time_abi
@@ -801,6 +805,18 @@ pub(super) fn uses_lazy_memory_registration(
         && !has_vpci_resources
         && !prefetch_memory
         && matches!(guest_ram, Some(GuestRamSource::MapPrivate(_)))
+}
+
+/// Returns whether `cfg` is a microVM in the time ABI's reference-time mode,
+/// whose partition gets the Hyper-V guest interface.
+pub(super) fn uses_reference_time(cfg: &Manifest) -> bool {
+    cfg!(guest_arch = "x86_64")
+        && cfg.machine_profile == MachineProfile::Microvm
+        && cfg
+            .microvm
+            .time_abi
+            .as_ref()
+            .is_some_and(|parameters| parameters.reference_time)
 }
 
 /// Returns the number of virtio-mmio slots that the memory layout allocates.

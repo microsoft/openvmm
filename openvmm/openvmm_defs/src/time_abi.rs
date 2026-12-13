@@ -263,6 +263,12 @@ pub struct TimeAbiParameters {
     pub generation: u32,
     /// The active test hooks.
     pub hooks: TimeAbiTestHooks,
+    /// Whether the microVM runs in the time ABI's reference-time mode, an
+    /// experimental opt-in: its partition has the Hyper-V guest interface
+    /// with the mode's partition profile, and the guest keeps time with the
+    /// Hyper-V reference TSC page. Such a microVM publishes no time samples
+    /// and can neither capture nor restore a snapshot yet.
+    pub reference_time: bool,
 }
 
 #[cfg(test)]

@@ -963,9 +963,14 @@ struct LoadedVmInner {
     partition: Arc<dyn HvlitePartition>,
     chipset_devices: ChipsetDevices,
     _vmtime: SpawnedUnit<VmTimeKeeper>,
-    /// The time ABI state, when the partition uses the time ABI.
+    /// The time ABI state, when the partition uses the time ABI in its
+    /// raw-TSC mode.
     #[cfg(guest_arch = "x86_64")]
     time_abi: Option<time_abi::TimeAbiState>,
+    /// Whether the partition uses the time ABI in its reference-time mode,
+    /// which keeps no state in the worker yet.
+    #[cfg(guest_arch = "x86_64")]
+    reference_time: bool,
     memory_manager: GuestMemoryManager,
     gm: GuestMemory,
     vtl0_hvsock_relay: Option<HvsockRelay>,
@@ -1273,6 +1278,13 @@ impl InitializedVm {
                     igvm_file.as_ref(),
                 )?,
             })
+        } else if microvm::uses_reference_time(&cfg) {
+            // The time ABI's reference-time mode gives a microVM the Hyper-V
+            // guest interface, which the mode's partition profile restricts.
+            Some(virt::HvConfig {
+                allow_device_assignment: false,
+                vtl2: None,
+            })
         } else {
             None
         };
@@ -1360,23 +1372,24 @@ impl InitializedVm {
                     cfg.microvm.restored_host_profile.as_ref(),
                     &parameters.hooks,
                 )?;
+                let (mode, time_abi_config, hypervisor_leaves) = time_abi::partition_mode(
+                    parameters.reference_time,
+                    processor_topology.vp_count(),
+                );
                 let effective_cpuid = Arc::new(virt::cpu_profile::cpuid::effective_cpuid(
                     &profile,
                     &processor_topology,
-                    &virt::time_abi::identity::hypervisor_cpuid_leaves(
-                        processor_topology.vp_count(),
-                    ),
+                    &hypervisor_leaves,
                 )?);
-                let (msrs, config) = time_abi::partition_config();
                 let cpu_profile_config =
                     cpu_profile::cpu_profile_config(&profile, &effective_cpuid);
                 (
                     Some(time_abi::PartitionTimeAbi {
-                        msrs,
+                        mode,
                         profile,
                         effective_cpuid,
                     }),
-                    Some(config),
+                    Some(time_abi_config),
                     Some(cpu_profile_config),
                 )
             }
@@ -2081,9 +2094,39 @@ impl InitializedVm {
             .unwrap();
 
         #[cfg(guest_arch = "x86_64")]
+        let reference_time = matches!(
+            time_abi_partition,
+            Some(time_abi::PartitionTimeAbi {
+                mode: time_abi::PartitionTimeMode::ReferenceTime,
+                ..
+            })
+        );
+        #[cfg(guest_arch = "x86_64")]
         let time_abi_state = match time_abi_partition {
             Some(time_abi::PartitionTimeAbi {
-                msrs,
+                mode: time_abi::PartitionTimeMode::ReferenceTime,
+                profile,
+                effective_cpuid,
+            }) => {
+                let hypervisor = &cfg.microvm.hypervisor_id;
+                let restoring = saved_state.is_some() || snapshot_restore.time_abi.is_some();
+                cpu_profile::check_cpu_profile(
+                    partition.as_ref(),
+                    hypervisor,
+                    &profile,
+                    &effective_cpuid,
+                    None,
+                )?;
+                time_abi::reference_time_preflight(
+                    partition.reference_time(),
+                    hypervisor,
+                    restoring,
+                )?;
+                resolver.add_resolver(time_abi::NoTimeSamplesResolver);
+                None
+            }
+            Some(time_abi::PartitionTimeAbi {
+                mode: time_abi::PartitionTimeMode::RawTsc(msrs),
                 profile,
                 effective_cpuid,
             }) => {
@@ -3646,6 +3689,8 @@ impl InitializedVm {
                 _vmtime: vmtime,
                 #[cfg(guest_arch = "x86_64")]
                 time_abi: time_abi_state,
+                #[cfg(guest_arch = "x86_64")]
+                reference_time,
                 memory_manager,
                 gm,
                 vtl0_hvsock_relay,
