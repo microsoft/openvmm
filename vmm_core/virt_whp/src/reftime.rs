@@ -27,6 +27,14 @@
 //!   and every MSR from `0x40000000` to `0x400001ff` that reaches OpenVMM so,
 //!   raise #GP ([`serve_msr`]), and the MSRs that the CPU profile pins are
 //!   served as in the raw-TSC mode ([`crate::time_abi`]).
+//! - **Capture and restore.** The partition unit's freeze of partition time
+//!   stops reference time, the TSCs, and the LAPIC timers at once, so it is
+//!   the capture anchor: the backend dates each freeze that the partition
+//!   unit makes. A restore sets the saved state while time stays frozen,
+//!   including the page's sequence number, register `0x501A`, which it
+//!   writes before reference time, so that the hypervisor's next update of
+//!   the page moves the sequence number past the saved one, and the thaw
+//!   restarts them all from the anchor.
 //!
 //! A guest probe verified the hypervisor's side of these semantics, with the
 //! same synthetic processor features, on Windows 11 with a Core i9-12900H:
@@ -50,7 +58,13 @@ use virt::time_abi::TimeAbiCode;
 use virt::time_abi::TimeAbiError;
 use virt::time_abi::msr::IDENTITY_MSR_RANGE;
 use virt::time_abi::reftime;
+use virt::time_abi::reftime::ReferenceTimeAnchor;
 use virt::time_abi::reftime::ReferenceTimeBackend;
+use virt::time_abi::reftime::ReferenceTimeBasis;
+use virt::time_abi::reftime::ReferenceTimeReading;
+use virt::time_abi::reftime::ReferenceTimeResumed;
+use virt::time_abi::reftime::ResumeFrom;
+use virt::time_abi::reftime::set_error;
 use whp::abi::WHV_EXTENDED_VM_EXITS;
 use whp::abi::WHV_SYNTHETIC_PROCESSOR_FEATURES;
 use whp::abi::WHV_X64_MSR_EXIT_BITMAP;
@@ -228,8 +242,91 @@ impl ReferenceTimeBackend for WhpPartitionInner {
         check_sentinels(|function| vp0.result(function, 0, || native.get(function, 0)))
     }
 
+    /// The anchor is the partition unit's freeze of partition time, which
+    /// holds `R_c` and every TSC.
+    fn capture_anchor(&self) -> Result<ReferenceTimeAnchor, TimeAbiError> {
+        let bracket = self.freeze_date.get()?;
+        let reference_time = self.partition_reference_time()?;
+        let tsc = self.vp0_tsc()?;
+        let (host, pairing_ns) = bracket.midpoint();
+        Ok(ReferenceTimeAnchor {
+            reading: ReferenceTimeReading {
+                reference_time,
+                host,
+                pairing_ns: pairing_ns + reftime::REFERENCE_TIME_UNIT_NS,
+            },
+            tsc,
+            tsc_hz: self.reference_tsc_hz()?,
+        })
+    }
+
+    /// Thaws partition time, whose restore or freeze holds `R_c` and every
+    /// TSC as of the capture anchor.
+    fn resume_time(&self, from: &ResumeFrom) -> Result<ReferenceTimeResumed, TimeAbiError> {
+        if from.tsc_rate_offset_ppm != 0 {
+            return Err(TimeAbiError::new(
+                TimeAbiCode::TestHook,
+                "WHP cannot run the guest TSC at another rate than the hypervisor's",
+            ));
+        }
+        let frozen = self.partition_reference_time()?;
+        if frozen != from.reference_time {
+            return Err(set_error(format!(
+                "frozen reference time is {frozen}, not the capture anchor's {}",
+                from.reference_time
+            )));
+        }
+        self.freeze_date.thawed();
+        let bracket = self.vtl0.thaw_time_dated()?;
+        let tsc = self.vp0_tsc()?;
+        let (host, pairing_ns) = bracket.midpoint();
+        Ok(ReferenceTimeResumed {
+            host,
+            pairing_ns,
+            tsc,
+            tsc_hz: self.reference_tsc_hz()?,
+        })
+    }
+
+    fn read_reference_time(&self) -> Result<ReferenceTimeReading, TimeAbiError> {
+        reftime::tightest_reading(|| self.partition_reference_time())
+    }
+
+    fn reference_basis(&self) -> Result<ReferenceTimeBasis, TimeAbiError> {
+        Ok(ReferenceTimeBasis::Hypervisor {
+            tsc_hz: self.reference_tsc_hz()?,
+        })
+    }
+
     fn freezes_time(&self) -> bool {
         true
+    }
+}
+
+impl WhpPartitionInner {
+    /// Reads VTL0's partition reference time (`E_REFTIME_SET`).
+    fn partition_reference_time(&self) -> Result<u64, TimeAbiError> {
+        self.vtl0
+            .whp
+            .reference_time()
+            .map_err(|err| set_error(format!("cannot read the partition's reference time: {err}")))
+    }
+
+    /// Reads VP 0's TSC (`E_REFTIME_SET`).
+    fn vp0_tsc(&self) -> Result<u64, TimeAbiError> {
+        self.vtl0
+            .whp
+            .vp(VpIndex::BSP.index())
+            .get_register(whp::Register64::Tsc)
+            .map_err(|err| set_error(format!("cannot read the TSC of VP 0: {err}")))
+    }
+
+    /// Returns the guest TSC rate, the hypervisor's (`E_REFTIME_SET`).
+    fn reference_tsc_hz(&self) -> Result<u64, TimeAbiError> {
+        self.caps
+            .clock_frequencies
+            .map(|rates| rates.tsc_hz)
+            .ok_or_else(|| set_error("the partition reports no TSC rate"))
     }
 }
 

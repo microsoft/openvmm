@@ -155,9 +155,14 @@ struct WhpPartitionInner {
     #[cfg(guest_arch = "x86_64")]
     time_abi: Option<time_abi::WhpTimeAbi>,
     /// Whether the partition was built with the time ABI in its
-    /// reference-time mode, which needs no state of its own.
+    /// reference-time mode.
     #[cfg(guest_arch = "x86_64")]
     reference_time: bool,
+    /// The partition unit's freeze of VTL0's time that holds, dated, which
+    /// anchors a capture in the reference-time mode.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    freeze_date: virt::time_abi::reftime::FreezeDate,
     vtl0_alias_map_offset: Option<u64>,
     monitor_page: MonitorPage,
     hvstate: Hv1State,
@@ -599,6 +604,10 @@ impl virt::ResetPartition for WhpPartition {
     type Error = Error;
 
     fn reset(&self) -> Result<(), Error> {
+        // A reset freezes time without the partition unit, so no capture
+        // can anchor on an earlier freeze.
+        #[cfg(guest_arch = "x86_64")]
+        self.inner.freeze_date.thawed();
         self.inner.vtl0.reset()?;
         self.validate_is_reset(Vtl::Vtl0);
 
@@ -620,12 +629,24 @@ impl virt::ResetPartition for WhpPartition {
 
 impl virt::PartitionTimeControl for WhpPartition {
     fn freeze_time(&self) {
-        for (_, vtlp) in self.inner.vtlps() {
+        for (vtl, vtlp) in self.inner.vtlps() {
+            // The freeze of a reference-time partition anchors a capture
+            // that follows it.
+            #[cfg(guest_arch = "x86_64")]
+            if self.inner.reference_time && vtl == Vtl::Vtl0 {
+                if let Some(bracket) = vtlp.freeze_time_dated() {
+                    self.inner.freeze_date.froze(bracket);
+                }
+                continue;
+            }
+            let _ = vtl;
             vtlp.set_time_frozen(true);
         }
     }
 
     fn thaw_time(&self) {
+        #[cfg(guest_arch = "x86_64")]
+        self.inner.freeze_date.thawed();
         for (_, vtlp) in self.inner.vtlps() {
             vtlp.set_time_frozen(false);
         }
@@ -1485,6 +1506,12 @@ impl WhpPartitionInner {
                     },
                 });
                 caps.can_freeze_time = true;
+                // A reference-time restore writes the page's sequence number
+                // back.
+                caps.hv1_reference_tsc_sequence = matches!(
+                    proto_config.time_abi,
+                    Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
+                );
                 caps.tsc_deadline &= matches!(vtl0.lapic, LocalApicKind::Offloaded);
                 // The hypervisor leaves a guest's accesses of AMD's OSVW MSRs to
                 // the VMM, which reads them as 0 and refuses writes, so the VP
@@ -1565,6 +1592,8 @@ impl WhpPartitionInner {
                 proto_config.time_abi,
                 Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
             ),
+            #[cfg(guest_arch = "x86_64")]
+            freeze_date: Default::default(),
             vtl0_alias_map_offset,
             monitor_page: MonitorPage::new(),
             hvstate,
@@ -2130,6 +2159,45 @@ impl VtlPartition {
             }
             *time_frozen = frozen;
         }
+    }
+
+    /// Freezes partition time, as [`Self::set_time_frozen`] does, and returns
+    /// the host clock reads around the call that froze it, unless it was
+    /// frozen already.
+    #[cfg(guest_arch = "x86_64")]
+    fn freeze_time_dated(
+        &self,
+    ) -> Option<Result<virt::time_abi::reftime::HostBracket, virt::time_abi::TimeAbiError>> {
+        let mut time_frozen = self.time_frozen.lock();
+        if *time_frozen {
+            return None;
+        }
+        let (result, bracket) =
+            virt::time_abi::reftime::HostBracket::around(|| self.whp.suspend_time());
+        result
+            .for_op("suspend partition time")
+            .expect("failed to freeze WHP partition time");
+        *time_frozen = true;
+        Some(bracket)
+    }
+
+    /// Thaws frozen partition time, and returns the host clock reads around
+    /// the call that thawed it (`E_REFTIME_SET` if time runs, or the thaw
+    /// fails, which leaves it frozen).
+    #[cfg(guest_arch = "x86_64")]
+    fn thaw_time_dated(
+        &self,
+    ) -> Result<virt::time_abi::reftime::HostBracket, virt::time_abi::TimeAbiError> {
+        use virt::time_abi::reftime::set_error;
+        let mut time_frozen = self.time_frozen.lock();
+        if !*time_frozen {
+            return Err(set_error("partition time is not frozen"));
+        }
+        let (result, bracket) =
+            virt::time_abi::reftime::HostBracket::around(|| self.whp.resume_time());
+        result.map_err(|err| set_error(format!("cannot resume partition time: {err}")))?;
+        *time_frozen = false;
+        bracket
     }
 }
 
