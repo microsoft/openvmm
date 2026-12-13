@@ -433,9 +433,14 @@ struct MshvPartitionInner {
     #[cfg(guest_arch = "x86_64")]
     time_abi: Option<arch::time_abi::MshvTimeAbi>,
     /// Whether the partition was built with the time ABI in its
-    /// reference-time mode, which needs no state of its own.
+    /// reference-time mode.
     #[cfg(guest_arch = "x86_64")]
     reference_time: bool,
+    /// The partition unit's freeze of partition time that holds, dated,
+    /// which anchors a capture in the reference-time mode.
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    freeze_date: virt::time_abi::reftime::FreezeDate,
     /// aarch64 GIC MSI controller config, used to decode PCIe MSIs into SPI
     /// assertions via a v2m frame.
     #[cfg(guest_arch = "aarch64")]
@@ -524,12 +529,27 @@ impl GetReferenceTime for MshvPartitionInner {
 
 impl virt::PartitionTimeControl for MshvPartition {
     fn freeze_time(&self) {
+        // The freeze of a reference-time partition anchors a capture that
+        // follows it.
+        #[cfg(guest_arch = "x86_64")]
+        if self.inner.reference_time {
+            if let Some(bracket) = self
+                .inner
+                .freeze_time_dated()
+                .expect("failed to freeze partition time")
+            {
+                self.inner.freeze_date.froze(bracket);
+            }
+            return;
+        }
         self.inner
             .freeze_time()
             .expect("failed to freeze partition time");
     }
 
     fn thaw_time(&self) {
+        #[cfg(guest_arch = "x86_64")]
+        self.inner.freeze_date.thawed();
         self.inner
             .thaw_time()
             .expect("failed to thaw partition time");
@@ -573,11 +593,17 @@ impl virt::ResetPartition for MshvPartition {
                 time_abi: _,
             #[cfg(guest_arch = "x86_64")]
                 reference_time: _,
+            #[cfg(guest_arch = "x86_64")]
+            freeze_date,
             #[cfg(guest_arch = "aarch64")]
                 gic_msi: _,
         } = inner.as_ref();
 
         reset_with_scrub.store(false, Ordering::Release);
+        // A reset freezes time without the partition unit, so no capture can
+        // anchor on an earlier freeze.
+        #[cfg(guest_arch = "x86_64")]
+        freeze_date.thawed();
         let scrubbed = scrub_partition(vmfd).map_err(ErrorInner::ScrubPartition)?;
 
         #[cfg(guest_arch = "x86_64")]
@@ -637,6 +663,55 @@ impl MshvPartitionInner {
             *frozen = true;
         }
         Ok(())
+    }
+
+    /// Freezes partition time, as [`Self::freeze_time`] does, and returns the
+    /// host clock reads around the call that froze it, unless it was frozen
+    /// already.
+    #[cfg(guest_arch = "x86_64")]
+    fn freeze_time_dated(
+        &self,
+    ) -> Result<
+        Option<Result<virt::time_abi::reftime::HostBracket, virt::time_abi::TimeAbiError>>,
+        Error,
+    > {
+        let mut frozen = self.time_frozen.lock();
+        if *frozen {
+            return Ok(None);
+        }
+        let (result, bracket) = virt::time_abi::reftime::HostBracket::around(|| {
+            self.vmfd
+                .set_partition_property(HvPartitionPropertyCode::TimeFreeze.0, 1)
+        });
+        result.map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
+        *frozen = true;
+        Ok(Some(bracket))
+    }
+
+    /// Thaws frozen partition time, and returns the host clock reads around
+    /// the call that thawed it (`E_REFTIME_SET` if time runs, or the thaw
+    /// fails, which leaves it frozen).
+    #[cfg(guest_arch = "x86_64")]
+    fn thaw_time_dated(
+        &self,
+    ) -> Result<virt::time_abi::reftime::HostBracket, virt::time_abi::TimeAbiError> {
+        use virt::time_abi::reftime::set_error;
+        let mut frozen = self.time_frozen.lock();
+        if !*frozen {
+            return Err(set_error("partition time is not frozen"));
+        }
+        let (result, bracket) = virt::time_abi::reftime::HostBracket::around(|| {
+            self.vmfd
+                .set_partition_property(HvPartitionPropertyCode::TimeFreeze.0, 0)
+        });
+        result.map_err(|e| {
+            set_error(format!(
+                "cannot resume partition time: {}",
+                Error::from(ErrorInner::SetPartitionProperty(e.into()))
+            ))
+        })?;
+        *frozen = false;
+        bracket
     }
 
     /// Thaws partition time if it is frozen.

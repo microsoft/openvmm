@@ -255,6 +255,8 @@ impl MshvPartitionInner {
         caps.xsaves_state_bv_broken = true;
         // Ordinary state access does not freeze the partition clock.
         caps.can_freeze_time = false;
+        // A reference-time restore writes the page's sequence number back.
+        caps.hv1_reference_tsc_sequence = self.reference_time;
         if self.time_abi.is_some() && caps.hv1 {
             return Err(virt::time_abi::TimeAbiError::new(
                 virt::time_abi::TimeAbiCode::IdentityRouting,

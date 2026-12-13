@@ -724,6 +724,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             cpu_profile,
             time_abi,
             reference_time,
+            freeze_date: Default::default(),
         });
         inner.add_snp_vmsa_mapping()?;
 
