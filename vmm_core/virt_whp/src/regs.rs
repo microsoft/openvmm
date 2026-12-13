@@ -138,6 +138,9 @@ mod x86_64 {
                 HvX64RegisterName::GuestOsId => whp::abi::WHvRegisterGuestOsId,
                 HvX64RegisterName::Hypercall => whp::abi::WHvX64RegisterHypercall,
                 HvX64RegisterName::ReferenceTsc => whp::abi::WHvRegisterReferenceTsc,
+                HvX64RegisterName::ReferenceTscSequence => {
+                    whp::abi::WHvRegisterReferenceTscSequence
+                }
 
                 HvX64RegisterName::VpAssistPage => whp::abi::WHvRegisterVpAssistPage,
 

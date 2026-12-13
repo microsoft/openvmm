@@ -484,6 +484,33 @@ Only a damaged or crafted snapshot reaches any of them: a snapshot restores only
 on the backend and the CPU generation that captured it, and an AMD capture
 records no kind.
 
+## VM state elements
+
+The partition's own saved state, apart from its VPs', is a
+`virt.x86.VmSavedState` (`vmm_core/virt/src/x86/vm.rs`), whose elements follow
+the rules of [VP state elements](#vp-state-elements): the Hyper-V hypercall
+MSRs (field 1), reference time (field 2), and the reference TSC page MSR (field
+3), each where the partition models Hyper-V.
+
+Field 4, `reference_tsc_sequence`, holds the sequence number of the reference
+TSC page, which the hypervisor keeps, for a partition in the time ABI's
+reference-time mode on MSHV or WHP: the register `ReferenceTscSequence`,
+`0x0009001A` on MSHV and `0x501A` on WHP. A guest reads the page between two
+reads of the sequence number, and retries when they differ, so a capture that
+stops a VP between them needs a restore that leaves the page with another
+sequence number than the one that the VP read first. The hypervisor increments
+the sequence number when it updates the page, as it does when the restored
+partition's time first runs, so a restore sets the saved one before it sets
+reference time, and the update moves the sequence number past it. Without it,
+the new partition's page can reach the saved sequence number again, and the VP
+combines the page's contents from both sides of the capture. KVM keeps the page
+in guest RAM, which the snapshot holds, and increments the sequence number that
+it finds there when it rewrites the page, so a KVM partition has no such
+element. Only a snapshot of the reference-time mode holds it, and an OpenVMM
+without the mode refuses such a snapshot's time contract before it reads the
+saved state (see
+[The reference-time mode](../user_guide/openvmm/snapshots.md#the-reference-time-mode)).
+
 ## Extending the format
 
 The manifest, `SnapshotManifest`, shares its field numbers with upstream

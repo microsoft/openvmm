@@ -534,6 +534,7 @@ impl MshvPartitionInner {
                 self.isolation_type(),
                 true,
             ),
+            hv1_reference_tsc_sequence: false,
             clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: xsave_states,

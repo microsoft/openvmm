@@ -68,6 +68,12 @@ pub struct X86PartitionCapabilities {
     pub hv1: bool,
     /// The reference TSC page is available.
     pub hv1_reference_tsc_page: bool,
+    /// The backend holds the reference TSC page's sequence number, which the
+    /// hypervisor keeps, in the partition's saved state
+    /// ([`vm::ReferenceTscSequence`]). `from_cpuid` leaves it clear: MSHV and
+    /// WHP set it for a partition in the time ABI's reference-time mode,
+    /// whose restore writes the sequence number back.
+    pub hv1_reference_tsc_sequence: bool,
     /// Backend-supplied, immutable guest clock rates, when both are known.
     /// Required only for unenlightened X64 UEFI boot.
     pub clock_frequencies: Option<ClockFrequencies>,
@@ -188,6 +194,7 @@ impl X86PartitionCapabilities {
             vendor: Vendor([0; 12]),
             hv1: false,
             hv1_reference_tsc_page: false,
+            hv1_reference_tsc_sequence: false,
             clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: 0,
