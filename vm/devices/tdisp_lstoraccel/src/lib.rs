@@ -37,7 +37,7 @@
 //! Specification, Revision 1.4, Section 3.8.9, Figure 69 (NVMe TDISP
 //! DEVICE_INTERFACE_REPORT Reporting Structure). The parser does not verify
 //! the signature, the key confirmation digest or the NVMe queue hash;
-//! [`credential_wrap`] verifies the signature before using the wrapping key.
+//! `credential_wrap` verifies the signature before using the wrapping key.
 
 // This implementation currently targets OpenHCL on Linux. Gate dependencies
 // alongside the crate: encrypted VMGS tests need crypto support that is not
