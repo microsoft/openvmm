@@ -2,9 +2,10 @@
 // Licensed under the MIT License.
 
 //! The host's side of a time sample under the time ABI: host UTC paired with
-//! the guest TSC, and the discipline of host UTC, which the VMM publishes so
-//! that the guest applies the host's clock correction instead of estimating
-//! it.
+//! the guest clock, the guest TSC in the raw-TSC mode and reference time in
+//! the reference-time mode, and the discipline of host UTC, which the VMM
+//! publishes so that the guest applies the host's clock correction instead
+//! of estimating it.
 
 use super::TimeAbiCode;
 use super::TimeAbiError;
@@ -79,22 +80,28 @@ pub struct HostReadings {
 pub struct PublishedSample {
     /// Host UTC, in nanoseconds since the Unix epoch, after the test hooks.
     pub utc_ns: u64,
-    /// The guest TSC at the instant of `utc_ns`.
-    pub tsc: u64,
-    /// The most the instants of `tsc` and `utc_ns` can differ, in
+    /// The guest clock at the instant of `utc_ns`: the guest TSC in the
+    /// raw-TSC mode, and reference time, in 100 ns units, in the
+    /// reference-time mode.
+    pub guest_clock: u64,
+    /// The most the instants of `guest_clock` and `utc_ns` can differ, in
     /// nanoseconds.
     pub pairing_ns: u64,
     /// The status of host UTC.
     pub status: HostClockStatus,
     /// A counter that changes when host UTC steps, when the host resumes
-    /// from a suspension, and when the guest TSC's offset from the host TSC
-    /// changes.
+    /// from a suspension, and when the guest clock's relation to the host's
+    /// changes: in the raw-TSC mode, the guest TSC's offset from the host
+    /// TSC, and in the reference-time mode, reference time, which a rollback
+    /// resumes from where a capture stopped it.
     pub disruption: u32,
-    /// How fast host UTC runs against the guest TSC counted at the declared
-    /// rate `F`, minus one, in parts per million scaled by 2^16.
+    /// How fast host UTC runs against the guest clock, minus one, in parts
+    /// per million scaled by 2^16: against the guest TSC counted at the
+    /// declared rate `F` in the raw-TSC mode, and against reference time in
+    /// the reference-time mode.
     pub correction: i64,
     /// A bound on the error of `correction`, in parts per million scaled by
-    /// 2^16, unless the host's clock may not follow the TSC.
+    /// 2^16, unless the host's clock may not follow the guest clock.
     pub correction_bound: Option<u64>,
     /// The time service's bound on the error of host UTC, in microseconds.
     pub max_error_us: Option<u64>,
@@ -251,7 +258,7 @@ impl HostClockPublisher {
         let utc_ns = (i128::from(utc_ns) + skew + self.utc_offset_ns).clamp(1, u64::MAX.into());
         PublishedSample {
             utc_ns: utc_ns as u64,
-            tsc: offset.guest_tsc(readings.host_tsc),
+            guest_clock: offset.guest_tsc(readings.host_tsc),
             pairing_ns: readings
                 .pairing_ns
                 .saturating_add(cycles_to_ns_ceil(offset.uncertainty, rates.native_hz)),
@@ -428,7 +435,7 @@ mod tests {
             sample,
             PublishedSample {
                 utc_ns: 1_700_000_000_000_000_000,
-                tsc: 1_000_500,
+                guest_clock: 1_000_500,
                 // 40 ns of pairing and 2,000 cycles, 1 µs, of offset.
                 pairing_ns: 1_040,
                 status: HostClockStatus::Synchronized,

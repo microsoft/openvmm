@@ -670,7 +670,7 @@ fn host_fields(sample: &PublishedSample) -> HostTimeFields {
     let saturate = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
     HostTimeFields {
         utc_ns: sample.utc_ns,
-        tsc: sample.tsc,
+        guest_clock: sample.guest_clock,
         pairing_ns: saturate(sample.pairing_ns),
         status: match sample.status {
             HostClockStatus::Unknown => SampleStatus::Unknown,
@@ -818,7 +818,7 @@ mod tests {
         let first = clock.sample().unwrap();
         // The guest TSC is ahead of the host TSC by the offset, and the
         // offset's uncertainty of 1,000 cycles widens the pairing.
-        assert!(first.tsc > 1 << 40, "{first:?}");
+        assert!(first.guest_clock > 1 << 40, "{first:?}");
         assert!(first.pairing_ns >= 477, "{first:?}");
         assert_eq!(first.disruption, 0);
 

@@ -1865,7 +1865,7 @@ mod tests {
 
     const HOST_FIELDS: HostTimeFields = HostTimeFields {
         utc_ns: 1_700_000_000_123_456_789,
-        tsc: 0x1234_5678_9abc,
+        guest_clock: 0x1234_5678_9abc,
         pairing_ns: 640,
         status: HostClockStatus::Synchronized,
         disruption: 0,

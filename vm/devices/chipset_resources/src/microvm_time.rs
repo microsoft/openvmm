@@ -3,7 +3,9 @@
 
 //! The microVM restore packet and the time sample of the NVX time ABI, as the
 //! guest reads them through the portb device, and the platform resource that
-//! pairs each time sample's host UTC with the guest TSC.
+//! pairs each time sample's host UTC with the guest clock: the guest TSC in
+//! the time ABI's raw-TSC mode, and the partition's reference time in its
+//! reference-time mode.
 //!
 //! Every byte the guest reads is a port exit, so the records are compact and
 //! readable four bytes at a time.
@@ -328,11 +330,14 @@ impl RestorePacketBase {
 /// first restored VP runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, MeshPayload)]
 pub struct RestoreTimeRecord {
-    /// The downtime `D`, in nanoseconds.
+    /// The downtime `D`, in nanoseconds. In the reference-time mode, it is
+    /// `max(D, 0)`, without a bound.
     pub downtime_ns: u64,
     /// Whether `D` came from the UTC delta.
     pub downtime_utc: bool,
-    /// `(F_d - F_s) / F_s` in ppm scaled by 2^16.
+    /// `(F_d - F_s) / F_s` in ppm scaled by 2^16. The reference-time mode
+    /// reserves it, as 0: reference time runs at the hypervisor's rate on
+    /// every host.
     pub rate_deviation: i32,
     /// Whether a test hook is active.
     pub test_hooks: bool,
@@ -341,7 +346,7 @@ pub struct RestoreTimeRecord {
 /// A complete restore packet.
 ///
 /// It carries no host UTC: the guest takes a time sample, which pairs host
-/// UTC with its TSC, to set its clock.
+/// UTC with its clock, to set its clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorePacket {
     /// The controller's fields.
@@ -541,24 +546,29 @@ impl HostClockStatus {
     }
 }
 
-/// The host's fields of a time sample: host UTC paired with the guest TSC,
+/// The host's fields of a time sample: host UTC paired with the guest clock,
 /// and the discipline of host UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostTimeFields {
     /// Host UTC at the latch, in nanoseconds since the Unix epoch.
     pub utc_ns: u64,
-    /// The guest TSC at the instant of `utc_ns`.
-    pub tsc: u64,
-    /// The most the instants of `tsc` and `utc_ns` can differ, in
+    /// The guest clock at the instant of `utc_ns`: the guest TSC in the time
+    /// ABI's raw-TSC mode, and the partition's reference time, in 100 ns
+    /// units, in its reference-time mode.
+    pub guest_clock: u64,
+    /// The most the instants of `guest_clock` and `utc_ns` can differ, in
     /// nanoseconds.
     pub pairing_ns: u32,
     /// The status of host UTC.
     pub status: HostClockStatus,
     /// A counter that changes when host UTC steps, the host resumes from a
-    /// suspension, or the guest TSC's offset from the host TSC changes.
+    /// suspension, or the guest clock's relation to the host's changes: the
+    /// guest TSC's offset from the host TSC, or reference time, which a
+    /// capture's rollback resumes from where the capture stopped it.
     pub disruption: u32,
-    /// How fast host UTC runs against the guest TSC counted at the declared
-    /// rate `F`, minus one, in ppm scaled by 2^16.
+    /// How fast host UTC runs against the guest clock, minus one, in ppm
+    /// scaled by 2^16: against the guest TSC counted at the declared rate `F`,
+    /// or against reference time.
     pub correction: i64,
     /// A bound on the error of `correction`, in ppm scaled by 2^16, if
     /// known.
@@ -603,7 +613,7 @@ impl TimeSample {
         bytes[2] = host.status.to_byte();
         bytes[4..8].copy_from_slice(&self.generation.to_le_bytes());
         bytes[8..16].copy_from_slice(&host.utc_ns.to_le_bytes());
-        bytes[16..24].copy_from_slice(&host.tsc.to_le_bytes());
+        bytes[16..24].copy_from_slice(&host.guest_clock.to_le_bytes());
         bytes[24..28].copy_from_slice(&host.pairing_ns.to_le_bytes());
         bytes[28..32].copy_from_slice(&host.disruption.to_le_bytes());
         bytes[32..40].copy_from_slice(&host.correction.to_le_bytes());
@@ -636,7 +646,7 @@ impl TimeSample {
             generation: u32_at(4),
             host: HostTimeFields {
                 utc_ns: u64_at(8),
-                tsc: u64_at(16),
+                guest_clock: u64_at(16),
                 pairing_ns: u32_at(24),
                 status,
                 disruption: u32_at(28),
@@ -649,9 +659,9 @@ impl TimeSample {
 }
 
 /// The platform's source of the host's fields of time samples, which pairs
-/// host UTC with the guest TSC.
+/// host UTC with the guest clock.
 pub trait TimeSampleSource: Send + Sync {
-    /// Pairs host UTC with the guest TSC now and reads the discipline of
+    /// Pairs host UTC with the guest clock now and reads the discipline of
     /// host UTC, or returns `None` if the host cannot, which leaves the time
     /// window empty.
     fn sample(&self) -> Option<HostTimeFields>;
@@ -1071,7 +1081,7 @@ mod tests {
             generation: 3,
             host: HostTimeFields {
                 utc_ns: 0x0102_0304_0506_0708,
-                tsc: 0x1112_1314_1516_1718,
+                guest_clock: 0x1112_1314_1516_1718,
                 pairing_ns: 0x2122_2324,
                 status: HostClockStatus::Synchronized,
                 disruption: 0x3132_3334,
@@ -1092,7 +1102,7 @@ mod tests {
                 1, 0x08, 1, 0, // version, flags, status, reserved
                 3, 0, 0, 0, // generation
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // UTC
-                0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // TSC
+                0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // guest clock
                 0x24, 0x23, 0x22, 0x21, // pairing
                 0x34, 0x33, 0x32, 0x31, // disruption
                 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // correction
