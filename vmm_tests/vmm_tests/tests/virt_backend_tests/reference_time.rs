@@ -1,0 +1,309 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Contract test of the time ABI's reference-time mode: a guest on a
+//! partition of the mode's profile reads the identity leaves exactly, uses the
+//! synthetic MSRs that the profile grants, keeps time with a valid reference
+//! TSC page, and takes #GP from the reference counter and the hidden TSC MSRs.
+
+use super::fixture::Fixture;
+use super::guest::MARK_PORT;
+use super::guest::run;
+use super::guest::start_real_mode;
+use anyhow::Context as _;
+use hvdef::Vtl;
+use std::time::Duration;
+use virt::BindProcessor as _;
+use virt::Hypervisor;
+use virt::Partition;
+use virt::PartitionAccessState;
+use virt::PartitionMemoryMapper;
+use virt::time_abi::reftime;
+use virt::vm::AccessVmState as _;
+
+/// The fixture's RAM: the interrupt vector table, the guest's code, the
+/// reference TSC page, its data, and its stack.
+const RAM_SIZE: u64 = 0x10000;
+/// Where the guest's code starts.
+const CODE: u16 = 0x400;
+/// Where the guest's #GP handler starts.
+const GP_HANDLER: u16 = 0xe00;
+/// The guest physical address of the reference TSC page.
+const PAGE: u16 = 0x1000;
+/// Where the guest stores what it read.
+const D_VP_INDEX: u16 = 0x2000;
+const D_GUEST_OS_ID: u16 = 0x2008;
+const D_TSC_HZ: u16 = 0x2010;
+const D_APIC_HZ: u16 = 0x2018;
+const D_SEQUENCE: u16 = 0x2020;
+const D_SEQUENCE_AGAIN: u16 = 0x2024;
+const D_TSC: u16 = 0x2028;
+const D_SCALE: u16 = 0x2030;
+const D_OFFSET: u16 = 0x2038;
+const D_FAULTS: u16 = 0x2040;
+const D_CPUID: u16 = 0x3000;
+const STACK: u16 = 0x8000;
+/// The guest's mark once it has read everything.
+const DONE_MARK: u8 = b'E';
+/// The value that the guest writes to the guest OS ID MSR.
+const GUEST_OS_ID: u32 = 0x8100_0001;
+/// The leaves past the identity leaves and the explicit zero leaves that the
+/// guest reads, which read zero.
+const SENTINEL_LEAVES: [u32; 7] = [
+    0x4000_0010,
+    0x4000_007f,
+    0x4000_0083,
+    0x4000_008f,
+    0x4000_00ff,
+    0x4000_0100,
+    0x4000_0200,
+];
+/// The MSRs that raise #GP: the reference counter and `IA32_TSC_ADJUST`.
+const FAULTING_MSRS: [u32; 2] = [hvdef::HV_X64_MSR_TIME_REF_COUNT, 0x3b];
+/// How long to wait for the VP to do what is certain to happen.
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// How far the reference time that the guest computes from the page may lag
+/// the partition's, read once the VP has stopped: 1 s, in 100 ns units.
+const MAX_REFERENCE_LAG: i64 = 10_000_000;
+/// How far it may lead the partition's, through rounding: 1 ms.
+const MAX_REFERENCE_LEAD: i64 = 10_000;
+
+/// Real-mode code, assembled by hand.
+#[derive(Default)]
+struct Code(Vec<u8>);
+
+impl Code {
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    /// `mov eax, value` or, with `0xb9`, `mov ecx, value`.
+    fn mov_imm32(&mut self, opcode: u8, value: u32) {
+        self.bytes(&[0x66, opcode]);
+        self.bytes(&value.to_le_bytes());
+    }
+
+    /// `mov [address], reg32`, where `modrm` selects the register: `0x06`
+    /// for EAX, `0x0e` for ECX, `0x16` for EDX, and `0x1e` for EBX.
+    fn store(&mut self, modrm: u8, address: u16) {
+        self.bytes(&[0x66, 0x89, modrm]);
+        self.bytes(&address.to_le_bytes());
+    }
+
+    /// `mov eax, [address]`.
+    fn load_eax(&mut self, address: u16) {
+        self.bytes(&[0x66, 0xa1]);
+        self.bytes(&address.to_le_bytes());
+    }
+
+    /// Reads `msr` into EDX:EAX and stores it at `address`.
+    fn read_msr(&mut self, msr: u32, address: u16) {
+        self.mov_imm32(0xb9, msr);
+        self.bytes(&[0x0f, 0x32]); // rdmsr
+        self.store(0x06, address);
+        self.store(0x16, address + 4);
+    }
+
+    /// Writes `value` to `msr`.
+    fn write_msr(&mut self, msr: u32, value: u32) {
+        self.mov_imm32(0xb9, msr);
+        self.mov_imm32(0xb8, value);
+        self.bytes(&[0x66, 0x31, 0xd2]); // xor edx, edx
+        self.bytes(&[0x0f, 0x30]); // wrmsr
+    }
+
+    /// Copies the dword at `from` to `to`.
+    fn copy(&mut self, from: u16, to: u16) {
+        self.load_eax(from);
+        self.store(0x06, to);
+    }
+}
+
+/// The leaves that the guest reads: the identity leaves and the explicit zero
+/// leaves of a VM with one VP, then the sentinel leaves.
+fn cpuid_leaves() -> Vec<u32> {
+    reftime::hypervisor_cpuid_leaves(1)
+        .iter()
+        .map(|leaf| leaf.function)
+        .chain(SENTINEL_LEAVES)
+        .collect()
+}
+
+/// Returns the guest's code, which starts at [`CODE`], and its #GP handler,
+/// which starts at [`GP_HANDLER`].
+fn program() -> (Vec<u8>, Vec<u8>) {
+    let mut code = Code::default();
+    for (i, leaf) in cpuid_leaves().into_iter().enumerate() {
+        let at = D_CPUID + 16 * u16::try_from(i).unwrap();
+        code.mov_imm32(0xb8, leaf);
+        code.bytes(&[0x66, 0x31, 0xc9]); // xor ecx, ecx
+        code.bytes(&[0x0f, 0xa2]); // cpuid
+        for (register, modrm) in [0x06, 0x1e, 0x0e, 0x16].into_iter().enumerate() {
+            code.store(modrm, at + 4 * register as u16);
+        }
+    }
+    code.read_msr(hvdef::HV_X64_MSR_VP_INDEX, D_VP_INDEX);
+    code.write_msr(hvdef::HV_X64_MSR_GUEST_OS_ID, GUEST_OS_ID);
+    code.read_msr(hvdef::HV_X64_MSR_GUEST_OS_ID, D_GUEST_OS_ID);
+    code.read_msr(hvdef::HV_X64_MSR_TSC_FREQUENCY, D_TSC_HZ);
+    code.read_msr(hvdef::HV_X64_MSR_APIC_FREQUENCY, D_APIC_HZ);
+    code.write_msr(hvdef::HV_X64_MSR_REFERENCE_TSC, u32::from(PAGE) | 1);
+    // Read the page as Linux does: the sequence, the TSC, the scale and the
+    // offset, and the sequence again.
+    code.copy(PAGE, D_SEQUENCE);
+    code.bytes(&[0x0f, 0x31]); // rdtsc
+    code.store(0x06, D_TSC);
+    code.store(0x16, D_TSC + 4);
+    for field in [8, 12, 16, 20] {
+        code.copy(PAGE + field, D_SCALE + field - 8);
+    }
+    code.copy(PAGE, D_SEQUENCE_AGAIN);
+    for msr in FAULTING_MSRS {
+        code.mov_imm32(0xb9, msr);
+        code.bytes(&[0x0f, 0x32]); // rdmsr, which the #GP handler skips
+    }
+    code.bytes(&[0xb0, DONE_MARK, 0xe6, MARK_PORT]); // mov al, DONE_MARK; out MARK_PORT, al
+    code.bytes(&[0xfa, 0xf4]); // cli; hlt
+
+    let mut handler = Code::default();
+    handler.bytes(&[0xff, 0x06]); // inc word [D_FAULTS]
+    handler.bytes(&D_FAULTS.to_le_bytes());
+    handler.bytes(&[0x89, 0xe5]); // mov bp, sp
+    handler.bytes(&[0x83, 0x46, 0x00, 0x02]); // add word [bp], 2: skip the rdmsr
+    handler.bytes(&[0xcf]); // iret
+    assert!(usize::from(CODE) + code.0.len() <= usize::from(GP_HANDLER));
+    (code.0, handler.0)
+}
+
+// A partition in the time ABI's reference-time mode presents the guest the
+// mode's identity leaves exactly, and zero past them; it grants the VP index,
+// the guest OS ID, the frequency MSRs, at the backend's rates, and the
+// reference TSC page, which the hypervisor keeps valid; and the reference
+// counter and IA32_TSC_ADJUST raise #GP.
+fn reference_time_contract<H: Hypervisor>(fixture: &Fixture, hv: &mut H) -> anyhow::Result<()>
+where
+    H::Partition: Partition + PartitionAccessState + PartitionMemoryMapper,
+{
+    let selected = cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current())
+        .context("no pinned CPU profile serves this host")?;
+    let profile = cpu_profile::PartitionProfile::pinned(selected.id())?;
+    let (partition, mut binder) = fixture.build_reference_time(hv, profile)?;
+    partition
+        .reference_time()
+        .context("the partition has no reference-time primitives")?
+        .preflight()?;
+    let caps = partition.caps();
+    anyhow::ensure!(
+        caps.hv1 && caps.hv1_reference_tsc_page,
+        "the partition does not model Hyper-V with its reference TSC page"
+    );
+    let rates = caps
+        .clock_frequencies
+        .context("the backend reports no clock frequencies")?;
+
+    let (code, handler) = program();
+    let memory = fixture.memory();
+    memory.write_at(CODE.into(), &code)?;
+    memory.write_at(GP_HANDLER.into(), &handler)?;
+    // The real-mode #GP vector, 13, points at the handler.
+    memory.write_at(13 * 4, &[GP_HANDLER.to_le_bytes(), [0, 0]].concat())?;
+    let mut processor = binder.bind()?;
+    start_real_mode(&mut processor, CODE, STACK)?;
+    // The VMM thaws partition time when it starts the VPs: MSHV runs no VP
+    // while it is frozen.
+    if let Some(time) = partition.supports_time_control() {
+        time.thaw_time();
+    }
+    let marks = run(&partition, &mut processor, TIMEOUT)?;
+    anyhow::ensure!(
+        marks == [DONE_MARK],
+        "the guest did not finish: it wrote {marks:x?}"
+    );
+
+    let read_u64 = |address: u16| memory.read_plain::<u64>(address.into());
+    let read_u32 = |address: u16| memory.read_plain::<u32>(address.into());
+    let leaves = cpuid_leaves();
+    let mut results = Vec::with_capacity(leaves.len());
+    for i in 0..leaves.len() {
+        let at = D_CPUID + 16 * u16::try_from(i).unwrap();
+        results.push([read_u32(at)?, read_u32(at + 4)?, read_u32(at + 8)?, read_u32(at + 12)?]);
+    }
+    let view = |function: u32| {
+        leaves
+            .iter()
+            .position(|&leaf| leaf == function)
+            .map_or([0; 4], |i| results[i])
+    };
+    reftime::check_identity(&mut |function, _| view(function), 1)?;
+    for leaf in SENTINEL_LEAVES {
+        anyhow::ensure!(
+            view(leaf) == [0; 4],
+            "CPUID {leaf:#x} reads {:#x?}",
+            view(leaf)
+        );
+    }
+
+    anyhow::ensure!(read_u64(D_VP_INDEX)? == 0, "the VP index is not 0");
+    anyhow::ensure!(
+        read_u64(D_GUEST_OS_ID)? == u64::from(GUEST_OS_ID),
+        "the guest OS ID reads {:#x}",
+        read_u64(D_GUEST_OS_ID)?
+    );
+    anyhow::ensure!(
+        (read_u64(D_TSC_HZ)?, read_u64(D_APIC_HZ)?) == (rates.tsc_hz, rates.apic_hz),
+        "the frequency MSRs read {} Hz and {} Hz, not the backend's {} Hz and {} Hz",
+        read_u64(D_TSC_HZ)?,
+        read_u64(D_APIC_HZ)?,
+        rates.tsc_hz,
+        rates.apic_hz
+    );
+
+    let sequence = read_u32(D_SEQUENCE)?;
+    let scale = read_u64(D_SCALE)?;
+    anyhow::ensure!(
+        sequence != 0 && sequence != u32::MAX && sequence == read_u32(D_SEQUENCE_AGAIN)?,
+        "the reference TSC page is invalid or changed: sequence {sequence:#x}, then {:#x}",
+        read_u32(D_SEQUENCE_AGAIN)?
+    );
+    anyhow::ensure!(scale != 0, "the reference TSC page has scale 0");
+    let page_time = ((u128::from(read_u64(D_TSC)?) * u128::from(scale)) >> 64) as u64;
+    let page_time = page_time.wrapping_add(read_u64(D_OFFSET)?);
+    let partition_time = partition.access_state(Vtl::Vtl0).reftime()?.value;
+    let lag = partition_time.wrapping_sub(page_time) as i64;
+    anyhow::ensure!(
+        (-MAX_REFERENCE_LEAD..=MAX_REFERENCE_LAG).contains(&lag),
+        "the page gave reference time {page_time}, and the partition then read {partition_time}"
+    );
+
+    let faults = read_u32(D_FAULTS)? & 0xffff;
+    anyhow::ensure!(
+        faults == FAULTING_MSRS.len() as u32,
+        "{faults} of the reads of {FAULTING_MSRS:#x?} raised #GP"
+    );
+    Ok(())
+}
+
+macro_rules! reference_time_test {
+    ($backend:ident) => {
+        petri::multitest!(vec![crate::native::$backend::test(
+            concat!(stringify!($backend), "::reference_time_contract"),
+            true,
+            || {
+                // Evaluate the capabilities, as `backend_test!` does, so that
+                // a failed probe fails the test.
+                let _ = crate::native::$backend::capabilities(true);
+                cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current()).is_ok()
+            },
+            async |driver, mut hv| {
+                reference_time_contract(&Fixture::with_ram(driver, RAM_SIZE).await?, &mut hv)
+            },
+        )]);
+    };
+}
+
+#[cfg(target_os = "linux")]
+reference_time_test!(kvm);
+#[cfg(target_os = "linux")]
+reference_time_test!(mshv);
+#[cfg(windows)]
+reference_time_test!(whp);

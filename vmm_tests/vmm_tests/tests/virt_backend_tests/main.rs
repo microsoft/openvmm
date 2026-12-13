@@ -14,6 +14,7 @@ cfg_select! {
         #[cfg(target_os = "linux")]
         mod apic;
         mod fixture;
+        mod guest;
         #[cfg(target_os = "linux")]
         mod init_sipi;
         mod msi;
@@ -22,6 +23,7 @@ cfg_select! {
         mod nmi;
         #[cfg(target_os = "linux")]
         mod pv_kick;
+        mod reference_time;
         #[cfg(target_os = "linux")]
         mod registers;
         #[cfg(target_os = "linux")]

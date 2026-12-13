@@ -12,6 +12,7 @@ use anyhow::Context as _;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use pal_async::DefaultDriver;
+use std::sync::Arc;
 use virt::BindProcessor;
 use virt::Hypervisor;
 use virt::Partition;
@@ -107,6 +108,58 @@ impl Fixture {
     where
         H::Partition: Partition + PartitionMemoryMapper,
     {
+        self.build_with(hv, hv1, None)
+    }
+
+    /// Builds a partition of the fixture's one VP in the time ABI's
+    /// reference-time mode, with the Hyper-V guest interface and the CPU
+    /// profile `profile`, whose effective CPUID carries the mode's identity
+    /// leaves, and returns it with the VP's binder.
+    pub(crate) fn build_reference_time<'a, H: Hypervisor>(
+        &'a self,
+        hv: &'a mut H,
+        profile: cpu_profile::PartitionProfile,
+    ) -> anyhow::Result<(H::Partition, impl BindProcessor)>
+    where
+        H::Partition: Partition + PartitionMemoryMapper,
+    {
+        let effective = virt::cpu_profile::cpuid::effective_cpuid(
+            &profile,
+            &self.topology,
+            &virt::time_abi::reftime::hypervisor_cpuid_leaves(self.topology.vp_count()),
+        )?;
+        let cpu_profile = virt::cpu_profile::CpuProfileConfig {
+            cpuid: Arc::new(virt::cpu_profile::cpuid::backend_cpuid(&effective)),
+            profile,
+        };
+        let (partition, binders) = self.build_with(
+            hv,
+            true,
+            Some((virt::time_abi::TimeAbiConfig::ReferenceTime, cpu_profile)),
+        )?;
+        let [binder] = binders
+            .try_into()
+            .ok()
+            .context("backend contract tests require exactly one VP")?;
+        Ok((partition, binder))
+    }
+
+    /// Builds a partition of the fixture's VPs, with the Hyper-V guest
+    /// interface if `hv1`, and with the time ABI and the CPU profile of
+    /// `time_abi`, if any.
+    fn build_with<'a, H: Hypervisor>(
+        &'a self,
+        hv: &'a mut H,
+        hv1: bool,
+        time_abi: Option<(
+            virt::time_abi::TimeAbiConfig,
+            virt::cpu_profile::CpuProfileConfig,
+        )>,
+    ) -> anyhow::Result<(H::Partition, Vec<impl BindProcessor>)>
+    where
+        H::Partition: Partition + PartitionMemoryMapper,
+    {
+        let (time_abi, cpu_profile) = time_abi.unzip();
         let proto = hv.new_partition(virt::ProtoPartitionConfig {
             processor_topology: &self.topology,
             hv_config: hv1.then_some(virt::HvConfig {
@@ -119,9 +172,9 @@ impl Fixture {
             user_mode_memory_faults: false,
             lazy_memory_registration: false,
             #[cfg(guest_arch = "x86_64")]
-            time_abi: None,
+            time_abi,
             #[cfg(guest_arch = "x86_64")]
-            cpu_profile: None,
+            cpu_profile,
         })?;
         let (partition, binders) = proto.build(virt::PartitionConfig {
             mem_layout: &self.memory_layout,
