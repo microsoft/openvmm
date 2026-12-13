@@ -160,6 +160,110 @@ fn kvm_recommends_hyperv_apic_msrs(cpuid: &[kvm::kvm_cpuid_entry2]) -> bool {
     })
 }
 
+/// Returns the CPUID leaves of a partition with the Hyper-V guest interface:
+/// the Hyper-V leaves, KVM's nested virtualization leaf from `kvm_hv_cpuid`
+/// when `nested_virt`, and the hypervisor bit of leaf 1. A guest reads the
+/// Hyper-V leaves only when that bit says that a hypervisor is present, and
+/// `KVM_GET_SUPPORTED_CPUID` leaves it clear on some hosts, such as Azure's
+/// Linux 6.6.
+fn hyperv_cpuid_leaves(
+    kvm_hv_cpuid: &[kvm::kvm_cpuid_entry2],
+    nested_virt: bool,
+) -> Vec<CpuidLeaf> {
+    let split_u128 = |x: u128| -> [u32; 4] {
+        let bytes = x.to_le_bytes();
+        [
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+        ]
+    };
+
+    use hvdef::*;
+    let privileges = HvPartitionPrivilege::new()
+        .with_access_partition_reference_counter(true)
+        .with_access_partition_reference_tsc(true)
+        .with_access_hypercall_msrs(true)
+        .with_access_vp_index(true)
+        .with_access_frequency_msrs(true)
+        .with_access_synic_msrs(true)
+        .with_access_synthetic_timer_msrs(true)
+        .with_access_vp_runtime_msr(true)
+        .with_access_apic_msrs(true);
+
+    // Find the nested virtualization features leaf (0x4000000A) in KVM's
+    // supported Hyper-V CPUID leaves, but only expose it when nested
+    // virtualization is enabled.
+    let nested_leaf = if nested_virt {
+        kvm_hv_cpuid
+            .iter()
+            .find(|e| e.function == HV_CPUID_FUNCTION_MS_HV_NESTED_FEATURES)
+    } else {
+        None
+    };
+
+    let max_function = if nested_leaf.is_some() {
+        HV_CPUID_FUNCTION_MS_HV_NESTED_FEATURES
+    } else {
+        HV_CPUID_FUNCTION_MS_HV_IMPLEMENTATION_LIMITS
+    };
+
+    let hypervisor_present = u32::from(
+        x86defs::cpuid::VersionAndFeaturesEcx::new().with_hypervisor_present(true),
+    );
+    let mut leaves = vec![
+        CpuidLeaf::new(
+            CpuidFunction::VersionAndFeatures.0,
+            [0, 0, hypervisor_present, 0],
+        )
+        .masked([0, 0, hypervisor_present, 0]),
+        CpuidLeaf::new(
+            HV_CPUID_FUNCTION_HV_VENDOR_AND_MAX_FUNCTION,
+            [
+                max_function,
+                u32::from_le_bytes(*b"Micr"),
+                u32::from_le_bytes(*b"osof"),
+                u32::from_le_bytes(*b"t Hv"),
+            ],
+        ),
+        CpuidLeaf::new(
+            HV_CPUID_FUNCTION_HV_INTERFACE,
+            [u32::from_le_bytes(*b"Hv#1"), 0, 0, 0],
+        ),
+        CpuidLeaf::new(HV_CPUID_FUNCTION_MS_HV_VERSION, [0, 0, 0, 0]),
+        CpuidLeaf::new(
+            HV_CPUID_FUNCTION_MS_HV_FEATURES,
+            split_u128(u128::from(
+                HvFeatures::new()
+                    .with_privileges(privileges)
+                    .with_frequency_regs_available(true),
+            )),
+        ),
+        CpuidLeaf::new(
+            HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
+            split_u128(
+                HvEnlightenmentInformation::new()
+                    // Advertise enlightened APIC access only when KVM recommends it.
+                    .with_use_apic_msrs(kvm_recommends_hyperv_apic_msrs(kvm_hv_cpuid))
+                    .with_deprecate_auto_eoi(true)
+                    .with_long_spin_wait_count(0xffffffff) // no spin wait notifications
+                    .into(),
+            ),
+        ),
+    ];
+
+    // Pass through KVM's nested virtualization features so that a guest
+    // hypervisor (e.g., Hyper-V) can launch.
+    if let Some(leaf) = nested_leaf {
+        leaves.push(CpuidLeaf::new(
+            HV_CPUID_FUNCTION_MS_HV_NESTED_FEATURES,
+            [leaf.eax, leaf.ebx, leaf.ecx, leaf.edx],
+        ));
+    }
+    leaves
+}
+
 impl virt::Hypervisor for Kvm {
     type ProtoPartition<'a> = KvmProtoPartition<'a>;
     type Partition = KvmPartition;
@@ -339,92 +443,8 @@ impl virt::Hypervisor for Kvm {
                 });
             }
 
-            let split_u128 = |x: u128| -> [u32; 4] {
-                let bytes = x.to_le_bytes();
-                [
-                    u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-                ]
-            };
-
-            use hvdef::*;
-            let privileges = HvPartitionPrivilege::new()
-                .with_access_partition_reference_counter(true)
-                .with_access_partition_reference_tsc(true)
-                .with_access_hypercall_msrs(true)
-                .with_access_vp_index(true)
-                .with_access_frequency_msrs(true)
-                .with_access_synic_msrs(true)
-                .with_access_synthetic_timer_msrs(true)
-                .with_access_vp_runtime_msr(true)
-                .with_access_apic_msrs(true);
-
-            // Query KVM's supported Hyper-V CPUID leaves to find the
-            // nested virtualization features leaf (0x4000000A), but only
-            // expose it when nested virtualization is enabled.
             let kvm_hv_cpuid = self.kvm.supported_hv_cpuid()?;
-            let nested_leaf = if nested_virt {
-                kvm_hv_cpuid
-                    .iter()
-                    .find(|e| e.function == HV_CPUID_FUNCTION_MS_HV_NESTED_FEATURES)
-            } else {
-                None
-            };
-
-            let max_function = if nested_leaf.is_some() {
-                HV_CPUID_FUNCTION_MS_HV_NESTED_FEATURES
-            } else {
-                HV_CPUID_FUNCTION_MS_HV_IMPLEMENTATION_LIMITS
-            };
-
-            let hv_cpuid = &[
-                CpuidLeaf::new(
-                    HV_CPUID_FUNCTION_HV_VENDOR_AND_MAX_FUNCTION,
-                    [
-                        max_function,
-                        u32::from_le_bytes(*b"Micr"),
-                        u32::from_le_bytes(*b"osof"),
-                        u32::from_le_bytes(*b"t Hv"),
-                    ],
-                ),
-                CpuidLeaf::new(
-                    HV_CPUID_FUNCTION_HV_INTERFACE,
-                    [u32::from_le_bytes(*b"Hv#1"), 0, 0, 0],
-                ),
-                CpuidLeaf::new(HV_CPUID_FUNCTION_MS_HV_VERSION, [0, 0, 0, 0]),
-                CpuidLeaf::new(
-                    HV_CPUID_FUNCTION_MS_HV_FEATURES,
-                    split_u128(u128::from(
-                        HvFeatures::new()
-                            .with_privileges(privileges)
-                            .with_frequency_regs_available(true),
-                    )),
-                ),
-                CpuidLeaf::new(
-                    HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION,
-                    split_u128(
-                        HvEnlightenmentInformation::new()
-                            // Advertise enlightened APIC access only when KVM recommends it.
-                            .with_use_apic_msrs(kvm_recommends_hyperv_apic_msrs(&kvm_hv_cpuid))
-                            .with_deprecate_auto_eoi(true)
-                            .with_long_spin_wait_count(0xffffffff) // no spin wait notifications
-                            .into(),
-                    ),
-                ),
-            ];
-
-            cpuid_entries.extend(hv_cpuid);
-
-            // Pass through KVM's nested virtualization features so that
-            // a guest hypervisor (e.g., Hyper-V) can launch.
-            if let Some(leaf) = nested_leaf {
-                cpuid_entries.push(CpuidLeaf::new(
-                    HV_CPUID_FUNCTION_MS_HV_NESTED_FEATURES,
-                    [leaf.eax, leaf.ebx, leaf.ecx, leaf.edx],
-                ));
-            }
+            cpuid_entries.extend(hyperv_cpuid_leaves(&kvm_hv_cpuid, nested_virt));
         }
 
         let cpuid_entries = CpuidLeafSet::new(cpuid_entries);
@@ -2447,6 +2467,7 @@ impl vmcore::apic::SignalApicInterrupt for KvmPartitionInner {
 mod tests {
     use super::KvmMsi;
     use super::check_xsave_layout;
+    use super::hyperv_cpuid_leaves;
     use super::kvm_recommends_hyperv_apic_msrs;
     use super::partition_capabilities;
     use hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION;
@@ -2660,6 +2681,25 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// A guest reads the Hyper-V leaves only when leaf 1 says that a
+    /// hypervisor is present, which KVM's supported CPUID does not on every
+    /// host.
+    #[test]
+    fn hyperv_partitions_say_that_a_hypervisor_is_present() {
+        // KVM's supported leaf 1, without the hypervisor bit.
+        let mut leaves = vec![CpuidLeaf::new(1, [0xa0f11, 0x800, 0x7ef8_3203, 0x178b_fbff])];
+        leaves.extend(hyperv_cpuid_leaves(&[], false));
+        let cpuid = CpuidLeafSet::new(leaves);
+        assert_eq!(
+            cpuid.result(1, 0, &[0; 4]),
+            [0xa0f11, 0x800, 0x7ef8_3203 | (1 << 31), 0x178b_fbff]
+        );
+        assert_eq!(
+            cpuid.result(0x4000_0001, 0, &[0; 4])[0],
+            u32::from_le_bytes(*b"Hv#1")
+        );
     }
 
     #[test]
