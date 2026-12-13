@@ -26,13 +26,27 @@
 //!
 //! The CPU time bits and the CPU profile's MSR pinning apply as in the
 //! raw-TSC mode.
+//!
+//! A snapshot of the mode holds guest time as of its capture anchor, the
+//! instant at which guest time stopped: the TSCs, the LAPIC timers, and
+//! reference time `R_c`. A restore resumes each from there, and the
+//! hypervisor computes the page for its own TSC rate, so the guest sees the
+//! downtime as a pause, which the restore packet reports. The backend
+//! primitives ([`ReferenceTimeBackend`]) take the capture anchor, restart
+//! reference time from it, and pair reference time with host UTC for time
+//! samples. A backend whose freeze of partition time stops reference time
+//! (MSHV and WHP) dates each freeze that the partition unit makes
+//! ([`FreezeDate`]), which anchors a capture that follows it.
 
 use super::TimeAbiCode;
 use super::TimeAbiError;
+use super::host::HostTimeSample;
+use super::host::sample_host_time;
 use super::identity;
 use crate::CpuidLeaf;
 use hvdef::HvPartitionPrivilege;
 use hvdef::HvPartitionSyntheticProcessorFeatures;
+use parking_lot::Mutex;
 
 /// The privileges of the profile, `0xa60`: the hypercall MSRs, the VP index,
 /// the reference TSC page, and the frequency MSRs. Linux recognizes Hyper-V
@@ -153,11 +167,214 @@ pub fn check_identity(
     Ok(())
 }
 
+/// Host clock reads right before and right after a call into a backend, which
+/// date what the call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostBracket {
+    /// The host clocks right before the call.
+    pub before: HostTimeSample,
+    /// The host clocks right after it.
+    pub after: HostTimeSample,
+}
+
+impl HostBracket {
+    /// Calls `call` between two host clock reads, and returns its result with
+    /// the reads, or with their failure.
+    pub fn around<T>(call: impl FnOnce() -> T) -> (T, Result<Self, TimeAbiError>) {
+        let before = sample_host_time();
+        let result = call();
+        let after = sample_host_time();
+        let bracket = before.and_then(|before| {
+            Ok(Self {
+                before,
+                after: after?,
+            })
+        });
+        (result, bracket)
+    }
+
+    /// Returns the host monotonic time that the call took, in nanoseconds.
+    pub fn width_ns(&self) -> u64 {
+        self.after
+            .monotonic_ns
+            .saturating_sub(self.before.monotonic_ns)
+    }
+
+    /// Returns the host time at the middle of the call, and the most that the
+    /// instant of what the call did can be from it, in nanoseconds. UTC
+    /// follows the monotonic clock from the first read, so that a step of host
+    /// UTC during the call does not move the middle.
+    pub fn midpoint(&self) -> (HostTimeSample, u64) {
+        let half = self.width_ns() / 2;
+        (
+            HostTimeSample {
+                utc_ns: self.before.utc_ns.saturating_add(half),
+                monotonic_ns: self.before.monotonic_ns + half,
+            },
+            self.width_ns().div_ceil(2),
+        )
+    }
+}
+
+/// Reference time read with the host time of the instant of the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceTimeReading {
+    /// Reference time, in 100 ns units.
+    pub reference_time: u64,
+    /// Host UTC and host monotonic time at the instant of `reference_time`.
+    pub host: HostTimeSample,
+    /// The most that the instants of `reference_time` and `host` can differ,
+    /// in nanoseconds.
+    pub pairing_ns: u64,
+}
+
+/// The unit of reference time, in nanoseconds.
+pub const REFERENCE_TIME_UNIT_NS: u64 = 100;
+
+/// How many bracketed reads of reference time [`tightest_reading`] tries.
+const READING_ATTEMPTS: usize = 16;
+
+/// A bracketed read this tight, in nanoseconds, ends [`tightest_reading`]'s
+/// attempts early.
+const READING_TARGET_NS: u64 = 1_000;
+
+/// Reads reference time with `read` between two host clock reads, up to 16
+/// times, and returns the tightest reading: one whose host time is the middle
+/// of its bracket, and whose pairing is half the bracket, plus the unit of
+/// reference time, since reference time reads the same throughout a unit.
+///
+/// It serves a backend that reads reference time through a call that host
+/// time can only bracket (MSHV and WHP).
+pub fn tightest_reading(
+    mut read: impl FnMut() -> Result<u64, TimeAbiError>,
+) -> Result<ReferenceTimeReading, TimeAbiError> {
+    let mut tightest: Option<(u64, HostBracket)> = None;
+    for _ in 0..READING_ATTEMPTS {
+        let (reference_time, bracket) = HostBracket::around(&mut read);
+        let (reference_time, bracket) = (reference_time?, bracket?);
+        if tightest.is_none_or(|(_, tightest)| bracket.width_ns() < tightest.width_ns()) {
+            tightest = Some((reference_time, bracket));
+        }
+        if bracket.width_ns() <= READING_TARGET_NS {
+            break;
+        }
+    }
+    let (reference_time, bracket) = tightest.expect("at least one attempt");
+    let (host, pairing_ns) = bracket.midpoint();
+    Ok(ReferenceTimeReading {
+        reference_time,
+        host,
+        pairing_ns: pairing_ns + REFERENCE_TIME_UNIT_NS,
+    })
+}
+
+/// The capture anchor of the reference-time mode: the instant at which guest
+/// time stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceTimeAnchor {
+    /// `R_c`, reference time at the anchor, with the anchor's host time.
+    pub reading: ReferenceTimeReading,
+    /// `T_c`, VP 0's TSC at the anchor.
+    pub tsc: u64,
+    /// The rate, in Hz, at which the guest TSC ran up to the anchor, on this
+    /// host.
+    pub tsc_hz: u64,
+}
+
+/// What [`ReferenceTimeBackend::resume_time`] restarts reference time from:
+/// a capture anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeFrom {
+    /// `R_c`, reference time at the capture anchor, in 100 ns units.
+    pub reference_time: u64,
+    /// `T_c`, VP 0's TSC at the capture anchor.
+    pub tsc: u64,
+    /// The `dest-rate-offset-ppm` test hook: run the guest TSC at the native
+    /// rate offset by this many ppm, which only a KVM backend that can scale
+    /// the TSC can do; 0 runs it at the native rate.
+    pub tsc_rate_offset_ppm: i32,
+}
+
+/// The restore anchor of the reference-time mode: the instant at which
+/// reference time restarted from `R_c`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceTimeResumed {
+    /// The host time of the restore anchor.
+    pub host: HostTimeSample,
+    /// The most that the anchor's instant can be from `host`, in
+    /// nanoseconds.
+    pub pairing_ns: u64,
+    /// VP 0's TSC, read right after reference time restarted, from which a
+    /// restored LAPIC timer counts the time that has run since.
+    pub tsc: u64,
+    /// The rate, in Hz, at which the guest TSC runs from then on.
+    pub tsc_hz: u64,
+}
+
+/// What a partition's reference time counts, which bounds how far the
+/// correction of a time sample can be from the rate at which host UTC runs
+/// against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceTimeBasis {
+    /// The host kernel's raw monotonic clock, which counts the clocksource of
+    /// host UTC without its correction: KVM's clock, while it is stable.
+    HostRaw,
+    /// The hypervisor's reference time, which counts the TSC at the
+    /// hypervisor's rate, `tsc_hz`: MSHV and WHP.
+    Hypervisor {
+        /// The hypervisor's TSC rate, in Hz.
+        tsc_hz: u64,
+    },
+}
+
+/// Returns a failure to read or set a partition's reference time
+/// (`E_REFTIME_SET`).
+pub fn set_error(message: impl Into<String>) -> TimeAbiError {
+    TimeAbiError::new(TimeAbiCode::ReftimeSet, message)
+}
+
+/// The freeze of partition time that the partition unit made last, dated, on
+/// a backend whose freeze stops reference time (MSHV and WHP), which is the
+/// capture anchor of a capture that follows it.
+///
+/// The backend records the host clock reads around each call that freezes
+/// running time ([`Self::froze`]), and forgets them when time runs again
+/// ([`Self::thawed`]), so that a capture finds the freeze that stopped the
+/// time that it saves.
+#[derive(Debug, Default)]
+pub struct FreezeDate(Mutex<Option<Result<HostBracket, TimeAbiError>>>);
+
+impl FreezeDate {
+    /// Records `bracket`, the host clock reads around a call that froze
+    /// running partition time, or their failure.
+    pub fn froze(&self, bracket: Result<HostBracket, TimeAbiError>) {
+        *self.0.lock() = Some(bracket);
+    }
+
+    /// Forgets the last freeze: partition time runs again.
+    pub fn thawed(&self) {
+        *self.0.lock() = None;
+    }
+
+    /// Returns the host clock reads around the freeze that stopped partition
+    /// time, which holds still (`E_REFTIME_SET` if time runs, or if a freeze
+    /// that the partition unit did not make stopped it, such as the one of a
+    /// new partition).
+    pub fn get(&self) -> Result<HostBracket, TimeAbiError> {
+        self.0.lock().clone().unwrap_or_else(|| {
+            Err(set_error(
+                "partition time was not stopped by a freeze of the partition unit",
+            ))
+        })
+    }
+}
+
 /// The backend primitives of the reference-time mode, which a partition built
 /// with [`TimeAbiConfig::ReferenceTime`](super::TimeAbiConfig::ReferenceTime)
 /// implements ([`Partition::reference_time`](crate::Partition::reference_time)).
 ///
-/// Every method is called with all VPs stopped.
+/// Every method but [`Self::read_reference_time`] is called with all VPs
+/// stopped.
 pub trait ReferenceTimeBackend: Send + Sync {
     /// Verifies, once after the partition is built and before any VP runs,
     /// that the hypervisor serves the profile: that it presents the identity
@@ -165,6 +382,67 @@ pub trait ReferenceTimeBackend: Send + Sync {
     /// time. Fails with `E_REFTIME_UNSUPPORTED`, `E_REFTIME_IDENTITY`, or
     /// `E_REFTIME_CLOCK_UNSTABLE`.
     fn preflight(&self) -> Result<(), TimeAbiError>;
+
+    /// Takes the capture anchor of a capture, once the processors' state is
+    /// saved, before the memory is. Fails with `E_REFTIME_SET`.
+    ///
+    /// On a backend whose partition unit freezes partition time when it stops
+    /// the VPs (MSHV and WHP), the anchor is that freeze ([`FreezeDate`]):
+    /// `R_c` and `T_c` are the frozen reference time and VP 0's frozen TSC.
+    /// On one whose time runs through the save (KVM), the anchor is now, so
+    /// that every saved LAPIC count precedes it.
+    fn capture_anchor(&self) -> Result<ReferenceTimeAnchor, TimeAbiError> {
+        Err(TimeAbiError::new(
+            TimeAbiCode::ReftimeUnsupported,
+            "this backend cannot capture reference time",
+        ))
+    }
+
+    /// Restarts reference time from the capture anchor `from`, with every
+    /// VP stopped, after a restore of the partition's saved state, or after a
+    /// capture that rolls back from after its anchor, and returns the restore
+    /// anchor. Fails with `E_REFTIME_SET`, or `E_TEST_HOOK` for a rate hook
+    /// that the backend cannot apply.
+    ///
+    /// Each VP's TSC resumes from its value at the capture anchor, and
+    /// reference time from `R_c`. A backend that freezes partition time
+    /// (MSHV and WHP) holds both as of the anchor already, which a restore
+    /// sets while time is frozen, and thaws partition time: the thaw is the
+    /// restore anchor. One whose time runs (KVM) writes one common TSC offset
+    /// that makes every VP's TSC run from `T_c`, and then sets its clock to
+    /// `R_c`, which is the restore anchor.
+    fn resume_time(&self, from: &ResumeFrom) -> Result<ReferenceTimeResumed, TimeAbiError> {
+        let _ = from;
+        Err(TimeAbiError::new(
+            TimeAbiCode::ReftimeUnsupported,
+            "this backend cannot restore reference time",
+        ))
+    }
+
+    /// Reads reference time with host time, for a time sample, while the VPs
+    /// may run. Fails with `E_REFTIME_SET`.
+    fn read_reference_time(&self) -> Result<ReferenceTimeReading, TimeAbiError> {
+        Err(TimeAbiError::new(
+            TimeAbiCode::ReftimeUnsupported,
+            "this backend cannot pair reference time with host time",
+        ))
+    }
+
+    /// Returns what the partition's reference time counts.
+    fn reference_basis(&self) -> Result<ReferenceTimeBasis, TimeAbiError> {
+        Err(TimeAbiError::new(
+            TimeAbiCode::ReftimeUnsupported,
+            "this backend cannot pair reference time with host time",
+        ))
+    }
+
+    /// Returns whether partition time stands still while the partition unit
+    /// has stopped the VPs (MSHV and WHP): a save then holds every LAPIC
+    /// timer as of the capture anchor, and a restore sets each while time is
+    /// frozen. Otherwise (KVM), time runs through a capture, which counts each
+    /// saved timer down to the anchor, and through a restore, which sets each
+    /// timer again once reference time restarts.
+    fn freezes_time(&self) -> bool;
 }
 
 #[cfg(test)]
@@ -258,5 +536,92 @@ mod tests {
         let error = check_identity(&mut view, 2).unwrap_err();
         assert_eq!(error.code, TimeAbiCode::ReftimeIdentity);
         assert!(error.message.contains("0x40000005"), "{}", error.message);
+    }
+
+    // Test: Take the middle of a call's bracket of host clock reads, across
+    //       which host UTC stepped by 7 µs more than the call took.
+    // Expected: The middle is half the monotonic width after the first read,
+    //       on both clocks, so the step does not move it, and the pairing
+    //       bound is half the width, rounded up.
+    #[test]
+    fn a_bracket_dates_its_call_at_its_middle() {
+        let bracket = HostBracket {
+            before: HostTimeSample {
+                utc_ns: 1_000,
+                monotonic_ns: 500,
+            },
+            after: HostTimeSample {
+                utc_ns: 9_001,
+                monotonic_ns: 1_501,
+            },
+        };
+        assert_eq!(bracket.width_ns(), 1_001);
+        assert_eq!(
+            bracket.midpoint(),
+            (
+                HostTimeSample {
+                    utc_ns: 1_500,
+                    monotonic_ns: 1_000,
+                },
+                501
+            )
+        );
+    }
+
+    // Test: Read reference time where the first three reads are slow, then
+    //       one that fails.
+    // Expected: The reading is a later, tight one, whose pairing covers half
+    //       its bracket and a unit of reference time; a failed read fails
+    //       the reading.
+    #[test]
+    fn the_tightest_bracketed_reading_wins() {
+        let mut reads = 0;
+        let reading = tightest_reading(|| {
+            reads += 1;
+            if reads <= 3 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(reads)
+        })
+        .unwrap();
+        assert!(reading.reference_time > 3, "{reading:?}");
+        assert!(
+            (REFERENCE_TIME_UNIT_NS..1_000_000).contains(&reading.pairing_ns),
+            "{reading:?}"
+        );
+
+        let error = tightest_reading(|| Err(set_error("no clock"))).unwrap_err();
+        assert_eq!(error.code, TimeAbiCode::ReftimeSet);
+    }
+
+    // Test: Ask a partition's freeze date for the capture anchor before any
+    //       freeze, after a dated freeze, after the thaw, and after a freeze
+    //       whose host clock reads failed.
+    // Expected: Only the dated freeze, while it holds, gives the anchor's
+    //       reads; otherwise the capture fails with E_REFTIME_SET, or with the
+    //       reads' failure.
+    #[test]
+    fn a_capture_finds_the_freeze_that_holds() {
+        let date = FreezeDate::default();
+        assert_eq!(date.get().unwrap_err().code, TimeAbiCode::ReftimeSet);
+        let bracket = HostBracket {
+            before: HostTimeSample {
+                utc_ns: 10,
+                monotonic_ns: 20,
+            },
+            after: HostTimeSample {
+                utc_ns: 30,
+                monotonic_ns: 40,
+            },
+        };
+        date.froze(Ok(bracket));
+        assert_eq!(date.get().unwrap(), bracket);
+        date.thawed();
+        assert_eq!(date.get().unwrap_err().code, TimeAbiCode::ReftimeSet);
+        date.froze(Err(TimeAbiError::new(
+            TimeAbiCode::HostIdentity,
+            "no host clock",
+        )));
+        assert_eq!(date.get().unwrap_err().code, TimeAbiCode::HostIdentity);
     }
 }

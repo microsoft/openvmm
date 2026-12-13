@@ -62,24 +62,8 @@ pub fn select_downtime(
     now: &HostTimeSample,
     hooks: &TimeAbiTestHooks,
 ) -> Result<Downtime, TimeAbiError> {
-    let utc_now = i128::from(now.utc_ns) + i128::from(hooks.utc_offset_ms) * 1_000_000;
-    let utc_delta = utc_now - i128::from(capture.sample.utc_ns);
-    let same_boot = capture.identity.host_id == destination.host_id
-        && capture.identity.boot_id == destination.boot_id
-        && capture.identity.clock == destination.clock
-        && !hooks.boot_id_mismatch;
-
-    let (source, measured, host_wall_clock_step_ns) = if same_boot && !hooks.force_utc_downtime {
-        let delta = i128::from(now.monotonic_ns) - i128::from(capture.sample.monotonic_ns);
-        let step = utc_delta - delta;
-        let step = (step.unsigned_abs() > u128::from(HOST_WALL_CLOCK_STEP_NS))
-            .then(|| i64::try_from(step).unwrap_or(if step < 0 { i64::MIN } else { i64::MAX }));
-        (DowntimeSource::HostMonotonic, delta, step)
-    } else {
-        (DowntimeSource::Utc, utc_delta, None)
-    };
-
-    let downtime = measured + i128::from(hooks.downtime_add_s) * 1_000_000_000;
+    let (source, downtime, host_wall_clock_step_ns) =
+        measure_downtime(capture, destination, now, hooks);
     if downtime < 0 {
         return Err(TimeAbiError::new(
             TimeAbiCode::DowntimeNegative,
@@ -99,6 +83,69 @@ pub fn select_downtime(
         source,
         host_wall_clock_step_ns,
     })
+}
+
+/// The downtime of a restore in the time ABI's reference-time mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceDowntime {
+    /// `D`, in nanoseconds, which is negative when host UTC moved back between
+    /// the hosts, saturated at the bounds of `i64`, almost 300 years.
+    pub measured_ns: i64,
+    /// The downtime that the restore packet carries: `max(D, 0)`, with its
+    /// source.
+    pub downtime: Downtime,
+}
+
+/// Selects the downtime of a restore in the reference-time mode, from the
+/// capture record to the destination sample `now`, as [`select_downtime`]
+/// does, but without its bounds: `D` no longer moves a clock that the VMM
+/// keeps, so any `D` restores, and the guest adds `max(D, 0)` to its clocks.
+pub fn select_reference_downtime(
+    capture: &CaptureTimeRecord,
+    destination: &HostIdentity,
+    now: &HostTimeSample,
+    hooks: &TimeAbiTestHooks,
+) -> ReferenceDowntime {
+    let (source, downtime, host_wall_clock_step_ns) =
+        measure_downtime(capture, destination, now, hooks);
+    ReferenceDowntime {
+        measured_ns: downtime.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+        downtime: Downtime {
+            nanos: downtime.clamp(0, u64::MAX.into()) as u64,
+            source,
+            host_wall_clock_step_ns,
+        },
+    }
+}
+
+/// Selects the downtime source and measures `D`, which can be negative, from
+/// the capture record to the destination sample `now`, after the test hooks,
+/// with the step of host UTC that the monotonic source reveals.
+fn measure_downtime(
+    capture: &CaptureTimeRecord,
+    destination: &HostIdentity,
+    now: &HostTimeSample,
+    hooks: &TimeAbiTestHooks,
+) -> (DowntimeSource, i128, Option<i64>) {
+    let utc_now = i128::from(now.utc_ns) + i128::from(hooks.utc_offset_ms) * 1_000_000;
+    let utc_delta = utc_now - i128::from(capture.sample.utc_ns);
+    let same_boot = capture.identity.host_id == destination.host_id
+        && capture.identity.boot_id == destination.boot_id
+        && capture.identity.clock == destination.clock
+        && !hooks.boot_id_mismatch;
+
+    let (source, measured, host_wall_clock_step_ns) = if same_boot && !hooks.force_utc_downtime {
+        let delta = i128::from(now.monotonic_ns) - i128::from(capture.sample.monotonic_ns);
+        let step = utc_delta - delta;
+        let step = (step.unsigned_abs() > u128::from(HOST_WALL_CLOCK_STEP_NS))
+            .then(|| i64::try_from(step).unwrap_or(if step < 0 { i64::MIN } else { i64::MAX }));
+        (DowntimeSource::HostMonotonic, delta, step)
+    } else {
+        (DowntimeSource::Utc, utc_delta, None)
+    };
+
+    let downtime = measured + i128::from(hooks.downtime_add_s) * 1_000_000_000;
+    (source, downtime, host_wall_clock_step_ns)
 }
 
 /// Returns the restore TSC target `T_c + floor(D * F_s / 1_000_000_000)`.
@@ -282,6 +329,51 @@ mod tests {
         };
         let downtime = select(&identity(2, 2), &after(5, 0), &hooks).unwrap();
         assert_eq!(downtime.nanos, 6_500_000_000);
+    }
+
+    // Test: Select the reference-time mode's downtime where the raw-TSC
+    //       mode's bounds would refuse it: host UTC moved back between two
+    //       hosts, and a downtime of more than 365 days, then a downtime that
+    //       both modes accept.
+    // Expected: No downtime fails. A negative one is measured as it is and
+    //       carried as zero, a long one as it is, and an ordinary one as the
+    //       raw-TSC mode measures it.
+    #[test]
+    fn reference_time_downtime_has_no_bounds() {
+        let mut now = after(0, 0);
+        now.utc_ns -= 3 * SECOND;
+        let downtime =
+            select_reference_downtime(&capture(), &identity(2, 2), &now, &Default::default());
+        assert_eq!(downtime.measured_ns, -3 * SECOND as i64);
+        assert_eq!(
+            downtime.downtime,
+            Downtime {
+                nanos: 0,
+                source: DowntimeSource::Utc,
+                host_wall_clock_step_ns: None,
+            }
+        );
+
+        let year = 400 * 24 * 60 * 60;
+        let downtime = select_reference_downtime(
+            &capture(),
+            &identity(1, 1),
+            &after(year, year),
+            &Default::default(),
+        );
+        assert_eq!(downtime.measured_ns, (year * SECOND) as i64);
+        assert_eq!(downtime.downtime.nanos, year * SECOND);
+        assert_eq!(downtime.downtime.source, DowntimeSource::HostMonotonic);
+
+        let ordinary = select(&identity(1, 1), &after(7, 5), &Default::default()).unwrap();
+        let downtime = select_reference_downtime(
+            &capture(),
+            &identity(1, 1),
+            &after(7, 5),
+            &Default::default(),
+        );
+        assert_eq!(downtime.downtime, ordinary);
+        assert_eq!(downtime.measured_ns, ordinary.nanos as i64);
     }
 
     #[test]

@@ -192,6 +192,10 @@ impl ReferenceTimeBackend for KvmPartitionInner {
         }
         check_clock_stable(&self.kvm)
     }
+
+    fn freezes_time(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

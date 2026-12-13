@@ -16,6 +16,9 @@ use super::host::HostClockKind;
 use super::host::HostClockStatus;
 use super::host::HostTimeSample;
 use super::host::SCALED_PPM;
+use super::reftime::ReferenceTimeBackend;
+use super::reftime::ReferenceTimeBasis;
+use super::reftime::ReferenceTimeReading;
 use super::tsc::GuestTscOffset;
 use super::tsc::cycles_to_ns_ceil;
 
@@ -160,6 +163,28 @@ pub fn correction_bound(
     }
 }
 
+/// Returns a bound on the error of the correction of a time sample of the
+/// reference-time mode, in parts per million scaled by 2^16, for a host that
+/// derives UTC from `host` and a partition whose reference time counts
+/// `reference`, or `None` if the host's clock may not follow reference time.
+///
+/// KVM's clock counts the clocksource of host UTC, so only the rounding
+/// remains; the hypervisor's reference time counts the TSC at the
+/// hypervisor's rate, which bounds it as [`correction_bound`] bounds a native
+/// rate that the hypervisor reports.
+pub fn reference_correction_bound(
+    host: HostClockBasis,
+    reference: ReferenceTimeBasis,
+) -> Option<u64> {
+    match (host, reference) {
+        (HostClockBasis::Other, _) => None,
+        (_, ReferenceTimeBasis::HostRaw) => Some(CORRECTION_ROUNDING),
+        (host, ReferenceTimeBasis::Hypervisor { tsc_hz }) => {
+            correction_bound(host, NativeRateBasis::Hypervisor, tsc_hz)
+        }
+    }
+}
+
 /// The host clock readings that the disruption check compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ClockMarks {
@@ -240,24 +265,9 @@ impl HostClockPublisher {
         offset: GuestTscOffset,
         rates: SampleRates,
     ) -> PublishedSample {
-        let marks = ClockMarks {
-            utc_ns: readings.time.utc_ns,
-            monotonic_ns: readings.time.monotonic_ns,
-            suspended_ns: readings.suspended_ns,
-            correction: readings.discipline.correction,
-        };
-        if let Some(last) = self.last.replace(marks)
-            && disrupted(&last, &marks, self.clock)
-        {
-            self.disrupt();
-        }
-        let utc_ns = readings.time.utc_ns;
-        let origin = *self.skew_origin_ns.get_or_insert(utc_ns);
-        let skew = (i128::from(utc_ns) - i128::from(origin)) * i128::from(self.rate_offset_ppm)
-            / 1_000_000;
-        let utc_ns = (i128::from(utc_ns) + skew + self.utc_offset_ns).clamp(1, u64::MAX.into());
+        let utc_ns = self.publish_utc(&readings.time, readings.suspended_ns, &readings.discipline);
         PublishedSample {
-            utc_ns: utc_ns as u64,
+            utc_ns,
             guest_clock: offset.guest_tsc(readings.host_tsc),
             pairing_ns: readings
                 .pairing_ns
@@ -277,6 +287,77 @@ impl HostClockPublisher {
             ),
             max_error_us: readings.discipline.max_error_us,
         }
+    }
+
+    /// Returns the host's fields of a time sample of the reference-time mode
+    /// from `reading`, reference time paired with host time, on a host whose
+    /// UTC `discipline` disciplines and which has been suspended for
+    /// `suspended_ns`, for a partition whose reference time counts `basis`.
+    ///
+    /// Reference time runs at the uncorrected rate of a clock that host UTC
+    /// counts too, so the correction is the host's own, after the rate hook.
+    pub fn publish_reference(
+        &mut self,
+        reading: &ReferenceTimeReading,
+        discipline: &HostClockDiscipline,
+        suspended_ns: u64,
+        basis: ReferenceTimeBasis,
+    ) -> PublishedSample {
+        let utc_ns = self.publish_utc(&reading.host, suspended_ns, discipline);
+        PublishedSample {
+            utc_ns,
+            guest_clock: reading.reference_time,
+            pairing_ns: reading.pairing_ns,
+            status: discipline.status,
+            disruption: self.disruption,
+            correction: sample_correction(discipline.correction, 1, 1, self.rate_offset_ppm),
+            correction_bound: reference_correction_bound(discipline.basis, basis),
+            max_error_us: discipline.max_error_us,
+        }
+    }
+
+    /// Takes the host's fields of a time sample of the reference-time mode
+    /// now: reads `backend`'s reference time with host time, and the
+    /// discipline of host UTC.
+    pub fn sample_reference(
+        &mut self,
+        backend: &dyn ReferenceTimeBackend,
+    ) -> Result<PublishedSample, TimeAbiError> {
+        let reading = backend.read_reference_time()?;
+        let basis = backend.reference_basis()?;
+        Ok(self.publish_reference(
+            &reading,
+            &super::host::host_clock_discipline(),
+            super::host::host_suspended_ns()?,
+            basis,
+        ))
+    }
+
+    /// Returns host UTC of `time`, after the test hooks, for a sample, and
+    /// records a disruption when host UTC stepped, or the host was suspended,
+    /// since the last sample.
+    fn publish_utc(
+        &mut self,
+        time: &HostTimeSample,
+        suspended_ns: u64,
+        discipline: &HostClockDiscipline,
+    ) -> u64 {
+        let marks = ClockMarks {
+            utc_ns: time.utc_ns,
+            monotonic_ns: time.monotonic_ns,
+            suspended_ns,
+            correction: discipline.correction,
+        };
+        if let Some(last) = self.last.replace(marks)
+            && disrupted(&last, &marks, self.clock)
+        {
+            self.disrupt();
+        }
+        let utc_ns = time.utc_ns;
+        let origin = *self.skew_origin_ns.get_or_insert(utc_ns);
+        let skew = (i128::from(utc_ns) - i128::from(origin)) * i128::from(self.rate_offset_ppm)
+            / 1_000_000;
+        (i128::from(utc_ns) + skew + self.utc_offset_ns).clamp(1, u64::MAX.into()) as u64
     }
 
     /// Takes the host's fields of a time sample now: pairs host UTC with the
@@ -445,6 +526,87 @@ mod tests {
                 max_error_us: Some(1_500),
             }
         );
+    }
+
+    fn reference_reading(utc_ns: u64, monotonic_ns: u64) -> ReferenceTimeReading {
+        ReferenceTimeReading {
+            reference_time: 12_345_678,
+            host: HostTimeSample {
+                utc_ns,
+                monotonic_ns,
+            },
+            pairing_ns: 150,
+        }
+    }
+
+    // Test: Publish reference-time samples on hosts whose UTC a time service
+    //       corrects by 25 ppm, with a rate hook of 100 ppm, for KVM's clock
+    //       and for the hypervisor's reference time, then after a step of
+    //       host UTC.
+    // Expected: A sample pairs host UTC with the reading's reference time
+    //       and pairing. Its correction is the host's own, after the hook,
+    //       whatever the reference time counts, and its bound only the
+    //       rounding unless the hypervisor's rate and the host kernel's TSC
+    //       calibration differ, by up to one kHz. The step is a disruption.
+    #[test]
+    fn reference_samples_pair_utc_with_reference_time() {
+        let hooks = TimeAbiTestHooks {
+            host_rate_offset_ppm: 100,
+            ..Default::default()
+        };
+        let mut publisher = HostClockPublisher::new(HostClockKind::LinuxBoottime, &hooks);
+        let start = 1_700_000_000_000_000_000;
+        let sample = publisher.publish_reference(
+            &reference_reading(start, 5_000),
+            &discipline(25 * PPM),
+            0,
+            ReferenceTimeBasis::HostRaw,
+        );
+        assert_eq!(
+            sample,
+            PublishedSample {
+                utc_ns: start,
+                guest_clock: 12_345_678,
+                pairing_ns: 150,
+                status: HostClockStatus::Synchronized,
+                disruption: 0,
+                // (1 + 25 ppm)(1 + 100 ppm) - 1.
+                correction: sample_correction(25 * PPM, 1, 1, 100),
+                correction_bound: Some(CORRECTION_ROUNDING),
+                max_error_us: Some(1_500),
+            }
+        );
+        assert_eq!(sample.correction, 125 * PPM + 164);
+
+        let hypervisor = ReferenceTimeBasis::Hypervisor {
+            tsc_hz: 2_621_440_000,
+        };
+        let sample = publisher.publish_reference(
+            &reference_reading(start + 1_000_000_000, 1_000_005_000),
+            &discipline(25 * PPM),
+            0,
+            hypervisor,
+        );
+        assert_eq!(sample.disruption, 0);
+        // The host kernel's TSC calibration and the hypervisor's rate: one
+        // kHz of 2.62144 GHz.
+        assert_eq!(sample.correction_bound, Some(25_000 + CORRECTION_ROUNDING));
+        assert_eq!(
+            reference_correction_bound(HostClockBasis::HypervisorTsc, hypervisor),
+            Some(CORRECTION_ROUNDING)
+        );
+        assert_eq!(
+            reference_correction_bound(HostClockBasis::Other, ReferenceTimeBasis::HostRaw),
+            None
+        );
+
+        let stepped = publisher.publish_reference(
+            &reference_reading(start + 3_000_000_000, 2_000_005_000),
+            &discipline(25 * PPM),
+            0,
+            hypervisor,
+        );
+        assert_eq!(stepped.disruption, 1);
     }
 
     #[test]

@@ -136,6 +136,10 @@ impl ReferenceTimeBackend for MshvPartition {
         let (values, _) = vp0_cpuid_entries(bsp, &entries, TimeAbiCode::ReftimeIdentity)?;
         check_hypervisor_leaves(&values, vp_count)
     }
+
+    fn freezes_time(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

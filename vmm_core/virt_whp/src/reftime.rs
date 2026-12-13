@@ -227,6 +227,10 @@ impl ReferenceTimeBackend for WhpPartitionInner {
         };
         check_sentinels(|function| vp0.result(function, 0, || native.get(function, 0)))
     }
+
+    fn freezes_time(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

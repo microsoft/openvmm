@@ -888,6 +888,10 @@ mod tests {
                 Err(TimeAbiError::new(code, "intentional preflight failure"))
             })
         }
+
+        fn freezes_time(&self) -> bool {
+            true
+        }
     }
 
     #[test]

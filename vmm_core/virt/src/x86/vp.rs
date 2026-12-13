@@ -5,6 +5,7 @@
 
 mod snapshot;
 
+pub use snapshot::LapicAnchorClock;
 pub use snapshot::LapicRestoreClock;
 pub use snapshot::SavedOneShotTimer;
 
@@ -2834,6 +2835,41 @@ impl VpSavedState {
         self.apic
             .as_mut()
             .map(|apic| apic.take_one_shot_timer(saved_tsc))
+    }
+
+    /// Takes the LAPIC timer out of the saved APIC state of a snapshot in the
+    /// time ABI's reference-time mode, which holds the timer as of the capture
+    /// anchor, so it is undated: [`Apic::restore_one_shot_timer`] counts it
+    /// down by nothing more than the time that has run since the restore
+    /// anchor. Returns `None` if the state holds no APIC state.
+    pub fn take_anchored_timer(&mut self) -> Option<SavedOneShotTimer> {
+        self.apic
+            .as_mut()
+            .map(|apic| apic.take_one_shot_timer(None))
+    }
+
+    /// Counts the LAPIC timer of the saved APIC state down to the capture
+    /// anchor of `clock`, from the saved TSC, which dates its count, for a
+    /// capture in the time ABI's reference-time mode whose time ran through
+    /// the save, and returns the APIC state as of the anchor. Returns `None`
+    /// if the state holds no APIC state. Fails like
+    /// [`Apic::count_down_to_anchor`], or with `E_REFTIME_SET` if the state
+    /// holds no TSC to date the count.
+    pub fn count_down_to_anchor(
+        &mut self,
+        clock: &LapicAnchorClock,
+    ) -> Result<Option<Apic>, crate::time_abi::TimeAbiError> {
+        let Some(apic) = self.apic.as_mut() else {
+            return Ok(None);
+        };
+        let saved_tsc = self.tsc.as_ref().map(|tsc| tsc.value).ok_or_else(|| {
+            crate::time_abi::TimeAbiError::new(
+                crate::time_abi::TimeAbiCode::ReftimeSet,
+                "the saved state holds no TSC to date its LAPIC timer's count",
+            )
+        })?;
+        apic.count_down_to_anchor(saved_tsc, clock)?;
+        Ok(Some(apic.clone()))
     }
 }
 

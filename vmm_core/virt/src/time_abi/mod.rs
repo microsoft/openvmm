@@ -14,8 +14,7 @@
 //! The time ABI has two modes ([`TimeAbiConfig`]): the raw-TSC mode, in which
 //! the guest's only clock is the raw invariant TSC, and the reference-time
 //! mode ([`reftime`]), in which it is the hypervisor's Hyper-V reference TSC
-//! page. The reference-time mode builds partitions and boots guests, but
-//! cannot capture or restore them yet.
+//! page.
 
 #[cfg(guest_arch = "x86_64")]
 pub mod backend;
@@ -174,6 +173,9 @@ time_abi_codes! {
     ReftimeIdentity => "E_REFTIME_IDENTITY",
     /// The hypervisor does not keep a stable reference time.
     ReftimeClockUnstable => "E_REFTIME_CLOCK_UNSTABLE",
+    /// The backend cannot read or set the partition's reference time at a
+    /// capture, a restore, or a rollback.
+    ReftimeSet => "E_REFTIME_SET",
 }
 
 impl fmt::Display for TimeAbiCode {
@@ -570,6 +572,7 @@ mod tests {
                 "E_REFTIME_UNSUPPORTED",
                 "E_REFTIME_IDENTITY",
                 "E_REFTIME_CLOCK_UNSTABLE",
+                "E_REFTIME_SET",
             ]
         );
     }
