@@ -320,10 +320,15 @@ mod test {
             assert_eq!(weak.strong_count(), 0);
             assert_eq!(weak.weak_count(), 0);
             let weak2 = builder.weak();
+            let data_ptr = builder
+                .init_ptr
+                .as_ptr()
+                .wrapping_byte_add(mem::offset_of!(ArcInner<T>, data))
+                .cast::<T>();
             let arc = builder.build(value);
             assert_eq!(Arc::strong_count(&arc), 1);
             assert_eq!(Arc::weak_count(&arc), 2);
-            assert!(ptr::eq(weak.as_ptr(), Arc::as_ptr(&arc)));
+            assert!(ptr::eq(data_ptr, Arc::as_ptr(&arc)));
             assert!(Arc::as_ptr(&arc).is_aligned());
             let upgraded = weak.upgrade().unwrap();
             assert!(Arc::ptr_eq(&upgraded, &arc));
@@ -336,7 +341,7 @@ mod test {
             weak
         }
 
-        drop(check(Aligned(1)));
+        drop(check(Aligned(1)));4433222
         drop(check(()));
         let count = Arc::new(Mutex::new(0));
         let weak = check(CountDrop(count.clone()));
