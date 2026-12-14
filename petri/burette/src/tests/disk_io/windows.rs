@@ -3,7 +3,9 @@
 
 //! Windows virtual disk and physical disk preparation for `disk_io`.
 
+use super::HostDisk;
 use super::PrepareDisk;
+use super::RawDisk;
 use anyhow::Context as _;
 use disk_backend::DiskIo;
 use disk_physical::HandleKind;
@@ -11,43 +13,40 @@ use disk_vhdmp::Vhd;
 use disk_vhdmp::VhdFormat;
 use std::path::Path;
 
-pub(super) fn try_from_path(path: &Path) -> anyhow::Result<Option<Box<dyn PrepareDisk>>> {
-    // Match exact lowercase extensions just like `openvmm_helpers::disk::open_disk_type`
-    // so preparation format never diverges from how OpenVMM opens the file.
-    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-        match ext {
-            "vhd" => return Ok(Some(Box::new(VirtualDisk(VhdFormat::Vhd)))),
-            "vhdx" => return Ok(Some(Box::new(VirtualDisk(VhdFormat::Vhdx)))),
-            _ => {}
-        }
-    }
-
-    match std::fs::OpenOptions::new().read(true).open(path) {
-        Ok(file) => match disk_physical::PhysicalDisk::classify(&file) {
-            Ok(HandleKind::WholeDisk) => return Ok(Some(Box::new(PhysicalDisk))),
-            Ok(HandleKind::PartitionOrVolume) => {
-                anyhow::bail!(
-                    "unsupported Windows disk device at {}: handle is a partition or volume, not a whole physical disk",
-                    path.display()
-                );
-            }
-            Ok(HandleKind::Other) => {}
+impl HostDisk {
+    pub(super) fn from_raw_path(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::OpenOptions::new().read(true).open(path) {
+            Ok(file) => match disk_physical::PhysicalDisk::classify(&file) {
+                Ok(HandleKind::WholeDisk) => return Ok(Self::Physical(PhysicalDisk)),
+                Ok(HandleKind::PartitionOrVolume) => {
+                    anyhow::bail!(
+                        "unsupported Windows disk device at {}: handle is a partition or volume, not a whole physical disk",
+                        path.display()
+                    );
+                }
+                Ok(HandleKind::Other) => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to inspect data disk at {}", path.display())
+                    });
+                }
+            },
+            // Path does not exist yet: treat it as a new raw file (created by
+            // `RawDisk::create`, or rejected by `RawDisk::validate_existing` if
+            // `--disk-reuse` is set). Other errors (e.g. PermissionDenied on
+            // `\\.\PhysicalDriveN`) propagate immediately.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(err)
                     .with_context(|| format!("failed to inspect data disk at {}", path.display()));
             }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("failed to inspect data disk at {}", path.display()));
         }
-    }
 
-    Ok(None)
+        Ok(Self::Raw(RawDisk))
+    }
 }
 
-struct PhysicalDisk;
+pub(super) struct PhysicalDisk;
 
 impl PhysicalDisk {
     fn validate(path: &Path) -> anyhow::Result<()> {
@@ -76,7 +75,7 @@ impl PhysicalDisk {
 
 impl PrepareDisk for PhysicalDisk {
     fn ensure_direct_supported(&self, _reuse: bool) -> anyhow::Result<()> {
-        anyhow::bail!("direct I/O is not supported for Windows physical disks");
+        Ok(())
     }
 
     fn create(&self, path: &Path, _size_bytes: u64) -> anyhow::Result<()> {
@@ -88,9 +87,17 @@ impl PrepareDisk for PhysicalDisk {
     }
 }
 
-struct VirtualDisk(VhdFormat);
+pub(super) struct VirtualDisk(VhdFormat);
 
 impl VirtualDisk {
+    pub(super) fn vhd() -> Self {
+        Self(VhdFormat::Vhd)
+    }
+
+    pub(super) fn vhdx() -> Self {
+        Self(VhdFormat::Vhdx)
+    }
+
     fn extension(&self) -> &'static str {
         match self.0 {
             VhdFormat::Vhd => "vhd",

@@ -132,47 +132,68 @@ impl PrepareDisk for RawDisk {
 
 /// Host data disk preparer selected from a file path to match
 /// `openvmm_helpers::disk::open_disk_type`.
-struct HostDisk(Box<dyn PrepareDisk>);
+enum HostDisk {
+    Raw(RawDisk),
+    #[cfg(windows)]
+    Virtual(windows::VirtualDisk),
+    #[cfg(windows)]
+    Physical(windows::PhysicalDisk),
+    #[cfg(target_os = "linux")]
+    BlockDevice(linux::BlockDevice),
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl HostDisk {
+    fn from_raw_path(_path: &Path) -> anyhow::Result<Self> {
+        Ok(Self::Raw(RawDisk))
+    }
+}
 
 impl TryFrom<&Path> for HostDisk {
     type Error = anyhow::Error;
 
     fn try_from(path: &Path) -> anyhow::Result<Self> {
-        #[cfg(not(windows))]
-        if let Some(ext @ ("vhdx" | "vhd")) = path.extension().and_then(|s| s.to_str()) {
-            anyhow::bail!(
-                ".{ext} data disks are only supported on Windows (via Win32 CreateVirtualDisk / VHDMP)"
-            );
-        }
+        use openvmm_helpers::disk::DiskFormat;
 
-        cfg_select! {
-            windows => {
-                if let Some(disk) = windows::try_from_path(path)? {
-                    return Ok(Self(disk));
-                }
+        match DiskFormat::from(path) {
+            #[cfg(windows)]
+            DiskFormat::Vhd => Ok(Self::Virtual(windows::VirtualDisk::vhd())),
+            #[cfg(windows)]
+            DiskFormat::Vhdx => Ok(Self::Virtual(windows::VirtualDisk::vhdx())),
+            #[cfg(not(windows))]
+            format @ (DiskFormat::Vhd | DiskFormat::Vhdx) => {
+                let ext = match format {
+                    DiskFormat::Vhd => "vhd",
+                    DiskFormat::Vhdx => "vhdx",
+                    _ => unreachable!(),
+                };
+                anyhow::bail!(
+                    ".{ext} data disks are only supported on Windows (via Win32 CreateVirtualDisk / VHDMP)"
+                );
             }
-            target_os = "linux" => {
-                if let Some(disk) = linux::try_from_path(path)? {
-                    return Ok(Self(disk));
-                }
+            DiskFormat::Vmdk | DiskFormat::Vmgs | DiskFormat::Iso => {
+                anyhow::bail!("unsupported data disk format at {}", path.display());
             }
-            _ => {}
+            DiskFormat::Raw => Self::from_raw_path(path),
         }
-        anyhow::ensure!(
-            !matches!(
-                path.extension().and_then(|s| s.to_str()),
-                Some("vmdk" | "vmgs" | "iso")
-            ),
-            "unsupported data disk format at {}",
-            path.display()
-        );
-        Ok(Self(Box::new(RawDisk)))
     }
 }
 
 impl HostDisk {
+    fn as_preparer(&self) -> &dyn PrepareDisk {
+        match self {
+            Self::Raw(disk) => disk,
+            #[cfg(windows)]
+            Self::Virtual(disk) => disk,
+            #[cfg(windows)]
+            Self::Physical(disk) => disk,
+            #[cfg(target_os = "linux")]
+            Self::BlockDevice(disk) => disk,
+        }
+    }
+
     fn prepare(&self, path: &Path, options: PrepareOptions) -> anyhow::Result<()> {
-        self.0.prepare(path, options)
+        self.as_preparer().prepare(path, options)
     }
 }
 

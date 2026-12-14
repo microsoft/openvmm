@@ -3,23 +3,32 @@
 
 //! Linux block-device preparation for `disk_io`.
 
+use super::HostDisk;
 use super::PrepareDisk;
+use super::RawDisk;
 use anyhow::Context as _;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
-pub(super) fn try_from_path(path: &Path) -> anyhow::Result<Option<Box<dyn PrepareDisk>>> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.file_type().is_block_device() => Ok(Some(Box::new(BlockDevice))),
-        Ok(_) => Ok(None),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => {
-            Err(err).with_context(|| format!("failed to inspect data disk at {}", path.display()))
+impl HostDisk {
+    pub(super) fn from_raw_path(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.file_type().is_block_device() => {
+                Ok(Self::BlockDevice(BlockDevice))
+            }
+            Ok(_) => Ok(Self::Raw(RawDisk)),
+            // Path does not exist yet: treat it as a new raw file (created by
+            // `RawDisk::create`, or rejected by `RawDisk::validate_existing` if
+            // `--disk-reuse` is set). Other errors (e.g. PermissionDenied on a
+            // block device) propagate immediately.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::Raw(RawDisk)),
+            Err(err) => Err(err)
+                .with_context(|| format!("failed to inspect data disk at {}", path.display())),
         }
     }
 }
 
-struct BlockDevice;
+pub(super) struct BlockDevice;
 
 impl BlockDevice {
     fn validate(path: &Path) -> anyhow::Result<()> {

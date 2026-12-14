@@ -181,7 +181,8 @@ struct RunArgs {
     disk_block_size_kib: u32,
 
     /// Bypass the host page cache for file-backed disk_io tests (O_DIRECT for
-    /// raw files on Linux; uncached VHDMP I/O for .vhdx and non-fixed .vhd on
+    /// raw files and block devices on Linux; uncached VHDMP I/O for .vhdx and
+    /// non-fixed .vhd, and FILE_FLAG_NO_BUFFERING for physical disks on
     /// Windows).
     #[arg(long, requires = "data_disk")]
     disk_direct: bool,

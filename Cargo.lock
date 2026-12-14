@@ -6440,6 +6440,7 @@ dependencies = [
  "test_with_tracing",
  "tracing",
  "vm_resource",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
