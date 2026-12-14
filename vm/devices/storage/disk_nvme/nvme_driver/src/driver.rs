@@ -18,6 +18,7 @@ use crate::queue_pair::MAX_CQ_ENTRIES;
 use crate::queue_pair::MAX_SQ_ENTRIES;
 use crate::queue_pair::NoOpAerHandler;
 use crate::queue_pair::QueuePair;
+use crate::queue_pair::RESET_ABORT_STATUS;
 use crate::queue_pair::admin_cmd;
 use crate::queue_pair::reset_saved_queue_pair;
 use crate::registers::Bar0;
@@ -158,6 +159,10 @@ struct DriverWorkerTask<D: DeviceBacking> {
     recv: mesh::Receiver<NvmeWorkerRequest>,
     #[inspect(skip)]
     reset_recv: mesh::Receiver<ResetRequest>,
+    /// Notifies namespaces to rescan after a reset, which may have aborted a
+    /// rescan whose notification was already consumed.
+    #[inspect(skip)]
+    rescan_notifiers: Arc<RwLock<HashMap<u32, mesh::Sender<()>>>>,
     bounce_buffer: bool,
     /// Shared drain-after-restore barrier builder, present while a drain is
     /// in progress after restore. Newly created IO queues use this to obtain
@@ -296,6 +301,10 @@ enum NvmeWorkerRequest {
 }
 
 /// A request to reset the controller and replay outstanding I/O.
+///
+/// Sent on its own channel so that the worker can run a reset while it waits
+/// for one of its own admin commands, which the controller may never complete
+/// until it is reset.
 pub(crate) type ResetRequest = Rpc<ResetReason, ()>;
 
 /// Why a controller reset was requested.
@@ -470,6 +479,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
 
         let (send, recv) = mesh::channel();
         let (reset_send, reset_recv) = mesh::channel();
+        let rescan_notifiers: Arc<RwLock<HashMap<u32, mesh::Sender<()>>>> = Default::default();
         let io_issuers = Arc::new(IoIssuers {
             per_cpu: (0..cpu_count).map(|_| OnceLock::new()).collect(),
             send,
@@ -490,6 +500,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                 bounce_buffer,
                 drain_after_restore_builder: None,
                 reset_recv,
+                rescan_notifiers: rescan_notifiers.clone(),
                 identify: None,
                 controller_reset: ControllerResetState::new(controller_reset_enabled(
                     controller_reset,
@@ -501,7 +512,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             identify: None,
             driver,
             io_issuers,
-            rescan_notifiers: Default::default(),
+            rescan_notifiers,
             reset_send,
             namespaces: Default::default(),
             nvme_keepalive: false,
@@ -597,9 +608,9 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             .identify
             .insert(Arc::new(spec::IdentifyController::new_zeroed()));
 
-        admin
-            .issuer()
-            .issue_out(
+        init_admin_command(
+            &mut worker.reset_recv,
+            admin.issuer().issue_out(
                 spec::Command {
                     cdw10: spec::Cdw10Identify::new()
                         .with_cns(spec::Cns::CONTROLLER.0)
@@ -607,9 +618,10 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                     ..admin_cmd(spec::AdminOpcode::IDENTIFY)
                 },
                 Arc::get_mut(identify).unwrap().as_mut_bytes(),
-            )
-            .await
-            .context("failed to identify controller")?;
+            ),
+        )
+        .await
+        .context("failed to identify controller")?;
         worker.identify = Some(identify.clone());
 
         // Configure the number of IO queues.
@@ -632,9 +644,9 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             requested_io_queue_count
         };
 
-        let completion = admin
-            .issuer()
-            .issue_neither(spec::Command {
+        let completion = init_admin_command(
+            &mut worker.reset_recv,
+            admin.issuer().issue_neither(spec::Command {
                 cdw10: spec::Cdw10SetFeatures::new()
                     .with_fid(spec::Feature::NUMBER_OF_QUEUES.0)
                     .into(),
@@ -643,9 +655,10 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                     .with_nsq_z(requested_io_queue_count - 1)
                     .into(),
                 ..admin_cmd(spec::AdminOpcode::SET_FEATURES)
-            })
-            .await
-            .context("failed to set number of queues")?;
+            }),
+        )
+        .await
+        .context("failed to set number of queues")?;
 
         // See how many queues are actually available.
         let (sq_count, cq_count) = granted_io_queue_counts(completion.dw0);
@@ -752,6 +765,12 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                 .context("failed to create io queue 1")?;
 
             self.io_issuers.per_cpu[0].set(issuer).unwrap();
+        }
+        // A reset requested while creating the queues may have failed the
+        // controller. Fail initialization then, so that loading the driver is
+        // retried, rather than returning a driver that fails every request.
+        if worker.controller_reset.state == ControllerState::Failed {
+            anyhow::bail!("controller failed during initialization");
         }
         task.insert(&self.driver, "nvme_worker", state);
         task.start();
@@ -976,6 +995,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
 
         let (send, recv) = mesh::channel();
         let (reset_send, reset_recv) = mesh::channel();
+        let rescan_notifiers: Arc<RwLock<HashMap<u32, mesh::Sender<()>>>> = Default::default();
         let io_issuers = Arc::new(IoIssuers {
             per_cpu: (0..cpu_count).map(|_| OnceLock::new()).collect(),
             send,
@@ -996,6 +1016,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                 bounce_buffer,
                 drain_after_restore_builder: None, // Updated below after computing drain state.
                 reset_recv,
+                rescan_notifiers: rescan_notifiers.clone(),
                 identify: None, // Updated below.
                 controller_reset: ControllerResetState::new(controller_reset_enabled(
                     controller_reset,
@@ -1010,7 +1031,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             )),
             driver: driver.clone(),
             io_issuers,
-            rescan_notifiers: Default::default(),
+            rescan_notifiers,
             reset_send,
             namespaces: Default::default(),
             nvme_keepalive: true,
@@ -1499,7 +1520,7 @@ async fn handle_asynchronous_events(
 
                 // Clear the namespace list.
                 let mut list = [0u32; 1024];
-                admin
+                match admin
                     .issue_out(
                         spec::Command {
                             cdw10: spec::Cdw10GetLogPage::new()
@@ -1511,7 +1532,24 @@ async fn handle_asynchronous_events(
                         list.as_mut_bytes(),
                     )
                     .await
-                    .context("failed to query changed namespace list")?;
+                {
+                    Ok(_) => {}
+                    Err(RequestError::Nvme(err)) if err.status() == RESET_ABORT_STATUS => {
+                        // The controller was reset while the log page was
+                        // being read. The changed list is lost, so have every
+                        // namespace rescan.
+                        tracing::warn!(
+                            "changed namespace list query aborted by controller reset, rescanning all namespaces"
+                        );
+                        for notifier in rescan_notifiers.read().values() {
+                            notifier.send(());
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(err).context("failed to query changed namespace list");
+                    }
+                }
 
                 // Notify only the namespaces that have changed.
 
@@ -1565,6 +1603,30 @@ async fn next_reset_request(recv: &mut mesh::Receiver<ResetRequest>) -> ResetReq
     match recv.next().await {
         Some(rpc) => rpc,
         None => std::future::pending().await,
+    }
+}
+
+/// Waits for an admin command issued while the driver initializes the
+/// controller.
+///
+/// The worker cannot reset the controller yet, so if the controller needs a
+/// reset first (for example, because it reported a Persistent Internal Error),
+/// initialization fails rather than waiting for a command that may never
+/// complete. Shutting down the driver then resets the controller before its
+/// memory is freed, and loading the driver again starts from a reset
+/// controller.
+async fn init_admin_command<T>(
+    reset_recv: &mut mesh::Receiver<ResetRequest>,
+    fut: impl Future<Output = Result<T, RequestError>>,
+) -> anyhow::Result<T> {
+    let fut = std::pin::pin!(fut);
+    match futures::future::select(fut, std::pin::pin!(next_reset_request(reset_recv))).await {
+        Either::Left((r, _)) => Ok(r?),
+        Either::Right((rpc, _)) => {
+            let (reason, respond) = rpc.split();
+            respond.complete(());
+            anyhow::bail!("controller needs a reset during initialization: {reason:?}")
+        }
     }
 }
 
@@ -1811,6 +1873,37 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
         .await
     }
 
+    /// Waits for an admin command issued by the worker, running any controller
+    /// reset requested in the meantime. Otherwise, if the controller stops
+    /// completing commands, the reset that would abort this one could never
+    /// run. `fut` must not borrow the worker.
+    ///
+    /// Returns `None` if a reset fails the controller, which may leave the
+    /// command pending forever. `fut` is then dropped, so it must not own
+    /// memory that the controller may access.
+    async fn wait_admin<T>(
+        &mut self,
+        state: &mut WorkerState,
+        fut: impl Future<Output = T>,
+    ) -> Option<T> {
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            let rpc = match futures::future::select(
+                fut.as_mut(),
+                std::pin::pin!(next_reset_request(&mut self.reset_recv)),
+            )
+            .await
+            {
+                Either::Left((r, _)) => return Some(r),
+                Either::Right((rpc, _)) => rpc,
+            };
+            self.handle_reset_request(state, rpc).await;
+            if self.controller_reset.state == ControllerState::Failed {
+                return None;
+            }
+        }
+    }
+
     /// Resets the controller (`CC.EN` 1 -> 0 -> 1) without touching the PCI
     /// layer, then recreates the queues and resubmits outstanding I/O so that
     /// the reset is invisible to issuers apart from latency.
@@ -1945,6 +2038,12 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             duration_ms = duration.as_millis() as u64,
             "controller reset complete"
         );
+
+        // The reset may have aborted a namespace rescan whose notification
+        // was already consumed.
+        for notifier in self.rescan_notifiers.read().values() {
+            notifier.send(());
+        }
     }
 
     /// Stops every queue handler.
@@ -2432,18 +2531,21 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             cpu,
             unmapped: false,
         });
+        let issuer = io_queue.queue.issuer().clone();
 
-        let admin = self.admin.as_ref().unwrap().issuer().as_ref();
+        let admin = self.admin.as_ref().unwrap().issuer().clone();
+        let driver = self.driver.clone();
+        let qsize = state.qsize;
         let pci_id_str = self.device.id().to_owned();
 
         let mut created_completion_queue = false;
         let r = async {
             Self::issue_admin_with_diagnostic(
-                admin,
-                &self.driver,
+                &admin,
+                &driver,
                 &pci_id_str,
                 spec::AdminOpcode::CREATE_IO_COMPLETION_QUEUE,
-                create_io_cq_command(qid, state.qsize, iv, io_cq_addr),
+                create_io_cq_command(qid, qsize, iv, io_cq_addr),
             )
             .await
             .map_err(|err| DeviceError::IoCompletionQueueFailure(err.into(), qid))?;
@@ -2451,11 +2553,11 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             created_completion_queue = true;
 
             Self::issue_admin_with_diagnostic(
-                admin,
-                &self.driver,
+                &admin,
+                &driver,
                 &pci_id_str,
                 spec::AdminOpcode::CREATE_IO_SUBMISSION_QUEUE,
-                create_io_sq_command(qid, state.qsize, io_sq_addr),
+                create_io_sq_command(qid, qsize, io_sq_addr),
             )
             .await
             .map_err(|err| DeviceError::IoSubmissionQueueFailure(err.into(), qid))?;
@@ -2463,13 +2565,23 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             Ok(())
         };
 
-        if let Err(err) = r.await {
+        // A controller reset while creating the queue aborts the creation
+        // commands, but recreates this queue along with the others (or fails
+        // the controller, and the queue with it), so the queue is kept. The
+        // creation commands own no memory besides the queue's.
+        let resets_before = self.controller_reset.reset_count;
+        if let Some(Err(err)) = self.wait_admin(state, r).await
+            && self.controller_reset.reset_count == resets_before
+        {
             if created_completion_queue {
-                if let Err(err) = admin
-                    .issue_raw(spec::Command {
-                        cdw10: spec::Cdw10DeleteIoQueue::new().with_qid(qid).into(),
-                        ..admin_cmd(spec::AdminOpcode::DELETE_IO_COMPLETION_QUEUE)
-                    })
+                if let Some(Err(err)) = self
+                    .wait_admin(
+                        state,
+                        admin.issue_raw(spec::Command {
+                            cdw10: spec::Cdw10DeleteIoQueue::new().with_qid(qid).into(),
+                            ..admin_cmd(spec::AdminOpcode::DELETE_IO_COMPLETION_QUEUE)
+                        }),
+                    )
                     .await
                 {
                     tracing::error!(
@@ -2479,15 +2591,14 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
                     );
                 }
             }
-            let io = self.io.pop().unwrap();
-            io.queue.shutdown().await;
-            return Err(DeviceError::Other(err));
+            if self.controller_reset.reset_count == resets_before {
+                let io = self.io.pop().unwrap();
+                io.queue.shutdown().await;
+                return Err(DeviceError::Other(err));
+            }
         }
 
-        Ok(IoIssuer {
-            issuer: io_queue.queue.issuer().clone(),
-            cpu,
-        })
+        Ok(IoIssuer { issuer, cpu })
     }
 
     /// Issue an admin command with a diagnostic timer. If the command does not
