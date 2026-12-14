@@ -32,7 +32,7 @@ To follow one in the source, start here:
 | --- | --- |
 | CLI and interactive console | `openvmm/openvmm_entry/src/lib.rs`: `run_control`; `repl.rs` in the same directory handles interactive commands. |
 | RPC service | `openvmm/openvmm_entry/src/ttrpc/mod.rs`: `VmService` handles management requests for both gRPC and ttrpc. |
-| Petri's OpenVMM backend | `petri/src/vm/openvmm/start.rs`: VM startup; `petri/src/worker.rs`: `Worker` sends internal VM requests. |
+| [Petri](../../dev_guide/tests/vmm.md)'s OpenVMM backend (integration tests) | `petri/src/vm/openvmm/start.rs`: VM startup; `petri/src/worker.rs`: `Worker` sends internal VM requests. |
 
 The CLI and Petri's OpenVMM backend use internal VM-worker messages; they
 are not layers on top of the public RPC service. Petri also supports other
