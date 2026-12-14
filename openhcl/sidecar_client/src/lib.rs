@@ -603,8 +603,7 @@ impl<'a> SidecarVp<'a> {
         let cpu = self.cpu;
         self.node.state.start_vp(self.index, || {
             // SAFETY: the ioctl takes the CPU by value. The sidecar kernel
-            // accesses the shared pages until the VP stops; `assert_stopped`
-            // ensures they are not accessed through `self` before then.
+            // accesses the shared pages until the VP stops.
             unsafe { ioctl::mshv_vtl_sidecar_start(fd, cpu) }?;
             Ok(())
         })
