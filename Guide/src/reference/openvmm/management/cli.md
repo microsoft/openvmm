@@ -645,12 +645,14 @@ describes the source definitions.
   reference TSC page and needs a kernel with `CONFIG_HYPERV`. The partition
   gets the Hyper-V guest interface, restricted to the mode's partition
   profile: the hypercall, VP index, reference TSC, and frequency MSRs, without
-  the reference counter. KVM needs `KVM_CAP_HYPERV_ENFORCE_CPUID` and a
-  TSC-stable clock, and WHP the hypervisor's Hyper-V enlightenments; a backend
-  without them fails before any vCPU runs (`E_REFTIME_UNSUPPORTED`,
-  `E_REFTIME_CLOCK_UNSTABLE`). Its time samples pair host UTC with reference
-  time. A restore needs the option exactly when the snapshot's capture had
-  it (`E_MANIFEST_TIME`); see
+  the reference counter. A guest write of `IA32_TSC` raises #GP on KVM and
+  WHP; on MSHV, whose hypervisor offers no intercept of it, the write
+  invalidates the page for good. KVM needs `KVM_CAP_HYPERV_ENFORCE_CPUID` and
+  a TSC-stable clock, and WHP the hypervisor's Hyper-V enlightenments and
+  `IA32_TSC` write exits; a backend without them fails before any vCPU runs
+  (`E_REFTIME_UNSUPPORTED`, `E_REFTIME_CLOCK_UNSTABLE`). Its time samples pair
+  host UTC with reference time. A restore needs the option exactly when the
+  snapshot's capture had it (`E_MANIFEST_TIME`); see
   [The reference-time mode](../../../user_guide/openvmm/snapshots.md#the-reference-time-mode).
   The option cannot be combined with `--x-time-abi-verify`, whose report is
   the raw-TSC mode's.

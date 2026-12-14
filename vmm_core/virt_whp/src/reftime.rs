@@ -27,6 +27,9 @@
 //!   and every MSR from `0x40000000` to `0x400001ff` that reaches OpenVMM so,
 //!   raise #GP ([`serve_msr`]), and the MSRs that the CPU profile pins are
 //!   served as in the raw-TSC mode ([`crate::time_abi`]).
+//! - **TSC writes.** `TscMsrWrite` exits deliver guest writes of `IA32_TSC`,
+//!   which raise #GP ([`serve_msr`]): the hypervisor would apply the write
+//!   and invalidate the page for good. The hypervisor keeps serving reads.
 //! - **Capture and restore.** The partition unit's freeze of partition time
 //!   stops reference time, the TSCs, and the LAPIC timers at once, so it is
 //!   the capture anchor: the backend dates each freeze that the partition
@@ -119,16 +122,23 @@ pub(crate) fn validate_partition(
     Ok(())
 }
 
-/// Programs a new WHP partition for the reference-time mode: the MSR exits
-/// and the unhandled-MSR exits, which deliver the MSRs that [`serve_msr`]
+/// The MSR exits of a reference-time partition: every access to an MSR that
+/// WHP does not implement for it, which delivers the MSRs that [`serve_msr`]
 /// faults and those that the CPU profile pins
-/// ([`crate::cpu_profile::serve_msr`]). The partition must have passed
+/// ([`crate::cpu_profile::serve_msr`]), and guest writes of `IA32_TSC`, which
+/// [`serve_msr`] faults.
+const MSR_EXITS: WHV_X64_MSR_EXIT_BITMAP = WHV_X64_MSR_EXIT_BITMAP(
+    WHV_X64_MSR_EXIT_BITMAP::UnhandledMsrs.0 | WHV_X64_MSR_EXIT_BITMAP::TscMsrWrite.0,
+);
+
+/// Programs a new WHP partition for the reference-time mode: the MSR exits
+/// and their bitmap, [`MSR_EXITS`]. The partition must have passed
 /// [`validate_partition`].
 pub(crate) fn configure(
     whp_config: &mut whp::PartitionConfig,
     extended_exits: &mut WHV_EXTENDED_VM_EXITS,
 ) -> Result<(), TimeAbiError> {
-    configure_msr_exits(whp_config, extended_exits, unsupported)
+    configure_msr_exits(whp_config, extended_exits, MSR_EXITS, unsupported)
 }
 
 /// Returns the synthetic processor features of a reference-time partition:
@@ -150,11 +160,20 @@ pub(crate) fn synthetic_features(
 }
 
 /// Serves an MSR access that exited to OpenVMM on a reference-time partition:
-/// the MSRs that the time ABI hides, and every MSR of `0x40000000` to
+/// the MSRs that the time ABI hides, every MSR of `0x40000000` to
 /// `0x400001ff`, which WHP delivers only when the profile does not grant it,
-/// raise #GP. Returns `None` for every other MSR, which the CPU profile
-/// ([`crate::cpu_profile::serve_msr`]) or the backend handles.
+/// and guest writes of `IA32_TSC` raise #GP. Returns `None` for every other
+/// MSR, which the CPU profile ([`crate::cpu_profile::serve_msr`]) or the
+/// backend handles.
 pub(crate) fn serve_msr(vp: VpIndex, msr: u32, access: MsrAccess) -> Option<MsrOutcome> {
+    if msr == x86defs::X86X_MSR_TSC && matches!(access, MsrAccess::Write(_)) {
+        tracelimit::info_ratelimited!(
+            vp = vp.index(),
+            ?access,
+            "reference time: guest TSC write raises #GP"
+        );
+        return Some(MsrOutcome::Fault);
+    }
     serve_hidden_msr(vp, msr, access).or_else(|| {
         IDENTITY_MSR_RANGE.contains(&msr).then(|| {
             tracelimit::info_ratelimited!(
@@ -217,12 +236,10 @@ impl ReferenceTimeBackend for WhpPartitionInner {
             .whp
             .x64_msr_exit_bitmap()
             .map_err(|err| unsupported(format!("cannot read the MSR exit bitmap: {err}")))?;
-        if exits.0 & required.0 != required.0
-            || !msr_exits.is_set(WHV_X64_MSR_EXIT_BITMAP::UnhandledMsrs)
-        {
+        if exits.0 & required.0 != required.0 || !msr_exits.is_set(MSR_EXITS) {
             return Err(unsupported(format!(
-                "the partition lacks CPUID, MSR, or unhandled-MSR exits (extended VM exits \
-                 {:#x}, MSR exits {:#x})",
+                "the partition lacks CPUID, MSR, unhandled-MSR, or TSC-write exits (extended VM \
+                 exits {:#x}, MSR exits {:#x})",
                 exits.0, msr_exits.0
             )));
         }
@@ -397,6 +414,22 @@ mod tests {
         for msr in [0x10, 0x87, 0x3fff_ffff, 0x4000_0200, 0xc001_0015] {
             assert_eq!(serve_msr(vp, msr, MsrAccess::Read), None, "{msr:#x}");
         }
+    }
+
+    /// A guest TSC write exits and raises #GP; reads stay with WHP.
+    #[test]
+    fn tsc_writes_exit_and_fault() {
+        assert!(MSR_EXITS.is_set(WHV_X64_MSR_EXIT_BITMAP::UnhandledMsrs));
+        assert!(MSR_EXITS.is_set(WHV_X64_MSR_EXIT_BITMAP::TscMsrWrite));
+        assert!(!MSR_EXITS.is_set(WHV_X64_MSR_EXIT_BITMAP::TscMsrRead));
+        let vp = VpIndex::new(1);
+        for value in [0, 1 << 40, u64::MAX] {
+            assert_eq!(
+                serve_msr(vp, 0x10, MsrAccess::Write(value)),
+                Some(MsrOutcome::Fault)
+            );
+        }
+        assert_eq!(serve_msr(vp, 0x10, MsrAccess::Read), None);
     }
 
     #[test]

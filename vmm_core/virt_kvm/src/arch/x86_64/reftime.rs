@@ -28,6 +28,9 @@
 //!   mode ([`super::time_abi`]), and the MSRs that the CPU profile pins, and
 //!   `KVM_MSR_EXIT_REASON_FILTER` delivers their accesses to OpenVMM, where
 //!   the hidden ones raise #GP. The filter leaves the Hyper-V range to KVM.
+//! - **TSC writes.** The filter also denies guest writes of `IA32_TSC`,
+//!   which raise #GP in OpenVMM: KVM would move that VP's TSC, and with it
+//!   the time that the still valid page gives the guest. Reads stay with KVM.
 //! - **LAPIC.** The in-kernel LAPIC timer counts KVM's fixed 1 GHz bus
 //!   clock, which `HV_X64_MSR_APIC_FREQUENCY` reports.
 //! - **Capture and restore.** KVM cannot freeze time, so its clock, the
@@ -92,12 +95,16 @@ pub(crate) fn validate_partition(
 }
 
 /// Returns the MSR filter ranges of a reference-time partition: deny the
-/// hidden MSRs ([`hidden_msr_filter`]) and `profile`, the ranges of the MSRs
-/// that the CPU profile pins
+/// hidden MSRs ([`hidden_msr_filter`]), guest writes of `IA32_TSC`, and
+/// `profile`, the ranges of the MSRs that the CPU profile pins
 /// ([`profile_msr_filter`](super::cpu_profile::profile_msr_filter)), so they
 /// exit to OpenVMM.
 fn reference_time_msr_filter(profile: &[kvm::MsrFilterRange]) -> Vec<kvm::MsrFilterRange> {
     let mut ranges = hidden_msr_filter().to_vec();
+    ranges.push(kvm::MsrFilterRange {
+        read: false,
+        ..kvm::MsrFilterRange::deny(x86defs::X86X_MSR_TSC..=x86defs::X86X_MSR_TSC)
+    });
     ranges.extend_from_slice(profile);
     ranges
 }
@@ -181,6 +188,14 @@ impl KvmReferenceTime {
         msr: u32,
         value: u64,
     ) -> Option<Result<(), MsrError>> {
+        if msr == x86defs::X86X_MSR_TSC {
+            tracelimit::info_ratelimited!(
+                vp = vp.index(),
+                value,
+                "reference time: guest TSC write raises #GP"
+            );
+            return Some(Err(MsrError::InvalidAccess));
+        }
         is_hidden_msr(msr).then(|| {
             tracelimit::info_ratelimited!(
                 vp = vp.index(),
@@ -492,26 +507,40 @@ mod tests {
                 "{msr:#x}"
             );
         }
+        // A guest TSC write raises #GP; the filter leaves reads to KVM.
+        assert_eq!(
+            outcome(reference_time.write_msr(vp, 0x10, 1 << 40)),
+            Some(Err(()))
+        );
+        assert_eq!(outcome(reference_time.read_msr(vp, 0x10)), None);
     }
 
-    /// The filter denies the hidden MSRs, so they exit to OpenVMM, and leaves
-    /// the Hyper-V range to KVM, which serves it from the profile's CPUID.
+    /// The filter denies the hidden MSRs, so they exit to OpenVMM, and guest
+    /// writes of `IA32_TSC`, but not its reads, and leaves the Hyper-V range to
+    /// KVM, which serves it from the profile's CPUID.
     #[test]
     fn msr_filter_leaves_the_hyperv_range_to_kvm() {
         for vendor in [CpuVendor::Amd, CpuVendor::Intel] {
             let ranges = reference_time_msr_filter(&profile_msr_filter(vendor));
-            let denies = |msr: u32| {
-                ranges.iter().any(|range| {
-                    let bit = msr.wrapping_sub(range.base);
-                    bit < range.nmsrs
-                        && range.read
-                        && range.write
-                        && range.bitmap[bit as usize / 8] & (1 << (bit % 8)) == 0
-                })
+            // KVM uses the first range that covers the MSR and the access.
+            let denies = |msr: u32, write: bool| {
+                ranges
+                    .iter()
+                    .find(|range| {
+                        msr.wrapping_sub(range.base) < range.nmsrs
+                            && if write { range.write } else { range.read }
+                    })
+                    .is_some_and(|range| {
+                        let bit = msr - range.base;
+                        range.bitmap[bit as usize / 8] & (1 << (bit % 8)) == 0
+                    })
             };
             for msr in HIDDEN_MSRS {
-                assert!(denies(msr), "{vendor:?}: {msr:#x}");
+                assert!(denies(msr, false) && denies(msr, true), "{vendor:?}: {msr:#x}");
             }
+            assert!(denies(0x10, true), "{vendor:?}: IA32_TSC writes");
+            assert!(!denies(0x10, false), "{vendor:?}: IA32_TSC reads");
+            assert!(ranges.len() <= kvm::KVM_MSR_FILTER_MAX_RANGES as usize);
             for range in &ranges {
                 assert!(
                     range.base + range.nmsrs <= 0x4000_0000 || range.base > 0x4000_01ff,

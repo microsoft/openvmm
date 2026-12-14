@@ -700,7 +700,11 @@ with status 0 or 1.
 
 A microVM in the time ABI's experimental reference-time mode
 (`--x-time-abi-reftime`) keeps time with the hypervisor's Hyper-V reference
-TSC page, and its snapshots follow other rules:
+TSC page. A guest write of `IA32_TSC` raises #GP on KVM and WHP, since KVM
+would make the page's time jump, and WHP would invalidate the page for good.
+MSHV's hypervisor offers no intercept of the write, so there the write
+invalidates the page, and a guest whose only clock is the page fails at its
+next clock read. The mode's snapshots follow other rules:
 
 - **Capture.** The capture anchor is the instant at which guest time stops.
   On MSHV and WHP, it is the freeze of partition time that stops the VM,

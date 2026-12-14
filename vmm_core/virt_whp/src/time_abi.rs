@@ -129,17 +129,24 @@ impl WhpTimeAbi {
         whp_config: &mut whp::PartitionConfig,
         extended_exits: &mut WHV_EXTENDED_VM_EXITS,
     ) -> Result<Self, TimeAbiError> {
-        configure_msr_exits(whp_config, extended_exits, routing_error)?;
+        configure_msr_exits(
+            whp_config,
+            extended_exits,
+            WHV_X64_MSR_EXIT_BITMAP::UnhandledMsrs,
+            routing_error,
+        )?;
         Ok(Self { msrs: msrs.clone() })
     }
 }
 
-/// Programs a new WHP partition to deliver every access to an MSR that WHP
-/// does not implement for it to OpenVMM: the MSR exits and the
-/// unhandled-MSR exits. Fails with `error` if WHP lacks them.
+/// Programs a new WHP partition to deliver the MSR exits of `msr_exits` to
+/// OpenVMM, among them the unhandled-MSR exits, which deliver every access to
+/// an MSR that WHP does not implement for the partition: the MSR exits and
+/// their bitmap. Fails with `error` if WHP lacks one of them.
 pub(crate) fn configure_msr_exits(
     whp_config: &mut whp::PartitionConfig,
     extended_exits: &mut WHV_EXTENDED_VM_EXITS,
+    msr_exits: WHV_X64_MSR_EXIT_BITMAP,
     error: fn(String) -> TimeAbiError,
 ) -> Result<(), TimeAbiError> {
     let available_exits = whp::capabilities::extended_vm_exits()
@@ -153,19 +160,23 @@ pub(crate) fn configure_msr_exits(
     }
     *extended_exits |= exits;
 
-    let msr_exits = whp::capabilities::x64_msr_exit_bitmap()
+    let available_msr_exits = whp::capabilities::x64_msr_exit_bitmap()
         .map_err(|err| error(format!("cannot query the MSR exits: {err}")))?;
-    if !msr_exits.is_set(WHV_X64_MSR_EXIT_BITMAP::UnhandledMsrs) {
+    if !available_msr_exits.is_set(msr_exits) {
         return Err(error(format!(
-            "WHP lacks unhandled-MSR exits (MSR exit bitmap {:#x})",
-            msr_exits.0
+            "WHP lacks the MSR exits {:#x} (MSR exit bitmap {:#x})",
+            msr_exits.0 & !available_msr_exits.0,
+            available_msr_exits.0
         )));
     }
     whp_config
-        .set_property(whp::PartitionProperty::X64MsrExitBitmap(
-            WHV_X64_MSR_EXIT_BITMAP::UnhandledMsrs,
-        ))
-        .map_err(|err| error(format!("cannot enable unhandled-MSR exits: {err}")))?;
+        .set_property(whp::PartitionProperty::X64MsrExitBitmap(msr_exits))
+        .map_err(|err| {
+            error(format!(
+                "cannot enable the MSR exits {:#x}: {err}",
+                msr_exits.0
+            ))
+        })?;
     Ok(())
 }
 

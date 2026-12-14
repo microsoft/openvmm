@@ -23,6 +23,17 @@
 //! | `0x40000023` | APIC frequency | Read |
 //! | `0x40000020` | Reference counter | #GP |
 //! | Any other MSR from `0x40000000` to `0x400001ff` | | #GP |
+//! | `0x10` | `IA32_TSC` | Read. A write raises #GP on KVM and WHP; on MSHV, it invalidates the page for good |
+//! | `0x3b` | `IA32_TSC_ADJUST` | #GP, as in the raw-TSC mode |
+//! | `0x6e0` | `IA32_TSC_DEADLINE` | #GP, as in the raw-TSC mode |
+//!
+//! A guest write of `IA32_TSC` would move that processor's TSC under the
+//! page: MSHV and WHP would then invalidate the page for good, and KVM would
+//! keep it valid with its time jumped, which the guest could not detect. KVM
+//! and WHP therefore reject the write. MSHV's hypervisor offers no intercept
+//! of it, so there the write invalidates the page, and a guest whose only
+//! clock is the page fails at its next clock read instead of keeping wrong
+//! time.
 //!
 //! The CPU time bits and the CPU profile's MSR pinning apply as in the
 //! raw-TSC mode.

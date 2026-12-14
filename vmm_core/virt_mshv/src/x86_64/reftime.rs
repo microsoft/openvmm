@@ -24,6 +24,11 @@
 //!   intercepted. The intercepts of the MSRs that the CPU profile pins arrive
 //!   as in the raw-TSC mode ([`super::time_abi`]), and the profile's processor
 //!   features hide `IA32_TSC_ADJUST` and the TSC-deadline timer.
+//! - **TSC writes.** The hypervisor refuses an MSR-index intercept of
+//!   `IA32_TSC`, and its generic MSR intercept delivers only the MSRs that it
+//!   does not implement, so a guest write of `IA32_TSC` takes effect, unlike on
+//!   KVM and WHP: the hypervisor invalidates the page for good, and a guest
+//!   whose only clock is the page fails at its next clock read.
 //! - **Capture and restore.** The partition unit's freeze of partition time
 //!   (`TimeFreeze`) stops reference time, the TSCs, and the LAPIC timers at
 //!   once, so it is the capture anchor: the backend dates each freeze that
@@ -38,7 +43,11 @@
 //! features and registered results, on Azure MSHV hosts, Intel and AMD, with
 //! Linux 6.18.34.mshv3: the guest read the identity leaves exactly, its reads
 //! of the reference counter raised #GP, and the page stayed valid while the
-//! guest ran and across partition time freezes.
+//! guest ran and across partition time freezes, until the guest wrote
+//! `IA32_TSC`, which left the page invalid. On both hosts, the hypervisor
+//! refused MSR-index intercepts of `IA32_TSC`, `IA32_TSC_ADJUST`, and
+//! `IA32_TSC_AUX` with `HV_STATUS_ACCESS_DENIED`, whatever their access types
+//! and whether or not the partition had the Hyper-V interface.
 
 use super::cpu_profile::vp0_cpuid_entries;
 use super::time_abi::PREFLIGHT_SENTINEL_LEAVES;
