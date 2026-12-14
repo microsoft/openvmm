@@ -23,11 +23,10 @@ the documentation for your OpenVMM version, especially when upgrading.
 
 ## Choosing an interface
 
-Use the CLI and interactive console for hands-on development and debugging.
-For a management service or another external integration, use the
-[RPC API](management/grpc.md). It is the intended client-facing
-programmatic boundary; the interactive console is not an automation
-protocol.
+The CLI and interactive console provide hands-on VM configuration,
+control, and debugging. The [RPC API](management/grpc.md) provides the
+client-facing programmatic interface for management services and other
+integrations.
 
 [Petri](../../dev_guide/tests/vmm.md) is a separate, in-repository test
 entry point. Its Rust APIs and the internal control-to-worker mesh
@@ -38,20 +37,17 @@ for how these entry points connect to VM execution.
 
 ### Compatibility and integration
 
-RPC evolution favors additive changes to avoid unnecessary client
-breakage, but there is no blanket cross-release API stability guarantee.
-When integrating OpenVMM, select and test a known VMM version with your
-client and coordinate their releases. Do not assume an independently
-installed OpenVMM binary is interchangeable with the version you tested.
-See [Release Management](../../dev_guide/contrib/release.md) for repository
-releases and servicing.
+The RPC API evolves primarily through additive changes to preserve
+existing clients, but cross-release API compatibility is not guaranteed.
+Each OpenVMM release provides the API implemented by that version;
+[Release Management](../../dev_guide/contrib/release.md) describes the
+repository's release and servicing process.
 
-Management API compatibility is distinct from compatibility of VM saved
-state and migration protocols. Do not infer cross-version live-migration
-support from the ability to connect to the RPC API.
+Management API compatibility, saved-state compatibility, and migration
+protocol compatibility are separate concerns.
 [Save State](../../dev_guide/contrib/save-state.md) describes the existing
-saved-state compatibility rules; it is not an end-to-end live-migration
-compatibility matrix.
+saved-state compatibility rules. RPC connectivity alone does not
+establish support for cross-version live migration.
 
 ## Management Capabilities
 

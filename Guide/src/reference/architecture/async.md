@@ -1,27 +1,37 @@
 # Async and Task Ownership
 
-This page explains the async task model used throughout OpenVMM and OpenHCL
-and how to read a device event loop.
+This page introduces Rust async through the task patterns used in the
+OpenVMM repository and shows how to read a device event loop.
 
-## Tasks, not a thread per object
+## Standard Rust async
 
-A common pattern is for a task to own mutable component state and process
-events in an async loop. Other components send messages rather than
-mutating that state from callbacks on arbitrary threads. The owner can
-update its local state in straight-line code without taking a mutex for
-each event.
+Futures, `.await`, polling, and waking are standard Rust async concepts,
+not mechanisms specific to OpenVMM. The
+[Async Book](https://rust-lang.github.io/async-book/) provides a fuller
+introduction to them.
 
 A task is not an OS thread. Its future is polled by an executor. When a
 wait cannot complete, the future returns `Pending` and arranges to be
 woken when it can make progress. This allows many tasks to share a thread.
 An `.await` may also complete immediately; it does not necessarily yield
-to another task.
+to another task. An executor determines which threads poll ready tasks,
+so concurrency does not by itself imply execution on multiple CPUs.
 
-This separates what work a component performs from which thread runs it.
-OpenVMM uses the project's
+These concepts also apply to code such as Petri and test microkernel
+payloads, whose runtime APIs can differ from the device examples below.
+
+## Project conventions: ownership, runtime, and messaging
+
+A common pattern in this repository is for a task to own mutable component
+state and process events in an async loop. Other components send messages
+rather than mutating that state from callbacks on arbitrary threads. The
+owner can update its local state in straight-line code without taking a
+mutex for each event.
+
+For OpenVMM and OpenHCL, the project provides
 [`pal_async`](https://openvmm.dev/rustdoc/linux/pal_async/index.html)
-infrastructure in `support/pal/pal_async/` for async execution and platform
-I/O, rather than a Tokio-based device runtime. Components use a `Driver`
+in `support/pal/pal_async/` for async execution and platform I/O, rather
+than a Tokio-based device runtime. Components use a `Driver`
 (`support/pal/pal_async/src/driver.rs`) to create I/O waits and a `Spawn`
 implementation (`support/pal/pal_async/src/task.rs`) to schedule tasks.
 Receiving these capabilities from the caller lets a component work with
@@ -29,11 +39,12 @@ the caller's execution environment instead of choosing a global runtime.
 Do not assume one thread per task or that independent tasks necessarily
 execute on different CPUs.
 
-The ownership pattern reduces synchronization within a component; it does
-not eliminate synchronization throughout the VMM. Shared resources,
-guest memory, and communication between tasks still need appropriate
-coordination. A device can have multiple tasks, each owning different
-parts of its state.
+The project's usual building block for component-to-component coordination
+is [`mesh`](openvmm/mesh/usage.md), which supplies typed channels and
+request/reply messages. This ownership-and-messaging pattern reduces
+synchronization within a component; shared resources and guest memory
+still need appropriate coordination. A device can have multiple tasks,
+each owning different parts of its state.
 
 ## Reading an event loop
 
@@ -47,10 +58,8 @@ When opening unfamiliar async code, identify:
    outstanding?
 5. **The lifecycle:** How does it stop, resume, or report failure?
 
-[`mesh`](openvmm/mesh/usage.md) provides typed channels and request/reply
-messages for many of these inputs. Not every event is a mesh message:
-guest queue readiness and backend I/O futures can participate in the same
-loop.
+An event loop can wait on mesh channel receives, guest queue readiness,
+timers, and backend I/O futures together.
 
 ### Example: an NVMe I/O handler
 
@@ -91,7 +100,7 @@ running an unbounded loop can prevent other tasks on that executor from
 progressing. Even a loop containing `.await` can keep running if every
 awaited operation is immediately ready.
 
-Device background work commonly uses
+For lifecycle control, the project provides
 [`TaskControl`](https://openvmm.dev/rustdoc/linux/task_control/index.html)
 in `support/task_control/src/lib.rs` to coordinate running, stopping,
 inspection, and updates.

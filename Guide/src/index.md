@@ -28,15 +28,16 @@ OpenVMM runs as a general-purpose VMM on a Windows, Linux, or macOS host.
 It provides virtual processors, memory, and devices for a VM, using the host's
 virtualization APIs. Device emulation runs in user mode.
 
-OpenVMM is a VM execution engine, not a complete VM management stack.
-You can run it directly for development or build a management service around
-its [RPC interface](reference/openvmm/management/grpc.md). That service owns
-the broader scenario, such as selecting VM configurations and coordinating
-multiple VMs.
+OpenVMM provides several ways to interact with a VM. The
+[CLI](reference/openvmm/management/cli.md) configures and launches it, the
+[interactive console](reference/openvmm/management/interactive_console.md)
+provides runtime operations such as pause, resume, and inspection, and the
+[RPC interface](reference/openvmm/management/grpc.md) exposes programmatic
+configuration and control through gRPC or ttrpc.
 
 See [Running OpenVMM](user_guide/openvmm/run.md) to try it, or
 [OpenVMM Architecture](reference/architecture/openvmm.md) to understand its
-control process, VM worker, and shared building blocks.
+management frontend, VM worker, and shared building blocks.
 
 ## Running in the OpenHCL paravisor
 

@@ -1,11 +1,10 @@
 # OpenVMM Architecture
 
-This section describes the architecture of OpenVMM when it runs as a hosted
-VMM.
+This section describes OpenVMM's management and VM-execution architecture.
 
-## Hosted OpenVMM and OpenHCL
+## OpenVMM and OpenHCL
 
-Hosted OpenVMM runs on the host OS and provides a VM's virtual hardware.
+OpenVMM runs on the host OS and provides a VM's virtual hardware.
 OpenHCL uses many of the same VMM libraries inside a paravisor, running in
 VTL2 within the guest partition and providing services to the primary guest
 OS in VTL0. These are two uses of the same codebase, not two names for the
@@ -15,7 +14,7 @@ Device implementations, async utilities, and much of the VMM infrastructure
 are shared. Startup, management, and the environment in which that code runs
 differ. When following code, first identify the frontend:
 
-- `openvmm/` contains the hosted frontend described on this page.
+- `openvmm/` contains the OpenVMM frontend described on this page.
 - `openhcl/` contains the [OpenHCL frontend](openhcl/processes.md).
 - `vmm_core/`, `vm/`, and `support/` contain shared building blocks. Their
   location alone does not tell you which process runs them.
@@ -25,7 +24,7 @@ tree map.
 
 ## Management entry points
 
-Hosted OpenVMM currently has three peer entry points into VM execution.
+OpenVMM currently has three peer entry points into VM execution.
 To follow one in the source, start here:
 
 | Entry point | Source path and starting point |
@@ -54,7 +53,9 @@ executes, even when both responsibilities share a process. Start with
 `LoadedVm` in
 `openvmm/openvmm_core/src/worker/dispatch.rs` to follow its construction and
 request handling; `VmRpc` in `openvmm/openvmm_defs/src/rpc.rs` defines the
-internal management messages.
+internal management messages shared by the CLI, RPC service, and Petri's
+OpenVMM backend. Each entry point translates its own operations into this
+common worker interface.
 
 ### Process placement
 
@@ -68,7 +69,7 @@ worker hosts.
 
 A separate process provides a boundary where guest-facing execution can
 be given less authority than the management frontend. Separation alone
-does not reduce privileges: existing hosted workers do not automatically
+does not reduce privileges: existing OpenVMM workers do not automatically
 apply the confinement infrastructure. See [Worker Sandboxing](sandbox.md)
 for current integration status and limits.
 

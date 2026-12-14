@@ -3,7 +3,7 @@
 This chapter discusses the architecture of various key parts of the OpenVMM
 codebase.
 
-Start with [OpenVMM Architecture](architecture/openvmm.md) for hosted VM
+Start with [OpenVMM Architecture](architecture/openvmm.md) for VM
 execution, or [OpenHCL Architecture](architecture/openhcl.md) for the
 paravisor environment. Both use shared device and VMM libraries.
 
