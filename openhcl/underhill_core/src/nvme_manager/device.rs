@@ -69,6 +69,9 @@ impl NvmeDevice for VfioNvmeDevice {
 #[derive(Inspect)]
 pub struct VfioNvmeDriverSpawner {
     pub nvme_always_flr: bool,
+    /// Reset controllers that report a Persistent Internal Error, replaying
+    /// outstanding I/O.
+    pub nvme_controller_reset: bool,
     pub is_isolated: bool,
     #[inspect(skip)]
     pub dma_client_spawner: DmaClientSpawner,
@@ -177,18 +180,16 @@ impl CreateNvmeDriver for VfioNvmeDriverSpawner {
                 saved_state,
                 self.is_isolated,
                 fused_keepalive_device,
-                false,
+                self.nvme_controller_reset,
             )
             .instrument(tracing::info_span!("nvme_driver_restore"))
             .await
             .map_err(NvmeSpawnerError::DeviceInitFailed)?
         } else {
-            Self::create_nvme_device(
+            self.create_nvme_device(
                 driver_source,
                 pci_id,
                 vp_count,
-                self.nvme_always_flr,
-                self.is_isolated,
                 fused_keepalive_device,
                 dma_clients,
             )
@@ -223,14 +224,14 @@ impl VfioNvmeDriverSpawner {
     }
 
     async fn create_nvme_device(
+        &self,
         driver_source: &VmTaskDriverSource,
         pci_id: &str,
         vp_count: u32,
-        nvme_always_flr: bool,
-        is_isolated: bool,
         fused_keepalive_device: bool,
         dma_clients: VfioDmaClients,
     ) -> Result<nvme_driver::NvmeDriver<VfioDevice>, NvmeSpawnerError> {
+        let nvme_always_flr = self.nvme_always_flr;
         let mut last_err = None;
         let reset_methods = if nvme_always_flr {
             &[PciDeviceResetMethod::Flr][..]
@@ -247,8 +248,9 @@ impl VfioNvmeDriverSpawner {
                 driver_source,
                 pci_id,
                 vp_count,
-                is_isolated,
+                self.is_isolated,
                 fused_keepalive_device,
+                self.nvme_controller_reset,
                 dma_clients.clone(),
             )
             .await
@@ -287,6 +289,7 @@ impl VfioNvmeDriverSpawner {
         vp_count: u32,
         is_isolated: bool,
         fused_keepalive_device: bool,
+        controller_reset: bool,
         dma_clients: VfioDmaClients,
     ) -> Result<nvme_driver::NvmeDriver<VfioDevice>, NvmeSpawnerError> {
         let device = VfioDevice::new(driver_source, pci_id, dma_clients)
@@ -304,7 +307,7 @@ impl VfioNvmeDriverSpawner {
             device,
             is_isolated,
             fused_keepalive_device,
-            false,
+            controller_reset,
         )
         .instrument(tracing::info_span!(
             "nvme_driver_new",
