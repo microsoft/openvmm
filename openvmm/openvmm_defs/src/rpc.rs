@@ -42,6 +42,8 @@ pub enum VmRpc {
     /// Hot-remove a PCIe device from a named port at runtime.
     RemovePcieDevice(FailableRpc<String, ()>),
     /// Request orderly ACPI ejection and wait for host cleanup.
+    ///
+    /// The guest eject command is ignored until the host requests eject.
     EjectPcieDevice(FailableRpc<(String, std::time::Duration), ()>),
     /// Hot-add a VPCI device to VTL0 at runtime with the supplied instance ID.
     AddVpciDevice(FailableRpc<(Guid, Resource<PciDeviceHandleKind>), ()>),
@@ -54,6 +56,11 @@ pub enum VmRpc {
     /// handle to write to (typically a temporary file that gets renamed
     /// into place on success).
     DumpState(FailableRpc<File, ()>),
+    /// Force removal from an ACPI PCIe port after orderly eject times out.
+    ///
+    /// Only endpoints that opt in can be removed this way. The guest may
+    /// retain stale device state. The slot can be reused after host cleanup.
+    ForceRemovePcieDevice(FailableRpc<String, ()>),
 }
 
 #[derive(Debug, MeshPayload, thiserror::Error)]

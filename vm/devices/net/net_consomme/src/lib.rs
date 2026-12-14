@@ -38,6 +38,8 @@ use net_backend::TxError;
 use net_backend::TxId;
 use net_backend::TxOffloadSupport;
 use net_backend::TxSegment;
+use net_backend::quiesce::QueueQuiesce;
+use net_backend::quiesce::QuiesceToken;
 use net_backend_resources::consomme::ConsommeRequest;
 use net_backend_resources::consomme::HostPortConfig;
 use net_backend_resources::consomme::HostPortProtocol;
@@ -389,6 +391,7 @@ impl net_backend::Endpoint for ConsommeEndpoint {
             stats: Default::default(),
             driver: config.driver,
             enabled_rx_offloads: config.enabled_rx_offloads,
+            input_quiesced: false,
         });
         let port_forwards =
             std::mem::take(&mut queue.endpoint_state.as_mut().unwrap().port_forwards);
@@ -446,6 +449,10 @@ impl net_backend::Endpoint for ConsommeEndpoint {
             uso: true,
         }
     }
+
+    fn supports_queue_quiesce(&self) -> bool {
+        true
+    }
 }
 
 pub struct ConsommeQueue {
@@ -455,6 +462,7 @@ pub struct ConsommeQueue {
     stats: Stats,
     driver: Box<dyn Driver>,
     enabled_rx_offloads: RxOffloadSupport,
+    input_quiesced: bool,
 }
 
 impl InspectMut for ConsommeQueue {
@@ -465,6 +473,7 @@ impl InspectMut for ConsommeQueue {
             .field("rx_ready", self.state.rx_ready.len())
             .field("tx_avail", self.state.tx_avail.len())
             .field("tx_ready", self.state.tx_ready.len())
+            .field("input_quiesced", self.input_quiesced)
             .field("stats", &self.stats);
     }
 }
@@ -724,14 +733,14 @@ fn process_message(
 impl net_backend::Queue for ConsommeQueue {
     fn poll_ready(&mut self, cx: &mut Context<'_>, pool: &mut dyn BufferAccess) -> Poll<()> {
         self.process_tx(pool);
-
-        // TODO: handle messages asynchronously from any queue processing, since
-        // there is no guarantee the queue will be processed at all (e.g., if
-        // the guest stops processing traffic). This will probably require adding
-        // a lock around the consomme state.
-        self.poll_message(cx, pool);
-
-        self.with_consomme(pool, |c| c.poll(cx));
+        if !self.input_quiesced {
+            // TODO: handle messages asynchronously from any queue processing, since
+            // there is no guarantee the queue will be processed at all (e.g., if
+            // the guest stops processing traffic). This will probably require adding
+            // a lock around the consomme state.
+            self.poll_message(cx, pool);
+            self.with_consomme(pool, |c| c.poll(cx));
+        }
 
         if !self.state.tx_ready.is_empty() || !self.state.rx_ready.is_empty() {
             Poll::Ready(())
@@ -775,6 +784,29 @@ impl net_backend::Queue for ConsommeQueue {
             *x = y;
         }
         Ok(n)
+    }
+
+    fn supports_quiesce(&mut self) -> Option<&mut dyn QueueQuiesce> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl QueueQuiesce for ConsommeQueue {
+    async fn quiesce(
+        &mut self,
+        pool: &mut dyn BufferAccess,
+        _token: QuiesceToken,
+    ) -> anyhow::Result<()> {
+        self.input_quiesced = true;
+        self.process_tx(pool);
+        self.state.rx_avail.clear();
+        Ok(())
+    }
+
+    fn resume(&mut self) -> anyhow::Result<()> {
+        self.input_quiesced = false;
+        Ok(())
     }
 }
 

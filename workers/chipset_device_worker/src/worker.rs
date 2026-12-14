@@ -22,6 +22,8 @@ use chipset_device::pci::ByteEnabledDwordRead;
 use chipset_device::pci::ByteEnabledDwordWrite;
 use chipset_device_resources::ErasedChipsetDevice;
 use chipset_device_resources::ResolveChipsetDeviceHandleParams;
+use futures::FutureExt;
+use futures::future::LocalBoxFuture;
 use mesh::MeshPayload;
 use mesh::error::RemoteError;
 use mesh_worker::Worker;
@@ -190,6 +192,11 @@ impl<T: RemoteDynamicResolvers> Worker for RemoteChipsetDeviceWorker<T> {
 
     fn run(mut self, mut rpc_recv: mesh::Receiver<WorkerRpc<Self::State>>) -> anyhow::Result<()> {
         self.pool.take().unwrap().run_until(async move {
+            // The changes of the device's input gate whose waits are pending,
+            // each of which answers its request when its wait completes. The
+            // vCPUs may access the device while its gate changes, so the worker
+            // keeps serving their requests, and polling the device, meanwhile.
+            let mut gate_changes = Vec::<LocalBoxFuture<'static, ()>>::new();
             loop {
                 enum WorkerEvent {
                     Rpc(WorkerRpc<()>),
@@ -231,6 +238,8 @@ impl<T: RemoteDynamicResolvers> Worker for RemoteChipsetDeviceWorker<T> {
                             Poll::Pending => false,
                         })
                         .for_each(|_| ());
+
+                    gate_changes.retain_mut(|change| change.poll_unpin(cx).is_pending());
 
                     // If either of these channels fail, we fail the worker too.
                     if let Poll::Ready(r) = rpc_recv.poll_recv(cx) {
@@ -275,6 +284,16 @@ impl<T: RemoteDynamicResolvers> Worker for RemoteChipsetDeviceWorker<T> {
                             drop(self.deferred_writes);
                             rpc.complete(());
                             return Ok(());
+                        }
+                        DeviceRequest::QuiesceInput(rpc) => {
+                            let wait = self.device.quiesce_input();
+                            gate_changes
+                                .push(rpc.handle_failable(async |()| wait.await).boxed_local());
+                        }
+                        DeviceRequest::ResumeInput(rpc) => {
+                            let wait = self.device.resume_input();
+                            gate_changes
+                                .push(rpc.handle_failable(async |()| wait.await).boxed_local());
                         }
                         DeviceRequest::Stop(rpc) => {
                             self.device.stop().await;

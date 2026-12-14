@@ -281,20 +281,20 @@ pub struct BuiltPcieAcpiTables {
 pub fn build_pcie_acpi_tables(
     pcie_host_bridges: &[PcieHostBridge],
 ) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
-    build_pcie_acpi_tables_with_hotplug(pcie_host_bridges, None)
+    build_pcie_acpi_tables_with_hotplug(pcie_host_bridges, &[])
 }
 
-/// Build PCIe SSDT/CEDT payloads with an optional ACPI hotplug slot.
+/// Build PCIe SSDT/CEDT payloads with ACPI hotplug slots.
 pub fn build_pcie_acpi_tables_with_hotplug(
     pcie_host_bridges: &[PcieHostBridge],
-    slot: Option<PcieHotplugSlot>,
+    slots: &[PcieHotplugSlot],
 ) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
     let mut ssdt = Ssdt::new();
     let mut cedt = Cedt::new();
     let mut has_cedt_entries = false;
 
     for bridge in pcie_host_bridges {
-        ssdt.add_pcie_with_hotplug_slot(
+        ssdt.add_pcie_with_hotplug_slots(
             acpi::ssdt::PcieHostBridgeEntry {
                 index: bridge.index,
                 segment: bridge.segment,
@@ -307,7 +307,7 @@ pub fn build_pcie_acpi_tables_with_hotplug(
                 vnode: bridge.vnode,
                 preserve_boot_config: bridge.preserve_boot_config,
             },
-            slot.filter(|slot| slot.bridge_index == bridge.index),
+            slots,
         );
 
         if let Some(cxl) = &bridge.cxl {
@@ -1186,14 +1186,14 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
     where
         F: FnOnce(&mut dsdt::Dsdt),
     {
-        self.build_acpi_tables_with_pcie_hotplug(gpa, None, add_devices_to_dsdt)
+        self.build_acpi_tables_with_pcie_hotplug(gpa, &[], add_devices_to_dsdt)
     }
 
-    /// Builds ACPI tables with an optional ACPI managed PCIe slot.
+    /// Builds ACPI tables with ACPI managed PCIe slots.
     pub fn build_acpi_tables_with_pcie_hotplug<F>(
         &self,
         gpa: u64,
-        slot: Option<PcieHotplugSlot>,
+        slots: &[PcieHotplugSlot],
         add_devices_to_dsdt: F,
     ) -> BuiltAcpiTables
     where
@@ -1230,14 +1230,14 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             dsdt_data.add_object(&proc);
         }
 
-        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes(), slot)
+        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes(), slots)
     }
 
     fn build_acpi_tables_inner(
         &self,
         gpa: u64,
         dsdt: &[u8],
-        slot: Option<PcieHotplugSlot>,
+        slots: &[PcieHotplugSlot],
     ) -> BuiltAcpiTables {
         let mut b = acpi::builder::Builder::new(gpa + 0x1000, OEM_INFO);
 
@@ -1389,7 +1389,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 self.with_iort(|t| b.append(t));
             }
 
-            let pcie_tables = build_pcie_acpi_tables_with_hotplug(self.pcie_host_bridges, slot)
+            let pcie_tables = build_pcie_acpi_tables_with_hotplug(self.pcie_host_bridges, slots)
                 .expect("PCIe ACPI table build should not fail");
             b.append_raw(&pcie_tables.ssdt);
             if let Some(cedt) = pcie_tables.cedt {

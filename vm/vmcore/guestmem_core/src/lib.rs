@@ -126,13 +126,15 @@ impl core::fmt::Display for GuestMemoryErrorInner {
 /// A memory access error returned by a [`GuestMemoryAccess`] trait method.
 ///
 /// [`GuestMemoryAccess`]: https://microsoft.github.io/openvmm/api/guestmem/trait.GuestMemoryAccess.html
-#[derive(Debug)]
+#[derive(Debug, Error)]
+#[error("error accessing guest memory at {gpa:#x}: {kind:?}")]
 pub struct GuestMemoryBackingError {
     #[doc(hidden)]
     pub gpa: u64,
     #[doc(hidden)]
     pub kind: GuestMemoryErrorKind,
     #[doc(hidden)]
+    #[source]
     pub err: Box<dyn core::error::Error + Send + Sync>,
 }
 
@@ -153,10 +155,13 @@ pub enum GuestMemoryErrorKind {
 }
 
 /// An error returned by a page fault handler in `GuestMemoryAccess::page_fault`.
+#[derive(Debug, Error)]
+#[error("page fault error: {kind:?}")]
 pub struct PageFaultError {
     #[doc(hidden)]
     pub kind: GuestMemoryErrorKind,
     #[doc(hidden)]
+    #[source]
     pub err: Box<dyn core::error::Error + Send + Sync>,
 }
 
@@ -394,5 +399,36 @@ impl<T: MemoryWrite> MemoryWrite for Limit<T> {
 
     fn len(&self) -> usize {
         self.len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+    use core::error::Error;
+    use test_with_tracing::test;
+
+    #[test]
+    fn backing_error_preserves_page_fault_source() {
+        let cause = gpn_to_gpa(u64::MAX).unwrap_err();
+        let message = cause.to_string();
+        let fault = PageFaultError::new(GuestMemoryErrorKind::OutOfRange, cause);
+        let backing = GuestMemoryBackingError::new(fault.kind, 0x1234, fault);
+        let error: &dyn Error = &backing;
+
+        assert_eq!(
+            error.to_string(),
+            "error accessing guest memory at 0x1234: OutOfRange"
+        );
+        let fault = error
+            .source()
+            .unwrap()
+            .downcast_ref::<PageFaultError>()
+            .unwrap();
+        assert_eq!(fault.kind, GuestMemoryErrorKind::OutOfRange);
+        let cause = fault.source().unwrap();
+        assert!(cause.is::<InvalidGpn>());
+        assert_eq!(cause.to_string(), message);
     }
 }

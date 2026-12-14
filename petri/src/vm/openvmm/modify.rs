@@ -670,7 +670,7 @@ impl PetriVmConfigOpenVmm {
 
     /// Use ACPI instead of native PCIe hotplug on a named root port.
     /// Configure the root port before calling this method. The port must start
-    /// empty and be the only hotplug port on its bridge.
+    /// empty. Other hotplug ports on the same bridge must also use ACPI.
     pub fn with_pcie_acpi_hotplug_port(mut self, port_name: &str) -> Self {
         self.config
             .pcie_root_complexes

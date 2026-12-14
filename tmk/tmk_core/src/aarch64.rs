@@ -6,6 +6,9 @@
 #![cfg(target_arch = "aarch64")]
 
 use super::Scope;
+use aarch64defs::CntvCtlEl0;
+use aarch64defs::gic::GicdCtlr;
+use aarch64defs::gic::GicrWaker;
 use core::ptr::NonNull;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::Relaxed;
@@ -28,7 +31,6 @@ const GICR_IPRIORITYR0: usize = GIC_REDISTRIBUTOR_SGI_BASE + 0x400;
 
 const GIC_SPECIAL_INTID: u32 = 1020;
 const DAIF_IRQ_MASK: u64 = 1 << 7;
-const GICD_CTLR_ENABLE_GRP1_AND_ARE: u32 = (1 << 1) | (1 << 4);
 
 /// GIC interrupt ID used by the architectural virtual timer.
 pub const VIRTUAL_TIMER_PPI: u32 = tmk_protocol::aarch64::VIRTUAL_TIMER_PPI;
@@ -377,7 +379,7 @@ pub fn set_virtual_timer_compare(count: u64) {
             "msr CNTV_CTL_EL0, {control}",
             "isb",
             count = in(reg) count,
-            control = in(reg) 1u64,
+            control = in(reg) u64::from(CntvCtlEl0::new().with_enable(true)),
         );
     }
 }
@@ -389,7 +391,7 @@ pub fn disable_virtual_timer() {
         core::arch::asm!(
             "msr CNTV_CTL_EL0, {control}",
             "isb",
-            control = in(reg) 0u64,
+            control = in(reg) u64::from(CntvCtlEl0::new().with_enable(false)),
         );
     }
 }
@@ -505,11 +507,14 @@ fn arch_init_once() {
 
 /// Enables the GIC distributor, redistributor, and CPU interface for this VP.
 fn enable_gic_for_current_vp() {
-    write_reg32(GICD_CTLR, GICD_CTLR_ENABLE_GRP1_AND_ARE);
+    let ctlr = GicdCtlr::new()
+        .with_enable_grp1_non_secure(true)
+        .with_are(true);
+    write_reg32(GICD_CTLR, ctlr.into());
 
-    let waker = read_reg32(GICR_WAKER) & !(1 << 1);
-    write_reg32(GICR_WAKER, waker);
-    while read_reg32(GICR_WAKER) & (1 << 2) != 0 {
+    let waker = GicrWaker::from(read_reg32(GICR_WAKER)).with_processor_sleep(false);
+    write_reg32(GICR_WAKER, waker.into());
+    while GicrWaker::from(read_reg32(GICR_WAKER)).children_asleep() {
         core::hint::spin_loop();
     }
 

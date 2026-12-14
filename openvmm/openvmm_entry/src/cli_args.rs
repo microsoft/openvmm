@@ -825,7 +825,9 @@ The openhcl personality requires explicit --hv --vtl2."#
     /// add a virtio_fs device (e.g. myfs,C:\,uid=1000,gid=2000)
     ///
     /// Prefix with `pcie_port=<port_name>:` to expose the device over
-    /// emulated PCIe at the specified port.
+    /// emulated PCIe at the specified port. The `num_queues=<count>` option
+    /// sets the number of request queues, each served by its own worker
+    /// thread; other options are passed to the file system.
     #[clap(long, value_name = "[pcie_port=PORT:]tag,root_path,[options]")]
     pub virtio_fs: Vec<FsArgsWithOptions>,
 
@@ -1710,6 +1712,8 @@ pub struct FsArgsWithOptions {
     pub path: String,
     /// The extra options, joined with ';'.
     pub options: String,
+    /// The number of request queues, from the `num_queues=<count>` option.
+    pub num_queues: Option<u32>,
     /// Optional PCIe port name.
     pub pcie_port: Option<String>,
 }
@@ -1723,11 +1727,25 @@ impl FromStr for FsArgsWithOptions {
         let (Some(tag), Some(path)) = (s.next(), s.next()) else {
             anyhow::bail!("expected [pcie_port=<port>:]<tag>,<path>[,<options>]");
         };
-        let options = s.collect::<Vec<_>>().join(";");
+        let mut options = Vec::new();
+        let mut num_queues = None;
+        for option in s {
+            if let Some(count) = option.strip_prefix("num_queues=") {
+                anyhow::ensure!(num_queues.is_none(), "num_queues specified more than once");
+                num_queues = Some(
+                    count
+                        .parse()
+                        .with_context(|| format!("invalid num_queues '{count}'"))?,
+                );
+            } else {
+                options.push(option);
+            }
+        }
         Ok(Self {
             tag: tag.to_owned(),
             path: path.to_owned(),
-            options,
+            options: options.join(";"),
+            num_queues,
             pcie_port,
         })
     }
@@ -4826,9 +4844,18 @@ mod tests {
         assert_eq!(args.tag, "tag1");
         assert_eq!(args.path, "/path/to/fs");
         assert_eq!(args.options, "");
+        assert_eq!(args.num_queues, None);
+
+        // num_queues is taken out of the file system options.
+        let args =
+            FsArgsWithOptions::from_str("tag1,/path/to/fs,uid=1000,num_queues=4,ro").unwrap();
+        assert_eq!(args.options, "uid=1000;ro");
+        assert_eq!(args.num_queues, Some(4));
 
         // Test error case
         assert!(FsArgsWithOptions::from_str("tag1").is_err());
+        assert!(FsArgsWithOptions::from_str("tag1,/path,num_queues=x").is_err());
+        assert!(FsArgsWithOptions::from_str("tag1,/path,num_queues=1,num_queues=2").is_err());
     }
 
     #[test]

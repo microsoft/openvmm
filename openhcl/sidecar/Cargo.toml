@@ -24,6 +24,7 @@ uart_16550.workspace = true
 x86defs.workspace = true
 
 arrayvec.workspace = true
+thiserror.workspace = true
 zerocopy.workspace = true
 
 [build-dependencies]
