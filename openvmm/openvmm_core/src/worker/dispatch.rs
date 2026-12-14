@@ -2130,7 +2130,7 @@ impl InitializedVm {
                     &effective_cpuid,
                     restore.map(|input| &input.cpu_profile),
                 )?;
-                let state = time_abi::ReferenceTimeState::new(
+                let mut state = time_abi::ReferenceTimeState::new(
                     &partition,
                     hypervisor,
                     profile,
@@ -2141,6 +2141,17 @@ impl InitializedVm {
                 // The portb device takes the host fields of its time samples
                 // from the clock, which pairs host UTC with reference time.
                 resolver.add_resolver(time_abi::TimeSampleSourceResolver(state.clock.clone()));
+                state.unit = Some(
+                    state_units
+                        .add(time_abi::TIME_ABI_UNIT)
+                        .spawn(driver_source.simple(), {
+                            let report = state.report.clone();
+                            move |recv| {
+                                state_unit::run_unit(time_abi::ReferenceTimeUnit { report }, recv)
+                            }
+                        })
+                        .unwrap(),
+                );
                 reference_time = Some(state);
                 None
             }

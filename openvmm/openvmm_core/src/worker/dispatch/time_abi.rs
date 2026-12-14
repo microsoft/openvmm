@@ -203,6 +203,10 @@ pub(super) struct ReferenceTimeState {
     /// The capture anchor of the capture that holds the VM, once a capture
     /// took it, from which a rollback restarts reference time.
     pub anchor: Option<TakenAnchor>,
+    /// What the preflight established, which the `time-abi` unit inspects.
+    pub report: ReferenceTimeReport,
+    /// The `time-abi` state unit, once the VM spawned it.
+    pub unit: Option<SpawnedUnit<ReferenceTimeUnit>>,
 }
 
 /// A capture anchor that a capture took, with what a rollback from after it
@@ -269,6 +273,13 @@ impl ReferenceTimeState {
         );
         Ok(Self {
             hypervisor: hypervisor.to_owned(),
+            report: ReferenceTimeReport {
+                hypervisor: hypervisor.to_owned(),
+                cpu_profile: profile.id().to_owned(),
+                tsc_hz: rates.tsc_hz,
+                lineage_tsc_hz,
+                apic_hz: rates.apic_hz,
+            },
             profile,
             effective_cpuid,
             lineage_tsc_hz,
@@ -280,6 +291,7 @@ impl ReferenceTimeState {
             generation: parameters.generation,
             hooks: parameters.hooks.clone(),
             anchor: None,
+            unit: None,
         })
     }
 
@@ -1135,9 +1147,17 @@ pub(super) struct TimeAbiUnit {
     pub report: TimeAbiReport,
 }
 
+/// The `mode` that the `time-abi` unit of the raw-TSC mode inspects.
+pub(super) const RAW_TSC_MODE: &str = "raw-tsc";
+/// The `mode` that the `time-abi` unit of the reference-time mode inspects.
+pub(super) const REFERENCE_TIME_MODE: &str = "reference-time";
+
 impl InspectMut for TimeAbiUnit {
     fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.respond().merge(&*self.msrs).merge(&self.report);
+        req.respond()
+            .field("mode", RAW_TSC_MODE)
+            .merge(&*self.msrs)
+            .merge(&self.report);
     }
 }
 
@@ -1157,6 +1177,57 @@ impl StateUnit for TimeAbiUnit {
 
     async fn restore(&mut self, state: SavedStateBlob) -> Result<(), RestoreError> {
         self.msrs.restore(state.parse()?)
+    }
+}
+
+/// What the reference-time preflight established for a VM process, exposed
+/// through inspect at `time-abi`, as [`TimeAbiReport`] is in the raw-TSC
+/// mode: the backend, the CPU profile, and the rates.
+#[derive(Debug, Clone, Inspect)]
+pub(super) struct ReferenceTimeReport {
+    /// The backend.
+    pub hypervisor: String,
+    /// The CPU profile.
+    pub cpu_profile: String,
+    /// The partition's TSC rate, in Hz, which the frequency MSR reports.
+    pub tsc_hz: u64,
+    /// The TSC rate that the guest calibrated at its cold boot, in Hz: the
+    /// partition's at a cold boot, and the snapshot's at a restore.
+    pub lineage_tsc_hz: u64,
+    /// The LAPIC timer rate, in Hz.
+    pub apic_hz: u64,
+}
+
+/// The `time-abi` state unit of the reference-time mode, which only inspects
+/// the [`ReferenceTimeReport`], for `--x-time-abi-verify` among others: the
+/// mode's guest clocks are partition state, which the partition unit saves.
+pub(super) struct ReferenceTimeUnit {
+    pub report: ReferenceTimeReport,
+}
+
+impl InspectMut for ReferenceTimeUnit {
+    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
+        req.respond()
+            .field("mode", REFERENCE_TIME_MODE)
+            .merge(&self.report);
+    }
+}
+
+impl StateUnit for ReferenceTimeUnit {
+    async fn start(&mut self) {}
+
+    async fn stop(&mut self) {}
+
+    async fn reset(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn save(&mut self) -> Result<Option<SavedStateBlob>, SaveError> {
+        Ok(None)
+    }
+
+    async fn restore(&mut self, _state: SavedStateBlob) -> Result<(), RestoreError> {
+        Err(RestoreError::SavedStateNotSupported)
     }
 }
 
@@ -1408,7 +1479,47 @@ mod tests {
             generation: 4,
             hooks: TimeAbiTestHooks::default(),
             anchor: None,
+            report: ReferenceTimeReport {
+                hypervisor: hypervisor.to_owned(),
+                cpu_profile: "intel.icelake-sp.v1".to_owned(),
+                tsc_hz: 2_100_000_000,
+                lineage_tsc_hz: 2_100_000_000,
+                apic_hz: virt::time_abi::rate::LAPIC_HZ_HYPERV,
+            },
+            unit: None,
         }
+    }
+
+    #[test]
+    fn reference_time_unit_inspects_its_mode_and_report() {
+        let mut unit = ReferenceTimeUnit {
+            report: test_reference_time_state("kvm").report,
+        };
+        let mut inspection = inspect::inspect("", &mut unit);
+        futures::executor::block_on(inspection.resolve());
+        let inspect::Node::Dir(entries) = inspection.results() else {
+            panic!("the unit inspects as a directory");
+        };
+        let mode = entries
+            .iter()
+            .find(|entry| entry.name == "mode")
+            .map(|entry| &entry.node);
+        assert!(
+            matches!(mode, Some(inspect::Node::Value(value)) if value.to_string().contains(REFERENCE_TIME_MODE)),
+            "{entries:?}"
+        );
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        for name in [
+            "hypervisor",
+            "cpu_profile",
+            "tsc_hz",
+            "lineage_tsc_hz",
+            "apic_hz",
+        ] {
+            assert!(names.contains(&name), "{names:?}");
+        }
+        let saved = futures::executor::block_on(unit.save()).unwrap();
+        assert!(saved.is_none(), "the unit saves nothing");
     }
 
     /// Returns a capture anchor that read `R_c` with host time, and `T_c` at

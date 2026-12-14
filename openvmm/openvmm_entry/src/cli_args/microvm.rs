@@ -633,13 +633,9 @@ pub struct MicrovmCli {
     pub x_time_abi_verify: bool,
 
     /// run the microVM in the time ABI's reference-time mode, on the Hyper-V
-    /// reference TSC page (experimental; no time ABI verification); a restore
-    /// in the mode needs a snapshot that a capture in the mode took
-    #[clap(
-        long = "x-time-abi-reftime",
-        hide = true,
-        conflicts_with_all = ["x_time_abi_verify"]
-    )]
+    /// reference TSC page (experimental); a restore in the mode needs a
+    /// snapshot that a capture in the mode took
+    #[clap(long = "x-time-abi-reftime", hide = true)]
     pub x_time_abi_reftime: bool,
 }
 
@@ -1632,7 +1628,7 @@ mod tests {
 
     #[cfg(guest_arch = "x86_64")]
     #[test]
-    fn test_microvm_reference_time_takes_snapshots_but_no_verification() {
+    fn test_microvm_reference_time_takes_snapshots_and_verification() {
         let parse = |extra: &[&str]| {
             Options::try_parse_from(
                 ["openvmm", "--machine", "microvm", "--x-time-abi-reftime"]
@@ -1644,13 +1640,17 @@ mod tests {
         for extra in [
             &["--snapshot-destination", "snapshot"][..],
             &["--restore-snapshot", "snapshot"],
+            &["--x-time-abi-verify"],
         ] {
             assert!(
                 parse(extra).unwrap().microvm.x_time_abi_reftime,
                 "{extra:?}"
             );
         }
-        assert!(parse(&["--x-time-abi-verify"]).is_err());
+        assert!(
+            parse(&["--x-time-abi-verify", "--restore-snapshot", "snapshot"]).is_err(),
+            "verification builds a cold-boot partition"
+        );
     }
 
     #[cfg(guest_arch = "x86_64")]

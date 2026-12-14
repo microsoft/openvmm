@@ -742,6 +742,11 @@ next clock read. The mode's snapshots follow other rules:
   KVM reads the two together (`KVM_GET_CLOCK`); MSHV and WHP keep the
   tightest of up to 16 brackets of host clock reads around a read of
   reference time. A rollback reports a disruption.
+- **Verification.** With `--x-time-abi-verify`, OpenVMM builds the partition
+  and runs the mode's checks without starting the guest: the backend's
+  support for the mode, the identity that the partition presents, and, on
+  KVM, a TSC-stable clock. Its `NVX-TIME-ABI-VERIFY:` line reports
+  `mode=reference-time`, the CPU profile, and the TSC and LAPIC timer rates.
 
 ## Device configuration on restore
 

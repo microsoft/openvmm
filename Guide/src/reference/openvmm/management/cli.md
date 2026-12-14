@@ -638,8 +638,10 @@ describes the source definitions.
 * `--x-time-abi-verify`: Build the microVM partition and run the time ABI
   checks (CPU profile support, effective CPUID, rates) without starting the
   guest, print one `NVX-TIME-ABI-VERIFY:` line, and exit with status 0 or 1.
-  Host qualification uses it; it cannot be combined with snapshot capture or
-  restore.
+  With `--x-time-abi-reftime`, it runs the reference-time mode's checks
+  instead, and the line reports `mode=reference-time`, the CPU profile, and
+  the TSC and LAPIC timer rates. Host qualification uses it; it cannot be
+  combined with snapshot capture or restore.
 * `--x-time-abi-reftime`: Run the microVM in the time ABI's experimental
   reference-time mode, whose guest keeps time with the hypervisor's Hyper-V
   reference TSC page and needs a kernel with `CONFIG_HYPERV`. The partition
@@ -654,8 +656,6 @@ describes the source definitions.
   host UTC with reference time. A restore needs the option exactly when the
   snapshot's capture had it (`E_MANIFEST_TIME`); see
   [The reference-time mode](../../../user_guide/openvmm/snapshots.md#the-reference-time-mode).
-  The option cannot be combined with `--x-time-abi-verify`, whose report is
-  the raw-TSC mode's.
 * `--snapshot-tier <TIER>`: Required for snapshot capture with sandbox blocks. Choose
   `platform`, `workload-start`, or `instance-checkpoint`. The first two are
   reusable clone policies; instance checkpoints use single-use resume policy.

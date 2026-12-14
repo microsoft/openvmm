@@ -2,8 +2,9 @@
 // Licensed under the MIT License.
 
 //! The time ABI verification mode for host qualification
-//! (`--x-time-abi-verify`): the VM worker builds the microVM partition and
-//! runs the time ABI preflight, and the controller prints one
+//! (`--x-time-abi-verify`), in the raw-TSC or, with `--x-time-abi-reftime`,
+//! the reference-time mode: the VM worker builds the microVM partition and
+//! runs the mode's preflight, and the controller prints one
 //! `NVX-TIME-ABI-VERIFY:` line and exits without running the guest.
 
 use anyhow::Context;
@@ -72,18 +73,30 @@ fn report_field(node: &inspect::Node, name: &str) -> anyhow::Result<String> {
 }
 
 /// Formats the line of a passed verification from the worker's `time-abi`
-/// inspect node.
+/// inspect node, whose `mode` selects its fields: the reference-time mode
+/// reports the CPU profile and the rates, and the raw-TSC mode reports the
+/// declared and native rates and how the backend routes the identity MSRs
+/// and sets the TSCs.
 fn success_line(hypervisor: &str, node: &inspect::Node) -> anyhow::Result<String> {
     let field = |name: &str| report_field(node, name);
-    Ok(format!(
-        "{PREFIX} v=1 status=ok backend={hypervisor} cpu_profile={} tsc_hz={} native_tsc_hz={} lapic_hz={} msr_route={} sync={}",
-        field("cpu_profile")?,
-        field("tsc_hz")?,
-        field("native_tsc_hz")?,
-        field("apic_hz")?,
-        field("msr_route")?,
-        field("sync")?,
-    ))
+    match field("mode")?.as_str() {
+        "reference-time" => Ok(format!(
+            "{PREFIX} v=1 status=ok backend={hypervisor} mode=reference-time cpu_profile={} tsc_hz={} lapic_hz={}",
+            field("cpu_profile")?,
+            field("tsc_hz")?,
+            field("apic_hz")?,
+        )),
+        "raw-tsc" => Ok(format!(
+            "{PREFIX} v=1 status=ok backend={hypervisor} cpu_profile={} tsc_hz={} native_tsc_hz={} lapic_hz={} msr_route={} sync={}",
+            field("cpu_profile")?,
+            field("tsc_hz")?,
+            field("native_tsc_hz")?,
+            field("apic_hz")?,
+            field("msr_route")?,
+            field("sync")?,
+        )),
+        mode => anyhow::bail!("the time ABI report has an unknown mode '{mode}'"),
+    }
 }
 
 /// Formats the line of a failed verification: the stable time ABI code in
@@ -158,6 +171,7 @@ mod tests {
     #[test]
     fn success_line_reports_the_preflight() {
         let node = inspect::Node::Dir(vec![
+            entry("mode", "raw-tsc".to_owned()),
             entry("tsc_hz", 2_100_000_000_u64),
             entry("apic_hz", 200_000_000_u64),
             entry("tsc_invariant_control", 0_u64),
@@ -178,6 +192,28 @@ mod tests {
         let err = success_line("mshv", &inspect::Node::Dir(entries)).unwrap_err();
         assert!(err.to_string().contains("'sync'"), "{err}");
         assert!(success_line("mshv", &inspect::Node::Unevaluated).is_err());
+    }
+
+    #[test]
+    fn success_line_reports_the_reference_time_preflight() {
+        let node = inspect::Node::Dir(vec![
+            entry("mode", "reference-time".to_owned()),
+            entry("hypervisor", "kvm".to_owned()),
+            entry("cpu_profile", "amd.genoa.v1".to_owned()),
+            entry("tsc_hz", 2_596_151_000_u64),
+            entry("lineage_tsc_hz", 2_596_151_000_u64),
+            entry("apic_hz", 1_000_000_000_u64),
+        ]);
+        assert_eq!(
+            success_line("kvm", &node).unwrap(),
+            "NVX-TIME-ABI-VERIFY: v=1 status=ok backend=kvm mode=reference-time cpu_profile=amd.genoa.v1 tsc_hz=2596151000 lapic_hz=1000000000"
+        );
+        let unknown = inspect::Node::Dir(vec![entry("mode", "other".to_owned())]);
+        let err = success_line("kvm", &unknown).unwrap_err();
+        assert!(err.to_string().contains("'other'"), "{err}");
+        let modeless = inspect::Node::Dir(vec![entry("tsc_hz", 1_u64)]);
+        let err = success_line("kvm", &modeless).unwrap_err();
+        assert!(err.to_string().contains("'mode'"), "{err}");
     }
 
     #[test]
