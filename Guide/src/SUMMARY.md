@@ -153,6 +153,8 @@
   - [Networking](./reference/backends/networking.md)
     - [Consomme](./reference/backends/consomme.md)
 - [Architecture](./reference/architecture.md)
+  - [Async and Task Ownership](./reference/architecture/async.md)
+  - [State Units and VM Lifecycle](./reference/architecture/state-units.md)
   - [Timekeeping](./reference/architecture/timekeeping.md)
   - [Worker Sandboxing](./reference/architecture/sandbox.md)
   - [OpenVMM Architecture](./reference/architecture/openvmm.md)

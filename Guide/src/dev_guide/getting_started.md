@@ -7,8 +7,31 @@ By the end of this chapter, you will have:
 
 - Cloned the OpenVMM git repo
 - Installed all required pre-build dependencies (e.g: Rust)
-- Built local copies of both OpenVMM and OpenHCL
+- Built a local copy of OpenVMM and, optionally, OpenHCL
 - (optionally) Set up a suggested VSCode-based development environment
+
+## Finding your way around
+
+You do not need to build OpenHCL to begin developing hosted OpenVMM.
+Start with the setup instructions for your host and
+[Building OpenVMM](getting_started/build_openvmm.md). WSL2 is a useful
+development environment for both Linux and Windows targets; see
+[Running from WSL2](getting_started/running_from_wsl.md) to distinguish
+running a Linux VMM inside WSL from running a cross-compiled Windows VMM
+on the host.
+
+Once you can build and run a VM, use this reading path:
+
+1. [Repository Layout](repository_layout.md) maps directories to frontends,
+   shared libraries, and tooling.
+2. [OpenVMM Architecture](../reference/architecture/openvmm.md) explains
+   the management entry points and control/worker process split.
+3. [Async and Task Ownership](../reference/architecture/async.md) explains
+   how to follow a component's event loop.
+4. [State Units and VM Lifecycle](../reference/architecture/state-units.md)
+   explains how components start, stop, and participate in save/restore.
+5. [Testing](tests.md) helps you choose unit tests, Petri VM tests, or
+   guest payloads for your change.
 
 ## _Aside:_ What is HvLite? Underhill?
 

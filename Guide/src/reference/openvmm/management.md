@@ -21,6 +21,38 @@ the documentation for your OpenVMM version, especially when upgrading.
 - **gRPC / ttrpc**: Programmatic APIs for configuring and interacting with VMs.
   API compatibility and implementation coverage continue to evolve.
 
+## Choosing an interface
+
+Use the CLI and interactive console for hands-on development and debugging.
+For a management service or another external integration, use the
+[RPC API](management/grpc.md). It is the intended client-facing
+programmatic boundary; the interactive console is not an automation
+protocol.
+
+[Petri](../../dev_guide/tests/vmm.md) is a separate, in-repository test
+entry point. Its Rust APIs and the internal control-to-worker mesh
+messages are implementation interfaces, not external compatibility
+contracts. The CLI and Petri are currently peers of the RPC service,
+not clients layered on top of it. See
+[OpenVMM Architecture](../architecture/openvmm.md#management-entry-points).
+
+### Compatibility and integration
+
+RPC evolution favors additive changes to avoid unnecessary client
+breakage, but there is no blanket cross-release API stability guarantee.
+When integrating OpenVMM, select and test a known VMM version with your
+client and coordinate their releases. Do not assume an independently
+installed OpenVMM binary is interchangeable with the version you tested.
+See [Release Management](../../dev_guide/contrib/release.md) for repository
+releases and servicing.
+
+Management API compatibility is distinct from compatibility of VM saved
+state and migration protocols. Do not infer cross-version live-migration
+support from the ability to connect to the RPC API.
+[Save State](../../dev_guide/contrib/save-state.md) describes the existing
+saved-state compatibility rules; it is not an end-to-end live-migration
+compatibility matrix.
+
 ## Management Capabilities
 
 The following table summarizes the status of selected management features.
