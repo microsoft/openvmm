@@ -287,7 +287,7 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
                 MachineArch::X86_64 => "ttyS0",
                 MachineArch::Aarch64 => "ttyAMA0",
             };
-            let kernel_args = format!("console={console} panic=-1 quiet isolcpus=managed_irq,1");
+            let kernel_args = format!("console={console} panic=-1 quiet");
             let direct = self.direct;
             let builder =
                 petri::PetriVmBuilder::minimal("disk_io", &crate::log_source(), artifacts, driver)?

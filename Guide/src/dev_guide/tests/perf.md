@@ -393,9 +393,9 @@ to CPU emulation.
 The QEMU guest has two vCPUs and 1 GiB RAM. Its data device uses a packed
 virtqueue with 256 entries, one queue, and request merging disabled. Raw
 file I/O uses io_uring with flushes enabled and host caching by default;
-`--disk-direct` bypasses the host page cache. The kernel command line keeps
-managed IRQs off guest CPU1 so `--disk-cpu 1` can separate fio from data IRQ
-handling. Check the retained interrupt snapshots when comparing results;
+`--disk-direct` bypasses the host page cache. Neither backend configures guest
+IRQ isolation; `--disk-cpu` pins fio but does not guarantee separation from
+data IRQ handling. Check the retained interrupt snapshots when comparing results;
 host thread affinity is not configured automatically. QEMU debug thread names
 are enabled so external tools can identify threads such as `CPU 0/KVM`.
 
