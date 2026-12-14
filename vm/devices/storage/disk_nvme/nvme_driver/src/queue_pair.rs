@@ -660,10 +660,34 @@ impl<A: AerHandler, D: DeviceBacking> QueuePair<A, D> {
     /// Prepares the paused queue to be recreated on a reset controller. See
     /// `QueueHandler::prepare_reenable`.
     pub fn prepare_reenable(&mut self, max_replays: u8) -> ResetQueueStats {
-        self.task
-            .task_mut()
-            .queue_handler
-            .prepare_reenable(max_replays)
+        let QueueHandlerLoop {
+            queue_handler,
+            recv_cmd,
+            ..
+        } = self.task.task_mut();
+        // Admin commands sent before the reset but not yet accepted by the
+        // queue are retired like those already submitted. Otherwise they
+        // would reach the controller ahead of its bring-up, for example a
+        // Create I/O Queue before Set Features (Number of Queues). Requests
+        // buffered for I/O queues are new I/O, which runs after the reset.
+        //
+        // Take them before completing anything: an issuer may retry a
+        // retired command right away, and the retry must not be retired too.
+        let mut buffered = Vec::new();
+        if self.qid == 0 {
+            while let Ok(cmd) = recv_cmd.try_recv() {
+                buffered.push(cmd);
+            }
+        }
+        let mut stats = queue_handler.prepare_reenable(max_replays);
+        for cmd in buffered {
+            if let Cmd::Command(rpc) = cmd {
+                let (command, respond) = rpc.split();
+                respond.complete(queue_handler.synthesized_completion(command.cdw0.cid()));
+                stats.aborted += 1;
+            }
+        }
+        stats
     }
 
     /// Puts the paused queue into the failed state. See `QueueHandler::fail`.

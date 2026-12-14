@@ -9,12 +9,14 @@ use crate::NamespaceHandle;
 use crate::NvmeDriver;
 use crate::RequestError;
 use crate::driver::reset_limits;
+use crate::queue_pair::AdminAerHandler;
 use crate::queue_pair::DrainAfterRestoreBuilder;
 use crate::queue_pair::MAX_CQ_ENTRIES;
 use crate::queue_pair::MAX_SQ_ENTRIES;
 use crate::queue_pair::NoOpAerHandler;
 use crate::queue_pair::QueuePair;
 use crate::queue_pair::RESET_ABORT_STATUS;
+use crate::queue_pair::admin_cmd;
 use crate::registers::Bar0;
 use crate::registers::DeviceRegisters;
 use chipset_device::mmio::ExternallyManagedMmioIntercepts;
@@ -615,6 +617,231 @@ async fn until_reset_count(driver: &DefaultDriver, nvme: &impl Inspect, n: u64) 
     .await
 }
 
+/// A Persistent Internal Error is handled even while the read of the changed
+/// namespace list for an earlier notice never completes. The reset aborts
+/// that read.
+#[async_test]
+async fn test_reset_with_stuck_changed_namespace_read(driver: DefaultDriver) {
+    let (log_page_seen_send, log_page_seen) = mesh::oneshot();
+    let get_log_page = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::GET_LOG_PAGE.0)
+            .build()
+    };
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    get_log_page(),
+                    AdminQueueFaultBehavior::Verify(Some(log_page_seen_send)),
+                )
+                .with_completion_queue_fault(get_log_page(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    // An outstanding write that only completes if the controller is reset.
+    f.io_drop.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    until_dropped(&mut write, &mut f.dropped, 1).await;
+    f.io_drop.set(false).await;
+
+    // A namespace notice, whose changed namespace list read never completes.
+    f.admin_faults.set(true).await;
+    f.raise_event(
+        AsynchronousEventRequestDw0::new()
+            .with_event_type(AsynchronousEventType::NOTICE.0)
+            .with_information(
+                nvme_spec::AsynchronousEventInformationNotice::NAMESPACE_ATTRIBUTE_CHANGED.0,
+            )
+            .with_log_page_identifier(nvme_spec::LogPageIdentifier::CHANGED_NAMESPACE_LIST.0),
+    )
+    .await;
+    with_timeout(log_page_seen).await.unwrap();
+
+    f.raise_persistent_internal_error().await;
+    with_timeout(write).await.unwrap();
+
+    f.admin_faults.set(false).await;
+    f.nvme.shutdown().await;
+}
+
+/// A reset requested while the driver is creating an I/O queue, and the
+/// controller never completes the creation command, still runs. The reset
+/// recreates the new queue, which is then used normally.
+#[async_test]
+async fn test_reset_during_io_queue_creation(driver: DefaultDriver) {
+    let (create_seen_send, create_seen) = mesh::oneshot();
+    let create_cq = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::CREATE_IO_COMPLETION_QUEUE.0)
+            .build()
+    };
+    let f = fixture(
+        &driver,
+        FixtureConfig {
+            cpu_count: 2,
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    create_cq(),
+                    AdminQueueFaultBehavior::Verify(Some(create_seen_send)),
+                )
+                .with_completion_queue_fault(create_cq(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut f = f;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    // The first I/O on CPU 1 creates its queue. The controller executes the
+    // Create I/O Completion Queue command but never completes it. Command
+    // processing does not yield between noticing the command and dropping its
+    // completion, so the faults can be deactivated as soon as it is seen.
+    f.admin_faults.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(1, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    match with_timeout(select(create_seen, &mut write)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right((r, _)) => panic!("write completed before queue creation: {r:?}"),
+    }
+    f.admin_faults.set(false).await;
+
+    f.raise_persistent_internal_error().await;
+    with_timeout(write).await.unwrap();
+    assert_eq!(
+        f.nvme.fallback_cpu_count(),
+        0,
+        "cpu 1 should use the queue created for it"
+    );
+    with_timeout(
+        f.namespace
+            .write(1, 1, 1, false, &f.payload_mem, buf.range()),
+    )
+    .await
+    .unwrap();
+
+    f.nvme.shutdown().await;
+}
+
+/// If a reset requested while an I/O queue is being created fails because the
+/// controller does not stop, the creation command may never complete. The
+/// worker stops waiting for it: the new queue is kept (its memory may still
+/// be in use) and fails its I/O, and the worker keeps serving requests.
+#[async_test]
+async fn test_failed_reset_during_io_queue_creation(driver: DefaultDriver) {
+    let (create_seen_send, create_seen) = mesh::oneshot();
+    let create_cq = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::CREATE_IO_COMPLETION_QUEUE.0)
+            .build()
+    };
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            cpu_count: 2,
+            cap_to: Some(1),
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    create_cq(),
+                    AdminQueueFaultBehavior::Verify(Some(create_seen_send)),
+                )
+                .with_completion_queue_fault(create_cq(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+
+    f.admin_faults.set(true).await;
+    let mut write = Box::pin(
+        f.namespace
+            .write(1, 0, 1, false, &f.payload_mem, buf.range()),
+    );
+    match with_timeout(select(create_seen, &mut write)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right((r, _)) => panic!("write completed before queue creation: {r:?}"),
+    }
+    f.admin_faults.set(false).await;
+
+    // Keep CSTS.RDY set, so that the reset cannot stop the controller.
+    let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+    let csts = nvme_spec::Csts::from(f.registers.read_u32(csts_offset));
+    *f.mocked_csts.lock() = Some((csts_offset, csts.into()));
+
+    f.raise_persistent_internal_error().await;
+    assert_reset_aborted(with_timeout(write).await);
+    assert_reset_aborted(
+        with_timeout(
+            f.namespace
+                .write(0, 1, 1, false, &f.payload_mem, buf.range()),
+        )
+        .await,
+    );
+
+    *f.mocked_csts.lock() = None;
+    with_timeout(f.nvme.shutdown()).await;
+}
+
+/// Opening a namespace does not fail because a reset aborted its Identify
+/// Namespace command: the command is retried.
+#[async_test]
+async fn test_reset_during_namespace_open(driver: DefaultDriver) {
+    let (identify_seen_send, identify_seen) = mesh::oneshot();
+    let identify = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::IDENTIFY.0)
+            .build()
+    };
+    let mut f = fixture(
+        &driver,
+        FixtureConfig {
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    identify(),
+                    AdminQueueFaultBehavior::Verify(Some(identify_seen_send)),
+                )
+                .with_completion_queue_fault(identify(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // The controller executes Identify Namespace but never completes it, until
+    // a reset aborts it. Command processing does not yield between noticing
+    // the command and dropping its completion, so the faults can be
+    // deactivated as soon as it is seen.
+    f.admin_faults.set(true).await;
+    let mut open = Box::pin(f.nvme.namespace(2));
+    match with_timeout(select(identify_seen, &mut open)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right((r, _)) => panic!("namespace opened before identify: {r:?}"),
+    }
+    f.admin_faults.set(false).await;
+
+    with_timeout(
+        f.async_events
+            .call(AsyncEventFault::Raise, persistent_internal_error().into()),
+    )
+    .await
+    .unwrap();
+    let namespace = with_timeout(open).await.unwrap();
+    drop(namespace);
+
+    f.nvme.shutdown().await;
+}
+
 /// Once the reset budget is exhausted, the controller fails: outstanding and
 /// new requests complete with an error instead of hanging.
 #[async_test]
@@ -1082,6 +1309,61 @@ async fn test_reset_controller_does_not_stop_with_replay_pending(driver: Default
     with_timeout(f.nvme.shutdown()).await;
 }
 
+/// Admin commands sent before a controller reset, but not yet accepted by the
+/// paused admin queue, are retired with the abort status. Otherwise they would
+/// reach the controller ahead of its bring-up after the reset.
+#[async_test]
+async fn test_reset_retires_buffered_admin_commands(driver: DefaultDriver) {
+    let memory = DeviceTestMemory::new(1024, true, "nvme_buffered_admin");
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let msi_conn = MsiConnection::new();
+    let controller = NvmeFaultController::new(
+        &driver_source,
+        memory.guest_memory(),
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: 2,
+            max_io_queues: 1,
+            subsystem_id: Guid::new_random(),
+        },
+        FaultConfiguration::new(CellUpdater::new(false).cell()),
+        false,
+    );
+    let mut device = NvmeTestEmulatedDevice::new(controller, msi_conn, memory.dma_client());
+    let registers = Arc::new(DeviceRegisters::new(Bar0(device.map_bar(0).unwrap())));
+    let interrupt = device.map_interrupt(0, 0).unwrap();
+    let mut admin = QueuePair::new(
+        driver.clone(),
+        &device,
+        0,
+        64,
+        64,
+        interrupt,
+        registers,
+        false,
+        AdminAerHandler::new_disabled(),
+        DrainAfterRestoreBuilder::new_no_drain(),
+        false,
+    )
+    .unwrap();
+
+    admin.pause().await;
+    let issuer = admin.issuer().clone();
+    let mut command =
+        std::pin::pin!(issuer.issue_neither(admin_cmd(AdminOpcode::CREATE_IO_COMPLETION_QUEUE)));
+    assert!(
+        futures::poll!(command.as_mut()).is_pending(),
+        "the paused queue cannot accept the command"
+    );
+
+    let stats = admin.prepare_reenable(reset_limits::MAX_REPLAYS);
+    assert_eq!(stats.aborted, 1);
+    assert_reset_aborted(with_timeout(command).await);
+
+    drop(admin.shutdown().await);
+}
+
 /// A request to a queue that failed while the controller may still be running
 /// never writes the queue's memory. After servicing, the restored driver's
 /// page allocator considers free the pages that commands from before
@@ -1379,6 +1661,73 @@ async fn bring_up_admin_timeout(driver: DefaultDriver, controller_stops: bool) {
     with_timeout(f.nvme.shutdown()).await;
 }
 
+/// A Persistent Internal Error reported while the Identify Controller command
+/// of the driver's initialization is stuck fails initialization rather than
+/// hanging, since the worker cannot reset the controller yet. Loading the
+/// driver again recovers.
+#[async_test]
+async fn test_persistent_internal_error_during_init(driver: DefaultDriver) {
+    let (identify_seen_send, identify_seen) = mesh::oneshot();
+    let identify = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::IDENTIFY.0)
+            .build()
+    };
+    let mut d = test_device(
+        &driver,
+        FixtureConfig {
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    identify(),
+                    AdminQueueFaultBehavior::Verify(Some(identify_seen_send)),
+                )
+                .with_completion_queue_fault(identify(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    d.admin_faults.set(true).await;
+    let mut init = Box::pin(NvmeDriver::new(
+        &d.driver_source,
+        d.cpu_count,
+        d.device(),
+        false,
+        false,
+        true,
+    ));
+    match with_timeout(select(identify_seen, &mut init)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right(_) => panic!("initialization finished without identifying the controller"),
+    }
+    let (raised, init) = with_timeout(join(
+        d.async_events
+            .call(AsyncEventFault::Raise, persistent_internal_error().into()),
+        init,
+    ))
+    .await;
+    raised.unwrap();
+    let Err(err) = init else {
+        panic!("initialization succeeded without an Identify Controller completion");
+    };
+    assert!(
+        format!("{err:#}").contains("needs a reset"),
+        "unexpected error: {err:#}"
+    );
+    d.admin_faults.set(false).await;
+
+    let f = fixture_with_device(d).await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+    with_timeout(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    )
+    .await
+    .unwrap();
+    with_timeout(f.nvme.shutdown()).await;
+}
+
 /// Controller reset is never enabled for a fused keepalive device, even if
 /// requested: such a device must not receive admin commands after a servicing
 /// restore, and a reset issues them. A reset request is ignored.
@@ -1433,6 +1782,72 @@ async fn test_no_reset_for_fused_keepalive_device(driver: DefaultDriver) {
     .unwrap();
     drop(namespace);
     with_timeout(nvme.shutdown()).await;
+}
+
+/// If a reset requested while initialization creates the first I/O queue
+/// fails the controller, initialization fails rather than returning a driver
+/// for a failed controller, so that loading the driver can be retried.
+#[async_test]
+async fn test_failed_reset_during_init_fails_init(driver: DefaultDriver) {
+    let (create_cq_seen_send, create_cq_seen) = mesh::oneshot();
+    let create_cq = || {
+        CommandMatchBuilder::new()
+            .match_cdw0_opcode(AdminOpcode::CREATE_IO_COMPLETION_QUEUE.0)
+            .build()
+    };
+    // Every Create I/O Completion Queue command is stuck: the one creating
+    // the first queue, and the one recreating it during the reset, which
+    // times out and fails the controller.
+    let mut d = test_device(
+        &driver,
+        FixtureConfig {
+            admin_fault: AdminQueueFaultConfig::new()
+                .with_submission_queue_fault(
+                    create_cq(),
+                    AdminQueueFaultBehavior::Verify(Some(create_cq_seen_send)),
+                )
+                .with_completion_queue_fault(create_cq(), AdminQueueFaultBehavior::Drop),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    d.admin_faults.set(true).await;
+    let mut init = Box::pin(NvmeDriver::new(
+        &d.driver_source,
+        d.cpu_count,
+        d.device(),
+        false,
+        false,
+        true,
+    ));
+    match with_timeout(select(create_cq_seen, &mut init)).await {
+        Either::Left((seen, _)) => seen.unwrap(),
+        Either::Right(_) => panic!("initialization finished without creating an I/O queue"),
+    }
+    let (raised, init) = with_timeout(join(
+        d.async_events
+            .call(AsyncEventFault::Raise, persistent_internal_error().into()),
+        init,
+    ))
+    .await;
+    raised.unwrap();
+    assert!(
+        init.is_err(),
+        "initialization succeeded with a failed controller"
+    );
+    d.admin_faults.set(false).await;
+
+    let f = fixture_with_device(d).await;
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&f.payload_mem);
+    with_timeout(
+        f.namespace
+            .write(0, 0, 1, false, &f.payload_mem, buf.range()),
+    )
+    .await
+    .unwrap();
+    with_timeout(f.nvme.shutdown()).await;
 }
 
 /// Returns the number of free pages in the admin queue's page allocator.
