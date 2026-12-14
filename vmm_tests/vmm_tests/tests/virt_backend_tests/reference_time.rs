@@ -478,17 +478,33 @@ fn reference_time_restore<H: Hypervisor>(fixture: &Fixture, hv: &mut H) -> anyho
 where
     H::Partition: Partition + PartitionAccessState + PartitionMemoryMapper,
 {
-    restore_and_read(fixture, hv, 0, Duration::ZERO)
+    restore_and_read(fixture, hv, 0, Duration::ZERO, false)
+}
+
+// A restore with the `invalidate-reference-page` test hook invalidates the
+// reference TSC page for good as reference time restarts: the reader that
+// the capture tore, and the guest's page read after the restore, find
+// sequence number 0, which tells a reader that the page is invalid.
+fn reference_time_restore_invalidated<H: Hypervisor>(
+    fixture: &Fixture,
+    hv: &mut H,
+) -> anyhow::Result<()>
+where
+    H::Partition: Partition + PartitionAccessState + PartitionMemoryMapper,
+{
+    restore_and_read(fixture, hv, 0, Duration::ZERO, true)
 }
 
 /// Runs the restore test, whose restore runs the guest TSC at the native rate
-/// offset by `tsc_rate_offset_ppm`, and whose guest spins for `spin` after
-/// the restore before it reads the page.
+/// offset by `tsc_rate_offset_ppm`, and invalidates the page with
+/// `invalidate_page`, and whose guest spins for `spin` after the restore
+/// before it reads the page.
 fn restore_and_read<H: Hypervisor>(
     fixture: &Fixture,
     hv: &mut H,
     tsc_rate_offset_ppm: i32,
     spin: Duration,
+    invalidate_page: bool,
 ) -> anyhow::Result<()>
 where
     H::Partition: Partition + PartitionAccessState + PartitionMemoryMapper,
@@ -569,6 +585,7 @@ where
         reference_time: r_c,
         tsc: anchor.tsc,
         tsc_rate_offset_ppm,
+        invalidate_page,
     })?;
     let spin_cycles =
         u32::try_from(u128::from(resumed.tsc_hz) * spin.as_nanos() / 1_000_000_000)?;
@@ -584,12 +601,22 @@ where
     );
 
     let torn_sequence_again: u32 = memory.read_plain(D_TORN_SEQUENCE_AGAIN.into())?;
+    let after = PageRead::load(memory, D_AFTER_SEQUENCE, D_AFTER_TSC)?;
+    if invalidate_page {
+        anyhow::ensure!(
+            torn_sequence_again == 0 && after.sequence == 0 && after.sequence_again == 0,
+            "the page stayed valid after the restore that invalidated it: the guest loaded \
+             sequence {torn_sequence_again:#x}, then {:#x} and {:#x}",
+            after.sequence,
+            after.sequence_again
+        );
+        return Ok(());
+    }
     anyhow::ensure!(
         torn_sequence_again != torn_sequence && torn_sequence_again != 0,
         "the reader that the capture tore finds sequence {torn_sequence_again:#x} after the \
          restore, and {torn_sequence:#x} before it, so it does not retry"
     );
-    let after = PageRead::load(memory, D_AFTER_SEQUENCE, D_AFTER_TSC)?;
     let after_time = after
         .time()
         .context("the page was invalid or changed during the read after the restore")?;
@@ -652,6 +679,20 @@ macro_rules! reference_time_test {
                 },
                 async |driver, mut hv| {
                     reference_time_restore(&Fixture::with_ram(driver, RAM_SIZE).await?, &mut hv)
+                },
+            ),
+            crate::native::$backend::test(
+                concat!(stringify!($backend), "::reference_time_restore_invalidated"),
+                true,
+                || {
+                    let _ = crate::native::$backend::capabilities(true);
+                    cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current()).is_ok()
+                },
+                async |driver, mut hv| {
+                    reference_time_restore_invalidated(
+                        &Fixture::with_ram(driver, RAM_SIZE).await?,
+                        &mut hv,
+                    )
                 },
             ),
         ]);
