@@ -852,6 +852,7 @@ name = "closeable_mutex"
 version = "0.0.0"
 dependencies = [
  "parking_lot",
+ "static_assertions",
 ]
 
 [[package]]
