@@ -921,7 +921,11 @@ public sealed class VhdxTestDisk : IDisposable
 
     public void Verify(long offset, byte[] expected)
     {
-        byte[] actual = Transfer(offset, new byte[expected.Length], false);
+        byte[] actual = new byte[expected.Length];
+        for (int i = 0; i < actual.Length; i++)
+            actual[i] = (byte)(expected[i] ^ 0xff);
+
+        Transfer(offset, actual, false);
         for (int i = 0; i < actual.Length; i++)
             if (actual[i] != expected[i])
                 throw new IOException("Data mismatch at byte " + (offset + i) +
@@ -1263,10 +1267,14 @@ async fn run_windows_vhdx(
 }
 
 /// Verify Windows VHDX-backed virtio-blk I/O across save/restore.
-#[openvmm_test(unstable(
-    reason = "Windows virtio-blk VHDX guest coverage is pending CI stability validation",
-    uefi_x64(vhd(windows_datacenter_core_2022_x64))[VIRTIO_WINDOWS_DRIVERS]
-))]
+#[vmm_test_with(
+    openvmm,
+    unstable(
+        reason = "Windows virtio-blk VHDX guest coverage is pending CI stability validation"
+    ),
+    requires(windows_partition_reset),
+    configs(uefi_x64(vhd(windows_datacenter_core_2022_x64))[VIRTIO_WINDOWS_DRIVERS])
+)]
 async fn virtio_blk_windows_vhdx(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
     (virtio_win,): (petri::ResolvedArtifact<VIRTIO_WINDOWS_DRIVERS>,),
