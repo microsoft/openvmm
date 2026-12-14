@@ -1186,8 +1186,8 @@ impl MapperInner {
     }
 
     fn lazy_fault_action(&self, address: u64) -> PageFaultAction {
-        // Replay can install a hugetlb view without allocating its pages.
-        // Retrying the fault on an unplugged block need not make progress.
+        // Fail faults on unplugged hugetlb RAM instead of retrying: replay
+        // installs the mapping but does not allocate backing for the hole.
         if self.mappings.read().is_unplugged_hugetlb(address) {
             PageFaultAction::Fail(PageFaultError::new(
                 GuestMemoryErrorKind::OutOfRange,
