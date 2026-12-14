@@ -31,6 +31,7 @@ use nvme_spec::AsynchronousEventRequestDw0;
 use pal_async::driver::SpawnDriver;
 use safeatomic::AtomicSliceOps;
 use slab::Slab;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::num::Wrapping;
@@ -134,6 +135,7 @@ impl PendingCommands {
             respond,
             submitted_at: (self.qid == 0).then(Instant::now),
             replay_count: 0,
+            restored: false,
         });
     }
 
@@ -211,6 +213,7 @@ impl PendingCommands {
                             respond: Rpc::detached(()),
                             submitted_at: None,
                             replay_count: 0,
+                            restored: true,
                         },
                     )
                 })
@@ -1140,6 +1143,11 @@ struct PendingCommand {
     /// Number of times this command has been resubmitted to the controller
     /// after a controller reset.
     replay_count: u8,
+    /// The command was restored from servicing. Its issuer, and the memory
+    /// that its PRPs point to (such as a PRP list or bounce buffer from the
+    /// queue's page allocator), belonged to the previous process, so it is
+    /// never resubmitted after a reset.
+    restored: bool,
 }
 
 /// Diagnostic information about the completion queue state.
@@ -1344,6 +1352,8 @@ impl AerHandler for AdminAerHandler {
         Some(AerHandlerSavedState {
             last_aen: self.last_aen.map(AsynchronousEventRequestDw0::into_bits), // Save as u32
             await_aen_cid: self.await_aen_cid,
+            // A reset requested during save is not run by the saving driver.
+            reset_pending: self.reset_pending,
         })
     }
 
@@ -1352,9 +1362,15 @@ impl AerHandler for AdminAerHandler {
             let AerHandlerSavedState {
                 last_aen,
                 await_aen_cid,
+                reset_pending,
             } = state;
             self.last_aen = last_aen.map(AsynchronousEventRequestDw0::from_bits); // Restore from u32
             self.await_aen_cid = *await_aen_cid;
+            if *reset_pending && let Some(reset_send) = &self.reset_send {
+                tracing::warn!("requesting controller reset that was pending at save");
+                reset_send.send(Rpc::detached(ResetReason::Restore));
+                self.reset_pending = true;
+            }
         }
     }
 
@@ -1743,12 +1759,13 @@ impl<A: AerHandler> QueueHandler<A> {
         let mut stats = ResetQueueStats::default();
         self.replay.clear();
         for key in self.commands.keys() {
-            let (opcode, cid, replay_count) = {
+            let (opcode, cid, replay_count, restored) = {
                 let entry = &self.commands.commands[key];
                 (
                     entry.command.cdw0.opcode(),
                     entry.command.cdw0.cid(),
                     entry.replay_count,
+                    entry.restored,
                 )
             };
             if self.qid == 0 {
@@ -1759,6 +1776,13 @@ impl<A: AerHandler> QueueHandler<A> {
                     self.abort_pending(key);
                     stats.aborted += 1;
                 }
+            } else if restored {
+                // The reset dropped the command, and nothing waits for it, so
+                // retire it. Resubmitting it could make the controller read a
+                // PRP list or bounce buffer that this process has since
+                // allocated for other I/O.
+                self.abort_pending(key);
+                stats.aborted += 1;
             } else if is_replayable_io(opcode) && replay_count < max_replays {
                 self.replay.push_back(key);
                 stats.replayed += 1;
@@ -1827,11 +1851,29 @@ impl<A: AerHandler> QueueHandler<A> {
             }
         }
 
+        // Commands still waiting to be resubmitted after a controller reset
+        // are not on the controller (the reset dropped them), so the restored
+        // driver must not wait for them. Like other commands pending at save,
+        // their issuers do not survive servicing. Saving does not wait for
+        // them to be resubmitted, since the controller may stop making
+        // progress again.
+        let mut pending_cmds = self.commands.save();
+        if !self.replay.is_empty() {
+            let not_on_controller: HashSet<u16> = self
+                .replay
+                .iter()
+                .map(|&key| self.commands.commands[key].command.cdw0.cid())
+                .collect();
+            pending_cmds
+                .commands
+                .retain(|cmd| !not_on_controller.contains(&cmd.command.cdw0.cid()));
+        }
+
         // The data is collected from both QueuePair and QueueHandler.
         Ok(QueueHandlerSavedState {
             sq_state: self.sq.save(),
             cq_state: self.cq.save(),
-            pending_cmds: self.commands.save(),
+            pending_cmds,
             aer_handler: self.aer_handler.save(),
         })
     }

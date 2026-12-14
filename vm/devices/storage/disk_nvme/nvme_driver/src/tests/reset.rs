@@ -31,6 +31,7 @@ use futures::future::select;
 use guestmem::GuestMemory;
 use guid::Guid;
 use inspect::Inspect;
+use memory_range::MemoryRange;
 use mesh::CancelContext;
 use mesh::CellUpdater;
 use mesh::rpc::RpcSend;
@@ -51,7 +52,10 @@ use nvme_spec::AsynchronousEventType;
 use nvme_spec::nvm;
 use nvme_test::NvmeFaultController;
 use nvme_test::command_match::CommandMatchBuilder;
+use page_pool_alloc::PagePool;
 use page_pool_alloc::PagePoolAllocator;
+use page_pool_alloc::PoolSource;
+use page_pool_alloc::TestMapper;
 use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
 use pal_async::async_test;
@@ -59,6 +63,7 @@ use pal_async::task::Spawn;
 use parking_lot::Mutex;
 use pci_core::msi::MsiConnection;
 use scsi_buffers::OwnedRequestBuffers;
+use sparse_mmap::MappableRef;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -67,7 +72,10 @@ use std::time::Duration;
 use test_with_tracing::test;
 use user_driver::DeviceBacking;
 use user_driver::DeviceRegisterIo;
+use user_driver::DmaClient;
+use user_driver::memory::MemoryBlock;
 use user_driver_emulated_mock::DeviceTestMemory;
+use vmcore::save_restore::SaveRestore;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmcore::vm_task::thread::ThreadDriverBackend;
@@ -1229,6 +1237,325 @@ async fn test_reset_replay_limit(driver: DefaultDriver) {
     f.nvme.shutdown().await;
 }
 
+/// Shares one [`TestMapper`] between pools, so that a pool can be restored
+/// over the same memory as if after servicing.
+#[derive(Inspect)]
+struct SharedMapper(#[inspect(skip)] Arc<TestMapper>);
+
+impl PoolSource for SharedMapper {
+    fn address_bias(&self) -> u64 {
+        self.0.address_bias()
+    }
+
+    fn file_offset(&self, address: u64) -> u64 {
+        self.0.file_offset(address)
+    }
+
+    fn mappable(&self) -> MappableRef<'_> {
+        self.0.mappable()
+    }
+}
+
+/// A DMA client whose allocator can be replaced, so that the same emulated
+/// device can be handed to a driver restored from a new pool.
+#[derive(Inspect)]
+struct SwappableDmaClient(#[inspect(skip)] Mutex<Arc<PagePoolAllocator>>);
+
+impl DmaClient for SwappableDmaClient {
+    fn allocate_dma_buffer(&self, total_size: usize) -> anyhow::Result<MemoryBlock> {
+        self.0.lock().allocate_dma_buffer(total_size)
+    }
+
+    fn attach_pending_buffers(&self) -> anyhow::Result<Vec<MemoryBlock>> {
+        self.0.lock().attach_pending_buffers()
+    }
+}
+
+/// A failed controller is saved (keeping its memory across servicing), and
+/// the restored driver resets it and resumes I/O.
+#[async_test]
+async fn test_failed_controller_save_restore(driver: DefaultDriver) {
+    save_restore_needing_reset(driver, SavedNeed::ControllerFailed, true).await
+}
+
+/// A failed controller restored by a driver with controller reset disabled
+/// stays failed: restore succeeds, and requests fail rather than hang.
+#[async_test]
+async fn test_failed_controller_restore_with_reset_disabled(driver: DefaultDriver) {
+    save_restore_needing_reset(driver, SavedNeed::ControllerFailed, false).await
+}
+
+/// A controller saved with a requested reset that had not run is reset while
+/// restoring, which retires a command whose completion it lost, and resumes
+/// I/O.
+#[async_test]
+async fn test_pending_reset_save_restore(driver: DefaultDriver) {
+    save_restore_needing_reset(driver, SavedNeed::ResetPending { running: true }, true).await
+}
+
+/// As `test_pending_reset_save_restore`, but the controller has stopped by
+/// the time the driver is restored. Restore must not reject it.
+#[async_test]
+async fn test_pending_reset_restore_with_stopped_controller(driver: DefaultDriver) {
+    save_restore_needing_reset(driver, SavedNeed::ResetPending { running: false }, true).await
+}
+
+/// A controller saved with a requested reset that had not run, restored by a
+/// driver with controller reset disabled, is failed rather than treated as
+/// working: requests fail rather than wait forever behind a command whose
+/// completion the controller lost.
+#[async_test]
+async fn test_pending_reset_restore_with_reset_disabled(driver: DefaultDriver) {
+    save_restore_needing_reset(driver, SavedNeed::ResetPending { running: true }, false).await
+}
+
+/// Why a saved controller needs a reset.
+enum SavedNeed {
+    /// The controller had failed.
+    ControllerFailed,
+    /// The controller had requested a reset that had not run. It is still
+    /// running at restore, or has stopped.
+    ResetPending { running: bool },
+}
+
+async fn save_restore_needing_reset(
+    driver: DefaultDriver,
+    need: SavedNeed,
+    reset_on_restore: bool,
+) {
+    const PAGES: u64 = 4096;
+    const POOL_NAME: &str = "nvme_failed_restore";
+    let mapper = Arc::new(TestMapper::new(PAGES).unwrap());
+    let guest_mem = GuestMemory::new("test", mapper.sparse_mapping());
+    let half = PAGES / 2 * 4096;
+    let payload_mem = guest_mem.subrange(half, half, false).unwrap();
+    let pool_ranges = [MemoryRange::from_4k_gpn_range(0..PAGES / 2)];
+    let mut pool = PagePool::new(&pool_ranges, SharedMapper(mapper.clone())).unwrap();
+    let dma_client = Arc::new(SwappableDmaClient(Mutex::new(Arc::new(
+        pool.allocator(POOL_NAME.into()).unwrap(),
+    ))));
+
+    let mut drop_writes = CellUpdater::new(false);
+    let (dropped_send, mut dropped) = mesh::channel();
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let msi_conn = MsiConnection::new();
+    let controller = NvmeFaultController::new(
+        &driver_source,
+        guest_mem,
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: 2,
+            max_io_queues: 1,
+            subsystem_id: Guid::new_random(),
+        },
+        FaultConfiguration::new(CellUpdater::new(false).cell()).with_io_queue_fault(
+            IoQueueFaultConfig::new(drop_writes.cell()).with_completion_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(nvm::NvmOpcode::WRITE.0)
+                    .build(),
+                IoQueueFaultBehavior::Drop(dropped_send),
+            ),
+        ),
+        false,
+    );
+    controller
+        .client()
+        .add_namespace(1, disklayer_ram::ram_disk(2 << 20, false).unwrap())
+        .await
+        .unwrap();
+    let device = NvmeTestEmulatedDevice::new(controller, msi_conn, dma_client.clone());
+    let mut restored_device = NvmeTestEmulatedDevice {
+        device: device.device.clone(),
+        mocked_response_u32: Arc::new(Mutex::new(None)),
+        mocked_response_u64: Arc::new(Mutex::new(None)),
+    };
+    let restored_csts = restored_device.mocked_response_u32.clone();
+
+    let mut nvme = NvmeDriver::new(&driver_source, 1, device, false, false, true)
+        .await
+        .unwrap();
+    let namespace = nvme.namespace(1).await.unwrap();
+    let buf = OwnedRequestBuffers::linear(0, 512, true);
+    let buf = buf.buffer(&payload_mem);
+    payload_mem.write_at(0, &[0x22; 512]).unwrap();
+    with_timeout(namespace.write(0, 0, 1, false, &payload_mem, buf.range()))
+        .await
+        .unwrap();
+
+    match need {
+        SavedNeed::ControllerFailed => {
+            // Exhaust the reset budget so that the controller fails.
+            for _ in 0..=reset_limits::BUDGET_RESETS {
+                with_timeout(nvme.reset_controller_for_test()).await;
+            }
+            assert_reset_aborted(
+                with_timeout(namespace.write(0, 1, 1, false, &payload_mem, buf.range())).await,
+            );
+        }
+        SavedNeed::ResetPending { .. } => {
+            // Keep a write outstanding across servicing: its completion is
+            // lost, so only a reset releases the drain after restore.
+            drop_writes.set(true).await;
+            let mut write = Box::pin(namespace.write(0, 2, 1, false, &payload_mem, buf.range()));
+            until_dropped(&mut write, &mut dropped, 1).await;
+            drop_writes.set(false).await;
+            // In servicing, the old process exits with the write outstanding.
+            drop(write);
+        }
+    }
+
+    // Service: save the driver and the pool, then restore both.
+    let mut saved = with_timeout(nvme.save()).await.unwrap();
+    match need {
+        SavedNeed::ControllerFailed => assert!(saved.worker_data.controller_failed),
+        SavedNeed::ResetPending { .. } => {
+            // As if a Persistent Internal Error arrived just before save.
+            assert!(!saved.worker_data.controller_failed);
+            let aer = saved
+                .worker_data
+                .admin
+                .as_mut()
+                .unwrap()
+                .handler_data
+                .aer_handler
+                .as_mut()
+                .unwrap();
+            assert!(!aer.reset_pending);
+            aer.reset_pending = true;
+        }
+    }
+    let pool_state = pool.save().unwrap();
+    drop(namespace);
+    // In servicing, the old process exits without touching the controller.
+    // Here, shut the old driver down so that it releases its handle to the
+    // emulated controller. That clears CC.EN, which the failed controller
+    // already has cleared. A controller with a pending reset that is still
+    // running is enabled again (its admin queue registers are unchanged).
+    nvme.update_servicing_flags(false);
+    with_timeout(nvme.shutdown()).await;
+    if matches!(need, SavedNeed::ResetPending { running: true }) {
+        let bar0 = restored_device.device.map_bar(0).unwrap();
+        let cc_offset = nvme_spec::Register::CC.0 as usize;
+        let cc = nvme_spec::Cc::from(bar0.read_u32(cc_offset)).with_en(true);
+        bar0.write_u32(cc_offset, cc.into());
+        let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+        let mut timer = pal_async::timer::PolledTimer::new(&driver);
+        with_timeout(async {
+            while !nvme_spec::Csts::from(bar0.read_u32(csts_offset)).rdy() {
+                timer.sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+
+    let mut restored_pool = PagePool::new(&pool_ranges, SharedMapper(mapper.clone())).unwrap();
+    restored_pool.restore(pool_state).unwrap();
+    *dma_client.0.lock() = Arc::new(restored_pool.allocator(POOL_NAME.into()).unwrap());
+
+    if matches!(need, SavedNeed::ControllerFailed) && !reset_on_restore {
+        // Model a controller that failed without stopping, which only a reset
+        // could recover. (The emulated controller has actually stopped.)
+        let csts_offset = nvme_spec::Register::CSTS.0 as usize;
+        *restored_csts.lock() = Some((csts_offset, nvme_spec::Csts::new().with_rdy(true).into()));
+    }
+    let mut nvme = with_timeout(NvmeDriver::restore(
+        &driver_source,
+        1,
+        restored_device,
+        &saved,
+        false,
+        false,
+        reset_on_restore,
+    ))
+    .await
+    .unwrap();
+    restored_pool.validate_restore(false).unwrap();
+    let namespace = nvme.namespace(1).await.unwrap();
+    if !reset_on_restore {
+        assert_reset_aborted(
+            with_timeout(namespace.read(0, 0, 1, &payload_mem, buf.range())).await,
+        );
+        drop(namespace);
+        *restored_csts.lock() = None;
+        nvme.update_servicing_flags(false);
+        with_timeout(nvme.shutdown()).await;
+        return;
+    }
+
+    // The restored driver reset the controller (its count starts at zero).
+    until_reset_count(&driver, &nvme, 1).await;
+
+    payload_mem.write_at(0, &[0; 512]).unwrap();
+    with_timeout(namespace.read(0, 0, 1, &payload_mem, buf.range()))
+        .await
+        .unwrap();
+    let mut data = [0; 512];
+    payload_mem.read_at(0, &mut data).unwrap();
+    assert_eq!(data, [0x22; 512]);
+    with_timeout(namespace.write(0, 1, 1, false, &payload_mem, buf.range()))
+        .await
+        .unwrap();
+
+    drop(namespace);
+    nvme.update_servicing_flags(false);
+    with_timeout(nvme.shutdown()).await;
+}
+
+/// A save does not wait for commands still waiting to be resubmitted after a
+/// reset, since the controller may stop making progress again. Those commands
+/// are not on the controller, so they are not saved as outstanding: a restored
+/// driver would wait for them forever.
+#[async_test]
+async fn test_save_with_replay_pending(driver: DefaultDriver) {
+    const BATCH: u64 = 200;
+    let mut f = fixture(&driver, FixtureConfig::default()).await;
+    let write_buf = OwnedRequestBuffers::linear(0, 512, true);
+    let write_buf = write_buf.buffer(&f.payload_mem);
+    let read_buf = OwnedRequestBuffers::linear(4096, 512, true);
+    let read_buf = read_buf.buffer(&f.payload_mem);
+
+    // More outstanding writes than fit in the SQ, as in
+    // `test_reset_replays_more_than_sq_capacity`.
+    f.io_drop.set(true).await;
+    let write = |lba| {
+        f.namespace
+            .write(0, lba, 1, false, &f.payload_mem, write_buf.range())
+    };
+    let mut first = Box::pin(join_all((0..BATCH).map(write)));
+    until_dropped(&mut first, &mut f.dropped, BATCH as usize).await;
+    with_timeout(
+        f.namespace
+            .read(0, 1000, 1, &f.payload_mem, read_buf.range()),
+    )
+    .await
+    .unwrap();
+    let mut second = Box::pin(join_all((BATCH..BATCH * 2).map(write)));
+    until_dropped(&mut second, &mut f.dropped, BATCH as usize).await;
+
+    // Completions are still dropped, so the driver never learns that the
+    // controller consumed the resubmitted commands. Its SQ stays full, and the
+    // remaining commands keep waiting to be resubmitted.
+    with_timeout(f.nvme.reset_controller_for_test()).await;
+    let saved = with_timeout(f.nvme.save()).await.unwrap();
+    let saved_commands: usize = saved
+        .worker_data
+        .io
+        .iter()
+        .map(|q| q.queue_data.handler_data.pending_cmds.commands.len())
+        .sum();
+    assert_eq!(
+        saved_commands,
+        usize::from(MAX_SQ_ENTRIES) - 1,
+        "only the commands resubmitted to the controller are saved as outstanding"
+    );
+
+    drop((first, second));
+    f.io_drop.set(false).await;
+    f.nvme.update_servicing_flags(false);
+    with_timeout(f.nvme.shutdown()).await;
+}
+
 /// If a reset finds a controller that does not stop, commands still waiting to
 /// be resubmitted after an earlier reset are failed, since that reset stopped
 /// the controller and it has not seen them since. Only the commands the
@@ -1362,6 +1689,87 @@ async fn test_reset_retires_buffered_admin_commands(driver: DefaultDriver) {
     assert_reset_aborted(with_timeout(command).await);
 
     drop(admin.shutdown().await);
+}
+
+/// Commands restored from servicing are retired rather than resubmitted
+/// after a reset: their PRPs may point to queue memory that the restored
+/// process has since allocated for other I/O. Retiring them still releases
+/// the drain-after-restore barrier.
+#[async_test]
+async fn test_reset_retires_restored_commands(driver: DefaultDriver) {
+    let memory = DeviceTestMemory::new(1024, true, "nvme_restored_commands");
+    let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let msi_conn = MsiConnection::new();
+    let controller = NvmeFaultController::new(
+        &driver_source,
+        memory.guest_memory(),
+        &msi_conn.target(),
+        &mut ExternallyManagedMmioIntercepts,
+        nvme_test::NvmeFaultControllerCaps {
+            msix_count: 2,
+            max_io_queues: 1,
+            subsystem_id: Guid::new_random(),
+        },
+        FaultConfiguration::new(CellUpdater::new(false).cell()),
+        false,
+    );
+    let mut device = NvmeTestEmulatedDevice::new(controller, msi_conn, memory.dma_client());
+    let registers = Arc::new(DeviceRegisters::new(Bar0(device.map_bar(0).unwrap())));
+
+    // A command pending on an I/O queue at save. The controller is not
+    // enabled, so the command never completes.
+    let interrupt = device.map_interrupt(1, 0).unwrap();
+    let queue = QueuePair::new(
+        driver.clone(),
+        &device,
+        1,
+        64,
+        64,
+        interrupt,
+        registers.clone(),
+        false,
+        NoOpAerHandler,
+        DrainAfterRestoreBuilder::new_no_drain(),
+        false,
+    )
+    .unwrap();
+    let issuer = queue.issuer().clone();
+    let mut flush = std::pin::pin!(issuer.issue_neither(spec::Command {
+        cdw0: spec::Cdw0::new().with_opcode(nvm::NvmOpcode::FLUSH.0),
+        nsid: 1,
+        ..FromZeros::new_zeroed()
+    }));
+    assert!(futures::poll!(flush.as_mut()).is_pending());
+    let saved = with_timeout(queue.save()).await.unwrap();
+    assert_eq!(saved.handler_data.pending_cmds.commands.len(), 1);
+
+    let mem = memory
+        .dma_client()
+        .allocate_dma_buffer(saved.mem_len)
+        .unwrap();
+    let drain = DrainAfterRestoreBuilder::new(1, "test".into());
+    let mut restored = QueuePair::restore(
+        driver.clone(),
+        device.map_interrupt(1, 0).unwrap(),
+        registers,
+        mem,
+        "test",
+        &saved,
+        false,
+        NoOpAerHandler,
+        drain.new_draining(),
+        false,
+    )
+    .unwrap();
+
+    restored.pause().await;
+    let stats = restored.prepare_reenable(reset_limits::MAX_REPLAYS);
+    assert_eq!(stats.replayed, 0);
+    assert_eq!(stats.aborted, 1);
+    assert!(drain.is_drain_complete());
+
+    drop(restored.shutdown().await);
+    drop(queue.shutdown().await);
 }
 
 /// A request to a queue that failed while the controller may still be running

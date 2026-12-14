@@ -312,6 +312,9 @@ pub(crate) type ResetRequest = Rpc<ResetReason, ()>;
 pub(crate) enum ResetReason {
     /// The controller reported an asynchronous event that requires a reset.
     AsyncEvent { dw0: u32 },
+    /// Before servicing, the controller had failed, or a reset it requested
+    /// had not run yet.
+    Restore,
     /// Requested directly by a unit test.
     #[cfg(test)]
     Test,
@@ -977,9 +980,32 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             .context("failed to map device registers")?;
         let bar0 = Bar0(bar0_mapping);
 
-        // It is expected for the device to be alive when restoring.
+        // A controller that had failed, or that had requested a reset that
+        // had not run before save, is reset after its queues are restored.
+        let controller_failed = saved_state.worker_data.controller_failed;
+        let reset_pending = saved_state
+            .worker_data
+            .admin
+            .as_ref()
+            .and_then(|admin| admin.handler_data.aer_handler.as_ref())
+            .is_some_and(|aer| aer.reset_pending);
+        let needs_reset = controller_failed || reset_pending;
+        let reset_on_restore =
+            needs_reset && controller_reset_enabled(controller_reset, fused_keepalive_device);
+        if needs_reset {
+            tracing::warn!(
+                ?pci_id,
+                controller_failed,
+                reset_pending,
+                reset_on_restore,
+                "restoring nvme controller that needs a reset"
+            );
+        }
+
+        // It is expected for the device to be alive when restoring, unless it
+        // needs a reset.
         let csts = bar0.csts();
-        if !csts.rdy() {
+        if !csts.rdy() && !needs_reset {
             tracing::error!(
                 csts = u32::from(csts),
                 ?pci_id,
@@ -1175,7 +1201,7 @@ impl<D: DeviceBacking> NvmeDriver<D> {
             None
         };
 
-        let state = WorkerState {
+        let mut state = WorkerState {
             qsize: saved_state.worker_data.qsize,
             async_event_task,
             max_io_queues: saved_state.worker_data.max_io_queues,
@@ -1488,6 +1514,34 @@ impl<D: DeviceBacking> NvmeDriver<D> {
                 )?)),
             );
             this.rescan_notifiers.write().insert(ns.nsid, send);
+        }
+
+        if reset_on_restore {
+            // This reset covers any reset requested while restoring, such as
+            // the one the AER handler requests again if it was pending at
+            // save. Requests made during the reset stay queued for the
+            // worker.
+            while let Ok(rpc) = worker.reset_recv.try_recv() {
+                rpc.complete(());
+            }
+            worker
+                .reset_controller(&mut state, ResetReason::Restore)
+                .instrument(info_span!(
+                    "nvme_controller_reset",
+                    ?pci_id,
+                    reason = "restore"
+                ))
+                .await;
+        } else if needs_reset {
+            // Controller reset is not available to recover the controller,
+            // so it fails (or stays failed): new requests fail rather than
+            // hang, for example behind outstanding commands whose completions
+            // the controller lost.
+            // Outstanding requests are completed only if the controller has
+            // stopped, since it may otherwise still use their memory.
+            let stopped = !csts.rdy();
+            worker.pause_queues().await;
+            worker.enter_failed(stopped, stopped);
         }
 
         task.insert(&this.driver, "nvme_worker", state);
@@ -1939,6 +1993,7 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
 
         let aer_dw0 = match reason {
             ResetReason::AsyncEvent { dw0 } => Some(dw0),
+            ResetReason::Restore => None,
             #[cfg(test)]
             ResetReason::Test => None,
         };
@@ -2671,6 +2726,9 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
         &mut self,
         worker_state: &mut WorkerState,
     ) -> anyhow::Result<NvmeDriverWorkerSavedState> {
+        // A failed controller is saved like any other, so that its memory is
+        // kept across servicing. The restored driver resets it again.
+        //
         // The queues are handed off below, so no more controller resets.
         self.saved = true;
         tracing::info!(pci_id = ?self.device.id(), "saving nvme driver worker state: admin queue");
@@ -2752,6 +2810,7 @@ impl<D: DeviceBacking> DriverWorkerTask<D> {
             qsize: worker_state.qsize,
             max_io_queues: worker_state.max_io_queues,
             allow_lazy_restore: Some(false),
+            controller_failed: self.controller_reset.state == ControllerState::Failed,
         })
     }
 }
@@ -2813,6 +2872,10 @@ pub mod save_restore {
         /// Whether to allow lazy restore of IO queues that had no pending commands at the time of save.
         #[mesh(5)]
         pub allow_lazy_restore: Option<bool>,
+        /// The controller had failed and could not be recovered by a reset.
+        /// On restore, it is reset again.
+        #[mesh(6)]
+        pub controller_failed: bool,
     }
 
     /// Save/restore state for QueuePair.
@@ -2942,5 +3005,8 @@ pub mod save_restore {
         pub last_aen: Option<u32>,
         #[mesh(2)]
         pub await_aen_cid: Option<u16>,
+        /// A controller reset was requested and had not run yet.
+        #[mesh(3)]
+        pub reset_pending: bool,
     }
 }
