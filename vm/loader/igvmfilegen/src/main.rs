@@ -936,6 +936,11 @@ fn write_igvm_file_atomic(
     Ok(())
 }
 
+/// Add or replace the version string in a serialized IGVM file.
+///
+/// Unlike [`with_version_string`], this parses input bytes, recovers the original
+/// revision (including the v2 architecture and page size), and serializes the
+/// updated file back to bytes.
 fn add_version_string(data: &[u8], version_string: String) -> anyhow::Result<Vec<u8>> {
     use igvm::Arch;
     use igvm::IgvmRevision;
@@ -974,6 +979,11 @@ fn add_version_string(data: &[u8], version_string: String) -> anyhow::Result<Vec
     Ok(output)
 }
 
+/// Return a new in-memory IGVM file with any existing version strings replaced.
+///
+/// Unlike [`add_version_string`], this operates on a parsed file and requires the
+/// caller to supply its revision, which `IgvmFile` does not expose.
+///
 /// TODO: If the upstream igvm crate provides a way to set the version string directly, we should use that instead
 fn with_version_string(
     file: &IgvmFile,
