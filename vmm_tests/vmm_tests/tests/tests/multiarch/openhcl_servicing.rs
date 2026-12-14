@@ -8,8 +8,10 @@
 
 use crate::utils::ExpectedGuestDevice;
 use crate::utils::get_device_paths;
+use anyhow::Context;
 use disk_backend_resources::LayeredDiskHandle;
 use disk_backend_resources::layer::RamDiskLayerHandle;
+use futures::StreamExt;
 use guid::Guid;
 use mesh::CancelContext;
 use mesh::CellUpdater;
@@ -19,6 +21,8 @@ use nvme_resources::NvmeControllerHandle;
 use nvme_resources::NvmeFaultControllerHandle;
 use nvme_resources::fault::AdminQueueFaultBehavior;
 use nvme_resources::fault::AdminQueueFaultConfig;
+use nvme_resources::fault::AsyncEventFault;
+use nvme_resources::fault::AsyncEventFaultConfig;
 use nvme_resources::fault::FaultConfiguration;
 use nvme_resources::fault::HardwareConfigFaultConfig;
 use nvme_resources::fault::IoQueueFaultBehavior;
@@ -532,6 +536,150 @@ async fn servicing_keepalive_with_namespace_update(
     fault_start_updater.set(false).await;
     agent.ping().await?;
 
+    Ok(())
+}
+
+/// Holds a guest write outstanding in the NVMe controller, then reports a
+/// Persistent Internal Error. OpenHCL must reset the controller and replay
+/// the write, so that the guest sees it complete successfully.
+#[openvmm_test(openhcl_linux_direct_x64)]
+async fn nvme_controller_reset_on_persistent_internal_error(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+) -> Result<(), anyhow::Error> {
+    const IO_SIZE: usize = 4096;
+    let mut drop_writes = CellUpdater::new(false);
+    let (dropped_send, mut dropped_recv) = mesh::channel::<()>();
+    let (events, recv_events) = mesh::channel();
+    let persistent_error = nvme_spec::AsynchronousEventRequestDw0::new()
+        .with_event_type(nvme_spec::AsynchronousEventType::ERROR_STATUS.0)
+        .with_information(
+            nvme_spec::AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR.0,
+        )
+        .with_log_page_identifier(nvme_spec::LogPageIdentifier::ERROR_INFORMATION.0);
+
+    // Write completions are dropped (after the write executes) only while
+    // `drop_writes` is set.
+    let fault_configuration = FaultConfiguration::new(CellUpdater::new(true).cell())
+        .with_async_event_fault(AsyncEventFaultConfig::new(recv_events))
+        .with_io_queue_fault(
+            IoQueueFaultConfig::new(drop_writes.cell()).with_completion_queue_fault(
+                CommandMatchBuilder::new()
+                    .match_cdw0_opcode(nvme_spec::nvm::NvmOpcode::WRITE.0)
+                    .build(),
+                IoQueueFaultBehavior::Drop(dropped_send),
+            ),
+        );
+
+    let scsi_instance = Guid::new_random();
+    let (vm, agent) = create_keepalive_test_config_custom(
+        config,
+        fault_configuration,
+        VTL0_NVME_LUN,
+        scsi_instance,
+        DEFAULT_DISK_SIZE,
+        ProcessorTopology::default(),
+        MemoryConfig::default(),
+        &["OPENHCL_NVME_CONTROLLER_RESET=1"],
+        10,
+        10,
+    )
+    .await?;
+    agent.ping().await?;
+
+    let device_paths = get_device_paths(
+        &agent,
+        scsi_instance,
+        vec![ExpectedGuestDevice {
+            lun: VTL0_NVME_LUN,
+            disk_size_sectors: (DEFAULT_DISK_SIZE / SCSI_SECTOR_SIZE) as usize,
+            friendly_name: "nvme_disk".to_string(),
+        }],
+    )
+    .await?;
+    let disk_path = &device_paths[0];
+
+    let pattern: Vec<u8> = (0..IO_SIZE).map(|i| (i * 7 + 13) as u8).collect();
+    agent.write_file("/tmp/pattern", pattern.as_slice()).await?;
+
+    // Start a guest write whose completion the controller drops, so that it
+    // stays outstanding.
+    drop_writes.set(true).await;
+    let mut write = agent.command("dd");
+    write
+        .arg("if=/tmp/pattern")
+        .arg(format!("of={disk_path}"))
+        .arg(format!("bs={IO_SIZE}"))
+        .args(["count=1", "oflag=direct", "status=none"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut write = write.spawn().await?;
+    CancelContext::new()
+        .with_timeout(Duration::from_secs(30))
+        .until_cancelled(dropped_recv.next())
+        .await
+        .context("guest write did not reach the controller")?
+        .context("fault channel closed")?;
+    drop_writes.set(false).await;
+
+    // Report a Persistent Internal Error. Without a controller reset that
+    // replays it, the write never completes.
+    events
+        .call(AsyncEventFault::Raise, persistent_error.into())
+        .await?;
+    let status = CancelContext::new()
+        .with_timeout(Duration::from_secs(60))
+        .until_cancelled(write.wait())
+        .await
+        .context("guest write did not complete after controller reset")??;
+    assert!(status.success(), "guest write failed: {status:?}");
+
+    // Read the data back.
+    let read = agent
+        .command("dd")
+        .arg(format!("if={disk_path}"))
+        .arg(format!("bs={IO_SIZE}"))
+        .args(["count=1", "iflag=direct", "status=none"])
+        .output()
+        .await?;
+    assert!(
+        read.status.success(),
+        "guest read failed: {:?}",
+        read.status
+    );
+    assert!(read.stdout == pattern, "data read back does not match");
+
+    // Check that recovery went through a controller reset.
+    let devices = vm.inspect_openhcl("vm/nvme/devices", None, None).await?;
+    let inspect::Node::Dir(entries) = &devices else {
+        anyhow::bail!("unexpected nvme devices inspect: {}", devices.json());
+    };
+    assert_eq!(entries.len(), 1, "expected exactly one nvme device");
+    let reset_count = vm
+        .inspect_openhcl(
+            &format!(
+                "vm/nvme/devices/{}/driver/driver/controller_reset/reset_count",
+                entries[0].name
+            ),
+            None,
+            None,
+        )
+        .await?;
+    assert!(
+        matches!(
+            &reset_count,
+            inspect::Node::Value(inspect::Value {
+                kind: inspect::ValueKind::Unsigned(1),
+                ..
+            })
+        ),
+        "expected exactly one controller reset, got {}",
+        reset_count.json()
+    );
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
     Ok(())
 }
 
