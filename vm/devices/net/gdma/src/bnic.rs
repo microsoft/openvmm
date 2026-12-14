@@ -30,6 +30,7 @@ use crate::hwc::HwState;
 use crate::queues::Queues;
 use anyhow::Context;
 use anyhow::anyhow;
+use bitfield_struct::bitfield;
 use gdma_defs::GdmaQueueType;
 use gdma_defs::GdmaReqHdr;
 use gdma_defs::Sge;
@@ -69,7 +70,11 @@ use task_control::StopTask;
 use task_control::TaskControl;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
+use zerocopy::Immutable;
 use zerocopy::IntoBytes;
+use zerocopy::KnownLayout;
+use zerocopy::byteorder::network_endian::U16;
+use zerocopy::byteorder::network_endian::U32;
 
 pub struct GuestBuffers {
     gm: GuestMemory,
@@ -814,15 +819,10 @@ const ETHERTYPE_IPV4: u16 = 0x0800;
 const ETHERTYPE_IPV6: u16 = 0x86dd;
 const IP_PROTOCOL_TCP: u8 = 6;
 const IP_PROTOCOL_UDP: u8 = 17;
-/// The length of an in-band 802.1Q or 802.1ad tag.
-const VLAN_TAG_LEN: u16 = 4;
 /// In-band tags a checksum send may carry: a single tag or a QinQ pair.
 const MAX_IN_BAND_TAGS: u16 = 2;
-const TCP_HEADER_MIN_LEN: u16 = 20;
+const IPV4_HEADER_MAX_LEN: u16 = 60;
 const TCP_HEADER_MAX_LEN: u16 = 60;
-const UDP_HEADER_LEN: u16 = 8;
-/// IPv4 flags and fragment offset: the MF flag or a nonzero offset marks a fragment.
-const IPV4_MORE_FRAGMENTS_AND_OFFSET: u16 = 0x3fff;
 /// The most sends whose completions may wait at once, behind the oldest send the backend
 /// still has. A driver frees an SQ slot only when it reads that send's completion, so a
 /// guest that keeps posting past it gets no further sends taken until the backend drains.
@@ -831,10 +831,121 @@ const MAX_PENDING_TX: usize = 256;
 /// The most header bytes a checksum send can need: Ethernet, two in-band tags, an IPv4
 /// header with every option, and a TCP header with every option. A frame is never read
 /// past this.
-const MAX_CHECKSUM_HEADER_LEN: usize = net_backend::ETHERNET_HEADER_LEN as usize
-    + (MAX_IN_BAND_TAGS * VLAN_TAG_LEN) as usize
-    + 60
+const MAX_CHECKSUM_HEADER_LEN: usize = size_of::<EthernetHeader>()
+    + MAX_IN_BAND_TAGS as usize * size_of::<VlanTag>()
+    + IPV4_HEADER_MAX_LEN as usize
     + TCP_HEADER_MAX_LEN as usize;
+
+/// An Ethernet header, without in-band tags.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct EthernetHeader {
+    destination: [u8; 6],
+    source: [u8; 6],
+    ethertype: U16,
+}
+
+/// The rest of an in-band 802.1Q or 802.1ad tag, whose TPID sits in the EtherType field
+/// before it.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct VlanTag {
+    tci: U16,
+    ethertype: U16,
+}
+
+#[bitfield(u8)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct Ipv4VersionIhl {
+    /// The header length in 32-bit words, options included.
+    #[bits(4)]
+    ihl: u8,
+    #[bits(4)]
+    version: u8,
+}
+
+#[bitfield(u16, repr = U16, from = U16::new, into = U16::get)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct Ipv4FlagsFragmentOffset {
+    #[bits(13)]
+    fragment_offset: u16,
+    more_fragments: bool,
+    dont_fragment: bool,
+    _reserved: bool,
+}
+
+/// The fixed part of an IPv4 header; options follow it.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct Ipv4Header {
+    version_ihl: Ipv4VersionIhl,
+    dscp_ecn: u8,
+    total_len: U16,
+    identification: U16,
+    flags_fragment_offset: Ipv4FlagsFragmentOffset,
+    ttl: u8,
+    protocol: u8,
+    checksum: U16,
+    source: [u8; 4],
+    destination: [u8; 4],
+}
+
+#[bitfield(u32, repr = U32, from = U32::new, into = U32::get)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct Ipv6VersionClassFlow {
+    #[bits(20)]
+    flow_label: u32,
+    traffic_class: u8,
+    #[bits(4)]
+    version: u8,
+}
+
+/// The fixed IPv6 header; extension headers follow it.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct Ipv6Header {
+    version_class_flow: Ipv6VersionClassFlow,
+    payload_len: U16,
+    next_header: u8,
+    hop_limit: u8,
+    source: [u8; 16],
+    destination: [u8; 16],
+}
+
+#[bitfield(u16, repr = U16, from = U16::new, into = U16::get)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct TcpDataOffsetFlags {
+    #[bits(9)]
+    flags: u16,
+    #[bits(3)]
+    _reserved: u8,
+    /// The header length in 32-bit words, options included.
+    #[bits(4)]
+    data_offset: u8,
+}
+
+/// The fixed part of a TCP header; options follow it.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct TcpHeader {
+    source_port: U16,
+    destination_port: U16,
+    sequence: U32,
+    acknowledgment: U32,
+    data_offset_flags: TcpDataOffsetFlags,
+    window: U16,
+    checksum: U16,
+    urgent_pointer: U16,
+}
+
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
+struct UdpHeader {
+    source_port: U16,
+    destination_port: U16,
+    len: U16,
+    checksum: U16,
+}
 
 /// The header layout of a checksum send, as read from its frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -897,18 +1008,12 @@ fn read_frame_prefix(gm: &GuestMemory, sgl: &[Sge], buf: &mut [u8]) -> usize {
     copied
 }
 
-fn be16(bytes: &[u8], offset: u16) -> Result<u16, ChecksumSendError> {
-    let offset = offset as usize;
-    bytes
-        .get(offset..offset + 2)
-        .map(|b| u16::from_be_bytes([b[0], b[1]]))
-        .ok_or(ChecksumSendError::Truncated)
-}
-
-fn byte_at(bytes: &[u8], offset: u16) -> Result<u8, ChecksumSendError> {
-    bytes
-        .get(offset as usize)
-        .copied()
+/// Reads the fixed header `T` at `offset` in `frame`.
+fn read_header<T: FromBytes>(frame: &[u8], offset: u16) -> Result<T, ChecksumSendError> {
+    frame
+        .get(usize::from(offset)..)
+        .and_then(|bytes| T::read_from_prefix(bytes).ok())
+        .map(|(header, _)| header)
         .ok_or(ChecksumSendError::Truncated)
 }
 
@@ -948,14 +1053,14 @@ fn checksum_send_headers(
         _ => return Err(ChecksumSendError::BothProtocols),
     };
 
-    let mut l2_len = net_backend::ETHERNET_HEADER_LEN as u16;
-    let mut ethertype = be16(frame, l2_len - 2)?;
+    let mut ethertype = read_header::<EthernetHeader>(frame, 0)?.ethertype.get();
+    let mut l2_len = size_of::<EthernetHeader>() as u16;
     for _ in 0..MAX_IN_BAND_TAGS {
         if ethertype != ETHERTYPE_VLAN && ethertype != ETHERTYPE_QINQ {
             break;
         }
-        ethertype = be16(frame, l2_len + 2)?;
-        l2_len += VLAN_TAG_LEN;
+        ethertype = read_header::<VlanTag>(frame, l2_len)?.ethertype.get();
+        l2_len += size_of::<VlanTag>() as u16;
     }
 
     let (l3_len, found) = match ethertype {
@@ -963,28 +1068,29 @@ fn checksum_send_headers(
             if s_oob.is_outer_ipv6() {
                 return Err(ChecksumSendError::IpVersionMismatch);
             }
-            let version_ihl = byte_at(frame, l2_len)?;
-            let l3_len = u16::from(version_ihl & 0xf) * 4;
-            if version_ihl >> 4 != 4 || l3_len < net_backend::IPV4_MIN_HEADER_LEN {
+            let ip = read_header::<Ipv4Header>(frame, l2_len)?;
+            let l3_len = u16::from(ip.version_ihl.ihl()) * 4;
+            if ip.version_ihl.version() != 4 || l3_len < net_backend::IPV4_MIN_HEADER_LEN {
                 return Err(ChecksumSendError::MalformedIpHeader);
             }
-            if be16(frame, l2_len + 6)? & IPV4_MORE_FRAGMENTS_AND_OFFSET != 0 {
+            let fragment = ip.flags_fragment_offset;
+            if fragment.more_fragments() || fragment.fragment_offset() != 0 {
                 return Err(ChecksumSendError::Fragment);
             }
-            (l3_len, byte_at(frame, l2_len + 9)?)
+            (l3_len, ip.protocol)
         }
         ETHERTYPE_IPV6 => {
             if s_oob.is_outer_ipv4() {
                 return Err(ChecksumSendError::IpVersionMismatch);
             }
-            if byte_at(frame, l2_len)? >> 4 != 6 {
+            let ip = read_header::<Ipv6Header>(frame, l2_len)?;
+            if ip.version_class_flow.version() != 6 {
                 return Err(ChecksumSendError::MalformedIpHeader);
             }
-            let next_header = byte_at(frame, l2_len + 6)?;
-            if is_ipv6_extension_header(next_header) {
-                return Err(ChecksumSendError::Ipv6ExtensionHeader(next_header));
+            if is_ipv6_extension_header(ip.next_header) {
+                return Err(ChecksumSendError::Ipv6ExtensionHeader(ip.next_header));
             }
-            (net_backend::IPV6_MIN_HEADER_LEN, next_header)
+            (size_of::<Ipv6Header>() as u16, ip.next_header)
         }
         other => return Err(ChecksumSendError::NotIp(other)),
     };
@@ -994,17 +1100,19 @@ fn checksum_send_headers(
 
     let layout = ChecksumHeaders { l2_len, l3_len };
     let l4_len = if requested == IP_PROTOCOL_TCP {
-        // The data offset, the high nibble of byte 12, counts the header in 32-bit words.
-        let l4_len = u16::from(byte_at(frame, layout.transport_offset() + 12)? >> 4) * 4;
-        if l4_len < TCP_HEADER_MIN_LEN {
+        let tcp = read_header::<TcpHeader>(frame, layout.transport_offset())?;
+        let l4_len = u16::from(tcp.data_offset_flags.data_offset()) * 4;
+        if l4_len < size_of::<TcpHeader>() as u16 {
             return Err(ChecksumSendError::MalformedTcpHeader);
         }
         l4_len
     } else {
-        UDP_HEADER_LEN
+        size_of::<UdpHeader>() as u16
     };
-    // The whole transport header must be in the frame, not just its checksum field.
-    byte_at(frame, layout.transport_offset() + l4_len - 1)?;
+    // The whole transport header, options included, must be in the frame.
+    if frame.len() < usize::from(layout.transport_offset() + l4_len) {
+        return Err(ChecksumSendError::Truncated);
+    }
     let stated = s_oob.trans_off();
     if stated != 0 && stated != layout.transport_offset() {
         return Err(ChecksumSendError::OffsetMismatch {
