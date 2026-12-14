@@ -28,6 +28,9 @@
 //! burette compare baseline.json candidate.json
 //! ```
 
+// UNSAFETY: Calling libc for namespace and network setup, and Win32 platform APIs.
+#![cfg_attr(any(windows, target_os = "linux"), expect(unsafe_code))]
+
 #[cfg_attr(
     target_os = "linux",
     expect(
