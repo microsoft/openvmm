@@ -229,6 +229,13 @@ impl ReferenceTimeState {
         restore: Option<&SnapshotTimeContract>,
         parameters: &TimeAbiParameters,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            restore.is_some() || !parameters.hooks.invalidate_reference_page,
+            TimeAbiError::new(
+                TimeAbiCode::TestHook,
+                "invalidate-reference-page applies only to a restore",
+            )
+        );
         reference_time_preflight(partition.reference_time(), hypervisor)?;
         let rates = partition
             .caps()
@@ -330,6 +337,7 @@ impl ReferenceTimeState {
             reference_time: taken.anchor.reading.reference_time,
             tsc: taken.anchor.tsc,
             tsc_rate_offset_ppm: 0,
+            invalidate_page: false,
         })?;
         Ok(Some((taken, resumed)))
     }
@@ -439,6 +447,13 @@ pub(super) fn declare_rates(
     saved: Option<DeclaredRates>,
     hooks: &TimeAbiTestHooks,
 ) -> anyhow::Result<TimeAbiReport> {
+    anyhow::ensure!(
+        !hooks.invalidate_reference_page,
+        TimeAbiError::new(
+            TimeAbiCode::TestHook,
+            "invalidate-reference-page needs the reference-time mode",
+        )
+    );
     let backend = backend(partition, hypervisor)?;
     let preflight = backend.preflight()?;
     let rates = virt::time_abi::negotiate_rates(backend, hypervisor, saved, hooks)?;
@@ -818,6 +833,7 @@ impl LoadedVm {
             reference_time,
             tsc: contract.capture_tsc,
             tsc_rate_offset_ppm: hooks.dest_rate_offset_ppm,
+            invalidate_page: hooks.invalidate_reference_page,
         })?;
         let restarted = started.elapsed();
         let selected = virt::time_abi::downtime::select_reference_downtime(
@@ -1527,6 +1543,7 @@ mod tests {
                 reference_time: 55_555,
                 tsc: 777_777,
                 tsc_rate_offset_ppm: 0,
+                invalidate_page: false,
             }]
         );
         assert!(state.roll_back(&running).unwrap().is_none());

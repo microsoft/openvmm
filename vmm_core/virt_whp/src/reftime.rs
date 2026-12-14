@@ -54,6 +54,7 @@ use crate::time_abi::MsrOutcome;
 use crate::time_abi::PREFLIGHT_SENTINEL_LEAVES;
 use crate::time_abi::configure_msr_exits;
 use crate::time_abi::serve_hidden_msr;
+use hvdef::Vtl;
 use virt::CpuidLeafSet;
 use virt::IsolationType;
 use virt::VpIndex;
@@ -296,6 +297,9 @@ impl ReferenceTimeBackend for WhpPartitionInner {
         self.freeze_date.thawed();
         let bracket = self.vtl0.thaw_time_dated()?;
         let tsc = self.vp0_tsc()?;
+        if from.invalidate_page {
+            self.invalidate_page(tsc)?;
+        }
         let (host, pairing_ns) = bracket.midpoint();
         Ok(ReferenceTimeResumed {
             host,
@@ -321,6 +325,36 @@ impl ReferenceTimeBackend for WhpPartitionInner {
 }
 
 impl WhpPartitionInner {
+    /// The `invalidate-reference-page` test hook: writes VP 0's TSC, `tsc`,
+    /// moved by [`reftime::INVALIDATE_TSC_STEP`], while partition time runs,
+    /// which makes the hypervisor invalidate the guest's reference TSC page
+    /// for good. The guest must have enabled the page (`E_TEST_HOOK`).
+    fn invalidate_page(&self, tsc: u64) -> Result<(), TimeAbiError> {
+        let page: virt::x86::vm::ReferenceTscPage =
+            self.bsp().get_register_state(Vtl::Vtl0).map_err(|err| {
+                reftime::invalidate_error(format!("cannot read the page's register: {err}"))
+            })?;
+        if !hvdef::HvRegisterReferenceTsc::from(page.tsc_reference_page).enable() {
+            return Err(reftime::invalidate_error(
+                "the guest has not enabled its reference TSC page",
+            ));
+        }
+        let value = tsc.wrapping_add(reftime::INVALIDATE_TSC_STEP);
+        self.vtl0
+            .whp
+            .vp(VpIndex::BSP.index())
+            .set_register(whp::Register64::Tsc, value)
+            .map_err(|err| {
+                reftime::invalidate_error(format!("cannot write the TSC of VP 0: {err}"))
+            })?;
+        tracing::warn!(
+            tsc = value,
+            "time ABI test hook: VP 0's TSC was written while partition time runs, which \
+             invalidates the reference TSC page"
+        );
+        Ok(())
+    }
+
     /// Reads VTL0's partition reference time (`E_REFTIME_SET`).
     fn partition_reference_time(&self) -> Result<u64, TimeAbiError> {
         self.vtl0

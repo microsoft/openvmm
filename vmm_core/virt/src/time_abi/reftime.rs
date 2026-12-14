@@ -304,6 +304,10 @@ pub struct ResumeFrom {
     /// rate offset by this many ppm, which only a KVM backend that can scale
     /// the TSC can do; 0 runs it at the native rate.
     pub tsc_rate_offset_ppm: i32,
+    /// The `invalidate-reference-page` test hook: once reference time
+    /// restarts, invalidate the guest's reference TSC page for good, so that
+    /// the guest's next clock read finds it invalid.
+    pub invalidate_page: bool,
 }
 
 /// The restore anchor of the reference-time mode: the instant at which
@@ -342,6 +346,18 @@ pub enum ReferenceTimeBasis {
 /// (`E_REFTIME_SET`).
 pub fn set_error(message: impl Into<String>) -> TimeAbiError {
     TimeAbiError::new(TimeAbiCode::ReftimeSet, message)
+}
+
+/// The TSC cycles by which a backend moves VP 0's TSC to invalidate the
+/// reference TSC page for the `invalidate-reference-page` test hook: 2^40,
+/// minutes at any plausible rate, so that a page that stayed valid would
+/// show the jump.
+pub const INVALIDATE_TSC_STEP: u64 = 1 << 40;
+
+/// Returns a failure of the `invalidate-reference-page` test hook
+/// (`E_TEST_HOOK`).
+pub fn invalidate_error(message: impl Into<String>) -> TimeAbiError {
+    TimeAbiError::new(TimeAbiCode::TestHook, message)
 }
 
 /// The freeze of partition time that the partition unit made last, dated, on
@@ -422,6 +438,12 @@ pub trait ReferenceTimeBackend: Send + Sync {
     /// restore anchor. One whose time runs (KVM) writes one common TSC offset
     /// that makes every VP's TSC run from `T_c`, and then sets its clock to
     /// `R_c`, which is the restore anchor.
+    ///
+    /// With [`ResumeFrom::invalidate_page`], the backend then invalidates the
+    /// guest's reference TSC page for good: MSHV and WHP by writing VP 0's
+    /// TSC while partition time runs, KVM by no longer maintaining the page,
+    /// whose sequence number it zeroes in guest RAM. A guest that has not
+    /// enabled the page fails it with `E_TEST_HOOK`.
     fn resume_time(&self, from: &ResumeFrom) -> Result<ReferenceTimeResumed, TimeAbiError> {
         let _ = from;
         Err(TimeAbiError::new(

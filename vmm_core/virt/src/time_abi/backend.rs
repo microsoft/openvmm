@@ -291,6 +291,7 @@ mod tests {
         sample_delay_us: 0,
         host_cpu_unknown: false,
         host_rate_offset_ppm: 0,
+        invalidate_reference_page: false,
     };
 
     #[test]

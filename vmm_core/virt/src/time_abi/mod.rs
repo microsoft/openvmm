@@ -288,6 +288,14 @@ pub struct TimeAbiTestHooks {
     /// the VM process's first time sample on, with the correction to match.
     #[mesh(8)]
     pub host_rate_offset_ppm: i32,
+    /// At a restore in the reference-time mode, invalidate the reference TSC
+    /// page as reference time restarts, so that the restored guest's next
+    /// clock read finds it invalid for good: MSHV and WHP invalidate the page
+    /// when VP 0's TSC is written while partition time runs, and KVM stops
+    /// maintaining the page, whose sequence number in guest RAM becomes 0, as
+    /// KVM does when it marks the page broken.
+    #[mesh(9)]
+    pub invalidate_reference_page: bool,
 }
 
 /// The largest accepted `dest-rate-offset-ppm` magnitude.
@@ -341,7 +349,10 @@ impl TimeAbiTestHooks {
             }
             seen.push(name);
             match name {
-                "force-utc-downtime" | "boot-id-mismatch" | "host-cpu-unknown"
+                "force-utc-downtime"
+                | "boot-id-mismatch"
+                | "host-cpu-unknown"
+                | "invalidate-reference-page"
                     if argument.is_some() =>
                 {
                     return Err(invalid(value, "the hook takes no value"));
@@ -349,6 +360,7 @@ impl TimeAbiTestHooks {
                 "force-utc-downtime" => hooks.force_utc_downtime = true,
                 "boot-id-mismatch" => hooks.boot_id_mismatch = true,
                 "host-cpu-unknown" => hooks.host_cpu_unknown = true,
+                "invalidate-reference-page" => hooks.invalidate_reference_page = true,
                 "dest-rate-offset-ppm" => {
                     hooks.dest_rate_offset_ppm = number(
                         value,
@@ -905,6 +917,7 @@ mod tests {
             "sample-delay-us=3000",
             "host-cpu-unknown",
             "host-rate-offset-ppm=-750",
+            "invalidate-reference-page",
         ])
         .unwrap();
         assert_eq!(
@@ -918,6 +931,7 @@ mod tests {
                 sample_delay_us: 3000,
                 host_cpu_unknown: true,
                 host_rate_offset_ppm: -750,
+                invalidate_reference_page: true,
             }
         );
         assert!(hooks.active());
@@ -930,6 +944,10 @@ mod tests {
         let host_rate = TimeAbiTestHooks::parse(&["host-rate-offset-ppm=10000"]).unwrap();
         assert_eq!(host_rate.host_rate_offset_ppm, 10_000);
         assert!(host_rate.active());
+        // And the page hook.
+        let invalidate = TimeAbiTestHooks::parse(&["invalidate-reference-page"]).unwrap();
+        assert!(invalidate.invalidate_reference_page);
+        assert!(invalidate.active());
     }
 
     #[test]
@@ -939,6 +957,7 @@ mod tests {
             "force-utc-downtime=1",
             "host-cpu-unknown=1",
             "host-cpu-unknown=",
+            "invalidate-reference-page=1",
             "dest-rate-offset-ppm",
             "dest-rate-offset-ppm=",
             "dest-rate-offset-ppm=x",

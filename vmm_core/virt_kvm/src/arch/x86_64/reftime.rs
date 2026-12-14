@@ -60,6 +60,7 @@ use virt::time_abi::reftime::ReferenceTimeBasis;
 use virt::time_abi::reftime::ReferenceTimeReading;
 use virt::time_abi::reftime::ReferenceTimeResumed;
 use virt::time_abi::reftime::ResumeFrom;
+use virt::time_abi::reftime::invalidate_error;
 use virt::time_abi::reftime::set_error;
 use virt::x86::MsrError;
 
@@ -320,6 +321,9 @@ impl ReferenceTimeBackend for KvmPartitionInner {
             .map_err(|err| set_error(format!("cannot read KVM's clock: {err:#}")))?;
         check_clock_flags(clock.flags, "after the restore")?;
         let tsc = guest_tsc(&vp0)?;
+        if from.invalidate_page {
+            self.invalidate_page()?;
+        }
         let (host, pairing_ns) = bracket.midpoint();
         tracing::info!(
             reference_time = from.reference_time,
@@ -376,6 +380,41 @@ impl ReferenceTimeBackend for KvmPartitionInner {
 }
 
 impl KvmPartitionInner {
+    /// The `invalidate-reference-page` test hook: leaves the guest's
+    /// reference TSC page as KVM leaves one that it marks broken, invalid for
+    /// good. A host write of `HV_X64_MSR_REFERENCE_TSC` without its enable bit
+    /// stops KVM from maintaining the page, which the guest does not see
+    /// until it reads the MSR again, and the page's sequence number in guest
+    /// RAM becomes 0. The guest must have enabled the page (`E_TEST_HOOK`).
+    fn invalidate_page(&self) -> Result<(), TimeAbiError> {
+        let vp0 = self.vp_kvm(VpIndex::BSP);
+        let mut value = [0];
+        vp0.get_msrs(&[hvdef::HV_X64_MSR_REFERENCE_TSC], &mut value)
+            .map_err(|err| invalidate_error(format!("cannot read the page's MSR: {err:#}")))?;
+        let page = hvdef::HvRegisterReferenceTsc::from(value[0]);
+        if !page.enable() {
+            return Err(invalidate_error(
+                "the guest has not enabled its reference TSC page",
+            ));
+        }
+        vp0.set_msrs(&[(
+            hvdef::HV_X64_MSR_REFERENCE_TSC,
+            page.with_enable(false).into(),
+        )])
+        .map_err(|err| invalidate_error(format!("cannot disable the page: {err:#}")))?;
+        let gpa = page.gpn() * hvdef::HV_PAGE_SIZE;
+        self.gm.write_plain(gpa, &0_u32).map_err(|err| {
+            invalidate_error(format!(
+                "cannot zero the sequence number of the page at {gpa:#x}: {err}"
+            ))
+        })?;
+        tracing::warn!(
+            gpa = format_args!("{gpa:#x}"),
+            "time ABI test hook: the reference TSC page is invalid"
+        );
+        Ok(())
+    }
+
     /// Runs every vCPU's TSC at VP 0's rate offset by `ppm` ppm, the
     /// `dest-rate-offset-ppm` test hook, which needs a host that can scale the
     /// TSC (`E_TEST_HOOK`).

@@ -204,6 +204,9 @@ impl ReferenceTimeBackend for MshvPartition {
         self.inner.freeze_date.thawed();
         let bracket = self.inner.thaw_time_dated()?;
         let tsc = self.vp0_tsc()?;
+        if from.invalidate_page {
+            self.invalidate_page(tsc)?;
+        }
         let (host, pairing_ns) = bracket.midpoint();
         Ok(ReferenceTimeResumed {
             host,
@@ -229,6 +232,34 @@ impl ReferenceTimeBackend for MshvPartition {
 }
 
 impl MshvPartition {
+    /// The `invalidate-reference-page` test hook: writes VP 0's TSC, `tsc`,
+    /// moved by [`reftime::INVALIDATE_TSC_STEP`], while partition time runs,
+    /// which makes the hypervisor invalidate the guest's reference TSC page
+    /// for good. The guest must have enabled the page (`E_TEST_HOOK`).
+    fn invalidate_page(&self, tsc: u64) -> Result<(), TimeAbiError> {
+        let bsp = self.inner.time_abi_bsp(TimeAbiCode::TestHook)?;
+        let mut page = [HvRegisterAssoc::from((HvX64RegisterName::ReferenceTsc, 0u64))];
+        bsp.get_hvdef_regs(&mut page).map_err(|err| {
+            reftime::invalidate_error(format!("cannot read the page's register: {err}"))
+        })?;
+        if !hvdef::HvRegisterReferenceTsc::from(page[0].value.as_u64()).enable() {
+            return Err(reftime::invalidate_error(
+                "the guest has not enabled its reference TSC page",
+            ));
+        }
+        let value = tsc.wrapping_add(reftime::INVALIDATE_TSC_STEP);
+        bsp.set_hvdef_regs(&[HvRegisterAssoc::from((HvX64RegisterName::Tsc, value))])
+            .map_err(|err| {
+                reftime::invalidate_error(format!("cannot write the TSC of VP 0: {err}"))
+            })?;
+        tracing::warn!(
+            tsc = value,
+            "time ABI test hook: VP 0's TSC was written while partition time runs, which \
+             invalidates the reference TSC page"
+        );
+        Ok(())
+    }
+
     /// Reads the partition's reference time, through the partition property,
     /// which a VP need not stop for (`E_REFTIME_SET`).
     fn partition_reference_time(&self) -> Result<u64, TimeAbiError> {
