@@ -50,6 +50,7 @@ use get_resources::ged::FirmwareEvent;
 use get_resources::ged::GuestEmulationRequest;
 use get_resources::ged::GuestServicingFlags;
 use get_resources::ged::IpmiSelEvent;
+use get_resources::ged::LoadFirmwareToken;
 use get_resources::ged::ModifyVtl2SettingsError;
 use get_resources::ged::SaveRestoreError;
 use get_resources::ged::Vtl0StartError;
@@ -187,8 +188,7 @@ pub struct GuestConfig {
 #[derive(Clone, Inspect)]
 pub struct UefiOverloadImage {
     /// The `LoadFirmware` token that selects this image.
-    #[inspect(hex)]
-    pub token: u64,
+    pub token: LoadFirmwareToken,
     /// The guest physical address to write the image at.
     #[inspect(hex)]
     pub base_gpa: u64,
@@ -1125,7 +1125,7 @@ impl<T: RingMem + Unpin> GedChannel<T> {
             .config
             .uefi_overload_images
             .iter()
-            .find(|image| image.token == firmware_token);
+            .find(|image| image.token == LoadFirmwareToken(firmware_token));
         let (status, entry_offset) = match image {
             None => (get_protocol::LoadFirmwareStatus::INVALID_TOKEN, 0),
             Some(image) => match self.gm.write_at(image.base_gpa, &image.image) {

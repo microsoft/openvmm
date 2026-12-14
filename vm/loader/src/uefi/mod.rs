@@ -310,18 +310,14 @@ fn firmware_interface_is_compatible(major: u16, minor: u16) -> bool {
             .is_some()
 }
 
-/// Validates the image's firmware version record, located with `find` for the
-/// image's architecture. A missing record only warns.
+/// Validates a firmware version record lookup for the image's architecture.
+/// A missing record only warns.
 fn check_firmware_version(
-    image: &[u8],
-    find: fn(
-        &[u8],
-    )
-        -> Result<Option<firmware_version::MsvmFirmwareVersion<'_>>, firmware_version::Error>,
+    version: Result<Option<firmware_version::MsvmFirmwareVersion<'_>>, firmware_version::Error>,
     check: FirmwareVersionCheck,
 ) -> Result<(), Error> {
     let allow_incompatible = check == FirmwareVersionCheck::AllowIncompatible;
-    let version = match find(image) {
+    let version = match version {
         Ok(Some(version)) => version,
         Ok(None) => {
             tracing::warn!("UEFI firmware does not contain version information");
@@ -513,7 +509,7 @@ pub mod x86_64 {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
-        super::check_firmware_version(image, find_in_x86_64_image, FirmwareVersionCheck::Enforce)?;
+        super::check_firmware_version(find_in_x86_64_image(image), FirmwareVersionCheck::Enforce)?;
         let entry_offset = get_sec_entry_point_offset(image).ok_or(Error::NoSecEntryPoint)?;
         Ok(super::ImageLayout {
             base_gpa: IMAGE_GPA_BASE,
@@ -537,7 +533,7 @@ pub mod x86_64 {
             return Err(Error::InvalidImageSize);
         }
 
-        super::check_firmware_version(image, find_in_x86_64_image, version_check)?;
+        super::check_firmware_version(find_in_x86_64_image(image), version_check)?;
 
         let sec_entry_point = get_sec_entry_point_offset(image).ok_or(Error::NoSecEntryPoint)?;
 
@@ -1036,7 +1032,7 @@ pub mod aarch64 {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
-        super::check_firmware_version(image, find_in_aarch64_image, FirmwareVersionCheck::Enforce)?;
+        super::check_firmware_version(find_in_aarch64_image(image), FirmwareVersionCheck::Enforce)?;
         Ok(super::ImageLayout {
             base_gpa: 0,
             // TODO: report the 0x1000 entry offset once OpenHCL accepts a non-zero offset on aarch64.
@@ -1060,7 +1056,7 @@ pub mod aarch64 {
             return Err(Error::InvalidImageSize);
         }
 
-        super::check_firmware_version(image, find_in_aarch64_image, version_check)?;
+        super::check_firmware_version(find_in_aarch64_image(image), version_check)?;
 
         const BYTES_2MB: u64 = 0x200000;
 
@@ -1337,8 +1333,7 @@ mod tests {
 
     fn check_firmware_version(image: &[u8], check: FirmwareVersionCheck) -> Result<(), Error> {
         super::check_firmware_version(
-            image,
-            super::firmware_version::find_in_firmware_image,
+            super::firmware_version::find_in_firmware_image(image),
             check,
         )
     }

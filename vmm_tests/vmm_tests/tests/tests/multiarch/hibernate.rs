@@ -184,7 +184,7 @@ const HIBERNATE_ACTION_JSON: &[u8] = br#"{
 /// The hibernate token OpenHCL records for its current firmware: the
 /// `major.minor` of the mu_msvm release the build pins, which `uefi` is.
 fn current_token(uefi: &ResolvedArtifact<impl IsLoadable>) -> anyhow::Result<u64> {
-    openvmm_helpers::uefi_overload::uefi_firmware_token_from_file(uefi.get())
+    Ok(openvmm_helpers::uefi_overload::uefi_firmware_token_from_file(uefi.get())?.0)
 }
 
 /// Verify that a guest hibernation request halts the VM with a hibernate reason.

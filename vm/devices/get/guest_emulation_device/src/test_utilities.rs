@@ -287,7 +287,7 @@ pub fn create_host_channel(
         force_dma_bounce_enabled: false,
         smbios: Default::default(),
         uefi_overload_images: vec![crate::UefiOverloadImage {
-            token: TEST_UEFI_FIRMWARE_TOKEN,
+            token: get_resources::ged::LoadFirmwareToken(TEST_UEFI_FIRMWARE_TOKEN),
             base_gpa: TEST_UEFI_FIRMWARE_GPA,
             entry_offset: TEST_UEFI_FIRMWARE_ENTRY_OFFSET,
             image: TEST_UEFI_FIRMWARE_IMAGE.into(),

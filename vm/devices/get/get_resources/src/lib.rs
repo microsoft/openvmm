@@ -109,12 +109,18 @@ pub mod ged {
         pub uefi_overload_images: Vec<UefiOverloadImage>,
     }
 
+    /// A `LoadFirmware` token: the firmware `major.minor` (major in the high
+    /// byte) that OpenHCL recorded when the guest hibernated.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, MeshPayload, Inspect)]
+    #[inspect(transparent(hex))]
+    pub struct LoadFirmwareToken(pub u64);
+
     /// A VTL0 UEFI image the GED writes into guest memory in response to a
     /// `LoadFirmware` request.
     #[derive(MeshPayload)]
     pub struct UefiOverloadImage {
         /// The `LoadFirmware` token that selects this image.
-        pub token: u64,
+        pub token: LoadFirmwareToken,
         /// The guest physical address to write the image at.
         pub base_gpa: u64,
         /// The entry point's offset from `base_gpa`.
