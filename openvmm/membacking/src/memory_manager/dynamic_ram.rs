@@ -291,10 +291,6 @@ impl DynamicRam {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    // UNSAFETY: the pin-ordering test implements the unsafe LockedRange trait
-    // to check withdrawal while the collector is receiving a sub-range.
-    #![expect(unsafe_code)]
-
     use super::Change;
     use super::DynamicRam;
     use super::RamPart;

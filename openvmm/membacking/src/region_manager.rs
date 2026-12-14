@@ -4,9 +4,6 @@
 //! Implements the region manager, which tracks regions and their mappings, as
 //! well as partitions to map the regions into.
 
-// UNSAFETY: Calling unsafe DmaTarget::map_dma with validated VA pointers.
-#![expect(unsafe_code)]
-
 use crate::mapping_manager::Mappable;
 use crate::mapping_manager::MappingBacking;
 use crate::mapping_manager::MappingManagerClient;
@@ -87,12 +84,9 @@ pub trait DmaTarget: Send + Sync {
     /// Program an IOMMU mapping.
     ///
     /// # Safety
-    /// `request.host_va` always points to backed memory that must not be
-    /// unmapped for the duration of the resulting IOMMU mapping. The caller
-    /// (the crate-internal `DmaMapper`) guarantees this by holding an
-    /// [`Arc<VaMapper>`] whose mappings are established eagerly by the mapping
-    /// manager. The IOMMU mapping will be torn down (via `unmap_dma`) before
-    /// the `VaMapper` releases the VA range.
+    /// The caller must ensure that `request.host_va` points to
+    /// `request.range.len()` bytes of backed memory in this process that
+    /// remain mapped until the range is unmapped with `unmap_dma`.
     unsafe fn map_dma(&self, request: DmaMapRequest<'_>) -> anyhow::Result<()>;
 
     /// Remove IOMMU mappings within `range`.
@@ -141,15 +135,12 @@ impl DmaMapper {
         // The region manager always maintains an eager VaMapper, so a host VA
         // is always available and free to hand out (the backing is already
         // established).
-        //
-        // SAFETY: range.start() is within the VA reservation, and the eager
-        // mapper has already established the backing.
-        let host_va = unsafe {
-            self.va_mapper
-                .as_ptr()
-                .add(mapping.range.start() as usize)
-                .cast_const()
-        };
+        assert!(mapping.range.end() <= self.va_mapper.len() as u64);
+        let host_va = self
+            .va_mapper
+            .as_ptr()
+            .wrapping_add(mapping.range.start() as usize)
+            .cast_const();
         let request = DmaMapRequest {
             range: mapping.range,
             host_va,
@@ -158,10 +149,11 @@ impl DmaMapper {
             writable: mapping.writable,
             mapping_type: mapping.mapping_type,
         };
-        // SAFETY: The VaMapper is eager and the mapping has been established.
-        // The VaMapper is held alive by this DmaMapper (via Arc). The IOMMU
-        // mapping will be torn down (via unmap_dma) before the VaMapper
-        // releases the VA range.
+        // SAFETY: `host_va` points to `range.len()` bytes within the
+        // VaMapper's reservation (asserted above), whose backing the eager
+        // mapper has already established. The VaMapper is held alive by this
+        // DmaMapper (via Arc), and the IOMMU mapping will be torn down (via
+        // unmap_dma) before the VaMapper releases the VA range.
         unsafe { self.target.map_dma(request) }
     }
 
@@ -1907,7 +1899,8 @@ mod tests {
             }
             *count += 1;
             drop(count);
-            // SAFETY: delegating to RecordingDmaTarget.
+            // SAFETY: the caller's guarantees for `request` are passed through
+            // unchanged.
             unsafe { self.inner.map_dma(request) }
         }
 
