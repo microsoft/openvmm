@@ -35,6 +35,7 @@ use guid::Guid;
 use inspect::Inspect;
 use mesh::rpc::Rpc;
 use nvme_resources::fault::AdminQueueFaultBehavior;
+use nvme_resources::fault::AsyncEventFault;
 use nvme_resources::fault::CommandMatch;
 use nvme_resources::fault::FaultConfiguration;
 use nvme_resources::fault::NamespaceChange;
@@ -44,6 +45,7 @@ use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::collections::btree_map;
 use std::future::pending;
 use std::future::poll_fn;
@@ -135,6 +137,10 @@ pub struct AdminState {
     poll_namespace_change: BTreeMap<u32, Task<()>>,
     #[inspect(skip)]
     confirm_namespace_change_fault: Option<Rpc<(), ()>>,
+    /// Test-raised asynchronous events waiting for an Asynchronous Event
+    /// Request to complete: the completion DW0 and the test's confirmation.
+    #[inspect(skip)]
+    pending_async_events: VecDeque<(u32, Rpc<(), ()>)>,
     #[inspect(flatten)]
     features: FeatureState,
 }
@@ -253,6 +259,7 @@ impl AdminState {
             send_changed_namespace,
             poll_namespace_change,
             confirm_namespace_change_fault: None,
+            pending_async_events: VecDeque::new(),
             features: FeatureState::new(handler.config.interrupts.len()),
         };
         state.set_max_queues(handler, handler.config.max_sqs, handler.config.max_cqs);
@@ -419,6 +426,7 @@ enum Event {
     Command(Result<spec::Command, QueueError>),
     SqDeleteComplete(u16),
     NamespaceChange(u32),
+    AsyncEventRaised(u32, Rpc<(), ()>),
 }
 
 /// Error returned when a namespace cannot be added.
@@ -485,6 +493,36 @@ impl AdminHandler {
             // Wait for there to be room for a completion for the next
             // command or the completed sq deletion.
             poll_fn(|cx| state.admin_cq.poll_ready(cx)).await?;
+
+            if let Some(&(dw0, _)) = state.pending_async_events.front() {
+                if let Some(&command) = state.asynchronous_event_requests.last() {
+                    let completion = spec::Completion {
+                        dw0,
+                        dw1: 0,
+                        sqhd: state.admin_sq.sqhd(),
+                        sqid: 0,
+                        cid: command.cdw0.cid(),
+                        status: spec::CompletionStatus::new(),
+                    };
+                    // A fault may delay the completion, and the worker may be
+                    // stopped meanwhile (for example, to add a namespace).
+                    // Only consume the event and the request once the fault
+                    // is applied, so that the delivery is retried instead.
+                    let completion = self
+                        .apply_completion_queue_fault(&command, &completion)
+                        .await;
+                    state.asynchronous_event_requests.pop();
+                    let (_, confirm) = state.pending_async_events.pop_front().unwrap();
+                    // If a fault drops the completion, drop the confirmation
+                    // too, so that the test sees the event was not delivered.
+                    if let Some(completion) = completion {
+                        let posted = state.admin_cq.write(completion)?;
+                        assert!(posted, "{ADMIN_CQ_SLOT_RESERVED}");
+                        confirm.complete(());
+                    }
+                    continue;
+                }
+            }
 
             if !state.changed_namespaces.is_empty() && !state.notified_changed_namespaces {
                 if let Some(command) = state.asynchronous_event_requests.pop() {
@@ -564,11 +602,29 @@ impl AdminHandler {
                 Event::NamespaceChange(nsid)
             };
 
+            let async_event_fault = async {
+                // Like the namespace change fault, this channel is only used
+                // by tests, so always listen on it.
+                let Some(AsyncEventFault::Raise(rpc)) = self
+                    .config
+                    .fault_configuration
+                    .async_event_fault
+                    .recv_async_event
+                    .next()
+                    .await
+                else {
+                    pending().await
+                };
+                let (dw0, confirm) = rpc.split();
+                Event::AsyncEventRaised(dw0, confirm)
+            };
+
             break (
                 next_command,
                 sq_delete_complete,
                 changed_namespace,
                 changed_namespace_fault,
+                async_event_fault,
             )
                 .race()
                 .await;
@@ -724,6 +780,10 @@ impl AdminHandler {
             }
             Event::NamespaceChange(nsid) => {
                 state.add_changed_namespace(nsid);
+                return Ok(());
+            }
+            Event::AsyncEventRaised(dw0, confirm) => {
+                state.pending_async_events.push_back((dw0, confirm));
                 return Ok(());
             }
         };
