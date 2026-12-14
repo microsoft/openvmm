@@ -362,12 +362,24 @@ from the reference-clock choice. The x86 CVM TSC model must not be
 assumed to describe Arm hardware-isolated configurations.
 
 OpenHCL's calendar clock is different again. `UnderhillLocalClock`
-queries root-provided time over Guest Emulation Transport, caching
-samples for up to one second, and adds a guest-programmable offset.
-It persists the offset and saves it for servicing; without a saved
-offset it uses the host-provided timezone offset. Thus RTC calendar
-values need not represent UTC even though the internal type uses an
-epoch-based numeric representation.
+seeds its host-time sample over Guest Emulation Transport during
+initialization (including servicing restore, so restored RTC alarms are
+not computed from a pre-blackout time), extrapolates locally using
+monotonic time, refreshes asynchronously in the background after one
+second, and adds a guest-programmable offset. Samples track the lower
+bound of each reply's request round-trip window so delayed host
+responses do not cause backward steps or skew drift. Full guest time
+writes take effect immediately in memory and are resolved against a
+fresh host-time sample before persisting the offset to VMGS so
+pre-write pauses or host clock jumps exceeding the request round-trip
+window are not baked into the stored skew (single-register partial CMOS
+writes before a post-pause refresh, clock steps smaller than the request
+RTT, or a pause during the narrow window between `set_time` and the host
+sampling the follow-up `TIME` request remain inherently ambiguous on a
+synchronous `LocalClock`). It persists the offset and saves it for
+servicing; without a saved offset it uses the host-provided timezone
+offset. Thus RTC calendar values need not represent UTC even though the
+internal type uses an epoch-based numeric representation.
 
 ```admonish warning
 Clock availability does not establish trust in UTC. In a confidential VM,
