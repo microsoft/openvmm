@@ -70,6 +70,7 @@ impl FlowNode for Node {
         ctx.import::<crate::resolve_openvmm_test_initrd::Node>();
         ctx.import::<crate::resolve_openvmm_test_linux_kernel::Node>();
         ctx.import::<crate::resolve_mshv_boot_artifacts::Node>();
+        ctx.import::<crate::resolve_mshv_support::Node>();
         ctx.import::<crate::resolve_openvmm_test_virtio_win::Node>();
         ctx.import::<crate::init_openvmm_magicpath_symcrypt_windows::Node>();
         ctx.import::<crate::download_uefi_mu_msvm::Node>();
@@ -248,6 +249,10 @@ impl FlowNode for Node {
                 })
                 .into_iter()
                 .collect(),
+            ..Default::default()
+        });
+        ctx.config(crate::resolve_mshv_support::Config {
+            version: Some(OPENVMM_DEPS.into()),
             ..Default::default()
         });
         ctx.config(crate::resolve_openvmm_test_initrd::Config {
