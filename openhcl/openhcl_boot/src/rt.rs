@@ -10,6 +10,8 @@ pub(crate) const STACK_COOKIE: u32 = 0x30405060;
 #[repr(C, align(16))]
 pub struct Stack([u8; STACK_SIZE]);
 
+/// The boot stack. It is only accessed by the entry point assembly, through
+/// the stack pointer, and by [`verify_stack_cookie`].
 pub static mut STACK: Stack = Stack([0; STACK_SIZE]);
 
 /// Validate the stack cookie is still present. Panics if overwritten.
@@ -36,8 +38,9 @@ pub fn verify_stack_cookie() {
 ///
 /// # Safety
 ///
-/// The caller must ensure that the passed shim_params_offset is the correct offset
-/// from the shim base to the shim parameters.
+/// Must only be called once, by the entry point assembly. The caller must
+/// ensure that the passed shim_params_offset is the correct offset from the
+/// shim base to the shim parameters.
 #[cfg_attr(not(minimal_rt), expect(dead_code))]
 pub unsafe extern "C" fn start(_: usize, shim_params_offset: isize) -> ! {
     crate::shim_main(shim_params_offset)

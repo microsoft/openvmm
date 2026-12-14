@@ -89,19 +89,24 @@ pub static BOOT_LOGGER: BootLogger = BootLogger {
     in_memory_logger: SingleThreaded(RefCell::new(None)),
 };
 
-/// Initialize the in-memory log buffer. This range must be identity mapped, and
-/// unused by anything else.
-pub fn boot_logger_memory_init(buffer: MemoryRange) {
+/// Initialize the in-memory log buffer.
+///
+/// # Safety
+///
+/// The range must be identity mapped, must not start at address zero, and
+/// must be unused by anything else for the rest of the boot loader's
+/// execution (other than by subsequent calls to this function).
+pub unsafe fn boot_logger_memory_init(buffer: MemoryRange) {
     if buffer.is_empty() {
         return;
     }
 
     let log_buffer_ptr = buffer.start() as *mut u8;
-    // SAFETY: At file build time, this range is enforced to be unused by
-    // anything else. The rest of the bootshim will mark this range as reserved
-    // and not free to be used by anything else.
-    //
-    // The VA is valid as we are identity mapped.
+    // SAFETY: The caller guarantees that the non-empty range is identity
+    // mapped, non-null, and not used by anything else for the rest of the boot
+    // loader's execution, so it can be borrowed mutably for `'static`. Any
+    // previous buffer slice is dropped when it is replaced below. `u8` has no
+    // alignment or validity requirements.
     let log_buffer_slice =
         unsafe { core::slice::from_raw_parts_mut(log_buffer_ptr, buffer.len() as usize) };
 
