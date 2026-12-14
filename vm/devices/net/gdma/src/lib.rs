@@ -476,6 +476,7 @@ mod tests {
     use crate::test_helpers::SQ;
     use crate::test_helpers::write_wqe;
     use chipset_device::mmio::ExternallyManagedMmioIntercepts;
+    use gdma_defs::EstablishHwc;
     use gdma_defs::GdmaCreateDmaRegionReq;
     use gdma_defs::GdmaCreateDmaRegionResp;
     use gdma_defs::GdmaDevId;
@@ -499,6 +500,7 @@ mod tests {
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use std::future::poll_fn;
+    use std::mem::offset_of;
     use std::pin::pin;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -583,11 +585,19 @@ mod tests {
             // this one's checks.
             queues.gm.write_at(RESPONSES, &[0; 0x1000]).unwrap();
             queues.gm.write_at(CQ, &[0; PAGE_SIZE64 as usize]).unwrap();
-            let mut shmem = [0u8; SHMEM_LEN - 4];
-            for (offset, gpa) in [(0, EQ), (6, CQ), (12, RQ), (18, SQ)] {
-                shmem[offset..offset + 6].copy_from_slice(&(gpa / PAGE_SIZE64).to_ne_bytes()[..6]);
-            }
-            device.write_shmem(0, &shmem);
+            let gpn = |gpa: u64| -> [u8; 6] {
+                (gpa / PAGE_SIZE64).to_ne_bytes()[..6].try_into().unwrap()
+            };
+            let establish = EstablishHwc {
+                eq: gpn(EQ),
+                cq: gpn(CQ),
+                rq: gpn(RQ),
+                sq: gpn(SQ),
+                ..FromZeros::new_zeroed()
+            };
+            // The header is written last, by establish_hwc, because writing it starts the request.
+            let record = &establish.as_bytes()[..offset_of!(EstablishHwc, hdr)];
+            device.write_shmem(0, record);
             assert_eq!(establish_hwc(device), 0);
 
             let mut ids = [0; 3];
