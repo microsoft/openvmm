@@ -38,31 +38,30 @@ impl PixelConversion {
         // Use bit width, not count_ones.
         // count_ones gives wrong results for non-conforming max values
         // (e.g., max=5 → count_ones=2, but actual width is 3).
-        // Guard against max=0 (would produce bit_width=0, shift underflow).
-        let red_bits = if fmt.red_max.get() > 0 {
-            fmt.red_max.get().bit_width()
-        } else {
-            8
-        };
-        let green_bits = if fmt.green_max.get() > 0 {
-            fmt.green_max.get().bit_width()
-        } else {
-            8
-        };
-        let blue_bits = if fmt.blue_max.get() > 0 {
-            fmt.blue_max.get().bit_width()
-        } else {
-            8
-        };
+        // A zero max gives width 0: the client declared that channel absent.
+        let red_bits = fmt.red_max.get().bit_width();
+        let green_bits = fmt.green_max.get().bit_width();
+        let blue_bits = fmt.blue_max.get().bit_width();
         // Shift to align each channel from the internal 0x00RRGGBB layout
         // (R at bits 23..16, G at 15..8, B at 7..0) down to the client's
-        // bit width before placing at the client's shift position.
+        // bit width before placing at the client's shift position. A
+        // zero-width channel shifts out all of its source bits, so it
+        // contributes nothing to the pixel.
         let shift_r = 24 - red_bits;
         let shift_g = 16 - green_bits;
         let shift_b = 8 - blue_bits;
+        // A zero-width channel is placed at bit 0 instead of the client's
+        // shift: its value is always 0, and SetPixelFormat accepts a shift of
+        // 32 for it, which would overflow the u32 shift.
+        let out_shift = |shift: u8, bits: u32| if bits > 0 { shift } else { 0 };
         let big_endian = fmt.big_endian_flag != 0;
+        // A verbatim copy carries all 8 bits of every channel, so it is only
+        // valid when no channel is absent.
         let no_convert = dest_depth == 4
             && !big_endian
+            && red_bits > 0
+            && green_bits > 0
+            && blue_bits > 0
             && shift_r == fmt.red_shift as u32
             && shift_g == fmt.green_shift as u32
             && shift_b == fmt.blue_shift as u32;
@@ -70,12 +69,20 @@ impl PixelConversion {
         // with depth <= 24 and every RGB field sits within either the low 3 bytes
         // (drop the most-significant byte) or the high 3 bytes (drop the least-
         // significant byte). Depth 32 keeps all four bytes significant and uses a
-        // full 4-byte CPIXEL.
+        // full 4-byte CPIXEL. Only channels with bits count: a zero-max channel
+        // occupies no position, whatever its shift says.
         let (cpixel_depth, cpixel_high) = if dest_depth == 4 && fmt.depth <= 24 {
-            let max_bit = (fmt.red_shift as u32 + red_bits)
-                .max(fmt.green_shift as u32 + green_bits)
-                .max(fmt.blue_shift as u32 + blue_bits);
-            let min_bit = fmt.red_shift.min(fmt.green_shift).min(fmt.blue_shift) as u32;
+            let channels = [
+                (fmt.red_shift as u32, red_bits),
+                (fmt.green_shift as u32, green_bits),
+                (fmt.blue_shift as u32, blue_bits),
+            ];
+            let present = || channels.iter().filter(|&&(_, bits)| bits > 0);
+            let max_bit = present().map(|&(shift, bits)| shift + bits).max();
+            let min_bit = present().map(|&(shift, _)| shift).min();
+            // With no channel present every pixel is 0, so either 3-byte
+            // layout is right; the low one is picked.
+            let (max_bit, min_bit) = (max_bit.unwrap_or(0), min_bit.unwrap_or(0));
             if max_bit <= 24 {
                 (3, false)
             } else if min_bit >= 8 {
@@ -91,9 +98,9 @@ impl PixelConversion {
             shift_r,
             shift_g,
             shift_b,
-            out_shift_r: fmt.red_shift,
-            out_shift_g: fmt.green_shift,
-            out_shift_b: fmt.blue_shift,
+            out_shift_r: out_shift(fmt.red_shift, red_bits),
+            out_shift_g: out_shift(fmt.green_shift, green_bits),
+            out_shift_b: out_shift(fmt.blue_shift, blue_bits),
             big_endian,
             no_convert,
             cpixel_depth,
@@ -296,8 +303,8 @@ mod tests {
 
     #[test]
     fn convert_pixels_zero_max_handled() {
-        // A buggy client sends blue_max=0. Should not panic.
-        // With our guard (default to 8 bits), shift_b = 0, so blue passes through.
+        // A client sends blue_max=0. Should not panic, and blue, declared as
+        // having no bits, contributes nothing to the pixel.
         let pc = PixelConversion::from_format(&rfb::PixelFormat {
             bits_per_pixel: 32,
             depth: 24,
@@ -311,11 +318,55 @@ mod tests {
             blue_shift: 0,
             padding: [0; 3],
         });
-        // Should not panic or produce garbage
         let src = [0x00112233u32];
         let mut out = Vec::new();
         convert_pixels(&src, &pc, &mut out);
-        assert_eq!(out, src.as_bytes());
+        assert_eq!(out, 0x00112200u32.to_le_bytes());
+    }
+
+    #[test]
+    fn zero_max_channel_carries_no_bits() {
+        // A zero max declares a channel with no bits. It must not decide the
+        // CPIXEL size or land in the pixel: here RGB fits the low 3 bytes once
+        // the zero-max blue at bit 24 is ignored, so a CPIXEL is 3 bytes.
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            depth: 16,
+            blue_max: 0.into(),
+            red_shift: 16,
+            green_shift: 0,
+            blue_shift: 24,
+            ..default_pixel_format()
+        });
+        assert_eq!(pc.cpixel_depth, 3);
+        assert!(!pc.cpixel_high);
+        let mut out = Vec::new();
+        pc.push_cpixel(0x00112233, &mut out);
+        assert_eq!(out, [0x22, 0x00, 0x11]);
+        out.clear();
+        convert_pixels(&[0x00112233], &pc, &mut out);
+        assert_eq!(out, 0x00110022u32.to_le_bytes());
+
+        // A zero-max channel whose shift happens to match the internal layout
+        // must not take the verbatim-copy path, which would send its bits.
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            blue_max: 0.into(),
+            blue_shift: 8,
+            ..default_pixel_format()
+        });
+        assert!(!pc.no_convert);
+        out.clear();
+        convert_pixels(&[0x00112233], &pc, &mut out);
+        assert_eq!(out, 0x00112200u32.to_le_bytes());
+
+        // SetPixelFormat accepts shift 32 for a zero-bit channel.
+        let pc = PixelConversion::from_format(&rfb::PixelFormat {
+            blue_max: 0.into(),
+            blue_shift: 32,
+            ..default_pixel_format()
+        });
+        out.clear();
+        convert_pixels(&[0x00112233], &pc, &mut out);
+        assert_eq!(out, 0x00112200u32.to_le_bytes());
     }
 
     #[test]
