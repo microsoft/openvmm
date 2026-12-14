@@ -1062,6 +1062,10 @@ mod vlan_tag_tests {
     use test_with_tracing::test;
     use vmcore::vm_task::SingleDriverBackend;
     use vmcore::vm_task::VmTaskDriverSource;
+    use zerocopy::Immutable;
+    use zerocopy::KnownLayout;
+    use zerocopy::byteorder::network_endian::U16;
+    use zerocopy::byteorder::network_endian::U32;
 
     /// A backend that keeps the metadata of each send.
     #[derive(InspectMut)]
@@ -1107,17 +1111,63 @@ mod vlan_tag_tests {
         }
     }
 
+    #[repr(C)]
+    #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+    struct TestEthernetHeader {
+        destination: [u8; 6],
+        source: [u8; 6],
+        ether_type: U16,
+    }
+
+    #[repr(C)]
+    #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+    struct TestIpv4Header {
+        version_ihl: u8,
+        type_of_service: u8,
+        total_length: U16,
+        identification: U16,
+        flags_fragment_offset: U16,
+        time_to_live: u8,
+        protocol: u8,
+        checksum: U16,
+        source: [u8; 4],
+        destination: [u8; 4],
+    }
+
+    #[repr(C)]
+    #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+    struct TestTcpHeader {
+        source_port: U16,
+        destination_port: U16,
+        sequence_number: U32,
+        acknowledgment_number: U32,
+        data_offset_reserved: u8,
+        flags: u8,
+        window: U16,
+        checksum: U16,
+        urgent_pointer: U16,
+    }
+
     /// The metadata `process_sqe` hands the backend for an IPv4/TCP send whose first SGE is the
     /// 54 bytes of Ethernet, IP and TCP header.
     async fn sent_metadata(driver: DefaultDriver, l_oob: ManaTxLongOob, lso: bool) -> TxMetadata {
         let gm = GuestMemory::allocate(0x4000);
         // Real headers, so a device that parses the frame finds what the OOB describes:
         // EtherType IPv4, an IPv4 header carrying TCP, and a TCP header with no options.
-        let mut headers = [0u8; 54];
-        headers[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-        headers[14] = 0x45;
-        headers[14 + 9] = 6;
-        headers[34 + 12] = 0x50;
+        let ethernet = TestEthernetHeader {
+            ether_type: 0x0800.into(),
+            ..TestEthernetHeader::new_zeroed()
+        };
+        let ipv4 = TestIpv4Header {
+            version_ihl: 0x40 | (size_of::<TestIpv4Header>() / size_of::<u32>()) as u8,
+            protocol: 6,
+            ..TestIpv4Header::new_zeroed()
+        };
+        let tcp = TestTcpHeader {
+            data_offset_reserved: ((size_of::<TestTcpHeader>() / size_of::<u32>()) as u8) << 4,
+            ..TestTcpHeader::new_zeroed()
+        };
+        let headers = [ethernet.as_bytes(), ipv4.as_bytes(), tcp.as_bytes()].concat();
         gm.write_at(0, &headers).unwrap();
         let (msix, _capability) = MsixEmulator::new(4, 64, &MsiTarget::disconnected());
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
