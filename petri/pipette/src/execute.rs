@@ -3,9 +3,6 @@
 
 //! Handler for the execute request.
 
-// UNSAFETY: Required for libc calls (chroot, chdir, setsid, ioctl) in pre_exec on Linux.
-#![cfg_attr(target_os = "linux", expect(unsafe_code))]
-
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
