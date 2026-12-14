@@ -765,14 +765,10 @@ mod tests {
         }
     }
 
-    fn raw_disk(path: &str, read_only: bool, direct: bool) -> VirtioBlkDeviceConfig {
+    fn raw_disk(backing: VirtioBlkBacking) -> VirtioBlkDeviceConfig {
         VirtioBlkDeviceConfig {
             name: "test-disk".into(),
-            backing: VirtioBlkBacking::File {
-                path: path.into(),
-                read_only,
-                direct,
-            },
+            backing,
             vfio: false,
             options: VirtioBlkOptions {
                 packed: Some(false),
@@ -836,8 +832,16 @@ mod tests {
         let config = linux_direct_config(MachineArch::host());
         for direct in [false, true] {
             let platform = QemuPetriConfig::default().with_kvm().with_devices([
-                DeviceConfig::VirtioBlk(raw_disk("tools image.erofs", true, false)),
-                DeviceConfig::VirtioBlk(raw_disk("data,with=options.raw", false, direct)),
+                DeviceConfig::VirtioBlk(raw_disk(VirtioBlkBacking::File {
+                    path: "tools image.erofs".into(),
+                    read_only: true,
+                    direct: false,
+                })),
+                DeviceConfig::VirtioBlk(raw_disk(VirtioBlkBacking::File {
+                    path: "data,with=options.raw".into(),
+                    read_only: false,
+                    direct,
+                })),
             ]);
             let cmd = build_qemu_command(Path::new("qemu"), &config, &platform, 12345, &initrd())?;
             let args = cmd
@@ -873,7 +877,11 @@ mod tests {
     fn raw_disk_device_settings_are_caller_selected() -> anyhow::Result<()> {
         for (disk, expected) in [
             (
-                raw_disk("data.raw", false, false),
+                raw_disk(VirtioBlkBacking::File {
+                    path: "data.raw".into(),
+                    read_only: false,
+                    direct: false,
+                }),
                 "virtio-blk-pci,drive=disk0,bus=hosting_rp0,romfile=,packed=off,request-merging=on,disable-legacy=off,iommu_platform=off,queue-size=128,num-queues=2,logical_block_size=1024,physical_block_size=2048",
             ),
             (
@@ -888,7 +896,11 @@ mod tests {
                         logical_block_size: Some(4096),
                         physical_block_size: Some(4096),
                     },
-                    ..raw_disk("data.raw", false, false)
+                    ..raw_disk(VirtioBlkBacking::File {
+                        path: "data.raw".into(),
+                        read_only: false,
+                        direct: false,
+                    })
                 },
                 "virtio-blk-pci,drive=disk0,bus=hosting_rp0,romfile=,packed=on,request-merging=off,disable-legacy=on,iommu_platform=on,queue-size=512,num-queues=4,logical_block_size=4096,physical_block_size=4096",
             ),
@@ -922,7 +934,11 @@ mod tests {
                     ..Default::default()
                 },
             }),
-            DeviceConfig::VirtioBlk(raw_disk("data.raw", false, false)),
+            DeviceConfig::VirtioBlk(raw_disk(VirtioBlkBacking::File {
+                path: "data.raw".into(),
+                read_only: false,
+                direct: false,
+            })),
         ]);
         let cmd = build_qemu_command(
             Path::new("qemu"),

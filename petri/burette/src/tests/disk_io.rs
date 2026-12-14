@@ -14,6 +14,7 @@
 use crate::report::MetricResult;
 use anyhow::Context as _;
 use petri::pipette::cmd;
+use petri::qemu::devices::VirtioBlkBacking;
 use petri_artifacts_common::tags::MachineArch;
 use std::path::PathBuf;
 use vm_resource::IntoResource;
@@ -179,23 +180,35 @@ pub fn register_qemu_artifacts(resolver: &petri::ArtifactResolver<'_>) {
     require_petritools_erofs(resolver);
 }
 
-fn qemu_disk_config(
-    name: &str,
-    path: PathBuf,
-    read_only: bool,
-    direct: bool,
-) -> petri::qemu::devices::DeviceConfig {
+fn qemu_tools_disk(path: PathBuf) -> petri::qemu::devices::DeviceConfig {
+    qemu_disk_config(
+        "tools",
+        VirtioBlkBacking::File {
+            path,
+            read_only: true,
+            direct: false,
+        },
+    )
+}
+
+fn qemu_data_disk(path: PathBuf, direct: bool) -> petri::qemu::devices::DeviceConfig {
+    qemu_disk_config(
+        "data",
+        VirtioBlkBacking::File {
+            path,
+            read_only: false,
+            direct,
+        },
+    )
+}
+
+fn qemu_disk_config(name: &str, backing: VirtioBlkBacking) -> petri::qemu::devices::DeviceConfig {
     use petri::qemu::devices::DeviceConfig;
-    use petri::qemu::devices::VirtioBlkBacking;
     use petri::qemu::devices::VirtioBlkDeviceConfig;
     use petri::qemu::devices::VirtioBlkOptions;
     DeviceConfig::VirtioBlk(VirtioBlkDeviceConfig {
         name: name.into(),
-        backing: VirtioBlkBacking::File {
-            path,
-            read_only,
-            direct,
-        },
+        backing,
         vfio: false,
         options: VirtioBlkOptions {
             packed: Some(true),
@@ -304,10 +317,7 @@ impl crate::harness::WarmPerfTest for DiskIoTest {
                         config
                             .with_kvm()
                             .with_kernel_command_line(kernel_args)
-                            .with_devices([
-                                qemu_disk_config("tools", tools, true, false),
-                                qemu_disk_config("data", data, false, direct),
-                            ])
+                            .with_devices([qemu_tools_disk(tools), qemu_data_disk(data, direct)])
                     });
             let (mut vm, agent) = builder.run().await.context("failed to boot QEMU VM")?;
             std::fs::write(
