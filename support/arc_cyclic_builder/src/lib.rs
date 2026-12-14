@@ -341,7 +341,7 @@ mod test {
             weak
         }
 
-        drop(check(Aligned(1)));4433222
+        drop(check(Aligned(1)));
         drop(check(()));
         let count = Arc::new(Mutex::new(0));
         let weak = check(CountDrop(count.clone()));
