@@ -4,7 +4,8 @@
 //! Contract test of the time ABI's reference-time mode: a guest on a
 //! partition of the mode's profile reads the identity leaves exactly, uses the
 //! synthetic MSRs that the profile grants, keeps time with a valid reference
-//! TSC page, and takes #GP from the reference counter and the hidden TSC MSRs.
+//! TSC page, and takes #GP from the reference counter, the hidden TSC MSRs,
+//! and, on KVM and WHP, its own writes of `IA32_TSC`.
 
 use super::fixture::Fixture;
 use super::guest::MARK_PORT;
@@ -44,6 +45,12 @@ const D_TSC: u16 = 0x2028;
 const D_SCALE: u16 = 0x2030;
 const D_OFFSET: u16 = 0x2038;
 const D_FAULTS: u16 = 0x2040;
+/// [`D_FAULTS`] just before the guest writes `IA32_TSC`.
+const D_FAULTS_BEFORE_TSC_WRITE: u16 = 0x2048;
+/// Where the guest reads the page after its write of `IA32_TSC`, as
+/// [`read_page`] lays it out.
+const D_WRITTEN_SEQUENCE: u16 = 0x2050;
+const D_WRITTEN_TSC: u16 = 0x2058;
 const D_CPUID: u16 = 0x3000;
 const STACK: u16 = 0x8000;
 /// The guest's mark once it has read everything.
@@ -70,6 +77,20 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REFERENCE_LAG: i64 = 10_000_000;
 /// How far it may lead the partition's, through rounding: 1 ms.
 const MAX_REFERENCE_LEAD: i64 = 10_000;
+/// How far the guest writes its TSC ahead of itself, in cycles.
+const TSC_WRITE_AHEAD: u64 = 1 << 40;
+
+/// What a guest write of `IA32_TSC` does on a backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TscWrite {
+    /// It raises #GP and leaves the TSC, the page, and reference time as they
+    /// were: KVM and WHP.
+    Faults,
+    /// It takes effect, and the hypervisor invalidates the page for good:
+    /// MSHV, whose hypervisor offers no intercept of it.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    InvalidatesPage,
+}
 
 /// Real-mode code, assembled by hand.
 #[derive(Default)]
@@ -165,6 +186,15 @@ fn program() -> (Vec<u8>, Vec<u8>) {
         code.mov_imm32(0xb9, msr);
         code.bytes(&[0x0f, 0x32]); // rdmsr, which the #GP handler skips
     }
+    // Move the TSC ahead of itself by TSC_WRITE_AHEAD cycles, then read the
+    // page again.
+    code.copy(D_FAULTS, D_FAULTS_BEFORE_TSC_WRITE);
+    code.bytes(&[0x0f, 0x31]); // rdtsc
+    code.bytes(&[0x66, 0x81, 0xc2]); // add edx, TSC_WRITE_AHEAD >> 32
+    code.bytes(&u32::try_from(TSC_WRITE_AHEAD >> 32).unwrap().to_le_bytes());
+    code.mov_imm32(0xb9, x86defs::X86X_MSR_TSC);
+    code.bytes(&[0x0f, 0x30]); // wrmsr, which the #GP handler skips if it faults
+    read_page(&mut code, D_WRITTEN_SEQUENCE, D_WRITTEN_TSC);
     code.bytes(&[0xb0, DONE_MARK, 0xe6, MARK_PORT]); // mov al, DONE_MARK; out MARK_PORT, al
     code.bytes(&[0xfa, 0xf4]); // cli; hlt
 
@@ -172,7 +202,7 @@ fn program() -> (Vec<u8>, Vec<u8>) {
     handler.bytes(&[0xff, 0x06]); // inc word [D_FAULTS]
     handler.bytes(&D_FAULTS.to_le_bytes());
     handler.bytes(&[0x89, 0xe5]); // mov bp, sp
-    handler.bytes(&[0x83, 0x46, 0x00, 0x02]); // add word [bp], 2: skip the rdmsr
+    handler.bytes(&[0x83, 0x46, 0x00, 0x02]); // add word [bp], 2: skip the rdmsr or wrmsr
     handler.bytes(&[0xcf]); // iret
     assert!(usize::from(CODE) + code.0.len() <= usize::from(GP_HANDLER));
     (code.0, handler.0)
@@ -181,9 +211,14 @@ fn program() -> (Vec<u8>, Vec<u8>) {
 // A partition in the time ABI's reference-time mode presents the guest the
 // mode's identity leaves exactly, and zero past them; it grants the VP index,
 // the guest OS ID, the frequency MSRs, at the backend's rates, and the
-// reference TSC page, which the hypervisor keeps valid; and the reference
-// counter and IA32_TSC_ADJUST raise #GP.
-fn reference_time_contract<H: Hypervisor>(fixture: &Fixture, hv: &mut H) -> anyhow::Result<()>
+// reference TSC page, which the hypervisor keeps valid; the reference
+// counter and IA32_TSC_ADJUST raise #GP; and a guest write of IA32_TSC does
+// what `tsc_write` says.
+fn reference_time_contract<H: Hypervisor>(
+    fixture: &Fixture,
+    hv: &mut H,
+    tsc_write: TscWrite,
+) -> anyhow::Result<()>
 where
     H::Partition: Partition + PartitionAccessState + PartitionMemoryMapper,
 {
@@ -278,11 +313,68 @@ where
         "the page gave reference time {page_time}, and the partition then read {partition_time}"
     );
 
-    let faults = read_u32(D_FAULTS)? & 0xffff;
+    let faults_before_write = read_u32(D_FAULTS_BEFORE_TSC_WRITE)? & 0xffff;
     anyhow::ensure!(
-        faults == FAULTING_MSRS.len() as u32,
-        "{faults} of the reads of {FAULTING_MSRS:#x?} raised #GP"
+        faults_before_write == FAULTING_MSRS.len() as u32,
+        "{faults_before_write} of the reads of {FAULTING_MSRS:#x?} raised #GP"
     );
+    let write_faulted = read_u32(D_FAULTS)? & 0xffff != faults_before_write;
+    let before = PageRead::load(memory, D_SEQUENCE, D_TSC)?;
+    let after = PageRead::load(memory, D_WRITTEN_SEQUENCE, D_WRITTEN_TSC)?;
+    // The TSC cycles from the page read before the write to the one after it,
+    // which include TSC_WRITE_AHEAD if the write took effect.
+    let elapsed = after.tsc.wrapping_sub(before.tsc);
+    let max_elapsed = rates.tsc_hz * TIMEOUT.as_secs();
+    match tsc_write {
+        TscWrite::Faults => {
+            anyhow::ensure!(
+                write_faulted,
+                "the guest's write of IA32_TSC did not raise #GP"
+            );
+            anyhow::ensure!(
+                elapsed < max_elapsed,
+                "the guest's TSC moved by {elapsed} cycles across its write of IA32_TSC"
+            );
+            let after_time = after.time().with_context(|| {
+                format!(
+                    "the guest's write of IA32_TSC invalidated the page: sequence {:#x}, then {:#x}",
+                    after.sequence, after.sequence_again
+                )
+            })?;
+            anyhow::ensure!(
+                (after.scale, after.offset) == (before.scale, before.offset),
+                "the guest's write of IA32_TSC changed the page's scale and offset from {:#x} \
+                 and {:#x} to {:#x} and {:#x}",
+                before.scale,
+                before.offset,
+                after.scale,
+                after.offset
+            );
+            let lag = partition_time.wrapping_sub(after_time) as i64;
+            anyhow::ensure!(
+                (-MAX_REFERENCE_LEAD..=MAX_REFERENCE_LAG).contains(&lag),
+                "after the guest's write of IA32_TSC, the page gave reference time {after_time}, \
+                 and the partition then read {partition_time}"
+            );
+        }
+        TscWrite::InvalidatesPage => {
+            anyhow::ensure!(
+                !write_faulted,
+                "the guest's write of IA32_TSC raised #GP"
+            );
+            anyhow::ensure!(
+                elapsed.wrapping_sub(TSC_WRITE_AHEAD) < max_elapsed,
+                "the guest's TSC moved by {elapsed} cycles across its write of IA32_TSC, which \
+                 moved it ahead by {TSC_WRITE_AHEAD}"
+            );
+            anyhow::ensure!(
+                (after.sequence, after.sequence_again) == (0, 0),
+                "the guest's write of IA32_TSC left the page valid: sequence {:#x}, then {:#x}",
+                after.sequence,
+                after.sequence_again
+            );
+        }
+    }
     Ok(())
 }
 
@@ -532,7 +624,7 @@ where
 }
 
 macro_rules! reference_time_test {
-    ($backend:ident) => {
+    ($backend:ident, $tsc_write:expr) => {
         petri::multitest!(vec![
             crate::native::$backend::test(
                 concat!(stringify!($backend), "::reference_time_contract"),
@@ -544,7 +636,11 @@ macro_rules! reference_time_test {
                     cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current()).is_ok()
                 },
                 async |driver, mut hv| {
-                    reference_time_contract(&Fixture::with_ram(driver, RAM_SIZE).await?, &mut hv)
+                    reference_time_contract(
+                        &Fixture::with_ram(driver, RAM_SIZE).await?,
+                        &mut hv,
+                        $tsc_write,
+                    )
                 },
             ),
             crate::native::$backend::test(
@@ -563,8 +659,8 @@ macro_rules! reference_time_test {
 }
 
 #[cfg(target_os = "linux")]
-reference_time_test!(kvm);
+reference_time_test!(kvm, TscWrite::Faults);
 #[cfg(target_os = "linux")]
-reference_time_test!(mshv);
+reference_time_test!(mshv, TscWrite::InvalidatesPage);
 #[cfg(windows)]
-reference_time_test!(whp);
+reference_time_test!(whp, TscWrite::Faults);
