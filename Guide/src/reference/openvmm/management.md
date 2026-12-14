@@ -32,9 +32,9 @@ protocol.
 [Petri](../../dev_guide/tests/vmm.md) is a separate, in-repository test
 entry point. Its Rust APIs and the internal control-to-worker mesh
 messages are implementation interfaces, not external compatibility
-contracts. The CLI and Petri are currently peers of the RPC service,
-not clients layered on top of it. See
-[OpenVMM Architecture](../architecture/openvmm.md#management-entry-points).
+contracts. See
+[OpenVMM Architecture](../architecture/openvmm.md#management-entry-points)
+for how these entry points connect to VM execution.
 
 ### Compatibility and integration
 

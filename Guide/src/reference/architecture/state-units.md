@@ -18,7 +18,8 @@ connect it to guest I/O.
 
 The
 [`state_unit`](https://openvmm.dev/rustdoc/linux/state_unit/index.html)
-crate defines three complementary pieces:
+crate, in `vmm_core/state_unit/src/lib.rs`, defines three complementary
+pieces:
 
 - **`StateRequest`:** Typed request/reply messages sent over mesh channels.
 - **`StateUnits`:** The collection that initiates transitions, waits for
@@ -33,9 +34,9 @@ thread, connects it to the lifecycle coordinator. See
 
 ## Ordering and completion
 
-When registering a unit, its builder declares which other units it depends
-on. For example, a device may require its bus to be initialized before it
-can restore state.
+`StateUnits::add` returns a `UnitBuilder`. Its `depends_on` method declares
+which other units must be ready before this unit starts, resets, or
+restores.
 
 The coordinator uses those dependencies differently for each operation:
 
@@ -44,6 +45,39 @@ The coordinator uses those dependencies differently for each operation:
 | Start, reset, restore | Dependencies before their dependents. |
 | Stop | Dependents before their dependencies. |
 | Save | No dependency ordering, since saving must not observably mutate state. |
+
+### Example: a bus and its devices
+
+VMBus device units depend on the VMBus server unit. Consider a bus with
+storage and network devices; the arrows below point from prerequisite to
+dependent:
+
+```text
+                  VMBus server
+                  /          \
+                 v            v
+          Storage device   Network device
+```
+
+For start or restore, the server handles its request first. Once it
+responds, the two device requests can run concurrently. For stop, the
+coordinator waits for both devices before stopping the server. This keeps
+the bus available while its devices finish stopping.
+
+To see the registration, open `vmm_core/src/vmbus_unit.rs`.
+`offer_channel_unit` uses this pattern:
+
+```rust,ignore
+let unit = state_units
+    .add(name)
+    .depends_on(vmbus.unit.handle())
+    .spawn(driver, |recv| run_async_unit(ChannelUnit(handle), recv))?;
+```
+
+The dependency is explicit metadata, not an ordering inferred from the
+order in which devices were registered.
+
+### Waiting without blocking a thread
 
 Unrelated units can make progress concurrently. Concurrency does not
 promise CPU parallelism: the executor's thread placement still determines
@@ -70,10 +104,25 @@ accepted work.
 
 For a task-based device, lifecycle handling commonly coordinates
 [`TaskControl`](https://openvmm.dev/rustdoc/linux/task_control/index.html)
-workers. Stopping must leave their retained state consistent for the next
-operation. The device's save/restore implementation determines what can be
-serialized; stopping alone does not make arbitrary in-flight work
-saveable.
+workers, defined in `support/task_control/src/lib.rs`. The state unit and
+`TaskControl` operate at different levels:
+
+- The state unit's handler decides what a lifecycle request means for the
+  component, including which background workers must stop.
+- A `TaskControl` worker is started with `start()` and stopped by awaiting
+  `stop()`. A handler that needs the worker stopped awaits that completion
+  before replying to the state-unit coordinator.
+- The worker's run future cooperates with the stop request and leaves
+  retained state available for resumption. The
+  [NVMe walkthrough](async.md#stopping-is-cooperative) shows that boundary.
+
+For a concrete lifecycle adapter, `ChannelUnit` in
+`vmm_core/src/vmbus_unit.rs` implements `StateUnit` by forwarding start and
+stop to the channel handle. Its stop handler awaits the channel's reply;
+it does not acknowledge the VM transition as soon as the request is sent.
+
+The device's save/restore implementation determines what can be serialized;
+stopping alone does not make arbitrary in-flight work saveable.
 
 Use the [save-state rules](../../dev_guide/contrib/save-state.md) when
 changing persistent state. Unit names also identify entries during
@@ -94,6 +143,31 @@ restore can return errors to the coordinator. A channel failure for a unit
 that remains registered is currently treated as an unrecoverable
 programming error and can panic the process.
 
-For diagnosis, the state-unit inspector exposes unit states, dependencies,
-and dependents; tracing records state-change operations and dependency
-waits. These are diagnostics, not a recovery or timeout policy.
+### Diagnosing a stalled transition
+
+When developing with the
+[interactive console](../openvmm/management/interactive_console.md), press
+Ctrl-Q to enter command mode and explore the worker's inspection tree:
+
+```text
+inspect vm
+inspect -r vm
+```
+
+Find the affected unit by name and look at `unit_state`, `dependencies`,
+and `dependents`. For example, a device still waiting for its bus may be
+held up by that prerequisite rather than by its own handler. Unit metadata
+is exposed separately from component inspection so that lifecycle state
+can still be examined during a transition; the component's own inspection
+can itself be unresponsive.
+
+For a reproduction with dependency-wait tracing, set this before launching
+OpenVMM:
+
+```bash
+export OPENVMM_LOG=info,state_unit=debug
+```
+
+Look for `state_change` operations and `waiting on dependency` messages.
+See [OpenVMM Logging](../openvmm/logging.md) for span logging and filters.
+These are diagnostics, not a recovery or timeout policy.

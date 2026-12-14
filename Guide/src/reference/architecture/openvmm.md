@@ -25,25 +25,22 @@ tree map.
 
 ## Management entry points
 
-Hosted OpenVMM currently has three entry points into VM execution:
+Hosted OpenVMM currently has three peer entry points into VM execution.
+To follow one in the source, start here:
 
-| Entry point | Purpose |
+| Entry point | Source path and starting point |
 | --- | --- |
-| CLI and interactive console | Ad hoc development: configure a VM, run it, and inspect or change it interactively. |
-| RPC service | Programmatic management by a scenario-specific client, using gRPC or ttrpc. |
-| Petri | In-repository integration tests that create and control VMs from Rust. |
+| CLI and interactive console | `openvmm/openvmm_entry/src/lib.rs`: `run_control`; `repl.rs` in the same directory handles interactive commands. |
+| RPC service | `openvmm/openvmm_entry/src/ttrpc/mod.rs`: `VmService` handles management requests for both gRPC and ttrpc. |
+| Petri's OpenVMM backend | `petri/src/vm/openvmm/start.rs`: VM startup; `petri/src/worker.rs`: `Worker` sends internal VM requests. |
 
-These are currently peers, not layers of a single RPC client stack. The CLI
-and Petri's OpenVMM backend use internal VM-worker messages; they do not
-send every operation through the public RPC service. Petri also supports
-other VM backends.
+The CLI and Petri's OpenVMM backend use internal VM-worker messages; they
+are not layers on top of the public RPC service. Petri also supports other
+VM backends.
 
-For an external management integration, start with the
-[RPC interface](../openvmm/management/grpc.md), not the interactive console
-or internal worker messages. See
+See
 [Configuration and Management](../openvmm/management.md#choosing-an-interface)
-for interface selection and compatibility expectations, and
-[VMM Tests](../../dev_guide/tests/vmm.md) for Petri.
+for choosing an interface and understanding its compatibility expectations.
 
 ## Control process and VM worker
 
@@ -83,10 +80,16 @@ the CLI, RPC service, and Petri are alternative entry points.
 ```
 
 The worker owns VM execution, including the partition, virtual processors,
-and device emulation. The control side handles management requests and can
-open resources and pass them to workers. The process split allows these
-roles to be isolated rather than giving all guest-facing code the control
-process's authority.
+and device emulation. Start with `LoadedVm` in
+`openvmm/openvmm_core/src/worker/dispatch.rs` to follow its construction and
+request handling. The messages it receives are defined by `VmRpc` in
+`openvmm/openvmm_defs/src/rpc.rs`.
+
+The control side handles management requests and can open resources and
+pass them to workers. `VmmMesh` in
+`openvmm/openvmm_entry/src/meshworker.rs` selects local workers or child
+worker hosts. The process split allows these roles to be isolated rather
+than giving all guest-facing code the control process's authority.
 
 ```admonish note title="A separate process is not automatically a sandbox"
 The process split is a foundation for confinement, not a guarantee that a

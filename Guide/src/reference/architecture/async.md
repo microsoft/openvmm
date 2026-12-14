@@ -20,9 +20,14 @@ to another task.
 This separates what work a component performs from which thread runs it.
 OpenVMM uses the project's
 [`pal_async`](https://openvmm.dev/rustdoc/linux/pal_async/index.html)
-infrastructure for async execution and platform I/O, rather than a
-Tokio-based device runtime. Do not assume one thread per task or that
-independent tasks necessarily execute on different CPUs.
+infrastructure in `support/pal/pal_async/` for async execution and platform
+I/O, rather than a Tokio-based device runtime. Components use a `Driver`
+(`support/pal/pal_async/src/driver.rs`) to create I/O waits and a `Spawn`
+implementation (`support/pal/pal_async/src/task.rs`) to schedule tasks.
+Receiving these capabilities from the caller lets a component work with
+the caller's execution environment instead of choosing a global runtime.
+Do not assume one thread per task or that independent tasks necessarily
+execute on different CPUs.
 
 The ownership pattern reduces synchronization within a component; it does
 not eliminate synchronization throughout the VMM. Shared resources,
@@ -50,9 +55,17 @@ loop.
 ### Example: an NVMe I/O handler
 
 The [NVMe emulator](../emulated/NVMe/overview.md) provides a concrete
-example in `vm/devices/storage/nvme/src/workers/io.rs`. Each handler owns
-one completion queue and the submission queues associated with it.
-`IoHandler::process` waits for several kinds of event:
+example in `vm/devices/storage/nvme/src/workers/io.rs`. Open that file and
+compare these two types:
+
+- **`IoHandler`** implements `AsyncRun<IoState>`: it provides the code that
+  runs and the resources used to perform that work.
+- **`IoState`** holds the state retained between runs: the submission
+  queues (`sqs`), completion queue (`cq`), backend I/O futures (`ios`),
+  and completions waiting for guest queue space (`completions`).
+
+Each handler owns one completion queue and the submission queues associated
+with it. `IoHandler::process` waits for several kinds of event:
 
 | Event | Work performed by the owner |
 | --- | --- |
@@ -80,16 +93,36 @@ awaited operation is immediately ready.
 
 Device background work commonly uses
 [`TaskControl`](https://openvmm.dev/rustdoc/linux/task_control/index.html)
-to coordinate running, stopping, inspection, and updates. Its worker
-cancellation guide describes interruptible waits and bounded,
-cancellation-safe work boundaries. Read that contract before adding or
-changing a worker loop.
+in `support/task_control/src/lib.rs` to coordinate running, stopping,
+inspection, and updates.
 
-In particular, retain accepted work and partial progress in state that
-survives stopping the current run future. Dropping a future must not
-silently lose a guest request or a completion that still needs to be
-published. Returning for a control request is also different from
-permanently finishing a task.
+In the NVMe example, `IoHandler::run` uses
+`stop.until_stopped(self.process(state, &check))` to interrupt a blocked
+wait. `process` also calls `check.check()?` between loop iterations so that
+a stream of immediately ready events cannot indefinitely delay a stop.
+
+Follow one request through a stop and restart:
+
+1. The handler consumes a guest command and puts its backend I/O future in
+   `IoState::ios`. After I/O completes, a result that cannot yet be
+   published stays in `IoState::completions`.
+2. A control request cancels the current run future. Returning
+   `Err(Cancelled)` hands control back without declaring the worker
+   permanently finished. The `IoState` borrowed by that future remains
+   owned by `TaskControl`; cancellation does not empty its queues.
+3. When processing resumes, `run` borrows that retained state again. It can
+   continue polling accepted I/O and publish queued completions rather
+   than losing them or consuming the same guest command again.
+
+This separation of the run future from retained state is the key pattern
+to look for in other devices. Accepted work must reach retained state
+before a cancellation boundary. Returning `Ok(())` instead means the
+worker has finished, not that it is temporarily stopped.
+
+Read `task_control`'s
+[worker cancellation guide](https://openvmm.dev/rustdoc/linux/task_control/index.html#worker-cancellation)
+before changing these boundaries. It covers interruptible waits, bounded
+work, and preserving partially completed operations.
 
 [State units](state-units.md) coordinate lifecycle transitions across VM
 components. Awaiting all required responses synchronizes the transition
