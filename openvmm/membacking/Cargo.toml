@@ -20,10 +20,10 @@ pal_async.workspace = true
 sparse_mmap.workspace = true
 
 anyhow.workspace = true
+bitvec.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 parking_lot.workspace = true
-range_map_vec.workspace = true
 slab.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -37,5 +37,7 @@ windows-sys = { workspace = true, features = [
 workspace = true
 
 [dev-dependencies]
+range_map_vec.workspace = true
 tempfile.workspace = true
+guestmem_core.workspace = true
 test_with_tracing.workspace = true

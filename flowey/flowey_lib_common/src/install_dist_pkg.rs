@@ -10,6 +10,7 @@
 
 use flowey::node::prelude::*;
 use std::collections::BTreeSet;
+use std::io::BufRead;
 
 flowey_config! {
     /// Config for the install_dist_pkg node.
@@ -269,7 +270,7 @@ impl FlowNodeWithConfig for Node {
                             if !promptfile.exists() {
                                 log::info!("Press [enter] to proceed, or [ctrl-c] to exit.");
                                 log::info!("This interactive prompt will only appear once.");
-                                let _ = std::io::stdin().read_line(&mut String::new());
+                                let _ = std::io::stdin().lock().skip_until(b'\n');
                                 fs_err::write(promptfile, [])?;
                             }
                         }

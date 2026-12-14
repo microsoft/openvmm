@@ -3,6 +3,7 @@
 
 [package]
 name = "burette"
+default-run = "burette"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -17,6 +18,7 @@ guid.workspace = true
 openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
 pal_async.workspace = true
+parking_lot.workspace = true
 virtio_resources.workspace = true
 vm_resource.workspace = true
 
@@ -29,6 +31,7 @@ mesh.workspace = true
 mesh_process.workspace = true
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
+sha2.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 
@@ -39,7 +42,10 @@ net_tap.workspace = true
 netvsp_resources.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+pal.workspace = true
+ntapi.workspace = true
 windows = { workspace = true, features = [
+    "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",

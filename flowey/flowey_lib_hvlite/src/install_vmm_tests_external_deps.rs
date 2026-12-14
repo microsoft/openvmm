@@ -7,6 +7,7 @@
 use flowey::node::prelude::*;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::io::BufRead;
 use std::process::Stdio;
 
 const HYPERV_TESTS_REQUIRED_FEATURES: [&str; 3] = [
@@ -258,7 +259,7 @@ Otherwise, press `ctrl-c` to cancel the run.
 ================================================================================
 "#
         );
-        let _ = std::io::stdin().read_line(&mut String::new());
+        let _ = std::io::stdin().lock().skip_until(b'\n');
 
         needs_restart = true;
     }
@@ -355,7 +356,7 @@ Otherwise, press `ctrl-c` to cancel the run.
 ================================================================================
 "#
             );
-            let _ = std::io::stdin().read_line(&mut String::new());
+            let _ = std::io::stdin().lock().skip_until(b'\n');
 
             needs_restart |= reg_keys_would_require_restart;
         } else {

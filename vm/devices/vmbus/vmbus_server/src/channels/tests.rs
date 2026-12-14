@@ -2572,6 +2572,46 @@ fn test_reinitiate_contact() {
 }
 
 #[test]
+fn test_gpadl_invalid_header() {
+    for (gpadl_id, count, len) in [(0, 1, 16), (1, 0, 16), (1, 1, 0)] {
+        let mut env = TestEnv::new();
+        env.offer(1);
+        env.connect(Version::Copper, FeatureFlags::new());
+        env.c().handle_request_offers().unwrap();
+        env.notifier.messages.clear();
+
+        let header = protocol::GpadlHeader {
+            channel_id: ChannelId(1),
+            gpadl_id: GpadlId(gpadl_id),
+            count,
+            len,
+        };
+        let range = [1u64, 0u64];
+        let range = &range.as_bytes()[..usize::from(len)];
+
+        assert!(matches!(
+            env.c().handle_gpadl_header_core(&header, range),
+            Err(ChannelError::InvalidGpadlHeader)
+        ));
+
+        env.c().handle_gpadl_header(&header, range);
+        env.notifier
+            .check_message(OutgoingMessage::new(&protocol::GpadlCreated {
+                channel_id: header.channel_id,
+                gpadl_id: header.gpadl_id,
+                status: protocol::STATUS_UNSUCCESSFUL,
+            }));
+
+        assert!(env.server.gpadls.is_empty());
+        assert!(env.server.incomplete_gpadls.is_empty());
+        assert!(matches!(
+            env.recv.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[test]
 fn test_gpadl_create_failure() {
     let mut env = TestEnv::new();
 

@@ -5,8 +5,8 @@
 
 // Tests for the resource-passing protocols, which share the TTRPC socket. The
 // UNIX fd-passing test resolves a tap `fd_name`, which is Linux-only; the
-// Windows handle-passing tests resolve a virtio-fs user token and a virtual
-// disk.
+// Windows handle-passing tests resolve a virtio-fs user token, a virtual disk
+// and a physical disk.
 #[cfg(target_os = "linux")]
 mod fd_passing;
 #[cfg(windows)]
@@ -1088,6 +1088,7 @@ async fn test_ttrpc_interface(
                         root_path: virtiofs_root.to_string_lossy().into(),
                         mount_options: if i == 0 { "ro" } else { "" }.to_string(),
                         windows_options: None,
+                        num_queues: None,
                     }]
                 },
                 // A SCSI controller keeps a request channel
@@ -1326,6 +1327,7 @@ async fn test_ttrpc_interface(
                                 root_path: hotplug_virtiofs_root.to_string_lossy().into(),
                                 mount_options: "ro".to_string(),
                                 windows_options: None,
+                                num_queues: None,
                             },
                         ))),
                     },
@@ -2019,7 +2021,7 @@ async fn test_ttrpc_uefi_boot(
                             backend: Some(vmservice::DiskBackend {
                                 kind: Some(vmservice::disk_backend::Kind::File(
                                     vmservice::FileDisk {
-                                        path: vmgs_path.to_string_lossy().into(),
+                                        source: Some(vmservice::file_disk::Source::Path(vmgs_path.to_string_lossy().into())),
                                         create_size_bytes: Some(vmgs_format::VMGS_DEFAULT_CAPACITY),
                                         ..Default::default()
                                     },
@@ -2380,6 +2382,7 @@ fn virtio_fs_vpci_request(
                 root_path: root_path.to_string_lossy().into_owned(),
                 mount_options: if read_only { "ro" } else { "" }.to_string(),
                 windows_options: None,
+                num_queues: None,
             },
         ))),
     }
@@ -2799,7 +2802,9 @@ async fn read_resource_passing_response(
 fn file_disk(path: &Path) -> vmservice::DiskBackend {
     vmservice::DiskBackend {
         kind: Some(vmservice::disk_backend::Kind::File(vmservice::FileDisk {
-            path: path.to_string_lossy().into(),
+            source: Some(vmservice::file_disk::Source::Path(
+                path.to_string_lossy().into(),
+            )),
             direct: false,
             ..Default::default()
         })),

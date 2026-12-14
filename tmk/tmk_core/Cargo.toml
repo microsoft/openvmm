@@ -12,7 +12,11 @@ tmk_protocol.workspace = true
 
 arrayvec.workspace = true
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+aarch64defs.workspace = true
+
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+thiserror.workspace = true
 x86defs.workspace = true
 
 [build-dependencies]

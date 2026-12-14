@@ -46,6 +46,166 @@ Some tests rebuild the VM for every sample, while throughput tests can retain a
 warm VM and run repeated guest workloads. Read the benchmark description when
 comparing first-run and steady-state results.
 
+### Portable filesystem developer workloads
+
+The `fsbench` Linux payload runs search, Git status/worktree, and small-file
+create/stat/read/delete workloads against any existing filesystem. Burette
+executes the same payload inside its virtio-fs guest; WSL runs it directly
+against its Windows-drive mount. The payload has no Petri dependency at runtime,
+privileged cache drop, or OpenVMM-specific marker operation.
+
+Build the host runner and a Linux payload matching the guest architecture:
+
+```bash
+cargo build --release -p burette --bin burette
+cargo build --release -p burette --bin fsbench
+```
+
+For a Windows host, cross-build `burette` using the usual Windows cross-build
+setup and build `fsbench` on Linux for the guest architecture. A GNU payload
+requires a tools rootfs compatible with its dynamic loader/glibc. A musl payload,
+when built with the repository's target toolchain, avoids that runtime coupling.
+This binary is separately supplied; the Windows executable is not a guest payload.
+
+The tools runtime needs a shell, Git, ripgrep, find, stat, cat, sort, uname,
+and their dependencies. If petritools contains the required tools, omit
+`--filesystem-tools`. Otherwise supply a trusted distribution rootfs tar.
+The optional `petri/burette/filesystem-runtime.Dockerfile` provides a standard
+package-manager-based recipe; it does not collect host libraries with `ldd`.
+Use a digest-pinned `BASE_IMAGE` matching the payload architecture/distribution:
+
+```bash
+docker build -f petri/burette/filesystem-runtime.Dockerfile \
+    --build-arg BASE_IMAGE=ubuntu:24.04 -t fsbench-runtime .
+container=$(docker create fsbench-runtime)
+docker export --output filesystem-tools.tar "$container"
+docker rm "$container"
+```
+
+The tag above is convenient for local development, not a pinned edition.
+Use an image digest for reproducible comparisons. Burette records the supplied
+payload, profile and runtime archive hashes; the payload records executable
+hashes and Git/rg versions.
+
+Run a small-file workload through Burette:
+
+```bash
+burette run --test virtio-fs --iterations 3 \
+    --filesystem-case small \
+    --filesystem-profile petri/burette/profiles/filesystem-small.json \
+    --filesystem-payload target/release/fsbench \
+    --filesystem-tools filesystem-tools.tar \
+    --virtiofs-root /path/on/host/filesystem \
+    --log-dir results/virtiofs --output virtiofs.json
+```
+
+On Windows use native Windows paths for these arguments. The host creates unique
+sample directories beneath `--virtiofs-root`; it does not use or delete existing
+user files. Samples remain until clean VM teardown so Windows handle lifetime
+does not race per-iteration deletion. Workload failure still tears down the VM.
+If backend teardown fails or times out, the export is retained rather than
+deleted; the error reports its path for later cleanup after the VM has exited.
+This also applies to failed VM setup.
+Fio remains the default when `--filesystem-profile` is absent.
+
+Run the identical payload in WSL (or directly on a native Linux filesystem):
+
+```bash
+mkdir -p /mnt/c/benchmarks/fsbench
+target/release/fsbench --root /mnt/c/benchmarks/fsbench --scratch /tmp \
+    --case small --profile petri/burette/profiles/filesystem-small.json \
+    --output wsl-filesystem.json
+```
+
+`--root` and `--scratch` must already exist. Scratch must be outside the benchmark
+root; keep it on a local Linux filesystem so output capture does not add traffic
+to the filesystem under test. Each invocation creates and cleans a unique sample;
+use a new output path for each repetition. Report and artifact paths are reserved
+before work begins, so concurrent invocations cannot share the same output.
+Existing reports and artifact directories are never overwritten.
+`--prepared` is for adapters supplying an already prepared sample, not normal
+existing-mount use.
+
+Repository workloads additionally take `--fixture /path/to/local/mirror.git`
+on the payload or `--filesystem-fixture` on Burette. Preparation clones/checks out
+the pinned commit outside measured intervals, with matching Git conversion
+settings. Checkouts use LF (`core.eol=lf`) and explicit case, symlink, and
+file-mode policy. Status uses `core.checkStat=minimal` and `core.trustctime=false`
+so a Git-for-Windows index does not force content rehashing merely because Linux
+reports different inode/ctime details. Preparation waits one second after checkout,
+then refreshes the status index on the preparing host outside measurement to
+avoid racily-clean entries. `status_first` is the first measured status after
+that preparation, not a cold checkout/index-conversion benchmark. Windows fixtures
+use `core.longpaths=true` for every Git command, including that refresh. Fixtures
+with symlinks require the normal Windows symlink permission or Developer Mode.
+No fixture or application is downloaded automatically. The checked-in
+`filesystem-posthog.json` identifies the PostHog commit and exact expected search
+output used during development; obtain its mirror separately or supply your own
+profile:
+
+```json
+{
+  "fixture_commit": "FULL_40_HEX_COMMIT",
+  "search_path": ".",
+  "search_pattern": "literal text",
+  "search_lines": 123,
+  "search_digest": "SHA256_OF_LC_ALL_C_SORTED_OUTPUT",
+  "search_threads": 2,
+  "small_files": 10000
+}
+```
+
+Search paths must be relative subtrees without traversal. Search requires an exact
+line count and digest; all repository workloads require a full commit ID.
+`search_threads` may be omitted for ripgrep's normal automatic policy.
+Cases are `small`, `search-first`, `search`, `status`, `worktree`, and `all`.
+The example strings must be replaced with actual hexadecimal identities.
+
+Results include monotonic nanosecond phase durations, millisecond metrics,
+validation status, profile, tool hashes/versions, CPU availability and Linux
+mount information. Burette adds `filesystem_*` metrics to its ordinary report
+and keeps payload reports/raw output in a unique
+`<log-dir>/filesystem/run-*` directory per invocation, preserving previous
+samples when the log directory is reused. The
+standalone runner writes a report plus a sibling `.artifacts` directory containing
+raw stdout/stderr; failure reports are explicit and commands have a bounded
+`--timeout-secs` (Burette: `--filesystem-timeout-secs`). Linux timeout handling
+terminates the owned command process group, including its subprocesses.
+
+Developer runs replace Petri's shared ten-minute panic watchdog with controlled
+deadlines: ten minutes each for boot and guest setup, a fresh iteration budget
+derived from the selected phases and per-command timeout, and thirty seconds for
+each teardown operation. An iteration timeout returns an error through the normal
+VM teardown path rather than panicking; additional iterations do not consume a
+shared VM-wide deadline. Command watchdog threads are created outside measured
+phase intervals.
+
+The payload also records guest `/proc/meminfo` and scratch-filesystem capacity.
+A supplied tools rootfs is unpacked into guest tmpfs, so its resident size and
+captured output compete with the guest page cache. Keep the same runtime and
+guest memory when comparing warm-cache results; use the recorded capacity and
+memory information when interpreting them. Host preparation/execution supports
+Linux and Windows; other host platforms are explicitly rejected.
+
+These are fresh-path measurements with unchanged host caches, not guaranteed
+cold-cache results. WSL and Burette can differ in kernel, resources, mount options
+and security policy; do not label their difference a protocol-only comparison.
+The new developer adapter does not silently reuse fio's global guest cache drop.
+Windows-mutation coherence tests, VMM CPU accounting, power/security-policy checks,
+and native queue profiling remain separate optional investigations, not workload
+dependencies.
+
+Remote packaging can include the payload/runtime alongside ordinary artifacts:
+
+```bash
+burette package --filesystem-payload target/release/fsbench \
+    --filesystem-tools filesystem-tools.tar -o filesystem-bundle.tar.gz
+```
+
+The bundle contains `filesystem/fsbench` and `filesystem/tools.tar`. Supply the
+profile and local fixture mirror separately at the destination; the package
+command does not silently fetch or embed third-party repositories.
+
 ## Running Tests
 
 ```admonish note
