@@ -3,8 +3,9 @@
 
 use alloc::alloc::alloc;
 use core::alloc::Layout;
-use core::cell::RefCell;
 use core::ops::Range;
+use core::sync::atomic::AtomicPtr;
+use core::sync::atomic::Ordering;
 
 use hvdef::Vtl;
 use nostd_spin_channel::Channel;
@@ -18,21 +19,20 @@ use opentmk_core::context::VirtualProcessorPlatformTrait;
 use opentmk_core::context::VpExecToken;
 use opentmk_core::context::VtlPlatformTrait;
 
-static mut HEAP_ALLOC_PTR: RefCell<*mut u8> = RefCell::new(core::ptr::null_mut());
+static HEAP_ALLOC_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 static FAULT_CALLED: Mutex<bool> = Mutex::new(false);
 
 // Without inline the compiler may optimize away the call and the VTL switch may
 // distort the architectural registers
 #[inline(never)]
-#[expect(static_mut_refs)]
 /// Violates the heap memory protection by writing a value to the heap allocated in VTL1 while running in VTL0.
 fn violate_heap() {
-    // SAFETY: the test driver guarantees that the heap pointer is valid and points to a
-    // valid memory region before calling this function.
-    unsafe {
-        let alloc_ptr = *HEAP_ALLOC_PTR.borrow();
-        *(alloc_ptr.add(10)) = 0x56;
-    }
+    let alloc_ptr = HEAP_ALLOC_PTR.load(Ordering::Acquire);
+    assert!(!alloc_ptr.is_null(), "heap must be allocated first");
+    // SAFETY: `exec` stores a live, never-freed 1 MiB allocation in
+    // `HEAP_ALLOC_PTR`, which is non-null (checked above), so offset 10 is in
+    // bounds. No reference to the allocation exists.
+    unsafe { alloc_ptr.add(10).write(0x56) };
 }
 create_function_with_restore!(f_violate_heap, violate_heap);
 
@@ -77,14 +77,10 @@ where
         tmk_assert!(!ptr.is_null(), "heap allocation should succeed");
         log::info!("allocated some memory in the heap from vtl1");
 
-        #[expect(static_mut_refs)]
-        // SAFETY: the test at this point is single threaded
-        // and we are writing to a static variable that is only written to once.
-        unsafe {
-            let mut z = HEAP_ALLOC_PTR.borrow_mut();
-            *z = ptr;
-            *ptr.add(10) = 0xA2;
-        }
+        // SAFETY: `ptr` is a non-null, unshared 1 MiB allocation, so offset 10
+        // is in bounds.
+        unsafe { ptr.add(10).write(0xA2) };
+        HEAP_ALLOC_PTR.store(ptr, Ordering::Release);
 
         let size = layout.size();
         let r = ctx.setup_vtl_protection();
@@ -131,7 +127,8 @@ where
                 }));
             tmk_assert!(r.is_ok(), "queue_command_vp should succeed");
 
-            f_violate_heap();
+            // SAFETY: `violate_heap` has no safety requirements.
+            unsafe { f_violate_heap() };
             _ = tx.send(());
         }),
     );

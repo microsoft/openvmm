@@ -95,39 +95,23 @@ struct XSdtParser {
 }
 
 impl XSdtParser {
-    // Creates a new XSdtParser from a given XSDT header, validating the
+    // Creates a new XSdtParser from the bytes of an XSDT, validating the
     // signature and length before parsing entries.
-    fn new(xsdt: &Header) -> TmkResult<Self> {
-        if &xsdt.signature != b"XSDT" {
+    fn new(xsdt: &[u8]) -> TmkResult<Self> {
+        let (header, entries) =
+            Header::read_from_prefix(xsdt).map_err(|_| AcpiWrapError::InvalidXsdtStructure)?;
+        if &header.signature != b"XSDT" {
             return Err(AcpiWrapError::InvalidXsdtStructure.into());
         }
 
-        let sdt_length = xsdt.length.get() as usize;
-        let sdt_header_size = size_of::<Header>();
-
-        if sdt_length < sdt_header_size {
+        if header.length.get() as usize != xsdt.len()
+            || !entries.len().is_multiple_of(size_of::<u64>())
+        {
             return Err(AcpiWrapError::InvalidXsdtStructure.into());
         }
-
-        let sdt_address = core::ptr::from_ref::<Header>(xsdt) as usize;
-
-        let entries_region_size = sdt_length - sdt_header_size;
-
-        if !entries_region_size.is_multiple_of(size_of::<u64>()) {
-            return Err(AcpiWrapError::InvalidXsdtStructure.into());
-        }
-
-        let entries_ptr = sdt_address + sdt_header_size;
-
-        // SAFETY: We validated that sdt_length >= sdt_header_size and that
-        // entries_region_size is an exact multiple of 8 bytes, so the slice
-        // stays within the XSDT table boundary. The XSDT pointer was obtained
-        // from the RSDP, which the firmware guarantees is a valid, mapped table.
-        let entries_ptr_bytes =
-            unsafe { core::slice::from_raw_parts(entries_ptr as *const u8, entries_region_size) };
 
         // create slice of u64 pointers
-        let entries_slice = entries_ptr_bytes
+        let entries_slice = entries
             .chunks_exact(8)
             .filter_map(|chunk| chunk.try_into().ok().map(u64::from_le_bytes))
             .collect::<Vec<u64>>();
@@ -147,11 +131,12 @@ impl XSdtParser {
     // Find an ACPI table by its signature.
     fn find_table_by_signature(&self, signature: &[u8; 4]) -> Option<NonNull<Header>> {
         self.iter_tables().find(|sdt_ptr| {
-            // SAFETY: Each XSDT entry is a physical address pointing to a valid ACPI
-            // table header, set by the firmware. ACPI tables are required by
-            // specification to be naturally aligned in memory. iter_tables already
-            // filters out null pointers. The referenced memory is in the ACPI
-            // reclaim region and remains mapped after exit_boot_services.
+            // SAFETY: Each XSDT entry is the address of an ACPI table header,
+            // set by the firmware, and `iter_tables` filters out null pointers.
+            // `Header` is `Unaligned` and `FromBytes`, so any address and
+            // contents are valid. The table is in the ACPI reclaim region,
+            // which stays mapped after exit_boot_services and which nothing
+            // writes.
             let sdt_header = unsafe { sdt_ptr.as_ref() };
             &sdt_header.signature == signature
         })
@@ -168,11 +153,16 @@ impl AcpiTableContext {
         ACPI_TABLE_CONTEXT.try_call_once(|| -> TmkResult<AcpiTableContext> {
             let rsdp_parser = RsdpParser::from_uefi_system_table()?;
             let xsdt = rsdp_parser.get_xsdt_ptr()?;
-            // SAFETY: The XSDT pointer was obtained from the RSDP, which the firmware
-            // guarantees points to a valid, properly aligned XSDT in the ACPI reclaim
-            // region. This memory remains mapped after exit_boot_services.
-            let xsdt_ref = unsafe { xsdt.as_ref() };
-            let xsdt_parser = XSdtParser::new(xsdt_ref)?;
+            // SAFETY: The non-null XSDT pointer comes from the RSDP, so the
+            // firmware guarantees that it points to an XSDT in the ACPI reclaim
+            // region, which stays mapped and which nothing writes. `Header` is
+            // `Unaligned` and `FromBytes`, so any address and contents are valid.
+            let xsdt_length = unsafe { xsdt.as_ref() }.length.get() as usize;
+            // SAFETY: As above. The table is `length` bytes long, which
+            // `XSdtParser::new` checks covers at least the header.
+            let xsdt_bytes =
+                unsafe { core::slice::from_raw_parts(xsdt.as_ptr().cast::<u8>(), xsdt_length) };
+            let xsdt_parser = XSdtParser::new(xsdt_bytes)?;
             let madt = xsdt_parser
                 .find_table_by_signature(b"APIC")
                 .ok_or(TmkError::NotFound)?;
@@ -194,8 +184,9 @@ impl AcpiTableContext {
         let madt_ptr = NonNull::new(acpi_ctx.madt.load(core::sync::atomic::Ordering::Acquire));
         let madt_ptr = madt_ptr.ok_or(AcpiWrapError::InvalidMadt)?;
         // SAFETY: madt_ptr was stored during init() from the XSDT table walk. The ACPI
-        // table memory is in the ACPI reclaim region and remains mapped. The Header
-        // at this address is valid and properly aligned per the ACPI specification.
+        // table memory is in the ACPI reclaim region, which stays mapped and
+        // which nothing writes. `Header` is `Unaligned` and `FromBytes`, so any
+        // address and contents are valid.
         let madt_table_size: usize = unsafe { madt_ptr.as_ref().length.get() } as usize;
 
         if madt_table_size < size_of::<Header>() {
