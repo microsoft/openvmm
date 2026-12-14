@@ -17,8 +17,9 @@ An `.await` may also complete immediately; it does not necessarily yield
 to another task. An executor determines which threads poll ready tasks,
 so concurrency does not by itself imply execution on multiple CPUs.
 
-These concepts also apply to code such as Petri and test microkernel
-payloads, whose runtime APIs can differ from the device examples below.
+These concepts also apply to repository tools such as Petri and the TMK
+runners and test harnesses, which use async without necessarily following
+the device-worker patterns below.
 
 ## Project conventions: ownership, runtime, and messaging
 
@@ -28,16 +29,14 @@ rather than mutating that state from callbacks on arbitrary threads. The
 owner can update its local state in straight-line code without taking a
 mutex for each event.
 
-For OpenVMM and OpenHCL, the project provides
+The project's
 [`pal_async`](https://openvmm.dev/rustdoc/linux/pal_async/index.html)
-in `support/pal/pal_async/` for async execution and platform I/O, rather
-than a Tokio-based device runtime. Components use a `Driver`
-(`support/pal/pal_async/src/driver.rs`) to create I/O waits and a `Spawn`
-implementation (`support/pal/pal_async/src/task.rs`) to schedule tasks.
+crate, in `support/pal/pal_async/`, provides async execution and platform
+I/O. Device code uses it rather than a Tokio-based runtime. Its `Driver`
+interface (`support/pal/pal_async/src/driver.rs`) creates I/O waits; its
+`Spawn` interface (`support/pal/pal_async/src/task.rs`) schedules tasks.
 Receiving these capabilities from the caller lets a component work with
 the caller's execution environment instead of choosing a global runtime.
-Do not assume one thread per task or that independent tasks necessarily
-execute on different CPUs.
 
 The project's usual building block for component-to-component coordination
 is [`mesh`](openvmm/mesh/usage.md), which supplies typed channels and

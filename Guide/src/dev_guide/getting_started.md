@@ -38,7 +38,8 @@ currently require a Windows host. WSL2 combines the Linux build environment
 with Windows-hosted testing. Native Linux can build OpenHCL images, but
 does not currently provide that complete local build-and-test loop.
 
-Start with [Linux / WSL2 setup](getting_started/linux.md). See
+For Linux or WSL2, start with [Linux / WSL2 setup](getting_started/linux.md).
+See
 [Running from WSL2](getting_started/running_from_wsl.md) to distinguish
 running a Linux VMM inside WSL from running a cross-compiled Windows VMM
 on the host.
