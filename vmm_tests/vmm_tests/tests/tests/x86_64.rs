@@ -28,6 +28,7 @@ use petri::ProcessorTopology;
 use petri::openvmm::OpenVmmPetriBackend;
 use petri::pipette::cmd;
 use petri_artifacts_common::tags::OsFlavor;
+use petri_artifacts_vmm_test::artifacts::virtio_win::VIRTIO_WINDOWS_DRIVERS;
 use virtio_resources::VirtioPciDeviceHandle;
 use virtio_resources::net::VirtioNetHandle;
 use vm_resource::IntoResource;
@@ -813,6 +814,476 @@ cmp /tmp/vhdx_expected /tmp/vhdx_actual
 
     dir.close().context("remove VHDX fixture directory")?;
     Ok(())
+}
+
+async fn run_windows_vhdx_checks(
+    agent: &petri::pipette::PipetteClient,
+    phase: &str,
+) -> anyhow::Result<()> {
+    let script = r#"
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('write', 'restore', 'discard')]
+    [string]$Phase
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# Raw, aligned I/O keeps guest filesystem caches out of the storage checks.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class VhdxTestDisk : IDisposable
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFilePointerEx(SafeFileHandle file, long offset,
+        out long position, uint method);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadFile(SafeFileHandle file, IntPtr buffer, uint length,
+        out uint transferred, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteFile(SafeFileHandle file, IntPtr buffer, uint length,
+        out uint transferred, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FlushFileBuffers(SafeFileHandle file);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(SafeFileHandle file, uint code,
+        byte[] input, uint inputLength, byte[] output, uint outputLength,
+        out uint returned, IntPtr overlapped);
+
+    private readonly SafeFileHandle file;
+    private readonly int sectorSize;
+
+    private static Win32Exception IoError(string operation)
+    {
+        var error = new Win32Exception(Marshal.GetLastWin32Error());
+        return new Win32Exception(error.NativeErrorCode,
+            operation + ": " + error.Message + " (" + error.NativeErrorCode + ")");
+    }
+
+    public VhdxTestDisk(int number, int logicalSectorSize, bool writable)
+    {
+        sectorSize = logicalSectorSize;
+        // FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH.
+        file = CreateFileW(@"\\.\PhysicalDrive" + number,
+            writable ? 0xc0000000u : 0x80000000u, 3, IntPtr.Zero, 3,
+            0xa0000000, IntPtr.Zero);
+        if (file.IsInvalid)
+            throw IoError("Open test disk");
+    }
+
+    public void Dispose() { file.Dispose(); }
+
+    private byte[] Transfer(long offset, byte[] data, bool write)
+    {
+        if (offset < 0 || offset % sectorSize != 0 || data.Length % sectorSize != 0)
+            throw new ArgumentException("Unaligned disk I/O");
+        long position;
+        if (!SetFilePointerEx(file, offset, out position, 0))
+            throw IoError("Seek test disk");
+        IntPtr allocation = Marshal.AllocHGlobal(checked(data.Length + 4095));
+        IntPtr aligned = new IntPtr((allocation.ToInt64() + 4095) & ~4095L);
+        try
+        {
+            Marshal.Copy(data, 0, aligned, data.Length);
+            uint transferred;
+            bool ok = write
+                ? WriteFile(file, aligned, (uint)data.Length, out transferred, IntPtr.Zero)
+                : ReadFile(file, aligned, (uint)data.Length, out transferred, IntPtr.Zero);
+            if (!ok)
+                throw IoError(write ? "Write test disk" : "Read test disk");
+            if (transferred != data.Length)
+                throw new IOException("Short disk I/O: " + transferred + "/" + data.Length);
+            if (!write)
+                Marshal.Copy(aligned, data, 0, data.Length);
+            return data;
+        }
+        finally { Marshal.FreeHGlobal(allocation); }
+    }
+
+    public static byte[] Pattern(int length, int seed)
+    {
+        byte[] data = new byte[length];
+        for (int i = 0; i < data.Length; i++)
+            data[i] = (byte)((i + seed) % 251 + 1);
+        return data;
+    }
+
+    public void Write(long offset, byte[] data) { Transfer(offset, data, true); }
+
+    public void Verify(long offset, byte[] expected)
+    {
+        byte[] actual = Transfer(offset, new byte[expected.Length], false);
+        for (int i = 0; i < actual.Length; i++)
+            if (actual[i] != expected[i])
+                throw new IOException("Data mismatch at byte " + (offset + i) +
+                    ": expected " + expected[i] + ", got " + actual[i]);
+    }
+
+    public void Flush()
+    {
+        if (!FlushFileBuffers(file))
+            throw IoError("Flush test disk");
+    }
+
+    public void Trim(long offset, long length)
+    {
+        // StorageDeviceTrimProperty / PropertyStandardQuery.
+        byte[] query = new byte[12];
+        BitConverter.GetBytes(8u).CopyTo(query, 0);
+        byte[] descriptor = new byte[12];
+        uint returned;
+        if (!DeviceIoControl(file, 0x2d1400, query, (uint)query.Length,
+            descriptor, (uint)descriptor.Length, out returned, IntPtr.Zero))
+            throw IoError("Query TRIM support");
+        if (returned < 9 || descriptor[8] == 0)
+            throw new IOException("viostor does not advertise TRIM support");
+
+        // DEVICE_MANAGE_DATA_SET_ATTRIBUTES followed by one 8-byte-aligned range.
+        byte[] request = new byte[48];
+        BitConverter.GetBytes(28u).CopyTo(request, 0);
+        BitConverter.GetBytes(1u).CopyTo(request, 4); // DeviceDsmAction_Trim.
+        // The offline RAW disk has no filesystem-allocated ranges.
+        BitConverter.GetBytes(0x80000000u).CopyTo(request, 8); // DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED.
+        BitConverter.GetBytes(32u).CopyTo(request, 20);
+        BitConverter.GetBytes(16u).CopyTo(request, 24);
+        BitConverter.GetBytes(offset).CopyTo(request, 32);
+        BitConverter.GetBytes(length).CopyTo(request, 40);
+        if (!DeviceIoControl(file, 0x2d9404, request, (uint)request.Length,
+            null, 0, out returned, IntPtr.Zero))
+            throw IoError("TRIM test disk");
+    }
+
+    public static void VerifyReadOnly(int number, int sectorSize)
+    {
+        try
+        {
+            using (var disk = new VhdxTestDisk(number, sectorSize, true))
+                disk.Write(0, Pattern(sectorSize, 99));
+        }
+        catch (Win32Exception error)
+        {
+            // viostor reports write protection with the space-allocation-failed sense qualifier.
+            if (error.NativeErrorCode == 19 || error.NativeErrorCode == 314)
+                return;
+            throw;
+        }
+        throw new IOException("Write to read-only disk unexpectedly succeeded");
+    }
+}
+'@
+
+$expected = Get-Content -Raw 'C:/vhdx-test/disks.json' | ConvertFrom-Json
+$deadline = (Get-Date).AddSeconds(60)
+do {
+    $disks = @(Get-Disk)
+    $missing = @($expected | Where-Object {
+        $serial = $_.serial
+        @($disks | Where-Object { ([string]$_.SerialNumber).Trim() -ceq $serial }).Count -ne 1
+    })
+    if ($missing.Count -eq 0) { break }
+    if ((Get-Date) -ge $deadline) {
+        throw "VHDX disks not found. Expected: $($expected | ConvertTo-Json -Compress); actual: $($disks | Select-Object Number,SerialNumber,Size,LogicalSectorSize,PhysicalSectorSize | ConvertTo-Json -Compress)"
+    }
+    Start-Sleep -Seconds 2
+} while ($true)
+# Each pinned VHDX identifier must match exactly one Windows disk serial.
+
+$driver = Get-CimInstance Win32_SystemDriver -Filter "Name='viostor'"
+if ($null -eq $driver -or $driver.State -ne 'Running') {
+    throw 'viostor driver is not running'
+}
+
+foreach ($fixture in $expected) {
+    $disk = @($disks | Where-Object { ([string]$_.SerialNumber).Trim() -ceq $fixture.serial })[0]
+    if ($disk.IsBoot -or $disk.IsSystem -or $disk.PartitionStyle -ne 'RAW') {
+        throw "Refusing raw I/O on boot, system, or partitioned disk $($disk.Number)"
+    }
+    if ($disk.Size -ne $fixture.size -or
+        $disk.LogicalSectorSize -ne $fixture.logical -or
+        $disk.PhysicalSectorSize -ne $fixture.physical) {
+        throw "Geometry mismatch for $($fixture.name): $($disk | Select-Object Size,LogicalSectorSize,PhysicalSectorSize | ConvertTo-Json -Compress)"
+    }
+    # Windows must report the configured capacity and sector sizes.
+    if (-not $disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $true }
+    Write-Output "$Phase $($fixture.name): disk $($disk.Number), serial $($fixture.serial)"
+
+    if ($fixture.read_only) {
+        if (-not $disk.IsReadOnly) { throw 'Windows did not report the read-only disk as read-only' }
+        [VhdxTestDisk]::VerifyReadOnly($disk.Number, $fixture.logical)
+        $raw = [VhdxTestDisk]::new($disk.Number, $fixture.logical, $false)
+        try { $raw.Verify(0, [byte[]]::new($fixture.logical)) }
+        finally { $raw.Dispose() }
+        # Write protection must leave the original data unchanged.
+        continue
+    }
+    if ($Phase -eq 'discard' -and $fixture.name -ne 'dynamic') { continue }
+
+    $raw = [VhdxTestDisk]::new($disk.Number, $fixture.logical, $true)
+    try {
+        if ($Phase -eq 'discard') {
+            $raw.Write(2MB, [VhdxTestDisk]::Pattern(2MB, 31))
+            $neighbor_pattern = [VhdxTestDisk]::Pattern(512, 41)
+            $raw.Write(4MB, $neighbor_pattern)
+            $raw.Flush()
+            $raw.Trim(2MB, 2MB)
+            $raw.Verify(2MB, [byte[]]::new(2MB))
+            # The discarded range must read as zero for this backend.
+            $raw.Verify(4MB, $neighbor_pattern)
+            # Discard must not modify data outside the requested range.
+            $rewrite_pattern = [VhdxTestDisk]::Pattern(512, 51)
+            $raw.Write(2MB, $rewrite_pattern)
+            $raw.Flush()
+            $raw.Verify(2MB, $rewrite_pattern)
+            # A discarded range must remain writable.
+        } else {
+            $logical = [int]$fixture.logical
+            $ranges = @(
+                @{ Offset = 0L; Data = [VhdxTestDisk]::Pattern($logical, 11) }, # First logical sector.
+                @{ Offset = $fixture.size - $logical; Data = [VhdxTestDisk]::Pattern($logical, 21) }, # Last valid logical sector.
+                @{ Offset = 64KB; Data = [VhdxTestDisk]::Pattern(4 * $logical, 31) }, # Full multi-sector readback.
+                @{ Offset = 2MB - $logical; Data = [VhdxTestDisk]::Pattern(2 * $logical, 41) } # One guest write crossing a VHDX block boundary.
+            )
+            foreach ($range in $ranges) {
+                if ($Phase -eq 'write') { $raw.Write($range.Offset, $range.Data) }
+                $raw.Verify($range.Offset, $range.Data)
+            }
+            $raw.Verify(1MB, [byte[]]::new($logical))
+            # Unwritten space must read as zero.
+            if ($fixture.name -eq '512e') {
+                $block = [VhdxTestDisk]::Pattern(4096, 61)
+                $sector = [VhdxTestDisk]::Pattern(512, 71)
+                if ($Phase -eq 'write') {
+                    $raw.Write(128KB, $block)
+                    $raw.Write(128KB + 512, $sector)
+                }
+                [Array]::Copy($sector, 0, $block, 512, 512)
+                $raw.Verify(128KB, $block)
+                # Replacing one 512-byte sector must preserve the other seven.
+            }
+            if ($Phase -eq 'restore') {
+                $newData = [VhdxTestDisk]::Pattern($logical, 81)
+                $raw.Write(256KB, $newData)
+                $raw.Verify(256KB, $newData)
+                # Fresh I/O verifies that the restored device remains operational.
+            }
+            $raw.Flush()
+        }
+    } finally { $raw.Dispose() }
+
+    $raw = [VhdxTestDisk]::new($disk.Number, $fixture.logical, $false)
+    try {
+        if ($Phase -eq 'discard') {
+            $raw.Verify(2MB, [VhdxTestDisk]::Pattern(512, 51))
+        } else {
+            foreach ($range in $ranges) { $raw.Verify($range.Offset, $range.Data) }
+        }
+    } finally { $raw.Dispose() }
+    # Verify through a new guest handle; this is not a crash-durability check.
+}
+
+Write-Output "VHDX_${Phase}_OK"
+"#;
+    let command = format!("& {{\n{script}\n}} -Phase '{phase}'");
+    let sh = agent.windows_shell();
+    let output = cmd!(sh, "powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+        .read()
+        .await
+        .with_context(|| format!("Windows VHDX checks failed during {phase}"))?;
+    anyhow::ensure!(
+        output
+            .lines()
+            .any(|line| line.trim() == format!("VHDX_{phase}_OK")),
+        "Windows VHDX checks did not report completion during {phase}: {output}"
+    );
+    Ok(())
+}
+
+async fn run_windows_vhdx(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    virtio_win: petri::ResolvedArtifact<VIRTIO_WINDOWS_DRIVERS>,
+    discard: bool,
+) -> anyhow::Result<()> {
+    use disk_backend_resources::LayeredDiskHandle;
+    use disk_backend_resources::layer::VhdxDiskLayerHandle;
+    use disklayer_vhdx::io::BlockingFile;
+    use openvmm_defs::config::PcieDeviceConfig;
+    use serde::Serialize;
+    use virtio_resources::blk::VirtioBlkHandle;
+
+    const DISK_SIZE: u64 = 8 * 1024 * 1024;
+    const BLOCK_SIZE: u32 = 2 * 1024 * 1024;
+
+    #[derive(Serialize)]
+    struct ExpectedDisk {
+        name: &'static str,
+        serial: String,
+        size: u64,
+        logical: u32,
+        physical: u32,
+        read_only: bool,
+    }
+
+    let driver_dir = virtio_win.get().join("viostor/2k22/amd64");
+    let mut driver_files = Vec::new();
+    for name in ["viostor.inf", "viostor.sys", "viostor.cat"] {
+        let path = driver_dir.join(name);
+        driver_files.push((
+            name,
+            fs_err::File::open(&path).with_context(|| {
+                format!(
+                    "missing viostor driver {}; use a virtio-win artifact containing the Server 2022 x64 storage driver",
+                    path.display()
+                )
+            })?,
+        ));
+    }
+
+    let dir = tempfile::tempdir().context("create VHDX fixture directory")?;
+    let mut devices = Vec::new();
+    let mut expected = Vec::new();
+    for (index, (name, logical, physical, disk_type, read_only)) in [
+        ("dynamic", 512, 512, vhdx::DiskType::Dynamic, false), // Baseline I/O with dynamic backing.
+        ("fixed", 512, 512, vhdx::DiskType::Fixed, false),     // Same checks with fixed backing.
+        ("4kn", 4096, 4096, vhdx::DiskType::Dynamic, false), // Native 4 KiB sector alignment and I/O.
+        ("512e", 512, 4096, vhdx::DiskType::Dynamic, false), // 512-byte writes must preserve physical-sector neighbors.
+        ("readonly", 512, 512, vhdx::DiskType::Dynamic, true), // Writes must be rejected without changing data.
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let page83: Guid = format!("d7e5f3a{}-1234-5678-9abc-def012345678", index + 1)
+            .parse()
+            .context("parse fixture page-83 identifier")?;
+        let id: [u8; 16] = page83.into();
+        let serial = id[..10].iter().map(|byte| format!("{byte:02x}")).collect();
+        expected.push(ExpectedDisk {
+            name,
+            serial,
+            size: DISK_SIZE,
+            logical,
+            physical,
+            read_only,
+        });
+
+        let path = dir.path().join(format!("{name}.vhdx"));
+        {
+            let file = BlockingFile::open(&path, false).context("create VHDX file")?;
+            vhdx::create(
+                &file,
+                &mut vhdx::CreateParams {
+                    disk_size: DISK_SIZE,
+                    block_size: BLOCK_SIZE,
+                    logical_sector_size: logical,
+                    physical_sector_size: physical,
+                    disk_type,
+                    page_83_data: page83,
+                    ..Default::default()
+                },
+            )
+            .await
+            .context("create VHDX image")?;
+        }
+        let file = fs_err::OpenOptions::new()
+            .read(true)
+            .write(!read_only)
+            .open(&path)
+            .context("open VHDX backing file")?;
+        devices.push(PcieDeviceConfig {
+            port_name: format!("s0rc0rp{index}"),
+            resource: VirtioPciDeviceHandle(
+                VirtioBlkHandle {
+                    disk: LayeredDiskHandle::single_layer(VhdxDiskLayerHandle {
+                        file: file.into(),
+                        read_only,
+                    })
+                    .into_resource(),
+                    read_only,
+                    serial: None,
+                    options: Default::default(),
+                }
+                .into_resource(),
+            )
+            .into_resource(),
+        });
+    }
+
+    let (mut vm, agent) = config
+        .modify_backend(move |b| {
+            b.with_pcie_root_topology(1, 1, 5)
+                .with_custom_config(move |c| c.pcie_devices.extend(devices))
+        })
+        .run()
+        .await?;
+    let sh = agent.windows_shell();
+    cmd!(sh, "cmd.exe /c mkdir C:\\vhdx-test").run().await?;
+    for (name, file) in driver_files {
+        agent
+            .write_file(
+                &format!("C:/vhdx-test/{name}"),
+                futures::io::AllowStdIo::new(file),
+            )
+            .await
+            .context("copy viostor driver to guest")?;
+    }
+    cmd!(
+        sh,
+        "pnputil.exe /add-driver C:/vhdx-test/viostor.inf /install"
+    )
+    .run()
+    .await
+    .context("install viostor driver")?;
+    let manifest = serde_json::to_vec(&expected)?;
+    agent
+        .write_file("C:/vhdx-test/disks.json", manifest.as_slice())
+        .await?;
+
+    run_windows_vhdx_checks(&agent, if discard { "discard" } else { "write" }).await?;
+    if !discard {
+        drop(agent);
+        vm.backend().verify_save_restore().await?;
+        let agent = vm.backend().wait_for_agent(false).await?;
+        run_windows_vhdx_checks(&agent, "restore").await?;
+        agent.power_off().await?;
+    } else {
+        agent.power_off().await?;
+    }
+    vm.wait_for_clean_teardown().await?;
+    dir.close().context("remove VHDX fixtures")?;
+    Ok(())
+}
+
+/// Verify Windows VHDX-backed virtio-blk I/O across save/restore.
+#[openvmm_test(unstable(
+    reason = "Windows virtio-blk VHDX guest coverage is pending CI stability validation",
+    uefi_x64(vhd(windows_datacenter_core_2022_x64))[VIRTIO_WINDOWS_DRIVERS]
+))]
+async fn virtio_blk_windows_vhdx(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    (virtio_win,): (petri::ResolvedArtifact<VIRTIO_WINDOWS_DRIVERS>,),
+) -> anyhow::Result<()> {
+    run_windows_vhdx(config, virtio_win, false).await
+}
+
+/// Verify Windows VHDX-backed virtio-blk discard and subsequent I/O.
+#[openvmm_test(unstable(
+    reason = "Windows virtio-blk VHDX guest coverage is pending CI stability validation",
+    uefi_x64(vhd(windows_datacenter_core_2022_x64))[VIRTIO_WINDOWS_DRIVERS]
+))]
+async fn virtio_blk_windows_vhdx_discard(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    (virtio_win,): (petri::ResolvedArtifact<VIRTIO_WINDOWS_DRIVERS>,),
+) -> anyhow::Result<()> {
+    run_windows_vhdx(config, virtio_win, true).await
 }
 
 /// Boot with a virtio-rng device on a PCIe root port and verify the guest can
