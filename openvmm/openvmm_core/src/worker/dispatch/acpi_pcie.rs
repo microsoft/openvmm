@@ -7,11 +7,9 @@ use chipset_device::io::IoError;
 use chipset_device::io::IoResult;
 use chipset_device::mmio::MmioIntercept;
 use closeable_mutex::CloseableMutex;
-use gdma_resources::GdmaDeviceHandle;
 use inspect::InspectMut;
 use mesh::error::RemoteError;
 use mesh::rpc::FailableRpc;
-use nvme_resources::NvmeControllerHandle;
 use nvme_resources::NvmeFaultControllerHandle;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
@@ -42,14 +40,11 @@ pub(super) fn ioapic_gsis(power_button_gsi: Option<u32>) -> impl Iterator<Item =
 }
 
 pub(super) fn validate_endpoint(resource_id: &str) -> anyhow::Result<()> {
-    let device = match resource_id {
-        NvmeControllerHandle::ID | NvmeFaultControllerHandle::ID => "NVMe",
-        GdmaDeviceHandle::ID => "GDMA",
-        _ => return Ok(()),
-    };
-    anyhow::bail!(
-        "{device} is not supported on ACPI PCIe slots because eject cannot wait for {device} teardown"
-    )
+    anyhow::ensure!(
+        resource_id != NvmeFaultControllerHandle::ID,
+        "Fault injection NVMe is not supported on ACPI PCIe slots because eject cannot wait for its teardown"
+    );
+    Ok(())
 }
 
 struct PendingEject {
@@ -347,18 +342,7 @@ mod tests {
 
     #[test]
     fn acpi_slot_rejects_endpoints_without_awaited_teardown() {
-        for (id, device) in [
-            (NvmeControllerHandle::ID, "NVMe"),
-            (NvmeFaultControllerHandle::ID, "NVMe"),
-            (GdmaDeviceHandle::ID, "GDMA"),
-        ] {
-            assert!(
-                validate_endpoint(id)
-                    .unwrap_err()
-                    .to_string()
-                    .starts_with(&format!("{device} is not supported on ACPI PCIe slots"))
-            );
-        }
+        assert!(validate_endpoint(NvmeFaultControllerHandle::ID).is_err());
         validate_endpoint("virtio").unwrap();
     }
 
