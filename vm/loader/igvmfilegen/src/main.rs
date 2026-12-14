@@ -974,6 +974,7 @@ fn add_version_string(data: &[u8], version_string: String) -> anyhow::Result<Vec
     Ok(output)
 }
 
+/// TODO: If the upstream igvm crate provides a way to set the version string directly, we should use that instead
 fn with_version_string(
     file: &IgvmFile,
     revision: igvm::IgvmRevision,
