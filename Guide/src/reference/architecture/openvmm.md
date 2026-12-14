@@ -42,67 +42,41 @@ See
 [Configuration and Management](../openvmm/management.md#choosing-an-interface)
 for choosing an interface and understanding its compatibility expectations.
 
-## Control process and VM worker
+## Management and VM execution
 
-The control side configures and launches a VM worker. A worker is a logical
-component, not necessarily a separate OS process:
+The management frontend handles configuration and resource setup, then
+turns management operations into requests to the VM worker. It can open
+resources, such as disk backing files, and pass them to the worker.
 
-- The interactive CLI normally launches the VM worker in a child process
-  from the same executable, but also supports in-process execution.
-- The RPC service currently runs its VM worker in process.
-- Petri's OpenVMM backend launches a worker host in an OpenVMM process.
-
-Process placement is an implementation choice, not a client API contract.
-
-The following diagram shows the logical paths into a hosted VM worker;
-the CLI, RPC service, and Petri are alternative entry points.
-
-```text
- Interactive CLI       Management client       Petri test
-                              |
-                         gRPC / ttrpc
-                              |
-                         RPC service
-       |                      |                    |
-       +----------------------+--------------------+
-                              |
-                    internal mesh messages
-                              |
-                         VM worker
-                              |
-             +----------------+----------------+
-             |                |                |
-      VM lifecycle     Virtual processors    Devices
-                              |                |
-                    Virtualization backend   I/O backends
-                              |
-                   Host virtualization API
-```
-
-The worker owns VM execution, including the partition, virtual processors,
-and device emulation. Start with `LoadedVm` in
+The VM worker coordinates VM execution: the partition, virtual processors,
+and device emulation. This separates how a VM is managed from how it
+executes, even when both responsibilities share a process. Start with
+`LoadedVm` in
 `openvmm/openvmm_core/src/worker/dispatch.rs` to follow its construction and
-request handling. The messages it receives are defined by `VmRpc` in
-`openvmm/openvmm_defs/src/rpc.rs`.
+request handling; `VmRpc` in `openvmm/openvmm_defs/src/rpc.rs` defines the
+internal management messages.
 
-The control side handles management requests and can open resources and
-pass them to workers. `VmmMesh` in
+### Process placement
+
+The management frontend and VM worker communicate through typed
+[mesh](openvmm/mesh.md) channels, which work within a process or between
+processes. A worker therefore describes a responsibility, not necessarily
+a separate OS process. The CLI normally uses a child VM-worker process,
+while the RPC service currently hosts its worker in process. `VmmMesh` in
 `openvmm/openvmm_entry/src/meshworker.rs` selects local workers or child
-worker hosts. The process split allows these roles to be isolated rather
-than giving all guest-facing code the control process's authority.
+worker hosts.
 
-```admonish note title="A separate process is not automatically a sandbox"
-The process split is a foundation for confinement, not a guarantee that a
-worker runs with reduced OS privileges. Existing hosted workers do not
-automatically apply the sandbox infrastructure. See
-[Worker Sandboxing](sandbox.md) for current integration status and limits.
-```
+A separate process provides a boundary where guest-facing execution can
+be given less authority than the management frontend. Separation alone
+does not reduce privileges: existing hosted workers do not automatically
+apply the confinement infrastructure. See [Worker Sandboxing](sandbox.md)
+for current integration status and limits.
 
 ### Public RPC versus internal mesh
 
 The public RPC server accepts client connections on its configured socket.
-The control-to-worker connection is different: it uses typed
-[mesh](openvmm/mesh.md) channels established during worker launch.
+The management-to-worker connection instead uses the mesh channels
+established during worker launch.
 Internal messages can carry channel endpoints and OS resources as well as
 ordinary data.
 
