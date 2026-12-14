@@ -31,6 +31,24 @@ pub struct ImageLayout {
     pub entry_offset: u64,
 }
 
+/// Whether the guest is offered Hyper-V enlightenments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enlightenments {
+    /// Hyper-V enlightenments are exposed to the guest.
+    HyperV,
+    /// No hypervisor enlightenments are exposed to the guest.
+    Disabled,
+}
+
+/// How [`load`] treats a malformed or incompatible firmware version record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirmwareVersionCheck {
+    /// Reject the image.
+    Enforce,
+    /// Log a warning and load the image anyway.
+    AllowIncompatible,
+}
+
 use thiserror::Error;
 use uefi_specs::uefi::firmware_volume;
 use zerocopy::FromBytes;
@@ -293,17 +311,16 @@ fn firmware_interface_is_compatible(major: u16, minor: u16) -> bool {
 }
 
 /// Validates the image's firmware version record, located with `find` for the
-/// image's architecture. A missing record only warns; `allow_incompatible`
-/// turns a malformed record or an unsupported interface version into a
-/// warning too.
+/// image's architecture. A missing record only warns.
 fn check_firmware_version(
     image: &[u8],
     find: fn(
         &[u8],
     )
         -> Result<Option<firmware_version::MsvmFirmwareVersion<'_>>, firmware_version::Error>,
-    allow_incompatible: bool,
+    check: FirmwareVersionCheck,
 ) -> Result<(), Error> {
+    let allow_incompatible = check == FirmwareVersionCheck::AllowIncompatible;
     let version = match find(image) {
         Ok(Some(version)) => version,
         Ok(None) => {
@@ -456,7 +473,9 @@ pub struct LoadInfo {
 
 pub mod x86_64 {
     use super::ConfigType;
+    use super::Enlightenments;
     use super::Error;
+    use super::FirmwareVersionCheck;
     use super::LoadInfo;
     use crate::common::DEFAULT_GDT_SIZE;
     use crate::common::import_default_gdt;
@@ -494,7 +513,7 @@ pub mod x86_64 {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
-        super::check_firmware_version(image, find_in_x86_64_image, false)?;
+        super::check_firmware_version(image, find_in_x86_64_image, FirmwareVersionCheck::Enforce)?;
         let entry_offset = get_sec_entry_point_offset(image).ok_or(Error::NoSecEntryPoint)?;
         Ok(super::ImageLayout {
             base_gpa: IMAGE_GPA_BASE,
@@ -507,20 +526,18 @@ pub mod x86_64 {
     /// Hyper-V enlightenments do not affect the X64 SEC register handoff.
     /// Unenlightened firmware requires the corresponding configuration flags
     /// and timer information in the configuration blob.
-    /// `allow_incompatible_firmware` loads an image whose version record is
-    /// malformed or declares an unsupported interface.
     pub fn load(
         importer: &mut dyn ImageLoad<X86Register>,
         image: &[u8],
         config: ConfigType,
-        _hv_enabled: bool,
-        allow_incompatible_firmware: bool,
+        _enlightenments: Enlightenments,
+        version_check: FirmwareVersionCheck,
     ) -> Result<LoadInfo, Error> {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
 
-        super::check_firmware_version(image, find_in_x86_64_image, allow_incompatible_firmware)?;
+        super::check_firmware_version(image, find_in_x86_64_image, version_check)?;
 
         let sec_entry_point = get_sec_entry_point_offset(image).ok_or(Error::NoSecEntryPoint)?;
 
@@ -994,7 +1011,9 @@ pub mod x86_64 {
 
 pub mod aarch64 {
     use super::ConfigType;
+    use super::Enlightenments;
     use super::Error;
+    use super::FirmwareVersionCheck;
     use super::LoadInfo;
     use super::firmware_version::find_in_aarch64_image;
     use crate::importer::Aarch64Register;
@@ -1017,7 +1036,7 @@ pub mod aarch64 {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
-        super::check_firmware_version(image, find_in_aarch64_image, false)?;
+        super::check_firmware_version(image, find_in_aarch64_image, FirmwareVersionCheck::Enforce)?;
         Ok(super::ImageLayout {
             base_gpa: 0,
             // TODO: report the 0x1000 entry offset once OpenHCL accepts a non-zero offset on aarch64.
@@ -1027,22 +1046,21 @@ pub mod aarch64 {
 
     /// Load a UEFI image with the provided config type.
     ///
-    /// `hv_enabled` selects the SEC platform type passed to the firmware in
+    /// `enlightenments` selects the SEC platform type passed to the firmware in
     /// `x2`: Hyper-V when enlightenments are exposed, or generic when they are
-    /// not. `allow_incompatible_firmware` loads an image whose version record
-    /// is malformed or declares an unsupported interface.
+    /// not.
     pub fn load(
         importer: &mut dyn ImageLoad<Aarch64Register>,
         image: &[u8],
         config: ConfigType,
-        hv_enabled: bool,
-        allow_incompatible_firmware: bool,
+        enlightenments: Enlightenments,
+        version_check: FirmwareVersionCheck,
     ) -> Result<LoadInfo, Error> {
         if image.len() != IMAGE_SIZE as usize {
             return Err(Error::InvalidImageSize);
         }
 
-        super::check_firmware_version(image, find_in_aarch64_image, allow_incompatible_firmware)?;
+        super::check_firmware_version(image, find_in_aarch64_image, version_check)?;
 
         const BYTES_2MB: u64 = 0x200000;
 
@@ -1119,10 +1137,9 @@ pub mod aarch64 {
         import_reg(Aarch64Register::X0(0x1000))?;
         import_reg(Aarch64Register::Pc(0x1000))?;
         import_reg(Aarch64Register::X1(stack_end))?;
-        let platform_type = if hv_enabled {
-            loader_defs::uefi::SecPlatformType::HYPERV
-        } else {
-            loader_defs::uefi::SecPlatformType::GENERIC
+        let platform_type = match enlightenments {
+            Enlightenments::HyperV => loader_defs::uefi::SecPlatformType::HYPERV,
+            Enlightenments::Disabled => loader_defs::uefi::SecPlatformType::GENERIC,
         };
         import_reg(Aarch64Register::X2(platform_type.0))?;
 
@@ -1308,6 +1325,9 @@ pub mod aarch64 {
 #[cfg(test)]
 mod tests {
     use super::Error;
+    use super::FirmwareVersionCheck;
+    use super::FirmwareVersionCheck::AllowIncompatible;
+    use super::FirmwareVersionCheck::Enforce;
     use super::SEC_FIRMWARE_VOLUME_OFFSET;
     use super::firmware_interface_is_compatible;
     use super::get_sec_entry_point_offset;
@@ -1315,11 +1335,11 @@ mod tests {
     use uefi_specs::hyperv::firmware_version;
     use uefi_specs::uefi::firmware_volume;
 
-    fn check_firmware_version(image: &[u8], allow_incompatible: bool) -> Result<(), Error> {
+    fn check_firmware_version(image: &[u8], check: FirmwareVersionCheck) -> Result<(), Error> {
         super::check_firmware_version(
             image,
             super::firmware_version::find_in_firmware_image,
-            allow_incompatible,
+            check,
         )
     }
     use zerocopy::IntoBytes;
@@ -1414,13 +1434,13 @@ mod tests {
 
     #[test]
     fn firmware_version_validation_policy() {
-        assert!(check_firmware_version(&firmware_image(Some((1, 0))), false).is_ok());
-        assert!(check_firmware_version(&firmware_image(Some((2, 0))), false).is_ok());
-        assert!(check_firmware_version(&firmware_image(Some((2, 1))), false).is_ok());
+        assert!(check_firmware_version(&firmware_image(Some((1, 0))), Enforce).is_ok());
+        assert!(check_firmware_version(&firmware_image(Some((2, 0))), Enforce).is_ok());
+        assert!(check_firmware_version(&firmware_image(Some((2, 1))), Enforce).is_ok());
 
         let incompatible = firmware_image(Some((3, 0)));
         assert!(matches!(
-            check_firmware_version(&incompatible, false),
+            check_firmware_version(&incompatible, Enforce),
             Err(Error::IncompatibleFirmwareVersion {
                 actual_major: 3,
                 actual_minor: 0,
@@ -1429,7 +1449,7 @@ mod tests {
                 minimum_minor: 0,
             })
         ));
-        assert!(check_firmware_version(&incompatible, true).is_ok());
+        assert!(check_firmware_version(&incompatible, AllowIncompatible).is_ok());
 
         let mut malformed = firmware_image(Some((1, 0)));
         let signature_offset = FIRMWARE_VOLUME_OFFSET
@@ -1438,16 +1458,16 @@ mod tests {
             + size_of::<firmware_volume::CommonSectionHeader>();
         malformed[signature_offset] = 0;
         assert!(matches!(
-            check_firmware_version(&malformed, false),
+            check_firmware_version(&malformed, Enforce),
             Err(Error::FirmwareVersion(
                 super::firmware_version::Error::InvalidSignature
             ))
         ));
-        assert!(check_firmware_version(&malformed, true).is_ok());
+        assert!(check_firmware_version(&malformed, AllowIncompatible).is_ok());
 
         let missing = firmware_image(None);
-        assert!(check_firmware_version(&missing, false).is_ok());
-        assert!(check_firmware_version(&missing, true).is_ok());
+        assert!(check_firmware_version(&missing, Enforce).is_ok());
+        assert!(check_firmware_version(&missing, AllowIncompatible).is_ok());
     }
 
     #[test]
@@ -1458,7 +1478,7 @@ mod tests {
             image.resize(0x200000, 0xff);
             image[0x1000 + 32..0x1000 + 40].copy_from_slice(&0x1ff000_u64.to_le_bytes());
             image.extend_from_slice(&firmware_image(interface)[0x1000..]);
-            let result = check_firmware_version(&image, false);
+            let result = check_firmware_version(&image, Enforce);
             if compatible {
                 assert!(result.is_ok(), "{result:?}");
             } else {
@@ -1467,7 +1487,7 @@ mod tests {
                     Err(Error::IncompatibleFirmwareVersion { .. })
                 ));
             }
-            assert!(check_firmware_version(&image, true).is_ok());
+            assert!(check_firmware_version(&image, AllowIncompatible).is_ok());
         }
     }
 }

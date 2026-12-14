@@ -328,8 +328,16 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         &mut loader,
         image,
         loader::uefi::ConfigType::ConfigBlob(cfg),
-        settings.hv,
-        settings.force_firmware_version,
+        if settings.hv {
+            loader::uefi::Enlightenments::HyperV
+        } else {
+            loader::uefi::Enlightenments::Disabled
+        },
+        if settings.force_firmware_version {
+            loader::uefi::FirmwareVersionCheck::AllowIncompatible
+        } else {
+            loader::uefi::FirmwareVersionCheck::Enforce
+        },
     )
     .map_err(Error::Loader)?;
 
