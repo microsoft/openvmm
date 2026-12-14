@@ -137,8 +137,8 @@ impl TapQueue {
 
 /// An 802.1Q tag as it sits in a frame: TPID, then TCI, both big-endian.
 ///
-/// [`VlanMetadata`] holds the priority in its low bits and the wire in its high bits, so its raw
-/// bits are not the TCI.
+/// [`VlanMetadata`] holds the priority in its low bits and the VLAN ID in its high bits, so its
+/// raw bits are not the TCI.
 fn wire_vlan_tag(vlan: VlanMetadata) -> [u8; 4] {
     let tci = (u16::from(vlan.priority()) << 13)
         | (u16::from(vlan.drop_eligible_indicator()) << 12)
