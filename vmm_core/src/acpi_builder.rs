@@ -1264,7 +1264,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
         if let Some(config) = hotplug {
             dsdt_data.add_object(&acpi::cpu_hotplug::notification_device(
                 config,
-                self.processor_topology.vp_count(),
+                0..self.processor_topology.vp_count(),
             ));
         }
         self.build_acpi_tables_inner(

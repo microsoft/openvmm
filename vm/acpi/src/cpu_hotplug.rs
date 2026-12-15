@@ -21,13 +21,16 @@ pub struct CpuHotplugConfig {
     pub gsi: u32,
 }
 
-/// Builds the CPU namespace SSDT for UEFI boot, which is not yet supported.
+/// Builds CPU objects for UEFI, whose DSDT already describes the BSP as `\P001`.
 pub fn ssdt(config: &CpuHotplugConfig) -> Vec<u8> {
     let mut table = crate::ssdt::Ssdt::new();
-    for (index, &apic_id) in config.apic_ids.iter().enumerate() {
+    for (index, &apic_id) in config.apic_ids.iter().enumerate().skip(1) {
         table.add_object(&processor(config, index as u32, apic_id));
     }
-    table.add_object(&notification_device(config, config.apic_ids.len() as u32));
+    table.add_object(&notification_device(
+        config,
+        1..config.apic_ids.len() as u32,
+    ));
     table.to_bytes()
 }
 
@@ -112,11 +115,12 @@ pub fn processor(config: &CpuHotplugConfig, index: u32, apic_id: u32) -> Device 
     cpu
 }
 
-/// Describes the GED and scans all potential CPU slots on an interrupt.
-pub fn notification_device(config: &CpuHotplugConfig, maximum: u32) -> Device {
+/// Describes the GED and scans the given CPU slots on an interrupt.
+pub fn notification_device(config: &CpuHotplugConfig, slots: core::ops::Range<u32>) -> Device {
     let mut ged = Device::new(b"\\_SB.CPGD");
     ged.add_object(&NamedString::new(b"_HID", b"ACPI0013"));
-    ged.add_object(&NamedInteger::new(b"_UID", 0));
+    // Other ACPI0013 devices use numeric UIDs, so use a distinct string UID.
+    ged.add_object(&NamedString::new(b"_UID", b"CPUS"));
     let mut crs = CurrentResourceSettings::new();
     crs.add_resource(&Interrupt::new(config.gsi));
     ged.add_object(&crs);
@@ -131,7 +135,7 @@ pub fn notification_device(config: &CpuHotplugConfig, maximum: u32) -> Device {
     let mut event = Method::new(b"_EVT");
     event.set_arg_count(1);
     event.is_serialized = true;
-    for index in 0..maximum {
+    for index in slots {
         let name = cpu_name(index + 1);
         let mut absolute = vec![b'\\'];
         absolute.extend(&name);

@@ -236,7 +236,7 @@ message ProcessorConfig {
         ProcessorAarch64Config aarch64 = 5;
     }
     // Opt in to runtime VP allocation for x86 KVM/MSHV Linux guests.
-    // Requires direct boot; UEFI and VMBus are not yet supported.
+    // VMBus is not yet supported.
     // This declares possible identities; it does not allocate maximum VPs/threads.
     // Omission preserves static CPU behavior. Reset returns to processor_count.
     optional uint32 maximum_processor_count = 6;

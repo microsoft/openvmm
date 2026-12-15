@@ -1289,10 +1289,12 @@ impl InitializedVm {
                 "CPU hotplug is not supported by this hypervisor, host, or architecture"
             );
             anyhow::ensure!(
-                matches!(&cfg.load_mode, LoadMode::Linux { .. })
-                    && cfg.hypervisor.with_isolation.is_none()
+                matches!(
+                    &cfg.load_mode,
+                    LoadMode::Linux { .. } | LoadMode::Uefi { .. }
+                ) && cfg.hypervisor.with_isolation.is_none()
                     && cfg.hypervisor.with_vtl2.is_none(),
-                "CPU hotplug requires non-isolated Linux direct boot without VTL2; UEFI is not yet supported"
+                "CPU hotplug requires non-isolated Linux direct boot or UEFI without VTL2"
             );
             anyhow::ensure!(
                 cfg.vmbus.is_none(),
@@ -3933,7 +3935,7 @@ impl LoadedVmInner {
                     acpi_tables.iter().flatten().map(|t| t.as_ref()).collect();
 
                 let load_settings = super::vm_loaders::uefi::UefiLoadSettings {
-                    cpu_hotplug_boot_count: hotplug.as_ref().map(|config| config.boot_count),
+                    cpu_hotplug: hotplug.is_some(),
                     debugging: enable_debugging,
                     memory_protections: enable_memory_protections,
                     frontpage: !disable_frontpage,
