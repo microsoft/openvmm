@@ -11,7 +11,6 @@ mod ioapic_iommu_wiring;
 mod pcie_topology;
 mod pcie_wiring;
 mod smmu_wiring;
-mod vp_thread;
 
 use self::device_removal::DeviceRemovalState;
 use self::device_removal::VPCI_EJECT_GRACE_PERIOD;
@@ -107,6 +106,7 @@ use pal_async::DefaultPool;
 use pal_async::local::block_with_io;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+use parking_lot::Mutex;
 use pci_core::PciInterruptPin;
 use pcie::root::GenericPcieRootComplex;
 use pcie::switch::GenericPcieSwitch;
@@ -166,9 +166,13 @@ use vmm_core::input_distributor::InputDistributor;
 use vmm_core::partition_unit::Halt;
 use vmm_core::partition_unit::PartitionUnit;
 use vmm_core::partition_unit::PartitionUnitParams;
+use vmm_core::partition_unit::RunnerCanceller;
+use vmm_core::partition_unit::VpRunner;
+use vmm_core::partition_unit::block_on_vp;
 use vmm_core::vmbus_unit::ChannelUnit;
 use vmm_core::vmbus_unit::VmbusServerHandle;
 use vmm_core::vmbus_unit::offer_vmbus_device_handle_unit;
+use vmm_core::vmotherboard_adapter::AdaptedChipset;
 use vmm_core_defs::HaltReason;
 use vmotherboard::BaseChipsetBuilder;
 use vmotherboard::BaseChipsetBuilderOutput;
@@ -878,6 +882,141 @@ mod tests {
             resolve_device_assignment_msi_iova_range(virt::DeviceAssignmentMsiIova::Unsupported),
             None
         );
+    }
+}
+
+struct RunningVpThread {
+    cancel: RunnerCanceller,
+    done: mesh::OneshotReceiver<()>,
+    join: JoinHandle<(Box<dyn BindHvliteVp>, VpRunner)>,
+}
+
+struct VpThread {
+    // The binder is Send, not Sync; VpThread requires a Sync owner.
+    binder: Mutex<Option<Box<dyn BindHvliteVp>>>,
+    running: Option<RunningVpThread>,
+    partition: Arc<dyn HvlitePartition>,
+    chipset: AdaptedChipset,
+    index: VpIndex,
+}
+
+impl VpThread {
+    fn new(
+        binder: Box<dyn BindHvliteVp>,
+        partition: Arc<dyn HvlitePartition>,
+        chipset: AdaptedChipset,
+        index: VpIndex,
+    ) -> Self {
+        Self {
+            binder: Mutex::new(Some(binder)),
+            running: None,
+            partition,
+            chipset,
+            index,
+        }
+    }
+
+    async fn join(&mut self, idle: &mut Option<VpRunner>) -> anyhow::Result<()> {
+        let running = self
+            .running
+            .take()
+            .context("processor thread is not running")?;
+        // Even a panic drops the sender; always join to release the host thread.
+        let _ = running.done.await;
+        let (binder, runner) = running
+            .join
+            .join()
+            .map_err(|_| anyhow::anyhow!("processor thread panicked"))?;
+        *self.binder.get_mut() = Some(binder);
+        *idle = Some(runner);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl vmm_core::partition_unit::VpThread for VpThread {
+    async fn start(&mut self, idle: &mut Option<VpRunner>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.running.is_none(), "processor thread already running");
+        let binder = self
+            .binder
+            .get_mut()
+            .take()
+            .context("processor binder was lost")?;
+        let runner = idle.take().expect("idle processor runner");
+        let cancel = runner.canceller();
+        // std::thread::spawn consumes its closure even on failure. Preserve the
+        // binder and runner so a failed spawn cannot destroy the control channel.
+        let transfer = Arc::new(Mutex::new(Some((binder, runner))));
+        let child_transfer = transfer.clone();
+        let partition = self.partition.clone();
+        let chipset = self.chipset.clone();
+        let index = self.index;
+        let (ready, ready_recv) = mesh::oneshot();
+        let (done, done_recv) = mesh::oneshot();
+        let join = std::thread::Builder::new()
+            .name(format!("vp-{}", index.index()))
+            .spawn(move || {
+                let (mut binder, mut runner) = child_transfer.lock().take().unwrap();
+                {
+                    match binder.bind() {
+                        Ok(mut vp) => {
+                            block_on_vp(partition, index, async {
+                                ready.send(Ok(()));
+                                vp.run_cancellable(&mut runner, &chipset).await;
+                            });
+                        }
+                        Err(error) => {
+                            ready.send(Err(error));
+                        }
+                    }
+                }
+                done.send(());
+                (binder, runner)
+            });
+        let join = match join {
+            Ok(join) => join,
+            Err(error) => {
+                let (binder, runner) = transfer.lock().take().unwrap();
+                *self.binder.get_mut() = Some(binder);
+                *idle = Some(runner);
+                return Err(error.into());
+            }
+        };
+        self.running = Some(RunningVpThread {
+            cancel,
+            done: done_recv,
+            join,
+        });
+        match ready_recv
+            .await
+            .context("processor thread exited during binding")
+            .and_then(|result| result)
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.join(idle).await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn stop(&mut self, idle: &mut Option<VpRunner>) -> anyhow::Result<()> {
+        self.running
+            .as_mut()
+            .context("processor thread is not running")?
+            .cancel
+            .cancel();
+        self.join(idle).await
+    }
+}
+
+impl Drop for VpThread {
+    fn drop(&mut self) {
+        // Normal lifecycle always awaits stop/join. If construction aborts,
+        // cancellation still lets the thread release its partition references.
+        if let Some(running) = &mut self.running {
+            running.cancel.cancel();
+        }
     }
 }
 
@@ -3337,7 +3476,7 @@ impl InitializedVm {
         }
         let (chipset, devices) = chipset_builder.build()?;
         let (fatal_error_send, _fatal_error_recv) = mesh::channel();
-        let chipset = vmm_core::vmotherboard_adapter::AdaptedChipset::new(
+        let chipset = AdaptedChipset::new(
             chipset,
             // TODO: Support this being a cmd line option
             vmm_core::vmotherboard_adapter::FatalErrorPolicy::DebugBreak(fatal_error_send),
@@ -3374,7 +3513,7 @@ impl InitializedVm {
             .map(|(index, (binder, runner))| {
                 (
                     runner,
-                    Box::new(vp_thread::Thread::new(
+                    Box::new(VpThread::new(
                         binder,
                         partition.clone(),
                         chipset.clone(),
