@@ -82,12 +82,6 @@ impl<T> Clone for SerializeFn<T> {
     }
 }
 
-impl<T> std::fmt::Debug for SerializeFn<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("SerializeFn").finish()
-    }
-}
-
 /// A deserializer type for `T`, to be used with [`LazyMessage`].
 #[repr(transparent)]
 pub struct DeserializeFn<T>(fn(SerializedMessage) -> Result<T, mesh_protobuf::Error>);
@@ -97,12 +91,6 @@ impl<T> Copy for DeserializeFn<T> {}
 impl<T> Clone for DeserializeFn<T> {
     fn clone(&self) -> Self {
         *self
-    }
-}
-
-impl<T> std::fmt::Debug for DeserializeFn<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("DeserializeFn").finish()
     }
 }
 

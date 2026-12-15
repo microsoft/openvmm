@@ -557,7 +557,10 @@ impl VmTimeSourceBuilder {
             let state = Arc::get_mut(&mut state).unwrap().get_mut();
             match time {
                 TimeState::Stopped(vmtime) => state.reset(vmtime),
-                TimeState::Started(timestamp) => state.start(timestamp),
+                TimeState::Started(timestamp) => {
+                    state.reset(timestamp.vmtime);
+                    state.start(timestamp);
+                }
             }
         }
         let mut keeper = SecondaryKeeper {
@@ -1035,6 +1038,28 @@ mod tests {
             _ = poll_fn(|cx| access.poll_timeout(cx)).fuse() => panic!("unexpected wait completion"),
         }
         keeper.stop().await;
+    }
+
+    #[async_test]
+    async fn test_late_vmtime_source_after_restart(driver: DefaultDriver) {
+        let uptime = VmTime::from_100ns(10_000_000);
+        let mut keeper = VmTimeKeeper::new(&driver, uptime);
+        let source = keeper.builder().build(&driver).await.unwrap();
+        let access = source.access("initial");
+        for _ in 0..2 {
+            keeper.start().await;
+            let before = access.now();
+            let late_source = source.builder().build(&driver).await.unwrap();
+            let late_access = late_source.access("late");
+            let now = late_access.now();
+            assert!(!now.is_before(before));
+            assert!(!access.now().is_before(now));
+            let deadline = now.wrapping_add(Duration::from_secs(60));
+            assert_eq!(late_access.host_time(deadline), access.host_time(deadline));
+
+            keeper.stop().await;
+            assert_eq!(late_access.now(), access.now());
+        }
     }
 
     #[async_test]

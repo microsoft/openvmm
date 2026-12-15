@@ -6,8 +6,6 @@
 // UNSAFETY: This module contains unsafe code to perform low-level operations such as managing the hypercall page access
 #![expect(unsafe_code)]
 
-use core::ptr::addr_of;
-
 use hvdef::HV_PAGE_SIZE;
 use minimal_rt::arch::hypercall::HYPERCALL_PAGE;
 use minimal_rt::arch::msr::read_msr;
@@ -28,7 +26,7 @@ pub fn write_hypercall_msr(enable: bool) {
         read_msr(hvdef::HV_X64_MSR_HYPERCALL)
     });
 
-    let hypercall_page_num = addr_of!(HYPERCALL_PAGE) as u64 / HV_PAGE_SIZE;
+    let hypercall_page_num = (&raw const HYPERCALL_PAGE) as u64 / HV_PAGE_SIZE;
 
     if !(!enable || !hypercall_contents.enable()) {
         return;

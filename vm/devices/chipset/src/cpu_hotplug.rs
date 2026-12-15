@@ -20,7 +20,6 @@ use vmcore::line_interrupt::LineInterrupt;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SaveRestore;
-use vmcore::save_restore::SavedStateNotSupported;
 
 /// One page of independent 16-byte slots, avoiding a shared guest selector.
 pub const MMIO_BASE: u64 = 0xfed9_0000;
@@ -43,7 +42,9 @@ enum Phase {
 
 struct Slot {
     phase: Phase,
+    requested: bool,
     notification: u32,
+    error: Option<String>,
 }
 
 impl Slot {
@@ -68,9 +69,7 @@ impl Slot {
 struct State {
     slots: Vec<Slot>,
     boot_count: u32,
-    desired_count: u32,
     epoch: u64,
-    error: Option<String>,
     interrupt: LineInterrupt,
     eject: mesh::Sender<(u32, u64)>,
 }
@@ -91,17 +90,52 @@ impl State {
             .any(|slot| matches!(slot.phase, Phase::Failed { .. }))
     }
 
+    fn error(&self) -> Option<&str> {
+        self.slots
+            .iter()
+            .filter(|slot| matches!(slot.phase, Phase::Failed { .. }))
+            .chain(self.slots.iter())
+            .find_map(|slot| slot.error.as_deref())
+    }
+
+    fn validate(&self, indices: &[u32], removing: bool) -> Result<(), CpuHotplugError> {
+        if indices.is_empty() {
+            return Err(CpuHotplugError::Empty);
+        }
+        let mut seen = [false; MAX_CPUS as usize];
+        for &index in indices {
+            if index as usize >= self.slots.len() {
+                return Err(CpuHotplugError::InvalidProcessor(index));
+            }
+            if removing && index == 0 {
+                return Err(CpuHotplugError::BootstrapProcessor);
+            }
+            if std::mem::replace(&mut seen[index as usize], true) {
+                return Err(CpuHotplugError::DuplicateProcessor(index));
+            }
+        }
+        if self.failed() {
+            return Err(CpuHotplugError::Failed(
+                self.error().unwrap_or("CPU cleanup failed").to_owned(),
+            ));
+        }
+        if self.pending() {
+            return Err(CpuHotplugError::Busy);
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.desired_count = self.boot_count;
-        self.error = None;
         for (index, slot) in self.slots.iter_mut().enumerate() {
+            slot.requested = index < self.boot_count as usize;
             slot.phase = if index < self.boot_count as usize {
                 Phase::Present
             } else {
                 Phase::Absent
             };
             slot.notification = 0;
+            slot.error = None;
         }
         self.sync_interrupt();
     }
@@ -110,10 +144,11 @@ impl State {
 /// Runtime CPU information. Online state belongs to the guest, not this device.
 pub struct CpuState {
     pub maximum: u32,
-    pub desired: u32,
+    pub desired: Vec<u32>,
     pub present: Vec<u32>,
     pub pending: Vec<u32>,
     pub error: Option<String>,
+    pub errors: Vec<(u32, String)>,
 }
 
 /// Invalid management operation on the CPU controller.
@@ -121,6 +156,14 @@ pub struct CpuState {
 pub enum CpuHotplugError {
     #[error("processor count must be between 1 and {0}")]
     InvalidCount(u32),
+    #[error("at least one processor must be specified")]
+    Empty,
+    #[error("invalid processor index {0}")]
+    InvalidProcessor(u32),
+    #[error("duplicate processor index {0}")]
+    DuplicateProcessor(u32),
+    #[error("cannot remove the bootstrap processor")]
+    BootstrapProcessor,
     #[error("CPU removal is still pending")]
     Busy,
     #[error("CPU operation failed; reset is required: {0}")]
@@ -146,7 +189,13 @@ impl CpuHotplugControl {
         let state = self.0.lock();
         CpuState {
             maximum: state.slots.len() as u32,
-            desired: state.desired_count,
+            desired: state
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.requested)
+                .map(|(index, _)| index as u32)
+                .collect(),
             present: state
                 .slots
                 .iter()
@@ -161,46 +210,57 @@ impl CpuHotplugControl {
                 .filter(|(_, s)| s.pending())
                 .map(|(i, _)| i as u32)
                 .collect(),
-            error: state.error.clone(),
+            error: state.error().map(str::to_owned),
+            errors: state
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(index, slot)| slot.error.clone().map(|error| (index as u32, error)))
+                .collect(),
         }
     }
 
-    /// Validates a resize and returns the absent slots needing admission.
-    pub fn prepare(&self, desired: u32) -> Result<Vec<u32>, CpuHotplugError> {
+    /// Validates an addition and returns only the slots needing admission.
+    pub fn prepare_add(&self, indices: &[u32]) -> Result<Vec<u32>, CpuHotplugError> {
         let state = self.0.lock();
-        if desired == 0 || desired as usize > state.slots.len() {
-            return Err(CpuHotplugError::InvalidCount(state.slots.len() as u32));
-        }
-        if let Some(error) = &state.error
-            && state.failed()
-        {
-            return Err(CpuHotplugError::Failed(error.clone()));
-        }
-        if state.pending() {
-            return Err(CpuHotplugError::Busy);
-        }
-        Ok((0..desired)
+        state.validate(indices, false)?;
+        Ok(indices
+            .iter()
+            .copied()
             .filter(|&i| state.slots[i as usize].phase == Phase::Absent)
             .collect())
     }
 
-    /// Publishes a validated target after new VPs have been admitted.
-    pub fn publish(&self, desired: u32) {
+    /// Publishes validated additions after all new VPs have been admitted.
+    pub fn publish_add(&self, indices: &[u32]) {
         let mut state = self.0.lock();
-        state.desired_count = desired;
-        state.error = None;
-        for (index, slot) in state.slots.iter_mut().enumerate() {
-            if index < desired as usize {
-                if slot.phase == Phase::Absent {
-                    slot.phase = Phase::Present;
-                    slot.notification = 1;
-                }
-            } else if slot.phase == Phase::Present {
-                slot.phase = Phase::RemoveRequested;
-                slot.notification = 2;
+        for &index in indices {
+            let slot = &mut state.slots[index as usize];
+            slot.requested = true;
+            slot.error = None;
+            if slot.phase == Phase::Absent {
+                slot.phase = Phase::Present;
+                slot.notification = 1;
             }
         }
         state.sync_interrupt();
+    }
+
+    /// Requests guest-coordinated removal of the selected processors.
+    pub fn request_remove(&self, indices: &[u32]) -> Result<(), CpuHotplugError> {
+        let mut state = self.0.lock();
+        state.validate(indices, true)?;
+        for &index in indices {
+            let slot = &mut state.slots[index as usize];
+            slot.requested = false;
+            slot.error = None;
+            if slot.phase == Phase::Present {
+                slot.phase = Phase::RemoveRequested;
+                slot.notification |= 2;
+            }
+        }
+        state.sync_interrupt();
+        Ok(())
     }
 
     /// Ignores queued work from before reset or a duplicate guest command.
@@ -230,7 +290,7 @@ impl CpuHotplugControl {
             Err(error) => {
                 slot.phase = Phase::Failed { present: true };
                 tracing::error!(vp_index = index, error = %error, "CPU ejection failed after guest detach");
-                state.error = Some(format!("VP {index} stop failed: {error:#}"));
+                slot.error = Some(format!("VP {index} stop failed: {error:#}"));
             }
         }
     }
@@ -260,13 +320,13 @@ impl CpuHotplug {
                     } else {
                         Phase::Absent
                     },
+                    requested: i < boot_count,
                     notification: 0,
+                    error: None,
                 })
                 .collect(),
             boot_count,
-            desired_count: boot_count,
             epoch: 0,
-            error: None,
             interrupt,
             eject,
         })));
@@ -285,7 +345,7 @@ impl InspectMut for CpuHotplug {
         let state = self.control.state();
         req.respond()
             .field("maximum", state.maximum)
-            .field("desired", state.desired)
+            .field("desired", inspect::iter_by_index(state.desired))
             .field("present", inspect::iter_by_index(state.present))
             .field("pending", inspect::iter_by_index(state.pending))
             .field("error", state.error.as_deref());
@@ -352,6 +412,7 @@ impl MmioIntercept for CpuHotplug {
             8 => tracelimit::warn_ratelimited!(index, value, "ignoring unexpected CPU eject"),
             12 if value == 0 && slot.phase == Phase::AwaitingGuest => {
                 slot.phase = Phase::Absent;
+                slot.notification = 0;
             }
             12 if value != 0
                 && value != OST_EJECT_IN_PROGRESS
@@ -359,11 +420,9 @@ impl MmioIntercept for CpuHotplug {
             {
                 slot.phase = Phase::Present;
                 slot.notification = 0;
-                if !state.failed() {
-                    state.error = Some(format!(
-                        "guest refused VP {index} removal before detach (_OST={value:#x})"
-                    ));
-                }
+                slot.error = Some(format!(
+                    "guest refused VP {index} removal before detach (_OST={value:#x})"
+                ));
             }
             12 if value != 0
                 && value != OST_EJECT_IN_PROGRESS
@@ -372,7 +431,7 @@ impl MmioIntercept for CpuHotplug {
                 slot.phase = Phase::Failed {
                     present: slot.present(),
                 };
-                state.error = Some(format!(
+                slot.error = Some(format!(
                     "guest failed VP {index} ejection after detach (_OST={value:#x}); reset required"
                 ));
             }
@@ -399,13 +458,13 @@ impl ChangeDeviceState for CpuHotplug {
 }
 
 impl SaveRestore for CpuHotplug {
-    type SavedState = SavedStateNotSupported;
+    type SavedState = vmcore::save_restore::SavedStateNotSupported;
 
     fn save(&mut self) -> Result<Self::SavedState, SaveError> {
         Err(SaveError::NotSupported)
     }
 
-    fn restore(&mut self, _: Self::SavedState) -> Result<(), RestoreError> {
+    fn restore(&mut self, _saved: Self::SavedState) -> Result<(), RestoreError> {
         Err(RestoreError::SavedStateNotSupported)
     }
 }
@@ -463,9 +522,9 @@ mod tests {
     #[test]
     fn ejection_requires_host_stop_and_guest_completion_before_reuse() {
         let (mut device, control, mut requests, _) = fixture();
-        assert_eq!(control.prepare(4).unwrap(), [2, 3]);
-        control.publish(4);
-        control.publish(2);
+        assert_eq!(control.prepare_add(&[2, 3]).unwrap(), [2, 3]);
+        control.publish_add(&[2, 3]);
+        control.request_remove(&[2, 3]).unwrap();
         write(&mut device, 3, 8, 1);
         let (index, epoch) = requests.try_recv().unwrap();
         assert_eq!(index, 3);
@@ -480,7 +539,10 @@ mod tests {
         control.complete_stop(index, epoch, Ok(()));
         assert_eq!(read(&mut device, 3, 0), 0);
         assert_eq!(read(&mut device, 3, 8), 0);
-        assert!(matches!(control.prepare(4), Err(CpuHotplugError::Busy)));
+        assert!(matches!(
+            control.prepare_add(&[2, 3]),
+            Err(CpuHotplugError::Busy)
+        ));
         write(&mut device, 3, 12, 0);
         assert_eq!(control.state().pending, [2]);
         write(&mut device, 2, 8, 1);
@@ -488,7 +550,7 @@ mod tests {
         control.complete_stop(index, epoch, Ok(()));
         write(&mut device, 2, 12, 0);
         assert!(control.state().pending.is_empty());
-        assert_eq!(control.prepare(4).unwrap(), [2, 3]);
+        assert_eq!(control.prepare_add(&[2, 3]).unwrap(), [2, 3]);
     }
 
     #[test]
@@ -504,7 +566,7 @@ mod tests {
             "unsolicited eject must not enter an AML wait"
         );
         assert_eq!(control.state().present, [0, 1]);
-        control.publish(1);
+        control.request_remove(&[1]).unwrap();
         write(&mut device, 1, 8, 1);
         assert!(requests.try_recv().is_ok());
         write(&mut device, 1, 8, 1);
@@ -523,14 +585,14 @@ mod tests {
     fn reset_discards_old_stop_completion_and_restores_boot_slots() {
         futures::executor::block_on(async {
             let (mut device, control, mut requests, _) = fixture();
-            control.publish(1);
+            control.request_remove(&[1]).unwrap();
             write(&mut device, 1, 8, 1);
             let (index, epoch) = requests.try_recv().unwrap();
             device.reset().await;
             control.complete_stop(index, epoch, Ok(()));
             assert!(!control.needs_stop(index, epoch));
             assert_eq!(control.state().present, [0, 1]);
-            assert_eq!(control.state().desired, 2);
+            assert_eq!(control.state().desired, [0, 1]);
             assert!(control.state().pending.is_empty());
         });
     }
@@ -538,7 +600,7 @@ mod tests {
     #[test]
     fn refusal_and_host_failure_remain_distinguishable() {
         let (mut device, control, mut requests, _) = fixture();
-        control.publish(1);
+        control.request_remove(&[1]).unwrap();
         write(&mut device, 1, 12, 0x84);
         assert!(control.state().error.is_none());
         write(&mut device, 1, 12, 0x80);
@@ -546,15 +608,15 @@ mod tests {
         assert_eq!(control.state().present, [0, 1]);
         assert!(control.state().error.unwrap().contains("before detach"));
         assert!(requests.try_recv().is_err());
-        assert!(control.prepare(2).unwrap().is_empty());
-        control.publish(2);
+        assert!(control.prepare_add(&[1]).unwrap().is_empty());
+        control.publish_add(&[1]);
         assert!(
             control.state().error.is_none(),
             "a new accepted request clears a recoverable refusal"
         );
 
         let (mut device, control, mut requests, _) = fixture();
-        control.publish(1);
+        control.request_remove(&[1]).unwrap();
         write(&mut device, 1, 8, 1);
         let (index, epoch) = requests.try_recv().unwrap();
         control.complete_stop(index, epoch, Err("runner lost".into()));
@@ -570,26 +632,26 @@ mod tests {
             0xf,
             "do not claim a failed stop ejected the CPU"
         );
-        assert!(control.prepare(2).is_err());
+        assert!(control.prepare_add(&[1]).is_err());
     }
 
     #[test]
     fn refusal_cannot_hide_a_post_detach_failure() {
         let (mut device, control, mut requests, _) = fixture();
-        control.publish(4);
-        control.publish(2);
+        control.publish_add(&[2, 3]);
+        control.request_remove(&[2, 3]).unwrap();
         write(&mut device, 2, 8, 1);
         let (index, epoch) = requests.try_recv().unwrap();
         control.complete_stop(index, epoch, Err("runner lost".into()));
         write(&mut device, 3, 12, 0x80);
         assert!(control.state().error.unwrap().contains("VP 2 stop failed"));
         assert!(matches!(
-            control.prepare(4),
+            control.prepare_add(&[2, 3]),
             Err(CpuHotplugError::Failed(_))
         ));
         for acknowledged in [false, true] {
             let (mut device, control, mut requests, _) = fixture();
-            control.publish(1);
+            control.request_remove(&[1]).unwrap();
             write(&mut device, 1, 8, 1);
             let (index, epoch) = requests.try_recv().unwrap();
             if acknowledged {
@@ -601,26 +663,95 @@ mod tests {
             assert_eq!(read(&mut device, 1, 0), if acknowledged { 0 } else { 0xf });
             control.complete_stop(index, epoch, Ok(()));
             assert!(matches!(
-                control.prepare(2),
+                control.prepare_add(&[1]),
                 Err(CpuHotplugError::Failed(_))
             ));
         }
     }
 
     #[test]
-    fn counts_are_validated_and_events_stay_latched_until_acknowledged() {
+    fn selections_are_validated_before_notifications_change() {
         let (mut device, control, _, interrupts) = fixture();
-        for invalid in [0, 5, u32::MAX] {
+        assert!(matches!(
+            control.prepare_add(&[]),
+            Err(CpuHotplugError::Empty)
+        ));
+        assert!(matches!(
+            control.prepare_add(&[2, 2]),
+            Err(CpuHotplugError::DuplicateProcessor(2))
+        ));
+        assert!(matches!(
+            control.request_remove(&[1, 0]),
+            Err(CpuHotplugError::BootstrapProcessor)
+        ));
+        for invalid in [4, u32::MAX] {
             assert!(matches!(
-                control.prepare(invalid),
-                Err(CpuHotplugError::InvalidCount(4))
+                control.prepare_add(&[2, invalid]),
+                Err(CpuHotplugError::InvalidProcessor(_))
             ));
         }
-        control.publish(4);
+        assert_eq!(control.state().present, [0, 1]);
+        assert_eq!(control.state().desired, [0, 1]);
+        assert!(!*interrupts.0.lock());
+        control.publish_add(&[2, 3]);
         assert!(*interrupts.0.lock());
         write(&mut device, 2, 4, 1);
         assert!(*interrupts.0.lock());
         write(&mut device, 3, 4, 1);
         assert!(!*interrupts.0.lock());
+    }
+
+    #[test]
+    fn sparse_selection_preserves_unselected_processors_and_retries() {
+        let (mut device, control, mut requests, _) = fixture();
+        assert_eq!(control.prepare_add(&[3, 0]).unwrap(), [3]);
+        control.publish_add(&[3, 0]);
+        assert_eq!(control.state().present, [0, 1, 3]);
+        assert_eq!(read(&mut device, 2, 0), 0);
+        assert!(control.prepare_add(&[3]).unwrap().is_empty());
+
+        control.request_remove(&[1, 2]).unwrap();
+        assert_eq!(control.state().desired, [0, 3]);
+        assert_eq!(control.state().pending, [1]);
+        write(&mut device, 1, 8, 1);
+        let (index, epoch) = requests.try_recv().unwrap();
+        control.complete_stop(index, epoch, Ok(()));
+        write(&mut device, 1, 12, 0);
+        assert_eq!(control.state().present, [0, 3]);
+        control.request_remove(&[1]).unwrap();
+        assert!(control.state().pending.is_empty());
+    }
+
+    #[test]
+    fn removal_preserves_an_unacknowledged_insertion_notification() {
+        let (mut device, control, _, interrupt) = fixture();
+        control.publish_add(&[3]);
+        control.request_remove(&[3]).unwrap();
+        assert_eq!(read(&mut device, 3, 4), 3);
+        write(&mut device, 3, 4, 1);
+        assert_eq!(read(&mut device, 3, 4), 2);
+        assert!(*interrupt.0.lock());
+        write(&mut device, 3, 4, 2);
+        assert!(!*interrupt.0.lock());
+        assert_eq!(control.state().pending, [3]);
+    }
+
+    #[test]
+    fn snapshot_is_rejected_without_changing_membership() {
+        let (mut device, control, mut requests, _) = fixture();
+        assert!(matches!(device.save(), Err(SaveError::NotSupported)));
+        control.publish_add(&[3]);
+        control.request_remove(&[1]).unwrap();
+        assert!(matches!(device.save(), Err(SaveError::NotSupported)));
+        write(&mut device, 1, 8, 1);
+        let (index, epoch) = requests.try_recv().unwrap();
+        control.complete_stop(index, epoch, Ok(()));
+        write(&mut device, 1, 12, 0);
+        assert!(matches!(device.save(), Err(SaveError::NotSupported)));
+        assert_eq!(control.state().present, [0, 3]);
+        assert_eq!(control.state().desired, [0, 3]);
+        assert_eq!(read(&mut device, 3, 4), 1);
+        assert_eq!(control.epoch(), epoch);
+        assert_eq!(control.prepare_add(&[1]).unwrap(), [1]);
     }
 }

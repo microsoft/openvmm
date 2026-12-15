@@ -6,6 +6,9 @@
 
 pub mod resolver;
 
+#[cfg(test)]
+mod tests;
+
 use anyhow::Context;
 use futures::StreamExt;
 use guestmem::GuestMemory;
@@ -18,6 +21,7 @@ use task_control::Cancelled;
 use task_control::InspectTaskMut;
 use task_control::StopTask;
 use task_control::TaskControl;
+use virtio::ConfigRevision;
 use virtio::DeviceTraits;
 use virtio::DeviceTraitsSharedMemory;
 use virtio::QueueResources;
@@ -39,6 +43,9 @@ pub struct Device {
     file_len: usize,
     len: usize,
     writable: bool,
+    accepted_features: VirtioDeviceFeatures,
+    #[inspect(hex)]
+    shared_memory_address: Option<u64>,
     #[inspect(mut)]
     worker: TaskControl<PmemWorker, PmemQueue>,
 }
@@ -117,7 +124,21 @@ impl Device {
             file_len,
             len,
             writable,
+            accepted_features: VirtioDeviceFeatures::new(),
+            shared_memory_address: None,
         })
+    }
+
+    fn presented_range(&self) -> PmemConfig {
+        let Some(start) = self.shared_memory_address.filter(|_| {
+            self.accepted_features.device_specific_low() & (1 << VIRTIO_PMEM_F_SHMEM_REGION) == 0
+        }) else {
+            return PmemConfig { start: 0, size: 0 };
+        };
+        PmemConfig {
+            start,
+            size: self.len as u64,
+        }
     }
 }
 
@@ -127,8 +148,15 @@ struct PmemConfig {
     size: u64,
 }
 
-/// The device reports its memory range via the shared memory capability rather
-/// than via device configuration space.
+impl PmemConfig {
+    fn revision(&self) -> ConfigRevision {
+        // The size is fixed. A BAR is aligned, so bit zero distinguishes a
+        // valid range at GPA zero from the all-zero, unmapped configuration.
+        ConfigRevision::new(if self.size == 0 { 0 } else { self.start | 1 })
+    }
+}
+
+/// The driver can discover the memory range via the shared memory capability.
 const VIRTIO_PMEM_F_SHMEM_REGION: u32 = 0;
 
 /// Shared memory region ID used by virtio-pmem for its memory range.
@@ -152,10 +180,28 @@ impl VirtioDevice for Device {
         }
     }
 
-    async fn read_registers_u32(&mut self, _offset: u16) -> u32 {
-        // The PmemConfig type is not used--instead, the memory region is
-        // reported via the shared memory capability.
-        0
+    async fn accept_features(&mut self, features: VirtioDeviceFeatures) -> anyhow::Result<()> {
+        self.accepted_features = features;
+        Ok(())
+    }
+
+    async fn reset(&mut self) {
+        self.accepted_features = VirtioDeviceFeatures::new();
+    }
+
+    fn set_shared_memory_address(&mut self, address: Option<u64>) {
+        self.shared_memory_address = address;
+    }
+
+    fn config_revision(&self) -> ConfigRevision {
+        self.presented_range().revision()
+    }
+
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> ConfigRevision {
+        let range = self.presented_range();
+        let fields = [range.start.to_le_bytes(), range.size.to_le_bytes()];
+        virtio::read_config_bytes(fields.as_flattened(), offset, dst);
+        range.revision()
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}

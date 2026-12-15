@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! CPU slot descriptions and GED notifications for the direct-boot DSDT.
+//! CPU slot descriptions and GED notifications for DSDT and SSDT consumers.
 
 use crate::aml::*;
 use alloc::format;
@@ -21,6 +21,16 @@ pub struct CpuHotplugConfig {
     pub gsi: u32,
 }
 
+/// Builds the CPU namespace for firmware that omits its static processor objects.
+pub fn ssdt(config: &CpuHotplugConfig) -> Vec<u8> {
+    let mut table = crate::ssdt::Ssdt::new();
+    for (index, &apic_id) in config.apic_ids.iter().enumerate() {
+        table.add_object(&processor(config, index as u32, apic_id));
+    }
+    table.add_object(&notification_device(config, config.apic_ids.len() as u32));
+    table.to_bytes()
+}
+
 fn cpu_name(uid: u32) -> Vec<u8> {
     format!("{}{:03}", (b'P' + (uid / 1000) as u8) as char, uid % 1000).into_bytes()
 }
@@ -34,7 +44,9 @@ pub fn processor(config: &CpuHotplugConfig, index: u32, apic_id: u32) -> Device 
     let mat = acpi_spec::madt::MadtX2Apic {
         x2_apic_id: apic_id,
         acpi_processor_uid: uid,
-        flags: acpi_spec::madt::MADT_APIC_ENABLED,
+        flags: acpi_spec::madt::MadtApicFlags::new()
+            .with_enabled(true)
+            .into_bits(),
         ..acpi_spec::madt::MadtX2Apic::new()
     };
     cpu.add_object(&NamedObject::new(b"_MAT", &Buffer(mat.as_bytes())));

@@ -297,10 +297,9 @@ impl DrainAfterRestoreBuilder {
     /// nothing to drain). This checks the atomic counter and is safe to call
     /// from any thread.
     pub fn is_drain_complete(&self) -> bool {
-        match &self.0 {
-            Some(inner) => inner.counter.load(Ordering::Acquire) == 0,
-            None => true,
-        }
+        self.0
+            .as_ref()
+            .is_none_or(|inner| inner.counter.load(Ordering::Acquire) == 0)
     }
 
     /// Returns the drain state appropriate for a newly created IO queue,
@@ -692,7 +691,7 @@ pub enum RequestError {
     TooLarge,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Error, Copy, Clone, PartialEq, Eq)]
 pub struct NvmeError(spec::Status);
 
 impl NvmeError {
@@ -706,8 +705,6 @@ impl From<spec::Status> for NvmeError {
         Self(value)
     }
 }
-
-impl std::error::Error for NvmeError {}
 
 impl std::fmt::Display for NvmeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

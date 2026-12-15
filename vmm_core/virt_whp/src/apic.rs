@@ -20,7 +20,7 @@ use inspect::Inspect;
 use std::sync::atomic::Ordering;
 use virt::VpIndex;
 use virt::io::CpuIo;
-use virt::irqcon::MsiRequest;
+use virt::irqcon::ApicInterrupt;
 use virt::x86::MsrError;
 use virt::x86::vp;
 use virt_support_apic::ApicClient;
@@ -70,16 +70,16 @@ impl WhpPartitionInner {
         }
     }
 
-    pub fn interrupt(&self, vtl: Vtl, request: MsiRequest) -> Result<(), whp::WHvError> {
+    pub fn interrupt(&self, vtl: Vtl, request: ApicInterrupt) -> Result<(), whp::WHvError> {
+        let interrupt = request;
         match &self.vtlp(vtl).lapic {
             LocalApicKind::Emulated(lapic) => {
-                lapic.request_interrupt(request.address, request.data, |vp_index| {
+                lapic.request_apic_interrupt(interrupt, |vp_index| {
                     self.vp(vp_index).unwrap().wake_for_apic(vtl);
                 });
             }
             LocalApicKind::Offloaded => {
-                let (address, data) = request.as_x86();
-                let control = request.hv_x86_interrupt_control();
+                let control = virt::irqcon::hv_interrupt_control(interrupt);
 
                 // WHP interrupt type has the same format as mshv interrupt type.
                 let interrupt_type = whp::abi::WHV_INTERRUPT_TYPE(control.interrupt_type().0);
@@ -98,12 +98,12 @@ impl WhpPartitionInner {
                     interrupt_type,
                     dest_mode,
                     trigger_mode,
-                    address.virt_destination().into(),
-                    data.vector().into(),
+                    interrupt.destination,
+                    interrupt.vector.into(),
                 )?;
                 // Wake up the VTL.
-                if !address.destination_mode_logical() {
-                    if let Some(vp) = self.vp_by_apic_id(address.virt_destination().into()) {
+                if !interrupt.logical {
+                    if let Some(vp) = self.vp_by_apic_id(interrupt.destination) {
                         vp.ensure_vtl_runnable(vtl);
                     }
                 }

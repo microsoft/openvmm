@@ -14,7 +14,7 @@
 cfg_select! {
     guest_arch = "x86_64" => {
         use virt::X86Partition as ArchPartition;
-        use virt::irqcon::MsiRequest;
+        use virt::irqcon::ApicInterrupt;
         use vmcore::line_interrupt::LineSetTarget;
     }
     guest_arch = "aarch64" => {
@@ -53,7 +53,6 @@ use vmcore::save_restore::SaveRestore;
 use vmcore::vpci_msi::MapVpciInterrupt;
 use vmcore::vpci_msi::VpciInterruptMapper;
 use vmm_core::partition_unit::RequestYield;
-use vmm_core::partition_unit::RunCancelled;
 use vmm_core::partition_unit::VmPartition;
 use vmm_core::partition_unit::VpRunner;
 
@@ -80,9 +79,13 @@ pub trait HvlitePartition: Any + Inspect + Send + Sync + RequestYield {
     /// Gets the host-access interface, if the partition requires it.
     fn host_access(&self) -> Option<Arc<dyn virt::PartitionHostAccess>>;
 
-    /// Requests an MSI be delivered to `vtl`.
+    /// Delivers a resolved APIC interrupt to `vtl`.
     #[cfg(guest_arch = "x86_64")]
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest);
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt);
+
+    /// Gets the resolved APIC interrupt target for `vtl`.
+    #[cfg(guest_arch = "x86_64")]
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt>;
 
     /// Gets the [`virt::irqcon::IoApicRouting`] interface.
     #[cfg(guest_arch = "x86_64")]
@@ -98,7 +101,8 @@ pub trait HvlitePartition: Any + Inspect + Send + Sync + RequestYield {
         minimum_vtl: Vtl,
     ) -> Option<Arc<dyn DoorbellRegistration>>;
 
-    /// Gets the [`SignalMsi`] interface for a particular VTL.
+    /// Gets the native Arm [`SignalMsi`] interface for a particular VTL.
+    #[cfg(guest_arch = "aarch64")]
     fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn SignalMsi>>;
 
     /// Gets the irqfd routing interface, if supported.
@@ -232,8 +236,13 @@ where
     }
 
     #[cfg(guest_arch = "x86_64")]
-    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
-        self.request_msi(vtl, request)
+    fn request_apic_interrupt(&self, vtl: Vtl, request: ApicInterrupt) {
+        self.request_apic_interrupt(vtl, request)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        self.as_signal_apic(vtl)
     }
 
     #[cfg(guest_arch = "x86_64")]
@@ -253,6 +262,7 @@ where
         self.doorbell_registration(minimum_vtl)
     }
 
+    #[cfg(guest_arch = "aarch64")]
     fn as_signal_msi(&self, minimum_vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
         self.as_signal_msi(minimum_vtl)
     }
@@ -351,13 +361,9 @@ impl<T: 'static + MapVpciInterrupt + SignalMsi> VpciDevice for T {
     }
 }
 
+#[derive(InspectMut)]
+#[inspect(transparent(mut), bound = "T: InspectMut")]
 struct WrappedVp<'a, T>(&'a mut T);
-
-impl<T: InspectMut> InspectMut for WrappedVp<'_, T> {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        self.0.inspect_mut(req)
-    }
-}
 
 impl<T: Processor> Processor for WrappedVp<'_, T> {
     type StateAccess<'a>
@@ -440,12 +446,6 @@ pub trait HvliteVp {
         runner: &mut VpRunner,
         chipset: &vmm_core::vmotherboard_adapter::AdaptedChipset,
     );
-
-    async fn run(
-        &mut self,
-        runner: VpRunner,
-        chipset: &vmm_core::vmotherboard_adapter::AdaptedChipset,
-    );
 }
 
 #[async_trait(?Send)]
@@ -461,13 +461,5 @@ impl<T: Processor> HvliteVp for T {
                 _ => break,
             }
         }
-    }
-
-    async fn run(
-        &mut self,
-        mut runner: VpRunner,
-        chipset: &vmm_core::vmotherboard_adapter::AdaptedChipset,
-    ) {
-        while let Err(RunCancelled { .. }) = runner.run(&mut WrappedVp(self), chipset).await {}
     }
 }

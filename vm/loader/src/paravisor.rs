@@ -700,7 +700,11 @@ where
 
     // Set CR0
     import_reg(X86Register::Cr0(
-        x86defs::X64_CR0_PG | x86defs::X64_CR0_PE | x86defs::X64_CR0_NE,
+        x86defs::Cr0::new()
+            .with_pg(true)
+            .with_pe(true)
+            .with_ne(true)
+            .into_bits(),
     ))?;
 
     // Set CR3 to point to page table
@@ -708,12 +712,20 @@ where
 
     // Set CR4
     import_reg(X86Register::Cr4(
-        x86defs::X64_CR4_PAE | x86defs::X64_CR4_MCE | x86defs::X64_CR4_OSXSAVE,
+        x86defs::Cr4::new()
+            .with_pae(true)
+            .with_mce(true)
+            .with_osxsave(true)
+            .into_bits(),
     ))?;
 
     // Set EFER to LMA, LME, and NXE for 64 bit mode.
     import_reg(X86Register::Efer(
-        x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME | x86defs::X64_EFER_NXE,
+        x86defs::Efer::new()
+            .with_lma(true)
+            .with_lme(true)
+            .with_nxe(true)
+            .into_bits(),
     ))?;
 
     // Set PAT
@@ -930,7 +942,7 @@ where
 
 /// Create a hypervisor SNP CPUID page with the default values.
 fn create_snp_cpuid_page() -> HV_PSP_CPUID_PAGE {
-    let mut cpuid_page = HV_PSP_CPUID_PAGE::default();
+    let mut cpuid_page = HV_PSP_CPUID_PAGE::new_zeroed();
 
     // TODO SNP: The list used here is based earlier Microsoft projects.
     // 1. ExtendedStateEnumeration should be part of BootPageAcceptance::CpuidExtendedStatePage,

@@ -43,15 +43,17 @@ before their implementation is connected end to end.
 * RemovePcieDevice
 * AddVpciDevice
 * RemoveVpciDevice
-* ResizeProcessors
+* AddProcessors
+* RemoveProcessors
 * GetProcessorState
 * Quit
 
 ## CPU hotplug
 
 Set `ProcessorConfig.maximum_processor_count` when creating a supported VM
-to enable `ResizeProcessors`. Use `GetProcessorState` to track pending
-ejections and errors; neither RPC reports the guest scheduler's online state.
+to enable `AddProcessors` and `RemoveProcessors`, selecting explicit VP indices.
+Use `GetProcessorState` to track pending ejections and errors; these operations
+do not report the guest scheduler's online state.
 See [CPU Hotplug](cpu_hotplug.md) for configuration, guest coordination, and
 completion semantics. Both gRPC and ttrpc use the same operations.
 
@@ -125,7 +127,8 @@ Some API fields reference OS handles by name. For example,
 impersonates for host file access. `DiskBackend.virtual_disk` names a VHD or
 VHDX handle that the client opened with `OpenVirtualDisk` and attached for raw
 access, so OpenVMM accesses the image with the client's rights rather than its
-own.
+own. `VirtioPmem.backend.resource_name` names a pre-opened pmem backing-file
+handle.
 
 Clients register these handles over the same socket using the
 [resource-passing protocol]. Because Windows Unix sockets cannot carry handles,

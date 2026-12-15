@@ -545,12 +545,6 @@ impl<'a> LayoutBuilder<'a> {
     }
 }
 
-impl Default for LayoutBuilder<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn validate_size_alignment(tag: &Arc<str>, size: u64, alignment: u64) -> Result<(), AllocateError> {
     if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
         return Err(AllocateError::InvalidSize {
@@ -981,15 +975,12 @@ mod tests {
             "second vnode placed below first vnode's end: first={first:?} second={second:?}"
         );
 
-        let mut all: Vec<_> = first.iter().chain(second.iter()).copied().collect();
-        let sorted = {
-            let mut s = all.clone();
-            s.sort_by_key(|r| r.start());
-            s
-        };
-        assert_eq!(all, sorted, "flattened RAM list must be sorted");
+        let all: Vec<_> = first.iter().chain(second.iter()).copied().collect();
+        assert!(
+            all.is_sorted_by_key(|r| r.start()),
+            "flattened RAM list must be sorted: {all:?}"
+        );
         // Sanity: no overlaps either.
-        all.sort_by_key(|r| r.start());
         for pair in all.array_windows::<2>() {
             assert!(
                 pair[0].end() <= pair[1].start(),

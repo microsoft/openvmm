@@ -149,10 +149,17 @@ struct UefiWatchdogTimeoutNmi {
 impl WatchdogCallback for UefiWatchdogTimeoutNmi {
     async fn on_timeout(&mut self) {
         crate::livedump::livedump().await;
-        use virt::Partition;
-        self.partition.request_msi(
+        use virt::X86Partition;
+        self.partition.request_apic_interrupt(
             hvdef::Vtl::Vtl0,
-            virt::irqcon::MsiRequest::new_x86(virt::irqcon::DeliveryMode::NMI, 0, false, 0, false),
+            virt::irqcon::ApicInterrupt {
+                delivery_mode: virt::irqcon::DeliveryMode::NMI,
+                destination: 0,
+                logical: false,
+                vector: 0,
+                level_triggered: false,
+                asserted: false,
+            },
         );
         self.watchdog_send.send(());
     }

@@ -96,7 +96,7 @@ impl PortIoIntercept for IpmiKcsDevice {
 
         *value = match io_port {
             IPMI_KCS_DATA_PORT => self.core.read_data(),
-            IPMI_KCS_STATUS_COMMAND_PORT => self.core.read_status(),
+            IPMI_KCS_STATUS_COMMAND_PORT => self.core.read_status().into_bits(),
             _ => return IoResult::Err(IoError::InvalidRegister),
         };
         IoResult::Ok
@@ -128,7 +128,7 @@ impl MmioIntercept for IpmiKcsDevice {
 
         *value = match address {
             IPMI_KCS_MMIO_DATA_ADDRESS_AARCH64 => self.core.read_data(),
-            IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64 => self.core.read_status(),
+            IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64 => self.core.read_status().into_bits(),
             _ => return IoResult::Err(IoError::InvalidRegister),
         };
         IoResult::Ok
@@ -156,7 +156,7 @@ impl InspectMut for IpmiKcsDevice {
     fn inspect_mut(&mut self, req: inspect::Request<'_>) {
         let stats = self.core.stats();
         req.respond()
-            .hex("status", self.core.read_status())
+            .hex("status", self.core.read_status().into_bits())
             .field("sel_records", self.core.sel_len())
             .field(
                 "sel_time_offset_seconds",
@@ -187,10 +187,9 @@ mod tests {
     use crate::KCS_COMMAND_WRITE_END;
     use crate::KCS_COMMAND_WRITE_START;
     use crate::KCS_DATA_READ_NEXT;
-    use crate::KCS_STATE_IDLE;
-    use crate::KCS_STATE_READ;
-    use crate::STATUS_STATE_MASK;
-    use crate::TrustedClock;
+    use crate::KcsState;
+    use crate::KcsStatus;
+    use crate::WallClock;
     use ipmi_protocol::COMMAND_GET_DEVICE_ID;
     use ipmi_protocol::NETFN_APPLICATION;
     use std::sync::Arc;
@@ -207,7 +206,7 @@ mod tests {
         }
     }
 
-    impl TrustedClock for FakeClock {
+    impl WallClock for FakeClock {
         fn unix_seconds(&mut self) -> i64 {
             self.0.load(Ordering::Relaxed)
         }
@@ -249,13 +248,14 @@ mod tests {
         write(device, IPMI_KCS_DATA_PORT, request[request.len() - 1]);
 
         let mut response = Vec::new();
-        while read(device, IPMI_KCS_STATUS_COMMAND_PORT) & STATUS_STATE_MASK == KCS_STATE_READ {
+        while KcsStatus::from(read(device, IPMI_KCS_STATUS_COMMAND_PORT)).state() == KcsState::READ
+        {
             response.push(read(device, IPMI_KCS_DATA_PORT));
             write(device, IPMI_KCS_DATA_PORT, KCS_DATA_READ_NEXT);
         }
         assert_eq!(
-            read(device, IPMI_KCS_STATUS_COMMAND_PORT) & STATUS_STATE_MASK,
-            KCS_STATE_IDLE
+            KcsStatus::from(read(device, IPMI_KCS_STATUS_COMMAND_PORT)).state(),
+            KcsState::IDLE
         );
         assert_eq!(read(device, IPMI_KCS_DATA_PORT), 0);
         response
@@ -390,7 +390,7 @@ mod tests {
             device
                 .mmio_read(IPMI_KCS_MMIO_STATUS_COMMAND_ADDRESS_AARCH64, &mut value)
                 .unwrap();
-            if value[0] & STATUS_STATE_MASK != KCS_STATE_READ {
+            if KcsStatus::from(value[0]).state() != KcsState::READ {
                 break;
             }
             device

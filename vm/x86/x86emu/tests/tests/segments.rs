@@ -19,7 +19,10 @@ use x86emu::Segment;
 #[test]
 fn compatibility_mode_16_bit_decoding() {
     let mut cpu = protected_cpu();
-    cpu.state.efer = x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME;
+    cpu.state.efer = x86defs::Efer::new()
+        .with_lma(true)
+        .with_lme(true)
+        .into_bits();
     cpu.state.segs[Segment::CS as usize]
         .attributes
         .set_default(false);
@@ -54,7 +57,10 @@ fn protected_16_bit_segment_checks() {
         for segment in [Segment::CS, Segment::DS] {
             let mut cpu = protected_cpu();
             if compatibility {
-                cpu.state.efer = x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME;
+                cpu.state.efer = x86defs::Efer::new()
+                    .with_lma(true)
+                    .with_lme(true)
+                    .into_bits();
             }
             cpu.state.segs[Segment::CS as usize]
                 .attributes
@@ -201,7 +207,7 @@ fn stack_limit_fault_is_ss() {
 #[test]
 fn alignment_check_has_zero_error_code() {
     let mut cpu = SingleCellCpu::<u64>::new(0.into());
-    cpu.state.cr0 |= x86defs::X64_CR0_AM;
+    cpu.state.cr0 = x86defs::Cr0::from(cpu.state.cr0).with_am(true).into_bits();
     cpu.state.rflags.set_alignment_check(true);
     cpu.state.segs[Segment::SS as usize]
         .attributes
@@ -235,7 +241,7 @@ fn protected_cpu() -> SingleCellCpu<u64> {
         segs: [seg; 6],
         rip: 0,
         rflags: 0.into(),
-        cr0: x86defs::X64_CR0_PE,
+        cr0: x86defs::Cr0::new().with_pe(true).into_bits(),
         cr4: 0,
         efer: 0,
     };

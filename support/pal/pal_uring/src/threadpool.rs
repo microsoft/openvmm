@@ -111,12 +111,13 @@ impl PoolClient {
             as Box<dyn Send + FnOnce(IdleControl) -> Pin<Box<dyn Future<Output = ()>>>>;
 
         // Spawn a short-lived task to update the idle task.
-        let worker_id = Arc::as_ptr(&self.0.client.worker) as usize; // cast because pointers are not Send
+        // Use the address only, since pointers are not Send.
+        let worker_id = Arc::as_ptr(&self.0.client.worker).addr();
         let task = self.0.spawn("set_idle_task", async move {
             THREADPOOL_WORKER_STATE.with(|state| {
                 state.borrow(|state| {
                     let state = state.unwrap();
-                    assert_eq!(Arc::as_ptr(&state.worker), worker_id as *const _);
+                    assert_eq!(Arc::as_ptr(&state.worker).addr(), worker_id);
                     state.new_idle_task.set(Some(f));
                 })
             })
@@ -514,7 +515,7 @@ enum IoState<T> {
 
 impl<T, Init: Borrow<IoInitiator>> Debug for Io<T, Init> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("Io")
+        f.debug_struct("Io").finish_non_exhaustive()
     }
 }
 

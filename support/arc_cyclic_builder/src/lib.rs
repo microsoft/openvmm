@@ -130,7 +130,7 @@ impl<T> ArcCyclicBuilder<T> {
         // which has the same layout as std's.
         let strong = unsafe {
             let inner = self.init_ptr.as_ptr();
-            ptr::write(ptr::addr_of_mut!((*inner).data), data);
+            ptr::write(&raw mut (*inner).data, data);
 
             // The above write to the data field must be visible to any threads which
             // observe a non-zero strong count. Therefore we need at least "Release" ordering

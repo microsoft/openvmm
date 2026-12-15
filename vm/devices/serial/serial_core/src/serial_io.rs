@@ -18,13 +18,8 @@ use std::task::Poll;
 
 /// An implementation of [`SerialIo`] for a connected serial port wrapping an
 /// implementation of [`AsyncRead`] and [`AsyncWrite`].
-pub struct Connected<T>(T);
-
-impl<T> InspectMut for Connected<T> {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.respond();
-    }
-}
+#[derive(InspectMut)]
+pub struct Connected<T>(#[inspect(skip)] T);
 
 impl<T: AsyncRead + AsyncWrite + Send> Connected<T> {
     /// Returns a new instance wrapping `t`.

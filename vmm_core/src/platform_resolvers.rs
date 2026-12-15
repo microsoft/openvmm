@@ -40,10 +40,10 @@ impl ResolveResource<PowerRequestHandleKind, PlatformResource> for HaltResolver 
 
 /// Platform IO-APIC routing resolver.
 ///
-/// Wraps a `virt::irqcon::IoApicRouting` into a `chipset_resources::ioapic::IoApicRouting`.
+/// Publishes the guest-facing, raw-MSI IO-APIC routing interface.
 pub struct IoApicRoutingResolver<T: ?Sized>(pub Arc<T>);
 
-impl<T: ?Sized + virt::irqcon::IoApicRouting + 'static>
+impl<T: ?Sized + chipset_resources::ioapic::IoApicRouting + 'static>
     ResolveResource<IoApicRoutingHandleKind, PlatformResource> for IoApicRoutingResolver<T>
 {
     type Output = chipset_resources::ioapic::ResolvedIoApicRouting;
@@ -55,7 +55,7 @@ impl<T: ?Sized + virt::irqcon::IoApicRouting + 'static>
         _input: (),
     ) -> Result<Self::Output, Self::Error> {
         Ok(chipset_resources::ioapic::ResolvedIoApicRouting(Box::new(
-            crate::emuplat::ioapic::IoApicRouting(self.0.clone()),
+            crate::emuplat::ioapic::RawIoApicRouting(self.0.clone()),
         )))
     }
 }

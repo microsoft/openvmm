@@ -65,19 +65,10 @@ impl Notify {
 /// A [`Notify`] object that is ready to be polled.
 pub struct PolledNotify(PolledInner);
 
-#[derive(Debug, MeshPayload)]
+#[derive(Debug, Clone, MeshPayload)]
 enum Inner {
     Event(Event),
     SlimEvent(LocalOnly<Arc<SlimEvent>>),
-}
-
-impl Clone for Inner {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Event(event) => Self::Event(event.clone()),
-            Self::SlimEvent(event) => Self::SlimEvent(event.clone()),
-        }
-    }
 }
 
 enum PolledInner {

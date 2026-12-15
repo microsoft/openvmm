@@ -93,12 +93,8 @@ pub enum CommonHeaderResult {
 
 impl PartialEq for CommonHeaderResult {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Handled, Self::Handled) => true,
-            (Self::Unhandled, Self::Unhandled) => true,
-            (Self::Failed(_), Self::Failed(_)) => true, // Consider all failures equal for testing
-            _ => false,
-        }
+        // Consider all failures equal for testing.
+        std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 }
 
@@ -291,19 +287,30 @@ impl<const N: usize> ConfigSpaceCommonHeaderEmulator<N> {
                 Some(bar) => bar,
                 None => continue,
             };
-            // use 64-bit aware BARs
-            assert!(bar_index < N.saturating_sub(1));
+            let is_64_bit = bars.bar32_mask & (1 << bar_index) == 0;
+            assert!(!is_64_bit || bar_index < N.saturating_sub(1));
+            assert!(
+                bar_index == 0
+                    || mapped_memory[bar_index - 1].is_none()
+                    || bar_masks[bar_index - 1] & 4 == 0,
+                "overlapping PCI BARs",
+            );
             // Round up regions to a power of 2, as required by PCI (and
             // inherently required by the BAR representation). Round up to at
             // least one page to avoid various problems in guest OSes.
             const MIN_BAR_SIZE: u64 = 4096;
             let len = std::cmp::max(len.next_power_of_two(), MIN_BAR_SIZE);
+            // A 4 GiB non-prefetchable 32-bit BAR would look like an absent BAR.
+            assert!(
+                is_64_bit || len <= 1 << 31,
+                "32-bit memory BARs must be at most 2 GiB"
+            );
             let mask64 = !(len - 1);
             bar_masks[bar_index] = cfg_space::BarEncodingBits::from_bits(mask64 as u32)
-                .with_type_64_bit(true)
-                .with_prefetchable(true)
+                .with_type_64_bit(is_64_bit)
+                .with_prefetchable(bars.prefetchable_mask & (1 << bar_index) != 0)
                 .into_bits();
-            if bar_index + 1 < N {
+            if is_64_bit {
                 bar_masks[bar_index + 1] = (mask64 >> 32) as u32;
             }
             mapped_memory[bar_index] = Some(mapped);
@@ -712,7 +719,13 @@ impl<const N: usize> ConfigSpaceCommonHeaderEmulator<N> {
 
         let bar_index = self.get_bar_index(offset);
         value.set(if bar_index < N {
-            self.state.base_addresses[bar_index]
+            let mut bar_value = self.state.base_addresses[bar_index];
+            if self.mapped_memory[bar_index].is_some() {
+                const BAR_ATTR_MASK: u32 = 0xF;
+                bar_value =
+                    (bar_value & !BAR_ATTR_MASK) | (self.bar_masks[bar_index] & BAR_ATTR_MASK);
+            }
+            bar_value
         } else {
             0
         });
@@ -996,11 +1009,12 @@ pub enum BarMemoryKind {
 impl std::fmt::Debug for BarMemoryKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Intercept(control) => {
-                write!(f, "Intercept(region_name: {}, ..)", control.region_name())
-            }
-            Self::SharedMem(_) => write!(f, "Mmap(..)"),
-            Self::Dummy => write!(f, "Dummy"),
+            Self::Intercept(control) => f
+                .debug_struct("Intercept")
+                .field("region_name", &control.region_name())
+                .finish_non_exhaustive(),
+            Self::SharedMem(_) => f.debug_tuple("SharedMem").finish_non_exhaustive(),
+            Self::Dummy => f.write_str("Dummy"),
         }
     }
 }
@@ -1034,13 +1048,23 @@ impl BarMemoryKind {
     }
 }
 
+/// Whether a PCI memory BAR permits prefetching and write merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prefetchability {
+    /// Do not permit prefetching or write merging.
+    NonPrefetchable,
+    /// Reads have no side effects and the region tolerates write merging.
+    Prefetchable,
+}
+
 /// Container type that describes a device's available BARs
 // TODO: support more advanced BAR configurations
-// e.g: mixed 32-bit and 64-bit
 // e.g: IO space BARs
 #[derive(Debug)]
 pub struct DeviceBars {
     bars: [Option<(u64, BarMemoryKind)>; 6],
+    bar32_mask: u8,
+    prefetchable_mask: u8,
 }
 
 impl DeviceBars {
@@ -1048,25 +1072,52 @@ impl DeviceBars {
     pub fn new() -> DeviceBars {
         DeviceBars {
             bars: Default::default(),
+            bar32_mask: 0,
+            prefetchable_mask: 0,
         }
     }
 
-    /// Set BAR0
-    pub fn bar0(mut self, len: u64, memory: BarMemoryKind) -> Self {
-        self.bars[0] = Some((len, memory));
+    /// Set a 32-bit memory BAR with the specified prefetchability.
+    ///
+    /// The length is rounded up to a power of two when the configuration space
+    /// is built and must not exceed 2 GiB.
+    pub fn bar32(
+        mut self,
+        index: u8,
+        len: u32,
+        prefetchability: Prefetchability,
+        memory: BarMemoryKind,
+    ) -> Self {
+        self.bars[usize::from(index)] = Some((u64::from(len), memory));
+        self.bar32_mask |= 1 << index;
+        match prefetchability {
+            Prefetchability::NonPrefetchable => self.prefetchable_mask &= !(1 << index),
+            Prefetchability::Prefetchable => self.prefetchable_mask |= 1 << index,
+        }
         self
+    }
+
+    /// Set a 64-bit prefetchable memory BAR.
+    pub fn bar64(mut self, index: u8, len: u64, memory: BarMemoryKind) -> Self {
+        self.bars[usize::from(index)] = Some((len, memory));
+        self.bar32_mask &= !(1 << index);
+        self.prefetchable_mask |= 1 << index;
+        self
+    }
+
+    /// Set BAR0
+    pub fn bar0(self, len: u64, memory: BarMemoryKind) -> Self {
+        self.bar64(0, len, memory)
     }
 
     /// Set BAR2
-    pub fn bar2(mut self, len: u64, memory: BarMemoryKind) -> Self {
-        self.bars[2] = Some((len, memory));
-        self
+    pub fn bar2(self, len: u64, memory: BarMemoryKind) -> Self {
+        self.bar64(2, len, memory)
     }
 
     /// Set BAR4
-    pub fn bar4(mut self, len: u64, memory: BarMemoryKind) -> Self {
-        self.bars[4] = Some((len, memory));
-        self
+    pub fn bar4(self, len: u64, memory: BarMemoryKind) -> Self {
+        self.bar64(4, len, memory)
     }
 }
 
@@ -3082,8 +3133,15 @@ mod tests {
 
     #[test]
     fn test_odd_index_64bit_bar_preserves_attrs_only_on_lower_dword() {
-        let mut bars = DeviceBars::new();
-        bars.bars[1] = Some((4096, BarMemoryKind::Dummy));
+        let bars = DeviceBars::new()
+            .bar32(0, 4096, Prefetchability::Prefetchable, BarMemoryKind::Dummy)
+            .bar32(
+                1,
+                4096,
+                Prefetchability::NonPrefetchable,
+                BarMemoryKind::Dummy,
+            )
+            .bar64(1, 4096, BarMemoryKind::Dummy);
 
         let mut common_emu = ConfigSpaceCommonHeaderEmulatorType0::new(
             HardwareIds {
@@ -3100,6 +3158,15 @@ mod tests {
             vec![],
             bars,
         );
+
+        assert!(matches!(
+            common_emu.write(
+                PciConfigAddress::new(0, 0, 0x10 / 4).unwrap(),
+                ByteEnabledDwordWrite::with_all_bytes_enabled(0xf000_000f),
+            ),
+            CommonHeaderResult::Handled
+        ));
+        assert_eq!(common_emu.base_addresses()[0], 0xf000_0008);
 
         // BAR1 is the lower dword of a 64-bit BAR and should preserve
         // encoding bits (type + prefetchable).
@@ -3121,6 +3188,241 @@ mod tests {
             CommonHeaderResult::Handled
         ));
         assert_eq!(common_emu.base_addresses()[2] & 0xF, 0x5);
+        common_emu.update_mmio_enabled(true);
+        assert_eq!(common_emu.find_bar(0xf000_0000), Some((0, 0)));
+        assert_eq!(common_emu.find_bar(0x89ab_cde5_1234_5fff), Some((1, 4095)));
+    }
+
+    #[test]
+    fn adjacent_32bit_bars_probe_and_map_independently() {
+        let mut emu = ConfigSpaceType0Emulator::new(
+            HardwareIds {
+                vendor_id: 0x1111,
+                device_id: 0x2222,
+                revision_id: 1,
+                prog_if: ProgrammingInterface::NONE,
+                sub_class: Subclass::NONE,
+                base_class: ClassCode::UNCLASSIFIED,
+                type0_sub_vendor_id: 0,
+                type0_sub_system_id: 0,
+            },
+            vec![],
+            vec![],
+            DeviceBars::new()
+                .bar64(4, 0x20000, BarMemoryKind::Dummy)
+                .bar32(
+                    4,
+                    0x20000,
+                    Prefetchability::NonPrefetchable,
+                    BarMemoryKind::Dummy,
+                )
+                .bar32(
+                    5,
+                    0x1000,
+                    Prefetchability::Prefetchable,
+                    BarMemoryKind::Dummy,
+                ),
+        );
+        for (index, base, size, attributes) in [
+            (4u8, 0xf4000000u32, 0x20000u32, 0u32),
+            (5, 0xf5000000, 0x1000, 8),
+        ] {
+            let offset = 0x10 + u16::from(index) * 4;
+            emu.write_u32(0x04, 0);
+            emu.write_u32(offset, u32::MAX);
+            assert_eq!(emu.read_u32(offset), !(size - 1) | attributes);
+            emu.write_u32(offset, base | 0xf);
+            emu.write_u32(0x04, 2);
+            assert_eq!(emu.read_u32(offset), base | attributes);
+            assert_eq!(
+                emu.find_bar(u64::from(base) + u64::from(size) - 1),
+                Some((index, u64::from(size) - 1))
+            );
+        }
+        assert_eq!(emu.find_bar(0xf4000000), Some((4, 0)));
+        assert_eq!(emu.find_bar(0xf4020000), None);
+        assert_eq!(emu.find_bar(0xf5000000), Some((5, 0)));
+        assert_eq!(emu.find_bar(0x1_f4000000), None);
+        assert_eq!(emu.find_bar(0x1_f5000000), None);
+    }
+
+    #[test]
+    fn bar_reads_preserve_attributes_before_writes_and_after_reset() {
+        let mut emu = ConfigSpaceType0Emulator::new(
+            HardwareIds {
+                vendor_id: 0x1111,
+                device_id: 0x2222,
+                revision_id: 1,
+                prog_if: ProgrammingInterface::NONE,
+                sub_class: Subclass::NONE,
+                base_class: ClassCode::UNCLASSIFIED,
+                type0_sub_vendor_id: 0,
+                type0_sub_system_id: 0,
+            },
+            vec![],
+            vec![],
+            DeviceBars::new()
+                .bar32(
+                    0,
+                    4096,
+                    Prefetchability::NonPrefetchable,
+                    BarMemoryKind::Dummy,
+                )
+                .bar32(1, 4096, Prefetchability::Prefetchable, BarMemoryKind::Dummy)
+                .bar64(2, 4096, BarMemoryKind::Dummy),
+        );
+        let assert_reset_bars = |emu: &ConfigSpaceType0Emulator| {
+            for (offset, expected) in [
+                (0x10, 0),
+                (0x14, 8),
+                (0x18, 0xc),
+                (0x1c, 0),
+                (0x20, 0),
+                (0x24, 0),
+            ] {
+                assert_eq!(emu.read_u32(offset), expected);
+            }
+        };
+        assert_reset_bars(&emu);
+        for (offset, expected) in [
+            (0x10, 0xffff_f000),
+            (0x14, 0xffff_f008),
+            (0x18, 0xffff_f00c),
+            (0x1c, u32::MAX),
+            (0x20, 0),
+            (0x24, 0),
+        ] {
+            emu.write_u32(offset, u32::MAX);
+            assert_eq!(emu.read_u32(offset), expected);
+        }
+        emu.reset();
+        assert_reset_bars(&emu);
+        for (offset, value, expected) in [
+            (0x10, 0x1000_000f, 0x1000_0000),
+            (0x14, 0x2000_000f, 0x2000_0008),
+            (0x18, 0x3000_000f, 0x3000_000c),
+            (0x1c, 0x1234_5675, 0x1234_5675),
+        ] {
+            emu.write_u32(offset, value);
+            assert_eq!(emu.read_u32(offset), expected);
+        }
+        emu.reset();
+        assert_reset_bars(&emu);
+    }
+
+    #[test]
+    fn bars_reject_overlap_with_64bit_upper_word() {
+        for prefetchability in [
+            None,
+            Some(Prefetchability::NonPrefetchable),
+            Some(Prefetchability::Prefetchable),
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let bars = DeviceBars::new().bar64(1, 4096, BarMemoryKind::Dummy);
+                    let bars = match prefetchability {
+                        Some(prefetchability) => {
+                            bars.bar32(2, 4096, prefetchability, BarMemoryKind::Dummy)
+                        }
+                        None => bars.bar64(2, 4096, BarMemoryKind::Dummy),
+                    };
+                    ConfigSpaceCommonHeaderEmulatorType0::new(
+                        HardwareIds {
+                            vendor_id: 0x1111,
+                            device_id: 0x2222,
+                            revision_id: 1,
+                            prog_if: ProgrammingInterface::NONE,
+                            sub_class: Subclass::NONE,
+                            base_class: ClassCode::UNCLASSIFIED,
+                            type0_sub_vendor_id: 0,
+                            type0_sub_system_id: 0,
+                        },
+                        vec![],
+                        vec![],
+                        bars,
+                    )
+                })
+                .is_err(),
+                "BAR2 must not overlap BAR1's upper word ({prefetchability:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn bar32_rejects_sizes_that_round_up_to_4gib() {
+        for prefetchability in [
+            Prefetchability::NonPrefetchable,
+            Prefetchability::Prefetchable,
+        ] {
+            for len in [0x8000_0001, u32::MAX] {
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        ConfigSpaceCommonHeaderEmulatorType0::new(
+                            HardwareIds {
+                                vendor_id: 0x1111,
+                                device_id: 0x2222,
+                                revision_id: 1,
+                                prog_if: ProgrammingInterface::NONE,
+                                sub_class: Subclass::NONE,
+                                base_class: ClassCode::UNCLASSIFIED,
+                                type0_sub_vendor_id: 0,
+                                type0_sub_system_id: 0,
+                            },
+                            vec![],
+                            vec![],
+                            DeviceBars::new().bar32(0, len, prefetchability, BarMemoryKind::Dummy),
+                        )
+                    })
+                    .is_err(),
+                    "{len:#x} with {prefetchability:?} must be rejected during construction"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bar32_supports_a_2gib_window() {
+        for (prefetchability, attributes) in [
+            (Prefetchability::NonPrefetchable, 0u32),
+            (Prefetchability::Prefetchable, 8),
+        ] {
+            let mut emu = ConfigSpaceCommonHeaderEmulatorType0::new(
+                HardwareIds {
+                    vendor_id: 0x1111,
+                    device_id: 0x2222,
+                    revision_id: 1,
+                    prog_if: ProgrammingInterface::NONE,
+                    sub_class: Subclass::NONE,
+                    base_class: ClassCode::UNCLASSIFIED,
+                    type0_sub_vendor_id: 0,
+                    type0_sub_system_id: 0,
+                },
+                vec![],
+                vec![],
+                DeviceBars::new().bar32(5, 0x8000_0000, prefetchability, BarMemoryKind::Dummy),
+            );
+            let address = PciConfigAddress::new(0, 0, 0x24 / 4).unwrap();
+            assert!(matches!(
+                emu.write(
+                    address,
+                    ByteEnabledDwordWrite::with_all_bytes_enabled(u32::MAX),
+                ),
+                CommonHeaderResult::Handled
+            ));
+            assert_eq!(emu.base_addresses()[5], 0x8000_0000 | attributes);
+            assert!(matches!(
+                emu.write(
+                    address,
+                    ByteEnabledDwordWrite::with_all_bytes_enabled(0x8000_0000),
+                ),
+                CommonHeaderResult::Handled
+            ));
+            emu.update_mmio_enabled(true);
+            assert_eq!(emu.find_bar(0x7fff_ffff), None);
+            assert_eq!(emu.find_bar(0x8000_0000), Some((5, 0)));
+            assert_eq!(emu.find_bar(0xffff_ffff), Some((5, 0x7fff_ffff)));
+            assert_eq!(emu.find_bar(0x1_0000_0000), None);
+        }
     }
 
     #[test]

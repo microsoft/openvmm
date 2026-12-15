@@ -21,6 +21,7 @@ impl SimpleFlowNode for Node {
         ctx.import::<crate::init_openvmm_magicpath_openhcl_sysroot::Node>();
         ctx.import::<crate::init_openvmm_magicpath_openvmm_deps::Node>();
         ctx.import::<crate::init_openvmm_magicpath_protoc::Node>();
+        ctx.import::<crate::init_openvmm_magicpath_symcrypt_windows::Node>();
         ctx.import::<crate::init_openvmm_magicpath_uefi_mu_msvm::Node>();
         ctx.import::<crate::init_openvmm_magicpath_virtio_win::Node>();
     }
@@ -42,6 +43,11 @@ impl SimpleFlowNode for Node {
                     })
                     .into_side_effect(),
                 );
+            }
+            if matches!(ctx.platform(), FlowPlatform::Windows) {
+                deps.push(ctx.reqv(|done| {
+                    crate::init_openvmm_magicpath_symcrypt_windows::Request { arch, done }
+                }));
             }
             deps.extend([
                 ctx.reqv(|done| crate::init_openvmm_magicpath_uefi_mu_msvm::Request { arch, done }),

@@ -39,7 +39,6 @@ use mshv_ioctls::InterruptRequest;
 use mshv_ioctls::VcpuFd;
 use pal::unix::pthread::Pthread;
 use parking_lot::Mutex;
-use pci_core::msi::SignalMsi;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use virt::Hv1;
@@ -50,7 +49,7 @@ use virt::ProtoPartitionConfig;
 use virt::VpHaltReason;
 use virt::VpIndex;
 use virt::io::CpuIo;
-use virt::irqcon::MsiRequest;
+use virt::irqcon::ApicInterrupt;
 use virt::state::StateElement as _;
 use virt::vp::AccessVpState as _;
 use virt::x86::apic_software_device::ApicSoftwareDevice;
@@ -107,7 +106,7 @@ impl virt::Hypervisor for LinuxMshv {
     }
 
     fn supports_cpu_hotplug(&self) -> bool {
-        true
+        crate::is_partition_scrub_available()
     }
 
     fn new_partition<'a>(
@@ -443,6 +442,7 @@ impl MshvProtoPartition<'_> {
                 self.config.isolation.isolation_type(),
                 true,
             ),
+            clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: xsave_states,
                 supervisor_features: 0,
@@ -485,14 +485,6 @@ impl ProtoPartition for MshvProtoPartition<'_> {
     type ProcessorBinder = MshvProcessorBinder;
     type Error = Error;
 
-    fn enable_cpu_hotplug(&mut self) -> bool {
-        if !matches!(self.isolation, MshvProtoPartitionIsolation::None) {
-            return false;
-        }
-        self.cpu_hotplug = true;
-        true
-    }
-
     fn max_physical_address_size(&self) -> u8 {
         self.max_physical_address_size()
     }
@@ -505,10 +497,16 @@ impl ProtoPartition for MshvProtoPartition<'_> {
         self,
         config: PartitionConfig<'_>,
     ) -> Result<(Self::Partition, Vec<Self::ProcessorBinder>), Self::Error> {
-        validate_guest_memory_locking(
-            self.supports_guest_memory_locking(),
-            config.guest_memory,
-        )?;
+        if config.cpu_hotplug && !crate::is_partition_scrub_available() {
+            return Err(ErrorInner::CpuHotplugRequiresScrub.into());
+        }
+        if config.cpu_hotplug && !matches!(self.isolation, MshvProtoPartitionIsolation::None) {
+            return Err(ErrorInner::InvalidConfiguration(
+                "CPU hotplug requires a non-isolated partition",
+            )
+            .into());
+        }
+        validate_guest_memory_locking(self.supports_guest_memory_locking(), config.guest_memory)?;
         let snp_config = match &self.isolation {
             MshvProtoPartitionIsolation::None => None,
             MshvProtoPartitionIsolation::Snp { config, .. } => config.as_deref(),
@@ -529,7 +527,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             }
         }
         let mut cpuid = config.cpuid.to_vec();
-        if self.cpu_hotplug {
+        if config.cpu_hotplug {
             // Root-scheduler flush hypercalls can wait for retained offline VPs
             // whose host threads have been removed. Linux must use architectural
             // shootdowns to its online CPU mask instead of these recommendations.
@@ -587,7 +585,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             let mut args = mshv_bindings::mshv_root_hvcall {
                 code: hvdef::HypercallCode::HvCallRegisterInterceptResult.0,
                 in_sz: size_of_val(&input) as u16,
-                in_ptr: std::ptr::addr_of!(input) as u64,
+                in_ptr: (&raw const input) as u64,
                 ..Default::default()
             };
             self.vmfd
@@ -622,6 +620,16 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                     self.caps_from_properties()?
                 }
             };
+            caps.clock_frequencies = Some(virt::x86::ClockFrequencies {
+                tsc_hz: self
+                    .vmfd
+                    .get_partition_property(HvPartitionPropertyCode::ProcessorClockFrequency.0)
+                    .map_err(|err| ErrorInner::GetPartitionProperty(err.into()))?,
+                apic_hz: self
+                    .vmfd
+                    .get_partition_property(HvPartitionPropertyCode::ApicFrequency.0)
+                    .map_err(|err| ErrorInner::GetPartitionProperty(err.into()))?,
+            });
             caps.hv1 = self.config.hv_config.is_some();
             caps.hv1_reference_tsc_page = hv1_reference_tsc_page_supported(
                 caps.hv1,
@@ -652,7 +660,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             )),
         };
         let inner = Arc::new(MshvPartitionInner {
-            cpu_hotplug: self.cpu_hotplug,
+            cpu_hotplug: config.cpu_hotplug,
             vmfd: self.vmfd,
             bsp_vcpufd: self.bsp,
             memory: Default::default(),
@@ -740,14 +748,6 @@ impl virt::Partition for MshvPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
-        self.inner.request_msi(request)
-    }
-
-    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        Some(self.inner.clone())
-    }
-
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         Some(Arc::new(crate::irqfd::MshvIrqFd::new(self.inner.clone())))
     }
@@ -768,6 +768,14 @@ impl virt::Partition for MshvPartition {
 }
 
 impl virt::X86Partition for MshvPartition {
+    fn request_apic_interrupt(&self, _vtl: Vtl, request: ApicInterrupt) {
+        self.inner.request_apic_interrupt(request)
+    }
+
+    fn as_signal_apic(&self, _vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        self.inner.clone()
+    }
+
     fn ioapic_routing(&self) -> Arc<dyn virt::irqcon::IoApicRouting> {
         self.inner.clone()
     }
@@ -835,13 +843,13 @@ impl virt::DeviceBuilder for MshvPartition {
 }
 
 impl MshvPartitionInner {
-    fn request_msi(&self, request: MsiRequest) {
-        let (address, data) = request.as_x86();
-        let control = request.hv_x86_interrupt_control();
+    fn request_apic_interrupt(&self, request: ApicInterrupt) {
+        let interrupt = request;
+        let control = virt::irqcon::hv_interrupt_control(interrupt);
         let mshv_req = InterruptRequest {
             interrupt_type: control.interrupt_type().0,
-            apic_id: address.virt_destination().into(),
-            vector: data.vector().into(),
+            apic_id: interrupt.destination.into(),
+            vector: interrupt.vector.into(),
             level_triggered: control.x86_level_triggered(),
             logical_destination_mode: control.x86_logical_destination_mode(),
             long_mode: false,
@@ -849,8 +857,7 @@ impl MshvPartitionInner {
 
         if let Err(err) = self.vmfd.request_virtual_interrupt(&mshv_req) {
             tracelimit::warn_ratelimited!(
-                address = request.address,
-                data = request.data,
+                ?request,
                 error = &err as &dyn std::error::Error,
                 "failed to request msi"
             );
@@ -858,20 +865,20 @@ impl MshvPartitionInner {
     }
 }
 
-impl SignalMsi for MshvPartitionInner {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.request_msi(MsiRequest { address, data });
+impl vmcore::apic::SignalApicInterrupt for MshvPartitionInner {
+    fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+        self.request_apic_interrupt(request);
     }
 }
 
 impl virt::irqcon::IoApicRouting for MshvPartitionInner {
-    fn set_irq_route(&self, irq: u8, request: Option<MsiRequest>) {
+    fn set_irq_route(&self, irq: u8, request: Option<ApicInterrupt>) {
         self.irq_routes.set_irq_route(irq, request)
     }
 
     fn assert_irq(&self, irq: u8) {
         self.irq_routes
-            .assert_irq(irq, |request| self.request_msi(request))
+            .assert_irq(irq, |request| self.request_apic_interrupt(request))
     }
 }
 
@@ -937,14 +944,32 @@ impl virt::BindProcessor for MshvProcessorBinder {
         };
 
         if this.partition.cpu_hotplug && !self.vpindex.is_bsp() {
-            // Unbound APs can miss VM reset when partition scrub is unavailable.
-            // Reset all state on admission, before copying
-            // the BSP's counter while partition time is frozen.
+            // Eject/re-add does not scrub the partition. Initialize the retained
+            // AP before copying the BSP's counter while partition time is frozen.
             assert!(*this.partition.time_frozen.lock());
+            if this.partition.caps.nested_virt {
+                let mut nested = [HvRegisterAssoc::from((
+                    HvX64RegisterName::NestedGuestState,
+                    0u64,
+                ))];
+                vcpufd
+                    .get_hvdef_regs(&mut nested)
+                    .map_err(ErrorInner::Register)?;
+                let state = nested[0].value.as_u64();
+                if state != 0 {
+                    return Err(ErrorInner::NestedProcessorActive(state).into());
+                }
+            }
             this.reset_apic()?;
-            (&mut this)
-                .reset_all(&inner.vp_info)
-                .map_err(|error| ErrorInner::ResetState(Box::new(error)))?;
+            if this.partition.caps.nested_virt {
+                // The guest must leave VMX/SVM during cooperative offlining.
+                // Re-admission uses INIT; whole-VM reset still uses scrub.
+                virt::x86::vp::x86_init(&mut &mut this, &inner.vp_info)?;
+            } else {
+                (&mut this)
+                    .reset_all(&inner.vp_info)
+                    .map_err(|error| ErrorInner::ResetState(Box::new(error)))?;
+            }
             let mut tsc = [HvRegisterAssoc::from((HvX64RegisterName::Tsc, 0u64))];
             this.partition
                 .bsp_vcpufd

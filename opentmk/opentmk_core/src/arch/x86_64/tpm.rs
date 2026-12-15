@@ -6,6 +6,7 @@
 #![expect(dead_code)]
 
 use crate::devices::tpm::TpmDevice;
+use core::ops::Range;
 
 const TPM_DEVICE_MMIO_REGION_BASE_ADDRESS: u64 = 0xfed40000;
 const TPM_DEVICE_MMIO_REGION_SIZE: u64 = 0x70;
@@ -38,6 +39,32 @@ impl<'a> Tpm<'a> {
             command_buffer: None,
             response_buffer: None,
         }
+    }
+
+    /// Gets the command buffer's physical address range from the control area.
+    pub fn get_command_buffer_range() -> Range<u64> {
+        Self::get_buffer_range(0x58, 0x5c)
+    }
+
+    /// Gets the response buffer's physical address range from the control area.
+    pub fn get_response_buffer_range() -> Range<u64> {
+        Self::get_buffer_range(0x64, 0x68)
+    }
+
+    fn get_buffer_range(size_offset: u64, address_offset: u64) -> Range<u64> {
+        let read_register = |offset| {
+            // SAFETY: the offsets identify valid TPM control-area MMIO registers.
+            unsafe {
+                core::ptr::read_volatile(
+                    (TPM_DEVICE_MMIO_REGION_BASE_ADDRESS + offset) as *const u32,
+                )
+            }
+        };
+        let size = u64::from(read_register(size_offset));
+        // The command address is not aligned for a 64-bit read.
+        let start = u64::from(read_register(address_offset))
+            | (u64::from(read_register(address_offset + 4)) << 32);
+        start..start + size
     }
 
     fn get_control_port(command: u32) -> u32 {
@@ -122,6 +149,27 @@ impl<'a> TpmDevice<'a> for Tpm<'a> {
 
     fn copy_from_response_buffer(&self, buffer: &mut [u8]) {
         assert!(buffer.len() <= 4096);
-        buffer.copy_from_slice(self.response_buffer.as_ref().unwrap());
+        buffer.copy_from_slice(&self.response_buffer.as_ref().unwrap()[..buffer.len()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    #[test]
+    fn copies_response_prefix_from_device_buffer() {
+        for size in [4096, 8192] {
+            let mut response_buffer = vec![0x5a; size];
+            response_buffer[..4096].fill(0xa5);
+            let mut tpm = Tpm::new();
+            tpm.set_response_buffer(&mut response_buffer);
+
+            let mut response = [0; 4096];
+            tpm.copy_from_response_buffer(&mut response);
+
+            assert_eq!(response, [0xa5; 4096]);
+        }
     }
 }

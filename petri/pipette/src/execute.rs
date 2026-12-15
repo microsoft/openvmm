@@ -112,7 +112,7 @@ pub fn handle_execute(
         }
     } else {
         if let Some(stdin_pipe) = request.stdin.take() {
-            let (read_end, write_end) = pal::pipe_pair()?;
+            let (read_end, write_end) = std::io::pipe()?;
             command.stdin(Stdio::from(read_end));
             let write_end = PolledPipe::new(driver, write_end)?;
             driver
@@ -124,7 +124,7 @@ pub fn handle_execute(
 
         if request.combine_stderr {
             if let Some(stdout_pipe) = request.stdout.take() {
-                let (read_end, write_end) = pal::pipe_pair()?;
+                let (read_end, write_end) = std::io::pipe()?;
                 command.stdout(Stdio::from(write_end.try_clone()?));
                 command.stderr(Stdio::from(write_end));
                 let read_end = PolledPipe::new(driver, read_end)?;
@@ -137,7 +137,7 @@ pub fn handle_execute(
             }
         } else {
             if let Some(stdout_pipe) = request.stdout.take() {
-                let (read_end, write_end) = pal::pipe_pair()?;
+                let (read_end, write_end) = std::io::pipe()?;
                 command.stdout(Stdio::from(write_end));
                 let read_end = PolledPipe::new(driver, read_end)?;
                 driver
@@ -147,7 +147,7 @@ pub fn handle_execute(
                 command.stdout(Stdio::null());
             }
             if let Some(stderr_pipe) = request.stderr.take() {
-                let (read_end, write_end) = pal::pipe_pair()?;
+                let (read_end, write_end) = std::io::pipe()?;
                 command.stderr(Stdio::from(write_end));
                 let read_end = PolledPipe::new(driver, read_end)?;
                 driver

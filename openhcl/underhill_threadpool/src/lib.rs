@@ -543,7 +543,7 @@ struct AffinityNotifier(Box<dyn FnOnce(bool) + Send>);
 
 impl std::fmt::Debug for AffinityNotifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("AffinityNotifier")
+        f.debug_tuple("AffinityNotifier").finish_non_exhaustive()
     }
 }
 

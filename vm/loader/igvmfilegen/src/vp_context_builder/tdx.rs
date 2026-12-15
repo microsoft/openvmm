@@ -11,7 +11,7 @@ use loader::importer::SegmentRegister;
 use loader::importer::X86Register;
 use loader_defs::shim::TdxTrampolineContext;
 use std::mem::offset_of;
-use x86defs::X64_EFER_LME;
+use x86defs::Efer;
 use x86defs::X86X_MSR_DEFAULT_PAT;
 use zerocopy::IntoBytes;
 
@@ -75,7 +75,7 @@ impl VpContextBuilder for TdxHardwareContext {
                 // TDX guests are not permitted to set EFER explicitly.  Verify
                 // that the requested EFER value is compatible with the
                 // architecturally imposed value.
-                if efer & X64_EFER_LME == 0 {
+                if !Efer::from(efer).lme() {
                     panic!("EFER LME must be set for tdx")
                 }
             }

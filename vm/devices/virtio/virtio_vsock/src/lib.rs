@@ -134,18 +134,12 @@ impl VirtioDevice for VirtioVsockDevice {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-        // Device config: guest_cid is a 64-bit LE value.
+    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
         let config = VsockConfig {
             guest_cid: self.guest_cid.to_le(),
         };
-        let bytes = config.as_bytes();
-        let offset = offset as usize;
-        if offset + 4 <= bytes.len() {
-            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-        } else {
-            0
-        }
+        virtio::read_config_bytes(config.as_bytes(), offset, dst);
+        virtio::ConfigRevision::FIXED
     }
 
     async fn write_registers_u32(&mut self, offset: u16, val: u32) {
@@ -571,7 +565,8 @@ impl LockedIoSlice<'_> {
     }
 }
 
-impl<'a> LockedRange<'a> for LockedIoSlice<'a> {
+// SAFETY: the private slices are used only while their owning lock guard is held.
+unsafe impl<'a> LockedRange<'a> for LockedIoSlice<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
         // SAFETY: Treating AtomicU8 as u8 for vectored IO. The lifetime annotations ensure the
         // sub_range lives long enough for the IoSlice.
@@ -590,7 +585,8 @@ impl LockedIoSliceMut<'_> {
     }
 }
 
-impl<'a> LockedRange<'a> for LockedIoSliceMut<'a> {
+// SAFETY: the private slices are used only while their owning lock guard is held.
+unsafe impl<'a> LockedRange<'a> for LockedIoSliceMut<'a> {
     fn push_sub_range(&mut self, sub_range: &'a [std::sync::atomic::AtomicU8]) {
         // SAFETY: Treating AtomicU8 as mut u8 for vectored IO. The lifetime annotations ensure the
         // sub_range lives long enough for the IoSliceMut. Treating the memory as mutable should be

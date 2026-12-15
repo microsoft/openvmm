@@ -340,8 +340,7 @@ pub fn vtl2_memory_info(igvm_file: &IgvmFile) -> Result<MemoryRange, Error> {
     for header in igvm_file.directives().iter().filter(|header| {
         header
             .compatibility_mask()
-            .map(|header_mask| header_mask & mask == mask)
-            .unwrap_or(true)
+            .is_none_or(|header_mask| header_mask & mask == mask)
     }) {
         if let IgvmDirectiveHeader::RequiredMemory {
             gpa,

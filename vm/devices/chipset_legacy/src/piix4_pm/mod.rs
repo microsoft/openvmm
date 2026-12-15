@@ -57,12 +57,6 @@ struct Piix4PmRt {
     pio_static_status: Box<dyn ControlPortIoIntercept>,
 }
 
-impl std::fmt::Debug for Piix4PmRt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Piix4PmRt").finish()
-    }
-}
-
 #[derive(Debug, Inspect)]
 struct Piix4PmState {
     power_status: u8,

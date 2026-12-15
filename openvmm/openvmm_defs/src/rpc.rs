@@ -11,7 +11,6 @@ use mesh::error::RemoteError;
 use mesh::payload::message::ProtobufMessage;
 use mesh::rpc::FailableRpc;
 use mesh::rpc::Rpc;
-use std::fmt;
 use std::fs::File;
 use vm_resource::Resource;
 use vm_resource::kind::PciDeviceHandleKind;
@@ -42,6 +41,8 @@ pub enum VmRpc {
     AddPcieDevice(FailableRpc<(String, Resource<PciDeviceHandleKind>), ()>),
     /// Hot-remove a PCIe device from a named port at runtime.
     RemovePcieDevice(FailableRpc<String, ()>),
+    /// Request orderly ACPI ejection and wait for host cleanup.
+    EjectPcieDevice(FailableRpc<(String, std::time::Duration), ()>),
     /// Hot-add a VPCI device to VTL0 at runtime with the supplied instance ID.
     AddVpciDevice(FailableRpc<(Guid, Resource<PciDeviceHandleKind>), ()>),
     /// Hot-remove a dynamically added VPCI device by instance ID.
@@ -53,8 +54,10 @@ pub enum VmRpc {
     /// handle to write to (typically a temporary file that gets renamed
     /// into place on success).
     DumpState(FailableRpc<File, ()>),
-    /// Change the requested count; guest ejection may remain pending.
-    ResizeProcessors(FailableRpc<u32, ProcessorState>),
+    /// Admit the specified processor identities.
+    AddProcessors(FailableRpc<Vec<u32>, ProcessorState>),
+    /// Request removal of the specified processors; guest ejection may remain pending.
+    RemoveProcessors(FailableRpc<Vec<u32>, ProcessorState>),
     /// Query guest presence and pending host/guest removal completion.
     GetProcessorState(FailableRpc<(), ProcessorState>),
 }
@@ -73,43 +76,13 @@ impl From<anyhow::Error> for PulseSaveRestoreError {
     }
 }
 
-impl fmt::Debug for VmRpc {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            VmRpc::ResizeProcessors(_) => "ResizeProcessors",
-            VmRpc::GetProcessorState(_) => "GetProcessorState",
-            VmRpc::Reset(_) => "Reset",
-            VmRpc::Save(_) => "Save",
-            VmRpc::Resume(_) => "Resume",
-            VmRpc::Pause(_) => "Pause",
-            VmRpc::ClearHalt(_) => "ClearHalt",
-            VmRpc::Nmi(_) => "Nmi",
-            VmRpc::AddVmbusDevice(_) => "AddVmbusDevice",
-            VmRpc::ConnectHvsock(_) => "ConnectHvsock",
-            VmRpc::AddHvsockListener(_) => "AddHvsockListener",
-            VmRpc::RemoveHvsockListener(_) => "RemoveHvsockListener",
-            VmRpc::PulseSaveRestore(_) => "PulseSaveRestore",
-            VmRpc::StartReloadIgvm(_) => "StartReloadIgvm",
-            VmRpc::CompleteReloadIgvm(_) => "CompleteReloadIgvm",
-            VmRpc::ReadMemory(_) => "ReadMemory",
-            VmRpc::WriteMemory(_) => "WriteMemory",
-            VmRpc::UpdateCliParams(_) => "UpdateCliParams",
-            VmRpc::AddPcieDevice(_) => "AddPcieDevice",
-            VmRpc::RemovePcieDevice(_) => "RemovePcieDevice",
-            VmRpc::AddVpciDevice(_) => "AddVpciDevice",
-            VmRpc::RemoveVpciDevice(_) => "RemoveVpciDevice",
-            VmRpc::DumpState(_) => "DumpState",
-        };
-        f.pad(s)
-    }
-}
-
 /// VMM CPU presence and outstanding ejections, independent of guest online state.
 #[derive(Debug, MeshPayload)]
 pub struct ProcessorState {
     pub maximum: u32,
-    pub requested: u32,
+    pub requested: Vec<u32>,
     pub present: Vec<u32>,
     pub pending_removal: Vec<u32>,
     pub error: Option<String>,
+    pub errors: Vec<(u32, String)>,
 }

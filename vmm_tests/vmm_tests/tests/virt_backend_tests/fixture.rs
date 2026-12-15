@@ -63,6 +63,7 @@ impl Fixture {
             nested_virt: false,
         })?;
         let (partition, binders) = proto.build(virt::PartitionConfig {
+            cpu_hotplug: false,
             mem_layout: &self.memory_layout,
             guest_memory: &self.memory,
             cpuid: &[],

@@ -294,15 +294,12 @@ impl PetriVmConfigOpenVmm {
     ) -> anyhow::Result<(WorkerHost, i32)> {
         // Copy the child's stderr to this process's, since internally this is
         // wrapped by the test harness.
-        let (stderr_read, stderr_write) = pal::pipe_pair()?;
+        let (stderr_read, stderr_write) = std::io::pipe()?;
+        let stderr_read = PolledPipe::new(&resources.driver, stderr_read)
+            .context("failed to create polled pipe")?;
         let task = resources.driver.spawn(
             "serial log",
-            crate::log_task(
-                log_file,
-                PolledPipe::new(&resources.driver, stderr_read)
-                    .context("failed to create polled pipe")?,
-                "openvmm stderr",
-            ),
+            crate::log_task(log_file, stderr_read, "openvmm stderr"),
         );
         resources.log_stream_tasks.push(task);
 
@@ -311,11 +308,25 @@ impl PetriVmConfigOpenVmm {
             .launch_host(
                 ProcessConfig::new("vmm")
                     .process_name(&resources.openvmm_path)
-                    .stderr(Some(stderr_write))
+                    .stderr(Some(pipe_to_file(stderr_write)))
                     .env(vmm_env),
                 openvmm_defs::entrypoint::MeshHostParams { runner },
             )
             .await?;
         Ok((host, pid))
     }
+}
+
+/// Converts an owned pipe end into a [`std::fs::File`], for APIs such as
+/// [`ProcessConfig::stderr`] that require one.
+#[cfg(unix)]
+fn pipe_to_file(pipe: impl Into<std::os::unix::io::OwnedFd>) -> std::fs::File {
+    std::fs::File::from(pipe.into())
+}
+
+/// Converts an owned pipe end into a [`std::fs::File`], for APIs such as
+/// [`ProcessConfig::stderr`] that require one.
+#[cfg(windows)]
+fn pipe_to_file(pipe: impl Into<std::os::windows::io::OwnedHandle>) -> std::fs::File {
+    std::fs::File::from(pipe.into())
 }

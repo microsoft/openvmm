@@ -2623,8 +2623,39 @@ async fn accept_pipette(
         .context("timed out connecting to pipette")?
 }
 
+/// Builds a direct-boot `CreateVm` request with the devices in `config`.
+#[cfg_attr(target_os = "macos", expect(dead_code))]
+fn create_vm_request(
+    kernel_path: &ResolvedArtifact,
+    initrd_path: &Path,
+    kernel_cmdline: String,
+    config: vmservice::VmConfig,
+) -> vmservice::CreateVmRequest {
+    vmservice::CreateVmRequest {
+        config: Some(vmservice::VmConfig {
+            memory_config: Some(vmservice::MemoryConfig {
+                memory_mb: 256,
+                ..Default::default()
+            }),
+            processor_config: Some(vmservice::ProcessorConfig {
+                processor_count: 1,
+                ..Default::default()
+            }),
+            boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
+                vmservice::DirectBoot {
+                    kernel_path: kernel_path.get().to_string_lossy().into_owned(),
+                    initrd_path: initrd_path.to_string_lossy().into_owned(),
+                    kernel_cmdline,
+                },
+            )),
+            ..config
+        }),
+        log_id: String::new(),
+    }
+}
+
 /// Waits up to 20 seconds for the guest block device `/dev/{name}`.
-#[cfg(windows)]
+#[cfg_attr(target_os = "macos", expect(dead_code))]
 async fn wait_for_block_device(
     agent: &pipette_client::PipetteClient,
     name: &str,
@@ -2654,8 +2685,15 @@ async fn launch_openvmm(
     socket_path: &Path,
     pidfile_path: &Path,
 ) -> anyhow::Result<(TestChild, mesh_rpc::Client, Task<anyhow::Result<()>>)> {
-    let (child, stderr_task) =
-        launch_openvmm_server(driver, params, openvmm, socket_path, pidfile_path, "ttrpc").await?;
+    let (child, stderr_task) = launch_openvmm_server(
+        driver,
+        log_source,
+        openvmm,
+        socket_path,
+        pidfile_path,
+        "ttrpc",
+    )
+    .await?;
     let client = mesh_rpc::Client::new(
         driver,
         mesh_rpc::client::UnixDialier::new(driver.clone(), socket_path.to_path_buf()),
@@ -2665,7 +2703,7 @@ async fn launch_openvmm(
 
 async fn launch_openvmm_server(
     driver: &DefaultDriver,
-    params: &petri::PetriTestParams<'_>,
+    log_source: &petri::PetriLogSource,
     openvmm: &ResolvedArtifact,
     socket_path: &Path,
     pidfile_path: &Path,
@@ -2673,8 +2711,8 @@ async fn launch_openvmm_server(
 ) -> anyhow::Result<(TestChild, Task<anyhow::Result<()>>)> {
     tracing::info!(socket_path = %socket_path.display(), transport, "launching OpenVMM");
 
-    let (stderr_read, stderr_write) = pal::pipe_pair()?;
-    let (stdout_read, stdout_write) = pal::pipe_pair()?;
+    let (stderr_read, stderr_write) = std::io::pipe()?;
+    let (stdout_read, stdout_write) = std::io::pipe()?;
     let child = std::process::Command::new(openvmm)
         .arg("--rpc")
         .arg(format!(
@@ -2842,11 +2880,15 @@ async fn validate_smbios(agent: &pipette_client::PipetteClient) -> anyhow::Resul
 
 /// Builds a virtio-pmem device backed by the host file at `path`.
 fn file_pmem(path: &Path) -> vmservice::virtio_device::Kind {
+    pmem(vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
+        path: path.to_string_lossy().into(),
+    }))
+}
+
+fn pmem(backend: vmservice::pmem_backend::Kind) -> vmservice::virtio_device::Kind {
     vmservice::virtio_device::Kind::Pmem(vmservice::VirtioPmem {
         backend: Some(vmservice::PmemBackend {
-            kind: Some(vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
-                path: path.to_string_lossy().into(),
-            })),
+            kind: Some(backend),
         }),
         read_only: false,
     })

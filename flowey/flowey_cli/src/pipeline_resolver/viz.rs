@@ -364,11 +364,9 @@ pub fn viz_flow_dot(
 
     impl std::fmt::Debug for VizNode {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            if self.0.1.is_none() {
+            let Some(entry) = &self.0.1 else {
                 return write!(f, "{:?} - ???", self.0.0);
-            }
-
-            let entry = &self.0.1.as_ref().unwrap();
+            };
 
             write!(
                 f,

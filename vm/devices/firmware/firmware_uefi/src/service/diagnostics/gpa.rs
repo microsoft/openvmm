@@ -26,7 +26,8 @@ pub enum GpaError {
 ///
 /// This consolidates validation logic that was previously split between
 /// multiple locations in the codebase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Inspect)]
+#[inspect(transparent(with = "|x| x.get()"))]
 pub struct Gpa(NonZeroU32);
 
 impl Gpa {
@@ -54,12 +55,6 @@ impl Gpa {
     /// Get the raw u32 value as u64 for use with guest memory operations
     pub fn as_u64(self) -> u64 {
         self.0.get() as u64
-    }
-}
-
-impl Inspect for Gpa {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        self.get().inspect(req);
     }
 }
 

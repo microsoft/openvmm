@@ -32,6 +32,7 @@ use vm_topology::memory::MemoryLayout;
 use vm_topology::memory::MemoryRangeWithNode;
 
 const PAGE_SIZE: u64 = 4096;
+pub(super) const ACPI_HOTPLUG_MMIO_SIZE_PER_SLOT: u64 = PAGE_SIZE;
 const TWO_MB: u64 = 2 * 1024 * 1024;
 const GB: u64 = 1024 * 1024 * 1024;
 
@@ -72,6 +73,8 @@ pub(super) struct ResolvedMemoryLayout {
     /// 4 KiB, indexed from the start of the region. `EMPTY` when no
     /// virtio-mmio devices are configured.
     pub virtio_mmio_region: MemoryRange,
+    /// MMIO page for the ACPI PCIe event device, if configured.
+    pub pcie_hotplug_mmio: Option<MemoryRange>,
     /// Resolved chipset MMIO ranges.
     pub chipset_mmio: ChipsetMmioRanges,
     /// Resolved VTL2 framebuffer GPA base. `None` when VTL2 graphics is not
@@ -127,6 +130,8 @@ pub(super) struct MemoryLayoutInput<'a> {
     /// Number of virtio-mmio device slots to allocate in 32-bit MMIO space.
     /// A single contiguous region of `count * 4 KiB` is allocated.
     pub virtio_mmio_count: usize,
+    /// Number of ACPI managed PCIe root ports, each with a dedicated MMIO page.
+    pub acpi_hotplug_port_count: u32,
     /// Place PCIe ECAM below 4 GiB for x86 guests that cannot use high ECAM.
     pub pcie_ecam_below_4gb: bool,
     /// Optional IGVM VTL2 private-memory request. This is allocated after all
@@ -362,6 +367,17 @@ pub(super) fn resolve_memory_layout(
         }
     }
 
+    let mut pcie_hotplug_mmio = MemoryRange::EMPTY;
+    if input.acpi_hotplug_port_count != 0 {
+        builder.request(
+            "acpi-pcie-hotplug",
+            &mut pcie_hotplug_mmio,
+            ACPI_HOTPLUG_MMIO_SIZE_PER_SLOT * u64::from(input.acpi_hotplug_port_count),
+            PAGE_SIZE,
+            Placement::Mmio32,
+        );
+    }
+
     // RAM request order is part of the NUMA compatibility contract: the first
     // request maps to vnode 0, the second to vnode 1, and so on. Memory-less
     // nodes (size 0) are skipped so the layout allocator never sees a
@@ -539,6 +555,7 @@ pub(super) fn resolve_memory_layout(
         memory_layout,
         pcie_root_complex_ranges,
         virtio_mmio_region,
+        pcie_hotplug_mmio: (input.acpi_hotplug_port_count != 0).then_some(pcie_hotplug_mmio),
         chipset_mmio: ChipsetMmioRanges {
             low: chipset_low_mmio,
             high: chipset_high_mmio,
@@ -636,6 +653,7 @@ mod tests {
             layout: DEFAULT_LAYOUT,
             pcie_root_complexes: &[],
             virtio_mmio_count: 0,
+            acpi_hotplug_port_count: 0,
             pcie_ecam_below_4gb: false,
             vtl2_layout,
             ram_start_address: 0,
@@ -960,6 +978,35 @@ mod tests {
         let result = resolve_memory_layout(config).unwrap();
 
         assert!(result.virtio_mmio_region.is_empty());
+    }
+
+    #[test]
+    fn pcie_hotplug_mmio_is_reserved_below_4gb() {
+        let mut config = input(&[4 * GB], None);
+        config.virtio_mmio_count = 1;
+        assert!(
+            resolve_memory_layout(config)
+                .unwrap()
+                .pcie_hotplug_mmio
+                .is_none()
+        );
+        let mut config = input(&[4 * GB], None);
+        config.virtio_mmio_count = 1;
+        config.acpi_hotplug_port_count = 2;
+        let result = resolve_memory_layout(config).unwrap();
+        let range = result.pcie_hotplug_mmio.unwrap();
+
+        assert_eq!(range.len(), 2 * PAGE_SIZE);
+        assert!(range.end() <= 4 * GB);
+        assert!(!range.overlaps(&result.chipset_mmio.low));
+        assert!(!range.overlaps(&result.virtio_mmio_region));
+        assert!(
+            result
+                .memory_layout
+                .ram()
+                .iter()
+                .all(|ram| !range.overlaps(&ram.range))
+        );
     }
 
     #[test]

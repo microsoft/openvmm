@@ -32,6 +32,7 @@ use gdma_defs::bnic::ManaQueryStatisticsResponse;
 use gdma_defs::bnic::ManaQueryVportCfgReq;
 use gdma_defs::bnic::ManaQueryVportCfgResp;
 use gdma_defs::bnic::ManaSetVportSerialNo;
+use gdma_defs::bnic::ManaStatisticsFlags;
 use user_driver::DeviceBacking;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
@@ -210,7 +211,7 @@ impl<'a, T: DeviceBacking> BnicDriver<'a, T> {
 
     pub async fn query_stats(
         &mut self,
-        requested_statistics: u64,
+        requested_statistics: ManaStatisticsFlags,
     ) -> anyhow::Result<ManaQueryStatisticsResponse> {
         let resp: ManaQueryStatisticsResponse = self
             .gdma

@@ -5,7 +5,6 @@
 //! with per-AP page tables, concurrently with the main kernel.
 
 use super::CommandErrorWriter;
-use super::VSM_CAPABILITIES;
 use super::VTL_RETURN_OFFSET;
 use super::VpGlobals;
 use super::addr_space;
@@ -13,9 +12,9 @@ use super::get_hv_vp_register;
 use super::hypercall;
 use super::log;
 use super::set_hv_vp_register;
+use super::vsm_capabilities;
 use core::fmt::Write;
 use core::mem::size_of;
-use core::ptr::addr_of;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::Ordering::Acquire;
 use core::sync::atomic::Ordering::Relaxed;
@@ -59,9 +58,8 @@ pub unsafe fn ap_entry() -> ! {
     let globals = unsafe { &mut *addr_space::globals() };
 
     // Set fs base to point to the CPU context, for use in `run_vp`.
-    //
-    // SAFETY: just getting the address.
-    let fs_base = unsafe { addr_of!((*addr_space::command_page()).cpu_context) as u64 };
+    let fs_base =
+        addr_space::command_page() as u64 + core::mem::offset_of!(CommandPage, cpu_context) as u64;
     // SAFETY: no safety requirements.
     unsafe { write_msr(x86defs::X64_MSR_FS_BASE, fs_base) };
 
@@ -287,6 +285,8 @@ fn run_vp_once(command_page: &mut CommandPage) -> Result<bool, ()> {
             cpu_context.gps[CpuContextX64::RCX],
         ];
     }
+    let vtl_return =
+        (&raw const HYPERCALL_PAGE) as usize + VTL_RETURN_OFFSET.load(Relaxed) as usize;
     // Dispatch the VP.
     //
     // SAFETY: no safety requirements for this hypercall.
@@ -307,7 +307,7 @@ fn run_vp_once(command_page: &mut CommandPage) -> Result<bool, ()> {
             "pop rbx",
             "pop rbp",
             "fxsave fs:[0x80]",
-            in("rax") addr_of!(HYPERCALL_PAGE) as usize + *addr_of!(VTL_RETURN_OFFSET) as usize,
+            in("rax") vtl_return,
             lateout("rax") cpu_context.gps[CpuContextX64::RAX],
             inout("rcx") 0u64 => cpu_context.gps[CpuContextX64::RCX], // normal return
             inout("rdx") cpu_context.gps[CpuContextX64::RDX],
@@ -329,9 +329,8 @@ fn run_vp_once(command_page: &mut CommandPage) -> Result<bool, ()> {
         HvVtlEntryReason::INTERRUPT => Ok(false),
         HvVtlEntryReason::INTERCEPT => {
             // SAFETY: the assist page is not concurrently modified.
-            let intercept_message =
-                unsafe { &*addr_of!((*addr_space::assist_page()).intercept_message) };
-            command_page.intercept_message = *intercept_message;
+            command_page.intercept_message =
+                unsafe { (*addr_space::assist_page()).intercept_message };
             Ok(true)
         }
         entry_reason => {
@@ -387,7 +386,7 @@ fn set_debug_register(name: HvX64RegisterName, value: u64) -> bool {
             HvX64RegisterName::Dr1 => core::arch::asm!("mov dr1, {}", in(reg) value),
             HvX64RegisterName::Dr2 => core::arch::asm!("mov dr2, {}", in(reg) value),
             HvX64RegisterName::Dr3 => core::arch::asm!("mov dr3, {}", in(reg) value),
-            HvX64RegisterName::Dr6 if (&raw const VSM_CAPABILITIES).read().dr6_shared() => {
+            HvX64RegisterName::Dr6 if vsm_capabilities().dr6_shared() => {
                 core::arch::asm!("mov dr6, {}", in(reg) value)
             }
             _ => return false,
@@ -406,7 +405,7 @@ fn get_debug_register(name: HvX64RegisterName) -> Option<u64> {
             HvX64RegisterName::Dr1 => core::arch::asm!("mov {}, dr1", lateout(reg) v),
             HvX64RegisterName::Dr2 => core::arch::asm!("mov {}, dr2", lateout(reg) v),
             HvX64RegisterName::Dr3 => core::arch::asm!("mov {}, dr3", lateout(reg) v),
-            HvX64RegisterName::Dr6 if (&raw const VSM_CAPABILITIES).read().dr6_shared() => {
+            HvX64RegisterName::Dr6 if vsm_capabilities().dr6_shared() => {
                 core::arch::asm!("mov {}, dr6", lateout(reg) v)
             }
             _ => return None,

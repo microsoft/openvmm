@@ -347,6 +347,7 @@ async fn pcie_device_numa_affinity(
                         name: "rp0".to_string(),
                         devfn: None,
                         hotplug: false,
+                        acpi_hotplug: false,
                         acs_capabilities_supported: None,
                         cxl: false,
                         pasid: false,

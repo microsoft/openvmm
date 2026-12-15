@@ -65,7 +65,7 @@ impl std::fmt::Debug for UnderhillLocalClock {
         f.debug_struct("UnderhillLocalClock")
             .field("host_time", host_time)
             .field("offset_from_host_time", offset_from_host_time)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

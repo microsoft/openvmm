@@ -912,26 +912,6 @@ impl virt::Partition for KvmPartition {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, _request: virt::irqcon::MsiRequest) {
-        tracelimit::warn_ratelimited!("msis not supported");
-    }
-
-    fn as_signal_msi(&self, _minimum_vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
-        match &self.inner.gic_msi {
-            GicMsiController::Its(its) => Some(Arc::new(GicItsSignalMsi {
-                kvm: self.inner.clone(),
-                translater_addr: its.its_base + GITS_TRANSLATER_OFFSET,
-            })),
-            GicMsiController::V2m(v2m) => {
-                let irqcon = self.inner.clone() as Arc<dyn virt::irqcon::ControlGic>;
-                Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
-                    v2m, irqcon,
-                )))
-            }
-            GicMsiController::None => None,
-        }
-    }
-
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
         if matches!(self.inner.gic_msi, GicMsiController::None) {
             return None;
@@ -1001,6 +981,22 @@ impl virt::irqcon::ControlGic for KvmPartitionInner {
 }
 
 impl virt::Aarch64Partition for KvmPartition {
+    fn as_signal_msi(&self, _minimum_vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
+        match &self.inner.gic_msi {
+            GicMsiController::Its(its) => Some(Arc::new(GicItsSignalMsi {
+                kvm: self.inner.clone(),
+                translater_addr: its.its_base + GITS_TRANSLATER_OFFSET,
+            })),
+            GicMsiController::V2m(v2m) => {
+                let irqcon = self.inner.clone() as Arc<dyn virt::irqcon::ControlGic>;
+                Some(Arc::new(virt::aarch64::gic_v2m::GicV2mSignalMsi::new(
+                    v2m, irqcon,
+                )))
+            }
+            GicMsiController::None => None,
+        }
+    }
+
     fn control_gic(&self, vtl: Vtl) -> Arc<dyn virt::irqcon::ControlGic> {
         assert!(vtl == Vtl::Vtl0);
         self.inner.clone()

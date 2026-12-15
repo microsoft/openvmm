@@ -164,7 +164,8 @@ pub struct Options {
     pub processors: u32,
     /// maximum processor identities for runtime allocation
     ///
-    /// Requires KVM/MSHV, x86 Linux direct boot, and --no-vmbus.
+    /// Requires a supported x86 KVM/MSHV Linux guest. UEFI and VMBus need
+    /// compatible firmware and guest support; see the CPU Hotplug guide.
     #[clap(long, value_name = "COUNT")]
     pub max_processors: Option<u32>,
 
@@ -585,7 +586,7 @@ options:
     #[clap(long = "virtio-blk")]
     pub virtio_blk: Vec<DiskCli>,
 
-    /// Default request queues per native virtio-blk disk (1-256).
+    /// Default request queues and dedicated workers per native virtio-blk disk (1-256).
     #[clap(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=256))]
     pub virtio_blk_queues: u16,
 

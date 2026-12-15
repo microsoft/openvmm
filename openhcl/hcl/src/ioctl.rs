@@ -2092,10 +2092,11 @@ impl Hcl {
         // SAFETY: The run page is guaranteed to be mapped and valid.
         // While the exit message might not be filled in yet we're only computing its address.
         let intercept_message = unsafe {
-            &*sidecar.as_ref().map_or(
-                std::ptr::addr_of!((*vp.run.as_ptr()).exit_message).cast(),
-                |s| s.intercept_message().cast(),
-            )
+            &*sidecar
+                .as_ref()
+                .map_or((&raw const (*vp.run.as_ptr()).exit_message).cast(), |s| {
+                    s.intercept_message().cast()
+                })
         };
 
         Ok(ProcessorRunner {

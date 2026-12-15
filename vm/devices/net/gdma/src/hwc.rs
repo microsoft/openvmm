@@ -23,6 +23,7 @@ use gdma_defs::GdmaDisableQueueReq;
 use gdma_defs::GdmaGenerateResetEventReq;
 use gdma_defs::GdmaGenerateTestEventReq;
 use gdma_defs::GdmaListDevicesResp;
+use gdma_defs::GdmaPfCapFlags1;
 use gdma_defs::GdmaQueryMaxResourcesResp;
 use gdma_defs::GdmaQueueType;
 use gdma_defs::GdmaRegisterDeviceResp;
@@ -371,7 +372,7 @@ impl HwControl {
                     os_ver_minor = req.os_ver_minor,
                     os_ver_build = req.os_ver_build,
                     os_ver_platform = req.os_ver_platform,
-                    cap_flags1 = format_args!("{:#x}", req.gd_drv_cap_flags1),
+                    cap_flags1 = format_args!("{:#x}", req.gd_drv_cap_flags1.into_bits()),
                     protocol_ver_min = req.protocol_ver_min,
                     protocol_ver_max = req.protocol_ver_max,
                     "vf driver version",
@@ -379,7 +380,7 @@ impl HwControl {
 
                 let resp = GdmaVerifyVerResp {
                     gdma_protocol_ver: req.protocol_ver_min,
-                    pf_cap_flags1: 0,
+                    pf_cap_flags1: GdmaPfCapFlags1::new(),
                     pf_cap_flags2: 0,
                     pf_cap_flags3: 0,
                     pf_cap_flags4: 0,

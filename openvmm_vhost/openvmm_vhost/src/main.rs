@@ -42,6 +42,7 @@ mod linux {
     use pal_async::DefaultPool;
     use std::path::PathBuf;
     use vhost_user_backend::VhostUserDeviceServer;
+    use virtio::VirtioDeviceControl;
     use virtio::resolve::VirtioResolveInput;
     use virtio_resources::blk::VirtioBlkHandle;
     use vm_resource::Resource;
@@ -112,17 +113,19 @@ mod linux {
                         options: Default::default(),
                     };
 
+                    let control = VirtioDeviceControl::new();
                     let resolved = resolver
                         .resolve(
                             Resource::new(virtio_handle),
                             VirtioResolveInput {
                                 driver_source: &driver_source,
+                                control: &control,
                             },
                         )
                         .await
                         .context("failed to resolve virtio-blk device")?;
 
-                    VhostUserDeviceServer::new(resolved.0)
+                    VhostUserDeviceServer::new(resolved.0, control)?
                 }
             };
 

@@ -14,6 +14,7 @@ use inspect::Inspect;
 
 /// CFMWS window restrictions bitfield.
 #[bitfield(u16)]
+#[derive(PartialEq, Eq)]
 pub struct CfmwsWindowRestrictions {
     /// Bit 0: Device Coherent (HDM-D / HDM-DB when BI is set).
     pub device_coherent: bool,
@@ -91,14 +92,6 @@ impl core::ops::BitOrAssign for CfmwsWindowRestrictions {
         *self = Self(self.bits() | rhs.bits());
     }
 }
-
-impl PartialEq for CfmwsWindowRestrictions {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl Eq for CfmwsWindowRestrictions {}
 
 /// CFMWS Interleave Ways (IW) encoding values.
 pub struct InterleaveWays;

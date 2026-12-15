@@ -100,7 +100,7 @@ impl HvCall {
     #[cfg(target_arch = "x86_64")]
     pub fn hypercall_page(&mut self) -> u64 {
         self.init_if_needed();
-        core::ptr::addr_of!(minimal_rt::arch::hypercall::HYPERCALL_PAGE) as u64
+        (&raw const minimal_rt::arch::hypercall::HYPERCALL_PAGE) as u64
     }
 
     #[cfg(target_arch = "x86_64")]

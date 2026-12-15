@@ -14,6 +14,7 @@ use petri_artifacts_vmm_test::artifacts::virtio_win::VIRTIO_WINDOWS_DRIVERS;
 use pipette_client::PipetteClient;
 use std::fmt;
 use std::time::Duration;
+use vm_resource::IntoResource;
 use vmm_test_macros::openvmm_test;
 use vmm_test_macros::vmm_test_with;
 
@@ -413,6 +414,173 @@ async fn pcie_hotplug(
         timer.sleep(Duration::from_millis(500)).await;
     }
     assert!(removed, "expected endpoint to disappear after hot-remove");
+
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
+#[vmm_test_with(
+    openvmm,
+    configs(
+        linux_direct_x64,
+        linux_direct_aarch64,
+        uefi_x64(vhd(ubuntu_2404_server_x64)),
+        uefi_aarch64(vhd(ubuntu_2404_server_aarch64)),
+    )
+)]
+async fn pcie_acpi_eject(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    use disk_backend_resources::LayeredDiskHandle;
+    use disk_backend_resources::layer::RamDiskLayerHandle;
+    use virtio_resources::VirtioPciDeviceHandle;
+    use virtio_resources::blk::VirtioBlkHandle;
+
+    const PORT: &str = "s0rc0rp0";
+    const PEER_PORT: &str = "s0rc0rp1";
+    const PEER_SERIAL: &str = "acpi_eject_peer";
+    let os_flavor = config.os_flavor();
+    let (mut vm, agent) = config
+        .modify_backend(|b| {
+            b.with_pcie_root_topology(1, 1, 2)
+                .with_pcie_acpi_hotplug_port(PORT)
+                .with_pcie_acpi_hotplug_port(PEER_PORT)
+        })
+        .run()
+        .await?;
+    let sh = agent.unix_shell();
+    let kernel_config = cmd!(
+        sh,
+        "sh -c 'if test -r /proc/config.gz; then zcat /proc/config.gz; else cat /boot/config-$(uname -r); fi'"
+    )
+    .read()
+    .await
+    .context("reading guest kernel config")?;
+    if !kernel_config
+        .lines()
+        .any(|line| line == "CONFIG_HOTPLUG_PCI_ACPI=y")
+    {
+        tracing::warn!("skipping ACPI PCI eject: guest kernel lacks CONFIG_HOTPLUG_PCI_ACPI=y");
+        agent.power_off().await?;
+        vm.wait_for_clean_teardown().await?;
+        return Ok(());
+    }
+
+    let root_port_count = |devices: &[ParsedPciDevice]| {
+        devices
+            .iter()
+            .filter(|d| d.vendor_id == 0x1414 && d.device_id == 0xc030 && d.class_code == 0x060400)
+            .count()
+    };
+    let initial = parse_guest_pci_devices(os_flavor, &agent).await?;
+    assert_eq!(root_port_count(&initial), 2);
+
+    let endpoint = |serial: &str| {
+        let disk = LayeredDiskHandle::single_layer(RamDiskLayerHandle {
+            len: Some(8 * 1024 * 1024),
+            sector_size: None,
+        })
+        .into_resource();
+        VirtioPciDeviceHandle(
+            VirtioBlkHandle {
+                disk,
+                read_only: false,
+                serial: Some(serial.into()),
+                options: Default::default(),
+            }
+            .into_resource(),
+        )
+        .into_resource()
+    };
+
+    let wait_for_disk = async |serial: &str| {
+        let script = r#"
+for path in /sys/block/vd*/serial; do
+    [ -r "$path" ] || continue
+    [ "$(cat "$path")" = "$1" ] || continue
+    disk=${path%/serial}
+    disk=/dev/${disk##*/}
+    if [ -b "$disk" ]; then
+        printf '%s\n' "$disk"
+        break
+    fi
+done
+"#;
+        let mut timer = PolledTimer::new(&driver);
+        for _ in 0..60 {
+            let disk = cmd!(sh, "sh -c {script} sh {serial}").read().await?;
+            // The block device node can appear before the disk accepts I/O.
+            if !disk.is_empty()
+                && cmd!(sh, "dd if={disk} of=/dev/null bs=512 count=1 iflag=direct")
+                    .run()
+                    .await
+                    .is_ok()
+            {
+                return Ok(disk);
+            }
+            timer.sleep(Duration::from_millis(250)).await;
+        }
+        anyhow::bail!("virtio-blk disk '{serial}' did not become ready after ACPI Bus Check")
+    };
+    let write_marker = async |disk: &str, marker: &str| {
+        cmd!(
+            sh,
+            "sh -c 'printf \"%s\" \"$1\" | dd of=\"$2\" bs=512 count=1 oflag=direct conv=sync,fsync' sh {marker} {disk}"
+        )
+        .run()
+        .await
+    };
+    let read_marker = async |disk: &str, marker: &str| -> anyhow::Result<()> {
+        let len = marker.len().to_string();
+        let read = cmd!(
+            sh,
+            "sh -c 'dd if=\"$2\" bs=512 count=1 iflag=direct | head -c \"$1\"' sh {len} {disk}"
+        )
+        .read()
+        .await?;
+        assert_eq!(read, marker);
+        Ok(())
+    };
+
+    vm.add_pcie_device(PEER_PORT.into(), endpoint(PEER_SERIAL))
+        .await?;
+    let peer = wait_for_disk(PEER_SERIAL).await?;
+    write_marker(&peer, PEER_SERIAL).await?;
+    for marker in ["acpi_eject_first", "acpi_eject_second"] {
+        vm.add_pcie_device(PORT.into(), endpoint(marker)).await?;
+        let disk = wait_for_disk(marker).await?;
+        assert_ne!(disk, peer);
+        let attached = parse_guest_pci_devices(os_flavor, &agent).await?;
+        assert_eq!(attached.len(), initial.len() + 2);
+        write_marker(&disk, marker).await?;
+        read_marker(&disk, marker).await?;
+        let error = vm.remove_pcie_device(PORT.into()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("use orderly eject"));
+        cmd!(sh, "test -b {disk}").run().await?;
+
+        vm.backend()
+            .eject_pcie_device(PORT.into(), Duration::from_secs(15))
+            .await?;
+        cmd!(sh, "test ! -e {disk}").run().await?;
+        let remaining = parse_guest_pci_devices(os_flavor, &agent).await?;
+        assert_eq!(remaining.len(), initial.len() + 1);
+        assert_eq!(root_port_count(&remaining), 2);
+        read_marker(&peer, PEER_SERIAL).await?;
+    }
+
+    let error = vm.remove_pcie_device(PEER_PORT.into()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("use orderly eject"));
+    vm.backend()
+        .eject_pcie_device(PEER_PORT.into(), Duration::from_secs(15))
+        .await?;
+    cmd!(sh, "test ! -e {peer}").run().await?;
+    let remaining = parse_guest_pci_devices(os_flavor, &agent).await?;
+    assert_eq!(remaining.len(), initial.len());
+    assert_eq!(root_port_count(&remaining), 2);
+    tracing::info!("completed ACPI eject cycles with two independent ports");
 
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;

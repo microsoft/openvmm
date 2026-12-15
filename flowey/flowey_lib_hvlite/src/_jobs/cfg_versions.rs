@@ -26,13 +26,13 @@ pub const GH_CLI: &str = "2.52.0";
 pub const MDBOOK: &str = "0.4.40";
 pub const MDBOOK_ADMONISH: &str = "1.18.0";
 pub const MDBOOK_MERMAID: &str = "0.14.0";
-pub const MU_MSVM: &str = "26.0.56";
+pub const MU_MSVM: &str = "26.0.62";
 pub const NEXTEST: &str = "0.9.133";
 pub const NODEJS: &str = "24.x";
 // None disables hcl-dev builds and tests; Some(version) enables them.
 pub const OPENHCL_KERNEL_DEV_VERSION: Option<&str> = None;
-pub const OPENHCL_KERNEL_STABLE_VERSION: &str = "6.18.37.7";
-pub const OPENVMM_DEPS: &str = "0.3.0-185";
+pub const OPENHCL_KERNEL_STABLE_VERSION: &str = "6.18.64.2";
+pub const OPENVMM_DEPS: &str = "0.3.0-198";
 pub const PROTOC: &str = "27.1";
 
 flowey_request! {
@@ -71,6 +71,7 @@ impl FlowNode for Node {
         ctx.import::<crate::resolve_openvmm_test_linux_kernel::Node>();
         ctx.import::<crate::resolve_mshv_boot_artifacts::Node>();
         ctx.import::<crate::resolve_openvmm_test_virtio_win::Node>();
+        ctx.import::<crate::init_openvmm_magicpath_symcrypt_windows::Node>();
         ctx.import::<crate::download_uefi_mu_msvm::Node>();
         ctx.import::<crate::cfg_rustup_version::Node>();
         ctx.import::<flowey_lib_common::download_azcopy::Node>();
@@ -260,6 +261,9 @@ impl FlowNode for Node {
         ctx.config(crate::resolve_openvmm_qemu::Config {
             version: Some(OPENVMM_DEPS.into()),
             ..Default::default()
+        });
+        ctx.config(crate::init_openvmm_magicpath_symcrypt_windows::Config {
+            version: Some(OPENVMM_DEPS.into()),
         });
         if !has_local_uefi {
             ctx.config(crate::download_uefi_mu_msvm::Config {

@@ -153,8 +153,8 @@ pub struct ParsedAuthVar<'a> {
 /// included as well, which provides more context.
 ///
 /// Notably, **this result types cannot be propagated via the `?` operator!**
-#[derive(Debug)]
-pub struct NvramResult<T>(pub T, pub EfiStatus, pub Option<NvramError>);
+#[derive(Debug, Error)]
+pub struct NvramResult<T>(pub T, pub EfiStatus, #[source] pub Option<NvramError>);
 
 impl<T> NvramResult<T> {
     pub fn is_success(&self) -> bool {
@@ -168,17 +168,6 @@ impl<T> std::fmt::Display for NvramResult<T> {
             Some(_) => write!(f, "{:?} (with error context)", self.1),
             None => write!(f, "{:?}", self.1),
         }
-    }
-}
-
-impl<T> std::error::Error for NvramResult<T>
-where
-    T: std::fmt::Debug,
-{
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.2
-            .as_ref()
-            .map(|s| s as &(dyn std::error::Error + 'static))
     }
 }
 

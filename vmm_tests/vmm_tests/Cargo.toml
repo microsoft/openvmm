@@ -50,6 +50,8 @@ vfio_assigned_device_resources.workspace = true
 virtio_resources.workspace = true
 vm_resource.workspace = true
 disk_vhd1.workspace = true
+disklayer_vhdx.workspace = true
+vhdx.workspace = true
 
 guid = { workspace = true, features = ["getrandom"] }
 hvs_file.workspace = true
@@ -89,7 +91,7 @@ x86defs.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 h2.workspace = true
 http.workspace = true
-prost.workspace = true
+kvm.workspace = true
 tokio.workspace = true
 virt_kvm.workspace = true
 virt_mshv.workspace = true

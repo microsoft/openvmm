@@ -15,6 +15,7 @@ guestmem.workspace = true
 vmcore.workspace = true
 memory_range.workspace = true
 
+bitfield-struct.workspace = true
 inspect = { workspace = true, features = ["std"] }
 open_enum.workspace = true
 pal_async.workspace = true

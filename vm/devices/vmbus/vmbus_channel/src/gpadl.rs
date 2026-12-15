@@ -19,7 +19,7 @@ struct Teardown(TeardownFn);
 
 impl std::fmt::Debug for Teardown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad("Teardown")
+        f.debug_tuple("Teardown").finish_non_exhaustive()
     }
 }
 

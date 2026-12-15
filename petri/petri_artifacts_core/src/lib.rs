@@ -427,7 +427,7 @@ enum ArtifactResolverInner<'a> {
 
 /// A type-erased handle to a particular Artifact, with no information as to
 /// what exactly the artifact is.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Eq)]
 pub struct ErasedArtifactHandle {
     artifact_id_str: &'static str,
     filename: &'static str,
@@ -447,8 +447,6 @@ impl PartialEq<ErasedArtifactHandle> for ErasedArtifactHandle {
         self.artifact_id_str == other.artifact_id_str
     }
 }
-
-impl Eq for ErasedArtifactHandle {}
 
 impl PartialOrd for ErasedArtifactHandle {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -500,12 +498,10 @@ impl std::fmt::Debug for ErasedArtifactHandle {
         // generate an artifact_id_str based on the artifact's crate + module
         // path. To avoid collisions, the mod is named `TYPE_NAME__ty`, but to
         // make it easier to parse output, we strip the `__ty`.
-        write!(
-            f,
-            "{}",
+        f.pad(
             self.artifact_id_str
                 .strip_suffix("__ty")
-                .unwrap_or(self.artifact_id_str)
+                .unwrap_or(self.artifact_id_str),
         )
     }
 }

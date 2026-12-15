@@ -10,6 +10,7 @@ rust-version.workspace = true
 hvdef.workspace = true
 save_restore_derive.workspace = true
 vm_resource.workspace = true
+x86defs.workspace = true
 
 inspect = { workspace = true, features = ["defer", "std"] }
 loan_cell.workspace = true

@@ -132,7 +132,7 @@ unsafe impl Sync for EpollIoUring {}
 
 impl std::fmt::Debug for EpollIoUring {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EpollIoUring").finish()
+        f.debug_struct("EpollIoUring").finish_non_exhaustive()
     }
 }
 

@@ -15,7 +15,6 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 
 use anyhow::Context;
-use pal::pipe_pair;
 
 /// Name of the RPC server executable.
 pub const RPC_SERVER_EXE: &str = "test_igvm_agent_rpc_server.exe";
@@ -88,7 +87,7 @@ impl Drop for RpcServerGuard {
 /// If the server exits immediately (e.g., endpoint already in use), this returns Ok(())
 /// with a guard that will observe the exited process.
 pub fn start_rpc_server(rpc_server_path: &Path) -> anyhow::Result<RpcServerGuard> {
-    let (stderr_read, stderr_write) = pipe_pair()?;
+    let (stderr_read, stderr_write) = std::io::pipe()?;
 
     let mut child = Command::new(rpc_server_path)
         .stdin(Stdio::null())

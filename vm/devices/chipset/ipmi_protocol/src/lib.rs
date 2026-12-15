@@ -9,8 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+use bitfield_struct::bitfield;
 use core::mem::offset_of;
 use core::mem::size_of;
+use open_enum::open_enum;
 use static_assertions::const_assert_eq;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
@@ -48,32 +50,49 @@ pub const CLEAR_SEL_INITIATE_ERASE: u8 = 0xaa;
 /// Clear SEL status indicating that the erase is complete.
 pub const CLEAR_SEL_ERASE_COMPLETE: u8 = 0x01;
 
-/// KCS output-buffer-full status bit.
-pub const STATUS_OBF: u8 = 0x01;
+/// KCS status register.
+#[bitfield(u8)]
+#[derive(PartialEq, Eq)]
+pub struct KcsStatus {
+    /// Output buffer full.
+    pub obf: bool,
+    /// Input buffer full.
+    pub ibf: bool,
+    /// System management software attention.
+    pub sms_atn: bool,
+    /// Command/data: set when the last write was to the command register.
+    pub cd: bool,
+    /// OEM-defined bits.
+    #[bits(2)]
+    pub oem: u8,
+    /// KCS interface state.
+    #[bits(2)]
+    pub state: KcsState,
+}
 
-/// KCS input-buffer-full status bit.
-pub const STATUS_IBF: u8 = 0x02;
+open_enum! {
+    /// KCS interface state, as reported in [`KcsStatus::state`].
+    pub enum KcsState: u8 {
+        /// Idle state.
+        IDLE = 0,
+        /// Read state.
+        READ = 1,
+        /// Write state.
+        WRITE = 2,
+        /// Error state.
+        ERROR = 3,
+    }
+}
 
-/// KCS system-management-software-attention status bit.
-pub const STATUS_SMS_ATN: u8 = 0x04;
+impl KcsState {
+    const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
 
-/// KCS command/data status bit.
-pub const STATUS_CD: u8 = 0x08;
-
-/// KCS state field mask.
-pub const STATUS_STATE_MASK: u8 = 0xc0;
-
-/// KCS idle state.
-pub const KCS_STATE_IDLE: u8 = 0x00;
-
-/// KCS read state.
-pub const KCS_STATE_READ: u8 = 0x40;
-
-/// KCS write state.
-pub const KCS_STATE_WRITE: u8 = 0x80;
-
-/// KCS error state.
-pub const KCS_STATE_ERROR: u8 = 0xc0;
+    const fn into_bits(self) -> u8 {
+        self.0
+    }
+}
 
 /// KCS Get Status/Abort command.
 pub const KCS_COMMAND_GET_STATUS_ABORT: u8 = 0x60;
@@ -86,6 +105,12 @@ pub const KCS_COMMAND_WRITE_END: u8 = 0x62;
 
 /// KCS Read Next control byte.
 pub const KCS_DATA_READ_NEXT: u8 = 0x68;
+
+/// KCS interface status code: transaction aborted by Get Status/Abort.
+pub const KCS_STATUS_ABORTED_BY_COMMAND: u8 = 0x01;
+
+/// KCS interface status code: unrecognized KCS control code.
+pub const KCS_STATUS_ILLEGAL_CONTROL_CODE: u8 = 0x02;
 
 /// IPMI application network function.
 pub const NETFN_APPLICATION: u8 = 0x06;

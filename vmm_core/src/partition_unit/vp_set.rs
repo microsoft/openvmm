@@ -772,6 +772,7 @@ pub struct VpSet {
     vps: Vec<Vp>,
     #[inspect(skip)]
     started: bool,
+    /// Boot templates survive reset/restore; a firmware reload replaces them.
     #[inspect(skip)]
     initial_regs: [Option<Arc<InitialRegs>>; NUM_VTLS],
 }
@@ -904,6 +905,20 @@ impl VpSet {
             !self.started && count > 0 && count as usize <= self.vps.len(),
             "invalid boot processor count"
         );
+        // MSHV AP initialization samples the frozen BSP clock. Bind it first,
+        // then start the remaining boot processors in parallel.
+        self.vps[0].bind().await?;
+        let results = self
+            .vps
+            .iter_mut()
+            .take(count as usize)
+            .skip(1)
+            .map(Vp::bind)
+            .collect::<JoinAll<_>>()
+            .await;
+        for result in results {
+            result?;
+        }
         for index in 0..self.vps.len() {
             self.set_admitted(VpIndex::new(index as u32), index < count as usize)
                 .await?;
@@ -958,7 +973,6 @@ impl VpSet {
     /// Resets per-VP state on all VPs concurrently.
     pub async fn reset(&mut self) -> anyhow::Result<()> {
         assert!(!self.started);
-        self.initial_regs = Default::default();
         self.vps
             .iter()
             .enumerate()
@@ -1137,13 +1151,22 @@ impl VpSet {
             .await;
     }
 
+    pub fn initial_regs(&self, vtl: Vtl) -> Option<&Arc<InitialRegs>> {
+        self.initial_regs[vtl as usize].as_ref()
+    }
+
+    /// Retains the boot template without modifying imported processor state.
+    pub fn remember_initial_regs(&mut self, vtl: Vtl, initial_regs: Arc<InitialRegs>) {
+        self.initial_regs[vtl as usize] = Some(initial_regs);
+    }
+
     pub async fn set_initial_regs(
         &mut self,
         vtl: Vtl,
         initial_regs: Arc<InitialRegs>,
         to_set: RegistersToSet,
     ) -> Result<(), RegisterSetError> {
-        self.initial_regs[vtl as usize] = Some(initial_regs.clone());
+        self.remember_initial_regs(vtl, initial_regs.clone());
         self.vps
             .iter()
             .filter(|vp| vp.bound())
@@ -1725,8 +1748,8 @@ mod vp_state {
 
     #[cfg(guest_arch = "x86_64")]
     fn bits(regs: &virt::x86::vp::Registers) -> u32 {
-        if regs.cr0 & x86defs::X64_CR0_PE != 0 {
-            if regs.efer & x86defs::X64_EFER_LMA != 0 {
+        if x86defs::Cr0::from(regs.cr0).pe() {
+            if x86defs::Efer::from(regs.efer).lma() {
                 64
             } else {
                 32
@@ -1840,17 +1863,8 @@ impl<T: virt::Partition> RequestYield for T {
 /// Blocks on a future, where the future may run a VP (and so the associated
 /// waker needs to ask the VP to yield).
 pub fn block_on_vp<F: Future>(partition: Arc<dyn RequestYield>, vp: VpIndex, fut: F) -> F::Output {
-    try_block_on_vp(partition, vp, fut).expect("VP executor initialization failed")
-}
-
-/// Fallible executor setup for runtime processor thread creation.
-pub fn try_block_on_vp<F: Future>(
-    partition: Arc<dyn RequestYield>,
-    vp: VpIndex,
-    fut: F,
-) -> std::io::Result<F::Output> {
     let mut fut = pin!(fut);
-    pal_async::local::try_block_on(std::future::poll_fn(|cx| {
+    pal_async::local::block_on(std::future::poll_fn(|cx| {
         let waker = Arc::new(VpWaker::new(partition.clone(), vp, cx.waker().clone())).into();
         let mut cx = Context::from_waker(&waker);
         fut.poll_unpin(&mut cx)
@@ -1860,6 +1874,7 @@ pub fn try_block_on_vp<F: Future>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex;
     use std::cell::Cell;
     use std::rc::Rc;
     #[cfg(guest_arch = "x86_64")]
@@ -1870,9 +1885,16 @@ mod tests {
     use std::sync::atomic::Ordering;
     use test_with_tracing::test;
 
+    #[derive(Default)]
+    struct InitialRegLog {
+        writes: Vec<(Vtl, String)>,
+        resets: usize,
+    }
+
     struct TestVp {
         completed: mesh::OneshotReceiver<()>,
         runs: Rc<Cell<u32>>,
+        initial_regs: Option<Arc<Mutex<InitialRegLog>>>,
     }
 
     impl ProtobufSaveRestore for TestVp {
@@ -1908,15 +1930,26 @@ mod tests {
 
         fn set_initial_regs(
             &mut self,
-            _: Vtl,
-            _: &InitialRegs,
+            vtl: Vtl,
+            state: &InitialRegs,
             _: RegistersToSet,
         ) -> Result<(), RegisterSetError> {
-            unreachable!("unexpected register initialization")
+            self.initial_regs
+                .as_ref()
+                .expect("unexpected register initialization")
+                .lock()
+                .writes
+                .push((vtl, format!("{state:?}")));
+            Ok(())
         }
 
         fn reset(&mut self) -> anyhow::Result<()> {
-            unreachable!("unexpected VP reset")
+            self.initial_regs
+                .as_ref()
+                .expect("unexpected VP reset")
+                .lock()
+                .resets += 1;
+            Ok(())
         }
 
         fn scrub(&mut self, _: Vtl) -> anyhow::Result<()> {
@@ -1974,6 +2007,7 @@ mod tests {
         let mut vp = TestVp {
             completed,
             runs: Default::default(),
+            initial_regs: None,
         };
         let mut run = pin!(runner.run_inner(&mut vp));
         assert!(run.as_mut().now_or_never().is_none());
@@ -2006,6 +2040,7 @@ mod tests {
     struct TestThread {
         live: Arc<AtomicUsize>,
         fail: Arc<AtomicBool>,
+        initial_regs: Option<Arc<Mutex<InitialRegLog>>>,
         running: Option<(
             RunnerCanceller,
             mesh::OneshotReceiver<()>,
@@ -2026,11 +2061,13 @@ mod tests {
             let (ready, ready_recv) = mesh::oneshot();
             let (done, done_recv) = mesh::oneshot();
             let live = self.live.clone();
+            let initial_regs = self.initial_regs.clone();
             let join = std::thread::spawn(move || {
                 let (_complete, completed) = mesh::oneshot();
                 let mut vp = TestVp {
                     completed,
                     runs: Default::default(),
+                    initial_regs,
                 };
                 live.fetch_add(1, Ordering::SeqCst);
                 ready.send(());
@@ -2072,6 +2109,7 @@ mod tests {
                         Box::new(TestThread {
                             live: live.clone(),
                             fail: fail.clone(),
+                            initial_regs: None,
                             running: None,
                         }) as Box<dyn VpThread>,
                     )
@@ -2127,8 +2165,78 @@ mod tests {
             assert_eq!(live.load(Ordering::SeqCst), 2);
             set.restore_boot_admission(1).await.unwrap();
             assert_eq!(live.load(Ordering::SeqCst), 1);
+            set.set_admitted(VpIndex::new(7), true).await.unwrap();
+            assert!(set.vps[7].admitted);
+            assert_eq!(live.load(Ordering::SeqCst), 2);
+            assert!(!set.vps[1].bound());
             set.teardown().await;
             assert_eq!(live.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    #[cfg(guest_arch = "x86_64")]
+    fn initial_registers_survive_reset_for_late_admission() {
+        futures::executor::block_on(async {
+            let topology = vm_topology::processor::TopologyBuilder::new_x86()
+                .build(3)
+                .unwrap();
+            let (halt, _halt_recv) = Halt::new();
+            let mut set = VpSet::new([None, None, None], Arc::new(halt));
+            let live = Arc::new(AtomicUsize::new(0));
+            let logs: Vec<_> = (0..3)
+                .map(|_| Arc::new(Mutex::new(InitialRegLog::default())))
+                .collect();
+            let threads = topology
+                .vps_arch()
+                .enumerate()
+                .map(|(index, vp)| {
+                    (
+                        set.add(vp),
+                        Box::new(TestThread {
+                            live: live.clone(),
+                            fail: Arc::new(AtomicBool::new(false)),
+                            initial_regs: Some(logs[index].clone()),
+                            running: None,
+                        }) as Box<dyn VpThread>,
+                    )
+                })
+                .collect();
+            set.install_threads(threads).unwrap();
+            set.restore_boot_admission(1).await.unwrap();
+            let state = |pat| {
+                Arc::new(InitialRegs {
+                    registers: Default::default(),
+                    mtrrs: Default::default(),
+                    pat: virt::vp::Pat { value: pat },
+                })
+            };
+            let initial = state(0x0007_0406_0007_0406);
+            set.set_initial_regs(Vtl::Vtl0, initial.clone(), RegistersToSet::All)
+                .await
+                .unwrap();
+            set.reset().await.unwrap();
+            set.set_admitted(VpIndex::new(2), true).await.unwrap();
+            let after_reset = logs[2].lock().writes.clone();
+            let replacement = state(0x0007_0406_0007_0400);
+            set.set_initial_regs(Vtl::Vtl0, replacement.clone(), RegistersToSet::All)
+                .await
+                .unwrap();
+            set.set_admitted(VpIndex::new(1), true).await.unwrap();
+            let after_reload = logs[1].lock().writes.clone();
+            set.teardown().await;
+            assert_eq!(live.load(Ordering::SeqCst), 0);
+            assert_eq!(logs[0].lock().resets, 1);
+            assert_eq!(
+                after_reset,
+                [(Vtl::Vtl0, format!("{initial:?}"))],
+                "reset/restore without a firmware reload must retain AP defaults"
+            );
+            assert_eq!(
+                after_reload,
+                [(Vtl::Vtl0, format!("{replacement:?}"))],
+                "a firmware reload must replace the retained defaults"
+            );
         });
     }
 
@@ -2172,10 +2280,12 @@ mod tests {
             let mut vp0 = TestVp {
                 completed: completed0,
                 runs: Default::default(),
+                initial_regs: None,
             };
             let mut vp1 = TestVp {
                 completed: completed1,
                 runs: count.clone(),
+                initial_regs: None,
             };
             let control = async move {
                 assert!(set.set_admitted(VpIndex::BSP, false).await.is_err());

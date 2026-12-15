@@ -20,8 +20,9 @@ console for the commands supported by the running binary.
 * `n` / `nmi`: inject an NMI.
 * `p` / `pause`: pause the VM.
 * `r` / `resume`: resume the VM.
-* `resize-processors <COUNT>`: request a CPU count change for a VM created
-  with `--max-processors`. Removal requires guest cooperation.
+* `add-processors <VP>...`: add the specified CPU identities for a VM created
+  with `--max-processors`.
+* `remove-processors <VP>...`: request guest-coordinated CPU removal.
 * `processor-state`: show CPU presence, pending removals, and errors.
   See [CPU Hotplug](cpu_hotplug.md) for requirements and completion semantics.
 * `d` / `add-disk`: hot add a disk to the VTL0 guest. Provide either

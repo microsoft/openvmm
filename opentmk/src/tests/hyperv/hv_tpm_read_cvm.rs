@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use core::ops::Range;
-
 use hvdef::Vtl;
 
 use crate::tmk_assert;
@@ -26,15 +24,27 @@ where
     let protocol_version = Tpm::get_tcg_protocol_version();
     log::warn!("TPM protocol version: 0x{:x}", protocol_version);
 
-    let tpm_gpa = Tpm::get_mapped_shared_memory();
-    log::warn!("TPM CMD buffer from vTPM Device: 0x{:x}", tpm_gpa);
-    let tpm_ptr = (tpm_gpa as u64) as *mut u8;
+    let command_range = Tpm::get_command_buffer_range();
+    let response_range = Tpm::get_response_buffer_range();
+    log::warn!(
+        "TPM CMD buffer from vTPM Device: 0x{:x}",
+        command_range.start
+    );
 
-    // build slice from pointer
-    // SAFETY: we trust the address set by UEFI is valid
-    let tpm_command = unsafe { core::slice::from_raw_parts_mut(tpm_ptr, 4096) };
-    // SAFETY: we trust the address set by UEFI is valid
-    let tpm_response = unsafe { core::slice::from_raw_parts_mut(tpm_ptr.add(4096), 4096) };
+    // SAFETY: UEFI provides valid, non-overlapping shared command and response buffers.
+    let tpm_command = unsafe {
+        core::slice::from_raw_parts_mut(
+            command_range.start as *mut u8,
+            (command_range.end - command_range.start) as usize,
+        )
+    };
+    // SAFETY: UEFI provides valid, non-overlapping shared command and response buffers.
+    let tpm_response = unsafe {
+        core::slice::from_raw_parts_mut(
+            response_range.start as *mut u8,
+            (response_range.end - response_range.start) as usize,
+        )
+    };
 
     _tpm.set_command_buffer(tpm_command);
     _tpm.set_response_buffer(tpm_response);
@@ -53,11 +63,6 @@ where
     log::info!("set intercept handler successfully!");
     let r = ctx.setup_partition_vtl(Vtl::Vtl1);
     tmk_assert!(r.is_ok(), "setup_partition_vtl should succeed");
-
-    let command_range = Range {
-        start: tpm_gpa as u64,
-        end: tpm_gpa as u64 + 4096,
-    };
 
     let _r = ctx.start_on_vp(VpExecToken::new(0, Vtl::Vtl1).command(move |ctx: &mut T| {
         log::info!("successfully started running VTL1 on vp0.");

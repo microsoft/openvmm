@@ -14,7 +14,7 @@ use virt::VpIndex;
 use vmm_core::partition_unit::RunnerCanceller;
 use vmm_core::partition_unit::VpRunner;
 use vmm_core::partition_unit::VpThread;
-use vmm_core::partition_unit::try_block_on_vp;
+use vmm_core::partition_unit::block_on_vp;
 use vmm_core::vmotherboard_adapter::AdaptedChipset;
 
 struct Running {
@@ -92,14 +92,10 @@ impl VpThread for Thread {
                 {
                     match binder.bind() {
                         Ok(mut vp) => {
-                            let mut ready = Some(ready);
-                            let result = try_block_on_vp(partition, index, async {
-                                ready.take().unwrap().send(Ok(()));
+                            block_on_vp(partition, index, async {
+                                ready.send(Ok(()));
                                 vp.run_cancellable(&mut runner, &chipset).await;
                             });
-                            if let Err(error) = result {
-                                ready.take().unwrap().send(Err(error.into()));
-                            }
                         }
                         Err(error) => {
                             ready.send(Err(error));

@@ -115,7 +115,6 @@ fn new_runner() -> (PartitionUnitRunner, Arc<Mutex<Clock>>, Arc<Halt>) {
         client_notify_send: mesh::channel().0,
         req_recv: mesh::channel().1,
         topology,
-        initial_regs: None,
         boot_vp_count: None,
         cpu_hotplug_epoch: 0,
         #[cfg(feature = "gdb")]

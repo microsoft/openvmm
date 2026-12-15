@@ -510,14 +510,51 @@ mod tests {
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use std::io::ErrorKind;
+    use std::io::Read as _;
     use std::task::Context;
     use test_with_tracing::test;
+
+    #[test]
+    fn ring_peeks_preserve_wrapped_data_until_consumed() {
+        let mut ring = RingBuf {
+            buf: VecDeque::with_capacity(8),
+            cap: 8,
+        };
+        assert_eq!(ring.push_drop_newest(b"abcdef"), 0);
+        let mut prefix = [0; 4];
+        assert_eq!(ring.pop_into(&mut prefix), 4);
+        assert_eq!(&prefix, b"abcd");
+        assert_eq!(ring.push_drop_newest(b"ghijkl"), 0);
+        assert!(!ring.buf.as_slices().1.is_empty());
+
+        assert_eq!(ring.pop_into(&mut []), 0);
+        assert_eq!(ring.copy_front(&mut []), 0);
+        let mut peek = [0; 5];
+        for _ in 0..2 {
+            assert_eq!(ring.copy_front(&mut peek), 5);
+            assert_eq!(&peek, b"efghi");
+        }
+        let mut received = [0; 5];
+        assert_eq!(ring.pop_into(&mut received), 5);
+        assert_eq!(&received, b"efghi");
+
+        let mut tail = [0xcc; 5];
+        assert_eq!(ring.copy_front(&mut tail), 3);
+        assert_eq!(&tail, b"jkl\xcc\xcc");
+        assert_eq!(ring.pop_into(&mut tail), 3);
+        assert_eq!(&tail, b"jkl\xcc\xcc");
+        assert_eq!(ring.copy_front(&mut tail), 0);
+        assert_eq!(ring.pop_into(&mut tail), 0);
+        assert_eq!(&tail, b"jkl\xcc\xcc");
+    }
 
     #[derive(Clone)]
     struct MockHandle {
         state: Arc<Mutex<MockState>>,
     }
 
+    #[derive(InspectMut)]
+    #[inspect(skip)]
     struct MockSerialIo {
         state: Arc<Mutex<MockState>>,
     }
@@ -590,12 +627,6 @@ mod tests {
         }
     }
 
-    impl InspectMut for MockSerialIo {
-        fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-            req.ignore();
-        }
-    }
-
     impl SerialIo for MockSerialIo {
         fn is_connected(&self) -> bool {
             self.state.lock().connected
@@ -653,9 +684,7 @@ mod tests {
                     Poll::Pending
                 } else {
                     let n = buf.len().min(state.read_buf.len());
-                    for (dst, src) in buf.iter_mut().zip(state.read_buf.drain(..n)) {
-                        *dst = src;
-                    }
+                    state.read_buf.read_exact(&mut buf[..n])?;
                     state.wake_waiter(&mut wakes);
                     Poll::Ready(Ok(n))
                 }

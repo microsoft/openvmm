@@ -117,6 +117,8 @@ impl Default for TxAvailBehavior {
 
 // --- MockQueue ---
 
+#[derive(InspectMut)]
+#[inspect(skip)]
 struct MockQueue {
     tx_avail_behavior: Arc<Mutex<TxAvailBehavior>>,
     tx_avail_log: Arc<Mutex<Vec<Vec<TxSegmentInfo>>>>,
@@ -126,12 +128,6 @@ struct MockQueue {
     ready_waker: Arc<Mutex<Option<Waker>>>,
     rx_avail_notify: mesh::Sender<()>,
     tx_avail_notify: mesh::Sender<()>,
-}
-
-impl InspectMut for MockQueue {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
 }
 
 #[async_trait]
@@ -397,17 +393,13 @@ fn new_mock_queue() -> (MockQueue, MockQueueHandle) {
 
 // --- MockEndpoint ---
 
+#[derive(InspectMut)]
+#[inspect(skip)]
 struct MockEndpoint {
     queue_tx: mesh::Sender<MockQueueHandle>,
     queue_config_tx: mesh::Sender<RxOffloadSupport>,
     endpoint_action_rx: mesh::Receiver<EndpointAction>,
     is_ordered: bool,
-}
-
-impl InspectMut for MockEndpoint {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
 }
 
 #[async_trait]
@@ -2443,7 +2435,7 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         link_speed: 10_000 * BITS_PER_MEGABIT,
     };
 
-    let device = Device::builder()
+    let mut device = Device::builder()
         .enable_rx_gso(true)
         .build(&driver_source, Box::new(endpoint), mac)
         .unwrap();
@@ -2481,9 +2473,12 @@ async fn feature_negotiation_with_offloads_and_rx_gso(driver: DefaultDriver) {
         bank1.host_uso(),
         "HOST_USO should be set when uso+udp offloads supported"
     );
-    assert_eq!(device.registers.mtu, 1500);
-    assert_eq!(device.registers.speed, 10_000);
-    assert_eq!(device.registers.duplex, 0xff);
+    // Read MTU, speed, and duplex together, starting inside a dword.
+    let mut bytes = [0; 7];
+    device.read_config(10, &mut bytes).await;
+    assert_eq!(bytes[..2], 1500u16.to_le_bytes());
+    assert_eq!(bytes[2..6], 10_000u32.to_le_bytes());
+    assert_eq!(bytes[6], 0xff);
 }
 
 /// Receive GSO is opt-in until virtio-net supports mergeable receive buffers.
@@ -2629,15 +2624,11 @@ async fn link_speed_boundaries(driver: DefaultDriver) {
 }
 
 // Mock endpoint that reports specific transmit offload support.
+#[derive(InspectMut)]
+#[inspect(skip)]
 struct MockEndpointWithTxOffloads {
     offloads: TxOffloadSupport,
     link_speed: u64,
-}
-
-impl InspectMut for MockEndpointWithTxOffloads {
-    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
 }
 
 #[async_trait]

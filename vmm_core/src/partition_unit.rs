@@ -15,7 +15,6 @@ pub use vp_set::RunnerCanceller;
 pub use vp_set::VpRunner;
 pub use vp_set::VpThread;
 pub use vp_set::block_on_vp;
-pub use vp_set::try_block_on_vp;
 
 use self::vp_set::RegisterSetError;
 use async_trait::async_trait;
@@ -99,7 +98,6 @@ struct PartitionUnitRunner {
     client_notify_send: mesh::Sender<HaltReason>,
     req_recv: Receiver<PartitionRequest>,
     topology: ProcessorTopology,
-    initial_regs: Option<Arc<InitialRegs>>,
     boot_vp_count: Option<u32>,
     cpu_hotplug_epoch: u64,
 
@@ -138,7 +136,7 @@ impl InspectMut for PartitionUnitRunner {
 }
 
 enum PartitionRequest {
-    InstallVpThreads(FailableRpc<Vec<(VpRunner, Box<dyn VpThread>)>, ()>),
+    InstallVpThreads(FailableRpc<(Vec<(VpRunner, Box<dyn VpThread>)>, u32), ()>),
     ConfigureCpuHotplug(FailableRpc<(u32, u64), ()>),
     SetVpAdmitted(FailableRpc<(VpIndex, bool, u64), ()>),
     ClearHalt(Rpc<(), bool>), // TODO: remove this, and use DebugRequest::Resume
@@ -235,7 +233,6 @@ impl PartitionUnit {
             client_notify_send: params.client_notify_send,
             req_recv,
             topology: params.processor_topology.clone(),
-            initial_regs: None,
             boot_vp_count: None,
             cpu_hotplug_epoch: 0,
             #[cfg(feature = "gdb")]
@@ -262,13 +259,14 @@ impl PartitionUnit {
         self.handle.handle()
     }
 
-    /// Installs on-demand backing-thread owners without allocating backend VPs.
+    /// Installs backing-thread owners and starts the boot subset.
     pub async fn install_vp_threads(
         &self,
         threads: Vec<(VpRunner, Box<dyn VpThread>)>,
+        boot_count: u32,
     ) -> anyhow::Result<()> {
         self.req_send
-            .call_failable(PartitionRequest::InstallVpThreads, threads)
+            .call_failable(PartitionRequest::InstallVpThreads, (threads, boot_count))
             .await?;
         Ok(())
     }
@@ -414,7 +412,12 @@ impl PartitionUnitRunner {
                 }
                 Event::Request(request) => match request {
                     PartitionRequest::InstallVpThreads(rpc) => {
-                        rpc.handle_failable_sync(|threads| self.vp_set.install_threads(threads));
+                        let ((threads, boot_count), rpc) = rpc.split();
+                        let result = match self.vp_set.install_threads(threads) {
+                            Ok(()) => self.vp_set.restore_boot_admission(boot_count).await,
+                            Err(error) => Err(error),
+                        };
+                        rpc.handle_failable_sync(|()| result);
                     }
                     PartitionRequest::ConfigureCpuHotplug(rpc) => {
                         rpc.handle_failable(async |(count, epoch)| {
@@ -501,7 +504,7 @@ impl PartitionUnitRunner {
                 }
             }
             InternalHaltReason::ReplayMtrrs => {
-                if let Some(initial_regs) = self.initial_regs.clone() {
+                if let Some(initial_regs) = self.vp_set.initial_regs(Vtl::Vtl0).cloned() {
                     if let Err(err) = self
                         .vp_set
                         .set_initial_regs(
@@ -561,14 +564,13 @@ impl PartitionUnitRunner {
         match self.partition.initial_vp_state_source() {
             InitialVpStateSource::Registers => {
                 self.vp_set
-                    .set_initial_regs(vtl, state.clone(), vp_set::RegistersToSet::All)
+                    .set_initial_regs(vtl, state, vp_set::RegistersToSet::All)
                     .await
                     .map_err(InitialRegError::RegisterSet)?;
             }
-            InitialVpStateSource::ImportedContext => {}
+            InitialVpStateSource::ImportedContext => self.vp_set.remember_initial_regs(vtl, state),
         }
 
-        self.initial_regs = Some(state);
         Ok(())
     }
 
@@ -727,6 +729,9 @@ mod save_restore {
 
     impl PartitionUnitRunner {
         pub async fn save(&mut self) -> Result<state::Partition, SaveError> {
+            if self.boot_vp_count.is_some() {
+                return Err(SaveError::NotSupported);
+            }
             let partition = self.partition.save()?;
             let vps = self.vp_set.save().await?;
             let vps = vps
@@ -741,6 +746,9 @@ mod save_restore {
         }
 
         pub async fn restore(&mut self, state: state::Partition) -> Result<(), RestoreError> {
+            if self.boot_vp_count.is_some() {
+                return Err(RestoreError::SavedStateNotSupported);
+            }
             let state::Partition { partition, vps } = state;
             self.partition.restore(partition)?;
             self.vp_set

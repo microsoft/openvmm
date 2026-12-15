@@ -436,19 +436,14 @@ impl Drop for WhpDoorbellEntry {
 #[cfg(guest_arch = "x86_64")]
 mod x86 {
     use crate::WhpPartitionAndVtl;
-    use pci_core::msi::SignalMsi;
     use tracing_helpers::ErrorValueExt;
-    use virt::irqcon::MsiRequest;
+    use virt::irqcon::ApicInterrupt;
 
-    impl SignalMsi for WhpPartitionAndVtl {
-        fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-            if let Err(err) = self
-                .partition
-                .interrupt(self.vtl, MsiRequest { address, data })
-            {
+    impl vmcore::apic::SignalApicInterrupt for WhpPartitionAndVtl {
+        fn signal_apic_interrupt(&self, request: ApicInterrupt) {
+            if let Err(err) = self.partition.interrupt(self.vtl, request) {
                 tracelimit::warn_ratelimited!(
-                    address,
-                    data,
+                    ?request,
                     error = err.as_error(),
                     "failed to deliver MSI"
                 );

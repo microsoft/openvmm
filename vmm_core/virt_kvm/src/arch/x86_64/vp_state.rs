@@ -708,10 +708,20 @@ impl AccessVpState for KvmVpStateAccess<'_, '_> {
         if !value.data.is_empty() {
             return Err(KvmError::NestedStateRestoreUnsupported);
         }
-        // Empty is NestedState::at_reset's sentinel. There is no saved payload
-        // to restore; synthesize the vendor's architectural reset state.
-        self.kvm()
-            .reset_nested_state(self.vp.partition.caps.vendor.is_intel_compatible())?;
+        let vmx = self.vp.partition.caps.vendor.is_intel_compatible();
+        let kvm = self.kvm();
+        // Empty is NestedState::at_reset's sentinel, not a saved payload.
+        kvm.reset_nested_state(vmx)?;
+        if !vmx {
+            kvm.set_msrs(&[
+                (MSR_VM_HSAVE_PA, 0),
+                (MSR_AMD64_TSC_RATIO, SVM_TSC_RATIO_DEFAULT),
+            ])?;
+        }
         Ok(())
     }
 }
+
+const MSR_AMD64_TSC_RATIO: u32 = 0xc000_0104;
+const MSR_VM_HSAVE_PA: u32 = 0xc001_0117;
+const SVM_TSC_RATIO_DEFAULT: u64 = 1 << 32;

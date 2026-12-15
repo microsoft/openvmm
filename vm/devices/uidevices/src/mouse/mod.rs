@@ -380,25 +380,17 @@ async fn post_mouse_packet(
     mouse_packet.x = mouse_data.x;
     mouse_packet.y = mouse_data.y;
 
-    let button_masks = [
-        protocol::HID_MOUSE_BUTTON_LEFT,
-        protocol::HID_MOUSE_BUTTON_MIDDLE,
-        protocol::HID_MOUSE_BUTTON_RIGHT,
-    ];
-
-    #[expect(clippy::needless_range_loop)] // rare case of a clippy misfire
     for i in 0..protocol::MOUSE_NUMBER_BUTTONS {
         if ((1u8 << i) & mouse_data.button_mask) == (1u8 << i) {
-            if i < 3 {
-                mouse_packet.button_data |= button_masks[i];
-            }
-            if i == 3 {
+            match i {
+                0 => mouse_packet.button_data.set_left(true),
+                1 => mouse_packet.button_data.set_middle(true),
+                2 => mouse_packet.button_data.set_right(true),
                 //button 4 is a mouse wheel up click
-                scrolled = protocol::ScrollType::Up;
-            }
-            if i == 4 {
+                3 => scrolled = protocol::ScrollType::Up,
                 //button 5 is a mouse wheel down click
-                scrolled = protocol::ScrollType::Down;
+                4 => scrolled = protocol::ScrollType::Down,
+                _ => {}
             }
         }
     }

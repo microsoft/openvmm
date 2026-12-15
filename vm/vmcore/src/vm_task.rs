@@ -343,14 +343,9 @@ impl<T: Driver + Spawn + Clone> SingleDriverBackend<T> {
 }
 
 /// The driver for [`SingleDriverBackend`].
-#[derive(Debug)]
+#[derive(Debug, Inspect)]
+#[inspect(skip)]
 pub struct SingleDriver<T>(T);
-
-impl<T> Inspect for SingleDriver<T> {
-    fn inspect(&self, req: inspect::Request<'_>) {
-        req.ignore();
-    }
-}
 
 impl<T: Driver + Spawn + Clone> BuildVmTaskDriver for SingleDriverBackend<T> {
     type Driver = SingleDriver<T>;

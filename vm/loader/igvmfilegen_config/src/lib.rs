@@ -491,32 +491,14 @@ mod parse {
 }
 
 /// Error returned when required resources are missing.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("missing resources: {0:?}")]
 pub struct MissingResourcesError(pub Vec<ResourceType>);
 
-impl std::fmt::Display for MissingResourcesError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "missing resources: {:?}", self.0)
-    }
-}
-
-impl std::error::Error for MissingResourcesError {}
-
 /// Error returned when a resource is not an absolute path.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("resource {0:?} path is not absolute: {1:?}")]
 pub struct AbsolutePathError(ResourceType, PathBuf);
-
-impl std::fmt::Display for AbsolutePathError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "resource {:?} path is not absolute: {:?}",
-            self.0, self.1
-        )
-    }
-}
-
-impl std::error::Error for AbsolutePathError {}
 
 impl Resources {
     /// Create a new set of resources. Returns an error if any of the paths are

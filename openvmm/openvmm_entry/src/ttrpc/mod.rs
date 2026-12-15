@@ -104,6 +104,7 @@ use openvmm_defs::config::VpAssignment;
 use openvmm_defs::config::VpciDeviceConfig;
 use openvmm_defs::config::Vtl2BaseAddressType;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_helpers::config::supports_acpi_power_button;
@@ -587,7 +588,6 @@ impl VmService {
 }
 
 struct Vm {
-    cpu_hotplug: bool,
     worker_rpc: mesh::Sender<VmRpc>,
     shutdown_rpc: Option<mesh::Sender<ShutdownRpc>>,
     acpi_power_button_rpc: Option<mesh::Sender<PowerButtonRpc>>,
@@ -859,6 +859,12 @@ enum HandleAction {
     Quit,
 }
 
+enum ProcessorRequest {
+    Add(Vec<u32>),
+    Remove(Vec<u32>),
+    Query,
+}
+
 impl VmService {
     async fn handle(&mut self, ctx: mesh::CancelContext, request: vmservice::Vm) -> HandleAction {
         tracing::debug!(?request, "request");
@@ -967,12 +973,16 @@ impl VmService {
                 let r = self.remove_vpci_device(request);
                 self.start_rpc(response, r);
             }
-            vmservice::Vm::ResizeProcessors(request, response) => {
-                let r = self.processor_rpc(Some(request.processor_count));
+            vmservice::Vm::AddProcessors(request, response) => {
+                let r = self.processor_rpc(ProcessorRequest::Add(request.processor_indices));
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::RemoveProcessors(request, response) => {
+                let r = self.processor_rpc(ProcessorRequest::Remove(request.processor_indices));
                 self.start_rpc(response, r);
             }
             vmservice::Vm::GetProcessorState((), response) => {
-                let r = self.processor_rpc(None);
+                let r = self.processor_rpc(ProcessorRequest::Query);
                 self.start_rpc(response, r);
             }
         }
@@ -1065,13 +1075,6 @@ impl VmService {
         let config = request
             .config
             .ok_or_else(|| anyhow!(Code::InvalidArgument).context("missing configuration"))?;
-        anyhow::ensure!(
-            !config
-                .processor_config
-                .as_ref()
-                .is_some_and(|c| c.maximum_processor_count.is_some()),
-            anyhow!(Code::FailedPrecondition).context("restoring CPU hotplug VMs is not supported")
-        );
         if self.vm.is_some() {
             return Err(anyhow!(Code::FailedPrecondition).context("VM already created"));
         }
@@ -1618,7 +1621,7 @@ impl VmService {
                     hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
                     cfg: config,
                     saved_state,
-                    shared_memory,
+                    guest_ram: shared_memory.map(GuestRamSource::MapShared),
                     rpc: recv,
                     notify: notify_send,
                 },
@@ -1647,10 +1650,6 @@ impl VmService {
             memory_backing_file: active_memory_backing_file.clone(),
             memory,
             processors,
-            cpu_hotplug: req_config
-                .processor_config
-                .as_ref()
-                .is_some_and(|c| c.maximum_processor_count.is_some()),
             log_file: None,
             crash_dump_path: req_config.crash_dump_path.map(Into::into),
             guest_power_actions,
@@ -1666,10 +1665,6 @@ impl VmService {
         self.vm_controller_events = Some(event_recv);
         self.controller_task = Some(controller_task);
         self.vm = Some(Arc::new(Vm {
-            cpu_hotplug: req_config
-                .processor_config
-                .as_ref()
-                .is_some_and(|c| c.maximum_processor_count.is_some()),
             shutdown_rpc,
             acpi_power_button_rpc,
             scsi_rpc,
@@ -1891,10 +1886,6 @@ impl VmService {
         &mut self,
         request: vmservice::SaveVmRequest,
     ) -> anyhow::Result<vmservice::SaveVmResponse> {
-        anyhow::ensure!(
-            !self.vm.as_ref().is_some_and(|vm| vm.cpu_hotplug),
-            anyhow!(Code::FailedPrecondition).context("saving CPU hotplug VMs is not supported")
-        );
         if request.destination_dir.is_empty() {
             return Err(
                 anyhow!(Code::InvalidArgument).context("missing snapshot destination directory")
@@ -1996,29 +1987,41 @@ impl VmService {
 
     fn processor_rpc(
         &self,
-        count: Option<u32>,
+        request: ProcessorRequest,
     ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::ProcessorState>> + use<>>
     {
-        if count.is_some() {
+        if !matches!(request, ProcessorRequest::Query) {
             anyhow::ensure!(
                 matches!(self.lifecycle, VmLifecycle::Running | VmLifecycle::Paused),
-                "CPU resize requires a running or paused VM"
+                "CPU hotplug requires a running or paused VM"
             );
         }
         let vm = self.vm.as_ref().context("VM not created yet")?;
         let rpc = vm.worker_rpc.clone();
         Ok(async move {
-            let state = if let Some(count) = count {
-                rpc.call_failable(VmRpc::ResizeProcessors, count).await?
-            } else {
-                rpc.call_failable(VmRpc::GetProcessorState, ()).await?
+            let state = match request {
+                ProcessorRequest::Add(indices) => {
+                    rpc.call_failable(VmRpc::AddProcessors, indices).await?
+                }
+                ProcessorRequest::Remove(indices) => {
+                    rpc.call_failable(VmRpc::RemoveProcessors, indices).await?
+                }
+                ProcessorRequest::Query => rpc.call_failable(VmRpc::GetProcessorState, ()).await?,
             };
             Ok(vmservice::ProcessorState {
                 maximum_processor_count: state.maximum,
-                requested_processor_count: state.requested,
+                requested_processors: state.requested,
                 present_processors: state.present,
                 pending_removal: state.pending_removal,
                 error: state.error,
+                errors: state
+                    .errors
+                    .into_iter()
+                    .map(|(processor_index, message)| vmservice::ProcessorError {
+                        processor_index,
+                        message,
+                    })
+                    .collect(),
             })
         })
     }
@@ -2765,6 +2768,7 @@ async fn build_pcie_topology(
                     .map(|d| d.try_into().context("devfn out of range"))
                     .transpose()?,
                 hotplug,
+                acpi_hotplug: false,
                 acs_capabilities_supported: acs_capabilities_supported
                     .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                     .transpose()?,
@@ -2902,6 +2906,7 @@ fn walk_pcie_attachment(
                         .map(|d| d.try_into().context("devfn out of range"))
                         .transpose()?,
                     hotplug,
+                    acpi_hotplug: false,
                     acs_capabilities_supported: acs_capabilities_supported
                         .map(|acs| acs.try_into().context("ACS capability mask out of range"))
                         .transpose()?,
@@ -3162,16 +3167,32 @@ async fn build_virtio_device(
         }
         Kind::VhostUser(vhost_user) => build_vhost_user_device(vhost_user)?,
         Kind::Fs(config) => build_virtio_fs(config, registry)?.into_resource(),
-        Kind::Pmem(vmservice::VirtioPmem { backend, read_only }) => {
-            let path = match backend
-                .and_then(|b| b.kind)
-                .context("missing pmem backend")?
-            {
-                vmservice::pmem_backend::Kind::File(vmservice::PmemFile { path }) => path,
-            };
-            virtio_resources::pmem::VirtioPmemHandle { path, read_only }.into_resource()
-        }
+        Kind::Pmem(config) => build_virtio_pmem(config, registry)?.into_resource(),
     })
+}
+
+fn build_virtio_pmem(
+    config: vmservice::VirtioPmem,
+    registry: &ResourceRegistry,
+) -> anyhow::Result<virtio_resources::pmem::VirtioPmemHandle> {
+    let vmservice::VirtioPmem { backend, read_only } = config;
+    let file = match backend
+        .and_then(|backend| backend.kind)
+        .context("missing pmem backend")?
+    {
+        vmservice::pmem_backend::Kind::File(vmservice::PmemFile { path }) => {
+            fs_err::OpenOptions::new()
+                .read(true)
+                .write(!read_only)
+                .open(path)?
+                .into()
+        }
+        vmservice::pmem_backend::Kind::ResourceName(name) => registry
+            .resolve(&name)
+            .with_context(|| format!("failed to resolve pmem backing file '{name}'"))?
+            .into(),
+    };
+    Ok(virtio_resources::pmem::VirtioPmemHandle { file, read_only })
 }
 
 const OPENVMM_DEFAULT_VSOCK_GUEST_CID: u64 = 3;
@@ -3491,6 +3512,129 @@ mod tests {
     #[cfg(target_os = "linux")]
     use vmservice::vfio_bar_address::Source;
 
+    fn pmem_config(kind: vmservice::pmem_backend::Kind, read_only: bool) -> vmservice::VirtioPmem {
+        vmservice::VirtioPmem {
+            backend: Some(vmservice::PmemBackend { kind: Some(kind) }),
+            read_only,
+        }
+    }
+
+    #[test]
+    fn pmem_file_backends() {
+        use std::io::{Read, Write};
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"host data").unwrap();
+        for read_only in [true, false] {
+            let mut resource = build_virtio_pmem(
+                pmem_config(
+                    vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
+                        path: file.path().to_str().unwrap().into(),
+                    }),
+                    read_only,
+                ),
+                &ResourceRegistry::default(),
+            )
+            .unwrap();
+            assert_eq!(resource.read_only, read_only);
+            let mut contents = String::new();
+            resource.file.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "host data");
+            let result = resource.file.write_all(b"!");
+            if read_only {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(file.path()).unwrap(), b"host data!");
+            }
+        }
+    }
+
+    #[test]
+    fn pmem_registered_backends() {
+        use std::io::{Read, Seek, Write};
+
+        let registry = ResourceRegistry::default();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"passed file").unwrap();
+        registry.register("pmem".into(), file.into()).unwrap();
+
+        let mut resources = Vec::new();
+        for read_only in [true, false] {
+            let resource = build_virtio_pmem(
+                pmem_config(
+                    vmservice::pmem_backend::Kind::ResourceName("pmem".into()),
+                    read_only,
+                ),
+                &registry,
+            )
+            .unwrap();
+            assert_eq!(resource.read_only, read_only);
+            resources.push(resource);
+        }
+
+        registry.deregister("pmem");
+        let error = build_virtio_pmem(
+            pmem_config(
+                vmservice::pmem_backend::Kind::ResourceName("pmem".into()),
+                false,
+            ),
+            &registry,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("failed to resolve pmem backing file 'pmem'"));
+        for mut resource in resources {
+            resource.file.rewind().unwrap();
+            let mut contents = String::new();
+            resource.file.read_to_string(&mut contents).unwrap();
+            assert_eq!(contents, "passed file");
+        }
+    }
+
+    #[test]
+    fn pmem_rejects_missing_backends() {
+        futures::executor::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            for (config, expected) in [
+                (vmservice::VirtioPmem::default(), "missing pmem backend"),
+                (
+                    vmservice::VirtioPmem {
+                        backend: Some(vmservice::PmemBackend::default()),
+                        read_only: false,
+                    },
+                    "missing pmem backend",
+                ),
+                (
+                    pmem_config(
+                        vmservice::pmem_backend::Kind::ResourceName(String::new()),
+                        false,
+                    ),
+                    "failed to resolve pmem backing file ''",
+                ),
+                (
+                    pmem_config(
+                        vmservice::pmem_backend::Kind::File(vmservice::PmemFile {
+                            path: dir.path().join("missing.img").to_str().unwrap().into(),
+                        }),
+                        false,
+                    ),
+                    "missing.img",
+                ),
+            ] {
+                let error = build_virtio_device(
+                    vmservice::VirtioDevice {
+                        kind: Some(vmservice::virtio_device::Kind::Pmem(config)),
+                    },
+                    &ResourceRegistry::default(),
+                )
+                .await
+                .unwrap_err();
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            }
+        });
+    }
+
     #[test]
     fn virtio_fs_windows_options() {
         for shared_mem in [None, Some(false), Some(true)] {
@@ -3578,7 +3722,6 @@ mod tests {
         VmService {
             driver,
             vm: Some(Arc::new(Vm {
-                cpu_hotplug: false,
                 worker_rpc,
                 shutdown_rpc,
                 acpi_power_button_rpc: None,

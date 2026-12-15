@@ -408,12 +408,17 @@ impl RecvMessage<'_> {
     }
 
     pub fn context(&self) -> usize {
-        self.message.attributes.context().unwrap().PortContext as usize
+        self.message
+            .attributes
+            .context()
+            .unwrap()
+            .PortContext
+            .addr()
     }
 
     pub fn pid(&self) -> u32 {
         // SAFETY: all PORT_MESSAGE union fields are initialized
-        unsafe { self.message.buf.head.0.u3.ClientId.UniqueProcess as usize as u32 }
+        unsafe { self.message.buf.head.0.u3.ClientId.UniqueProcess.addr() as u32 }
     }
 
     pub fn handles(&self, port: &Port, handles: &mut Vec<OwnedHandle>) -> io::Result<()> {
@@ -550,7 +555,7 @@ impl<'a> SendOperation<'a> {
     pub fn add_handle(&mut self, handle: BorrowedHandle<'a>) -> &mut Self {
         self.handles.push(ALPC_HANDLE_ATTR32 {
             Flags: ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS,
-            Handle: handle.as_raw_handle() as usize as u32,
+            Handle: handle.as_raw_handle().addr() as u32,
             ObjectType: 0,
             Access: 0,
         });
@@ -896,7 +901,7 @@ impl<'a> PortSection<'a> {
         }
         Ok(Self {
             port,
-            handle: handle as usize,
+            handle: handle.addr(),
         })
     }
 

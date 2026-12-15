@@ -229,8 +229,6 @@ impl<'a> MshvProtoPartition<'a> {
         }
 
         Ok(MshvProtoPartition {
-            #[cfg(guest_arch = "x86_64")]
-            cpu_hotplug: false,
             config,
             #[cfg(guest_arch = "x86_64")]
             isolation: arch::MshvProtoPartitionIsolation::None,
@@ -303,8 +301,6 @@ pub fn is_snp_available() -> bool {
 
 /// Prototype partition.
 pub struct MshvProtoPartition<'a> {
-    #[cfg(guest_arch = "x86_64")]
-    cpu_hotplug: bool,
     config: ProtoPartitionConfig<'a>,
     #[cfg(guest_arch = "x86_64")]
     isolation: arch::MshvProtoPartitionIsolation,
@@ -329,6 +325,14 @@ enum MshvIsolationState {
 }
 
 impl MshvIsolationState {
+    #[cfg(guest_arch = "x86_64")]
+    fn check_vp_state_supported(&self) -> Result<(), Error> {
+        match self {
+            Self::None => Ok(()),
+            Self::Snp(_) => Err(ErrorInner::IsolatedVpStateUnsupported.into()),
+        }
+    }
+
     fn supports_device_memory(&self) -> bool {
         // TODO: Track device backing separately from SNP RAM before supporting
         // it, so it cannot become private or receive SNP host-access operations.
@@ -530,6 +534,11 @@ impl virt::ResetPartition for MshvPartition {
         let scrubbed = scrub_partition(vmfd).map_err(ErrorInner::ScrubPartition)?;
 
         #[cfg(guest_arch = "x86_64")]
+        if inner.cpu_hotplug && !scrubbed {
+            return Err(ErrorInner::CpuHotplugRequiresScrub.into());
+        }
+
+        #[cfg(guest_arch = "x86_64")]
         if inner.caps.nested_virt && !scrubbed {
             return Err(ErrorInner::NestedResetRequiresScrub.into());
         }
@@ -610,7 +619,7 @@ impl MshvPartitionInner {
         let mut args = mshv_root_hvcall {
             code: hvdef::HypercallCode::HvCallPostMessageDirect.0,
             in_sz: size_of::<hvdef::hypercall::PostMessageDirect>() as u16,
-            in_ptr: std::ptr::addr_of!(post_message) as u64,
+            in_ptr: (&raw const post_message) as u64,
             ..Default::default()
         };
         self.vmfd.hvcall(&mut args)
@@ -639,8 +648,8 @@ impl MshvPartitionInner {
             code: hvdef::HypercallCode::HvCallSignalEventDirect.0,
             in_sz: size_of::<hvdef::hypercall::SignalEventDirect>() as u16,
             out_sz: size_of::<hvdef::hypercall::SignalEventDirectOutput>() as u16,
-            in_ptr: std::ptr::addr_of!(input) as u64,
-            out_ptr: std::ptr::addr_of_mut!(output) as u64,
+            in_ptr: (&raw const input) as u64,
+            out_ptr: (&raw mut output) as u64,
             ..Default::default()
         };
         self.vmfd.hvcall(&mut args)
@@ -1026,6 +1035,12 @@ enum ErrorInner {
     ResetState(#[source] Box<virt::state::StateError<Error>>),
     #[error("failed to scrub partition")]
     ScrubPartition(#[source] io::Error),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("MSHV CPU hotplug requires MSHV_SCRUB_PARTITION support")]
+    CpuHotplugRequiresScrub,
+    #[cfg(guest_arch = "x86_64")]
+    #[error("cannot admit a processor while nested virtualization is active (state={0:#x})")]
+    NestedProcessorActive(u64),
     #[error("failed to install {0:?} intercept")]
     InstallIntercept(hvdef::hypercall::HvInterceptType, #[source] KernelError),
     #[cfg(guest_arch = "x86_64")]
@@ -1037,6 +1052,9 @@ enum ErrorInner {
     #[cfg(guest_arch = "x86_64")]
     #[error("restoring nested virtualization state is not supported by MSHV")]
     NestedStateRestoreUnsupported,
+    #[cfg(guest_arch = "x86_64")]
+    #[error("accessing VP state is not supported for isolated partitions")]
+    IsolatedVpStateUnsupported,
     #[cfg(guest_arch = "x86_64")]
     #[error("failed to register cpuid override")]
     RegisterCpuid(#[source] KernelError),

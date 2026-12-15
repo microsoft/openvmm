@@ -95,6 +95,7 @@ use openvmm_defs::config::VpciDeviceConfig;
 use openvmm_defs::config::Vtl2BaseAddressType;
 use openvmm_defs::config::Vtl2Config;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_helpers::config::supports_acpi_power_button;
@@ -278,6 +279,7 @@ fn build_switch_list(all_switches: &[cli_args::GenericPcieSwitchCli]) -> Vec<Pci
                     name: format!("{}-downstream-{}", switch_cli.name, i),
                     devfn: None,
                     hotplug: switch_cli.hotplug,
+                    acpi_hotplug: false,
                     acs_capabilities_supported: switch_cli.acs_capabilities_supported,
                     cxl: false,
                     pasid: switch_cli.pasid,
@@ -1049,6 +1051,7 @@ async fn vm_config_from_command_line(
                 name: port_cli.name.clone(),
                 devfn: port_cli.devfn,
                 hotplug: port_cli.hotplug,
+                acpi_hotplug: false,
                 acs_capabilities_supported: port_cli.acs_capabilities_supported,
                 cxl: port_cli.cxl,
                 pasid: port_cli.pasid,
@@ -1503,10 +1506,6 @@ async fn vm_config_from_command_line(
             diagnostics: _,
             default_boot_always_attempt,
         } = uefi_options;
-
-        if opt.no_hv && cfg!(guest_arch = "x86_64") {
-            anyhow::bail!("--no-hv is not supported on x86_64");
-        }
 
         with_hv = !opt.no_hv;
 
@@ -2033,7 +2032,11 @@ async fn vm_config_from_command_line(
 
     if let Some(pmem_args) = &opt.virtio_pmem {
         let resource: Resource<VirtioDeviceHandle> = virtio_resources::pmem::VirtioPmemHandle {
-            path: pmem_args.path.clone(),
+            file: fs_err::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pmem_args.path)?
+                .into(),
             read_only: false,
         }
         .into_resource();
@@ -3089,7 +3092,7 @@ async fn run_control_inner(
             hypervisor,
             cfg: vm_config,
             saved_state,
-            shared_memory,
+            guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
         };
@@ -3147,7 +3150,6 @@ async fn run_control_inner(
         memory_backing_file: opt.memory_backing_file().cloned(),
         memory: opt.memory_size(),
         processors: opt.processors,
-        cpu_hotplug: opt.max_processors.is_some(),
         log_file: opt.log_file.clone(),
         crash_dump_path: opt.crash_dump_path.clone(),
         guest_power_actions: vm_controller::GuestPowerActions {

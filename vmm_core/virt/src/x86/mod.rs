@@ -23,8 +23,8 @@ use x86defs::cpuid::ExtendedSevFeaturesEax;
 use x86defs::cpuid::ExtendedSevFeaturesEbx;
 use x86defs::cpuid::SgxCpuidSubleafEax;
 use x86defs::cpuid::Vendor;
-use x86defs::xsave::XCOMP_COMPRESSED;
 use x86defs::xsave::XSAVE_VARIABLE_OFFSET;
+use x86defs::xsave::XsaveFeatures;
 
 /// VP state that can be set for initial boot.
 #[derive(Debug, PartialEq, Eq, Protobuf)]
@@ -47,6 +47,15 @@ impl X86InitialRegs {
     }
 }
 
+/// Frequencies of the partition's guest-visible x86 clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Inspect)]
+pub struct ClockFrequencies {
+    /// Guest TSC ticks per second of guest virtual time, including any scaling.
+    pub tsc_hz: u64,
+    /// Guest local APIC timer ticks per second before applying its divider.
+    pub apic_hz: u64,
+}
+
 /// Partition capabilities, used to determine which state is active on a
 /// partition and what the reset state should be.
 #[derive(Debug, Inspect)]
@@ -58,6 +67,9 @@ pub struct X86PartitionCapabilities {
     pub hv1: bool,
     /// The reference TSC page is available.
     pub hv1_reference_tsc_page: bool,
+    /// Backend-supplied, immutable guest clock rates, when both are known.
+    /// Required only for unenlightened X64 UEFI boot.
+    pub clock_frequencies: Option<ClockFrequencies>,
     /// Xsave information.
     pub xsave: XsaveCapabilities,
     /// X2apic is supported.
@@ -123,6 +135,7 @@ impl X86PartitionCapabilities {
             vendor: Vendor([0; 12]),
             hv1: false,
             hv1_reference_tsc_page: false,
+            clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: 0,
                 supervisor_features: 0,
@@ -311,8 +324,12 @@ pub struct XsaveFeature {
 
 impl XsaveCapabilities {
     fn variable_features(&self, mask: u64) -> impl Iterator<Item = (u32, &XsaveFeature)> {
-        // Bits 0-1 belong to the legacy area; bit 63 marks compact format.
-        let mut mask = mask & !(3 | XCOMP_COMPRESSED);
+        // x87 and SSE belong to the legacy area; bit 63 marks compact format.
+        let mut mask = XsaveFeatures::from(mask)
+            .with_x87(false)
+            .with_sse(false)
+            .with_compacted(false)
+            .into_bits();
         std::iter::from_fn(move || {
             let i = mask.lowest_one()?;
             mask &= !(1 << i);
@@ -944,11 +961,19 @@ pub(crate) mod tests {
         let base_len = XSAVE_VARIABLE_OFFSET as u32;
         for (mask, indices, standard_len, compact_len) in [
             (0, &[][..], base_len, base_len),
-            (3 | XCOMP_COMPRESSED, &[][..], base_len, base_len),
+            (
+                XsaveFeatures::LEGACY.with_compacted(true).into_bits(),
+                &[][..],
+                base_len,
+                base_len,
+            ),
             (1 << 2, &[2][..], 1040, base_len + 16),
             (1 << 62, &[62][..], 4104, base_len + 8),
             (
-                3 | (1 << 2) | (1 << 5) | (1 << 62) | XCOMP_COMPRESSED,
+                XsaveFeatures::LEGACY.with_compacted(true).into_bits()
+                    | (1 << 2)
+                    | (1 << 5)
+                    | (1 << 62),
                 &[2, 5, 62][..],
                 4104,
                 680,

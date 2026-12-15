@@ -28,6 +28,7 @@ use net_backend::TxId;
 use net_backend::TxOffloadSupport;
 use net_backend::TxSegment;
 use net_backend::next_packet;
+use net_backend::quiesce::QueueQuiesce;
 use pcap_file::DataLink;
 use pcap_file::PcapError;
 use pcap_file::PcapResult;
@@ -275,6 +276,10 @@ impl Endpoint for PacketCaptureEndpoint {
 
     fn tx_fast_completions(&self) -> bool {
         self.current().tx_fast_completions()
+    }
+
+    fn supports_queue_quiesce(&self) -> bool {
+        self.current().supports_queue_quiesce()
     }
 
     async fn set_data_path_to_guest_vf(&self, use_vf: bool) -> anyhow::Result<()> {
@@ -559,6 +564,10 @@ impl Queue for PacketCaptureQueue {
         done: &mut [TxId],
     ) -> Result<usize, TxError> {
         self.current_mut().tx_poll(pool, done)
+    }
+
+    fn supports_quiesce(&mut self) -> Option<&mut dyn QueueQuiesce> {
+        self.current_mut().supports_quiesce()
     }
 }
 

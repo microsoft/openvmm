@@ -377,14 +377,20 @@ fn import_x86_registers(
             .map_err(Error::Importer)
     };
 
-    import_reg(X86Register::Cr0(x86defs::X64_CR0_PG | x86defs::X64_CR0_PE))?;
+    import_reg(X86Register::Cr0(
+        x86defs::Cr0::new().with_pg(true).with_pe(true).into_bits(),
+    ))?;
     import_reg(X86Register::Cr3(CR3_BASE))?;
-    import_reg(X86Register::Cr4(x86defs::X64_CR4_PAE))?;
+    import_reg(X86Register::Cr4(
+        x86defs::Cr4::new().with_pae(true).into_bits(),
+    ))?;
     import_reg(X86Register::Efer(
-        x86defs::X64_EFER_SCE
-            | x86defs::X64_EFER_LME
-            | x86defs::X64_EFER_LMA
-            | x86defs::X64_EFER_NXE,
+        x86defs::Efer::new()
+            .with_sce(true)
+            .with_lme(true)
+            .with_lma(true)
+            .with_nxe(true)
+            .into_bits(),
     ))?;
     import_reg(X86Register::Rip(load_info.kernel.entrypoint))?;
     import_reg(X86Register::Rsi(ZERO_PAGE_BASE))?;
@@ -767,16 +773,12 @@ mod tests {
                 .contains(&X86Register::Rsi(ZERO_PAGE_BASE))
         );
         assert!(importer.registers.contains(&X86Register::Cr3(CR3_BASE)));
-        assert!(
-            importer
-                .registers
-                .contains(&X86Register::Cr0(x86defs::X64_CR0_PG | x86defs::X64_CR0_PE))
-        );
-        assert!(
-            importer
-                .registers
-                .contains(&X86Register::Cr4(x86defs::X64_CR4_PAE))
-        );
+        assert!(importer.registers.contains(&X86Register::Cr0(
+            x86defs::Cr0::new().with_pg(true).with_pe(true).into_bits()
+        )));
+        assert!(importer.registers.contains(&X86Register::Cr4(
+            x86defs::Cr4::new().with_pae(true).into_bits()
+        )));
         assert!(importer.registers.contains(&X86Register::Rip(KERNEL_BASE)));
         assert!(
             !importer

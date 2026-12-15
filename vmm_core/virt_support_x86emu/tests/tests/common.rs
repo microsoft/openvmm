@@ -41,9 +41,12 @@ pub fn long_protected_mode(user_mode: bool) -> CpuState {
         segs: [seg; 6],
         rip: 0,
         rflags: RFlags::at_reset(),
-        cr0: x86defs::X64_CR0_PE,
+        cr0: x86defs::Cr0::new().with_pe(true).into_bits(),
         cr4: 0,
-        efer: x86defs::X64_EFER_LMA | x86defs::X64_EFER_LME,
+        efer: x86defs::Efer::new()
+            .with_lma(true)
+            .with_lme(true)
+            .into_bits(),
     }
 }
 

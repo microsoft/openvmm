@@ -54,6 +54,7 @@ impl RunContext<'_> {
 
         let (partition, vps) = proto
             .build(PartitionConfig {
+                cpu_hotplug: false,
                 mem_layout: &self.state.memory_layout,
                 guest_memory: &guest_memory,
                 cpuid: &[],

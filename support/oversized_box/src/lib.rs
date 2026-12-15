@@ -60,7 +60,7 @@ impl<T, S> OversizedBox<T, S> {
     /// ```
     pub fn new(t: T) -> Self {
         let _ = AssertFits::<T, S>::ASSERT;
-        let ptr = Box::into_raw(Box::new(MaybeUninit::<S>::uninit())).cast::<T>();
+        let ptr = Box::into_raw(Box::<S>::new_uninit()).cast::<T>();
         // SAFETY: `ptr` is a valid write target for `t`.
         unsafe { ptr.write(t) };
         Self {

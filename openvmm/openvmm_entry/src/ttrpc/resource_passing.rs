@@ -264,10 +264,6 @@ impl<T: Resource> Registry<T> {
 
     /// Resolves `name` to a freshly duplicated resource. The registry entry
     /// remains valid.
-    ///
-    /// Only the Linux tap backend, Windows virtio-fs, and the unit tests call
-    /// this, so it is otherwise unused (e.g. on macOS).
-    #[cfg_attr(not(any(target_os = "linux", windows, test)), expect(dead_code))]
     pub(super) fn resolve(&self, name: &str) -> anyhow::Result<T> {
         let map = self.inner.lock();
         let resource = map

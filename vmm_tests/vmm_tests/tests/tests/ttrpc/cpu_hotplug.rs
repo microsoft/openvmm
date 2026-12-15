@@ -14,7 +14,7 @@ use mesh::payload::NoResources;
 use mesh::payload::Protobuf;
 use mesh_rpc::service::ServiceRpc;
 use mesh_rpc::service::Status;
-use prost::bytes::Bytes;
+use std::io::Cursor;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
@@ -70,7 +70,7 @@ impl tokio::io::AsyncWrite for GrpcSocket {
 enum Client {
     Ttrpc(mesh_rpc::Client),
     Grpc {
-        requests: h2::client::SendRequest<Bytes>,
+        requests: h2::client::SendRequest<Cursor<Vec<u8>>>,
         _connection: Task<()>,
     },
 }
@@ -88,7 +88,7 @@ impl Client {
             ))),
             Transport::Grpc => {
                 let socket = GrpcSocket(PolledSocket::new(driver, UnixStream::connect(socket)?)?);
-                let (requests, connection) = h2::client::handshake(socket).await?;
+                let (requests, connection) = h2::client::Builder::new().handshake(socket).await?;
                 let connection = driver.spawn("hotplug-grpc", async move {
                     if let Err(error) = connection.await {
                         tracing::debug!(?error, "gRPC connection closed");
@@ -140,7 +140,7 @@ impl Client {
                             .ready()
                             .await?
                             .send_request(request, false)?;
-                        send.send_data(frame.into(), true)?;
+                        send.send_data(Cursor::new(frame), true)?;
                         let response = response.await?;
                         anyhow::ensure!(
                             response.status() == http::StatusCode::OK,
@@ -175,29 +175,56 @@ impl Client {
     }
 }
 
-petri::test!(test_ttrpc_cpu_hotplug, |resolver| {
-    Some([
-        resolver.require(artifacts::OPENVMM_NATIVE).erase(),
-        resolver
-            .require(artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE)
-            .erase(),
-        resolver
-            .require(artifacts::loadable::LINUX_DIRECT_TEST_INITRD_NATIVE)
-            .erase(),
-    ])
-});
+fn hotplug_host_requirements() -> petri::requirements::TestCaseRequirements {
+    use petri::requirements::OpenVmmHypervisor;
+    use petri::requirements::TestCaseRequirements;
+    use petri::requirements::TestRequirement;
 
-petri::test!(test_grpc_cpu_hotplug, |resolver| {
-    Some([
-        resolver.require(artifacts::OPENVMM_NATIVE).erase(),
-        resolver
-            .require(artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE)
-            .erase(),
-        resolver
-            .require(artifacts::loadable::LINUX_DIRECT_TEST_INITRD_NATIVE)
-            .erase(),
-    ])
-});
+    TestCaseRequirements::new(
+        TestRequirement::OpenVmmHypervisor(OpenVmmHypervisor::Kvm).or(
+            TestRequirement::OpenVmmHypervisor(OpenVmmHypervisor::Mshv).and(
+                TestRequirement::HostCapability(virt_mshv::is_partition_scrub_available),
+            ),
+        ),
+    )
+}
+
+petri::multitest!(vec![
+    petri::SimpleTest::new_async(
+        "test_ttrpc_cpu_hotplug",
+        |resolver| {
+            Some([
+                resolver.require(artifacts::OPENVMM_NATIVE).erase(),
+                resolver
+                    .require(artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE)
+                    .erase(),
+                resolver
+                    .require(artifacts::loadable::LINUX_DIRECT_TEST_INITRD_NATIVE)
+                    .erase(),
+            ])
+        },
+        test_ttrpc_cpu_hotplug,
+    )
+    .requirements(hotplug_host_requirements())
+    .into(),
+    petri::SimpleTest::new_async(
+        "test_grpc_cpu_hotplug",
+        |resolver| {
+            Some([
+                resolver.require(artifacts::OPENVMM_NATIVE).erase(),
+                resolver
+                    .require(artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE)
+                    .erase(),
+                resolver
+                    .require(artifacts::loadable::LINUX_DIRECT_TEST_INITRD_NATIVE)
+                    .erase(),
+            ])
+        },
+        test_grpc_cpu_hotplug,
+    )
+    .requirements(hotplug_host_requirements())
+    .into(),
+]);
 
 async fn test_ttrpc_cpu_hotplug(
     params: petri::PetriTestParams<'_>,
@@ -225,7 +252,7 @@ async fn test_cpu_hotplug(
     let socket = temp.path().join("rpc");
     let (mut child, _stderr) = launch_openvmm_server(
         &driver,
-        &params,
+        params.log_source,
         &openvmm,
         &socket,
         &temp.path().join("pid"),
@@ -299,12 +326,14 @@ busybox poweroff -f
     let mut image = tempfile::NamedTempFile::new_in(temp.path())?;
     image.write_all(&initrd)?;
     let serial_path = temp.path().join("serial");
-    let mut request = vmservice::CreateVmRequest {
+    let request = vmservice::CreateVmRequest {
         config: Some(vmservice::VmConfig {
             memory_config: Some(vmservice::MemoryConfig {
                 memory_mb: 512,
+                backing_file_path: Some(temp.path().join("memory").to_string_lossy().into()),
                 ..Default::default()
             }),
+            disable_vmbus: true,
             processor_config: Some(vmservice::ProcessorConfig {
                 processor_count: 2,
                 maximum_processor_count: Some(32),
@@ -328,12 +357,6 @@ busybox poweroff -f
         }),
         log_id: "cpu-hotplug".into(),
     };
-    let error = client
-        .call(vmservice::Vm::CreateVm, request.clone())
-        .await
-        .unwrap_err();
-    assert!(format!("{error:?}").contains("VMBus"));
-    request.config.as_mut().unwrap().disable_vmbus = true;
     client.call(vmservice::Vm::CreateVm, request).await.unwrap();
     let (reader, mut writer) =
         PolledSocket::new(&driver, UnixStream::connect(&serial_path)?)?.split();
@@ -366,13 +389,26 @@ busybox poweroff -f
         Ok(())
     };
     next_marker().await?;
-    for count in [0, 33] {
+    let snapshot = temp.path().join("snapshot");
+    let error = client
+        .call(
+            vmservice::Vm::SaveVm,
+            vmservice::SaveVmRequest {
+                destination_dir: snapshot.to_string_lossy().into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("hotplug"));
+    assert!(!snapshot.exists());
+    client.call(vmservice::Vm::ResumeVm, ()).await.unwrap();
+    for indices in [vec![], vec![32], vec![2, 2]] {
         assert!(
             client
                 .call(
-                    vmservice::Vm::ResizeProcessors,
-                    vmservice::ResizeProcessorsRequest {
-                        processor_count: count
+                    vmservice::Vm::AddProcessors,
+                    vmservice::ChangeProcessorsRequest {
+                        processor_indices: indices
                     }
                 )
                 .await
@@ -382,8 +418,20 @@ busybox poweroff -f
     for _ in 0..3 {
         let state = client
             .call(
-                vmservice::Vm::ResizeProcessors,
-                vmservice::ResizeProcessorsRequest { processor_count: 4 },
+                vmservice::Vm::AddProcessors,
+                vmservice::ChangeProcessorsRequest {
+                    processor_indices: vec![3],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.present_processors, [0, 1, 3]);
+        let state = client
+            .call(
+                vmservice::Vm::AddProcessors,
+                vmservice::ChangeProcessorsRequest {
+                    processor_indices: vec![2],
+                },
             )
             .await
             .unwrap();
@@ -392,8 +440,10 @@ busybox poweroff -f
         client.call(vmservice::Vm::PauseVm, ()).await.unwrap();
         let pending = client
             .call(
-                vmservice::Vm::ResizeProcessors,
-                vmservice::ResizeProcessorsRequest { processor_count: 2 },
+                vmservice::Vm::RemoveProcessors,
+                vmservice::ChangeProcessorsRequest {
+                    processor_indices: vec![2, 3],
+                },
             )
             .await
             .unwrap();
@@ -401,8 +451,10 @@ busybox poweroff -f
         assert!(
             client
                 .call(
-                    vmservice::Vm::ResizeProcessors,
-                    vmservice::ResizeProcessorsRequest { processor_count: 4 }
+                    vmservice::Vm::AddProcessors,
+                    vmservice::ChangeProcessorsRequest {
+                        processor_indices: vec![2, 3]
+                    }
                 )
                 .await
                 .is_err()
