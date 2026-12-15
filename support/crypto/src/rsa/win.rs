@@ -9,7 +9,7 @@ use crate::HashAlgorithm;
 use crate::win::KeyHandle;
 use crate::win::decode_object;
 use crate::win::encode_object;
-use std::ffi::CStr;
+use crate::win::oid_eq;
 use std::ffi::c_void;
 use windows::Win32::Foundation::STATUS_INVALID_PARAMETER;
 use windows::Win32::Foundation::STATUS_INVALID_SIGNATURE;
@@ -38,6 +38,7 @@ use windows::Win32::Security::Cryptography::PKCS_PRIVATE_KEY_INFO;
 use windows::Win32::Security::Cryptography::szOID_RSA_RSA;
 #[cfg(any(test, feature = "export_private"))]
 use windows::core::PSTR;
+use zerocopy::IntoBytes;
 
 fn err(err: windows_result::Error, op: &'static str) -> RsaError {
     RsaError(crate::BackendError::Windows(err, op))
@@ -144,15 +145,15 @@ impl RsaKeyPairInner {
     pub fn from_pkcs8_der(der_bytes: &[u8]) -> Result<Self, RsaError> {
         // Step 1: parse the PKCS#8 PrivateKeyInfo wrapper to obtain the
         // algorithm OID and the inner PKCS#1 RSAPrivateKey DER.
-        let pki_buf = decode_object::<CRYPT_PRIVATE_KEY_INFO>(PKCS_PRIVATE_KEY_INFO, der_bytes)
-            .map_err(RsaError)?;
+        // SAFETY: PKCS_PRIVATE_KEY_INFO decodes to a CRYPT_PRIVATE_KEY_INFO.
+        let pki_buf =
+            unsafe { decode_object::<CRYPT_PRIVATE_KEY_INFO>(PKCS_PRIVATE_KEY_INFO, der_bytes) }
+                .map_err(RsaError)?;
         let pki = pki_buf.get();
-        // SAFETY: pszObjId is a NUL-terminated string owned by the same
-        // Crypt32 allocation.
-        let oid = unsafe { CStr::from_ptr(pki.Algorithm.pszObjId.0.cast()) };
-        // SAFETY: szOID_RSA_RSA is a static NUL-terminated string constant.
-        let rsa_oid = unsafe { CStr::from_ptr(szOID_RSA_RSA.0.cast()) };
-        if oid != rsa_oid {
+        // SAFETY: pszObjId is null or a NUL-terminated string in the decoded
+        // allocation owned by `pki_buf`; szOID_RSA_RSA is a static
+        // NUL-terminated string.
+        if !unsafe { oid_eq(pki.Algorithm.pszObjId, szOID_RSA_RSA) } {
             return Err(invalid_err("PKCS#8 private key is not an RSA key"));
         }
         if pki.PrivateKey.pbData.is_null() || pki.PrivateKey.cbData == 0 {
@@ -173,8 +174,11 @@ impl RsaKeyPairInner {
         // or BCRYPT_RSAFULLPRIVATE layout depending on which fields are
         // present in the source DER; the magic word at the start of the
         // blob distinguishes them.
-        let blob_buf = decode_object::<BCRYPT_RSAKEY_BLOB>(CNG_RSA_PRIVATE_KEY_BLOB, pkcs1_der)
-            .map_err(RsaError)?;
+        // SAFETY: CNG_RSA_PRIVATE_KEY_BLOB decodes to a buffer that begins
+        // with a BCRYPT_RSAKEY_BLOB header.
+        let blob_buf =
+            unsafe { decode_object::<BCRYPT_RSAKEY_BLOB>(CNG_RSA_PRIVATE_KEY_BLOB, pkcs1_der) }
+                .map_err(RsaError)?;
         let blob = blob_buf.as_bytes();
         let magic = blob_buf.get().Magic;
         let blob_type = match magic {
@@ -205,7 +209,9 @@ impl RsaKeyPairInner {
         // CryptEncodeObjectEx with CNG_RSA_PRIVATE_KEY_BLOB takes the raw
         // BCRYPT_RSAKEY_BLOB layout (header + concatenated components) as
         // its struct input.
-        let pkcs1_buf = encode_object(CNG_RSA_PRIVATE_KEY_BLOB, blob.as_slice())
+        // SAFETY: `blob` was produced by BCryptExportKey, so its header sizes
+        // match the component bytes that follow it.
+        let pkcs1_buf = unsafe { encode_object(CNG_RSA_PRIVATE_KEY_BLOB, blob.as_slice()) }
             .map_err(|e| err(e, "encoding the PKCS#1 RSA private key"))?;
 
         // Step 3: wrap the PKCS#1 DER in a PKCS#8 PrivateKeyInfo with the
@@ -232,7 +238,10 @@ impl RsaKeyPairInner {
             },
             pAttributes: std::ptr::null_mut(),
         };
-        encode_object(PKCS_PRIVATE_KEY_INFO, &pki)
+        // SAFETY: `pki` is a CRYPT_PRIVATE_KEY_INFO whose OID is a static
+        // NUL-terminated string and whose blobs point to the live local
+        // buffers `null_params` and `pkcs1_buf` with matching lengths.
+        unsafe { encode_object(PKCS_PRIVATE_KEY_INFO, &pki) }
             .map_err(|e| err(e, "encoding the PKCS#8 PrivateKeyInfo"))
     }
 
@@ -385,7 +394,10 @@ fn sign_hash(
     flags: BCRYPT_FLAGS,
 ) -> Result<Vec<u8>, RsaError> {
     let mut needed: u32 = 0;
-    // SAFETY: handle and digest valid; first call queries needed size.
+    // SAFETY: `key` is a valid private key handle; `pad_info` points to the
+    // padding structure that `flags` selects, whose algorithm string is
+    // static, and `padding` outlives the call. With no output buffer, the
+    // call only writes the required size to `needed`.
     unsafe {
         windows::Win32::Security::Cryptography::BCryptSignHash(
             key.0,
@@ -423,7 +435,9 @@ fn verify_hash(
     pad_info: *const c_void,
     flags: BCRYPT_FLAGS,
 ) -> Result<bool, RsaError> {
-    // SAFETY: all pointers/handles are valid for the call.
+    // SAFETY: `key` is a valid key handle; `pad_info` points to the padding
+    // structure that `flags` selects, whose algorithm string is static, and
+    // `padding` outlives the call. `digest` and `signature` are valid slices.
     let status = unsafe {
         windows::Win32::Security::Cryptography::BCryptVerifySignature(
             key.0,
@@ -479,15 +493,19 @@ fn parse_public_components(blob: &[u8]) -> Result<PublicComponents<'_>, RsaError
 
 impl RsaPublicKeyInner {
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, RsaError> {
-        let blob =
-            decode_object::<BCRYPT_RSAKEY_BLOB>(CNG_RSA_PUBLIC_KEY_BLOB, der).map_err(RsaError)?;
+        // SAFETY: CNG_RSA_PUBLIC_KEY_BLOB decodes to a buffer that begins
+        // with a BCRYPT_RSAKEY_BLOB header.
+        let blob = unsafe { decode_object::<BCRYPT_RSAKEY_BLOB>(CNG_RSA_PUBLIC_KEY_BLOB, der) }
+            .map_err(RsaError)?;
         parse_public_components(blob.as_bytes())?;
         import_key(blob.as_bytes(), BCRYPT_RSAPUBLIC_BLOB).map(Self)
     }
 
     pub fn to_pkcs1_der(&self) -> Result<Vec<u8>, RsaError> {
         let blob = export_key(&self.0, BCRYPT_RSAPUBLIC_BLOB)?;
-        encode_object(CNG_RSA_PUBLIC_KEY_BLOB, blob.as_slice())
+        // SAFETY: `blob` was produced by BCryptExportKey, so its header sizes
+        // match the component bytes that follow it.
+        unsafe { encode_object(CNG_RSA_PUBLIC_KEY_BLOB, blob.as_slice()) }
             .map_err(|e| err(e, "encoding the public key as PKCS#1 DER"))
     }
 
@@ -500,24 +518,18 @@ impl RsaPublicKeyInner {
             .enumerate()
             .find_map(|(i, &b)| (b != 0).then(|| ((n.len() - i) as u32) * 8 - b.leading_zeros()))
             .unwrap_or(0);
-        let header = BCRYPT_RSAKEY_BLOB {
-            Magic: BCRYPT_RSAPUBLIC_MAGIC,
-            BitLength: bit_length,
-            cbPublicExp: cb_e as u32,
-            cbModulus: cb_n as u32,
-            cbPrime1: 0,
-            cbPrime2: 0,
-        };
-        // SAFETY: BCRYPT_RSAKEY_BLOB is #[repr(C)] and contains only POD u32
-        // fields, so any byte pattern is valid.
-        let header_bytes = unsafe {
-            std::slice::from_raw_parts(
-                std::ptr::from_ref(&header).cast::<u8>(),
-                size_of::<BCRYPT_RSAKEY_BLOB>(),
-            )
-        };
+        // BCRYPT_RSAKEY_BLOB consists of six native-endian u32 fields: Magic,
+        // BitLength, cbPublicExp, cbModulus, cbPrime1, cbPrime2.
+        let header: [u32; 6] = [
+            BCRYPT_RSAPUBLIC_MAGIC.0,
+            bit_length,
+            cb_e as u32,
+            cb_n as u32,
+            0,
+            0,
+        ];
         let mut blob = Vec::with_capacity(size_of::<BCRYPT_RSAKEY_BLOB>() + cb_e + cb_n);
-        blob.extend_from_slice(header_bytes);
+        blob.extend_from_slice(header.as_bytes());
         blob.extend_from_slice(e);
         blob.extend_from_slice(n);
         let handle = import_key(&blob, BCRYPT_RSAPUBLIC_BLOB)?;
@@ -577,15 +589,11 @@ impl RsaPublicKeyInner {
         hash_algorithm: HashAlgorithm,
     ) -> Result<bool, RsaError> {
         let digest = hash_algorithm.hash(message);
-        let pad = BCRYPT_PKCS1_PADDING_INFO {
-            pszAlgId: hash_algorithm.bcrypt_alg_id(),
-        };
         verify_hash(
             &self.0,
             &digest,
             signature,
-            std::ptr::from_ref(&pad).cast(),
-            BCRYPT_PAD_PKCS1,
+            &SignaturePadding::pkcs1(hash_algorithm),
         )
     }
 
@@ -596,16 +604,11 @@ impl RsaPublicKeyInner {
         hash_algorithm: HashAlgorithm,
     ) -> Result<bool, RsaError> {
         let digest = hash_algorithm.hash(message);
-        let pad = BCRYPT_PSS_PADDING_INFO {
-            pszAlgId: hash_algorithm.bcrypt_alg_id(),
-            cbSalt: hash_algorithm.output_size() as u32,
-        };
         verify_hash(
             &self.0,
             &digest,
             signature,
-            std::ptr::from_ref(&pad).cast(),
-            BCRYPT_PAD_PSS,
+            &SignaturePadding::pss(hash_algorithm),
         )
     }
 

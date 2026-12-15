@@ -9,6 +9,7 @@ use super::X509Error;
 use super::X509PublicKey;
 use super::X509VerifyError;
 use crate::win::KeyHandle;
+use crate::win::blob_as_slice;
 use crate::win::decode_object;
 #[cfg(any(test, feature = "test_helpers"))]
 use crate::win::encode_object;
@@ -39,7 +40,6 @@ use windows::Win32::Security::Cryptography::szOID_RSA_RSA;
 #[cfg(any(test, feature = "test_helpers"))]
 use windows::Win32::Security::Cryptography::szOID_RSA_SHA256RSA;
 use windows::Win32::Security::Cryptography::szOID_SUBJECT_KEY_IDENTIFIER;
-use windows::core::PCSTR;
 
 fn err(err: windows_result::Error, op: &'static str) -> X509Error {
     X509Error(crate::BackendError::Windows(err, op))
@@ -61,9 +61,13 @@ fn last_err(op: &'static str) -> X509Error {
 }
 
 /// RAII wrapper around `PCCERT_CONTEXT`.
+///
+/// Invariant: `.0` is a certificate context from
+/// `CertCreateCertificateContext` owned by this value.
 pub(crate) struct CertContext(pub(crate) NonNull<CERT_CONTEXT>);
 
-// SAFETY: cert context can be sent across threads.
+// SAFETY: certificate contexts are reference-counted, thread-safe objects that
+// are not tied to the thread that created them.
 unsafe impl Send for CertContext {}
 // SAFETY: cert context is read-only after creation and safe to share.
 unsafe impl Sync for CertContext {}
@@ -147,8 +151,11 @@ impl X509CertificateInner {
         } else if oid_bytes == Some(szoid_ecc) {
             // Hand the certificate's already-parsed public-key info directly to
             // the ECDSA backend rather than extracting and re-parsing the point.
-            let inner = crate::ecdsa::win::EcdsaPublicKeyInner::from_cert_public_key_info(info)
-                .map_err(|e| X509Error(e.0))?;
+            // SAFETY: `info`'s pointers reference memory owned by the cert
+            // context, which outlives the call.
+            let inner =
+                unsafe { crate::ecdsa::win::EcdsaPublicKeyInner::from_cert_public_key_info(info) }
+                    .map_err(|e| X509Error(e.0))?;
             Ok(X509PublicKey::Ecdsa(crate::ecdsa::EcdsaPublicKey(inner)))
         } else {
             Err(invalid_err(
@@ -163,26 +170,33 @@ impl X509CertificateInner {
         // This avoids constructing a CERT_PUBLIC_KEY_INFO from scratch,
         // which CryptVerifyCertificateSignatureEx is finicky about.
         let ctx = self.0.cert_context();
-        let signed = decode_object::<
-            windows::Win32::Security::Cryptography::CERT_SIGNED_CONTENT_INFO,
-        >(
-            X509_CERT,
-            // SAFETY: the cert context owns these encoded certificate bytes.
-            unsafe { std::slice::from_raw_parts(ctx.pbCertEncoded, ctx.cbCertEncoded as usize) },
-        )
+        // SAFETY: X509_CERT decodes to a CERT_SIGNED_CONTENT_INFO, and the
+        // cert context owns these encoded certificate bytes.
+        let signed = unsafe {
+            decode_object::<windows::Win32::Security::Cryptography::CERT_SIGNED_CONTENT_INFO>(
+                X509_CERT,
+                std::slice::from_raw_parts(ctx.pbCertEncoded, ctx.cbCertEncoded as usize),
+            )
+        }
         .map_err(X509Error)?;
 
         // Hash algorithm from the signature algorithm OID.
         let oid = signed.value.SignatureAlgorithm.pszObjId;
-        let hash = match issuer_public_key {
-            X509PublicKey::Rsa(_) => crate::HashAlgorithm::from_rsa_signature_oid(oid),
-            X509PublicKey::Ecdsa(_) => crate::HashAlgorithm::from_ecdsa_signature_oid(oid),
+        // SAFETY: `oid` is null or a NUL-terminated string in the decoded
+        // allocation owned by `signed`.
+        let hash = unsafe {
+            match issuer_public_key {
+                X509PublicKey::Rsa(_) => crate::HashAlgorithm::from_rsa_signature_oid(oid),
+                X509PublicKey::Ecdsa(_) => crate::HashAlgorithm::from_ecdsa_signature_oid(oid),
+            }
         }
         .ok_or_else(|| {
             invalid_err("certificate signature algorithm is missing or not supported")
         })?;
 
-        let tbs = blob_as_slice(&signed.value.ToBeSigned)
+        // SAFETY: the blob points into the decoded allocation owned by
+        // `signed`, which outlives the borrow.
+        let tbs = unsafe { blob_as_slice(&signed.value.ToBeSigned) }
             .ok_or_else(|| invalid_err("malformed certificate ToBeSigned blob"))?;
         // Signature is a CRYPT_BIT_BLOB; reject empty/null defensively.
         let sig_bits = &signed.value.Signature;
@@ -229,13 +243,14 @@ impl X509CertificateInner {
         }
 
         // KeyUsage on issuer must permit cert signing if present.
-        if let Some(ku_ext) = find_extension(issuer_info, szOID_KEY_USAGE) {
-            let bits = decode_object::<CRYPT_BIT_BLOB>(
-                X509_KEY_USAGE,
-                blob_as_slice(&ku_ext.Value)
-                    .ok_or_else(|| invalid_err("malformed certificate key usage blob"))?,
-            )
-            .map_err(X509Error)?;
+        if let Some(ku_ext) = self.0.find_extension(KnownExtension::KeyUsage) {
+            // SAFETY: the extension value is owned by the issuer's cert
+            // context.
+            let encoded = unsafe { blob_as_slice(&ku_ext.Value) }
+                .ok_or_else(|| invalid_err("malformed certificate key usage blob"))?;
+            // SAFETY: X509_KEY_USAGE decodes to a CRYPT_BIT_BLOB.
+            let bits = unsafe { decode_object::<CRYPT_BIT_BLOB>(X509_KEY_USAGE, encoded) }
+                .map_err(X509Error)?;
             let mut u32_usage: u32 = 0;
             // SAFETY: bits.pbData points to at least bits.cbData bytes if
             // non-null. Copy up to 4 bytes; default to 0 otherwise.
@@ -255,28 +270,43 @@ impl X509CertificateInner {
         }
 
         // AKID validation on subject (if present), against issuer.
-        if let Some(akid_ext) = find_extension(subject_info, szOID_AUTHORITY_KEY_IDENTIFIER2) {
-            let akid = decode_object::<CERT_AUTHORITY_KEY_ID2_INFO>(
-                X509_AUTHORITY_KEY_ID2,
-                blob_as_slice(&akid_ext.Value)
-                    .ok_or_else(|| invalid_err("malformed authority key identifier blob"))?,
-            )
+        if let Some(akid_ext) = subject
+            .0
+            .find_extension(KnownExtension::AuthorityKeyIdentifier2)
+        {
+            // SAFETY: the extension value is owned by the subject's cert
+            // context.
+            let encoded = unsafe { blob_as_slice(&akid_ext.Value) }
+                .ok_or_else(|| invalid_err("malformed authority key identifier blob"))?;
+            // SAFETY: X509_AUTHORITY_KEY_ID2 decodes to a
+            // CERT_AUTHORITY_KEY_ID2_INFO.
+            let akid = unsafe {
+                decode_object::<CERT_AUTHORITY_KEY_ID2_INFO>(X509_AUTHORITY_KEY_ID2, encoded)
+            }
             .map_err(X509Error)?;
 
             if akid.value.KeyId.cbData != 0 {
-                let skid_ext = find_extension(issuer_info, szOID_SUBJECT_KEY_IDENTIFIER);
+                let skid_ext = self.0.find_extension(KnownExtension::SubjectKeyIdentifier);
                 match skid_ext {
                     Some(ext) => {
-                        // X509_OCTET_STRING decodes to CRYPT_INTEGER_BLOB
-                        let skid = decode_object::<CRYPT_INTEGER_BLOB>(
-                            windows::Win32::Security::Cryptography::X509_OCTET_STRING,
-                            blob_as_slice(&ext.Value).ok_or_else(|| {
-                                invalid_err("malformed subject key identifier blob")
-                            })?,
-                        )
+                        // SAFETY: the extension value is owned by the
+                        // issuer's cert context.
+                        let encoded = unsafe { blob_as_slice(&ext.Value) }
+                            .ok_or_else(|| invalid_err("malformed subject key identifier blob"))?;
+                        // SAFETY: X509_OCTET_STRING decodes to a
+                        // CRYPT_INTEGER_BLOB.
+                        let skid = unsafe {
+                            decode_object::<CRYPT_INTEGER_BLOB>(
+                                windows::Win32::Security::Cryptography::X509_OCTET_STRING,
+                                encoded,
+                            )
+                        }
                         .map_err(X509Error)?;
-                        let a = blob_as_slice(&akid.value.KeyId);
-                        let b = blob_as_slice(&skid.value);
+                        // SAFETY: the blobs point into the decoded
+                        // allocations owned by `akid` and `skid`.
+                        let (a, b) = unsafe {
+                            (blob_as_slice(&akid.value.KeyId), blob_as_slice(&skid.value))
+                        };
                         if a.is_none() || b.is_none() || a != b {
                             return Ok(false);
                         }
@@ -286,8 +316,14 @@ impl X509CertificateInner {
             }
 
             if akid.value.AuthorityCertSerialNumber.cbData != 0 {
-                let a = blob_as_slice(&akid.value.AuthorityCertSerialNumber);
-                let b = blob_as_slice(&issuer_info.SerialNumber);
+                // SAFETY: the blobs point into the decoded allocation owned
+                // by `akid` and into the issuer's cert context.
+                let (a, b) = unsafe {
+                    (
+                        blob_as_slice(&akid.value.AuthorityCertSerialNumber),
+                        blob_as_slice(&issuer_info.SerialNumber),
+                    )
+                };
                 if a.is_none() || b.is_none() || a != b {
                     return Ok(false);
                 }
@@ -296,24 +332,30 @@ impl X509CertificateInner {
             // AuthorityCertIssuer (a CERT_ALT_NAME_INFO): if any
             // DirectoryName entry is present, at least one must equal the
             // issuer's subject DN.
-            if akid.value.AuthorityCertIssuer.cAltEntry != 0 {
-                // SAFETY: rgAltEntry/cAltEntry describe a valid array
-                // owned by the decoded structure.
+            let issuer_names = &akid.value.AuthorityCertIssuer;
+            if issuer_names.cAltEntry != 0 {
+                if issuer_names.rgAltEntry.is_null() {
+                    return Err(invalid_err("malformed authority certificate issuer"));
+                }
+                // SAFETY: rgAltEntry is non-null and points to cAltEntry
+                // entries in the decoded allocation owned by `akid`.
                 let entries = unsafe {
                     std::slice::from_raw_parts(
-                        akid.value.AuthorityCertIssuer.rgAltEntry,
-                        akid.value.AuthorityCertIssuer.cAltEntry as usize,
+                        issuer_names.rgAltEntry,
+                        issuer_names.cAltEntry as usize,
                     )
                 };
                 let mut has_dn = false;
                 let mut has_match = false;
                 for e in entries {
-                    // CERT_ALT_NAME_DIRECTORYNAME = 5
+                    // CERT_ALT_NAME_DIRECTORY_NAME = 5
                     if e.dwAltNameChoice == 5 {
                         has_dn = true;
                         // SAFETY: union: DirectoryName is the active field.
                         let dn = unsafe { e.Anonymous.DirectoryName };
-                        // SAFETY: comparing two cert name blobs.
+                        // SAFETY: `dn` references an encoded name in the
+                        // decoded allocation owned by `akid`, and the issuer's
+                        // subject name is owned by its cert context.
                         let m = unsafe {
                             windows::Win32::Security::Cryptography::CertCompareCertificateName(
                                 X509_ASN_ENCODING,
@@ -379,7 +421,8 @@ impl X509CertificateInner {
 
     pub fn serial_number(&self) -> Result<Vec<u8>, X509Error> {
         let info = self.0.cert_info();
-        blob_as_slice(&info.SerialNumber)
+        // SAFETY: the blob points into memory owned by the cert context.
+        unsafe { blob_as_slice(&info.SerialNumber) }
             .map(<[u8]>::to_vec)
             .ok_or_else(|| {
                 err(
@@ -420,15 +463,22 @@ impl X509CertificateInner {
     }
 
     pub fn authority_key_identifier(&self) -> Result<Option<Vec<u8>>, X509Error> {
-        let info = self.0.cert_info();
-        let Some(extension) = find_extension(info, szOID_AUTHORITY_KEY_IDENTIFIER2) else {
+        let Some(extension) = self
+            .0
+            .find_extension(KnownExtension::AuthorityKeyIdentifier2)
+        else {
             return Ok(None);
         };
-        let data = blob_as_slice(&extension.Value)
+        // SAFETY: the extension value is owned by the cert context.
+        let data = unsafe { blob_as_slice(&extension.Value) }
             .ok_or_else(|| invalid_err("malformed authority key identifier extension"))?;
-        let aki = decode_object::<CERT_AUTHORITY_KEY_ID2_INFO>(X509_AUTHORITY_KEY_ID2, data)
-            .map_err(X509Error)?;
-        let key = blob_as_slice(&aki.value.KeyId)
+        // SAFETY: X509_AUTHORITY_KEY_ID2 decodes to a
+        // CERT_AUTHORITY_KEY_ID2_INFO.
+        let aki =
+            unsafe { decode_object::<CERT_AUTHORITY_KEY_ID2_INFO>(X509_AUTHORITY_KEY_ID2, data) }
+                .map_err(X509Error)?;
+        // SAFETY: the blob points into the decoded allocation owned by `aki`.
+        let key = unsafe { blob_as_slice(&aki.value.KeyId) }
             .ok_or_else(|| invalid_err("malformed authority key identifier"))?;
         Ok((!key.is_empty()).then(|| key.to_vec()))
     }
@@ -506,13 +556,14 @@ impl X509CertificateInner {
             super::X509KeyPair::Rsa(key) => {
                 let public_key = key.to_pkcs1_der().context("encoding the RSA public key")?;
                 (
-                    PublicKeyInfo::new(szOID_RSA_RSA, vec![0x05, 0x00], public_key),
+                    // SAFETY: szOID_RSA_RSA is a static NUL-terminated string.
+                    unsafe { PublicKeyInfo::new(szOID_RSA_RSA, vec![0x05, 0x00], public_key) },
                     szOID_RSA_SHA256RSA,
                     vec![0x05, 0x00],
                 )
             }
             super::X509KeyPair::Ecdsa(key) => (
-                key.0.as_pub().to_public_key_info()?,
+                key.0.as_pub().0.to_public_key_info()?,
                 szOID_ECDSA_SHA384,
                 Vec::new(),
             ),
@@ -533,16 +584,20 @@ impl X509CertificateInner {
             .unwrap_or_default()
             .to_vec();
         let mut authority = if options.authority_key_identifier.is_some() {
-            encode_object(
-                X509_AUTHORITY_KEY_ID2,
-                &CERT_AUTHORITY_KEY_ID2_INFO {
-                    KeyId: CRYPT_INTEGER_BLOB {
-                        cbData: key_id.len() as u32,
-                        pbData: key_id.as_mut_ptr(),
+            // SAFETY: the CERT_AUTHORITY_KEY_ID2_INFO's only non-empty field
+            // points to the live local buffer `key_id` with its length.
+            unsafe {
+                encode_object(
+                    X509_AUTHORITY_KEY_ID2,
+                    &CERT_AUTHORITY_KEY_ID2_INFO {
+                        KeyId: CRYPT_INTEGER_BLOB {
+                            cbData: key_id.len() as u32,
+                            pbData: key_id.as_mut_ptr(),
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-            )
+                )
+            }
             .context("encoding the authority key identifier")?
         } else {
             Vec::new()
@@ -578,7 +633,11 @@ impl X509CertificateInner {
             cExtension: u32::from(options.authority_key_identifier.is_some()),
             rgExtension: std::ptr::from_mut(&mut extension),
         };
-        let tbs = encode_object(X509_CERT_TO_BE_SIGNED, &cert_info)
+        // SAFETY: every OID in `cert_info` is a static NUL-terminated string,
+        // and every blob and array points to a live local buffer (or
+        // `public_key_info`) with its length. `rgExtension` points to
+        // `extension` and is only read when `cExtension` is 1.
+        let tbs = unsafe { encode_object(X509_CERT_TO_BE_SIGNED, &cert_info) }
             .context("encoding the TBS certificate")?;
 
         // 4. Sign the TBS.
@@ -605,43 +664,45 @@ impl X509CertificateInner {
                 cUnusedBits: 0,
             },
         };
-        let cert_der =
-            encode_object(X509_CERT, &signed).context("encoding the X.509 certificate")?;
+        // SAFETY: the OID is a static NUL-terminated string and every blob
+        // points to a live local buffer with its length.
+        let cert_der = unsafe { encode_object(X509_CERT, &signed) }
+            .context("encoding the X.509 certificate")?;
 
         Ok(Self::from_der(&cert_der)?)
     }
 }
 
-/// View a `CRYPT_INTEGER_BLOB` as a byte slice. Returns `None` if the blob
-/// is malformed (non-zero `cbData` with a null `pbData`), since
-/// `from_raw_parts` would be immediate UB in that case. An empty blob
-/// returns `Some(&[])`.
-fn blob_as_slice(blob: &CRYPT_INTEGER_BLOB) -> Option<&[u8]> {
-    if blob.cbData == 0 {
-        return Some(&[]);
-    }
-    if blob.pbData.is_null() {
-        return None;
-    }
-    // SAFETY: pbData is non-null and describes cbData bytes owned by the
-    // containing CryptoAPI allocation.
-    Some(unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) })
+/// A certificate extension looked up by [`CertContext::find_extension`].
+#[derive(Clone, Copy)]
+enum KnownExtension {
+    AuthorityKeyIdentifier2,
+    KeyUsage,
+    SubjectKeyIdentifier,
 }
 
-/// Find an extension by OID in a CERT_INFO. Returns `None` if not present.
-fn find_extension(info: &CERT_INFO, oid: PCSTR) -> Option<&CERT_EXTENSION> {
-    if info.cExtension == 0 || info.rgExtension.is_null() {
-        return None;
-    }
-    // SAFETY: rgExtension/cExtension describe a valid array.
-    let exts = unsafe { std::slice::from_raw_parts(info.rgExtension, info.cExtension as usize) };
-    // SAFETY: CertFindExtension is a deterministic comparison over the slice.
-    let p = unsafe { windows::Win32::Security::Cryptography::CertFindExtension(oid, exts) };
-    if p.is_null() {
-        None
-    } else {
-        // SAFETY: p points into the same array, owned by the CERT_INFO.
-        Some(unsafe { &*p })
+impl CertContext {
+    /// Finds an extension by OID. Returns `None` if not present. The
+    /// extension's pointers reference memory owned by the context.
+    fn find_extension(&self, extension: KnownExtension) -> Option<&CERT_EXTENSION> {
+        let oid = match extension {
+            KnownExtension::AuthorityKeyIdentifier2 => szOID_AUTHORITY_KEY_IDENTIFIER2,
+            KnownExtension::KeyUsage => szOID_KEY_USAGE,
+            KnownExtension::SubjectKeyIdentifier => szOID_SUBJECT_KEY_IDENTIFIER,
+        };
+        let info = self.cert_info();
+        if info.cExtension == 0 || info.rgExtension.is_null() {
+            return None;
+        }
+        // SAFETY: rgExtension is non-null and points to cExtension extensions
+        // owned by the context, which lives as long as `self`.
+        let exts =
+            unsafe { std::slice::from_raw_parts(info.rgExtension, info.cExtension as usize) };
+        // SAFETY: `oid` is a static NUL-terminated string, and `exts` and the
+        // OID strings it references are valid for the call.
+        let p = unsafe { windows::Win32::Security::Cryptography::CertFindExtension(oid, exts) };
+        // SAFETY: a non-null result points to an element of `exts`.
+        unsafe { p.as_ref() }
     }
 }
 
@@ -665,9 +726,12 @@ fn parse_time(value: &str) -> anyhow::Result<windows::Win32::Foundation::FILETIM
     let mut encoded = vec![tag, value.len() as u8];
     encoded.extend_from_slice(value.as_bytes());
     Ok(
-        decode_object::<windows::Win32::Foundation::FILETIME>(X509_CHOICE_OF_TIME, &encoded)
-            .context("decoding certificate time")?
-            .value,
+        // SAFETY: X509_CHOICE_OF_TIME decodes to a FILETIME.
+        unsafe {
+            decode_object::<windows::Win32::Foundation::FILETIME>(X509_CHOICE_OF_TIME, &encoded)
+        }
+        .context("decoding certificate time")?
+        .value,
     )
 }
 
@@ -736,10 +800,16 @@ fn encode_x500_name(
         cRDN: rdns.len() as u32,
         rgRDN: rdns.as_mut_ptr(),
     };
-    let out = encode_object(
-        windows::Win32::Security::Cryptography::X509_UNICODE_NAME,
-        &name_info,
-    )?;
+    // SAFETY: `name_info` points to `rdns`, whose entries each point to one
+    // element of `attrs`, whose OIDs are static NUL-terminated strings and
+    // whose values point into the UTF-16 strings in `rdn_entries` with their
+    // byte lengths. All of these outlive the call.
+    let out = unsafe {
+        encode_object(
+            windows::Win32::Security::Cryptography::X509_UNICODE_NAME,
+            &name_info,
+        )
+    }?;
     drop(rdns);
     drop(attrs);
     drop(rdn_entries);
