@@ -25,6 +25,7 @@ use windows_sys::Win32::System::Registry::REG_DWORD;
 use windows_sys::Win32::System::Registry::REG_EXPAND_SZ;
 use windows_sys::Win32::System::Registry::REG_MULTI_SZ;
 use windows_sys::Win32::System::Registry::REG_SZ;
+use zerocopy::IntoBytes;
 
 /// The root key handle of an offline hive, which owns the hive's memory.
 struct HiveHandle(ORHKEY);
@@ -145,12 +146,12 @@ impl Key {
 
     pub fn set_sz(&self, name: &str, value: &str) -> std::io::Result<()> {
         let value16 = wide(value)?;
-        self.set_value(name, REG_SZ, &to_bytes(value16.as_slice_with_nul()))
+        self.set_value(name, REG_SZ, value16.as_slice_with_nul().as_bytes())
     }
 
     pub fn set_expand_sz(&self, name: &str, value: &str) -> std::io::Result<()> {
         let value16 = wide(value)?;
-        self.set_value(name, REG_EXPAND_SZ, &to_bytes(value16.as_slice_with_nul()))
+        self.set_value(name, REG_EXPAND_SZ, value16.as_slice_with_nul().as_bytes())
     }
 
     pub fn set_multi_sz<'a>(
@@ -163,7 +164,7 @@ impl Key {
             value16.push_slice(wide(s)?.as_slice_with_nul());
         }
         value16.push_char('\0');
-        self.set_value(name, REG_MULTI_SZ, &to_bytes(value16.as_slice()))
+        self.set_value(name, REG_MULTI_SZ, value16.as_slice().as_bytes())
     }
 
     fn set_value(&self, name: &str, ty: u32, data: &[u8]) -> std::io::Result<()> {
@@ -174,10 +175,6 @@ impl Key {
         // string, and `data` is valid for `len` bytes; all outlive the call.
         chk(unsafe { ORSetValue(self.handle, name16.as_ptr(), ty, data.as_ptr(), len) })
     }
-}
-
-fn to_bytes(s: &[u16]) -> Vec<u8> {
-    s.iter().flat_map(|c| c.to_ne_bytes()).collect()
 }
 
 fn wide(s: impl AsRef<OsStr>) -> std::io::Result<U16CString> {

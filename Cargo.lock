@@ -4690,6 +4690,7 @@ dependencies = [
  "anyhow",
  "widestring",
  "windows-sys 0.61.0",
+ "zerocopy",
 ]
 
 [[package]]
