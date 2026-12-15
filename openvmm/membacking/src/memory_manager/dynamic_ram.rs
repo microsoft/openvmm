@@ -142,7 +142,12 @@ impl DynamicRam {
             }
             RamRequest::Change(rpc) => {
                 rpc.handle(async |(address, len, change)| {
-                    let range = self.checked_range(address, len, &parts)?;
+                    let alignment = if matches!(change, Change::Discard) {
+                        sparse_mmap::SparseMapping::page_size() as u64
+                    } else {
+                        self.granule
+                    };
+                    let range = self.checked_aligned_range(address, len, &parts, alignment)?;
                     self.change(mappings, &mut parts, range, change).await
                 })
                 .await;
@@ -171,9 +176,19 @@ impl DynamicRam {
         len: u64,
         parts: &[RamPart<'_>],
     ) -> Result<MemoryRange, RamError> {
+        self.checked_aligned_range(address, len, parts, self.granule)
+    }
+
+    fn checked_aligned_range(
+        &self,
+        address: u64,
+        len: u64,
+        parts: &[RamPart<'_>],
+        alignment: u64,
+    ) -> Result<MemoryRange, RamError> {
         self.check_failed()?;
         let end = address.checked_add(len).ok_or(RamError::InvalidRange)?;
-        if len == 0 || !address.is_multiple_of(self.granule) || !len.is_multiple_of(self.granule) {
+        if len == 0 || !address.is_multiple_of(alignment) || !len.is_multiple_of(alignment) {
             return Err(RamError::InvalidRange);
         }
         let range = MemoryRange::new(address..end);
@@ -222,8 +237,11 @@ impl DynamicRam {
     ) -> Result<(), RamError> {
         self.check_failed()?;
         let plug = matches!(change, Change::Plug);
+        let transient = matches!(change, Change::Discard);
         let size = Self::plugged_size(parts, range);
-        if (plug && size != 0) || (matches!(change, Change::Unplug) && size != range.len()) {
+        if (plug && size != 0)
+            || (matches!(change, Change::Unplug | Change::Discard) && size != range.len())
+        {
             return Err(RamError::WrongState);
         }
         let result = if plug {
@@ -235,7 +253,13 @@ impl DynamicRam {
                 Err(error) => Err(error),
             }
         } else {
-            Self::discard(mappings, parts, range).await
+            match Self::discard(mappings, parts, range).await {
+                Ok(()) if transient => mappings
+                    .plug_dynamic_ram(range)
+                    .await
+                    .map_err(RamError::failed),
+                result => result,
+            }
         };
         if let Err(RamError::Failed(error)) = result {
             let cause = Arc::new(error);
@@ -246,6 +270,9 @@ impl DynamicRam {
             return Err(RamError::failed(cause));
         }
         result?;
+        if transient {
+            return Ok(());
+        }
         for part in parts {
             let overlap = part.range.intersection(&range);
             if !overlap.is_empty() {
@@ -652,6 +679,83 @@ mod tests {
         (manager, memory, control)
     }
 
+    #[pal_async::async_test]
+    async fn transient_discard_preserves_state_neighbors_and_admission(_spawn: impl Spawn) {
+        let page = sparse_mmap::SparseMapping::page_size() as u64;
+        for private in [false, true] {
+            let (manager, memory, control) = build_with_private(private).await;
+            control.plug(BASE, BLOCK).await.unwrap();
+            for offset in [0, page, 2 * page] {
+                memory.write_plain(BASE + offset, &123u64).unwrap();
+            }
+            control.discard(BASE + page, page).await.unwrap();
+            assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 123);
+            assert_eq!(memory.read_plain::<u64>(BASE + page).unwrap(), 0);
+            assert_eq!(memory.read_plain::<u64>(BASE + 2 * page).unwrap(), 123);
+            assert_eq!(control.plugged_size(BASE, 3 * BLOCK).await.unwrap(), BLOCK);
+            assert!(
+                with_access(|scope| manager.va_mapper.refresh_cache(scope, BASE + page, 8))
+                    .is_some()
+            );
+            let held = memory
+                .lock_user_gpns(AccessType::Write, &[(BASE + page) / 4096])
+                .unwrap();
+            assert!(matches!(
+                control.discard(BASE + page, page).await,
+                Err(RamError::Busy)
+            ));
+            drop(held);
+            memory.write_plain(BASE + page, &456u64).unwrap();
+            assert_eq!(memory.read_plain::<u64>(BASE + page).unwrap(), 456);
+            control.discard(BASE + page, page).await.unwrap();
+            assert_eq!(memory.read_plain::<u64>(BASE + page).unwrap(), 0);
+            assert!(matches!(
+                control.discard(BASE + BLOCK, page).await,
+                Err(RamError::WrongState)
+            ));
+            for (address, len) in [
+                (BASE + 1, page),
+                (BASE, page - 1),
+                (BASE, 0),
+                (u64::MAX - page + 1, page),
+            ] {
+                assert!(matches!(
+                    control.discard(address, len).await,
+                    Err(RamError::InvalidRange)
+                ));
+            }
+        }
+    }
+
+    #[pal_async::async_test]
+    async fn transient_discard_spans_backings_and_rejects_busy_without_partial_discard(
+        _spawn: impl Spawn,
+    ) {
+        let page = sparse_mmap::SparseMapping::page_size() as u64;
+        let (_manager, memory, control) = build().await;
+        control.plug(BASE, BLOCK).await.unwrap();
+        let start = BASE - page;
+        for address in [start - page, start, BASE, BASE + page] {
+            memory.write_plain(address, &99u64).unwrap();
+        }
+        let held = memory
+            .lock_kernel_gpns(AccessType::Read, &[BASE / 4096])
+            .unwrap();
+        assert!(matches!(
+            control.discard(start, 2 * page).await,
+            Err(RamError::Busy)
+        ));
+        assert_eq!(memory.read_plain::<u64>(start).unwrap(), 99);
+        assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 99);
+        drop(held);
+        control.discard(start, 2 * page).await.unwrap();
+        assert_eq!(memory.read_plain::<u64>(start).unwrap(), 0);
+        assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 0);
+        assert_eq!(memory.read_plain::<u64>(start - page).unwrap(), 99);
+        assert_eq!(memory.read_plain::<u64>(BASE + page).unwrap(), 99);
+        assert_eq!(control.plugged_size(0, 2 * BLOCK).await.unwrap(), 2 * BLOCK);
+    }
+
     fn resident_pages(manager: &GuestMemoryManager, range: MemoryRange) -> usize {
         let page_size = sparse_mmap::SparseMapping::page_size();
         let address =
@@ -1023,11 +1127,13 @@ mod tests {
     #[pal_async::async_test]
     async fn discard_waits_for_admitted_cached_reader(_spawn: impl Spawn) {
         for private in [false, true] {
-            verify_discard_waits_for_reader(private).await;
+            for transient in [false, true] {
+                verify_discard_waits_for_reader(private, transient).await;
+            }
         }
     }
 
-    async fn verify_discard_waits_for_reader(private: bool) {
+    async fn verify_discard_waits_for_reader(private: bool, transient: bool) {
         let (manager, memory, control) = build_with_private(private).await;
         control.plug(BASE, BLOCK).await.unwrap();
         memory.write_plain(BASE, &123u64).unwrap();
@@ -1055,7 +1161,15 @@ mod tests {
             });
         });
         entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
-        let unplug = std::thread::spawn(move || block_on(control.unplug(BASE, BLOCK)));
+        let unplug = std::thread::spawn(move || {
+            block_on(async {
+                if transient {
+                    control.discard(BASE, BLOCK).await
+                } else {
+                    control.unplug(BASE, BLOCK).await
+                }
+            })
+        });
         closed_recv.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 123);
         release_send.send(()).unwrap();
@@ -1063,6 +1177,12 @@ mod tests {
         unplug.join().unwrap().unwrap();
         assert_eq!(resident_pages(&manager, range), 0);
         assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 0);
+        assert_eq!(
+            memory
+                .lock_user_gpns(AccessType::Read, &[BASE / 4096])
+                .is_ok(),
+            transient
+        );
     }
 
     #[pal_async::async_test]
