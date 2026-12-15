@@ -1,9 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-// UNSAFETY: needed to implement `Sync` for `SyncUnsafeCell`.
-#![expect(unsafe_code)]
-
 use std::cell::UnsafeCell;
 use std::fmt::Debug;
 

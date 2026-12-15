@@ -14,9 +14,6 @@
 //! To achieve the binary size goal, the implementation avoids monomorphism.
 //! This comes at a cost of using `unsafe` code internally.
 
-// UNSAFETY: needed to avoid monomorphization.
-#![expect(unsafe_code)]
-
 use crate::ChannelError;
 use crate::RecvError;
 use crate::sync_unsafe_cell::SyncUnsafeCell;
@@ -144,6 +141,10 @@ struct Slot {
     state: Mutex<SlotState>,
     // Stored in the shared slot but exclusively owned by the
     // `OneshotReceiverCore`. This minimizes the size of the `OneshotReceiver`.
+    //
+    // Only the slot's single `OneshotReceiverCore` (if any) accesses this,
+    // until `OneshotReceiverCore::split` moves it out; it is never accessed
+    // after that. Senders and port handlers only access `state`.
     receiver: SyncUnsafeCell<ManuallyDrop<ReceiverState>>,
 }
 
@@ -194,15 +195,20 @@ impl OneshotSenderCore {
     }
 
     /// # Safety
-    /// The caller must ensure that the slot is of type `T`.
+    /// The caller must ensure that the slot is of type `T`, and that the slot
+    /// is not sent/shared across threads unless `T` is `Send`.
     unsafe fn send<T>(self, value: T) {
-        fn send(this: OneshotSenderCore, value: BoxedValue) -> Option<BoxedValue> {
+        /// # Safety
+        /// `value` must be of the slot's type, with the same threading
+        /// requirements as `OneshotSenderCore::send`.
+        unsafe fn send(this: OneshotSenderCore, value: BoxedValue) -> Option<BoxedValue> {
             let slot = this.into_slot();
             let mut state = slot.state.lock();
             match std::mem::replace(&mut *state, SlotState::Done) {
                 SlotState::ReceiverRemote(port, send) => {
-                    // SAFETY: `send` has been set to operate on values of type
-                    // `T`, and `value` is of type `T`.
+                    // SAFETY: `send` was set to operate on values of the
+                    // slot's type (by `from_port::<T>`), and the caller
+                    // guarantees `value` is of that type.
                     unsafe { send(port, value) };
                     None
                 }
@@ -220,7 +226,10 @@ impl OneshotSenderCore {
                 }
             }
         }
-        if let Some(value) = send(self, BoxedValue::new(Box::new(value))) {
+        // SAFETY: the value is a `T`, which the caller guarantees is the
+        // slot's type, and the caller upholds the threading requirement.
+        let unsent = unsafe { send(self, BoxedValue::new(Box::new(value))) };
+        if let Some(value) = unsent {
             // SAFETY: the value is of type `T`, and it has not been dropped.
             unsafe { value.drop::<T>() };
         }
@@ -300,7 +309,8 @@ impl<T> Drop for OneshotReceiver<T> {
     fn drop(&mut self) {
         // SAFETY: the core is not dropped and will never be used again.
         let core = unsafe { ManuallyDrop::take(&mut self.0) };
-        // SAFETY: the slot is of type `T`.
+        // SAFETY: the slot is of type `T`, and `OneshotReceiver<T>` is only
+        // `Send`/`Sync` if `T` is `Send`.
         unsafe { core.drop::<T>() };
     }
 }
@@ -363,7 +373,8 @@ impl OneshotReceiverCore {
     /// received.
     ///
     /// # Safety
-    /// The caller must ensure that the slot is of type `T`.
+    /// The caller must ensure that the slot is of type `T`, and that the slot
+    /// was not sent/shared across threads unless `T` is `Send`.
     unsafe fn drop<T>(self) {
         fn clear(this: OneshotReceiverCore) -> Option<BoxedValue> {
             let (slot, ReceiverState { port }) = this.split();
@@ -388,7 +399,8 @@ impl OneshotReceiverCore {
 
     /// # Safety
     ///
-    /// The caller must ensure that `T` is slot's type.
+    /// The caller must ensure that `T` is the slot's type, and that the slot
+    /// was not sent/shared across threads unless `T` is `Send`.
     unsafe fn poll_recv<T>(&mut self, cx: &mut Context<'_>) -> Poll<Result<Box<T>, RecvError>> {
         fn poll_recv(
             this: &mut OneshotReceiverCore,
@@ -461,10 +473,12 @@ impl OneshotReceiverCore {
     }
 
     /// # Safety
-    /// The caller must ensure that `encode` is a valid function to encode
-    /// values of type `T`, the type of this slot.
+    /// The caller must ensure that `T` is the type of this slot, and that the
+    /// slot was not sent/shared across threads unless `T` is `Send`.
     unsafe fn into_port<T: MeshField>(self) -> Port {
-        fn into_port(this: OneshotReceiverCore, send: SendFn) -> (Port, Option<BoxedValue>) {
+        /// # Safety
+        /// `send` must be `send_message::<T>` for the slot's type `T`.
+        unsafe fn into_port(this: OneshotReceiverCore, send: SendFn) -> (Port, Option<BoxedValue>) {
             let (slot, ReceiverState { port }) = this.split();
             let existing = port.map(|port| port.remove_handler().0);
             let mut state = slot.state.lock();
@@ -485,8 +499,9 @@ impl OneshotReceiverCore {
                 }
                 SlotState::Sent(value) => {
                     let (sender, recv) = Port::new_pair();
-                    // SAFETY: `send` has been set to operate on values of type
-                    // `T`, the type of this slot.
+                    // SAFETY: the caller guarantees `send` operates on values
+                    // of the slot's type, and `value` was removed from the
+                    // slot.
                     unsafe { send(sender, value) };
                     // The state of the existing port, if one is present, is
                     // lost. This should never really matter since the sender
@@ -504,7 +519,8 @@ impl OneshotReceiverCore {
             drop(old_waker);
             (port, failed_value)
         }
-        let (port, failed_value) = into_port(self, send_message::<T>);
+        // SAFETY: the caller guarantees `T` is the slot's type.
+        let (port, failed_value) = unsafe { into_port(self, send_message::<T>) };
         if let Some(value) = failed_value {
             // SAFETY: the slot is of type `T`.
             unsafe { value.drop::<T>() };
@@ -536,7 +552,7 @@ enum SlotState {
 }
 
 type SendFn = unsafe fn(Port, BoxedValue);
-type DecodeFn = unsafe fn(Message<'_>) -> Result<BoxedValue, ChannelError>;
+type DecodeFn = fn(Message<'_>) -> Result<BoxedValue, ChannelError>;
 
 #[derive(Debug)]
 struct BoxedValue(NonNull<()>);
@@ -618,10 +634,7 @@ impl HandlePortEvent for SlotHandler {
         let mut state = self.slot.state.lock();
         match std::mem::replace(&mut *state, SlotState::Done) {
             SlotState::Waiting(waker) => {
-                // SAFETY: the users of the slot will ensure it is not
-                // sent/shared across threads unless the underlying type is
-                // Send/Sync.
-                let r = unsafe { (self.decode)(message) };
+                let r = (self.decode)(message);
                 let value = match r {
                     Ok(v) => v,
                     Err(err) => {
@@ -939,6 +952,76 @@ mod tests {
             };
             tracing::info!(error = &err as &dyn std::error::Error, "expected error");
         })
+    }
+
+    // Test: Drop oneshot endpoints in each order around a send, with
+    //       zero-sized and heap values that have destructors.
+    // Expected: Each value is dropped exactly once: when the received value
+    //       is dropped, when the receiver holding an unreceived value is
+    //       dropped, or immediately when sent to a dropped receiver.
+    #[test]
+    fn test_oneshot_values_dropped_once() {
+        thread_local! {
+            static DROPS: Cell<usize> = const { Cell::new(0) };
+        }
+        struct ZstDrop;
+        impl Drop for ZstDrop {
+            fn drop(&mut self) {
+                DROPS.set(DROPS.get() + 1);
+            }
+        }
+
+        let (sender, receiver) = oneshot();
+        sender.send(ZstDrop);
+        assert_eq!(DROPS.get(), 0);
+        drop(block_on(receiver).unwrap());
+        assert_eq!(DROPS.get(), 1);
+        let (sender, receiver) = oneshot();
+        sender.send(ZstDrop);
+        drop(receiver);
+        assert_eq!(DROPS.get(), 2);
+        let (sender, receiver) = oneshot();
+        drop(receiver);
+        sender.send(ZstDrop);
+        assert_eq!(DROPS.get(), 3);
+
+        let held = Arc::new(());
+        let (sender, receiver) = oneshot();
+        sender.send(held.clone());
+        assert_eq!(Arc::strong_count(&held), 2);
+        drop(block_on(receiver).unwrap());
+        assert_eq!(Arc::strong_count(&held), 1);
+        let (sender, receiver) = oneshot();
+        sender.send(held.clone());
+        assert_eq!(Arc::strong_count(&held), 2);
+        drop(receiver);
+        assert_eq!(Arc::strong_count(&held), 1);
+        let (sender, receiver) = oneshot();
+        drop(receiver);
+        sender.send(held.clone());
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    // Test: Send on one thread while the receiver concurrently either awaits
+    //       the value or is dropped.
+    // Expected: Awaited values arrive intact, and every value is dropped
+    //       exactly once in either case.
+    #[test]
+    fn test_oneshot_concurrent_send_and_receive_or_drop() {
+        let held = Arc::new(());
+        for i in 0..if cfg!(miri) { 8 } else { 200 } {
+            let (sender, receiver) = oneshot();
+            let value = held.clone();
+            let thread = std::thread::spawn(move || sender.send(value));
+            if i % 2 == 0 {
+                let value = block_on(receiver).unwrap();
+                assert!(Arc::ptr_eq(&value, &held));
+            } else {
+                drop(receiver);
+            }
+            thread.join().unwrap();
+            assert_eq!(Arc::strong_count(&held), 1);
+        }
     }
 
     #[test]
