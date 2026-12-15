@@ -256,8 +256,13 @@ async fn check_openhcl_slit(agent: &PipetteClient) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verify IGVM SLIT reaches Linux through both OpenHCL ACPI loading paths.
-#[openvmm_test(openhcl_linux_direct_x64, openhcl_uefi_x64(vhd(alpine_3_23_x64)))]
+/// Verify IGVM SLIT distances reach Linux through Linux-direct, UEFI
+/// passthrough, and VBS-isolated UEFI reconstruction.
+#[openvmm_test(
+    openhcl_linux_direct_x64,
+    openhcl_uefi_x64(vhd(alpine_3_23_x64)),
+    openhcl_uefi_x64[vbs](vhd(alpine_3_23_x64))
+)]
 async fn openhcl_acpi_slit(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyhow::Result<()> {
     let (vm, agent) = config
         .with_memory(petri::MemoryConfig {
