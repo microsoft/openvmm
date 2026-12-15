@@ -616,7 +616,7 @@ fn derive_struct(
 
     // The generated unsafe impls rely on the following, which are verified at
     // compile time by the closure in `OFFSETS`, by exhaustively destructuring a
-    // `&Self` and checking the type of each field reference:
+    // `&mut Self` and checking the type of each field reference:
     //
     // * the listed fields are all of `Self`'s fields (relevant with
     //   `impl_for`, where the fields are declared on a different type);
@@ -625,8 +625,9 @@ fn derive_struct(
     // * each field is suitably aligned, i.e. the type is not `repr(packed)`
     //   with a field that may be misaligned (error E0793).
     //
-    // The type check deliberately avoids coercion sites so that, e.g., deref
-    // coercion cannot make mismatched types compile.
+    // Mutable field references and an invariant type witness prevent lifetime
+    // shortening during argument inference and in the returned type. The check
+    // also avoids deref coercions that could make mismatched types compile.
     Ok(quote! {
         // SAFETY: all fields are listed with their `offset_of!` offsets, and
         // the closure verifies that the list is complete and that the fields
@@ -634,14 +635,14 @@ fn derive_struct(
         unsafe impl #message_impl_generics #protobuf_mod::table::StructMetadata for #this #message_where_clause {
             const NUMBERS: &'static [u32] = &[#(#field_numbers,)*];
             const OFFSETS: &'static [usize] = {
-                let _ = |this: &Self| {
-                    fn field_type<T: ?Sized>(_: &T) -> ::core::marker::PhantomData<T> {
+                let _ = |this: &mut Self| {
+                    fn field_type<T: ?Sized>(_: &mut T) -> ::core::marker::PhantomData<fn(T) -> T> {
                         ::core::marker::PhantomData
                     }
                     let Self { #(#field_names: #field_bindings,)* } = this;
                     #(
                         let #field_bindings = field_type(#field_bindings);
-                        let _: ::core::marker::PhantomData<#field_types> = #field_bindings;
+                        let _: ::core::marker::PhantomData<fn(#field_types) -> #field_types> = #field_bindings;
                     )*
                 };
                 &[#(::core::mem::offset_of!(Self, #field_names),)*]
