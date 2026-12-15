@@ -19,6 +19,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Debug;
+use std::mem::ManuallyDrop;
 
 /// A message on a port.
 ///
@@ -138,7 +139,7 @@ impl<T: SerializeMessage + Send> DynSerializeMessage for T {
     }
 
     fn extract(self: Box<Self>, out: &mut dyn Any) -> Result<(), Box<dyn DynSerializeMessage>> {
-        if let Some(out) = out.downcast_mut::<Option<T::Concrete>>() {
+        if let Some(out @ None) = out.downcast_mut::<Option<T::Concrete>>() {
             *out = Some((*self).extract());
             Ok(())
         } else {
@@ -199,9 +200,12 @@ impl OwnedMessage {
         match self.0 {
             OwnedMessageInner::Unserialized(m) => {
                 let mut message = None::<T>;
-                match m.extract(&mut message) {
-                    Ok(()) => Ok(message.unwrap()),
-                    Err(m) => Err(Self(OwnedMessageInner::Unserialized(m))),
+                // Match on `message` by value so that no drop glue for
+                // `Option<T>` is needed in either path.
+                match (m.extract(&mut message), message) {
+                    (Ok(()), Some(message)) => Ok(message),
+                    (Err(m), None) => Err(Self(OwnedMessageInner::Unserialized(m))),
+                    _ => extract_mismatch(),
                 }
             }
             OwnedMessageInner::Serialized(_) => Err(self),
@@ -293,7 +297,7 @@ impl<'a> Message<'a> {
     /// This should be used via the [`stack_message!`] macro. `message` must
     /// contain a value, which is taken (and either written or dropped) by the
     /// returned message.
-    pub(crate) fn new_stack<T: 'a + DefaultEncoding>(message: &'a mut Option<T>) -> Self
+    pub(crate) fn new_stack<T: 'a + DefaultEncoding>(message: &'a mut StackSlot<T>) -> Self
     where
         T::Encoding: MessageEncode<T, Resource>,
     {
@@ -413,10 +417,20 @@ impl MessageEncode<Message<'_>, Resource> for MessageEncoder {
 /// in place on the stack.
 macro_rules! stack_message {
     ($v:expr) => {
-        $crate::message::Message::new_stack(&mut ::std::option::Option::Some($v))
+        $crate::message::Message::new_stack(&mut ::core::mem::ManuallyDrop::new(
+            ::core::option::Option::Some($v),
+        ))
     };
 }
 pub(crate) use stack_message;
+
+/// The storage for a [`StackMessage`].
+///
+/// This is wrapped in `ManuallyDrop` so that the storage has no drop glue of
+/// its own; the [`StackMessage`] borrowing it is responsible for writing or
+/// dropping the value. This avoids generating redundant drop code for every
+/// message type sent via [`stack_message!`].
+pub(crate) type StackSlot<T> = ManuallyDrop<Option<T>>;
 
 /// A message whose storage is on the stack.
 ///
@@ -446,23 +460,42 @@ trait StackPayload {
     fn clear(&mut self);
 }
 
-impl<T: DefaultEncoding> StackPayload for Option<T>
+impl<T: DefaultEncoding> StackPayload for StackSlot<T>
 where
     T::Encoding: MessageEncode<T, Resource>,
 {
     fn compute_message_size(&mut self, sizer: MessageSizer<'_>) {
-        let v = self.as_mut().expect("stack message already written");
+        let Some(v) = &mut **self else {
+            stack_message_already_written()
+        };
         T::Encoding::compute_message_size(v, sizer);
     }
 
     fn write_message(&mut self, writer: MessageWriter<'_, '_, Resource>) {
-        let v = self.take().expect("stack message already written");
+        let Some(v) = self.take() else {
+            stack_message_already_written()
+        };
         T::Encoding::write_message(v, writer);
     }
 
     fn clear(&mut self) {
-        *self = None;
+        **self = None;
     }
+}
+
+// Shared, non-generic panic paths, to avoid duplicating panic code for every
+// message type.
+
+#[cold]
+#[inline(never)]
+fn stack_message_already_written() -> ! {
+    panic!("stack message already written")
+}
+
+#[cold]
+#[inline(never)]
+fn extract_mismatch() -> ! {
+    panic!("message extraction result mismatch")
 }
 
 #[cfg(test)]
@@ -470,6 +503,7 @@ mod tests {
     use super::Message;
     use super::OwnedMessage;
     use mesh_protobuf::encoding::ImpossibleField;
+    use std::mem::ManuallyDrop;
     use std::sync::Arc;
     use test_with_tracing::test;
 
@@ -502,7 +536,7 @@ mod tests {
     #[test]
     fn stack_message_serialize() {
         let value = Arc::new(5u32);
-        let mut slot = Some((value.clone(), String::from("x")));
+        let mut slot = ManuallyDrop::new(Some((value.clone(), String::from("x"))));
         let (data, resources) = Message::new_stack(&mut slot).serialize();
         let data = data.into_owned();
         assert!(resources.is_empty());
@@ -517,7 +551,7 @@ mod tests {
     #[test]
     fn stack_message_drop() {
         let value = Arc::new(5u32);
-        let mut slot = Some((value.clone(),));
+        let mut slot = ManuallyDrop::new(Some((value.clone(),)));
         let m = Message::new_stack(&mut slot);
         assert_eq!(Arc::strong_count(&value), 2);
         // Dropping the message drops the value in place.
