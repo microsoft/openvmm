@@ -149,7 +149,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -274,7 +274,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -514,7 +514,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -733,7 +733,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -1026,7 +1026,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -1197,7 +1197,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -1456,7 +1456,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -1894,7 +1894,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -2138,7 +2138,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -2609,7 +2609,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -2753,7 +2753,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -2989,7 +2989,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -5957,7 +5957,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -6047,7 +6047,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -6271,7 +6271,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"
@@ -7259,7 +7259,7 @@ jobs:
     steps:
     - run: |
         set -x
-        i=0; while [ $i -lt 5 ] && ! sudo apt-get update; do let "i=i+1"; sleep 1; done;
+        i=0; while [ $i -lt 5 ] && ! sudo apt-get -o DPkg::Lock::Timeout=60 update; do let "i=i+1"; sleep 1; done;
         sudo apt-get -o DPkg::Lock::Timeout=60 install gcc libc6-dev -y --no-install-recommends
         curl --fail --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain=1.97.1 -y
         . "$HOME/.cargo/env"

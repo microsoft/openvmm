@@ -140,6 +140,23 @@ impl IoState {
             self.sqs[io_result.sq_idx].io_count -= 1;
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn push_test_io(
+        &mut self,
+        sq_idx: usize,
+        io: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.sqs[sq_idx].io_count += 1;
+        self.ios.push(Box::pin(async move {
+            io.await;
+            IoResult {
+                sq_idx,
+                cid: 0,
+                result: CommandResult::new(spec::Status::SUCCESS, [0; 2]),
+            }
+        }));
+    }
 }
 
 struct IoResult {

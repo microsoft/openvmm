@@ -395,6 +395,7 @@ impl RegionManagerTask {
                                     Some(RamPart {
                                         range: range_within(range, m.params.range_in_region),
                                         backing: &m.params.backing,
+                                        numa_node: m.params.policy.numa_node,
                                         state: m.ram.as_mut()?,
                                     })
                                 })
@@ -749,9 +750,9 @@ impl RegionManagerTask {
             );
             anyhow::ensure!(
                 mapping_type == MappingType::Device
-                    && !params.backing.is_private()
+                    && matches!(params.backing, MappingBacking::File { .. })
                     && !params.policy.transparent_hugepages
-                    && !existing.params.backing.is_private()
+                    && matches!(existing.params.backing, MappingBacking::File { .. })
                     && !existing.params.policy.transparent_hugepages
                     && existing.ram.is_none(),
                 "overlapping mappings are only supported for shared device memory"
@@ -855,7 +856,7 @@ impl RegionManagerTask {
                 );
                 anyhow::ensure!(
                     mapping_type == MappingType::Device
-                        && !existing.params.backing.is_private()
+                        && matches!(existing.params.backing, MappingBacking::File { .. })
                         && !existing.params.policy.transparent_hugepages
                         && existing.ram.is_none(),
                     "partial unmaps are only supported for shared device memory"

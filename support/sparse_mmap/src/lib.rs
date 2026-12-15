@@ -22,11 +22,17 @@ cfg_select! {
 }
 
 pub use sys::AsMappableRef;
+#[cfg(target_os = "linux")]
+pub use sys::HugepageAllocationError;
 pub use sys::Mappable;
 pub use sys::MappableRef;
 pub use sys::SparseMapping;
 pub use sys::alloc_shared_memory;
-pub use sys::alloc_shared_memory_hugetlb;
+#[cfg(target_os = "linux")]
+pub use sys::alloc_shared_memory_hugetlb_sparse;
+pub use sys::alloc_shared_memory_large_pages;
+#[cfg(target_os = "linux")]
+pub use sys::allocate_shared_memory_hugetlb_range;
 pub use sys::copy_on_write::new_mappable_from_file_copy_on_write;
 #[cfg(target_os = "linux")]
 pub use sys::discard_shared_memory;
@@ -593,7 +599,7 @@ mod tests {
     fn test_hugetlb_rejects_invalid_page_sizes() {
         for size in [0, 3, 0x200001] {
             assert_eq!(
-                alloc_shared_memory_hugetlb(0x200000, "invalid-hugetlb", Some(size), None)
+                alloc_shared_memory_large_pages(0x200000, "invalid-hugetlb", Some(size), None)
                     .unwrap_err()
                     .kind(),
                 std::io::ErrorKind::InvalidInput

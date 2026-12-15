@@ -470,6 +470,12 @@ pub enum MappingBacking {
     /// must not be transiently disabled and re-enabled — doing so would lose
     /// guest memory. The region manager asserts against this.
     Private,
+    /// Linux hugetlb file mapped without reserving its unallocated pages.
+    Hugetlb {
+        mappable: Mappable,
+        file_offset: u64,
+        page_size: u64,
+    },
 }
 
 impl MappingBacking {
@@ -480,7 +486,9 @@ impl MappingBacking {
     /// whose written pages exist only in one mapper's address space.
     pub fn mappable(&self) -> Option<&Mappable> {
         match self {
-            MappingBacking::File { mappable, .. } => Some(mappable),
+            MappingBacking::File { mappable, .. } | MappingBacking::Hugetlb { mappable, .. } => {
+                Some(mappable)
+            }
             MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => None,
         }
     }
@@ -489,7 +497,8 @@ impl MappingBacking {
     /// object, or 0 if there is none.
     pub fn file_offset(&self) -> u64 {
         match self {
-            MappingBacking::File { file_offset, .. } => *file_offset,
+            MappingBacking::File { file_offset, .. }
+            | MappingBacking::Hugetlb { file_offset, .. } => *file_offset,
             MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => 0,
         }
     }
@@ -522,11 +531,13 @@ impl MappingBacking {
                         anyhow::anyhow!("file offset overflow when splitting mapping")
                     })?,
             }),
-            MappingBacking::Private | MappingBacking::CopyOnWriteFile { .. } => {
+            MappingBacking::Private
+            | MappingBacking::CopyOnWriteFile { .. }
+            | MappingBacking::Hugetlb { .. } => {
                 if sub == full {
                     Ok(self.clone())
                 } else {
-                    anyhow::bail!("cannot split a private mapping")
+                    anyhow::bail!("cannot split a private or hugetlb mapping")
                 }
             }
         }
@@ -601,7 +612,7 @@ impl MappingParams {
     fn ensure_supports_overlap(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.mapping_type == MappingType::Device
-                && !self.backing.is_private()
+                && matches!(self.backing, MappingBacking::File { .. })
                 && self.ram.is_none()
                 && !self.policy.transparent_hugepages,
             "overlapping mappings and partial unmaps are only supported for shared device memory"
