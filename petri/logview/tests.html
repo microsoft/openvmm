@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+
+<!-- Copyright (c) Microsoft Corporation. -->
+<!-- Licensed under the MIT License. -->
+
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>OpenVMM Tests</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="common.js"></script>
+    <script>
+        function getTests(show) {
+            const url = `${baseUrl}/tests/${show}.json`;
+            fetch(url)
+                .then(response => response.text())
+                .then(data => {
+                    const tests = JSON.parse(data);
+                    tests.sort((a, b) => b.failed_unstable - a.failed_unstable);
+                    tests.sort((a, b) => b.failed - a.failed);
+                    const testListBody = document.getElementById("testListBody");
+                    for (const test of tests) {
+                        const marker = test.failed > 0 ? cross : test.failed_unstable > 0 ? cross_unstable : check;
+                        let tr = node("tr", {},
+                            node("td", {}, marker),
+                            node("td", {}, node("a", { href: `test_history.html?test=${encodeURIComponent(test.name)}&show=${encodeURIComponent(show)}` }, test.name)),
+                            node("td", {}, test.total),
+                            node("td", {}, test.failed),
+                            node("td", {}, test.failed_unstable),
+                        );
+                        testListBody.append(tr);
+                    }
+                    if (tests.length === 0) {
+                        testListBody.textContent = "No tests.";
+                    }
+                    add_filter_options("testListBody");
+                    document.getElementById("testList").style.display = "block";
+                    document.getElementById("loading").style.display = "none";
+                })
+                .catch(error => console.error('Error fetching json:', error));
+        }
+
+
+        window.onload = function () {
+            const urlParams = new URLSearchParams(window.location.search);
+            var show = urlParams.get('show');
+            if (!show) {
+                show = "all"
+            }
+            add_sort_and_filter("testListBody");
+            getTests(show)
+        };
+    </script>
+</head>
+
+<body>
+    <h1 id="title">OpenVMM Test Results: <a href="index.html">Runs</a> <i>Tests</i></h1>
+    <h2 id="selector">
+        <a href="tests.html">All</a>
+        <a href="tests.html?show=week">Last Week</a>
+        <a href="tests.html?show=main">Main CI</a>
+        <a href="tests.html?show=main_week">Main CI Last Week</a>
+    </h1>
+    <h2 id="loading">Loading...</h2>
+    <div id="testList" style="display: none;">
+        <table>
+            <thead>
+                <tr>
+                    <th>Status</th>
+                    <th>Name</th>
+                    <th>Total</th>
+                    <th>Failed (Stable)</th>
+                    <th>Failed (Unstable)</th>
+                </tr>
+            </thead>
+            <tbody id="testListBody">
+            </tbody>
+        </table>
+    </div>
+</body>
+
+</html>
