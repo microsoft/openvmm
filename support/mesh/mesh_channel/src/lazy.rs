@@ -97,27 +97,18 @@ impl<T> Clone for DeserializeFn<T> {
 /// Map from `TypeId::of::<T>()` to a `(SerializeFn<T>, DeserializeFn<T>)`.
 static SERIALIZE: RwLock<Option<HashMap<TypeId, Box<dyn Any + Send + Sync>>>> = RwLock::new(None);
 
-static SERIALIZED_MESSAGE_SERIALIZE: SerializeFn<SerializedMessage> =
+static SERIALIZED_MESSAGE_ENTRIES: (
+    SerializeFn<SerializedMessage>,
+    DeserializeFn<SerializedMessage>,
+) = (
     SerializeFn(static_ref::StaticRef::new(&DynEncoder::<
         SerializedMessageEncoder,
-    >(PhantomData)));
-
-static SERIALIZED_MESSAGE_DESERIALIZE: DeserializeFn<SerializedMessage> =
-    DeserializeFn(Result::<SerializedMessage, mesh_protobuf::Error>::Ok);
-
-/// Returns the serializer and deserializer for `SerializedMessage` if `T` is
-/// `SerializedMessage`.
-fn serialized_message_entries<T: 'static>() -> Option<(SerializeFn<T>, DeserializeFn<T>)> {
-    let serialize = (&SERIALIZED_MESSAGE_SERIALIZE as &dyn Any).downcast_ref::<SerializeFn<T>>()?;
-    let deserialize =
-        (&SERIALIZED_MESSAGE_DESERIALIZE as &dyn Any).downcast_ref::<DeserializeFn<T>>()?;
-    Some((*serialize, *deserialize))
-}
+    >(PhantomData))),
+    DeserializeFn(Result::<SerializedMessage, mesh_protobuf::Error>::Ok),
+);
 
 pub fn ensure_serializable<T: 'static + MeshPayload>() -> (SerializeFn<T>, DeserializeFn<T>) {
-    if let Some(entries) = serialized_message_entries::<T>() {
-        entries
-    } else if let Some(entries) = entries::<T>() {
+    if let Some(entries) = entries::<T>() {
         entries
     } else {
         let serialize = SerializeFn(static_ref::StaticRef::new(&DynEncoder::<
@@ -129,7 +120,6 @@ pub fn ensure_serializable<T: 'static + MeshPayload>() -> (SerializeFn<T>, Deser
     }
 }
 
-// Keep locking and map operations non-generic to avoid per-message-type codegen.
 fn set_entries(id: TypeId, entries: Box<dyn Any + Send + Sync>) {
     SERIALIZE
         .write()
@@ -145,6 +135,12 @@ fn entry(id: TypeId) -> Option<MappedRwLockReadGuard<'static, dyn Any + Send + S
 }
 
 fn entries<T: 'static>() -> Option<(SerializeFn<T>, DeserializeFn<T>)> {
+    if let Some(entries) = (&SERIALIZED_MESSAGE_ENTRIES as &dyn Any)
+        .downcast_ref::<(SerializeFn<T>, DeserializeFn<T>)>()
+    {
+        return Some(*entries);
+    }
+
     entry(TypeId::of::<T>())?
         .downcast_ref::<(SerializeFn<T>, DeserializeFn<T>)>()
         .copied()
@@ -153,14 +149,14 @@ fn entries<T: 'static>() -> Option<(SerializeFn<T>, DeserializeFn<T>)> {
 /// Gets the serializer for `T`, if [`ensure_serializable::<T>`] has been
 /// called.
 pub fn serializer<T: 'static>() -> Option<SerializeFn<T>> {
-    let (serialize, _) = serialized_message_entries::<T>().or_else(entries::<T>)?;
+    let (serialize, _) = entries::<T>()?;
     Some(serialize)
 }
 
 /// Gets the deserializer for `T`, if [`ensure_serializable::<T>`] has been
 /// called.
 pub fn deserializer<T: 'static>() -> Option<DeserializeFn<T>> {
-    let (_, deserialize) = serialized_message_entries::<T>().or_else(entries::<T>)?;
+    let (_, deserialize) = entries::<T>()?;
     Some(deserialize)
 }
 
