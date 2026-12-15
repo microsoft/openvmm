@@ -580,10 +580,11 @@ impl ErasedDecoderEntry {
     /// # Safety
     ///
     /// The caller must ensure that the decoder was created for some type `T`,
-    /// resource type `R`, and a lifetime that outlives the reader's data, and
-    /// that `ptr` points to storage for a `T` that is suitably aligned, valid
-    /// for reads and writes, and not otherwise accessed for the duration of
-    /// the call. `*init` must be `true` if and only if the `T` is initialized.
+    /// resource type `R`, and decoding lifetime `'de`, and that the reader's
+    /// data outlives `'de`. `ptr` must point to storage for a `T` that is
+    /// suitably aligned, valid for reads and writes, and not otherwise
+    /// accessed for the duration of the call. `*init` must be `true` if and
+    /// only if the `T` is initialized.
     pub unsafe fn read_field<R>(
         &self,
         ptr: *mut u8,
