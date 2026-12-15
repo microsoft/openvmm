@@ -887,11 +887,16 @@ fn determine_memory_protection_mode(general: &General, isolated: bool) -> config
 
 #[cfg(all(test, guest_arch = "x86_64"))]
 mod tests {
-    use super::vtl2_config::tests::{checksum, runtime, slit_bytes, table};
+    use super::vtl2_config::tests::checksum;
+    use super::vtl2_config::tests::runtime;
+    use super::vtl2_config::tests::slit_bytes;
+    use super::vtl2_config::tests::table;
     use super::*;
-    use guest_emulation_transport::api::platform_settings::{
-        MemoryProtectionMode, PcatBootDevice, SecureBootTemplateType, Smbios, UefiConsoleMode,
-    };
+    use guest_emulation_transport::api::platform_settings::MemoryProtectionMode;
+    use guest_emulation_transport::api::platform_settings::PcatBootDevice;
+    use guest_emulation_transport::api::platform_settings::SecureBootTemplateType;
+    use guest_emulation_transport::api::platform_settings::Smbios;
+    use guest_emulation_transport::api::platform_settings::UefiConsoleMode;
     use test_with_tracing::test;
     use vm_topology::processor::TopologyBuilder;
 

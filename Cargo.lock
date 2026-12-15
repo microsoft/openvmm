@@ -11514,6 +11514,7 @@ dependencies = [
 name = "vmm_tests"
 version = "0.0.0"
 dependencies = [
+ "acpi_spec",
  "anyhow",
  "build_rs_guest_arch",
  "der",
