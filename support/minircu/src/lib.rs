@@ -651,6 +651,7 @@ impl ThreadData {
         // when it exits. Do this first: it panics if the thread is already
         // being torn down, in which case the thread must not be added to the
         // list.
+        assert!(data.tls.with(|thread| std::ptr::eq(thread, self)));
         data.registration.with(|registration| {
             assert!(registration.0.get().is_none());
             registration
