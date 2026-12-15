@@ -45,7 +45,22 @@ impl<T: DescribeTable> DescribeField<T> for TableEncoder {
 /// # Safety
 ///
 /// The implementor must ensure that this metadata describes all fields within
-/// `Self`, and that `OFFSETS` are the correct byte offsets to the fields.
+/// `Self`, that `NUMBERS` and `OFFSETS` have one entry per field (in the same
+/// order), and that `OFFSETS` are the correct byte offsets to the fields.
+/// Every field must be suitably aligned for its type at its offset (so `Self`
+/// must not be `repr(packed)` with any field requiring alignment greater than
+/// one).
+///
+/// The derive macro rejects types that could violate this:
+///
+/// ```compile_fail,E0793
+/// #[derive(mesh_protobuf::Protobuf)]
+/// #[repr(C, packed)]
+/// struct Packed {
+///     a: u8,
+///     b: u32,
+/// }
+/// ```
 pub unsafe trait StructMetadata {
     /// The field numbers for each field.
     const NUMBERS: &'static [u32]; // TODO: make a compact version of this, perhaps
@@ -54,7 +69,6 @@ pub unsafe trait StructMetadata {
 }
 
 #[cfg(test)]
-#[expect(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::StructMetadata;
     use super::TableEncoder;
@@ -77,6 +91,8 @@ mod tests {
         x: &'a str,
     }
 
+    // SAFETY: the offsets are computed by `offset_of!` for every field of
+    // `Foo`, which is not packed.
     unsafe impl<'a> StructMetadata for Foo<'a> {
         const NUMBERS: &'static [u32] = &[1, 2, 3];
         const OFFSETS: &'static [usize] = &[
@@ -85,6 +101,7 @@ mod tests {
             offset_of!(Foo<'a>, x),
         ];
     }
+    // SAFETY: the encoders are for each field's exact type, in field order.
     unsafe impl<'a, R> StructEncodeMetadata<R> for Foo<'a> {
         const ENCODERS: &'static [ErasedEncoderEntry] = &[
             <VarintField as FieldEncode<u32, R>>::ENTRY.erase(),
@@ -92,6 +109,8 @@ mod tests {
             <StringField as FieldEncode<&'a str, R>>::ENTRY.erase(),
         ];
     }
+    // SAFETY: the decoders are for each field's exact type, in field order,
+    // and `Foo` has no invariants beyond those of its fields.
     unsafe impl<'de, R> StructDecodeMetadata<'de, R> for Foo<'de> {
         const DECODERS: &'static [ErasedDecoderEntry] = &[
             <VarintField as FieldDecode<'de, u32, R>>::ENTRY.erase(),

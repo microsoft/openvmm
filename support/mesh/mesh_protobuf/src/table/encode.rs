@@ -3,8 +3,6 @@
 
 //! Table-based encoding.
 
-#![expect(clippy::missing_safety_doc)]
-
 use super::StructMetadata;
 use super::TableEncoder;
 use crate::FieldEncode;
@@ -89,6 +87,13 @@ where
     }
 }
 
+/// # Safety
+///
+/// `numbers`, `encoders`, and `offsets` must describe every field of the
+/// struct at `base`, with each encoder correct for its field's type and `R`.
+/// `base` must point to an initialized struct that the caller owns; the
+/// fields are moved out, so the caller must not use or drop the struct
+/// afterward.
 unsafe fn write_message<R>(
     numbers: &[u32],
     encoders: &[ErasedEncoderEntry],
@@ -98,7 +103,8 @@ unsafe fn write_message<R>(
 ) {
     assert_eq!(numbers.len(), encoders.len());
     assert_eq!(numbers.len(), offsets.len());
-    // SAFETY: guaranteed by the caller.
+    // SAFETY: the pointers come from slices of length `numbers.len()` (checked
+    // above), and the caller guarantees the remaining requirements.
     unsafe {
         write_message_by_ptr(
             numbers.len(),
@@ -111,6 +117,13 @@ unsafe fn write_message<R>(
     }
 }
 
+/// Like [`write_message`], but takes raw parts to minimize code size.
+///
+/// # Safety
+///
+/// `numbers`, `encoders`, and `offsets` must each be valid for reads of
+/// `count` elements. Additionally, the requirements of [`write_message`] apply
+/// to the slices they describe.
 #[inline(never)]
 unsafe fn write_message_by_ptr<R>(
     count: usize,
@@ -120,7 +133,9 @@ unsafe fn write_message_by_ptr<R>(
     base: *mut u8,
     writer: FieldWriter<'_, '_, R>,
 ) {
-    // SAFETY: guaranteed by the caller.
+    // SAFETY: the caller guarantees that the pointers are valid for `count`
+    // elements and that the resulting slices correctly describe the owned
+    // struct at `base`.
     writer.message(|writer| unsafe {
         write_fields_inline(
             slice::from_raw_parts(numbers, count),
@@ -138,8 +153,12 @@ unsafe fn write_message_by_ptr<R>(
 /// returns.
 ///
 /// # Safety
-/// The caller must ensure that the provided encoders and offsets correspond to
-/// fields in the struct at `base`, and that `base` is owned.
+///
+/// `numbers`, `encoders`, and `offsets` must describe every field of the
+/// struct at `base`, with each encoder correct for its field's type and `R`.
+/// `base` must point to an initialized struct that the caller owns; the
+/// fields are moved out, so the caller must not use or drop the struct
+/// afterward.
 #[doc(hidden)] // only used publicly for `mesh_derive`
 pub unsafe fn write_fields<R>(
     numbers: &[u32],
@@ -150,7 +169,8 @@ pub unsafe fn write_fields<R>(
 ) {
     assert_eq!(numbers.len(), encoders.len());
     assert_eq!(numbers.len(), offsets.len());
-    // SAFETY: guaranteed by the caller.
+    // SAFETY: the pointers come from slices of length `numbers.len()` (checked
+    // above), and the caller guarantees the remaining requirements.
     unsafe {
         write_fields_by_ptr(
             numbers.len(),
@@ -163,6 +183,13 @@ pub unsafe fn write_fields<R>(
     }
 }
 
+/// Like [`write_fields`], but takes raw parts to minimize code size.
+///
+/// # Safety
+///
+/// `numbers`, `encoders`, and `offsets` must each be valid for reads of
+/// `count` elements. Additionally, the requirements of [`write_fields`] apply
+/// to the slices they describe.
 #[inline(never)]
 unsafe fn write_fields_by_ptr<R>(
     count: usize,
@@ -172,7 +199,9 @@ unsafe fn write_fields_by_ptr<R>(
     base: *mut u8,
     writer: MessageWriter<'_, '_, R>,
 ) {
-    // SAFETY: guaranteed by the caller.
+    // SAFETY: the caller guarantees that the pointers are valid for `count`
+    // elements and that the resulting slices correctly describe the owned
+    // struct at `base`.
     unsafe {
         write_fields_inline(
             slice::from_raw_parts(numbers, count),
@@ -184,6 +213,10 @@ unsafe fn write_fields_by_ptr<R>(
     }
 }
 
+/// # Safety
+///
+/// Same as [`write_fields`], except that the slice lengths may differ (extra
+/// elements of the longer slices are ignored).
 unsafe fn write_fields_inline<R>(
     numbers: &[u32],
     encoders: &[ErasedEncoderEntry],
@@ -203,6 +236,12 @@ unsafe fn write_fields_inline<R>(
     }
 }
 
+/// # Safety
+///
+/// `numbers`, `encoders`, and `offsets` must describe every field of the
+/// struct at `base`, with each encoder correct for its field's type and `R`.
+/// `base` must point to an initialized struct that is valid for reads and
+/// writes and not otherwise accessed for the duration of the call.
 unsafe fn compute_size_message<R>(
     numbers: &[u32],
     encoders: &[ErasedEncoderEntry],
@@ -212,7 +251,8 @@ unsafe fn compute_size_message<R>(
 ) {
     assert_eq!(numbers.len(), encoders.len());
     assert_eq!(numbers.len(), offsets.len());
-    // SAFETY: guaranteed by the caller.
+    // SAFETY: the pointers come from slices of length `numbers.len()` (checked
+    // above), and the caller guarantees the remaining requirements.
     unsafe {
         compute_size_message_by_ptr::<R>(
             numbers.len(),
@@ -225,6 +265,13 @@ unsafe fn compute_size_message<R>(
     }
 }
 
+/// Like [`compute_size_message`], but takes raw parts to minimize code size.
+///
+/// # Safety
+///
+/// `numbers`, `encoders`, and `offsets` must each be valid for reads of
+/// `count` elements. Additionally, the requirements of
+/// [`compute_size_message`] apply to the slices they describe.
 #[inline(never)]
 unsafe fn compute_size_message_by_ptr<R>(
     count: usize,
@@ -234,7 +281,9 @@ unsafe fn compute_size_message_by_ptr<R>(
     base: *mut u8,
     sizer: FieldSizer<'_>,
 ) {
-    // SAFETY: guaranteed by the caller.
+    // SAFETY: the caller guarantees that the pointers are valid for `count`
+    // elements and that the resulting slices correctly describe the struct at
+    // `base`.
     sizer.message(|sizer| unsafe {
         compute_size_fields_inline::<R>(
             slice::from_raw_parts(numbers, count),
@@ -249,8 +298,11 @@ unsafe fn compute_size_message_by_ptr<R>(
 /// Computes the size of a message using the provided metadata.
 ///
 /// # Safety
-/// The caller must ensure that the provided encoders and offsets correspond to
-/// fields in the struct at `base`, and that `base` is valid for write.
+///
+/// `numbers`, `encoders`, and `offsets` must describe every field of the
+/// struct at `base`, with each encoder correct for its field's type and `R`.
+/// `base` must point to an initialized struct that is valid for reads and
+/// writes and not otherwise accessed for the duration of the call.
 #[doc(hidden)] // only used publicly for `mesh_derive`
 pub unsafe fn compute_size_fields<R>(
     numbers: &[u32],
@@ -261,7 +313,8 @@ pub unsafe fn compute_size_fields<R>(
 ) {
     assert_eq!(numbers.len(), encoders.len());
     assert_eq!(numbers.len(), offsets.len());
-    // SAFETY: guaranteed by the caller.
+    // SAFETY: the pointers come from slices of length `numbers.len()` (checked
+    // above), and the caller guarantees the remaining requirements.
     unsafe {
         compute_size_fields_by_ptr::<R>(
             numbers.len(),
@@ -274,6 +327,13 @@ pub unsafe fn compute_size_fields<R>(
     }
 }
 
+/// Like [`compute_size_fields`], but takes raw parts to minimize code size.
+///
+/// # Safety
+///
+/// `numbers`, `encoders`, and `offsets` must each be valid for reads of
+/// `count` elements. Additionally, the requirements of
+/// [`compute_size_fields`] apply to the slices they describe.
 #[inline(never)]
 unsafe fn compute_size_fields_by_ptr<R>(
     count: usize,
@@ -283,7 +343,9 @@ unsafe fn compute_size_fields_by_ptr<R>(
     base: *mut u8,
     sizer: MessageSizer<'_>,
 ) {
-    // SAFETY: guaranteed by the caller.
+    // SAFETY: the caller guarantees that the pointers are valid for `count`
+    // elements and that the resulting slices correctly describe the struct at
+    // `base`.
     unsafe {
         compute_size_fields_inline::<R>(
             slice::from_raw_parts(numbers, count),
@@ -295,6 +357,10 @@ unsafe fn compute_size_fields_by_ptr<R>(
     }
 }
 
+/// # Safety
+///
+/// Same as [`compute_size_fields`], except that the slice lengths may differ
+/// (extra elements of the longer slices are ignored).
 unsafe fn compute_size_fields_inline<R>(
     numbers: &[u32],
     encoders: &[ErasedEncoderEntry],
@@ -317,8 +383,9 @@ unsafe fn compute_size_fields_inline<R>(
 ///
 /// # Safety
 ///
-/// The implementor must ensure that the `ENCODERS` are correct and complete for
-/// `Self` and `R`.
+/// The implementor must ensure that `ENCODERS` has one entry per field
+/// described by [`StructMetadata`], in the same order, and that each entry is
+/// an encoder for that field's exact type and resource type `R`.
 pub unsafe trait StructEncodeMetadata<R>: StructMetadata {
     /// The list of encoder vtables.
     const ENCODERS: &'static [ErasedEncoderEntry];
@@ -397,17 +464,19 @@ impl<T, R> EncoderEntry<T, R> {
 #[derive(Copy, Clone, Debug)]
 pub struct ErasedEncoderEntry(*const ());
 
-// SAFETY: the entry represents a set of integers and function pointers, which
-// have no cross-thread constraints.
+// SAFETY: the entry is a pointer to immutable `'static` data (a vtable of
+// function pointers, or a table of pointers to immutable `'static` slices of
+// integers and further entries), which can be accessed from any thread.
 unsafe impl Send for ErasedEncoderEntry {}
-// SAFETY: the entry represents a set of integers and function pointers, which
-// have no cross-thread constraints.
+// SAFETY: as above; the pointed-to data is never mutated.
 unsafe impl Sync for ErasedEncoderEntry {}
 
 const ENTRY_IS_TABLE: usize = 1;
 
+// The tag bit must be free in pointers to both vtables and tables.
 const _: () = assert!(align_of::<ErasedEncoderEntry>() > ENTRY_IS_TABLE);
 const _: () = assert!(align_of::<StaticEncoderVtable<()>>() > ENTRY_IS_TABLE);
+const _: () = assert!(align_of::<EncoderTable>() > ENTRY_IS_TABLE);
 
 impl ErasedEncoderEntry {
     /// Decodes the entry into either a vtable or a table.
@@ -431,8 +500,11 @@ impl ErasedEncoderEntry {
     /// Writes a value to a field using the encoder, taking ownership of `field`.
     ///
     /// # Safety
-    /// The caller must ensure that `field` points to a valid object of type `T`, and
-    /// that the encoder is correct for `T` and `R`.
+    ///
+    /// The caller must ensure that the encoder was created for some type `T`
+    /// and resource type `R`, and that `field` points to an initialized `T`
+    /// that the caller owns. The value is moved out, so the caller must not
+    /// use or drop it afterward.
     pub unsafe fn write_field<R>(&self, field: *mut u8, writer: FieldWriter<'_, '_, R>) {
         // SAFETY: caller guarantees this encoder is correct for `T` and `R` and
         // that `field` points to a valid object of type `T`.
@@ -456,8 +528,11 @@ impl ErasedEncoderEntry {
     /// Computes the size of a field using the encoder.
     ///
     /// # Safety
-    /// The caller must ensure that `field` points to a valid object of type `T`, and
-    /// that the encoder is correct for `T` and `R`.
+    ///
+    /// The caller must ensure that the encoder was created for some type `T`
+    /// and resource type `R`, and that `field` points to an initialized `T`
+    /// that is valid for reads and writes and not otherwise accessed for the
+    /// duration of the call.
     pub unsafe fn compute_size_field<R>(&self, field: *mut u8, sizer: FieldSizer<'_>) {
         // SAFETY: caller guarantees this encoder is correct for `T` and `R` and
         // that `field` points to a valid object of type `T`.
@@ -479,6 +554,8 @@ impl ErasedEncoderEntry {
     }
 }
 
+/// The raw parts of a type's [`StructEncodeMetadata`] slices, all of length
+/// `count`.
 struct EncoderTable {
     count: usize,
     numbers: *const u32,
@@ -492,6 +569,10 @@ struct StaticEncoderVtable<R> {
     compute_size_fn: unsafe fn(*mut u8, FieldSizer<'_>),
 }
 
+/// # Safety
+///
+/// `field` must point to an initialized `T` that the caller owns. The value is
+/// moved out, so the caller must not use or drop it afterward.
 unsafe fn write_field_dyn<T, R, E: FieldEncode<T, R>>(
     field: *mut u8,
     writer: FieldWriter<'_, '_, R>,
@@ -502,6 +583,10 @@ unsafe fn write_field_dyn<T, R, E: FieldEncode<T, R>>(
     E::write_field(field, writer);
 }
 
+/// # Safety
+///
+/// `field` must point to an initialized `T` that is valid for reads and writes
+/// and not otherwise accessed for the duration of the call.
 unsafe fn compute_size_field_dyn<T, R, E: FieldEncode<T, R>>(
     field: *mut u8,
     sizer: FieldSizer<'_>,

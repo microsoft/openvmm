@@ -27,9 +27,23 @@ use core::ptr;
 /// A type that can be encoded as a transparent wrapper around an inner type.
 ///
 /// # Safety
-/// The caller must ensure that there is only one non-zero-sized field in the
-/// struct, at the provided offset, and that constructing the struct by writing
-/// just that field is safe.
+///
+/// The implementor must ensure that:
+/// * `Self` has a field of type `Inner` at byte offset `OFFSET`, and that
+///   field is suitably aligned for `Inner` (so `Self` must not be
+///   `repr(packed)` unless `Inner` has an alignment of one);
+/// * all other fields of `Self` are zero-sized types with no drop glue and no
+///   validity requirements; and
+/// * a `Self` whose `Inner` field is initialized is a valid `Self`.
+///
+/// The derive macro rejects types that could violate this:
+///
+/// ```compile_fail,E0793
+/// #[derive(mesh_protobuf::Protobuf)]
+/// #[mesh(transparent)]
+/// #[repr(C, packed)]
+/// struct Packed(u32);
+/// ```
 pub unsafe trait Transparent {
     /// The inner type.
     type Inner;
@@ -94,7 +108,9 @@ impl<'de, T: Transparent, E: MessageDecode<'de, T::Inner, R>, R> MessageDecode<'
             InplaceOption::uninit(inner)
         };
         let r = E::read_message(&mut inner, reader);
-        if inner.forget() {
+        let inner_init = inner.forget();
+        drop(inner);
+        if inner_init {
             // SAFETY: the inner value is initialized, so by the `Transparent`
             // trait, the outer one is, too.
             unsafe { item.set_init_unchecked() };
@@ -159,7 +175,9 @@ impl<'de, T: Transparent, E: FieldDecode<'de, T::Inner, R>, R> FieldDecode<'de, 
             InplaceOption::uninit(inner)
         };
         let r = E::read_field(&mut inner, reader);
-        if inner.forget() {
+        let inner_init = inner.forget();
+        drop(inner);
+        if inner_init {
             // SAFETY: the inner value is initialized, so by the `Transparent`
             // trait, the outer one is, too.
             unsafe { item.set_init_unchecked() };
@@ -184,7 +202,9 @@ impl<'de, T: Transparent, E: FieldDecode<'de, T::Inner, R>, R> FieldDecode<'de, 
             InplaceOption::uninit(inner)
         };
         let r = E::default_field(&mut inner);
-        if inner.forget() {
+        let inner_init = inner.forget();
+        drop(inner);
+        if inner_init {
             // SAFETY: the inner value is initialized, so by the `Transparent`
             // trait, the outer one is, too.
             unsafe { item.set_init_unchecked() };

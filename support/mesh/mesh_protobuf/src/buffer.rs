@@ -40,7 +40,9 @@ pub trait Buffer {
     /// Extends the initialized region of the buffer.
     ///
     /// # Safety
-    /// The caller must ensure that the next `len` bytes have been initialized.
+    /// The caller must ensure that the first `len` bytes of the slice most
+    /// recently returned by [`Buffer::unwritten`] have been initialized (so
+    /// `len` must not exceed that slice's length).
     unsafe fn extend_written(&mut self, len: usize);
 }
 

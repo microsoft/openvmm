@@ -1882,4 +1882,463 @@ mod tests {
         let result: Switchy = decode(&combined).unwrap();
         assert_eq!(result, Switchy::Str("hello".to_owned()));
     }
+
+    /// Tests that partially decoded values are dropped exactly once on all
+    /// table decoder error paths, by tracking the number of live `Tracked`
+    /// values.
+    mod partial_decode_drops {
+        extern crate std;
+
+        use crate::DefaultEncoding;
+        use crate::FieldDecode;
+        use crate::FieldEncode;
+        use crate::decode;
+        use crate::encode;
+        use crate::encoding::VarintField;
+        use crate::inplace::InplaceOption;
+        use crate::merge;
+        use crate::protobuf::FieldReader;
+        use crate::protobuf::FieldSizer;
+        use crate::protobuf::FieldWriter;
+        use alloc::boxed::Box;
+        use alloc::sync::Arc;
+        use alloc::vec;
+        use alloc::vec::Vec;
+        use core::cell::Cell;
+        use mesh_derive::Protobuf;
+
+        std::thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+
+        fn live() -> isize {
+            LIVE.with(|c| c.get())
+        }
+
+        /// A `u32` that tracks the number of live instances on this thread.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Tracked(u32);
+
+        impl Tracked {
+            fn new(v: u32) -> Self {
+                LIVE.with(|c| c.set(c.get() + 1));
+                Self(v)
+            }
+        }
+
+        impl Clone for Tracked {
+            fn clone(&self) -> Self {
+                Self::new(self.0)
+            }
+        }
+
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                LIVE.with(|c| c.set(c.get() - 1));
+            }
+        }
+
+        struct TrackedField;
+
+        impl DefaultEncoding for Tracked {
+            type Encoding = TrackedField;
+        }
+
+        impl<R> FieldEncode<Tracked, R> for TrackedField {
+            fn write_field(item: Tracked, writer: FieldWriter<'_, '_, R>) {
+                writer.varint(item.0.into());
+            }
+
+            fn compute_field_size(item: &mut Tracked, sizer: FieldSizer<'_>) {
+                <VarintField as FieldEncode<u32, R>>::compute_field_size(&mut item.0, sizer);
+            }
+        }
+
+        impl<R> FieldDecode<'_, Tracked, R> for TrackedField {
+            fn read_field(
+                item: &mut InplaceOption<'_, Tracked>,
+                reader: FieldReader<'_, '_, R>,
+            ) -> crate::Result<()> {
+                item.set(Tracked::new(reader.varint()? as u32));
+                Ok(())
+            }
+
+            fn default_field(item: &mut InplaceOption<'_, Tracked>) -> crate::Result<()> {
+                item.set(Tracked::new(0));
+                Ok(())
+            }
+        }
+
+        /// A struct whose `arr` field has no default, so decoding fails if it
+        /// is missing (after `t` has been initialized).
+        #[derive(Protobuf, Debug, Clone, PartialEq, Eq)]
+        struct NoDefault {
+            t: Tracked,
+            arr: [u32; 1],
+        }
+
+        #[derive(Protobuf, Debug, Clone, PartialEq, Eq)]
+        struct Pair {
+            a: Tracked,
+            b: Tracked,
+        }
+
+        #[test]
+        fn struct_read_error() {
+            // Missing field with no default.
+            decode::<NoDefault>(&encode((1u32,))).unwrap_err();
+            assert_eq!(live(), 0);
+
+            // Wrong wire type for the second field.
+            decode::<Pair>(&encode((1u32, "x"))).unwrap_err();
+            assert_eq!(live(), 0);
+
+            // Tuples use the same table decoder.
+            decode::<(Tracked, [u32; 1])>(&encode((1u32,))).unwrap_err();
+            assert_eq!(live(), 0);
+        }
+
+        #[test]
+        fn struct_merge() {
+            let pair = merge(
+                Pair {
+                    a: Tracked::new(1),
+                    b: Tracked::new(2),
+                },
+                &encode((5u32,)),
+            )
+            .unwrap();
+            assert!(matches!(
+                &pair,
+                Pair {
+                    a: Tracked(5),
+                    b: Tracked(2)
+                }
+            ));
+            assert_eq!(live(), 2);
+            drop(pair);
+            assert_eq!(live(), 0);
+
+            // On error, the fully initialized value is dropped exactly once.
+            merge(
+                Pair {
+                    a: Tracked::new(1),
+                    b: Tracked::new(2),
+                },
+                &encode((5u32, "x")),
+            )
+            .unwrap_err();
+            assert_eq!(live(), 0);
+        }
+
+        #[test]
+        fn nested_default_error() {
+            #[derive(Protobuf, Debug)]
+            struct Outer {
+                t: Tracked,
+                inner: NoDefault,
+            }
+
+            // `inner` is missing, so its fields are defaulted, which fails
+            // after `inner.t` is initialized.
+            decode::<Outer>(&encode((1u32,))).unwrap_err();
+            assert_eq!(live(), 0);
+        }
+
+        #[test]
+        fn indirect_read_error() {
+            let data = encode(((1u32,),));
+            decode::<(Box<NoDefault>,)>(&data).unwrap_err();
+            assert_eq!(live(), 0);
+            decode::<(Arc<NoDefault>,)>(&data).unwrap_err();
+            assert_eq!(live(), 0);
+            decode::<(Vec<NoDefault>,)>(&data).unwrap_err();
+            assert_eq!(live(), 0);
+            decode::<(Option<NoDefault>,)>(&data).unwrap_err();
+            assert_eq!(live(), 0);
+
+            // Merging into an existing box/arc fails after the existing value
+            // was moved out and partially re-decoded.
+            let data = encode(((7u32, "x"),));
+            let v = (Box::new(Pair {
+                a: Tracked::new(1),
+                b: Tracked::new(2),
+            }),);
+            merge(v, &data).unwrap_err();
+            assert_eq!(live(), 0);
+            let v = (Arc::new(Pair {
+                a: Tracked::new(1),
+                b: Tracked::new(2),
+            }),);
+            merge(v, &data).unwrap_err();
+            assert_eq!(live(), 0);
+
+            // Successful in-place merges preserve the other fields.
+            let v = (Box::new(Pair {
+                a: Tracked::new(1),
+                b: Tracked::new(2),
+            }),);
+            let (v,) = merge(v, &encode(((7u32,),))).unwrap();
+            assert!(matches!(
+                &*v,
+                Pair {
+                    a: Tracked(7),
+                    b: Tracked(2)
+                }
+            ));
+            drop(v);
+            let shared = Arc::new(Pair {
+                a: Tracked::new(1),
+                b: Tracked::new(2),
+            });
+            let (v,) = merge((shared.clone(),), &encode(((7u32,),))).unwrap();
+            assert!(matches!(
+                &*v,
+                Pair {
+                    a: Tracked(7),
+                    b: Tracked(2)
+                }
+            ));
+            assert!(matches!(
+                &*shared,
+                Pair {
+                    a: Tracked(1),
+                    b: Tracked(2)
+                }
+            ));
+            drop((v, shared));
+            assert_eq!(live(), 0);
+        }
+
+        macro_rules! big_struct {
+            ($name:ident { $($field:ident),* } $($extra:tt)*) => {
+                #[derive(Protobuf, Debug, Clone, PartialEq, Eq)]
+                struct $name {
+                    first: Tracked,
+                    $($field: u32,)*
+                    last: Tracked,
+                    $($extra)*
+                }
+            };
+        }
+
+        // More than 32 fields, so the decoder tracks field initialization in a
+        // heap allocation.
+        big_struct!(Big {
+            f01,
+            f02,
+            f03,
+            f04,
+            f05,
+            f06,
+            f07,
+            f08,
+            f09,
+            f10,
+            f11,
+            f12,
+            f13,
+            f14,
+            f15,
+            f16,
+            f17,
+            f18,
+            f19,
+            f20,
+            f21,
+            f22,
+            f23,
+            f24,
+            f25,
+            f26,
+            f27,
+            f28,
+            f29,
+            f30,
+            f31,
+            f32
+        });
+        big_struct!(BigNoDefault {
+            f01, f02, f03, f04, f05, f06, f07, f08, f09, f10, f11, f12, f13, f14, f15, f16,
+            f17, f18, f19, f20, f21, f22, f23, f24, f25, f26, f27, f28, f29, f30, f31, f32
+        } arr: [u32; 1],);
+
+        #[test]
+        fn many_fields() {
+            // Fields 1 and 34 are `first` and `last`.
+            let mut big = decode::<Big>(&encode((1u32,))).unwrap();
+            assert!(matches!(&big.first, Tracked(1)));
+            assert!(matches!(&big.last, Tracked(0)));
+            assert_eq!(big.f32, 0);
+            assert_eq!(live(), 2);
+            big.f17 = 17;
+            big.last = Tracked::new(34);
+            let big2 = decode::<Big>(&encode(big.clone())).unwrap();
+            assert_eq!(big, big2);
+            drop((big, big2));
+            assert_eq!(live(), 0);
+
+            decode::<BigNoDefault>(&encode((1u32,))).unwrap_err();
+            assert_eq!(live(), 0);
+        }
+
+        #[derive(Protobuf, Debug, Clone, PartialEq, Eq)]
+        enum Oneof {
+            Q(Tracked),
+            P(Tracked, [u32; 1]),
+            R(Tracked, Tracked),
+            #[mesh(transparent)]
+            V(Vec<u32>),
+        }
+
+        /// Encodes like `Oneof`, but with only the first field of each variant.
+        #[derive(Protobuf)]
+        enum PartialOneof {
+            Q(u32),
+            P(u32),
+            R(u32),
+            #[mesh(transparent)]
+            V(Vec<u32>),
+        }
+
+        #[derive(Protobuf, Debug, PartialEq, Eq)]
+        struct WithOneof {
+            t: Tracked,
+            e: Oneof,
+        }
+
+        #[derive(Protobuf)]
+        struct PartialWithOneof {
+            t: u32,
+            e: PartialOneof,
+        }
+
+        #[test]
+        fn oneof_partial_variant() {
+            let data = encode(PartialWithOneof {
+                t: 3,
+                e: PartialOneof::P(4),
+            });
+            decode::<WithOneof>(&data).unwrap_err();
+            assert_eq!(live(), 0);
+
+            // The existing variant is dropped and replaced by the partially
+            // decoded one, which then fails, leaving the oneof uninitialized
+            // within an otherwise initialized struct.
+            let v = WithOneof {
+                t: Tracked::new(1),
+                e: Oneof::Q(Tracked::new(2)),
+            };
+            merge(v, &data).unwrap_err();
+            assert_eq!(live(), 0);
+
+            // Same, but merging into an existing instance of the same variant.
+            let v = WithOneof {
+                t: Tracked::new(1),
+                e: Oneof::P(Tracked::new(2), [5]),
+            };
+            let v = merge(v, &data).unwrap();
+            assert!(matches!(
+                &v,
+                WithOneof {
+                    t: Tracked(3),
+                    e: Oneof::P(Tracked(4), [5])
+                }
+            ));
+            drop(v);
+            assert_eq!(live(), 0);
+        }
+
+        #[test]
+        fn oneof_merge_in_place() {
+            let v = WithOneof {
+                t: Tracked::new(1),
+                e: Oneof::R(Tracked::new(2), Tracked::new(3)),
+            };
+            let v = merge(
+                v,
+                &encode(PartialWithOneof {
+                    t: 4,
+                    e: PartialOneof::R(5),
+                }),
+            )
+            .unwrap();
+            assert!(matches!(
+                &v,
+                WithOneof {
+                    t: Tracked(4),
+                    e: Oneof::R(Tracked(5), Tracked(3))
+                }
+            ));
+            drop(v);
+            assert_eq!(live(), 0);
+
+            let v = WithOneof {
+                t: Tracked::new(1),
+                e: Oneof::V(vec![1]),
+            };
+            let v = merge(
+                v,
+                &encode(PartialWithOneof {
+                    t: 4,
+                    e: PartialOneof::V(vec![2]),
+                }),
+            )
+            .unwrap();
+            assert!(matches!(&v, WithOneof { t: Tracked(4), e: Oneof::V(v) } if v == &[1, 2]));
+            drop(v);
+
+            // Switching from a variant with a tracked field to the transparent
+            // variant drops the old field.
+            let v = WithOneof {
+                t: Tracked::new(1),
+                e: Oneof::Q(Tracked::new(2)),
+            };
+            let v = merge(
+                v,
+                &encode(PartialWithOneof {
+                    t: 4,
+                    e: PartialOneof::V(vec![2]),
+                }),
+            )
+            .unwrap();
+            assert!(matches!(&v, WithOneof { t: Tracked(4), e: Oneof::V(v) } if v == &[2]));
+            drop(v);
+            assert_eq!(live(), 0);
+        }
+
+        #[test]
+        fn encode_moves_each_field_once() {
+            let v = WithOneof {
+                t: Tracked::new(1),
+                e: Oneof::R(Tracked::new(2), Tracked::new(3)),
+            };
+            let data = encode(v);
+            assert_eq!(live(), 0);
+            let v = decode::<WithOneof>(&data).unwrap();
+            assert!(matches!(
+                &v,
+                WithOneof {
+                    t: Tracked(1),
+                    e: Oneof::R(Tracked(2), Tracked(3))
+                }
+            ));
+            drop(v);
+            let data = encode((Box::new(Pair {
+                a: Tracked::new(1),
+                b: Tracked::new(2),
+            }),));
+            assert_eq!(live(), 0);
+            let (v,) = decode::<(Box<Pair>,)>(&data).unwrap();
+            assert!(matches!(
+                &*v,
+                Pair {
+                    a: Tracked(1),
+                    b: Tracked(2)
+                }
+            ));
+            drop(v);
+            assert_eq!(live(), 0);
+        }
+    }
 }
