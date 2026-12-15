@@ -655,9 +655,10 @@ impl RemoteNode {
                 None
             }
             RemoteNodeState::Failed => None,
-            RemoteNodeState::Active(conn) => {
-                Some((conn.clone(), OutgoingEvent::new(port_id, seq, event, self)))
-            }
+            RemoteNodeState::Active(conn) => Some((
+                conn.clone(),
+                OutgoingEvent::new(port_id, seq, event, self.clone()),
+            )),
         };
         // Send outside the lock, since the connection may log, and the log may
         // be sent back through this node.
@@ -1694,7 +1695,7 @@ pub struct OutgoingEvent<'a> {
     seq: Seq,
     event: EventAndEncoder<'a>,
     len: usize,
-    remote_node: &'a Arc<RemoteNode>,
+    remote_node: Arc<RemoteNode>,
 }
 
 enum EventAndEncoder<'a> {
@@ -1706,12 +1707,7 @@ enum EventAndEncoder<'a> {
 }
 
 impl<'a> OutgoingEvent<'a> {
-    fn new(
-        port_id: PortId,
-        seq: Seq,
-        event: PortEvent<'a>,
-        remote_node: &'a Arc<RemoteNode>,
-    ) -> Self {
+    fn new(port_id: PortId, seq: Seq, event: PortEvent<'a>, remote_node: Arc<RemoteNode>) -> Self {
         let mut len = size_of::<protocol::Event>();
         let event = match event {
             PortEvent::Message { message, close } => {
@@ -1827,7 +1823,7 @@ impl<'a> OutgoingEvent<'a> {
                             message.encode_into(&mut message_buf, &mut resources);
                             for resource in resources {
                                 let data = match resource {
-                                    Resource::Port(port) => port.prepare_to_send(self.remote_node),
+                                    Resource::Port(port) => port.prepare_to_send(&self.remote_node),
                                     Resource::Os(r) => {
                                         os_resources.extend([r]);
                                         protocol::ResourceData::new_zeroed()

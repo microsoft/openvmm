@@ -17,7 +17,6 @@ use mesh_protobuf::protobuf::MessageWriter;
 use mesh_protobuf::protobuf::decode_with;
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::fmt;
 use std::fmt::Debug;
 
@@ -294,7 +293,7 @@ impl<'a> Message<'a> {
     /// This should be used via the [`stack_message!`] macro. `message` must
     /// contain a value, which is taken (and either written or dropped) by the
     /// returned message.
-    pub(crate) fn new_stack<T: 'a + DefaultEncoding>(message: &'a Cell<Option<T>>) -> Self
+    pub(crate) fn new_stack<T: 'a + DefaultEncoding>(message: &'a mut Option<T>) -> Self
     where
         T::Encoding: MessageEncode<T, Resource>,
     {
@@ -414,9 +413,7 @@ impl MessageEncode<Message<'_>, Resource> for MessageEncoder {
 /// in place on the stack.
 macro_rules! stack_message {
     ($v:expr) => {
-        $crate::message::Message::new_stack(&::std::cell::Cell::new(::std::option::Option::Some(
-            $v,
-        )))
+        $crate::message::Message::new_stack(&mut ::std::option::Option::Some($v))
     };
 }
 pub(crate) use stack_message;
@@ -424,10 +421,7 @@ pub(crate) use stack_message;
 /// A message whose storage is on the stack.
 ///
 /// The message is dropped (if it has not been written) when this is dropped.
-//
-// This holds a shared reference rather than `&mut` so that `Message<'a>` stays
-// covariant in `'a`.
-struct StackMessage<'a>(&'a (dyn StackPayload + 'a));
+struct StackMessage<'a>(&'a mut (dyn StackPayload + 'a));
 
 impl Drop for StackMessage<'_> {
     fn drop(&mut self) {
@@ -447,28 +441,27 @@ impl StackMessage<'_> {
 
 /// Type-erased operations on the storage of a [`StackMessage`].
 trait StackPayload {
-    fn compute_message_size(&self, sizer: MessageSizer<'_>);
-    fn write_message(&self, writer: MessageWriter<'_, '_, Resource>);
-    fn clear(&self);
+    fn compute_message_size(&mut self, sizer: MessageSizer<'_>);
+    fn write_message(&mut self, writer: MessageWriter<'_, '_, Resource>);
+    fn clear(&mut self);
 }
 
-impl<T: DefaultEncoding> StackPayload for Cell<Option<T>>
+impl<T: DefaultEncoding> StackPayload for Option<T>
 where
     T::Encoding: MessageEncode<T, Resource>,
 {
-    fn compute_message_size(&self, sizer: MessageSizer<'_>) {
-        let mut v = self.take().expect("stack message already written");
-        T::Encoding::compute_message_size(&mut v, sizer);
-        self.set(Some(v));
+    fn compute_message_size(&mut self, sizer: MessageSizer<'_>) {
+        let v = self.as_mut().expect("stack message already written");
+        T::Encoding::compute_message_size(v, sizer);
     }
 
-    fn write_message(&self, writer: MessageWriter<'_, '_, Resource>) {
+    fn write_message(&mut self, writer: MessageWriter<'_, '_, Resource>) {
         let v = self.take().expect("stack message already written");
         T::Encoding::write_message(v, writer);
     }
 
-    fn clear(&self) {
-        drop(self.take());
+    fn clear(&mut self) {
+        *self = None;
     }
 }
 
@@ -477,7 +470,6 @@ mod tests {
     use super::Message;
     use super::OwnedMessage;
     use mesh_protobuf::encoding::ImpossibleField;
-    use std::cell::Cell;
     use std::sync::Arc;
     use test_with_tracing::test;
 
@@ -510,10 +502,11 @@ mod tests {
     #[test]
     fn stack_message_serialize() {
         let value = Arc::new(5u32);
-        let slot = Cell::new(Some((value.clone(), String::from("x"))));
-        let (data, resources) = Message::new_stack(&slot).serialize();
+        let mut slot = Some((value.clone(), String::from("x")));
+        let (data, resources) = Message::new_stack(&mut slot).serialize();
+        let data = data.into_owned();
         assert!(resources.is_empty());
-        assert!(slot.take().is_none());
+        assert!(slot.is_none());
         assert_eq!(Arc::strong_count(&value), 1);
         let (v, s) = Message::serialized(&data, Vec::new())
             .parse::<(Arc<u32>, String)>()
@@ -524,12 +517,12 @@ mod tests {
     #[test]
     fn stack_message_drop() {
         let value = Arc::new(5u32);
-        let slot = Cell::new(Some((value.clone(),)));
-        let m = Message::new_stack(&slot);
+        let mut slot = Some((value.clone(),));
+        let m = Message::new_stack(&mut slot);
         assert_eq!(Arc::strong_count(&value), 2);
         // Dropping the message drops the value in place.
         drop(m);
-        assert!(slot.take().is_none());
+        assert!(slot.is_none());
         assert_eq!(Arc::strong_count(&value), 1);
     }
 }
