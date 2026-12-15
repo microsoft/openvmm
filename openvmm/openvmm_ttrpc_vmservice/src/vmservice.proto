@@ -258,11 +258,9 @@ message ProcessorState {
     repeated uint32 present_processors = 3;
     // Includes guest-cooperation, host-stop, and guest completion waits.
     repeated uint32 pending_removal = 4;
-    reserved 5;
-    reserved "error";
     // A new accepted request for a CPU clears that CPU's refusal before detach.
     // Failures after detach require reset. Never force-remove on timeout.
-    repeated ProcessorError errors = 6;
+    repeated ProcessorError errors = 5;
 }
 
 // Reflects the overrides of the `X86TopologyConfig`.

@@ -53,7 +53,7 @@ pub enum Error {
 }
 
 pub struct UefiLoadSettings {
-    /// Boot CPU count when the VMM supplies a dynamic processor namespace.
+    /// Boot CPU count with CPU hotplug, which UEFI does not yet support.
     pub cpu_hotplug_boot_count: Option<u32>,
     pub debugging: bool,
     pub battery: bool,

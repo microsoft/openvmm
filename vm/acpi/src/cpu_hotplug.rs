@@ -21,7 +21,7 @@ pub struct CpuHotplugConfig {
     pub gsi: u32,
 }
 
-/// Builds the CPU namespace for firmware that omits its static processor objects.
+/// Builds the CPU namespace SSDT for UEFI boot, which is not yet supported.
 pub fn ssdt(config: &CpuHotplugConfig) -> Vec<u8> {
     let mut table = crate::ssdt::Ssdt::new();
     for (index, &apic_id) in config.apic_ids.iter().enumerate() {
