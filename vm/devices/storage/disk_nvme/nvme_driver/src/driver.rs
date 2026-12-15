@@ -1416,6 +1416,7 @@ fn granted_io_queue_counts(dw0: u32) -> (u32, u32) {
 mod granted_io_queue_counts_tests {
     use super::granted_io_queue_counts;
     use crate::spec;
+    use test_with_tracing::test;
 
     #[test]
     fn counts_are_one_based() {
