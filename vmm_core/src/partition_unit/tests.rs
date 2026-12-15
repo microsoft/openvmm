@@ -117,7 +117,7 @@ fn new_runner() -> (PartitionUnitRunner, Arc<Mutex<Clock>>, Arc<Halt>) {
         topology,
         initial_regs: None,
         #[cfg(guest_arch = "x86_64")]
-        time_abi_restore: None,
+        time_abi_restore: false,
         #[cfg(guest_arch = "x86_64")]
         restored_timers: Vec::new(),
         #[cfg(feature = "gdb")]

@@ -3,9 +3,8 @@
 
 //! The microVM restore packet and the time sample of the NVX time ABI, as the
 //! guest reads them through the portb device, and the platform resource that
-//! pairs each time sample's host UTC with the guest clock: the guest TSC in
-//! the time ABI's raw-TSC mode, and the partition's reference time in its
-//! reference-time mode.
+//! pairs each time sample's host UTC with the guest clock, the partition's
+//! reference time.
 //!
 //! Every byte the guest reads is a port exit, so the records are compact and
 //! readable four bytes at a time.
@@ -330,14 +329,13 @@ impl RestorePacketBase {
 /// first restored VP runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, MeshPayload)]
 pub struct RestoreTimeRecord {
-    /// The downtime `D`, in nanoseconds. In the reference-time mode, it is
-    /// `max(D, 0)`, without a bound.
+    /// The downtime `D`, in nanoseconds: `max(D, 0)`, without a bound.
     pub downtime_ns: u64,
     /// Whether `D` came from the UTC delta.
     pub downtime_utc: bool,
-    /// `(F_d - F_s) / F_s` in ppm scaled by 2^16. The reference-time mode
-    /// reserves it, as 0: reference time runs at the hypervisor's rate on
-    /// every host.
+    /// Reserved, as 0: reference time runs at the hypervisor's rate on every
+    /// host. The raw TSC that the time ABI once kept made it
+    /// `(F_d - F_s) / F_s` in ppm scaled by 2^16.
     pub rate_deviation: i32,
     /// Whether a test hook is active.
     pub test_hooks: bool,
@@ -552,9 +550,8 @@ impl HostClockStatus {
 pub struct HostTimeFields {
     /// Host UTC at the latch, in nanoseconds since the Unix epoch.
     pub utc_ns: u64,
-    /// The guest clock at the instant of `utc_ns`: the guest TSC in the time
-    /// ABI's raw-TSC mode, and the partition's reference time, in 100 ns
-    /// units, in its reference-time mode.
+    /// The guest clock at the instant of `utc_ns`: the partition's reference
+    /// time, in 100 ns units.
     pub guest_clock: u64,
     /// The most the instants of `guest_clock` and `utc_ns` can differ, in
     /// nanoseconds.
@@ -562,13 +559,11 @@ pub struct HostTimeFields {
     /// The status of host UTC.
     pub status: HostClockStatus,
     /// A counter that changes when host UTC steps, the host resumes from a
-    /// suspension, or the guest clock's relation to the host's changes: the
-    /// guest TSC's offset from the host TSC, or reference time, which a
-    /// capture's rollback resumes from where the capture stopped it.
+    /// suspension, or reference time does not run on from the last sample, as
+    /// when a capture's rollback resumes it from where the capture stopped it.
     pub disruption: u32,
-    /// How fast host UTC runs against the guest clock, minus one, in ppm
-    /// scaled by 2^16: against the guest TSC counted at the declared rate `F`,
-    /// or against reference time.
+    /// How fast host UTC runs against reference time, minus one, in ppm
+    /// scaled by 2^16.
     pub correction: i64,
     /// A bound on the error of `correction`, in ppm scaled by 2^16, if
     /// known.

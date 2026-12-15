@@ -20,14 +20,12 @@ mod smm;
 pub(crate) mod snp;
 #[cfg(test)]
 mod test_guest;
-mod time_abi;
 mod vm_state;
 mod vp_state;
 mod xsave;
 
 pub(crate) use cpu_profile::KvmCpuProfile;
 pub(crate) use reftime::KvmReferenceTime;
-pub(crate) use time_abi::KvmTimeAbi;
 pub(crate) use vp_state::seg_reg;
 pub(crate) use vp_state::table_reg;
 
@@ -95,7 +93,6 @@ use virt::irqcon::ApicInterrupt;
 use virt::irqcon::DeliveryMode;
 use virt::irqcon::IoApicRouting;
 use virt::state::StateElement;
-use virt::time_abi::msr::MSR_TSC_INVARIANT_CONTROL;
 use virt::vm::AccessVmState;
 use virt::x86::HardwareBreakpoint;
 use virt::x86::max_physical_address_size_from_cpuid;
@@ -298,17 +295,8 @@ impl virt::Hypervisor for Kvm {
         }
 
         let nested_virt = config.nested_virt;
-        if let Some(time_abi) = &config.time_abi {
-            match time_abi {
-                virt::time_abi::TimeAbiConfig::RawTsc { .. } => {
-                    if config.hv_config.is_some() {
-                        return Err(KvmError::TimeAbiUnsupported("Hyper-V enlightenments"));
-                    }
-                }
-                virt::time_abi::TimeAbiConfig::ReferenceTime => {
-                    reftime::validate_partition(&self.kvm, config.hv_config.as_ref())?;
-                }
-            }
+        if config.time_abi.is_some() {
+            reftime::validate_partition(&self.kvm, config.hv_config.as_ref())?;
             if !matches!(config.isolation.isolation_type(), virt::IsolationType::None) {
                 return Err(KvmError::TimeAbiUnsupported("isolation"));
             }
@@ -532,7 +520,7 @@ impl virt::Hypervisor for Kvm {
         vm.enable_split_irqchip(virt::irqcon::IRQ_LINES as u32)?;
         vm.enable_x2apic_api()?;
         vm.enable_unknown_msr_exits()?;
-        if let Some(time_abi) = &config.time_abi {
+        if config.time_abi.is_some() {
             // One MSR filter routes the time ABI's MSRs and those that the CPU
             // profile pins.
             let profile = config
@@ -541,14 +529,7 @@ impl virt::Hypervisor for Kvm {
                 .map_or_else(Vec::new, |profile_config| {
                     cpu_profile::profile_msr_filter(profile_config.profile.cpu_vendor())
                 });
-            match time_abi {
-                virt::time_abi::TimeAbiConfig::RawTsc { .. } => {
-                    time_abi::install_identity_msr_filter(&vm, &profile)?;
-                }
-                virt::time_abi::TimeAbiConfig::ReferenceTime => {
-                    reftime::install_reference_time_msr_filter(&vm, &profile)?;
-                }
-            }
+            reftime::install_reference_time_msr_filter(&vm, &profile)?;
         }
 
         if let Some(sev) = &sev {
@@ -667,15 +648,8 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             self.vm.add_vp(vp_info.apic_id)?;
         }
 
-        let mut caps = partition_capabilities(
-            self.config.processor_topology,
-            &cpuid,
-            matches!(
-                self.config.time_abi,
-                Some(virt::time_abi::TimeAbiConfig::RawTsc { .. })
-            ),
-        )
-        .map_err(KvmError::Capabilities)?;
+        let mut caps = partition_capabilities(self.config.processor_topology, &cpuid)
+            .map_err(KvmError::Capabilities)?;
         caps.clock_frequencies =
             self.vm
                 .vp(bsp_apic_id)
@@ -695,19 +669,12 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             .vps_arch()
             .map(|vp_info| vp_info.apic_id)
             .collect();
-        let (time_abi, reference_time) = match &self.config.time_abi {
-            Some(virt::time_abi::TimeAbiConfig::RawTsc { msrs }) => {
-                time_abi::check_capabilities(&caps)?;
-                (
-                    Some(KvmTimeAbi::new(&self.vm, &vcpus, msrs.clone())?),
-                    None,
-                )
-            }
-            Some(virt::time_abi::TimeAbiConfig::ReferenceTime) => {
-                (None, Some(KvmReferenceTime::new(&self.vm, &vcpus)?))
-            }
-            None => (None, None),
-        };
+        let reference_time = self
+            .config
+            .time_abi
+            .is_some()
+            .then(|| KvmReferenceTime::new(&self.vm, &vcpus))
+            .transpose()?;
         let cpu_profile = self.config.cpu_profile.as_ref().map(|config| {
             let surface = self.cpu_surface.take().unwrap_or_default();
             let profile = &config.profile;
@@ -776,9 +743,9 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         };
         let smm_address_space = memory_backing_mode.maps_smm_address_space(&self.vm)?;
 
-        // Have KVM enforce the Hyper-V CPUID of a partition in the time ABI's
-        // reference-time mode, which must withhold every Hyper-V MSR and
-        // hypercall that its profile does not grant; `validate_partition`
+        // Have KVM enforce the Hyper-V CPUID of a time ABI partition, which
+        // must withhold every Hyper-V MSR and hypercall that its profile does
+        // not grant; `validate_partition`
         // requires the capability for it. Other partitions keep KVM's whole
         // Hyper-V interface: a guest hypervisor, for one, relies on
         // enlightenments that their CPUID does not advertise.
@@ -826,7 +793,6 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             smm_address_space,
             synic_ports: Default::default(),
             cpu_profile,
-            time_abi,
             reference_time,
         });
 
@@ -955,25 +921,15 @@ fn strip_psfd_leaf(cpuid: &CpuidLeafSet) -> Option<CpuidLeaf> {
     }
 }
 
-/// Returns the capabilities of a partition with `cpuid`, which are those of a
-/// partition in the time ABI's raw-TSC mode if `raw_tsc`, or fails if they
+/// Returns the capabilities of a partition with `cpuid`, or fails if they
 /// describe an XSAVE layout that this backend cannot hold.
 fn partition_capabilities(
     processor_topology: &ProcessorTopology,
     cpuid: &CpuidLeafSet,
-    raw_tsc: bool,
 ) -> Result<virt::PartitionCapabilities, virt::PartitionCapabilitiesError> {
-    let mut lookup = |function, index| cpuid.result(function, index, &[0; 4]);
-    let caps = if raw_tsc {
-        // The identity leaves must not make the partition model Hyper-V or
-        // the KVM clock.
-        virt::PartitionCapabilities::from_cpuid(
-            processor_topology,
-            &mut virt::time_abi::identity::capabilities_cpuid(&mut lookup),
-        )
-    } else {
-        virt::PartitionCapabilities::from_cpuid(processor_topology, &mut lookup)
-    }?;
+    let caps = virt::PartitionCapabilities::from_cpuid(processor_topology, &mut |function, index| {
+        cpuid.result(function, index, &[0; 4])
+    })?;
     check_xsave_layout(&caps)?;
     Ok(caps)
 }
@@ -1061,13 +1017,6 @@ impl ResetPartition for KvmPartition {
 impl Partition for KvmPartition {
     fn initial_vp_state_source(&self) -> virt::InitialVpStateSource {
         virt::InitialVpStateSource::Registers
-    }
-
-    fn time_abi(&self) -> Option<&dyn virt::time_abi::TimeAbiBackend> {
-        self.inner
-            .time_abi
-            .is_some()
-            .then_some(&*self.inner as &dyn virt::time_abi::TimeAbiBackend)
     }
 
     fn reference_time(&self) -> Option<&dyn virt::time_abi::reftime::ReferenceTimeBackend> {
@@ -1997,12 +1946,6 @@ impl<'p> Processor for KvmProcessor<'p> {
                 .store(true, Ordering::Relaxed);
         }
 
-        if let Some(time_abi) = &self.partition.time_abi {
-            // A restore or a reset may have changed the guest-visible value.
-            time_abi
-                .sync_invariant_control(&self.kvm)
-                .map_err(|err| dev.fatal_error(KvmRunVpError::TimeAbi(err).into()))?;
-        }
         // Whether KVM may hold interrupts that it has not delivered to the
         // VP's LAPIC since the VP last ran, which it must deliver before the
         // VP stops.
@@ -2139,17 +2082,9 @@ impl<'p> Processor for KvmProcessor<'p> {
                     kvm::Exit::MsrRead { index, data, error } => {
                         if let Some(result) = self
                             .partition
-                            .time_abi
+                            .reference_time
                             .as_ref()
-                            .and_then(|time_abi| time_abi.read_msr(self.vpindex, index))
-                            .or_else(|| {
-                                self.partition
-                                    .reference_time
-                                    .as_ref()
-                                    .and_then(|reference_time| {
-                                        reference_time.read_msr(self.vpindex, index)
-                                    })
-                            })
+                            .and_then(|reference_time| reference_time.read_msr(self.vpindex, index))
                             .or_else(|| {
                                 self.partition.cpu_profile.as_ref().and_then(|cpu_profile| {
                                     cpu_profile.read_msr(self.vpindex, index)
@@ -2169,22 +2104,7 @@ impl<'p> Processor for KvmProcessor<'p> {
                         }
                     }
                     kvm::Exit::MsrWrite { index, data, error } => {
-                        if let Some(time_abi) = &self.partition.time_abi
-                            && let Some(result) = time_abi.write_msr(self.vpindex, index, data)
-                        {
-                            match result {
-                                Ok(()) if index == MSR_TSC_INVARIANT_CONTROL => {
-                                    // KVM hides invariant TSC until its own
-                                    // copy is set; mirror it before the guest
-                                    // runs on.
-                                    time_abi.sync_invariant_control(&self.kvm).map_err(|err| {
-                                        dev.fatal_error(KvmRunVpError::TimeAbi(err).into())
-                                    })?;
-                                }
-                                Ok(()) => {}
-                                Err(_) => *error = 1,
-                            }
-                        } else if let Some(result) =
+                        if let Some(result) =
                             self.partition
                                 .reference_time
                                 .as_ref()
@@ -2635,54 +2555,30 @@ mod tests {
     }
 
     /// Returns the capabilities that a partition has with the XSAVE layout
-    /// `components`, of a partition in the time ABI's raw-TSC mode if
-    /// `raw_tsc`.
-    fn capabilities(
-        components: &[(u32, u32)],
-        raw_tsc: bool,
-    ) -> Result<X86PartitionCapabilities, Error> {
+    /// `components`.
+    fn capabilities(components: &[(u32, u32)]) -> Result<X86PartitionCapabilities, Error> {
         let topology = TopologyBuilder::new_x86()
             .x2apic(X2ApicState::Supported)
             .build(1)
             .unwrap();
-        partition_capabilities(&topology, &xsave_cpuid(components), raw_tsc)
+        partition_capabilities(&topology, &xsave_cpuid(components))
     }
 
     #[test]
     fn partitions_hold_the_xsave_layouts_that_cpus_describe() {
         // No XSAVE components, and a component that ends at the end of KVM's
         // buffer.
-        for raw_tsc in [false, true] {
-            for components in [&[][..], &[(64, 4096 - 64)][..]] {
-                capabilities(components, raw_tsc).unwrap();
-            }
+        for components in [&[][..], &[(64, 4096 - 64)][..]] {
+            capabilities(components).unwrap();
         }
     }
 
+    /// A time ABI partition holds the XSAVE layout of every pinned profile,
+    /// and models Hyper-V with its reference TSC page, which its saved state
+    /// and KVM's Hyper-V emulation need, from the identity leaves in its
+    /// CPUID.
     #[test]
-    fn partitions_hold_the_xsave_layouts_of_the_pinned_profiles() {
-        let topology = TopologyBuilder::new_x86()
-            .x2apic(X2ApicState::Supported)
-            .build(1)
-            .unwrap();
-        for profile in ::cpu_profile::pinned_profiles() {
-            let effective = virt::cpu_profile::cpuid::effective_cpuid(
-                profile,
-                &topology,
-                &virt::time_abi::identity::hypervisor_cpuid_leaves(topology.vp_count()),
-            )
-            .unwrap();
-            let cpuid = virt::cpu_profile::cpuid::backend_cpuid(&effective);
-            partition_capabilities(&topology, &cpuid, true)
-                .unwrap_or_else(|error| panic!("{}: {error}", profile.id()));
-        }
-    }
-
-    /// A reference-time partition models Hyper-V with its reference TSC page,
-    /// which its saved state and KVM's Hyper-V emulation need, from the
-    /// identity leaves in its CPUID.
-    #[test]
-    fn reference_time_partitions_model_hyperv() {
+    fn time_abi_partitions_of_the_pinned_profiles_model_hyperv() {
         let topology = TopologyBuilder::new_x86()
             .x2apic(X2ApicState::Supported)
             .build(2)
@@ -2695,7 +2591,7 @@ mod tests {
             )
             .unwrap();
             let cpuid = virt::cpu_profile::cpuid::backend_cpuid(&effective);
-            let caps = partition_capabilities(&topology, &cpuid, false)
+            let caps = partition_capabilities(&topology, &cpuid)
                 .unwrap_or_else(|error| panic!("{}: {error}", profile.id()));
             assert!(caps.hv1, "{}", profile.id());
             assert!(caps.hv1_reference_tsc_page, "{}", profile.id());
@@ -2704,44 +2600,42 @@ mod tests {
 
     #[test]
     fn partitions_refuse_the_xsave_layouts_that_kvm_cannot_hold() {
-        for raw_tsc in [false, true] {
-            // A component that ends past KVM's buffer, or past 2^32 bytes.
-            let error = capabilities(&[(64, 4096 - 63)], raw_tsc).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    Error::XSaveLengthTooLarge {
-                        required: 4097,
-                        supported: 4096
-                    }
-                ),
-                "{error}"
-            );
-            let error = capabilities(&[(0x100, 0xffff_ff00)], raw_tsc).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    Error::XSaveLengthTooLarge {
-                        required: u32::MAX,
-                        supported: 4096
-                    }
-                ),
-                "{error}"
-            );
+        // A component that ends past KVM's buffer, or past 2^32 bytes.
+        let error = capabilities(&[(64, 4096 - 63)]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::XSaveLengthTooLarge {
+                    required: 4097,
+                    supported: 4096
+                }
+            ),
+            "{error}"
+        );
+        let error = capabilities(&[(0x100, 0xffff_ff00)]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::XSaveLengthTooLarge {
+                    required: u32::MAX,
+                    supported: 4096
+                }
+            ),
+            "{error}"
+        );
 
-            // A compact length that is not in whole words.
-            let error = capabilities(&[(4, 576)], raw_tsc).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    Error::XSaveLengthTooSmall {
-                        advertised: 580,
-                        required: 584
-                    }
-                ),
-                "{error}"
-            );
-        }
+        // A compact length that is not in whole words.
+        let error = capabilities(&[(4, 576)]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::XSaveLengthTooSmall {
+                    advertised: 580,
+                    required: 584
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2755,7 +2649,7 @@ mod tests {
             (&[][..], u32::MAX, u32::MAX),
             (&[(64, 576)][..], 632, 640),
         ] {
-            let mut caps = capabilities(components, false).unwrap();
+            let mut caps = capabilities(components).unwrap();
             caps.xsave.compact_len = compact_len;
             let error = check_xsave_layout(&caps).unwrap_err();
             assert!(
@@ -3296,8 +3190,8 @@ mod hyperv_kvm_tests {
     }
 
     /// KVM serves the Hyper-V MSRs that the guest's CPUID withholds, such as
-    /// the reset MSR, unless it enforces the CPUID, as a partition in the
-    /// time ABI's reference-time mode has it do. An MSR that the CPUID
+    /// the reset MSR, unless it enforces the CPUID, as a time ABI partition
+    /// has it do. An MSR that the CPUID
     /// grants, such as the VP index, keeps working.
     #[test]
     #[ignore = "requires /dev/kvm"]

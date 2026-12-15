@@ -9,7 +9,6 @@ pub(crate) mod finalize;
 mod fingerprint;
 mod profile_features;
 mod reftime;
-pub(crate) mod time_abi;
 mod tsc;
 mod vm_state;
 mod vp_state;
@@ -125,10 +124,6 @@ impl virt::Hypervisor for LinuxMshv {
         validate_snp_cpuid_offload_config(isolation, self.snp_disable_cpuid_offload)?;
         validate_nested_virt_config(config.nested_virt, config.hv_config.as_ref())?;
         let reference_time = match &config.time_abi {
-            Some(virt::time_abi::TimeAbiConfig::RawTsc { .. }) => {
-                time_abi::validate_partition(isolation, config.hv_config.is_some())?;
-                false
-            }
             Some(virt::time_abi::TimeAbiConfig::ReferenceTime) => {
                 reftime::validate_partition(
                     isolation,
@@ -166,9 +161,8 @@ impl virt::Hypervisor for LinuxMshv {
 
         // Set synthetic processor features before initialization when the
         // guest interface is configured. SNP partitions require the smaller
-        // early-property feature set accepted by the hypervisor. A raw-TSC
-        // time ABI partition has none: OpenVMM serves its identity MSRs. A
-        // reference-time partition has exactly those of its profile.
+        // early-property feature set accepted by the hypervisor. A time ABI
+        // partition has exactly those of its profile.
         if config.hv_config.is_some() || snp {
             let synthetic_features_mask = if snp {
                 u64::from(snp_synthetic_features())
@@ -207,12 +201,6 @@ impl virt::Hypervisor for LinuxMshv {
             .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
         }
 
-        if matches!(
-            config.time_abi,
-            Some(virt::time_abi::TimeAbiConfig::RawTsc { .. })
-        ) {
-            time_abi::route_identity_msrs(&vmfd)?;
-        }
         if let Some(profile_config) = &config.cpu_profile {
             cpu_profile::route_profile_msrs(&vmfd, profile_config.profile.cpu_vendor())?;
         }
@@ -346,6 +334,18 @@ fn partition_create_args(
         pt_disabled_xsave: !u64::from(supported_xsave_features()),
         ..Default::default()
     })
+}
+
+/// Formats an error with its sources, for failure messages.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        text.push_str(": ");
+        text.push_str(&error.to_string());
+        source = error.source();
+    }
+    text
 }
 
 /// Registers `leaf` as the partition-wide result of CPUID intercepts for its
@@ -676,12 +676,6 @@ impl ProtoPartition for MshvProtoPartition<'_> {
                 host_cpuid_spawn_us,
             )
         });
-        let time_abi = match &self.config.time_abi {
-            Some(virt::time_abi::TimeAbiConfig::RawTsc { msrs }) => {
-                Some(time_abi::MshvTimeAbi::new(msrs.clone()))
-            }
-            Some(virt::time_abi::TimeAbiConfig::ReferenceTime) | None => None,
-        };
         let reference_time = matches!(
             self.config.time_abi,
             Some(virt::time_abi::TimeAbiConfig::ReferenceTime)
@@ -722,7 +716,6 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             time_frozen: Mutex::new(true),
             reset_with_scrub: false.into(),
             cpu_profile,
-            time_abi,
             reference_time,
             freeze_date: Default::default(),
         });
@@ -775,10 +768,6 @@ impl virt::Partition for MshvPartition {
 
     fn finalize_memory(&self) -> Result<(), Self::Error> {
         self.inner.finalize_memory()
-    }
-
-    fn time_abi(&self) -> Option<&dyn virt::time_abi::TimeAbiBackend> {
-        self.inner.time_abi.as_ref().map(|_| self as _)
     }
 
     fn reference_time(&self) -> Option<&dyn virt::time_abi::reftime::ReferenceTimeBackend> {
@@ -941,18 +930,13 @@ impl virt::irqcon::IoApicRouting for MshvPartitionInner {
 // ---------------------------------------------------------------------------
 
 impl MshvPartitionInner {
-    /// Creates the hypervisor VP and records that it exists. Every VP is
-    /// created here, so the time ABI's synchronized TSC set sees exactly the
-    /// created VPs.
+    /// Creates the hypervisor VP and records that it exists.
     ///
     /// A time ABI partition's per-VP topology leaves (`0xB`, `0x1F`, and
     /// AMD's `0x8000001E`) get this VP's own results here, with its APIC
     /// identity: the hypervisor does not provide it for these partitions,
     /// and accepts a per-VP result only once the VP exists.
     fn create_vp(&self, vp_index: VpIndex) -> Result<VcpuFd, Error> {
-        if let Some(time_abi) = &self.time_abi {
-            time_abi.check_vp_creation(vp_index)?;
-        }
         let vcpufd = self
             .vmfd
             .create_vcpu(
@@ -979,9 +963,6 @@ impl MshvPartitionInner {
         self.vp(vp_index)
             .created
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(time_abi) = &self.time_abi {
-            time_abi.check_vp_creation(vp_index)?;
-        }
         Ok(vcpufd)
     }
 }
@@ -1149,17 +1130,15 @@ impl MshvProcessor<'_> {
             HvMessageType::HvMessageTypeX64InterruptionDeliverable => {
                 self.handle_interrupt_deliverable(exit, dev);
             }
-            // Only a time ABI partition, for the MSRs that its CPU profile
-            // pins, and for the identity MSRs in the raw-TSC mode, installs
-            // MSR intercepts.
+            // Only a time ABI partition installs MSR intercepts, for the MSRs
+            // that its CPU profile pins.
             HvMessageType::HvMessageTypeMsrIntercept => {
                 let partition = self.partition;
-                let msrs = partition.time_abi.as_ref().map(|time_abi| time_abi.msrs());
-                if msrs.is_none() && !partition.reference_time {
+                if !partition.reference_time {
                     panic!("Unhandled vcpu exit code {:?}", exit.header.typ);
                 }
                 let vendor = partition.cpu_profile.as_ref().map(|cpu_profile| cpu_profile.vendor());
-                self.handle_time_abi_msr_intercept(msrs, vendor, exit);
+                self.handle_profile_msr_intercept(vendor, exit);
             }
             exit_type => {
                 panic!("Unhandled vcpu exit code {exit_type:?}");
@@ -1855,6 +1834,17 @@ fn supported_xsave_features() -> hvdef::HvX64PartitionProcessorXsaveFeatures {
 mod tests {
     use super::*;
     use test_with_tracing::test;
+
+    #[test]
+    fn error_chain_includes_sources() {
+        let error = crate::KernelError::Hypercall {
+            code: hvdef::HypercallCode::HvCallInstallIntercept,
+            error: hvdef::HvError::AccessDenied,
+        };
+        let text = error_chain(&error);
+        assert!(text.starts_with("hypercall"), "{text}");
+        assert!(text.contains(": "), "{text}");
+    }
 
     #[test]
     fn device_memory_support_depends_on_isolation() {

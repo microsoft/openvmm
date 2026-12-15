@@ -1,17 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Downtime selection and the restore TSC target.
+//! Downtime selection.
 
 use super::HostIdentity;
 use super::HostTimeSample;
-use super::TimeAbiCode;
-use super::TimeAbiError;
 use super::TimeAbiTestHooks;
 
-/// The longest accepted downtime, inclusive: 365 days, the fixed duration of
-/// 31,536,000 seconds rather than a calendar year.
-pub const MAX_DOWNTIME_NS: u64 = 365 * 24 * 60 * 60 * 1_000_000_000;
 /// The smallest disagreement between the UTC delta and a monotonic downtime
 /// that is reported as a host wall-clock step.
 pub const HOST_WALL_CLOCK_STEP_NS: u64 = 1_000_000_000;
@@ -49,43 +44,7 @@ pub struct Downtime {
     pub host_wall_clock_step_ns: Option<i64>,
 }
 
-/// Selects the downtime source and measures `D` from the capture record to
-/// the destination sample `now`.
-///
-/// Host monotonic time is used iff the host identity, boot identity, and
-/// clock kind all match and no test hook forces UTC; otherwise the UTC delta
-/// is used. Test hooks apply as specified: `utc_offset_ms` to the destination
-/// UTC reading and `downtime_add_s` to `D` before the bounds check.
-pub fn select_downtime(
-    capture: &CaptureTimeRecord,
-    destination: &HostIdentity,
-    now: &HostTimeSample,
-    hooks: &TimeAbiTestHooks,
-) -> Result<Downtime, TimeAbiError> {
-    let (source, downtime, host_wall_clock_step_ns) =
-        measure_downtime(capture, destination, now, hooks);
-    if downtime < 0 {
-        return Err(TimeAbiError::new(
-            TimeAbiCode::DowntimeNegative,
-            format!("downtime from the {source:?} source is negative: {downtime} ns"),
-        ));
-    }
-    if downtime > i128::from(MAX_DOWNTIME_NS) {
-        return Err(TimeAbiError::new(
-            TimeAbiCode::DowntimeExcessive,
-            format!(
-                "downtime from the {source:?} source is {downtime} ns, above {MAX_DOWNTIME_NS} ns"
-            ),
-        ));
-    }
-    Ok(Downtime {
-        nanos: downtime as u64,
-        source,
-        host_wall_clock_step_ns,
-    })
-}
-
-/// The downtime of a restore in the time ABI's reference-time mode.
+/// The downtime of a restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReferenceDowntime {
     /// `D`, in nanoseconds, which is negative when host UTC moved back between
@@ -96,10 +55,14 @@ pub struct ReferenceDowntime {
     pub downtime: Downtime,
 }
 
-/// Selects the downtime of a restore in the reference-time mode, from the
-/// capture record to the destination sample `now`, as [`select_downtime`]
-/// does, but without its bounds: `D` no longer moves a clock that the VMM
+/// Selects the downtime of a restore, from the capture record to the
+/// destination sample `now`, without bounds: `D` moves no clock that the VMM
 /// keeps, so any `D` restores, and the guest adds `max(D, 0)` to its clocks.
+///
+/// Host monotonic time is used iff the host identity, boot identity, and
+/// clock kind all match and no test hook forces UTC; otherwise the UTC delta
+/// is used. Test hooks apply as specified: `utc_offset_ms` to the destination
+/// UTC reading and `downtime_add_s` to `D`.
 pub fn select_reference_downtime(
     capture: &CaptureTimeRecord,
     destination: &HostIdentity,
@@ -148,24 +111,10 @@ fn measure_downtime(
     (source, downtime, host_wall_clock_step_ns)
 }
 
-/// Returns the restore TSC target `T_c + floor(D * F_s / 1_000_000_000)`.
-pub fn tsc_target(capture_tsc: u64, downtime_ns: u64, tsc_hz: u64) -> Result<u64, TimeAbiError> {
-    let cycles = u128::from(downtime_ns) * u128::from(tsc_hz) / 1_000_000_000;
-    u64::try_from(u128::from(capture_tsc) + cycles).map_err(|_| {
-        TimeAbiError::new(
-            TimeAbiCode::TscTargetOverflow,
-            format!(
-                "TSC target from {capture_tsc} plus {downtime_ns} ns at {tsc_hz} Hz exceeds 64 bits"
-            ),
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::time_abi::HostClockKind;
-    use crate::time_abi::rate::MAX_TSC_HZ;
 
     const SECOND: u64 = 1_000_000_000;
 
@@ -200,13 +149,13 @@ mod tests {
         destination: &HostIdentity,
         now: &HostTimeSample,
         hooks: &TimeAbiTestHooks,
-    ) -> Result<Downtime, TimeAbiError> {
-        select_downtime(&capture(), destination, now, hooks)
+    ) -> Downtime {
+        select_reference_downtime(&capture(), destination, now, hooks).downtime
     }
 
     #[test]
     fn same_boot_uses_host_monotonic_time() {
-        let downtime = select(&identity(1, 1), &after(7, 5), &Default::default()).unwrap();
+        let downtime = select(&identity(1, 1), &after(7, 5), &Default::default());
         assert_eq!(
             downtime,
             Downtime {
@@ -215,7 +164,7 @@ mod tests {
                 host_wall_clock_step_ns: Some(2 * SECOND as i64),
             }
         );
-        let downtime = select(&identity(1, 1), &after(6, 5), &Default::default()).unwrap();
+        let downtime = select(&identity(1, 1), &after(6, 5), &Default::default());
         assert_eq!(downtime.host_wall_clock_step_ns, None);
     }
 
@@ -224,7 +173,7 @@ mod tests {
         let mut other_clock = identity(1, 1);
         other_clock.clock = HostClockKind::WindowsInterruptTime;
         for destination in [identity(2, 1), identity(1, 2), other_clock] {
-            let downtime = select(&destination, &after(7, 0), &Default::default()).unwrap();
+            let downtime = select(&destination, &after(7, 0), &Default::default());
             assert_eq!(downtime.source, DowntimeSource::Utc);
             assert_eq!(downtime.nanos, 7 * SECOND);
             assert_eq!(downtime.host_wall_clock_step_ns, None);
@@ -243,82 +192,10 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let downtime = select(&identity(1, 1), &after(7, 5), &hooks).unwrap();
+            let downtime = select(&identity(1, 1), &after(7, 5), &hooks);
             assert_eq!(downtime.source, DowntimeSource::Utc);
             assert_eq!(downtime.nanos, 7 * SECOND);
         }
-    }
-
-    #[test]
-    fn bounds() {
-        assert_eq!(MAX_DOWNTIME_NS, 31_536_000 * SECOND);
-        // Exactly 365 days is accepted from either source, and one
-        // nanosecond more is not.
-        let at = |nanos: u64| {
-            let capture = capture();
-            HostTimeSample {
-                utc_ns: capture.sample.utc_ns + nanos,
-                monotonic_ns: capture.sample.monotonic_ns + nanos,
-            }
-        };
-        for (destination, source) in [
-            (identity(1, 1), DowntimeSource::HostMonotonic),
-            (identity(2, 2), DowntimeSource::Utc),
-        ] {
-            let downtime = select(&destination, &at(MAX_DOWNTIME_NS), &Default::default()).unwrap();
-            assert_eq!((downtime.nanos, downtime.source), (MAX_DOWNTIME_NS, source));
-            assert_eq!(
-                select(&destination, &at(MAX_DOWNTIME_NS + 1), &Default::default())
-                    .unwrap_err()
-                    .code,
-                TimeAbiCode::DowntimeExcessive
-            );
-        }
-        // The downtime-add-s hook adds to D before the check: the boundary
-        // in seconds is accepted, and one second more is not.
-        let hooks = |downtime_add_s| TimeAbiTestHooks {
-            downtime_add_s,
-            ..Default::default()
-        };
-        let downtime = select(&identity(1, 1), &after(0, 0), &hooks(31_536_000)).unwrap();
-        assert_eq!(downtime.nanos, MAX_DOWNTIME_NS);
-        assert_eq!(
-            select(&identity(1, 1), &after(0, 0), &hooks(31_536_001))
-                .unwrap_err()
-                .code,
-            TimeAbiCode::DowntimeExcessive
-        );
-    }
-
-    #[test]
-    fn negative_downtime_is_rejected() {
-        let mut now = after(0, 0);
-        now.utc_ns -= 1;
-        assert_eq!(
-            select(&identity(2, 2), &now, &Default::default())
-                .unwrap_err()
-                .code,
-            TimeAbiCode::DowntimeNegative
-        );
-        let mut now = after(0, 0);
-        now.monotonic_ns -= 1;
-        assert_eq!(
-            select(&identity(1, 1), &now, &Default::default())
-                .unwrap_err()
-                .code,
-            TimeAbiCode::DowntimeNegative
-        );
-        let hooks = TimeAbiTestHooks {
-            force_utc_downtime: true,
-            utc_offset_ms: -10_000,
-            ..Default::default()
-        };
-        assert_eq!(
-            select(&identity(1, 1), &after(5, 5), &hooks)
-                .unwrap_err()
-                .code,
-            TimeAbiCode::DowntimeNegative
-        );
     }
 
     #[test]
@@ -327,19 +204,17 @@ mod tests {
             utc_offset_ms: 1_500,
             ..Default::default()
         };
-        let downtime = select(&identity(2, 2), &after(5, 0), &hooks).unwrap();
+        let downtime = select(&identity(2, 2), &after(5, 0), &hooks);
         assert_eq!(downtime.nanos, 6_500_000_000);
     }
 
-    // Test: Select the reference-time mode's downtime where the raw-TSC
-    //       mode's bounds would refuse it: host UTC moved back between two
-    //       hosts, and a downtime of more than 365 days, then a downtime that
-    //       both modes accept.
+    // Test: Select the downtime where host UTC moved back between two hosts,
+    //       or host monotonic time on one host boot, and where it exceeds 365
+    //       days, also through the downtime-add-s hook.
     // Expected: No downtime fails. A negative one is measured as it is and
-    //       carried as zero, a long one as it is, and an ordinary one as the
-    //       raw-TSC mode measures it.
+    //       carried as zero, and a long one as it is.
     #[test]
-    fn reference_time_downtime_has_no_bounds() {
+    fn downtime_has_no_bounds() {
         let mut now = after(0, 0);
         now.utc_ns -= 3 * SECOND;
         let downtime =
@@ -353,6 +228,12 @@ mod tests {
                 host_wall_clock_step_ns: None,
             }
         );
+        let mut now = after(0, 0);
+        now.monotonic_ns -= 1;
+        let downtime =
+            select_reference_downtime(&capture(), &identity(1, 1), &now, &Default::default());
+        assert_eq!(downtime.measured_ns, -1);
+        assert_eq!(downtime.downtime.nanos, 0);
 
         let year = 400 * 24 * 60 * 60;
         let downtime = select_reference_downtime(
@@ -365,48 +246,13 @@ mod tests {
         assert_eq!(downtime.downtime.nanos, year * SECOND);
         assert_eq!(downtime.downtime.source, DowntimeSource::HostMonotonic);
 
-        let ordinary = select(&identity(1, 1), &after(7, 5), &Default::default()).unwrap();
-        let downtime = select_reference_downtime(
-            &capture(),
-            &identity(1, 1),
-            &after(7, 5),
-            &Default::default(),
-        );
-        assert_eq!(downtime.downtime, ordinary);
-        assert_eq!(downtime.measured_ns, ordinary.nanos as i64);
-    }
-
-    #[test]
-    fn target() {
+        let hooks = TimeAbiTestHooks {
+            downtime_add_s: year,
+            ..Default::default()
+        };
         assert_eq!(
-            tsc_target(1_000, SECOND, 2_000_000_000).unwrap(),
-            2_000_001_000
-        );
-        // Floors partial cycles: 1 ns at 2.5 GHz is 2.5 cycles.
-        assert_eq!(tsc_target(0, 1, 2_500_000_000).unwrap(), 2);
-        assert_eq!(
-            tsc_target(u64::MAX - 1, 1, 2_000_000_000).unwrap_err().code,
-            TimeAbiCode::TscTargetOverflow
-        );
-        assert_eq!(
-            tsc_target(u64::MAX - 2, 1, 2_000_000_000).unwrap(),
-            u64::MAX
-        );
-        // The longest downtime at the highest plausible TSC rate advances the
-        // TSC by about 1.7% of its range, and the overflow check still holds
-        // at the boundary.
-        let cycles = MAX_DOWNTIME_NS / SECOND * MAX_TSC_HZ;
-        assert_eq!(cycles, 315_360_000_000_000_000);
-        assert_eq!(tsc_target(0, MAX_DOWNTIME_NS, MAX_TSC_HZ).unwrap(), cycles);
-        assert_eq!(
-            tsc_target(u64::MAX - cycles, MAX_DOWNTIME_NS, MAX_TSC_HZ).unwrap(),
-            u64::MAX
-        );
-        assert_eq!(
-            tsc_target(u64::MAX - cycles + 1, MAX_DOWNTIME_NS, MAX_TSC_HZ)
-                .unwrap_err()
-                .code,
-            TimeAbiCode::TscTargetOverflow
+            select(&identity(1, 1), &after(5, 5), &hooks).nanos,
+            (year + 5) * SECOND
         );
     }
 }

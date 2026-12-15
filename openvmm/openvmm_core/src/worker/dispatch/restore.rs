@@ -293,12 +293,7 @@ impl LoadedVm {
                     .reference_time()
                     .is_some_and(|backend| !backend.freezes_time())
             {
-                self.inner
-                    .partition_unit
-                    .prepare_time_abi_restore(
-                        vmm_core::partition_unit::TimeAbiRestore::ReferenceTime,
-                    )
-                    .await;
+                self.inner.partition_unit.prepare_time_abi_restore().await;
             }
         }
         Ok(ProfileSpan::start())

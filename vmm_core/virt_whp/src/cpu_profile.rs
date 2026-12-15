@@ -5,9 +5,8 @@
 //!
 //! Active only for partitions built with
 //! [`ProtoPartitionConfig::cpu_profile`](virt::ProtoPartitionConfig::cpu_profile),
-//! which have the time ABI too, in its raw-TSC mode ([`crate::time_abi`]) or
-//! its reference-time mode ([`crate::reftime`]). It programs the profile with
-//! these WHP mechanisms:
+//! which have the time ABI too ([`crate::reftime`]). It programs the profile
+//! with these WHP mechanisms:
 //!
 //! - **Processor features.** Both feature banks and the XSAVE features derive
 //!   from the partition's CPU profile ([`profile_features`]), without the
@@ -19,13 +18,13 @@
 //!   `CpuidResultList2` result, which WHP returns without an exit. Only the
 //!   leaves WHP cannot present that way exit to OpenVMM: the leaves with
 //!   per-VP APIC identity fields (1, `0xB`, `0x1F`, and `0x8000001E`), which
-//!   the exit handler sets for each VP, and the identity leaves. In the
-//!   raw-TSC mode, the explicit zero leaves of the identity range do not
-//!   exit: without synthetic processor features, WHP answers the whole
-//!   hypervisor range with zeros natively, which the time ABI's preflight
-//!   samples. In the reference-time mode, WHP answers it with Hyper-V leaves
-//!   of its own, so they exit too. Each exit-list entry costs about 25 µs of
-//!   partition setup, and each native CPUID read about 18 µs.
+//!   the exit handler sets for each VP, and the identity leaves. With the
+//!   Hyper-V interface's synthetic processor features, WHP answers the
+//!   hypervisor range with Hyper-V leaves of its own, so the explicit zero
+//!   leaves of the identity range exit too; a partition without them, as in
+//!   this module's hardware tests, answers the range with zeros natively, so
+//!   they need not. Each exit-list entry costs about 25 µs of partition
+//!   setup, and each native CPUID read about 18 µs.
 //! - **Invariant TSC.** The effective CPUID sets bit 8 of CPUID `0x80000007`
 //!   EDX on every host. Azure's WHP offers no `TscInvariantSupport` to its L1
 //!   partitions, so there the bit comes from the CPUID result alone; host
@@ -46,9 +45,8 @@ use crate::cpu_contract::fixup_vp_topology_cpuid;
 use crate::profile_features::WhpFeatures;
 use crate::profile_features::profile_features;
 use crate::profile_features::supported_surface;
-use crate::time_abi::MsrAccess;
-use crate::time_abi::MsrOutcome;
-use crate::time_abi::routing_error;
+use crate::reftime::MsrAccess;
+use crate::reftime::MsrOutcome;
 use cpu_profile::CpuProfile;
 use cpu_profile::CpuVendor;
 use cpu_profile::PartitionProfile;
@@ -77,6 +75,12 @@ use whp::abi::WHV_X64_CPUID_RESULT2;
 use whp::abi::WHV_X64_CPUID_RESULT2_FLAGS;
 use whp::abi::WHvX64CpuidResult2FlagSubleafSpecific;
 use x86defs::cpuid::CpuidFunction;
+
+/// Returns a failure to route the CPU profile's CPUID or MSRs to OpenVMM
+/// (`E_IDENTITY_ROUTING`).
+pub(crate) fn routing_error(message: impl Into<String>) -> TimeAbiError {
+    TimeAbiError::new(TimeAbiCode::IdentityRouting, message)
+}
 
 /// The feature-bank bits that the CPU time bits clear: the TSC-deadline
 /// timer, `IA32_TSC_ADJUST`, and APERF/MPERF.
@@ -135,8 +139,7 @@ pub(crate) struct WhpCpuProfile {
 impl WhpCpuProfile {
     /// Programs a new WHP partition for its CPU profile: the CPUID exits, the
     /// processor features, and the CPUID results. The partition must have
-    /// passed [`validate_partition`](crate::time_abi::validate_partition) or
-    /// [`crate::reftime::validate_partition`].
+    /// passed [`crate::reftime::validate_partition`].
     ///
     /// The processor feature banks and the XSAVE features derive from the
     /// CPU profile `config.profile` ([`profile_features`]), and
@@ -584,11 +587,6 @@ impl<'a> NativeCpuid<'a> {
         }
     }
 
-    /// How many leaves the check read.
-    pub(crate) fn reads(&self) -> usize {
-        self.results.len()
-    }
-
     pub(crate) fn get(&mut self, function: u32, index: u32) -> Result<[u32; 4], whp::WHvError> {
         if let Some((_, result)) = self
             .results
@@ -648,12 +646,12 @@ impl VpCpuid<'_> {
 }
 
 impl WhpPartitionInner {
-    /// Returns the CPU profile state (`E_TSC_SYNC_UNSUPPORTED` for a partition
+    /// Returns the CPU profile state (`E_REFTIME_UNSUPPORTED` for a partition
     /// built without a CPU profile).
     pub(crate) fn cpu_profile_state(&self) -> Result<&WhpCpuProfile, TimeAbiError> {
         self.cpu_profile.as_ref().ok_or_else(|| {
             TimeAbiError::new(
-                TimeAbiCode::TscSyncUnsupported,
+                TimeAbiCode::ReftimeUnsupported,
                 "the partition was built without a CPU profile",
             )
         })
@@ -784,7 +782,6 @@ pub(crate) mod test_cpuid {
     use virt::CpuidLeaf;
     use virt::CpuidLeafSet;
     use virt::cpu_profile::CpuProfileConfig;
-    use virt::time_abi::TimeAbiMsrs;
     use vm_topology::processor::ProcessorTopology;
     use vm_topology::processor::TopologyBuilder;
     use vm_topology::processor::x86::ApicMode;
@@ -822,7 +819,7 @@ pub(crate) mod test_cpuid {
         virt::cpu_profile::cpuid::effective_cpuid(
             profile,
             topology,
-            &virt::time_abi::identity::hypervisor_cpuid_leaves(topology.vp_count()),
+            &virt::time_abi::reftime::hypervisor_cpuid_leaves(topology.vp_count()),
         )
         .unwrap()
     }
@@ -918,7 +915,8 @@ pub(crate) mod test_cpuid {
     /// the profile's leaves other than the VM-owned topology leaves as
     /// `CpuidResultList2` results with the profile's masks, and exits for the
     /// topology leaves and for every leaf of the identity and time-bit
-    /// overlay (`time_abi_cpuid`), which the exit handler applied last.
+    /// overlay, which the exit handler applied last, here with the time ABI's
+    /// identity leaves.
     pub struct ProfileProgramming {
         /// The `CpuidResultList2` results.
         pub results: Vec<super::WHV_X64_CPUID_RESULT2>,
@@ -930,7 +928,9 @@ pub(crate) mod test_cpuid {
 
     /// Returns [`ProfileProgramming`] for `profile` and `vp_count` VPs.
     pub fn profile_programming(profile: &CpuProfile, vp_count: u32) -> ProfileProgramming {
-        let overlay = virt::time_abi::identity::time_abi_cpuid(vp_count, true);
+        let mut leaves = virt::cpu_profile::time_bits::time_bits_cpuid_leaves(true);
+        leaves.extend(virt::time_abi::reftime::hypervisor_cpuid_leaves(vp_count));
+        let overlay = CpuidLeafSet::new(leaves);
         let mut exits = vec![1, 4, 0xb, 0x1f];
         exits.extend(
             overlay
@@ -1051,12 +1051,7 @@ pub(crate) mod test_cpuid {
             false,
         )
         .unwrap();
-        crate::time_abi::WhpTimeAbi::configure(
-            &Arc::new(TimeAbiMsrs::new()),
-            &mut whp_config,
-            &mut exits,
-        )
-        .unwrap();
+        crate::reftime::configure(&mut whp_config, &mut exits).unwrap();
         whp_config
             .set_property(whp::PartitionProperty::LocalApicEmulationMode(
                 whp::abi::WHvX64LocalApicEmulationModeXApic,
@@ -1101,9 +1096,9 @@ mod tests {
     use super::test_cpuid;
     use super::test_cpuid::whp_cpuid;
     use super::*;
+    use hvdef::HV_X64_MSR_VP_INDEX as MSR_VP_INDEX;
     use virt::cpu_profile::msr::MSR_AMD_DE_CFG;
     use virt::cpu_profile::msr::MSR_AMD_HWCR;
-    use virt::time_abi::msr::MSR_VP_INDEX;
     use vm_topology::processor::x86::X2ApicState;
 
     const VP_COUNT: u32 = 8;
@@ -1400,7 +1395,7 @@ mod tests {
                         "{profile}, {vp_count} VPs, {x2apic:?}: {differences:#?}"
                     );
                     let mut lookup = |function, index| record.result(function, index, &[0; 4]);
-                    virt::time_abi::identity::check_identity(&mut lookup, vp_count).unwrap();
+                    virt::time_abi::reftime::check_identity(&mut lookup, vp_count).unwrap();
                     virt::cpu_profile::time_bits::check_time_bits(&mut lookup, true).unwrap();
                 }
             }
@@ -1677,8 +1672,8 @@ mod tests {
             assert!(exits.binary_search(function).is_ok(), "{function:#x}");
         }
         check_cpuid_delivery(&config, &exits, true).unwrap();
-        // The raw-TSC mode's exits, without the explicit zero leaves, would
-        // leave them to WHP.
+        // The exits of a partition without the Hyper-V interface, without the
+        // explicit zero leaves, would leave them to WHP.
         let error = check_cpuid_delivery(&config, &cpuid_exits(&config, false), true).unwrap_err();
         assert_eq!(error.code, TimeAbiCode::IdentityRouting);
         assert!(error.message.contains("0x40000006"), "{error}");
@@ -1792,17 +1787,18 @@ mod tests {
         }
     }
 
+    /// The capabilities of a time ABI partition, which derive from the CPUID
+    /// that VP 0 observes, include the Hyper-V interface with its reference
+    /// TSC page, which the identity leaves grant, and no TSC-deadline timer.
     #[test]
-    fn capabilities_exclude_hv1() {
+    fn capabilities_include_the_reference_tsc_page() {
         for profile in test_cpuid::PROFILES {
             let partition = Partition::new(profile, 1, X2ApicState::Supported);
             let mut lookup = |function, index| partition.observe(0, function, index);
-            let caps = virt::x86::X86PartitionCapabilities::from_cpuid(
-                &partition.topology,
-                &mut virt::time_abi::identity::capabilities_cpuid(&mut lookup),
-            )
-            .unwrap();
-            assert!(!caps.hv1, "{profile}");
+            let caps =
+                virt::x86::X86PartitionCapabilities::from_cpuid(&partition.topology, &mut lookup)
+                    .unwrap();
+            assert!(caps.hv1 && caps.hv1_reference_tsc_page, "{profile}");
             assert!(!caps.tsc_deadline, "{profile}");
         }
     }
@@ -1818,9 +1814,9 @@ mod whp_tests {
     use super::test_cpuid::native_vp;
     use super::test_cpuid::whp_partition;
     use super::*;
-    use crate::time_abi::check_native_sentinels;
+    use crate::reftime::PREFLIGHT_SENTINEL_LEAVES;
     use virt::cpu_profile::time_bits::check_time_bits;
-    use virt::time_abi::identity::check_identity;
+    use virt::time_abi::reftime::check_identity;
 
     /// Configures a partition from this host's CPU profile and runs the
     /// check core runs before any VP runs (`E_CPU_SURFACE`) on every VP: the
@@ -1840,7 +1836,15 @@ mod whp_tests {
         else {
             return;
         };
-        check_native_sentinels(|function| native(&partition, function, 0)).unwrap();
+        // Without synthetic processor features, WHP answers the hypervisor
+        // range with zeros.
+        for function in PREFLIGHT_SENTINEL_LEAVES {
+            assert_eq!(
+                native(&partition, function, 0).unwrap(),
+                [0; 4],
+                "{function:#x}"
+            );
+        }
         check_feature_banks(|function, index| native(&partition, function, index)).unwrap();
 
         // The backend's own results, as the partition build composes them.

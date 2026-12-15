@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The time ABI's reference-time mode: its Hyper-V partition profile.
+//! The time ABI's reference time: its Hyper-V partition profile.
 //!
-//! A partition in this mode runs its guest on the hypervisor's own Hyper-V
+//! A time ABI partition runs its guest on the hypervisor's own Hyper-V
 //! reference TSC page. The hypervisor maintains the page and serves the
 //! synthetic MSRs that [`PRIVILEGES`] grant, and raises #GP on every other
 //! synthetic MSR, the reference counter included, so that the page is the
@@ -24,8 +24,8 @@
 //! | `0x40000020` | Reference counter | #GP |
 //! | Any other MSR from `0x40000000` to `0x400001ff` | | #GP |
 //! | `0x10` | `IA32_TSC` | Read. A write raises #GP on KVM and WHP; on MSHV, it invalidates the page for good |
-//! | `0x3b` | `IA32_TSC_ADJUST` | #GP, as in the raw-TSC mode |
-//! | `0x6e0` | `IA32_TSC_DEADLINE` | #GP, as in the raw-TSC mode |
+//! | `0x3b` | `IA32_TSC_ADJUST` | #GP |
+//! | `0x6e0` | `IA32_TSC_DEADLINE` | #GP |
 //!
 //! A guest write of `IA32_TSC` would move that processor's TSC under the
 //! page: MSHV and WHP would then invalidate the page for good, and KVM would
@@ -35,10 +35,9 @@
 //! clock is the page fails at its next clock read instead of keeping wrong
 //! time.
 //!
-//! The CPU time bits and the CPU profile's MSR pinning apply as in the
-//! raw-TSC mode.
+//! The CPU time bits and the CPU profile's MSR pinning apply too.
 //!
-//! A snapshot of the mode holds guest time as of its capture anchor, the
+//! A time ABI snapshot holds guest time as of its capture anchor, the
 //! instant at which guest time stopped: the TSCs, the LAPIC timers, and
 //! reference time `R_c`. A restore resumes each from there, and the
 //! hypervisor computes the page for its own TSC rate, so the guest sees the
@@ -58,6 +57,10 @@ use crate::CpuidLeaf;
 use hvdef::HvPartitionPrivilege;
 use hvdef::HvPartitionSyntheticProcessorFeatures;
 use parking_lot::Mutex;
+
+/// The synthetic MSRs of the Hyper-V interface. The hypervisor serves those
+/// that [`PRIVILEGES`] grant, and raises #GP on every other one.
+pub const IDENTITY_MSR_RANGE: std::ops::RangeInclusive<u32> = 0x4000_0000..=0x4000_01ff;
 
 /// The privileges of the profile, `0xa60`: the hypercall MSRs, the VP index,
 /// the reference TSC page, and the frequency MSRs. Linux recognizes Hyper-V
@@ -113,8 +116,8 @@ pub fn synthetic_features(
 }
 
 /// Returns the six identity leaves `0x40000000..=0x40000005` of a VM with
-/// `vp_count` VPs: those of the raw-TSC mode, with [`PRIVILEGES`] in leaf
-/// `0x40000003`. Every VP sees the same values.
+/// `vp_count` VPs, with [`PRIVILEGES`] in leaf `0x40000003`. Every VP sees the
+/// same values.
 pub fn identity_cpuid_leaves(vp_count: u32) -> [CpuidLeaf; 6] {
     let [ebx, ecx, edx] = identity::VENDOR_SIGNATURE;
     let privileges = u64::from(PRIVILEGES);
@@ -144,11 +147,11 @@ pub fn identity_cpuid_leaves(vp_count: u32) -> [CpuidLeaf; 6] {
     ]
 }
 
-/// Returns the hypervisor leaves that the reference-time mode adds to the
-/// effective CPUID of a VM with `vp_count` VPs
+/// Returns the hypervisor leaves that the time ABI adds to the effective
+/// CPUID of a VM with `vp_count` VPs
 /// ([`cpu_profile::cpuid::effective_cpuid`](crate::cpu_profile::cpuid::effective_cpuid)):
-/// the identity leaves, then the raw-TSC mode's explicit zero leaves, which
-/// hide what the hypervisor would present beyond them.
+/// the identity leaves, then the explicit zero leaves, which hide what the
+/// hypervisor would present beyond them.
 pub fn hypervisor_cpuid_leaves(vp_count: u32) -> Vec<CpuidLeaf> {
     identity_cpuid_leaves(vp_count)
         .into_iter()
@@ -279,8 +282,8 @@ pub fn tightest_reading(
     })
 }
 
-/// The capture anchor of the reference-time mode: the instant at which guest
-/// time stopped.
+/// The capture anchor of the time ABI: the instant at which guest time
+/// stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReferenceTimeAnchor {
     /// `R_c`, reference time at the anchor, with the anchor's host time.
@@ -310,8 +313,8 @@ pub struct ResumeFrom {
     pub invalidate_page: bool,
 }
 
-/// The restore anchor of the reference-time mode: the instant at which
-/// reference time restarted from `R_c`.
+/// The restore anchor of the time ABI: the instant at which reference time
+/// restarted from `R_c`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReferenceTimeResumed {
     /// The host time of the restore anchor.
@@ -396,8 +399,8 @@ impl FreezeDate {
     }
 }
 
-/// The backend primitives of the reference-time mode, which a partition built
-/// with [`TimeAbiConfig::ReferenceTime`](super::TimeAbiConfig::ReferenceTime)
+/// The backend primitives of the time ABI, which a partition built with
+/// [`TimeAbiConfig::ReferenceTime`](super::TimeAbiConfig::ReferenceTime)
 /// implements ([`Partition::reference_time`](crate::Partition::reference_time)).
 ///
 /// Every method but [`Self::read_reference_time`] is called with all VPs

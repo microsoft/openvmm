@@ -202,17 +202,8 @@ impl MshvPartitionInner {
                     [0; 4]
                 })
         };
-        // The raw-TSC mode's identity must not make the partition look like
-        // an hv1 or KVM-clock guest, so its capabilities ignore the hypervisor
-        // range. A reference-time partition is hv1.
-        let cpuid_caps = if self.time_abi.is_some() {
-            virt::PartitionCapabilities::from_cpuid(
-                &self.config.processor_topology,
-                &mut virt::time_abi::identity::capabilities_cpuid(&mut cpuid),
-            )
-        } else {
-            virt::PartitionCapabilities::from_cpuid(&self.config.processor_topology, &mut cpuid)
-        };
+        let cpuid_caps =
+            virt::PartitionCapabilities::from_cpuid(&self.config.processor_topology, &mut cpuid);
         let mut caps = match (cpuid_caps, cpuid_error) {
             (Ok(caps), None) => caps,
             (result, error) => {
@@ -255,15 +246,8 @@ impl MshvPartitionInner {
         caps.xsaves_state_bv_broken = true;
         // Ordinary state access does not freeze the partition clock.
         caps.can_freeze_time = false;
-        // A reference-time restore writes the page's sequence number back.
+        // A time ABI restore writes the page's sequence number back.
         caps.hv1_reference_tsc_sequence = self.reference_time;
-        if self.time_abi.is_some() && caps.hv1 {
-            return Err(virt::time_abi::TimeAbiError::new(
-                virt::time_abi::TimeAbiCode::IdentityRouting,
-                "the time ABI partition capabilities include hv1",
-            )
-            .into());
-        }
         Ok(caps)
     }
 }

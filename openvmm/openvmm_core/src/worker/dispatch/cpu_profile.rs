@@ -496,15 +496,16 @@ fn host_cpu() -> Result<HostCpuSignature, TimeAbiError> {
     }
 }
 
-/// Returns the partition's CPU profile backend (`E_TSC_SYNC_UNSUPPORTED` if
-/// the backend does not implement CPU profiles).
+/// Returns the partition's CPU profile backend (`E_REFTIME_UNSUPPORTED` if
+/// the backend does not implement CPU profiles, without which it builds no
+/// time ABI partition).
 fn cpu_profile_backend<'a>(
     partition: &'a dyn HvlitePartition,
     hypervisor: &str,
 ) -> Result<&'a dyn CpuProfileBackend, TimeAbiError> {
     partition.cpu_profile().ok_or_else(|| {
         TimeAbiError::new(
-            TimeAbiCode::TscSyncUnsupported,
+            TimeAbiCode::ReftimeUnsupported,
             format!("the {hypervisor} backend does not implement CPU profiles"),
         )
     })
@@ -936,7 +937,7 @@ mod tests {
         virt::cpu_profile::cpuid::effective_cpuid(
             profile,
             topology,
-            &virt::time_abi::identity::hypervisor_cpuid_leaves(topology.vp_count()),
+            &virt::time_abi::reftime::hypervisor_cpuid_leaves(topology.vp_count()),
         )
     }
 
@@ -980,7 +981,7 @@ mod tests {
                     assert_eq!(config.profile.id(), profile.id());
 
                     let mut cpuid = |leaf, subleaf| config.cpuid.result(leaf, subleaf, &[0; 4]);
-                    virt::time_abi::identity::check_identity(&mut cpuid, vp_count).unwrap();
+                    virt::time_abi::reftime::check_identity(&mut cpuid, vp_count).unwrap();
                     virt::cpu_profile::time_bits::check_time_bits(&mut cpuid, true).unwrap();
                     assert!(
                         cpuid_differences(&config.cpuid, &effective).is_empty(),
@@ -1670,7 +1671,7 @@ mod tests {
         // A partition whose backend does not implement CPU profiles fails
         // both of the backend's checks at once, after the snapshot's record.
         let missing = TimeAbiError::new(
-            TimeAbiCode::TscSyncUnsupported,
+            TimeAbiCode::ReftimeUnsupported,
             "the kvm backend does not implement CPU profiles",
         );
         let without = |record| {
@@ -2106,8 +2107,8 @@ mod tests {
                 cpu_profile::AUTO,
                 &tiger_lake,
                 anyhow::Error::new(TimeAbiError::new(
-                    TimeAbiCode::TscSyncUnsupported,
-                    "no synchronized TSC set",
+                    TimeAbiCode::ReftimeSet,
+                    "no reference time",
                 )),
             ),
         ] {

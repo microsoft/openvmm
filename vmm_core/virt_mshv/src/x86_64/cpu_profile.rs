@@ -4,7 +4,7 @@
 //! The CPU profile of an MSHV partition.
 //!
 //! A partition built with a [`CpuProfileConfig`], which has the time ABI too
-//! ([`super::time_abi`]), presents its CPU profile with these MSHV mechanisms:
+//! ([`super::reftime`]), presents its CPU profile with these MSHV mechanisms:
 //!
 //! - CPUID intercept results present the configured CPUID verbatim: it is the
 //!   CPU profile's complete effective CPUID, and the backend adds nothing to
@@ -25,18 +25,22 @@
 //! These semantics were verified on hypervisor builds 10.0.26100.30000 (bare
 //! metal) and 10.0.26100.9444 (Azure nested), where they are identical.
 
-use super::time_abi::MsrAccess;
-use super::time_abi::MsrOutcome;
-use super::time_abi::error_chain;
-use super::time_abi::install_msr_intercepts;
+use super::error_chain;
 use crate::KernelError;
 use crate::MshvPartition;
 use crate::MshvPartitionInner;
+use crate::MshvProcessor;
+use crate::VcpuFdExt;
 use cpu_profile::CpuProfile;
 use cpu_profile::CpuVendor;
 use cpu_profile::PartitionProfile;
 use cpu_profile::hv_banks::HvFeatures;
+use hvdef::HvInterceptAccessType;
+use hvdef::HvMessage;
 use hvdef::HvPartitionPropertyCode;
+use hvdef::HvX64RegisterName;
+use hvdef::hypercall::HV_INTERCEPT_ACCESS_MASK_READ_WRITE;
+use hvdef::hypercall::HvRegisterAssoc;
 use mshv_ioctls::VcpuFd;
 use mshv_ioctls::VmFd;
 use virt::CpuidLeaf;
@@ -336,6 +340,37 @@ pub(super) fn profile_msrs(vendor: CpuVendor) -> Vec<u32> {
     }
 }
 
+/// Returns the MSR-index intercept that routes reads and writes of `msr` to
+/// OpenVMM.
+fn msr_index_intercept(msr: u32) -> mshv_bindings::mshv_install_intercept {
+    mshv_bindings::mshv_install_intercept {
+        access_type_mask: HV_INTERCEPT_ACCESS_MASK_READ_WRITE,
+        intercept_type: mshv_bindings::hv_intercept_type_HV_INTERCEPT_TYPE_X64_MSR_INDEX,
+        intercept_parameter: mshv_bindings::hv_intercept_parameters {
+            as_uint64: u64::from(msr),
+        },
+    }
+}
+
+/// Installs MSR-index intercepts that route `msrs` to OpenVMM. Fails with
+/// `E_IDENTITY_ROUTING`, naming the MSR whose intercept the hypervisor
+/// refused.
+fn install_msr_intercepts(vmfd: &VmFd, msrs: &[u32]) -> Result<(), TimeAbiError> {
+    for &msr in msrs {
+        vmfd.install_intercept(msr_index_intercept(msr))
+            .map_err(|error| {
+                TimeAbiError::new(
+                    TimeAbiCode::IdentityRouting,
+                    format!(
+                        "cannot intercept MSR {msr:#x}: {}",
+                        error_chain(&KernelError::from(error))
+                    ),
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// Routes the MSRs that a CPU profile of `vendor` pins to OpenVMM
 /// ([`profile_msrs`]). Fails with `E_IDENTITY_ROUTING`, naming the MSR whose
 /// intercept the hypervisor refused.
@@ -350,10 +385,11 @@ pub(super) fn route_profile_msrs(vmfd: &VmFd, vendor: CpuVendor) -> Result<(), T
 /// OpenVMM's topology leaves and APIC mode, and the identity and explicit zero
 /// leaves), so neither the worker's leaves nor the backend's own add a leaf or
 /// a bit. The partition registers its results where VP 0's own view differs
-/// ([`MshvCpuProfile::register_cpuid`]): without synthetic processor features the
-/// hypervisor reports every hypervisor-range leaf past the identity as zero,
-/// and under the profile's processor features it presents most of the
-/// profile. The hypervisor's own values also show where a result's mask is
+/// ([`MshvCpuProfile::register_cpuid`]): under the time ABI's synthetic
+/// processor features the hypervisor presents hypervisor leaves of its own,
+/// `0x40000000` to `0x40000006`, which the identity and explicit zero leaves
+/// replace, and under the profile's processor features it presents most of
+/// the profile. The hypervisor's own values also show where a result's mask is
 /// clear (each VP's APIC identity, the runtime XSAVE sizes) and where no
 /// result applies: the reserved entries, which its guest view reads as zero.
 pub(super) fn partition_cpuid(config: &CpuidLeafSet) -> CpuidLeafSet {
@@ -408,6 +444,24 @@ pub(super) fn with_vp_identity(
     leaf
 }
 
+/// An intercepted access to an MSR that OpenVMM serves.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum MsrAccess {
+    Read,
+    Write(u64),
+}
+
+/// How an intercepted MSR access completes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum MsrOutcome {
+    /// The read returns this value.
+    Read(u64),
+    /// The write takes effect.
+    Written,
+    /// The access raises #GP.
+    Fault,
+}
+
 /// Serves an intercepted access to an MSR that a CPU profile of `vendor`
 /// pins: under an AMD profile, AMD's configuration MSRs with their fixed
 /// values. Returns `None` for every other MSR.
@@ -423,6 +477,93 @@ pub(super) fn serve_msr(
         MsrAccess::Read => amd_config_msr_read(msr).map(|value| Ok(MsrOutcome::Read(value))),
         MsrAccess::Write(value) => {
             amd_config_msr_write(msr, value).map(|r| r.map(|()| MsrOutcome::Written))
+        }
+    }
+}
+
+/// Serves an intercepted access of a partition whose CPU profile, if any, is
+/// of `vendor`: the MSRs that the CPU profile pins ([`serve_msr`]). Every
+/// other access raises #GP.
+fn serve_intercepted_msr(
+    vendor: Option<CpuVendor>,
+    vp: VpIndex,
+    msr: u32,
+    access: MsrAccess,
+) -> MsrOutcome {
+    match vendor.and_then(|vendor| serve_msr(vendor, msr, access)) {
+        Some(Ok(outcome)) => outcome,
+        Some(Err(_)) => MsrOutcome::Fault,
+        None => {
+            // Only the pinned MSRs are intercepted, so this is a hypervisor
+            // defect; the access still faults as an unknown MSR would.
+            tracelimit::error_ratelimited!(
+                vp = vp.index(),
+                msr,
+                "MSR intercept outside the CPU profile's pinned MSRs"
+            );
+            MsrOutcome::Fault
+        }
+    }
+}
+
+/// Returns the pending-event register value that raises #GP(0).
+fn gp_fault_event() -> u128 {
+    hvdef::HvX64PendingExceptionEvent::new()
+        .with_event_pending(true)
+        .with_event_type(hvdef::HV_X64_PENDING_EVENT_EXCEPTION)
+        .with_vector(x86defs::Exception::GENERAL_PROTECTION_FAULT.0.into())
+        .with_deliver_error_code(true)
+        .with_error_code(0)
+        .into()
+}
+
+impl MshvProcessor<'_> {
+    /// Completes an intercepted access to an MSR that the CPU profile of
+    /// `vendor` pins, or raises #GP.
+    pub(super) fn handle_profile_msr_intercept(
+        &mut self,
+        vendor: Option<CpuVendor>,
+        message: &HvMessage,
+    ) {
+        let info = message.as_message::<hvdef::HvX64MsrInterceptMessage>();
+        let access = if info.header.intercept_access_type == HvInterceptAccessType::WRITE {
+            MsrAccess::Write((info.rdx << 32) | (info.rax & 0xffff_ffff))
+        } else {
+            MsrAccess::Read
+        };
+        let outcome = serve_intercepted_msr(vendor, self.vpindex, info.msr_number, access);
+        tracing::trace!(
+            vp = self.vpindex.index(),
+            msr = info.msr_number,
+            ?access,
+            ?outcome,
+            "CPU profile MSR access"
+        );
+        let next_rip = info.header.rip + u64::from(info.header.instruction_len());
+        match outcome {
+            MsrOutcome::Read(value) => {
+                let rp = self.runner.reg_page();
+                rp.gp_registers[x86emu::Gp::RAX as usize] = value & 0xffff_ffff;
+                rp.gp_registers[x86emu::Gp::RDX as usize] = value >> 32;
+                rp.rip = next_rip;
+                rp.dirty.set_general_purpose(true);
+                rp.dirty.set_instruction_pointer(true);
+            }
+            MsrOutcome::Written => {
+                let rp = self.runner.reg_page();
+                rp.rip = next_rip;
+                rp.dirty.set_instruction_pointer(true);
+            }
+            MsrOutcome::Fault => {
+                // The faulting instruction does not retire, so RIP stays.
+                self.runner
+                    .vcpufd
+                    .set_hvdef_regs(&[HvRegisterAssoc::from((
+                        HvX64RegisterName::PendingEvent0,
+                        gp_fault_event(),
+                    ))])
+                    .expect("failed to inject #GP for a pinned MSR access");
+            }
         }
     }
 }
@@ -519,12 +660,12 @@ pub(super) fn vp_cpuid_many(
 }
 
 impl MshvPartitionInner {
-    /// Returns the CPU profile state (`E_TSC_SYNC_UNSUPPORTED` for a partition
+    /// Returns the CPU profile state (`E_REFTIME_UNSUPPORTED` for a partition
     /// built without a CPU profile).
     pub(super) fn cpu_profile_state(&self) -> Result<&MshvCpuProfile, TimeAbiError> {
         self.cpu_profile.as_ref().ok_or_else(|| {
             TimeAbiError::new(
-                TimeAbiCode::TscSyncUnsupported,
+                TimeAbiCode::ReftimeUnsupported,
                 "the partition was built without a CPU profile",
             )
         })
@@ -670,9 +811,16 @@ impl CpuProfileBackend for MshvPartition {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use virt::time_abi::identity::time_abi_cpuid;
 
     const VP_COUNT: u32 = 8;
+
+    /// Returns the time ABI's CPUID of a VM with `vp_count` VPs: the CPU time
+    /// bits and the identity leaves, which every effective CPUID holds.
+    fn time_abi_cpuid(vp_count: u32) -> CpuidLeafSet {
+        let mut leaves = virt::cpu_profile::time_bits::time_bits_cpuid_leaves(true);
+        leaves.extend(virt::time_abi::reftime::hypervisor_cpuid_leaves(vp_count));
+        CpuidLeafSet::new(leaves)
+    }
 
     /// Returns a partition's CPU profile state with the configured CPUID of
     /// `config`, on a host whose CPUID table is `host`.
@@ -692,9 +840,77 @@ mod tests {
         assert_eq!(profile_msrs(CpuVendor::Amd), [0xc001_0015, 0xc001_1029]);
     }
 
+    /// A time ABI partition intercepts only the MSRs that its CPU profile
+    /// pins: under an AMD profile, OpenVMM serves HWCR and DE_CFG with the
+    /// profile's fixed values, and an intercept of any other MSR raises #GP.
+    #[test]
+    fn intercepts_serve_only_the_pinned_msrs() {
+        let serve = |vendor, msr, access| serve_intercepted_msr(vendor, VpIndex::new(2), msr, access);
+        let amd = Some(CpuVendor::Amd);
+        assert_eq!(
+            serve(amd, 0xc001_0015, MsrAccess::Read),
+            MsrOutcome::Read(1 << 24)
+        );
+        assert_eq!(
+            serve(amd, 0xc001_1029, MsrAccess::Read),
+            MsrOutcome::Read(1 << 1)
+        );
+        assert_eq!(
+            serve(amd, 0xc001_0015, MsrAccess::Write(1 << 24)),
+            MsrOutcome::Written
+        );
+        assert_eq!(
+            serve(amd, 0xc001_0015, MsrAccess::Write(1 << 24 | 1 << 30)),
+            MsrOutcome::Fault
+        );
+        assert_eq!(
+            serve(amd, 0xc001_1029, MsrAccess::Write(0)),
+            MsrOutcome::Fault
+        );
+        for msr in [0x4000_0002, 0x4000_0022, 0x10] {
+            assert_eq!(serve(amd, msr, MsrAccess::Read), MsrOutcome::Fault, "{msr:#x}");
+        }
+        // An Intel profile does not route them, so an intercept faults.
+        for vendor in [Some(CpuVendor::Intel), None] {
+            assert_eq!(
+                serve(vendor, 0xc001_0015, MsrAccess::Read),
+                MsrOutcome::Fault
+            );
+        }
+    }
+
+    #[test]
+    fn msr_index_intercepts_route_reads_and_writes() {
+        for msr in profile_msrs(CpuVendor::Amd) {
+            let intercept = msr_index_intercept(msr);
+            assert_eq!(
+                intercept.access_type_mask,
+                HV_INTERCEPT_ACCESS_MASK_READ_WRITE
+            );
+            assert_eq!(
+                intercept.intercept_type,
+                mshv_bindings::hv_intercept_type_HV_INTERCEPT_TYPE_X64_MSR_INDEX
+            );
+            // SAFETY: `msr_index_intercept` writes the union through
+            // `as_uint64`, so all eight bytes are initialized.
+            let parameter = unsafe { intercept.intercept_parameter.as_uint64 };
+            assert_eq!(parameter, u64::from(msr));
+        }
+    }
+
+    #[test]
+    fn gp_fault_event_raises_gp_with_error_code_zero() {
+        let event = hvdef::HvX64PendingExceptionEvent::from(gp_fault_event());
+        assert!(event.event_pending());
+        assert_eq!(event.event_type(), hvdef::HV_X64_PENDING_EVENT_EXCEPTION);
+        assert_eq!(event.vector(), 13);
+        assert!(event.deliver_error_code());
+        assert_eq!(event.error_code(), 0);
+    }
+
     #[test]
     fn partition_cpuid_is_the_time_abi_cpuid_verbatim() {
-        let config = time_abi_cpuid(VP_COUNT, true);
+        let config = time_abi_cpuid(VP_COUNT);
         let cpuid = partition_cpuid(&config);
         let leaves = |set: &CpuidLeafSet| -> Vec<_> {
             set.leaves()
@@ -704,19 +920,9 @@ mod tests {
         };
         assert_eq!(leaves(&cpuid), leaves(&config));
 
-        let result = |function| cpuid.result(function, 0, &[0; 4]);
-        assert_eq!(
-            result(0x4000_0000),
-            [0x4000_0005, 0x7263_694d, 0x666f_736f, 0x7648_2074]
-        );
-        assert_eq!(result(0x4000_0001), [0x3123_7648, 0, 0, 0]);
-        assert_eq!(result(0x4000_0002), [0x0058_564e, 0x0001_0000, 0, 0]);
-        assert_eq!(result(0x4000_0003), [0x8860, 0, 0, 0x100]);
-        assert_eq!(result(0x4000_0004), [0, 0xffff_ffff, 0, 0]);
-        assert_eq!(result(0x4000_0005), [VP_COUNT, VP_COUNT, 0, 0]);
-        assert_eq!(result(0x4000_0081), [0; 4]);
+        assert_eq!(cpuid.result(0x4000_0081, 0, &[0; 4]), [0; 4]);
         let mut lookup = |leaf, subleaf| cpuid.result(leaf, subleaf, &[0; 4]);
-        virt::time_abi::identity::check_identity(&mut lookup, VP_COUNT).unwrap();
+        virt::time_abi::reftime::check_identity(&mut lookup, VP_COUNT).unwrap();
 
         // The time bits are the configured ones, and the bits the table does
         // not mask are left to the hypervisor.
@@ -785,7 +991,7 @@ mod tests {
         host.push(entry(0x4000_0000, None, [0x4000_000b, 0, 0, 0]));
         host.sort_by_key(cpu_profile::cpuid::CpuidEntry::key);
         let config = CpuProfileConfig {
-            cpuid: Arc::new(time_abi_cpuid(VP_COUNT, true)),
+            cpuid: Arc::new(time_abi_cpuid(VP_COUNT)),
             profile: PartitionProfile::pinned(profile.id()).unwrap(),
         };
         let state = profile_state(
@@ -801,7 +1007,7 @@ mod tests {
     #[test]
     fn the_host_cpuid_is_read_in_the_background() {
         let config = CpuProfileConfig {
-            cpuid: Arc::new(time_abi_cpuid(VP_COUNT, true)),
+            cpuid: Arc::new(time_abi_cpuid(VP_COUNT)),
             profile: PartitionProfile::pinned("intel.skylake-sp.v1").unwrap(),
         };
         let state = profile_state(&config, HostCpuidSource::spawn(&config.profile));
@@ -867,5 +1073,556 @@ mod tests {
         let disabled_xsave = args.pt_disabled_xsave;
         assert_eq!(banks, [!0x1234, !0x5678]);
         assert_eq!(disabled_xsave, !0x3f);
+    }
+}
+
+/// Hardware tests. Run them on an MSHV root partition with
+/// `cargo test -p virt_mshv -- --ignored --nocapture --test-threads=1 cpu_profile::hw`.
+#[cfg(test)]
+mod hw {
+    use super::*;
+    use crate::LinuxMshv;
+    use guestmem::GuestMemory;
+    use hvdef::Vtl;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use std::sync::Arc;
+    use virt::BindProcessor;
+    use virt::Hypervisor;
+    use virt::Partition;
+    use virt::PartitionConfig;
+    use virt::PartitionMemoryMapper;
+    use virt::ProtoPartition;
+    use virt::ProtoPartitionConfig;
+    use virt::time_abi::TimeAbiConfig;
+    use cpu_profile::PartitionProfile;
+    use virt::cpu_profile::CpuProfileConfig;
+    use vm_topology::memory::MemoryLayout;
+    use vm_topology::processor::TopologyBuilder;
+    use vm_topology::processor::x86::X2ApicState;
+    use vmcore::vmtime::VmTime;
+    use vmcore::vmtime::VmTimeKeeper;
+
+    /// Returns the pinned CPU profile of this host's generation.
+    fn host_profile() -> PartitionProfile {
+        let selected = cpu_profile::select_auto(&cpu_profile::HostCpuSignature::current()).unwrap();
+        PartitionProfile::pinned(selected.id()).unwrap()
+    }
+
+    /// Returns the effective CPUID of this host's profile for `topology`, and
+    /// the CPUID table that core programs for it (`CpuProfileConfig::cpuid`).
+    fn host_profile_cpuid(
+        topology: &vm_topology::processor::ProcessorTopology,
+    ) -> (cpu_profile::EffectiveCpuid, CpuidLeafSet) {
+        let effective = virt::cpu_profile::cpuid::effective_cpuid(
+            &host_profile(),
+            topology,
+            &virt::time_abi::reftime::hypervisor_cpuid_leaves(topology.vp_count()),
+        )
+        .unwrap();
+        let table = virt::cpu_profile::cpuid::backend_cpuid(&effective);
+        (effective, table)
+    }
+
+    /// Whether `effective` lists CPUID `function` at subleaf `index`.
+    fn is_listed(effective: &cpu_profile::EffectiveCpuid, function: u32, index: u32) -> bool {
+        effective
+            .results()
+            .any(|result| result.function == function && result.index.is_none_or(|i| i == index))
+    }
+
+    /// The CPUID entries that a sweep of VP 0 probes for `effective`.
+    ///
+    /// - Near, where guests enumerate: subleaves 0 to 63 of every indexed
+    ///   leaf, and the four leaves past each maximum.
+    /// - Far, where no enumeration reaches, without the entries `effective`
+    ///   lists: subleaves 64 to 255 of every indexed leaf, the leaves past the
+    ///   near ones up to 0xff and 0x800000ff, the hypervisor range up to
+    ///   0x400001ff, and a few distant leaves.
+    fn sweep_probes(effective: &cpu_profile::EffectiveCpuid) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+        let mut indexed: Vec<u32> = effective
+            .results()
+            .filter(|result| result.index.is_some())
+            .map(|result| result.function)
+            .collect();
+        indexed.dedup();
+        let max_basic = effective.lookup(0, 0)[0];
+        let max_extended = effective.lookup(0x8000_0000, 0)[0];
+        let near = indexed
+            .iter()
+            .flat_map(|&function| (0..64).map(move |index| (function, index)))
+            .chain((max_basic + 1..=max_basic + 4).map(|function| (function, 0)))
+            .chain((max_extended + 1..=max_extended + 4).map(|function| (function, 0)))
+            .collect();
+        let far = indexed
+            .iter()
+            .flat_map(|&function| (64..256).map(move |index| (function, index)))
+            .chain((max_basic + 5..=0xff).map(|function| (function, 0)))
+            .chain((max_extended + 5..=0x8000_00ff).map(|function| (function, 0)))
+            .chain((0x4000_0000..=0x4000_01ff).map(|function| (function, 0)))
+            .chain(
+                [
+                    0x100,
+                    0x1000,
+                    0x2000_0000,
+                    0x3fff_ffff,
+                    0x8000_0100,
+                    0x8fff_ffff,
+                    0xc000_0000,
+                    0xc000_0001,
+                    0xffff_ffff,
+                ]
+                .map(|function| (function, 0)),
+            )
+            .filter(|&(function, index)| !is_listed(effective, function, index))
+            .collect();
+        (near, far)
+    }
+
+    /// Sweeps, as VP 0 of a time ABI partition observes them, subleaves 0 to
+    /// 63 of every indexed leaf of the effective CPUID and the four leaves
+    /// past the maximum basic and extended leaves. Listed results must match
+    /// under their masks. A leaf or subleaf that the table does not list must
+    /// read zero, which is the hypervisor's own guest view there (the backend
+    /// registers no result for it), except past the extended topology leaves'
+    /// terminators: those are reserved, and the sweep only reports them. One
+    /// rep hypercall must read every probe as the single reads do, and the
+    /// test times both ways. Farther out, where no guest enumeration reaches
+    /// (subleaves 64 to 255, leaves up to 0xff and 0x800000ff, the hypervisor
+    /// range up to 0x400001ff, and a few distant leaves), every unlisted entry
+    /// must read zero as well (see `sweep_probes`). Last, a non-zero value
+    /// planted at a reserved entry that the host enumerates must reach the
+    /// backend's effective CPUID report and fail core's `E_CPU_UNLISTED`
+    /// check.
+    #[async_test]
+    #[ignore = "requires /dev/mshv"]
+    async fn unlisted_cpuid_entries_read_zero(driver: DefaultDriver) {
+        let processor_topology = TopologyBuilder::new_x86()
+            .x2apic(X2ApicState::Supported)
+            .build(2)
+            .unwrap();
+        let (effective, table) = host_profile_cpuid(&processor_topology);
+        let mem_layout = MemoryLayout::new(0x400000, &[], &[], &[], None).unwrap();
+        let vmtime_keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let vmtime = vmtime_keeper.builder().build(&driver).await.unwrap();
+        let guest_memory = GuestMemory::allocate(mem_layout.end_of_ram() as usize);
+        let mut mshv = LinuxMshv::new().unwrap();
+        let (partition, mut binders) = mshv
+            .new_partition(ProtoPartitionConfig {
+                processor_topology: &processor_topology,
+                hv_config: Some(virt::HvConfig {
+                    allow_device_assignment: false,
+                    vtl2: None,
+                }),
+                vmtime: &vmtime,
+                isolation: virt::ProtoPartitionIsolation::None,
+                nested_virt: false,
+                user_mode_memory_faults: false,
+                lazy_memory_registration: false,
+                time_abi: Some(TimeAbiConfig::ReferenceTime),
+                cpu_profile: Some(CpuProfileConfig {
+                    cpuid: Arc::new(table),
+                    profile: host_profile(),
+                }),
+            })
+            .unwrap()
+            .build(PartitionConfig {
+                mem_layout: &mem_layout,
+                guest_memory: &guest_memory,
+                cpuid: &[],
+                vtl0_alias_map: None,
+                fault_resolver: None,
+            })
+            .unwrap();
+        let ram = guest_memory.inner_buf().unwrap();
+        // SAFETY: the guest memory outlives the partition.
+        unsafe {
+            partition.memory_mapper(Vtl::Vtl0).map_range(
+                ram.as_ptr().cast_mut().cast(),
+                ram.len(),
+                0,
+                true,
+                true,
+            )
+        }
+        .unwrap();
+        partition.finalize_memory().unwrap();
+        binders[0].bind().unwrap();
+        let bsp = &partition.inner.finalized().unwrap().bsp_vcpufd;
+
+        let mut indexed: Vec<u32> = effective
+            .results()
+            .filter(|result| result.index.is_some())
+            .map(|result| result.function)
+            .collect();
+        indexed.dedup();
+        let max_basic = effective.lookup(0, 0)[0];
+        let max_extended = effective.lookup(0x8000_0000, 0)[0];
+        let (probes, far) = sweep_probes(&effective);
+        let (mut count, mut listed_failures, mut unlisted, mut reserved) =
+            (0, Vec::new(), Vec::new(), Vec::new());
+        let mut single = Vec::with_capacity(probes.len());
+        for &(function, index) in &probes {
+            count += 1;
+            let listed = effective.results().find(|result| {
+                result.function == function && result.index.is_none_or(|i| i == index)
+            });
+            let (expected, mask) =
+                listed.map_or(([0; 4], [!0; 4]), |result| (result.result, result.mask));
+            let actual = bsp.get_cpuid_values(function, index, 0, 0).unwrap();
+            single.push(actual);
+            if (0..4).all(|register| (actual[register] ^ expected[register]) & mask[register] == 0)
+            {
+                continue;
+            }
+            let line = format!("{function:#x}.{index}: {actual:08x?}");
+            if listed.is_some() {
+                listed_failures.push(format!("{line} expected {expected:08x?} mask {mask:08x?}"));
+            } else if is_per_vp_leaf(function) {
+                reserved.push(line);
+            } else {
+                unlisted.push(line);
+            }
+        }
+        println!(
+            "{}: {count} probes of {} indexed leaves (max basic {max_basic:#x}, max extended {max_extended:#x}); {} listed results differ, {} unlisted results are not zero, {} reserved topology entries are not zero",
+            host_profile().id(),
+            indexed.len(),
+            listed_failures.len(),
+            unlisted.len(),
+            reserved.len()
+        );
+        for line in listed_failures.iter().chain(&unlisted).chain(&reserved) {
+            println!("  {line}");
+        }
+        assert!(listed_failures.is_empty(), "{listed_failures:#?}");
+        assert!(unlisted.is_empty(), "{unlisted:#?}");
+
+        // One rep hypercall reads the same values, registered results
+        // included, over several calls when the probes exceed one call.
+        assert_eq!(
+            vp_cpuid_many(bsp, 0, &probes).unwrap(),
+            single,
+            "bulk and single CPUID reads differ"
+        );
+        // Time both ways over the entries that the effective CPUID report
+        // reads, as `cpu_profile_effective_cpuid` does, and the bulk read with
+        // the host's unlisted candidates as well.
+        let report: Vec<(u32, u32)> = effective
+            .results()
+            .map(|result| (result.function, result.index.unwrap_or(0)))
+            .collect();
+        let profile = host_profile();
+        let candidates = cpu_profile::unlisted_cpuid_candidates(
+            &profile,
+            &super::super::profile_features::host_cpuid_table(),
+        );
+        let with_candidates: Vec<(u32, u32)> = report
+            .iter()
+            .copied()
+            .chain(
+                candidates
+                    .iter()
+                    .map(|&(function, index)| (function, index.unwrap_or(0))),
+            )
+            .collect();
+        let (mut single_us, mut bulk_us, mut candidates_us) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..11 {
+            let started = std::time::Instant::now();
+            for &(function, index) in &report {
+                bsp.get_cpuid_values(function, index, 0, 0).unwrap();
+            }
+            single_us.push(started.elapsed().as_micros() as u64);
+            let started = std::time::Instant::now();
+            vp_cpuid_many(bsp, 0, &report).unwrap();
+            bulk_us.push(started.elapsed().as_micros() as u64);
+            let started = std::time::Instant::now();
+            vp_cpuid_many(bsp, 0, &with_candidates).unwrap();
+            candidates_us.push(started.elapsed().as_micros() as u64);
+        }
+        single_us.sort_unstable();
+        bulk_us.sort_unstable();
+        candidates_us.sort_unstable();
+        println!(
+            "bulk CPUID read: {} probes match single reads; {} entries in {} us one per call, {} us in one call, {} us with the {} unlisted candidates (p50 of 11)",
+            probes.len(),
+            report.len(),
+            single_us[5],
+            bulk_us[5],
+            candidates_us[5],
+            candidates.len()
+        );
+
+        // Farther out, every entry the effective CPUID does not list must read
+        // zero too (see `sweep_probes`).
+        let values = vp_cpuid_many(bsp, 0, &far).unwrap();
+        let (mut far_unlisted, mut far_reserved) = (Vec::new(), Vec::new());
+        for (&(function, index), actual) in far.iter().zip(&values) {
+            if *actual == [0; 4] {
+                continue;
+            }
+            let line = format!("{function:#x}.{index}: {actual:08x?}");
+            if is_per_vp_leaf(function) {
+                far_reserved.push(line);
+            } else {
+                far_unlisted.push(line);
+            }
+        }
+        println!(
+            "{} far probes: {} unlisted results are not zero, {} reserved topology entries are not zero",
+            far.len(),
+            far_unlisted.len(),
+            far_reserved.len()
+        );
+        for line in far_unlisted.iter().chain(&far_reserved) {
+            println!("  {line}");
+        }
+        assert!(far_unlisted.is_empty(), "{far_unlisted:#?}");
+
+        // The negative path of the unlisted-entry check,
+        // `cpu_profile::check_unlisted_cpuid`. A non-zero value at a
+        // reserved entry that the host enumerates, planted here as a
+        // registered result, must reach the backend's effective CPUID report,
+        // which core then rejects with E_CPU_UNLISTED: the report reads the
+        // hypervisor's view at the candidates and never synthesizes zero.
+        // Nothing has read the report before, so its first read sees the plant.
+        let &(function, index) = candidates
+            .first()
+            .expect("the host enumerates reserved entries");
+        let planted = CpuidLeaf::new(function, [0x5a5a_5a5a, 0, 0, 0]);
+        let planted = match index {
+            Some(index) => planted.indexed(index),
+            None => planted,
+        };
+        super::super::register_cpuid_result(&partition.inner.vmfd, &planted).unwrap();
+        let backend_report = partition.inner.cpu_profile_effective_cpuid().unwrap();
+        assert!(
+            backend_report.iter().any(|leaf| leaf.function == function
+                && leaf.index == index
+                && leaf.result == planted.result),
+            "the report lacks the planted {function:#x} {index:?}"
+        );
+        let entries: Vec<_> = backend_report
+            .iter()
+            .map(|leaf| cpu_profile::cpuid::CpuidEntry::new(leaf.function, leaf.index, leaf.result))
+            .collect();
+        let error = cpu_profile::check_unlisted_cpuid(&profile, &entries).unwrap_err();
+        assert_eq!(
+            error.code,
+            cpu_profile::ProfileErrorCode::CpuUnlisted,
+            "{error}"
+        );
+        println!("planted {function:#x}.{index:?} = {planted:x?}: {error}");
+    }
+
+    /// Every VP of a time ABI partition reads its own APIC identity in the
+    /// per-VP topology leaves, which OpenVMM registers per VP because the
+    /// hypervisor reads it as 0 on every VP: the x2APIC ID in `EDX` of the
+    /// extended topology leaves, and, under an AMD profile, the extended
+    /// APIC, compute unit, and node IDs of `0x8000001E`; and the table's
+    /// other registers. Leaf 1's initial APIC ID is the hypervisor's own and
+    /// must be the VP's too.
+    #[async_test]
+    #[ignore = "requires /dev/mshv"]
+    async fn extended_topology_reports_each_vp_x2apic_id(driver: DefaultDriver) {
+        const VPS: u32 = 4;
+        let processor_topology = TopologyBuilder::new_x86()
+            .x2apic(X2ApicState::Supported)
+            .build(VPS)
+            .unwrap();
+        let (_, table) = host_profile_cpuid(&processor_topology);
+        let topology_leaves: Vec<CpuidLeaf> = table
+            .leaves()
+            .iter()
+            .filter(|leaf| is_per_vp_leaf(leaf.function))
+            .copied()
+            .collect();
+        assert!(!topology_leaves.is_empty());
+        let mem_layout = MemoryLayout::new(0x400000, &[], &[], &[], None).unwrap();
+        let vmtime_keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
+        let vmtime = vmtime_keeper.builder().build(&driver).await.unwrap();
+        let guest_memory = GuestMemory::allocate(mem_layout.end_of_ram() as usize);
+        let mut mshv = LinuxMshv::new().unwrap();
+        let (partition, mut binders) = mshv
+            .new_partition(ProtoPartitionConfig {
+                processor_topology: &processor_topology,
+                hv_config: Some(virt::HvConfig {
+                    allow_device_assignment: false,
+                    vtl2: None,
+                }),
+                vmtime: &vmtime,
+                isolation: virt::ProtoPartitionIsolation::None,
+                nested_virt: false,
+                user_mode_memory_faults: false,
+                lazy_memory_registration: false,
+                time_abi: Some(TimeAbiConfig::ReferenceTime),
+                cpu_profile: Some(CpuProfileConfig {
+                    cpuid: Arc::new(table),
+                    profile: host_profile(),
+                }),
+            })
+            .unwrap()
+            .build(PartitionConfig {
+                mem_layout: &mem_layout,
+                guest_memory: &guest_memory,
+                cpuid: &[],
+                vtl0_alias_map: None,
+                fault_resolver: None,
+            })
+            .unwrap();
+        let ram = guest_memory.inner_buf().unwrap();
+        // SAFETY: the guest memory outlives the partition.
+        unsafe {
+            partition.memory_mapper(Vtl::Vtl0).map_range(
+                ram.as_ptr().cast_mut().cast(),
+                ram.len(),
+                0,
+                true,
+                true,
+            )
+        }
+        .unwrap();
+        partition.finalize_memory().unwrap();
+        for binder in &mut binders {
+            binder.bind().unwrap();
+        }
+        let finalized = partition.inner.finalized().unwrap();
+        let mut checked = 0;
+        for (vp, binder) in processor_topology.vps_arch().zip(&binders) {
+            let vcpufd = if vp.base.vp_index.is_bsp() {
+                &finalized.bsp_vcpufd
+            } else {
+                binder.vcpufd.as_ref().unwrap()
+            };
+            for leaf in &topology_leaves {
+                let index = leaf.index.unwrap_or(0);
+                let actual = vcpufd.get_cpuid_values(leaf.function, index, 0, 0).unwrap();
+                let expected = with_vp_identity(
+                    leaf,
+                    vp.apic_id,
+                    processor_topology.reserved_vps_per_socket(),
+                );
+                assert!(
+                    (0..4).all(|r| (actual[r] ^ expected.result[r]) & expected.mask[r] == 0),
+                    "VP {} CPUID {:#x}.{index}: {actual:08x?}, expected {:08x?}",
+                    vp.base.vp_index.index(),
+                    leaf.function,
+                    expected.result
+                );
+                checked += 1;
+            }
+            let [_, ebx, _, _] = vcpufd.get_cpuid_values(1, 0, 0, 0).unwrap();
+            assert_eq!(
+                ebx >> 24,
+                vp.apic_id & 0xff,
+                "VP {} initial APIC ID",
+                vp.base.vp_index.index()
+            );
+        }
+        println!(
+            "{VPS} VPs with x2APIC IDs {:?}: {checked} extended topology entries carry each VP's ID, and leaf 1 its initial APIC ID",
+            processor_topology
+                .vps_arch()
+                .map(|vp| vp.apic_id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The negative path of the CPU profile's MSR routing: the hypervisor
+    /// refuses an MSR-index intercept for `IA32_ARCH_CAPABILITIES`
+    /// (AccessDenied), which must surface as `E_IDENTITY_ROUTING` naming the
+    /// MSR.
+    #[test]
+    #[ignore = "requires /dev/mshv"]
+    fn refused_msr_intercept_fails_identity_routing() {
+        let mshv = mshv_ioctls::Mshv::new().unwrap();
+        let features = partition_features(
+            &host_profile(),
+            super::super::profile_features::host_features(&mshv).unwrap(),
+        )
+        .unwrap();
+        let args = with_features(
+            super::super::partition_create_args(
+                &virt::ProtoPartitionIsolation::None,
+                super::super::PartitionCreateOptions::default(),
+            )
+            .unwrap(),
+            features,
+        );
+        let vmfd = crate::create_vm_with_retry(&mshv, &args).unwrap();
+        vmfd.initialize().unwrap();
+        let error = install_msr_intercepts(&vmfd, &[0x10a]).unwrap_err();
+        println!("refused intercept: {error}");
+        assert_eq!(error.code, TimeAbiCode::IdentityRouting);
+        assert!(error.message.contains("MSR 0x10a"), "{error}");
+    }
+
+    /// Reports whether the processor feature banks can expose `BHI_CTRL`
+    /// (CPUID.(EAX=7,ECX=2):EDX[4]) to a guest: Linux treats a guest with it
+    /// as not vulnerable to indirect target selection.
+    #[test]
+    #[ignore = "requires /dev/mshv"]
+    fn bhi_ctrl_exposure() {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap();
+        let line = |prefix: &str| {
+            cpuinfo
+                .lines()
+                .find(|line| line.starts_with(prefix))
+                .unwrap_or_default()
+        };
+        let has = |line: &str, token: &str| line.split_whitespace().any(|word| word == token);
+        println!(
+            "host: {}; root flags bhi_ctrl={} bugs its={}",
+            line("model name"),
+            has(line("flags"), "bhi_ctrl"),
+            has(line("bugs"), "its")
+        );
+        let mshv = mshv_ioctls::Mshv::new().unwrap();
+        match mshv.get_host_partition_property(HvPartitionPropertyCode::ProcessorFeatures1.0) {
+            Ok(bank1) => {
+                let bank1 = hvdef::HvX64PartitionProcessorFeatures1::from(bank1);
+                println!(
+                    "host ProcessorFeatures1={:#018x}: bhi_dis_support={} bhi_no_support={}",
+                    u64::from(bank1),
+                    bank1.bhi_dis_support(),
+                    bank1.bhi_no_support()
+                );
+            }
+            Err(error) => println!("host ProcessorFeatures1 unavailable: {error}"),
+        }
+        let supported = super::super::supported_processor_features1();
+        for (name, features1) in [
+            ("default", supported),
+            ("time-abi", processor_features1(supported)),
+            (
+                "bhi_dis",
+                processor_features1(supported).with_bhi_dis_support(true),
+            ),
+            (
+                "bhi_dis+bhi_no",
+                processor_features1(supported)
+                    .with_bhi_dis_support(true)
+                    .with_bhi_no_support(true),
+            ),
+        ] {
+            let mut args = super::super::partition_create_args(
+                &virt::ProtoPartitionIsolation::None,
+                super::super::PartitionCreateOptions::default(),
+            )
+            .unwrap();
+            let mut banks = args.pt_cpu_fbanks;
+            banks[1] = !u64::from(features1);
+            args.pt_cpu_fbanks = banks;
+            let vmfd = crate::create_vm_with_retry(&mshv, &args).unwrap();
+            vmfd.initialize().unwrap();
+            let vp = vmfd.create_vcpu(0).unwrap();
+            let leaf7 = vp.get_cpuid_values(7, 0, 0, 0).unwrap();
+            let leaf7_2 = vp.get_cpuid_values(7, 2, 0, 0).unwrap();
+            println!(
+                "banks={name}: CPUID.7.0={leaf7:#010x?} CPUID.7.2={leaf7_2:#010x?} \
+                 BHI_CTRL={}",
+                leaf7[0] >= 2 && leaf7_2[3] & (1 << 4) != 0
+            );
+        }
     }
 }

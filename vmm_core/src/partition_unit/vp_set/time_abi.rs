@@ -17,8 +17,8 @@ use virt::x86::vp::Apic;
 use virt::x86::vp::LapicRestoreClock;
 use virt::x86::vp::SavedOneShotTimer;
 
-/// A request to set the LAPIC timer of a stopped VP after the synchronized
-/// TSC set of a restore, or after reference time restarts.
+/// A request to set the LAPIC timer of a stopped VP after reference time
+/// restarts.
 #[derive(Debug, Clone)]
 pub(super) struct LapicAdvance {
     clock: LapicRestoreClock,
@@ -95,9 +95,9 @@ impl VpSet {
         Ok(())
     }
 
-    /// Sets the one-shot LAPIC timer of every stopped VP again after the
-    /// synchronized TSC set of a restore, from `timers`, which the restore
-    /// took out of the VPs' saved state, over `clock`, and sets every VP's
+    /// Sets the one-shot LAPIC timer of every stopped VP again after reference
+    /// time restarted for a restore, from `timers`, which the restore took out
+    /// of the VPs' saved state, over `clock`, and sets every VP's
     /// LAPIC state again. A periodic or TSC-deadline timer fails it
     /// (`E_LAPIC_PERIODIC`, `E_LAPIC_TSC_DEADLINE`) before any VP runs.
     pub async fn advance_lapic_timers(
@@ -139,8 +139,8 @@ impl VpSet {
 
     /// Sets the LAPIC state of every stopped VP to its state as of a capture
     /// anchor, `states`, whose one-shot timer counts down by the time that has
-    /// run since reference time restarted, by `clock`, for a capture in the
-    /// time ABI's reference-time mode that rolls back from after its anchor.
+    /// run since reference time restarted, by `clock`, for a capture of the
+    /// time ABI that rolls back from after its anchor.
     /// A VP without such a state keeps its own.
     pub async fn restore_anchored_lapics(
         &mut self,

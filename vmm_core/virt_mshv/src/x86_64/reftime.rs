@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The time ABI's reference-time mode on MSHV.
+//! The NVX time ABI on MSHV, whose guest keeps time on the reference TSC page.
 //!
 //! Active only for partitions built with
 //! [`TimeAbiConfig::ReferenceTime`](virt::time_abi::TimeAbiConfig::ReferenceTime),
@@ -21,8 +21,8 @@
 //!   wherever VP 0's view differs, and preflight checks VP 0's view of them,
 //!   and that VP 0 reads zero at sentinel leaves past them.
 //! - **MSRs.** The hypervisor serves the Hyper-V MSRs, so no identity MSR is
-//!   intercepted. The intercepts of the MSRs that the CPU profile pins arrive
-//!   as in the raw-TSC mode ([`super::time_abi`]), and the profile's processor
+//!   intercepted. Only the intercepts of the MSRs that the CPU profile pins
+//!   arrive at OpenVMM ([`super::cpu_profile`]), and the profile's processor
 //!   features hide `IA32_TSC_ADJUST` and the TSC-deadline timer.
 //! - **TSC writes.** The hypervisor refuses an MSR-index intercept of
 //!   `IA32_TSC`, and its generic MSR intercept delivers only the MSRs that it
@@ -50,14 +50,15 @@
 //! and whether or not the partition had the Hyper-V interface.
 
 use super::cpu_profile::vp0_cpuid_entries;
-use super::time_abi::PREFLIGHT_SENTINEL_LEAVES;
-use super::time_abi::error_chain;
+use super::error_chain;
 use crate::KernelError;
 use crate::MshvPartition;
+use crate::MshvPartitionInner;
 use crate::VcpuFdExt;
 use hvdef::HvPartitionPropertyCode;
 use hvdef::HvX64RegisterName;
 use hvdef::hypercall::HvRegisterAssoc;
+use mshv_ioctls::VcpuFd;
 use virt::CpuidLeaf;
 use virt::CpuidLeafSet;
 use virt::time_abi::TimeAbiCode;
@@ -71,7 +72,20 @@ use virt::time_abi::reftime::ReferenceTimeResumed;
 use virt::time_abi::reftime::ResumeFrom;
 use virt::time_abi::reftime::set_error;
 
-/// Returns a failure to build a reference-time partition
+/// CPUID leaves of the hypervisor range that preflight reads from VP 0 to
+/// check that the explicit zero leaves took effect: the first one past the
+/// identity, the Hyper-V isolation leaf `0x40000081` (where `"VS#1"` would
+/// appear), and the last one, plus three hypervisor signature bases.
+const PREFLIGHT_SENTINEL_LEAVES: [u32; 6] = [
+    0x4000_0006,
+    0x4000_0081,
+    0x4000_00ff,
+    0x4000_0100,
+    0x4000_0200,
+    0x4000_ff00,
+];
+
+/// Returns a failure to build a time ABI partition
 /// (`E_REFTIME_UNSUPPORTED`).
 fn unsupported(message: impl Into<String>) -> TimeAbiError {
     TimeAbiError::new(TimeAbiCode::ReftimeUnsupported, message)
@@ -82,7 +96,7 @@ fn identity_error(message: impl Into<String>) -> TimeAbiError {
     TimeAbiError::new(TimeAbiCode::ReftimeIdentity, message)
 }
 
-/// Fails with `E_REFTIME_UNSUPPORTED` unless MSHV can build a reference-time
+/// Fails with `E_REFTIME_UNSUPPORTED` unless MSHV can build a time ABI
 /// partition: one that is not isolated, has the Hyper-V guest interface, and
 /// has no nested virtualization, whose synthetic processor features and MSR
 /// policy would replace the profile's.
@@ -93,24 +107,24 @@ pub(super) fn validate_partition(
 ) -> Result<(), TimeAbiError> {
     if isolation != virt::IsolationType::None {
         return Err(unsupported(format!(
-            "the reference-time mode does not support {isolation:?} isolation"
+            "the time ABI does not support {isolation:?} isolation"
         )));
     }
     if !hv_configured {
         return Err(unsupported(
-            "the reference-time mode requires the Hyper-V guest interface",
+            "the time ABI requires the Hyper-V guest interface",
         ));
     }
     if nested_virt {
         return Err(unsupported(
-            "the reference-time mode does not support nested virtualization",
+            "the time ABI does not support nested virtualization",
         ));
     }
     Ok(())
 }
 
-/// Returns the synthetic processor features of a reference-time partition:
-/// those of the profile's privileges, `0xb83`.
+/// Returns the synthetic processor features of a time ABI partition: those
+/// of the profile's privileges, `0xb83`.
 pub(super) fn synthetic_features() -> Result<u64, TimeAbiError> {
     reftime::synthetic_features(reftime::PRIVILEGES).map(u64::from)
 }
@@ -228,6 +242,16 @@ impl ReferenceTimeBackend for MshvPartition {
 
     fn freezes_time(&self) -> bool {
         true
+    }
+}
+
+impl MshvPartitionInner {
+    /// Returns VP 0 for a time ABI operation, failing with `code` before the
+    /// partition is finalized.
+    pub(super) fn time_abi_bsp(&self, code: TimeAbiCode) -> Result<&VcpuFd, TimeAbiError> {
+        self.finalized()
+            .map(|finalized| &finalized.bsp_vcpufd)
+            .map_err(|error| TimeAbiError::new(code, format!("VP 0 is unavailable: {error}")))
     }
 }
 

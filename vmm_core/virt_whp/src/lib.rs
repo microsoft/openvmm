@@ -23,8 +23,6 @@ mod reftime;
 mod regs;
 mod synic;
 #[cfg(guest_arch = "x86_64")]
-mod time_abi;
-#[cfg(guest_arch = "x86_64")]
 mod tsc;
 mod vm_state;
 mod vp;
@@ -150,16 +148,12 @@ struct WhpPartitionInner {
     /// The CPU profile state, for a partition built with one.
     #[cfg(guest_arch = "x86_64")]
     cpu_profile: Option<cpu_profile::WhpCpuProfile>,
-    /// The NVX time ABI state, for a partition built with it in its raw-TSC
-    /// mode.
-    #[cfg(guest_arch = "x86_64")]
-    time_abi: Option<time_abi::WhpTimeAbi>,
-    /// Whether the partition was built with the time ABI in its
-    /// reference-time mode.
+    /// Whether the partition was built with the NVX time ABI, which keeps
+    /// time on the reference TSC page.
     #[cfg(guest_arch = "x86_64")]
     reference_time: bool,
     /// The partition unit's freeze of VTL0's time that holds, dated, which
-    /// anchors a capture in the reference-time mode.
+    /// anchors a time ABI capture.
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     freeze_date: virt::time_abi::reftime::FreezeDate,
@@ -207,12 +201,6 @@ struct VtlPartition {
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     cpu_profile: Option<cpu_profile::WhpCpuProfile>,
-
-    /// The NVX time ABI state this partition was configured with, until the
-    /// partition build moves it to [`WhpPartitionInner`].
-    #[cfg(guest_arch = "x86_64")]
-    #[inspect(skip)]
-    time_abi: Option<time_abi::WhpTimeAbi>,
 }
 
 impl VtlPartition {
@@ -714,11 +702,6 @@ impl virt::Partition for WhpPartition {
     }
 
     #[cfg(guest_arch = "x86_64")]
-    fn time_abi(&self) -> Option<&dyn virt::time_abi::TimeAbiBackend> {
-        self.inner.time_abi.as_ref().map(|_| &*self.inner as _)
-    }
-
-    #[cfg(guest_arch = "x86_64")]
     fn reference_time(&self) -> Option<&dyn virt::time_abi::reftime::ReferenceTimeBackend> {
         self.inner
             .reference_time
@@ -1080,14 +1063,6 @@ impl virt::Hypervisor for Whp {
 
         #[cfg(guest_arch = "x86_64")]
         match &config.time_abi {
-            Some(virt::time_abi::TimeAbiConfig::RawTsc { .. }) => {
-                time_abi::validate_partition(
-                    isolation,
-                    config.hv_config.is_some(),
-                    nested_virt,
-                    user_mode_apic,
-                )?;
-            }
             Some(virt::time_abi::TimeAbiConfig::ReferenceTime) => {
                 reftime::validate_partition(
                     isolation,
@@ -1306,11 +1281,10 @@ impl WhpPartitionInner {
         #[cfg(guest_arch = "x86_64")]
         let tsc_frequency = vtl0.whp.tsc_frequency().for_op("get tsc frequency")?;
         #[cfg(guest_arch = "x86_64")]
-        let (vtl0, cpu_profile, time_abi) = {
+        let (vtl0, cpu_profile) = {
             let mut vtl0 = vtl0;
             let cpu_profile = vtl0.cpu_profile.take();
-            let time_abi = vtl0.time_abi.take();
-            (vtl0, cpu_profile, time_abi)
+            (vtl0, cpu_profile)
         };
 
         // FUTURE: register cpuid results with the hypervisor, and register
@@ -1389,8 +1363,8 @@ impl WhpPartitionInner {
 
             match &cpu_profile {
                 // The effective CPUID governs leaves 0x15 and 0x16: the time
-                // ABI declares the TSC rate through its identity MSRs, so leaf
-                // 0x15 stays zero.
+                // ABI's guest reads the TSC rate from the hypervisor's
+                // frequency MSR, so leaf 0x15 stays zero.
                 Some(cpu_profile) => cpu_profile.partition_cpuid(cpuid)?,
                 None => {
                     let cpuid = tsc::add_frequency_leaves(cpuid, tsc_frequency, &vtl0)?;
@@ -1481,22 +1455,11 @@ impl WhpPartitionInner {
             guest_arch = "x86_64" => {{
                 let mut lookup =
                     |function, index| cpuid.result(function, index, &vtl0.cpuid(function, index));
-                let caps = if time_abi.is_some() {
-                    // The raw-TSC mode's identity must not make the partition
-                    // look like an hv1 or KVM-clock guest, so its capabilities
-                    // ignore the hypervisor range. A reference-time partition
-                    // is hv1.
-                    virt::x86::X86PartitionCapabilities::from_cpuid(
-                        proto_config.processor_topology,
-                        &mut virt::time_abi::identity::capabilities_cpuid(&mut lookup),
-                    )
-                } else {
-                    virt::x86::X86PartitionCapabilities::from_cpuid(
-                        proto_config.processor_topology,
-                        &mut lookup,
-                    )
-                };
-                let mut caps = caps.map_err(Error::Capabilities)?;
+                let mut caps = virt::x86::X86PartitionCapabilities::from_cpuid(
+                    proto_config.processor_topology,
+                    &mut lookup,
+                )
+                .map_err(Error::Capabilities)?;
                 caps.clock_frequencies = Some(virt::x86::ClockFrequencies {
                     tsc_hz: vtl0.whp.tsc_frequency().for_op("get tsc frequency")?,
                     apic_hz: match &vtl0.lapic {
@@ -1520,13 +1483,6 @@ impl WhpPartitionInner {
                 caps.xsaves_state_bv_broken = true;
                 caps.dr6_tsx_broken = true;
                 caps.nested_virt = nested_virt;
-                if time_abi.is_some() && caps.hv1 {
-                    return Err(virt::time_abi::TimeAbiError::new(
-                        virt::time_abi::TimeAbiCode::IdentityRouting,
-                        "the time ABI partition capabilities include hv1",
-                    )
-                    .into());
-                }
                 caps
             }}
             guest_arch = "aarch64" => {{
@@ -1585,8 +1541,6 @@ impl WhpPartitionInner {
             },
             #[cfg(guest_arch = "x86_64")]
             cpu_profile,
-            #[cfg(guest_arch = "x86_64")]
-            time_abi,
             #[cfg(guest_arch = "x86_64")]
             reference_time: matches!(
                 proto_config.time_abi,
@@ -1775,16 +1729,9 @@ impl VtlPartition {
             })
             .transpose()?;
         #[cfg(guest_arch = "x86_64")]
-        let time_abi = match &config.time_abi {
-            Some(virt::time_abi::TimeAbiConfig::RawTsc { msrs }) => Some(
-                time_abi::WhpTimeAbi::configure(msrs, &mut whp_config, &mut extended_exits)?,
-            ),
-            Some(virt::time_abi::TimeAbiConfig::ReferenceTime) => {
-                reftime::configure(&mut whp_config, &mut extended_exits)?;
-                None
-            }
-            None => None,
-        };
+        if reference_time {
+            reftime::configure(&mut whp_config, &mut extended_exits)?;
+        }
 
         #[cfg(guest_arch = "x86_64")]
         {
@@ -2123,8 +2070,6 @@ impl VtlPartition {
             native_cpuid_leaves,
             #[cfg(guest_arch = "x86_64")]
             cpu_profile,
-            #[cfg(guest_arch = "x86_64")]
-            time_abi,
         })
     }
 

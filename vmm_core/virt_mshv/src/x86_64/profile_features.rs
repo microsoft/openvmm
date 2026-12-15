@@ -62,7 +62,7 @@ pub(crate) fn host_features(mshv: &Mshv) -> Result<HvFeatures, TimeAbiError> {
                 TimeAbiCode::ProfileUnsupported,
                 format!(
                     "cannot read the host partition's {code:?}: {}",
-                    super::time_abi::error_chain(&KernelError::from(error))
+                    super::error_chain(&KernelError::from(error))
                 ),
             )
         })

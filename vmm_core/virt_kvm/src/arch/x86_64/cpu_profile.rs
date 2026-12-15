@@ -5,7 +5,7 @@
 //!
 //! Active only for partitions built with
 //! [`ProtoPartitionConfig::cpu_profile`](virt::ProtoPartitionConfig::cpu_profile),
-//! which have the time ABI too ([`super::time_abi`]). It programs the profile
+//! which have the time ABI too ([`super::reftime`]). It programs the profile
 //! with these KVM mechanisms:
 //!
 //! - **CPUID.** The partition's CPUID is the CPU profile's complete effective
@@ -71,7 +71,8 @@ pub(crate) const AMD_LEGACY_PMU_MSRS: RangeInclusive<u32> =
     x86defs::X86X_AMD_MSR_PERF_EVT_SEL0..=x86defs::X86X_AMD_MSR_PERF_CTR3;
 
 /// Returns the MSR filter ranges that a CPU profile of `vendor` adds to the
-/// time ABI's ([`identity_msr_filter`](super::time_abi::identity_msr_filter)):
+/// time ABI's
+/// ([`install_reference_time_msr_filter`](super::reftime::install_reference_time_msr_filter)):
 /// for AMD, AMD's configuration MSRs ([`AMD_CONFIG_MSRS`]), which KVM would
 /// otherwise serve itself (HWCR reading 0, and DE_CFG reading what the VMM
 /// last set), and its legacy performance counters ([`AMD_LEGACY_PMU_MSRS`]).
@@ -281,10 +282,8 @@ impl CpuProfileBackend for KvmPartitionInner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::time_abi::check_capabilities;
+    use hvdef::HV_X64_MSR_VP_INDEX as MSR_VP_INDEX;
     use virt::time_abi::identity::HYPERVISOR_CPUID_RANGE;
-    use virt::time_abi::identity::time_abi_cpuid;
-    use virt::time_abi::msr::MSR_VP_INDEX;
 
     fn kvm_entry(function: u32, index: Option<u32>, result: [u32; 4]) -> kvm::kvm_cpuid_entry2 {
         kvm::kvm_cpuid_entry2 {
@@ -435,7 +434,8 @@ mod tests {
             .into_iter()
             .filter(|leaf| !HYPERVISOR_CPUID_RANGE.contains(&leaf.function))
             .collect();
-        leaves.extend(time_abi_cpuid(vp_count, true).leaves().iter().copied());
+        leaves.extend(virt::cpu_profile::time_bits::time_bits_cpuid_leaves(true));
+        leaves.extend(virt::time_abi::reftime::hypervisor_cpuid_leaves(vp_count));
         CpuidLeafSet::new(leaves)
     }
 
@@ -451,40 +451,12 @@ mod tests {
         };
         assert_eq!(leaves(&cpuid), leaves(&time_abi));
         let mut lookup = |leaf, subleaf| cpuid.result(leaf, subleaf, &[0; 4]);
-        virt::time_abi::identity::check_identity(&mut lookup, 4).unwrap();
+        virt::time_abi::reftime::check_identity(&mut lookup, 4).unwrap();
         virt::cpu_profile::time_bits::check_time_bits(&mut lookup, true).unwrap();
         // No KVM signature at any base, and a leaf the table does not list
         // reads zero.
         assert_eq!(cpuid.result(0x4000_0100, 0, &[0; 4]), [0; 4]);
         assert_eq!(cpuid.result(0x8000_001f, 0, &[0; 4]), [0; 4]);
-    }
-
-    #[test]
-    fn capabilities_of_the_partition_cpuid_exclude_hv1() {
-        let topology = vm_topology::processor::TopologyBuilder::new_x86()
-            .build(2)
-            .unwrap();
-        let cpuid = partition_cpuid(&effective_like(2));
-        let mut lookup = |leaf, subleaf| {
-            let mut result = cpuid.result(leaf, subleaf, &[0; 4]);
-            if leaf == 1 {
-                // Match the topology's APIC mode and drop XSAVE, which the
-                // fake CPUID does not describe.
-                result[2] &= !((1 << 21) | (1 << 26) | (1 << 27));
-                if topology.apic_mode() != vm_topology::processor::x86::ApicMode::XApic {
-                    result[2] |= 1 << 21;
-                }
-            }
-            result
-        };
-        let caps = virt::PartitionCapabilities::from_cpuid(
-            &topology,
-            &mut virt::time_abi::identity::capabilities_cpuid(&mut lookup),
-        )
-        .unwrap();
-        check_capabilities(&caps).unwrap();
-        let unmasked = virt::PartitionCapabilities::from_cpuid(&topology, &mut lookup).unwrap();
-        assert!(check_capabilities(&unmasked).is_err());
     }
 
     #[test]
@@ -597,14 +569,12 @@ mod tests {
 #[cfg(test)]
 mod kvm_tests {
     use super::*;
+    use crate::arch::x86_64::reftime::install_reference_time_msr_filter;
     use crate::arch::x86_64::test_guest::GuestRam;
-    use super::super::time_abi::KvmTimeAbi;
-    use super::super::time_abi::install_identity_msr_filter;
+    use super::super::KvmReferenceTime;
     use kvm::Exit;
-    use std::sync::Arc;
     use test_with_tracing::test;
     use virt::cpu_profile::msr::MSR_AMD_DE_CFG;
-    use virt::time_abi::TimeAbiMsrs;
 
     fn partition(vp_count: u32) -> kvm::Partition {
         let kvm = kvm::Kvm::new().unwrap();
@@ -651,8 +621,8 @@ mod kvm_tests {
     fn access_msr(vendor: CpuVendor, msr: u32, value: u64) -> MsrAccess {
         kvm::init();
         let vm = partition(1);
-        install_identity_msr_filter(&vm, &profile_msr_filter(vendor)).unwrap();
-        let time_abi = KvmTimeAbi::new(&vm, &[0], Arc::new(TimeAbiMsrs::new())).unwrap();
+        install_reference_time_msr_filter(&vm, &profile_msr_filter(vendor)).unwrap();
+        let time_abi = KvmReferenceTime::new(&vm, &[0]).unwrap();
         let cpu_profile = KvmCpuProfile::new(SupportedCpuSurface::default(), None, vendor);
 
         let ram = GuestRam::new(&vm, 0x10000);

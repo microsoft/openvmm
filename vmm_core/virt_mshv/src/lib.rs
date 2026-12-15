@@ -428,16 +428,12 @@ struct MshvPartitionInner {
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     cpu_profile: Option<arch::cpu_profile::MshvCpuProfile>,
-    /// The NVX time ABI state, for a partition built with it in its raw-TSC
-    /// mode.
-    #[cfg(guest_arch = "x86_64")]
-    time_abi: Option<arch::time_abi::MshvTimeAbi>,
-    /// Whether the partition was built with the time ABI in its
-    /// reference-time mode.
+    /// Whether the partition was built with the NVX time ABI, which keeps
+    /// time on the reference TSC page.
     #[cfg(guest_arch = "x86_64")]
     reference_time: bool,
     /// The partition unit's freeze of partition time that holds, dated,
-    /// which anchors a capture in the reference-time mode.
+    /// which anchors a time ABI capture.
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     freeze_date: virt::time_abi::reftime::FreezeDate,
@@ -589,8 +585,6 @@ impl virt::ResetPartition for MshvPartition {
             reset_with_scrub,
             #[cfg(guest_arch = "x86_64")]
                 cpu_profile: _,
-            #[cfg(guest_arch = "x86_64")]
-                time_abi: _,
             #[cfg(guest_arch = "x86_64")]
                 reference_time: _,
             #[cfg(guest_arch = "x86_64")]

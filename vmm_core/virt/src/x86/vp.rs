@@ -2821,25 +2821,15 @@ state_trait! {
 
 impl VpSavedState {
     /// Removes the saved TSC, so restoring this state leaves the VP's TSC to
-    /// the NVX time ABI's synchronized TSC set.
+    /// the restart of the NVX time ABI's reference time.
     pub fn clear_tsc(&mut self) {
         self.tsc = None;
     }
 
-    /// Takes the LAPIC timer out of the saved APIC state, with the saved TSC
-    /// that dates its count, so restoring this state runs no timer until
-    /// [`Apic::restore_one_shot_timer`] sets it. Returns `None` if the state
-    /// holds no APIC state.
-    pub fn take_one_shot_timer(&mut self) -> Option<SavedOneShotTimer> {
-        let saved_tsc = self.tsc.as_ref().map(|tsc| tsc.value);
-        self.apic
-            .as_mut()
-            .map(|apic| apic.take_one_shot_timer(saved_tsc))
-    }
-
-    /// Takes the LAPIC timer out of the saved APIC state of a snapshot in the
-    /// time ABI's reference-time mode, which holds the timer as of the capture
-    /// anchor, so it is undated: [`Apic::restore_one_shot_timer`] counts it
+    /// Takes the LAPIC timer out of the saved APIC state of a time ABI
+    /// snapshot, which holds the timer as of the capture anchor, so it is
+    /// undated, and restoring this state runs no timer until
+    /// [`Apic::restore_one_shot_timer`] sets it: [`Apic::restore_one_shot_timer`] counts it
     /// down by nothing more than the time that has run since the restore
     /// anchor. Returns `None` if the state holds no APIC state.
     pub fn take_anchored_timer(&mut self) -> Option<SavedOneShotTimer> {
@@ -2850,8 +2840,7 @@ impl VpSavedState {
 
     /// Counts the LAPIC timer of the saved APIC state down to the capture
     /// anchor of `clock`, from the saved TSC, which dates its count, for a
-    /// capture in the time ABI's reference-time mode whose time ran through
-    /// the save, and returns the APIC state as of the anchor. Returns `None`
+    /// time ABI capture whose time ran through the save, and returns the APIC state as of the anchor. Returns `None`
     /// if the state holds no APIC state. Fails like
     /// [`Apic::count_down_to_anchor`], or with `E_REFTIME_SET` if the state
     /// holds no TSC to date the count.
@@ -4058,7 +4047,7 @@ mod tests {
     }
 
     #[test]
-    fn take_one_shot_timer_dates_the_count_with_the_saved_tsc() {
+    fn take_anchored_timer_leaves_the_count_undated() {
         let registers = ApicRegisters {
             lvt_timer: 0x40,
             timer_icr: 1_000,
@@ -4071,11 +4060,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            state.take_one_shot_timer(),
+            state.take_anchored_timer(),
             Some(SavedOneShotTimer {
                 initial_count: 1_000,
                 current_count: 400,
-                saved_tsc: Some(7),
+                saved_tsc: None,
             })
         );
         let apic = state.apic.as_ref().unwrap().registers();
@@ -4085,13 +4074,7 @@ mod tests {
         );
         // The TSC stays for the caller to clear.
         assert_eq!(state.tsc, Some(Tsc { value: 7 }));
-
-        let mut without_tsc = VpSavedState {
-            apic: Some(Apic::new(ApicBase::new(), registers, [0; 8])),
-            ..Default::default()
-        };
-        assert_eq!(without_tsc.take_one_shot_timer().unwrap().saved_tsc, None);
-        assert_eq!(VpSavedState::default().take_one_shot_timer(), None);
+        assert_eq!(VpSavedState::default().take_anchored_timer(), None);
     }
 
     // Distinct values, so that a mix-up of two registers shows.

@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! VP state for snapshot restore: LAPIC timer checks and advancement across
-//! snapshot downtime under the NVX time ABI, and the count-down of saved
-//! timers to the capture anchor of its reference-time mode.
+//! VP state for snapshot restore under the NVX time ABI: LAPIC timer checks
+//! and advancement from the restore anchor, and the count-down of saved
+//! timers to the capture anchor.
 
 use super::Apic;
 use super::ApicRegisters;
@@ -13,7 +13,7 @@ use crate::time_abi::rate;
 
 /// A one-shot LAPIC timer that a time ABI restore takes out of a VP's saved
 /// APIC state with [`Apic::take_one_shot_timer`], so that no backend runs it
-/// before the synchronized TSC set, and sets again after the set with
+/// before reference time restarts, and sets again after the restart with
 /// [`Apic::restore_one_shot_timer`].
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct SavedOneShotTimer {
@@ -29,10 +29,10 @@ pub struct SavedOneShotTimer {
 /// The clocks of a time ABI restore that restored one-shot LAPIC timers
 /// follow.
 ///
-/// In the reference-time mode, a restored timer holds its count at the
-/// capture anchor, and runs from the restore anchor: such a restore takes
-/// the timers out undated, so that they do not count past `capture_tsc`, and
-/// has no downtime.
+/// A restored timer holds its count at the capture anchor, and runs from the
+/// restore anchor: the restore takes the timers out undated, so that they do
+/// not count past `capture_tsc`, and has no downtime. A timer dated by a
+/// saved TSC after `capture_tsc`, or a downtime, counts down further.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct LapicRestoreClock {
     /// The guest TSC at the capture anchor, `T_c`.
@@ -41,20 +41,19 @@ pub struct LapicRestoreClock {
     /// that the capture read.
     pub declared_tsc_hz: u64,
     /// The guest TSC from which every VP's TSC runs once the restore resumed
-    /// it: the target of the synchronized TSC set, or, in the reference-time
-    /// mode, VP 0's TSC read right after reference time restarted.
+    /// it: VP 0's TSC read right after reference time restarted.
     pub restore_tsc: u64,
     /// The destination's native TSC rate `F_d`, in Hz, at which the TSC runs
     /// from `restore_tsc`.
     pub native_tsc_hz: u64,
-    /// The downtime `D`, in nanoseconds, or 0 in the reference-time mode.
+    /// The downtime `D`, in nanoseconds: 0 for a time ABI restore.
     pub downtime_ns: u64,
     /// The LAPIC timer rate `L`, in Hz.
     pub apic_hz: u64,
 }
 
-/// The clocks of a capture in the time ABI's reference-time mode whose VPs'
-/// time ran through the processors' save (KVM): the capture counts each saved
+/// The clocks of a time ABI capture whose VPs' time ran through the
+/// processors' save (KVM): the capture counts each saved
 /// one-shot LAPIC timer down to the capture anchor, so that the snapshot
 /// holds every timer as of the anchor.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -212,18 +211,18 @@ impl Apic {
     }
 
     /// Sets `timer`, which [`Self::take_one_shot_timer`] took from the saved
-    /// state of this APIC, again once the guest TSC runs from the target of
-    /// the synchronized TSC set, with the VP's TSC at `now_tsc`, and fails
-    /// like [`Self::check_one_shot_timer`].
+    /// state of this APIC, again once the guest TSC runs from
+    /// `clock.restore_tsc`, with the VP's TSC at `now_tsc`, and fails like
+    /// [`Self::check_one_shot_timer`].
     ///
     /// A counting timer gets the count that it had at the capture anchor: its
-    /// saved count plus the ticks of the saved TSC past `T_c`, at the declared
-    /// rate and at most its initial count, since the save read the count
-    /// after the anchor and the TSC after the count. That count advances by
-    /// the downtime as [`Self::advance_one_shot_timer`] does, and by the ticks
-    /// of the TSC past the target, at the native rate, so that the timer runs
-    /// with the guest TSC. A timer with no initial or current count keeps its
-    /// saved counts.
+    /// saved count plus the ticks of the saved TSC past `T_c`, if a saved TSC
+    /// dates it, at the declared rate and at most its initial count, since the
+    /// save read the count after the anchor and the TSC after the count. That
+    /// count advances by the downtime as [`Self::advance_one_shot_timer`]
+    /// does, and by the ticks of the TSC past `clock.restore_tsc`, at the
+    /// native rate, so that the timer runs with the guest TSC. A timer with no
+    /// initial or current count keeps its saved counts.
     pub fn restore_one_shot_timer(
         &mut self,
         timer: SavedOneShotTimer,

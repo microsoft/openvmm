@@ -71,8 +71,8 @@ pub struct X86PartitionCapabilities {
     /// The backend holds the reference TSC page's sequence number, which the
     /// hypervisor keeps, in the partition's saved state
     /// ([`vm::ReferenceTscSequence`]). `from_cpuid` leaves it clear: MSHV and
-    /// WHP set it for a partition in the time ABI's reference-time mode,
-    /// whose restore writes the sequence number back.
+    /// WHP set it for a time ABI partition, whose restore writes the sequence
+    /// number back.
     pub hv1_reference_tsc_sequence: bool,
     /// Backend-supplied, immutable guest clock rates, when both are known.
     /// Required only for unenlightened X64 UEFI boot.
@@ -1447,7 +1447,7 @@ pub(crate) mod tests {
             .x2apic(X2ApicState::Supported)
             .build(2)
             .unwrap();
-        let hypervisor = crate::time_abi::identity::hypervisor_cpuid_leaves(topology.vp_count());
+        let hypervisor = crate::time_abi::reftime::hypervisor_cpuid_leaves(topology.vp_count());
         cpu_profile::pinned_profiles()
             .iter()
             .map(|profile| {
@@ -1455,11 +1455,7 @@ pub(crate) mod tests {
                     crate::cpu_profile::cpuid::effective_cpuid(profile, &topology, &hypervisor)
                         .unwrap();
                 let mut lookup = |leaf, subleaf| effective.lookup(leaf, subleaf);
-                let caps = X86PartitionCapabilities::from_cpuid(
-                    &topology,
-                    &mut crate::time_abi::identity::capabilities_cpuid(&mut lookup),
-                )
-                .unwrap();
+                let caps = X86PartitionCapabilities::from_cpuid(&topology, &mut lookup).unwrap();
                 (profile.id(), caps)
             })
             .collect()

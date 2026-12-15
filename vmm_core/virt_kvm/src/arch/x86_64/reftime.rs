@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The time ABI's reference-time mode on KVM.
+//! The NVX time ABI on KVM, whose guest keeps time on the reference TSC page.
 //!
 //! Active only for partitions built with
 //! [`TimeAbiConfig::ReferenceTime`](virt::time_abi::TimeAbiConfig::ReferenceTime),
@@ -12,7 +12,7 @@
 //!
 //! - **Identity.** KVM's in-kernel Hyper-V emulation takes the Hyper-V
 //!   leaves from the CPUID that OpenVMM programs. `KVM_CAP_HYPERV_ENFORCE_CPUID`,
-//!   which the mode requires, makes every Hyper-V MSR and hypercall that the
+//!   which the time ABI requires, makes every Hyper-V MSR and hypercall that the
 //!   profile's privileges withhold raise #GP or fail, the reference counter
 //!   included. The CPUID has no KVM signature, and
 //!   `KVM_CAP_ENFORCE_PV_FEATURE_CPUID` makes KVM's paravirtual MSRs, the
@@ -24,10 +24,13 @@
 //!   and a guest without the reference counter stops, so preflight requires
 //!   `KVM_CLOCK_TSC_STABLE`.
 //! - **Hidden MSRs.** An MSR filter denies `IA32_TSC_ADJUST`,
-//!   `IA32_TSC_DEADLINE`, and the legacy P6 L2-cache MSRs, as in the raw-TSC
-//!   mode ([`super::time_abi`]), and the MSRs that the CPU profile pins, and
-//!   `KVM_MSR_EXIT_REASON_FILTER` delivers their accesses to OpenVMM, where
-//!   the hidden ones raise #GP. The filter leaves the Hyper-V range to KVM.
+//!   `IA32_TSC_DEADLINE`, and the legacy P6 L2-cache MSRs, and the MSRs that
+//!   the CPU profile pins, and `KVM_MSR_EXIT_REASON_FILTER` delivers their
+//!   accesses to OpenVMM, where the hidden ones raise #GP: with their CPUID
+//!   bits clear, KVM would still serve `IA32_TSC_ADJUST`, and would read
+//!   `IA32_TSC_DEADLINE` as 0 and ignore writes; KVM serves reads of
+//!   `MSR_IA32_BBL_CR_CTL3`, and OpenVMM stubs the other L2-cache MSRs for
+//!   the PCAT BIOS. The filter leaves the Hyper-V range to KVM.
 //! - **TSC writes.** The filter also denies guest writes of `IA32_TSC`,
 //!   which raise #GP in OpenVMM: KVM would move that VP's TSC, and with it
 //!   the time that the still valid page gives the guest. Reads stay with KVM.
@@ -42,12 +45,21 @@
 //!   the page. The page lies in guest RAM, which the snapshot holds, and KVM
 //!   increments the sequence number that it finds there when it rewrites the
 //!   page, so the partition's saved state does not hold it.
+//!
+//! **Restore and the saved per-VP TSC.** A time ABI restore omits every VP's
+//! saved TSC (core strips the `tsc` element before VP state restore), so no
+//! host-initiated `IA32_TSC` write reaches KVM's TSC synchronization
+//! heuristic. That heuristic treats a write within about a second of the TSC
+//! KVM expects as a synchronization attempt and keeps its own offset; Linux
+//! 6.6 applies it to the first write after vCPU creation too, which would
+//! discard the saved TSC of a snapshot taken within about a second of the
+//! guest's boot. Each vCPU instead keeps its creation-time offset until the
+//! restore writes the common offset, before any VP runs, on every kernel. KVM
+//! computes the LAPIC timer's TSC deadline when the LAPIC state is set, so the
+//! restore orchestrator sets the LAPIC state again after the common offset.
 
 use super::KvmPartitionInner;
-use super::time_abi::check_offset_readback;
-use super::time_abi::hidden_msr_filter;
-use super::time_abi::install_msr_filter;
-use super::time_abi::is_hidden_msr;
+use std::ops::RangeInclusive;
 use virt::VpIndex;
 use virt::time_abi::HostTimeSample;
 use virt::time_abi::TimeAbiCode;
@@ -64,22 +76,61 @@ use virt::time_abi::reftime::invalidate_error;
 use virt::time_abi::reftime::set_error;
 use virt::x86::MsrError;
 
-/// Returns a failure to build or check a reference-time partition
+/// `IA32_TSC_ADJUST`, which the time ABI hides.
+const MSR_IA32_TSC_ADJUST: u32 = 0x3b;
+
+/// `IA32_TSC_DEADLINE`, which the time ABI hides.
+const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
+
+/// The TSC MSRs that the time ABI hides; they raise #GP.
+const HIDDEN_TSC_MSRS: [u32; 2] = [MSR_IA32_TSC_ADJUST, MSR_IA32_TSC_DEADLINE];
+
+/// The legacy P6 L2-cache MSRs that the backend stubs for Windows booting
+/// from the PCAT BIOS (`MYSTERY_MSRS` in the parent module). No CPU profile
+/// pins them and a microVM never probes them, so they raise #GP on a time
+/// ABI partition, as on MSHV. KVM itself serves reads of `0x11e`
+/// (`MSR_IA32_BBL_CR_CTL3`), so the filter denies them all.
+const LEGACY_L2_CACHE_MSRS: [RangeInclusive<u32>; 4] =
+    [0x88..=0x8a, 0x116..=0x116, 0x118..=0x11b, 0x11e..=0x11e];
+
+/// Whether a guest access to `msr` raises #GP on a time ABI partition.
+fn is_hidden_msr(msr: u32) -> bool {
+    HIDDEN_TSC_MSRS.contains(&msr)
+        || LEGACY_L2_CACHE_MSRS
+            .iter()
+            .any(|range| range.contains(&msr))
+}
+
+/// Returns the MSR filter ranges that deny every guest access to the hidden
+/// TSC MSRs and the legacy L2-cache MSRs ([`is_hidden_msr`]), so they exit to
+/// OpenVMM.
+fn hidden_msr_filter() -> [kvm::MsrFilterRange; 6] {
+    let [l2_a, l2_b, l2_c, l2_d] = LEGACY_L2_CACHE_MSRS;
+    [
+        kvm::MsrFilterRange::deny(MSR_IA32_TSC_ADJUST..=MSR_IA32_TSC_ADJUST),
+        kvm::MsrFilterRange::deny(MSR_IA32_TSC_DEADLINE..=MSR_IA32_TSC_DEADLINE),
+        kvm::MsrFilterRange::deny(l2_a),
+        kvm::MsrFilterRange::deny(l2_b),
+        kvm::MsrFilterRange::deny(l2_c),
+        kvm::MsrFilterRange::deny(l2_d),
+    ]
+}
+
+/// Returns a failure to build or check a time ABI partition
 /// (`E_REFTIME_UNSUPPORTED`).
 fn unsupported(message: impl Into<String>) -> TimeAbiError {
     TimeAbiError::new(TimeAbiCode::ReftimeUnsupported, message)
 }
 
-/// Fails unless KVM can build a reference-time partition with `hv_config`:
-/// the mode needs the Hyper-V guest interface and
-/// `KVM_CAP_HYPERV_ENFORCE_CPUID`.
+/// Fails unless KVM can build a time ABI partition with `hv_config`, which
+/// needs the Hyper-V guest interface and `KVM_CAP_HYPERV_ENFORCE_CPUID`.
 pub(crate) fn validate_partition(
     kvm: &kvm::Kvm,
     hv_config: Option<&virt::HvConfig>,
 ) -> Result<(), TimeAbiError> {
     if hv_config.is_none() {
         return Err(unsupported(
-            "the reference-time mode requires the Hyper-V guest interface",
+            "the time ABI requires the Hyper-V guest interface",
         ));
     }
     if !kvm
@@ -95,8 +146,8 @@ pub(crate) fn validate_partition(
     Ok(())
 }
 
-/// Returns the MSR filter ranges of a reference-time partition: deny the
-/// hidden MSRs ([`hidden_msr_filter`]), guest writes of `IA32_TSC`, and
+/// Returns the MSR filter ranges of a time ABI partition: deny the hidden
+/// MSRs ([`hidden_msr_filter`]), guest writes of `IA32_TSC`, and
 /// `profile`, the ranges of the MSRs that the CPU profile pins
 /// ([`profile_msr_filter`](super::cpu_profile::profile_msr_filter)), so they
 /// exit to OpenVMM.
@@ -110,15 +161,32 @@ fn reference_time_msr_filter(profile: &[kvm::MsrFilterRange]) -> Vec<kvm::MsrFil
     ranges
 }
 
-/// Routes the MSRs of a reference-time partition to user space: user-space
-/// exits for unknown and filtered MSRs, and one MSR filter that denies the
+/// Routes the MSRs of a time ABI partition to user space: user-space exits
+/// for unknown and filtered MSRs, and one MSR filter that denies the
 /// [`reference_time_msr_filter`] ranges. Every other MSR, the Hyper-V range
 /// included, keeps its in-kernel handling.
 pub(crate) fn install_reference_time_msr_filter(
     vm: &kvm::Partition,
     profile: &[kvm::MsrFilterRange],
 ) -> Result<(), TimeAbiError> {
-    install_msr_filter(vm, &reference_time_msr_filter(profile), unsupported)
+    for (name, cap) in [
+        (
+            "KVM_CAP_X86_USER_SPACE_MSR",
+            kvm::KVM_CAP_X86_USER_SPACE_MSR,
+        ),
+        ("KVM_CAP_X86_MSR_FILTER", kvm::KVM_CAP_X86_MSR_FILTER),
+    ] {
+        if !vm.check_extension(cap).is_ok_and(|value| value > 0) {
+            return Err(unsupported(format!(
+                "KVM lacks {name} (Linux 5.10 or later)"
+            )));
+        }
+    }
+    vm.enable_msr_exits(kvm::KVM_MSR_EXIT_REASON_UNKNOWN | kvm::KVM_MSR_EXIT_REASON_FILTER)
+        .map_err(|err| unsupported(format!("cannot enable user-space MSR exits: {err:#}")))?;
+    vm.set_msr_filter(true, &reference_time_msr_filter(profile))
+        .map_err(|err| unsupported(format!("cannot install the MSR filter: {err:#}")))?;
+    Ok(())
 }
 
 /// Fails with `E_REFTIME_CLOCK_UNSTABLE` unless KVM's clock of `vm` is
@@ -157,8 +225,8 @@ fn check_clock_stable(vm: &kvm::Partition) -> Result<(), TimeAbiError> {
 pub(crate) struct KvmReferenceTime(());
 
 impl KvmReferenceTime {
-    /// Sets up the vCPUs of a new partition for the reference-time mode:
-    /// KVM's paravirtual MSRs raise #GP.
+    /// Sets up the vCPUs of a new time ABI partition: KVM's paravirtual MSRs
+    /// raise #GP.
     pub(crate) fn new(vm: &kvm::Partition, vcpus: &[u32]) -> Result<Self, TimeAbiError> {
         for &vcpu in vcpus {
             vm.vp(vcpu)
@@ -300,8 +368,7 @@ impl ReferenceTimeBackend for KvmPartitionInner {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        check_offset_readback(offset, &readback)
-            .map_err(|err| set_error(err.message))?;
+        check_offset_readback(offset, &readback)?;
 
         let clock_ns = from
             .reference_time
@@ -470,6 +537,23 @@ fn check_clock_flags(flags: u32, when: &str) -> Result<(), TimeAbiError> {
     Ok(())
 }
 
+/// Checks the read-back of the common TSC offset of a restore: every vCPU's
+/// offset must be `offset` (`E_REFTIME_SET`).
+fn check_offset_readback(offset: u64, readback: &[(VpIndex, u64)]) -> Result<(), TimeAbiError> {
+    let mismatched: Vec<_> = readback
+        .iter()
+        .filter(|(_, value)| *value != offset)
+        .map(|(vp, value)| format!("VP {}: {value:#x}", vp.index()))
+        .collect();
+    if !mismatched.is_empty() {
+        return Err(set_error(format!(
+            "KVM_VCPU_TSC_OFFSET read back differs from the common offset {offset:#x}: {}",
+            mismatched.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// Reads `vp`'s TSC, which KVM computes for the instant of the read
 /// (`E_REFTIME_SET`).
 fn guest_tsc(vp: &kvm::Processor<'_>) -> Result<u64, TimeAbiError> {
@@ -498,17 +582,40 @@ mod tests {
     use cpu_profile::CpuVendor;
     use test_with_tracing::test;
 
-    /// The MSRs that a reference-time partition hides.
+    /// The MSRs that a time ABI partition hides.
     const HIDDEN_MSRS: [u32; 11] = [
         0x3b, 0x6e0, 0x88, 0x89, 0x8a, 0x116, 0x118, 0x119, 0x11a, 0x11b, 0x11e,
     ];
 
     /// Maps an MSR exit result to `Some(Ok(value))`, `Some(Err(()))` for #GP,
-    /// or `None` when the reference-time mode does not handle the MSR.
+    /// or `None` when the time ABI does not handle the MSR.
     fn outcome<T>(result: Option<Result<T, MsrError>>) -> Option<Result<T, ()>> {
         result.map(|result| {
             result.map_err(|err| assert!(matches!(err, MsrError::InvalidAccess), "{err:?}"))
         })
+    }
+
+    #[test]
+    fn legacy_l2_cache_msrs_are_the_legacy_stubs() {
+        let hidden: Vec<u32> = LEGACY_L2_CACHE_MSRS.into_iter().flatten().collect();
+        assert_eq!(hidden, super::super::MYSTERY_MSRS);
+    }
+
+    #[test]
+    fn offset_readback_requires_every_vp() {
+        let vps = |values: &[u64]| -> Vec<(VpIndex, u64)> {
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, &value)| (VpIndex::new(index as u32), value))
+                .collect()
+        };
+        check_offset_readback(7, &vps(&[7, 7, 7, 7])).unwrap();
+        check_offset_readback(7, &[]).unwrap();
+        let error = check_offset_readback(7, &vps(&[7, 8, 7, 9])).unwrap_err();
+        assert_eq!(error.code, TimeAbiCode::ReftimeSet);
+        assert!(error.message.contains("VP 1: 0x8"), "{}", error.message);
+        assert!(error.message.contains("VP 3: 0x9"), "{}", error.message);
     }
 
     #[test]

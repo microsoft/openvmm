@@ -33,7 +33,7 @@ impl From<&CpuidLeaf> for CpuidResult {
 /// topology leaf's terminating subleaf, the APIC mode, and `hypervisor`, the
 /// hypervisor leaves of the partition's time contract, such as the time ABI's
 /// identity and explicit zero leaves
-/// ([`hypervisor_cpuid_leaves`](crate::time_abi::identity::hypervisor_cpuid_leaves)).
+/// ([`hypervisor_cpuid_leaves`](crate::time_abi::reftime::hypervisor_cpuid_leaves)).
 /// Fails with `E_CPU_SURFACE` if they do not complete the profile exactly.
 pub fn effective_cpuid(
     profile: &CpuProfile,
@@ -90,7 +90,7 @@ pub fn backend_cpuid(effective: &EffectiveCpuid) -> CpuidLeafSet {
 mod tests {
     use super::*;
     use crate::cpu_profile::time_bits;
-    use crate::time_abi::identity;
+    use crate::time_abi::reftime;
     use cpu_profile::CpuVendor;
     use test_with_tracing::test;
     use vm_topology::processor::TopologyBuilder;
@@ -114,7 +114,7 @@ mod tests {
         effective_cpuid(
             profile,
             topology,
-            &identity::hypervisor_cpuid_leaves(topology.vp_count()),
+            &reftime::hypervisor_cpuid_leaves(topology.vp_count()),
         )
     }
 
@@ -134,7 +134,7 @@ mod tests {
                         true,
                     )
                     .unwrap_or_else(|error| panic!("{}: {error}", profile.id()));
-                    identity::check_identity(
+                    reftime::check_identity(
                         &mut |leaf, subleaf| effective.lookup(leaf, subleaf),
                         vp_count,
                     )

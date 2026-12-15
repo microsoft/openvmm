@@ -3,67 +3,34 @@
 
 //! The NVX time ABI.
 //!
-//! The guest-visible time contract of the microVM: a minimal Hyper-V
-//! frequency identity, the identity MSRs, the TSC rate policy, downtime
-//! selection, the time samples that pair host UTC with the guest TSC and
-//! publish the host's clock correction, and the backend primitives that
-//! snapshot restore needs. A host, backend, or snapshot that cannot meet the
-//! contract fails with a stable [`TimeAbiCode`], and nothing falls back to
-//! another behavior.
-//!
-//! The time ABI has two modes ([`TimeAbiConfig`]): the raw-TSC mode, in which
-//! the guest's only clock is the raw invariant TSC, and the reference-time
-//! mode ([`reftime`]), in which it is the hypervisor's Hyper-V reference TSC
-//! page.
+//! The guest-visible time contract of the microVM: the guest keeps time on
+//! the hypervisor's Hyper-V reference TSC page, under the partition profile
+//! of [`reftime`], with a minimal Hyper-V identity. The contract also covers
+//! the LAPIC rate rule, downtime selection, the time samples that pair host
+//! UTC with reference time and publish the host's clock correction, and the
+//! backend primitives that snapshot capture and restore need. A host,
+//! backend, or snapshot that cannot meet the contract fails with a stable
+//! [`TimeAbiCode`], and nothing falls back to another behavior.
 
-#[cfg(guest_arch = "x86_64")]
-pub mod backend;
 pub mod downtime;
 pub mod host;
 #[cfg(guest_arch = "x86_64")]
 pub mod identity;
 #[cfg(guest_arch = "x86_64")]
-pub mod msr;
-#[cfg(guest_arch = "x86_64")]
 pub mod publish;
 pub mod rate;
 #[cfg(guest_arch = "x86_64")]
 pub mod reftime;
-pub mod tsc;
 
-#[cfg(guest_arch = "x86_64")]
-pub use backend::BackendPreflight;
-#[cfg(guest_arch = "x86_64")]
-pub use backend::IdentityMsrRoute;
-#[cfg(guest_arch = "x86_64")]
-pub use backend::MAX_ANCHOR_PAIRING_NS;
-#[cfg(guest_arch = "x86_64")]
-pub use backend::NegotiatedRates;
-#[cfg(guest_arch = "x86_64")]
-pub use backend::TimeAbiBackend;
-#[cfg(guest_arch = "x86_64")]
-pub use backend::TscAnchor;
-#[cfg(guest_arch = "x86_64")]
-pub use backend::TscSetReport;
-#[cfg(guest_arch = "x86_64")]
-pub use backend::TscSyncMethod;
-#[cfg(guest_arch = "x86_64")]
-pub use backend::negotiate_rates;
-#[cfg(guest_arch = "x86_64")]
-pub use backend::tsc_restart;
 pub use downtime::CaptureTimeRecord;
 pub use downtime::Downtime;
 pub use downtime::DowntimeSource;
 pub use host::HostClockKind;
 pub use host::HostIdentity;
 pub use host::HostTimeSample;
-#[cfg(guest_arch = "x86_64")]
-pub use msr::TimeAbiMsrs;
-pub use rate::RateCheck;
 
 use mesh_protobuf::Protobuf;
 use std::fmt;
-use std::time::Duration;
 
 /// The time ABI version this OpenVMM implements.
 pub const TIME_ABI_VERSION: u32 = 1;
@@ -84,7 +51,7 @@ macro_rules! time_abi_codes {
             pub const ALL: &[TimeAbiCode] = &[$(TimeAbiCode::$variant,)*];
 
             /// Returns the stable name of the code, for example
-            /// `E_TSC_RATE_TOLERANCE`.
+            /// `E_LAPIC_RATE_MISMATCH`.
             pub const fn as_str(self) -> &'static str {
                 match self {
                     $(TimeAbiCode::$variant => $name,)*
@@ -123,36 +90,15 @@ time_abi_codes! {
     /// The hypervisor presents a non-zero CPUID entry outside the profile's
     /// tables, which would expose a host feature in a reserved entry.
     CpuUnlisted => "E_CPU_UNLISTED",
-    /// The backend cannot deliver the identity CPUID or MSRs.
+    /// The backend cannot deliver the CPUID results or MSRs of the identity
+    /// or the CPU profile.
     IdentityRouting => "E_IDENTITY_ROUTING",
-    /// The backend lacks the synchronized TSC set.
-    TscSyncUnsupported => "E_TSC_SYNC_UNSUPPORTED",
-    /// The guest TSC would be scaled.
-    TscScalingActive => "E_TSC_SCALING_ACTIVE",
-    /// The backend cannot report its native TSC rate.
-    TscRateUnavailable => "E_TSC_RATE_UNAVAILABLE",
-    /// A TSC rate is outside the plausible range.
-    TscRateImplausible => "E_TSC_RATE_IMPLAUSIBLE",
-    /// The destination TSC rate is outside the tolerance.
-    TscRateTolerance => "E_TSC_RATE_TOLERANCE",
     /// The backend cannot report its LAPIC timer rate.
     LapicRateUnavailable => "E_LAPIC_RATE_UNAVAILABLE",
     /// The LAPIC timer rate is not the backend constant or the saved rate.
     LapicRateMismatch => "E_LAPIC_RATE_MISMATCH",
     /// The host identity, boot identity, or clocks are unavailable.
     HostIdentity => "E_HOST_IDENTITY",
-    /// The downtime is negative.
-    DowntimeNegative => "E_DOWNTIME_NEGATIVE",
-    /// The downtime exceeds the maximum.
-    DowntimeExcessive => "E_DOWNTIME_EXCESSIVE",
-    /// The capture anchor is unavailable or not paired closely enough.
-    TscAnchor => "E_TSC_ANCHOR",
-    /// The restore TSC target exceeds 64 bits.
-    TscTargetOverflow => "E_TSC_TARGET_OVERFLOW",
-    /// A VP does not hold the synchronized TSC value.
-    TscSyncReadback => "E_TSC_SYNC_READBACK",
-    /// A VP was instantiated after the synchronized TSC set.
-    VpLateCreation => "E_VP_LATE_CREATION",
     /// A periodic LAPIC timer is armed.
     LapicPeriodic => "E_LAPIC_PERIODIC",
     /// TSC-deadline LAPIC timer mode or state is present.
@@ -223,36 +169,6 @@ impl From<cpu_profile::ProfileError> for TimeAbiError {
     }
 }
 
-/// The rates the guest reads from MSRs `0x40000022` and `0x40000023`.
-///
-/// They are declared once per VM process: a cold boot declares the native TSC
-/// rate and a restore declares the snapshot's rates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Protobuf)]
-#[mesh(package = "virt.time_abi")]
-pub struct DeclaredRates {
-    /// The declared TSC rate `F`, in Hz.
-    #[mesh(1)]
-    pub tsc_hz: u64,
-    /// The LAPIC timer rate `L`, in Hz.
-    #[mesh(2)]
-    pub apic_hz: u64,
-}
-
-impl DeclaredRates {
-    /// Returns validated rates: a plausible TSC rate and a LAPIC rate that is
-    /// one of the backend constants.
-    pub fn new(tsc_hz: u64, apic_hz: u64) -> Result<Self, TimeAbiError> {
-        rate::check_plausible_tsc_hz(tsc_hz)?;
-        if apic_hz != rate::LAPIC_HZ_KVM && apic_hz != rate::LAPIC_HZ_HYPERV {
-            return Err(TimeAbiError::new(
-                TimeAbiCode::LapicRateMismatch,
-                format!("LAPIC timer rate {apic_hz} Hz is not a backend constant"),
-            ));
-        }
-        Ok(Self { tsc_hz, apic_hz })
-    }
-}
-
 /// Test hooks selected with the hidden `--x-time-abi-test-hook` option.
 ///
 /// Every active hook is logged and sets the `TEST_HOOKS` flag in the restore
@@ -266,7 +182,8 @@ pub struct TimeAbiTestHooks {
     /// Treat the destination boot identity as different.
     #[mesh(2)]
     pub boot_id_mismatch: bool,
-    /// Perturb the measured destination TSC rate by this many ppm.
+    /// At a restore, run the guest TSC this many ppm off the destination's
+    /// rate, which only a KVM backend that can scale the TSC can do.
     #[mesh(3)]
     pub dest_rate_offset_ppm: i32,
     /// Add this many seconds to the measured downtime.
@@ -288,8 +205,8 @@ pub struct TimeAbiTestHooks {
     /// the VM process's first time sample on, with the correction to match.
     #[mesh(8)]
     pub host_rate_offset_ppm: i32,
-    /// At a restore in the reference-time mode, invalidate the reference TSC
-    /// page as reference time restarts, so that the restored guest's next
+    /// At a restore, invalidate the reference TSC page as reference time
+    /// restarts, so that the restored guest's next
     /// clock read finds it invalid for good: MSHV and WHP invalidate the page
     /// when VP 0's TSC is written while partition time runs, and KVM stops
     /// maintaining the page, whose sequence number in guest RAM becomes 0, as
@@ -483,29 +400,13 @@ pub fn check_command_line_clock_tokens(cmdline: &str) -> Result<(), TimeAbiError
 ///
 /// A partition has it exactly when it has a
 /// [`CpuProfileConfig`](crate::cpu_profile::CpuProfileConfig), whose
-/// effective CPUID carries the mode's identity leaves.
+/// effective CPUID carries the time ABI's identity leaves.
 #[cfg(guest_arch = "x86_64")]
 #[derive(Debug, Clone)]
 pub enum TimeAbiConfig {
-    /// The raw-TSC mode: the guest's clock is the raw invariant TSC, behind
-    /// an identity that OpenVMM serves itself
-    /// ([`identity::hypervisor_cpuid_leaves`]).
-    ///
-    /// The partition has no
-    /// [`hv_config`](crate::ProtoPartitionConfig::hv_config). A backend that
-    /// receives it must remove every hypervisor-range leaf of its own, route
-    /// the identity MSR range to `msrs`, derive its partition capabilities
-    /// through [`identity::capabilities_cpuid`], and implement
-    /// [`TimeAbiBackend`].
-    RawTsc {
-        /// The identity MSR handler, shared with the worker's `time-abi`
-        /// state unit.
-        msrs: std::sync::Arc<TimeAbiMsrs>,
-    },
-    /// The reference-time mode: the guest's clock is the hypervisor's
-    /// reference TSC page, under the profile of [`reftime`], whose identity
-    /// leaves ([`reftime::hypervisor_cpuid_leaves`]) the effective CPUID
-    /// carries.
+    /// The guest's clock is the hypervisor's reference TSC page, under the
+    /// profile of [`reftime`], whose identity leaves
+    /// ([`reftime::hypervisor_cpuid_leaves`]) the effective CPUID carries.
     ///
     /// The partition has an
     /// [`hv_config`](crate::ProtoPartitionConfig::hv_config). A backend that
@@ -516,18 +417,6 @@ pub enum TimeAbiConfig {
     /// true, and implement [`reftime::ReferenceTimeBackend`]. A backend
     /// that cannot fails with `E_REFTIME_UNSUPPORTED`.
     ReferenceTime,
-}
-
-/// Returns the microseconds from `start` to `end`, two readings of the
-/// [`Instant::elapsed`](std::time::Instant::elapsed) of one instant, `end`
-/// read last, which a time ABI operation logs as the length of one of its
-/// phases.
-///
-/// A faulty host can step its monotonic clock back between the readings, far
-/// enough that `end` is the smaller one: the phase then lasts 0, rather than
-/// panic and abort the operation over its log.
-pub fn phase_us(start: Duration, end: Duration) -> u64 {
-    end.saturating_sub(start).as_micros() as u64
 }
 
 #[cfg(test)]
@@ -561,20 +450,9 @@ mod tests {
                 "E_CPU_SURFACE",
                 "E_CPU_UNLISTED",
                 "E_IDENTITY_ROUTING",
-                "E_TSC_SYNC_UNSUPPORTED",
-                "E_TSC_SCALING_ACTIVE",
-                "E_TSC_RATE_UNAVAILABLE",
-                "E_TSC_RATE_IMPLAUSIBLE",
-                "E_TSC_RATE_TOLERANCE",
                 "E_LAPIC_RATE_UNAVAILABLE",
                 "E_LAPIC_RATE_MISMATCH",
                 "E_HOST_IDENTITY",
-                "E_DOWNTIME_NEGATIVE",
-                "E_DOWNTIME_EXCESSIVE",
-                "E_TSC_ANCHOR",
-                "E_TSC_TARGET_OVERFLOW",
-                "E_TSC_SYNC_READBACK",
-                "E_VP_LATE_CREATION",
                 "E_LAPIC_PERIODIC",
                 "E_LAPIC_TSC_DEADLINE",
                 "E_PIT_ACTIVE",
@@ -600,39 +478,10 @@ mod tests {
 
     #[test]
     fn error_display_leads_with_the_code() {
-        let error = TimeAbiError::new(TimeAbiCode::TscRateTolerance, "rate too far");
-        assert_eq!(error.to_string(), "[E_TSC_RATE_TOLERANCE] rate too far");
+        let error = TimeAbiError::new(TimeAbiCode::LapicRateMismatch, "rate differs");
+        assert_eq!(error.to_string(), "[E_LAPIC_RATE_MISMATCH] rate differs");
         let wrapped = anyhow::Error::new(error).context("restore failed");
-        assert!(format!("{wrapped:#}").contains("[E_TSC_RATE_TOLERANCE] rate too far"));
-    }
-
-    #[test]
-    fn a_phase_lasts_zero_when_the_host_clock_steps_back_past_its_start() {
-        let start = Duration::from_micros(1_500);
-        assert_eq!(phase_us(start, Duration::from_micros(4_000)), 2_500);
-        // The host's monotonic clock stepped back during the phase: to before
-        // the operation started, which `elapsed` reads as 0, or to before the
-        // phase started.
-        assert_eq!(phase_us(start, Duration::ZERO), 0);
-        assert_eq!(phase_us(start, Duration::from_micros(1_000)), 0);
-    }
-
-    #[test]
-    fn declared_rates_are_validated() {
-        DeclaredRates::new(2_000_000_000, rate::LAPIC_HZ_KVM).unwrap();
-        DeclaredRates::new(2_000_000_000, rate::LAPIC_HZ_HYPERV).unwrap();
-        assert_eq!(
-            DeclaredRates::new(2_000_000_000, 100_000_000)
-                .unwrap_err()
-                .code,
-            TimeAbiCode::LapicRateMismatch
-        );
-        assert_eq!(
-            DeclaredRates::new(100, rate::LAPIC_HZ_KVM)
-                .unwrap_err()
-                .code,
-            TimeAbiCode::TscRateImplausible
-        );
+        assert!(format!("{wrapped:#}").contains("[E_LAPIC_RATE_MISMATCH] rate differs"));
     }
 
     #[test]

@@ -72,8 +72,13 @@ pub fn validate_time_contract(contract: &SnapshotTimeContract) -> Result<(), Tim
             "TSC tolerance {tsc_tolerance_ppm} ppm is not 0"
         )));
     }
-    rate::check_plausible_tsc_hz(*tsc_frequency_hz)
-        .map_err(|err| manifest_error(format!("snapshot {}", err.message)))?;
+    if !(rate::MIN_TSC_HZ..=rate::MAX_TSC_HZ).contains(tsc_frequency_hz) {
+        return Err(manifest_error(format!(
+            "snapshot TSC rate {tsc_frequency_hz} Hz is outside {} to {} Hz",
+            rate::MIN_TSC_HZ,
+            rate::MAX_TSC_HZ
+        )));
+    }
     if ![rate::LAPIC_HZ_KVM, rate::LAPIC_HZ_HYPERV].contains(apic_frequency_hz) {
         return Err(manifest_error(format!(
             "LAPIC rate {apic_frequency_hz} Hz is not a backend constant"
@@ -399,7 +404,15 @@ pub(super) mod tests {
     #[test]
     fn time_contract_rules() {
         validate_time_contract(&test_time_contract()).unwrap();
-        let mutations: [(fn(&mut SnapshotTimeContract), TimeAbiCode); 11] = [
+        // The plausible TSC rates include their bounds.
+        for tsc_frequency_hz in [rate::MIN_TSC_HZ, rate::MAX_TSC_HZ] {
+            validate_time_contract(&SnapshotTimeContract {
+                tsc_frequency_hz,
+                ..test_time_contract()
+            })
+            .unwrap();
+        }
+        let mutations: [(fn(&mut SnapshotTimeContract), TimeAbiCode); 13] = [
             // A snapshot of any other time ABI version must be recaptured.
             (|c| c.time_abi_version = 0, TimeAbiCode::ManifestTime),
             (|c| c.time_abi_version = 2, TimeAbiCode::ManifestTime),
@@ -412,6 +425,14 @@ pub(super) mod tests {
                 TimeAbiCode::ManifestTime,
             ),
             (|c| c.tsc_frequency_hz = 100, TimeAbiCode::ManifestTime),
+            (
+                |c| c.tsc_frequency_hz = rate::MIN_TSC_HZ - 1,
+                TimeAbiCode::ManifestTime,
+            ),
+            (
+                |c| c.tsc_frequency_hz = rate::MAX_TSC_HZ + 1,
+                TimeAbiCode::ManifestTime,
+            ),
             (
                 |c| c.apic_frequency_hz = 100_000_000,
                 TimeAbiCode::ManifestTime,
@@ -663,14 +684,13 @@ pub(super) mod tests {
             monotonic_ns: now.monotonic_ns - 10_000_000_000,
         };
         assert_eq!(restore(&earlier, &TimeAbiTestHooks::default()), 0);
+        // 365 days, which the time ABI once bounded a downtime by.
+        let year_s = 31_536_000;
         let long = TimeAbiTestHooks {
-            downtime_add_s: virt::time_abi::downtime::MAX_DOWNTIME_NS / 1_000_000_000,
+            downtime_add_s: year_s,
             ..Default::default()
         };
-        assert_eq!(
-            restore(&now, &long),
-            virt::time_abi::downtime::MAX_DOWNTIME_NS + 5_000_000_000
-        );
+        assert_eq!(restore(&now, &long), (year_s + 5) * 1_000_000_000);
     }
 
     #[test]

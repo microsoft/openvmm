@@ -694,7 +694,7 @@ mod tests {
             Some("E_CPU_GENERATION"),
             Some("E_CPU_SURFACE"),
             Some("E_PROFILE_HOST_UNKNOWN"),
-            Some("E_TSC_SYNC_UNSUPPORTED"),
+            Some("E_REFTIME_UNSUPPORTED"),
         ] {
             assert!(!falls_back_to_host_profile(code, Some(&GENOA)), "{code:?}");
         }

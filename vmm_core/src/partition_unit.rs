@@ -16,9 +16,6 @@ pub use vp_set::RunnerCanceller;
 pub use vp_set::VpRunner;
 pub use vp_set::block_on_vp;
 
-#[cfg(guest_arch = "x86_64")]
-pub use snapshot::TimeAbiRestore;
-
 use self::vp_set::RegisterSetError;
 #[cfg(feature = "dump")]
 use anyhow::Context as _;
@@ -104,11 +101,11 @@ struct PartitionUnitRunner {
     req_recv: Receiver<PartitionRequest>,
     topology: ProcessorTopology,
     initial_regs: Option<Arc<InitialRegs>>,
-    /// How restores restore the VPs' saved state for the NVX time ABI, if
-    /// they do: dropping the VPs' saved TSC values and taking their LAPIC
-    /// timers out of the restored state.
+    /// Whether restores restore the VPs' saved state for the NVX time ABI on
+    /// a backend whose time runs (KVM): dropping the VPs' saved TSC values
+    /// and taking their LAPIC timers out of the restored state.
     #[cfg(guest_arch = "x86_64")]
-    time_abi_restore: Option<TimeAbiRestore>,
+    time_abi_restore: bool,
     /// The LAPIC timers that the last time ABI restore took out of the VPs'
     /// restored state, which the LAPIC advance sets again.
     #[cfg(guest_arch = "x86_64")]
@@ -260,7 +257,7 @@ impl PartitionUnit {
             topology: params.processor_topology.clone(),
             initial_regs: None,
             #[cfg(guest_arch = "x86_64")]
-            time_abi_restore: None,
+            time_abi_restore: false,
             #[cfg(guest_arch = "x86_64")]
             restored_timers: Vec::new(),
             #[cfg(feature = "gdb")]
@@ -778,8 +775,8 @@ mod save_restore {
                 .map(|state::Vp { vp_index, data }| {
                     let vp_index = VpIndex::new(vp_index);
                     #[cfg(guest_arch = "x86_64")]
-                    let data = if let Some(mode) = self.time_abi_restore {
-                        let (data, timer) = super::snapshot::for_time_abi_restore(data, mode)?;
+                    let data = if self.time_abi_restore {
+                        let (data, timer) = super::snapshot::for_time_abi_restore(data)?;
                         restored_timers.extend(timer.map(|timer| (vp_index, timer)));
                         data
                     } else {
@@ -911,7 +908,7 @@ mod save_restore {
                 topology: test_topology(),
                 initial_regs: None,
                 #[cfg(guest_arch = "x86_64")]
-                time_abi_restore: None,
+                time_abi_restore: false,
                 #[cfg(guest_arch = "x86_64")]
                 restored_timers: Vec::new(),
                 #[cfg(feature = "gdb")]

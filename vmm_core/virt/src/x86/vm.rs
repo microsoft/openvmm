@@ -255,8 +255,8 @@ mod tests {
             }
         }
 
-        /// A partition of the time ABI's reference-time mode, whose saved
-        /// state holds the page's sequence number.
+        /// A time ABI partition, whose saved state holds the page's sequence
+        /// number.
         fn reference_time() -> Self {
             let mut vm = Self::new(true, true, true);
             vm.caps.hv1_reference_tsc_sequence = true;
@@ -390,8 +390,8 @@ mod tests {
         );
     }
 
-    // Test: Save a partition of the time ABI's reference-time mode, then
-    //       restore its state into a new one, whose setting of reference time
+    // Test: Save a time ABI partition, then restore its state into a new
+    //       one, whose setting of reference time
     //       updates the reference TSC page, as a hypervisor's does.
     // Expected: The saved state holds the page's sequence number, which the
     //       restore writes back before it sets reference time, so the update

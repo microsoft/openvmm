@@ -1551,7 +1551,6 @@ mod kvm_tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use test_with_tracing::test;
-    use virt::time_abi::tsc::HostTscBracket;
     use virt::x86::vp::Apic;
     use virt::x86::vp::ApicRegisters;
     use virt::x86::vp::LapicRestoreClock;
@@ -1726,9 +1725,10 @@ mod kvm_tests {
         }
     }
 
-    /// Restores `capture` into the VP as a time ABI restore does, after a
-    /// downtime of `downtime_ns`, with `before_anchor` between the processor
-    /// restore and the restore anchor.
+    /// Restores `capture` into the VP after a downtime of `downtime_ns`, as
+    /// [`LapicRestoreClock`] describes, with `before_anchor` between the
+    /// processor restore and the restore anchor, where the VP's TSC resumes
+    /// from the capture anchor's, advanced by the downtime.
     fn restore(vp: &Processor<'_>, capture: &Capture, downtime_ns: u64, before_anchor: Duration) {
         let tsc_hz = vp.tsc_frequency().unwrap().unwrap();
         // The processor restore, which takes the timer out of the saved state.
@@ -1736,11 +1736,11 @@ mod kvm_tests {
         let timer = restored.take_one_shot_timer(Some(capture.saved_tsc));
         vp.set_lapic(&kvm_lapic_page(restored.registers())).unwrap();
         std::thread::sleep(before_anchor);
-        // The synchronized TSC set, at the restore anchor.
-        let restore_tsc =
-            virt::time_abi::downtime::tsc_target(capture.capture_tsc, downtime_ns, tsc_hz).unwrap();
-        let (bracket, ()) = HostTscBracket::around(|| ());
-        vp.set_tsc_offset(restore_tsc.wrapping_sub(bracket.end))
+        // The restore anchor.
+        let downtime_cycles =
+            u128::from(downtime_ns) * u128::from(tsc_hz) / u128::from(1_000_000_000_u64);
+        let restore_tsc = capture.capture_tsc + u64::try_from(downtime_cycles).unwrap();
+        vp.set_tsc_offset(restore_tsc.wrapping_sub(safe_intrinsics::rdtsc()))
             .unwrap();
         // The LAPIC advance.
         let mut apic = get_apic(vp);

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The time ABI's reference-time mode on WHP.
+//! The NVX time ABI on WHP, whose guest keeps time on the reference TSC page.
 //!
 //! Active only for partitions built with
 //! [`TimeAbiConfig::ReferenceTime`](virt::time_abi::TimeAbiConfig::ReferenceTime),
@@ -25,8 +25,8 @@
 //! - **MSRs.** `UnhandledMsrs` exits deliver every access to an MSR that WHP
 //!   does not implement for the partition. The MSRs that the time ABI hides,
 //!   and every MSR from `0x40000000` to `0x400001ff` that reaches OpenVMM so,
-//!   raise #GP ([`serve_msr`]), and the MSRs that the CPU profile pins are
-//!   served as in the raw-TSC mode ([`crate::time_abi`]).
+//!   raise #GP ([`serve_msr`]), and OpenVMM serves the MSRs that the CPU
+//!   profile pins ([`crate::cpu_profile::serve_msr`]).
 //! - **TSC writes.** `TscMsrWrite` exits deliver guest writes of `IA32_TSC`,
 //!   which raise #GP ([`serve_msr`]): the hypervisor would apply the write
 //!   and invalidate the page for good. The hypervisor keeps serving reads.
@@ -46,22 +46,19 @@
 
 use crate::Hv1State;
 use crate::WhpPartitionInner;
+use crate::WhpProcessor;
+use crate::WhpResultExt;
 use crate::cpu_profile::NativeCpuid;
 use crate::cpu_profile::VpCpuid;
 use crate::cpu_profile::check_feature_banks;
-use crate::time_abi::MsrAccess;
-use crate::time_abi::MsrOutcome;
-use crate::time_abi::PREFLIGHT_SENTINEL_LEAVES;
-use crate::time_abi::configure_msr_exits;
-use crate::time_abi::serve_hidden_msr;
 use hvdef::Vtl;
 use virt::CpuidLeafSet;
 use virt::IsolationType;
 use virt::VpIndex;
 use virt::time_abi::TimeAbiCode;
 use virt::time_abi::TimeAbiError;
-use virt::time_abi::msr::IDENTITY_MSR_RANGE;
 use virt::time_abi::reftime;
+use virt::time_abi::reftime::IDENTITY_MSR_RANGE;
 use virt::time_abi::reftime::ReferenceTimeAnchor;
 use virt::time_abi::reftime::ReferenceTimeBackend;
 use virt::time_abi::reftime::ReferenceTimeBasis;
@@ -72,6 +69,121 @@ use virt::time_abi::reftime::set_error;
 use whp::abi::WHV_EXTENDED_VM_EXITS;
 use whp::abi::WHV_SYNTHETIC_PROCESSOR_FEATURES;
 use whp::abi::WHV_X64_MSR_EXIT_BITMAP;
+
+/// `IA32_TSC_ADJUST`, which the time ABI hides.
+const MSR_IA32_TSC_ADJUST: u32 = 0x3b;
+
+/// `IA32_TSC_DEADLINE`, which the time ABI hides.
+const MSR_IA32_TSC_DEADLINE: u32 = x86defs::X86X_MSR_TSC_DEADLINE;
+
+/// The legacy P6 L2-cache MSRs that the backend stubs for Windows booting
+/// from the PCAT BIOS (`MYSTERY_MSRS` in `vp.rs`). No CPU profile pins them
+/// and a microVM never probes them, so they raise #GP on a time ABI
+/// partition, as on MSHV.
+const LEGACY_L2_CACHE_MSRS: [u32; 9] = [0x88, 0x89, 0x8a, 0x116, 0x118, 0x119, 0x11a, 0x11b, 0x11e];
+
+/// Leaves of the hypervisor range that preflight reads as VP 0 sees them, to
+/// check that the explicit zero leaves took effect there: the first leaf past
+/// the identity, the Hyper-V virtualization stack interface leaf (where
+/// `"VS#1"` would appear), the last identity leaf, and three hypervisor
+/// signature bases. They stand for the rest of the explicit zero leaves, which
+/// exit to OpenVMM the same way, and the guest's boot check reads them all.
+pub(crate) const PREFLIGHT_SENTINEL_LEAVES: [u32; 6] = [
+    0x4000_0006,
+    0x4000_0081,
+    0x4000_00ff,
+    0x4000_0100,
+    0x4000_0200,
+    0x4000_ff00,
+];
+
+/// Programs a new WHP partition to deliver the MSR exits of `msr_exits` to
+/// OpenVMM, among them the unhandled-MSR exits, which deliver every access to
+/// an MSR that WHP does not implement for the partition: the MSR exits and
+/// their bitmap. Fails with `error` if WHP lacks one of them.
+pub(crate) fn configure_msr_exits(
+    whp_config: &mut whp::PartitionConfig,
+    extended_exits: &mut WHV_EXTENDED_VM_EXITS,
+    msr_exits: WHV_X64_MSR_EXIT_BITMAP,
+    error: fn(String) -> TimeAbiError,
+) -> Result<(), TimeAbiError> {
+    let available_exits = whp::capabilities::extended_vm_exits()
+        .map_err(|err| error(format!("cannot query the extended VM exits: {err}")))?;
+    let exits = WHV_EXTENDED_VM_EXITS::X64MsrExit;
+    if available_exits.0 & exits.0 != exits.0 {
+        return Err(error(format!(
+            "WHP lacks MSR exits (extended VM exits {:#x})",
+            available_exits.0
+        )));
+    }
+    *extended_exits |= exits;
+
+    let available_msr_exits = whp::capabilities::x64_msr_exit_bitmap()
+        .map_err(|err| error(format!("cannot query the MSR exits: {err}")))?;
+    if !available_msr_exits.is_set(msr_exits) {
+        return Err(error(format!(
+            "WHP lacks the MSR exits {:#x} (MSR exit bitmap {:#x})",
+            msr_exits.0 & !available_msr_exits.0,
+            available_msr_exits.0
+        )));
+    }
+    whp_config
+        .set_property(whp::PartitionProperty::X64MsrExitBitmap(msr_exits))
+        .map_err(|err| {
+            error(format!(
+                "cannot enable the MSR exits {:#x}: {err}",
+                msr_exits.0
+            ))
+        })?;
+    Ok(())
+}
+
+/// An access to an MSR that exited to OpenVMM.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum MsrAccess {
+    Read,
+    Write(u64),
+}
+
+impl MsrAccess {
+    /// Returns the access of an MSR exit.
+    pub(crate) fn of(info: &whp::abi::WHV_X64_MSR_ACCESS_CONTEXT) -> Self {
+        if info.AccessInfo.IsWrite() {
+            Self::Write((info.Rax & 0xffff_ffff) | (info.Rdx << 32))
+        } else {
+            Self::Read
+        }
+    }
+}
+
+/// How an MSR access that OpenVMM serves completes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum MsrOutcome {
+    /// The read returns this value.
+    Read(u64),
+    /// The write takes effect.
+    Written,
+    /// The access raises #GP.
+    Fault,
+}
+
+/// Serves an access to an MSR that the time ABI hides, which
+/// raises #GP: `IA32_TSC_ADJUST`, `IA32_TSC_DEADLINE`, and the legacy L2-cache
+/// MSRs. Returns `None` for every other MSR.
+pub(crate) fn serve_hidden_msr(vp: VpIndex, msr: u32, access: MsrAccess) -> Option<MsrOutcome> {
+    if matches!(msr, MSR_IA32_TSC_ADJUST | MSR_IA32_TSC_DEADLINE) {
+        tracelimit::info_ratelimited!(
+            vp = vp.index(),
+            msr,
+            ?access,
+            "time ABI: hidden timer MSR access raises #GP"
+        );
+        return Some(MsrOutcome::Fault);
+    }
+    LEGACY_L2_CACHE_MSRS
+        .contains(&msr)
+        .then_some(MsrOutcome::Fault)
+}
 
 /// Returns a failure to build or check a reference-time partition
 /// (`E_REFTIME_UNSUPPORTED`).
@@ -84,7 +196,7 @@ fn identity_error(message: impl Into<String>) -> TimeAbiError {
     TimeAbiError::new(TimeAbiCode::ReftimeIdentity, message)
 }
 
-/// Fails with `E_REFTIME_UNSUPPORTED` unless WHP can build a reference-time
+/// Fails with `E_REFTIME_UNSUPPORTED` unless WHP can build a time ABI
 /// partition: one that is not isolated and has the Hyper-V guest interface,
 /// without VTL2, served by the hypervisor's own enlightenments, which need
 /// the offloaded APIC, and without nested virtualization, whose
@@ -98,32 +210,32 @@ pub(crate) fn validate_partition(
 ) -> Result<(), TimeAbiError> {
     if isolation != IsolationType::None {
         return Err(unsupported(format!(
-            "the reference-time mode does not support {isolation:?} isolation"
+            "the time ABI does not support {isolation:?} isolation"
         )));
     }
     let Some(hv_config) = hv_config else {
         return Err(unsupported(
-            "the reference-time mode requires the Hyper-V guest interface",
+            "the time ABI requires the Hyper-V guest interface",
         ));
     };
     if hv_config.vtl2.is_some() {
-        return Err(unsupported("the reference-time mode does not support VTL2"));
+        return Err(unsupported("the time ABI does not support VTL2"));
     }
     if nested_virt {
         return Err(unsupported(
-            "the reference-time mode does not support nested virtualization",
+            "the time ABI does not support nested virtualization",
         ));
     }
     if user_mode_apic || !offload_enlightenments {
         return Err(unsupported(
-            "the reference-time mode requires the hypervisor's enlightenments and the \
+            "the time ABI requires the hypervisor's enlightenments and the \
              offloaded APIC",
         ));
     }
     Ok(())
 }
 
-/// The MSR exits of a reference-time partition: every access to an MSR that
+/// The MSR exits of a time ABI partition: every access to an MSR that
 /// WHP does not implement for it, which delivers the MSRs that [`serve_msr`]
 /// faults and those that the CPU profile pins
 /// ([`crate::cpu_profile::serve_msr`]), and guest writes of `IA32_TSC`, which
@@ -132,7 +244,7 @@ const MSR_EXITS: WHV_X64_MSR_EXIT_BITMAP = WHV_X64_MSR_EXIT_BITMAP(
     WHV_X64_MSR_EXIT_BITMAP::UnhandledMsrs.0 | WHV_X64_MSR_EXIT_BITMAP::TscMsrWrite.0,
 );
 
-/// Programs a new WHP partition for the reference-time mode: the MSR exits
+/// Programs a new WHP partition for the time ABI: the MSR exits
 /// and their bitmap, [`MSR_EXITS`]. The partition must have passed
 /// [`validate_partition`].
 pub(crate) fn configure(
@@ -142,8 +254,8 @@ pub(crate) fn configure(
     configure_msr_exits(whp_config, extended_exits, MSR_EXITS, unsupported)
 }
 
-/// Returns the synthetic processor features of a reference-time partition:
-/// those of the profile's privileges, `0xb83`. Fails with
+/// Returns the synthetic processor features of a time ABI partition: those
+/// of the profile's privileges, `0xb83`. Fails with
 /// `E_REFTIME_UNSUPPORTED` unless WHP offers each of them (`supported`).
 pub(crate) fn synthetic_features(
     supported: whp::SyntheticProcessorFeatures,
@@ -381,6 +493,73 @@ impl WhpPartitionInner {
     }
 }
 
+impl WhpProcessor<'_> {
+    /// Serves an MSR exit that the time ABI owns ([`serve_msr`]), ahead of
+    /// every other MSR handler. Returns `false` on a partition without the
+    /// time ABI and for every other MSR.
+    pub(crate) fn handle_time_abi_msr(
+        &self,
+        info: &whp::abi::WHV_X64_MSR_ACCESS_CONTEXT,
+        exit: whp::Exit<'_>,
+    ) -> Result<bool, crate::Error> {
+        if !self.vp.partition.reference_time {
+            return Ok(false);
+        }
+        let access = MsrAccess::of(info);
+        let Some(outcome) = serve_msr(self.vp.index, info.MsrNumber, access) else {
+            return Ok(false);
+        };
+        tracing::trace!(
+            vp = self.vp.index.index(),
+            msr = info.MsrNumber,
+            ?access,
+            ?outcome,
+            "time ABI MSR access"
+        );
+        self.complete_msr_access(exit, outcome)?;
+        Ok(true)
+    }
+
+    /// Completes an MSR exit that OpenVMM served itself with `outcome`, for
+    /// the time ABI ([`serve_msr`]) or the CPU profile
+    /// ([`crate::cpu_profile::serve_msr`]).
+    pub(crate) fn complete_msr_access(
+        &self,
+        exit: whp::Exit<'_>,
+        outcome: MsrOutcome,
+    ) -> Result<(), crate::Error> {
+        // RDMSR and WRMSR are two bytes long. A faulting access does not
+        // retire, so RIP stays.
+        let rip = exit.vp_context.Rip.wrapping_add(2);
+        match outcome {
+            MsrOutcome::Read(value) => whp::set_registers!(
+                self.current_whp(),
+                [
+                    (whp::Register64::Rax, value & 0xffff_ffff),
+                    (whp::Register64::Rdx, value >> 32),
+                    (whp::Register64::Rip, rip),
+                ]
+            )
+            .for_op("complete an MSR read")?,
+            MsrOutcome::Written => self
+                .current_whp()
+                .set_register(whp::Register64::Rip, rip)
+                .for_op("complete an MSR write")?,
+            MsrOutcome::Fault => {
+                let event = hvdef::HvX64PendingExceptionEvent::new()
+                    .with_event_pending(true)
+                    .with_event_type(hvdef::HV_X64_PENDING_EVENT_EXCEPTION)
+                    .with_deliver_error_code(true)
+                    .with_vector(x86defs::Exception::GENERAL_PROTECTION_FAULT.0.into());
+                self.current_whp()
+                    .set_register(whp::Register128::PendingEvent, event.into())
+                    .for_op("inject #GP for an MSR access")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +662,36 @@ mod tests {
             check_sentinels(|_| Err("no VP")).unwrap_err().code,
             TimeAbiCode::ReftimeIdentity
         );
+    }
+}
+
+/// Tests against WHP itself. Run them with `--ignored` on a host with the
+/// Windows Hypervisor Platform.
+#[cfg(test)]
+mod whp_tests {
+    use crate::cpu_profile::test_cpuid::WhpPartition;
+    use crate::cpu_profile::test_cpuid::whp_partition;
+
+    fn tsc(partition: &whp::Partition, vp: u32) -> u64 {
+        partition.vp(vp).get_register(whp::Register64::Tsc).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires WHP"]
+    fn time_suspension_is_idempotent() {
+        // The partition unit's freeze and a restore both suspend time, and a
+        // fresh partition's time is frozen until a VP first runs.
+        let Some(WhpPartition { partition, .. }) = whp_partition(2) else {
+            return;
+        };
+        partition.suspend_time().unwrap();
+        partition.suspend_time().unwrap();
+        let frozen = tsc(&partition, 0);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(tsc(&partition, 0), frozen);
+        partition.resume_time().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(tsc(&partition, 0) > frozen);
+        println!("second resume: {:?}", partition.resume_time());
     }
 }

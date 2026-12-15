@@ -365,10 +365,9 @@ pub struct ProtoPartitionConfig<'a> {
     /// incrementally as the guest accesses them.
     pub lazy_memory_registration: bool,
     /// The NVX time ABI configuration. A backend that implements the time ABI
-    /// returns `Some` from [`Partition::time_abi`] for a partition in its
-    /// raw-TSC mode, and from [`Partition::reference_time`] for one in its
-    /// reference-time mode; the worker rejects one that does not. A partition
-    /// has it exactly when it has [`Self::cpu_profile`].
+    /// returns `Some` from [`Partition::reference_time`] for such a
+    /// partition; the worker rejects one that does not. A partition has it
+    /// exactly when it has [`Self::cpu_profile`].
     #[cfg(guest_arch = "x86_64")]
     pub time_abi: Option<crate::time_abi::TimeAbiConfig>,
     /// The CPU profile configuration. A backend that implements CPU profiles
@@ -559,17 +558,8 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
         Ok(())
     }
 
-    /// Returns the NVX time ABI primitives, if the partition was built with
-    /// [`ProtoPartitionConfig::time_abi`] in its raw-TSC mode
-    /// ([`TimeAbiConfig::RawTsc`](crate::time_abi::TimeAbiConfig::RawTsc)).
-    #[cfg(guest_arch = "x86_64")]
-    fn time_abi(&self) -> Option<&dyn crate::time_abi::TimeAbiBackend> {
-        None
-    }
-
-    /// Returns the reference-time primitives, if the partition was built with
-    /// [`ProtoPartitionConfig::time_abi`] in its reference-time mode
-    /// ([`TimeAbiConfig::ReferenceTime`](crate::time_abi::TimeAbiConfig::ReferenceTime)).
+    /// Returns the reference-time primitives of the NVX time ABI, if the
+    /// partition was built with [`ProtoPartitionConfig::time_abi`].
     #[cfg(guest_arch = "x86_64")]
     fn reference_time(&self) -> Option<&dyn crate::time_abi::reftime::ReferenceTimeBackend> {
         None

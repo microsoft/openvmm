@@ -77,7 +77,7 @@ pub trait CpuProfileBackend: Send + Sync {
     /// Core calls it with all VPs stopped, before any VP runs and before any
     /// VP state is restored, on cold boot and restore. Core's first call to
     /// this method or to the time ABI's
-    /// [`preflight`](crate::time_abi::TimeAbiBackend::preflight) comes before
+    /// [`preflight`](crate::time_abi::reftime::ReferenceTimeBackend::preflight) comes before
     /// any VP runs, so a backend that can only read VP 0's live view reads it
     /// then and keeps it.
     fn effective_cpuid(&self) -> Result<Vec<CpuidLeaf>, TimeAbiError>;
