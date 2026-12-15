@@ -480,6 +480,7 @@ dependencies = [
  "tracing",
  "virtio_resources",
  "vm_resource",
+ "which 8.0.0",
  "windows 0.62.0",
 ]
 
@@ -4747,6 +4748,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bitvec",
+ "blocking",
  "futures",
  "getrandom 0.4.2",
  "guestmem",
@@ -6157,7 +6159,6 @@ dependencies = [
  "framebuffer",
  "futures",
  "futures-concurrency",
- "gdma_resources",
  "get_resources",
  "getrandom 0.4.2",
  "guestmem",
@@ -6820,6 +6821,7 @@ dependencies = [
  "inspect",
  "mesh",
  "open_enum",
+ "pal_async",
  "pal_event",
  "parking_lot",
  "test_with_tracing",
@@ -11488,6 +11490,7 @@ dependencies = [
  "disklayer_vhdx",
  "fs-err",
  "futures",
+ "gdma_resources",
  "get_resources",
  "guestmem",
  "guid",
