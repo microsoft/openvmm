@@ -1813,6 +1813,7 @@ async fn test_ttrpc_interface(
                             vmservice::Vm::SaveVm,
                             vmservice::SaveVmRequest {
                                 destination_dir: cow_save_path.to_string_lossy().into_owned(),
+                                memory_mode: vmservice::SaveMemoryMode::Unspecified as i32,
                             },
                         )
                         .await
