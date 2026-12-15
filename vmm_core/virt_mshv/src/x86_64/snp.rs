@@ -1123,6 +1123,8 @@ enum SnpGuestRequestError {
     MissingValidBitmapBit,
     #[error("request and response addresses are identical")]
     SameRequestAndResponseAddress,
+    #[error("data pages overlap the request or response page")]
+    OverlappingDataPages,
     #[error("page at {0:#x} is the active GHCB")]
     AddressMatchesGhcb(u64),
     #[error("address {0:#x} is not page-aligned")]
@@ -1162,14 +1164,11 @@ fn parse_snp_guest_request(
         if range.contains_addr(ghcb_gpa) {
             return Err(SnpGuestRequestError::AddressMatchesGhcb(ghcb_gpa));
         }
-        if !mem_layout
-            .ram()
-            .iter()
-            .any(|ram| ram.range.contains(&range))
-        {
+        let mut ram = memory_range::flatten_ranges(mem_layout.ram().iter().map(|ram| ram.range));
+        if !ram.any(|r| r.contains(&range)) {
             return Err(SnpGuestRequestError::PageOutsideGuestRam(gpa));
         }
-        Ok(())
+        Ok(range)
     };
     validate_range(request_gpa, 1)?;
     validate_range(response_gpa, 1)?;
@@ -1188,7 +1187,10 @@ fn parse_snp_guest_request(
             return Err(SnpGuestRequestError::MissingValidBitmapBit);
         }
         if ghcb.save.rbx != 0 {
-            validate_range(ghcb.save.rax, ghcb.save.rbx)?;
+            let data = validate_range(ghcb.save.rax, ghcb.save.rbx)?;
+            if data.contains_addr(request_gpa) || data.contains_addr(response_gpa) {
+                return Err(SnpGuestRequestError::OverlappingDataPages);
+            }
             data_gpa = Some(ghcb.save.rax);
         }
     }
@@ -2004,8 +2006,13 @@ impl MshvProcessor<'_> {
             // so for now let's write an empty table by zeroing the first cert_table entry
             // (16-byte GUID, 4-byte offset, 4-byte length).
             if let Some(gpa) = request.data_gpa
-                && gm.write_at(gpa, &[0; 24]).is_err()
+                && let Err(error) = gm.write_at(gpa, &[0; 24])
             {
+                tracelimit::warn_ratelimited!(
+                    error = &error as &dyn std::error::Error,
+                    data_gpa = gpa,
+                    "failed to write empty SNP certificate table"
+                );
                 set_ghcb_error(ghcb, GHCB_ERROR_INVALID_INPUT);
                 return Ok(());
             }
@@ -2599,8 +2606,15 @@ mod tests {
     fn validates_snp_certificate_buffer() {
         use SnpGuestRequestError::*;
 
-        let layout = vm_topology::memory::MemoryLayout::new(0x8000, &[], &[], &[], None).unwrap();
-        let gm = GuestMemory::allocate(0x8000);
+        let layout = vm_topology::memory::MemoryLayout::new_with_numa(
+            &[0x5000, 0x3000],
+            &[MemoryRange::new(0x6000..0x7000)],
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+        let gm = GuestMemory::allocate(0x9000);
         let mut ghcb = x86defs::snp::GhcbPage::new_zeroed();
         ghcb.save.sw_exit_code =
             u64::from(mshv_bindings::snp::SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST);
@@ -2626,9 +2640,12 @@ mod tests {
 
         for (gpa, pages, expected) in [
             (0, 0, Ok(None)),
-            (0x4000, 2, Ok(Some(0x4000))),
+            (0x4000, 2, Ok(Some(0x4000))), // Adjacent NUMA nodes.
+            (0x5000, 3, Err(PageOutsideGuestRam(0x5000))), // MMIO gap.
             (0x1000, 1, Err(AddressMatchesGhcb(0x1000))),
-            (0x7000, 2, Err(PageOutsideGuestRam(0x7000))),
+            (0x2000, 1, Err(OverlappingDataPages)),
+            (0x3000, 1, Err(OverlappingDataPages)),
+            (0x8000, 2, Err(PageOutsideGuestRam(0x8000))),
             (0x7000, u64::MAX, Err(AddressOverflow(0x7000))),
         ] {
             ghcb.save.rax = gpa;
