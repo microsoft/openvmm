@@ -3,9 +3,6 @@
 
 //! Implements the `Message` type.
 
-// UNSAFETY: Needed to define, implement, and call the unsafe extract function.
-#![expect(unsafe_code)]
-
 use crate::resource::Resource;
 use crate::resource::SerializedMessage;
 use mesh_protobuf;
@@ -19,12 +16,10 @@ use mesh_protobuf::protobuf::MessageSizer;
 use mesh_protobuf::protobuf::MessageWriter;
 use mesh_protobuf::protobuf::decode_with;
 use std::any::Any;
-use std::any::TypeId;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 use std::fmt::Debug;
-use std::marker::PhantomData;
-use std::mem::MaybeUninit;
 
 /// A message on a port.
 ///
@@ -125,27 +120,16 @@ pub trait SerializeMessage: 'static {
     fn extract(self) -> Self::Concrete;
 }
 
-/// # Safety
-///
-/// The implementor must ensure that `extract_or_serialize` initializes the
-/// pointer if it returns `Ok(())`.
-unsafe trait DynSerializeMessage: Send {
+trait DynSerializeMessage: Send {
     fn compute_message_size(&mut self, sizer: MessageSizer<'_>);
     fn write_message(self: Box<Self>, writer: MessageWriter<'_, '_, Resource>);
 
-    /// # Safety
-    ///
-    /// The caller must ensure that `ptr` points to storage whose type matches
-    /// `type_id`.
-    unsafe fn extract(
-        self: Box<Self>,
-        type_id: TypeId,
-        ptr: *mut (),
-    ) -> Result<(), Box<dyn DynSerializeMessage>>;
+    /// If `out` is an `Option<T::Concrete>`, extracts the concrete message
+    /// into it and returns `Ok(())`. Otherwise, returns `Err(self)`.
+    fn extract(self: Box<Self>, out: &mut dyn Any) -> Result<(), Box<dyn DynSerializeMessage>>;
 }
 
-// SAFETY: extract_or_serialize satisfies implementation requirements.
-unsafe impl<T: SerializeMessage + Send> DynSerializeMessage for T {
+impl<T: SerializeMessage + Send> DynSerializeMessage for T {
     fn compute_message_size(&mut self, sizer: MessageSizer<'_>) {
         self.compute_message_size(sizer)
     }
@@ -154,14 +138,9 @@ unsafe impl<T: SerializeMessage + Send> DynSerializeMessage for T {
         (*self).write_message(writer)
     }
 
-    unsafe fn extract(
-        self: Box<Self>,
-        type_id: TypeId,
-        ptr: *mut (),
-    ) -> Result<(), Box<dyn DynSerializeMessage>> {
-        if type_id == TypeId::of::<T::Concrete>() {
-            // SAFETY: ptr is guaranteed to be T::Concrete by caller.
-            unsafe { ptr.cast::<T::Concrete>().write((*self).extract()) };
+    fn extract(self: Box<Self>, out: &mut dyn Any) -> Result<(), Box<dyn DynSerializeMessage>> {
+        if let Some(out) = out.downcast_mut::<Option<T::Concrete>>() {
+            *out = Some((*self).extract());
             Ok(())
         } else {
             Err(self)
@@ -220,14 +199,10 @@ impl OwnedMessage {
     pub fn try_unwrap<T: 'static>(self) -> Result<T, Self> {
         match self.0 {
             OwnedMessageInner::Unserialized(m) => {
-                let mut message = MaybeUninit::<T>::uninit();
-                // SAFETY: calling with appropriately sized and aligned buffer
-                // for writing T.
-                unsafe {
-                    match m.extract(TypeId::of::<T>(), message.as_mut_ptr().cast()) {
-                        Ok(()) => Ok(message.assume_init()),
-                        Err(message) => Err(Self(OwnedMessageInner::Unserialized(message))),
-                    }
+                let mut message = None::<T>;
+                match m.extract(&mut message) {
+                    Ok(()) => Ok(message.unwrap()),
+                    Err(m) => Err(Self(OwnedMessageInner::Unserialized(m))),
                 }
             }
             OwnedMessageInner::Serialized(_) => Err(self),
@@ -316,20 +291,14 @@ impl<'a> Message<'a> {
     ///
     /// Note that `message` need not be `Send`.
     ///
-    /// This should be used via the [`stack_message!`] macro.
-    ///
-    /// # Safety
-    /// The caller must ensure that `message` is initialized. It will be dropped
-    /// in place when the message is dropped, so it must not be used again.
-    pub(crate) unsafe fn new_stack<T: 'a + DefaultEncoding>(message: &'a mut MaybeUninit<T>) -> Self
+    /// This should be used via the [`stack_message!`] macro. `message` must
+    /// contain a value, which is taken (and either written or dropped) by the
+    /// returned message.
+    pub(crate) fn new_stack<T: 'a + DefaultEncoding>(message: &'a Cell<Option<T>>) -> Self
     where
         T::Encoding: MessageEncode<T, Resource>,
     {
-        Message(MessageInner::Stack(StackMessage(
-            message.as_mut_ptr().cast(),
-            DynMessageVtable::stack::<T, T::Encoding>(),
-            PhantomData,
-        )))
+        Message(MessageInner::Stack(StackMessage(message)))
     }
 
     /// Returns an instance for a serialized message with `data` and
@@ -445,96 +414,72 @@ impl MessageEncode<Message<'_>, Resource> for MessageEncoder {
 /// in place on the stack.
 macro_rules! stack_message {
     ($v:expr) => {
-        (|v| {
-            // UNSAFETY: required to call unsafe function.
-            #[expect(unsafe_code)]
-            // SAFETY: The value is initialized and never used again.
-            unsafe {
-                $crate::message::Message::new_stack(v)
-            }
-        })(&mut ::core::mem::MaybeUninit::new($v))
+        $crate::message::Message::new_stack(&::std::cell::Cell::new(::std::option::Option::Some(
+            $v,
+        )))
     };
 }
 pub(crate) use stack_message;
 
 /// A message whose storage is on the stack.
-struct StackMessage<'a>(*mut (), &'static DynMessageVtable, PhantomData<&'a mut ()>);
+///
+/// The message is dropped (if it has not been written) when this is dropped.
+//
+// This holds a shared reference rather than `&mut` so that `Message<'a>` stays
+// covariant in `'a`.
+struct StackMessage<'a>(&'a (dyn StackPayload + 'a));
 
 impl Drop for StackMessage<'_> {
     fn drop(&mut self) {
-        // SAFETY: The value is owned.
-        unsafe { (self.1.drop)(self.0) }
+        self.0.clear();
     }
 }
 
 impl StackMessage<'_> {
     fn compute_message_size(&mut self, sizer: MessageSizer<'_>) {
-        // SAFETY: The value is owned and the vtable type matches.
-        unsafe { (self.1.compute_message_size)(self.0, sizer) }
+        self.0.compute_message_size(sizer)
     }
 
     fn write_message(self, writer: MessageWriter<'_, '_, Resource>) {
-        let Self(ptr, vtable, _) = self;
-        std::mem::forget(self);
-        // SAFETY: The value is owned and the vtable type matches.
-        unsafe { (vtable.write_message)(ptr, writer) }
+        self.0.write_message(writer)
     }
 }
 
-struct DynMessageVtable {
-    compute_message_size: unsafe fn(*mut (), MessageSizer<'_>),
-    write_message: unsafe fn(*mut (), MessageWriter<'_, '_, Resource>),
-    drop: unsafe fn(*mut ()),
+/// Type-erased operations on the storage of a [`StackMessage`].
+trait StackPayload {
+    fn compute_message_size(&self, sizer: MessageSizer<'_>);
+    fn write_message(&self, writer: MessageWriter<'_, '_, Resource>);
+    fn clear(&self);
 }
 
-impl DynMessageVtable {
-    const fn stack<T, E: MessageEncode<T, Resource>>() -> &'static Self {
-        /// # Safety
-        ///
-        /// The caller must ensure that `ptr` points to a valid owned `T`.
-        unsafe fn compute_message_size<T, E: MessageEncode<T, Resource>>(
-            ptr: *mut (),
-            sizer: MessageSizer<'_>,
-        ) {
-            // SAFETY: The value is owned and the vtable type matches.
-            let v = unsafe { &mut *ptr.cast::<T>() };
-            E::compute_message_size(v, sizer);
-        }
+impl<T: DefaultEncoding> StackPayload for Cell<Option<T>>
+where
+    T::Encoding: MessageEncode<T, Resource>,
+{
+    fn compute_message_size(&self, sizer: MessageSizer<'_>) {
+        let mut v = self.take().expect("stack message already written");
+        T::Encoding::compute_message_size(&mut v, sizer);
+        self.set(Some(v));
+    }
 
-        /// # Safety
-        ///
-        /// The caller must ensure that `ptr` points to a valid owned `T`.
-        unsafe fn write_message<T, E: MessageEncode<T, Resource>>(
-            ptr: *mut (),
-            writer: MessageWriter<'_, '_, Resource>,
-        ) {
-            // SAFETY: The value is owned and the vtable type matches.
-            let v = unsafe { ptr.cast::<T>().read() };
-            E::write_message(v, writer);
-        }
+    fn write_message(&self, writer: MessageWriter<'_, '_, Resource>) {
+        let v = self.take().expect("stack message already written");
+        T::Encoding::write_message(v, writer);
+    }
 
-        /// # Safety
-        ///
-        /// The caller must ensure that `ptr` points to a valid owned `T`.
-        unsafe fn drop<T>(ptr: *mut ()) {
-            // SAFETY: The value is owned and the vtable type matches.
-            unsafe { ptr.cast::<T>().drop_in_place() };
-        }
-
-        const {
-            &Self {
-                compute_message_size: compute_message_size::<T, E>,
-                write_message: write_message::<T, E>,
-                drop: drop::<T>,
-            }
-        }
+    fn clear(&self) {
+        drop(self.take());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Message;
+    use super::OwnedMessage;
     use mesh_protobuf::encoding::ImpossibleField;
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use test_with_tracing::test;
 
     #[test]
     fn roundtrip_without_serialize() {
@@ -547,5 +492,44 @@ mod tests {
         Message::new(CantSerialize)
             .parse::<CantSerialize>()
             .unwrap();
+    }
+
+    #[test]
+    fn try_unwrap_wrong_type() {
+        let m = OwnedMessage::new((5u32, String::from("x")));
+        let m = m.try_unwrap::<(u64, String)>().unwrap_err();
+        let (a, b) = m.try_unwrap::<(u32, String)>().unwrap();
+        assert_eq!((a, b.as_str()), (5, "x"));
+
+        // Serialized messages cannot be unwrapped but can be parsed.
+        let m = OwnedMessage::serialized(OwnedMessage::new((5u32,)).serialize());
+        let m = m.try_unwrap::<(u32,)>().unwrap_err();
+        assert_eq!(m.parse::<(u32,)>().unwrap(), (5,));
+    }
+
+    #[test]
+    fn stack_message_serialize() {
+        let value = Arc::new(5u32);
+        let slot = Cell::new(Some((value.clone(), String::from("x"))));
+        let (data, resources) = Message::new_stack(&slot).serialize();
+        assert!(resources.is_empty());
+        assert!(slot.take().is_none());
+        assert_eq!(Arc::strong_count(&value), 1);
+        let (v, s) = Message::serialized(&data, Vec::new())
+            .parse::<(Arc<u32>, String)>()
+            .unwrap();
+        assert_eq!((*v, s.as_str()), (5, "x"));
+    }
+
+    #[test]
+    fn stack_message_drop() {
+        let value = Arc::new(5u32);
+        let slot = Cell::new(Some((value.clone(),)));
+        let m = Message::new_stack(&slot);
+        assert_eq!(Arc::strong_count(&value), 2);
+        // Dropping the message drops the value in place.
+        drop(m);
+        assert!(slot.take().is_none());
+        assert_eq!(Arc::strong_count(&value), 1);
     }
 }
