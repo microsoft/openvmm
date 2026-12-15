@@ -62,11 +62,11 @@ impl<T, U> HeaderSlice<T, [U]> {
     }
 
     /// # Safety
-    /// The caller must ensure that `ptr` points to a `T` followed by `len`
-    /// elements of `U`, valid for lifetime `'a`.
+    /// Same as [`Self::from_raw_parts`], and additionally the memory must be
+    /// valid for writes and not otherwise accessed for lifetime `'a`.
     unsafe fn from_raw_parts_mut<'a>(ptr: *mut T, len: usize) -> &'a mut Self {
-        // SAFETY: the caller ensures that the resulting pointer is valid for
-        // lifetime `'a`.
+        // SAFETY: the caller ensures that the resulting pointer is valid and
+        // exclusive for lifetime `'a`.
         unsafe { &mut *Self::ptr_from_raw_parts_mut(ptr, len) }
     }
 }
@@ -80,19 +80,23 @@ enum Data<T, U, const N: usize> {
 impl<T, U, const N: usize> Data<T, U, N> {
     /// # Safety
     ///
-    /// The caller must ensure that the first `len` elements have been initialized.
+    /// The caller must ensure that `len` does not exceed the tail capacity and
+    /// that the first `len` elements have been initialized.
     unsafe fn valid(&self, len: usize) -> &HeaderSlice<T, [U]> {
-        // SAFETY: the caller has ensured that the first `len` elements have been
-        // initialized.
+        // SAFETY: `storage()` covers the (initialized) head and the tail
+        // capacity, which the caller guarantees is at least `len` elements, the
+        // first `len` of which are initialized. `MaybeUninit<U>` has the same
+        // layout as `U`, so the layout of the prefix matches, and it borrows
+        // `self`.
         unsafe { HeaderSlice::from_raw_parts(core::ptr::from_ref(self.storage()).cast(), len) }
     }
 
     /// # Safety
     ///
-    /// The caller must ensure that the first `len` elements have been initialized.
+    /// The caller must ensure that `len` does not exceed the tail capacity and
+    /// that the first `len` elements have been initialized.
     unsafe fn valid_mut(&mut self, len: usize) -> &mut HeaderSlice<T, [U]> {
-        // SAFETY: the caller has ensured that the first `len` elements have been
-        // initialized.
+        // SAFETY: as in `valid`, and the result mutably borrows `self`.
         unsafe {
             HeaderSlice::from_raw_parts_mut(core::ptr::from_mut(self.storage_mut()).cast(), len)
         }
@@ -154,6 +158,8 @@ impl<T, U, const N: usize> Data<T, U, N> {
 #[derive(Debug)]
 pub struct HeaderVec<T, U, const N: usize> {
     data: Data<T, U, N>,
+    /// Invariant: at most the tail capacity, and the first `len` tail
+    /// elements are initialized.
     len: usize,
 }
 
@@ -318,14 +324,16 @@ impl<T: Copy, U: Copy, const N: usize> HeaderVec<T, U, N> {
 impl<T, U, const N: usize> Deref for HeaderVec<T, U, N> {
     type Target = HeaderSlice<T, [U]>;
     fn deref(&self) -> &Self::Target {
-        // SAFETY: `self.len` tail elements have been initialized.
+        // SAFETY: by the type invariant, `self.len` does not exceed the tail
+        // capacity and the first `self.len` tail elements are initialized.
         unsafe { self.data.valid(self.len) }
     }
 }
 
 impl<T, U, const N: usize> DerefMut for HeaderVec<T, U, N> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: `self.len` tail elements have been initialized.
+        // SAFETY: by the type invariant, `self.len` does not exceed the tail
+        // capacity and the first `self.len` tail elements are initialized.
         unsafe { self.data.valid_mut(self.len) }
     }
 }
