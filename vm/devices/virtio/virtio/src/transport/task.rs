@@ -366,6 +366,10 @@ impl DeviceTask {
 
     pub async fn teardown(mut self) {
         self.device.stop_device().await;
+        if self.paused {
+            // Release retained backend work without publishing it into guest RAM.
+            self.device.reset().await;
+        }
     }
 
     async fn stop_all_queues(&mut self) {

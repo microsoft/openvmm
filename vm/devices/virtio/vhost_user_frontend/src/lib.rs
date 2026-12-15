@@ -603,19 +603,6 @@ impl VirtioDevice for VhostUserFrontend {
         )
         .await?;
 
-        // SET_VRING_KICK — pass the kick eventfd to the backend
-        // Retain cleanup responsibility even if sending or acknowledging fails.
-        self.queues[idx as usize].started = true;
-        send_vring_fd(
-            &self.socket,
-            &mut self.receiver,
-            VhostUserRequestCode::SET_VRING_KICK,
-            idx,
-            Some(&resources.event),
-            self.protocol_features.reply_ack(),
-        )
-        .await?;
-
         // SET_VRING_CALL — pass an interrupt eventfd to the backend.
         //
         // If the transport's interrupt is already event-backed, pass it
@@ -634,23 +621,46 @@ impl VirtioDevice for VhostUserFrontend {
         )
         .await?;
 
-        // SET_VRING_ENABLE
-        send_vring_state(
+        // Install CALL and enable the ring before the backend can observe a
+        // kick. In particular a started but disabled net TX ring drops packets.
+        if self.backend_protocol_features {
+            send_vring_state(
+                &self.socket,
+                &mut self.receiver,
+                VhostUserRequestCode::SET_VRING_ENABLE,
+                idx,
+                1,
+                self.protocol_features.reply_ack(),
+            )
+            .await?;
+        }
+
+        // Transfer an already-signaled fd so activation can be reported in
+        // the KICK reply even if the guest hasn't posted any work yet.
+        resources.event.signal();
+        self.queues[idx as usize].started = true;
+        send_vring_fd(
             &self.socket,
             &mut self.receiver,
-            VhostUserRequestCode::SET_VRING_ENABLE,
+            VhostUserRequestCode::SET_VRING_KICK,
             idx,
-            1,
+            Some(&resources.event),
             self.protocol_features.reply_ack(),
         )
         .await?;
-
-        if let Some(q) = self.queues.get_mut(idx as usize) {
-            q.params = Some(resources.params);
-            q._event_proxy = event_proxy;
+        if !self.protocol_features.reply_ack() {
+            // A peer without REPLY_ACK can report failure by disconnecting.
+            send_get_u64(
+                &self.socket,
+                &mut self.receiver,
+                VhostUserRequestCode::GET_FEATURES,
+            )
+            .await?;
         }
-        // Starting is independent of enabling in vhost-user.
-        resources.event.signal();
+
+        let q = &mut self.queues[idx as usize];
+        q.params = Some(resources.params);
+        q._event_proxy = event_proxy;
         Ok(())
     }
 
@@ -664,15 +674,16 @@ impl VirtioDevice for VhostUserFrontend {
         // SET_VRING_ENABLE(0) before GET_VRING_BASE to ensure the
         // backend's data plane stops processing kicks before the
         // control plane tears down the queue.
-        if let Err(e) = send_vring_state(
-            &self.socket,
-            &mut self.receiver,
-            VhostUserRequestCode::SET_VRING_ENABLE,
-            idx,
-            0,
-            self.protocol_features.reply_ack(),
-        )
-        .await
+        if self.backend_protocol_features
+            && let Err(e) = send_vring_state(
+                &self.socket,
+                &mut self.receiver,
+                VhostUserRequestCode::SET_VRING_ENABLE,
+                idx,
+                0,
+                self.protocol_features.reply_ack(),
+            )
+            .await
         {
             tracelimit::warn_ratelimited!(
                 error = &*e as &dyn std::error::Error,
@@ -742,15 +753,16 @@ impl VirtioDevice for VhostUserFrontend {
         // Stop every ring that may have started, including incomplete setup.
         for idx in 0..self.queues.len() {
             if self.queues[idx].started {
-                if let Err(e) = send_vring_state(
-                    &self.socket,
-                    &mut self.receiver,
-                    VhostUserRequestCode::SET_VRING_ENABLE,
-                    idx as u16,
-                    0,
-                    self.protocol_features.reply_ack(),
-                )
-                .await
+                if self.backend_protocol_features
+                    && let Err(e) = send_vring_state(
+                        &self.socket,
+                        &mut self.receiver,
+                        VhostUserRequestCode::SET_VRING_ENABLE,
+                        idx as u16,
+                        0,
+                        self.protocol_features.reply_ack(),
+                    )
+                    .await
                 {
                     failure.get_or_insert_with(|| e.context(format!("disabling queue {idx}")));
                 }
@@ -1447,7 +1459,7 @@ mod tests {
         started_queues: Vec<u16>,
         accepted: Option<VirtioDeviceFeatures>,
         config: Arc<AtomicU32>,
-        reject_next_queue_start: bool,
+        reject_start: Option<u16>,
     }
 
     impl MockBackendDevice {
@@ -1463,7 +1475,7 @@ mod tests {
                 started_queues: Vec::new(),
                 accepted: None,
                 config: Arc::default(),
-                reject_next_queue_start: false,
+                reject_start: None,
             }
         }
     }
@@ -1505,10 +1517,10 @@ mod tests {
             features: &VirtioDeviceFeatures,
             _initial_state: Option<QueueState>,
         ) -> anyhow::Result<()> {
-            anyhow::ensure!(
-                !std::mem::take(&mut self.reject_next_queue_start),
-                "rejected queue start"
-            );
+            if self.reject_start == Some(idx) {
+                self.reject_start = None;
+                anyhow::bail!("rejected queue start");
+            }
             assert_eq!(
                 self.accepted.map(|f| f.into_bits()),
                 Some(features.into_bits())
@@ -2127,7 +2139,7 @@ mod tests {
         use virtio::transport::{DeviceControlRequest, RemoteDeviceControl};
 
         let mut device = MockBackendDevice::new();
-        device.reject_next_queue_start = true;
+        device.reject_start = Some(0);
         let (mut frontend, memory, backend) =
             setup_frontend_backend_with_device(&driver, device).await;
         let (mut reached, release, requests) =
@@ -2135,10 +2147,17 @@ mod tests {
         let transport = RemoteDeviceControl::new(frontend.control.clone());
         let features = VirtioDeviceFeatures::new();
         frontend.accept_features(features).await.unwrap();
+        frontend
+            .start_queue(
+                1,
+                dummy_queue_resources(Interrupt::null(), memory.clone()),
+                &features,
+                None,
+            )
+            .await
+            .unwrap();
         let resources = dummy_queue_resources(Interrupt::null(), memory.clone());
-        // The kick precedes enable, so the enable reply reports the backend's
-        // start failure after the frontend has transferred its kick fd.
-        resources.event.signal();
+        // The guest hasn't kicked. Setup must still report the start failure.
         assert!(
             frontend
                 .start_queue(0, resources, &features, None)
@@ -2147,6 +2166,8 @@ mod tests {
         );
         assert!(frontend.queues[0].started);
         assert!(frontend.queues[0].params.is_none());
+        // The rejected ring must not disconnect the healthy sibling.
+        assert_eq!(frontend.stop_queue(1).await.unwrap().avail_index, 42);
         requests
             .send_message(
                 &VhostUserMsgHeader {
@@ -2253,7 +2274,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn feature_acceptance_without_protocol_features(driver: DefaultDriver) {
+    async fn negotiation_and_failed_start_without_protocol_features(driver: DefaultDriver) {
         let (frontend, backend) = socket_pair();
         let frontend = VhostUserSocket::new(PolledSocket::new(&driver, frontend).unwrap());
         let backend = VhostUserSocket::new(PolledSocket::new(&driver, backend).unwrap());
@@ -2266,6 +2287,12 @@ mod tests {
                 VhostUserRequestCode::GET_FEATURES,
                 VhostUserRequestCode::SET_FEATURES,
                 VhostUserRequestCode::GET_FEATURES,
+                VhostUserRequestCode::SET_MEM_TABLE,
+                VhostUserRequestCode::SET_VRING_NUM,
+                VhostUserRequestCode::SET_VRING_ADDR,
+                VhostUserRequestCode::SET_VRING_BASE,
+                VhostUserRequestCode::SET_VRING_CALL,
+                VhostUserRequestCode::SET_VRING_KICK,
             ] {
                 let (header, payload, _) = backend.recv_message(&mut receiver).await.unwrap();
                 assert_eq!(header.code(), code);
@@ -2310,6 +2337,16 @@ mod tests {
         frontend.accept_features(features).await.unwrap();
         frontend.reset().await;
         frontend.accept_features(features).await.unwrap();
+        // A legacy peer cannot NACK. It closes the connection on receiving
+        // the kick fd; start must not report success before observing this.
+        let memory = ShareableGuestMemory::new(65536).into_guest_memory();
+        let resources = dummy_queue_resources(Interrupt::null(), memory);
+        assert!(
+            frontend
+                .start_queue(0, resources, &features, None)
+                .await
+                .is_err()
+        );
         drop(frontend);
         backend_task.await;
     }
@@ -2382,12 +2419,10 @@ mod tests {
         };
         let features = VirtioDeviceFeatures::new();
         frontend.accept_features(features).await.unwrap();
-        for idx in 0..2 {
-            frontend
-                .start_queue(idx as u16, resources(idx), &features, None)
-                .await
-                .unwrap();
-        }
+        frontend
+            .start_queue(0, resources(0), &features, None)
+            .await
+            .unwrap();
         let mut rx_avail = 0;
         for (idx, addr) in [(4, 0x8000), (7, 0x8100)] {
             write_descriptor(
@@ -2413,6 +2448,14 @@ mod tests {
             write_descriptor(&mem, 0x4000, tx_id, 0x9000, 44, DescriptorFlags::new(), 0);
             make_available(&mem, 0x5000, 16, tx_id, &mut tx_avail);
             kicks[1].signal();
+            if tx_id == 0 {
+                // A pre-signaled TX ring must send the packet, not consume it
+                // as disabled before the frontend finishes setup.
+                frontend
+                    .start_queue(1, resources(1), &features, None)
+                    .await
+                    .unwrap();
+            }
             assert_eq!(
                 wait_for_used(&driver, &calls[1], &mem, 0x6000, 16, &mut tx_used)
                     .await

@@ -9,9 +9,12 @@
 //! are present.
 
 use guestmem::GuestMemory;
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use pal_async::driver::Driver;
 use pal_async::wait::PolledWait;
 use pal_event::Event;
+use std::os::fd::AsFd;
 use std::task::{Context, Poll};
 use virtio::QueueResources;
 use virtio::queue::QueueParams;
@@ -104,11 +107,33 @@ impl QueueSetup {
     }
 
     pub fn watch_kick(&mut self, driver: &(impl Driver + ?Sized)) -> std::io::Result<()> {
-        self.kick_wait = self
-            .kick
-            .as_ref()
-            .map(|event| PolledWait::new(driver, event.clone()))
-            .transpose()?;
+        self.kick_wait = None;
+        let Some(event) = &self.kick else {
+            return Ok(());
+        };
+        // An executor wait need not report an already-ready fd on its first
+        // poll. Sample it before acknowledging setup, without consuming the
+        // signal that the queue worker can use.
+        let mut fds = [PollFd::new(event.as_fd(), PollFlags::POLLIN)];
+        loop {
+            match poll(&mut fds, PollTimeout::ZERO) {
+                Err(Errno::EINTR) => continue,
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+        let events = fds[0]
+            .revents()
+            .ok_or_else(|| std::io::Error::other("unknown kick fd events"))?;
+        if events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
+            return Err(std::io::Error::other("invalid kick fd"));
+        }
+        self.kicked |= events.contains(PollFlags::POLLIN);
+        if !self.kicked {
+            self.kick_wait = Some(PolledWait::new(driver, event.clone())?);
+        }
         Ok(())
     }
 
@@ -313,9 +338,9 @@ mod tests {
         make_available(&mem, 0x1000, 8, 3, &mut 0);
 
         let kick = Event::new();
-        kick.signal();
-        q.set_kick(Some(kick));
+        q.set_kick(Some(kick.clone()));
         q.watch_kick(&driver).unwrap();
+        kick.signal();
         poll_fn(|cx| {
             assert!(q.poll_start(cx, false).is_pending(), "started before CALL");
             if q.kicked {

@@ -1282,6 +1282,15 @@ async fn strong_stop_rewinds_rx_and_completes_tx_in_either_order(driver: Default
         backend.wait_for_rx_pending().await;
         harness.post_tx_and_signal(0, 64);
         backend.wait_for_tx_avail().await;
+        harness.device.pause().await.unwrap();
+        {
+            let mut behavior = backend.tx_avail_behavior.lock();
+            behavior.consume_all = false;
+            behavior.consume_count = Some(0);
+        }
+        harness.post_tx_and_signal(2, 64);
+        harness.device.resume().await;
+        backend.wait_for_tx_avail().await;
         // Keep the sibling parked while stopping the pair.
         harness.device.pause().await.unwrap();
         let mut states = [None; 2];
@@ -1299,15 +1308,102 @@ async fn strong_stop_rewinds_rx_and_completes_tx_in_either_order(driver: Default
         assert_eq!(
             states[1],
             Some(QueueState {
-                avail_index: 1,
-                used_index: 1
+                avail_index: 2,
+                used_index: 2
             })
         );
         assert_eq!(harness.wait_for_used().await, (0, 0));
+        assert_eq!(harness.wait_for_used().await, (2, 0));
         let mut backend = harness.restore_queues(&states).await;
         backend.wait_for_rx_pending().await;
         backend.inject_rx_packet(b"restarted");
         assert_eq!(harness.wait_for_rx_used().await.0, 4);
+        harness.device.reset().await;
+    }
+}
+
+#[async_test]
+async fn disabling_unstarted_rx_keeps_tx_backend(driver: DefaultDriver) {
+    let mut harness = TestHarness::new(&driver);
+    harness
+        .device
+        .start_queue(1, harness.resources(1), &VirtioDeviceFeatures::new(), None)
+        .await
+        .unwrap();
+    let mut backend = harness.wait_for_recreated_queue().await;
+    {
+        let mut behavior = backend.tx_avail_behavior.lock();
+        behavior.consume_all = false;
+        behavior.consume_count = Some(0);
+    }
+    harness.post_tx_and_signal(4, 64);
+    backend.wait_for_tx_avail().await;
+    harness.device.set_queue_enabled(0, false).await.unwrap();
+    assert_eq!(harness.try_read_tx_used(), None);
+
+    backend.tx_avail_behavior.lock().consume_all = true;
+    backend.complete_tx(vec![]);
+    assert_eq!(harness.wait_for_used().await, (4, 0));
+    assert!(harness.queue_handle_rx.try_recv().is_err());
+    // A subsequently rejected RX start must also leave TX running.
+    let bad_rx = QueueState {
+        avail_index: 1,
+        used_index: 0,
+    };
+    assert!(
+        harness
+            .device
+            .start_queue(
+                0,
+                harness.resources(0),
+                &VirtioDeviceFeatures::new(),
+                Some(bad_rx)
+            )
+            .await
+            .is_err()
+    );
+    harness.post_tx_and_signal(0, 64);
+    assert_eq!(harness.wait_for_used().await, (0, 0));
+    harness.device.reset().await;
+}
+
+#[async_test]
+async fn rx_shutdown_retries_only_unaccepted_tx(driver: DefaultDriver) {
+    for stop_rx in [false, true] {
+        let mut harness = TestHarness::new(&driver);
+        let mut backend = harness.enable_and_get_handle().await;
+        backend.tx_avail_behavior.lock().sync = false;
+        harness.post_tx_and_signal(4, 64);
+        backend.wait_for_tx_avail().await;
+        harness.device.pause().await.unwrap();
+        {
+            let mut behavior = backend.tx_avail_behavior.lock();
+            behavior.consume_all = false;
+            behavior.consume_count = Some(0);
+        }
+        harness.post_tx_and_signal(0, 64);
+        harness.device.resume().await;
+        backend.wait_for_tx_avail().await;
+        assert_eq!(harness.try_read_tx_used(), None);
+
+        if stop_rx {
+            assert_eq!(
+                harness.device.stop_queue(0).await,
+                Some(QueueState::default())
+            );
+        } else {
+            harness.device.set_queue_enabled(0, false).await.unwrap();
+        }
+        let backend = harness.wait_for_recreated_queue().await;
+        assert_eq!(harness.wait_for_used().await, (4, 0));
+        assert_eq!(harness.wait_for_used().await, (0, 0));
+        let retried: Vec<_> = backend
+            .take_tx_avail_log()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.tx_id)
+            .collect();
+        assert_eq!(retried, [0], "only the unaccepted packet should be sent");
         harness.device.reset().await;
     }
 }

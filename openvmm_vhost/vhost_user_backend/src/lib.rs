@@ -195,9 +195,12 @@ impl VhostUserDeviceServer {
                     VhostUserRequestCode::SET_FEATURES
                         | VhostUserRequestCode::SET_PROTOCOL_FEATURES
                         | VhostUserRequestCode::SET_BACKEND_REQ_FD
+                        | VhostUserRequestCode::SET_VRING_ENABLE
+                        | VhostUserRequestCode::SET_VRING_CALL
+                        | VhostUserRequestCode::SET_VRING_KICK
                 ) {
-                    // Without a NACK the frontend would continue using features
-                    // the device rejected. End the session instead.
+                    // Without a NACK the frontend would continue after a
+                    // rejected negotiation or queue setup.
                     return Err(e);
                 }
             }
@@ -476,11 +479,8 @@ impl VhostUserDeviceServer {
                 let restart = self.stop_active_queue(state, idx).await?;
                 let q = &mut state.queues[idx];
                 q.set_kick(Some(event_from_fd(fd)));
-                q.watch_kick(driver)?;
-                if restart {
-                    let enabled = q.enabled;
-                    self.start_queue(state, idx, enabled).await?;
-                }
+                q.watch_kick(driver).inspect_err(|_| q.stop())?;
+                self.start_configured_queue(state, idx, restart).await?;
                 maybe_ack(socket, hdr, state).await?;
             }
 
@@ -497,11 +497,8 @@ impl VhostUserDeviceServer {
                     } else if let Some(fd) = fds.into_iter().next() {
                         q.set_call(Interrupt::from_event(event_from_fd(fd)));
                     }
-                    if restart {
-                        let enabled = q.enabled;
-                        self.start_queue(state, idx, enabled).await?;
-                    }
                 }
+                self.start_configured_queue(state, idx, restart).await?;
                 maybe_ack(socket, hdr, state).await?;
             }
 
@@ -549,6 +546,24 @@ impl VhostUserDeviceServer {
             }
         }
 
+        Ok(())
+    }
+
+    async fn start_configured_queue(
+        &mut self,
+        state: &mut ConnectionState,
+        idx: usize,
+        restart: bool,
+    ) -> anyhow::Result<()> {
+        let q = &state.queues[idx];
+        let enabled = q.enabled;
+        if restart || ((enabled || self.device.supports_queue_enable()) && q.ready_after_kick()) {
+            // Don't retry a rejected start from the asynchronous kick path and
+            // disconnect the healthy rings after we've sent the NACK.
+            self.start_queue(state, idx, enabled)
+                .await
+                .inspect_err(|_| state.queues[idx].stop())?;
+        }
         Ok(())
     }
 

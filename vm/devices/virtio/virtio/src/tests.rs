@@ -8158,11 +8158,17 @@ async fn queue_stream_parks_after_failure(driver: DefaultDriver) {
 
 #[derive(InspectMut)]
 #[inspect(skip)]
-struct DropTrackingDevice(Arc<std::sync::atomic::AtomicBool>);
+struct DropTrackingDevice(Arc<BackendLifetime>);
+
+#[derive(Default)]
+struct BackendLifetime {
+    dropped: std::sync::atomic::AtomicBool,
+    retained: std::sync::atomic::AtomicBool,
+}
 
 impl Drop for DropTrackingDevice {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.dropped.store(true, Ordering::SeqCst);
     }
 }
 
@@ -8188,23 +8194,38 @@ impl VirtioDevice for DropTrackingDevice {
     }
 
     async fn stop_queue(&mut self, _: u16) -> Option<QueueState> {
+        assert!(!self.0.retained.load(Ordering::SeqCst));
         None
+    }
+
+    async fn pause(&mut self) -> Option<Vec<Option<QueueState>>> {
+        self.0.retained.store(true, Ordering::SeqCst);
+        Some(vec![None])
+    }
+
+    async fn reset(&mut self) {
+        self.0.retained.store(false, Ordering::SeqCst);
     }
 }
 
 async fn verify_teardown_drops_backend(
     mut transport: impl TestTransport,
-    dropped: Arc<std::sync::atomic::AtomicBool>,
+    lifetime: Arc<BackendLifetime>,
     started: bool,
 ) {
     if started {
         transport.write_driver_ok();
         transport.stop().await;
+        assert!(lifetime.retained.load(Ordering::SeqCst));
     }
-    assert!(!dropped.load(Ordering::SeqCst));
+    assert!(!lifetime.dropped.load(Ordering::SeqCst));
     transport.teardown().await;
     assert!(
-        dropped.load(Ordering::SeqCst),
+        !lifetime.retained.load(Ordering::SeqCst),
+        "parked work was not released"
+    );
+    assert!(
+        lifetime.dropped.load(Ordering::SeqCst),
         "teardown returned before the backend was destroyed"
     );
 }
@@ -8212,19 +8233,20 @@ async fn verify_teardown_drops_backend(
 #[async_test]
 async fn teardown_drops_backend_pci(driver: DefaultDriver) {
     for started in [false, true] {
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lifetime = Arc::new(BackendLifetime::default());
         let transport =
-            PciTestTransport::new(Box::new(DropTrackingDevice(dropped.clone())), &driver, 1).await;
-        verify_teardown_drops_backend(transport, dropped, started).await;
+            PciTestTransport::new(Box::new(DropTrackingDevice(lifetime.clone())), &driver, 1).await;
+        verify_teardown_drops_backend(transport, lifetime, started).await;
     }
 }
 
 #[async_test]
 async fn teardown_drops_backend_mmio(driver: DefaultDriver) {
     for started in [false, true] {
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lifetime = Arc::new(BackendLifetime::default());
         let transport =
-            MmioTestTransport::new(Box::new(DropTrackingDevice(dropped.clone())), &driver, 1).await;
-        verify_teardown_drops_backend(transport, dropped, started).await;
+            MmioTestTransport::new(Box::new(DropTrackingDevice(lifetime.clone())), &driver, 1)
+                .await;
+        verify_teardown_drops_backend(transport, lifetime, started).await;
     }
 }

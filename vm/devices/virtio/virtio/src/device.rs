@@ -226,8 +226,8 @@ pub trait VirtioDevice: InspectMut + Send {
     /// Reset device-internal state to initial values.
     ///
     /// Called after all queues have been stopped on guest-initiated reset, or
-    /// while paused to abandon execution for restore. In the latter case it
-    /// must release retained queues without accessing guest memory.
+    /// while paused to abandon execution for restore or teardown. A paused
+    /// device must release retained queues without accessing guest memory.
     /// Default: no-op.
     fn reset(&mut self) -> impl Future<Output = ()> + Send {
         async {}

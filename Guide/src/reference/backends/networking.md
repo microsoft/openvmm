@@ -211,10 +211,11 @@ Newly available TX beyond the saved consumption cursor is processed normally.
 Both split and packed rings use this recovery policy.
 
 A vhost-user queue stop releases backend ownership before returning ring
-cursors. It cancels prefetched RX buffers and rewinds their consumption cursor;
-pending TX is completed without retransmission. This stronger stop is also
-used when replacing memory mappings. Ordinary internal pause must not be used
-as a substitute for vhost-user suspension, which forbids guest-memory writes.
+cursors. Stopping RX cancels prefetched buffers and rewinds the RX consumption
+cursor; stopping TX completes its pending descriptors without retransmission.
+This stronger stop is also used when replacing memory mappings. Ordinary
+internal pause must not be used as a substitute for vhost-user suspension,
+which forbids guest-memory writes.
 
 Vhost-user ring enable state is independent of start/stop. A first kick starts
 a configured ring, and `GET_VRING_BASE` stops it. If the kick arrives before
@@ -222,6 +223,9 @@ a configured ring, and `GET_VRING_BASE` stops it. If the kick arrives before
 completion event or explicitly select `NOFD` (no interrupt). For virtio-net,
 disabling a started TX ring consumes and discards packets; disabling RX
 prevents packet delivery. The RX and TX rings can start and stop independently.
+If stopping or disabling RX releases the shared backend, TX packets that it
+already accepted are not resent. An enabled TX ring retries packets the old
+backend did not accept.
 
 These operations recover device descriptors, not host network sessions.
 Restoring onto a fresh Consomme backend, for example, does not serialize its
